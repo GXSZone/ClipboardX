@@ -14,7 +14,7 @@ use rust_i18n::t;
 use crate::icons::{
     input_shield, is_blind_dragging, reset_blind_drag_click_guard, was_blind_drag_consumed,
 };
-use crate::theme::{ThemePalette, mono_font_family, ui_weight_bold};
+use crate::theme::{ThemePalette, Typography};
 
 /// Local UI state managing vault unlock prompts, inline credential editor,
 /// and password masking visibility.
@@ -318,13 +318,11 @@ pub fn render_vault_list_row(
     entry: &VaultEntry,
     is_active: bool,
     is_pointer_hovered: bool,
-    ui_scale: f32,
+    typo: &Typography,
     palette: &ThemePalette,
     actions: VaultRowActions,
 ) -> AnyElement {
-    let spx = |base: f32| ((base * ui_scale) * 2.0).round() / 2.0;
-    let row_stride = (clipboardx_model::LayoutSpec::LIST_ROW_HEIGHT * ui_scale).round()
-        + (4.0 * ui_scale).round().max(3.0);
+    let row_stride = typo.list_row_stride;
     let row_bg = if is_active {
         palette.bg_selected
     } else if is_pointer_hovered {
@@ -382,15 +380,15 @@ pub fn render_vault_list_row(
                 .gap(px(9.0))
                 .child(
                     div()
-                        .size(px(26.0))
+                        .size(typo.ui(26.0))
                         .rounded(px(7.0))
                         .bg(badge_bg)
                         .flex_shrink_0()
                         .flex()
                         .items_center()
                         .justify_center()
-                        .font_family(mono_font_family())
-                        .text_size(px(9.0))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(9.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(badge_fg)
                         .child(monogram),
@@ -405,8 +403,8 @@ pub fn render_vault_list_row(
                         .gap(px(2.0))
                         .child(
                             div()
-                                .text_size(px(spx(12.0)))
-                                .line_height(px(spx(15.5)))
+                                .text_size(typo.text(12.0))
+                                .line_height(typo.text(15.5))
                                 .font_weight(if is_active {
                                     FontWeight::MEDIUM
                                 } else {
@@ -418,8 +416,8 @@ pub fn render_vault_list_row(
                         )
                         .child(
                             div()
-                                .text_size(px(spx(10.0)))
-                                .line_height(px(spx(13.0)))
+                                .text_size(typo.text(10.0))
+                                .line_height(typo.text(13.0))
                                 .text_color(palette.text_muted)
                                 .truncate()
                                 .child(subtitle),
@@ -429,8 +427,8 @@ pub fn render_vault_list_row(
                     el.child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(10.0))
-                            .line_height(px(13.0))
+                            .text_size(typo.text(10.0))
+                            .line_height(typo.text(13.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.accent_blue)
                             .child(t!("footer.autofill").to_string()),
@@ -440,9 +438,9 @@ pub fn render_vault_list_row(
                     el.child(
                         div()
                             .flex_shrink_0()
-                            .font_family(mono_font_family())
-                            .text_size(px(9.5))
-                            .line_height(px(12.0))
+                            .font_family(typo.mono_font.clone())
+                            .text_size(typo.text(9.5))
+                            .line_height(typo.text(12.0))
                             .text_color(palette.text_muted)
                             .child(format!("^{}", ix + 1)),
                     )
@@ -466,10 +464,11 @@ pub fn render_vault_right_pane(
     props: VaultPaneProps<'_>,
     state: &VaultUiState,
     palette: &ThemePalette,
+    typo: &Typography,
     callbacks: &VaultCallbacks,
 ) -> AnyElement {
     if state.editor_open {
-        return render_editor_card(state, props.editor_password_value, palette, callbacks);
+        return render_editor_card(state, props.editor_password_value, palette, typo, callbacks);
     }
 
     if !props.vault_unlocked {
@@ -479,6 +478,7 @@ pub fn render_vault_right_pane(
             props.policy,
             state,
             palette,
+            typo,
             callbacks,
         );
     }
@@ -502,22 +502,22 @@ pub fn render_vault_right_pane(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .font_family(mono_font_family())
-                    .text_size(px(11.0))
+                    .font_family(typo.mono_font.clone())
+                    .text_size(typo.text(11.0))
                     .font_weight(FontWeight::BOLD)
                     .text_color(palette.accent_amber)
                     .child("KEY"),
             )
             .child(
                 div()
-                    .text_size(px(13.0))
-                    .font_weight(ui_weight_bold())
+                    .text_size(typo.text(13.0))
+                    .font_weight(typo.weight_bold())
                     .text_color(palette.text_primary)
                     .child(t!("vault.empty_title").to_string()),
             )
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(typo.text(11.0))
                     .text_color(palette.text_muted)
                     .text_center()
                     .child(t!("vault.empty_hint").to_string()),
@@ -531,6 +531,7 @@ pub fn render_vault_right_pane(
         state.reveal_password,
         state.confirm_delete_id == Some(entry.id),
         palette,
+        typo,
         callbacks,
     )
 }
@@ -542,6 +543,7 @@ fn render_locked_card(
     policy: VaultUnlockPolicy,
     state: &VaultUiState,
     palette: &ThemePalette,
+    typo: &Typography,
     callbacks: &VaultCallbacks,
 ) -> AnyElement {
     let is_init = !vault_initialized || !has_passphrase;
@@ -597,8 +599,8 @@ fn render_locked_card(
                         )
                         .child(
                             div()
-                                .text_size(px(11.0))
-                                .line_height(px(14.0))
+                                .text_size(typo.text(11.0))
+                                .line_height(typo.text(14.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text_secondary)
                                 .child("账号保险箱"),
@@ -610,9 +612,9 @@ fn render_locked_card(
                         .py(px(2.0))
                         .rounded(px(4.0))
                         .bg(palette.bg_elevated)
-                        .font_family(mono_font_family())
-                        .text_size(px(9.0))
-                        .line_height(px(12.0))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(9.0))
+                        .line_height(typo.text(12.0))
                         .text_color(palette.text_muted)
                         .child("Argon2id · AES-256"),
                 ),
@@ -633,8 +635,8 @@ fn render_locked_card(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .font_family(mono_font_family())
-                        .text_size(px(12.0))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(12.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(palette.accent_amber)
                         .child("KEY"),
@@ -647,16 +649,16 @@ fn render_locked_card(
                         .gap(px(3.0))
                         .child(
                             div()
-                                .text_size(px(15.0))
-                                .line_height(px(20.0))
-                                .font_weight(ui_weight_bold())
+                                .text_size(typo.text(15.0))
+                                .line_height(typo.text(20.0))
+                                .font_weight(typo.weight_bold())
                                 .text_color(palette.text_primary)
                                 .child(title),
                         )
                         .child(
                             div()
-                                .text_size(px(11.0))
-                                .line_height(px(15.0))
+                                .text_size(typo.text(11.0))
+                                .line_height(typo.text(15.0))
                                 .text_color(palette.text_secondary)
                                 .text_center()
                                 .child(hint),
@@ -666,7 +668,7 @@ fn render_locked_card(
                     div()
                         .w_full()
                         .max_w(px(314.0))
-                        .h(px(36.0))
+                        .h(typo.control_h(36.0))
                         .rounded(px(9.0))
                         .bg(palette.bg_code)
                         .pl(px(12.0))
@@ -681,6 +683,7 @@ fn render_locked_card(
                                     .appearance(false)
                                     .bordered(false)
                                     .focus_bordered(false)
+                                    .text_size(typo.text(12.0))
                                     .into_any_element(),
                             )),
                         )
@@ -694,8 +697,8 @@ fn render_locked_card(
                                 .rounded(px(5.0))
                                 .bg(palette.bg_elevated)
                                 .hover(|s| s.bg(palette.bg_hover))
-                                .text_size(px(9.0))
-                                .line_height(px(12.0))
+                                .text_size(typo.text(9.0))
+                                .line_height(typo.text(12.0))
                                 .text_color(palette.text_muted)
                                 .on_click(move |_, win, cx| on_toggle_mask(win, cx))
                                 .child(if state.reveal_unlock_passphrase {
@@ -711,9 +714,9 @@ fn render_locked_card(
                                 .py(px(2.0))
                                 .rounded(px(4.0))
                                 .bg(palette.bg_surface)
-                                .font_family(mono_font_family())
-                                .text_size(px(9.0))
-                                .line_height(px(12.0))
+                                .font_family(typo.mono_font.clone())
+                                .text_size(typo.text(9.0))
+                                .line_height(typo.text(12.0))
                                 .text_color(palette.text_muted)
                                 .child("Enter"),
                         ),
@@ -721,7 +724,7 @@ fn render_locked_card(
                 .when_some(state.unlock_error.clone(), |el, err| {
                     el.child(
                         div()
-                            .text_size(px(10.0))
+                            .text_size(typo.text(10.0))
                             .text_color(palette.accent_red)
                             .text_center()
                             .child(err),
@@ -733,13 +736,13 @@ fn render_locked_card(
                         .cursor_pointer()
                         .w_full()
                         .max_w(px(314.0))
-                        .h(px(34.0))
+                        .h(typo.control_h(34.0))
                         .rounded(px(8.0))
                         .bg(palette.accent_blue)
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(12.0))
+                        .text_size(typo.text(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.accent_on_primary)
                         .on_click(move |_, window, cx| on_unlock(window, cx))
@@ -764,8 +767,8 @@ fn render_locked_card(
                             .rounded(px(7.0))
                             .bg(palette.bg_elevated)
                             .hover(|s| s.bg(palette.bg_hover))
-                            .text_size(px(10.0))
-                            .line_height(px(13.0))
+                            .text_size(typo.text(10.0))
+                            .line_height(typo.text(13.0))
                             .text_color(palette.text_secondary)
                             .on_click(move |_, window, cx| on_trusted(window, cx))
                             .child(t!("vault.trusted_unlock_btn").to_string()),
@@ -781,7 +784,8 @@ fn render_locked_card(
                             .rounded(px(7.0))
                             .bg(palette.bg_elevated)
                             .hover(|s| s.bg(palette.bg_hover))
-                            .text_size(px(10.0))
+                            .text_size(typo.text(10.0))
+                            .line_height(typo.text(13.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.accent_red)
                             .on_click(move |_, window, cx| on_reset(window, cx))
@@ -799,6 +803,7 @@ fn render_entry_detail_card(
     reveal_password: bool,
     confirm_delete: bool,
     palette: &ThemePalette,
+    typo: &Typography,
     callbacks: &VaultCallbacks,
 ) -> AnyElement {
     let status_pill_text = if policy == VaultUnlockPolicy::TrustedDeviceNoPrompt {
@@ -866,8 +871,8 @@ fn render_entry_detail_card(
                                 .flex()
                                 .items_center()
                                 .justify_center()
-                                .font_family(mono_font_family())
-                                .text_size(px(12.0))
+                                .font_family(typo.mono_font.clone())
+                                .text_size(typo.text(12.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(badge_fg)
                                 .child(monogram),
@@ -881,17 +886,17 @@ fn render_entry_detail_card(
                                 .gap(px(2.0))
                                 .child(
                                     div()
-                                        .text_size(px(14.0))
-                                        .line_height(px(18.0))
-                                        .font_weight(ui_weight_bold())
+                                        .text_size(typo.text(14.0))
+                                        .line_height(typo.text(18.0))
+                                        .font_weight(typo.weight_bold())
                                         .text_color(palette.text_primary)
                                         .truncate()
                                         .child(entry.title.clone()),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.0))
-                                        .line_height(px(13.0))
+                                        .text_size(typo.text(10.0))
+                                        .line_height(typo.text(13.0))
                                         .text_color(palette.text_muted)
                                         .child("SQLCipher 信封加密 · 本地离线"),
                                 ),
@@ -915,8 +920,8 @@ fn render_entry_detail_card(
                         )
                         .child(
                             div()
-                                .text_size(px(9.0))
-                                .line_height(px(12.0))
+                                .text_size(typo.text(9.0))
+                                .line_height(typo.text(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.accent_green)
                                 .child(status_pill_text),
@@ -936,7 +941,7 @@ fn render_entry_detail_card(
                 .child(
                     div()
                         .w_full()
-                        .h(px(34.0))
+                        .h(typo.control_h(34.0))
                         .rounded(px(7.0))
                         .bg(palette.bg_elevated)
                         .pl(px(10.0))
@@ -946,10 +951,10 @@ fn render_entry_detail_card(
                         .gap(px(8.0))
                         .child(
                             div()
-                                .w(px(30.0))
+                                .w(typo.text(30.0))
                                 .flex_shrink_0()
-                                .text_size(px(10.0))
-                                .line_height(px(14.0))
+                                .text_size(typo.text(10.0))
+                                .line_height(typo.text(14.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text_muted)
                                 .child("账号"),
@@ -958,9 +963,9 @@ fn render_entry_detail_card(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .font_family(mono_font_family())
-                                .text_size(px(11.0))
-                                .line_height(px(15.0))
+                                .font_family(typo.mono_font.clone())
+                                .text_size(typo.text(11.0))
+                                .line_height(typo.text(15.0))
                                 .text_color(palette.text_primary)
                                 .truncate()
                                 .child(entry.username.clone()),
@@ -971,6 +976,7 @@ fn render_entry_detail_card(
                             palette.bg_surface,
                             palette.bg_hover,
                             palette.text_secondary,
+                            typo,
                             move |_, _| {
                                 on_autofill_user(entry_user.clone(), AutofillAction::UsernameOnly);
                             },
@@ -979,7 +985,7 @@ fn render_entry_detail_card(
                 .child(
                     div()
                         .w_full()
-                        .h(px(34.0))
+                        .h(typo.control_h(34.0))
                         .rounded(px(7.0))
                         .bg(palette.bg_elevated)
                         .pl(px(10.0))
@@ -989,10 +995,10 @@ fn render_entry_detail_card(
                         .gap(px(6.0))
                         .child(
                             div()
-                                .w(px(30.0))
+                                .w(typo.text(30.0))
                                 .flex_shrink_0()
-                                .text_size(px(10.0))
-                                .line_height(px(14.0))
+                                .text_size(typo.text(10.0))
+                                .line_height(typo.text(14.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text_muted)
                                 .child("密码"),
@@ -1001,9 +1007,9 @@ fn render_entry_detail_card(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .font_family(mono_font_family())
-                                .text_size(px(12.0))
-                                .line_height(px(15.0))
+                                .font_family(typo.mono_font.clone())
+                                .text_size(typo.text(12.0))
+                                .line_height(typo.text(15.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(palette.text_primary)
                                 .truncate()
@@ -1019,6 +1025,7 @@ fn render_entry_detail_card(
                             palette.bg_surface,
                             palette.bg_hover,
                             palette.text_muted,
+                            typo,
                             move |_, cx| on_reveal(cx),
                         ))
                         .child(small_pill(
@@ -1027,6 +1034,7 @@ fn render_entry_detail_card(
                             palette.bg_surface,
                             palette.bg_hover,
                             palette.text_secondary,
+                            typo,
                             move |_, _| {
                                 on_autofill_pass(entry_pass.clone(), AutofillAction::PasswordOnly);
                             },
@@ -1055,8 +1063,8 @@ fn render_entry_detail_card(
                         .justify_between()
                         .child(
                             div()
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
+                                .text_size(typo.text(10.0))
+                                .line_height(typo.text(13.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text_secondary)
                                 .child("连填序列预览 · 完成后自动还原剪贴板"),
@@ -1068,8 +1076,8 @@ fn render_entry_detail_card(
                                 .gap(px(6.0))
                                 .child(
                                     div()
-                                        .text_size(px(10.0))
-                                        .line_height(px(13.0))
+                                        .text_size(typo.text(10.0))
+                                        .line_height(typo.text(13.0))
                                         .text_color(palette.text_muted)
                                         .child("自动回车"),
                                 )
@@ -1086,22 +1094,25 @@ fn render_entry_detail_card(
                             false,
                             palette.bg_elevated,
                             palette.text_primary,
+                            typo,
                         ))
-                        .child(step_arrow(palette))
+                        .child(step_arrow(palette, typo))
                         .child(step_chip(
                             "Tab",
                             true,
                             palette.bg_elevated,
                             palette.text_secondary,
+                            typo,
                         ))
-                        .child(step_arrow(palette))
+                        .child(step_arrow(palette, typo))
                         .child(step_chip(
                             "密码",
                             false,
                             palette.bg_elevated,
                             palette.text_primary,
+                            typo,
                         ))
-                        .child(step_arrow(palette))
+                        .child(step_arrow(palette, typo))
                         .child(step_chip(
                             "Enter",
                             true,
@@ -1115,6 +1126,7 @@ fn render_entry_detail_card(
                             } else {
                                 palette.text_muted
                             },
+                            typo,
                         )),
                 ),
         )
@@ -1129,8 +1141,8 @@ fn render_entry_detail_card(
                     .child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(10.0))
-                            .line_height(px(14.0))
+                            .text_size(typo.text(10.0))
+                            .line_height(typo.text(14.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.text_muted)
                             .child("备注"),
@@ -1139,8 +1151,8 @@ fn render_entry_detail_card(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(10.0))
-                            .line_height(px(14.0))
+                            .text_size(typo.text(10.0))
+                            .line_height(typo.text(14.0))
                             .text_color(palette.text_secondary)
                             .truncate()
                             .child(entry.note.trim().to_owned()),
@@ -1171,8 +1183,8 @@ fn render_entry_detail_card(
                                 .hover(|s| {
                                     s.bg(palette.bg_elevated).text_color(palette.text_primary)
                                 })
-                                .text_size(px(11.0))
-                                .line_height(px(14.0))
+                                .text_size(typo.text(11.0))
+                                .line_height(typo.text(14.0))
                                 .text_color(palette.text_muted)
                                 .on_click(move |_, window, cx| {
                                     on_edit(entry_edit.clone(), window, cx)
@@ -1189,8 +1201,8 @@ fn render_entry_detail_card(
                                 .hover(|s| {
                                     s.bg(palette.bg_elevated).text_color(palette.text_primary)
                                 })
-                                .text_size(px(11.0))
-                                .line_height(px(14.0))
+                                .text_size(typo.text(11.0))
+                                .line_height(typo.text(14.0))
                                 .text_color(palette.text_muted)
                                 .on_click(move |_, _, cx| on_lock(cx))
                                 .child(t!("vault.lock_btn").to_string()),
@@ -1208,8 +1220,8 @@ fn render_entry_detail_card(
                                     gpui_kit::transparent_black()
                                 })
                                 .hover(|s| s.bg(palette.bg_elevated).text_color(palette.accent_red))
-                                .text_size(px(11.0))
-                                .line_height(px(14.0))
+                                .text_size(typo.text(11.0))
+                                .line_height(typo.text(14.0))
                                 .font_weight(if confirm_delete {
                                     FontWeight::MEDIUM
                                 } else {
@@ -1247,8 +1259,8 @@ fn render_entry_detail_card(
                         })
                         .child(
                             div()
-                                .text_size(px(11.0))
-                                .line_height(px(15.0))
+                                .text_size(typo.text(11.0))
+                                .line_height(typo.text(15.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.accent_on_primary)
                                 .child(t!("footer.autofill").to_string()),
@@ -1259,9 +1271,9 @@ fn render_entry_detail_card(
                                 .py(px(1.0))
                                 .rounded(px(4.0))
                                 .bg(gpui_kit::hsla(0.0, 0.0, 1.0, 0.2))
-                                .font_family(mono_font_family())
-                                .text_size(px(9.0))
-                                .line_height(px(12.0))
+                                .font_family(typo.mono_font.clone())
+                                .text_size(typo.text(9.0))
+                                .line_height(typo.text(12.0))
                                 .text_color(palette.accent_on_primary)
                                 .child("Enter"),
                         ),
@@ -1275,6 +1287,7 @@ fn render_editor_card(
     state: &VaultUiState,
     password_value: &str,
     palette: &ThemePalette,
+    typo: &Typography,
     callbacks: &VaultCallbacks,
 ) -> AnyElement {
     let heading = if state.editing_id.is_some() {
@@ -1335,16 +1348,16 @@ fn render_editor_card(
                         )
                         .child(
                             div()
-                                .text_size(px(13.0))
-                                .line_height(px(17.0))
-                                .font_weight(ui_weight_bold())
+                                .text_size(typo.text(13.0))
+                                .line_height(typo.text(17.0))
+                                .font_weight(typo.weight_bold())
                                 .text_color(palette.text_primary)
                                 .child(heading),
                         ),
                 )
                 .child(if let Some(err) = &state.editor_error {
                     div()
-                        .text_size(px(10.0))
+                        .text_size(typo.text(10.0))
                         .text_color(palette.accent_red)
                         .child(err.clone())
                         .into_any_element()
@@ -1352,8 +1365,8 @@ fn render_editor_card(
                     div()
                         .id("vault-editor-esc-top")
                         .cursor_pointer()
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
+                        .text_size(typo.text(10.0))
+                        .line_height(typo.text(13.0))
                         .text_color(palette.text_muted)
                         .hover(|s| s.text_color(palette.text_primary))
                         .on_click(move |_, _, cx| on_cancel_top(cx))
@@ -1368,8 +1381,20 @@ fn render_editor_card(
                 .flex()
                 .flex_col()
                 .gap(px(6.0))
-                .child(editor_field_row("标题", &state.title_input, None, palette))
-                .child(editor_field_row("账号", &state.user_input, None, palette))
+                .child(editor_field_row(
+                    "标题",
+                    &state.title_input,
+                    None,
+                    palette,
+                    typo,
+                ))
+                .child(editor_field_row(
+                    "账号",
+                    &state.user_input,
+                    None,
+                    palette,
+                    typo,
+                ))
                 .child(editor_field_row(
                     "密码",
                     &state.pass_input,
@@ -1388,8 +1413,8 @@ fn render_editor_card(
                                     .rounded(px(5.0))
                                     .bg(palette.accent_blue_soft)
                                     .hover(|s| s.bg(palette.bg_hover))
-                                    .text_size(px(9.0))
-                                    .line_height(px(12.0))
+                                    .text_size(typo.text(9.0))
+                                    .line_height(typo.text(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.accent_blue)
                                     .on_click(move |_, win, cx| on_gen(win, cx))
@@ -1404,8 +1429,8 @@ fn render_editor_card(
                                     .rounded(px(5.0))
                                     .bg(palette.bg_elevated)
                                     .hover(|s| s.bg(palette.bg_hover))
-                                    .text_size(px(9.0))
-                                    .line_height(px(12.0))
+                                    .text_size(typo.text(9.0))
+                                    .line_height(typo.text(12.0))
                                     .text_color(palette.text_muted)
                                     .on_click(move |_, win, cx| on_mask(win, cx))
                                     .child(if state.reveal_editor_password {
@@ -1417,6 +1442,7 @@ fn render_editor_card(
                             .into_any_element(),
                     ),
                     palette,
+                    typo,
                 ))
                 // 4-segment password strength indicator
                 .child(
@@ -1441,14 +1467,20 @@ fn render_editor_card(
                         .child(
                             div()
                                 .flex_shrink_0()
-                                .text_size(px(9.0))
-                                .line_height(px(12.0))
+                                .text_size(typo.text(9.0))
+                                .line_height(typo.text(12.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(strength_color)
                                 .child(strength_text),
                         ),
                 )
-                .child(editor_field_row("备注", &state.note_input, None, palette)),
+                .child(editor_field_row(
+                    "备注",
+                    &state.note_input,
+                    None,
+                    palette,
+                    typo,
+                )),
         )
         .child(div().flex_1())
         // Footer with auto-submit toggle and Save/Cancel actions
@@ -1469,8 +1501,8 @@ fn render_editor_card(
                         .child(mini_toggle(state.editor_auto_submit, palette))
                         .child(
                             div()
-                                .text_size(px(11.0))
-                                .line_height(px(14.0))
+                                .text_size(typo.text(11.0))
+                                .line_height(typo.text(14.0))
                                 .text_color(palette.text_secondary)
                                 .child("连填后自动回车"),
                         ),
@@ -1489,8 +1521,8 @@ fn render_editor_card(
                                 .rounded(px(7.0))
                                 .bg(palette.bg_elevated)
                                 .hover(|s| s.bg(palette.bg_hover))
-                                .text_size(px(11.0))
-                                .line_height(px(15.0))
+                                .text_size(typo.text(11.0))
+                                .line_height(typo.text(15.0))
                                 .text_color(palette.text_secondary)
                                 .on_click(move |_, _, cx| on_cancel(cx))
                                 .child(t!("vault.cancel_btn").to_string()),
@@ -1503,8 +1535,8 @@ fn render_editor_card(
                                 .py(px(5.0))
                                 .rounded(px(7.0))
                                 .bg(palette.accent_blue)
-                                .text_size(px(11.0))
-                                .line_height(px(15.0))
+                                .text_size(typo.text(11.0))
+                                .line_height(typo.text(15.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.accent_on_primary)
                                 .on_click(move |_, window, cx| on_save(window, cx))
@@ -1520,10 +1552,11 @@ fn editor_field_row(
     input: &Entity<InputState>,
     right_slot: Option<AnyElement>,
     palette: &ThemePalette,
+    typo: &Typography,
 ) -> AnyElement {
     div()
         .w_full()
-        .h(px(34.0))
+        .h(typo.control_h(34.0))
         .rounded(px(8.0))
         .bg(palette.bg_code)
         .pl(px(10.0))
@@ -1533,10 +1566,10 @@ fn editor_field_row(
         .gap(px(8.0))
         .child(
             div()
-                .w(px(36.0))
+                .w(typo.text(36.0))
                 .flex_shrink_0()
-                .text_size(px(10.0))
-                .line_height(px(14.0))
+                .text_size(typo.text(10.0))
+                .line_height(typo.text(14.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text_muted)
                 .child(label.to_owned()),
@@ -1548,6 +1581,7 @@ fn editor_field_row(
                     .appearance(false)
                     .bordered(false)
                     .focus_bordered(false)
+                    .text_size(typo.text(12.0))
                     .into_any_element(),
             )),
         )
@@ -1579,25 +1613,25 @@ fn mini_toggle(on: bool, palette: &ThemePalette) -> AnyElement {
         .into_any_element()
 }
 
-fn step_chip(label: &'static str, mono: bool, bg: Hsla, fg: Hsla) -> AnyElement {
+fn step_chip(label: &'static str, mono: bool, bg: Hsla, fg: Hsla, typo: &Typography) -> AnyElement {
     div()
         .px(px(7.0))
         .py(px(2.5))
         .rounded(px(5.0))
         .bg(bg)
-        .when(mono, |el| el.font_family(mono_font_family()))
-        .text_size(px(if mono { 9.0 } else { 10.0 }))
-        .line_height(px(13.0))
+        .when(mono, |el| el.font_family(typo.mono_font.clone()))
+        .text_size(typo.text(if mono { 9.0 } else { 10.0 }))
+        .line_height(typo.text(13.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .child(label)
         .into_any_element()
 }
 
-fn step_arrow(palette: &ThemePalette) -> AnyElement {
+fn step_arrow(palette: &ThemePalette, typo: &Typography) -> AnyElement {
     div()
-        .font_family(mono_font_family())
-        .text_size(px(10.0))
+        .font_family(typo.mono_font.clone())
+        .text_size(typo.text(10.0))
         .text_color(palette.text_muted)
         .child("→")
         .into_any_element()
@@ -1609,6 +1643,7 @@ fn small_pill(
     bg_idle: Hsla,
     bg_hover: Hsla,
     fg: Hsla,
+    typo: &Typography,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     div()
@@ -1620,8 +1655,8 @@ fn small_pill(
         .rounded(px(5.0))
         .bg(bg_idle)
         .hover(|s| s.bg(bg_hover))
-        .text_size(px(10.0))
-        .line_height(px(13.0))
+        .text_size(typo.text(10.0))
+        .line_height(typo.text(13.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .on_click(move |_, window, cx| {

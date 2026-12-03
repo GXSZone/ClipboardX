@@ -56,8 +56,8 @@ use crate::shell::pin_sticker::{
 use crate::shell::tray_menu::{TRAY_MENU_HEIGHT, TRAY_MENU_WIDTH, TrayMenuView};
 use crate::state::{AppRuntime, UiEvent};
 use crate::theme::{
-    MotionSpec, ThemePalette, ThemeSignature, ease_out_expo_cubic, lerp_f32, spring_overshoot,
-    sync_component_theme,
+    MotionSpec, ThemePalette, ThemeSignature, Typography, TypographySignature, ease_out_expo_cubic,
+    lerp_f32, spring_overshoot, sync_component_theme,
 };
 
 const DOCK_MARGIN_LOGICAL: f32 = 12.0;
@@ -545,6 +545,7 @@ pub struct AppWorkspaceView {
     capsule_pulse_start: Option<Instant>,
 
     active_theme_sig: ThemeSignature,
+    active_typo_sig: TypographySignature,
     active_ui_scale_percent: u16,
     rendered_palette: ThemePalette,
     theme_transition: Option<ThemeTransition>,
@@ -561,8 +562,9 @@ impl AppWorkspaceView {
     ) -> Self {
         let cfg = runtime.snapshot_config();
         let active_theme_sig = ThemeSignature::from_config(&cfg, window.appearance());
+        let active_typo_sig = TypographySignature::from_config(&cfg);
         let rendered_palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
-        sync_component_theme(&rendered_palette, Some(window), cx);
+        sync_component_theme(&rendered_palette, &cfg, Some(window), cx);
 
         let history_rt = Rc::clone(&runtime);
         let action_for_panel = Rc::clone(&on_action);
@@ -611,6 +613,7 @@ impl AppWorkspaceView {
             capsule_settle_bounce_start: None,
             capsule_pulse_start: None,
             active_theme_sig,
+            active_typo_sig,
             active_ui_scale_percent: cfg.normalized_ui_scale_percent(),
             rendered_palette,
             theme_transition: None,
@@ -1134,7 +1137,7 @@ impl AppWorkspaceView {
         self.active_theme_sig = next_sig;
         let from = self.rendered_palette.clone();
         let to = ThemePalette::resolve_for_config(&cfg, window.appearance());
-        sync_component_theme(&to, Some(window), cx);
+        sync_component_theme(&to, &cfg, Some(window), cx);
 
         self.theme_transition = Some(ThemeTransition {
             from,
@@ -1784,6 +1787,11 @@ impl AppWorkspaceView {
             let cfg = self.runtime.snapshot_config();
             self.capsule_expand_trigger = cfg.capsule_expand_trigger;
             self.sync_theme_transition(window, cx);
+            let next_typo_sig = TypographySignature::from_config(&cfg);
+            if next_typo_sig != self.active_typo_sig {
+                self.active_typo_sig = next_typo_sig;
+                sync_component_theme(&self.rendered_palette, &cfg, Some(window), cx);
+            }
             let next_scale_pct = cfg.normalized_ui_scale_percent();
             if next_scale_pct != self.active_ui_scale_percent {
                 self.active_ui_scale_percent = next_scale_pct;
@@ -1988,10 +1996,11 @@ impl Render for AppWorkspaceView {
         let shell_shadows = capsule_glass
             .as_ref()
             .map_or_else(|| palette.window_shadows(), |glass| glass.shadows.clone());
+        let typo = Typography::from_config(&self.runtime.snapshot_config());
 
         let mut shell_el = div()
             .id("clipboardx-window-shell")
-            .font_family(crate::theme::ui_font_family())
+            .font_family(typo.ui_font.clone())
             .rounded(px(shell_radius))
             .bg(if let Some(glass) = capsule_glass {
                 glass.bg
@@ -3642,6 +3651,11 @@ impl ShellController {
                 let topmost = is_pinned || cfg.blur_behavior != WindowBlurBehavior::AutoHide;
                 set_own_window_topmost(topmost);
                 self.sync_pin_stickers_theme(cx);
+                if let Some((handle, view)) = self.hover_preview_window.as_ref().cloned() {
+                    let _ = handle.update(cx, |_, window, cx| {
+                        view.update(cx, |v, cx| v.sync_config(window, cx));
+                    });
+                }
             }
             if let Some((handle, view)) = &self.active_window {
                 let view = view.clone();

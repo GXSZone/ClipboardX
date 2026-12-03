@@ -12,10 +12,7 @@ use rust_i18n::t;
 use crate::icons::{AppIcon, app_icon, brand_app_icon};
 use crate::shell::WINDOW_SHADOW_MARGIN;
 use crate::state::AppRuntime;
-use crate::theme::{
-    MotionSpec, ThemePalette, ease_out_expo_cubic, lerp_f32, mono_font_family, ui_font_family,
-    ui_weight_bold,
-};
+use crate::theme::{MotionSpec, ThemePalette, Typography, ease_out_expo_cubic, lerp_f32};
 
 /// Visual logical dimensions of the minimalist borderless GPUI tray context menu.
 pub const TRAY_MENU_WIDTH: f32 = 200.0;
@@ -75,6 +72,7 @@ impl Render for TrayMenuView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let cfg = self.runtime.snapshot_config();
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
+        let typo = Typography::from_config(&cfg);
         let is_paused = self.runtime.is_paused();
 
         let p = if let Some(started_at) = self.entrance_started_at {
@@ -123,7 +121,7 @@ impl Render for TrayMenuView {
                     .top(px(offset_y))
                     .size_full()
                     .opacity(p)
-                    .font_family(ui_font_family())
+                    .font_family(typo.ui_font.clone())
                     .rounded(px(12.0))
                     .bg(palette.bg_surface)
                     .shadow(palette.window_shadows())
@@ -149,9 +147,9 @@ impl Render for TrayMenuView {
                                     .child(brand_app_icon(18.0))
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
-                                            .line_height(px(14.0))
-                                            .font_weight(ui_weight_bold())
+                                            .text_size(typo.text(11.5))
+                                            .line_height(typo.text(14.0))
+                                            .font_weight(typo.weight_bold())
                                             .text_color(palette.text_primary)
                                             .child("ClipboardX"),
                                     ),
@@ -164,8 +162,8 @@ impl Render for TrayMenuView {
                                     .child(div().size(px(5.5)).rounded(px(999.0)).bg(status_dot))
                                     .child(
                                         div()
-                                            .text_size(px(9.5))
-                                            .line_height(px(12.0))
+                                            .text_size(typo.text(9.5))
+                                            .line_height(typo.text(12.0))
                                             .text_color(palette.text_muted)
                                             .child(status_text),
                                     ),
@@ -181,6 +179,7 @@ impl Render for TrayMenuView {
                             label_color: palette.text_primary,
                         },
                         &palette,
+                        &typo,
                         cx.listener(|this, _, window, _| {
                             this.trigger(TrayAction::ShowOrHide, window);
                         }),
@@ -203,6 +202,7 @@ impl Render for TrayMenuView {
                             },
                         },
                         &palette,
+                        &typo,
                         cx.listener(|this, _, window, _| {
                             this.trigger(TrayAction::TogglePause, window);
                         }),
@@ -217,6 +217,7 @@ impl Render for TrayMenuView {
                             label_color: palette.text_primary,
                         },
                         &palette,
+                        &typo,
                         cx.listener(|this, _, window, _| {
                             this.trigger(TrayAction::OpenSettings, window);
                         }),
@@ -233,6 +234,7 @@ impl Render for TrayMenuView {
                             label_color: palette.accent_red,
                         },
                         &palette,
+                        &typo,
                         cx.listener(|this, _, window, _| {
                             this.trigger(TrayAction::Quit, window);
                         }),
@@ -253,13 +255,14 @@ struct TrayRowSpec<'a> {
 fn tray_menu_row(
     spec: TrayRowSpec<'_>,
     palette: &ThemePalette,
+    typo: &Typography,
     on_click: impl Fn(&gpui_kit::MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     div()
         .id(spec.id)
         .cursor_pointer()
         .w_full()
-        .h(px(30.0))
+        .h(typo.control_h(30.0))
         .px(px(8.0))
         .rounded(px(8.0))
         .hover(|s| s.bg(palette.bg_hover))
@@ -277,8 +280,8 @@ fn tray_menu_row(
                 .child(app_icon(spec.icon, 13.0, spec.icon_color))
                 .child(
                     div()
-                        .text_size(px(11.5))
-                        .line_height(px(15.0))
+                        .text_size(typo.text(11.5))
+                        .line_height(typo.text(15.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(spec.label_color)
                         .truncate()
@@ -289,9 +292,9 @@ fn tray_menu_row(
             el.child(
                 div()
                     .flex_shrink_0()
-                    .font_family(mono_font_family())
-                    .text_size(px(9.5))
-                    .line_height(px(12.0))
+                    .font_family(typo.mono_font.clone())
+                    .text_size(typo.text(9.5))
+                    .line_height(typo.text(12.0))
                     .text_color(palette.text_muted)
                     .child(sc.to_owned()),
             )

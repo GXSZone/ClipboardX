@@ -21,8 +21,8 @@ use crate::history::preview::{
 use crate::shell::WINDOW_SHADOW_MARGIN;
 use crate::state::AppRuntime;
 use crate::theme::{
-    MotionSpec, ThemePalette, ThemeSignature, contrasting_fg_for_hex, ease_out_expo_cubic,
-    lerp_f32, mono_font_family, parse_hex_str_hsla, ui_font_family, ui_weight_bold,
+    MotionSpec, ThemePalette, ThemeSignature, Typography, contrasting_fg_for_hex,
+    ease_out_expo_cubic, lerp_f32, parse_hex_str_hsla,
 };
 
 /// Fixed outer visual canvas size of the pooled hover preview window (`340 × 268`).
@@ -251,6 +251,16 @@ impl HoverPreviewPopupView {
         cx.notify();
     }
 
+    pub fn sync_config(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
+        let cfg = self.runtime.snapshot_config();
+        let next_sig = ThemeSignature::from_config(&cfg, window.appearance());
+        if next_sig != self.cached_theme_sig {
+            self.cached_theme_sig = next_sig;
+            self.cached_palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
+        }
+        cx.notify();
+    }
+
     #[cfg(target_os = "windows")]
     pub fn set_opened_on_left(&mut self, on_left: bool, cx: &mut Context<'_, Self>) {
         if self.spec.opened_on_left != on_left {
@@ -310,6 +320,7 @@ impl HoverPreviewPopupView {
         &mut self,
         copied_key: Option<&str>,
         palette: &ThemePalette,
+        typo: &Typography,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         match &self.spec.content.clone() {
@@ -336,8 +347,8 @@ impl HoverPreviewPopupView {
                         .flex()
                         .items_center()
                         .justify_center()
-                        .font_family(mono_font_family())
-                        .text_size(px(11.0))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(11.0))
                         .text_color(palette.text_muted)
                         .child(format!("PNG {w} × {h}"))
                         .into_any_element();
@@ -350,11 +361,12 @@ impl HoverPreviewPopupView {
                     *image_orig_dims,
                     copied_key,
                     palette,
+                    typo,
                     cx,
                 )
             }
             HoverPreviewContent::Vault(entry) => {
-                self.render_vault_hover_card(entry, copied_key, palette, cx)
+                self.render_vault_hover_card(entry, copied_key, palette, typo, cx)
             }
         }
     }
@@ -368,6 +380,7 @@ impl HoverPreviewPopupView {
         image_orig_dims: (u32, u32),
         copied_key: Option<&str>,
         palette: &ThemePalette,
+        typo: &Typography,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let summary = &item.summary;
@@ -423,14 +436,22 @@ impl HoverPreviewPopupView {
             },
         };
 
-        let header_action = self.render_header_chip(item, prep, copied_key, palette, cx);
-        let body =
-            self.render_clip_body(item, prep, image, image_orig_dims, copied_key, palette, cx);
+        let header_action = self.render_header_chip(item, prep, copied_key, palette, typo, cx);
+        let body = self.render_clip_body(
+            item,
+            prep,
+            image,
+            image_orig_dims,
+            copied_key,
+            palette,
+            typo,
+            cx,
+        );
 
         div()
             .size_full()
             .rounded(px(HOVER_CARD_RADIUS))
-            .font_family(ui_font_family())
+            .font_family(typo.ui_font.clone())
             .text_color(palette.text_primary)
             .pt(px(10.0))
             .px(px(11.0))
@@ -463,10 +484,10 @@ impl HoverPreviewPopupView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .line_height(px(14.0))
+                                    .text_size(typo.text(11.0))
+                                    .line_height(typo.text(14.0))
                                     .font_weight(if has_alias {
-                                        ui_weight_bold()
+                                        typo.weight_bold()
                                     } else {
                                         FontWeight::MEDIUM
                                     })
@@ -480,8 +501,8 @@ impl HoverPreviewPopupView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.0))
-                                    .line_height(px(13.0))
+                                    .text_size(typo.text(10.0))
+                                    .line_height(typo.text(13.0))
                                     .text_color(palette.text_muted)
                                     .truncate()
                                     .child(if metric.is_empty() {
@@ -510,6 +531,7 @@ impl HoverPreviewPopupView {
         prep: &PreparedPreview,
         copied_key: Option<&str>,
         palette: &ThemePalette,
+        typo: &Typography,
         cx: &mut Context<'_, Self>,
     ) -> Option<AnyElement> {
         match item.summary.kind {
@@ -524,6 +546,7 @@ impl HoverPreviewPopupView {
                     ocr,
                     copied_key,
                     palette,
+                    typo,
                     cx,
                 ))
             }
@@ -541,6 +564,7 @@ impl HoverPreviewPopupView {
                         prep.code_formatted.clone(),
                         copied_key,
                         palette,
+                        typo,
                         cx,
                     ))
                 }
@@ -552,6 +576,7 @@ impl HoverPreviewPopupView {
                         prep.url_clean.clone(),
                         copied_key,
                         palette,
+                        typo,
                         cx,
                     );
                     Some(
@@ -570,8 +595,8 @@ impl HoverPreviewPopupView {
                                     .rounded(px(5.0))
                                     .bg(palette.accent_blue_soft)
                                     .hover(|s| s.bg(palette.bg_hover))
-                                    .text_size(px(9.5))
-                                    .line_height(px(12.0))
+                                    .text_size(typo.text(9.5))
+                                    .line_height(typo.text(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.accent_blue)
                                     .on_click(move |_, _, cx| {
@@ -595,6 +620,7 @@ impl HoverPreviewPopupView {
                         payload,
                         copied_key,
                         palette,
+                        typo,
                         cx,
                     ))
                 }
@@ -606,6 +632,7 @@ impl HoverPreviewPopupView {
                         decoded,
                         copied_key,
                         palette,
+                        typo,
                         cx,
                     ))
                 }
@@ -621,6 +648,7 @@ impl HoverPreviewPopupView {
                         item.full_text.clone(),
                         copied_key,
                         palette,
+                        typo,
                         cx,
                     ))
                 }
@@ -629,6 +657,7 @@ impl HoverPreviewPopupView {
         }
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn copy_micro_chip(
         &self,
         id: &'static str,
@@ -636,6 +665,7 @@ impl HoverPreviewPopupView {
         payload: String,
         copied_key: Option<&str>,
         palette: &ThemePalette,
+        typo: &Typography,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let is_copied = copied_key == Some(id);
@@ -652,8 +682,8 @@ impl HoverPreviewPopupView {
                 palette.bg_elevated
             })
             .hover(|s| if is_copied { s } else { s.bg(palette.bg_hover) })
-            .text_size(px(9.5))
-            .line_height(px(12.0))
+            .text_size(typo.text(9.5))
+            .line_height(typo.text(12.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(if is_copied {
                 palette.accent_green
@@ -681,6 +711,7 @@ impl HoverPreviewPopupView {
         image_orig_dims: (u32, u32),
         copied_key: Option<&str>,
         palette: &ThemePalette,
+        typo: &Typography,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         match item.summary.kind {
@@ -713,8 +744,8 @@ impl HoverPreviewPopupView {
                                     .into_any_element()
                             } else {
                                 div()
-                                    .font_family(mono_font_family())
-                                    .text_size(px(10.5))
+                                    .font_family(typo.mono_font.clone())
+                                    .text_size(typo.text(10.5))
                                     .text_color(palette.text_muted)
                                     .child(format!("PNG {w} × {h}"))
                                     .into_any_element()
@@ -731,8 +762,8 @@ impl HoverPreviewPopupView {
                             .px(px(8.0))
                             .py(px(6.0))
                             .overflow_y_scroll()
-                            .text_size(px(10.5))
-                            .line_height(px(15.0))
+                            .text_size(typo.text(10.5))
+                            .line_height(typo.text(15.0))
                             .text_color(palette.text_primary)
                             .child(ocr_text),
                     )
@@ -793,9 +824,9 @@ impl HoverPreviewPopupView {
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .font_family(mono_font_family())
-                                    .text_size(px(10.5))
-                                    .line_height(px(14.0))
+                                    .font_family(typo.mono_font.clone())
+                                    .text_size(typo.text(10.5))
+                                    .line_height(typo.text(14.0))
                                     .text_color(if exists {
                                         palette.text_primary
                                     } else {
@@ -808,7 +839,7 @@ impl HoverPreviewPopupView {
                                 el.child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_size(px(9.5))
+                                        .text_size(typo.text(9.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(palette.accent_green)
                                         .child("✓"),
@@ -828,8 +859,8 @@ impl HoverPreviewPopupView {
                                             s.bg(palette.accent_blue_soft)
                                                 .text_color(palette.accent_blue)
                                         })
-                                        .text_size(px(9.0))
-                                        .line_height(px(12.0))
+                                        .text_size(typo.text(9.0))
+                                        .line_height(typo.text(12.0))
                                         .text_color(palette.text_secondary)
                                         .on_click(move |_, _, cx| {
                                             cx.stop_propagation();
@@ -871,7 +902,7 @@ impl HoverPreviewPopupView {
                                 .id(key_id)
                                 .cursor_pointer()
                                 .w_full()
-                                .h(px(22.0))
+                                .h(typo.control_h(22.0))
                                 .rounded(px(5.5))
                                 .bg(if is_copied {
                                     palette.accent_green_soft
@@ -902,8 +933,8 @@ impl HoverPreviewPopupView {
                                     div()
                                         .w(px(36.0))
                                         .flex_shrink_0()
-                                        .font_family(mono_font_family())
-                                        .text_size(px(9.5))
+                                        .font_family(typo.mono_font.clone())
+                                        .text_size(typo.text(9.5))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(palette.text_muted)
                                         .child(k),
@@ -912,8 +943,8 @@ impl HoverPreviewPopupView {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .font_family(mono_font_family())
-                                        .text_size(px(10.5))
+                                        .font_family(typo.mono_font.clone())
+                                        .text_size(typo.text(10.5))
                                         .text_color(palette.text_primary)
                                         .truncate()
                                         .child(v),
@@ -921,7 +952,7 @@ impl HoverPreviewPopupView {
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_size(px(9.5))
+                                        .text_size(typo.text(9.5))
                                         .text_color(if is_copied {
                                             palette.accent_green
                                         } else {
@@ -954,8 +985,8 @@ impl HoverPreviewPopupView {
                                 .justify_between()
                                 .child(
                                     div()
-                                        .font_family(mono_font_family())
-                                        .text_size(px(16.0))
+                                        .font_family(typo.mono_font.clone())
+                                        .text_size(typo.text(16.0))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(swatch_fg)
                                         .child(info.hex),
@@ -971,8 +1002,8 @@ impl HoverPreviewPopupView {
                                             swatch_fg.l,
                                             0.2,
                                         ))
-                                        .font_family(mono_font_family())
-                                        .text_size(px(9.0))
+                                        .font_family(typo.mono_font.clone())
+                                        .text_size(typo.text(9.0))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(swatch_fg)
                                         .child(wcag),
@@ -1027,8 +1058,8 @@ impl HoverPreviewPopupView {
                                 }))
                                 .child(
                                     div()
-                                        .font_family(mono_font_family())
-                                        .text_size(px(9.5))
+                                        .font_family(typo.mono_font.clone())
+                                        .text_size(typo.text(9.5))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(if is_tracking {
                                             palette.accent_amber
@@ -1041,8 +1072,8 @@ impl HoverPreviewPopupView {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .font_family(mono_font_family())
-                                        .text_size(px(10.0))
+                                        .font_family(typo.mono_font.clone())
+                                        .text_size(typo.text(10.0))
                                         .text_color(if is_copied {
                                             palette.accent_green
                                         } else {
@@ -1088,8 +1119,8 @@ impl HoverPreviewPopupView {
                                                 .py(px(1.5))
                                                 .rounded(px(4.0))
                                                 .bg(palette.accent_blue_soft)
-                                                .font_family(mono_font_family())
-                                                .text_size(px(8.5))
+                                                .font_family(typo.mono_font.clone())
+                                                .text_size(typo.text(8.5))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(palette.accent_blue)
                                                 .child(parsed.scheme.to_uppercase()),
@@ -1098,8 +1129,8 @@ impl HoverPreviewPopupView {
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .font_family(mono_font_family())
-                                                .text_size(px(11.0))
+                                                .font_family(typo.mono_font.clone())
+                                                .text_size(typo.text(11.0))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(palette.text_primary)
                                                 .truncate()
@@ -1108,9 +1139,9 @@ impl HoverPreviewPopupView {
                                 )
                                 .child(
                                     div()
-                                        .font_family(mono_font_family())
-                                        .text_size(px(10.5))
-                                        .line_height(px(15.0))
+                                        .font_family(typo.mono_font.clone())
+                                        .text_size(typo.text(10.5))
+                                        .line_height(typo.text(15.0))
                                         .text_color(palette.text_secondary)
                                         .child(prep.url_truncated.clone()),
                                 ),
@@ -1151,8 +1182,8 @@ impl HoverPreviewPopupView {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .font_family(mono_font_family())
-                                        .text_size(px(10.0))
+                                        .font_family(typo.mono_font.clone())
+                                        .text_size(typo.text(10.0))
                                         .text_color(palette.text_secondary)
                                         .truncate()
                                         .child(format!(
@@ -1163,7 +1194,7 @@ impl HoverPreviewPopupView {
                                 .child(
                                     div()
                                         .flex_shrink_0()
-                                        .text_size(px(9.5))
+                                        .text_size(typo.text(9.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(status_text.1)
                                         .child(status_text.0),
@@ -1180,9 +1211,9 @@ impl HoverPreviewPopupView {
                                 .px(px(9.0))
                                 .py(px(7.0))
                                 .overflow_y_scroll()
-                                .font_family(mono_font_family())
-                                .text_size(px(10.5))
-                                .line_height(px(15.0))
+                                .font_family(typo.mono_font.clone())
+                                .text_size(typo.text(10.5))
+                                .line_height(typo.text(15.0))
                                 .text_color(palette.text_primary)
                                 .child(StyledText::new(payload_vis).with_highlights(payload_hl)),
                         )
@@ -1210,7 +1241,7 @@ impl HoverPreviewPopupView {
                                 .id(key_id)
                                 .cursor_pointer()
                                 .w_full()
-                                .h(px(29.0))
+                                .h(typo.control_h(29.0))
                                 .rounded(px(6.5))
                                 .bg(if is_copied {
                                     palette.accent_green_soft
@@ -1239,15 +1270,15 @@ impl HoverPreviewPopupView {
                                 }))
                                 .child(
                                     div()
-                                        .text_size(px(9.5))
+                                        .text_size(typo.text(9.5))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(palette.text_muted)
                                         .child(k),
                                 )
                                 .child(
                                     div()
-                                        .font_family(mono_font_family())
-                                        .text_size(px(10.5))
+                                        .font_family(typo.mono_font.clone())
+                                        .text_size(typo.text(10.5))
                                         .text_color(if is_copied {
                                             palette.accent_green
                                         } else {
@@ -1290,9 +1321,9 @@ impl HoverPreviewPopupView {
                         .px(px(9.0))
                         .py(px(7.0))
                         .overflow_y_scroll()
-                        .font_family(mono_font_family())
-                        .text_size(px(10.5))
-                        .line_height(px(15.0))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(10.5))
+                        .line_height(typo.text(15.0))
                         .text_color(palette.text_primary)
                         .child(prep.base64_decoded_truncated.clone())
                         .into_any_element()
@@ -1318,9 +1349,9 @@ impl HoverPreviewPopupView {
                             div()
                                 .w(px(gutter_w))
                                 .flex_shrink_0()
-                                .font_family(mono_font_family())
-                                .text_size(px(9.5))
-                                .line_height(px(15.5))
+                                .font_family(typo.mono_font.clone())
+                                .text_size(typo.text(9.5))
+                                .line_height(typo.text(15.5))
                                 .text_color(palette.text_muted)
                                 .text_right()
                                 .child(line_numbers),
@@ -1329,9 +1360,9 @@ impl HoverPreviewPopupView {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .font_family(mono_font_family())
-                                .text_size(px(10.5))
-                                .line_height(px(15.5))
+                                .font_family(typo.mono_font.clone())
+                                .text_size(typo.text(10.5))
+                                .line_height(typo.text(15.5))
                                 .text_color(palette.text_primary)
                                 .child(StyledText::new(visible).with_highlights(highlights)),
                         )
@@ -1345,8 +1376,8 @@ impl HoverPreviewPopupView {
                     .px(px(10.0))
                     .py(px(8.0))
                     .overflow_y_scroll()
-                    .text_size(px(11.5))
-                    .line_height(px(17.5))
+                    .text_size(typo.text(11.5))
+                    .line_height(typo.text(17.5))
                     .text_color(palette.text_primary)
                     .child(prep.plain_truncated.clone())
                     .into_any_element(),
@@ -1359,6 +1390,7 @@ impl HoverPreviewPopupView {
         entry: &VaultEntry,
         copied_key: Option<&str>,
         palette: &ThemePalette,
+        typo: &Typography,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let user_copy_chip = self.copy_micro_chip(
@@ -1367,6 +1399,7 @@ impl HoverPreviewPopupView {
             entry.username.clone(),
             copied_key,
             palette,
+            typo,
             cx,
         );
         let note_trimmed = entry.note.trim();
@@ -1379,7 +1412,7 @@ impl HoverPreviewPopupView {
         div()
             .size_full()
             .rounded(px(HOVER_CARD_RADIUS))
-            .font_family(ui_font_family())
+            .font_family(typo.ui_font.clone())
             .text_color(palette.text_primary)
             .pt(px(10.0))
             .px(px(11.0))
@@ -1411,8 +1444,8 @@ impl HoverPreviewPopupView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .font_weight(ui_weight_bold())
+                                    .text_size(typo.text(12.0))
+                                    .font_weight(typo.weight_bold())
                                     .text_color(palette.text_primary)
                                     .truncate()
                                     .child(entry.title.clone()),
@@ -1425,8 +1458,8 @@ impl HoverPreviewPopupView {
                             .py(px(1.5))
                             .rounded(px(4.0))
                             .bg(palette.accent_amber_soft)
-                            .font_family(mono_font_family())
-                            .text_size(px(9.0))
+                            .font_family(typo.mono_font.clone())
+                            .text_size(typo.text(9.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(palette.accent_amber)
                             .child("VAULT"),
@@ -1447,8 +1480,8 @@ impl HoverPreviewPopupView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .font_family(mono_font_family())
-                            .text_size(px(11.0))
+                            .font_family(typo.mono_font.clone())
+                            .text_size(typo.text(11.0))
                             .text_color(palette.text_primary)
                             .truncate()
                             .child(entry.username.clone()),
@@ -1467,15 +1500,15 @@ impl HoverPreviewPopupView {
                     .justify_between()
                     .child(
                         div()
-                            .font_family(mono_font_family())
-                            .text_size(px(11.0))
+                            .font_family(typo.mono_font.clone())
+                            .text_size(typo.text(11.0))
                             .text_color(palette.text_muted)
                             .child("••••••••••••"),
                     )
                     .child(
                         div()
-                            .font_family(mono_font_family())
-                            .text_size(px(9.5))
+                            .font_family(typo.mono_font.clone())
+                            .text_size(typo.text(9.5))
                             .text_color(palette.accent_blue)
                             .child(seq_text),
                     ),
@@ -1485,8 +1518,8 @@ impl HoverPreviewPopupView {
                     div()
                         .w_full()
                         .px(px(2.0))
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
+                        .text_size(typo.text(10.0))
+                        .line_height(typo.text(13.0))
                         .text_color(palette.text_muted)
                         .truncate()
                         .child(note_trimmed.to_owned()),
@@ -1498,6 +1531,8 @@ impl HoverPreviewPopupView {
 
 impl Render for HoverPreviewPopupView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let cfg = self.runtime.snapshot_config();
+        let typo = Typography::from_config(&cfg);
         let palette = self.cached_palette.clone();
         let geom = self.spec.geometry;
         let copied_key = self.active_copied_key();
@@ -1525,7 +1560,7 @@ impl Render for HoverPreviewPopupView {
         };
         let slide_x = lerp_f32(slide_from, 0.0, p);
         let cur_opacity = lerp_f32(0.72, 1.0, p);
-        let interior = self.render_card_interior(copied_key.as_deref(), &palette, cx);
+        let interior = self.render_card_interior(copied_key.as_deref(), &palette, &typo, cx);
 
         div()
             .id("hover-preview-host")

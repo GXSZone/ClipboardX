@@ -14,10 +14,7 @@ use rust_i18n::t;
 use crate::history::preview::{PreparedPreview, compute_color_formats, tokens_to_highlights};
 use crate::shell::WINDOW_SHADOW_MARGIN;
 use crate::state::AppRuntime;
-use crate::theme::{
-    ThemePalette, contrasting_fg_for_hex, mono_font_family, parse_hex_str_hsla, ui_font_family,
-    ui_weight_bold,
-};
+use crate::theme::{ThemePalette, Typography, contrasting_fg_for_hex, parse_hex_str_hsla};
 
 pub const PIN_CARD_RADIUS: f32 = 12.0;
 pub const PIN_SCALE_MIN: f32 = 0.50;
@@ -324,6 +321,7 @@ impl PinStickerView {
         w: f32,
         h: f32,
         palette: &ThemePalette,
+        typo: &Typography,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let scale_pct = (self.scale * 100.0).round() as u32;
@@ -351,7 +349,7 @@ impl PinStickerView {
                     .into_any_element()
             } else {
                 div()
-                    .text_size(px(11.0))
+                    .text_size(typo.text(11.0))
                     .text_color(palette.text_muted)
                     .child(t!("preview.image_loading").to_string())
                     .into_any_element()
@@ -379,9 +377,9 @@ impl PinStickerView {
                         .py(px(2.0))
                         .rounded(px(999.0))
                         .bg(palette.accent_green_soft)
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
-                        .font_weight(ui_weight_bold())
+                        .text_size(typo.text(10.0))
+                        .line_height(typo.text(13.0))
+                        .font_weight(typo.weight_bold())
                         .text_color(palette.accent_green)
                         .child(msg),
                 );
@@ -392,12 +390,14 @@ impl PinStickerView {
                         palette.text_secondary,
                         true,
                         palette,
+                        typo,
                     ))
                     .child(pin_stat_chip(
                         format!("{} {opacity_pct}%", t!("pin.opacity_short")),
                         palette.text_muted,
                         false,
                         palette,
+                        typo,
                     ))
                     .child(pin_action_chip(
                         "pin-act-reset",
@@ -405,6 +405,7 @@ impl PinStickerView {
                         palette.text_primary,
                         true,
                         palette,
+                        typo,
                         cx.listener(|this, _, win, cx| {
                             this.scale = 1.0;
                             this.opacity = 1.0;
@@ -418,6 +419,7 @@ impl PinStickerView {
                         palette.accent_purple,
                         true,
                         palette,
+                        typo,
                         cx.listener(move |this, _, _, cx| {
                             if has_ocr {
                                 this.copy_plain_snippet(ocr_text.clone(), cx);
@@ -433,6 +435,7 @@ impl PinStickerView {
                         palette.accent_blue,
                         false,
                         palette,
+                        typo,
                         cx.listener(|this, _, _, cx| {
                             this.copy_primary_content(cx);
                         }),
@@ -443,6 +446,7 @@ impl PinStickerView {
                         palette.accent_red,
                         false,
                         palette,
+                        typo,
                         cx.listener(|this, _, win, cx| {
                             this.close_self(win, cx);
                         }),
@@ -469,6 +473,7 @@ impl PinStickerView {
         w: f32,
         h: f32,
         palette: &ThemePalette,
+        typo: &Typography,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let hex_raw = if self.payload.prepared.color_hex.is_empty() {
@@ -514,16 +519,18 @@ impl PinStickerView {
                     .justify_between()
                     .child(
                         div()
-                            .font_family(mono_font_family())
-                            .text_size(px(9.0))
+                            .font_family(typo.mono_font.clone())
+                            .text_size(typo.text(9.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(swatch_fg)
                             .child(format!("WCAG {:.1}", fmt.vs_white.max(fmt.vs_black))),
                     )
                     .child(
                         div()
-                            .font_family(mono_font_family())
-                            .text_size(px((12.0 * self.scale.clamp(0.85, 1.35)).round()))
+                            .font_family(typo.mono_font.clone())
+                            .text_size(px((12.0 * typo.font_scale * self.scale)
+                                .clamp(10.0, 22.0)
+                                .round()))
                             .font_weight(FontWeight::BOLD)
                             .text_color(swatch_fg)
                             .truncate()
@@ -548,9 +555,9 @@ impl PinStickerView {
                             .gap(px(6.0))
                             .child(
                                 div()
-                                    .text_size(px(10.5))
-                                    .line_height(px(14.0))
-                                    .font_weight(ui_weight_bold())
+                                    .text_size(typo.text(10.5))
+                                    .line_height(typo.text(14.0))
+                                    .font_weight(typo.weight_bold())
                                     .text_color(if toast.is_some() {
                                         palette.accent_green
                                     } else {
@@ -572,7 +579,7 @@ impl PinStickerView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(11.0))
+                                    .text_size(typo.text(11.0))
                                     .text_color(palette.text_muted)
                                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                                         cx.stop_propagation();
@@ -588,6 +595,7 @@ impl PinStickerView {
                         "HEX",
                         &fmt.hex,
                         palette,
+                        typo,
                         cx.listener(move |this, _, _, cx| {
                             this.copy_plain_snippet(hex_val.clone(), cx);
                         }),
@@ -597,6 +605,7 @@ impl PinStickerView {
                         "RGB",
                         &fmt.rgb,
                         palette,
+                        typo,
                         cx.listener(move |this, _, _, cx| {
                             this.copy_plain_snippet(rgb_val.clone(), cx);
                         }),
@@ -606,6 +615,7 @@ impl PinStickerView {
                         "OKLCH",
                         &fmt.oklch,
                         palette,
+                        typo,
                         cx.listener(move |this, _, _, cx| {
                             this.copy_plain_snippet(oklch_val.clone(), cx);
                         }),
@@ -619,6 +629,7 @@ impl PinStickerView {
         w: f32,
         h: f32,
         palette: &ThemePalette,
+        typo: &Typography,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let summary = &self.payload.item.summary;
@@ -633,7 +644,9 @@ impl PinStickerView {
         } else {
             t!("pin.note_title").to_string()
         };
-        let font_px = (11.0 * self.scale.clamp(0.75, 1.80)).round();
+        let font_px = (11.0 * typo.font_scale * self.scale)
+            .clamp(8.5, 28.0)
+            .round();
         let line_px = (font_px * 1.48).round();
         let scale_pct = (self.scale * 100.0).round() as u32;
         let opacity_pct = (self.opacity * 100.0).round() as u32;
@@ -652,9 +665,9 @@ impl PinStickerView {
                             .py(px(4.0))
                             .rounded(px(6.0))
                             .bg(palette.bg_surface)
-                            .font_family(mono_font_family())
-                            .text_size(px(10.0))
-                            .line_height(px(14.0))
+                            .font_family(typo.mono_font.clone())
+                            .text_size(typo.text(10.0))
+                            .line_height(typo.text(14.0))
                             .text_color(if *exists {
                                 palette.text_primary
                             } else {
@@ -668,7 +681,7 @@ impl PinStickerView {
         } else if is_code && !self.payload.prepared.code_visible.is_empty() {
             let hl = tokens_to_highlights(&self.payload.prepared.code_tokens, palette);
             div()
-                .font_family(mono_font_family())
+                .font_family(typo.mono_font.clone())
                 .text_size(px(font_px))
                 .line_height(px(line_px))
                 .text_color(palette.text_primary)
@@ -728,9 +741,9 @@ impl PinStickerView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.5))
-                                    .line_height(px(14.0))
-                                    .font_weight(ui_weight_bold())
+                                    .text_size(typo.text(10.5))
+                                    .line_height(typo.text(14.0))
+                                    .font_weight(typo.weight_bold())
                                     .text_color(if toast.is_some() {
                                         palette.accent_green
                                     } else {
@@ -757,8 +770,8 @@ impl PinStickerView {
                                     .py(px(2.0))
                                     .rounded(px(5.0))
                                     .bg(palette.accent_blue_soft)
-                                    .text_size(px(9.5))
-                                    .line_height(px(13.0))
+                                    .text_size(typo.text(9.5))
+                                    .line_height(typo.text(13.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.accent_blue)
                                     .on_click(cx.listener(|this, _, _, cx| {
@@ -777,7 +790,7 @@ impl PinStickerView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(11.0))
+                                    .text_size(typo.text(11.0))
                                     .text_color(palette.text_muted)
                                     .on_click(cx.listener(|this, _, win, cx| {
                                         this.close_self(win, cx);
@@ -811,17 +824,17 @@ impl PinStickerView {
                     .gap(px(6.0))
                     .child(
                         div()
-                            .text_size(px(9.0))
-                            .line_height(px(12.0))
+                            .text_size(typo.text(9.0))
+                            .line_height(typo.text(12.0))
                             .text_color(palette.text_muted)
                             .truncate()
                             .child(t!("pin.note_hint").to_string()),
                     )
                     .child(
                         div()
-                            .font_family(mono_font_family())
-                            .text_size(px(9.0))
-                            .line_height(px(12.0))
+                            .font_family(typo.mono_font.clone())
+                            .text_size(typo.text(9.0))
+                            .line_height(typo.text(12.0))
                             .text_color(palette.text_secondary)
                             .child(format!("{scale_pct}% · {opacity_pct}%")),
                     ),
@@ -832,17 +845,19 @@ impl PinStickerView {
 
 impl Render for PinStickerView {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let cfg = self.runtime.snapshot_config();
+        let typo = Typography::from_config(&cfg);
         let palette = self.palette.clone();
         let (w, h) = self.visual_size();
 
         let card: AnyElement = match self.payload.item.summary.kind {
-            ClipKind::Image => self.render_image_sticker(w, h, &palette, cx),
+            ClipKind::Image => self.render_image_sticker(w, h, &palette, &typo, cx),
             ClipKind::Text | ClipKind::RichText
                 if self.payload.item.summary.subtype == SmartSubtype::Color =>
             {
-                self.render_color_sticker(w, h, &palette, cx)
+                self.render_color_sticker(w, h, &palette, &typo, cx)
             }
-            _ => self.render_note_sticker(w, h, &palette, cx),
+            _ => self.render_note_sticker(w, h, &palette, &typo, cx),
         };
 
         div()
@@ -855,7 +870,7 @@ impl Render for PinStickerView {
             .size_full()
             .p(px(WINDOW_SHADOW_MARGIN))
             .bg(gpui_kit::transparent_black())
-            .font_family(ui_font_family())
+            .font_family(typo.ui_font.clone())
             .child(
                 div()
                     .id("pin-sticker-shell")
@@ -882,18 +897,19 @@ fn pin_stat_chip(
     color: gpui_kit::Hsla,
     mono: bool,
     palette: &ThemePalette,
+    typo: &Typography,
 ) -> AnyElement {
     let mut el = div()
         .px(px(6.0))
         .py(px(2.0))
         .rounded(px(999.0))
         .bg(palette.bg_surface)
-        .text_size(px(9.5))
-        .line_height(px(12.0))
+        .text_size(typo.text(9.5))
+        .line_height(typo.text(12.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(color);
     if mono {
-        el = el.font_family(mono_font_family());
+        el = el.font_family(typo.mono_font.clone());
     }
     el.child(label).into_any_element()
 }
@@ -904,6 +920,7 @@ fn pin_action_chip(
     color: gpui_kit::Hsla,
     mono: bool,
     palette: &ThemePalette,
+    typo: &Typography,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let mut el = div()
@@ -914,13 +931,13 @@ fn pin_action_chip(
         .rounded(px(999.0))
         .bg(palette.bg_surface)
         .hover(|s| s.bg(palette.bg_hover))
-        .text_size(px(9.5))
-        .line_height(px(12.0))
+        .text_size(typo.text(9.5))
+        .line_height(typo.text(12.0))
         .font_weight(FontWeight::BOLD)
         .text_color(color)
         .on_click(on_click);
     if mono {
-        el = el.font_family(mono_font_family());
+        el = el.font_family(typo.mono_font.clone());
     }
     el.child(label.to_owned()).into_any_element()
 }
@@ -930,6 +947,7 @@ fn color_copy_row(
     tag: &'static str,
     value: &str,
     palette: &ThemePalette,
+    typo: &Typography,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     div()
@@ -951,16 +969,16 @@ fn color_copy_row(
         .on_click(on_click)
         .child(
             div()
-                .font_family(mono_font_family())
-                .text_size(px(9.0))
+                .font_family(typo.mono_font.clone())
+                .text_size(typo.text(9.0))
                 .font_weight(FontWeight::BOLD)
                 .text_color(palette.text_muted)
                 .child(tag),
         )
         .child(
             div()
-                .font_family(mono_font_family())
-                .text_size(px(9.5))
+                .font_family(typo.mono_font.clone())
+                .text_size(typo.text(9.5))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text_primary)
                 .truncate()

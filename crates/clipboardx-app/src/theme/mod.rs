@@ -1,13 +1,22 @@
 use std::borrow::Cow;
+use std::collections::HashSet;
+use std::sync::OnceLock;
 
 use clipboardx_model::{AppConfig, RgbHex, ThemeId, ThemeMode, ThemeTokens};
 use gpui_kit::component::{Theme as ComponentTheme, ThemeMode as ComponentThemeMode};
-use gpui_kit::{App, BoxShadow, FontWeight, Hsla, Rgba, Window, WindowAppearance, point, px};
+use gpui_kit::{
+    App, BoxShadow, FontWeight, Hsla, Pixels, Rgba, SharedString, Window, WindowAppearance, point,
+    px,
+};
 
 /// Embedded Fira Code static font weights for monospace rendering.
 const FIRA_CODE_REGULAR: &[u8] = include_bytes!("../../../../assets/fonts/FiraCode-Regular.ttf");
 const FIRA_CODE_MEDIUM: &[u8] = include_bytes!("../../../../assets/fonts/FiraCode-Medium.ttf");
 const FIRA_CODE_BOLD: &[u8] = include_bytes!("../../../../assets/fonts/FiraCode-Bold.ttf");
+
+/// Process-wide cache of installed system font family names (populated once after embedded font
+/// registration so platform font enumeration never stalls UI renders).
+static SYSTEM_FONT_CACHE: OnceLock<Vec<String>> = OnceLock::new();
 
 /// Registers embedded font faces into the GPUI text system at application startup.
 pub fn register_embedded_fonts(cx: &App) {
@@ -21,28 +30,255 @@ pub fn register_embedded_fonts(cx: &App) {
     }
 }
 
-/// Primary UI font family (`Noto Sans SC`).
-pub const fn ui_font_family() -> &'static str {
-    "Noto Sans SC"
+/// Resolved typography context derived from `AppConfig` and shared across all desktop views.
+#[derive(Clone, Debug, PartialEq)]
+pub struct Typography {
+    pub ui_font: SharedString,
+    pub mono_font: SharedString,
+    pub ui_scale: f32,
+    pub font_scale: f32,
+    pub text_scale: f32,
+    pub font_size_px: u16,
+    pub list_row_height: f32,
+    pub list_row_stride: f32,
 }
 
-/// Monospace font family (`Fira Code`, embedded cross-platform).
-pub const fn mono_font_family() -> &'static str {
-    "Fira Code"
+impl Typography {
+    pub fn from_config(config: &AppConfig) -> Self {
+        let ui_scale = config.ui_scale_factor();
+        let font_scale = config.font_scale_factor();
+        let text_scale = config.text_scale_factor();
+        Self {
+            ui_font: SharedString::from(config.resolved_ui_font_family().to_owned()),
+            mono_font: SharedString::from(config.resolved_mono_font_family().to_owned()),
+            ui_scale,
+            font_scale,
+            text_scale,
+            font_size_px: config.normalized_font_size_px(),
+            list_row_height: config.scaled_list_row_height(),
+            list_row_stride: config.scaled_list_row_stride(),
+        }
+    }
+
+    /// Scales a base font size or line height by `text_scale`, rounded to `0.5px`.
+    #[inline]
+    pub fn text_f32(&self, base_px: f32) -> f32 {
+        ((base_px * self.text_scale) * 2.0).round() / 2.0
+    }
+
+    /// Scales a base font size or line height by `text_scale` into GPUI `Pixels`.
+    #[inline]
+    pub fn text(&self, base_px: f32) -> Pixels {
+        px(self.text_f32(base_px))
+    }
+
+    /// Scales a structural UI layout metric or icon size by `ui_scale`, rounded to `0.5px`.
+    #[inline]
+    pub fn ui_f32(&self, base_px: f32) -> f32 {
+        ((base_px * self.ui_scale) * 2.0).round() / 2.0
+    }
+
+    /// Scales a structural UI layout metric by `ui_scale` into GPUI `Pixels`.
+    #[inline]
+    pub fn ui(&self, base_px: f32) -> Pixels {
+        px(self.ui_f32(base_px))
+    }
+
+    /// Scales single-line interactive controls (search bar, nav items, inputs) so enlarged text
+    /// never clips vertically while staying compact at default sizes.
+    #[inline]
+    pub fn control_h(&self, base_px: f32) -> Pixels {
+        let factor = self.ui_scale.max(self.text_scale * 0.92);
+        px(((base_px * factor) * 2.0).round() / 2.0)
+    }
+
+    /// Calibrated bold weight for UI headings and labels.
+    /// On Windows DirectWrite, `NotoSansSC-VF.ttf` applies heavy synthetic bold at weight 700,
+    /// so `SEMIBOLD` (600) produces balanced stroke thickness for the default font while other
+    /// user-chosen fonts use standard `BOLD`.
+    pub fn weight_bold(&self) -> FontWeight {
+        #[cfg(target_os = "windows")]
+        {
+            if self
+                .ui_font
+                .eq_ignore_ascii_case(AppConfig::DEFAULT_UI_FONT_FAMILY)
+            {
+                return FontWeight::SEMIBOLD;
+            }
+            FontWeight::BOLD
+        }
+        #[cfg(not(target_os = "windows"))]
+        {
+            FontWeight::BOLD
+        }
+    }
 }
 
-/// Calibrated bold weight for `Noto Sans SC` UI headings and labels.
-/// On Windows DirectWrite, `NotoSansSC-VF.ttf` applies heavy synthetic bold at weight 700,
-/// so `SEMIBOLD` (600) produces balanced stroke thickness.
-pub const fn ui_weight_bold() -> FontWeight {
-    #[cfg(target_os = "windows")]
-    {
-        FontWeight::SEMIBOLD
+/// Signature identifying active typography configuration for instant non-animated sync.
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct TypographySignature {
+    pub ui_font_family: Option<String>,
+    pub mono_font_family: Option<String>,
+    pub font_size_px: u16,
+    pub ui_scale_percent: u16,
+}
+
+impl TypographySignature {
+    pub fn from_config(config: &AppConfig) -> Self {
+        Self {
+            ui_font_family: config.ui_font_family.clone(),
+            mono_font_family: config.mono_font_family.clone(),
+            font_size_px: config.normalized_font_size_px(),
+            ui_scale_percent: config.normalized_ui_scale_percent(),
+        }
     }
-    #[cfg(not(target_os = "windows"))]
-    {
-        FontWeight::BOLD
+}
+
+/// Returns a sorted, deduplicated list of user-facing font families installed on this OS
+/// (plus embedded fonts registered at startup), excluding internal dot-prefixed virtual fonts
+/// and Windows `@`-prefixed vertical writing fonts.
+pub fn system_font_families(cx: &App) -> &'static [String] {
+    SYSTEM_FONT_CACHE
+        .get_or_init(|| filter_system_font_names(cx.text_system().all_font_names()))
+        .as_slice()
+}
+
+fn filter_system_font_names(raw: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::with_capacity(raw.len());
+    let mut cleaned = Vec::with_capacity(raw.len());
+    for name in raw {
+        let trimmed = name.trim();
+        if trimmed.is_empty() || trimmed.starts_with('.') || trimmed.starts_with('@') {
+            continue;
+        }
+        let key = trimmed.to_lowercase();
+        if seen.insert(key) {
+            cleaned.push(trimmed.to_owned());
+        }
     }
+    cleaned.sort_by_key(|a| a.to_lowercase());
+    cleaned
+}
+
+/// Heuristic identifying common monospace/programming font families so the monospace font picker
+/// surfaces them at the top of the list.
+pub fn is_likely_monospace_font(name: &str) -> bool {
+    let lower = name.to_lowercase();
+    const MONO_TOKENS: &[&str] = &[
+        "mono",
+        "code",
+        "consolas",
+        "courier",
+        "menlo",
+        "meslo",
+        "hack",
+        "iosevka",
+        "inconsolata",
+        "cascadia",
+        "fixedsys",
+        "terminal",
+        "jetbrains",
+        "sarasa term",
+        "sarasa fixed",
+        "fira code",
+        "maple",
+        "victor",
+        "fantasque",
+        "hermit",
+        "monaco",
+        "andale",
+    ];
+    MONO_TOKENS.iter().any(|tok| lower.contains(tok))
+}
+
+/// Picks up to 4 curated UI font quick-presets that are actually installed on the user's machine.
+pub fn curated_ui_font_presets(installed: &[String]) -> Vec<String> {
+    const CANDIDATES: &[&str] = &[
+        "Microsoft YaHei UI",
+        "Microsoft YaHei",
+        "微软雅黑",
+        "Segoe UI",
+        "PingFang SC",
+        "HarmonyOS Sans SC",
+        "MiSans",
+        "Inter",
+        "SF Pro Text",
+        "Sarasa UI SC",
+        "Noto Sans CJK SC",
+        "Source Han Sans SC",
+        "Hiragino Sans GB",
+        "Ubuntu",
+    ];
+    let mut out = Vec::with_capacity(4);
+    for cand in CANDIDATES {
+        if let Some(found) = installed.iter().find(|f| f.eq_ignore_ascii_case(cand))
+            && !found.eq_ignore_ascii_case(AppConfig::DEFAULT_UI_FONT_FAMILY)
+            && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(found))
+        {
+            out.push(found.clone());
+            if out.len() >= 4 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Picks up to 4 curated monospace font quick-presets installed on the user's machine
+/// (excluding the embedded default `"Fira Code"` which already has a dedicated Default button).
+pub fn curated_mono_font_presets(installed: &[String]) -> Vec<String> {
+    const CANDIDATES: &[&str] = &[
+        "JetBrains Mono",
+        "Cascadia Code",
+        "Cascadia Mono",
+        "Consolas",
+        "Maple Mono",
+        "SF Mono",
+        "Menlo",
+        "Sarasa Mono SC",
+        "Source Code Pro",
+        "DejaVu Sans Mono",
+        "Hack",
+        "Iosevka",
+        "Courier New",
+    ];
+    let mut out = Vec::with_capacity(4);
+    for cand in CANDIDATES {
+        if let Some(found) = installed.iter().find(|f| f.eq_ignore_ascii_case(cand))
+            && !found.eq_ignore_ascii_case(AppConfig::DEFAULT_MONO_FONT_FAMILY)
+            && !out.iter().any(|x: &String| x.eq_ignore_ascii_case(found))
+        {
+            out.push(found.clone());
+            if out.len() >= 4 {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Filters installed font families by case-insensitive substring match; when `prioritize_mono`
+/// is true, likely monospace fonts are ordered ahead of proportional fonts.
+pub fn filter_font_candidates<'a>(
+    installed: &'a [String],
+    query: &str,
+    prioritize_mono: bool,
+) -> Vec<&'a str> {
+    let needle = query.trim().to_lowercase();
+    let mut mono_matches = Vec::new();
+    let mut other_matches = Vec::new();
+    for font in installed {
+        if !needle.is_empty() && !font.to_lowercase().contains(&needle) {
+            continue;
+        }
+        if prioritize_mono && is_likely_monospace_font(font) {
+            mono_matches.push(font.as_str());
+        } else {
+            other_matches.push(font.as_str());
+        }
+    }
+    mono_matches.extend(other_matches);
+    mono_matches
 }
 
 /// Resolved GPUI color palette derived strictly from `clipboardx_model::ThemeTokens`.
@@ -362,17 +598,25 @@ pub fn resolve_theme_id(config: &AppConfig, appearance: WindowAppearance) -> The
 }
 
 /// Synchronizes `gpui-component` global theme tokens so embedded controls
-/// (`Input`) render seamlessly inside borderless tonal surfaces.
-pub fn sync_component_theme(palette: &ThemePalette, window: Option<&mut Window>, cx: &mut App) {
+/// (`Input`, `Textarea`) render seamlessly inside borderless tonal surfaces with active fonts.
+pub fn sync_component_theme(
+    palette: &ThemePalette,
+    config: &AppConfig,
+    window: Option<&mut Window>,
+    cx: &mut App,
+) {
     let mode = if palette.is_dark {
         ComponentThemeMode::Dark
     } else {
         ComponentThemeMode::Light
     };
     ComponentTheme::change(mode, window, cx);
+    let typo = Typography::from_config(config);
     let theme = ComponentTheme::global_mut(cx);
-    theme.font_family = ui_font_family().into();
-    theme.mono_font_family = mono_font_family().into();
+    theme.font_family = typo.ui_font.clone();
+    theme.mono_font_family = typo.mono_font.clone();
+    theme.font_size = typo.text(12.0);
+    theme.mono_font_size = typo.text(11.0);
     // Keep the outer GPUI Root surface fully transparent so custom rounded shadows render
     // cleanly inside the transparent shadow margin without an opaque rectangular backing.
     theme.background = gpui_kit::transparent_black();
@@ -497,5 +741,60 @@ mod tests {
         assert!(direct.is_some());
         assert_eq!(direct, from_meta);
         assert!(extract_color_swatch_hsla("not a color", "{}").is_none());
+    }
+
+    #[test]
+    fn system_font_filtering_removes_virtual_and_vertical_fonts_and_prioritizes_mono() {
+        let cleaned = filter_system_font_names(vec![
+            ".SystemUIFont".to_owned(),
+            "@Microsoft YaHei".to_owned(),
+            "  ".to_owned(),
+            "Segoe UI".to_owned(),
+            "segoe ui".to_owned(),
+            "Consolas".to_owned(),
+            "Arial".to_owned(),
+            "JetBrains Mono".to_owned(),
+        ]);
+        assert_eq!(
+            cleaned,
+            vec!["Arial", "Consolas", "JetBrains Mono", "Segoe UI"]
+        );
+
+        let mono_ordered = filter_font_candidates(&cleaned, "", true);
+        assert_eq!(
+            mono_ordered,
+            vec!["Consolas", "JetBrains Mono", "Arial", "Segoe UI"]
+        );
+
+        let searched = filter_font_candidates(&cleaned, "jet", true);
+        assert_eq!(searched, vec!["JetBrains Mono"]);
+
+        let ui_presets = curated_ui_font_presets(&cleaned);
+        assert_eq!(ui_presets, vec!["Segoe UI"]);
+
+        let mono_presets = curated_mono_font_presets(&cleaned);
+        assert_eq!(mono_presets, vec!["JetBrains Mono", "Consolas"]);
+    }
+
+    #[test]
+    fn typography_scales_text_and_calibrates_bold_weight() {
+        let cfg = AppConfig {
+            ui_font_family: Some("Segoe UI".to_owned()),
+            mono_font_family: Some("Consolas".to_owned()),
+            font_size_px: 15,
+            ui_scale_percent: 120,
+            ..Default::default()
+        };
+        let typo = Typography::from_config(&cfg);
+        assert_eq!(typo.ui_font.as_ref(), "Segoe UI");
+        assert_eq!(typo.mono_font.as_ref(), "Consolas");
+        assert_eq!(typo.text_f32(12.0), 18.0);
+        assert_eq!(typo.ui_f32(20.0), 24.0);
+        assert_eq!(typo.weight_bold(), FontWeight::BOLD);
+
+        let default_typo = Typography::from_config(&AppConfig::default());
+        assert_eq!(default_typo.text_f32(12.0), 12.0);
+        #[cfg(target_os = "windows")]
+        assert_eq!(default_typo.weight_bold(), FontWeight::SEMIBOLD);
     }
 }

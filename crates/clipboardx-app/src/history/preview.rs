@@ -15,9 +15,7 @@ use gpui_kit::{
 use rust_i18n::t;
 
 use crate::icons::kit_icon;
-use crate::theme::{
-    ThemePalette, contrasting_fg_for_hex, mono_font_family, parse_hex_str_hsla, ui_weight_bold,
-};
+use crate::theme::{ThemePalette, Typography, contrasting_fg_for_hex, parse_hex_str_hsla};
 
 /// Shared callback aliases for preview card interactive actions.
 pub type WindowAction = Rc<dyn Fn(&mut Window, &mut App)>;
@@ -244,12 +242,7 @@ pub struct PreviewRenderProps<'a> {
     pub native_ocr_tag: &'a str,
     pub ocr_running: bool,
     pub search_query: &'a str,
-    pub ui_scale: f32,
-}
-
-#[inline]
-fn spx(ui_scale: f32, base: f32) -> f32 {
-    ((base * ui_scale) * 2.0).round() / 2.0
+    pub typo: &'a Typography,
 }
 
 /// Renders the right-side preview surface (`bg/surface`, radius `12px`,
@@ -259,6 +252,7 @@ pub fn render_preview_card(
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
+    let typo = props.typo;
     let Some(item) = props.item else {
         let (title_text, hint_text) = if props.has_items {
             (
@@ -289,22 +283,22 @@ pub fn render_preview_card(
                     .flex()
                     .items_center()
                     .justify_center()
-                    .font_family(mono_font_family())
-                    .text_size(px(13.0))
+                    .font_family(typo.mono_font.clone())
+                    .text_size(typo.text(13.0))
                     .font_weight(FontWeight::BOLD)
                     .text_color(palette.accent_blue)
                     .child("CX"),
             )
             .child(
                 div()
-                    .text_size(px(13.0))
-                    .font_weight(ui_weight_bold())
+                    .text_size(typo.text(13.0))
+                    .font_weight(typo.weight_bold())
                     .text_color(palette.text_primary)
                     .child(title_text),
             )
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(typo.text(11.0))
                     .text_color(palette.text_muted)
                     .text_center()
                     .child(hint_text),
@@ -326,6 +320,7 @@ pub fn render_preview_card(
         props.group_name,
         props.image_actual_size,
         props.copied_badge,
+        typo,
         palette,
         callbacks,
     );
@@ -338,12 +333,12 @@ pub fn render_preview_card(
         props.native_ocr_tag,
         props.ocr_running,
         props.search_query,
-        props.ui_scale,
+        typo,
         palette,
         callbacks,
     );
 
-    let bottom_actions = render_clean_action_bar(item, props.ui_scale, palette, callbacks);
+    let bottom_actions = render_clean_action_bar(item, typo, palette, callbacks);
     div()
         .size_full()
         .rounded(px(clipboardx_model::LayoutSpec::RIGHT_SURFACE_RADIUS))
@@ -371,7 +366,7 @@ fn render_main_section(
     native_ocr_tag: &str,
     ocr_running: bool,
     search_query: &str,
-    ui_scale: f32,
+    typo: &Typography,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
@@ -384,35 +379,47 @@ fn render_main_section(
             copied_badge,
             native_ocr_tag,
             ocr_running,
+            typo,
             palette,
             callbacks,
         ),
         ClipKind::Files => render_files_main(
             prep,
             copied_badge,
+            typo,
             palette,
             &callbacks.on_copy_snippet,
             &callbacks.on_reveal_file,
         ),
         ClipKind::Text | ClipKind::RichText => match item.summary.subtype {
-            SmartSubtype::Color => {
-                render_color_main(prep, copied_badge, palette, &callbacks.on_copy_snippet)
-            }
+            SmartSubtype::Color => render_color_main(
+                prep,
+                copied_badge,
+                typo,
+                palette,
+                &callbacks.on_copy_snippet,
+            ),
             SmartSubtype::Url => render_url_main(
                 item,
                 prep,
                 copied_badge,
+                typo,
                 palette,
                 &callbacks.on_copy_snippet,
                 &callbacks.on_open_url,
             ),
-            SmartSubtype::Jwt => {
-                render_jwt_main(prep, copied_badge, palette, &callbacks.on_copy_snippet)
-            }
+            SmartSubtype::Jwt => render_jwt_main(
+                prep,
+                copied_badge,
+                typo,
+                palette,
+                &callbacks.on_copy_snippet,
+            ),
             SmartSubtype::Timestamp => render_timestamp_main(
                 item,
                 prep,
                 copied_badge,
+                typo,
                 palette,
                 &callbacks.on_copy_snippet,
             ),
@@ -420,18 +427,17 @@ fn render_main_section(
                 prep,
                 image_preview,
                 copied_badge,
+                typo,
                 palette,
                 &callbacks.on_copy_snippet,
             ),
-            SmartSubtype::Json | SmartSubtype::Code => {
-                render_code_main(item, prep, ui_scale, palette)
-            }
+            SmartSubtype::Json | SmartSubtype::Code => render_code_main(item, prep, typo, palette),
             SmartSubtype::Plain => render_plain_text_main(
                 item,
                 prep,
                 copied_badge,
                 search_query,
-                ui_scale,
+                typo,
                 palette,
                 callbacks,
             ),
@@ -443,6 +449,7 @@ fn render_main_section(
 fn render_color_main(
     prep: &PreparedPreview,
     copied_badge: Option<&str>,
+    typo: &Typography,
     palette: &ThemePalette,
     on_copy_snippet: &SnippetCopyAction,
 ) -> AnyElement {
@@ -485,7 +492,7 @@ fn render_color_main(
                 .id(row_key)
                 .cursor_pointer()
                 .w_full()
-                .h(px(27.0))
+                .h(typo.control_h(27.0))
                 .rounded(px(7.0))
                 .bg(if show_copied {
                     palette.accent_green_soft
@@ -508,11 +515,11 @@ fn render_color_main(
                 .gap(px(10.0))
                 .child(
                     div()
-                        .w(px(40.0))
+                        .w(typo.text(40.0))
                         .flex_shrink_0()
-                        .font_family(mono_font_family())
-                        .text_size(px(10.0))
-                        .line_height(px(14.0))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(10.0))
+                        .line_height(typo.text(14.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.text_muted)
                         .child(key),
@@ -521,9 +528,9 @@ fn render_color_main(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .font_family(mono_font_family())
-                        .text_size(px(11.0))
-                        .line_height(px(15.0))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(11.0))
+                        .line_height(typo.text(15.0))
                         .text_color(palette.text_primary)
                         .truncate()
                         .child(val),
@@ -531,8 +538,8 @@ fn render_color_main(
                 .child(
                     div()
                         .flex_shrink_0()
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
+                        .text_size(typo.text(10.0))
+                        .line_height(typo.text(13.0))
                         .font_weight(if show_copied {
                             FontWeight::MEDIUM
                         } else {
@@ -562,7 +569,7 @@ fn render_color_main(
         .child(
             div()
                 .w_full()
-                .h(px(86.0))
+                .h(typo.control_h(86.0))
                 .rounded(px(10.0))
                 .bg(swatch_bg)
                 .px(px(14.0))
@@ -582,18 +589,18 @@ fn render_color_main(
                                 .py(px(2.0))
                                 .rounded(px(999.0))
                                 .bg(badge_bg)
-                                .font_family(mono_font_family())
-                                .text_size(px(9.0))
-                                .line_height(px(12.0))
+                                .font_family(typo.mono_font.clone())
+                                .text_size(typo.text(9.0))
+                                .line_height(typo.text(12.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(swatch_fg)
                                 .child(wcag_badge),
                         )
                         .child(
                             div()
-                                .font_family(mono_font_family())
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
+                                .font_family(typo.mono_font.clone())
+                                .text_size(typo.text(10.0))
+                                .line_height(typo.text(13.0))
                                 .opacity(0.85)
                                 .text_color(swatch_fg)
                                 .child(srgb_sub),
@@ -601,9 +608,9 @@ fn render_color_main(
                 )
                 .child(
                     div()
-                        .font_family(mono_font_family())
-                        .text_size(px(20.0))
-                        .line_height(px(24.0))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(20.0))
+                        .line_height(typo.text(24.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(swatch_fg)
                         .child(info.hex),
@@ -617,6 +624,7 @@ fn render_color_main(
 fn render_jwt_main(
     prep: &PreparedPreview,
     copied_badge: Option<&str>,
+    typo: &Typography,
     palette: &ThemePalette,
     on_copy_snippet: &SnippetCopyAction,
 ) -> AnyElement {
@@ -633,8 +641,8 @@ fn render_jwt_main(
             .py(px(2.0))
             .rounded(px(5.0))
             .bg(palette.accent_green_soft)
-            .text_size(px(10.0))
-            .line_height(px(13.0))
+            .text_size(typo.text(10.0))
+            .line_height(typo.text(13.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette.accent_green)
             .child(t!("preview.jwt_valid").to_string()),
@@ -643,8 +651,8 @@ fn render_jwt_main(
             .py(px(2.0))
             .rounded(px(5.0))
             .bg(palette.accent_amber_soft)
-            .text_size(px(10.0))
-            .line_height(px(13.0))
+            .text_size(typo.text(10.0))
+            .line_height(typo.text(13.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette.accent_red)
             .child(t!("preview.jwt_expired").to_string()),
@@ -653,8 +661,8 @@ fn render_jwt_main(
             .py(px(2.0))
             .rounded(px(5.0))
             .bg(palette.bg_elevated)
-            .text_size(px(10.0))
-            .line_height(px(13.0))
+            .text_size(typo.text(10.0))
+            .line_height(typo.text(13.0))
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette.text_secondary)
             .child("JWT Claims"),
@@ -688,9 +696,9 @@ fn render_jwt_main(
                                 .py(px(2.0))
                                 .rounded(px(5.0))
                                 .bg(palette.accent_amber_soft)
-                                .font_family(mono_font_family())
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
+                                .font_family(typo.mono_font.clone())
+                                .text_size(typo.text(10.0))
+                                .line_height(typo.text(13.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(palette.accent_amber)
                                 .child(format!("JWT · {}", decoded.alg)),
@@ -716,8 +724,8 @@ fn render_jwt_main(
                                 s.bg(palette.bg_hover)
                             }
                         })
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
+                        .text_size(typo.text(10.0))
+                        .line_height(typo.text(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if json_copied {
                             palette.accent_green
@@ -750,18 +758,18 @@ fn render_jwt_main(
                 .gap(px(2.0))
                 .child(
                     div()
-                        .font_family(mono_font_family())
-                        .text_size(px(9.0))
-                        .line_height(px(12.0))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(9.0))
+                        .line_height(typo.text(12.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(palette.text_muted)
                         .child("HEADER"),
                 )
                 .child(
                     div()
-                        .font_family(mono_font_family())
-                        .text_size(px(11.0))
-                        .line_height(px(14.0))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(11.0))
+                        .line_height(typo.text(14.0))
                         .text_color(palette.text_primary)
                         .truncate()
                         .child(StyledText::new(header_compact).with_highlights(header_hl)),
@@ -782,9 +790,9 @@ fn render_jwt_main(
                 .gap(px(2.0))
                 .child(
                     div()
-                        .font_family(mono_font_family())
-                        .text_size(px(9.0))
-                        .line_height(px(12.0))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(9.0))
+                        .line_height(typo.text(12.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(palette.text_muted)
                         .child("PAYLOAD · 本地离线解码"),
@@ -795,9 +803,9 @@ fn render_jwt_main(
                         .flex_1()
                         .min_h_0()
                         .overflow_y_scroll()
-                        .font_family(mono_font_family())
-                        .text_size(px(11.0))
-                        .line_height(px(14.0))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(11.0))
+                        .line_height(typo.text(14.0))
                         .text_color(palette.text_primary)
                         .child(StyledText::new(payload_vis).with_highlights(payload_hl)),
                 ),
@@ -814,18 +822,18 @@ fn render_jwt_main(
                 .gap(px(2.0))
                 .child(
                     div()
-                        .font_family(mono_font_family())
-                        .text_size(px(9.0))
-                        .line_height(px(12.0))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(9.0))
+                        .line_height(typo.text(12.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(palette.text_muted)
                         .child("SIGNATURE"),
                 )
                 .child(
                     div()
-                        .font_family(mono_font_family())
-                        .text_size(px(11.0))
-                        .line_height(px(14.0))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(11.0))
+                        .line_height(typo.text(14.0))
                         .text_color(palette.text_secondary)
                         .truncate()
                         .child(decoded.signature.clone()),
@@ -844,6 +852,7 @@ fn render_image_main(
     copied_badge: Option<&str>,
     native_ocr_tag: &str,
     ocr_running: bool,
+    typo: &Typography,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
@@ -934,17 +943,17 @@ fn render_image_main(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .font_family(mono_font_family())
-                        .text_size(px(11.0))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(11.0))
                         .text_color(palette.text_muted)
                         .child(format!("PNG {w} × {h}"))
                         .into_any_element()
                 })
                 .child(
                     div()
-                        .font_family(mono_font_family())
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(10.0))
+                        .line_height(typo.text(13.0))
                         .text_color(palette.text_muted)
                         .child(canvas_caption),
                 ),
@@ -981,8 +990,8 @@ fn render_image_main(
                                         .py(px(2.0))
                                         .rounded(px(4.0))
                                         .bg(palette.accent_purple_soft)
-                                        .text_size(px(9.0))
-                                        .line_height(px(12.0))
+                                        .text_size(typo.text(9.0))
+                                        .line_height(typo.text(12.0))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(palette.accent_purple)
                                         .child(format!("OCR · {native_ocr_tag}")),
@@ -990,8 +999,8 @@ fn render_image_main(
                                 .when(has_ocr, |el| {
                                     el.child(
                                         div()
-                                            .text_size(px(9.0))
-                                            .line_height(px(12.0))
+                                            .text_size(typo.text(9.0))
+                                            .line_height(typo.text(12.0))
                                             .text_color(palette.text_muted)
                                             .child(format!("{ocr_char_count} 字 · 可滚动")),
                                     )
@@ -1017,8 +1026,8 @@ fn render_image_main(
                                         s.bg(palette.bg_hover)
                                     }
                                 })
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
+                                .text_size(typo.text(10.0))
+                                .line_height(typo.text(13.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(if ocr_copied {
                                     palette.accent_green
@@ -1045,8 +1054,8 @@ fn render_image_main(
                                 .py(px(2.0))
                                 .rounded(px(5.0))
                                 .bg(palette.accent_purple_soft)
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
+                                .text_size(typo.text(10.0))
+                                .line_height(typo.text(13.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.accent_purple)
                                 .child(t!("preview.ocr_running").to_string())
@@ -1063,8 +1072,8 @@ fn render_image_main(
                                 .flex()
                                 .items_center()
                                 .gap(px(4.0))
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
+                                .text_size(typo.text(10.0))
+                                .line_height(typo.text(13.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text_secondary)
                                 .on_click(move |_, _, _| ocr_cb(item_id))
@@ -1079,8 +1088,8 @@ fn render_image_main(
                         .w_full()
                         .max_h(px(48.0))
                         .overflow_y_scroll()
-                        .text_size(px(11.0))
-                        .line_height(px(16.0))
+                        .text_size(typo.text(11.0))
+                        .line_height(typo.text(16.0))
                         .text_color(if has_ocr {
                             palette.text_primary
                         } else if ocr_running {
@@ -1103,6 +1112,7 @@ fn render_image_main(
 fn render_files_main(
     prep: &PreparedPreview,
     copied_badge: Option<&str>,
+    typo: &Typography,
     palette: &ThemePalette,
     on_copy_snippet: &SnippetCopyAction,
     on_reveal_file: &StringAction,
@@ -1162,9 +1172,9 @@ fn render_files_main(
                         } else {
                             palette.bg_code
                         })
-                        .font_family(mono_font_family())
-                        .text_size(px(9.0))
-                        .line_height(px(12.0))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(9.0))
+                        .line_height(typo.text(12.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(if exists {
                             palette.accent_green
@@ -1181,9 +1191,9 @@ fn render_files_main(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .font_family(mono_font_family())
-                        .text_size(px(11.0))
-                        .line_height(px(15.0))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(11.0))
+                        .line_height(typo.text(15.0))
                         .text_color(if exists {
                             palette.text_primary
                         } else {
@@ -1196,7 +1206,7 @@ fn render_files_main(
                     el.child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(10.0))
+                            .text_size(typo.text(10.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.accent_green)
                             .child(format!("{} ✓", t!("preview.copied"))),
@@ -1216,8 +1226,8 @@ fn render_files_main(
                                 s.bg(palette.accent_blue_soft)
                                     .text_color(palette.accent_blue)
                             })
-                            .text_size(px(9.5))
-                            .line_height(px(12.0))
+                            .text_size(typo.text(9.5))
+                            .line_height(typo.text(12.0))
                             .text_color(palette.text_secondary)
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();
@@ -1236,6 +1246,7 @@ fn render_url_main(
     item: &ClipItem,
     prep: &PreparedPreview,
     copied_badge: Option<&str>,
+    typo: &Typography,
     palette: &ThemePalette,
     on_copy_snippet: &SnippetCopyAction,
     _on_open_url: &StringAction,
@@ -1285,9 +1296,9 @@ fn render_url_main(
                 .gap(px(8.0))
                 .child(
                     div()
-                        .font_family(mono_font_family())
-                        .text_size(px(10.0))
-                        .line_height(px(14.0))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(10.0))
+                        .line_height(typo.text(14.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(if is_tracking {
                             palette.accent_amber
@@ -1300,9 +1311,9 @@ fn render_url_main(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .font_family(mono_font_family())
-                        .text_size(px(10.0))
-                        .line_height(px(14.0))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(10.0))
+                        .line_height(typo.text(14.0))
                         .text_color(if show_copied {
                             palette.accent_green
                         } else if is_tracking {
@@ -1353,9 +1364,9 @@ fn render_url_main(
                                 .py(px(2.0))
                                 .rounded(px(4.0))
                                 .bg(palette.accent_blue_soft)
-                                .font_family(mono_font_family())
-                                .text_size(px(9.0))
-                                .line_height(px(12.0))
+                                .font_family(typo.mono_font.clone())
+                                .text_size(typo.text(9.0))
+                                .line_height(typo.text(12.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(palette.accent_blue)
                                 .child(parsed.scheme.to_uppercase()),
@@ -1364,9 +1375,9 @@ fn render_url_main(
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .font_family(mono_font_family())
-                                .text_size(px(12.0))
-                                .line_height(px(16.0))
+                                .font_family(typo.mono_font.clone())
+                                .text_size(typo.text(12.0))
+                                .line_height(typo.text(16.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text_primary)
                                 .truncate()
@@ -1375,9 +1386,9 @@ fn render_url_main(
                 )
                 .child(
                     div()
-                        .font_family(mono_font_family())
-                        .text_size(px(11.0))
-                        .line_height(px(16.0))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(11.0))
+                        .line_height(typo.text(16.0))
                         .text_color(palette.text_secondary)
                         .child(prep.url_truncated.clone()),
                 ),
@@ -1393,16 +1404,16 @@ fn render_url_main(
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(10.0))
-                            .line_height(px(13.0))
+                            .text_size(typo.text(10.0))
+                            .line_height(typo.text(13.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.text_muted)
                             .child(t!("preview.url_params_title").to_string()),
                     )
                     .child(
                         div()
-                            .text_size(px(10.0))
-                            .line_height(px(13.0))
+                            .text_size(typo.text(10.0))
+                            .line_height(typo.text(13.0))
                             .text_color(palette.text_muted)
                             .child(format!("{} 项", parsed.params.len())),
                     ),
@@ -1416,6 +1427,7 @@ fn render_timestamp_main(
     item: &ClipItem,
     prep: &PreparedPreview,
     copied_badge: Option<&str>,
+    typo: &Typography,
     palette: &ThemePalette,
     on_copy_snippet: &SnippetCopyAction,
 ) -> AnyElement {
@@ -1473,8 +1485,8 @@ fn render_timestamp_main(
                 .gap(px(8.0))
                 .child(
                     div()
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
+                        .text_size(typo.text(10.0))
+                        .line_height(typo.text(13.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(palette.text_muted)
                         .child(label),
@@ -1486,9 +1498,9 @@ fn render_timestamp_main(
                         .gap(px(8.0))
                         .child(
                             div()
-                                .font_family(mono_font_family())
-                                .text_size(px(11.0))
-                                .line_height(px(15.0))
+                                .font_family(typo.mono_font.clone())
+                                .text_size(typo.text(11.0))
+                                .line_height(typo.text(15.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text_primary)
                                 .child(val),
@@ -1499,8 +1511,8 @@ fn render_timestamp_main(
                                 .py(px(2.0))
                                 .rounded(px(5.0))
                                 .bg(palette.bg_surface)
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
+                                .text_size(typo.text(10.0))
+                                .line_height(typo.text(13.0))
                                 .text_color(if show_copied {
                                     palette.accent_green
                                 } else {
@@ -1523,6 +1535,7 @@ fn render_base64_main(
     prep: &PreparedPreview,
     inline_image: Option<Arc<Image>>,
     copied_badge: Option<&str>,
+    typo: &Typography,
     palette: &ThemePalette,
     on_copy_snippet: &SnippetCopyAction,
 ) -> AnyElement {
@@ -1559,7 +1572,7 @@ fn render_base64_main(
                     .py(px(2.0))
                     .rounded(px(5.0))
                     .bg(palette.accent_purple_soft)
-                    .text_size(px(9.0))
+                    .text_size(typo.text(9.0))
                     .font_weight(FontWeight::BOLD)
                     .text_color(palette.accent_purple)
                     .child(t!("preview.inline_image").to_string()),
@@ -1589,8 +1602,8 @@ fn render_base64_main(
                             .py(px(2.0))
                             .rounded(px(4.0))
                             .bg(palette.accent_purple_soft)
-                            .font_family(mono_font_family())
-                            .text_size(px(9.0))
+                            .font_family(typo.mono_font.clone())
+                            .text_size(typo.text(9.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(palette.accent_purple)
                             .child("UTF-8 DECODED"),
@@ -1614,8 +1627,8 @@ fn render_base64_main(
                                     s.bg(palette.bg_hover)
                                 }
                             })
-                            .text_size(px(10.0))
-                            .line_height(px(13.0))
+                            .text_size(typo.text(10.0))
+                            .line_height(typo.text(13.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if decoded_copied {
                                 palette.accent_green
@@ -1646,9 +1659,9 @@ fn render_base64_main(
                 .bg(palette.bg_code)
                 .p(px(9.0))
                 .overflow_y_scroll()
-                .font_family(mono_font_family())
-                .text_size(px(11.0))
-                .line_height(px(15.0))
+                .font_family(typo.mono_font.clone())
+                .text_size(typo.text(11.0))
+                .line_height(typo.text(15.0))
                 .text_color(palette.text_primary)
                 .child(prep.base64_decoded_truncated.clone()),
         )
@@ -1658,9 +1671,9 @@ fn render_base64_main(
                 .rounded(px(8.0))
                 .bg(palette.bg_elevated)
                 .p(px(8.0))
-                .font_family(mono_font_family())
-                .text_size(px(10.0))
-                .line_height(px(13.0))
+                .font_family(typo.mono_font.clone())
+                .text_size(typo.text(10.0))
+                .line_height(typo.text(13.0))
                 .text_color(palette.text_muted)
                 .child(prep.base64_raw_truncated.clone()),
         )
@@ -1670,7 +1683,7 @@ fn render_base64_main(
 fn render_code_main(
     item: &ClipItem,
     prep: &PreparedPreview,
-    ui_scale: f32,
+    typo: &Typography,
     palette: &ThemePalette,
 ) -> AnyElement {
     let lang = item
@@ -1716,11 +1729,11 @@ fn render_code_main(
                 .gap(px(9.0))
                 .child(
                     div()
-                        .w(px((gutter_w * ui_scale).round()))
+                        .w(typo.text(gutter_w))
                         .flex_shrink_0()
-                        .font_family(mono_font_family())
-                        .text_size(px(spx(ui_scale, 10.0)))
-                        .line_height(px(spx(ui_scale, 16.0)))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(10.0))
+                        .line_height(typo.text(16.0))
                         .text_color(palette.text_muted)
                         .text_right()
                         .child(line_numbers),
@@ -1729,9 +1742,9 @@ fn render_code_main(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .font_family(mono_font_family())
-                        .text_size(px(spx(ui_scale, 11.0)))
-                        .line_height(px(spx(ui_scale, 16.0)))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(11.0))
+                        .line_height(typo.text(16.0))
                         .text_color(palette.text_primary)
                         .child(StyledText::new(visible).with_highlights(highlights)),
                 ),
@@ -1754,9 +1767,9 @@ fn render_code_main(
                         } else {
                             palette.accent_purple_soft
                         })
-                        .font_family(mono_font_family())
-                        .text_size(px(9.0))
-                        .line_height(px(12.0))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(9.0))
+                        .line_height(typo.text(12.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(if is_json {
                             palette.accent_green
@@ -1767,8 +1780,8 @@ fn render_code_main(
                 )
                 .child(
                     div()
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
+                        .text_size(typo.text(10.0))
+                        .line_height(typo.text(13.0))
                         .text_color(palette.text_muted)
                         .child(footer_hint),
                 ),
@@ -1781,7 +1794,7 @@ fn render_plain_text_main(
     prep: &PreparedPreview,
     copied_badge: Option<&str>,
     search_query: &str,
-    ui_scale: f32,
+    typo: &Typography,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
@@ -1811,8 +1824,8 @@ fn render_plain_text_main(
                             .py(px(2.0))
                             .rounded(px(5.0))
                             .bg(palette.accent_blue_soft)
-                            .font_family(mono_font_family())
-                            .text_size(px(9.0))
+                            .font_family(typo.mono_font.clone())
+                            .text_size(typo.text(9.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(palette.accent_blue)
                             .child("RTF"),
@@ -1836,7 +1849,7 @@ fn render_plain_text_main(
                                     s.bg(palette.bg_hover)
                                 }
                             })
-                            .text_size(px(10.0))
+                            .text_size(typo.text(10.0))
                             .text_color(if plain_copied {
                                 palette.accent_green
                             } else {
@@ -1868,8 +1881,8 @@ fn render_plain_text_main(
                 .px(px(10.0))
                 .py(px(9.0))
                 .overflow_y_scroll()
-                .text_size(px(spx(ui_scale, 12.0)))
-                .line_height(px(spx(ui_scale, 18.0)))
+                .text_size(typo.text(12.0))
+                .line_height(typo.text(18.0))
                 .text_color(palette.text_primary)
                 .child(if highlights.is_empty() {
                     StyledText::new(body_text).into_any_element()
@@ -1890,6 +1903,7 @@ fn render_clean_top_meta(
     group_name: Option<&str>,
     image_actual_size: bool,
     copied_badge: Option<&str>,
+    typo: &Typography,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
@@ -1951,8 +1965,8 @@ fn render_clean_top_meta(
                             .rounded(px(5.0))
                             .bg(palette.bg_elevated)
                             .hover(|s| s.bg(palette.bg_hover))
-                            .text_size(px(9.0))
-                            .line_height(px(12.0))
+                            .text_size(typo.text(9.0))
+                            .line_height(typo.text(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.text_secondary)
                             .on_click(move |_, _, cx| toggle_cb(cx))
@@ -1971,8 +1985,8 @@ fn render_clean_top_meta(
                                 palette.bg_elevated
                             })
                             .hover(|s| if img_saved { s } else { s.bg(palette.bg_hover) })
-                            .text_size(px(9.0))
-                            .line_height(px(12.0))
+                            .text_size(typo.text(9.0))
+                            .line_height(typo.text(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if img_saved {
                                 palette.accent_green
@@ -2013,8 +2027,8 @@ fn render_clean_top_meta(
                                 s.bg(palette.bg_hover)
                             }
                         })
-                        .text_size(px(9.0))
-                        .line_height(px(12.0))
+                        .text_size(typo.text(9.0))
+                        .line_height(typo.text(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if show_copied {
                             palette.accent_green
@@ -2057,8 +2071,8 @@ fn render_clean_top_meta(
                                 s.bg(palette.bg_hover)
                             }
                         })
-                        .text_size(px(9.0))
-                        .line_height(px(12.0))
+                        .text_size(typo.text(9.0))
+                        .line_height(typo.text(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if show_copied {
                             palette.accent_green
@@ -2103,10 +2117,10 @@ fn render_clean_top_meta(
                 )
                 .child(
                     div()
-                        .text_size(px(12.0))
-                        .line_height(px(16.0))
+                        .text_size(typo.text(12.0))
+                        .line_height(typo.text(16.0))
                         .font_weight(if has_alias {
-                            ui_weight_bold()
+                            typo.weight_bold()
                         } else {
                             FontWeight::MEDIUM
                         })
@@ -2121,8 +2135,8 @@ fn render_clean_top_meta(
                 .when(!has_alias, |el| {
                     el.child(
                         div()
-                            .text_size(px(11.0))
-                            .line_height(px(15.0))
+                            .text_size(typo.text(11.0))
+                            .line_height(typo.text(15.0))
                             .text_color(palette.text_muted)
                             .truncate()
                             .child(format!("· {source}")),
@@ -2140,8 +2154,8 @@ fn render_clean_top_meta(
                             .rounded(px(4.0))
                             .bg(palette.accent_blue_soft)
                             .hover(|s| s.bg(palette.bg_hover))
-                            .text_size(px(9.0))
-                            .line_height(px(12.0))
+                            .text_size(typo.text(9.0))
+                            .line_height(typo.text(12.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.accent_blue)
                             .on_click(move |_, win, cx| cb(win, cx))
@@ -2157,8 +2171,8 @@ fn render_clean_top_meta(
                 .gap(px(6.0))
                 .child(
                     div()
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
+                        .text_size(typo.text(10.0))
+                        .line_height(typo.text(13.0))
                         .text_color(palette.text_muted)
                         .child(format!("{time_str} · {size_metric}")),
                 )
@@ -2170,12 +2184,12 @@ fn render_clean_top_meta(
 /// Renders the bottom action bar with secondary item operations and the primary paste action.
 fn render_clean_action_bar(
     item: &ClipItem,
-    ui_scale: f32,
+    typo: &Typography,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
-    let act_font = spx(ui_scale, 11.0);
-    let act_lh = spx(ui_scale, 15.0);
+    let act_font = typo.text(11.0);
+    let act_lh = typo.text(15.0);
     let id = item.summary.id;
     let is_pinned = item.summary.is_pinned;
     let has_alias = !item.summary.alias.trim().is_empty();
@@ -2218,8 +2232,8 @@ fn render_clean_action_bar(
                         .py(px(4.0))
                         .rounded(px(6.0))
                         .hover(|s| s.bg(palette.bg_elevated).text_color(palette.text_primary))
-                        .text_size(px(11.0))
-                        .line_height(px(14.0))
+                        .text_size(typo.text(11.0))
+                        .line_height(typo.text(14.0))
                         .text_color(if is_pinned {
                             palette.accent_amber
                         } else {
@@ -2240,8 +2254,8 @@ fn render_clean_action_bar(
                         .py(px(4.0))
                         .rounded(px(6.0))
                         .hover(|s| s.bg(palette.bg_elevated).text_color(palette.text_primary))
-                        .text_size(px(11.0))
-                        .line_height(px(14.0))
+                        .text_size(typo.text(11.0))
+                        .line_height(typo.text(14.0))
                         .text_color(if has_alias {
                             palette.text_primary
                         } else {
@@ -2258,8 +2272,8 @@ fn render_clean_action_bar(
                         .py(px(4.0))
                         .rounded(px(6.0))
                         .hover(|s| s.bg(palette.bg_elevated).text_color(palette.text_primary))
-                        .text_size(px(11.0))
-                        .line_height(px(14.0))
+                        .text_size(typo.text(11.0))
+                        .line_height(typo.text(14.0))
                         .text_color(if has_group {
                             palette.accent_blue
                         } else {
@@ -2277,8 +2291,8 @@ fn render_clean_action_bar(
                             .py(px(4.0))
                             .rounded(px(6.0))
                             .hover(|s| s.bg(palette.bg_elevated).text_color(palette.text_primary))
-                            .text_size(px(11.0))
-                            .line_height(px(14.0))
+                            .text_size(typo.text(11.0))
+                            .line_height(typo.text(14.0))
                             .text_color(palette.text_muted)
                             .on_click(move |_, win, cx| on_edit(win, cx))
                             .child(t!("preview.edit").to_string()),
@@ -2292,8 +2306,8 @@ fn render_clean_action_bar(
                         .py(px(4.0))
                         .rounded(px(6.0))
                         .hover(|s| s.bg(palette.bg_elevated).text_color(palette.accent_red))
-                        .text_size(px(11.0))
-                        .line_height(px(14.0))
+                        .text_size(typo.text(11.0))
+                        .line_height(typo.text(14.0))
                         .text_color(palette.text_muted)
                         .on_click(move |_, _, _| on_del(id))
                         .child(t!("preview.delete").to_string()),
@@ -2316,8 +2330,8 @@ fn render_clean_action_bar(
                             .rounded(px(7.0))
                             .bg(palette.bg_elevated)
                             .hover(|s| s.bg(palette.bg_hover))
-                            .text_size(px(11.0))
-                            .line_height(px(15.0))
+                            .text_size(act_font)
+                            .line_height(act_lh)
                             .text_color(palette.text_secondary)
                             .on_click(move |_, _, _| on_open_url(u.clone()))
                             .child(t!("url.open_browser").to_string()),
@@ -2333,8 +2347,8 @@ fn render_clean_action_bar(
                             .rounded(px(7.0))
                             .bg(palette.bg_elevated)
                             .hover(|s| s.bg(palette.bg_hover))
-                            .text_size(px(11.0))
-                            .line_height(px(15.0))
+                            .text_size(act_font)
+                            .line_height(act_lh)
                             .text_color(palette.text_secondary)
                             .on_click(move |_, _, _| on_paste_plain(id, true))
                             .child(t!("footer.paste_plain").to_string()),
@@ -2350,8 +2364,8 @@ fn render_clean_action_bar(
                         .rounded(px(7.0))
                         .bg(palette.accent_blue_soft)
                         .hover(|s| s.bg(palette.bg_hover))
-                        .text_size(px(act_font))
-                        .line_height(px(act_lh))
+                        .text_size(act_font)
+                        .line_height(act_lh)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.accent_blue)
                         .on_click(move |_, _, _| on_pin_screen(id))
@@ -2362,12 +2376,12 @@ fn render_clean_action_bar(
                         .id("preview-act-paste")
                         .cursor_pointer()
                         .flex_shrink_0()
-                        .px(px(spx(ui_scale, 13.0)))
-                        .py(px(spx(ui_scale, 5.0)))
+                        .px(typo.ui(13.0))
+                        .py(typo.ui(5.0))
                         .rounded(px(7.0))
                         .bg(palette.accent_blue)
-                        .text_size(px(act_font))
-                        .line_height(px(act_lh))
+                        .text_size(act_font)
+                        .line_height(act_lh)
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.accent_on_primary)
                         .on_click(move |_, _, _| on_paste(id, false))

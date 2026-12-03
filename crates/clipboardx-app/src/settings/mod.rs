@@ -25,8 +25,9 @@ use rust_i18n::t;
 use crate::icons::{AppIcon, app_icon, brand_app_icon, input_shield, was_blind_drag_consumed};
 use crate::state::{AppRuntime, HotkeySlot, OcrDownloadStatus, StorageBreakdown, UpdateStatus};
 use crate::theme::{
-    ThemePalette, hex_to_hsla, mono_font_family, parse_hex_str_hsla, sync_component_theme,
-    ui_font_family, ui_weight_bold,
+    ThemePalette, Typography, curated_mono_font_presets, curated_ui_font_presets,
+    filter_font_candidates, hex_to_hsla, parse_hex_str_hsla, sync_component_theme,
+    system_font_families,
 };
 
 const REPO_URL: &str = "https://github.com/GXSZone/ClipboardX";
@@ -38,19 +39,31 @@ const MAX_ITEMS_OPTIONS: &[u32] = &[500, 2000, 5000, 10000, 0];
 const MAX_MB_OPTIONS: &[u64] = &[10, 20, 50, 100];
 const VAULT_TIMEOUT_OPTIONS: &[u32] = &[5, 15, 30, 60];
 const UI_SCALE_PRESETS: &[u16] = &[100, 115, 125, 140];
+const FONT_SIZE_PRESETS: &[u16] = &[10, 12, 14, 16, 18];
 const PIN_OPACITY_PRESETS: &[u8] = &[100, 90, 80];
 const CUSTOM_SURFACE_PRESETS: &[&str] = &["#F3F1EC", "#E8F0E8", "#EAEEF3", "#121826", "#1E2025"];
 const CUSTOM_ACCENT_PRESETS: &[&str] = &[
     "#475569", "#5B7FA6", "#4D8B74", "#B07D56", "#7C6FA6", "#B86B77",
 ];
 
-#[inline]
-fn spx(ui_scale: f32, base: f32) -> f32 {
-    ((base * ui_scale) * 2.0).round() / 2.0
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum FontPickerTarget {
+    Ui,
+    Mono,
 }
 
 type CloseCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 type SegmentClickHandler = Rc<dyn Fn(&gpui_kit::ClickEvent, &mut Window, &mut App)>;
+
+struct FontSelectorRowSpec<'a> {
+    target: FontPickerTarget,
+    title: &'a str,
+    subtitle: &'a str,
+    default_label: &'a str,
+    active_custom: Option<&'a str>,
+    effective_font: &'a str,
+    presets: &'a [String],
+}
 
 struct CustomColorRowSpec<'a> {
     key: &'static str,
@@ -95,6 +108,11 @@ pub struct SettingsView {
     surface_hex_input: Entity<InputState>,
     accent_hex_input: Entity<InputState>,
     custom_color_error: Option<String>,
+    cached_system_fonts: &'static [String],
+    cached_ui_font_presets: Vec<String>,
+    cached_mono_font_presets: Vec<String>,
+    active_font_picker: Option<FontPickerTarget>,
+    font_search_input: Entity<InputState>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -113,9 +131,17 @@ impl SettingsView {
     ) -> Self {
         let cfg = runtime.snapshot_config();
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
-        sync_component_theme(&palette, Some(window), cx);
+        sync_component_theme(&palette, &cfg, Some(window), cx);
+
+        let cached_system_fonts = system_font_families(cx);
+        let cached_ui_font_presets = curated_ui_font_presets(cached_system_fonts);
+        let cached_mono_font_presets = curated_mono_font_presets(cached_system_fonts);
 
         let focus_handle = cx.focus_handle();
+        let font_search_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("settings.appearance.font_search_placeholder").to_string())
+        });
         let blacklist_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .placeholder(t!("settings.vault_privacy.blacklist_placeholder").to_string())
@@ -193,6 +219,12 @@ impl SettingsView {
                     this.apply_accent_hex_input(win, cx);
                 }
             });
+        let sub_font_search =
+            cx.subscribe_in(&font_search_input, window, |_this, _state, ev, _win, cx| {
+                if matches!(ev, InputEvent::Change) {
+                    cx.notify();
+                }
+            });
 
         let cached_session_diag = runtime.session_diagnostics();
         let cached_writable_dir = runtime.can_self_update();
@@ -228,7 +260,18 @@ impl SettingsView {
             surface_hex_input,
             accent_hex_input,
             custom_color_error: None,
-            _subscriptions: vec![sub, sub_vault_pw, sub_surface_hex, sub_accent_hex],
+            cached_system_fonts,
+            cached_ui_font_presets,
+            cached_mono_font_presets,
+            active_font_picker: None,
+            font_search_input,
+            _subscriptions: vec![
+                sub,
+                sub_vault_pw,
+                sub_surface_hex,
+                sub_accent_hex,
+                sub_font_search,
+            ],
         }
     }
 
@@ -291,6 +334,7 @@ impl SettingsView {
         self.storage_status = None;
         self.ocr_status = None;
         self.blacklist_adding = false;
+        self.active_font_picker = None;
         self.stop_hotkey_recording();
         self.hotkey_error = None;
         self.vault_pass_changing = false;
@@ -337,6 +381,13 @@ impl SettingsView {
                 cx,
             );
         });
+        self.font_search_input.update(cx, |state, cx| {
+            state.set_placeholder(
+                t!("settings.appearance.font_search_placeholder").to_string(),
+                window,
+                cx,
+            );
+        });
         cx.notify();
     }
 
@@ -346,6 +397,9 @@ impl SettingsView {
             &self.cbx_pass_input,
             &self.vault_old_pass_input,
             &self.vault_new_pass_input,
+            &self.font_search_input,
+            &self.surface_hex_input,
+            &self.accent_hex_input,
         ] {
             if input.update(cx, |s, cx| {
                 gpui_kit::EntityInputHandler::marked_text_range(s, window, cx).is_some()
@@ -579,6 +633,13 @@ impl SettingsView {
         }
 
         if ev.keystroke.key.as_str() == "escape" {
+            if self.active_font_picker.is_some() {
+                self.active_font_picker = None;
+                self.focus_self(window, cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             if self.blacklist_adding {
                 self.blacklist_adding = false;
                 self.focus_self(window, cx);
@@ -826,37 +887,37 @@ impl Render for SettingsView {
         }
         let palette = self.palette.clone();
         let cfg = self.runtime.snapshot_config();
+        let typo = Typography::from_config(&cfg);
 
         let (title, content) = match self.active_tab {
             SettingsTab::General => (
                 t!("settings.general.title").to_string(),
-                self.render_general(&cfg, &palette, cx),
+                self.render_general(&cfg, &palette, &typo, cx),
             ),
             SettingsTab::Appearance => (
                 t!("settings.appearance.title").to_string(),
-                self.render_appearance(&cfg, &palette, cx),
+                self.render_appearance(&cfg, &palette, &typo, cx),
             ),
             SettingsTab::VaultPrivacy => (
                 t!("settings.vault_privacy.title").to_string(),
-                self.render_vault_privacy(&cfg, &palette, cx),
+                self.render_vault_privacy(&cfg, &palette, &typo, cx),
             ),
             SettingsTab::StorageBackup => (
                 t!("settings.storage.title").to_string(),
-                self.render_storage_backup(&cfg, &palette, cx),
+                self.render_storage_backup(&cfg, &palette, &typo, cx),
             ),
             SettingsTab::OcrPlugins => (
                 t!("settings.ocr.title").to_string(),
-                self.render_ocr_plugins(&cfg, &palette, cx),
+                self.render_ocr_plugins(&cfg, &palette, &typo, cx),
             ),
             SettingsTab::AboutUpdates => (
                 t!("settings.about.title").to_string(),
-                self.render_about_updates(&cfg, &palette, cx),
+                self.render_about_updates(&cfg, &palette, &typo, cx),
             ),
         };
 
         let rt_zh = Rc::clone(&self.runtime);
         let rt_en = Rc::clone(&self.runtime);
-        let ui_scale = cfg.ui_scale_factor();
         let nav_width = cfg.scaled_settings_nav_width();
 
         div()
@@ -864,7 +925,7 @@ impl Render for SettingsView {
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
             .size_full()
-            .font_family(ui_font_family())
+            .font_family(typo.ui_font.clone())
             .text_color(palette.text_primary)
             .p(px(8.0))
             .flex()
@@ -890,12 +951,12 @@ impl Render for SettingsView {
                             .flex()
                             .items_center()
                             .gap(px(7.0))
-                            .child(brand_app_icon(spx(ui_scale, 22.0)))
+                            .child(brand_app_icon(typo.ui_f32(22.0)))
                             .child(
                                 div()
-                                    .text_size(px(spx(ui_scale, 13.0)))
-                                    .line_height(px(spx(ui_scale, 16.0)))
-                                    .font_weight(ui_weight_bold())
+                                    .text_size(typo.text(13.0))
+                                    .line_height(typo.text(16.0))
+                                    .font_weight(typo.weight_bold())
                                     .text_color(palette.text_primary)
                                     .child("ClipboardX"),
                             ),
@@ -911,7 +972,7 @@ impl Render for SettingsView {
                             )))
                             .cursor_pointer()
                             .w_full()
-                            .h(px(spx(ui_scale, 30.0)))
+                            .h(typo.control_h(30.0))
                             .rounded(px(8.0))
                             .bg(if active {
                                 palette.bg_selected
@@ -924,8 +985,8 @@ impl Render for SettingsView {
                             .items_center()
                             .justify_between()
                             .gap(px(6.0))
-                            .text_size(px(spx(ui_scale, 12.0)))
-                            .line_height(px(spx(ui_scale, 16.0)))
+                            .text_size(typo.text(12.0))
+                            .line_height(typo.text(16.0))
                             .font_weight(if active {
                                 FontWeight::MEDIUM
                             } else {
@@ -941,7 +1002,13 @@ impl Render for SettingsView {
                                     this.select_tab(tab, cx);
                                 }
                             }))
-                            .child(t!(tab.i18n_key()).to_string())
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .truncate()
+                                    .child(t!(tab.i18n_key()).to_string()),
+                            )
                             .when(show_new_badge, |el| {
                                 el.child(
                                     div()
@@ -950,9 +1017,9 @@ impl Render for SettingsView {
                                         .py(px(1.0))
                                         .rounded(px(99.0))
                                         .bg(palette.accent_green_soft)
-                                        .font_family(mono_font_family())
-                                        .text_size(px(8.0))
-                                        .line_height(px(11.0))
+                                        .font_family(typo.mono_font.clone())
+                                        .text_size(typo.text(8.0))
+                                        .line_height(typo.text(11.0))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(palette.accent_green)
                                         .child(t!("settings.about.nav_new_badge").to_string()),
@@ -963,7 +1030,7 @@ impl Render for SettingsView {
                     .child(
                         div()
                             .w_full()
-                            .h(px(28.0))
+                            .h(typo.control_h(28.0))
                             .rounded(px(8.0))
                             .bg(palette.bg_surface)
                             .p(px(3.0))
@@ -975,6 +1042,7 @@ impl Render for SettingsView {
                                 "中文",
                                 cfg.locale == Locale::ZhCn,
                                 &palette,
+                                &typo,
                                 cx.listener(move |this, _, win, cx| {
                                     rt_zh.update_config(|c| c.locale = Locale::ZhCn);
                                     this.refresh_locale_placeholders(win, cx);
@@ -985,6 +1053,7 @@ impl Render for SettingsView {
                                 "EN",
                                 cfg.locale == Locale::EnUs,
                                 &palette,
+                                &typo,
                                 cx.listener(move |this, _, win, cx| {
                                     rt_en.update_config(|c| c.locale = Locale::EnUs);
                                     this.refresh_locale_placeholders(win, cx);
@@ -1020,9 +1089,9 @@ impl Render for SettingsView {
                                     .id("settings-header-drag-title")
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(15.0))
-                                    .line_height(px(20.0))
-                                    .font_weight(ui_weight_bold())
+                                    .text_size(typo.text(15.0))
+                                    .line_height(typo.text(20.0))
+                                    .font_weight(typo.weight_bold())
                                     .text_color(palette.text_primary)
                                     .truncate()
                                     .child(title),
@@ -1069,6 +1138,7 @@ impl SettingsView {
         &self,
         cfg: &AppConfig,
         palette: &ThemePalette,
+        typo: &Typography,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let rt_blur = Rc::clone(&self.runtime);
@@ -1091,8 +1161,8 @@ impl SettingsView {
                     div()
                         .id("settings-reset-hotkeys")
                         .cursor_pointer()
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
+                        .text_size(typo.text(10.0))
+                        .line_height(typo.text(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.text_secondary)
                         .hover(|s| s.text_color(palette.accent_blue))
@@ -1107,6 +1177,7 @@ impl SettingsView {
                         .into_any_element(),
                 ),
                 palette,
+                typo,
             ))
             .child(
                 soft_group(10.0, 14.0, 8.0, palette)
@@ -1116,6 +1187,7 @@ impl SettingsView {
                         &cfg.toggle_hotkey,
                         self.recording_hotkey == Some(HotkeySlot::Toggle),
                         palette,
+                        typo,
                         cx.listener(|this, _, window, cx| {
                             this.begin_hotkey_recording(HotkeySlot::Toggle, window, cx);
                         }),
@@ -1126,6 +1198,7 @@ impl SettingsView {
                         &cfg.compact_hotkey,
                         self.recording_hotkey == Some(HotkeySlot::Compact),
                         palette,
+                        typo,
                         cx.listener(|this, _, window, cx| {
                             this.begin_hotkey_recording(HotkeySlot::Compact, window, cx);
                         }),
@@ -1136,6 +1209,7 @@ impl SettingsView {
                         &cfg.pause_hotkey,
                         self.recording_hotkey == Some(HotkeySlot::Pause),
                         palette,
+                        typo,
                         cx.listener(|this, _, window, cx| {
                             this.begin_hotkey_recording(HotkeySlot::Pause, window, cx);
                         }),
@@ -1143,8 +1217,8 @@ impl SettingsView {
                     .when_some(self.hotkey_error.clone(), |el, err| {
                         el.child(
                             div()
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
+                                .text_size(typo.text(10.0))
+                                .line_height(typo.text(13.0))
                                 .text_color(palette.accent_red)
                                 .child(err),
                         )
@@ -1152,8 +1226,8 @@ impl SettingsView {
                     .when(self.runtime.is_hotkey_hook_active(), |el| {
                         el.child(
                             div()
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
+                                .text_size(typo.text(10.0))
+                                .line_height(typo.text(13.0))
                                 .text_color(palette.text_muted)
                                 .child(
                                     t!("settings.general.hotkey_system_hook_active").to_string(),
@@ -1165,6 +1239,7 @@ impl SettingsView {
                 &t!("settings.general.hotkey_mode"),
                 None,
                 palette,
+                typo,
             ))
             .child(clean_segment_bar(
                 palette.bg_code,
@@ -1207,18 +1282,20 @@ impl SettingsView {
                     ),
                 ],
                 palette,
+                typo,
             ))
             .child(section_header(
                 &t!("settings.general.popup_position"),
                 Some(
                     div()
-                        .text_size(px(9.5))
-                        .line_height(px(13.0))
+                        .text_size(typo.text(9.5))
+                        .line_height(typo.text(13.0))
                         .text_color(palette.text_muted)
                         .child(t!("settings.general.popup_position_hint").to_string())
                         .into_any_element(),
                 ),
                 palette,
+                typo,
             ))
             .child(div().w_full().flex().items_stretch().gap(px(7.0)).children(
                 WindowPopupPosition::ALL.iter().copied().map(|pos| {
@@ -1256,8 +1333,8 @@ impl SettingsView {
                                 .gap(px(4.0))
                                 .child(
                                     div()
-                                        .text_size(px(11.0))
-                                        .line_height(px(14.0))
+                                        .text_size(typo.text(11.0))
+                                        .line_height(typo.text(14.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(if active {
                                             palette.accent_blue
@@ -1276,8 +1353,8 @@ impl SettingsView {
                         )
                         .child(
                             div()
-                                .text_size(px(9.5))
-                                .line_height(px(13.0))
+                                .text_size(typo.text(9.5))
+                                .line_height(typo.text(13.0))
                                 .text_color(if active {
                                     palette.text_secondary
                                 } else {
@@ -1291,6 +1368,7 @@ impl SettingsView {
                 &t!("settings.general.blur_behavior"),
                 None,
                 palette,
+                typo,
             ))
             .child(clean_segment_bar(
                 palette.bg_code,
@@ -1319,6 +1397,7 @@ impl SettingsView {
                     ),
                 ],
                 palette,
+                typo,
             ))
             .when(
                 cfg.blur_behavior == WindowBlurBehavior::DockRightCapsule,
@@ -1327,6 +1406,7 @@ impl SettingsView {
                         &t!("settings.general.capsule_trigger"),
                         None,
                         palette,
+                        typo,
                     ))
                     .child(clean_segment_bar(
                         palette.bg_code,
@@ -1356,6 +1436,7 @@ impl SettingsView {
                             ),
                         ],
                         palette,
+                        typo,
                     ))
                 },
             )
@@ -1367,9 +1448,9 @@ impl SettingsView {
                         .py(px(2.0))
                         .rounded(px(4.0))
                         .bg(palette.bg_elevated)
-                        .font_family(mono_font_family())
-                        .text_size(px(9.5))
-                        .line_height(px(12.0))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(9.5))
+                        .line_height(typo.text(12.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.text_secondary)
                         .child(if cfg!(target_os = "macos") {
@@ -1380,6 +1461,7 @@ impl SettingsView {
                         .into_any_element(),
                 ),
                 palette,
+                typo,
             ))
             .child(
                 soft_group(10.0, 14.0, 10.0, palette)
@@ -1389,6 +1471,7 @@ impl SettingsView {
                         &t!("settings.general.pin_dblclick_close_sub"),
                         cfg.pin_double_click_close,
                         palette,
+                        typo,
                         cx.listener({
                             let rt = Rc::clone(&self.runtime);
                             move |_, _, _, cx| {
@@ -1405,6 +1488,7 @@ impl SettingsView {
                         &t!("settings.general.pin_hide_panel_sub"),
                         cfg.pin_hide_panel_after_pin,
                         palette,
+                        typo,
                         cx.listener({
                             let rt = Rc::clone(&self.runtime);
                             move |_, _, _, cx| {
@@ -1431,8 +1515,8 @@ impl SettingsView {
                                     .gap(px(1.5))
                                     .child(
                                         div()
-                                            .text_size(px(11.0))
-                                            .line_height(px(15.0))
+                                            .text_size(typo.text(11.0))
+                                            .line_height(typo.text(15.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(palette.text_primary)
                                             .child(
@@ -1442,8 +1526,8 @@ impl SettingsView {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(9.5))
-                                            .line_height(px(13.0))
+                                            .text_size(typo.text(9.5))
+                                            .line_height(typo.text(13.0))
                                             .text_color(palette.text_muted)
                                             .child(
                                                 t!("settings.general.pin_default_opacity_sub")
@@ -1472,9 +1556,9 @@ impl SettingsView {
                                                 palette.bg_elevated
                                             })
                                             .hover(|s| if sel { s } else { s.bg(palette.bg_hover) })
-                                            .font_family(mono_font_family())
-                                            .text_size(px(10.0))
-                                            .line_height(px(13.0))
+                                            .font_family(typo.mono_font.clone())
+                                            .text_size(typo.text(10.0))
+                                            .line_height(typo.text(13.0))
                                             .font_weight(if sel {
                                                 FontWeight::MEDIUM
                                             } else {
@@ -1506,6 +1590,7 @@ impl SettingsView {
                         &t!("settings.general.auto_edge_snap_sub"),
                         cfg.auto_edge_snap,
                         palette,
+                        typo,
                         cx.listener(move |_, _, _, cx| {
                             rt_edge_snap.update_config(|c| c.auto_edge_snap = !c.auto_edge_snap);
                             cx.notify();
@@ -1517,6 +1602,7 @@ impl SettingsView {
                         "左键单击立即粘贴至原焦点窗口，关闭后仅写入剪贴板",
                         cfg.paste_mode == PasteActionMode::AutoPaste,
                         palette,
+                        typo,
                         cx.listener(move |_, _, _, cx| {
                             rt_paste.update_config(|c| {
                                 c.paste_mode = if c.paste_mode == PasteActionMode::AutoPaste {
@@ -1534,6 +1620,7 @@ impl SettingsView {
                         &t!("settings.general.launch_startup_sub"),
                         cfg.launch_at_startup,
                         palette,
+                        typo,
                         cx.listener(move |_, _, _, cx| {
                             rt_startup
                                 .update_config(|c| c.launch_at_startup = !c.launch_at_startup);
@@ -1546,6 +1633,7 @@ impl SettingsView {
                         &t!("settings.general.remember_compact_sub"),
                         cfg.remember_compact_mode,
                         palette,
+                        typo,
                         cx.listener(move |_, _, _, cx| {
                             rt_remember.update_config(|c| {
                                 c.remember_compact_mode = !c.remember_compact_mode;
@@ -1559,6 +1647,7 @@ impl SettingsView {
                         &t!("settings.general.smooth_morph_sub"),
                         cfg.smooth_collapse_animation,
                         palette,
+                        typo,
                         cx.listener(move |_, _, _, cx| {
                             rt_smooth.update_config(|c| {
                                 c.smooth_collapse_animation = !c.smooth_collapse_animation;
@@ -1572,6 +1661,7 @@ impl SettingsView {
                         &t!("settings.general.hide_favorites_in_all_sub"),
                         cfg.hide_favorites_in_all,
                         palette,
+                        typo,
                         cx.listener({
                             let rt_hide_fav = Rc::clone(&self.runtime);
                             move |_, _, _, cx| {
@@ -1591,6 +1681,7 @@ impl SettingsView {
         &self,
         cfg: &AppConfig,
         palette: &ThemePalette,
+        typo: &Typography,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let rt_mode = Rc::clone(&self.runtime);
@@ -1639,11 +1730,13 @@ impl SettingsView {
                     ),
                 ],
                 palette,
+                typo,
             ))
             .child(section_header(
                 &t!("settings.appearance.dark_palette"),
                 None,
                 palette,
+                typo,
             ))
             .child(
                 div()
@@ -1662,6 +1755,7 @@ impl SettingsView {
                                 ThemeSwatch::from_theme_id(ThemeId::ZedOneDark),
                                 cfg.dark_theme == ThemeId::ZedOneDark,
                                 palette,
+                                typo,
                                 cx.listener(move |_, _, _, cx| {
                                     rt_dark_1.update_config(|c| c.dark_theme = ThemeId::ZedOneDark);
                                     cx.notify();
@@ -1673,6 +1767,7 @@ impl SettingsView {
                                 ThemeSwatch::from_theme_id(ThemeId::CatppuccinMocha),
                                 cfg.dark_theme == ThemeId::CatppuccinMocha,
                                 palette,
+                                typo,
                                 cx.listener(move |_, _, _, cx| {
                                     rt_dark_2
                                         .update_config(|c| c.dark_theme = ThemeId::CatppuccinMocha);
@@ -1691,6 +1786,7 @@ impl SettingsView {
                                 ThemeSwatch::from_theme_id(ThemeId::MinimalLight),
                                 cfg.light_theme == ThemeId::MinimalLight,
                                 palette,
+                                typo,
                                 cx.listener(move |_, _, _, cx| {
                                     rt_light_1
                                         .update_config(|c| c.light_theme = ThemeId::MinimalLight);
@@ -1703,6 +1799,7 @@ impl SettingsView {
                                 ThemeSwatch::from_theme_id(ThemeId::CatppuccinLatte),
                                 cfg.light_theme == ThemeId::CatppuccinLatte,
                                 palette,
+                                typo,
                                 cx.listener(move |_, _, _, cx| {
                                     rt_light_2.update_config(|c| {
                                         c.light_theme = ThemeId::CatppuccinLatte
@@ -1716,9 +1813,9 @@ impl SettingsView {
                 &t!("settings.appearance.ui_scale"),
                 Some(
                     div()
-                        .font_family(mono_font_family())
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(10.0))
+                        .line_height(typo.text(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.accent_blue)
                         .child(format!(
@@ -1729,6 +1826,7 @@ impl SettingsView {
                         .into_any_element(),
                 ),
                 palette,
+                typo,
             ))
             .child(
                 soft_group(10.0, 12.0, 8.0, palette).child(
@@ -1754,9 +1852,9 @@ impl SettingsView {
                                         palette.bg_elevated
                                     })
                                     .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
-                                    .font_family(mono_font_family())
-                                    .text_size(px(10.5))
-                                    .line_height(px(14.0))
+                                    .font_family(typo.mono_font.clone())
+                                    .text_size(typo.text(10.5))
+                                    .line_height(typo.text(14.0))
                                     .font_weight(if active {
                                         FontWeight::MEDIUM
                                     } else {
@@ -1791,9 +1889,9 @@ impl SettingsView {
                                         .rounded(px(6.0))
                                         .bg(palette.bg_elevated)
                                         .hover(|s| s.bg(palette.bg_hover))
-                                        .font_family(mono_font_family())
-                                        .text_size(px(11.0))
-                                        .line_height(px(14.0))
+                                        .font_family(typo.mono_font.clone())
+                                        .text_size(typo.text(11.0))
+                                        .line_height(typo.text(14.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(palette.text_secondary)
                                         .on_click(cx.listener({
@@ -1819,9 +1917,9 @@ impl SettingsView {
                                         .py(px(4.0))
                                         .rounded(px(6.0))
                                         .bg(palette.bg_code)
-                                        .font_family(mono_font_family())
-                                        .text_size(px(10.5))
-                                        .line_height(px(14.0))
+                                        .font_family(typo.mono_font.clone())
+                                        .text_size(typo.text(10.5))
+                                        .line_height(typo.text(14.0))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(palette.text_primary)
                                         .child(format!("{}%", cfg.normalized_ui_scale_percent())),
@@ -1835,9 +1933,9 @@ impl SettingsView {
                                         .rounded(px(6.0))
                                         .bg(palette.bg_elevated)
                                         .hover(|s| s.bg(palette.bg_hover))
-                                        .font_family(mono_font_family())
-                                        .text_size(px(11.0))
-                                        .line_height(px(14.0))
+                                        .font_family(typo.mono_font.clone())
+                                        .text_size(typo.text(11.0))
+                                        .line_height(typo.text(14.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(palette.text_secondary)
                                         .on_click(cx.listener({
@@ -1860,10 +1958,12 @@ impl SettingsView {
                         ),
                 ),
             )
+            .child(self.render_typography_section(cfg, palette, typo, cx))
             .child(section_header(
                 &t!("settings.appearance.custom_colors_title"),
                 None,
                 palette,
+                typo,
             ))
             .child(
                 soft_group(11.0, 12.0, 11.0, palette)
@@ -1878,6 +1978,7 @@ impl SettingsView {
                             is_surface: true,
                         },
                         palette,
+                        typo,
                         cx,
                     ))
                     .child(self.render_custom_color_row(
@@ -1891,6 +1992,7 @@ impl SettingsView {
                             is_surface: false,
                         },
                         palette,
+                        typo,
                         cx,
                     )),
             )
@@ -1901,8 +2003,8 @@ impl SettingsView {
                     .bg(palette.accent_amber_soft)
                     .px(px(10.0))
                     .py(px(6.0))
-                    .text_size(px(10.0))
-                    .line_height(px(14.0))
+                    .text_size(typo.text(10.0))
+                    .line_height(typo.text(14.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(palette.accent_red)
                     .child(err.clone())
@@ -1913,18 +2015,19 @@ impl SettingsView {
                     .bg(palette.accent_green_soft)
                     .px(px(10.0))
                     .py(px(6.0))
-                    .text_size(px(9.5))
-                    .line_height(px(13.0))
+                    .text_size(typo.text(9.5))
+                    .line_height(typo.text(13.0))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(palette.accent_green)
                     .child(t!("settings.appearance.custom_wcag_hint").to_string())
             })
             .child(soft_group(10.0, 14.0, 8.0, palette).child(clean_toggle_row(
                 "toggle-vibrancy",
-                "系统原生毛玻璃",
-                "Mica / Vibrancy · 全站 0px 零描边色阶分层",
+                &t!("settings.appearance.vibrancy"),
+                &t!("settings.appearance.vibrancy_sub"),
                 cfg.window_vibrancy,
                 palette,
+                typo,
                 cx.listener(move |_, _, _, cx| {
                     rt_vib.update_config(|c| c.window_vibrancy = !c.window_vibrancy);
                     cx.notify();
@@ -1933,10 +2036,822 @@ impl SettingsView {
             .into_any_element()
     }
 
+    /// Renders Typography & Fonts controls: base font size presets/stepper, UI & Monospace font
+    /// pickers with live search across installed system fonts, and a real-time preview box.
+    fn render_typography_section(
+        &self,
+        cfg: &AppConfig,
+        palette: &ThemePalette,
+        typo: &Typography,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let font_px = cfg.normalized_font_size_px();
+        let effective_body = cfg.scale_text_px(12.0);
+        let readout = if cfg.normalized_ui_scale_percent() == AppConfig::UI_SCALE_DEFAULT {
+            format!("{font_px} px")
+        } else {
+            format!("{font_px} px · {:.1} px", effective_body)
+        };
+
+        let ui_default_label = t!("settings.appearance.font_default_ui").to_string();
+        let mono_default_label = t!("settings.appearance.font_default_mono").to_string();
+
+        div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(section_header(
+                &t!("settings.appearance.typography_title"),
+                Some(
+                    div()
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(10.0))
+                        .line_height(typo.text(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.accent_blue)
+                        .child(readout)
+                        .into_any_element(),
+                ),
+                palette,
+                typo,
+            ))
+            .child(
+                soft_group(11.0, 12.0, 11.0, palette)
+                    // 1. Base Font Size presets + stepper
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(7.0))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .flex()
+                                            .flex_col()
+                                            .gap(px(1.5))
+                                            .child(
+                                                div()
+                                                    .text_size(typo.text(11.0))
+                                                    .line_height(typo.text(14.5))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(palette.text_primary)
+                                                    .child(
+                                                        t!("settings.appearance.font_size")
+                                                            .to_string(),
+                                                    ),
+                                            )
+                                            .child(
+                                                div()
+                                                    .text_size(typo.text(9.5))
+                                                    .line_height(typo.text(13.0))
+                                                    .text_color(palette.text_muted)
+                                                    .truncate()
+                                                    .child(
+                                                        t!("settings.appearance.font_size_sub")
+                                                            .to_string(),
+                                                    ),
+                                            ),
+                                    )
+                                    .when(font_px != AppConfig::FONT_SIZE_DEFAULT, |el| {
+                                        let rt_reset = Rc::clone(&self.runtime);
+                                        el.child(
+                                            div()
+                                                .id("font-size-reset")
+                                                .cursor_pointer()
+                                                .flex_shrink_0()
+                                                .px(px(7.0))
+                                                .py(px(3.0))
+                                                .rounded(px(6.0))
+                                                .bg(palette.bg_elevated)
+                                                .hover(|s| s.bg(palette.bg_hover))
+                                                .text_size(typo.text(9.5))
+                                                .line_height(typo.text(13.0))
+                                                .text_color(palette.text_secondary)
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    if !was_blind_drag_consumed() {
+                                                        rt_reset.update_config(|c| {
+                                                            c.font_size_px =
+                                                                AppConfig::FONT_SIZE_DEFAULT;
+                                                        });
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(
+                                                    t!("settings.appearance.font_reset")
+                                                        .to_string(),
+                                                ),
+                                        )
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(8.0))
+                                    .child(div().flex().items_center().gap(px(5.0)).children(
+                                        FONT_SIZE_PRESETS.iter().copied().map(|size_px| {
+                                            let active = font_px == size_px;
+                                            let rt_sz = Rc::clone(&self.runtime);
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "font-size-preset-{size_px}"
+                                                )))
+                                                .cursor_pointer()
+                                                .px(px(9.0))
+                                                .py(px(4.0))
+                                                .rounded(px(6.0))
+                                                .bg(if active {
+                                                    palette.accent_blue_soft
+                                                } else {
+                                                    palette.bg_elevated
+                                                })
+                                                .hover(|s| {
+                                                    if active { s } else { s.bg(palette.bg_hover) }
+                                                })
+                                                .font_family(typo.mono_font.clone())
+                                                .text_size(typo.text(10.5))
+                                                .line_height(typo.text(14.0))
+                                                .font_weight(if active {
+                                                    FontWeight::MEDIUM
+                                                } else {
+                                                    FontWeight::NORMAL
+                                                })
+                                                .text_color(if active {
+                                                    palette.accent_blue
+                                                } else {
+                                                    palette.text_secondary
+                                                })
+                                                .on_click(cx.listener(move |_, _, _, cx| {
+                                                    if !was_blind_drag_consumed() {
+                                                        rt_sz.update_config(|c| {
+                                                            c.font_size_px = size_px;
+                                                        });
+                                                        cx.notify();
+                                                    }
+                                                }))
+                                                .child(format!("{size_px}"))
+                                        }),
+                                    ))
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .flex()
+                                            .items_center()
+                                            .gap(px(4.0))
+                                            .child(
+                                                div()
+                                                    .id("font-size-dec")
+                                                    .cursor_pointer()
+                                                    .px(px(8.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(palette.bg_elevated)
+                                                    .hover(|s| s.bg(palette.bg_hover))
+                                                    .font_family(typo.mono_font.clone())
+                                                    .text_size(typo.text(11.0))
+                                                    .line_height(typo.text(14.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(palette.text_secondary)
+                                                    .on_click(cx.listener({
+                                                        let rt_dec = Rc::clone(&self.runtime);
+                                                        move |_, _, _, cx| {
+                                                            if !was_blind_drag_consumed() {
+                                                                rt_dec.update_config(|c| {
+                                                                    c.font_size_px =
+                                                                        AppConfig::step_font_size(
+                                                                            c.normalized_font_size_px(),
+                                                                            -(AppConfig::FONT_SIZE_STEP as i16),
+                                                                        );
+                                                                });
+                                                                cx.notify();
+                                                            }
+                                                        }
+                                                    }))
+                                                    .child("−"),
+                                            )
+                                            .child(
+                                                div()
+                                                    .px(px(9.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(palette.bg_surface)
+                                                    .font_family(typo.mono_font.clone())
+                                                    .text_size(typo.text(10.5))
+                                                    .line_height(typo.text(14.0))
+                                                    .font_weight(FontWeight::BOLD)
+                                                    .text_color(palette.text_primary)
+                                                    .child(format!("{font_px}px")),
+                                            )
+                                            .child(
+                                                div()
+                                                    .id("font-size-inc")
+                                                    .cursor_pointer()
+                                                    .px(px(8.0))
+                                                    .py(px(4.0))
+                                                    .rounded(px(6.0))
+                                                    .bg(palette.bg_elevated)
+                                                    .hover(|s| s.bg(palette.bg_hover))
+                                                    .font_family(typo.mono_font.clone())
+                                                    .text_size(typo.text(11.0))
+                                                    .line_height(typo.text(14.0))
+                                                    .font_weight(FontWeight::MEDIUM)
+                                                    .text_color(palette.text_secondary)
+                                                    .on_click(cx.listener({
+                                                        let rt_inc = Rc::clone(&self.runtime);
+                                                        move |_, _, _, cx| {
+                                                            if !was_blind_drag_consumed() {
+                                                                rt_inc.update_config(|c| {
+                                                                    c.font_size_px =
+                                                                        AppConfig::step_font_size(
+                                                                            c.normalized_font_size_px(),
+                                                                            AppConfig::FONT_SIZE_STEP as i16,
+                                                                        );
+                                                                });
+                                                                cx.notify();
+                                                            }
+                                                        }
+                                                    }))
+                                                    .child("+"),
+                                            ),
+                                    ),
+                            ),
+                    )
+                    // 2. UI Font selector
+                    .child(self.render_font_selector_row(
+                        FontSelectorRowSpec {
+                            target: FontPickerTarget::Ui,
+                            title: &t!("settings.appearance.ui_font"),
+                            subtitle: &t!("settings.appearance.ui_font_sub"),
+                            default_label: &ui_default_label,
+                            active_custom: cfg.ui_font_family.as_deref(),
+                            effective_font: cfg.resolved_ui_font_family(),
+                            presets: &self.cached_ui_font_presets,
+                        },
+                        palette,
+                        typo,
+                        cx,
+                    ))
+                    // 3. Monospace Font selector
+                    .child(self.render_font_selector_row(
+                        FontSelectorRowSpec {
+                            target: FontPickerTarget::Mono,
+                            title: &t!("settings.appearance.mono_font"),
+                            subtitle: &t!("settings.appearance.mono_font_sub"),
+                            default_label: &mono_default_label,
+                            active_custom: cfg.mono_font_family.as_deref(),
+                            effective_font: cfg.resolved_mono_font_family(),
+                            presets: &self.cached_mono_font_presets,
+                        },
+                        palette,
+                        typo,
+                        cx,
+                    ))
+                    // 4. Live Typography Preview card
+                    .child(
+                        div()
+                            .w_full()
+                            .rounded(px(7.0))
+                            .bg(palette.bg_surface)
+                            .px(px(10.0))
+                            .py(px(8.0))
+                            .flex()
+                            .flex_col()
+                            .gap(px(4.0))
+                            .child(
+                                div()
+                                    .font_family(typo.ui_font.clone())
+                                    .text_size(typo.text(12.0))
+                                    .line_height(typo.text(16.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.text_primary)
+                                    .truncate()
+                                    .child(t!("settings.appearance.font_preview_ui").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .font_family(typo.mono_font.clone())
+                                    .text_size(typo.text(11.0))
+                                    .line_height(typo.text(15.0))
+                                    .text_color(palette.text_secondary)
+                                    .truncate()
+                                    .child(t!("settings.appearance.font_preview_mono").to_string()),
+                            ),
+                    ),
+            )
+            .into_any_element()
+    }
+
+    /// Renders a single font family selector row (UI or Monospace) with curated installed quick
+    /// pills and an inline expandable searchable system font list.
+    fn render_font_selector_row(
+        &self,
+        spec: FontSelectorRowSpec<'_>,
+        palette: &ThemePalette,
+        typo: &Typography,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let target = spec.target;
+        let is_mono = target == FontPickerTarget::Mono;
+        let key_prefix = if is_mono { "mono" } else { "ui" };
+        let is_default = spec.active_custom.is_none();
+        let is_open = self.active_font_picker == Some(target);
+        let current_label = if is_default {
+            spec.default_label.to_owned()
+        } else {
+            spec.effective_font.to_owned()
+        };
+
+        let mut container = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(6.5))
+            // Header row: title/subtitle on left, active font pill + reset + toggle on right
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.5))
+                            .child(
+                                div()
+                                    .text_size(typo.text(11.0))
+                                    .line_height(typo.text(14.5))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.text_primary)
+                                    .child(spec.title.to_owned()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(typo.text(9.5))
+                                    .line_height(typo.text(13.0))
+                                    .text_color(palette.text_muted)
+                                    .truncate()
+                                    .child(spec.subtitle.to_owned()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .when(!is_default, |el| {
+                                let rt_reset = Rc::clone(&self.runtime);
+                                el.child(
+                                    div()
+                                        .id(SharedString::from(format!("font-reset-{key_prefix}")))
+                                        .cursor_pointer()
+                                        .px(px(7.0))
+                                        .py(px(4.0))
+                                        .rounded(px(6.0))
+                                        .bg(palette.bg_elevated)
+                                        .hover(|s| s.bg(palette.bg_hover))
+                                        .text_size(typo.text(9.5))
+                                        .line_height(typo.text(13.0))
+                                        .text_color(palette.text_secondary)
+                                        .on_click(cx.listener(move |_, _, _, cx| {
+                                            if !was_blind_drag_consumed() {
+                                                rt_reset.update_config(|c| {
+                                                    if is_mono {
+                                                        c.mono_font_family = None;
+                                                    } else {
+                                                        c.ui_font_family = None;
+                                                    }
+                                                });
+                                                cx.notify();
+                                            }
+                                        }))
+                                        .child(t!("settings.appearance.font_reset").to_string()),
+                                )
+                            })
+                            .child(
+                                div()
+                                    .id(SharedString::from(format!("font-toggle-{key_prefix}")))
+                                    .cursor_pointer()
+                                    .max_w(px(176.0))
+                                    .px(px(9.0))
+                                    .py(px(4.0))
+                                    .rounded(px(6.0))
+                                    .bg(if is_open {
+                                        palette.accent_blue_soft
+                                    } else {
+                                        palette.bg_elevated
+                                    })
+                                    .hover(|s| if is_open { s } else { s.bg(palette.bg_hover) })
+                                    .flex()
+                                    .items_center()
+                                    .gap(px(5.0))
+                                    .on_click(cx.listener(move |this, _, window, cx| {
+                                        if !was_blind_drag_consumed() {
+                                            if this.active_font_picker == Some(target) {
+                                                this.active_font_picker = None;
+                                            } else {
+                                                this.active_font_picker = Some(target);
+                                                this.font_search_input.update(cx, |s, cx| {
+                                                    s.set_value("", window, cx);
+                                                });
+                                                let fh = this
+                                                    .font_search_input
+                                                    .read(cx)
+                                                    .focus_handle(cx);
+                                                window.focus(&fh, cx);
+                                            }
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(
+                                        div()
+                                            .flex_1()
+                                            .min_w_0()
+                                            .font_family(SharedString::from(
+                                                spec.effective_font.to_owned(),
+                                            ))
+                                            .text_size(typo.text(10.0))
+                                            .line_height(typo.text(13.5))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(if is_open {
+                                                palette.accent_blue
+                                            } else {
+                                                palette.text_primary
+                                            })
+                                            .truncate()
+                                            .child(current_label),
+                                    )
+                                    .child(
+                                        div()
+                                            .flex_shrink_0()
+                                            .text_size(typo.text(9.0))
+                                            .line_height(typo.text(12.0))
+                                            .text_color(if is_open {
+                                                palette.accent_blue
+                                            } else {
+                                                palette.text_muted
+                                            })
+                                            .child(if is_open { "▴" } else { "▾" }),
+                                    ),
+                            ),
+                    ),
+            )
+            // Quick-pick curated installed font pills
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .items_center()
+                    .gap(px(5.0))
+                    .child({
+                        let rt_def = Rc::clone(&self.runtime);
+                        div()
+                            .id(SharedString::from(format!("font-preset-def-{key_prefix}")))
+                            .cursor_pointer()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .bg(if is_default {
+                                palette.accent_blue_soft
+                            } else {
+                                palette.bg_elevated
+                            })
+                            .hover(|s| {
+                                if is_default {
+                                    s
+                                } else {
+                                    s.bg(palette.bg_hover)
+                                }
+                            })
+                            .text_size(typo.text(9.5))
+                            .line_height(typo.text(13.0))
+                            .font_weight(if is_default {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if is_default {
+                                palette.accent_blue
+                            } else {
+                                palette.text_secondary
+                            })
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                if !was_blind_drag_consumed() {
+                                    rt_def.update_config(|c| {
+                                        if is_mono {
+                                            c.mono_font_family = None;
+                                        } else {
+                                            c.ui_font_family = None;
+                                        }
+                                    });
+                                    cx.notify();
+                                }
+                            }))
+                            .child(t!("settings.appearance.font_reset").to_string())
+                    })
+                    .children(spec.presets.iter().enumerate().map(|(idx, font_name)| {
+                        let selected = spec
+                            .active_custom
+                            .is_some_and(|cur| cur.eq_ignore_ascii_case(font_name));
+                        let rt_pick = Rc::clone(&self.runtime);
+                        let owned = font_name.clone();
+                        div()
+                            .id(SharedString::from(format!(
+                                "font-preset-{key_prefix}-{idx}"
+                            )))
+                            .cursor_pointer()
+                            .px(px(8.0))
+                            .py(px(3.0))
+                            .rounded(px(6.0))
+                            .bg(if selected {
+                                palette.accent_blue_soft
+                            } else {
+                                palette.bg_elevated
+                            })
+                            .hover(|s| if selected { s } else { s.bg(palette.bg_hover) })
+                            .font_family(SharedString::from(font_name.clone()))
+                            .text_size(typo.text(9.5))
+                            .line_height(typo.text(13.0))
+                            .font_weight(if selected {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if selected {
+                                palette.accent_blue
+                            } else {
+                                palette.text_secondary
+                            })
+                            .on_click(cx.listener(move |_, _, _, cx| {
+                                if !was_blind_drag_consumed() {
+                                    let chosen = owned.clone();
+                                    rt_pick.update_config(|c| {
+                                        if is_mono {
+                                            c.mono_font_family = Some(chosen);
+                                        } else {
+                                            c.ui_font_family = Some(chosen);
+                                        }
+                                    });
+                                    cx.notify();
+                                }
+                            }))
+                            .child(font_name.clone())
+                    })),
+            );
+
+        if is_open {
+            let query = self.font_search_input.read(cx).value().to_string();
+            let matches = filter_font_candidates(self.cached_system_fonts, &query, is_mono);
+            let total_installed = self.cached_system_fonts.len();
+
+            let mut list_box = div()
+                .id(SharedString::from(format!("font-picker-list-{key_prefix}")))
+                .w_full()
+                .max_h(px(164.0))
+                .overflow_y_scroll()
+                .flex()
+                .flex_col()
+                .gap(px(2.0));
+
+            if query.trim().is_empty() {
+                let rt_def = Rc::clone(&self.runtime);
+                let def_font_preview = if is_mono {
+                    AppConfig::DEFAULT_MONO_FONT_FAMILY
+                } else {
+                    AppConfig::DEFAULT_UI_FONT_FAMILY
+                };
+                list_box = list_box.child(
+                    div()
+                        .id(SharedString::from(format!("font-opt-default-{key_prefix}")))
+                        .cursor_pointer()
+                        .w_full()
+                        .flex_shrink_0()
+                        .rounded(px(6.0))
+                        .bg(if is_default {
+                            palette.accent_blue_soft
+                        } else {
+                            gpui_kit::transparent_black()
+                        })
+                        .hover(|s| {
+                            if is_default {
+                                s
+                            } else {
+                                s.bg(palette.bg_hover)
+                            }
+                        })
+                        .px(px(8.0))
+                        .py(px(5.0))
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(8.0))
+                        .on_click(cx.listener(move |this, _, window, cx| {
+                            if !was_blind_drag_consumed() {
+                                rt_def.update_config(|c| {
+                                    if is_mono {
+                                        c.mono_font_family = None;
+                                    } else {
+                                        c.ui_font_family = None;
+                                    }
+                                });
+                                this.active_font_picker = None;
+                                this.focus_self(window, cx);
+                                cx.notify();
+                            }
+                        }))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .font_family(SharedString::from(def_font_preview))
+                                .text_size(typo.text(10.5))
+                                .line_height(typo.text(14.5))
+                                .font_weight(if is_default {
+                                    FontWeight::MEDIUM
+                                } else {
+                                    FontWeight::NORMAL
+                                })
+                                .text_color(if is_default {
+                                    palette.accent_blue
+                                } else {
+                                    palette.text_primary
+                                })
+                                .truncate()
+                                .child(spec.default_label.to_owned()),
+                        )
+                        .when(is_default, |el| {
+                            el.child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(typo.text(10.0))
+                                    .text_color(palette.accent_blue)
+                                    .child("✓"),
+                            )
+                        }),
+                );
+            }
+
+            if matches.is_empty() {
+                list_box = list_box.child(
+                    div()
+                        .w_full()
+                        .px(px(8.0))
+                        .py(px(10.0))
+                        .text_size(typo.text(10.0))
+                        .line_height(typo.text(14.0))
+                        .text_color(palette.text_muted)
+                        .child(t!("settings.appearance.font_no_match").to_string()),
+                );
+            } else {
+                for (idx, font_name) in matches.into_iter().enumerate() {
+                    let selected = spec
+                        .active_custom
+                        .is_some_and(|cur| cur.eq_ignore_ascii_case(font_name));
+                    let rt_pick = Rc::clone(&self.runtime);
+                    let owned = font_name.to_owned();
+                    list_box = list_box.child(
+                        div()
+                            .id(SharedString::from(format!("font-opt-{key_prefix}-{idx}")))
+                            .cursor_pointer()
+                            .w_full()
+                            .flex_shrink_0()
+                            .rounded(px(6.0))
+                            .bg(if selected {
+                                palette.accent_blue_soft
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .hover(|s| if selected { s } else { s.bg(palette.bg_hover) })
+                            .px(px(8.0))
+                            .py(px(5.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .on_click(cx.listener(move |this, _, window, cx| {
+                                if !was_blind_drag_consumed() {
+                                    let chosen = owned.clone();
+                                    rt_pick.update_config(|c| {
+                                        if is_mono {
+                                            c.mono_font_family = Some(chosen);
+                                        } else {
+                                            c.ui_font_family = Some(chosen);
+                                        }
+                                    });
+                                    this.active_font_picker = None;
+                                    this.focus_self(window, cx);
+                                    cx.notify();
+                                }
+                            }))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family(SharedString::from(font_name.to_owned()))
+                                    .text_size(typo.text(10.5))
+                                    .line_height(typo.text(14.5))
+                                    .font_weight(if selected {
+                                        FontWeight::MEDIUM
+                                    } else {
+                                        FontWeight::NORMAL
+                                    })
+                                    .text_color(if selected {
+                                        palette.accent_blue
+                                    } else {
+                                        palette.text_primary
+                                    })
+                                    .truncate()
+                                    .child(font_name.to_owned()),
+                            )
+                            .when(selected, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(typo.text(10.0))
+                                        .text_color(palette.accent_blue)
+                                        .child("✓"),
+                                )
+                            }),
+                    );
+                }
+            }
+
+            container = container.child(
+                div()
+                    .w_full()
+                    .rounded(px(8.0))
+                    .bg(palette.bg_surface)
+                    .p(px(7.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(typo.control_h(26.0))
+                            .rounded(px(6.0))
+                            .bg(palette.bg_input)
+                            .px(px(8.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(app_icon(AppIcon::Search, 11.0, palette.text_muted))
+                            .child(
+                                div().flex_1().min_w_0().child(input_shield(
+                                    SharedString::from(format!("font-search-shield-{key_prefix}")),
+                                    Input::new(&self.font_search_input)
+                                        .appearance(false)
+                                        .bordered(false)
+                                        .focus_bordered(false)
+                                        .text_size(typo.text(10.5))
+                                        .into_any_element(),
+                                )),
+                            )
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .text_size(typo.text(9.0))
+                                    .line_height(typo.text(12.0))
+                                    .text_color(palette.text_muted)
+                                    .child(
+                                        t!(
+                                            "settings.appearance.font_count_hint",
+                                            count = total_installed
+                                        )
+                                        .to_string(),
+                                    ),
+                            ),
+                    )
+                    .child(list_box),
+            );
+        }
+
+        container.into_any_element()
+    }
+
     fn render_custom_color_row(
         &self,
         spec: CustomColorRowSpec<'_>,
         palette: &ThemePalette,
+        typo: &Typography,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let is_surface = spec.is_surface;
@@ -1971,16 +2886,16 @@ impl SettingsView {
                             .gap(px(1.5))
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .line_height(px(14.5))
+                                    .text_size(typo.text(11.0))
+                                    .line_height(typo.text(14.5))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.text_primary)
                                     .child(spec.title.to_owned()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(9.5))
-                                    .line_height(px(13.0))
+                                    .text_size(typo.text(9.5))
+                                    .line_height(typo.text(13.0))
                                     .text_color(palette.text_muted)
                                     .truncate()
                                     .child(spec.subtitle.to_owned()),
@@ -1995,7 +2910,7 @@ impl SettingsView {
                             .child(
                                 div()
                                     .w(px(92.0))
-                                    .h(px(24.0))
+                                    .h(typo.control_h(24.0))
                                     .rounded(px(6.0))
                                     .bg(palette.bg_input)
                                     .px(px(6.0))
@@ -2013,9 +2928,9 @@ impl SettingsView {
                                         div()
                                             .flex_1()
                                             .min_w_0()
-                                            .font_family(mono_font_family())
-                                            .text_size(px(10.0))
-                                            .line_height(px(13.0))
+                                            .font_family(typo.mono_font.clone())
+                                            .text_size(typo.text(10.0))
+                                            .line_height(typo.text(13.0))
                                             .child(input_shield(
                                                 SharedString::from(format!(
                                                     "custom-hex-shield-{}",
@@ -2025,7 +2940,7 @@ impl SettingsView {
                                                     .appearance(false)
                                                     .bordered(false)
                                                     .focus_bordered(false)
-                                                    .text_size(px(10.0))
+                                                    .text_size(typo.text(10.0))
                                                     .into_any_element(),
                                             )),
                                     ),
@@ -2042,8 +2957,8 @@ impl SettingsView {
                                     .rounded(px(6.0))
                                     .bg(palette.accent_blue_soft)
                                     .hover(|s| s.bg(palette.bg_hover))
-                                    .text_size(px(10.0))
-                                    .line_height(px(13.0))
+                                    .text_size(typo.text(10.0))
+                                    .line_height(typo.text(13.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.accent_blue)
                                     .on_click(cx.listener(move |this, _, win, cx| {
@@ -2069,8 +2984,8 @@ impl SettingsView {
                                     .rounded(px(6.0))
                                     .bg(palette.bg_elevated)
                                     .hover(|s| s.bg(palette.bg_hover))
-                                    .text_size(px(10.0))
-                                    .line_height(px(13.0))
+                                    .text_size(typo.text(10.0))
+                                    .line_height(typo.text(13.0))
                                     .text_color(palette.text_secondary)
                                     .on_click(cx.listener(move |this, _, win, cx| {
                                         if !was_blind_drag_consumed() {
@@ -2196,6 +3111,7 @@ impl SettingsView {
         &self,
         cfg: &AppConfig,
         palette: &ThemePalette,
+        typo: &Typography,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let rt_pol_1 = Rc::clone(&self.runtime);
@@ -2227,8 +3143,8 @@ impl SettingsView {
                             div()
                                 .id("settings-vault-change-pw-toggle")
                                 .cursor_pointer()
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
+                                .text_size(typo.text(10.0))
+                                .line_height(typo.text(13.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.accent_blue)
                                 .on_click(cx.listener(move |this, _, window, cx| {
@@ -2252,8 +3168,8 @@ impl SettingsView {
                             div()
                                 .id("settings-vault-lock-now")
                                 .cursor_pointer()
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
+                                .text_size(typo.text(10.0))
+                                .line_height(typo.text(13.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text_secondary)
                                 .hover(|s| s.text_color(palette.text_primary))
@@ -2269,6 +3185,7 @@ impl SettingsView {
                         .into_any_element(),
                 ),
                 palette,
+                typo,
             ))
             .child(
                 div()
@@ -2281,6 +3198,7 @@ impl SettingsView {
                         "免密 · 托管密钥环",
                         cfg.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt,
                         palette,
+                        typo,
                         cx.listener(move |_, _, _, cx| {
                             if rt_pol_1
                                 .vault
@@ -2300,6 +3218,7 @@ impl SettingsView {
                         "按需主密码解锁",
                         cfg.vault_unlock_policy == VaultUnlockPolicy::PromptWithTimeout,
                         palette,
+                        typo,
                         cx.listener(move |_, _, _, cx| {
                             let _ = rt_pol_2.vault.clear_trusted_cache();
                             rt_pol_2.update_config(|c| {
@@ -2314,6 +3233,7 @@ impl SettingsView {
                         "每次开机仅输一次",
                         cfg.vault_unlock_policy == VaultUnlockPolicy::OncePerSession,
                         palette,
+                        typo,
                         cx.listener(move |_, _, _, cx| {
                             let _ = rt_pol_3.vault.clear_trusted_cache();
                             rt_pol_3.update_config(|c| {
@@ -2341,7 +3261,7 @@ impl SettingsView {
                             )
                         })
                         .collect();
-                    el.child(clean_segment_bar(palette.bg_code, items, palette))
+                    el.child(clean_segment_bar(palette.bg_code, items, palette, typo))
                 },
             )
             .when(self.vault_pass_changing, |el| {
@@ -2351,7 +3271,7 @@ impl SettingsView {
                             g.child(
                                 div()
                                     .w_full()
-                                    .h(px(28.0))
+                                    .h(typo.control_h(28.0))
                                     .rounded(px(6.0))
                                     .bg(palette.bg_surface)
                                     .px(px(9.0))
@@ -2363,7 +3283,7 @@ impl SettingsView {
                                             .appearance(false)
                                             .bordered(false)
                                             .focus_bordered(false)
-                                            .text_size(px(11.0))
+                                            .text_size(typo.text(11.0))
                                             .into_any_element(),
                                     )),
                             )
@@ -2378,7 +3298,7 @@ impl SettingsView {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .h(px(28.0))
+                                        .h(typo.control_h(28.0))
                                         .rounded(px(6.0))
                                         .bg(palette.bg_surface)
                                         .px(px(9.0))
@@ -2390,7 +3310,7 @@ impl SettingsView {
                                                 .appearance(false)
                                                 .bordered(false)
                                                 .focus_bordered(false)
-                                                .text_size(px(11.0))
+                                                .text_size(typo.text(11.0))
                                                 .into_any_element(),
                                         )),
                                 )
@@ -2399,13 +3319,13 @@ impl SettingsView {
                                         .id("vault-save-pass-btn")
                                         .cursor_pointer()
                                         .flex_shrink_0()
-                                        .h(px(28.0))
+                                        .h(typo.control_h(28.0))
                                         .px(px(11.0))
                                         .rounded(px(6.0))
                                         .bg(palette.accent_blue)
                                         .flex()
                                         .items_center()
-                                        .text_size(px(10.5))
+                                        .text_size(typo.text(10.5))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(palette.accent_on_primary)
                                         .on_click(cx.listener(|this, _, win, cx| {
@@ -2421,8 +3341,8 @@ impl SettingsView {
             .when_some(self.vault_pass_status.clone(), |el, (msg, ok)| {
                 el.child(
                     div()
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
+                        .text_size(typo.text(10.0))
+                        .line_height(typo.text(13.0))
                         .text_color(if ok {
                             palette.accent_green
                         } else {
@@ -2439,6 +3359,7 @@ impl SettingsView {
                         &t!("settings.vault_privacy.ignore_confidential_sub"),
                         cfg.ignore_confidential_clipboard,
                         palette,
+                        typo,
                         cx.listener(move |_, _, _, cx| {
                             rt_conf.update_config(|c| {
                                 c.ignore_confidential_clipboard = !c.ignore_confidential_clipboard
@@ -2452,6 +3373,7 @@ impl SettingsView {
                         &t!("settings.vault_privacy.restore_clipboard_sub"),
                         cfg.restore_clipboard_after_autofill,
                         palette,
+                        typo,
                         cx.listener(move |_, _, _, cx| {
                             rt_rest.update_config(|c| {
                                 c.restore_clipboard_after_autofill =
@@ -2467,8 +3389,8 @@ impl SettingsView {
                     div()
                         .id("bl-toggle-add-btn")
                         .cursor_pointer()
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
+                        .text_size(typo.text(10.0))
+                        .line_height(typo.text(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.accent_blue)
                         .on_click(cx.listener(|this, _, window, cx| {
@@ -2486,6 +3408,7 @@ impl SettingsView {
                         .into_any_element(),
                 ),
                 palette,
+                typo,
             ))
             .child(
                 soft_group(10.0, 12.0, 8.0, palette)
@@ -2519,7 +3442,7 @@ impl SettingsView {
                                             div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .h(px(24.0))
+                                                .h(typo.control_h(24.0))
                                                 .rounded(px(6.0))
                                                 .bg(palette.bg_window)
                                                 .px(px(8.0))
@@ -2531,7 +3454,7 @@ impl SettingsView {
                                                         .appearance(false)
                                                         .bordered(false)
                                                         .focus_bordered(false)
-                                                        .text_size(px(10.0))
+                                                        .text_size(typo.text(10.0))
                                                         .into_any_element(),
                                                 )),
                                         )
@@ -2540,14 +3463,14 @@ impl SettingsView {
                                                 .id("bl-browse-app-btn")
                                                 .cursor_pointer()
                                                 .flex_shrink_0()
-                                                .h(px(24.0))
+                                                .h(typo.control_h(24.0))
                                                 .px(px(8.0))
                                                 .rounded(px(6.0))
                                                 .bg(palette.bg_window)
                                                 .hover(|s| s.bg(palette.bg_hover))
                                                 .flex()
                                                 .items_center()
-                                                .text_size(px(10.0))
+                                                .text_size(typo.text(10.0))
                                                 .font_weight(FontWeight::MEDIUM)
                                                 .text_color(palette.accent_blue)
                                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -2578,7 +3501,7 @@ impl SettingsView {
                                                         .rounded(px(6.0))
                                                         .bg(palette.bg_window)
                                                         .hover(|s| s.bg(palette.bg_selected))
-                                                        .text_size(px(10.0))
+                                                        .text_size(typo.text(10.0))
                                                         .text_color(palette.text_primary)
                                                         .on_click(cx.listener(
                                                             move |this, _, _, cx| {
@@ -2624,8 +3547,8 @@ impl SettingsView {
                                     .rounded(px(6.0))
                                     .bg(palette.bg_surface)
                                     .hover(|s| s.bg(palette.bg_hover))
-                                    .text_size(px(10.5))
-                                    .line_height(px(13.0))
+                                    .text_size(typo.text(10.5))
+                                    .line_height(typo.text(13.0))
                                     .text_color(palette.text_primary)
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         if !was_blind_drag_consumed() {
@@ -2648,6 +3571,7 @@ impl SettingsView {
         &self,
         cfg: &AppConfig,
         palette: &ThemePalette,
+        typo: &Typography,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let count = self.cached_total_count;
@@ -2678,8 +3602,8 @@ impl SettingsView {
                 &t!("settings.storage.total_usage"),
                 Some(
                     div()
-                        .text_size(px(10.5))
-                        .line_height(px(14.0))
+                        .text_size(typo.text(10.5))
+                        .line_height(typo.text(14.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.accent_blue)
                         .child(format!(
@@ -2690,6 +3614,7 @@ impl SettingsView {
                         .into_any_element(),
                 ),
                 palette,
+                typo,
             ))
             .child(
                 soft_group(12.0, 14.0, 9.0, palette)
@@ -2748,6 +3673,7 @@ impl SettingsView {
                                     size = format_bytes(usage.db_bytes)
                                 ),
                                 palette,
+                                typo,
                             ))
                             .child(storage_legend_dot(
                                 palette.accent_purple,
@@ -2756,6 +3682,7 @@ impl SettingsView {
                                     size = format_bytes(usage.blobs_bytes)
                                 ),
                                 palette,
+                                typo,
                             ))
                             .child(storage_legend_dot(
                                 palette.accent_green,
@@ -2764,6 +3691,7 @@ impl SettingsView {
                                     size = format_bytes(usage.thumbs_bytes)
                                 ),
                                 palette,
+                                typo,
                             )),
                     ),
             )
@@ -2773,8 +3701,8 @@ impl SettingsView {
                     div()
                         .id("settings-prune-now")
                         .cursor_pointer()
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
+                        .text_size(typo.text(10.0))
+                        .line_height(typo.text(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.text_secondary)
                         .hover(|s| s.text_color(palette.text_primary))
@@ -2795,6 +3723,7 @@ impl SettingsView {
                         .into_any_element(),
                 ),
                 palette,
+                typo,
             ))
             .child(
                 div()
@@ -2815,6 +3744,7 @@ impl SettingsView {
                         },
                         cfg.retention.max_days == 0,
                         palette,
+                        typo,
                         cx.listener(move |_, _, _, cx| {
                             rt_days.update_config(|c| {
                                 c.retention.max_days =
@@ -2837,6 +3767,7 @@ impl SettingsView {
                         },
                         cfg.retention.max_items == 0,
                         palette,
+                        typo,
                         cx.listener(move |_, _, _, cx| {
                             rt_items.update_config(|c| {
                                 c.retention.max_items =
@@ -2851,6 +3782,7 @@ impl SettingsView {
                         &t!("settings.storage.max_size_val", mb = current_mb),
                         false,
                         palette,
+                        typo,
                         cx.listener(move |_, _, _, cx| {
                             rt_mb.update_config(|c| {
                                 let mb = next_cycle(
@@ -2878,8 +3810,8 @@ impl SettingsView {
                             .gap(px(8.0))
                             .child(
                                 div()
-                                    .text_size(px(10.5))
-                                    .line_height(px(14.0))
+                                    .text_size(typo.text(10.5))
+                                    .line_height(typo.text(14.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.text_secondary)
                                     .child(t!("settings.storage.data_dir_title").to_string()),
@@ -2898,8 +3830,8 @@ impl SettingsView {
                                             .rounded(px(6.0))
                                             .bg(palette.bg_elevated)
                                             .hover(|s| s.bg(palette.bg_hover))
-                                            .text_size(px(10.0))
-                                            .line_height(px(13.0))
+                                            .text_size(typo.text(10.0))
+                                            .line_height(typo.text(13.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(palette.text_secondary)
                                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -2931,8 +3863,8 @@ impl SettingsView {
                                             .py(px(3.0))
                                             .rounded(px(6.0))
                                             .bg(palette.accent_blue_soft)
-                                            .text_size(px(10.0))
-                                            .line_height(px(13.0))
+                                            .text_size(typo.text(10.0))
+                                            .line_height(typo.text(13.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(palette.accent_blue)
                                             .on_click(move |_, _, _| {
@@ -2951,9 +3883,9 @@ impl SettingsView {
                             .py(px(5.0))
                             .rounded(px(6.0))
                             .bg(palette.bg_code)
-                            .font_family(mono_font_family())
-                            .text_size(px(10.0))
-                            .line_height(px(14.0))
+                            .font_family(typo.mono_font.clone())
+                            .text_size(typo.text(10.0))
+                            .line_height(typo.text(14.0))
                             .text_color(palette.text_muted)
                             .truncate()
                             .child(data_dir_str),
@@ -2965,8 +3897,8 @@ impl SettingsView {
                     div()
                         .id("cbx-pass-toggle")
                         .cursor_pointer()
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
+                        .text_size(typo.text(10.0))
+                        .line_height(typo.text(13.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(if self.cbx_pass_expanded {
                             palette.accent_blue
@@ -2987,12 +3919,13 @@ impl SettingsView {
                         .into_any_element(),
                 ),
                 palette,
+                typo,
             ))
             .when(self.cbx_pass_expanded, |el| {
                 el.child(
                     div()
                         .w_full()
-                        .h(px(28.0))
+                        .h(typo.control_h(28.0))
                         .rounded(px(8.0))
                         .bg(palette.bg_window)
                         .px(px(10.0))
@@ -3004,7 +3937,7 @@ impl SettingsView {
                                 .appearance(false)
                                 .bordered(false)
                                 .focus_bordered(false)
-                                .text_size(px(10.5))
+                                .text_size(typo.text(10.5))
                                 .into_any_element(),
                         )),
                 )
@@ -3020,14 +3953,14 @@ impl SettingsView {
                             .id("settings-cbx-export")
                             .cursor_pointer()
                             .flex_1()
-                            .h(px(32.0))
+                            .h(typo.control_h(32.0))
                             .rounded(px(8.0))
                             .bg(palette.accent_blue)
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(11.0))
-                            .line_height(px(15.0))
+                            .text_size(typo.text(11.0))
+                            .line_height(typo.text(15.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.accent_on_primary)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -3042,15 +3975,15 @@ impl SettingsView {
                             .id("settings-cbx-import")
                             .cursor_pointer()
                             .flex_1()
-                            .h(px(32.0))
+                            .h(typo.control_h(32.0))
                             .rounded(px(8.0))
                             .bg(palette.bg_elevated)
                             .hover(|s| s.bg(palette.bg_hover))
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(11.0))
-                            .line_height(px(15.0))
+                            .text_size(typo.text(11.0))
+                            .line_height(typo.text(15.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.text_primary)
                             .on_click(cx.listener(|this, _, _, cx| {
@@ -3073,16 +4006,16 @@ impl SettingsView {
                             .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_size(px(11.5))
-                                    .line_height(px(15.0))
+                                    .text_size(typo.text(11.5))
+                                    .line_height(typo.text(15.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.text_primary)
                                     .child(t!("settings.storage.ditto_title").to_string()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.0))
-                                    .line_height(px(14.0))
+                                    .text_size(typo.text(10.0))
+                                    .line_height(typo.text(14.0))
                                     .text_color(palette.text_muted)
                                     .child(t!("settings.storage.ditto_sub").to_string()),
                             ),
@@ -3095,8 +4028,8 @@ impl SettingsView {
                                 .py(px(4.0))
                                 .rounded(px(6.0))
                                 .bg(palette.accent_green_soft)
-                                .text_size(px(9.5))
-                                .line_height(px(13.0))
+                                .text_size(typo.text(9.5))
+                                .line_height(typo.text(13.0))
                                 .text_color(palette.accent_green)
                                 .truncate()
                                 .child(
@@ -3120,7 +4053,7 @@ impl SettingsView {
                                         .id("settings-ditto-quick-import")
                                         .when(!is_importing, |el| el.cursor_pointer())
                                         .flex_1()
-                                        .h(px(30.0))
+                                        .h(typo.control_h(30.0))
                                         .rounded(px(7.0))
                                         .bg(if is_importing {
                                             palette.bg_selected
@@ -3130,8 +4063,8 @@ impl SettingsView {
                                         .flex()
                                         .items_center()
                                         .justify_center()
-                                        .text_size(px(10.5))
-                                        .line_height(px(14.0))
+                                        .text_size(typo.text(10.5))
+                                        .line_height(typo.text(14.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(if is_importing {
                                             palette.accent_blue
@@ -3154,7 +4087,7 @@ impl SettingsView {
                                     .id("settings-ditto-choose-import")
                                     .when(!is_importing, |el| el.cursor_pointer())
                                     .flex_1()
-                                    .h(px(30.0))
+                                    .h(typo.control_h(30.0))
                                     .rounded(px(7.0))
                                     .bg(palette.bg_elevated)
                                     .hover(|s| {
@@ -3167,8 +4100,8 @@ impl SettingsView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(10.5))
-                                    .line_height(px(14.0))
+                                    .text_size(typo.text(10.5))
+                                    .line_height(typo.text(14.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.text_primary)
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -3183,8 +4116,8 @@ impl SettingsView {
             .when_some(self.storage_status.clone(), |el, (msg, is_err)| {
                 el.child(
                     div()
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
+                        .text_size(typo.text(10.0))
+                        .line_height(typo.text(13.0))
                         .text_color(if is_err {
                             palette.accent_red
                         } else {
@@ -3202,6 +4135,7 @@ impl SettingsView {
         &self,
         cfg: &AppConfig,
         palette: &ThemePalette,
+        typo: &Typography,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let rt_ocr = Rc::clone(&self.runtime);
@@ -3228,16 +4162,16 @@ impl SettingsView {
                         .gap(px(2.0))
                         .child(
                             div()
-                                .text_size(px(12.0))
-                                .line_height(px(16.0))
+                                .text_size(typo.text(12.0))
+                                .line_height(typo.text(16.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text_primary)
                                 .child(t!("settings.ocr.auto_native").to_string()),
                         )
                         .child(
                             div()
-                                .text_size(px(10.0))
-                                .line_height(px(14.0))
+                                .text_size(typo.text(10.0))
+                                .line_height(typo.text(14.0))
                                 .text_color(palette.text_muted)
                                 .truncate()
                                 .child(t!("settings.ocr.auto_native_sub").to_string()),
@@ -3251,8 +4185,8 @@ impl SettingsView {
                         .flex_shrink_0()
                         .child(
                             div()
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
+                                .text_size(typo.text(10.0))
+                                .line_height(typo.text(13.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.accent_green)
                                 .child(format!("{native_badge_name} · 就绪")),
@@ -3262,7 +4196,7 @@ impl SettingsView {
                                 div()
                                     .id("ocr-use-native-btn")
                                     .cursor_pointer()
-                                    .text_size(px(10.0))
+                                    .text_size(typo.text(10.0))
                                     .text_color(palette.accent_blue)
                                     .on_click(cx.listener(move |_, _, _, cx| {
                                         if !was_blind_drag_consumed() {
@@ -3337,16 +4271,16 @@ impl SettingsView {
                             .gap(px(2.0))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
-                                    .line_height(px(16.0))
+                                    .text_size(typo.text(12.0))
+                                    .line_height(typo.text(16.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.text_primary)
                                     .child(t!("settings.ocr.rapid_title").to_string()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.0))
-                                    .line_height(px(14.0))
+                                    .text_size(typo.text(10.0))
+                                    .line_height(typo.text(14.0))
                                     .text_color(palette.text_muted)
                                     .truncate()
                                     .child(format!(
@@ -3365,8 +4299,8 @@ impl SettingsView {
                             .py(px(5.0))
                             .rounded(px(7.0))
                             .bg(btn_bg)
-                            .text_size(px(11.0))
-                            .line_height(px(14.0))
+                            .text_size(typo.text(11.0))
+                            .line_height(typo.text(14.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(btn_fg)
                             .on_click(cx.listener(move |this, _, _, cx| {
@@ -3409,8 +4343,8 @@ impl SettingsView {
             } else if let OcrDownloadStatus::Error(err_msg) = &dl_status {
                 engine_group = engine_group.child(
                     div()
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
+                        .text_size(typo.text(10.0))
+                        .line_height(typo.text(13.0))
                         .text_color(palette.accent_red)
                         .truncate()
                         .child(err_msg.clone()),
@@ -3418,8 +4352,8 @@ impl SettingsView {
             } else if let Some(msg) = &self.ocr_status {
                 engine_group = engine_group.child(
                     div()
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
+                        .text_size(typo.text(10.0))
+                        .line_height(typo.text(13.0))
                         .text_color(palette.text_muted)
                         .truncate()
                         .child(msg.clone()),
@@ -3448,8 +4382,8 @@ impl SettingsView {
                                 .gap(px(2.0))
                                 .child(
                                     div()
-                                        .text_size(px(12.0))
-                                        .line_height(px(16.0))
+                                        .text_size(typo.text(12.0))
+                                        .line_height(typo.text(16.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(palette.text_primary)
                                         .truncate()
@@ -3460,8 +4394,8 @@ impl SettingsView {
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.0))
-                                        .line_height(px(13.0))
+                                        .text_size(typo.text(10.0))
+                                        .line_height(typo.text(13.0))
                                         .text_color(palette.text_muted)
                                         .truncate()
                                         .child(if p.manifest.description.is_empty() {
@@ -3489,7 +4423,7 @@ impl SettingsView {
                                         } else {
                                             palette.bg_selected
                                         })
-                                        .text_size(px(10.0))
+                                        .text_size(typo.text(10.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(if active {
                                             palette.accent_green
@@ -3514,7 +4448,7 @@ impl SettingsView {
                                     div()
                                         .id(SharedString::from(format!("ocr-del-{idx}")))
                                         .cursor_pointer()
-                                        .text_size(px(10.0))
+                                        .text_size(typo.text(10.0))
                                         .text_color(palette.accent_red)
                                         .on_click(cx.listener(move |this, _, _, cx| {
                                             if !was_blind_drag_consumed() {
@@ -3539,9 +4473,9 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap(px(12.0))
-            .child(section_header("识别引擎", None, palette))
+            .child(section_header("识别引擎", None, palette, typo))
             .child(engine_group)
-            .child(section_header("本地离线包", None, palette))
+            .child(section_header("本地离线包", None, palette, typo))
             .child(
                 soft_group(12.0, 14.0, 10.0, palette).child(
                     div()
@@ -3559,16 +4493,16 @@ impl SettingsView {
                                 .gap(px(2.0))
                                 .child(
                                     div()
-                                        .text_size(px(12.0))
-                                        .line_height(px(16.0))
+                                        .text_size(typo.text(12.0))
+                                        .line_height(typo.text(16.0))
                                         .font_weight(FontWeight::MEDIUM)
                                         .text_color(palette.text_primary)
                                         .child(t!("settings.ocr.import_card_title").to_string()),
                                 )
                                 .child(
                                     div()
-                                        .text_size(px(10.0))
-                                        .line_height(px(14.0))
+                                        .text_size(typo.text(10.0))
+                                        .line_height(typo.text(14.0))
                                         .text_color(palette.text_muted)
                                         .truncate()
                                         .child(t!("settings.ocr.import_card_sub").to_string()),
@@ -3584,8 +4518,8 @@ impl SettingsView {
                                 .rounded(px(7.0))
                                 .bg(palette.bg_elevated)
                                 .hover(|s| s.bg(palette.bg_hover))
-                                .text_size(px(11.0))
-                                .line_height(px(14.0))
+                                .text_size(typo.text(11.0))
+                                .line_height(typo.text(14.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text_primary)
                                 .on_click(cx.listener(|this, _, _, cx| {
@@ -3611,8 +4545,8 @@ impl SettingsView {
                     )
                     .child(
                         div()
-                            .text_size(px(10.0))
-                            .line_height(px(14.0))
+                            .text_size(typo.text(10.0))
+                            .line_height(typo.text(14.0))
                             .text_color(palette.text_muted)
                             .child("全程纯离线本地识别，零云端上传"),
                     ),
@@ -3625,6 +4559,7 @@ impl SettingsView {
         &self,
         cfg: &AppConfig,
         palette: &ThemePalette,
+        typo: &Typography,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let rt_upd = Rc::clone(&self.runtime);
@@ -3743,8 +4678,8 @@ impl SettingsView {
                                     div()
                                         .flex_1()
                                         .min_w_0()
-                                        .text_size(px(10.5))
-                                        .line_height(px(14.0))
+                                        .text_size(typo.text(10.5))
+                                        .line_height(typo.text(14.0))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(dot_fg)
                                         .child(banner_text),
@@ -3754,9 +4689,9 @@ impl SettingsView {
                             el.child(
                                 div()
                                     .flex_shrink_0()
-                                    .font_family(mono_font_family())
-                                    .text_size(px(9.5))
-                                    .line_height(px(13.0))
+                                    .font_family(typo.mono_font.clone())
+                                    .text_size(typo.text(9.5))
+                                    .line_height(typo.text(13.0))
                                     .text_color(palette.text_muted)
                                     .child(published_date),
                             )
@@ -3778,8 +4713,8 @@ impl SettingsView {
                         .gap(px(6.0))
                         .child(
                             div()
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
+                                .text_size(typo.text(10.0))
+                                .line_height(typo.text(13.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(palette.text_secondary)
                                 .child(t!("settings.about.whats_new").to_string()),
@@ -3787,8 +4722,8 @@ impl SettingsView {
                         .children(if note_items.is_empty() {
                             vec![
                                 div()
-                                    .text_size(px(10.0))
-                                    .line_height(px(15.0))
+                                    .text_size(typo.text(10.0))
+                                    .line_height(typo.text(15.0))
                                     .text_color(palette.text_secondary)
                                     .child(t!("settings.about.no_notes_fallback").to_string())
                                     .into_any_element(),
@@ -3827,16 +4762,16 @@ impl SettingsView {
                                                 .gap(px(1.0))
                                                 .child(
                                                     div()
-                                                        .text_size(px(10.0))
-                                                        .line_height(px(14.0))
+                                                        .text_size(typo.text(10.0))
+                                                        .line_height(typo.text(14.0))
                                                         .font_weight(FontWeight::MEDIUM)
                                                         .text_color(palette.text_primary)
                                                         .child(head),
                                                 )
                                                 .child(
                                                     div()
-                                                        .text_size(px(10.0))
-                                                        .line_height(px(14.5))
+                                                        .text_size(typo.text(10.0))
+                                                        .line_height(typo.text(14.5))
                                                         .text_color(palette.text_secondary)
                                                         .child(body),
                                                 )
@@ -3844,8 +4779,8 @@ impl SettingsView {
                                             _ => div()
                                                 .flex_1()
                                                 .min_w_0()
-                                                .text_size(px(10.0))
-                                                .line_height(px(15.0))
+                                                .text_size(typo.text(10.0))
+                                                .line_height(typo.text(15.0))
                                                 .text_color(palette.text_secondary)
                                                 .child(line)
                                                 .into_any_element(),
@@ -3871,8 +4806,8 @@ impl SettingsView {
                                 .flex()
                                 .items_center()
                                 .gap(px(4.0))
-                                .text_size(px(10.0))
-                                .line_height(px(14.0))
+                                .text_size(typo.text(10.0))
+                                .line_height(typo.text(14.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text_muted)
                                 .hover(|s| s.text_color(palette.text_primary))
@@ -3900,8 +4835,8 @@ impl SettingsView {
                                             .rounded(px(6.0))
                                             .bg(palette.bg_elevated)
                                             .hover(|s| s.bg(palette.bg_hover))
-                                            .text_size(px(10.5))
-                                            .line_height(px(14.0))
+                                            .text_size(typo.text(10.5))
+                                            .line_height(typo.text(14.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(palette.text_secondary)
                                             .on_click(cx.listener(move |_, _, win, cx| {
@@ -3936,8 +4871,8 @@ impl SettingsView {
                                         } else {
                                             palette.accent_green
                                         })
-                                        .text_size(px(10.5))
-                                        .line_height(px(14.0))
+                                        .text_size(typo.text(10.5))
+                                        .line_height(typo.text(14.0))
                                         .font_weight(FontWeight::BOLD)
                                         .text_color(if is_downloading {
                                             palette.accent_blue
@@ -3997,8 +4932,8 @@ impl SettingsView {
                             div()
                                 .flex_1()
                                 .min_w_0()
-                                .text_size(px(11.0))
-                                .line_height(px(15.0))
+                                .text_size(typo.text(11.0))
+                                .line_height(typo.text(15.0))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(dot_fg)
                                 .child(banner_text),
@@ -4030,7 +4965,7 @@ impl SettingsView {
                             .gap(px(11.0))
                             .min_w_0()
                             .flex_1()
-                            .child(brand_app_icon(36.0))
+                            .child(brand_app_icon(typo.ui_f32(36.0)))
                             .child(
                                 div()
                                     .flex()
@@ -4044,17 +4979,17 @@ impl SettingsView {
                                             .gap(px(6.0))
                                             .child(
                                                 div()
-                                                    .text_size(px(14.0))
-                                                    .line_height(px(18.0))
-                                                    .font_weight(ui_weight_bold())
+                                                    .text_size(typo.text(14.0))
+                                                    .line_height(typo.text(18.0))
+                                                    .font_weight(typo.weight_bold())
                                                     .text_color(palette.text_primary)
                                                     .child("ClipboardX"),
                                             )
                                             .child(
                                                 div()
-                                                    .font_family(mono_font_family())
-                                                    .text_size(px(10.5))
-                                                    .line_height(px(14.0))
+                                                    .font_family(typo.mono_font.clone())
+                                                    .text_size(typo.text(10.5))
+                                                    .line_height(typo.text(14.0))
                                                     .font_weight(FontWeight::MEDIUM)
                                                     .text_color(if has_actionable_update {
                                                         palette.text_muted
@@ -4071,8 +5006,8 @@ impl SettingsView {
                                                 |row, info| {
                                                     row.child(
                                                         div()
-                                                            .text_size(px(10.0))
-                                                            .line_height(px(14.0))
+                                                            .text_size(typo.text(10.0))
+                                                            .line_height(typo.text(14.0))
                                                             .font_weight(FontWeight::BOLD)
                                                             .text_color(palette.accent_green)
                                                             .child("→"),
@@ -4083,9 +5018,9 @@ impl SettingsView {
                                                             .py(px(1.0))
                                                             .rounded(px(5.0))
                                                             .bg(palette.accent_green_soft)
-                                                            .font_family(mono_font_family())
-                                                            .text_size(px(10.0))
-                                                            .line_height(px(13.0))
+                                                            .font_family(typo.mono_font.clone())
+                                                            .text_size(typo.text(10.0))
+                                                            .line_height(typo.text(13.0))
                                                             .font_weight(FontWeight::BOLD)
                                                             .text_color(palette.accent_green)
                                                             .child(format!("v{}", info.version)),
@@ -4095,8 +5030,8 @@ impl SettingsView {
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.5))
-                                            .line_height(px(14.0))
+                                            .text_size(typo.text(10.5))
+                                            .line_height(typo.text(14.0))
                                             .text_color(palette.text_muted)
                                             .truncate()
                                             .child(t!("settings.about.tagline").to_string()),
@@ -4125,8 +5060,8 @@ impl SettingsView {
                                     s
                                 }
                             })
-                            .text_size(px(11.0))
-                            .line_height(px(14.0))
+                            .text_size(typo.text(11.0))
+                            .line_height(typo.text(14.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(if is_checking {
                                 palette.accent_blue
@@ -4171,16 +5106,16 @@ impl SettingsView {
                                     .gap(px(2.0))
                                     .child(
                                         div()
-                                            .text_size(px(12.0))
-                                            .line_height(px(16.0))
+                                            .text_size(typo.text(12.0))
+                                            .line_height(typo.text(16.0))
                                             .font_weight(FontWeight::MEDIUM)
                                             .text_color(palette.text_primary)
                                             .child(t!("settings.about.channel").to_string()),
                                     )
                                     .child(
                                         div()
-                                            .text_size(px(10.0))
-                                            .line_height(px(14.0))
+                                            .text_size(typo.text(10.0))
+                                            .line_height(typo.text(14.0))
                                             .text_color(palette.text_muted)
                                             .truncate()
                                             .child(t!("settings.about.channel_sub").to_string()),
@@ -4201,6 +5136,7 @@ impl SettingsView {
                                         "Stable",
                                         cfg.update_channel == UpdateChannel::Stable,
                                         palette,
+                                        typo,
                                         cx.listener({
                                             let rt = Rc::clone(&rt_chan);
                                             move |_, _, _, cx| {
@@ -4216,6 +5152,7 @@ impl SettingsView {
                                         "Beta",
                                         cfg.update_channel == UpdateChannel::Beta,
                                         palette,
+                                        typo,
                                         cx.listener(move |_, _, _, cx| {
                                             rt_chan.update_config(|c| {
                                                 c.update_channel = UpdateChannel::Beta
@@ -4231,6 +5168,7 @@ impl SettingsView {
                         "关闭后进入 100% 纯断网离线模式",
                         cfg.background_auto_update,
                         palette,
+                        typo,
                         cx.listener(move |_, _, _, cx| {
                             rt_upd.update_config(|c| {
                                 c.background_auto_update = !c.background_auto_update
@@ -4248,14 +5186,15 @@ impl SettingsView {
                 ),
                 Some(
                     div()
-                        .font_family(mono_font_family())
-                        .text_size(px(10.0))
+                        .font_family(typo.mono_font.clone())
+                        .text_size(typo.text(10.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.accent_purple)
                         .child("MIT / Apache-2.0")
                         .into_any_element(),
                 ),
                 palette,
+                typo,
             ))
             .child(
                 div()
@@ -4267,25 +5206,33 @@ impl SettingsView {
                         &t!("settings.about.repo_btn"),
                         REPO_URL,
                         palette,
+                        typo,
                     ))
                     .child(external_link_btn(
                         "oss-issue-btn",
                         &t!("settings.about.issue_btn"),
                         ISSUES_URL,
                         palette,
+                        typo,
                     ))
                     .child(external_link_btn(
                         "oss-notice-btn",
                         &t!("settings.about.notice_btn"),
                         NOTICES_URL,
                         palette,
+                        typo,
                     )),
             )
             .into_any_element()
     }
 }
 
-fn section_header(label: &str, right: Option<AnyElement>, palette: &ThemePalette) -> AnyElement {
+fn section_header(
+    label: &str,
+    right: Option<AnyElement>,
+    palette: &ThemePalette,
+    typo: &Typography,
+) -> AnyElement {
     div()
         .w_full()
         .flex()
@@ -4294,8 +5241,8 @@ fn section_header(label: &str, right: Option<AnyElement>, palette: &ThemePalette
         .gap(px(8.0))
         .child(
             div()
-                .text_size(px(10.0))
-                .line_height(px(13.0))
+                .text_size(typo.text(10.0))
+                .line_height(typo.text(13.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text_muted)
                 .child(label.to_owned()),
@@ -4321,13 +5268,14 @@ fn lang_pill(
     label: &'static str,
     active: bool,
     palette: &ThemePalette,
+    typo: &Typography,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     div()
         .id(id)
         .cursor_pointer()
         .flex_1()
-        .h(px(22.0))
+        .h(typo.control_h(22.0))
         .rounded(px(6.0))
         .bg(if active {
             palette.bg_selected
@@ -4337,8 +5285,8 @@ fn lang_pill(
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(10.5))
-        .line_height(px(14.0))
+        .text_size(typo.text(10.5))
+        .line_height(typo.text(14.0))
         .font_weight(if active {
             FontWeight::MEDIUM
         } else {
@@ -4364,6 +5312,7 @@ fn interactive_hotkey_row(
     combo: &str,
     recording: bool,
     palette: &ThemePalette,
+    typo: &Typography,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let pill_text = if recording {
@@ -4386,8 +5335,8 @@ fn interactive_hotkey_row(
         })
         .child(
             div()
-                .text_size(px(12.0))
-                .line_height(px(16.0))
+                .text_size(typo.text(12.0))
+                .line_height(typo.text(16.0))
                 .text_color(palette.text_primary)
                 .child(label.to_owned()),
         )
@@ -4402,9 +5351,9 @@ fn interactive_hotkey_row(
                     palette.bg_elevated
                 })
                 .hover(|s| if recording { s } else { s.bg(palette.bg_hover) })
-                .font_family(mono_font_family())
-                .text_size(px(10.0))
-                .line_height(px(13.0))
+                .font_family(typo.mono_font.clone())
+                .text_size(typo.text(10.0))
+                .line_height(typo.text(13.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if recording {
                     palette.accent_blue
@@ -4420,6 +5369,7 @@ fn clean_segment_bar(
     track_bg: gpui_kit::Hsla,
     items: Vec<(String, bool, SegmentClickHandler)>,
     palette: &ThemePalette,
+    typo: &Typography,
 ) -> AnyElement {
     div()
         .w_full()
@@ -4450,8 +5400,8 @@ fn clean_segment_bar(
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(11.0))
-                        .line_height(px(14.0))
+                        .text_size(typo.text(11.0))
+                        .line_height(typo.text(14.0))
                         .font_weight(if active {
                             FontWeight::MEDIUM
                         } else {
@@ -4478,6 +5428,7 @@ fn channel_pill(
     label: &'static str,
     active: bool,
     palette: &ThemePalette,
+    typo: &Typography,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     div()
@@ -4495,9 +5446,9 @@ fn channel_pill(
         .flex()
         .items_center()
         .justify_center()
-        .font_family(mono_font_family())
-        .text_size(px(10.0))
-        .line_height(px(13.0))
+        .font_family(typo.mono_font.clone())
+        .text_size(typo.text(10.0))
+        .line_height(typo.text(13.0))
         .font_weight(if active {
             FontWeight::MEDIUM
         } else {
@@ -4560,6 +5511,7 @@ fn clean_toggle_row(
     sublabel: &str,
     enabled: bool,
     palette: &ThemePalette,
+    typo: &Typography,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     div()
@@ -4584,8 +5536,8 @@ fn clean_toggle_row(
                 .gap(px(2.0))
                 .child(
                     div()
-                        .text_size(px(12.0))
-                        .line_height(px(16.0))
+                        .text_size(typo.text(12.0))
+                        .line_height(typo.text(16.0))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.text_primary)
                         .truncate()
@@ -4593,8 +5545,8 @@ fn clean_toggle_row(
                 )
                 .child(
                     div()
-                        .text_size(px(10.0))
-                        .line_height(px(14.0))
+                        .text_size(typo.text(10.0))
+                        .line_height(typo.text(14.0))
                         .text_color(palette.text_muted)
                         .truncate()
                         .child(sublabel.to_owned()),
@@ -4650,6 +5602,7 @@ fn theme_preview_card(
     swatch: ThemeSwatch,
     active: bool,
     palette: &ThemePalette,
+    typo: &Typography,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     div()
@@ -4711,10 +5664,10 @@ fn theme_preview_card(
                 .gap(px(6.0))
                 .child(
                     div()
-                        .text_size(px(11.0))
-                        .line_height(px(15.0))
+                        .text_size(typo.text(11.0))
+                        .line_height(typo.text(15.0))
                         .font_weight(if active {
-                            ui_weight_bold()
+                            typo.weight_bold()
                         } else {
                             FontWeight::MEDIUM
                         })
@@ -4727,8 +5680,8 @@ fn theme_preview_card(
                 )
                 .child(
                     div()
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
+                        .text_size(typo.text(10.0))
+                        .line_height(typo.text(13.0))
                         .text_color(if active {
                             palette.accent_blue
                         } else {
@@ -4746,6 +5699,7 @@ fn policy_option_card(
     subtitle: &str,
     active: bool,
     palette: &ThemePalette,
+    typo: &Typography,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     div()
@@ -4771,10 +5725,10 @@ fn policy_option_card(
         .gap(px(2.0))
         .child(
             div()
-                .text_size(px(11.0))
-                .line_height(px(14.0))
+                .text_size(typo.text(11.0))
+                .line_height(typo.text(14.0))
                 .font_weight(if active {
-                    ui_weight_bold()
+                    typo.weight_bold()
                 } else {
                     FontWeight::MEDIUM
                 })
@@ -4788,8 +5742,8 @@ fn policy_option_card(
         )
         .child(
             div()
-                .text_size(px(9.5))
-                .line_height(px(13.0))
+                .text_size(typo.text(9.5))
+                .line_height(typo.text(13.0))
                 .text_color(palette.text_muted)
                 .truncate()
                 .child(subtitle.to_owned()),
@@ -4797,7 +5751,12 @@ fn policy_option_card(
         .into_any_element()
 }
 
-fn storage_legend_dot(color: gpui_kit::Hsla, label: &str, palette: &ThemePalette) -> AnyElement {
+fn storage_legend_dot(
+    color: gpui_kit::Hsla,
+    label: &str,
+    palette: &ThemePalette,
+    typo: &Typography,
+) -> AnyElement {
     div()
         .flex()
         .items_center()
@@ -4805,8 +5764,8 @@ fn storage_legend_dot(color: gpui_kit::Hsla, label: &str, palette: &ThemePalette
         .child(div().size(px(6.0)).rounded(px(999.0)).bg(color))
         .child(
             div()
-                .text_size(px(10.0))
-                .line_height(px(13.0))
+                .text_size(typo.text(10.0))
+                .line_height(typo.text(13.0))
                 .text_color(palette.text_muted)
                 .child(label.to_owned()),
         )
@@ -4819,6 +5778,7 @@ fn retention_selector_cell(
     value: &str,
     highlight_green: bool,
     palette: &ThemePalette,
+    typo: &Typography,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     div()
@@ -4840,16 +5800,16 @@ fn retention_selector_cell(
         .gap(px(3.0))
         .child(
             div()
-                .text_size(px(10.0))
-                .line_height(px(13.0))
+                .text_size(typo.text(10.0))
+                .line_height(typo.text(13.0))
                 .text_color(palette.text_muted)
                 .child(label.to_owned()),
         )
         .child(
             div()
-                .text_size(px(13.0))
-                .line_height(px(17.0))
-                .font_weight(ui_weight_bold())
+                .text_size(typo.text(13.0))
+                .line_height(typo.text(17.0))
+                .font_weight(typo.weight_bold())
                 .text_color(if highlight_green {
                     palette.accent_green
                 } else {
@@ -4865,6 +5825,7 @@ fn external_link_btn(
     label: &str,
     url: &'static str,
     palette: &ThemePalette,
+    typo: &Typography,
 ) -> AnyElement {
     div()
         .id(id)
@@ -4872,7 +5833,7 @@ fn external_link_btn(
         .flex_1()
         .min_w_0()
         .overflow_hidden()
-        .h(px(28.0))
+        .h(typo.control_h(28.0))
         .rounded(px(8.0))
         .bg(palette.bg_window)
         .hover(|s| s.bg(palette.bg_hover))
@@ -4881,8 +5842,8 @@ fn external_link_btn(
         .items_center()
         .justify_center()
         .gap(px(5.0))
-        .text_size(px(10.5))
-        .line_height(px(14.0))
+        .text_size(typo.text(10.5))
+        .line_height(typo.text(14.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(palette.text_secondary)
         .on_click(move |_, _, _| {

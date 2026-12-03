@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use clipboardx_core::inspector::parse_data_image_uri;
 use clipboardx_model::{
     ClipItem, ClipItemId, ClipKind, ClipSummary, ClipboardPayload, FilterTab, Group, GroupId,
-    LayoutSpec, PlatformBridge, SmartSubtype, VaultEntry, VaultEntryId, VaultUnlockPolicy,
+    PlatformBridge, SmartSubtype, VaultEntry, VaultEntryId, VaultUnlockPolicy,
 };
 use clipboardx_platform::{AutofillAction, open_external_url, reveal_file_in_os};
 use gpui_kit::assets::IconName;
@@ -31,10 +31,7 @@ use crate::icons::{
 };
 use crate::shell::hover_preview_popup::HoverPreviewContent;
 use crate::state::AppRuntime;
-use crate::theme::{
-    ThemePalette, extract_color_swatch_hsla, mono_font_family, sync_component_theme,
-    ui_font_family, ui_weight_bold,
-};
+use crate::theme::{ThemePalette, Typography, extract_color_swatch_hsla, sync_component_theme};
 use crate::vault::{
     RowContextMenuCb, RowHoverCb, RowIndexCb, VaultCallbacks, VaultPaneProps, VaultRowActions,
     VaultUiState, render_vault_list_row, render_vault_right_pane,
@@ -45,11 +42,6 @@ const TAB_HOVER_DWELL_MS: u64 = 55;
 const SLIM_LIST_TOP_LOGICAL_Y: f32 = 70.0;
 const INITIAL_FETCH_LIMIT: usize = 120;
 const MAX_FETCH_LIMIT: usize = 2400;
-
-#[inline]
-fn spx(ui_scale: f32, base: f32) -> f32 {
-    ((base * ui_scale) * 2.0).round() / 2.0
-}
 
 /// Extracts the lower-case main trigger key token from a shortcut string (e.g. `"Alt+V"` -> `"v"`).
 pub(crate) fn extract_hotkey_main_key_lower(spec: &str) -> Option<String> {
@@ -194,8 +186,9 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) -> Self {
         let cfg = runtime.snapshot_config();
+        let typo = Typography::from_config(&cfg);
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
-        sync_component_theme(&palette, Some(window), cx);
+        sync_component_theme(&palette, &cfg, Some(window), cx);
 
         let is_slim = cfg.is_compact_mode;
 
@@ -270,7 +263,7 @@ impl HistoryPanel {
             vault_ui,
             _subscriptions: vec![search_sub, alias_sub, group_sub],
             list_state: ListState::new(0, ListAlignment::Top, px(240.0))
-                .with_uniform_item_height(px(cfg.scaled_list_row_stride())),
+                .with_uniform_item_height(px(typo.list_row_stride)),
             palette,
             is_slim,
             window_pinned: false,
@@ -1504,6 +1497,7 @@ impl Render for HistoryPanel {
     fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let palette = self.palette.clone();
         let cfg = self.runtime.snapshot_config();
+        let typo = Typography::from_config(&cfg);
         let slim_visual = self.is_slim;
         let is_accounts = self.active_tab == FilterTab::Accounts;
 
@@ -1539,7 +1533,7 @@ impl Render for HistoryPanel {
                 }
             }
             self.list_state
-                .reset_with_uniform_height(self.rows.len(), px(cfg.scaled_list_row_stride()));
+                .reset_with_uniform_height(self.rows.len(), px(typo.list_row_stride));
             if self.is_slim {
                 (self.on_request)(PanelRequest::HoverPreview(None));
             }
@@ -1574,7 +1568,7 @@ impl Render for HistoryPanel {
         let runtime_for_list = Rc::clone(&self.runtime);
         let groups_for_list = self.groups.clone();
         let search_query_for_list = self.search_query.clone();
-        let ui_scale = cfg.ui_scale_factor();
+        let list_typo = typo.clone();
         let left_list_width = cfg.scaled_left_list_width();
         let list_palette = palette.clone();
         let list_weak = cx.weak_entity();
@@ -1596,18 +1590,19 @@ impl Render for HistoryPanel {
         let mut right_pane = if show_right || show_slim_locked_vault {
             Some(self.build_right_pane(
                 vault_unlocked,
-                &cfg,
+                cfg.vault_unlock_policy,
                 cached_image,
                 copied_badge.as_deref(),
-                &palette,
+                &typo,
                 cx,
             ))
         } else {
             None
         };
 
-        let context_overlay = self.render_context_menu_overlay(slim_visual, &palette, cx);
-        let group_popover_overlay = self.render_group_popover_overlay(slim_visual, &palette, cx);
+        let context_overlay = self.render_context_menu_overlay(slim_visual, &palette, &typo, cx);
+        let group_popover_overlay =
+            self.render_group_popover_overlay(slim_visual, &palette, &typo, cx);
 
         let footer_hint = if self.active_group.is_some() {
             t!("groups.filter_active_hint").to_string()
@@ -1640,7 +1635,7 @@ impl Render for HistoryPanel {
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
             .relative()
             .size_full()
-            .font_family(ui_font_family())
+            .font_family(typo.ui_font.clone())
             .text_color(palette.text_primary)
             .flex()
             .flex_col()
@@ -1660,7 +1655,7 @@ impl Render for HistoryPanel {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .h(px(spx(ui_scale, 26.0)))
+                            .h(typo.control_h(26.0))
                             .rounded(px(8.0))
                             .bg(palette.bg_input)
                             .px(px(10.0))
@@ -1669,15 +1664,15 @@ impl Render for HistoryPanel {
                             .gap(px(7.0))
                             .child(app_icon(
                                 AppIcon::Search,
-                                spx(ui_scale, if slim_visual { 12.0 } else { 13.0 }),
+                                typo.ui_f32(if slim_visual { 12.0 } else { 13.0 }),
                                 palette.text_muted,
                             ))
                             .child(
                                 div()
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(spx(ui_scale, 11.5)))
-                                    .line_height(px(spx(ui_scale, 15.0)))
+                                    .text_size(typo.text(11.5))
+                                    .line_height(typo.text(15.0))
                                     .child(input_shield(
                                         "history-search-shield",
                                         Input::new(&self.search_input)
@@ -1685,7 +1680,7 @@ impl Render for HistoryPanel {
                                             .bordered(false)
                                             .focus_bordered(false)
                                             .cleanable(true)
-                                            .text_size(px(spx(ui_scale, 11.5)))
+                                            .text_size(typo.text(11.5))
                                             .into_any_element(),
                                     )),
                             ),
@@ -1781,6 +1776,7 @@ impl Render for HistoryPanel {
             .child(
                 div()
                     .w_full()
+                    .min_h(typo.control_h(26.0))
                     .pt(px(2.0))
                     .pb(px(if slim_visual { 6.0 } else { 8.0 }))
                     .px(px(if slim_visual { 10.0 } else { 14.0 }))
@@ -1799,6 +1795,7 @@ impl Render for HistoryPanel {
                                 div()
                                     .id(SharedString::from(format!("tab-{}", tab.i18n_key())))
                                     .cursor_pointer()
+                                    .min_h(typo.control_h(20.0))
                                     .px(px(if slim_visual { 8.0 } else { 9.0 }))
                                     .py(px(3.0))
                                     .rounded(px(7.0))
@@ -1810,8 +1807,8 @@ impl Render for HistoryPanel {
                                     .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
                                     .flex()
                                     .items_center()
-                                    .text_size(px(spx(ui_scale, 11.0)))
-                                    .line_height(px(spx(ui_scale, 14.0)))
+                                    .text_size(typo.text(11.0))
+                                    .line_height(typo.text(14.0))
                                     .font_weight(if active {
                                         FontWeight::MEDIUM
                                     } else {
@@ -1903,8 +1900,8 @@ impl Render for HistoryPanel {
                                                     s.bg(palette.bg_hover)
                                                 }
                                             })
-                                            .text_size(px(10.0))
-                                            .line_height(px(13.0))
+                                            .text_size(typo.text(10.0))
+                                            .line_height(typo.text(13.0))
                                             .font_weight(if group_active {
                                                 FontWeight::MEDIUM
                                             } else {
@@ -1932,8 +1929,8 @@ impl Render for HistoryPanel {
                                 .child(
                                     div()
                                         .id("filter-count-drag")
-                                        .text_size(px(10.0))
-                                        .line_height(px(13.0))
+                                        .text_size(typo.text(10.0))
+                                        .line_height(typo.text(13.0))
                                         .text_color(palette.text_muted)
                                         .child(count_text),
                                 ),
@@ -1983,7 +1980,7 @@ impl Render for HistoryPanel {
                             div()
                                 .id("main-update-banner")
                                 .w_full()
-                                .h(px(28.0))
+                                .h(typo.control_h(28.0))
                                 .pl(px(10.0))
                                 .pr(px(6.0))
                                 .rounded(px(7.0))
@@ -2012,8 +2009,8 @@ impl Render for HistoryPanel {
                                         .child(
                                             div()
                                                 .flex_shrink_0()
-                                                .text_size(px(10.5))
-                                                .line_height(px(14.0))
+                                                .text_size(typo.text(10.5))
+                                                .line_height(typo.text(14.0))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(accent_fg)
                                                 .child(title_str),
@@ -2022,8 +2019,8 @@ impl Render for HistoryPanel {
                                             row.child(
                                                 div()
                                                     .flex_shrink_0()
-                                                    .text_size(px(10.5))
-                                                    .line_height(px(14.0))
+                                                    .text_size(typo.text(10.5))
+                                                    .line_height(typo.text(14.0))
                                                     .text_color(palette.text_muted)
                                                     .child("·"),
                                             )
@@ -2032,8 +2029,8 @@ impl Render for HistoryPanel {
                                                     .flex_1()
                                                     .min_w_0()
                                                     .truncate()
-                                                    .text_size(px(10.5))
-                                                    .line_height(px(14.0))
+                                                    .text_size(typo.text(10.5))
+                                                    .line_height(typo.text(14.0))
                                                     .text_color(palette.text_secondary)
                                                     .child(summary),
                                             )
@@ -2053,8 +2050,8 @@ impl Render for HistoryPanel {
                                                 .py(px(2.0))
                                                 .rounded(px(5.0))
                                                 .bg(accent_fg)
-                                                .text_size(px(9.5))
-                                                .line_height(px(13.0))
+                                                .text_size(typo.text(9.5))
+                                                .line_height(typo.text(13.0))
                                                 .font_weight(FontWeight::BOLD)
                                                 .text_color(palette.accent_on_primary)
                                                 .on_mouse_down(MouseButton::Left, |_, _, cx| {
@@ -2130,7 +2127,7 @@ impl Render for HistoryPanel {
                                     .take()
                                     .unwrap_or_else(|| div().into_any_element())
                             } else if slim_visual && rows_snapshot.is_empty() {
-                                render_slim_empty_state(is_accounts, &palette)
+                                render_slim_empty_state(is_accounts, &palette, &typo)
                             } else {
                                 let total_count_for_list = self.total_count;
                                 let fetch_limit_for_list = self.fetch_limit;
@@ -2250,7 +2247,7 @@ impl Render for HistoryPanel {
                                                     is_active,
                                                     is_pointer_hovered,
                                                     slim_visual,
-                                                    ui_scale,
+                                                    typo: &list_typo,
                                                 },
                                                 &list_palette,
                                                 actions,
@@ -2263,7 +2260,7 @@ impl Render for HistoryPanel {
                                                 v_entry,
                                                 is_active,
                                                 is_pointer_hovered,
-                                                ui_scale,
+                                                &list_typo,
                                                 &list_palette,
                                                 VaultRowActions {
                                                     on_activate,
@@ -2311,8 +2308,8 @@ impl Render for HistoryPanel {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(10.0))
-                            .line_height(px(13.0))
+                            .text_size(typo.text(10.0))
+                            .line_height(typo.text(13.0))
                             .text_color(palette.text_muted)
                             .truncate()
                             .child(footer_hint),
@@ -2334,8 +2331,8 @@ impl Render for HistoryPanel {
                             .child(div().size(px(6.0)).rounded(px(999.0)).bg(status_dot_color))
                             .child(
                                 div()
-                                    .text_size(px(10.0))
-                                    .line_height(px(13.0))
+                                    .text_size(typo.text(10.0))
+                                    .line_height(typo.text(13.0))
                                     .text_color(palette.text_muted)
                                     .child(status_label),
                             ),
@@ -2352,6 +2349,7 @@ impl HistoryPanel {
         &self,
         slim_visual: bool,
         palette: &ThemePalette,
+        typo: &Typography,
         cx: &mut Context<'_, Self>,
     ) -> Option<AnyElement> {
         if !self.group_popover_open || slim_visual || self.active_tab == FilterTab::Accounts {
@@ -2405,8 +2403,8 @@ impl HistoryPanel {
                     }))
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .line_height(px(14.0))
+                            .text_size(typo.text(11.0))
+                            .line_height(typo.text(14.0))
                             .font_weight(if active {
                                 FontWeight::MEDIUM
                             } else {
@@ -2461,8 +2459,8 @@ impl HistoryPanel {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(11.0))
-                            .line_height(px(14.0))
+                            .text_size(typo.text(11.0))
+                            .line_height(typo.text(14.0))
                             .font_weight(if active {
                                 FontWeight::MEDIUM
                             } else {
@@ -2484,7 +2482,7 @@ impl HistoryPanel {
                 div()
                     .px(px(8.0))
                     .py(px(4.0))
-                    .text_size(px(10.0))
+                    .text_size(typo.text(10.0))
                     .text_color(palette.text_muted)
                     .child(t!("groups.empty").to_string()),
             );
@@ -2506,8 +2504,8 @@ impl HistoryPanel {
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(10.0))
-                .line_height(px(14.0))
+                .text_size(typo.text(10.0))
+                .line_height(typo.text(14.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.accent_blue)
                 .on_click(cx.listener(|this, _, window, cx| {
@@ -2547,6 +2545,7 @@ impl HistoryPanel {
         &self,
         slim_visual: bool,
         palette: &ThemePalette,
+        typo: &Typography,
         cx: &mut Context<'_, Self>,
     ) -> Option<AnyElement> {
         let menu_state = self.context_menu.as_ref()?;
@@ -2559,7 +2558,7 @@ impl HistoryPanel {
             cfg.scaled_dual_width()
         };
         let win_h = cfg.scaled_window_height();
-        let menu_w = 168.0_f32;
+        let menu_w = typo.ui_f32(168.0).max(168.0);
         let item_count = match &row {
             RowEntry::Clip(s) => {
                 // Base 8 items: paste, paste_plain, copy_only, pin_to_screen, favorite, alias, group, delete.
@@ -2574,7 +2573,8 @@ impl HistoryPanel {
             }
             RowEntry::Vault(_) => 5,
         };
-        let menu_h = context_menu_height(item_count);
+        let item_h = f32::from(typo.control_h(CONTEXT_MENU_ITEM_H));
+        let menu_h = context_menu_height_with_item_h(item_count, item_h);
 
         // Convert window-space click coordinates into the visual shell coordinate space
         // by subtracting the outer transparent shadow margin so the menu aligns under the cursor.
@@ -2613,6 +2613,7 @@ impl HistoryPanel {
                         &t!("context_menu.paste"),
                         palette.text_primary,
                         palette,
+                        typo,
                         cx.listener(move |this, _, _, _| {
                             this.context_menu = None;
                             let _ = this.runtime.execute_paste(id, false, false);
@@ -2625,6 +2626,7 @@ impl HistoryPanel {
                         &t!("context_menu.paste_plain"),
                         palette.text_primary,
                         palette,
+                        typo,
                         cx.listener(move |this, _, _, _| {
                             this.context_menu = None;
                             let _ = this.runtime.execute_paste(id, true, false);
@@ -2637,6 +2639,7 @@ impl HistoryPanel {
                         &t!("context_menu.copy_only"),
                         palette.text_primary,
                         palette,
+                        typo,
                         cx.listener(move |this, _, _, cx| {
                             this.context_menu = None;
                             let _ = this.runtime.execute_paste(id, false, true);
@@ -2649,6 +2652,7 @@ impl HistoryPanel {
                         &t!("context_menu.pin_to_screen"),
                         palette.accent_blue,
                         palette,
+                        typo,
                         cx.listener(move |this, _, _, cx| {
                             this.context_menu = None;
                             (this.on_request)(PanelRequest::PinToScreen(id));
@@ -2663,6 +2667,7 @@ impl HistoryPanel {
                             &t!("context_menu.copy_ocr"),
                             palette.accent_purple,
                             palette,
+                            typo,
                             cx.listener(move |this, _, _, cx| {
                                 this.context_menu = None;
                                 let payload = clipboardx_model::ClipboardPayload::Text {
@@ -2690,6 +2695,7 @@ impl HistoryPanel {
                         },
                         palette.text_primary,
                         palette,
+                        typo,
                         cx.listener(move |this, _, _, cx| {
                             this.context_menu = None;
                             let _ = this.runtime.service.toggle_pin(id);
@@ -2702,6 +2708,7 @@ impl HistoryPanel {
                         &t!("context_menu.edit_alias"),
                         palette.text_primary,
                         palette,
+                        typo,
                         cx.listener(|this, _, win, cx| {
                             this.context_menu = None;
                             this.begin_alias_edit(win, cx);
@@ -2713,6 +2720,7 @@ impl HistoryPanel {
                         &t!("context_menu.assign_group"),
                         palette.text_primary,
                         palette,
+                        typo,
                         cx.listener(|this, _, win, cx| {
                             this.context_menu = None;
                             this.begin_group_edit(win, cx);
@@ -2727,6 +2735,7 @@ impl HistoryPanel {
                                 "编辑内容",
                                 palette.text_primary,
                                 palette,
+                                typo,
                                 cx.listener(|this, _, win, cx| {
                                     this.context_menu = None;
                                     this.begin_content_edit(win, cx);
@@ -2740,6 +2749,7 @@ impl HistoryPanel {
                         &t!("context_menu.delete"),
                         palette.accent_red,
                         palette,
+                        typo,
                         cx.listener(move |this, _, _, cx| {
                             this.context_menu = None;
                             let _ = this.runtime.service.delete_item(id);
@@ -2760,6 +2770,7 @@ impl HistoryPanel {
                         &t!("context_menu.autofill"),
                         palette.accent_blue,
                         palette,
+                        typo,
                         cx.listener(move |this, _, _, _| {
                             this.context_menu = None;
                             this.runtime.execute_vault_autofill(
@@ -2775,6 +2786,7 @@ impl HistoryPanel {
                         &t!("context_menu.paste_user"),
                         palette.text_primary,
                         palette,
+                        typo,
                         cx.listener(move |this, _, _, _| {
                             this.context_menu = None;
                             this.runtime.execute_vault_autofill(
@@ -2790,6 +2802,7 @@ impl HistoryPanel {
                         &t!("context_menu.paste_pass"),
                         palette.text_primary,
                         palette,
+                        typo,
                         cx.listener(move |this, _, _, _| {
                             this.context_menu = None;
                             this.runtime.execute_vault_autofill(
@@ -2805,6 +2818,7 @@ impl HistoryPanel {
                         &t!("context_menu.edit_vault"),
                         palette.text_primary,
                         palette,
+                        typo,
                         cx.listener(move |this, _, win, cx| {
                             this.context_menu = None;
                             if this.is_slim {
@@ -2820,6 +2834,7 @@ impl HistoryPanel {
                         &t!("context_menu.delete"),
                         palette.accent_red,
                         palette,
+                        typo,
                         cx.listener(move |this, _, _, cx| {
                             this.context_menu = None;
                             let _ = this.runtime.vault.delete_entry(eid);
@@ -2857,20 +2872,21 @@ impl HistoryPanel {
     fn build_right_pane(
         &self,
         vault_unlocked: bool,
-        cfg: &clipboardx_model::AppConfig,
+        policy: VaultUnlockPolicy,
         cached_image: Option<Arc<Image>>,
         copied_badge: Option<&str>,
-        palette: &ThemePalette,
+        typo: &Typography,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
+        let palette = &self.palette;
         // Inline multi-line content editor for text/code clip items.
         if self.content_editing_id.is_some() {
-            return self.render_content_editor_card(palette, cx);
+            return self.render_content_editor_card(palette, typo, cx);
         }
 
         // Unified note (alias) and group assignment card.
         if let Some(target_item_id) = self.alias_editing_id.or(self.group_editing_id) {
-            return self.render_note_and_group_card(target_item_id, palette, cx);
+            return self.render_note_and_group_card(target_item_id, palette, typo, cx);
         }
 
         let is_vault_context = self.active_tab == FilterTab::Accounts
@@ -3099,12 +3115,13 @@ impl HistoryPanel {
                     vault_unlocked,
                     vault_initialized: self.vault_initialized,
                     has_passphrase: self.vault_has_passphrase,
-                    policy: cfg.vault_unlock_policy,
+                    policy,
                     selected_entry: self.selected_vault.as_ref(),
                     editor_password_value: &editor_password_snapshot,
                 },
                 &self.vault_ui,
                 palette,
+                typo,
                 &callbacks,
             );
         }
@@ -3260,7 +3277,7 @@ impl HistoryPanel {
                 native_ocr_tag: &active_ocr_tag,
                 ocr_running,
                 search_query: &self.search_query,
-                ui_scale: self.runtime.snapshot_config().ui_scale_factor(),
+                typo,
             },
             palette,
             &callbacks,
@@ -3272,6 +3289,7 @@ impl HistoryPanel {
         &self,
         target_item_id: ClipItemId,
         palette: &ThemePalette,
+        typo: &Typography,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let current_gid = self
@@ -3328,8 +3346,8 @@ impl HistoryPanel {
                     palette.bg_elevated
                 })
                 .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
-                .text_size(px(11.0))
-                .line_height(px(14.0))
+                .text_size(typo.text(11.0))
+                .line_height(typo.text(14.0))
                 .font_weight(if active {
                     FontWeight::MEDIUM
                 } else {
@@ -3367,8 +3385,8 @@ impl HistoryPanel {
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .text_size(px(11.0))
-                    .line_height(px(14.0))
+                    .text_size(typo.text(11.0))
+                    .line_height(typo.text(14.0))
                     .font_weight(if active {
                         FontWeight::MEDIUM
                     } else {
@@ -3433,9 +3451,9 @@ impl HistoryPanel {
                             )
                             .child(
                                 div()
-                                    .text_size(px(13.0))
-                                    .line_height(px(17.0))
-                                    .font_weight(ui_weight_bold())
+                                    .text_size(typo.text(13.0))
+                                    .line_height(typo.text(17.0))
+                                    .font_weight(typo.weight_bold())
                                     .text_color(palette.text_primary)
                                     .child("备注与分组"),
                             ),
@@ -3444,8 +3462,8 @@ impl HistoryPanel {
                         div()
                             .id("note-group-esc-btn")
                             .cursor_pointer()
-                            .text_size(px(10.0))
-                            .line_height(px(13.0))
+                            .text_size(typo.text(10.0))
+                            .line_height(typo.text(13.0))
                             .text_color(palette.text_muted)
                             .hover(|s| s.text_color(palette.text_primary))
                             .on_click(cx.listener(|this, _, win, cx| {
@@ -3474,9 +3492,9 @@ impl HistoryPanel {
                             .py(px(2.0))
                             .rounded(px(4.0))
                             .bg(ctx_bg)
-                            .font_family(crate::theme::mono_font_family())
-                            .text_size(px(9.0))
-                            .line_height(px(12.0))
+                            .font_family(typo.mono_font.clone())
+                            .text_size(typo.text(9.0))
+                            .line_height(typo.text(12.0))
                             .font_weight(FontWeight::BOLD)
                             .text_color(ctx_fg)
                             .child(ctx_tag),
@@ -3485,8 +3503,8 @@ impl HistoryPanel {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(10.0))
-                            .line_height(px(14.0))
+                            .text_size(typo.text(10.0))
+                            .line_height(typo.text(14.0))
                             .text_color(palette.text_secondary)
                             .truncate()
                             .child(ctx_preview),
@@ -3507,8 +3525,8 @@ impl HistoryPanel {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(10.0))
-                                    .line_height(px(13.0))
+                                    .text_size(typo.text(10.0))
+                                    .line_height(typo.text(13.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.text_secondary)
                                     .child("自定义备注 / 别名（优先显示于列表首行）"),
@@ -3517,8 +3535,8 @@ impl HistoryPanel {
                                 div()
                                     .id("alias-clear-btn")
                                     .cursor_pointer()
-                                    .text_size(px(10.0))
-                                    .line_height(px(13.0))
+                                    .text_size(typo.text(10.0))
+                                    .line_height(typo.text(13.0))
                                     .text_color(palette.text_muted)
                                     .hover(|s| s.text_color(palette.text_primary))
                                     .on_click(cx.listener(|this, _, win, cx| {
@@ -3532,7 +3550,7 @@ impl HistoryPanel {
                     .child(
                         div()
                             .w_full()
-                            .h(px(32.0))
+                            .h(typo.control_h(32.0))
                             .rounded(px(8.0))
                             .bg(palette.bg_code)
                             .px(px(10.0))
@@ -3546,14 +3564,15 @@ impl HistoryPanel {
                                         .appearance(false)
                                         .bordered(false)
                                         .focus_bordered(false)
+                                        .text_size(typo.text(11.5))
                                         .into_any_element(),
                                 )),
                             )
                             .child(
                                 div()
                                     .flex_shrink_0()
-                                    .font_family(crate::theme::mono_font_family())
-                                    .text_size(px(9.0))
+                                    .font_family(typo.mono_font.clone())
+                                    .text_size(typo.text(9.0))
                                     .text_color(palette.text_muted)
                                     .child(format!("{alias_len}/40")),
                             ),
@@ -3577,16 +3596,16 @@ impl HistoryPanel {
                             .justify_between()
                             .child(
                                 div()
-                                    .text_size(px(10.0))
-                                    .line_height(px(13.0))
+                                    .text_size(typo.text(10.0))
+                                    .line_height(typo.text(13.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.text_secondary)
                                     .child("所属分组（单击切换，右键删除）"),
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.0))
-                                    .line_height(px(13.0))
+                                    .text_size(typo.text(10.0))
+                                    .line_height(typo.text(13.0))
                                     .text_color(palette.text_muted)
                                     .child(format!("{group_count} 个分组")),
                             ),
@@ -3602,7 +3621,7 @@ impl HistoryPanel {
                     .child(
                         div()
                             .w_full()
-                            .h(px(30.0))
+                            .h(typo.control_h(30.0))
                             .rounded(px(8.0))
                             .bg(palette.bg_code)
                             .pl(px(10.0))
@@ -3617,6 +3636,7 @@ impl HistoryPanel {
                                         .appearance(false)
                                         .bordered(false)
                                         .focus_bordered(false)
+                                        .text_size(typo.text(11.5))
                                         .into_any_element(),
                                 )),
                             )
@@ -3630,8 +3650,8 @@ impl HistoryPanel {
                                     .rounded(px(5.0))
                                     .bg(palette.bg_elevated)
                                     .hover(|s| s.bg(palette.bg_hover))
-                                    .text_size(px(10.0))
-                                    .line_height(px(13.0))
+                                    .text_size(typo.text(10.0))
+                                    .line_height(typo.text(13.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.text_secondary)
                                     .on_click(cx.listener(|this, _, win, cx| {
@@ -3652,8 +3672,8 @@ impl HistoryPanel {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(10.0))
-                            .line_height(px(13.0))
+                            .text_size(typo.text(10.0))
+                            .line_height(typo.text(13.0))
                             .text_color(palette.text_muted)
                             .child("右键分组标签可删除分组"),
                     )
@@ -3671,8 +3691,8 @@ impl HistoryPanel {
                                     .rounded(px(7.0))
                                     .bg(palette.bg_elevated)
                                     .hover(|s| s.bg(palette.bg_hover))
-                                    .text_size(px(11.0))
-                                    .line_height(px(15.0))
+                                    .text_size(typo.text(11.0))
+                                    .line_height(typo.text(15.0))
                                     .text_color(palette.text_secondary)
                                     .on_click(cx.listener(|this, _, win, cx| {
                                         if !was_blind_drag_consumed() {
@@ -3689,8 +3709,8 @@ impl HistoryPanel {
                                     .py(px(5.0))
                                     .rounded(px(7.0))
                                     .bg(palette.accent_blue)
-                                    .text_size(px(11.0))
-                                    .line_height(px(15.0))
+                                    .text_size(typo.text(11.0))
+                                    .line_height(typo.text(15.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.accent_on_primary)
                                     .on_click(cx.listener(|this, _, win, cx| {
@@ -3709,6 +3729,7 @@ impl HistoryPanel {
     fn render_content_editor_card(
         &self,
         palette: &ThemePalette,
+        typo: &Typography,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let current_val = self.content_input.read(cx).value();
@@ -3756,9 +3777,9 @@ impl HistoryPanel {
                             )
                             .child(
                                 div()
-                                    .text_size(px(13.0))
-                                    .line_height(px(17.0))
-                                    .font_weight(ui_weight_bold())
+                                    .text_size(typo.text(13.0))
+                                    .line_height(typo.text(17.0))
+                                    .font_weight(typo.weight_bold())
                                     .text_color(palette.text_primary)
                                     .child("编辑内容"),
                             )
@@ -3768,9 +3789,9 @@ impl HistoryPanel {
                                     .py(px(2.0))
                                     .rounded(px(4.0))
                                     .bg(badge_bg)
-                                    .font_family(crate::theme::mono_font_family())
-                                    .text_size(px(9.0))
-                                    .line_height(px(12.0))
+                                    .font_family(typo.mono_font.clone())
+                                    .text_size(typo.text(9.0))
+                                    .line_height(typo.text(12.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(badge_fg)
                                     .child(kind_badge),
@@ -3790,8 +3811,8 @@ impl HistoryPanel {
                                     .rounded(px(5.0))
                                     .bg(palette.bg_elevated)
                                     .hover(|s| s.bg(palette.bg_hover))
-                                    .text_size(px(9.0))
-                                    .line_height(px(12.0))
+                                    .text_size(typo.text(9.0))
+                                    .line_height(typo.text(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.text_secondary)
                                     .on_click(cx.listener(|this, _, win, cx| {
@@ -3810,8 +3831,8 @@ impl HistoryPanel {
                                     .rounded(px(5.0))
                                     .bg(palette.bg_elevated)
                                     .hover(|s| s.bg(palette.bg_hover))
-                                    .text_size(px(9.0))
-                                    .line_height(px(12.0))
+                                    .text_size(typo.text(9.0))
+                                    .line_height(typo.text(12.0))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.text_secondary)
                                     .on_click(cx.listener(|this, _, win, cx| {
@@ -3842,13 +3863,14 @@ impl HistoryPanel {
                             .w_full()
                             .px(px(10.0))
                             .py(px(8.0))
-                            .font_family(crate::theme::mono_font_family())
-                            .text_size(px(11.0))
+                            .font_family(typo.mono_font.clone())
+                            .text_size(typo.text(11.0))
                             .child(input_shield(
                                 "content-editor-shield",
                                 Textarea::new(&self.content_input)
                                     .appearance(false)
                                     .bordered(false)
+                                    .text_size(typo.text(11.0))
                                     .h_full()
                                     .into_any_element(),
                             )),
@@ -3863,15 +3885,15 @@ impl HistoryPanel {
                     .justify_between()
                     .child(
                         div()
-                            .text_size(px(10.0))
-                            .line_height(px(13.0))
+                            .text_size(typo.text(10.0))
+                            .line_height(typo.text(13.0))
                             .text_color(palette.accent_blue)
                             .child(format!("编辑中 · {line_count} 行 · {char_count} 字符")),
                     )
                     .child(
                         div()
-                            .text_size(px(10.0))
-                            .line_height(px(13.0))
+                            .text_size(typo.text(10.0))
+                            .line_height(typo.text(13.0))
                             .text_color(palette.text_muted)
                             .child("Esc 放弃 · Ctrl+Enter 保存"),
                     ),
@@ -3896,8 +3918,8 @@ impl HistoryPanel {
                                     .rounded(px(7.0))
                                     .bg(palette.bg_elevated)
                                     .hover(|s| s.bg(palette.bg_hover))
-                                    .text_size(px(11.0))
-                                    .line_height(px(15.0))
+                                    .text_size(typo.text(11.0))
+                                    .line_height(typo.text(15.0))
                                     .text_color(palette.text_secondary)
                                     .on_click(cx.listener(|this, _, win, cx| {
                                         if !was_blind_drag_consumed() {
@@ -3915,8 +3937,8 @@ impl HistoryPanel {
                                     .rounded(px(7.0))
                                     .bg(palette.bg_elevated)
                                     .hover(|s| s.bg(palette.bg_hover))
-                                    .text_size(px(11.0))
-                                    .line_height(px(15.0))
+                                    .text_size(typo.text(11.0))
+                                    .line_height(typo.text(15.0))
                                     .text_color(palette.text_secondary)
                                     .on_click(cx.listener(|this, _, win, cx| {
                                         if !was_blind_drag_consumed() {
@@ -3934,8 +3956,8 @@ impl HistoryPanel {
                             .py(px(5.0))
                             .rounded(px(7.0))
                             .bg(palette.accent_blue)
-                            .text_size(px(11.0))
-                            .line_height(px(15.0))
+                            .text_size(typo.text(11.0))
+                            .line_height(typo.text(15.0))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.accent_on_primary)
                             .on_click(cx.listener(|this, _, win, cx| {
@@ -3969,7 +3991,7 @@ struct ClipRowProps<'a> {
     is_active: bool,
     is_pointer_hovered: bool,
     slim_visual: bool,
-    ui_scale: f32,
+    typo: &'a Typography,
 }
 
 /// Renders a single clipboard history row inside the virtualized list.
@@ -3987,10 +4009,9 @@ fn render_clip_row(
         is_active,
         is_pointer_hovered,
         slim_visual,
-        ui_scale,
+        typo,
     } = props;
-    let row_stride =
-        (LayoutSpec::LIST_ROW_HEIGHT * ui_scale).round() + (4.0 * ui_scale).round().max(3.0);
+    let row_stride = typo.list_row_stride;
     let row_bg = if is_active {
         palette.bg_selected
     } else if is_pointer_hovered {
@@ -4102,11 +4123,9 @@ fn render_clip_row(
     let title_div = div()
         .flex_1()
         .min_w_0()
-        .when(is_mono_title, |el| {
-            el.font_family(crate::theme::mono_font_family())
-        })
-        .text_size(px(spx(ui_scale, 12.0)))
-        .line_height(px(spx(ui_scale, 15.5)))
+        .when(is_mono_title, |el| el.font_family(typo.mono_font.clone()))
+        .text_size(typo.text(12.0))
+        .line_height(typo.text(15.5))
         .font_weight(if is_active {
             FontWeight::MEDIUM
         } else {
@@ -4123,8 +4142,8 @@ fn render_clip_row(
         });
 
     let subtitle_div = div()
-        .text_size(px(spx(ui_scale, 10.0)))
-        .line_height(px(spx(ui_scale, 13.0)))
+        .text_size(typo.text(10.0))
+        .line_height(typo.text(13.0))
         .text_color(palette.text_muted)
         .truncate()
         .child(if subtitle_highlights.is_empty() {
@@ -4202,8 +4221,8 @@ fn render_clip_row(
                         .gap(px(5.0))
                         .child(
                             div()
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
+                                .text_size(typo.text(10.0))
+                                .line_height(typo.text(13.0))
                                 .font_weight(if show_paste_action {
                                     FontWeight::MEDIUM
                                 } else {
@@ -4223,9 +4242,9 @@ fn render_clip_row(
                                     .py(px(1.0))
                                     .rounded(px(4.0))
                                     .bg(palette.bg_elevated)
-                                    .font_family(mono_font_family())
-                                    .text_size(px(8.5))
-                                    .line_height(px(11.0))
+                                    .font_family(typo.mono_font.clone())
+                                    .text_size(typo.text(8.5))
+                                    .line_height(typo.text(11.0))
                                     .text_color(palette.text_muted)
                                     .child(format!("^{}", ix + 1)),
                             )
@@ -4358,12 +4377,17 @@ const CONTEXT_MENU_PAD_Y: f32 = 4.0;
 const CONTEXT_MENU_ITEM_H: f32 = 24.0;
 const CONTEXT_MENU_ITEM_GAP: f32 = 2.0;
 
+#[cfg(test)]
 fn context_menu_height(item_count: usize) -> f32 {
+    context_menu_height_with_item_h(item_count, CONTEXT_MENU_ITEM_H)
+}
+
+fn context_menu_height_with_item_h(item_count: usize, item_h: f32) -> f32 {
     if item_count == 0 {
         return CONTEXT_MENU_PAD_Y * 2.0;
     }
     CONTEXT_MENU_PAD_Y * 2.0
-        + item_count as f32 * CONTEXT_MENU_ITEM_H
+        + item_count as f32 * item_h
         + item_count.saturating_sub(1) as f32 * CONTEXT_MENU_ITEM_GAP
 }
 
@@ -4394,30 +4418,35 @@ fn ctx_menu_item(
     label: &str,
     fg: gpui_kit::Hsla,
     palette: &ThemePalette,
+    typo: &Typography,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     div()
         .id(id)
         .cursor_pointer()
         .w_full()
-        .h(px(CONTEXT_MENU_ITEM_H))
+        .h(typo.control_h(CONTEXT_MENU_ITEM_H))
         .px(px(8.0))
         .rounded(px(6.0))
         .hover(|s| s.bg(palette.bg_hover))
         .flex()
         .items_center()
         .gap(px(7.0))
-        .text_size(px(11.0))
-        .line_height(px(14.0))
+        .text_size(typo.text(11.0))
+        .line_height(typo.text(14.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .on_click(on_click)
-        .child(kit_icon(icon, 11.0, fg))
+        .child(kit_icon(icon, typo.ui_f32(11.0), fg))
         .child(label.to_owned())
         .into_any_element()
 }
 
-fn render_slim_empty_state(is_accounts: bool, palette: &ThemePalette) -> AnyElement {
+fn render_slim_empty_state(
+    is_accounts: bool,
+    palette: &ThemePalette,
+    typo: &Typography,
+) -> AnyElement {
     let (badge, badge_bg, badge_fg, title, hint) = if is_accounts {
         (
             "KEY",
@@ -4454,23 +4483,23 @@ fn render_slim_empty_state(is_accounts: bool, palette: &ThemePalette) -> AnyElem
                 .flex()
                 .items_center()
                 .justify_center()
-                .font_family(mono_font_family())
-                .text_size(px(11.0))
+                .font_family(typo.mono_font.clone())
+                .text_size(typo.text(11.0))
                 .font_weight(FontWeight::BOLD)
                 .text_color(badge_fg)
                 .child(badge),
         )
         .child(
             div()
-                .text_size(px(12.5))
-                .font_weight(ui_weight_bold())
+                .text_size(typo.text(12.5))
+                .font_weight(typo.weight_bold())
                 .text_color(palette.text_primary)
                 .child(title),
         )
         .child(
             div()
-                .text_size(px(10.5))
-                .line_height(px(15.0))
+                .text_size(typo.text(10.5))
+                .line_height(typo.text(15.0))
                 .text_color(palette.text_muted)
                 .text_center()
                 .child(hint),
@@ -4494,6 +4523,7 @@ pub(crate) fn load_data_uri_image(raw: &str) -> Option<Arc<Image>> {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clipboardx_model::LayoutSpec;
 
     #[test]
     fn hover_state_stays_pinned_on_last_hovered_row_when_pointer_leaves() {

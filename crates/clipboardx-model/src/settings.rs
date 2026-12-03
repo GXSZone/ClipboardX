@@ -181,61 +181,12 @@ fn default_ui_scale_percent() -> u16 {
     AppConfig::UI_SCALE_DEFAULT
 }
 
+fn default_font_size_px() -> u16 {
+    AppConfig::FONT_SIZE_DEFAULT
+}
+
 fn default_pin_opacity_percent() -> u8 {
     100
-}
-
-/// Three-tier UI typography & row-density scale preset (SSOT).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum UiFontScale {
-    /// Original compact geek density (`1.0x`, 40px list rows).
-    #[default]
-    Compact,
-    /// Slightly larger balanced readability (`1.12x`, 44px list rows).
-    Standard,
-    /// Comfortable larger typography for HiDPI/low-scaling screens (`1.25x`, 48px list rows).
-    Comfortable,
-}
-
-impl UiFontScale {
-    pub const ALL: &'static [Self] = &[Self::Compact, Self::Standard, Self::Comfortable];
-
-    /// Multiplier applied to body, title, and code text sizes.
-    pub const fn factor(self) -> f32 {
-        match self {
-            Self::Compact => 1.0,
-            Self::Standard => 1.12,
-            Self::Comfortable => 1.25,
-        }
-    }
-
-    /// Logical height of a single history/vault list row.
-    pub const fn list_row_height(self) -> f32 {
-        match self {
-            Self::Compact => 40.0,
-            Self::Standard => 44.0,
-            Self::Comfortable => 48.0,
-        }
-    }
-
-    /// Uniform list stride (row height + vertical gap).
-    pub const fn list_row_stride(self) -> f32 {
-        self.list_row_height() + 4.0
-    }
-
-    /// Scales a base font size in logical pixels, rounded to 0.5px increments for crisp rendering.
-    pub fn px(self, base: f32) -> f32 {
-        ((base * self.factor()) * 2.0).round() / 2.0
-    }
-
-    pub const fn i18n_key(self) -> &'static str {
-        match self {
-            Self::Compact => "settings.appearance.font_compact",
-            Self::Standard => "settings.appearance.font_standard",
-            Self::Comfortable => "settings.appearance.font_comfortable",
-        }
-    }
 }
 
 /// Persistent application configuration schema (SSOT).
@@ -279,7 +230,11 @@ pub struct AppConfig {
     #[serde(default)]
     pub custom_accent_hex: Option<String>,
     #[serde(default)]
-    pub ui_font_scale: UiFontScale,
+    pub ui_font_family: Option<String>,
+    #[serde(default)]
+    pub mono_font_family: Option<String>,
+    #[serde(default = "default_font_size_px")]
+    pub font_size_px: u16,
     #[serde(default = "default_ui_scale_percent")]
     pub ui_scale_percent: u16,
     pub window_vibrancy: bool,
@@ -331,7 +286,9 @@ impl Default for AppConfig {
             light_theme: ThemeId::MinimalLight,
             custom_surface_hex: None,
             custom_accent_hex: None,
-            ui_font_scale: UiFontScale::Compact,
+            ui_font_family: None,
+            mono_font_family: None,
+            font_size_px: Self::FONT_SIZE_DEFAULT,
             ui_scale_percent: Self::UI_SCALE_DEFAULT,
             window_vibrancy: false,
             vault_unlock_policy: VaultUnlockPolicy::PromptWithTimeout,
@@ -356,6 +313,20 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Default primary UI font family when no custom UI font is selected.
+    pub const DEFAULT_UI_FONT_FAMILY: &'static str = "Noto Sans SC";
+    /// Default embedded monospace font family when no custom code font is selected.
+    pub const DEFAULT_MONO_FONT_FAMILY: &'static str = "Fira Code";
+
+    /// Minimum customizable base font size in logical pixels (`10px`).
+    pub const FONT_SIZE_MIN: u16 = 10;
+    /// Default base font size in logical pixels (`12px`, matching pixel spec).
+    pub const FONT_SIZE_DEFAULT: u16 = 12;
+    /// Maximum customizable base font size in logical pixels (`20px`).
+    pub const FONT_SIZE_MAX: u16 = 20;
+    /// Fine step increment for `-` / `+` font size buttons (`1px`).
+    pub const FONT_SIZE_STEP: u16 = 1;
+
     /// Minimum customizable global UI scale percentage (`90%`).
     pub const UI_SCALE_MIN: u16 = 90;
     /// Default global UI scale percentage (`100%`).
@@ -364,6 +335,59 @@ impl AppConfig {
     pub const UI_SCALE_MAX: u16 = 150;
     /// Fine step increment for `-` / `+` buttons (`5%`).
     pub const UI_SCALE_STEP: u16 = 5;
+
+    /// Effective UI font family, falling back to `DEFAULT_UI_FONT_FAMILY` when unset or blank.
+    pub fn resolved_ui_font_family(&self) -> &str {
+        self.ui_font_family
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(Self::DEFAULT_UI_FONT_FAMILY)
+    }
+
+    /// Effective monospace font family, falling back to `DEFAULT_MONO_FONT_FAMILY` when unset or blank.
+    pub fn resolved_mono_font_family(&self) -> &str {
+        self.mono_font_family
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(Self::DEFAULT_MONO_FONT_FAMILY)
+    }
+
+    /// Returns the active base font size clamped to `[10, 20]`.
+    pub const fn normalized_font_size_px(&self) -> u16 {
+        if self.font_size_px < Self::FONT_SIZE_MIN {
+            Self::FONT_SIZE_MIN
+        } else if self.font_size_px > Self::FONT_SIZE_MAX {
+            Self::FONT_SIZE_MAX
+        } else {
+            self.font_size_px
+        }
+    }
+
+    /// Independent text scale multiplier relative to the `12px` baseline (`0.833..=1.667`).
+    pub fn font_scale_factor(&self) -> f32 {
+        f32::from(self.normalized_font_size_px()) / f32::from(Self::FONT_SIZE_DEFAULT)
+    }
+
+    /// Combined typography multiplier stacking global UI scale and base font size.
+    pub fn text_scale_factor(&self) -> f32 {
+        self.ui_scale_factor() * self.font_scale_factor()
+    }
+
+    /// Scales a base font size or line height by `text_scale_factor`, rounded to `0.5px`.
+    pub fn scale_text_px(&self, base: f32) -> f32 {
+        ((base * self.text_scale_factor()) * 2.0).round() / 2.0
+    }
+
+    /// Steps the base font size safely within `[10, 20]`.
+    pub fn step_font_size(current: u16, delta: i16) -> u16 {
+        let next = i32::from(current) + i32::from(delta);
+        next.clamp(
+            i32::from(Self::FONT_SIZE_MIN),
+            i32::from(Self::FONT_SIZE_MAX),
+        ) as u16
+    }
 
     /// Returns the active global UI scale percentage clamped to `[90, 150]`.
     pub const fn normalized_ui_scale_percent(&self) -> u16 {
@@ -411,9 +435,14 @@ impl AppConfig {
         (LayoutSpec::SETTINGS_NAV_WIDTH * self.ui_scale_factor()).round()
     }
 
-    /// Effective list row height scaling cleanly with `ui_scale_percent`.
+    /// Effective list row height scaling cleanly with both `ui_scale_percent` and `font_size_px`
+    /// so enlarged titles and subtitles never clip vertically.
+    /// At `100%` scale and `12px` default font size this equals `LayoutSpec::LIST_ROW_HEIGHT` (`40px`).
     pub fn scaled_list_row_height(&self) -> f32 {
-        (LayoutSpec::LIST_ROW_HEIGHT * self.ui_scale_factor()).round()
+        let ui = self.ui_scale_factor();
+        let font = self.font_scale_factor();
+        let text_driven = ((28.5 * font + 11.5) * ui).round();
+        text_driven.max((36.0 * ui).round())
     }
 
     /// Effective list row stride (row height + vertical gap).
@@ -441,8 +470,71 @@ mod tests {
         assert!(cfg.restore_clipboard_after_autofill);
         assert!(!cfg.window_vibrancy);
         assert_eq!(cfg.ui_scale_percent, 100);
+        assert_eq!(cfg.font_size_px, AppConfig::FONT_SIZE_DEFAULT);
+        assert!(cfg.ui_font_family.is_none());
+        assert!(cfg.mono_font_family.is_none());
+        assert_eq!(
+            cfg.resolved_ui_font_family(),
+            AppConfig::DEFAULT_UI_FONT_FAMILY
+        );
+        assert_eq!(
+            cfg.resolved_mono_font_family(),
+            AppConfig::DEFAULT_MONO_FONT_FAMILY
+        );
+        assert_eq!(cfg.scaled_list_row_height(), LayoutSpec::LIST_ROW_HEIGHT);
         assert!(cfg.custom_surface_hex.is_none());
         assert!(cfg.custom_accent_hex.is_none());
+    }
+
+    #[test]
+    fn font_settings_clamp_fallback_and_scale_row_height() {
+        let mut cfg = AppConfig {
+            ui_font_family: Some("  Microsoft YaHei UI  ".to_owned()),
+            mono_font_family: Some("   ".to_owned()),
+            font_size_px: 16,
+            ui_scale_percent: 125,
+            ..Default::default()
+        };
+        assert_eq!(cfg.resolved_ui_font_family(), "Microsoft YaHei UI");
+        assert_eq!(
+            cfg.resolved_mono_font_family(),
+            AppConfig::DEFAULT_MONO_FONT_FAMILY
+        );
+        assert_eq!(cfg.normalized_font_size_px(), 16);
+        assert!((cfg.text_scale_factor() - (1.25 * (16.0 / 12.0))).abs() < 1e-5);
+        assert_eq!(cfg.scale_text_px(12.0), 20.0);
+
+        cfg.ui_scale_percent = 100;
+        let h10 = AppConfig {
+            font_size_px: 10,
+            ..Default::default()
+        }
+        .scaled_list_row_height();
+        let h12 = AppConfig {
+            font_size_px: 12,
+            ..Default::default()
+        }
+        .scaled_list_row_height();
+        let h16 = AppConfig {
+            font_size_px: 16,
+            ..Default::default()
+        }
+        .scaled_list_row_height();
+        let h20 = AppConfig {
+            font_size_px: 20,
+            ..Default::default()
+        }
+        .scaled_list_row_height();
+        assert_eq!(h12, 40.0);
+        assert!(h10 < h12 && h12 < h16 && h16 < h20);
+
+        cfg.font_size_px = 4;
+        assert_eq!(cfg.normalized_font_size_px(), AppConfig::FONT_SIZE_MIN);
+        cfg.font_size_px = 48;
+        assert_eq!(cfg.normalized_font_size_px(), AppConfig::FONT_SIZE_MAX);
+        assert_eq!(AppConfig::step_font_size(12, 1), 13);
+        assert_eq!(AppConfig::step_font_size(20, 1), 20);
+        assert_eq!(AppConfig::step_font_size(10, -1), 10);
     }
 
     #[test]

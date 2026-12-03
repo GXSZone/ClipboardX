@@ -89,4 +89,34 @@ mod tests {
         assert_eq!(partial.retention.max_items, 2000);
         assert_eq!(partial.vault_timeout_minutes, 10);
     }
+
+    #[test]
+    fn legacy_ui_font_scale_toml_loads_cleanly_and_new_font_fields_roundtrip() {
+        let legacy: AppConfig = toml::from_str(
+            r#"
+            locale = "zh-CN"
+            ui_font_scale = "comfortable"
+            ui_scale_percent = 115
+            "#,
+        )
+        .unwrap_or_else(|_| panic!("legacy TOML should deserialize cleanly"));
+        assert_eq!(legacy.ui_scale_percent, 115);
+        assert_eq!(legacy.font_size_px, AppConfig::FONT_SIZE_DEFAULT);
+        assert!(legacy.ui_font_family.is_none());
+        assert!(legacy.mono_font_family.is_none());
+
+        let dir = std::env::temp_dir().join(format!("clipboardx_font_cfg_{}", std::process::id()));
+        let store = ConfigStore::new(dir.join("config.toml"));
+        let mut cfg = store.load_or_default().unwrap();
+        cfg.ui_font_family = Some("Segoe UI".to_owned());
+        cfg.mono_font_family = Some("Consolas".to_owned());
+        cfg.font_size_px = 15;
+        store.save(&cfg).unwrap();
+
+        let reloaded = store.load_or_default().unwrap();
+        assert_eq!(reloaded.ui_font_family.as_deref(), Some("Segoe UI"));
+        assert_eq!(reloaded.mono_font_family.as_deref(), Some("Consolas"));
+        assert_eq!(reloaded.font_size_px, 15);
+        let _ = fs::remove_dir_all(dir);
+    }
 }
