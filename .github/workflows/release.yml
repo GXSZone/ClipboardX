@@ -261,6 +261,14 @@ jobs:
           cd artifacts
           sha256sum * > SHA256SUMS.txt
 
+      - name: Install Linux system libraries for manifest signer
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libgtk-3-dev libayatana-appindicator3-dev \
+            libxtst-dev libxdo-dev
+
       - uses: dtolnay/rust-toolchain@stable
       - uses: Swatinem/rust-cache@v2
 
