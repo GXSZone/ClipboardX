@@ -4,6 +4,8 @@
 #[global_allocator]
 static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+#[cfg(test)]
+mod headless_ui_tests;
 mod history;
 mod icons;
 mod settings;
@@ -13,17 +15,25 @@ mod theme;
 mod vault;
 
 use std::io::{Read, Write};
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use clipboardx_core::AppPaths;
+use clipboardx_model::{CapturedClipboardEvent, ClipboardPayload};
 use clipboardx_ocr::native_provider;
 use clipboardx_updater::{UpdateRecoveryNotice, begin_startup_session, handle_updater_cli_args};
-use gpui_kit::QuitMode;
+use gpui_kit::{
+    AppContext, Bounds, QuitMode, Styled, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, point, px, size,
+};
 use tracing_subscriber::EnvFilter;
 use tracing_subscriber::prelude::*;
 
-use crate::shell::ShellController;
+use crate::shell::{AppWorkspaceView, ShellController};
 use crate::state::AppRuntime;
 
 rust_i18n::i18n!("../../locales", fallback = "zh-CN");
@@ -170,10 +180,226 @@ fn is_update_handoff_launch(args: &[String]) -> bool {
     args.iter().skip(1).any(|arg| arg == "--start-macos-update")
 }
 
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SmokeLaunchConfig {
+    enabled: bool,
+    data_dir: Option<PathBuf>,
+}
+
+fn parse_smoke_launch_config(
+    args: &[String],
+    env_smoke: Option<&str>,
+    env_data_dir: Option<&str>,
+) -> SmokeLaunchConfig {
+    let cli_smoke = args.iter().skip(1).any(|arg| arg == "--smoke-test");
+    let env_smoke_on = env_smoke.is_some_and(|v| {
+        let trimmed = v.trim();
+        trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("yes")
+    });
+
+    let mut cli_data_dir: Option<PathBuf> = None;
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if let Some(val) = arg.strip_prefix("--data-dir=") {
+            if !val.trim().is_empty() {
+                cli_data_dir = Some(PathBuf::from(val));
+            }
+        } else if arg == "--data-dir"
+            && let Some(next) = iter.next()
+            && !next.trim().is_empty()
+        {
+            cli_data_dir = Some(PathBuf::from(next));
+        }
+    }
+
+    let data_dir = cli_data_dir.or_else(|| {
+        env_data_dir
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+    });
+
+    SmokeLaunchConfig {
+        enabled: cli_smoke || env_smoke_on,
+        data_dir,
+    }
+}
+
+struct TempSmokeDirGuard(Option<PathBuf>);
+
+impl Drop for TempSmokeDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
+    let (data_dir, _cleanup_guard) = match data_dir_override {
+        Some(dir) => (dir, TempSmokeDirGuard(None)),
+        None => {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir()
+                .join(format!("clipboardx_smoke_{}_{nanos}", std::process::id()));
+            (dir.clone(), TempSmokeDirGuard(Some(dir)))
+        }
+    };
+
+    let completed = Arc::new(AtomicBool::new(false));
+    let watchdog_done = Arc::clone(&completed);
+    let _ = std::thread::Builder::new()
+        .name("clipboardx-smoke-watchdog".to_owned())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_secs(25));
+            if !watchdog_done.load(Ordering::Acquire) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "CLIPBOARDX_SMOKE_TIMEOUT: native startup smoke test did not finish within 25s"
+                );
+                std::process::exit(2);
+            }
+        });
+
+    let paths = AppPaths::from_root(data_dir);
+    let runtime = match AppRuntime::bootstrap_smoke(paths) {
+        Ok(rt) => rt,
+        Err(err) => {
+            completed.store(true, Ordering::Release);
+            let _ = writeln!(std::io::stderr(), "CLIPBOARDX_SMOKE_BOOTSTRAP_ERR: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let cfg = runtime.snapshot_config();
+    let smoke_event = CapturedClipboardEvent {
+        payload: ClipboardPayload::Text {
+            plain: "ClipboardX smoke check".to_owned(),
+        },
+        source_app_name: Some("SmokeTest".to_owned()),
+        source_app_id: None,
+        captured_at_ms: 1_700_000_000_000,
+    };
+    if let Err(err) = runtime.service.ingest_event(smoke_event, &cfg) {
+        completed.store(true, Ordering::Release);
+        runtime.shutdown_gracefully();
+        let _ = writeln!(std::io::stderr(), "CLIPBOARDX_SMOKE_STORAGE_ERR: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    let ok_flag = Arc::new(AtomicBool::new(false));
+    let ok_in_app = Arc::clone(&ok_flag);
+    let completed_in_app = Arc::clone(&completed);
+
+    gpui_kit::application()
+        .with_assets(crate::icons::AppAssets)
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            crate::theme::register_embedded_fonts(cx);
+
+            let options = WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(32.0), px(32.0)),
+                    size(px(680.0), px(420.0)),
+                ))),
+                titlebar: None,
+                focus: false,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                ..Default::default()
+            };
+
+            let rt_for_win = Rc::clone(&runtime);
+            let opened = cx.open_window(options, |window, cx| {
+                let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt_for_win, window, cx));
+                cx.new(|cx| {
+                    gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+                })
+            });
+
+            let Ok(handle) = opened else {
+                completed_in_app.store(true, Ordering::Release);
+                runtime.shutdown_gracefully();
+                cx.quit();
+                return;
+            };
+
+            let finish_once = Arc::new(AtomicBool::new(false));
+            let finish = {
+                let finish_once = Arc::clone(&finish_once);
+                let ok_flag = Arc::clone(&ok_in_app);
+                let completed = Arc::clone(&completed_in_app);
+                let rt = Rc::clone(&runtime);
+                Rc::new(move |cx: &mut gpui_kit::App| {
+                    if finish_once.swap(true, Ordering::AcqRel) {
+                        return;
+                    }
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.remove_window();
+                    });
+                    rt.shutdown_gracefully();
+                    ok_flag.store(true, Ordering::Release);
+                    completed.store(true, Ordering::Release);
+                    cx.quit();
+                })
+            };
+
+            let finish_on_frame = Rc::clone(&finish);
+            let _ = handle.update(cx, |_, window, _| {
+                window.refresh();
+                window.on_next_frame(move |window, _| {
+                    let finish_second = Rc::clone(&finish_on_frame);
+                    window.on_next_frame(move |_, cx| {
+                        finish_second(cx);
+                    });
+                });
+            });
+
+            // Fallback timer for headless runners without a hardware VSync signal: once the native
+            // window stays alive past startup settlement, complete cleanly.
+            let finish_fallback = Rc::clone(&finish);
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(800))
+                    .await;
+                cx.update(|cx| {
+                    finish_fallback(cx);
+                });
+            })
+            .detach();
+        });
+
+    completed.store(true, Ordering::Release);
+    if ok_flag.load(Ordering::Acquire) {
+        let _ = writeln!(std::io::stdout(), "CLIPBOARDX_SMOKE_OK");
+        ExitCode::SUCCESS
+    } else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "CLIPBOARDX_SMOKE_FAILED: GPUI application exited before window verification completed"
+        );
+        ExitCode::FAILURE
+    }
+}
+
 fn should_preinit_logging_for_cli(args: &[String]) -> bool {
-    args.iter()
-        .skip(1)
-        .any(|arg| arg != "--minimized" && arg != "--silent" && arg != "--toggle")
+    args.iter().skip(1).any(|arg| {
+        arg != "--minimized"
+            && arg != "--silent"
+            && arg != "--toggle"
+            && arg != "--smoke-test"
+            && arg != "--data-dir"
+            && !arg.starts_with("--data-dir=")
+    })
 }
 
 fn wakeup_signal_kind(toggle_requested: bool) -> clipboardx_platform::SingleInstanceWakeup {
@@ -190,6 +416,15 @@ fn main() -> ExitCode {
     }
 
     let cli_args: Vec<String> = std::env::args().collect();
+    let smoke_cfg = parse_smoke_launch_config(
+        &cli_args,
+        std::env::var("CLIPBOARDX_SMOKE_TEST").ok().as_deref(),
+        std::env::var("CLIPBOARDX_DATA_DIR").ok().as_deref(),
+    );
+    if smoke_cfg.enabled {
+        return run_smoke_test(smoke_cfg.data_dir);
+    }
+
     let _helper_log_guard = if should_preinit_logging_for_cli(&cli_args) {
         init_logging()
     } else {
@@ -442,5 +677,45 @@ mod tests {
         assert!(appender.is_some());
         drop(appender);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn smoke_launch_config_parses_cli_and_env_overrides() {
+        let disabled = super::parse_smoke_launch_config(&["ClipboardX".to_owned()], None, None);
+        assert!(!disabled.enabled);
+        assert!(disabled.data_dir.is_none());
+
+        let cli = super::parse_smoke_launch_config(
+            &[
+                "ClipboardX".to_owned(),
+                "--smoke-test".to_owned(),
+                "--data-dir".to_owned(),
+                "/tmp/cbx-smoke".to_owned(),
+            ],
+            None,
+            None,
+        );
+        assert!(cli.enabled);
+        assert_eq!(
+            cli.data_dir,
+            Some(std::path::PathBuf::from("/tmp/cbx-smoke"))
+        );
+
+        let env_cfg = super::parse_smoke_launch_config(
+            &["ClipboardX".to_owned()],
+            Some("1"),
+            Some("/tmp/env-smoke"),
+        );
+        assert!(env_cfg.enabled);
+        assert_eq!(
+            env_cfg.data_dir,
+            Some(std::path::PathBuf::from("/tmp/env-smoke"))
+        );
+
+        assert!(!super::should_preinit_logging_for_cli(&[
+            "ClipboardX".to_owned(),
+            "--smoke-test".to_owned(),
+            "--data-dir=/tmp/cbx".to_owned(),
+        ]));
     }
 }

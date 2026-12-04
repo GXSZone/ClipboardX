@@ -6,6 +6,7 @@ on:
   pull_request:
     branches: [main]
   workflow_dispatch:
+  workflow_call:
 
 permissions:
   contents: read
@@ -36,7 +37,8 @@ jobs:
           sudo apt-get install -y \
             libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
             libwayland-dev libgtk-3-dev libayatana-appindicator3-dev \
-            libxtst-dev libxdo-dev
+            libxtst-dev libxdo-dev \
+            xvfb mesa-vulkan-drivers dbus-x11
 
       - uses: dtolnay/rust-toolchain@stable
         with:
@@ -56,5 +58,41 @@ jobs:
       - name: Architecture and i18n axiom gates
         run: cargo test -p clipboardx-model --test architecture_axioms --test i18n_symmetry
 
-      - name: Full workspace test suite
+      - name: Full workspace test suite (including headless GPUI UI tests)
         run: cargo test --workspace
+
+      - name: Build binary for native startup smoke test
+        run: cargo build -p clipboardx-app
+
+      - name: Native startup smoke test (Windows)
+        if: runner.os == 'Windows'
+        timeout-minutes: 3
+        shell: pwsh
+        run: |
+          $smokeDir = Join-Path $env:RUNNER_TEMP "clipboardx-smoke"
+          if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
+          $proc = Start-Process -FilePath ".\target\debug\clipboardx-app.exe" -ArgumentList @("--smoke-test", "--data-dir", $smokeDir) -Wait -PassThru
+          if ($proc.ExitCode -ne 0) {
+            throw "Windows native startup smoke test failed with exit code $($proc.ExitCode)"
+          }
+          if (-not (Test-Path (Join-Path $smokeDir "history.db"))) {
+            throw "Windows native startup smoke test did not initialize encrypted history.db"
+          }
+
+      - name: Native startup smoke test (macOS)
+        if: runner.os == 'macOS'
+        timeout-minutes: 3
+        run: |
+          SMOKE_DIR="${RUNNER_TEMP}/clipboardx-smoke"
+          rm -rf "$SMOKE_DIR"
+          ./target/debug/clipboardx-app --smoke-test --data-dir "$SMOKE_DIR"
+          test -f "$SMOKE_DIR/history.db"
+
+      - name: Native startup smoke test (Linux Xvfb + Lavapipe)
+        if: runner.os == 'Linux'
+        timeout-minutes: 3
+        run: |
+          SMOKE_DIR="${RUNNER_TEMP}/clipboardx-smoke"
+          rm -rf "$SMOKE_DIR"
+          dbus-run-session -- xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 ./target/debug/clipboardx-app --smoke-test --data-dir "$SMOKE_DIR"
+          test -f "$SMOKE_DIR/history.db"

@@ -9,8 +9,13 @@ permissions:
   contents: write
 
 jobs:
+  verify:
+    name: Pre-Release 3-OS CI Gate
+    uses: ./.github/workflows/ci.yml
+
   build:
     name: Build (${{ matrix.target }})
+    needs: verify
     strategy:
       fail-fast: false
       matrix:
@@ -139,8 +144,22 @@ jobs:
           if (-not $makensis) {
             choco install nsis -y --no-progress | Out-Host
             if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
-            $makensis = "C:\Program Files (x86)\NSIS\makensis.exe"
+            foreach ($cand in @("C:\Program Files (x86)\NSIS\makensis.exe", "C:\Program Files\NSIS\makensis.exe")) {
+              if (Test-Path $cand) { $makensis = $cand; break }
+            }
           }
+          if (-not $makensis) {
+            choco install nsis -y --force --no-progress | Out-Host
+            if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
+            foreach ($cand in @("C:\Program Files (x86)\NSIS\makensis.exe", "C:\Program Files\NSIS\makensis.exe")) {
+              if (Test-Path $cand) { $makensis = $cand; break }
+            }
+          }
+          if (-not $makensis) {
+            throw "makensis.exe not found after NSIS installation"
+          }
+          & $makensis /VERSION
+          if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
           & $makensis /V2 installer.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
