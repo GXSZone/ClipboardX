@@ -184,6 +184,31 @@ mod tests {
     }
 
     #[test]
+    fn native_tray_menu_ids_map_all_four_actions() {
+        let ids = NativeTrayMenuIds {
+            show_id: MenuId::new("show"),
+            pause_id: MenuId::new("pause"),
+            settings_id: MenuId::new("settings"),
+            quit_id: MenuId::new("quit"),
+        };
+        assert_eq!(ids.map_menu_id(&ids.show_id), Some(TrayAction::ShowOrHide));
+        assert_eq!(
+            ids.map_menu_id(&ids.pause_id),
+            Some(TrayAction::TogglePause)
+        );
+        assert_eq!(
+            ids.map_menu_id(&ids.settings_id),
+            Some(TrayAction::OpenSettings)
+        );
+        assert_eq!(ids.map_menu_id(&ids.quit_id), Some(TrayAction::Quit));
+        assert_eq!(ids.map_menu_id(&MenuId::new("unrelated-id")), None);
+    }
+
+    // `muda::Menu::new()` enforces AppKit main-thread creation on macOS (where native tray menus
+    // are disabled anyway via `uses_native_tray_menu == false`), whereas `cargo test` runs on
+    // worker threads.
+    #[cfg(not(target_os = "macos"))]
+    #[test]
     fn native_tray_menu_maps_all_four_actions_and_updates_pause_label() {
         let built = build_native_tray_menu("Show / Hide", "Pause Monitoring", "Settings", "Quit");
         assert!(built.is_ok());

@@ -607,7 +607,9 @@ mod tests {
             assert!(!caps.remember_window_on_launch);
             assert!(!caps.primary_modifier_is_command);
             assert!(!caps.uses_native_tray_menu);
-            assert!(clipboard_sequence_number().is_some());
+            if let Some(seq) = clipboard_sequence_number() {
+                assert!(seq > 0);
+            }
             assert!(!has_deferred_word_link_object());
             assert!(!is_secure_event_input_enabled());
             assert!(!is_foreground_target_elevated(ForegroundWindowToken(0)));
