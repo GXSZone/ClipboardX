@@ -19,7 +19,7 @@ use clipboardx_core::{
 use clipboardx_model::{
     AppConfig, ClipItemId, ClipKind, ClipboardPayload, ClipboardXError, ForegroundWindowToken,
     HotkeyEventKind, PasteActionMode, PlatformBridge, PlatformCapabilities, SecretStore,
-    SecretStorePolicy, SelfUpdateStrategy, UpdateReleaseInfo, VaultEntry,
+    SelfUpdateStrategy, UpdateReleaseInfo, VaultEntry,
 };
 use clipboardx_ocr::{
     InstalledOcrPlugin, OcrPluginManager, native_provider, resolve_active_provider,
@@ -255,15 +255,11 @@ impl AppRuntime {
         rust_i18n::set_locale(config.locale.code());
 
         let caps = clipboardx_platform::detect_capabilities();
-        let secret_policy = if isolated_local_secret {
-            SecretStorePolicy::LocalProtectedFileWithKeyringMigration
+        let secret_store = Arc::new(if isolated_local_secret {
+            OsSecretStore::local_file_only(paths.data_dir.as_path())
         } else {
-            caps.secret_store_policy
-        };
-        let secret_store = Arc::new(OsSecretStore::with_policy(
-            secret_policy,
-            paths.data_dir.as_path(),
-        ));
+            OsSecretStore::with_policy(caps.secret_store_policy, paths.data_dir.as_path())
+        });
         let master_key = secret_store.get_or_create_master_key()?;
         let keys = CryptoKeys::derive_from_master(&master_key)?;
 

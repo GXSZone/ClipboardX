@@ -23,6 +23,7 @@ const MASTER_KEY_LEN: usize = 32;
 pub struct OsSecretStore {
     policy: SecretStorePolicy,
     data_dir: Option<PathBuf>,
+    allow_legacy_keyring_migration: bool,
 }
 
 impl Default for OsSecretStore {
@@ -37,6 +38,7 @@ impl OsSecretStore {
         Self {
             policy: SecretStorePolicy::OsKeyring,
             data_dir: None,
+            allow_legacy_keyring_migration: false,
         }
     }
 
@@ -45,6 +47,19 @@ impl OsSecretStore {
         Self {
             policy,
             data_dir: Some(data_dir.into()),
+            allow_legacy_keyring_migration: policy
+                == SecretStorePolicy::LocalProtectedFileWithKeyringMigration,
+        }
+    }
+
+    /// Creates a strictly isolated local-file-only `SecretStore` (`<data_dir>/.master.key`)
+    /// that never queries or migrates from the host OS keyring (used by `--smoke-test` and
+    /// headless UI tests so host credentials are never touched or leaked).
+    pub fn local_file_only(data_dir: impl Into<PathBuf>) -> Self {
+        Self {
+            policy: SecretStorePolicy::LocalProtectedFileWithKeyringMigration,
+            data_dir: Some(data_dir.into()),
+            allow_legacy_keyring_migration: false,
         }
     }
 
@@ -94,8 +109,13 @@ impl SecretStore for OsSecretStore {
                         "local protected key file policy requires a configured data_dir".to_owned(),
                     )
                 })?;
-                file_migration::FileMasterKeyMigration::new(data_dir)
-                    .resolve(read_legacy_keychain_master_key)
+                if self.allow_legacy_keyring_migration {
+                    file_migration::FileMasterKeyMigration::new(data_dir)
+                        .resolve(read_legacy_keychain_master_key)
+                } else {
+                    file_migration::FileMasterKeyMigration::new(data_dir)
+                        .resolve(|| file_migration::LegacyKeyLookup::NotFound)
+                }
             }
         }
     }
@@ -185,16 +205,30 @@ fn format_trusted_dek_load_error(err_msg: &str) -> StorageError {
     ))
 }
 
+fn classify_keyring_lookup_error(err: &keyring::Error) -> file_migration::LegacyKeyLookup {
+    let message = err.to_string();
+    let lower = message.to_ascii_lowercase();
+    if matches!(err, keyring::Error::NoStorageAccess(_))
+        || lower.contains("no default store")
+        || lower.contains("no storage")
+        || lower.contains("secret service")
+    {
+        file_migration::LegacyKeyLookup::StoreUnavailable(message)
+    } else {
+        file_migration::LegacyKeyLookup::Error(message)
+    }
+}
+
 fn read_legacy_keychain_master_key() -> file_migration::LegacyKeyLookup {
-    let entry = match OsSecretStore::entry(MASTER_KEY_ACCOUNT) {
+    let entry = match Entry::new(KEYRING_SERVICE, MASTER_KEY_ACCOUNT) {
         Ok(entry) => entry,
-        Err(err) => return file_migration::LegacyKeyLookup::Error(err.to_string()),
+        Err(err) => return classify_keyring_lookup_error(&err),
     };
     match entry.get_secret() {
         Ok(secret) if secret.is_empty() => file_migration::LegacyKeyLookup::NotFound,
         Ok(secret) => file_migration::LegacyKeyLookup::Found(Zeroizing::new(secret)),
         Err(keyring::Error::NoEntry) => file_migration::LegacyKeyLookup::NotFound,
-        Err(err) => file_migration::LegacyKeyLookup::Error(err.to_string()),
+        Err(err) => classify_keyring_lookup_error(&err),
     }
 }
 
@@ -209,12 +243,18 @@ mod file_migration {
     use super::{decode_master_key_bytes, generate_random_master_key};
 
     pub(super) const MASTER_KEY_FILE_NAME: &str = ".master.key";
+    const LEGACY_HISTORY_DB_NAME: &str = "history.db";
 
     #[derive(Debug)]
     pub(super) enum LegacyKeyLookup {
         Found(Zeroizing<Vec<u8>>),
         NotFound,
+        StoreUnavailable(String),
         Error(String),
+    }
+
+    fn has_existing_encrypted_history_db(data_dir: &Path) -> bool {
+        fs::metadata(data_dir.join(LEGACY_HISTORY_DB_NAME)).is_ok_and(|meta| meta.len() > 0)
     }
 
     pub(super) struct FileMasterKeyMigration<'a> {
@@ -258,7 +298,16 @@ mod file_migration {
                     }
                 },
                 LegacyKeyLookup::NotFound => generate_random_master_key(),
-                LegacyKeyLookup::Error(err) => {
+                LegacyKeyLookup::StoreUnavailable(reason)
+                    if !has_existing_encrypted_history_db(self.data_dir) =>
+                {
+                    tracing::info!(
+                        reason = %reason,
+                        "no OS keyring backend configured on fresh install; generating local protected master key"
+                    );
+                    generate_random_master_key()
+                }
+                LegacyKeyLookup::StoreUnavailable(err) | LegacyKeyLookup::Error(err) => {
                     return Err(StorageError::Keyring(format!(
                         "read legacy OS keyring master key failed ({err}). \
                          Please allow one-time credential store access for ClipboardX so your \
@@ -626,5 +675,39 @@ mod tests {
         let err = format_trusted_dek_load_error("errSecAuthFailed");
         assert!(matches!(err, StorageError::Keyring(_)));
         assert!(err.to_string().contains("errSecAuthFailed"));
+    }
+
+    #[test]
+    fn store_unavailable_creates_local_key_on_fresh_install_but_protects_existing_db() -> TestResult
+    {
+        // Fresh data directory with no history.db: missing OS keyring backend is safe to initialize.
+        let fresh = TempDirGuard::new("fresh_no_store")?;
+        let created = FileMasterKeyMigration::new(fresh.path()).resolve(|| {
+            LegacyKeyLookup::StoreUnavailable("No default store has been set".to_owned())
+        })?;
+        assert_eq!(created.len(), MASTER_KEY_LEN);
+        assert!(fresh.path().join(MASTER_KEY_FILE_NAME).exists());
+
+        // Existing history.db present: refuse to overwrite key when OS keyring backend is unavailable.
+        let existing = TempDirGuard::new("existing_db_no_store")?;
+        fs::write(existing.path().join("history.db"), b"SQLite format 3\0")?;
+        let err = FileMasterKeyMigration::new(existing.path()).resolve(|| {
+            LegacyKeyLookup::StoreUnavailable("No default store has been set".to_owned())
+        });
+        assert!(matches!(err, Err(StorageError::Keyring(_))));
+        assert!(!existing.path().join(MASTER_KEY_FILE_NAME).exists());
+        Ok(())
+    }
+
+    #[test]
+    fn local_file_only_secret_store_generates_and_reloads_without_os_keyring() -> TestResult {
+        let dir = TempDirGuard::new("local_only")?;
+        let store = OsSecretStore::local_file_only(dir.path());
+        let first = store.get_or_create_master_key()?;
+        assert_eq!(first.len(), MASTER_KEY_LEN);
+        let second = store.get_or_create_master_key()?;
+        assert_eq!(*first, *second);
+        assert!(store.load_vault_trusted_dek()?.is_none());
+        Ok(())
     }
 }
