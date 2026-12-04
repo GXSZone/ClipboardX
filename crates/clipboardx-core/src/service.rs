@@ -696,6 +696,11 @@ impl ClipboardService {
         Ok(self.store.clear_unpinned()?)
     }
 
+    /// Loads and decrypts an image CAS blob (WebP or PNG), normalizing it to PNG bytes.
+    pub fn load_blob_png_bytes(&self, blob_ref: &str) -> Result<Vec<u8>, ClipboardXError> {
+        Ok(self.store.blobs().get_image_png_bytes(blob_ref)?)
+    }
+
     /// Reconstructs a `ClipboardPayload` ready for OS clipboard write-back.
     pub fn load_payload_for_paste(
         &self,
@@ -771,7 +776,7 @@ impl ClipboardService {
                 let blob = item.blob_ref.ok_or_else(|| {
                     ClipboardXError::Validation("missing image blob_ref".to_owned())
                 })?;
-                let png_bytes = self.store.blobs().get_image_png_bytes(&blob)?;
+                let png_bytes = self.load_blob_png_bytes(&blob)?;
                 let meta: serde_json::Value =
                     serde_json::from_str(&item.summary.meta_json).unwrap_or_default();
                 let width = meta["width"].as_u64().unwrap_or(0) as u32;
@@ -931,6 +936,29 @@ pub fn is_high_confidence_secret_text(text: &str) -> bool {
     false
 }
 
+fn compile_ignore_regex(pattern: &str) -> Result<Regex, String> {
+    let pat = pattern.trim();
+    if pat.is_empty() {
+        return Err("ignore regex pattern must not be empty".to_owned());
+    }
+    if pat.len() > MAX_REGEX_PATTERN_BYTES {
+        return Err(format!(
+            "ignore regex pattern exceeds {MAX_REGEX_PATTERN_BYTES} bytes"
+        ));
+    }
+    RegexBuilder::new(pat)
+        .size_limit(MAX_REGEX_SIZE_LIMIT)
+        .dfa_size_limit(MAX_REGEX_SIZE_LIMIT)
+        .build()
+        .map_err(|err| err.to_string())
+}
+
+/// Validates a user-defined ignore regex pattern using the exact same length and
+/// NFA/DFA size bounds enforced by [`matches_any_ignore_regex`].
+pub fn validate_ignore_regex(pattern: &str) -> Result<(), String> {
+    compile_ignore_regex(pattern).map(|_| ())
+}
+
 /// Evaluates user-defined ignore regex rules against `text`.
 /// Invalid, oversized (> 512 bytes), or size-limit-exceeding patterns are safely skipped.
 pub fn matches_any_ignore_regex(text: &str, rules: &[String]) -> bool {
@@ -938,15 +966,7 @@ pub fn matches_any_ignore_regex(text: &str, rules: &[String]) -> bool {
         return false;
     }
     for rule in rules {
-        let pat = rule.trim();
-        if pat.is_empty() || pat.len() > MAX_REGEX_PATTERN_BYTES {
-            continue;
-        }
-        let Ok(re) = RegexBuilder::new(pat)
-            .size_limit(MAX_REGEX_SIZE_LIMIT)
-            .dfa_size_limit(MAX_REGEX_SIZE_LIMIT)
-            .build()
-        else {
+        let Ok(re) = compile_ignore_regex(rule) else {
             continue;
         };
         if re.is_match(text) {
@@ -1349,6 +1369,55 @@ mod tests {
             svc.load_payload_for_paste(restored_id, true)?,
             ClipboardPayload::Text { plain: huge_text }
         );
+
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn validate_ignore_regex_enforces_empty_length_syntax_and_size_limits() {
+        assert!(validate_ignore_regex("").is_err());
+        assert!(validate_ignore_regex("   \t\n").is_err());
+        assert!(validate_ignore_regex(&"a".repeat(MAX_REGEX_PATTERN_BYTES + 1)).is_err());
+        assert!(validate_ignore_regex("[unclosed(").is_err());
+        assert!(validate_ignore_regex("a{100000}").is_err());
+
+        assert!(validate_ignore_regex(&"a".repeat(MAX_REGEX_PATTERN_BYTES)).is_ok());
+        assert!(validate_ignore_regex(r"  ^SECRET_PREFIX_\d{4}$  ").is_ok());
+    }
+
+    #[test]
+    fn load_blob_png_bytes_reads_ingested_image_and_rejects_missing_ref() -> TestResult {
+        let (dir, svc) = make_test_service("load_blob_png_bytes")?;
+        let cfg = AppConfig::default();
+        let png = make_png(24, 16)?;
+
+        let id = svc
+            .ingest_event(
+                CapturedClipboardEvent {
+                    payload: ClipboardPayload::Image {
+                        png_bytes: png,
+                        width: 24,
+                        height: 16,
+                    },
+                    source_app_name: Some("SnippingTool".to_owned()),
+                    source_app_id: None,
+                    captured_at_ms: 42_000,
+                },
+                &cfg,
+            )?
+            .ok_or("expected ingested image item")?;
+
+        let item = svc.get_item(id)?;
+        let blob_ref = item.blob_ref.as_deref().ok_or("expected image blob_ref")?;
+        let loaded = svc.load_blob_png_bytes(blob_ref)?;
+        assert!(loaded.starts_with(b"\x89PNG\r\n\x1a\n"));
+
+        let decoded = image::load_from_memory(&loaded)?;
+        assert_eq!(decoded.width(), 24);
+        assert_eq!(decoded.height(), 16);
+
+        assert!(svc.load_blob_png_bytes("nonexistent-blob-ref").is_err());
 
         let _ = fs::remove_dir_all(dir);
         Ok(())

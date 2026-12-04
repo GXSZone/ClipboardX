@@ -1070,34 +1070,10 @@ impl HistoryStore {
         Ok(out)
     }
 
-    /// Inserts an archived record idempotently by `content_hash`.
-    /// Existing items keep their current alias, pin state, and group assignment while filling blanks.
-    /// Returns `Ok(true)` if inserted as a new row, or `Ok(false)` if merged/skipped.
-    #[allow(clippy::too_many_arguments)]
-    pub fn import_item_idempotent(
-        &self,
-        rec: &NewClipRecord,
-        is_pinned: bool,
-        group_id: Option<GroupId>,
-        alias: &str,
-        ocr_text: &str,
-        created_at_ms: i64,
-    ) -> Result<bool, StorageError> {
-        self.import_item_with_options(
-            rec,
-            &ImportClipOptions {
-                is_pinned,
-                pin_order: None,
-                group_id,
-                alias,
-                ocr_text,
-                created_at_ms,
-            },
-        )
-    }
-
     /// Inserts an archived record idempotently by `content_hash`, preserving `pin_order`
     /// when present in newer `.cbx` archives while staying backwards-compatible with legacy exports.
+    /// Existing items keep their current alias, pin state, and group assignment while filling blanks.
+    /// Returns `Ok(true)` if inserted as a new row, or `Ok(false)` if merged/skipped.
     pub fn import_item_with_options(
         &self,
         rec: &NewClipRecord,

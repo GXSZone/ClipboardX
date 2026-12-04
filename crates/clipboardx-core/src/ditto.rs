@@ -3,7 +3,7 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clipboardx_model::{ClipKind, ClipboardPayload, ClipboardXError, GroupId, SmartSubtype};
-use clipboardx_storage::db::NewClipRecord;
+use clipboardx_storage::db::{ImportClipOptions, NewClipRecord};
 use clipboardx_storage::{DittoStreamItem, HistoryStore, sha256_hex, stream_ditto_database};
 use serde_json::json;
 
@@ -94,13 +94,16 @@ pub fn import_ditto_database(
                     };
                     record.preview_text = sanitize_preview_text(&record.preview_text);
 
-                    let inserted = history.import_item_idempotent(
+                    let inserted = history.import_item_with_options(
                         &record,
-                        clip.is_favorite,
-                        mapped_group,
-                        &clip.alias,
-                        "",
-                        created_ms,
+                        &ImportClipOptions {
+                            is_pinned: clip.is_favorite,
+                            pin_order: None,
+                            group_id: mapped_group,
+                            alias: &clip.alias,
+                            ocr_text: "",
+                            created_at_ms: created_ms,
+                        },
                     )?;
                     if inserted {
                         imported_items += 1;

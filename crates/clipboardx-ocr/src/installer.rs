@@ -95,6 +95,20 @@ struct RapidOcrDownloadSource {
     expected_sha256: String,
 }
 
+fn supports_automatic_rapidocr_download_for(is_windows: bool, manifest_url: Option<&str>) -> bool {
+    is_windows || manifest_url.is_some_and(|url| !url.trim().is_empty())
+}
+
+/// Returns whether one-click RapidOCR download is supported on this platform/environment.
+///
+/// Mirrors [`OcrPluginManager::install_official_rapidocr_with_progress`]: Windows ships
+/// official pinned mirrors out of the box, while non-Windows platforms require a non-empty
+/// `CLIPBOARDX_RAPIDOCR_MANIFEST_URL` override.
+pub fn supports_automatic_rapidocr_download() -> bool {
+    let manifest_url = std::env::var("CLIPBOARDX_RAPIDOCR_MANIFEST_URL").ok();
+    supports_automatic_rapidocr_download_for(cfg!(target_os = "windows"), manifest_url.as_deref())
+}
+
 /// Locally installed OCR plugin metadata resolved from `<plugins_dir>/<id>/plugin.json`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct InstalledOcrPlugin {
@@ -1247,5 +1261,27 @@ mod tests {
         let a = next_temp_suffix();
         let b = next_temp_suffix();
         assert_ne!(a, b);
+    }
+
+    #[test]
+    fn automatic_rapidocr_download_probe_matches_platform_and_manifest_policy() {
+        // Windows supports built-in pinned RapidOCR mirrors without custom manifest override.
+        assert!(supports_automatic_rapidocr_download_for(true, None));
+        assert!(supports_automatic_rapidocr_download_for(true, Some("")));
+
+        // Non-Windows requires a non-empty CLIPBOARDX_RAPIDOCR_MANIFEST_URL override.
+        assert!(!supports_automatic_rapidocr_download_for(false, None));
+        assert!(!supports_automatic_rapidocr_download_for(false, Some("")));
+        assert!(!supports_automatic_rapidocr_download_for(
+            false,
+            Some("   \t\n ")
+        ));
+        assert!(supports_automatic_rapidocr_download_for(
+            false,
+            Some("https://mirror.example.com/rapidocr-manifest.json")
+        ));
+
+        #[cfg(target_os = "windows")]
+        assert!(supports_automatic_rapidocr_download());
     }
 }

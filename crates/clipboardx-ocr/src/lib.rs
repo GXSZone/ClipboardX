@@ -17,7 +17,7 @@ use std::sync::Arc;
 
 use clipboardx_model::{OcrError, OcrOutput, OcrProvider};
 
-pub use installer::{InstalledOcrPlugin, OcrPluginManager};
+pub use installer::{InstalledOcrPlugin, OcrPluginManager, supports_automatic_rapidocr_download};
 pub use plugin::{JsonRpcOcrProvider, OcrPluginManifest, validate_plugin_executable};
 
 /// Fallback no-op native provider on platforms without built-in OS OCR APIs (e.g. Linux),
