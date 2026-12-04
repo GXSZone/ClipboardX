@@ -1193,16 +1193,39 @@ impl AppRuntime {
         self.last_foreground.lock().ok().and_then(|guard| *guard)
     }
 
-    /// Writes `id`'s payload to the OS clipboard and triggers focus restoration + paste
-    /// if configured and not running on a restricted Wayland compositor.
+    /// Resolves whether a paste invocation should strip rich formatting into plain text:
+    /// - When `plain_by_default == false` (default): `Enter` preserves rich format, `Shift+Enter` pastes plain text.
+    /// - When `plain_by_default == true`: `Enter` pastes plain text, `Shift+Enter` inverts back to rich format.
+    pub const fn resolve_paste_plain_mode(plain_by_default: bool, shift_held: bool) -> bool {
+        plain_by_default ^ shift_held
+    }
+
+    /// Writes `id`'s payload to the OS clipboard using the default-plain toggle XOR `shift_held`
+    /// and triggers focus restoration + paste if configured and supported.
     pub fn execute_paste(
         &self,
         id: ClipItemId,
-        plain_text_only: bool,
+        shift_held: bool,
         copy_only: bool,
     ) -> Result<(), ClipboardXError> {
         let cfg = self.snapshot_config();
-        let effective_plain = plain_text_only || cfg.paste_plain_text_by_default;
+        let effective_plain = if copy_only {
+            shift_held
+        } else {
+            Self::resolve_paste_plain_mode(cfg.paste_plain_text_by_default, shift_held)
+        };
+        self.execute_paste_with_mode(id, effective_plain, copy_only)
+    }
+
+    /// Writes `id`'s payload to the OS clipboard with an explicit plain-text override (used by
+    /// context menu / preview buttons whose labels explicitly specify rich vs. plain output).
+    pub fn execute_paste_with_mode(
+        &self,
+        id: ClipItemId,
+        effective_plain: bool,
+        copy_only: bool,
+    ) -> Result<(), ClipboardXError> {
+        let cfg = self.snapshot_config();
         let payload = self.service.load_payload_for_paste(id, effective_plain)?;
         self.platform.write_clipboard(&payload)?;
 
@@ -2651,5 +2674,13 @@ mod tests {
         );
         assert!(toast_message_for_platform_error(&PlatformError::Window("other".into())).is_none());
         rust_i18n::set_locale("zh-CN");
+    }
+
+    #[test]
+    fn resolve_paste_plain_mode_inverts_when_default_plain_enabled() {
+        assert!(!AppRuntime::resolve_paste_plain_mode(false, false));
+        assert!(AppRuntime::resolve_paste_plain_mode(false, true));
+        assert!(AppRuntime::resolve_paste_plain_mode(true, false));
+        assert!(!AppRuntime::resolve_paste_plain_mode(true, true));
     }
 }

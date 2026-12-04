@@ -1,7 +1,11 @@
+mod actions;
+mod dialogs;
+mod drag_paste;
+mod list_view;
 pub mod preview;
+mod undo;
 
 use std::collections::HashMap;
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -9,53 +13,40 @@ use std::time::{Duration, Instant};
 
 use clipboardx_core::inspector::parse_data_image_uri;
 use clipboardx_model::{
-    ClipItem, ClipItemId, ClipKind, ClipSummary, ClipboardPayload, FilterTab, Group, GroupId,
-    HotkeyKeyDecision, LayoutSpec, PinMoveDirection, PlatformBridge, SmartSubtype, VaultEntry,
-    VaultEntryId, VaultUnlockPolicy,
+    ClipItem, ClipItemId, ClipKind, ClipSummary, FilterTab, Group, GroupId, PinMoveDirection,
+    SmartSubtype, VaultEntry, VaultEntryId,
 };
-use clipboardx_platform::{
-    AutofillAction, NativeDragData, is_cursor_over_own_window, is_native_drag_active,
-    open_external_url, reveal_file_in_os, start_native_drag, write_temp_drag_png,
-};
+use clipboardx_platform::{AutofillAction, is_native_drag_active};
 use gpui_kit::assets::IconName;
-use gpui_kit::component::input::{Input, InputEvent, InputState, Textarea, TextareaState};
+use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Image, ImageFormat,
-    ImageSource, KeyDownEvent, ListAlignment, ListState, MouseButton, MouseMoveEvent, MouseUpEvent,
-    ObjectFit, Pixels, Point, Render, SharedString, StyledText, Subscription, Task, Window, canvas,
-    div, img, list, px,
+    App, Context, Entity, FocusHandle, Focusable, Image, ImageFormat, ListAlignment, ListState,
+    MouseButton, MouseMoveEvent, MouseUpEvent, Pixels, Point, Render, Subscription, Task, Window,
+    canvas, div, px,
 };
 use rust_i18n::t;
 
-use crate::history::preview::{
-    PreparedPreview, PreviewCallbacks, PreviewRenderProps, build_query_highlights,
-    clamp_textarea_preview_text, decode_base64_bytes, format_relative_time, render_preview_card,
-};
-use crate::icons::{
-    AppIcon, allows_search_focus, app_icon, handle_hotkey_key_down, input_shield,
-    is_blind_dragging, kit_icon, reset_blind_drag_click_guard, selected_textarea_snippet,
-    sync_readonly_textarea, was_blind_drag_consumed,
-};
+use crate::history::actions::search_debounce_delay_ms;
+use crate::history::drag_paste::MultiSelection;
+use crate::history::list_view::PanelChromeCtx;
+use crate::history::preview::{PreparedPreview, clamp_textarea_preview_text, decode_base64_bytes};
+use crate::history::undo::{DeletedClipUndoStack, UNDO_TTL};
+use crate::icons::{allows_search_focus, sync_readonly_textarea};
 use crate::shell::hover_preview_popup::HoverPreviewContent;
 use crate::state::AppRuntime;
-use crate::theme::{
-    ThemePalette, extract_color_swatch_hsla, lerp_f32, mono_font_family, sync_component_theme,
-    ui_font_family, ui_weight_bold,
-};
-use crate::vault::{
-    RowContextMenuCb, RowHoverCb, RowIndexCb, VaultCallbacks, VaultPaneProps, VaultRowActions,
-    VaultUiState, render_vault_list_row, render_vault_right_pane,
-};
+use crate::theme::{ThemePalette, lerp_f32, sync_component_theme, ui_font_family};
+use crate::vault::VaultUiState;
 
-const WARM_THUMB_BATCH: usize = 2;
-const TAB_HOVER_DWELL_MS: u64 = 55;
-const SLIM_LIST_TOP_LOGICAL_Y: f32 = 70.0;
-const INITIAL_FETCH_LIMIT: usize = 120;
-const MAX_FETCH_LIMIT: usize = 2400;
+pub(super) const WARM_THUMB_BATCH: usize = 2;
+pub(super) const TAB_HOVER_DWELL_MS: u64 = 55;
+pub(super) const SLIM_LIST_TOP_LOGICAL_Y: f32 = 70.0;
+pub(super) const INITIAL_FETCH_LIMIT: usize = 120;
+pub(super) const MAX_FETCH_LIMIT: usize = 2400;
+pub(super) const SEARCH_DEBOUNCE_MS: u64 = 60;
 
 #[inline]
-fn spx(ui_scale: f32, base: f32) -> f32 {
+pub(super) fn spx(ui_scale: f32, base: f32) -> f32 {
     ((base * ui_scale) * 2.0).round() / 2.0
 }
 
@@ -90,19 +81,19 @@ pub enum PanelRequest {
 }
 
 #[derive(Debug, Clone)]
-enum RowEntry {
+pub(super) enum RowEntry {
     Clip(ClipSummary),
     Vault(VaultEntry),
 }
 
 #[derive(Debug, Clone)]
-struct ContextMenuState {
-    row_index: usize,
-    position: Point<Pixels>,
+pub(super) struct ContextMenuState {
+    pub(super) row_index: usize,
+    pub(super) position: Point<Pixels>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum ContextMenuTone {
+pub(super) enum ContextMenuTone {
     Primary,
     AccentBlue,
     AccentPurple,
@@ -110,7 +101,7 @@ enum ContextMenuTone {
 }
 
 impl ContextMenuTone {
-    fn resolve(self, palette: &ThemePalette) -> gpui_kit::Hsla {
+    pub(super) fn resolve(self, palette: &ThemePalette) -> gpui_kit::Hsla {
         match self {
             Self::Primary => palette.text_primary,
             Self::AccentBlue => palette.accent_blue,
@@ -120,13 +111,26 @@ impl ContextMenuTone {
     }
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TextCleanTransform {
+    Trim,
+    SingleLine,
+    Lowercase,
+    Uppercase,
+}
+
 #[derive(Debug, Clone)]
-enum ContextMenuAction {
+pub(super) enum ContextMenuAction {
     ClipPaste {
         id: ClipItemId,
         plain: bool,
     },
     ClipCopyOnly(ClipItemId),
+    ClipCopyFilePaths(ClipItemId),
+    ClipCleanPaste {
+        id: ClipItemId,
+        mode: TextCleanTransform,
+    },
     ClipPinToScreen(ClipItemId),
     ClipToggleTopPin {
         id: ClipItemId,
@@ -150,21 +154,45 @@ enum ContextMenuAction {
     VaultDelete(VaultEntryId),
 }
 
+#[derive(Debug, Clone)]
+pub(super) struct ContextMenuItem {
+    pub(super) id: &'static str,
+    pub(super) icon: IconName,
+    pub(super) label: String,
+    pub(super) tone: ContextMenuTone,
+    pub(super) action: ContextMenuAction,
+}
+
+#[derive(Debug, Clone)]
+pub(super) enum ContextMenuEntry {
+    Action(ContextMenuItem),
+    CleanPasteBar { id: ClipItemId },
+}
+
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct ContextMenuLayout {
+    pub(super) left: f32,
+    pub(super) top: f32,
+    pub(super) width: f32,
+    pub(super) height: f32,
+    pub(super) flipped_upward: bool,
+}
+
 #[derive(Debug, Clone, Copy)]
-struct RowIconDragState {
-    item_id: ClipItemId,
-    source_row_index: usize,
-    is_top_pinned: bool,
-    start_pos: Point<Pixels>,
-    active: bool,
-    target_pinned_index: Option<usize>,
+pub(super) struct RowIconDragState {
+    pub(super) item_id: ClipItemId,
+    pub(super) source_row_index: usize,
+    pub(super) is_top_pinned: bool,
+    pub(super) start_pos: Point<Pixels>,
+    pub(super) active: bool,
+    pub(super) target_pinned_index: Option<usize>,
 }
 
 /// RAII re-entrancy guard ensuring at most one modal OS `DoDragDrop` loop is active at a time.
-struct NativeDragFlightGuard(Arc<AtomicBool>);
+pub(super) struct NativeDragFlightGuard(Arc<AtomicBool>);
 
 impl NativeDragFlightGuard {
-    fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
+    pub(super) fn try_acquire(flag: &Arc<AtomicBool>) -> Option<Self> {
         flag.compare_exchange(false, true, Ordering::AcqRel, Ordering::Acquire)
             .ok()
             .map(|_| Self(Arc::clone(flag)))
@@ -178,21 +206,10 @@ impl Drop for NativeDragFlightGuard {
 }
 
 #[derive(Debug, Clone)]
-struct ContextMenuItem {
-    id: &'static str,
-    icon: IconName,
-    label: String,
-    tone: ContextMenuTone,
-    action: ContextMenuAction,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq)]
-struct ContextMenuLayout {
-    left: f32,
-    top: f32,
-    width: f32,
-    height: f32,
-    flipped_upward: bool,
+pub(super) struct ToastBanner {
+    pub(super) message: String,
+    pub(super) shown_at: Instant,
+    pub(super) undoable: bool,
 }
 
 /// Computes the next `(active_index, pointer_hovered_index)` on row hover enter/leave:
@@ -211,6 +228,31 @@ pub(crate) fn next_hover_state(
         (active_index, None)
     } else {
         (active_index, pointer_hovered_index)
+    }
+}
+
+/// Resolves the active row index after a list refresh while locking onto `anchored_clip_id`
+/// whenever present (so `move_to_top_on_use` or background reorders never silently shift focus
+/// onto an unrelated entry).
+pub(crate) fn resolve_anchored_active_index(
+    rows: &[RowEntry],
+    prev_index: Option<usize>,
+    anchored_clip_id: Option<ClipItemId>,
+) -> Option<usize> {
+    if rows.is_empty() {
+        return None;
+    }
+    if let Some(target_id) = anchored_clip_id
+        && let Some(pos) = rows
+            .iter()
+            .position(|row| matches!(row, RowEntry::Clip(summary) if summary.id == target_id))
+    {
+        return Some(pos);
+    }
+    match prev_index {
+        None => Some(0),
+        Some(idx) if idx >= rows.len() => Some(rows.len() - 1),
+        Some(idx) => Some(idx),
     }
 }
 
@@ -271,57 +313,62 @@ fn compute_drawer_layout(dt: DrawerTransitionVisual, left_list_width: f32) -> Dr
 
 /// Primary clipboard & account-vault panel rendering both the 680x420 dual-pane layout
 /// and the 328x420 slim single-column mode with 180ms VSync-driven smooth collapse animation,
-/// unified single hover-sticky highlight, hover-to-switch tabs, instant image preview, and context menus.
+/// unified single hover-sticky highlight, hover-to-switch tabs, instant image preview,
+/// multi-select batch actions, in-memory delete undo, and context menus.
 pub struct HistoryPanel {
-    runtime: Rc<AppRuntime>,
-    on_request: Rc<dyn Fn(PanelRequest)>,
-    focus_handle: FocusHandle,
-    search_input: Entity<InputState>,
-    alias_input: Entity<InputState>,
-    alias_editing_id: Option<ClipItemId>,
-    group_input: Entity<InputState>,
-    group_editing_id: Option<ClipItemId>,
-    content_input: Entity<TextareaState>,
-    content_editing_id: Option<ClipItemId>,
-    preview_textarea: Entity<TextareaState>,
-    group_popover_open: bool,
-    image_actual_size: bool,
-    vault_ui: VaultUiState,
+    pub(super) runtime: Rc<AppRuntime>,
+    pub(super) on_request: Rc<dyn Fn(PanelRequest)>,
+    pub(super) focus_handle: FocusHandle,
+    pub(super) search_input: Entity<InputState>,
+    pub(super) alias_input: Entity<InputState>,
+    pub(super) alias_editing_id: Option<ClipItemId>,
+    pub(super) group_input: Entity<InputState>,
+    pub(super) group_editing_id: Option<ClipItemId>,
+    pub(super) content_input: Entity<TextareaState>,
+    pub(super) content_editing_id: Option<ClipItemId>,
+    pub(super) preview_textarea: Entity<TextareaState>,
+    pub(super) group_popover_open: bool,
+    pub(super) image_actual_size: bool,
+    pub(super) vault_ui: VaultUiState,
     _subscriptions: Vec<Subscription>,
-    list_state: ListState,
+    pub(super) list_state: ListState,
 
-    palette: ThemePalette,
-    is_slim: bool,
-    drawer_transition: Option<DrawerTransitionVisual>,
-    window_pinned: bool,
+    pub(super) palette: ThemePalette,
+    pub(super) is_slim: bool,
+    pub(super) drawer_transition: Option<DrawerTransitionVisual>,
+    pub(super) window_pinned: bool,
 
-    active_tab: FilterTab,
-    hover_tab_task: Option<Task<()>>,
-    active_group: Option<GroupId>,
-    groups: Vec<Group>,
-    search_query: String,
-    fetch_limit: usize,
-    rows: Rc<[RowEntry]>,
-    total_count: u64,
-    active_index: Option<usize>,
-    pointer_hovered_index: Option<usize>,
-    pressed_clip_id: Option<ClipItemId>,
-    row_icon_drag: Option<RowIconDragState>,
-    native_drag_in_flight: Arc<AtomicBool>,
-    revealed_sensitive_id: Option<ClipItemId>,
-    context_menu: Option<ContextMenuState>,
-    selected_item: Option<ClipItem>,
-    prepared_preview: Option<PreparedPreview>,
-    item_cache: HashMap<ClipItemId, (ClipItem, PreparedPreview)>,
-    selected_vault: Option<VaultEntry>,
-    vault_initialized: bool,
-    vault_has_passphrase: bool,
-    cached_image: Option<(ClipItemId, Arc<Image>)>,
-    copied_feedback: Option<(String, Instant)>,
-    copied_clear_task: Option<Task<()>>,
-    toast_message: Option<(String, Instant)>,
-    toast_clear_task: Option<Task<()>>,
-    vault_delete_confirm_task: Option<Task<()>>,
+    pub(super) active_tab: FilterTab,
+    pub(super) hover_tab_task: Option<Task<()>>,
+    pub(super) active_group: Option<GroupId>,
+    pub(super) groups: Vec<Group>,
+    pub(super) search_query: String,
+    pub(super) pending_search_query: Option<String>,
+    pub(super) search_debounce_task: Option<Task<()>>,
+    pub(super) fetch_limit: usize,
+    pub(super) rows: Rc<[RowEntry]>,
+    pub(super) total_count: u64,
+    pub(super) active_index: Option<usize>,
+    pub(super) pointer_hovered_index: Option<usize>,
+    pub(super) pressed_clip_id: Option<ClipItemId>,
+    pub(super) multi_selection: MultiSelection,
+    pub(super) undo_stack: DeletedClipUndoStack,
+    pub(super) row_icon_drag: Option<RowIconDragState>,
+    pub(super) native_drag_in_flight: Arc<AtomicBool>,
+    pub(super) revealed_sensitive_id: Option<ClipItemId>,
+    pub(super) context_menu: Option<ContextMenuState>,
+    pub(super) selected_item: Option<ClipItem>,
+    pub(super) prepared_preview: Option<PreparedPreview>,
+    pub(super) item_cache: HashMap<ClipItemId, (ClipItem, PreparedPreview)>,
+    pub(super) selected_vault: Option<VaultEntry>,
+    pub(super) vault_initialized: bool,
+    pub(super) vault_has_passphrase: bool,
+    pub(super) cached_image: Option<(ClipItemId, Arc<Image>)>,
+    pub(super) copied_feedback: Option<(String, Instant)>,
+    pub(super) copied_clear_task: Option<Task<()>>,
+    pub(super) toast_banner: Option<ToastBanner>,
+    pub(super) toast_clear_task: Option<Task<()>>,
+    pub(super) vault_delete_confirm_task: Option<Task<()>>,
 }
 
 impl Focusable for HistoryPanel {
@@ -377,13 +424,7 @@ impl HistoryPanel {
         let search_sub = cx.subscribe_in(&search_input, window, |this, state, ev, _window, cx| {
             if matches!(ev, InputEvent::Change) {
                 let text = state.read(cx).value().to_string();
-                if text != this.search_query {
-                    this.search_query = text;
-                    this.fetch_limit = INITIAL_FETCH_LIMIT;
-                    this.active_index = None;
-                    this.pointer_hovered_index = None;
-                    this.refresh_items_with_scroll(cx, true);
-                }
+                this.schedule_search_query(text, cx);
             }
         });
 
@@ -433,12 +474,16 @@ impl HistoryPanel {
             active_group: None,
             groups: Vec::new(),
             search_query: String::new(),
+            pending_search_query: None,
+            search_debounce_task: None,
             fetch_limit: INITIAL_FETCH_LIMIT,
             rows: Rc::from([]),
             total_count: 0,
             active_index: None,
             pointer_hovered_index: None,
             pressed_clip_id: None,
+            multi_selection: MultiSelection::new(),
+            undo_stack: DeletedClipUndoStack::new(),
             row_icon_drag: None,
             native_drag_in_flight: Arc::new(AtomicBool::new(false)),
             revealed_sensitive_id: None,
@@ -452,7 +497,7 @@ impl HistoryPanel {
             cached_image: None,
             copied_feedback: None,
             copied_clear_task: None,
-            toast_message: None,
+            toast_banner: None,
             toast_clear_task: None,
             vault_delete_confirm_task: None,
         };
@@ -460,24 +505,76 @@ impl HistoryPanel {
         panel
     }
 
-    /// Pulls any queued transient Toast notification from `AppRuntime` and schedules auto-dismissal.
-    pub fn sync_pending_toast(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(msg) = self.runtime.take_pending_toast() else {
+    /// Schedules search refresh: `0ms` immediate reset when clearing input, `60ms` debounce for typing.
+    fn schedule_search_query(&mut self, text: String, cx: &mut Context<'_, Self>) {
+        let delay_ms = search_debounce_delay_ms(&text);
+        if delay_ms == 0 {
+            self.pending_search_query = None;
+            self.search_debounce_task = None;
+            if text != self.search_query {
+                self.search_query = text;
+                self.fetch_limit = INITIAL_FETCH_LIMIT;
+                self.active_index = None;
+                self.pointer_hovered_index = None;
+                self.multi_selection.clear();
+                self.refresh_items_with_scroll(cx, true);
+            }
             return;
-        };
+        }
+        if self.pending_search_query.as_deref() == Some(text.as_str())
+            || (self.pending_search_query.is_none() && self.search_query == text)
+        {
+            return;
+        }
+        self.pending_search_query = Some(text.clone());
+        self.search_debounce_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(delay_ms))
+                .await;
+            let _ = weak.update(cx, |panel, cx| {
+                if panel.pending_search_query.as_deref() == Some(text.as_str()) {
+                    panel.flush_pending_search(cx);
+                }
+            });
+        }));
+    }
+
+    /// Synchronously applies any pending debounced search query (called before `Enter` / paste
+    /// activation so fast typists never paste a stale pre-filter entry).
+    pub(super) fn flush_pending_search(&mut self, cx: &mut Context<'_, Self>) -> bool {
+        self.search_debounce_task = None;
+        let pending = self.pending_search_query.take();
+        let live_text = self.search_input.read(cx).value().to_string();
+        let next = pending.unwrap_or(live_text);
+        if next == self.search_query {
+            return false;
+        }
+        self.search_query = next;
+        self.fetch_limit = INITIAL_FETCH_LIMIT;
+        self.active_index = None;
+        self.pointer_hovered_index = None;
+        self.multi_selection.clear();
+        self.refresh_items_with_scroll(cx, true);
+        true
+    }
+
+    /// Shows a standard transient toast message (`3.6s`).
+    pub(super) fn show_toast(&mut self, msg: String, cx: &mut Context<'_, Self>) {
         let now = Instant::now();
-        self.toast_message = Some((msg, now));
+        self.toast_banner = Some(ToastBanner {
+            message: msg,
+            shown_at: now,
+            undoable: false,
+        });
         self.toast_clear_task = Some(cx.spawn(async move |weak, cx| {
             cx.background_executor()
                 .timer(Duration::from_millis(3600))
                 .await;
             let _ = weak.update(cx, |panel, cx| {
-                if panel
-                    .toast_message
-                    .as_ref()
-                    .is_some_and(|(_, at)| at.elapsed() >= Duration::from_millis(3500))
-                {
-                    panel.toast_message = None;
+                if panel.toast_banner.as_ref().is_some_and(|b| {
+                    !b.undoable && b.shown_at.elapsed() >= Duration::from_millis(3500)
+                }) {
+                    panel.toast_banner = None;
                     cx.notify();
                 }
             });
@@ -485,41 +582,54 @@ impl HistoryPanel {
         cx.notify();
     }
 
-    /// Clears sensitive vault editor buffers immediately when the vault is locked externally
-    /// (for example via Settings → Vault & Privacy → Lock Now).
-    pub fn clear_vault_editor_if_locked(
-        &mut self,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let cfg = self.runtime.snapshot_config();
-        if !self
-            .runtime
-            .vault
-            .is_unlocked(cfg.vault_unlock_policy, cfg.vault_timeout_minutes)
-        {
-            self.selected_vault = None;
-            self.vault_ui.clear_sensitive_editor(window, cx);
-            cx.notify();
-        }
+    /// Shows a deletion Undo toast (`30s` TTL aligned with the in-memory undo stack).
+    pub(super) fn show_undo_toast(&mut self, msg: String, cx: &mut Context<'_, Self>) {
+        let now = Instant::now();
+        self.toast_banner = Some(ToastBanner {
+            message: msg,
+            shown_at: now,
+            undoable: true,
+        });
+        self.toast_clear_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(UNDO_TTL).await;
+            let _ = weak.update(cx, |panel, cx| {
+                panel.undo_stack.prune_expired_at(Instant::now());
+                if panel
+                    .toast_banner
+                    .as_ref()
+                    .is_some_and(|b| b.undoable && b.shown_at.elapsed() >= UNDO_TTL)
+                {
+                    panel.toast_banner = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Pulls any queued transient Toast notification from `AppRuntime` and schedules auto-dismissal.
+    pub fn sync_pending_toast(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(msg) = self.runtime.take_pending_toast() else {
+            return;
+        };
+        self.show_toast(msg, cx);
     }
 
     pub fn is_slim(&self) -> bool {
         self.is_slim
     }
 
-    /// Updates the continuous slim <-> dual drawer transition visual state driven by the shell.
+    /// Updates continuous slim <-> dual drawer transition visuals during the shell morph animation.
     pub fn set_drawer_transition(
         &mut self,
         transition: Option<DrawerTransitionVisual>,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.drawer_transition != transition {
-            self.drawer_transition = transition;
-            cx.notify();
-        }
+        self.drawer_transition = transition;
+        cx.notify();
     }
 
+    /// Syncs the shell's pin-window (always-on-top / disable blur-hide) indicator into the top bar.
     pub fn set_window_pinned(&mut self, pinned: bool, cx: &mut Context<'_, Self>) {
         if self.window_pinned != pinned {
             self.window_pinned = pinned;
@@ -527,77 +637,94 @@ impl HistoryPanel {
         }
     }
 
+    /// Returns `true` while an inline form or context popover is open and blur-auto-hide must pause.
     pub fn is_editing_inline(&self) -> bool {
         self.is_editing_inline_form() || self.group_popover_open || self.context_menu.is_some()
     }
 
-    /// Returns `true` while an in-list pin reorder drag or an OS-native drag-out session is active.
+    /// Returns `true` while the user is dragging a clip row (pin reorder or OS native drag-out).
     pub fn is_dragging_clip(&self) -> bool {
         self.row_icon_drag.is_some()
             || self.native_drag_in_flight.load(Ordering::Acquire)
             || is_native_drag_active()
     }
 
-    /// Returns `true` when focus loss should NOT auto-hide or collapse the panel
-    /// (inline editing forms, active clip drag-out sessions, or active IME composition).
-    /// Transient popovers (context menus / group dropdowns) intentionally dismiss on outside clicks.
+    /// Returns `true` when focus loss should be ignored (editing form, active IME composition,
+    /// active clip drag, or OS modal file dialog).
     pub fn is_blur_exempt(&self, window: &mut Window, cx: &mut App) -> bool {
         self.is_editing_inline_form()
-            || self.is_dragging_clip()
             || self.has_active_ime_composition(window, cx)
+            || self.is_dragging_clip()
+            || self.runtime.has_active_modal_dialog()
     }
 
-    /// Dismisses any open transient popover (`context_menu` / `group_popover_open`) when the user
-    /// clicks outside the panel or the window loses focus.
+    /// Closes transient overlay popovers and clears multi-selection when the panel loses focus or hides.
     pub fn dismiss_transient_popovers(&mut self, cx: &mut Context<'_, Self>) -> bool {
-        let had_popover = self.context_menu.is_some() || self.group_popover_open;
-        if had_popover {
-            self.context_menu = None;
-            self.group_popover_open = false;
+        let had = self.group_popover_open
+            || self.context_menu.is_some()
+            || !self.multi_selection.is_empty();
+        self.group_popover_open = false;
+        self.context_menu = None;
+        self.multi_selection.clear();
+        if had {
             cx.notify();
         }
-        had_popover
+        had
     }
 
+    /// Returns `true` only for active inline text/vault editing forms (not transient dropdowns).
     pub fn is_editing_inline_form(&self) -> bool {
-        self.vault_ui.editor_open
-            || self.alias_editing_id.is_some()
+        self.alias_editing_id.is_some()
             || self.group_editing_id.is_some()
             || self.content_editing_id.is_some()
+            || self.vault_ui.editor_open
     }
 
-    /// Focuses the search input unless the shared `WindowInputArbiter` is actively holding
-    /// hotkey repeat protection (`HotkeyHeld`), in which case focus remains on the panel host.
+    /// Focuses the top search bar so typing immediately filters history upon panel summon.
     pub fn focus_search(&self, window: &mut Window, cx: &mut App) {
         if !allows_search_focus() {
             window.focus(&self.focus_handle, cx);
             return;
         }
-        let focus = self.search_input.read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
+        let search_focus = self.search_input.read(cx).focus_handle(cx);
+        window.focus(&search_focus, cx);
     }
 
-    /// Moves keyboard focus to the panel host so hotkey repeat keystrokes never reach text inputs.
+    /// Moves keyboard focus to the panel root while a summon hotkey is held down so key auto-repeat
+    /// cannot leak characters into the search input.
     pub fn focus_panel_host(&self, window: &mut Window, cx: &mut App) {
         window.focus(&self.focus_handle, cx);
     }
 
-    /// Seamlessly restores focus to the search input once hotkey hold protection lifts,
-    /// provided no inline subform currently holds focus.
+    /// Restores focus to the search input once the summon hotkey is physically released.
     pub fn focus_search_if_unlocked(&self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if !self.is_subform_focused(window, cx) {
-            self.focus_search(window, cx);
+            let search_focus = self.search_input.read(cx).focus_handle(cx);
+            window.focus(&search_focus, cx);
         }
     }
 
-    /// Reloads history items, groups, unlocked vault entries, and image thumbnails,
-    /// preserving the current virtualized scroll offset unless a filter/query reset occurred.
+    /// Reloads visible rows from `ClipboardService` and `VaultService` without moving the scroll viewport.
     pub fn refresh_items(&mut self, cx: &mut Context<'_, Self>) {
         self.refresh_items_with_scroll(cx, false);
     }
 
-    fn refresh_items_with_scroll(&mut self, cx: &mut Context<'_, Self>, reset_scroll: bool) {
+    pub(super) fn refresh_items_with_scroll(
+        &mut self,
+        cx: &mut Context<'_, Self>,
+        reset_scroll: bool,
+    ) {
         let prev_scroll = self.list_state.logical_scroll_top();
+        let anchored_clip_id = if reset_scroll {
+            None
+        } else {
+            self.active_index
+                .and_then(|idx| self.rows.get(idx))
+                .and_then(|row| match row {
+                    RowEntry::Clip(summary) => Some(summary.id),
+                    RowEntry::Vault(_) => None,
+                })
+        };
         let cfg = self.runtime.snapshot_config();
         let tab = self.active_tab;
         let query = self.search_query.clone();
@@ -676,6 +803,7 @@ impl HistoryPanel {
         }
 
         self.rows = Rc::from(combined);
+        self.multi_selection.retain_in_rows(&self.rows);
         self.selected_item = None;
         self.prepared_preview = None;
         self.list_state
@@ -707,21 +835,14 @@ impl HistoryPanel {
             {
                 self.context_menu = None;
             }
-            match self.active_index {
-                None => {
-                    self.active_index = Some(0);
-                }
-                Some(idx) if idx >= self.rows.len() => {
-                    self.active_index = Some(self.rows.len() - 1);
-                }
-                _ => {}
-            }
+            self.active_index =
+                resolve_anchored_active_index(&self.rows, self.active_index, anchored_clip_id);
             self.load_preview_entry();
         }
         cx.notify();
     }
 
-    fn maybe_load_more(&mut self, cx: &mut Context<'_, Self>) -> bool {
+    pub(super) fn maybe_load_more(&mut self, cx: &mut Context<'_, Self>) -> bool {
         if self.active_tab != FilterTab::Accounts
             && self.rows.len() >= self.fetch_limit
             && (self.rows.len() as u64) < self.total_count
@@ -778,9 +899,10 @@ impl HistoryPanel {
         cx.notify();
     }
 
-    /// Releases the currently displayed full-resolution preview image handle so hiding the panel
-    /// or collapsing to the mini-capsule never keeps large bitmaps resident in GPU/RAM.
+    /// Releases the currently displayed full-resolution preview image handle and clears multi-selection
+    /// when hiding the panel or collapsing to the mini-capsule.
     pub fn release_full_preview_image(&mut self) -> Option<Arc<Image>> {
+        self.multi_selection.clear();
         self.cached_image.take().map(|(_, img)| img)
     }
 
@@ -799,6 +921,8 @@ impl HistoryPanel {
         self.selected_vault = None;
         self.row_icon_drag = None;
         self.revealed_sensitive_id = None;
+        self.multi_selection.clear();
+        self.undo_stack.prune_expired_at(Instant::now());
         sync_readonly_textarea(&self.preview_textarea, "", window, cx);
         if self.content_editing_id.is_none() {
             sync_readonly_textarea(&self.content_input, "", window, cx);
@@ -878,7 +1002,7 @@ impl HistoryPanel {
         self.active_index
     }
 
-    fn switch_filter_tab(&mut self, tab: FilterTab, cx: &mut Context<'_, Self>) {
+    pub(super) fn switch_filter_tab(&mut self, tab: FilterTab, cx: &mut Context<'_, Self>) {
         if self.active_tab == tab {
             return;
         }
@@ -892,6 +1016,7 @@ impl HistoryPanel {
         self.context_menu = None;
         self.active_index = None;
         self.pointer_hovered_index = None;
+        self.multi_selection.clear();
         (self.on_request)(PanelRequest::HoverPreview(None));
         self.refresh_items_with_scroll(cx, true);
     }
@@ -990,7 +1115,7 @@ impl HistoryPanel {
         }
     }
 
-    fn load_preview_entry(&mut self) {
+    pub(super) fn load_preview_entry(&mut self) {
         let target = self
             .active_preview_index()
             .and_then(|idx| self.rows.get(idx));
@@ -1095,7 +1220,7 @@ impl HistoryPanel {
         }
     }
 
-    fn select_index(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+    pub(super) fn select_index(&mut self, index: usize, cx: &mut Context<'_, Self>) {
         if self.rows.is_empty() {
             return;
         }
@@ -1117,651 +1242,13 @@ impl HistoryPanel {
         }
     }
 
-    fn activate_selected(&mut self, shift: bool) {
-        let Some(idx) = self.active_index else {
-            return;
-        };
-        let Some(row) = self.rows.get(idx).cloned() else {
-            return;
-        };
-        self.activate_row_entry(row, shift);
-    }
-
-    fn activate_row_entry(&self, row: RowEntry, shift: bool) {
-        match row {
-            RowEntry::Clip(summary) => {
-                if shift && summary.kind == ClipKind::Image && !summary.ocr_text.trim().is_empty() {
-                    self.runtime
-                        .execute_raw_text_paste(summary.ocr_text.trim().to_owned());
-                    (self.on_request)(PanelRequest::AfterPaste);
-                    return;
-                }
-                if let Err(err) = self.runtime.execute_paste(summary.id, shift, false) {
-                    tracing::warn!(error = %err, "paste execution failed");
-                }
-                (self.on_request)(PanelRequest::AfterPaste);
-            }
-            RowEntry::Vault(entry) => {
-                let action = if shift {
-                    AutofillAction::PasswordOnly
-                } else {
-                    AutofillAction::FullSequence
-                };
-                self.runtime.execute_vault_autofill(entry, action);
-                (self.on_request)(PanelRequest::AfterPaste);
-            }
-        }
-    }
-
-    fn activate_slot(&mut self, one_based_slot: usize) {
-        let Some(idx) = one_based_slot.checked_sub(1) else {
-            return;
-        };
-        let Some(row) = self.rows.get(idx).cloned() else {
-            return;
-        };
-        self.activate_row_entry(row, false);
-    }
-
-    fn submit_vault_unlock_passphrase(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let pass =
-            zeroize::Zeroizing::new(self.vault_ui.passphrase_input.read(cx).value().to_string());
-        if pass.len() < 4 {
-            self.vault_ui.unlock_key_mismatch = false;
-            self.vault_ui.unlock_error = Some(t!("vault.passphrase_too_short").to_string());
-            cx.notify();
-            return;
-        }
-
-        let cfg = self.runtime.snapshot_config();
-        let cache_trusted = crate::shell::policy::supports_trusted_vault_keyring()
-            && cfg.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt;
-
-        let res = if !self.runtime.vault.exists() || !self.runtime.vault.has_passphrase_envelope() {
-            if self
-                .runtime
-                .vault
-                .is_unlocked(cfg.vault_unlock_policy, cfg.vault_timeout_minutes)
-            {
-                self.runtime
-                    .vault
-                    .attach_passphrase_while_unlocked(pass.as_bytes())
-            } else {
-                self.runtime
-                    .vault
-                    .init_with_passphrase(pass.as_bytes(), cache_trusted)
-            }
-        } else {
-            self.runtime
-                .vault
-                .unlock_with_passphrase(pass.as_bytes(), cache_trusted)
-        };
-
-        match res {
-            Ok(()) => {
-                self.vault_ui.unlock_error = None;
-                self.vault_ui.unlock_key_mismatch = false;
-                self.vault_ui
-                    .passphrase_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                let search_focus = self.search_input.read(cx).focus_handle(cx);
-                window.focus(&search_focus, cx);
-                self.refresh_items(cx);
-            }
-            Err(err) => {
-                let msg = err.to_string();
-                tracing::warn!(error = %msg, "vault passphrase unlock failed");
-                let is_mismatch = msg.contains("verify vault.db key failed")
-                    || msg.contains("unlock encrypted vault.db failed");
-                self.vault_ui.unlock_key_mismatch = is_mismatch;
-                self.vault_ui.unlock_error = Some(if is_mismatch {
-                    t!("vault.key_mismatch").to_string()
-                } else {
-                    t!("vault.wrong_passphrase").to_string()
-                });
-                cx.notify();
-            }
-        }
-    }
-
-    fn save_vault_editor(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let draft = self.vault_ui.read_draft(cx);
-        if draft.title.trim().is_empty() || draft.username.trim().is_empty() {
-            self.vault_ui.editor_error = Some("请输入名称与账号".to_owned());
-            cx.notify();
-            return;
-        }
-
-        let res = if let Some(id) = self.vault_ui.editing_id {
-            self.runtime.vault.update_entry(id, &draft)
-        } else {
-            self.runtime.vault.create_entry(&draft).map(|_| ())
-        };
-
-        match res {
-            Ok(()) => {
-                self.vault_ui.editor_open = false;
-                self.vault_ui.editing_id = None;
-                self.vault_ui.editor_error = None;
-                let search_focus = self.search_input.read(cx).focus_handle(cx);
-                window.focus(&search_focus, cx);
-                self.refresh_items(cx);
-            }
-            Err(err) => {
-                self.vault_ui.editor_error = Some(err.to_string());
-                cx.notify();
-            }
-        }
-    }
-
-    fn begin_alias_edit(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.open_note_and_group_editor(true, window, cx);
-    }
-
-    fn begin_group_edit(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.open_note_and_group_editor(false, window, cx);
-    }
-
-    /// Opens the unified note and group editor for the currently selected clip item.
-    fn open_note_and_group_editor(
-        &mut self,
-        focus_alias: bool,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if self.is_slim {
-            self.toggle_compact(window, cx);
-        }
-        let Some(item) = &self.selected_item else {
-            return;
-        };
-        self.group_popover_open = false;
-        self.content_editing_id = None;
-        self.alias_editing_id = Some(item.summary.id);
-        self.group_editing_id = Some(item.summary.id);
-        self.alias_input.update(cx, |s, cx| {
-            s.set_value(item.summary.alias.clone(), window, cx)
-        });
-        self.group_input
-            .update(cx, |s, cx| s.set_value("", window, cx));
-        let focus = if focus_alias {
-            self.alias_input.read(cx).focus_handle(cx)
-        } else {
-            self.group_input.read(cx).focus_handle(cx)
-        };
-        window.focus(&focus, cx);
-        cx.notify();
-    }
-
-    fn close_note_and_group_editor(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.alias_editing_id = None;
-        self.group_editing_id = None;
-        let search_focus = self.search_input.read(cx).focus_handle(cx);
-        window.focus(&search_focus, cx);
-        cx.notify();
-    }
-
-    fn commit_alias_edit(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let Some(id) = self.alias_editing_id.or(self.group_editing_id) else {
-            return;
-        };
-        let text = self.alias_input.read(cx).value().to_string();
-        if let Err(err) = self.runtime.service.update_alias(id, &text) {
-            tracing::warn!(error = %err, "update alias failed");
-        }
-        let pending_group = self.group_input.read(cx).value().trim().to_owned();
-        if !pending_group.is_empty()
-            && let Ok(gid) = self.runtime.service.create_group(&pending_group)
+    pub(super) fn select_clip_by_id(&mut self, id: ClipItemId, cx: &mut Context<'_, Self>) {
+        if let Some(new_idx) = self
+            .rows
+            .iter()
+            .position(|row| matches!(row, RowEntry::Clip(s) if s.id == id))
         {
-            let _ = self.runtime.service.assign_group(id, Some(gid));
-        }
-        self.alias_editing_id = None;
-        self.group_editing_id = None;
-        let search_focus = self.search_input.read(cx).focus_handle(cx);
-        window.focus(&search_focus, cx);
-        self.refresh_items(cx);
-    }
-
-    /// Opens the inline multi-line editor for editable text clip items.
-    fn begin_content_edit(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        if self.is_slim {
-            self.toggle_compact(window, cx);
-        }
-        let Some(item) = &self.selected_item else {
-            return;
-        };
-        if !matches!(item.summary.kind, ClipKind::Text | ClipKind::RichText) {
-            self.open_note_and_group_editor(true, window, cx);
-            return;
-        }
-        self.group_popover_open = false;
-        self.alias_editing_id = None;
-        self.group_editing_id = None;
-        self.content_editing_id = Some(item.summary.id);
-        let initial = item.full_text.clone();
-        self.content_input
-            .update(cx, |s, cx| s.set_value(initial, window, cx));
-        let focus = self.content_input.read(cx).focus_handle(cx);
-        window.focus(&focus, cx);
-        cx.notify();
-    }
-
-    fn format_content_editor(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let raw = self.content_input.read(cx).value().to_string();
-        let next = serde_json::from_str::<serde_json::Value>(raw.trim())
-            .and_then(|v| serde_json::to_string_pretty(&v))
-            .unwrap_or_else(|_| raw.replace("\r\n", "\n"));
-        self.content_input
-            .update(cx, |s, cx| s.set_value(next, window, cx));
-        cx.notify();
-    }
-
-    fn trim_content_editor(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let trimmed = self.content_input.read(cx).value().trim().to_owned();
-        self.content_input
-            .update(cx, |s, cx| s.set_value(trimmed, window, cx));
-        cx.notify();
-    }
-
-    /// Saves the edited text content either in place or as a new entry, optionally pasting immediately.
-    fn save_content_edit(
-        &mut self,
-        as_new: bool,
-        paste_after: bool,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let Some(source_id) = self.content_editing_id.take() else {
-            return;
-        };
-        let next_text = self.content_input.read(cx).value().to_string();
-        if next_text.trim().is_empty() {
-            self.close_content_editor(window, cx);
-            return;
-        }
-
-        let target_id = if as_new {
-            let (alias, gid) = self
-                .selected_item
-                .as_ref()
-                .map(|it| (it.summary.alias.clone(), it.summary.group_id))
-                .unwrap_or_default();
-            self.runtime
-                .service
-                .create_text_item(&next_text, &alias, gid)
-        } else {
-            self.runtime.service.update_item_text(source_id, &next_text)
-        };
-
-        let search_focus = self.search_input.read(cx).focus_handle(cx);
-        window.focus(&search_focus, cx);
-        self.item_cache.clear();
-        self.refresh_items(cx);
-
-        if let Ok(saved_id) = target_id
-            && paste_after
-        {
-            let _ = self.runtime.execute_paste(saved_id, false, false);
-            (self.on_request)(PanelRequest::AfterPaste);
-        }
-    }
-
-    fn close_content_editor(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        self.content_editing_id = None;
-        let search_focus = self.search_input.read(cx).focus_handle(cx);
-        window.focus(&search_focus, cx);
-        cx.notify();
-    }
-
-    fn toggle_pin_selected(&mut self, cx: &mut Context<'_, Self>) {
-        if let Some(idx) = self.active_index
-            && let Some(RowEntry::Clip(summary)) = self.rows.get(idx)
-        {
-            if let Err(err) = self.runtime.service.toggle_pin(summary.id) {
-                tracing::warn!(error = %err, "toggle pin failed");
-            } else {
-                self.refresh_items(cx);
-            }
-        }
-    }
-
-    fn delete_selected(&mut self, cx: &mut Context<'_, Self>) {
-        let Some(idx) = self.active_index else {
-            return;
-        };
-        match self.rows.get(idx) {
-            Some(RowEntry::Clip(summary))
-                if self.runtime.service.delete_item(summary.id).is_ok() =>
-            {
-                self.refresh_items(cx);
-            }
-            Some(RowEntry::Vault(entry)) if self.runtime.vault.delete_entry(entry.id).is_ok() => {
-                self.refresh_items(cx);
-            }
-            _ => {}
-        }
-    }
-
-    fn assign_item_group(
-        &mut self,
-        item_id: ClipItemId,
-        group_id: Option<GroupId>,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if let Err(err) = self.runtime.service.assign_group(item_id, group_id) {
-            tracing::warn!(error = %err, "assign group failed");
-        }
-        self.item_cache.remove(&item_id);
-        self.refresh_items(cx);
-    }
-
-    fn commit_group_create(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let Some(item_id) = self.group_editing_id.or(self.alias_editing_id) else {
-            return;
-        };
-        let name = self.group_input.read(cx).value().trim().to_owned();
-        if !name.is_empty()
-            && let Ok(gid) = self.runtime.service.create_group(&name)
-        {
-            self.group_input
-                .update(cx, |s, cx| s.set_value("", window, cx));
-            self.assign_item_group(item_id, Some(gid), cx);
-        }
-    }
-
-    fn delete_custom_group(&mut self, gid: GroupId, cx: &mut Context<'_, Self>) {
-        if self.runtime.service.delete_group(gid).is_ok() {
-            if self.active_group == Some(gid) {
-                self.active_group = None;
-            }
-            self.item_cache.clear();
-            self.refresh_items(cx);
-        }
-    }
-
-    fn is_subform_focused(&self, window: &Window, cx: &App) -> bool {
-        if self.vault_ui.editor_open
-            || self.alias_editing_id.is_some()
-            || self.group_editing_id.is_some()
-            || self.content_editing_id.is_some()
-        {
-            return true;
-        }
-        let pass_focus = self.vault_ui.passphrase_input.read(cx).focus_handle(cx);
-        pass_focus.is_focused(window)
-    }
-
-    fn has_active_ime_composition(&self, window: &mut Window, cx: &mut App) -> bool {
-        for input in [&self.search_input, &self.alias_input, &self.group_input] {
-            if input.update(cx, |s, cx| {
-                gpui_kit::EntityInputHandler::marked_text_range(s, window, cx).is_some()
-            }) {
-                return true;
-            }
-        }
-        if self.content_editing_id.is_some()
-            && self.content_input.update(cx, |s, cx| {
-                gpui_kit::EntityInputHandler::marked_text_range(s, window, cx).is_some()
-            })
-        {
-            return true;
-        }
-        self.vault_ui.has_ime_composition(window, cx)
-    }
-
-    fn handle_capture_key_down(
-        &mut self,
-        ev: &KeyDownEvent,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if self.has_active_ime_composition(window, cx) {
-            return;
-        }
-
-        let key = ev.keystroke.key.as_str();
-        let mods = ev.keystroke.modifiers;
-        let secondary = mods.secondary(cx);
-
-        match handle_hotkey_key_down(key) {
-            HotkeyKeyDecision::SwallowRepeat => {
-                cx.stop_propagation();
-                return;
-            }
-            HotkeyKeyDecision::ReleasedAndFocusSearch => {
-                self.focus_search_if_unlocked(window, cx);
-            }
-            HotkeyKeyDecision::PassThrough => {}
-        }
-
-        if key == "escape" {
-            if self.group_popover_open {
-                self.group_popover_open = false;
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
-            if self.context_menu.is_some() {
-                self.context_menu = None;
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
-            if self.vault_ui.editor_open {
-                self.vault_ui.editor_open = false;
-                self.focus_search(window, cx);
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
-            if self.content_editing_id.is_some() {
-                self.close_content_editor(window, cx);
-                cx.stop_propagation();
-                return;
-            }
-            if self.alias_editing_id.is_some() || self.group_editing_id.is_some() {
-                self.close_note_and_group_editor(window, cx);
-                cx.stop_propagation();
-                return;
-            }
-            let pass_focused = self
-                .vault_ui
-                .passphrase_input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window);
-            if pass_focused {
-                let has_val = !self.vault_ui.passphrase_input.read(cx).value().is_empty();
-                if has_val {
-                    self.vault_ui
-                        .passphrase_input
-                        .update(cx, |s, cx| s.set_value("", window, cx));
-                } else {
-                    self.active_tab = FilterTab::All;
-                    self.focus_search(window, cx);
-                    self.refresh_items_with_scroll(cx, true);
-                }
-                cx.stop_propagation();
-                return;
-            }
-        }
-
-        if key == "enter" && secondary && self.content_editing_id.is_some() {
-            self.save_content_edit(false, true, window, cx);
-            cx.stop_propagation();
-            return;
-        }
-
-        if self.is_subform_focused(window, cx) {
-            return;
-        }
-
-        match key {
-            "up" if secondary && mods.shift => {
-                if let Some(idx) = self.active_index
-                    && let Some(RowEntry::Clip(summary)) = self.rows.get(idx)
-                    && summary.is_top_pinned()
-                {
-                    let id = summary.id;
-                    self.move_pinned_and_follow(id, PinMoveDirection::Up, cx);
-                }
-                cx.stop_propagation();
-            }
-            "down" if secondary && mods.shift => {
-                if let Some(idx) = self.active_index
-                    && let Some(RowEntry::Clip(summary)) = self.rows.get(idx)
-                    && summary.is_top_pinned()
-                {
-                    let id = summary.id;
-                    self.move_pinned_and_follow(id, PinMoveDirection::Down, cx);
-                }
-                cx.stop_propagation();
-            }
-            "up" => {
-                if !self.rows.is_empty() {
-                    let next = match self.active_index {
-                        Some(cur) => cur.saturating_sub(1),
-                        None => self.rows.len() - 1,
-                    };
-                    self.select_index(next, cx);
-                }
-                cx.stop_propagation();
-            }
-            "down" => {
-                if !self.rows.is_empty() {
-                    if self
-                        .active_index
-                        .is_some_and(|cur| cur + 4 >= self.rows.len())
-                    {
-                        let _ = self.maybe_load_more(cx);
-                    }
-                    let next = match self.active_index {
-                        Some(cur) => (cur + 1).min(self.rows.len() - 1),
-                        None => 0,
-                    };
-                    self.select_index(next, cx);
-                }
-                cx.stop_propagation();
-            }
-            "pageup" => {
-                if !self.rows.is_empty() {
-                    let next = self.active_index.unwrap_or(0).saturating_sub(7);
-                    self.select_index(next, cx);
-                }
-                cx.stop_propagation();
-            }
-            "pagedown" => {
-                if !self.rows.is_empty() {
-                    if self
-                        .active_index
-                        .is_some_and(|cur| cur + 10 >= self.rows.len())
-                    {
-                        let _ = self.maybe_load_more(cx);
-                    }
-                    let next = (self.active_index.unwrap_or(0) + 7).min(self.rows.len() - 1);
-                    self.select_index(next, cx);
-                }
-                cx.stop_propagation();
-            }
-            "home" if self.search_query.is_empty() && !secondary => {
-                if !self.rows.is_empty() {
-                    self.select_index(0, cx);
-                }
-                cx.stop_propagation();
-            }
-            "end" if self.search_query.is_empty() && !secondary => {
-                if !self.rows.is_empty() {
-                    let _ = self.maybe_load_more(cx);
-                    self.select_index(self.rows.len() - 1, cx);
-                }
-                cx.stop_propagation();
-            }
-            "enter" => {
-                self.activate_selected(mods.shift);
-                cx.stop_propagation();
-            }
-            "escape" => {
-                if self.active_group.is_some() {
-                    self.active_group = None;
-                    self.fetch_limit = INITIAL_FETCH_LIMIT;
-                    self.refresh_items_with_scroll(cx, true);
-                } else if !self.search_query.is_empty() {
-                    self.search_query.clear();
-                    self.fetch_limit = INITIAL_FETCH_LIMIT;
-                    self.search_input
-                        .update(cx, |state, cx| state.set_value("", window, cx));
-                    self.refresh_items_with_scroll(cx, true);
-                } else {
-                    (self.on_request)(PanelRequest::HideWindow);
-                }
-                cx.stop_propagation();
-            }
-            "\\" if secondary => {
-                self.toggle_compact(window, cx);
-                cx.stop_propagation();
-            }
-            "p" if secondary => {
-                self.toggle_pin_selected(cx);
-                cx.stop_propagation();
-            }
-            "t" if secondary => {
-                if let Some(idx) = self.active_index
-                    && let Some(RowEntry::Clip(summary)) = self.rows.get(idx)
-                {
-                    (self.on_request)(PanelRequest::PinToScreen(summary.id));
-                }
-                cx.stop_propagation();
-            }
-            "e" if secondary => {
-                self.begin_content_edit(window, cx);
-                cx.stop_propagation();
-            }
-            "f2" if !secondary && !mods.alt => {
-                self.begin_alias_edit(window, cx);
-                cx.stop_propagation();
-            }
-            "m" if secondary => {
-                self.begin_alias_edit(window, cx);
-                cx.stop_propagation();
-            }
-            "g" if secondary => {
-                self.begin_group_edit(window, cx);
-                cx.stop_propagation();
-            }
-            "n" if secondary => {
-                self.active_tab = FilterTab::Accounts;
-                let cfg = self.runtime.snapshot_config();
-                if self
-                    .runtime
-                    .vault
-                    .is_unlocked(cfg.vault_unlock_policy, cfg.vault_timeout_minutes)
-                {
-                    if self.is_slim {
-                        self.toggle_compact(window, cx);
-                    }
-                    self.vault_ui.open_new(window, cx);
-                }
-                self.refresh_items_with_scroll(cx, true);
-                cx.stop_propagation();
-            }
-            "delete" | "backspace" if secondary || mods.alt => {
-                self.delete_selected(cx);
-                cx.stop_propagation();
-            }
-            "f" if secondary => {
-                let focus = self.search_input.read(cx).focus_handle(cx);
-                window.focus(&focus, cx);
-                cx.stop_propagation();
-            }
-            _ if secondary && key.len() == 1 => {
-                if let Some(digit) = key.chars().next().and_then(|c| c.to_digit(10))
-                    && (1..=9).contains(&digit)
-                {
-                    self.activate_slot(digit as usize);
-                    cx.stop_propagation();
-                }
-            }
-            _ => {}
+            self.select_index(new_idx, cx);
         }
     }
 
@@ -1775,7 +1262,7 @@ impl HistoryPanel {
         None
     }
 
-    fn record_copied_feedback(&mut self, key: String, cx: &mut Context<'_, Self>) {
+    pub(super) fn record_copied_feedback(&mut self, key: String, cx: &mut Context<'_, Self>) {
         self.copied_feedback = Some((key, Instant::now()));
         cx.notify();
         self.copied_clear_task = Some(cx.spawn(async move |this, cx| {
@@ -1793,234 +1280,6 @@ impl HistoryPanel {
                 }
             });
         }));
-    }
-
-    fn save_image_to_disk(&mut self, id: ClipItemId, cx: &mut Context<'_, Self>) {
-        let Ok(ClipboardPayload::Image { png_bytes, .. }) =
-            self.runtime.service.load_payload_for_paste(id, false)
-        else {
-            return;
-        };
-        let default_dir = self.runtime.backup_dir();
-        let suggested = format!("clipboardx-{}.png", id.0);
-        let modal_guard = self.runtime.enter_modal_dialog();
-        let rx = cx.prompt_for_new_path(&default_dir, Some(&suggested));
-        cx.spawn(async move |this, cx| {
-            let _modal_guard = modal_guard;
-            if let Ok(Ok(Some(path))) = rx.await {
-                if let Err(err) = std::fs::write(&path, &png_bytes) {
-                    tracing::warn!(error = %err, "save PNG image failed");
-                    return;
-                }
-                let _ = this.update(cx, |panel, cx| {
-                    panel.record_copied_feedback("top-img-save-chip".to_owned(), cx);
-                });
-            }
-        })
-        .detach();
-    }
-
-    fn select_clip_by_id(&mut self, id: ClipItemId, cx: &mut Context<'_, Self>) {
-        if let Some(new_idx) = self
-            .rows
-            .iter()
-            .position(|row| matches!(row, RowEntry::Clip(s) if s.id == id))
-        {
-            self.select_index(new_idx, cx);
-        }
-    }
-
-    fn toggle_top_pin_and_follow(
-        &mut self,
-        id: ClipItemId,
-        is_top_pinned: bool,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if is_top_pinned {
-            let _ = self.runtime.service.unpin_item(id);
-        } else {
-            let _ = self.runtime.service.pin_item(id);
-        }
-        self.item_cache.remove(&id);
-        self.refresh_items(cx);
-        self.select_clip_by_id(id, cx);
-    }
-
-    fn move_pinned_and_follow(
-        &mut self,
-        id: ClipItemId,
-        direction: PinMoveDirection,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if self.runtime.service.move_pinned_item(id, direction).is_ok() {
-            self.item_cache.clear();
-            self.refresh_items(cx);
-            self.select_clip_by_id(id, cx);
-        }
-    }
-
-    fn pinned_clip_count(&self) -> usize {
-        self.rows
-            .iter()
-            .filter(|row| matches!(row, RowEntry::Clip(s) if s.is_top_pinned()))
-            .count()
-    }
-
-    fn build_native_drag_data(&self, id: ClipItemId) -> Option<NativeDragData> {
-        let item = self.runtime.service.get_item(id).ok()?;
-        match item.summary.kind {
-            ClipKind::Files => {
-                let meta: serde_json::Value =
-                    serde_json::from_str(&item.summary.meta_json).unwrap_or_default();
-                let paths: Vec<PathBuf> = meta["paths"]
-                    .as_array()
-                    .map(|arr| {
-                        arr.iter()
-                            .filter_map(|v| v.as_str().map(PathBuf::from))
-                            .collect()
-                    })
-                    .unwrap_or_else(|| {
-                        item.full_text
-                            .lines()
-                            .map(str::trim)
-                            .filter(|l| !l.is_empty())
-                            .map(PathBuf::from)
-                            .collect()
-                    });
-                let existing: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
-                if existing.is_empty() {
-                    Some(NativeDragData::Text(item.full_text))
-                } else {
-                    Some(NativeDragData::Files(existing))
-                }
-            }
-            ClipKind::Image => {
-                let hash = item.blob_ref.as_deref()?;
-                let png_bytes = self
-                    .runtime
-                    .service
-                    .store()
-                    .blobs()
-                    .get_image_png_bytes(hash)
-                    .ok()?;
-                let temp_path = write_temp_drag_png(&png_bytes, &format!("clip-{}", id.0)).ok()?;
-                Some(NativeDragData::Files(vec![temp_path]))
-            }
-            ClipKind::Text | ClipKind::RichText => Some(NativeDragData::Text(item.full_text)),
-        }
-    }
-
-    fn launch_native_drag_for_clip(&mut self, id: ClipItemId, cx: &mut Context<'_, Self>) {
-        self.row_icon_drag = None;
-        self.pressed_clip_id = None;
-        (self.on_request)(PanelRequest::HoverPreview(None));
-        let Some(guard) = NativeDragFlightGuard::try_acquire(&self.native_drag_in_flight) else {
-            cx.notify();
-            return;
-        };
-        let Some(drag_data) = self.build_native_drag_data(id) else {
-            drop(guard);
-            cx.notify();
-            return;
-        };
-        cx.notify();
-        // Defer modal OS `DoDragDrop` to the top-level foreground executor tick so it runs
-        // outside GPUI's `AppCell`/`Entity` mutable borrow stack and cannot trigger `BorrowMutError`
-        // when the nested Win32 modal loop re-enters `WndProc`.
-        cx.foreground_executor()
-            .spawn(async move {
-                let _guard = guard;
-                let _ = start_native_drag(&drag_data);
-            })
-            .detach();
-    }
-
-    fn handle_row_icon_drag_move(
-        &mut self,
-        ev: &MouseMoveEvent,
-        _window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let Some(mut drag) = self.row_icon_drag else {
-            return;
-        };
-        if ev.pressed_button != Some(MouseButton::Left) {
-            self.row_icon_drag = None;
-            cx.notify();
-            return;
-        }
-        let dx = f32::from(ev.position.x - drag.start_pos.x);
-        let dy = f32::from(ev.position.y - drag.start_pos.y);
-        if !drag.active {
-            if dx.hypot(dy) < 5.0 {
-                return;
-            }
-            drag.active = true;
-            self.pressed_clip_id = None;
-            (self.on_request)(PanelRequest::HoverPreview(None));
-        }
-
-        let horizontal_pull_out = dx.abs() >= 36.0 && dx.abs() > dy.abs() * 1.35;
-        let outside_panel = is_cursor_over_own_window() == Some(false);
-        if !drag.is_top_pinned || outside_panel || horizontal_pull_out {
-            self.launch_native_drag_for_clip(drag.item_id, cx);
-            return;
-        }
-
-        let pinned_count = self.pinned_clip_count();
-        if pinned_count > 1 {
-            let cfg = self.runtime.snapshot_config();
-            let stride = cfg.scaled_list_row_stride().max(24.0);
-            let delta_rows = (dy / stride).round() as isize;
-            let base_pin_idx = self
-                .rows
-                .iter()
-                .take(drag.source_row_index)
-                .filter(|r| matches!(r, RowEntry::Clip(s) if s.is_top_pinned()))
-                .count() as isize;
-            let clamped = (base_pin_idx + delta_rows).clamp(0, (pinned_count - 1) as isize);
-            drag.target_pinned_index = Some(clamped as usize);
-        }
-        self.row_icon_drag = Some(drag);
-        cx.notify();
-    }
-
-    fn handle_row_icon_drag_end(
-        &mut self,
-        _ev: &MouseUpEvent,
-        _window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        let Some(drag) = self.row_icon_drag.take() else {
-            return;
-        };
-        if !drag.active {
-            if let Some(cur_idx) = self
-                .rows
-                .iter()
-                .position(|row| matches!(row, RowEntry::Clip(s) if s.id == drag.item_id))
-            {
-                self.select_index(cur_idx, cx);
-            }
-            let _ = self.runtime.execute_paste(drag.item_id, false, false);
-            (self.on_request)(PanelRequest::AfterPaste);
-            return;
-        }
-
-        if drag.is_top_pinned
-            && let Some(target_idx) = drag.target_pinned_index
-            && self
-                .runtime
-                .service
-                .move_pinned_to(drag.item_id, target_idx)
-                .is_ok()
-        {
-            self.item_cache.clear();
-            self.refresh_items(cx);
-            self.select_clip_by_id(drag.item_id, cx);
-            return;
-        }
-        cx.notify();
     }
 }
 
@@ -2115,7 +1374,6 @@ impl Render for HistoryPanel {
         let extra_chrome_opacity = drawer_layout.map_or(if slim_visual { 0.0 } else { 1.0 }, |l| {
             l.extra_chrome_opacity
         });
-        let show_extra_chrome = extra_chrome_opacity > 0.01;
 
         let count_text = if is_accounts {
             t!("vault.count_entries", count = self.total_count).to_string()
@@ -2144,31 +1402,8 @@ impl Render for HistoryPanel {
                 .map(|(_, img)| Arc::clone(img))
         });
 
-        let active_index = self.active_index;
-        let pointer_hovered_index = self.pointer_hovered_index;
-        let rows_snapshot = Rc::clone(&self.rows);
-        let runtime_for_list = Rc::clone(&self.runtime);
-        let groups_for_list = self.groups.clone();
-        let search_query_for_list = self.search_query.clone();
-        let mask_sensitive_for_list = cfg.mask_sensitive_preview;
-        let active_row_drag = self.row_icon_drag;
         let ui_scale = cfg.ui_scale_factor();
-        let list_palette = palette.clone();
-        let list_weak = cx.weak_entity();
-        let window_pinned = self.window_pinned;
-        let update_state = self.runtime.update_status();
-        let has_update_badge = update_state.has_actionable_update();
-        let update_banner_info = if self.runtime.is_update_banner_dismissed() {
-            None
-        } else {
-            update_state.release_info().cloned()
-        };
-        let update_is_ready = matches!(
-            update_state,
-            crate::state::UpdateStatus::ReadyToRestart { .. }
-        );
-        let update_is_downloading =
-            matches!(update_state, crate::state::UpdateStatus::Downloading(_));
+        let has_update_badge = self.runtime.update_status().has_actionable_update();
 
         let mut right_pane = if show_right || show_slim_locked_vault {
             Some(self.build_right_pane(
@@ -2183,33 +1418,33 @@ impl Render for HistoryPanel {
             None
         };
 
+        let chrome = PanelChromeCtx {
+            palette: &palette,
+            drawer_open,
+            extra_chrome_opacity,
+            slim_visual,
+            is_accounts,
+            vault_unlocked,
+            is_paused,
+            mask_sensitive: cfg.mask_sensitive_preview,
+            has_update_badge,
+            ui_scale,
+        };
+
+        let top_bar = self.render_top_bar(&chrome, cx);
+        let filter_strip = self.render_filter_strip(&chrome, count_text, cx);
+        let update_banner = self.render_update_banner(slim_visual, &palette);
+        let list_body = if show_slim_locked_vault {
+            right_pane
+                .take()
+                .unwrap_or_else(|| div().into_any_element())
+        } else {
+            self.render_history_list(&chrome, cx)
+        };
+        let footer_bar = self.render_footer_bar(&chrome, cx);
+        let toast_banner = self.render_toast_banner(&palette, cx);
         let context_overlay = self.render_context_menu_overlay(slim_visual, &palette, cx);
         let group_popover_overlay = self.render_group_popover_overlay(slim_visual, &palette, cx);
-
-        let footer_hint = if self.active_group.is_some() {
-            t!("groups.filter_active_hint").to_string()
-        } else if is_accounts {
-            t!("footer.vault_hint").to_string()
-        } else if slim_visual {
-            t!("footer.slim_hint").to_string()
-        } else {
-            t!("footer.dual_hint").to_string()
-        };
-
-        let status_dot_color = if is_paused || (is_accounts && !vault_unlocked) {
-            palette.accent_amber
-        } else {
-            palette.accent_green
-        };
-        let status_label = if is_paused {
-            t!("footer.paused").to_string()
-        } else if is_accounts {
-            t!("footer.vault_encrypted").to_string()
-        } else if slim_visual {
-            t!("footer.docked_right").to_string()
-        } else {
-            t!("footer.encrypted_local").to_string()
-        };
 
         let row_drag_listener = {
             let weak_move = cx.weak_entity();
@@ -2257,493 +1492,9 @@ impl Render for HistoryPanel {
             .flex_col()
             .overflow_hidden()
             .child(row_drag_listener)
-            // 1. Topbar (full-width search input + borderless icon actions)
-            .child(
-                div()
-                    .w_full()
-                    .pt(px(10.0))
-                    .pb(px(6.0))
-                    .pl(px(lerp_f32(10.0, 14.0, drawer_open)))
-                    .pr(px(lerp_f32(10.0, 12.0, drawer_open)))
-                    .flex()
-                    .items_center()
-                    .gap(px(lerp_f32(6.0, 8.0, drawer_open)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(spx(ui_scale, 26.0)))
-                            .rounded(px(8.0))
-                            .bg(palette.bg_input)
-                            .px(px(10.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(7.0))
-                            .child(app_icon(
-                                AppIcon::Search,
-                                spx(ui_scale, lerp_f32(12.0, 13.0, drawer_open)),
-                                palette.text_muted,
-                            ))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(spx(ui_scale, 11.5)))
-                                    .line_height(px(spx(ui_scale, 15.0)))
-                                    .child(input_shield(
-                                        "history-search-shield",
-                                        Input::new(&self.search_input)
-                                            .appearance(false)
-                                            .bordered(false)
-                                            .focus_bordered(false)
-                                            .cleanable(true)
-                                            .text_size(px(spx(ui_scale, 11.5)))
-                                            .into_any_element(),
-                                    )),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(lerp_f32(2.0, 4.0, drawer_open)))
-                            .flex_shrink_0()
-                            .when(is_accounts, |el| {
-                                el.child(clean_topbar_icon_btn(
-                                    "btn-new-account",
-                                    AppIcon::Plus,
-                                    palette.accent_blue,
-                                    Some(palette.accent_blue_soft),
-                                    &palette,
-                                    drawer_open,
-                                    cx.listener(|this, _, window, cx| {
-                                        if this.is_slim {
-                                            this.toggle_compact(window, cx);
-                                        }
-                                        if this.runtime.vault.is_unlocked(
-                                            this.runtime.snapshot_config().vault_unlock_policy,
-                                            this.runtime.snapshot_config().vault_timeout_minutes,
-                                        ) {
-                                            this.vault_ui.open_new(window, cx);
-                                            cx.notify();
-                                        } else {
-                                            let focus = this
-                                                .vault_ui
-                                                .passphrase_input
-                                                .read(cx)
-                                                .focus_handle(cx);
-                                            window.focus(&focus, cx);
-                                        }
-                                    }),
-                                ))
-                            })
-                            .child(pin_window_topbar_btn(
-                                "btn-pin-window",
-                                window_pinned,
-                                &palette,
-                                drawer_open,
-                                cx.listener(|this, _, _, _| {
-                                    (this.on_request)(PanelRequest::ToggleWindowPin);
-                                }),
-                            ))
-                            .child(clean_topbar_icon_btn(
-                                "btn-compact",
-                                if slim_visual {
-                                    AppIcon::ExpandSidebar
-                                } else {
-                                    AppIcon::CollapseSidebar
-                                },
-                                palette.text_secondary,
-                                None,
-                                &palette,
-                                drawer_open,
-                                cx.listener(|this, _, window, cx| {
-                                    this.toggle_compact(window, cx);
-                                }),
-                            ))
-                            .when(!(slim_visual && is_accounts), |el| {
-                                el.child(settings_topbar_icon_btn(
-                                    "btn-settings",
-                                    has_update_badge,
-                                    &palette,
-                                    drawer_open,
-                                    cx.listener(|this, _, _, _| {
-                                        if this.runtime.update_status().has_actionable_update() {
-                                            (this.on_request)(PanelRequest::OpenSettingsAbout);
-                                        } else {
-                                            (this.on_request)(PanelRequest::OpenSettings);
-                                        }
-                                    }),
-                                ))
-                            })
-                            .child(clean_topbar_icon_btn(
-                                "btn-close",
-                                AppIcon::Close,
-                                palette.text_secondary,
-                                None,
-                                &palette,
-                                drawer_open,
-                                cx.listener(|this, _, _, _| {
-                                    (this.on_request)(PanelRequest::HideWindow);
-                                }),
-                            )),
-                    ),
-            )
-            // 2. Filter Strip (slim tabs stay rock-steady; dual-only tabs & group count fade cleanly)
-            .child(
-                div()
-                    .w_full()
-                    .overflow_hidden()
-                    .pt(px(2.0))
-                    .pb(px(lerp_f32(6.0, 8.0, drawer_open)))
-                    .px(px(lerp_f32(10.0, 14.0, drawer_open)))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .flex_shrink_0()
-                            .gap(px(lerp_f32(2.0, 4.0, drawer_open)))
-                            .children(FilterTab::ALL_FULL.iter().copied().filter_map(|tab| {
-                                let is_extra_tab = !FilterTab::ALL_SLIM.contains(&tab);
-                                if is_extra_tab && !show_extra_chrome {
-                                    return None;
-                                }
-                                let active = self.active_tab == tab;
-                                let label = t!(tab.i18n_key()).to_string();
-                                let tab_opacity = if is_extra_tab {
-                                    extra_chrome_opacity
-                                } else {
-                                    1.0
-                                };
-
-                                Some(
-                                    div()
-                                        .id(SharedString::from(format!("tab-{}", tab.i18n_key())))
-                                        .cursor_pointer()
-                                        .px(px(lerp_f32(8.0, 9.0, drawer_open)))
-                                        .py(px(3.0))
-                                        .rounded(px(7.0))
-                                        .opacity(tab_opacity)
-                                        .bg(if active {
-                                            palette.bg_selected
-                                        } else {
-                                            gpui_kit::transparent_black()
-                                        })
-                                        .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
-                                        .flex()
-                                        .items_center()
-                                        .text_size(px(spx(ui_scale, 11.0)))
-                                        .line_height(px(spx(ui_scale, 14.0)))
-                                        .font_weight(if active {
-                                            FontWeight::MEDIUM
-                                        } else {
-                                            FontWeight::NORMAL
-                                        })
-                                        .text_color(if active {
-                                            palette.accent_blue
-                                        } else {
-                                            palette.text_muted
-                                        })
-                                        .on_hover(cx.listener(
-                                            move |this, entered: &bool, _, cx| {
-                                                if !*entered {
-                                                    this.hover_tab_task = None;
-                                                    return;
-                                                }
-                                                if !is_blind_dragging()
-                                                    && this.active_tab != tab
-                                                    && !this.is_editing_inline()
-                                                {
-                                                    this.hover_tab_task =
-                                                        Some(cx.spawn(async move |weak, cx| {
-                                                            cx.background_executor()
-                                                                .timer(Duration::from_millis(
-                                                                    TAB_HOVER_DWELL_MS,
-                                                                ))
-                                                                .await;
-                                                            let _ = weak.update(cx, |panel, cx| {
-                                                                if !is_blind_dragging()
-                                                                    && !panel.is_editing_inline()
-                                                                {
-                                                                    panel
-                                                                        .switch_filter_tab(tab, cx);
-                                                                }
-                                                            });
-                                                        }));
-                                                }
-                                            },
-                                        ))
-                                        .on_mouse_down(MouseButton::Left, |_, _, _| {
-                                            reset_blind_drag_click_guard();
-                                        })
-                                        .on_mouse_up(
-                                            MouseButton::Left,
-                                            cx.listener(move |this, _, _, cx| {
-                                                if !is_blind_dragging()
-                                                    && !was_blind_drag_consumed()
-                                                {
-                                                    this.hover_tab_task = None;
-                                                    this.switch_filter_tab(tab, cx);
-                                                }
-                                            }),
-                                        )
-                                        .child(label),
-                                )
-                            })),
-                    )
-                    .child(div().id("filter-drag-spacer").flex_1().h_full())
-                    .when(show_extra_chrome, |el| {
-                        let active_group_name = self.active_group.and_then(|gid| {
-                            self.groups
-                                .iter()
-                                .find(|g| g.id == gid)
-                                .map(|g| g.name.clone())
-                        });
-                        let group_btn_label = match &active_group_name {
-                            Some(name) => t!("groups.filter_active", name = name).to_string(),
-                            None => t!("groups.filter_btn").to_string(),
-                        };
-                        let group_active = active_group_name.is_some() || self.group_popover_open;
-
-                        el.child(
-                            div()
-                                .flex_shrink_0()
-                                .opacity(extra_chrome_opacity)
-                                .flex()
-                                .items_center()
-                                .gap(px(8.0))
-                                .when(!is_accounts, |row| {
-                                    row.child(
-                                        div()
-                                            .id("filter-group-dropdown-btn")
-                                            .cursor_pointer()
-                                            .px(px(8.0))
-                                            .py(px(2.5))
-                                            .rounded(px(6.0))
-                                            .bg(if group_active {
-                                                palette.accent_blue_soft
-                                            } else {
-                                                gpui_kit::transparent_black()
-                                            })
-                                            .hover(|s| {
-                                                if group_active {
-                                                    s
-                                                } else {
-                                                    s.bg(palette.bg_hover)
-                                                }
-                                            })
-                                            .text_size(px(10.0))
-                                            .line_height(px(13.0))
-                                            .font_weight(if group_active {
-                                                FontWeight::MEDIUM
-                                            } else {
-                                                FontWeight::NORMAL
-                                            })
-                                            .text_color(if group_active {
-                                                palette.accent_blue
-                                            } else {
-                                                palette.text_muted
-                                            })
-                                            .on_mouse_down(MouseButton::Left, |_, _, _| {
-                                                reset_blind_drag_click_guard();
-                                            })
-                                            .on_click(cx.listener(|this, _, _, cx| {
-                                                if !was_blind_drag_consumed() {
-                                                    this.context_menu = None;
-                                                    this.group_popover_open =
-                                                        !this.group_popover_open;
-                                                    cx.notify();
-                                                }
-                                            }))
-                                            .child(group_btn_label),
-                                    )
-                                })
-                                .child(
-                                    div()
-                                        .id("filter-count-drag")
-                                        .text_size(px(10.0))
-                                        .line_height(px(13.0))
-                                        .text_color(palette.text_muted)
-                                        .child(count_text),
-                                ),
-                        )
-                    }),
-            )
-            // 2.5 In-App Update Notification Banner (dismissible per session)
-            .when_some(update_banner_info, |el, info| {
-                let banner_bg = if update_is_ready {
-                    palette.accent_blue_soft
-                } else {
-                    palette.accent_green_soft
-                };
-                let accent_fg = if update_is_ready {
-                    palette.accent_blue
-                } else {
-                    palette.accent_green
-                };
-                let title_str = if update_is_ready {
-                    t!("settings.about.banner_ready", version = info.version).to_string()
-                } else if update_is_downloading {
-                    t!("settings.about.banner_downloading", version = info.version).to_string()
-                } else {
-                    t!("settings.about.banner_available", version = info.version).to_string()
-                };
-                let summary_opt = if slim_visual || update_is_ready || update_is_downloading {
-                    None
-                } else {
-                    info.headline_note()
-                };
-                let cta_label = if update_is_ready {
-                    t!("settings.about.banner_restart_btn").to_string()
-                } else {
-                    t!("settings.about.banner_view_btn").to_string()
-                };
-                let rt_dismiss = Rc::clone(&self.runtime);
-                let rt_apply = Rc::clone(&self.runtime);
-                let on_req_banner = Rc::clone(&self.on_request);
-                let on_req_cta = Rc::clone(&self.on_request);
-
-                el.child(
-                    div()
-                        .w_full()
-                        .px(px(if slim_visual { 8.0 } else { 12.0 }))
-                        .pb(px(6.0))
-                        .child(
-                            div()
-                                .id("main-update-banner")
-                                .w_full()
-                                .h(px(28.0))
-                                .pl(px(10.0))
-                                .pr(px(6.0))
-                                .rounded(px(7.0))
-                                .bg(banner_bg)
-                                .cursor_pointer()
-                                .flex()
-                                .items_center()
-                                .justify_between()
-                                .gap(px(8.0))
-                                .on_mouse_down(MouseButton::Left, |_, _, _| {
-                                    reset_blind_drag_click_guard();
-                                })
-                                .on_click(move |_, _, _| {
-                                    if !was_blind_drag_consumed() {
-                                        (on_req_banner)(PanelRequest::OpenSettingsAbout);
-                                    }
-                                })
-                                .child(
-                                    div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(6.0))
-                                        .child(app_icon(AppIcon::NewVer, 12.0, accent_fg))
-                                        .child(
-                                            div()
-                                                .flex_shrink_0()
-                                                .text_size(px(10.5))
-                                                .line_height(px(14.0))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(accent_fg)
-                                                .child(title_str),
-                                        )
-                                        .when_some(summary_opt, |row, summary| {
-                                            row.child(
-                                                div()
-                                                    .flex_shrink_0()
-                                                    .text_size(px(10.5))
-                                                    .line_height(px(14.0))
-                                                    .text_color(palette.text_muted)
-                                                    .child("·"),
-                                            )
-                                            .child(
-                                                div()
-                                                    .flex_1()
-                                                    .min_w_0()
-                                                    .truncate()
-                                                    .text_size(px(10.5))
-                                                    .line_height(px(14.0))
-                                                    .text_color(palette.text_secondary)
-                                                    .child(summary),
-                                            )
-                                        }),
-                                )
-                                .child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .flex()
-                                        .items_center()
-                                        .gap(px(5.0))
-                                        .child(
-                                            div()
-                                                .id("main-update-banner-cta")
-                                                .cursor_pointer()
-                                                .px(px(7.0))
-                                                .py(px(2.0))
-                                                .rounded(px(5.0))
-                                                .bg(accent_fg)
-                                                .text_size(px(9.5))
-                                                .line_height(px(13.0))
-                                                .font_weight(FontWeight::BOLD)
-                                                .text_color(palette.accent_on_primary)
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    reset_blind_drag_click_guard();
-                                                    cx.stop_propagation();
-                                                })
-                                                .on_click(move |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                    if !was_blind_drag_consumed() {
-                                                        if update_is_ready {
-                                                            if let Ok(outcome) =
-                                                                rt_apply.apply_staged_update()
-                                                                && outcome
-                                                                    .should_exit_current_process()
-                                                            {
-                                                                cx.quit();
-                                                            }
-                                                        } else {
-                                                            (on_req_cta)(
-                                                                PanelRequest::OpenSettingsAbout,
-                                                            );
-                                                        }
-                                                    }
-                                                })
-                                                .child(cta_label),
-                                        )
-                                        .child(
-                                            div()
-                                                .id("main-update-banner-dismiss")
-                                                .cursor_pointer()
-                                                .size(px(18.0))
-                                                .rounded(px(4.0))
-                                                .hover(|s| s.bg(palette.bg_hover))
-                                                .flex()
-                                                .items_center()
-                                                .justify_center()
-                                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                    reset_blind_drag_click_guard();
-                                                    cx.stop_propagation();
-                                                })
-                                                .on_click(move |_, _, cx| {
-                                                    cx.stop_propagation();
-                                                    if !was_blind_drag_consumed() {
-                                                        rt_dismiss.dismiss_update_banner();
-                                                    }
-                                                })
-                                                .child(app_icon(
-                                                    AppIcon::Close,
-                                                    9.0,
-                                                    palette.text_muted,
-                                                )),
-                                        ),
-                                ),
-                        ),
-                )
-            })
-            // 3. History List + Right Preview Pane
+            .child(top_bar)
+            .child(filter_strip)
+            .when_some(update_banner, |el, banner| el.child(banner))
             .child(
                 div()
                     .flex_1()
@@ -2766,242 +1517,7 @@ impl Render for HistoryPanel {
                             })
                             .h_full()
                             .overflow_hidden()
-                            .child(if show_slim_locked_vault {
-                                right_pane
-                                    .take()
-                                    .unwrap_or_else(|| div().into_any_element())
-                            } else if slim_visual && rows_snapshot.is_empty() {
-                                render_slim_empty_state(is_accounts, &palette)
-                            } else {
-                                let total_count_for_list = self.total_count;
-                                let fetch_limit_for_list = self.fetch_limit;
-                                list(self.list_state.clone(), move |ix, _window, cx| {
-                                    let Some(entry) = rows_snapshot.get(ix) else {
-                                        return div().into_any_element();
-                                    };
-                                    if ix + 15 >= rows_snapshot.len()
-                                        && rows_snapshot.len() >= fetch_limit_for_list
-                                        && (rows_snapshot.len() as u64) < total_count_for_list
-                                        && fetch_limit_for_list < MAX_FETCH_LIMIT
-                                    {
-                                        let weak_more = list_weak.clone();
-                                        cx.defer(move |cx| {
-                                            let _ = weak_more.update(cx, |panel, cx| {
-                                                let _ = panel.maybe_load_more(cx);
-                                            });
-                                        });
-                                    }
-                                    let is_active = active_index == Some(ix);
-                                    let is_pointer_hovered = pointer_hovered_index == Some(ix);
-
-                                    let weak_press = list_weak.clone();
-                                    let on_clip_press: ClipItemCb =
-                                        Rc::new(move |clip_id, cx: &mut App| {
-                                            let _ = weak_press.update(cx, |panel, _| {
-                                                panel.pressed_clip_id = Some(clip_id);
-                                            });
-                                        });
-
-                                    let weak_clip_act = list_weak.clone();
-                                    let on_clip_activate: ClipItemCb =
-                                        Rc::new(move |clip_id, cx: &mut App| {
-                                            let _ = weak_clip_act.update(cx, |panel, cx| {
-                                                let pressed = panel.pressed_clip_id.take();
-                                                if !should_activate_pressed_clip(pressed, clip_id) {
-                                                    return;
-                                                }
-                                                if let Some(cur_idx) = panel.rows.iter().position(
-                                                    |row| matches!(row, RowEntry::Clip(s) if s.id == clip_id),
-                                                ) {
-                                                    panel.select_index(cur_idx, cx);
-                                                }
-                                                let _ = panel
-                                                    .runtime
-                                                    .execute_paste(clip_id, false, false);
-                                                (panel.on_request)(PanelRequest::AfterPaste);
-                                            });
-                                        });
-
-                                    let weak_act = list_weak.clone();
-                                    let on_activate: RowIndexCb =
-                                        Rc::new(move |idx, cx: &mut App| {
-                                            let _ = weak_act.update(cx, |panel, cx| {
-                                                panel.select_index(idx, cx);
-                                                panel.activate_selected(false);
-                                            });
-                                        });
-
-                                    let weak_hov = list_weak.clone();
-                                    let on_hover: RowHoverCb =
-                                        Rc::new(move |idx, entered, cx: &mut App| {
-                                            let _ = weak_hov.update(cx, |panel, cx| {
-                                                if panel.context_menu.is_some() {
-                                                    return;
-                                                }
-                                                let (next_active, next_pointer) = next_hover_state(
-                                                    panel.active_index,
-                                                    panel.pointer_hovered_index,
-                                                    idx,
-                                                    entered,
-                                                );
-                                                let active_changed =
-                                                    panel.active_index != next_active;
-                                                let pointer_changed =
-                                                    panel.pointer_hovered_index != next_pointer;
-                                                if !active_changed && !pointer_changed {
-                                                    return;
-                                                }
-                                                panel.active_index = next_active;
-                                                panel.pointer_hovered_index = next_pointer;
-
-                                                if !panel.is_slim && !panel.is_editing_inline() {
-                                                    if active_changed {
-                                                        panel.load_preview_entry();
-                                                    }
-                                                } else if panel.is_slim {
-                                                    let hover_req = next_pointer.and_then(|ix| {
-                                                        panel.hover_preview_request_for_index(
-                                                            ix, false,
-                                                        )
-                                                    });
-                                                    (panel.on_request)(PanelRequest::HoverPreview(
-                                                        hover_req,
-                                                    ));
-                                                }
-                                                cx.notify();
-                                            });
-                                        });
-
-                                    let weak_ctx = list_weak.clone();
-                                    let on_context_menu: RowContextMenuCb =
-                                        Rc::new(move |idx, pos, cx: &mut App| {
-                                            let _ = weak_ctx.update(cx, |panel, cx| {
-                                                (panel.on_request)(PanelRequest::HoverPreview(
-                                                    None,
-                                                ));
-                                                panel.select_index(idx, cx);
-                                                panel.pointer_hovered_index = None;
-                                                panel.context_menu = Some(ContextMenuState {
-                                                    row_index: idx,
-                                                    position: pos,
-                                                });
-                                                cx.notify();
-                                            });
-                                        });
-
-                                    match entry {
-                                        RowEntry::Clip(summary) => {
-                                            let thumb = if summary.kind == ClipKind::Image {
-                                                runtime_for_list
-                                                    .cached_image_thumb(summary.id)
-                                                    .map(|cached| cached.image)
-                                            } else {
-                                                None
-                                            };
-                                            let group_label = summary.group_id.and_then(|gid| {
-                                                groups_for_list
-                                                    .iter()
-                                                    .find(|g| g.id == gid)
-                                                    .map(|g| g.name.as_str())
-                                            });
-                                            let weak_drag = list_weak.clone();
-                                            let on_icon_drag_start: RowIconDragStartCb = Rc::new(
-                                                move |row_ix, clip_id, is_top_pinned, pos, cx| {
-                                                    let _ = weak_drag.update(cx, |panel, cx| {
-                                                        if panel
-                                                            .native_drag_in_flight
-                                                            .load(Ordering::Acquire)
-                                                        {
-                                                            return;
-                                                        }
-                                                        panel.row_icon_drag =
-                                                            Some(RowIconDragState {
-                                                                item_id: clip_id,
-                                                                source_row_index: row_ix,
-                                                                is_top_pinned,
-                                                                start_pos: pos,
-                                                                active: false,
-                                                                target_pinned_index: None,
-                                                            });
-                                                        cx.notify();
-                                                    });
-                                                },
-                                            );
-                                            let is_drag_source = active_row_drag
-                                                .is_some_and(|d| d.item_id == summary.id);
-                                            let is_pin_drop_target =
-                                                active_row_drag.is_some_and(|d| {
-                                                    d.active
-                                                        && d.is_top_pinned
-                                                        && summary.is_top_pinned()
-                                                        && d.item_id != summary.id
-                                                        && d.target_pinned_index.is_some_and(|t| {
-                                                            let cur_pin_idx = rows_snapshot
-                                                                .iter()
-                                                                .take(ix)
-                                                                .filter(|r| {
-                                                                    matches!(r, RowEntry::Clip(s) if s.is_top_pinned())
-                                                                })
-                                                                .count();
-                                                            cur_pin_idx == t
-                                                        })
-                                                });
-                                            let actions = ClipRowActions {
-                                                on_press: on_clip_press,
-                                                on_activate: on_clip_activate,
-                                                on_hover,
-                                                on_context_menu,
-                                                on_icon_drag_start,
-                                            };
-                                            render_clip_row(
-                                                ClipRowProps {
-                                                    ix,
-                                                    summary,
-                                                    thumb,
-                                                    group_label,
-                                                    search_query: &search_query_for_list,
-                                                    mask_sensitive: mask_sensitive_for_list,
-                                                    is_active,
-                                                    is_pointer_hovered,
-                                                    is_drag_source,
-                                                    is_pin_drop_target,
-                                                    slim_visual,
-                                                    ui_scale,
-                                                },
-                                                &list_palette,
-                                                actions,
-                                            )
-                                        }
-                                        RowEntry::Vault(v_entry) => {
-                                            let weak_del = list_weak.clone();
-                                            render_vault_list_row(
-                                                ix,
-                                                v_entry,
-                                                is_active,
-                                                is_pointer_hovered,
-                                                ui_scale,
-                                                &list_palette,
-                                                VaultRowActions {
-                                                    on_activate,
-                                                    on_hover,
-                                                    on_context_menu,
-                                                    on_quick_delete: Rc::new(move |id, cx| {
-                                                        let _ = weak_del.update(cx, |panel, cx| {
-                                                            let _ = panel
-                                                                .runtime
-                                                                .vault
-                                                                .delete_entry(id);
-                                                            panel.refresh_items(cx);
-                                                        });
-                                                    }),
-                                                },
-                                            )
-                                        }
-                                    }
-                                })
-                                .size_full()
-                                .into_any_element()
-                            }),
+                            .child(list_body),
                     )
                     .when(show_right, |el| {
                         if let Some(layout) = drawer_layout {
@@ -3036,2396 +1552,11 @@ impl Render for HistoryPanel {
                         }
                     }),
             )
-            // 4. Compact Status Footer
-            .child(
-                div()
-                    .id("history-footer-drag")
-                    .w_full()
-                    .pt(px(2.0))
-                    .pb(px(8.0))
-                    .px(px(lerp_f32(12.0, 14.0, drawer_open)))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .line_height(px(13.0))
-                            .text_color(palette.text_muted)
-                            .truncate()
-                            .child(footer_hint),
-                    )
-                    .child(
-                        div()
-                            .id("footer-status-pill")
-                            .when(is_paused, |el| el.cursor_pointer())
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .on_mouse_down(MouseButton::Left, |_, _, _| {
-                                reset_blind_drag_click_guard();
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if is_paused && !was_blind_drag_consumed() {
-                                    let _ = this.runtime.toggle_pause();
-                                    cx.notify();
-                                }
-                            }))
-                            .child(div().size(px(6.0)).rounded(px(999.0)).bg(status_dot_color))
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .line_height(px(13.0))
-                                    .text_color(palette.text_muted)
-                                    .child(status_label),
-                            ),
-                    ),
-            )
-            .when_some(
-                self.toast_message
-                    .as_ref()
-                    .filter(|(_, at)| at.elapsed() < Duration::from_millis(3800))
-                    .map(|(msg, _)| msg.clone()),
-                |el, toast_text| {
-                    el.child(
-                        div()
-                            .id("history-toast-banner")
-                            .occlude()
-                            .cursor_pointer()
-                            .absolute()
-                            .bottom(px(30.0))
-                            .left(px(12.0))
-                            .right(px(12.0))
-                            .rounded(px(8.0))
-                            .bg(palette.bg_elevated)
-                            .shadow(palette.window_shadows())
-                            .px(px(10.0))
-                            .py(px(6.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.toast_message = None;
-                                cx.notify();
-                            }))
-                            .child(
-                                div()
-                                    .size(px(6.0))
-                                    .flex_shrink_0()
-                                    .rounded(px(999.0))
-                                    .bg(palette.accent_amber),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .text_size(px(10.5))
-                                    .line_height(px(14.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text_primary)
-                                    .child(toast_text),
-                            ),
-                    )
-                },
-            )
+            .child(footer_bar)
+            .when_some(toast_banner, |el, banner| el.child(banner))
             .when_some(group_popover_overlay, |el, overlay| el.child(overlay))
             .when_some(context_overlay, |el, overlay| el.child(overlay))
     }
-}
-
-impl HistoryPanel {
-    /// Renders the floating group filter popover anchored under the filter strip.
-    fn render_group_popover_overlay(
-        &self,
-        slim_visual: bool,
-        palette: &ThemePalette,
-        cx: &mut Context<'_, Self>,
-    ) -> Option<AnyElement> {
-        if !self.group_popover_open || slim_visual || self.active_tab == FilterTab::Accounts {
-            return None;
-        }
-
-        let dot_colors = [
-            palette.accent_blue,
-            palette.accent_purple,
-            palette.accent_green,
-            palette.accent_amber,
-            palette.text_muted,
-        ];
-
-        let mut card = div()
-            .id("group-popover-card")
-            .occlude()
-            .absolute()
-            .right(px(28.0))
-            .top(px(68.0))
-            .w(px(172.0))
-            .rounded(px(10.0))
-            .bg(palette.bg_surface)
-            .shadow(palette.window_shadows())
-            .p(px(6.0))
-            .flex()
-            .flex_col()
-            .gap(px(2.0))
-            .child({
-                let active = self.active_group.is_none();
-                div()
-                    .id("group-pop-all")
-                    .cursor_pointer()
-                    .w_full()
-                    .rounded(px(7.0))
-                    .bg(if active {
-                        palette.accent_blue_soft
-                    } else {
-                        gpui_kit::transparent_black()
-                    })
-                    .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
-                    .px(px(8.0))
-                    .py(px(5.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        this.active_group = None;
-                        this.group_popover_open = false;
-                        this.refresh_items(cx);
-                    }))
-                    .child(
-                        div()
-                            .text_size(px(11.0))
-                            .line_height(px(14.0))
-                            .font_weight(if active {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if active {
-                                palette.accent_blue
-                            } else {
-                                palette.text_primary
-                            })
-                            .child(t!("groups.all").to_string()),
-                    )
-            });
-
-        let mut scroll_list = div()
-            .id("group-popover-scroll")
-            .max_h(px(208.0))
-            .overflow_y_scroll()
-            .flex()
-            .flex_col()
-            .gap(px(2.0));
-
-        for (idx, g) in self.groups.iter().enumerate() {
-            let gid = g.id;
-            let active = self.active_group == Some(gid);
-            let dot_color = dot_colors[idx % dot_colors.len()];
-            scroll_list = scroll_list.child(
-                div()
-                    .id(SharedString::from(format!("group-pop-{}", gid.0)))
-                    .cursor_pointer()
-                    .w_full()
-                    .flex_shrink_0()
-                    .rounded(px(7.0))
-                    .bg(if active {
-                        palette.accent_blue_soft
-                    } else {
-                        gpui_kit::transparent_black()
-                    })
-                    .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
-                    .px(px(8.0))
-                    .py(px(5.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(7.0))
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        this.active_group = Some(gid);
-                        this.group_popover_open = false;
-                        this.refresh_items(cx);
-                    }))
-                    .child(div().size(px(6.0)).rounded(px(999.0)).bg(dot_color))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(11.0))
-                            .line_height(px(14.0))
-                            .font_weight(if active {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if active {
-                                palette.accent_blue
-                            } else {
-                                palette.text_primary
-                            })
-                            .truncate()
-                            .child(g.name.clone()),
-                    ),
-            );
-        }
-
-        if self.groups.is_empty() {
-            scroll_list = scroll_list.child(
-                div()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .text_size(px(10.0))
-                    .text_color(palette.text_muted)
-                    .child(t!("groups.empty").to_string()),
-            );
-        }
-
-        card = card.child(scroll_list);
-
-        card = card.child(
-            div()
-                .id("group-pop-new")
-                .cursor_pointer()
-                .mt(px(3.0))
-                .w_full()
-                .rounded(px(7.0))
-                .bg(palette.bg_elevated)
-                .hover(|s| s.bg(palette.bg_hover))
-                .px(px(8.0))
-                .py(px(5.0))
-                .flex()
-                .items_center()
-                .justify_center()
-                .text_size(px(10.0))
-                .line_height(px(14.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette.accent_blue)
-                .on_click(cx.listener(|this, _, window, cx| {
-                    this.group_popover_open = false;
-                    this.open_note_and_group_editor(false, window, cx);
-                }))
-                .child(t!("groups.new_btn").to_string()),
-        );
-
-        Some(
-            div()
-                .id("group-popover-backdrop")
-                .occlude()
-                .absolute()
-                .inset_0()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.group_popover_open = false;
-                        cx.notify();
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(|this, _, _, cx| {
-                        this.group_popover_open = false;
-                        cx.notify();
-                    }),
-                )
-                .child(card)
-                .into_any_element(),
-        )
-    }
-
-    fn execute_context_menu_action(
-        &mut self,
-        action: ContextMenuAction,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        self.context_menu = None;
-        match action {
-            ContextMenuAction::ClipPaste { id, plain } => {
-                let _ = self.runtime.execute_paste(id, plain, false);
-                (self.on_request)(PanelRequest::AfterPaste);
-            }
-            ContextMenuAction::ClipCopyOnly(id) => {
-                let _ = self.runtime.execute_paste(id, false, true);
-                cx.notify();
-            }
-            ContextMenuAction::ClipPinToScreen(id) => {
-                (self.on_request)(PanelRequest::PinToScreen(id));
-                cx.notify();
-            }
-            ContextMenuAction::ClipToggleTopPin { id, is_top_pinned } => {
-                self.toggle_top_pin_and_follow(id, is_top_pinned, cx);
-            }
-            ContextMenuAction::ClipMovePinned { id, direction } => {
-                self.move_pinned_and_follow(id, direction, cx);
-            }
-            ContextMenuAction::ClipCopyOcr(ocr_text) => {
-                let payload = ClipboardPayload::Text { plain: ocr_text };
-                let _ = PlatformBridge::write_clipboard(self.runtime.platform.as_ref(), &payload);
-                cx.notify();
-            }
-            ContextMenuAction::ClipToggleFavorite(id) => {
-                let _ = self.runtime.service.toggle_pin(id);
-                self.refresh_items(cx);
-            }
-            ContextMenuAction::ClipEditAlias => {
-                self.begin_alias_edit(window, cx);
-            }
-            ContextMenuAction::ClipAssignGroup => {
-                self.begin_group_edit(window, cx);
-            }
-            ContextMenuAction::ClipEditContent => {
-                self.begin_content_edit(window, cx);
-            }
-            ContextMenuAction::ClipDelete(id) => {
-                let _ = self.runtime.service.delete_item(id);
-                self.refresh_items(cx);
-            }
-            ContextMenuAction::VaultAutofill { entry, action } => {
-                self.runtime.execute_vault_autofill(entry, action);
-                (self.on_request)(PanelRequest::AfterPaste);
-            }
-            ContextMenuAction::VaultEdit(entry) => {
-                if self.is_slim {
-                    self.toggle_compact(window, cx);
-                }
-                self.vault_ui.open_edit(&entry, window, cx);
-                cx.notify();
-            }
-            ContextMenuAction::VaultDelete(id) => {
-                let _ = self.runtime.vault.delete_entry(id);
-                self.refresh_items(cx);
-            }
-        }
-    }
-
-    /// Renders a borderless elevated context menu on right-click whose rendered items, exact height,
-    /// and bottom-edge upward flip coordinates all derive from a single `Vec<ContextMenuItem>` list.
-    fn render_context_menu_overlay(
-        &self,
-        slim_visual: bool,
-        palette: &ThemePalette,
-        cx: &mut Context<'_, Self>,
-    ) -> Option<AnyElement> {
-        let menu_state = self.context_menu.as_ref()?;
-        let row = self.rows.get(menu_state.row_index)?;
-        let items = build_context_menu_items(row);
-        if items.is_empty() {
-            return None;
-        }
-
-        let cfg = self.runtime.snapshot_config();
-        let win_w = if slim_visual {
-            cfg.scaled_slim_width()
-        } else {
-            cfg.scaled_dual_width()
-        };
-        let win_h = cfg.effective_window_height();
-
-        // Convert window-space click coordinates into the visual shell coordinate space
-        // by subtracting the outer transparent shadow margin so the menu aligns under the cursor.
-        let shadow_margin = crate::shell::window_shadow_margin();
-        let raw_x: f32 = f32::from(menu_state.position.x) - shadow_margin;
-        let raw_y: f32 = f32::from(menu_state.position.y) - shadow_margin;
-        let layout = compute_context_menu_layout(&items, raw_x, raw_y, win_w, win_h);
-
-        let mut card = div()
-            .id("context-menu-card")
-            .occlude()
-            .absolute()
-            .left(px(layout.left))
-            .top(px(layout.top))
-            .w(px(layout.width))
-            .rounded(px(9.0))
-            .bg(palette.bg_surface)
-            .shadow(palette.window_shadows())
-            .p(px(CONTEXT_MENU_PAD_Y))
-            .flex()
-            .flex_col()
-            .gap(px(CONTEXT_MENU_ITEM_GAP))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            });
-
-        for item in items {
-            let fg = item.tone.resolve(palette);
-            let action = item.action;
-            card = card.child(ctx_menu_item(
-                item.id,
-                item.icon,
-                &item.label,
-                fg,
-                palette,
-                cx.listener(move |this, _, win, cx| {
-                    this.execute_context_menu_action(action.clone(), win, cx);
-                }),
-            ));
-        }
-
-        Some(
-            div()
-                .id("context-menu-backdrop")
-                .occlude()
-                .absolute()
-                .inset_0()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, _, cx| {
-                        this.context_menu = None;
-                        cx.notify();
-                    }),
-                )
-                .on_mouse_down(
-                    MouseButton::Right,
-                    cx.listener(|this, _, _, cx| {
-                        this.context_menu = None;
-                        cx.notify();
-                    }),
-                )
-                .child(card)
-                .into_any_element(),
-        )
-    }
-
-    fn build_right_pane(
-        &self,
-        vault_unlocked: bool,
-        cfg: &clipboardx_model::AppConfig,
-        cached_image: Option<Arc<Image>>,
-        copied_badge: Option<&str>,
-        palette: &ThemePalette,
-        cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
-        // Inline multi-line content editor for text/code clip items.
-        if self.content_editing_id.is_some() {
-            return self.render_content_editor_card(palette, cx);
-        }
-
-        // Unified note (alias) and group assignment card.
-        if let Some(target_item_id) = self.alias_editing_id.or(self.group_editing_id) {
-            return self.render_note_and_group_card(target_item_id, palette, cx);
-        }
-
-        let is_vault_context = self.active_tab == FilterTab::Accounts
-            || self.vault_ui.editor_open
-            || self.selected_vault.is_some();
-
-        if is_vault_context {
-            let weak_unlock = cx.weak_entity();
-            let weak_trusted = cx.weak_entity();
-            let weak_reset = cx.weak_entity();
-            let weak_lock = cx.weak_entity();
-            let weak_reveal = cx.weak_entity();
-            let weak_submit = cx.weak_entity();
-            let weak_edit = cx.weak_entity();
-            let weak_del = cx.weak_entity();
-            let weak_save = cx.weak_entity();
-            let weak_cancel = cx.weak_entity();
-            let weak_ed_sub = cx.weak_entity();
-            let rt_autofill = Rc::clone(&self.runtime);
-            let req_hide = Rc::clone(&self.on_request);
-
-            let callbacks = VaultCallbacks {
-                on_unlock_passphrase: Rc::new(move |window, cx| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    let _ = weak_unlock.update(cx, |p, cx| {
-                        p.submit_vault_unlock_passphrase(window, cx);
-                    });
-                }),
-                on_unlock_trusted: Rc::new(move |window, cx| {
-                    if was_blind_drag_consumed()
-                        || !crate::shell::policy::supports_trusted_vault_keyring()
-                    {
-                        return;
-                    }
-                    let _ = weak_trusted.update(cx, |p, cx| {
-                        p.runtime.update_config(|c| {
-                            c.vault_unlock_policy = VaultUnlockPolicy::TrustedDeviceNoPrompt
-                        });
-                        match p
-                            .runtime
-                            .vault
-                            .try_unlock_trusted(VaultUnlockPolicy::TrustedDeviceNoPrompt)
-                        {
-                            Ok(true) => {
-                                p.vault_ui.unlock_error = None;
-                                p.vault_ui.unlock_key_mismatch = false;
-                                let sf = p.search_input.read(cx).focus_handle(cx);
-                                window.focus(&sf, cx);
-                                p.refresh_items(cx);
-                            }
-                            Ok(false) => {
-                                p.vault_has_passphrase = p.runtime.vault.has_passphrase_envelope();
-                                p.vault_ui.unlock_key_mismatch = !p.vault_has_passphrase;
-                                p.vault_ui.unlock_error = Some(if p.vault_ui.unlock_key_mismatch {
-                                    t!("vault.key_mismatch").to_string()
-                                } else {
-                                    t!("vault.unlock_hint").to_string()
-                                });
-                                cx.notify();
-                            }
-                            Err(err) => {
-                                let msg = err.to_string();
-                                tracing::warn!(error = %msg, "trusted vault unlock failed");
-                                p.vault_ui.unlock_key_mismatch = true;
-                                p.vault_ui.unlock_error =
-                                    Some(t!("vault.key_mismatch").to_string());
-                                cx.notify();
-                            }
-                        }
-                    });
-                }),
-                on_reset_vault: Rc::new(move |window, cx| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    let _ = weak_reset.update(cx, |p, cx| {
-                        if let Err(err) = p.runtime.vault.reset_vault() {
-                            tracing::warn!(error = %err, "vault reset failed");
-                            p.vault_ui.unlock_error = Some(err.to_string());
-                            cx.notify();
-                            return;
-                        }
-                        p.vault_ui.unlock_error = None;
-                        p.vault_ui.unlock_key_mismatch = false;
-                        p.vault_ui
-                            .passphrase_input
-                            .update(cx, |s, cx| s.set_value("", window, cx));
-                        p.refresh_items(cx);
-                    });
-                }),
-                on_lock: Rc::new(move |window, cx| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    let _ = weak_lock.update(cx, |p, cx| {
-                        p.runtime.vault.lock();
-                        p.selected_vault = None;
-                        p.vault_ui.clear_sensitive_editor(window, cx);
-                        p.refresh_items(cx);
-                    });
-                }),
-                on_autofill: Rc::new(move |entry, action| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    rt_autofill.execute_vault_autofill(entry, action);
-                    req_hide(PanelRequest::AfterPaste);
-                }),
-                on_toggle_reveal: Rc::new(move |cx| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    let _ = weak_reveal.update(cx, |p, cx| {
-                        p.vault_ui.reveal_password = !p.vault_ui.reveal_password;
-                        cx.notify();
-                    });
-                }),
-                on_toggle_entry_submit: Rc::new(move |id: VaultEntryId, cx| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    let _ = weak_submit.update(cx, |p, cx| {
-                        let _ = p.runtime.vault.toggle_auto_submit(id);
-                        p.refresh_items(cx);
-                    });
-                }),
-                on_edit_entry: Rc::new(move |entry, window, cx| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    let _ = weak_edit.update(cx, |p, cx| {
-                        p.vault_ui.open_edit(&entry, window, cx);
-                        cx.notify();
-                    });
-                }),
-                on_delete_entry: Rc::new(move |id, cx| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    let _ = weak_del.update(cx, |p, cx| {
-                        if p.vault_ui.confirm_delete_id == Some(id) {
-                            p.vault_ui.confirm_delete_id = None;
-                            p.vault_delete_confirm_task = None;
-                            let _ = p.runtime.vault.delete_entry(id);
-                            p.refresh_items(cx);
-                        } else {
-                            p.vault_ui.confirm_delete_id = Some(id);
-                            cx.notify();
-                            p.vault_delete_confirm_task = Some(cx.spawn(async move |this, cx| {
-                                cx.background_executor().timer(Duration::from_secs(3)).await;
-                                let _ = this.update(cx, |panel, cx| {
-                                    if panel.vault_ui.confirm_delete_id == Some(id) {
-                                        panel.vault_ui.confirm_delete_id = None;
-                                        cx.notify();
-                                    }
-                                });
-                            }));
-                        }
-                    });
-                }),
-                on_save_editor: Rc::new(move |window, cx| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    let _ = weak_save.update(cx, |p, cx| {
-                        p.save_vault_editor(window, cx);
-                    });
-                }),
-                on_cancel_editor: Rc::new(move |cx| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    let _ = weak_cancel.update(cx, |p, cx| {
-                        p.vault_ui.editor_open = false;
-                        cx.notify();
-                    });
-                }),
-                on_toggle_editor_submit: Rc::new(move |cx| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    let _ = weak_ed_sub.update(cx, |p, cx| {
-                        p.vault_ui.editor_auto_submit = !p.vault_ui.editor_auto_submit;
-                        cx.notify();
-                    });
-                }),
-                on_toggle_passphrase_mask: Rc::new({
-                    let weak_pm = cx.weak_entity();
-                    move |window, cx| {
-                        if was_blind_drag_consumed() {
-                            return;
-                        }
-                        let _ = weak_pm.update(cx, |p, cx| {
-                            p.vault_ui.toggle_passphrase_mask(window, cx);
-                            cx.notify();
-                        });
-                    }
-                }),
-                on_toggle_editor_pass_mask: Rc::new({
-                    let weak_em = cx.weak_entity();
-                    move |window, cx| {
-                        if was_blind_drag_consumed() {
-                            return;
-                        }
-                        let _ = weak_em.update(cx, |p, cx| {
-                            p.vault_ui.toggle_editor_pass_mask(window, cx);
-                            cx.notify();
-                        });
-                    }
-                }),
-                on_generate_password: Rc::new({
-                    let weak_gen = cx.weak_entity();
-                    move |window, cx| {
-                        if was_blind_drag_consumed() {
-                            return;
-                        }
-                        let _ = weak_gen.update(cx, |p, cx| {
-                            p.vault_ui.fill_generated_password(window, cx);
-                            cx.notify();
-                        });
-                    }
-                }),
-            };
-
-            let editor_password_snapshot = self.vault_ui.pass_input.read(cx).value().to_string();
-            return render_vault_right_pane(
-                VaultPaneProps {
-                    vault_unlocked,
-                    vault_initialized: self.vault_initialized,
-                    has_passphrase: self.vault_has_passphrase,
-                    policy: cfg.vault_unlock_policy,
-                    supports_trusted_keyring: crate::shell::policy::supports_trusted_vault_keyring(
-                    ),
-                    selected_entry: self.selected_vault.as_ref(),
-                    editor_password_value: &editor_password_snapshot,
-                },
-                &self.vault_ui,
-                palette,
-                &callbacks,
-            );
-        }
-
-        let runtime_copy = Rc::clone(&self.runtime);
-        let on_req_copy = Rc::clone(&self.on_request);
-        let runtime_snippet = Rc::clone(&self.runtime);
-        let runtime_ocr = Rc::clone(&self.runtime);
-        let runtime_pin = Rc::clone(&self.runtime);
-        let runtime_del = Rc::clone(&self.runtime);
-        let weak_snippet = cx.weak_entity();
-        let weak_save_img = cx.weak_entity();
-        let weak_alias = cx.weak_entity();
-        let weak_group = cx.weak_entity();
-        let weak_scale = cx.weak_entity();
-
-        let group_name = self.selected_item.as_ref().and_then(|item| {
-            item.summary.group_id.and_then(|gid| {
-                self.groups
-                    .iter()
-                    .find(|g| g.id == gid)
-                    .map(|g| g.name.as_str())
-            })
-        });
-
-        let callbacks = PreviewCallbacks {
-            on_copy: Rc::new(move |id, plain| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                if let Err(err) = runtime_copy.execute_paste(id, plain, false) {
-                    tracing::warn!(error = %err, "preview paste action failed");
-                }
-                (on_req_copy)(PanelRequest::AfterPaste);
-            }),
-            on_copy_snippet: Rc::new(move |key, text, cx| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                let payload = ClipboardPayload::Text { plain: text };
-                let _ =
-                    PlatformBridge::write_clipboard(runtime_snippet.platform.as_ref(), &payload);
-                let _ = weak_snippet.update(cx, |panel, cx| {
-                    panel.record_copied_feedback(key.to_string(), cx);
-                });
-            }),
-            on_open_url: Rc::new(|url| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                if let Err(err) = open_external_url(&url) {
-                    tracing::warn!(error = %err, "open external URL failed");
-                }
-            }),
-            on_reveal_file: Rc::new(|path| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                if let Err(err) = reveal_file_in_os(&path) {
-                    tracing::warn!(error = %err, "reveal file in OS failed");
-                }
-            }),
-            on_save_image: Rc::new(move |id, cx| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                let _ = weak_save_img.update(cx, |panel, cx| {
-                    panel.save_image_to_disk(id, cx);
-                });
-            }),
-            on_toggle_image_scale: Rc::new(move |cx| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                let _ = weak_scale.update(cx, |p, cx| {
-                    p.image_actual_size = !p.image_actual_size;
-                    cx.notify();
-                });
-            }),
-            on_run_ocr: Rc::new(move |id| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                runtime_ocr.trigger_ocr_now(id);
-            }),
-            on_toggle_pin: Rc::new(move |id| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                let _ = runtime_pin.service.toggle_pin(id);
-                runtime_pin.notify_ui(crate::state::UiEvent::HistoryUpdated);
-            }),
-            on_pin_to_screen: Rc::new({
-                let on_req_pin_screen = Rc::clone(&self.on_request);
-                move |id| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    (on_req_pin_screen)(PanelRequest::PinToScreen(id));
-                }
-            }),
-            on_edit_alias: Rc::new(move |window, cx| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                let _ = weak_alias.update(cx, |p, cx| {
-                    p.begin_alias_edit(window, cx);
-                });
-            }),
-            on_edit_group: Rc::new(move |window, cx| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                let _ = weak_group.update(cx, |p, cx| {
-                    p.begin_group_edit(window, cx);
-                });
-            }),
-            on_edit_content: Rc::new({
-                let weak_content = cx.weak_entity();
-                move |window, cx| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    let _ = weak_content.update(cx, |p, cx| {
-                        p.begin_content_edit(window, cx);
-                    });
-                }
-            }),
-            on_delete: Rc::new(move |id| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                let _ = runtime_del.service.delete_item(id);
-                runtime_del.notify_ui(crate::state::UiEvent::HistoryUpdated);
-            }),
-            on_toggle_reveal_sensitive: Rc::new({
-                let weak_rev = cx.weak_entity();
-                move |cx| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    let _ = weak_rev.update(cx, |panel, cx| {
-                        if let Some(id) = panel.selected_item.as_ref().map(|it| it.summary.id) {
-                            if panel.revealed_sensitive_id == Some(id) {
-                                panel.revealed_sensitive_id = None;
-                            } else {
-                                panel.revealed_sensitive_id = Some(id);
-                            }
-                            cx.notify();
-                        }
-                    });
-                }
-            }),
-        };
-
-        let active_ocr_tag = self.runtime.active_ocr_short_name();
-        let ocr_running = self
-            .selected_item
-            .as_ref()
-            .is_some_and(|it| self.runtime.is_ocr_running(it.summary.id));
-
-        let selected_snippet = selected_textarea_snippet(&self.preview_textarea, cx);
-        let reveal_sensitive = self
-            .selected_item
-            .as_ref()
-            .is_some_and(|it| self.revealed_sensitive_id == Some(it.summary.id));
-        render_preview_card(
-            PreviewRenderProps {
-                item: self.selected_item.as_ref(),
-                prepared: self.prepared_preview.as_ref(),
-                has_items: !self.rows.is_empty(),
-                image_preview: cached_image,
-                image_actual_size: self.image_actual_size,
-                group_name,
-                copied_badge,
-                native_ocr_tag: &active_ocr_tag,
-                ocr_engine_available: self.runtime.has_available_ocr_engine(),
-                ocr_running,
-                search_query: &self.search_query,
-                ui_scale: cfg.ui_scale_factor(),
-                selectable_textarea: Some(&self.preview_textarea),
-                selected_snippet,
-                mask_sensitive: cfg.mask_sensitive_preview,
-                reveal_sensitive,
-            },
-            palette,
-            &callbacks,
-        )
-    }
-
-    /// Renders the unified note (alias) and group management card in the right pane.
-    fn render_note_and_group_card(
-        &self,
-        target_item_id: ClipItemId,
-        palette: &ThemePalette,
-        cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
-        let current_gid = self
-            .selected_item
-            .as_ref()
-            .and_then(|it| it.summary.group_id);
-        let (ctx_tag, ctx_bg, ctx_fg, ctx_preview) = self
-            .selected_item
-            .as_ref()
-            .map(|it| {
-                let (tag, bg, fg) = match it.summary.kind {
-                    ClipKind::Image => ("IMG", palette.accent_purple_soft, palette.accent_purple),
-                    ClipKind::Files => ("FILE", palette.bg_elevated, palette.text_secondary),
-                    ClipKind::Text | ClipKind::RichText => match it.summary.subtype {
-                        SmartSubtype::Json => {
-                            ("JSON", palette.accent_green_soft, palette.accent_green)
-                        }
-                        SmartSubtype::Code => {
-                            ("CODE", palette.accent_purple_soft, palette.accent_purple)
-                        }
-                        SmartSubtype::Url => ("URL", palette.accent_blue_soft, palette.accent_blue),
-                        SmartSubtype::Jwt => {
-                            ("JWT", palette.accent_amber_soft, palette.accent_amber)
-                        }
-                        SmartSubtype::Color => {
-                            ("CLR", palette.accent_blue_soft, palette.accent_blue)
-                        }
-                        _ => ("TXT", palette.bg_elevated, palette.text_secondary),
-                    },
-                };
-                (tag, bg, fg, it.summary.preview_text.clone())
-            })
-            .unwrap_or((
-                "TXT",
-                palette.bg_elevated,
-                palette.text_secondary,
-                String::new(),
-            ));
-
-        let alias_len = self.alias_input.read(cx).value().chars().count();
-        let group_count = self.groups.len();
-
-        let mut group_chips = div().w_full().flex().flex_wrap().gap(px(6.0)).child({
-            let active = current_gid.is_none();
-            div()
-                .id("group-chip-none")
-                .cursor_pointer()
-                .px(px(10.0))
-                .py(px(4.0))
-                .rounded(px(7.0))
-                .bg(if active {
-                    palette.accent_blue_soft
-                } else {
-                    palette.bg_elevated
-                })
-                .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
-                .text_size(px(11.0))
-                .line_height(px(14.0))
-                .font_weight(if active {
-                    FontWeight::MEDIUM
-                } else {
-                    FontWeight::NORMAL
-                })
-                .text_color(if active {
-                    palette.accent_blue
-                } else {
-                    palette.text_secondary
-                })
-                .on_click(cx.listener(move |this, _, _, cx| {
-                    if !was_blind_drag_consumed() {
-                        this.assign_item_group(target_item_id, None, cx);
-                    }
-                }))
-                .child(t!("groups.ungrouped").to_string())
-        });
-
-        for g in &self.groups {
-            let gid = g.id;
-            let active = current_gid == Some(gid);
-            group_chips = group_chips.child(
-                div()
-                    .id(SharedString::from(format!("group-chip-{}", gid.0)))
-                    .cursor_pointer()
-                    .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded(px(7.0))
-                    .bg(if active {
-                        palette.accent_blue_soft
-                    } else {
-                        palette.bg_elevated
-                    })
-                    .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
-                    .flex()
-                    .items_center()
-                    .gap(px(5.0))
-                    .text_size(px(11.0))
-                    .line_height(px(14.0))
-                    .font_weight(if active {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if active {
-                        palette.accent_blue
-                    } else {
-                        palette.text_primary
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !was_blind_drag_consumed() {
-                            this.assign_item_group(target_item_id, Some(gid), cx);
-                        }
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.delete_custom_group(gid, cx);
-                        }),
-                    )
-                    .when(active, |el| {
-                        el.child(
-                            div()
-                                .size(px(6.0))
-                                .rounded(px(999.0))
-                                .bg(palette.accent_blue),
-                        )
-                    })
-                    .child(g.name.clone()),
-            );
-        }
-
-        div()
-            .size_full()
-            .rounded(px(12.0))
-            .bg(palette.bg_surface)
-            .pt(px(14.0))
-            .px(px(16.0))
-            .pb(px(12.0))
-            .flex()
-            .flex_col()
-            .gap(px(9.0))
-            .overflow_hidden()
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .size(px(7.0))
-                                    .rounded(px(999.0))
-                                    .bg(palette.accent_blue),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .line_height(px(17.0))
-                                    .font_weight(ui_weight_bold())
-                                    .text_color(palette.text_primary)
-                                    .child("备注与分组"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("note-group-esc-btn")
-                            .cursor_pointer()
-                            .text_size(px(10.0))
-                            .line_height(px(13.0))
-                            .text_color(palette.text_muted)
-                            .hover(|s| s.text_color(palette.text_primary))
-                            .on_click(cx.listener(|this, _, win, cx| {
-                                if !was_blind_drag_consumed() {
-                                    this.close_note_and_group_editor(win, cx);
-                                }
-                            }))
-                            .child("Esc 返回预览"),
-                    ),
-            )
-            // Target clip context preview strip
-            .child(
-                div()
-                    .w_full()
-                    .rounded(px(8.0))
-                    .bg(palette.bg_code)
-                    .px(px(10.0))
-                    .py(px(6.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(8.0))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(ctx_bg)
-                            .font_family(crate::theme::mono_font_family())
-                            .text_size(px(9.0))
-                            .line_height(px(12.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(ctx_fg)
-                            .child(ctx_tag),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(10.0))
-                            .line_height(px(14.0))
-                            .text_color(palette.text_secondary)
-                            .truncate()
-                            .child(ctx_preview),
-                    ),
-            )
-            // Section 1: Alias input
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.0))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .line_height(px(13.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text_secondary)
-                                    .child("自定义备注 / 别名（优先显示于列表首行）"),
-                            )
-                            .child(
-                                div()
-                                    .id("alias-clear-btn")
-                                    .cursor_pointer()
-                                    .text_size(px(10.0))
-                                    .line_height(px(13.0))
-                                    .text_color(palette.text_muted)
-                                    .hover(|s| s.text_color(palette.text_primary))
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        this.alias_input
-                                            .update(cx, |s, cx| s.set_value("", win, cx));
-                                        cx.notify();
-                                    }))
-                                    .child("清空"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(32.0))
-                            .rounded(px(8.0))
-                            .bg(palette.bg_code)
-                            .px(px(10.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(8.0))
-                            .child(
-                                div().flex_1().min_w_0().child(input_shield(
-                                    "alias-input-shield",
-                                    Input::new(&self.alias_input)
-                                        .appearance(false)
-                                        .bordered(false)
-                                        .focus_bordered(false)
-                                        .into_any_element(),
-                                )),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .font_family(crate::theme::mono_font_family())
-                                    .text_size(px(9.0))
-                                    .text_color(palette.text_muted)
-                                    .child(format!("{alias_len}/40")),
-                            ),
-                    ),
-            )
-            // Section 2: Group chips + inline create
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(6.0))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .line_height(px(13.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text_secondary)
-                                    .child("所属分组（单击切换，右键删除）"),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(10.0))
-                                    .line_height(px(13.0))
-                                    .text_color(palette.text_muted)
-                                    .child(format!("{group_count} 个分组")),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("group-chips-scroll")
-                            .flex_1()
-                            .min_h_0()
-                            .overflow_y_scroll()
-                            .child(group_chips),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(30.0))
-                            .rounded(px(8.0))
-                            .bg(palette.bg_code)
-                            .pl(px(10.0))
-                            .pr(px(5.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div().flex_1().min_w_0().child(input_shield(
-                                    "group-input-shield",
-                                    Input::new(&self.group_input)
-                                        .appearance(false)
-                                        .bordered(false)
-                                        .focus_bordered(false)
-                                        .into_any_element(),
-                                )),
-                            )
-                            .child(
-                                div()
-                                    .id("group-create-btn")
-                                    .cursor_pointer()
-                                    .flex_shrink_0()
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(5.0))
-                                    .bg(palette.bg_elevated)
-                                    .hover(|s| s.bg(palette.bg_hover))
-                                    .text_size(px(10.0))
-                                    .line_height(px(13.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text_secondary)
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        if !was_blind_drag_consumed() {
-                                            this.commit_group_create(win, cx);
-                                        }
-                                    }))
-                                    .child("+ 新建"),
-                            ),
-                    ),
-            )
-            // Footer actions
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .line_height(px(13.0))
-                            .text_color(palette.text_muted)
-                            .child("右键分组标签可删除分组"),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .id("alias-cancel-btn")
-                                    .cursor_pointer()
-                                    .px(px(11.0))
-                                    .py(px(5.0))
-                                    .rounded(px(7.0))
-                                    .bg(palette.bg_elevated)
-                                    .hover(|s| s.bg(palette.bg_hover))
-                                    .text_size(px(11.0))
-                                    .line_height(px(15.0))
-                                    .text_color(palette.text_secondary)
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        if !was_blind_drag_consumed() {
-                                            this.close_note_and_group_editor(win, cx);
-                                        }
-                                    }))
-                                    .child(t!("vault.cancel_btn").to_string()),
-                            )
-                            .child(
-                                div()
-                                    .id("alias-save-btn")
-                                    .cursor_pointer()
-                                    .px(px(13.0))
-                                    .py(px(5.0))
-                                    .rounded(px(7.0))
-                                    .bg(palette.accent_blue)
-                                    .text_size(px(11.0))
-                                    .line_height(px(15.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.accent_on_primary)
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        if !was_blind_drag_consumed() {
-                                            this.commit_alias_edit(win, cx);
-                                        }
-                                    }))
-                                    .child("保存更改"),
-                            ),
-                    ),
-            )
-            .into_any_element()
-    }
-
-    /// Renders the inline multi-line text/code content editor in the right pane.
-    fn render_content_editor_card(
-        &self,
-        palette: &ThemePalette,
-        cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
-        let current_val = self.content_input.read(cx).value();
-        let line_count = current_val.lines().count().max(1);
-        let char_count = current_val.chars().count();
-        let (kind_badge, badge_bg, badge_fg) = self
-            .selected_item
-            .as_ref()
-            .map(|it| match it.summary.subtype {
-                SmartSubtype::Json => ("JSON", palette.accent_green_soft, palette.accent_green),
-                SmartSubtype::Code => ("CODE", palette.accent_purple_soft, palette.accent_purple),
-                SmartSubtype::Url => ("URL", palette.accent_blue_soft, palette.accent_blue),
-                _ => ("TEXT", palette.bg_elevated, palette.text_secondary),
-            })
-            .unwrap_or(("TEXT", palette.bg_elevated, palette.text_secondary));
-
-        div()
-            .size_full()
-            .rounded(px(12.0))
-            .bg(palette.bg_surface)
-            .pt(px(14.0))
-            .px(px(16.0))
-            .pb(px(12.0))
-            .flex()
-            .flex_col()
-            .gap(px(9.0))
-            .overflow_hidden()
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .size(px(7.0))
-                                    .rounded(px(999.0))
-                                    .bg(palette.accent_green),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
-                                    .line_height(px(17.0))
-                                    .font_weight(ui_weight_bold())
-                                    .text_color(palette.text_primary)
-                                    .child(t!("editor.title").to_string()),
-                            )
-                            .child(
-                                div()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(4.0))
-                                    .bg(badge_bg)
-                                    .font_family(crate::theme::mono_font_family())
-                                    .text_size(px(9.0))
-                                    .line_height(px(12.0))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(badge_fg)
-                                    .child(kind_badge),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .id("content-edit-format-btn")
-                                    .cursor_pointer()
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .bg(palette.bg_elevated)
-                                    .hover(|s| s.bg(palette.bg_hover))
-                                    .text_size(px(9.0))
-                                    .line_height(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text_secondary)
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        if !was_blind_drag_consumed() {
-                                            this.format_content_editor(win, cx);
-                                        }
-                                    }))
-                                    .child(t!("editor.format").to_string()),
-                            )
-                            .child(
-                                div()
-                                    .id("content-edit-trim-btn")
-                                    .cursor_pointer()
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .bg(palette.bg_elevated)
-                                    .hover(|s| s.bg(palette.bg_hover))
-                                    .text_size(px(9.0))
-                                    .line_height(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text_secondary)
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        if !was_blind_drag_consumed() {
-                                            this.trim_content_editor(win, cx);
-                                        }
-                                    }))
-                                    .child(t!("editor.trim").to_string()),
-                            ),
-                    ),
-            )
-            // Sunken multi-line editor well with top accent focus strip
-            .child(
-                div()
-                    .flex_1()
-                    .min_h_0()
-                    .w_full()
-                    .rounded(px(10.0))
-                    .bg(palette.bg_code)
-                    .overflow_hidden()
-                    .flex()
-                    .flex_col()
-                    .child(div().w_full().h(px(2.0)).bg(palette.accent_blue))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .px(px(10.0))
-                            .py(px(8.0))
-                            .font_family(crate::theme::mono_font_family())
-                            .text_size(px(11.0))
-                            .child(input_shield(
-                                "content-editor-shield",
-                                Textarea::new(&self.content_input)
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .h_full()
-                                    .into_any_element(),
-                            )),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .px(px(2.0))
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .line_height(px(13.0))
-                            .text_color(palette.accent_blue)
-                            .child(
-                                t!("editor.status", lines = line_count, chars = char_count)
-                                    .to_string(),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .line_height(px(13.0))
-                            .text_color(palette.text_muted)
-                            .child(t!("editor.shortcut_hint").to_string()),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .child(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(5.0))
-                            .child(
-                                div()
-                                    .id("content-edit-cancel")
-                                    .cursor_pointer()
-                                    .px(px(10.0))
-                                    .py(px(5.0))
-                                    .rounded(px(7.0))
-                                    .bg(palette.bg_elevated)
-                                    .hover(|s| s.bg(palette.bg_hover))
-                                    .text_size(px(11.0))
-                                    .line_height(px(15.0))
-                                    .text_color(palette.text_secondary)
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        if !was_blind_drag_consumed() {
-                                            this.close_content_editor(win, cx);
-                                        }
-                                    }))
-                                    .child(t!("vault.cancel_btn").to_string()),
-                            )
-                            .child(
-                                div()
-                                    .id("content-edit-save-new")
-                                    .cursor_pointer()
-                                    .px(px(10.0))
-                                    .py(px(5.0))
-                                    .rounded(px(7.0))
-                                    .bg(palette.bg_elevated)
-                                    .hover(|s| s.bg(palette.bg_hover))
-                                    .text_size(px(11.0))
-                                    .line_height(px(15.0))
-                                    .text_color(palette.text_secondary)
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        if !was_blind_drag_consumed() {
-                                            this.save_content_edit(true, false, win, cx);
-                                        }
-                                    }))
-                                    .child(t!("preview.save_as_new").to_string()),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("content-edit-save-paste")
-                            .cursor_pointer()
-                            .px(px(13.0))
-                            .py(px(5.0))
-                            .rounded(px(7.0))
-                            .bg(palette.accent_blue)
-                            .text_size(px(11.0))
-                            .line_height(px(15.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.accent_on_primary)
-                            .on_click(cx.listener(|this, _, win, cx| {
-                                if !was_blind_drag_consumed() {
-                                    this.save_content_edit(false, true, win, cx);
-                                }
-                            }))
-                            .child(t!("preview.save_and_paste").to_string()),
-                    ),
-            )
-            .into_any_element()
-    }
-}
-
-type ClipItemCb = Rc<dyn Fn(ClipItemId, &mut App)>;
-type RowIconDragStartCb = Rc<dyn Fn(usize, ClipItemId, bool, Point<Pixels>, &mut App)>;
-
-fn should_activate_pressed_clip(pressed: Option<ClipItemId>, released: ClipItemId) -> bool {
-    pressed == Some(released)
-}
-
-fn display_preview_for_summary(summary: &ClipSummary, mask_sensitive: bool) -> String {
-    let alias_trimmed = summary.alias.trim();
-    if !alias_trimmed.is_empty() {
-        return alias_trimmed.to_owned();
-    }
-    if mask_sensitive && !summary.meta_json.is_empty() {
-        let meta: serde_json::Value = serde_json::from_str(&summary.meta_json).unwrap_or_default();
-        if meta["is_sensitive"].as_bool() == Some(true)
-            && let Some(masked) = meta["masked_preview"].as_str()
-            && !masked.is_empty()
-        {
-            return masked.to_owned();
-        }
-    }
-    summary.preview_text.clone()
-}
-
-struct ClipRowActions {
-    on_press: ClipItemCb,
-    on_activate: ClipItemCb,
-    on_hover: RowHoverCb,
-    on_context_menu: RowContextMenuCb,
-    on_icon_drag_start: RowIconDragStartCb,
-}
-
-/// Renders a `44px` history list row:
-/// aligned `22x22` left slot (color dot / micro-thumb / monochrome hairline icon) that also acts
-/// as the drag handle for pinned-order sorting & native OS drag-out,
-/// unified single `bg_hover` highlight resting on the last hovered row,
-/// crisp title + subtle source line, and quiet right-aligned timestamp (or `Paste` in slim mode).
-struct ClipRowProps<'a> {
-    ix: usize,
-    summary: &'a ClipSummary,
-    thumb: Option<Arc<Image>>,
-    group_label: Option<&'a str>,
-    search_query: &'a str,
-    mask_sensitive: bool,
-    is_active: bool,
-    is_pointer_hovered: bool,
-    is_drag_source: bool,
-    is_pin_drop_target: bool,
-    slim_visual: bool,
-    ui_scale: f32,
-}
-
-/// Renders a single clipboard history row inside the virtualized list.
-fn render_clip_row(
-    props: ClipRowProps<'_>,
-    palette: &ThemePalette,
-    actions: ClipRowActions,
-) -> AnyElement {
-    let ClipRowProps {
-        ix,
-        summary,
-        thumb,
-        group_label,
-        search_query,
-        mask_sensitive,
-        is_active,
-        is_pointer_hovered,
-        is_drag_source,
-        is_pin_drop_target,
-        slim_visual,
-        ui_scale,
-    } = props;
-    let row_stride =
-        (LayoutSpec::LIST_ROW_HEIGHT * ui_scale).round() + (4.0 * ui_scale).round().max(3.0);
-    let row_bg = if is_active {
-        palette.bg_selected
-    } else if is_pointer_hovered {
-        palette.bg_hover
-    } else {
-        gpui_kit::transparent_black()
-    };
-
-    let alias_trimmed = summary.alias.trim();
-    let has_alias = !alias_trimmed.is_empty();
-    let is_color = summary.subtype == SmartSubtype::Color;
-    let is_mono_title = !has_alias
-        && (is_color
-            || matches!(
-                summary.subtype,
-                SmartSubtype::Code | SmartSubtype::Json | SmartSubtype::Jwt
-            ));
-    let source = summary.source_app_name.as_deref().unwrap_or("System");
-    let rel_time = format_relative_time(summary.updated_at_ms);
-
-    let subtitle = if let Some(snippet) = summary.match_snippet.as_deref() {
-        format!("{source} · {snippet}")
-    } else if let Some(gname) = group_label {
-        format!("{source} · {gname}")
-    } else if !summary.ocr_text.trim().is_empty() {
-        format!("{source} · {}", t!("preview.ocr_done_tag"))
-    } else {
-        source.to_owned()
-    };
-    let display_title = display_preview_for_summary(summary, mask_sensitive);
-    let title_highlights = build_query_highlights(&display_title, search_query, palette);
-    let subtitle_highlights = if summary.match_snippet.is_some() {
-        build_query_highlights(&subtitle, search_query, palette)
-    } else {
-        Vec::new()
-    };
-
-    let show_paste_action = is_active && slim_visual;
-    let right_tag = if show_paste_action {
-        t!("footer.paste").to_string()
-    } else {
-        rel_time
-    };
-
-    let left_icon_inner: AnyElement = if is_color {
-        let swatch = extract_color_swatch_hsla(&summary.preview_text, &summary.meta_json)
-            .unwrap_or(palette.accent_blue);
-        div()
-            .size(px(22.0))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(div().size(px(16.0)).rounded(px(5.0)).bg(swatch))
-            .into_any_element()
-    } else if summary.kind == ClipKind::Image {
-        div()
-            .size(px(22.0))
-            .rounded(px(5.0))
-            .bg(palette.bg_elevated)
-            .overflow_hidden()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(if let Some(decoded) = thumb {
-                img(ImageSource::Image(decoded))
-                    .size_full()
-                    .object_fit(ObjectFit::Cover)
-                    .into_any_element()
-            } else {
-                kit_icon(IconName::Image, 12.0, palette.text_muted)
-            })
-            .into_any_element()
-    } else {
-        let ic = match summary.kind {
-            ClipKind::Files => AppIcon::File,
-            _ => match summary.subtype {
-                SmartSubtype::Code | SmartSubtype::Json | SmartSubtype::Jwt => AppIcon::Code,
-                SmartSubtype::Url => AppIcon::Link,
-                _ => AppIcon::Text,
-            },
-        };
-        let fg = if is_active {
-            palette.text_primary
-        } else {
-            palette.text_muted
-        };
-        div()
-            .size(px(22.0))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(app_icon(ic, 14.0, fg))
-            .into_any_element()
-    };
-
-    let id = summary.id;
-    let is_pinned = summary.is_pinned;
-    let is_top_pinned = summary.is_top_pinned();
-    let on_icon_drag = Rc::clone(&actions.on_icon_drag_start);
-    let left_visual: AnyElement = if is_top_pinned && (is_pointer_hovered || is_drag_source) {
-        let dot_color = palette.accent_blue;
-        let grip_bg = if is_drag_source {
-            palette.accent_blue_soft
-        } else {
-            palette.bg_elevated
-        };
-        let dot = move || div().size(px(2.4)).rounded(px(999.0)).bg(dot_color);
-        div()
-            .size(px(22.0))
-            .rounded(px(6.0))
-            .bg(grip_bg)
-            .flex_shrink_0()
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(2.2))
-            .child(div().flex().gap(px(2.6)).child(dot()).child(dot()))
-            .child(div().flex().gap(px(2.6)).child(dot()).child(dot()))
-            .child(div().flex().gap(px(2.6)).child(dot()).child(dot()))
-            .into_any_element()
-    } else {
-        left_icon_inner
-    };
-    let left_slot = div()
-        .id(SharedString::from(format!("clip-row-drag-{}", id.0)))
-        .size(px(22.0))
-        .rounded(px(6.0))
-        .hover(|s| s.bg(palette.bg_hover))
-        .flex_shrink_0()
-        .cursor_grab()
-        .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
-            cx.stop_propagation();
-            on_icon_drag(ix, id, is_top_pinned, ev.position, cx);
-        })
-        .child(left_visual);
-
-    let title_div = div()
-        .flex_1()
-        .min_w_0()
-        .when(is_mono_title, |el| {
-            el.font_family(crate::theme::mono_font_family())
-        })
-        .text_size(px(spx(ui_scale, 12.0)))
-        .line_height(px(spx(ui_scale, 15.5)))
-        .font_weight(if is_active {
-            FontWeight::MEDIUM
-        } else {
-            FontWeight::NORMAL
-        })
-        .text_color(palette.text_primary)
-        .truncate()
-        .child(if title_highlights.is_empty() {
-            StyledText::new(display_title).into_any_element()
-        } else {
-            StyledText::new(display_title)
-                .with_highlights(title_highlights)
-                .into_any_element()
-        });
-
-    let subtitle_div = div()
-        .text_size(px(spx(ui_scale, 10.0)))
-        .line_height(px(spx(ui_scale, 13.0)))
-        .text_color(palette.text_muted)
-        .truncate()
-        .child(if subtitle_highlights.is_empty() {
-            StyledText::new(subtitle).into_any_element()
-        } else {
-            StyledText::new(subtitle)
-                .with_highlights(subtitle_highlights)
-                .into_any_element()
-        });
-
-    let on_press = Rc::clone(&actions.on_press);
-    let on_activate = Rc::clone(&actions.on_activate);
-    let on_hover = Rc::clone(&actions.on_hover);
-    let on_ctx = Rc::clone(&actions.on_context_menu);
-
-    div()
-        .id(SharedString::from(format!("clip-row-{}", id.0)))
-        .w_full()
-        .h(px(row_stride))
-        .pb(px(2.0))
-        .on_hover(move |hovered, _, cx| {
-            if !is_blind_dragging() {
-                on_hover(ix, *hovered, cx);
-            }
-        })
-        .on_mouse_down(MouseButton::Left, move |_, _, cx| {
-            reset_blind_drag_click_guard();
-            on_press(id, cx);
-        })
-        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-            if !is_blind_dragging() && !was_blind_drag_consumed() {
-                on_activate(id, cx);
-            }
-        })
-        .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
-            cx.stop_propagation();
-            on_ctx(ix, ev.position, cx);
-        })
-        .child(
-            div()
-                .relative()
-                .size_full()
-                .rounded(px(9.0))
-                .bg(row_bg)
-                .when(is_drag_source, |el| el.opacity(0.55))
-                .px(px(10.0))
-                .py(px(6.0))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .when(is_pin_drop_target, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .top(px(0.0))
-                            .left(px(8.0))
-                            .right(px(8.0))
-                            .h(px(2.0))
-                            .rounded(px(99.0))
-                            .bg(palette.accent_blue),
-                    )
-                })
-                .child(left_slot)
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .justify_center()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .min_w_0()
-                                .when(is_top_pinned, |el| {
-                                    el.child(kit_icon(IconName::Pin, 9.5, palette.accent_blue))
-                                })
-                                .when(is_pinned, |el| {
-                                    el.child(kit_icon(
-                                        IconName::StarFill,
-                                        9.5,
-                                        palette.accent_amber,
-                                    ))
-                                })
-                                .child(title_div),
-                        )
-                        .child(subtitle_div),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(
-                            div()
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
-                                .font_weight(if show_paste_action {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if show_paste_action {
-                                    palette.accent_blue
-                                } else {
-                                    palette.text_muted
-                                })
-                                .child(right_tag),
-                        )
-                        .when(!show_paste_action && ix < 9, |el| {
-                            el.child(
-                                div()
-                                    .px(px(3.5))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(palette.bg_elevated)
-                                    .font_family(mono_font_family())
-                                    .text_size(px(8.5))
-                                    .line_height(px(11.0))
-                                    .text_color(palette.text_muted)
-                                    .child(format!("^{}", ix + 1)),
-                            )
-                        }),
-                ),
-        )
-        .into_any_element()
-}
-
-fn pin_window_topbar_btn(
-    id: &'static str,
-    pinned: bool,
-    palette: &ThemePalette,
-    drawer_open: f32,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let box_sz = lerp_f32(24.0, 26.0, drawer_open);
-    let ic_sz = lerp_f32(12.0, 13.0, drawer_open);
-    let fg = if pinned {
-        palette.accent_blue
-    } else {
-        palette.text_secondary
-    };
-    let bg = if pinned {
-        palette.accent_blue_soft
-    } else {
-        gpui_kit::transparent_black()
-    };
-    div()
-        .id(id)
-        .cursor_pointer()
-        .size(px(box_sz))
-        .flex_shrink_0()
-        .rounded(px(7.0))
-        .bg(bg)
-        .hover(|s| s.bg(palette.bg_hover))
-        .flex()
-        .items_center()
-        .justify_center()
-        .on_mouse_down(MouseButton::Left, |_, _, _| {
-            reset_blind_drag_click_guard();
-        })
-        .on_click(move |ev, win, cx| {
-            if !was_blind_drag_consumed() {
-                on_click(ev, win, cx);
-            }
-        })
-        .child(kit_icon(IconName::Pin, ic_sz, fg))
-        .into_any_element()
-}
-
-fn settings_topbar_icon_btn(
-    id: &'static str,
-    show_update_dot: bool,
-    palette: &ThemePalette,
-    drawer_open: f32,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let box_sz = lerp_f32(24.0, 26.0, drawer_open);
-    let ic_sz = lerp_f32(12.0, 13.0, drawer_open);
-    div()
-        .id(id)
-        .relative()
-        .cursor_pointer()
-        .size(px(box_sz))
-        .flex_shrink_0()
-        .rounded(px(7.0))
-        .hover(|s| s.bg(palette.bg_hover))
-        .flex()
-        .items_center()
-        .justify_center()
-        .on_mouse_down(MouseButton::Left, |_, _, _| {
-            reset_blind_drag_click_guard();
-        })
-        .on_click(move |ev, win, cx| {
-            if !was_blind_drag_consumed() {
-                on_click(ev, win, cx);
-            }
-        })
-        .child(app_icon(AppIcon::Settings, ic_sz, palette.text_secondary))
-        .when(show_update_dot, |el| {
-            el.child(
-                div()
-                    .absolute()
-                    .top(px(3.0))
-                    .right(px(3.0))
-                    .size(px(6.0))
-                    .rounded(px(999.0))
-                    .bg(palette.accent_green),
-            )
-        })
-        .into_any_element()
-}
-
-fn clean_topbar_icon_btn(
-    id: &'static str,
-    icon: AppIcon,
-    fg: gpui_kit::Hsla,
-    bg_opt: Option<gpui_kit::Hsla>,
-    palette: &ThemePalette,
-    drawer_open: f32,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let box_sz = lerp_f32(24.0, 26.0, drawer_open);
-    let ic_sz = lerp_f32(12.0, 13.0, drawer_open);
-    div()
-        .id(id)
-        .cursor_pointer()
-        .size(px(box_sz))
-        .flex_shrink_0()
-        .rounded(px(7.0))
-        .bg(bg_opt.unwrap_or_else(gpui_kit::transparent_black))
-        .hover(|s| s.bg(palette.bg_hover))
-        .flex()
-        .items_center()
-        .justify_center()
-        .on_mouse_down(MouseButton::Left, |_, _, _| {
-            reset_blind_drag_click_guard();
-        })
-        .on_click(move |ev, win, cx| {
-            if !was_blind_drag_consumed() {
-                on_click(ev, win, cx);
-            }
-        })
-        .child(app_icon(icon, ic_sz, fg))
-        .into_any_element()
-}
-
-const CONTEXT_MENU_WIDTH: f32 = 168.0;
-const CONTEXT_MENU_MARGIN: f32 = 8.0;
-const CONTEXT_MENU_PAD_Y: f32 = 4.0;
-const CONTEXT_MENU_ITEM_H: f32 = 24.0;
-const CONTEXT_MENU_ITEM_GAP: f32 = 2.0;
-
-fn build_context_menu_items(row: &RowEntry) -> Vec<ContextMenuItem> {
-    match row {
-        RowEntry::Clip(summary) => {
-            let id = summary.id;
-            let ocr_text = summary.ocr_text.trim();
-            let mut items = vec![
-                ContextMenuItem {
-                    id: "ctx-paste",
-                    icon: IconName::CornerDownLeft,
-                    label: t!("context_menu.paste").to_string(),
-                    tone: ContextMenuTone::Primary,
-                    action: ContextMenuAction::ClipPaste { id, plain: false },
-                },
-                ContextMenuItem {
-                    id: "ctx-paste-plain",
-                    icon: IconName::FileText,
-                    label: t!("context_menu.paste_plain").to_string(),
-                    tone: ContextMenuTone::Primary,
-                    action: ContextMenuAction::ClipPaste { id, plain: true },
-                },
-                ContextMenuItem {
-                    id: "ctx-copy-only",
-                    icon: IconName::Copy,
-                    label: t!("context_menu.copy_only").to_string(),
-                    tone: ContextMenuTone::Primary,
-                    action: ContextMenuAction::ClipCopyOnly(id),
-                },
-                ContextMenuItem {
-                    id: "ctx-pin-screen",
-                    icon: IconName::Pin,
-                    label: t!("context_menu.pin_to_screen").to_string(),
-                    tone: ContextMenuTone::AccentBlue,
-                    action: ContextMenuAction::ClipPinToScreen(id),
-                },
-            ];
-            if !ocr_text.is_empty() {
-                items.push(ContextMenuItem {
-                    id: "ctx-copy-ocr",
-                    icon: IconName::ScanText,
-                    label: t!("context_menu.copy_ocr").to_string(),
-                    tone: ContextMenuTone::AccentPurple,
-                    action: ContextMenuAction::ClipCopyOcr(ocr_text.to_owned()),
-                });
-            }
-            items.push(ContextMenuItem {
-                id: "ctx-top-pin",
-                icon: IconName::Pin,
-                label: if summary.is_top_pinned() {
-                    t!("context_menu.unpin_top").to_string()
-                } else {
-                    t!("context_menu.pin_top").to_string()
-                },
-                tone: ContextMenuTone::AccentBlue,
-                action: ContextMenuAction::ClipToggleTopPin {
-                    id,
-                    is_top_pinned: summary.is_top_pinned(),
-                },
-            });
-            if summary.is_top_pinned() {
-                items.push(ContextMenuItem {
-                    id: "ctx-pin-up",
-                    icon: IconName::ArrowUp,
-                    label: t!("context_menu.move_pin_up").to_string(),
-                    tone: ContextMenuTone::Primary,
-                    action: ContextMenuAction::ClipMovePinned {
-                        id,
-                        direction: PinMoveDirection::Up,
-                    },
-                });
-                items.push(ContextMenuItem {
-                    id: "ctx-pin-down",
-                    icon: IconName::ArrowDown,
-                    label: t!("context_menu.move_pin_down").to_string(),
-                    tone: ContextMenuTone::Primary,
-                    action: ContextMenuAction::ClipMovePinned {
-                        id,
-                        direction: PinMoveDirection::Down,
-                    },
-                });
-                items.push(ContextMenuItem {
-                    id: "ctx-pin-first",
-                    icon: IconName::ChevronsUp,
-                    label: t!("context_menu.move_pin_top").to_string(),
-                    tone: ContextMenuTone::Primary,
-                    action: ContextMenuAction::ClipMovePinned {
-                        id,
-                        direction: PinMoveDirection::Top,
-                    },
-                });
-            }
-            items.push(ContextMenuItem {
-                id: "ctx-favorite",
-                icon: if summary.is_pinned {
-                    IconName::StarOff
-                } else {
-                    IconName::Star
-                },
-                label: if summary.is_pinned {
-                    t!("context_menu.unfavorite").to_string()
-                } else {
-                    t!("context_menu.favorite").to_string()
-                },
-                tone: ContextMenuTone::Primary,
-                action: ContextMenuAction::ClipToggleFavorite(id),
-            });
-            items.push(ContextMenuItem {
-                id: "ctx-alias",
-                icon: IconName::Pencil,
-                label: t!("context_menu.edit_alias").to_string(),
-                tone: ContextMenuTone::Primary,
-                action: ContextMenuAction::ClipEditAlias,
-            });
-            items.push(ContextMenuItem {
-                id: "ctx-group",
-                icon: IconName::Folder,
-                label: t!("context_menu.assign_group").to_string(),
-                tone: ContextMenuTone::Primary,
-                action: ContextMenuAction::ClipAssignGroup,
-            });
-            if matches!(summary.kind, ClipKind::Text | ClipKind::RichText) {
-                items.push(ContextMenuItem {
-                    id: "ctx-edit-content",
-                    icon: IconName::FileCode,
-                    label: t!("context_menu.edit_content").to_string(),
-                    tone: ContextMenuTone::Primary,
-                    action: ContextMenuAction::ClipEditContent,
-                });
-            }
-            items.push(ContextMenuItem {
-                id: "ctx-del",
-                icon: IconName::Trash,
-                label: t!("context_menu.delete").to_string(),
-                tone: ContextMenuTone::Danger,
-                action: ContextMenuAction::ClipDelete(id),
-            });
-            items
-        }
-        RowEntry::Vault(entry) => vec![
-            ContextMenuItem {
-                id: "ctx-v-autofill",
-                icon: IconName::Zap,
-                label: t!("context_menu.autofill").to_string(),
-                tone: ContextMenuTone::AccentBlue,
-                action: ContextMenuAction::VaultAutofill {
-                    entry: entry.clone(),
-                    action: AutofillAction::FullSequence,
-                },
-            },
-            ContextMenuItem {
-                id: "ctx-v-user",
-                icon: IconName::User,
-                label: t!("context_menu.paste_user").to_string(),
-                tone: ContextMenuTone::Primary,
-                action: ContextMenuAction::VaultAutofill {
-                    entry: entry.clone(),
-                    action: AutofillAction::UsernameOnly,
-                },
-            },
-            ContextMenuItem {
-                id: "ctx-v-pass",
-                icon: IconName::KeyRound,
-                label: t!("context_menu.paste_pass").to_string(),
-                tone: ContextMenuTone::Primary,
-                action: ContextMenuAction::VaultAutofill {
-                    entry: entry.clone(),
-                    action: AutofillAction::PasswordOnly,
-                },
-            },
-            ContextMenuItem {
-                id: "ctx-v-edit",
-                icon: IconName::Pencil,
-                label: t!("context_menu.edit_vault").to_string(),
-                tone: ContextMenuTone::Primary,
-                action: ContextMenuAction::VaultEdit(entry.clone()),
-            },
-            ContextMenuItem {
-                id: "ctx-v-del",
-                icon: IconName::Trash,
-                label: t!("context_menu.delete").to_string(),
-                tone: ContextMenuTone::Danger,
-                action: ContextMenuAction::VaultDelete(entry.id),
-            },
-        ],
-    }
-}
-
-fn compute_context_menu_height(items: &[ContextMenuItem]) -> f32 {
-    if items.is_empty() {
-        return CONTEXT_MENU_PAD_Y * 2.0;
-    }
-    CONTEXT_MENU_PAD_Y * 2.0
-        + items.len() as f32 * CONTEXT_MENU_ITEM_H
-        + items.len().saturating_sub(1) as f32 * CONTEXT_MENU_ITEM_GAP
-}
-
-fn compute_context_menu_layout(
-    items: &[ContextMenuItem],
-    raw_x: f32,
-    raw_y: f32,
-    win_w: f32,
-    win_h: f32,
-) -> ContextMenuLayout {
-    let width = CONTEXT_MENU_WIDTH;
-    let height = compute_context_menu_height(items);
-    let max_left = (win_w - width - CONTEXT_MENU_MARGIN).max(CONTEXT_MENU_MARGIN);
-    let max_top = (win_h - height - CONTEXT_MENU_MARGIN).max(CONTEXT_MENU_MARGIN);
-    let left = raw_x.clamp(CONTEXT_MENU_MARGIN, max_left);
-    let flipped_upward = raw_y + height + CONTEXT_MENU_MARGIN > win_h;
-    let preferred_top = if flipped_upward {
-        raw_y - height
-    } else {
-        raw_y
-    };
-    let top = preferred_top.clamp(CONTEXT_MENU_MARGIN, max_top);
-    ContextMenuLayout {
-        left,
-        top,
-        width,
-        height,
-        flipped_upward,
-    }
-}
-
-fn ctx_menu_item(
-    id: &'static str,
-    icon: IconName,
-    label: &str,
-    fg: gpui_kit::Hsla,
-    palette: &ThemePalette,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    div()
-        .id(id)
-        .cursor_pointer()
-        .w_full()
-        .h(px(CONTEXT_MENU_ITEM_H))
-        .px(px(8.0))
-        .rounded(px(6.0))
-        .hover(|s| s.bg(palette.bg_hover))
-        .flex()
-        .items_center()
-        .gap(px(7.0))
-        .text_size(px(11.0))
-        .line_height(px(14.0))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(fg)
-        .on_click(on_click)
-        .child(kit_icon(icon, 11.0, fg))
-        .child(label.to_owned())
-        .into_any_element()
-}
-
-fn render_slim_empty_state(is_accounts: bool, palette: &ThemePalette) -> AnyElement {
-    let (badge, badge_bg, badge_fg, title, hint) = if is_accounts {
-        (
-            "KEY",
-            palette.accent_amber_soft,
-            palette.accent_amber,
-            t!("vault.empty_title").to_string(),
-            t!("vault.empty_hint").to_string(),
-        )
-    } else {
-        (
-            "CX",
-            palette.bg_elevated,
-            palette.accent_blue,
-            t!("search.empty_title").to_string(),
-            t!("search.empty_hint").to_string(),
-        )
-    };
-
-    div()
-        .size_full()
-        .rounded(px(10.0))
-        .bg(palette.bg_surface)
-        .px(px(20.0))
-        .flex()
-        .flex_col()
-        .items_center()
-        .justify_center()
-        .gap(px(6.0))
-        .child(
-            div()
-                .size(px(34.0))
-                .rounded(px(10.0))
-                .bg(badge_bg)
-                .flex()
-                .items_center()
-                .justify_center()
-                .font_family(mono_font_family())
-                .text_size(px(11.0))
-                .font_weight(FontWeight::BOLD)
-                .text_color(badge_fg)
-                .child(badge),
-        )
-        .child(
-            div()
-                .text_size(px(12.5))
-                .font_weight(ui_weight_bold())
-                .text_color(palette.text_primary)
-                .child(title),
-        )
-        .child(
-            div()
-                .text_size(px(10.5))
-                .line_height(px(15.0))
-                .text_color(palette.text_muted)
-                .text_center()
-                .child(hint),
-        )
-        .into_any_element()
 }
 
 pub(crate) fn load_data_uri_image(raw: &str) -> Option<Arc<Image>> {
@@ -5447,160 +1578,56 @@ mod tests {
 
     #[test]
     fn hover_state_stays_pinned_on_last_hovered_row_when_pointer_leaves() {
-        // Initially idle
         let (active, ptr) = (None, None);
-        // Enter row 2
         let (active, ptr) = next_hover_state(active, ptr, 2, true);
         assert_eq!((active, ptr), (Some(2), Some(2)));
-        // Leave row 2 (e.g. moving pointer to right preview pane): active stays on 2, pointer clears
         let (active, ptr) = next_hover_state(active, ptr, 2, false);
         assert_eq!((active, ptr), (Some(2), None));
-        // Enter row 4
         let (active, ptr) = next_hover_state(active, ptr, 4, true);
         assert_eq!((active, ptr), (Some(4), Some(4)));
-        // Out-of-order stale leave from row 2 must NOT disturb row 4
         let (active, ptr) = next_hover_state(active, ptr, 2, false);
         assert_eq!((active, ptr), (Some(4), Some(4)));
-        // Leave row 4: active remains pinned on 4
         let (active, ptr) = next_hover_state(active, ptr, 4, false);
         assert_eq!((active, ptr), (Some(4), None));
     }
 
-    fn sample_clip_summary(kind: ClipKind, ocr_text: &str) -> ClipSummary {
-        ClipSummary {
-            id: ClipItemId(1),
-            content_hash: "abc".to_owned(),
-            kind,
-            subtype: SmartSubtype::Plain,
-            detected_lang: None,
-            preview_text: "hello".to_owned(),
-            alias: String::new(),
-            ocr_text: ocr_text.to_owned(),
-            thumb_ref: None,
-            source_app_name: Some("App".to_owned()),
-            is_pinned: false,
-            pin_order: None,
-            group_id: None,
-            use_count: 1,
-            byte_size: 5,
-            meta_json: String::new(),
-            created_at_ms: 1_700_000_000_000,
-            updated_at_ms: 1_700_000_000_000,
-            match_snippet: None,
-        }
-    }
-
-    fn sample_vault_entry() -> VaultEntry {
-        VaultEntry {
-            id: VaultEntryId(7),
-            title: "GitHub".to_owned(),
-            username: "alice".to_owned(),
-            password: "secret".to_owned(),
-            note: String::new(),
-            auto_submit: true,
-            pinyin_index: String::new(),
-            updated_at_ms: 1_700_000_000_000,
-        }
-    }
-
     #[test]
-    fn context_menu_items_and_heights_derive_from_single_model() {
-        // Image without OCR (unpinned): 9 items (includes pin_to_screen + pin_top, ends with delete) => 8 + 9*24 + 8*2 = 240px.
-        let img_items =
-            build_context_menu_items(&RowEntry::Clip(sample_clip_summary(ClipKind::Image, "")));
-        assert_eq!(img_items.len(), 9);
-        assert!(img_items.iter().any(|it| it.id == "ctx-pin-screen"));
-        assert!(img_items.iter().any(|it| it.id == "ctx-top-pin"));
-        assert_eq!(img_items.last().map(|it| it.id), Some("ctx-del"));
-        assert_eq!(compute_context_menu_height(&img_items), 240.0);
-
-        // Image with OCR (unpinned): 10 items => 8 + 10*24 + 9*2 = 266px.
-        let img_ocr_items = build_context_menu_items(&RowEntry::Clip(sample_clip_summary(
-            ClipKind::Image,
-            "detected text",
-        )));
-        assert_eq!(img_ocr_items.len(), 10);
-        assert!(img_ocr_items.iter().any(|it| it.id == "ctx-copy-ocr"));
-        assert_eq!(compute_context_menu_height(&img_ocr_items), 266.0);
-
-        // Text with OCR (unpinned): 11 items => 8 + 11*24 + 10*2 = 292px.
-        let text_ocr_items = build_context_menu_items(&RowEntry::Clip(sample_clip_summary(
-            ClipKind::Text,
-            "ocr snippet",
-        )));
-        assert_eq!(text_ocr_items.len(), 11);
-        assert!(text_ocr_items.iter().any(|it| it.id == "ctx-edit-content"));
-        assert_eq!(text_ocr_items.last().map(|it| it.id), Some("ctx-del"));
-        assert_eq!(compute_context_menu_height(&text_ocr_items), 292.0);
-
-        // Top-pinned text item adds up/down/first pin movement items (3 extra items).
-        let mut pinned_text = sample_clip_summary(ClipKind::Text, "");
-        pinned_text.pin_order = Some(100);
-        let pinned_items = build_context_menu_items(&RowEntry::Clip(pinned_text));
-        assert_eq!(pinned_items.len(), 13);
-        assert!(pinned_items.iter().any(|it| it.id == "ctx-pin-up"));
-        assert!(pinned_items.iter().any(|it| it.id == "ctx-pin-down"));
-        assert!(pinned_items.iter().any(|it| it.id == "ctx-pin-first"));
-
-        // Vault entry: 5 items => 8 + 5*24 + 4*2 = 136px.
-        let vault_items = build_context_menu_items(&RowEntry::Vault(sample_vault_entry()));
-        assert_eq!(vault_items.len(), 5);
-        assert_eq!(vault_items.last().map(|it| it.id), Some("ctx-v-del"));
-        assert_eq!(compute_context_menu_height(&vault_items), 136.0);
-    }
-
-    #[test]
-    fn context_menu_bottom_click_flips_upward_without_clipping_delete_item() {
-        // Unpinned text+OCR menu (11 items, 292px tall) in slim 328x420 panel.
-        let items = build_context_menu_items(&RowEntry::Clip(sample_clip_summary(
-            ClipKind::Text,
-            "ocr text",
-        )));
-        let layout = compute_context_menu_layout(
-            &items,
-            260.0,
-            380.0,
-            LayoutSpec::WINDOW_SLIM_WIDTH,
-            LayoutSpec::WINDOW_HEIGHT,
+    fn anchored_active_index_tracks_clip_id_across_move_to_top_reorder() {
+        let make_row = |id: i64| {
+            RowEntry::Clip(ClipSummary {
+                id: ClipItemId(id),
+                content_hash: format!("h-{id}"),
+                kind: ClipKind::Text,
+                subtype: SmartSubtype::Plain,
+                detected_lang: None,
+                preview_text: format!("clip-{id}"),
+                alias: String::new(),
+                ocr_text: String::new(),
+                thumb_ref: None,
+                source_app_name: None,
+                is_pinned: false,
+                pin_order: None,
+                group_id: None,
+                use_count: 1,
+                byte_size: 6,
+                meta_json: String::new(),
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                match_snippet: None,
+            })
+        };
+        // After `move_to_top_on_use`, ClipItemId(42) moved from row 2 to row 0.
+        let reordered = vec![make_row(42), make_row(10), make_row(11)];
+        assert_eq!(
+            resolve_anchored_active_index(&reordered, Some(2), Some(ClipItemId(42))),
+            Some(0)
         );
-        assert!(layout.flipped_upward);
-        assert_eq!(layout.height, 292.0);
-        assert!(
-            layout.left >= CONTEXT_MENU_MARGIN
-                && layout.left + layout.width
-                    <= LayoutSpec::WINDOW_SLIM_WIDTH - CONTEXT_MENU_MARGIN
+        // When anchored item was deleted, falls back cleanly to clamped previous index.
+        assert_eq!(
+            resolve_anchored_active_index(&reordered, Some(5), Some(ClipItemId(999))),
+            Some(2)
         );
-        assert!(
-            layout.top >= CONTEXT_MENU_MARGIN
-                && layout.top + layout.height <= LayoutSpec::WINDOW_HEIGHT - CONTEXT_MENU_MARGIN
-        );
-        assert_eq!(layout.top, 380.0 - 292.0);
-
-        // Clicking near the top opens downward without flipping.
-        let upper = compute_context_menu_layout(
-            &items,
-            80.0,
-            90.0,
-            LayoutSpec::WINDOW_DUAL_WIDTH,
-            LayoutSpec::WINDOW_HEIGHT,
-        );
-        assert!(!upper.flipped_upward);
-        assert_eq!(upper.top, 90.0);
-        assert_eq!(upper.left, 80.0);
-
-        // Clicking near bottom in a cramped viewport still clamps safely within margins.
-        let cramped = compute_context_menu_layout(&items, 40.0, 200.0, 260.0, 280.0);
-        assert!(cramped.flipped_upward);
-        assert_eq!(cramped.top, CONTEXT_MENU_MARGIN);
-    }
-
-    #[test]
-    fn clip_row_activation_requires_matching_pressed_and_released_item_id() {
-        let a = ClipItemId(10);
-        let b = ClipItemId(11);
-        assert!(should_activate_pressed_clip(Some(a), a));
-        assert!(!should_activate_pressed_clip(Some(a), b));
-        assert!(!should_activate_pressed_clip(None, a));
+        assert_eq!(resolve_anchored_active_index(&[], Some(0), None), None);
     }
 
     #[test]
@@ -5609,7 +1636,6 @@ mod tests {
         let slim_w = 328.0;
         let dual_w = 680.0;
 
-        // `open = 0.0` must match static slim panel pixel-for-pixel.
         let at_slim = compute_drawer_layout(
             DrawerTransitionVisual {
                 open: 0.0,
@@ -5626,7 +1652,6 @@ mod tests {
         assert_eq!(at_slim.right_viewport_w, 0.0);
         assert_eq!(at_slim.extra_chrome_opacity, 0.0);
 
-        // Midpoint reveals the preview drawer cleanly inside `current_w` without overflow.
         let mid_w = 504.0;
         let at_mid = compute_drawer_layout(
             DrawerTransitionVisual {
@@ -5642,7 +1667,6 @@ mod tests {
         let used = at_mid.body_px * 2.0 + at_mid.left_w + at_mid.body_gap + at_mid.right_viewport_w;
         assert!((used - mid_w).abs() < 0.01);
 
-        // `open = 1.0` must match static dual panel pixel-for-pixel.
         let at_dual = compute_drawer_layout(
             DrawerTransitionVisual {
                 open: 1.0,
@@ -5661,7 +1685,6 @@ mod tests {
         assert_eq!(at_dual.right_slide_x, 0.0);
         assert_eq!(at_dual.extra_chrome_opacity, 1.0);
 
-        // Edge case: user manually widened slim past dual (600 > 560) must never overflow.
         let wide_slim = compute_drawer_layout(
             DrawerTransitionVisual {
                 open: 0.5,

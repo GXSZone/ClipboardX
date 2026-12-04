@@ -9,7 +9,7 @@ use clipboardx_model::{
 };
 use clipboardx_storage::HistoryStore;
 use clipboardx_storage::crypto::sha256_hex;
-use clipboardx_storage::db::NewClipRecord;
+use clipboardx_storage::db::{ImportClipOptions, NewClipRecord};
 use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value, json};
 
@@ -24,6 +24,16 @@ pub(crate) const SEARCH_TEXT_INDEX_LIMIT_BYTES: usize = 64 * 1024;
 const PREVIEW_TRUNCATE_CHARS: usize = 240;
 const MAX_REGEX_SIZE_LIMIT: usize = 256 * 1024;
 const MAX_SECRET_SCAN_BYTES: usize = 256 * 1024;
+
+/// Lossless in-memory snapshot captured immediately before deleting a clip item so
+/// short-lived undo (`Ctrl/Cmd+Z` within 30s) can restore metadata, pin/group state, and
+/// small encrypted CAS payloads without schema changes.
+#[derive(Debug, Clone)]
+pub struct DeletedClipSnapshot {
+    pub item: ClipItem,
+    pub blob_bytes: Option<Vec<u8>>,
+    pub thumb_bytes: Option<Vec<u8>>,
+}
 
 /// Central application service orchestrating clipboard ingestion, deduplication,
 /// query filtering, and payload reconstruction for paste write-back.
@@ -552,6 +562,102 @@ impl ClipboardService {
 
     pub fn delete_item(&self, id: ClipItemId) -> Result<(), ClipboardXError> {
         Ok(self.store.delete_item(id)?)
+    }
+
+    /// Captures a full `ClipItem` plus its encrypted CAS blob/thumbnail payloads (when within
+    /// `max_blob_bytes`) immediately prior to deletion so an in-memory undo stack can restore it.
+    pub fn capture_item_for_undo(
+        &self,
+        id: ClipItemId,
+        max_blob_bytes: usize,
+    ) -> Result<DeletedClipSnapshot, ClipboardXError> {
+        let item = self.store.get_item(id)?;
+        let blobs = self.store.blobs();
+        let blob_bytes = item.blob_ref.as_deref().and_then(|hash| {
+            let len = blobs.blob_file_len(hash);
+            if len > 0 && len <= max_blob_bytes as u64 {
+                blobs.get_bytes(hash).ok()
+            } else {
+                None
+            }
+        });
+        let thumb_bytes = item.summary.thumb_ref.as_deref().and_then(|hash| {
+            let len = blobs.blob_file_len(hash);
+            if len > 0 && len <= max_blob_bytes as u64 {
+                blobs.get_bytes(hash).ok()
+            } else {
+                None
+            }
+        });
+        Ok(DeletedClipSnapshot {
+            item,
+            blob_bytes,
+            thumb_bytes,
+        })
+    }
+
+    /// Restores a previously deleted clip item (including alias, group, favorite/top-pin state,
+    /// OCR text, timestamps, and captured CAS blob/thumbnail bytes) without modifying DB schema.
+    pub fn restore_deleted_item(
+        &self,
+        snapshot: &DeletedClipSnapshot,
+    ) -> Result<Option<ClipItemId>, ClipboardXError> {
+        let item = &snapshot.item;
+        let blobs = self.store.blobs();
+        let blob_ref = if let Some(bytes) = snapshot.blob_bytes.as_deref() {
+            Some(blobs.put_bytes(bytes)?)
+        } else {
+            item.blob_ref.clone()
+        };
+        let thumb_ref = if let Some(bytes) = snapshot.thumb_bytes.as_deref() {
+            Some(blobs.put_bytes(bytes)?)
+        } else {
+            item.summary.thumb_ref.clone()
+        };
+
+        let valid_group_id = item.summary.group_id.filter(|gid| {
+            self.store
+                .list_groups()
+                .ok()
+                .is_some_and(|groups| groups.iter().any(|g| g.id == *gid))
+        });
+
+        let indexed_text = truncate_utf8_bytes(&item.full_text, SEARCH_TEXT_INDEX_LIMIT_BYTES);
+        let pinyin_index = build_pinyin_index(indexed_text);
+        let rec = NewClipRecord {
+            content_hash: item.summary.content_hash.clone(),
+            kind: item.summary.kind,
+            subtype: item.summary.subtype,
+            detected_lang: item.summary.detected_lang.clone(),
+            preview_text: item.summary.preview_text.clone(),
+            search_text: indexed_text.to_owned(),
+            pinyin_index,
+            payload_inline: item.payload_inline.clone(),
+            blob_ref,
+            thumb_ref,
+            meta_json: item.summary.meta_json.clone(),
+            source_app_name: item.summary.source_app_name.clone(),
+            source_app_id: None,
+            byte_size: item.summary.byte_size,
+            timestamp_ms: item.summary.updated_at_ms,
+        };
+        let opts = ImportClipOptions {
+            is_pinned: item.summary.is_pinned,
+            pin_order: item.summary.pin_order,
+            group_id: valid_group_id,
+            alias: &item.summary.alias,
+            ocr_text: &item.summary.ocr_text,
+            created_at_ms: item.summary.created_at_ms,
+        };
+        let _ = self.store.import_item_with_options(&rec, &opts)?;
+
+        let restored_id = self
+            .store
+            .query_summary_rows_only(FilterTab::All, None, false, 1024)?
+            .into_iter()
+            .find(|s| s.content_hash == item.summary.content_hash)
+            .map(|s| s.id);
+        Ok(restored_id)
     }
 
     pub fn list_groups(&self) -> Result<Vec<Group>, ClipboardXError> {
@@ -1194,6 +1300,55 @@ mod tests {
         assert_eq!(summaries.len(), 2);
         assert_eq!(summaries[0].id, rich_id);
         assert_eq!(summaries[1].id, text_id);
+
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn capture_and_restore_deleted_item_preserves_metadata_group_pins_and_blobs() -> TestResult {
+        let (dir, svc) = make_test_service("undo_restore_lossless")?;
+        let cfg = AppConfig::default();
+
+        let gid = svc.create_group("Work")?;
+        let huge_text = "Undo lossless blob ".repeat(5_000);
+        assert!(huge_text.len() > INLINE_TEXT_LIMIT_BYTES);
+
+        let orig_id = svc
+            .ingest_event(
+                CapturedClipboardEvent {
+                    payload: ClipboardPayload::Text {
+                        plain: huge_text.clone(),
+                    },
+                    source_app_name: Some("Notes".to_owned()),
+                    source_app_id: None,
+                    captured_at_ms: 5_000,
+                },
+                &cfg,
+            )?
+            .ok_or("expected ingested clip")?;
+        svc.update_alias(orig_id, "Important Note")?;
+        svc.assign_group(orig_id, Some(gid))?;
+        svc.toggle_pin(orig_id)?;
+        svc.pin_item(orig_id)?;
+
+        let snapshot = svc.capture_item_for_undo(orig_id, 16 * 1024 * 1024)?;
+        assert!(snapshot.blob_bytes.is_some());
+        svc.delete_item(orig_id)?;
+        assert!(svc.get_item(orig_id).is_err());
+
+        let restored_id = svc
+            .restore_deleted_item(&snapshot)?
+            .ok_or("expected restored clip id")?;
+        let restored = svc.get_item(restored_id)?;
+        assert_eq!(restored.summary.alias, "Important Note");
+        assert_eq!(restored.summary.group_id, Some(gid));
+        assert!(restored.summary.is_pinned);
+        assert!(restored.summary.is_top_pinned());
+        assert_eq!(
+            svc.load_payload_for_paste(restored_id, true)?,
+            ClipboardPayload::Text { plain: huge_text }
+        );
 
         let _ = fs::remove_dir_all(dir);
         Ok(())
