@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 use clipboardx_model::WindowBlurBehavior;
 use clipboardx_platform::{
     cleanup_stale_temp_drag_pngs, foreground_caret_screen_rect, is_any_mouse_button_down,
-    is_cursor_over_own_window, is_left_mouse_button_down, is_own_process_foreground,
-    monitor_work_area_at, remember_own_window_hwnd, trim_process_working_set,
+    is_cursor_over_own_window, is_cursor_over_tray_menu, is_left_mouse_button_down,
+    is_own_process_foreground, monitor_work_area_at, remember_own_window_hwnd,
+    reset_transient_popup_hwnd, trim_process_working_set,
 };
 use gpui_kit::App;
 
@@ -33,6 +34,38 @@ pub(super) fn capture_caret_context(
         monitor_work_area_at(cx, cy)
     });
     (caret, work)
+}
+
+/// Grace period before outside mouse clicks dismiss a freshly opened tray menu.
+pub(super) const TRAY_MENU_OUTSIDE_CLICK_GRACE_MS: u64 = 80;
+
+/// Grace period before focus-loss polling dismisses a freshly opened tray menu while the OS
+/// settles foreground activation.
+pub(super) const TRAY_MENU_FOCUS_BLUR_GRACE_MS: u64 = 220;
+
+/// Evaluates whether the custom tray context menu should close based on outside clicks and focus.
+pub(super) fn should_close_tray_menu(
+    elapsed: Duration,
+    strict_os_foreground_focus: bool,
+    os_fg: bool,
+    window_active: bool,
+    mouse_just_pressed: bool,
+    cursor_over_tray: Option<bool>,
+) -> bool {
+    if elapsed >= Duration::from_millis(TRAY_MENU_OUTSIDE_CLICK_GRACE_MS)
+        && mouse_just_pressed
+        && cursor_over_tray == Some(false)
+    {
+        return true;
+    }
+    if elapsed < Duration::from_millis(TRAY_MENU_FOCUS_BLUR_GRACE_MS) {
+        return false;
+    }
+    if strict_os_foreground_focus {
+        !os_fg || !window_active
+    } else {
+        !window_active
+    }
 }
 
 /// Evaluates whether a focus-blur event should dismiss/collapse the main window.
@@ -308,9 +341,10 @@ impl ShellController {
         let Some((handle, opened_at)) = self.tray_menu_window else {
             return;
         };
-        if opened_at.elapsed() < Duration::from_millis(220) {
-            return;
-        }
+        let any_mouse_down = is_any_mouse_button_down();
+        let mouse_just_pressed = any_mouse_down && !self.last_any_mouse_down;
+        self.last_any_mouse_down = any_mouse_down;
+
         let mut still_active = false;
         let ok = handle
             .update(cx, |_, window, _| {
@@ -319,7 +353,31 @@ impl ShellController {
             .is_ok();
         if !ok {
             self.tray_menu_window = None;
-        } else if !still_active {
+            reset_transient_popup_hwnd();
+            return;
+        }
+
+        let elapsed = opened_at.elapsed();
+        let strict_os_fg = policy::uses_strict_os_foreground_focus();
+        let os_fg = if strict_os_fg {
+            is_own_process_foreground()
+        } else {
+            true
+        };
+        let cursor_over_tray = if mouse_just_pressed {
+            is_cursor_over_tray_menu()
+        } else {
+            None
+        };
+
+        if should_close_tray_menu(
+            elapsed,
+            strict_os_fg,
+            os_fg,
+            still_active,
+            mouse_just_pressed,
+            cursor_over_tray,
+        ) {
             self.close_tray_menu(cx);
         }
     }
@@ -643,5 +701,83 @@ mod tests {
             clamp_remembered_origin_to_online_monitors((3400, 200), 680, 420, 12, &dual, primary),
             (3840 - 680 - 12, 200)
         );
+    }
+
+    #[test]
+    fn tray_menu_closes_on_outside_click_and_strict_os_foreground_loss() {
+        let early = Duration::from_millis(40);
+        let after_click_grace = Duration::from_millis(100);
+        let after_blur_grace = Duration::from_millis(260);
+
+        // Within initial 80ms launch grace: never closes prematurely.
+        assert!(!should_close_tray_menu(
+            early,
+            true,
+            false,
+            false,
+            true,
+            Some(false),
+        ));
+
+        // Outside click after 80ms closes immediately even if GPUI cached `window_active == true`
+        // and the OS still reports our process as foreground (e.g. clicking transparent shadow or
+        // clicking desktop/taskbar behind a stale active flag).
+        assert!(should_close_tray_menu(
+            after_click_grace,
+            true,
+            true,
+            true,
+            true,
+            Some(false),
+        ));
+
+        // Clicking inside the visible tray menu card must NOT dismiss before row handlers run.
+        assert!(!should_close_tray_menu(
+            after_click_grace,
+            true,
+            true,
+            true,
+            true,
+            Some(true),
+        ));
+
+        // On strict OS foreground platforms (Windows), losing OS foreground after blur grace
+        // dismisses the tray menu even when GPUI's cached `window_active` remains stuck `true`.
+        assert!(should_close_tray_menu(
+            after_blur_grace,
+            true,
+            false,
+            true,
+            false,
+            None,
+        ));
+
+        // When both OS foreground and GPUI activation stay healthy, menu remains open.
+        assert!(!should_close_tray_menu(
+            after_blur_grace,
+            true,
+            true,
+            true,
+            false,
+            None,
+        ));
+
+        // On non-strict platforms (macOS), rely on `window_active` so activation changes dismiss cleanly.
+        assert!(!should_close_tray_menu(
+            after_blur_grace,
+            false,
+            false,
+            true,
+            false,
+            None,
+        ));
+        assert!(should_close_tray_menu(
+            after_blur_grace,
+            false,
+            false,
+            false,
+            false,
+            None,
+        ));
     }
 }

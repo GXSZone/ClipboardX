@@ -128,12 +128,24 @@ impl Render for TrayMenuView {
             .id("tray-menu-shadow-host")
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
+            .on_mouse_down(MouseButton::Left, |_, window, _| {
+                window.remove_window();
+            })
+            .on_mouse_down(MouseButton::Right, |_, window, _| {
+                window.remove_window();
+            })
             .size_full()
             .p(px(window_shadow_margin()))
             .bg(gpui_kit::transparent_black())
             .child(
                 div()
                     .id("tray-menu-card")
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_down(MouseButton::Right, |_, _, cx| {
+                        cx.stop_propagation();
+                    })
                     .relative()
                     .top(px(offset_y))
                     .size_full()

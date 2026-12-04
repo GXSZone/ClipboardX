@@ -22,19 +22,22 @@ use windows::Win32::Graphics::Gdi::{
     RDW_UPDATENOW, RedrawWindow,
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, ReleaseCapture};
+use windows::Win32::System::Threading::{AttachThreadInput, GetCurrentThreadId};
+use windows::Win32::UI::Input::KeyboardAndMouse::{
+    GetActiveWindow, ReleaseCapture, SetActiveWindow,
+};
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, EnumWindows, GWL_EXSTYLE, GWLP_WNDPROC, GetClientRect,
-    GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
-    HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT,
-    HTTOPRIGHT, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON,
-    IsIconic, IsWindow, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED, LoadImageW, MINMAXINFO,
-    PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
-    SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW, SendMessageW, SetForegroundWindow,
-    SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos, ShowWindow, WDA_EXCLUDEFROMCAPTURE,
-    WDA_NONE, WINDOW_DISPLAY_AFFINITY, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCHITTEST,
-    WM_NCLBUTTONDOWN, WM_SETICON, WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW,
-    WS_EX_TRANSPARENT,
+    BringWindowToTop, CallWindowProcW, DefWindowProcW, EnumWindows, GWL_EXSTYLE, GWLP_WNDPROC,
+    GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
+    GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT, HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT,
+    HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT, HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG,
+    ICON_SMALL, IMAGE_ICON, IsIconic, IsWindow, IsWindowVisible, LR_DEFAULTSIZE, LR_SHARED,
+    LoadImageW, MINMAXINFO, PostMessageW, SW_HIDE, SW_RESTORE, SW_SHOW, SWP_NOACTIVATE,
+    SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
+    SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
+    ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_DISPLAY_AFFINITY, WM_ERASEBKGND,
+    WM_GETMINMAXINFO, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETICON, WNDPROC, WS_EX_LAYERED,
+    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, PCSTR, PCWSTR};
 
@@ -61,6 +64,7 @@ static SHADOW_MARGIN_LOGICAL_X100: AtomicI32 = AtomicI32::new(-1);
 static CORNER_RADIUS_LOGICAL_X100: AtomicI32 = AtomicI32::new(-1);
 static SHADOW_MARGIN_FALLBACK_PHYS: AtomicI32 = AtomicI32::new(0);
 static CORNER_RADIUS_FALLBACK_PHYS: AtomicI32 = AtomicI32::new(0);
+static TRAY_SHADOW_MARGIN_PHYS: AtomicI32 = AtomicI32::new(0);
 static DESIRED_CAPTURE_PROTECTION: AtomicBool = AtomicBool::new(false);
 
 impl WindowBackend for WindowsBackend {
@@ -86,6 +90,7 @@ impl WindowBackend for WindowsBackend {
 
     fn reset_transient_popup_hwnd() {
         WINDOW_ROLES.unregister(WindowRole::TrayMenu);
+        TRAY_SHADOW_MARGIN_PHYS.store(0, Ordering::Release);
     }
 
     fn set_own_window_topmost(topmost: bool) {
@@ -228,6 +233,10 @@ impl WindowBackend for WindowsBackend {
 
     fn is_cursor_over_hover_preview() -> Option<bool> {
         is_cursor_over_hover_preview()
+    }
+
+    fn is_cursor_over_tray_menu() -> Option<bool> {
+        is_cursor_over_tray_menu()
     }
 }
 
@@ -681,6 +690,61 @@ fn register_tray_popup_hwnd() {
     let _ = resolve_or_register_tray_popup_hwnd();
 }
 
+/// Reliably promotes a transient tray popup to the OS foreground even when opened from a
+/// right-click on the Windows taskbar (`Shell_TrayWnd`), where plain `SetForegroundWindow` can
+/// be blocked by Windows' foreground lock.
+///
+/// # Safety
+/// `hwnd` must be a live Win32 window handle belonging to the current process.
+unsafe fn force_foreground_popup(hwnd: HWND) {
+    // SAFETY: Caller guarantees `hwnd` is live; `SetForegroundWindow` is tried first and we
+    // only briefly attach input queues when a different thread owns the foreground window.
+    unsafe {
+        if SetForegroundWindow(hwnd).as_bool() {
+            let _ = SetActiveWindow(hwnd);
+            return;
+        }
+        let fg = GetForegroundWindow();
+        let cur_tid = GetCurrentThreadId();
+        let fg_tid = if fg.0.is_null() {
+            0
+        } else {
+            GetWindowThreadProcessId(fg, None)
+        };
+        let attached =
+            fg_tid != 0 && fg_tid != cur_tid && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+        let _ = BringWindowToTop(hwnd);
+        let _ = SetForegroundWindow(hwnd);
+        let _ = SetActiveWindow(hwnd);
+        if attached {
+            let _ = AttachThreadInput(cur_tid, fg_tid, false);
+        }
+    }
+}
+
+fn is_cursor_over_tray_menu() -> Option<bool> {
+    let hwnd = resolve_or_register_tray_popup_hwnd()?;
+    // SAFETY: Validates `hwnd` liveness and visibility before reading cursor and window rects.
+    unsafe {
+        if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
+            return None;
+        }
+        let mut pt = POINT::default();
+        let mut rect = RECT::default();
+        if GetCursorPos(&mut pt).is_ok() && GetWindowRect(hwnd, &mut rect).is_ok() {
+            let shadow_pad = TRAY_SHADOW_MARGIN_PHYS.load(Ordering::Acquire).max(0);
+            let (nc_w, nc_h) = non_client_size_delta(hwnd);
+            let left = rect.left + shadow_pad;
+            let top = rect.top + shadow_pad;
+            let right = rect.right - shadow_pad - nc_w;
+            let bottom = rect.bottom - shadow_pad - nc_h;
+            Some(pt.x >= left && pt.x < right && pt.y >= top && pt.y < bottom)
+        } else {
+            None
+        }
+    }
+}
+
 fn configure_transient_popup_window(
     phys_anchor_x: i32,
     phys_anchor_y: i32,
@@ -693,11 +757,13 @@ fn configure_transient_popup_window(
     };
 
     // SAFETY: `hwnd` was resolved and registered under `WindowRole::TrayMenu` after validating
-    // process ownership and role exclusivity; disables DWM frame and clamps to monitor work area.
+    // process ownership and role exclusivity; disables DWM frame, clamps to monitor work area,
+    // and promotes the popup to the foreground so Escape and outside-click dismissal work reliably.
     unsafe {
         suppress_dwm_frame_and_shadow(hwnd);
 
         let shadow_pad = phys_shadow_margin.max(0);
+        TRAY_SHADOW_MARGIN_PHYS.store(shadow_pad, Ordering::Release);
         let (nc_w, nc_h) = non_client_size_delta(hwnd);
         let vis_w = phys_visual_w.max(120);
         let vis_h = phys_visual_h.max(80);
@@ -721,6 +787,7 @@ fn configure_transient_popup_window(
             total_h,
             SWP_NOOWNERZORDER,
         );
+        force_foreground_popup(hwnd);
     }
 }
 

@@ -535,6 +535,12 @@ pub fn is_cursor_over_hover_preview() -> Option<bool> {
     ActiveBackend::is_cursor_over_hover_preview()
 }
 
+/// Returns whether the OS cursor currently lies inside the visible custom tray menu card
+/// (excluding any outer transparent shadow margin).
+pub fn is_cursor_over_tray_menu() -> Option<bool> {
+    ActiveBackend::is_cursor_over_tray_menu()
+}
+
 // ============================================================================
 // Multi-Monitor Display Geometry (`DisplayBackend`)
 // ============================================================================

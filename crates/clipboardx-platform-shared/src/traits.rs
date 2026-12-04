@@ -264,6 +264,12 @@ pub trait WindowBackend {
 
     /// Returns whether the OS cursor currently lies inside the interactive hover preview card.
     fn is_cursor_over_hover_preview() -> Option<bool>;
+
+    /// Returns whether the OS cursor currently lies inside the visible custom tray menu card
+    /// (excluding any outer transparent shadow margin).
+    fn is_cursor_over_tray_menu() -> Option<bool> {
+        None
+    }
 }
 
 /// Multi-monitor HiDPI display work areas and global pointer geometry queries.

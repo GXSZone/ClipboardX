@@ -187,6 +187,13 @@ pub const fn should_poll_hover_preview_activation_for(caps: &PlatformCapabilitie
     !caps.strict_os_foreground_focus
 }
 
+/// Returns whether the platform relies strictly on OS foreground process state for focus checks
+/// (e.g. Windows where GPUI's cached `window.is_window_active()` can stay `true` if a popup was
+/// opened behind `ForegroundLock` and never received `WM_ACTIVATE(WA_INACTIVE)`).
+pub fn uses_strict_os_foreground_focus() -> bool {
+    static_capabilities().strict_os_foreground_focus
+}
+
 /// Configures a short-lived background helper child process (such as `--native-ocr-worker`)
 /// so it never flashes a visible console window on Windows.
 pub fn configure_background_child_command(cmd: &mut Command) {

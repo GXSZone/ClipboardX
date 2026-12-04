@@ -7,11 +7,11 @@ use std::time::{Duration, Instant};
 use clipboardx_model::{AppConfig, ClipItemId, ClipKind, SmartSubtype, WindowBlurBehavior};
 use clipboardx_platform::{
     HoverPopupPlacement, TrayAction, configure_transient_popup_window, cursor_monitor_work_area,
-    cursor_screen_pos, cursor_screen_y, hide_hover_preview_popup, is_cursor_over_hover_preview,
-    is_cursor_over_own_window, is_fullscreen_app_active, is_left_mouse_button_down,
-    own_window_monitor_work_area, own_window_visual_rect, position_hover_preview_popup,
-    register_hover_preview_hwnd, register_tray_popup_hwnd, reset_hover_preview_popup_hwnd,
-    reset_transient_popup_hwnd,
+    cursor_screen_pos, cursor_screen_y, hide_hover_preview_popup, is_any_mouse_button_down,
+    is_cursor_over_hover_preview, is_cursor_over_own_window, is_fullscreen_app_active,
+    is_left_mouse_button_down, own_window_monitor_work_area, own_window_visual_rect,
+    position_hover_preview_popup, register_hover_preview_hwnd, register_tray_popup_hwnd,
+    reset_hover_preview_popup_hwnd, reset_transient_popup_hwnd,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -897,6 +897,7 @@ impl ShellController {
 
         match opened {
             Ok(handle) => {
+                self.last_any_mouse_down = is_any_mouse_button_down();
                 self.tray_menu_window = Some((handle.into(), Instant::now()));
             }
             Err(err) => {
