@@ -190,6 +190,27 @@ impl VaultUiState {
         });
     }
 
+    /// Clears every sensitive credential editor field and resets editor/reveal state
+    /// whenever the vault locks (manual lock, auto-lock timeout, or settings lock).
+    pub fn clear_sensitive_editor(&mut self, window: &mut Window, cx: &mut App) {
+        self.editor_open = false;
+        self.editing_id = None;
+        self.editor_error = None;
+        self.reveal_password = false;
+        self.reveal_editor_password = false;
+        self.confirm_delete_id = None;
+        self.title_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.user_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.pass_input.update(cx, |s, cx| {
+            s.set_value("", window, cx);
+            s.set_masked(true, window, cx);
+        });
+        self.note_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+    }
+
     pub fn read_draft(&self, cx: &App) -> VaultEntryDraft {
         VaultEntryDraft {
             title: self.title_input.read(cx).value().to_string(),
@@ -215,7 +236,7 @@ pub struct VaultCallbacks {
     pub on_unlock_passphrase: VaultWindowCb,
     pub on_unlock_trusted: VaultWindowCb,
     pub on_reset_vault: VaultWindowCb,
-    pub on_lock: Rc<dyn Fn(&mut App)>,
+    pub on_lock: VaultWindowCb,
     pub on_autofill: Rc<dyn Fn(VaultEntry, AutofillAction)>,
     pub on_toggle_reveal: Rc<dyn Fn(&mut App)>,
     pub on_toggle_entry_submit: VaultEntryActionCb,
@@ -462,19 +483,48 @@ pub struct VaultPaneProps<'a> {
     pub editor_password_value: &'a str,
 }
 
-/// Renders the right-side vault surface (editor, lock prompt, empty state, or credential detail).
+/// Deterministic view-mode decision for the right-side vault pane.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultRightPaneMode {
+    Locked,
+    Editor,
+    Empty,
+    Detail,
+}
+
+/// Resolves which card the right-side vault pane must render.
+///
+/// Security invariant: when `vault_unlocked == false`, this MUST always resolve to
+/// [`VaultRightPaneMode::Locked`], even if `editor_open` remained `true` across an auto-lock.
+pub const fn resolve_vault_right_pane_mode(
+    vault_unlocked: bool,
+    editor_open: bool,
+    has_selected_entry: bool,
+) -> VaultRightPaneMode {
+    if !vault_unlocked {
+        VaultRightPaneMode::Locked
+    } else if editor_open {
+        VaultRightPaneMode::Editor
+    } else if !has_selected_entry {
+        VaultRightPaneMode::Empty
+    } else {
+        VaultRightPaneMode::Detail
+    }
+}
+
+/// Renders the right-side vault surface (lock prompt first when locked, then editor, empty state, or credential detail).
 pub fn render_vault_right_pane(
     props: VaultPaneProps<'_>,
     state: &VaultUiState,
     palette: &ThemePalette,
     callbacks: &VaultCallbacks,
 ) -> AnyElement {
-    if state.editor_open {
-        return render_editor_card(state, props.editor_password_value, palette, callbacks);
-    }
-
-    if !props.vault_unlocked {
-        return render_locked_card(
+    match resolve_vault_right_pane_mode(
+        props.vault_unlocked,
+        state.editor_open,
+        props.selected_entry.is_some(),
+    ) {
+        VaultRightPaneMode::Locked => render_locked_card(
             props.vault_initialized,
             props.has_passphrase,
             props.policy,
@@ -482,11 +532,11 @@ pub fn render_vault_right_pane(
             state,
             palette,
             callbacks,
-        );
-    }
-
-    let Some(entry) = props.selected_entry else {
-        return div()
+        ),
+        VaultRightPaneMode::Editor => {
+            render_editor_card(state, props.editor_password_value, palette, callbacks)
+        }
+        VaultRightPaneMode::Empty => div()
             .size_full()
             .rounded(px(12.0))
             .bg(palette.bg_surface)
@@ -524,17 +574,30 @@ pub fn render_vault_right_pane(
                     .text_center()
                     .child(t!("vault.empty_hint").to_string()),
             )
-            .into_any_element();
-    };
-
-    render_entry_detail_card(
-        entry,
-        props.policy,
-        state.reveal_password,
-        state.confirm_delete_id == Some(entry.id),
-        palette,
-        callbacks,
-    )
+            .into_any_element(),
+        VaultRightPaneMode::Detail => {
+            if let Some(entry) = props.selected_entry {
+                render_entry_detail_card(
+                    entry,
+                    props.policy,
+                    state.reveal_password,
+                    state.confirm_delete_id == Some(entry.id),
+                    palette,
+                    callbacks,
+                )
+            } else {
+                render_locked_card(
+                    props.vault_initialized,
+                    props.has_passphrase,
+                    props.policy,
+                    props.supports_trusted_keyring,
+                    state,
+                    palette,
+                    callbacks,
+                )
+            }
+        }
+    }
 }
 
 /// Renders the vault lock or initial passphrase setup card.
@@ -1210,7 +1273,7 @@ fn render_entry_detail_card(
                                 .text_size(px(11.0))
                                 .line_height(px(14.0))
                                 .text_color(palette.text_muted)
-                                .on_click(move |_, _, cx| on_lock(cx))
+                                .on_click(move |_, window, cx| on_lock(window, cx))
                                 .child(t!("vault.lock_btn").to_string()),
                         )
                         .child(
@@ -1670,5 +1733,37 @@ mod tests {
         assert_eq!(evaluate_password_strength("Abcd1234").0, 2);
         assert_eq!(evaluate_password_strength("Abcd1234!x").0, 3);
         assert_eq!(evaluate_password_strength("Kp9#vL2m!xR8qW4z").0, 4);
+    }
+
+    #[test]
+    fn locked_vault_always_takes_precedence_over_open_editor() {
+        // Security regression guard (P0): even if `editor_open == true` survived across
+        // an auto-lock timeout or settings lock, locked state MUST render the lock card.
+        assert_eq!(
+            resolve_vault_right_pane_mode(false, true, true),
+            VaultRightPaneMode::Locked
+        );
+        assert_eq!(
+            resolve_vault_right_pane_mode(false, true, false),
+            VaultRightPaneMode::Locked
+        );
+        assert_eq!(
+            resolve_vault_right_pane_mode(false, false, true),
+            VaultRightPaneMode::Locked
+        );
+
+        // Unlocked vault routes cleanly to editor / empty / detail.
+        assert_eq!(
+            resolve_vault_right_pane_mode(true, true, true),
+            VaultRightPaneMode::Editor
+        );
+        assert_eq!(
+            resolve_vault_right_pane_mode(true, false, false),
+            VaultRightPaneMode::Empty
+        );
+        assert_eq!(
+            resolve_vault_right_pane_mode(true, false, true),
+            VaultRightPaneMode::Detail
+        );
     }
 }

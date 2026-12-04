@@ -203,12 +203,25 @@ pub(super) fn clean_toggle_row(
     palette: &ThemePalette,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    clean_toggle_row_stateful(id, label, sublabel, enabled, false, palette, on_click)
+}
+
+pub(super) fn clean_toggle_row_stateful(
+    id: &'static str,
+    label: &str,
+    sublabel: &str,
+    enabled: bool,
+    disabled: bool,
+    palette: &ThemePalette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
     div()
         .id(id)
-        .cursor_pointer()
+        .when(!disabled, |el| el.cursor_pointer())
+        .when(disabled, |el| el.opacity(0.55))
         .w_full()
         .on_click(move |ev, win, cx| {
-            if !was_blind_drag_consumed() {
+            if !disabled && !was_blind_drag_consumed() {
                 on_click(ev, win, cx);
             }
         })

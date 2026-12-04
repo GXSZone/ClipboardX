@@ -507,6 +507,9 @@ impl SettingsView {
     ) -> AnyElement {
         let rt_edge_snap = Rc::clone(&self.runtime);
         let rt_paste = Rc::clone(&self.runtime);
+        let rt_paste_plain = Rc::clone(&self.runtime);
+        let rt_tray_icon = Rc::clone(&self.runtime);
+        let rt_hide_fullscreen = Rc::clone(&self.runtime);
         let rt_move_top = Rc::clone(&self.runtime);
         let rt_startup = Rc::clone(&self.runtime);
         let rt_remember = Rc::clone(&self.runtime);
@@ -538,6 +541,60 @@ impl SettingsView {
                         } else {
                             PasteActionMode::AutoPaste
                         };
+                    });
+                    cx.notify();
+                }),
+            ))
+            .child(clean_toggle_row(
+                "toggle-paste-plain-default",
+                &t!("settings.general.paste_plain_default"),
+                &t!("settings.general.paste_plain_default_sub"),
+                cfg.paste_plain_text_by_default,
+                palette,
+                cx.listener(move |_, _, _, cx| {
+                    rt_paste_plain.update_config(|c| {
+                        c.paste_plain_text_by_default = !c.paste_plain_text_by_default;
+                    });
+                    cx.notify();
+                }),
+            ))
+            .child(clean_toggle_row(
+                "toggle-show-tray-icon",
+                &t!("settings.general.show_tray_icon"),
+                &t!("settings.general.show_tray_icon_sub"),
+                cfg.show_tray_icon,
+                palette,
+                cx.listener(move |_, _, _, cx| {
+                    rt_tray_icon.update_config(|c| {
+                        c.show_tray_icon = !c.show_tray_icon;
+                    });
+                    cx.notify();
+                }),
+            ))
+            .when(!cfg.show_tray_icon, |el| {
+                el.child(
+                    div()
+                        .text_size(px(9.5))
+                        .line_height(px(13.0))
+                        .text_color(palette.accent_amber)
+                        .child(
+                            t!(
+                                "settings.general.show_tray_hidden_hint",
+                                hotkey = cfg.toggle_hotkey.as_str()
+                            )
+                            .to_string(),
+                        ),
+                )
+            })
+            .child(clean_toggle_row(
+                "toggle-hide-capsule-fullscreen",
+                &t!("settings.general.hide_capsule_fullscreen"),
+                &t!("settings.general.hide_capsule_fullscreen_sub"),
+                cfg.hide_capsule_in_fullscreen,
+                palette,
+                cx.listener(move |_, _, _, cx| {
+                    rt_hide_fullscreen.update_config(|c| {
+                        c.hide_capsule_in_fullscreen = !c.hide_capsule_in_fullscreen;
                     });
                     cx.notify();
                 }),

@@ -44,6 +44,9 @@ pub struct SettingsView {
     palette: ThemePalette,
     pub(super) blacklist_input: Entity<InputState>,
     pub(super) blacklist_adding: bool,
+    pub(super) ignore_regex_input: Entity<InputState>,
+    pub(super) ignore_regex_adding: bool,
+    pub(super) ignore_regex_error: Option<String>,
     pub(super) running_apps: Vec<String>,
     pub(super) recording_hotkey: Option<HotkeySlot>,
     hotkey_capture_guard: Option<HotkeyCaptureGuard>,
@@ -92,6 +95,10 @@ impl SettingsView {
             InputState::new(window, cx)
                 .placeholder(t!("settings.vault_privacy.blacklist_placeholder").to_string())
         });
+        let ignore_regex_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(t!("settings.vault_privacy.ignore_regex_placeholder").to_string())
+        });
         let cbx_pass_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
@@ -138,6 +145,12 @@ impl SettingsView {
                 }
             }
         });
+        let sub_ignore_regex =
+            cx.subscribe_in(&ignore_regex_input, window, |this, _state, ev, win, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.submit_ignore_regex_rule(win, cx);
+                }
+            });
         let sub_vault_pw = cx.subscribe_in(
             &vault_new_pass_input,
             window,
@@ -171,6 +184,9 @@ impl SettingsView {
             palette,
             blacklist_input,
             blacklist_adding: false,
+            ignore_regex_input,
+            ignore_regex_adding: false,
+            ignore_regex_error: None,
             running_apps: Vec::new(),
             recording_hotkey: None,
             hotkey_capture_guard: None,
@@ -194,7 +210,13 @@ impl SettingsView {
             surface_hex_input,
             accent_hex_input,
             custom_color_error: None,
-            _subscriptions: vec![sub, sub_vault_pw, sub_surface_hex, sub_accent_hex],
+            _subscriptions: vec![
+                sub,
+                sub_ignore_regex,
+                sub_vault_pw,
+                sub_surface_hex,
+                sub_accent_hex,
+            ],
         }
     }
 
@@ -213,6 +235,8 @@ impl SettingsView {
         self.storage_status = None;
         self.ocr_status = None;
         self.blacklist_adding = false;
+        self.ignore_regex_adding = false;
+        self.ignore_regex_error = None;
         self.stop_hotkey_recording();
         self.hotkey_error = None;
         self.vault_pass_changing = false;
@@ -253,6 +277,13 @@ impl SettingsView {
                 cx,
             );
         });
+        self.ignore_regex_input.update(cx, |state, cx| {
+            state.set_placeholder(
+                t!("settings.vault_privacy.ignore_regex_placeholder").to_string(),
+                window,
+                cx,
+            );
+        });
         self.cbx_pass_input.update(cx, |state, cx| {
             state.set_placeholder(
                 t!("settings.storage.cbx_pass_placeholder").to_string(),
@@ -266,6 +297,7 @@ impl SettingsView {
     fn has_active_ime_composition(&self, window: &mut Window, cx: &mut App) -> bool {
         for input in [
             &self.blacklist_input,
+            &self.ignore_regex_input,
             &self.cbx_pass_input,
             &self.vault_old_pass_input,
             &self.vault_new_pass_input,
@@ -452,6 +484,8 @@ impl SettingsView {
         if ev.keystroke.key.as_str() == "escape" {
             if self.blacklist_adding {
                 self.blacklist_adding = false;
+                self.ignore_regex_adding = false;
+                self.ignore_regex_error = None;
                 self.focus_self(window, cx);
                 cx.notify();
                 cx.stop_propagation();

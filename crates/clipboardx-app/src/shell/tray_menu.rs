@@ -18,13 +18,20 @@ use crate::theme::{
 };
 
 /// Visual logical dimensions of the minimalist borderless GPUI tray context menu.
-pub const TRAY_MENU_WIDTH: f32 = 200.0;
-pub const TRAY_MENU_HEIGHT: f32 = 178.0;
+pub const TRAY_MENU_WIDTH: f32 = 208.0;
+pub const TRAY_MENU_HEIGHT: f32 = 210.0;
+
+/// Actions dispatched from the custom GPUI tray context menu to `ShellController`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TrayMenuCommand {
+    Platform(TrayAction),
+    IgnoreNextCopy,
+}
 
 /// Minimalist 0px-border GPUI tray context menu matching ClipboardX's tonal rounded aesthetic.
 pub struct TrayMenuView {
     runtime: Rc<AppRuntime>,
-    on_action: Rc<dyn Fn(TrayAction)>,
+    on_action: Rc<dyn Fn(TrayMenuCommand)>,
     focus_handle: FocusHandle,
     entrance_started_at: Option<Instant>,
 }
@@ -38,7 +45,7 @@ impl Focusable for TrayMenuView {
 impl TrayMenuView {
     pub fn new(
         runtime: Rc<AppRuntime>,
-        on_action: Rc<dyn Fn(TrayAction)>,
+        on_action: Rc<dyn Fn(TrayMenuCommand)>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> Self {
@@ -65,7 +72,7 @@ impl TrayMenuView {
         }
     }
 
-    fn trigger(&self, action: TrayAction, window: &mut Window) {
+    fn trigger(&self, action: TrayMenuCommand, window: &mut Window) {
         (self.on_action)(action);
         window.remove_window();
     }
@@ -76,6 +83,7 @@ impl Render for TrayMenuView {
         let cfg = self.runtime.snapshot_config();
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         let is_paused = self.runtime.is_paused();
+        let ignore_next_armed = self.runtime.is_ignore_next_copy_armed();
 
         let p = if let Some(started_at) = self.entrance_started_at {
             let raw = (started_at.elapsed().as_secs_f32() * 1000.0
@@ -98,13 +106,20 @@ impl Render for TrayMenuView {
         } else {
             t!("tray.pause_manual").to_string()
         };
-        let status_dot = if is_paused {
+        let ignore_next_label = if ignore_next_armed {
+            t!("tray.ignore_next_copy_armed").to_string()
+        } else {
+            t!("tray.ignore_next_copy").to_string()
+        };
+        let status_dot = if is_paused || ignore_next_armed {
             palette.accent_amber
         } else {
             palette.accent_green
         };
         let status_text = if is_paused {
             t!("footer.paused").to_string()
+        } else if ignore_next_armed {
+            t!("tray.ignore_next_short").to_string()
         } else {
             t!("footer.encrypted_local").to_string()
         };
@@ -182,7 +197,7 @@ impl Render for TrayMenuView {
                         },
                         &palette,
                         cx.listener(|this, _, window, _| {
-                            this.trigger(TrayAction::ShowOrHide, window);
+                            this.trigger(TrayMenuCommand::Platform(TrayAction::ShowOrHide), window);
                         }),
                     ))
                     .child(tray_menu_row(
@@ -204,7 +219,32 @@ impl Render for TrayMenuView {
                         },
                         &palette,
                         cx.listener(|this, _, window, _| {
-                            this.trigger(TrayAction::TogglePause, window);
+                            this.trigger(
+                                TrayMenuCommand::Platform(TrayAction::TogglePause),
+                                window,
+                            );
+                        }),
+                    ))
+                    .child(tray_menu_row(
+                        TrayRowSpec {
+                            id: "tray-item-ignore-next",
+                            icon: AppIcon::Key,
+                            label: &ignore_next_label,
+                            shortcut: None,
+                            icon_color: if ignore_next_armed {
+                                palette.accent_amber
+                            } else {
+                                palette.text_secondary
+                            },
+                            label_color: if ignore_next_armed {
+                                palette.accent_amber
+                            } else {
+                                palette.text_primary
+                            },
+                        },
+                        &palette,
+                        cx.listener(|this, _, window, _| {
+                            this.trigger(TrayMenuCommand::IgnoreNextCopy, window);
                         }),
                     ))
                     .child(tray_menu_row(
@@ -218,7 +258,10 @@ impl Render for TrayMenuView {
                         },
                         &palette,
                         cx.listener(|this, _, window, _| {
-                            this.trigger(TrayAction::OpenSettings, window);
+                            this.trigger(
+                                TrayMenuCommand::Platform(TrayAction::OpenSettings),
+                                window,
+                            );
                         }),
                     ))
                     // Subtle tonal breathing space instead of a 1px divider line
@@ -234,7 +277,7 @@ impl Render for TrayMenuView {
                         },
                         &palette,
                         cx.listener(|this, _, window, _| {
-                            this.trigger(TrayAction::Quit, window);
+                            this.trigger(TrayMenuCommand::Platform(TrayAction::Quit), window);
                         }),
                     )),
             )

@@ -34,9 +34,14 @@ impl SettingsView {
                     let pass_opt = (!pass_str.is_empty()).then_some(pass_str.as_bytes());
                     match view.runtime.export_cbx(&path, pass_opt) {
                         Ok(stats) => {
+                            let key = if stats.config_exported {
+                                "settings.storage.cbx_export_with_config_ok"
+                            } else {
+                                "settings.storage.cbx_export_ok"
+                            };
                             view.storage_status = Some((
                                 t!(
-                                    "settings.storage.cbx_export_ok",
+                                    key,
                                     clips = stats.history_exported,
                                     groups = stats.groups_exported,
                                     vault = stats.vault_exported
@@ -75,9 +80,14 @@ impl SettingsView {
                     let pass_opt = (!pass_str.is_empty()).then_some(pass_str.as_bytes());
                     match view.runtime.import_cbx(&path, pass_opt) {
                         Ok(stats) => {
+                            let key = if stats.config_imported {
+                                "settings.storage.cbx_import_with_config_ok"
+                            } else {
+                                "settings.storage.cbx_import_ok"
+                            };
                             view.storage_status = Some((
                                 t!(
-                                    "settings.storage.cbx_import_ok",
+                                    key,
                                     imported = stats.history_imported,
                                     skipped = stats.history_skipped_duplicates,
                                     vault = stats.vault_imported

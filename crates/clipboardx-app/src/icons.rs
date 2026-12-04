@@ -337,7 +337,7 @@ pub fn render_selectable_text_box(
         })
         .on_key_down(move |ev: &KeyDownEvent, _, cx| {
             let ks = &ev.keystroke;
-            let primary_mod = if crate::shell::policy::is_macos() {
+            let primary_mod = if crate::shell::policy::primary_modifier_is_command() {
                 ks.modifiers.platform && !ks.modifiers.control
             } else {
                 ks.modifiers.control && !ks.modifiers.alt

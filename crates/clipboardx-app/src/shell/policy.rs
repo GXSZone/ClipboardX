@@ -2,8 +2,9 @@
 //!
 //! Centralizes all OS-dependent window shell decisions (custom shadow margins,
 //! borderless resize / sticker drag dispatch, initial focus heuristics,
-//! shortcut modifier display labels, font bold weight compensation, and
-//! background worker window suppression) behind `PlatformCapabilities`.
+//! shortcut modifier display labels, screen-capture protection availability,
+//! font bold weight compensation, and background worker window suppression)
+//! behind pure semantic fields on [`PlatformCapabilities`].
 //!
 //! This is the **only** source file in `clipboardx-app` (aside from the crate-root
 //! `#![cfg_attr(..., windows_subsystem = "windows")]` attribute in `main.rs`)
@@ -12,7 +13,7 @@
 use std::process::Command;
 use std::sync::OnceLock;
 
-use clipboardx_model::{OsKind, PlatformCapabilities};
+use clipboardx_model::PlatformCapabilities;
 use clipboardx_platform::{WindowResizeEdge, begin_native_window_resize, capabilities};
 use gpui_kit::{ResizeEdge, Window};
 
@@ -20,21 +21,6 @@ use gpui_kit::{ResizeEdge, Window};
 fn static_capabilities() -> &'static PlatformCapabilities {
     static CAPS: OnceLock<PlatformCapabilities> = OnceLock::new();
     CAPS.get_or_init(capabilities)
-}
-
-/// Returns the active operating system family (`Windows` / `MacOs` / `Linux`).
-pub fn os_kind() -> OsKind {
-    static_capabilities().os_kind()
-}
-
-/// Returns `true` when running on macOS.
-pub fn is_macos() -> bool {
-    os_kind().is_macos()
-}
-
-/// Returns `true` when running on Windows.
-pub fn is_windows() -> bool {
-    os_kind().is_windows()
 }
 
 /// Returns `true` when the active runtime has a stable OS credential store capable of
@@ -50,45 +36,64 @@ pub fn window_shadow_margin() -> f32 {
 }
 
 /// Returns whether bold UI headings should use `FontWeight::SEMIBOLD` (600) to compensate
-/// for Windows DirectWrite variable-font synthetic bold weight inflation.
+/// for DirectWrite variable-font synthetic bold weight inflation.
 pub fn prefer_semibold_for_ui_bold() -> bool {
     static_capabilities().prefer_semibold_for_ui_bold
 }
 
-/// Returns the platform primary shortcut modifier label (`"Cmd"` on macOS, `"Ctrl"` elsewhere).
-pub fn primary_shortcut_modifier_label() -> &'static str {
-    primary_shortcut_modifier_label_for(os_kind())
+/// Returns whether the OS supports excluding ClipboardX windows from screen capture / screen sharing.
+pub fn capture_protection_supported() -> bool {
+    static_capabilities().capture_protection_supported
 }
 
-/// Pure helper mapping [`OsKind`] to its primary shortcut modifier display label.
-pub const fn primary_shortcut_modifier_label_for(os: OsKind) -> &'static str {
-    match os {
-        OsKind::MacOs => "Cmd",
-        OsKind::Windows | OsKind::Linux => "Ctrl",
+/// Returns whether the platform's primary shortcut modifier key is Command (`Cmd`) rather than Control (`Ctrl`).
+pub fn primary_modifier_is_command() -> bool {
+    static_capabilities().primary_modifier_is_command
+}
+
+/// Returns the platform primary shortcut modifier label (`"Cmd"` when `primary_modifier_is_command`,
+/// `"Ctrl"` otherwise).
+pub fn primary_shortcut_modifier_label() -> &'static str {
+    primary_shortcut_modifier_label_for(static_capabilities())
+}
+
+/// Pure helper mapping [`PlatformCapabilities`] to its primary shortcut modifier display label.
+pub const fn primary_shortcut_modifier_label_for(caps: &PlatformCapabilities) -> &'static str {
+    if caps.primary_modifier_is_command {
+        "Cmd"
+    } else {
+        "Ctrl"
     }
 }
 
-/// Returns the platform meta/super modifier key token (`"Cmd"` on macOS, `"Win"` elsewhere).
+/// Returns the platform meta/super modifier key token (`"Cmd"` when `primary_modifier_is_command`,
+/// `"Win"` otherwise).
 pub fn platform_meta_key_label() -> &'static str {
-    platform_meta_key_label_for(os_kind())
+    platform_meta_key_label_for(static_capabilities())
 }
 
-/// Pure helper mapping [`OsKind`] to its hotkey meta/super key token.
-pub const fn platform_meta_key_label_for(os: OsKind) -> &'static str {
-    match os {
-        OsKind::MacOs => "Cmd",
-        OsKind::Windows | OsKind::Linux => "Win",
+/// Pure helper mapping [`PlatformCapabilities`] to its hotkey meta/super key token.
+pub const fn platform_meta_key_label_for(caps: &PlatformCapabilities) -> &'static str {
+    if caps.primary_modifier_is_command {
+        "Cmd"
+    } else {
+        "Win"
     }
 }
 
 /// Returns `true` when the main window handle should be captured immediately after desktop
-/// integration setup (macOS Cocoa panel tracking).
+/// integration setup.
 pub fn should_remember_window_on_launch() -> bool {
-    os_kind().is_macos()
+    should_remember_window_on_launch_for(static_capabilities())
+}
+
+/// Pure helper for [`should_remember_window_on_launch`].
+pub const fn should_remember_window_on_launch_for(caps: &PlatformCapabilities) -> bool {
+    caps.remember_window_on_launch
 }
 
 /// Initiates an interactive borderless window resize using the platform-preferred mechanism:
-/// OS native resize messages on Windows, or GPUI toolkit resize on macOS/Linux.
+/// OS native resize messages when `native_window_resize` is supported, or GPUI toolkit resize otherwise.
 pub fn start_borderless_window_resize(
     native_edge: WindowResizeEdge,
     gpui_edge: ResizeEdge,
@@ -102,7 +107,7 @@ pub fn start_borderless_window_resize(
 }
 
 /// Initiates interactive dragging for a frameless pin sticker window when driven by GPUI
-/// (`toolkit_window_move_for_stickers == true` on macOS/Linux; Windows uses native `HTCAPTION`).
+/// (`toolkit_window_move_for_stickers == true`).
 pub fn start_sticker_window_drag(window: &mut Window) {
     if static_capabilities().toolkit_window_move_for_stickers {
         window.start_window_move();
@@ -111,19 +116,19 @@ pub fn start_sticker_window_drag(window: &mut Window) {
 
 /// Evaluates whether the floating panel should be treated as focused immediately after opening.
 ///
-/// On non-Windows sessions where native visual rect introspection is unavailable (e.g. Wayland),
-/// we trust the freshly shown panel to avoid immediate false-positive auto-hide.
+/// On sessions without strict OS foreground tracking where native visual rect introspection is
+/// unavailable (e.g. Wayland), we trust the freshly shown panel to avoid immediate false-positive auto-hide.
 pub fn is_panel_initially_focused(os_fg: bool, has_visual_rect: bool) -> bool {
-    is_panel_initially_focused_for(os_kind(), os_fg, has_visual_rect)
+    is_panel_initially_focused_for(static_capabilities(), os_fg, has_visual_rect)
 }
 
 /// Pure policy helper for [`is_panel_initially_focused`].
 pub const fn is_panel_initially_focused_for(
-    os: OsKind,
+    caps: &PlatformCapabilities,
     os_fg: bool,
     has_visual_rect: bool,
 ) -> bool {
-    os_fg || (!os.is_windows() && !has_visual_rect)
+    os_fg || (!caps.strict_os_foreground_focus && !has_visual_rect)
 }
 
 /// Decides whether the shell focus poll tick needs to query GPUI window activation state.
@@ -132,39 +137,54 @@ pub fn needs_window_active_poll(
     capsule_timer_pending: bool,
     os_fg: bool,
 ) -> bool {
-    needs_window_active_poll_for(os_kind(), hover_state_changed, capsule_timer_pending, os_fg)
+    needs_window_active_poll_for(
+        static_capabilities(),
+        hover_state_changed,
+        capsule_timer_pending,
+        os_fg,
+    )
 }
 
 /// Pure policy helper for [`needs_window_active_poll`].
 pub const fn needs_window_active_poll_for(
-    os: OsKind,
+    caps: &PlatformCapabilities,
     hover_state_changed: bool,
     capsule_timer_pending: bool,
     os_fg: bool,
 ) -> bool {
-    !os.is_windows() || hover_state_changed || capsule_timer_pending || !os_fg
+    !caps.strict_os_foreground_focus || hover_state_changed || capsule_timer_pending || !os_fg
 }
 
 /// Resolves whether the main floating workspace is considered focused across OS and toolkit signals.
 ///
-/// Windows relies strictly on OS foreground HWND state; macOS/Linux combine OS foreground state
-/// with GPUI main/hover-preview window activation flags.
+/// Platforms with `strict_os_foreground_focus == true` rely strictly on OS foreground window state;
+/// other sessions combine OS foreground state with GPUI main/hover-preview window activation flags.
 pub fn resolve_panel_focus(os_fg: bool, main_active: bool, preview_active: bool) -> bool {
-    resolve_panel_focus_for(os_kind(), os_fg, main_active, preview_active)
+    resolve_panel_focus_for(static_capabilities(), os_fg, main_active, preview_active)
 }
 
 /// Pure policy helper for [`resolve_panel_focus`].
 pub const fn resolve_panel_focus_for(
-    os: OsKind,
+    caps: &PlatformCapabilities,
     os_fg: bool,
     main_active: bool,
     preview_active: bool,
 ) -> bool {
-    if os.is_windows() {
+    if caps.strict_os_foreground_focus {
         os_fg
     } else {
         os_fg || main_active || preview_active
     }
+}
+
+/// Returns whether the focus arbiter should query GPUI's hover-preview window activation state.
+pub fn should_poll_hover_preview_activation() -> bool {
+    should_poll_hover_preview_activation_for(static_capabilities())
+}
+
+/// Pure policy helper for [`should_poll_hover_preview_activation`].
+pub const fn should_poll_hover_preview_activation_for(caps: &PlatformCapabilities) -> bool {
+    !caps.strict_os_foreground_focus
 }
 
 /// Configures a short-lived background helper child process (such as `--native-ocr-worker`)
@@ -184,59 +204,100 @@ pub fn configure_background_child_command(cmd: &mut Command) {
 
 #[cfg(test)]
 mod tests {
+    use clipboardx_model::ClipboardWatchMode;
+
     use super::*;
 
     #[test]
-    fn shortcut_labels_adapt_to_os_kind() {
-        assert_eq!(primary_shortcut_modifier_label_for(OsKind::MacOs), "Cmd");
-        assert_eq!(primary_shortcut_modifier_label_for(OsKind::Windows), "Ctrl");
-        assert_eq!(primary_shortcut_modifier_label_for(OsKind::Linux), "Ctrl");
+    fn shortcut_labels_and_launch_policies_follow_semantic_capabilities() {
+        let win = PlatformCapabilities::windows_desktop();
+        let mac = PlatformCapabilities::macos_cocoa(true);
+        let linux_x11 = PlatformCapabilities::linux_x11();
+        let linux_wayland =
+            PlatformCapabilities::linux_wayland(false, ClipboardWatchMode::Unavailable);
 
-        assert_eq!(platform_meta_key_label_for(OsKind::MacOs), "Cmd");
-        assert_eq!(platform_meta_key_label_for(OsKind::Windows), "Win");
-        assert_eq!(platform_meta_key_label_for(OsKind::Linux), "Win");
+        assert_eq!(primary_shortcut_modifier_label_for(&mac), "Cmd");
+        assert_eq!(primary_shortcut_modifier_label_for(&win), "Ctrl");
+        assert_eq!(primary_shortcut_modifier_label_for(&linux_x11), "Ctrl");
+        assert_eq!(primary_shortcut_modifier_label_for(&linux_wayland), "Ctrl");
+
+        assert_eq!(platform_meta_key_label_for(&mac), "Cmd");
+        assert_eq!(platform_meta_key_label_for(&win), "Win");
+        assert_eq!(platform_meta_key_label_for(&linux_x11), "Win");
+
+        assert!(should_remember_window_on_launch_for(&mac));
+        assert!(!should_remember_window_on_launch_for(&win));
+        assert!(!should_remember_window_on_launch_for(&linux_x11));
+
+        assert!(win.capture_protection_supported);
+        assert!(mac.capture_protection_supported);
+        assert!(!linux_x11.capture_protection_supported);
+        assert!(!linux_wayland.capture_protection_supported);
+
+        assert!(!win.uses_native_tray_menu);
+        assert!(!mac.uses_native_tray_menu);
+        assert!(linux_x11.uses_native_tray_menu);
+        assert!(linux_wayland.uses_native_tray_menu);
+
+        assert!(win.prefer_semibold_for_ui_bold);
+        assert!(!mac.prefer_semibold_for_ui_bold);
+        assert!(!linux_x11.prefer_semibold_for_ui_bold);
     }
 
     #[test]
-    fn focus_policies_distinguish_windows_and_non_windows_semantics() {
-        assert!(!is_panel_initially_focused_for(
-            OsKind::Windows,
-            false,
-            false
-        ));
-        assert!(is_panel_initially_focused_for(OsKind::Linux, false, false));
-        assert!(!is_panel_initially_focused_for(OsKind::Linux, false, true));
+    fn focus_policies_follow_strict_os_foreground_focus_capability() {
+        let strict = PlatformCapabilities::windows_desktop();
+        let merged_mac = PlatformCapabilities::macos_cocoa(true);
+        let merged_linux = PlatformCapabilities::linux_x11();
 
-        assert!(!needs_window_active_poll_for(
-            OsKind::Windows,
+        assert!(!is_panel_initially_focused_for(&strict, false, false));
+        assert!(is_panel_initially_focused_for(&merged_linux, false, false));
+        assert!(!is_panel_initially_focused_for(&merged_linux, false, true));
+
+        assert!(!needs_window_active_poll_for(&strict, false, false, true));
+        assert!(needs_window_active_poll_for(&strict, false, false, false));
+        assert!(needs_window_active_poll_for(
+            &merged_mac,
             false,
             false,
             true
         ));
-        assert!(needs_window_active_poll_for(
-            OsKind::Windows,
-            false,
-            false,
-            false
-        ));
-        assert!(needs_window_active_poll_for(
-            OsKind::MacOs,
-            false,
-            false,
-            true
-        ));
 
-        assert!(!resolve_panel_focus_for(OsKind::Windows, false, true, true));
-        assert!(resolve_panel_focus_for(OsKind::Windows, true, false, false));
-        assert!(resolve_panel_focus_for(OsKind::Linux, false, true, false));
-        assert!(resolve_panel_focus_for(OsKind::MacOs, false, false, true));
+        assert!(!resolve_panel_focus_for(&strict, false, true, true));
+        assert!(resolve_panel_focus_for(&strict, true, false, false));
+        assert!(resolve_panel_focus_for(&merged_linux, false, true, false));
+        assert!(resolve_panel_focus_for(&merged_mac, false, false, true));
+
+        assert!(!should_poll_hover_preview_activation_for(&strict));
+        assert!(should_poll_hover_preview_activation_for(&merged_mac));
+        assert!(should_poll_hover_preview_activation_for(&merged_linux));
     }
 
     #[test]
-    fn shadow_margin_matches_capabilities_contract() {
+    fn custom_capability_toggles_drive_policy_independently_of_os_family() {
+        let mut synthetic = PlatformCapabilities::linux_x11();
+        synthetic.strict_os_foreground_focus = true;
+        synthetic.primary_modifier_is_command = true;
+        synthetic.remember_window_on_launch = true;
+
+        assert_eq!(primary_shortcut_modifier_label_for(&synthetic), "Cmd");
+        assert_eq!(platform_meta_key_label_for(&synthetic), "Cmd");
+        assert!(should_remember_window_on_launch_for(&synthetic));
+        assert!(!resolve_panel_focus_for(&synthetic, false, true, true));
+        assert!(!should_poll_hover_preview_activation_for(&synthetic));
+    }
+
+    #[test]
+    fn shadow_margin_and_runtime_policy_match_capabilities_contract() {
+        let caps = capabilities();
+        assert_eq!(window_shadow_margin(), caps.custom_shadow_margin_logical);
         assert_eq!(
-            window_shadow_margin(),
-            capabilities().custom_shadow_margin_logical
+            capture_protection_supported(),
+            caps.capture_protection_supported
+        );
+        assert_eq!(
+            primary_modifier_is_command(),
+            caps.primary_modifier_is_command
         );
     }
 }

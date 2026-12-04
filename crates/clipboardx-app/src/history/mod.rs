@@ -319,6 +319,8 @@ pub struct HistoryPanel {
     cached_image: Option<(ClipItemId, Arc<Image>)>,
     copied_feedback: Option<(String, Instant)>,
     copied_clear_task: Option<Task<()>>,
+    toast_message: Option<(String, Instant)>,
+    toast_clear_task: Option<Task<()>>,
     vault_delete_confirm_task: Option<Task<()>>,
 }
 
@@ -450,10 +452,56 @@ impl HistoryPanel {
             cached_image: None,
             copied_feedback: None,
             copied_clear_task: None,
+            toast_message: None,
+            toast_clear_task: None,
             vault_delete_confirm_task: None,
         };
         panel.refresh_items(cx);
         panel
+    }
+
+    /// Pulls any queued transient Toast notification from `AppRuntime` and schedules auto-dismissal.
+    pub fn sync_pending_toast(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(msg) = self.runtime.take_pending_toast() else {
+            return;
+        };
+        let now = Instant::now();
+        self.toast_message = Some((msg, now));
+        self.toast_clear_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(3600))
+                .await;
+            let _ = weak.update(cx, |panel, cx| {
+                if panel
+                    .toast_message
+                    .as_ref()
+                    .is_some_and(|(_, at)| at.elapsed() >= Duration::from_millis(3500))
+                {
+                    panel.toast_message = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Clears sensitive vault editor buffers immediately when the vault is locked externally
+    /// (for example via Settings → Vault & Privacy → Lock Now).
+    pub fn clear_vault_editor_if_locked(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let cfg = self.runtime.snapshot_config();
+        if !self
+            .runtime
+            .vault
+            .is_unlocked(cfg.vault_unlock_policy, cfg.vault_timeout_minutes)
+        {
+            self.selected_vault = None;
+            self.vault_ui.clear_sensitive_editor(window, cx);
+            cx.notify();
+        }
     }
 
     pub fn is_slim(&self) -> bool {
@@ -2021,6 +2069,7 @@ impl Render for HistoryPanel {
             }
         }
 
+        self.sync_pending_toast(cx);
         let copied_badge = self.current_copied_label();
         let is_paused = self.runtime.is_paused();
         let vault_unlocked = self
@@ -2028,12 +2077,12 @@ impl Render for HistoryPanel {
             .vault
             .is_unlocked(cfg.vault_unlock_policy, cfg.vault_timeout_minutes);
         if !vault_unlocked
-            && (self.selected_vault.is_some()
+            && (self.vault_ui.editor_open
+                || self.selected_vault.is_some()
                 || self.rows.iter().any(|r| matches!(r, RowEntry::Vault(_))))
         {
             self.selected_vault = None;
-            self.vault_ui.reveal_password = false;
-            self.vault_ui.confirm_delete_id = None;
+            self.vault_ui.clear_sensitive_editor(window, cx);
             if is_accounts {
                 self.rows = Rc::from([]);
                 self.total_count = 0;
@@ -3033,6 +3082,53 @@ impl Render for HistoryPanel {
                             ),
                     ),
             )
+            .when_some(
+                self.toast_message
+                    .as_ref()
+                    .filter(|(_, at)| at.elapsed() < Duration::from_millis(3800))
+                    .map(|(msg, _)| msg.clone()),
+                |el, toast_text| {
+                    el.child(
+                        div()
+                            .id("history-toast-banner")
+                            .occlude()
+                            .cursor_pointer()
+                            .absolute()
+                            .bottom(px(30.0))
+                            .left(px(12.0))
+                            .right(px(12.0))
+                            .rounded(px(8.0))
+                            .bg(palette.bg_elevated)
+                            .shadow(palette.window_shadows())
+                            .px(px(10.0))
+                            .py(px(6.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.toast_message = None;
+                                cx.notify();
+                            }))
+                            .child(
+                                div()
+                                    .size(px(6.0))
+                                    .flex_shrink_0()
+                                    .rounded(px(999.0))
+                                    .bg(palette.accent_amber),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(10.5))
+                                    .line_height(px(14.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.text_primary)
+                                    .child(toast_text),
+                            ),
+                    )
+                },
+            )
             .when_some(group_popover_overlay, |el, overlay| el.child(overlay))
             .when_some(context_overlay, |el, overlay| el.child(overlay))
     }
@@ -3497,12 +3593,14 @@ impl HistoryPanel {
                         p.refresh_items(cx);
                     });
                 }),
-                on_lock: Rc::new(move |cx| {
+                on_lock: Rc::new(move |window, cx| {
                     if was_blind_drag_consumed() {
                         return;
                     }
                     let _ = weak_lock.update(cx, |p, cx| {
                         p.runtime.vault.lock();
+                        p.selected_vault = None;
+                        p.vault_ui.clear_sensitive_editor(window, cx);
                         p.refresh_items(cx);
                     });
                 }),

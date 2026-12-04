@@ -10,12 +10,13 @@ use std::time::Duration;
 
 use clipboardx_core::{
     AppPaths, CbxArchive, CbxExportStats, CbxImportStats, ClipboardCoalescer, ClipboardService,
-    CoalesceDecision, ConfigStore, VaultService,
+    CoalesceDecision, ConfigStore, VaultService, is_high_confidence_secret_text,
+    matches_any_ignore_regex,
 };
 use clipboardx_model::{
     AppConfig, ClipItemId, ClipKind, ClipSummary, ClipboardPayload, ClipboardXError,
     ForegroundWindowToken, HotkeyEventKind, PasteActionMode, PlatformBridge, PlatformCapabilities,
-    SecretStore, SelfUpdateStrategy, UpdateClient, UpdateReleaseInfo, VaultEntry,
+    PlatformError, SecretStore, SelfUpdateStrategy, UpdateClient, UpdateReleaseInfo, VaultEntry,
 };
 use clipboardx_ocr::{
     InstalledOcrPlugin, OcrPluginManager, native_provider, resolve_active_provider,
@@ -42,6 +43,7 @@ pub enum UiEvent {
     HistoryUpdated,
     ConfigUpdated,
     UpdateStateChanged,
+    ToastUpdated,
     ActivateExistingInstance,
     TogglePanelFromCli,
 }
@@ -148,6 +150,137 @@ pub fn estimate_image_memory_bytes(bytes: &[u8], fallback_w: u32, fallback_h: u3
 
 type UiWakeupCallback = Arc<dyn Fn() + Send + Sync>;
 type UiWakeupSlot = Arc<Mutex<Option<UiWakeupCallback>>>;
+type PendingToastSlot = Arc<Mutex<Option<String>>>;
+
+const NATIVE_OCR_WORKER_TIMEOUT: Duration = Duration::from_secs(30);
+const CONFIG_FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
+
+enum ConfigPersistMsg {
+    Save { sync_startup: Option<bool> },
+    Flush(mpsc::SyncSender<()>),
+}
+
+/// Single-threaded serial `config.toml` writer that always snapshots the latest in-memory
+/// [`AppConfig`] before persisting, eliminating out-of-order stale overwrites across concurrent
+/// settings/window updates and supporting deterministic shutdown flushing.
+#[derive(Clone)]
+pub(crate) struct ConfigPersister {
+    tx: Sender<ConfigPersistMsg>,
+}
+
+impl ConfigPersister {
+    pub(crate) fn spawn(
+        config_store: ConfigStore,
+        config: Arc<Mutex<AppConfig>>,
+        startup_sync: Arc<dyn Fn(bool) + Send + Sync>,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel::<ConfigPersistMsg>();
+        let _ = thread::Builder::new()
+            .name("clipboardx-config-writer".to_owned())
+            .spawn(move || {
+                while let Ok(first) = rx.recv() {
+                    let mut should_save = false;
+                    let mut pending_startup: Option<bool> = None;
+                    let mut flush_acks = Vec::new();
+
+                    let mut consume = |msg: ConfigPersistMsg| match msg {
+                        ConfigPersistMsg::Save { sync_startup } => {
+                            should_save = true;
+                            if sync_startup.is_some() {
+                                pending_startup = sync_startup;
+                            }
+                        }
+                        ConfigPersistMsg::Flush(ack) => {
+                            flush_acks.push(ack);
+                        }
+                    };
+                    consume(first);
+                    while let Ok(extra) = rx.try_recv() {
+                        consume(extra);
+                    }
+
+                    if should_save {
+                        let latest = config
+                            .lock()
+                            .map(|c| c.clone())
+                            .unwrap_or_else(|_| AppConfig::default());
+                        if let Err(err) = config_store.save(&latest) {
+                            tracing::warn!(error = %err, "serial config.toml persistence failed");
+                        }
+                    }
+                    if let Some(enabled) = pending_startup {
+                        startup_sync(enabled);
+                    }
+                    for ack in flush_acks {
+                        let _ = ack.send(());
+                    }
+                }
+            });
+        Self { tx }
+    }
+
+    pub(crate) fn schedule_save(&self, sync_startup: Option<bool>) {
+        let _ = self.tx.send(ConfigPersistMsg::Save { sync_startup });
+    }
+
+    pub(crate) fn flush(&self) {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if self.tx.send(ConfigPersistMsg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(CONFIG_FLUSH_TIMEOUT);
+        }
+    }
+}
+
+/// Evaluates whether a newly captured clipboard payload must be dropped before database
+/// ingestion according to high-confidence secret filtering and user-defined ignore regex rules.
+pub fn should_skip_captured_payload(payload: &ClipboardPayload, cfg: &AppConfig) -> bool {
+    let text = match payload {
+        ClipboardPayload::Text { plain } | ClipboardPayload::RichText { plain, .. } => {
+            plain.as_str()
+        }
+        ClipboardPayload::Image { .. } | ClipboardPayload::Files { .. } => return false,
+    };
+    if text.is_empty() {
+        return false;
+    }
+    if cfg.filter_sensitive_secrets && is_high_confidence_secret_text(text) {
+        return true;
+    }
+    if !cfg.ignore_regex_rules.is_empty() && matches_any_ignore_regex(text, &cfg.ignore_regex_rules)
+    {
+        return true;
+    }
+    false
+}
+
+/// Maps actionable cross-platform paste / autofill restriction errors to localized Toast copy.
+pub fn toast_message_for_platform_error(err: &PlatformError) -> Option<String> {
+    match err {
+        PlatformError::ElevatedTargetBlocked => {
+            Some(t!("toast.paste_elevated_blocked").to_string())
+        }
+        PlatformError::SecureInputBlocked => {
+            Some(t!("toast.paste_secure_input_blocked").to_string())
+        }
+        PlatformError::AccessibilityPermissionDenied => {
+            Some(t!("toast.paste_accessibility_denied").to_string())
+        }
+        _ => None,
+    }
+}
+
+fn push_toast_to_slot(
+    slot: &PendingToastSlot,
+    ui_tx: &Sender<UiEvent>,
+    ui_wakeup: &UiWakeupSlot,
+    message: String,
+) {
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(message);
+    }
+    let _ = ui_tx.send(UiEvent::ToastUpdated);
+    trigger_ui_wakeup(ui_wakeup);
+}
 
 /// Releases a GPUI `Arc<Image>` from both the active GPU sprite atlas (`window.drop_image` /
 /// `cx.drop_image`) and GPUI's `ImageDecoder` asset cache (`image.remove_asset`).
@@ -295,7 +428,7 @@ pub struct AppRuntime {
     blobs_dir: PathBuf,
     thumbs_dir: PathBuf,
     updates_dir: PathBuf,
-    config_store: ConfigStore,
+    config_persister: ConfigPersister,
     pub config: Arc<Mutex<AppConfig>>,
     pub service: ClipboardService,
     pub vault: VaultService,
@@ -322,6 +455,7 @@ pub struct AppRuntime {
     ui_rx: Mutex<Receiver<UiEvent>>,
     ui_tx: Sender<UiEvent>,
     ui_wakeup: UiWakeupSlot,
+    pending_toast: PendingToastSlot,
 }
 
 impl AppRuntime {
@@ -367,6 +501,15 @@ impl AppRuntime {
         let (ui_tx, ui_rx) = mpsc::channel();
         let ui_wakeup: UiWakeupSlot = Arc::new(Mutex::new(None));
         let shared_config = Arc::new(Mutex::new(config));
+        let config_persister = ConfigPersister::spawn(
+            config_store,
+            Arc::clone(&shared_config),
+            Arc::new(|enabled| {
+                if let Err(err) = sync_launch_at_startup(enabled) {
+                    tracing::warn!(error = %err, "launch-at-startup synchronization failed");
+                }
+            }),
+        );
 
         let plugins_dir = paths.plugins_dir.clone();
         let ocr_plugins = OcrPluginManager::new(plugins_dir.clone());
@@ -379,6 +522,7 @@ impl AppRuntime {
             Arc::clone(&ocr_in_flight),
             ocr_rx,
             ui_tx.clone(),
+            Arc::clone(&ui_wakeup),
         );
 
         let watcher = {
@@ -414,6 +558,9 @@ impl AppRuntime {
                         .lock()
                         .map(|c| c.clone())
                         .unwrap_or_else(|_| AppConfig::default());
+                    if should_skip_captured_payload(&event.payload, &cfg_snap) {
+                        return;
+                    }
                     let is_image_event = event.payload.kind() == ClipKind::Image;
                     let supports_auto_ocr = is_image_event;
                     match service.ingest_event(event, &cfg_snap) {
@@ -453,6 +600,7 @@ impl AppRuntime {
             Arc::clone(&shared_config),
             Arc::clone(&update_status),
             ui_tx.clone(),
+            Arc::clone(&ui_wakeup),
         );
 
         spawn_background_maintenance(
@@ -471,7 +619,7 @@ impl AppRuntime {
             blobs_dir: paths.blobs_dir,
             thumbs_dir,
             updates_dir,
-            config_store,
+            config_persister,
             config: shared_config,
             service,
             vault,
@@ -504,6 +652,7 @@ impl AppRuntime {
             ui_rx: Mutex::new(ui_rx),
             ui_tx,
             ui_wakeup,
+            pending_toast: Arc::new(Mutex::new(None)),
         }))
     }
 
@@ -530,21 +679,86 @@ impl AppRuntime {
             *guard = hotkey_service;
         }
 
-        let tray = match TrayService::create(
+        if cfg.show_tray_icon {
+            let _ = self.ensure_tray_created();
+        } else {
+            self.destroy_tray();
+        }
+    }
+
+    /// Returns `true` when the system tray icon is currently registered and active.
+    pub fn has_tray(&self) -> bool {
+        self.tray.lock().is_ok_and(|g| g.is_some())
+    }
+
+    /// Attempts to create and attach the OS tray icon if not already present.
+    /// Returns `true` if a live tray icon is now active.
+    pub fn ensure_tray_created(&self) -> bool {
+        if self.has_tray() {
+            return true;
+        }
+        let pause_label = if self.is_paused() {
+            t!("tray.resume")
+        } else {
+            t!("tray.pause_manual")
+        };
+        match TrayService::create(
             &t!("tray.show_hide"),
-            &t!("tray.pause_manual"),
+            &pause_label,
             &t!("tray.settings"),
             &t!("tray.quit"),
         ) {
-            Ok(svc) => Some(svc),
+            Ok(svc) => {
+                if let Ok(mut guard) = self.tray.lock() {
+                    *guard = Some(svc);
+                }
+                true
+            }
             Err(err) => {
                 tracing::warn!(error = %err, "system tray initialization failed");
-                None
+                false
             }
-        };
-        if let Ok(mut guard) = self.tray.lock() {
-            *guard = tray;
         }
+    }
+
+    /// Explicitly removes and drops the OS tray icon when the user disables `show_tray_icon`
+    /// or during graceful application shutdown.
+    pub fn destroy_tray(&self) {
+        if let Ok(mut guard) = self.tray.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Blocks until any queued serial `config.toml` write has finished persisting to disk.
+    pub fn flush_pending_config(&self) {
+        self.config_persister.flush();
+    }
+
+    /// Flushes pending config writes, checkpoints both SQLite WAL files passively, and drops
+    /// global OS hotkey and tray registrations cleanly before process exit.
+    pub fn shutdown_gracefully(&self) {
+        self.flush_pending_config();
+        self.service.checkpoint_wal_passive();
+        self.vault.checkpoint_wal_passive();
+        if let Ok(mut guard) = self.hotkey_service.lock() {
+            *guard = None;
+        }
+        self.destroy_tray();
+    }
+
+    /// Enqueues a transient user-facing Toast notification and wakes the UI loop immediately.
+    pub fn push_toast(&self, message: impl Into<String>) {
+        push_toast_to_slot(
+            &self.pending_toast,
+            &self.ui_tx,
+            &self.ui_wakeup,
+            message.into(),
+        );
+    }
+
+    /// Takes the latest queued Toast message, if any.
+    pub fn take_pending_toast(&self) -> Option<String> {
+        self.pending_toast.lock().ok().and_then(|mut g| g.take())
     }
 
     /// Installs a thread-safe wakeup callback invoked whenever background threads or UI actions
@@ -755,9 +969,27 @@ impl AppRuntime {
         self.paused.load(Ordering::Acquire)
     }
 
+    /// Arms a one-shot privacy bypass that skips the next external clipboard copy.
+    pub fn ignore_next_copy(&self) {
+        self.capture_gate.ignore_next_once();
+    }
+
+    /// Returns `true` while the one-shot "ignore next copy" privacy bypass is armed.
+    pub fn is_ignore_next_copy_armed(&self) -> bool {
+        self.capture_gate.is_ignore_next_once_armed()
+    }
+
     pub fn toggle_pause(&self) -> bool {
         let next = !self.paused.load(Ordering::Acquire);
-        self.paused.store(next, Ordering::Release);
+        if next {
+            self.capture_gate.pause_indefinitely();
+            self.paused.store(true, Ordering::Release);
+        } else {
+            // Suppress the live OS clipboard sequence & advance polling baseline before unpausing
+            // so anything copied while paused is never retroactively ingested.
+            self.capture_gate.resume_and_sync(&self.suppressor);
+            self.paused.store(false, Ordering::Release);
+        }
         if let Ok(guard) = self.tray.lock()
             && let Some(tray) = guard.as_ref()
         {
@@ -779,7 +1011,7 @@ impl AppRuntime {
     }
 
     /// Mutates persistent settings atomically, updates runtime locale/autostart if changed,
-    /// saves `config.toml` asynchronously off the UI thread, and notifies open UI windows to refresh.
+    /// schedules a serial `config.toml` save off the UI thread, and notifies open UI windows.
     pub fn update_config(&self, mutator: impl FnOnce(&mut AppConfig)) -> AppConfig {
         let mut prev_locale = clipboardx_model::Locale::ZhCn;
         let mut prev_startup = false;
@@ -798,56 +1030,41 @@ impl AppRuntime {
         self.capture_gate.update_from_config(&snapshot);
         self.notify_ui(UiEvent::ConfigUpdated);
 
-        let store = self.config_store.clone();
-        let to_save = snapshot.clone();
         let sync_startup =
             (snapshot.launch_at_startup != prev_startup).then_some(snapshot.launch_at_startup);
-        thread::spawn(move || {
-            let _ = store.save(&to_save);
-            if let Some(enabled) = sync_startup
-                && let Err(err) = sync_launch_at_startup(enabled)
-            {
-                tracing::warn!(error = %err, "launch-at-startup synchronization failed");
-            }
-        });
+        self.config_persister.schedule_save(sync_startup);
         snapshot
     }
 
     pub fn set_compact_mode(&self, compact: bool) {
-        let to_save = if let Ok(mut cfg) = self.config.lock() {
+        let should_save = if let Ok(mut cfg) = self.config.lock() {
             if cfg.is_compact_mode == compact {
                 return;
             }
             cfg.is_compact_mode = compact;
-            cfg.remember_compact_mode.then(|| cfg.clone())
+            cfg.remember_compact_mode
         } else {
-            None
+            false
         };
-        if let Some(cfg_snap) = to_save {
-            let store = self.config_store.clone();
-            thread::spawn(move || {
-                let _ = store.save(&cfg_snap);
-            });
+        if should_save {
+            self.config_persister.schedule_save(None);
         }
     }
 
     /// Silently persists the last manually dragged panel origin without broadcasting
     /// `UiEvent::ConfigUpdated`, avoiding full list re-queries and hover flicker on drag release.
     pub fn persist_window_origin(&self, origin: (i32, i32)) {
-        let to_save = if let Ok(mut cfg) = self.config.lock() {
+        let changed = if let Ok(mut cfg) = self.config.lock() {
             if cfg.remembered_window_origin == Some(origin) {
                 return;
             }
             cfg.remembered_window_origin = Some(origin);
-            Some(cfg.clone())
+            true
         } else {
-            None
+            false
         };
-        if let Some(cfg_snap) = to_save {
-            let store = self.config_store.clone();
-            thread::spawn(move || {
-                let _ = store.save(&cfg_snap);
-            });
+        if changed {
+            self.config_persister.schedule_save(None);
         }
     }
 
@@ -857,7 +1074,7 @@ impl AppRuntime {
         let normalized = height
             .filter(|h| h.is_finite())
             .map(AppConfig::clamp_window_height);
-        let to_save = if let Ok(mut cfg) = self.config.lock() {
+        let changed = if let Ok(mut cfg) = self.config.lock() {
             let unchanged = match (cfg.remembered_window_height, normalized) {
                 (None, None) => true,
                 (Some(a), Some(b)) => (a - b).abs() < 0.5,
@@ -867,15 +1084,12 @@ impl AppRuntime {
                 return;
             }
             cfg.remembered_window_height = normalized;
-            Some(cfg.clone())
+            true
         } else {
-            None
+            false
         };
-        if let Some(cfg_snap) = to_save {
-            let store = self.config_store.clone();
-            thread::spawn(move || {
-                let _ = store.save(&cfg_snap);
-            });
+        if changed {
+            self.config_persister.schedule_save(None);
         }
     }
 
@@ -890,7 +1104,7 @@ impl AppRuntime {
                 AppConfig::clamp_dual_width(w)
             }
         });
-        let to_save = if let Ok(mut cfg) = self.config.lock() {
+        let changed = if let Ok(mut cfg) = self.config.lock() {
             let slot = if is_slim {
                 &mut cfg.remembered_slim_width
             } else {
@@ -905,15 +1119,12 @@ impl AppRuntime {
                 return;
             }
             *slot = normalized;
-            Some(cfg.clone())
+            true
         } else {
-            None
+            false
         };
-        if let Some(cfg_snap) = to_save {
-            let store = self.config_store.clone();
-            thread::spawn(move || {
-                let _ = store.save(&cfg_snap);
-            });
+        if changed {
+            self.config_persister.schedule_save(None);
         }
     }
 
@@ -923,7 +1134,7 @@ impl AppRuntime {
         let normalized = height
             .filter(|h| h.is_finite())
             .map(AppConfig::clamp_hover_preview_height);
-        let to_save = if let Ok(mut cfg) = self.config.lock() {
+        let changed = if let Ok(mut cfg) = self.config.lock() {
             let unchanged = match (cfg.hover_preview_height, normalized) {
                 (None, None) => true,
                 (Some(a), Some(b)) => (a - b).abs() < 0.5,
@@ -933,15 +1144,12 @@ impl AppRuntime {
                 return;
             }
             cfg.hover_preview_height = normalized;
-            Some(cfg.clone())
+            true
         } else {
-            None
+            false
         };
-        if let Some(cfg_snap) = to_save {
-            let store = self.config_store.clone();
-            thread::spawn(move || {
-                let _ = store.save(&cfg_snap);
-            });
+        if changed {
+            self.config_persister.schedule_save(None);
         }
     }
 
@@ -993,10 +1201,11 @@ impl AppRuntime {
         plain_text_only: bool,
         copy_only: bool,
     ) -> Result<(), ClipboardXError> {
-        let payload = self.service.load_payload_for_paste(id, plain_text_only)?;
+        let cfg = self.snapshot_config();
+        let effective_plain = plain_text_only || cfg.paste_plain_text_by_default;
+        let payload = self.service.load_payload_for_paste(id, effective_plain)?;
         self.platform.write_clipboard(&payload)?;
 
-        let cfg = self.snapshot_config();
         let active_app = self.last_foreground_app_name();
         if self
             .service
@@ -1014,7 +1223,14 @@ impl AppRuntime {
             // Copy rather than `.take()` so pinned windows can auto-paste multiple items in a row
             // into the same target application without pasting into ClipboardX's own search box.
             let token = self.current_foreground_target();
-            spawn_restore_and_paste(Arc::clone(&self.platform), token, "auto-paste");
+            spawn_restore_and_paste(
+                Arc::clone(&self.platform),
+                token,
+                "auto-paste",
+                Arc::clone(&self.pending_toast),
+                self.ui_tx.clone(),
+                Arc::clone(&self.ui_wakeup),
+            );
         }
 
         Ok(())
@@ -1033,7 +1249,14 @@ impl AppRuntime {
             cfg.paste_mode == PasteActionMode::AutoPaste && self.capabilities().auto_paste;
         if should_auto_paste {
             let token = self.current_foreground_target();
-            spawn_restore_and_paste(Arc::clone(&self.platform), token, "raw text auto-paste");
+            spawn_restore_and_paste(
+                Arc::clone(&self.platform),
+                token,
+                "raw text auto-paste",
+                Arc::clone(&self.pending_toast),
+                self.ui_tx.clone(),
+                Arc::clone(&self.ui_wakeup),
+            );
         }
     }
 
@@ -1045,6 +1268,9 @@ impl AppRuntime {
         let token = self.current_foreground_target();
         let platform = Arc::clone(&self.platform);
         let suppressor = self.suppressor.clone();
+        let toast_slot = Arc::clone(&self.pending_toast);
+        let ui_tx = self.ui_tx.clone();
+        let ui_wakeup = Arc::clone(&self.ui_wakeup);
 
         thread::spawn(move || {
             if let Err(err) = execute_account_autofill(
@@ -1056,6 +1282,11 @@ impl AppRuntime {
                 restore,
             ) {
                 tracing::warn!(error = %err, "vault autofill failed");
+                if let ClipboardXError::Platform(ref perr) = err
+                    && let Some(msg) = toast_message_for_platform_error(perr)
+                {
+                    push_toast_to_slot(&toast_slot, &ui_tx, &ui_wakeup, msg);
+                }
             }
         });
     }
@@ -1242,7 +1473,13 @@ impl AppRuntime {
             .vault
             .is_unlocked(cfg.vault_unlock_policy, cfg.vault_timeout_minutes)
             .then_some(&self.vault);
-        CbxArchive::export_to_path(path, self.service.store(), vault_opt, passphrase)
+        CbxArchive::export_to_path_with_config(
+            path,
+            self.service.store(),
+            vault_opt,
+            Some(&cfg),
+            passphrase,
+        )
     }
 
     pub fn data_dir(&self) -> &Path {
@@ -1259,8 +1496,29 @@ impl AppRuntime {
             .vault
             .is_unlocked(cfg.vault_unlock_policy, cfg.vault_timeout_minutes)
             .then_some(&self.vault);
-        let stats =
-            CbxArchive::import_from_path(path, self.service.store(), vault_opt, passphrase)?;
+        let (stats, restored_cfg_opt) = CbxArchive::import_from_path_with_config(
+            path,
+            self.service.store(),
+            vault_opt,
+            passphrase,
+        )?;
+        if let Some(restored) = restored_cfg_opt {
+            self.update_config(|current| {
+                let local_origin = current.remembered_window_origin;
+                let local_height = current.remembered_window_height;
+                let local_slim_w = current.remembered_slim_width;
+                let local_dual_w = current.remembered_dual_width;
+                let local_hover_h = current.hover_preview_height;
+                let local_ignored_ver = current.ignored_update_version.clone();
+                *current = restored;
+                current.remembered_window_origin = local_origin;
+                current.remembered_window_height = local_height;
+                current.remembered_slim_width = local_slim_w;
+                current.remembered_dual_width = local_dual_w;
+                current.hover_preview_height = local_hover_h;
+                current.ignored_update_version = local_ignored_ver;
+            });
+        }
         self.notify_ui(UiEvent::HistoryUpdated);
         Ok(stats)
     }
@@ -1394,30 +1652,38 @@ impl AppRuntime {
         let manager = self.ocr_plugins.clone();
         let status_arc = Arc::clone(&self.ocr_download_status);
         let config_arc = Arc::clone(&self.config);
-        let config_store = self.config_store.clone();
+        let config_persister = self.config_persister.clone();
         let ui_tx = self.ui_tx.clone();
+        let ui_wakeup = Arc::clone(&self.ui_wakeup);
 
         thread::Builder::new()
             .name("clipboardx-rapidocr-download".to_owned())
             .spawn(move || {
-                let result = download_rapidocr_manifest_and_install(&manager, &status_arc, &ui_tx);
+                let result = download_rapidocr_manifest_and_install(
+                    &manager,
+                    &status_arc,
+                    &ui_tx,
+                    &ui_wakeup,
+                );
                 match result {
                     Ok(installed) => {
                         let plugin_id = installed.manifest.id;
                         if let Ok(mut cfg) = config_arc.lock() {
                             cfg.active_ocr_plugin = Some(plugin_id);
-                            let _ = config_store.save(&cfg);
                         }
+                        config_persister.schedule_save(None);
                         if let Ok(mut s) = status_arc.lock() {
                             *s = OcrDownloadStatus::Idle;
                         }
                         let _ = ui_tx.send(UiEvent::ConfigUpdated);
+                        trigger_ui_wakeup(&ui_wakeup);
                     }
                     Err(err) => {
                         if let Ok(mut s) = status_arc.lock() {
                             *s = OcrDownloadStatus::Error(err);
                         }
                         let _ = ui_tx.send(UiEvent::UpdateStateChanged);
+                        trigger_ui_wakeup(&ui_wakeup);
                     }
                 }
             })
@@ -1477,6 +1743,7 @@ impl AppRuntime {
         let channel = self.snapshot_config().update_channel;
         let status_arc = Arc::clone(&self.update_status);
         let ui_tx = self.ui_tx.clone();
+        let ui_wakeup = Arc::clone(&self.ui_wakeup);
         thread::Builder::new()
             .name("clipboardx-update-check".to_owned())
             .spawn(move || {
@@ -1490,6 +1757,7 @@ impl AppRuntime {
                     *s = next;
                 }
                 let _ = ui_tx.send(UiEvent::UpdateStateChanged);
+                trigger_ui_wakeup(&ui_wakeup);
             })
             .ok();
     }
@@ -1507,6 +1775,7 @@ impl AppRuntime {
         let staging_dir = self.updates_dir.clone();
         let status_arc = Arc::clone(&self.update_status);
         let ui_tx = self.ui_tx.clone();
+        let ui_wakeup = Arc::clone(&self.ui_wakeup);
         thread::Builder::new()
             .name("clipboardx-update-download".to_owned())
             .spawn(move || {
@@ -1530,6 +1799,7 @@ impl AppRuntime {
                     *s = next;
                 }
                 let _ = ui_tx.send(UiEvent::UpdateStateChanged);
+                trigger_ui_wakeup(&ui_wakeup);
             })
             .ok();
     }
@@ -1567,6 +1837,7 @@ fn download_rapidocr_manifest_and_install(
     manager: &OcrPluginManager,
     status_arc: &Arc<Mutex<OcrDownloadStatus>>,
     ui_tx: &Sender<UiEvent>,
+    ui_wakeup: &UiWakeupSlot,
 ) -> Result<InstalledOcrPlugin, String> {
     let mut last_emit = std::time::Instant::now()
         .checked_sub(Duration::from_millis(200))
@@ -1587,6 +1858,7 @@ fn download_rapidocr_manifest_and_install(
                     };
                 }
                 let _ = ui_tx.send(UiEvent::UpdateStateChanged);
+                trigger_ui_wakeup(ui_wakeup);
             }
         })
         .map_err(|err| err.to_string())
@@ -1608,6 +1880,7 @@ fn spawn_periodic_update_check(
     config: Arc<Mutex<AppConfig>>,
     status_arc: Arc<Mutex<UpdateStatus>>,
     ui_tx: Sender<UiEvent>,
+    ui_wakeup: UiWakeupSlot,
 ) {
     thread::Builder::new()
         .name("clipboardx-periodic-update".to_owned())
@@ -1659,6 +1932,7 @@ fn spawn_periodic_update_check(
                                 *s = UpdateStatus::Available(info);
                             }
                             let _ = ui_tx.send(UiEvent::UpdateStateChanged);
+                            trigger_ui_wakeup(&ui_wakeup);
                         }
                         false
                     }
@@ -1801,6 +2075,7 @@ fn spawn_background_ocr_worker(
     ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
     ocr_rx: Receiver<ClipItemId>,
     ui_tx: Sender<UiEvent>,
+    ui_wakeup: UiWakeupSlot,
 ) {
     thread::Builder::new()
         .name("clipboardx-ocr-worker".to_owned())
@@ -1851,6 +2126,7 @@ fn spawn_background_ocr_worker(
                         tracing::warn!(error = %err, "failed to store OCR text");
                     }
                     let _ = ui_tx.send(UiEvent::HistoryUpdated);
+                    trigger_ui_wakeup(&ui_wakeup);
                 }
                 clipboardx_platform::trim_process_working_set();
             }
@@ -1858,11 +2134,89 @@ fn spawn_background_ocr_worker(
         .ok();
 }
 
+/// Feeds `input` to `child`'s stdin on a dedicated writer thread while concurrently draining
+/// stdout/stderr and polling `try_wait()` up to `timeout` (killing the child on timeout) so
+/// pipe buffers can never deadlock and hung workers can never wedge the OCR queue.
+fn run_child_with_stdin_and_timeout(
+    mut child: std::process::Child,
+    input: Vec<u8>,
+    timeout: Duration,
+) -> Result<std::process::Output, String> {
+    use std::io::{Read, Write};
+
+    let writer = child.stdin.take().map(|mut stdin| {
+        thread::spawn(move || {
+            let _ = stdin.write_all(&input);
+            let _ = stdin.flush();
+        })
+    });
+    let stdout_reader = child.stdout.take().map(|mut stdout| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stdout.read_to_end(&mut buf);
+            buf
+        })
+    });
+    let stderr_reader = child.stderr.take().map(|mut stderr| {
+        thread::spawn(move || {
+            let mut buf = Vec::new();
+            let _ = stderr.read_to_end(&mut buf);
+            buf
+        })
+    });
+
+    let started = std::time::Instant::now();
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(status)) => break status,
+            Ok(None) => {
+                if started.elapsed() >= timeout {
+                    let _ = child.kill();
+                    let _ = child.wait();
+                    if let Some(h) = writer {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stdout_reader {
+                        let _ = h.join();
+                    }
+                    if let Some(h) = stderr_reader {
+                        let _ = h.join();
+                    }
+                    return Err(format!(
+                        "isolated native OCR worker timed out after {}s",
+                        timeout.as_secs()
+                    ));
+                }
+                thread::sleep(Duration::from_millis(25));
+            }
+            Err(err) => {
+                let _ = child.kill();
+                let _ = child.wait();
+                return Err(format!("wait for native OCR worker failed: {err}"));
+            }
+        }
+    };
+
+    if let Some(h) = writer {
+        let _ = h.join();
+    }
+    let stdout = stdout_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    let stderr = stderr_reader
+        .and_then(|h| h.join().ok())
+        .unwrap_or_default();
+    Ok(std::process::Output {
+        status,
+        stdout,
+        stderr,
+    })
+}
+
 /// Executes native Windows WinRT OCR inside a short-lived `--native-ocr-worker` child
 /// process so Windows.Media.Ocr language models and COM heaps never remain resident in
 /// the main ClipboardX UI process. Falls back to in-process recognition if spawning fails.
 fn run_isolated_native_ocr(png_bytes: &[u8]) -> Option<String> {
-    use std::io::Write;
     use std::process::{Command, Stdio};
 
     let fallback_in_process = |bytes: &[u8]| {
@@ -1883,18 +2237,19 @@ fn run_isolated_native_ocr(png_bytes: &[u8]) -> Option<String> {
         .stderr(Stdio::piped());
     crate::shell::policy::configure_background_child_command(&mut cmd);
 
-    let Ok(mut child) = cmd.spawn() else {
+    let Ok(child) = cmd.spawn() else {
         return fallback_in_process(png_bytes);
     };
-    if let Some(mut stdin) = child.stdin.take()
-        && stdin.write_all(png_bytes).is_err()
-    {
-        let _ = child.kill();
-        let _ = child.wait();
-        return fallback_in_process(png_bytes);
-    }
-    let Ok(output) = child.wait_with_output() else {
-        return fallback_in_process(png_bytes);
+    let output = match run_child_with_stdin_and_timeout(
+        child,
+        png_bytes.to_vec(),
+        NATIVE_OCR_WORKER_TIMEOUT,
+    ) {
+        Ok(output) => output,
+        Err(err) => {
+            tracing::warn!(error = %err, "isolated native OCR worker aborted");
+            return None;
+        }
     };
     if !output.status.success() {
         let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_owned();
@@ -1940,11 +2295,15 @@ fn sync_trigger_visibility(sm: &mut HotkeyTriggerStateMachine, panel_actually_vi
 }
 
 /// Restores focus to the previous external foreground window and verifies target ownership
-/// before emitting the native paste shortcut; degrades safely to clipboard-only copy on refusal.
+/// before emitting the native paste shortcut; degrades safely to clipboard-only copy on refusal
+/// and surfaces actionable platform restriction notices via Toast.
 fn spawn_restore_and_paste(
     platform: Arc<DesktopPlatformBridge>,
     token: Option<ForegroundWindowToken>,
     label: &'static str,
+    toast_slot: PendingToastSlot,
+    ui_tx: Sender<UiEvent>,
+    ui_wakeup: UiWakeupSlot,
 ) {
     let Some(target) = token else {
         tracing::debug!(
@@ -1960,6 +2319,9 @@ fn spawn_restore_and_paste(
                 error = %err,
                 "auto-paste restore/verify failed; degrading to clipboard-only copy"
             );
+            if let Some(msg) = toast_message_for_platform_error(&err) {
+                push_toast_to_slot(&toast_slot, &ui_tx, &ui_wakeup, msg);
+            }
         }
     });
 }
@@ -2201,5 +2563,93 @@ mod tests {
         assert_eq!(cache.drain().len(), 1);
         assert_eq!(cache.len(), 0);
         assert_eq!(cache.total_bytes(), 0);
+    }
+
+    #[test]
+    fn serial_config_persister_always_writes_latest_snapshot_in_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "clipboardx_serial_cfg_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_path = dir.join("config.toml");
+        let store = ConfigStore::new(cfg_path.clone());
+        let shared = Arc::new(Mutex::new(AppConfig::default()));
+        let persister =
+            ConfigPersister::spawn(store.clone(), Arc::clone(&shared), Arc::new(|_| {}));
+
+        for step in 1..=25u32 {
+            if let Ok(mut cfg) = shared.lock() {
+                cfg.vault_timeout_minutes = step;
+                cfg.show_tray_icon = step % 2 == 1;
+            }
+            persister.schedule_save(None);
+        }
+        persister.flush();
+
+        let loaded = store.load_or_default().ok();
+        assert!(loaded.is_some());
+        if let Some(cfg) = loaded {
+            assert_eq!(cfg.vault_timeout_minutes, 25);
+            assert!(cfg.show_tray_icon);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn payload_privacy_filter_skips_secrets_and_ignore_regex_rules() {
+        let mut cfg = AppConfig::default();
+        let secret = ClipboardPayload::Text {
+            plain: "ghp_1234567890abcdefghij1234567890abcd".to_owned(),
+        };
+        assert!(!should_skip_captured_payload(&secret, &cfg));
+
+        cfg.filter_sensitive_secrets = true;
+        assert!(should_skip_captured_payload(&secret, &cfg));
+
+        let ordinary = ClipboardPayload::Text {
+            plain: "INTERNAL_TOKEN_999".to_owned(),
+        };
+        assert!(!should_skip_captured_payload(&ordinary, &cfg));
+
+        cfg.ignore_regex_rules = vec![r"^INTERNAL_TOKEN_\d+$".to_owned()];
+        assert!(should_skip_captured_payload(&ordinary, &cfg));
+    }
+
+    #[test]
+    fn platform_paste_errors_map_to_localized_toast_messages() {
+        rust_i18n::set_locale("zh-CN");
+        let elevated_zh = toast_message_for_platform_error(&PlatformError::ElevatedTargetBlocked);
+        assert!(elevated_zh.as_deref().is_some_and(|s| s.contains("管理员")));
+        let secure_zh = toast_message_for_platform_error(&PlatformError::SecureInputBlocked);
+        assert!(secure_zh.as_deref().is_some_and(|s| s.contains("安全")));
+        let ax_zh = toast_message_for_platform_error(&PlatformError::AccessibilityPermissionDenied);
+        assert!(ax_zh.as_deref().is_some_and(|s| s.contains("辅助功能")));
+
+        rust_i18n::set_locale("en-US");
+        let elevated_en = toast_message_for_platform_error(&PlatformError::ElevatedTargetBlocked);
+        assert!(
+            elevated_en
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("elevated"))
+        );
+        let secure_en = toast_message_for_platform_error(&PlatformError::SecureInputBlocked);
+        assert!(
+            secure_en
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("secure"))
+        );
+        let ax_en = toast_message_for_platform_error(&PlatformError::AccessibilityPermissionDenied);
+        assert!(
+            ax_en
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("accessibility"))
+        );
+        assert!(toast_message_for_platform_error(&PlatformError::Window("other".into())).is_none());
+        rust_i18n::set_locale("zh-CN");
     }
 }

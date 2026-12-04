@@ -28,10 +28,21 @@ use crate::state::AppRuntime;
 
 rust_i18n::i18n!("../../locales", fallback = "zh-CN");
 
+fn build_rolling_log_appender(
+    logs_dir: &Path,
+) -> Option<tracing_appender::rolling::RollingFileAppender> {
+    tracing_appender::rolling::Builder::new()
+        .rotation(tracing_appender::rolling::Rotation::DAILY)
+        .filename_prefix("clipboardx.log")
+        .max_log_files(7)
+        .build(logs_dir)
+        .ok()
+}
+
 fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let paths = AppPaths::resolve_default().ok()?;
     let _ = std::fs::create_dir_all(&paths.logs_dir);
-    let appender = tracing_appender::rolling::daily(&paths.logs_dir, "clipboardx.log");
+    let appender = build_rolling_log_appender(&paths.logs_dir)?;
     let (non_blocking, guard) = tracing_appender::non_blocking(appender);
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
@@ -405,5 +416,22 @@ mod tests {
         assert!(write_ok.is_ok());
         assert_eq!(super::detect_saved_locale(&temp_path), "en-US");
         let _ = std::fs::remove_file(&temp_path);
+    }
+
+    #[test]
+    fn rolling_log_appender_builder_creates_bounded_daily_writer() {
+        let dir = std::env::temp_dir().join(format!(
+            "clipboardx_log_builder_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let appender = super::build_rolling_log_appender(&dir);
+        assert!(appender.is_some());
+        drop(appender);
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }
