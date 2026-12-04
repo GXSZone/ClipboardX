@@ -270,8 +270,10 @@ mod tests {
     fn encode_unicode_text_strips_embedded_nuls_and_terminates_utf16le() {
         let buf = encode_unicode_text("ab\0cd");
         let units: Vec<u16> = buf
-            .chunks_exact(2)
-            .map(|c| u16::from_le_bytes([c[0], c[1]]))
+            .as_chunks::<2>()
+            .0
+            .iter()
+            .map(|&c| u16::from_le_bytes(c))
             .collect();
         assert_eq!(
             units,
