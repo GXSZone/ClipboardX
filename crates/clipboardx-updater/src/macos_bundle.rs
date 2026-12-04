@@ -405,9 +405,23 @@ mod platform {
         }
     }
 
+    /// Exclusive `flock` guard held by an active macOS update installer transaction.
+    ///
+    /// Explicitly invokes `File::unlock()` on `Drop` before closing the descriptor so the lock
+    /// releases synchronously even if another thread in the same process is mid-`posix_spawn` and
+    /// transiently holds a duplicate kernel `fileglob` reference before `O_CLOEXEC` runs.
+    #[derive(Debug)]
+    pub struct InstallerLock(fs::File);
+
+    impl Drop for InstallerLock {
+        fn drop(&mut self) {
+            let _ = self.0.unlock();
+        }
+    }
+
     /// Publishes the stage the installed app must consult before opening its database. The installer
     /// holds the returned lock until it has consumed the startup result and finished cleanup.
-    pub fn activate_stage(installed: &Path, staged: &Path) -> Result<fs::File, UpdaterError> {
+    pub fn activate_stage(installed: &Path, staged: &Path) -> Result<InstallerLock, UpdaterError> {
         validate_stage_path(installed, staged)?;
         if startup_state(staged)? != StartupState::Reserved {
             return Err(install_error("ClipboardX update stage is not reserved"));
@@ -415,6 +429,7 @@ mod platform {
         let directory = stage_directory(staged)?;
         let lock = open_installer_lock(directory).map_err(install_error)?;
         lock.try_lock().map_err(install_error)?;
+        let guard = InstallerLock(lock);
         let name = directory
             .file_name()
             .ok_or_else(|| install_error("missing update stage name"))?;
@@ -425,7 +440,7 @@ mod platform {
             let _ = fs::remove_file(temporary);
             return Err(install_error(err));
         }
-        Ok(lock)
+        Ok(guard)
     }
 
     /// Resolves the single active installation transaction without enumerating the parent directory.
@@ -897,6 +912,7 @@ mod platform {
         };
         match lock.try_lock() {
             Ok(()) => {
+                let _guard = InstallerLock(lock);
                 if matches!(
                     startup_state(&directory.join(APP_NAME)),
                     Ok(StartupState::Ready)
@@ -1031,7 +1047,7 @@ mod platform {
                 self.installed.join("Contents/MacOS/ClipboardX")
             }
 
-            fn lock(&self) -> Option<File> {
+            fn lock(&self) -> Option<InstallerLock> {
                 let lock = File::options()
                     .read(true)
                     .write(true)
@@ -1040,7 +1056,7 @@ mod platform {
                     .open(self.root.join("instance.lock"))
                     .ok()?;
                 lock.try_lock().ok()?;
-                Some(lock)
+                Some(InstallerLock(lock))
             }
         }
 
@@ -1398,10 +1414,10 @@ mod platform {
 
 #[cfg(target_os = "macos")]
 pub use platform::{
-    StagedBundle, activate_stage, active_staged_bundle, claim_stage, cleanup_dangling_active_link,
-    deactivate_stage, discard_abandoned_downloads, handoff, installed_bundle, record_startup_error,
-    remove_claimed_stage, run_installer, set_startup_state, startup_error, startup_state,
-    unclaim_stage, validate_stage_path, verify_bundle,
+    InstallerLock, StagedBundle, activate_stage, active_staged_bundle, claim_stage,
+    cleanup_dangling_active_link, deactivate_stage, discard_abandoned_downloads, handoff,
+    installed_bundle, record_startup_error, remove_claimed_stage, run_installer, set_startup_state,
+    startup_error, startup_state, unclaim_stage, validate_stage_path, verify_bundle,
 };
 
 #[cfg(target_os = "macos")]

@@ -73,7 +73,21 @@
   2. macOS 单测不得在 `cargo test` 工作线程调用强制 AppKit 主线程的 GUI 对象（如 `muda::Menu::new()`）；纯逻辑映射须独立拆测。
   3. macOS `.app` 签名集成测试不得复制系统自带二进制（如 `/usr/bin/true`）再 `codesign --force --sign -` 执行——须编译原生非 `arm64e` 测试桩二进制。
 - **原因**：GitHub Actions `windows-latest` 无交互式 WinSta0 会话；`macos-15`（Apple Silicon）下 `muda` 断言主线程 panic，且系统二进制携带 `arm64e` slice，ad-hoc 重签后会被内核 AMFI 直接 `SIGKILL`。
-- **铁证**：CI run `47350309145` / `47353502988`、commit `686b4ff` 及 `macos_bundle.rs` 修复。
+- **铁证**：CI run `47350309145` / `47353502988`、commit `686b4ff`、`dce3255`。
+- **Seen**：1（2026-12-04）
+
+### 10. Windows 测试桩禁用 PowerShell 冷启动；macOS `flock` 必须用 RAII 显式 `unlock()`
+- **规则**：
+  1. Windows 单测模拟 stdio 子进程一律使用纯 `cmd.exe` 内建指令（`@echo off` / `echo` / `set /p`），严禁拉起 `powershell.exe`（高负载 CI VM 上 .NET CLR 冷启动动辄 15–20 秒，会击穿就绪超时）。
+  2. macOS / Unix 上通过 `File::try_lock()` 获取的排他 `flock` 必须封装为 RAII Guard 并在 `Drop` 中显式调用 `File::unlock()`，不可依赖裸 `File` `close(2)` 解锁——避免同进程多线程并发 `posix_spawn` 短暂持有内核 `fileglob` 引用导致锁未立即释放。
+- **原因**：CI `47361489260` 中 Windows `rapidocr_json_provider_parses_init_banner_and_codes` 因 PowerShell 冷启动超过 15 秒就绪超时失败；macOS `next_startup_retries_ready_cleanup_after_the_installer_exits` 因裸 `File` drop 撞上并行测试 `posix_spawn` 窗口导致 `discard_confirmed` 遭遇 `WouldBlock`。
+- **铁证**：CI run `47361489260`、`crates/clipboardx-ocr/src/plugin.rs`、`crates/clipboardx-updater/src/macos_bundle.rs`。
+- **Seen**：1（2026-12-04）
+
+### 11. 发版铁律：必须先等 `main` 最终提交三端 CI 100% 全绿，再对同一 SHA 打 Tag
+- **规则**：推送版本号升级或任何收尾提交至 `main` 后，严禁同步或提前推送 `vX.Y.Z` tag 触发 Release 流水线；必须确认该提交对应的 `windows-latest` / `macos-15` / `ubuntu-latest` 三端 CI 全部 `success` 后，再对同一 `HEAD` SHA 推送 Release tag。
+- **原因**：版本号提交同步推 tag 会导致 CI 尚未通过（甚至失败）时就启动正式构建与发版流程。
+- **铁证**：CI run `47361489260` 与已撤回的过早 Release run `47361517966`。
 - **Seen**：1（2026-12-04）
 
 ---

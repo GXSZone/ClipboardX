@@ -747,7 +747,8 @@ mod tests {
         #[cfg(target_os = "windows")]
         let (exe_name, args) = {
             let script = dir.join("mock_ocr.cmd");
-            let code = "@echo off\r\npowershell -NoProfile -Command \"while ($line = [Console]::In.ReadLine()) { $req = $line | ConvertFrom-Json; $id = $req.id; Write-Output ('{\\\"id\\\":' + $id + ',\\\"result\\\":{\\\"text\\\":\\\"hello-ocr-' + $id + '\\\"}}') }\"\r\n";
+            // Pure cmd.exe loop avoids PowerShell/.NET cold-start latency on busy Windows CI VMs.
+            let code = "@echo off\r\nsetlocal enabledelayedexpansion\r\nset n=0\r\n:loop\r\nset \"line=\"\r\nset /p \"line=\"\r\nif not defined line goto :eof\r\nset /a n+=1\r\necho {\"id\":!n!,\"result\":{\"text\":\"hello-ocr-!n!\"}}\r\ngoto loop\r\n";
             assert!(fs::write(&script, code).is_ok());
             ("mock_ocr.cmd".to_owned(), Vec::new())
         };
@@ -806,7 +807,8 @@ mod tests {
         #[cfg(target_os = "windows")]
         let (exe_name, args) = {
             let script = dir.join("mock_rapid.cmd");
-            let code = "@echo off\r\npowershell -NoProfile -Command \"Write-Output 'RapidOCR-json v0.2.0'; Write-Output 'OCR init completed.'; $n = 0; while ($line = [Console]::In.ReadLine()) { $n++; if ($n -eq 1) { Write-Output '{\\\"code\\\":100,\\\"data\\\":[{\\\"text\\\":\\\"line-one\\\"},{\\\"text\\\":\\\"line-two\\\"}]}' } else { Write-Output '{\\\"code\\\":101,\\\"data\\\":\\\"No text found\\\"}' } }\"\r\n";
+            // Pure cmd.exe script avoids PowerShell/.NET cold-start timeouts (>15s on loaded CI VMs).
+            let code = "@echo off\r\necho RapidOCR-json v0.2.0\r\necho OCR init completed.\r\nset /p _line1=\r\necho {\"code\":100,\"data\":[{\"text\":\"line-one\"},{\"text\":\"line-two\"}]}\r\nset /p _line2=\r\necho {\"code\":101,\"data\":\"No text found\"}\r\n";
             assert!(fs::write(&script, code).is_ok());
             ("mock_rapid.cmd".to_owned(), Vec::new())
         };
