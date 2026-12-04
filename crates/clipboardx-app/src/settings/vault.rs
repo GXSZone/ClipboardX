@@ -8,7 +8,6 @@ use gpui_kit::{
     AnyElement, App, Context, Focusable, FontWeight, PathPromptOptions, SharedString, Window, div,
     px,
 };
-use regex::RegexBuilder;
 use rust_i18n::t;
 
 use crate::icons::{input_shield, was_blind_drag_consumed};
@@ -21,7 +20,6 @@ use super::shared::{
 };
 
 const MAX_IGNORE_REGEX_PATTERN_BYTES: usize = 512;
-const MAX_IGNORE_REGEX_SIZE_LIMIT: usize = 256 * 1024;
 
 /// Validation error returned when adding a custom ignore regular-expression rule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -885,11 +883,8 @@ pub(crate) fn validate_and_push_ignore_regex(
     if rules.iter().any(|existing| existing == trimmed) {
         return Err(IgnoreRegexValidationError::Duplicate);
     }
-    RegexBuilder::new(trimmed)
-        .size_limit(MAX_IGNORE_REGEX_SIZE_LIMIT)
-        .dfa_size_limit(MAX_IGNORE_REGEX_SIZE_LIMIT)
-        .build()
-        .map_err(|err| IgnoreRegexValidationError::InvalidSyntax(err.to_string()))?;
+    clipboardx_core::validate_ignore_regex(trimmed)
+        .map_err(IgnoreRegexValidationError::InvalidSyntax)?;
     let owned = trimmed.to_owned();
     rules.push(owned.clone());
     Ok(owned)

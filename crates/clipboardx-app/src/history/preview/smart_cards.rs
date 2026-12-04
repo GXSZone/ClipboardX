@@ -1,6 +1,6 @@
 use std::rc::Rc;
 
-use clipboardx_model::RgbHex;
+use clipboardx_core::parsers::compute_color_formats;
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, FontWeight, SharedString, div, px};
 use rust_i18n::t;
@@ -531,110 +531,4 @@ pub(super) fn render_color_main(
         )
         .child(formats)
         .into_any_element()
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct ColorFormats {
-    pub hex: String,
-    pub rgb: String,
-    pub hsl: String,
-    pub oklch: String,
-    pub r: u8,
-    pub g: u8,
-    pub b: u8,
-    pub vs_white: f64,
-    pub vs_black: f64,
-}
-
-pub(crate) fn compute_color_formats(hex: &str) -> ColorFormats {
-    let cleaned = hex.trim().strip_prefix('#').unwrap_or("3B82F6");
-    let padded = if cleaned.len() >= 6 {
-        &cleaned[..6]
-    } else {
-        "3B82F6"
-    };
-    let val = u32::from_str_radix(padded, 16).unwrap_or(0x3B82F6);
-    let rgb_hex = RgbHex(val);
-    let r = rgb_hex.r_u8();
-    let g = rgb_hex.g_u8();
-    let b = rgb_hex.b_u8();
-
-    let rf = f64::from(r) / 255.0;
-    let gf = f64::from(g) / 255.0;
-    let bf = f64::from(b) / 255.0;
-
-    let max = rf.max(gf).max(bf);
-    let min = rf.min(gf).min(bf);
-    let l = (max + min) / 2.0;
-    let (h, s) = if (max - min).abs() < 1e-9 {
-        (0.0, 0.0)
-    } else {
-        let d = max - min;
-        let s = if l > 0.5 {
-            d / (2.0 - max - min)
-        } else {
-            d / (max + min)
-        };
-        let mut h = if (max - rf).abs() < 1e-9 {
-            (gf - bf) / d + if gf < bf { 6.0 } else { 0.0 }
-        } else if (max - gf).abs() < 1e-9 {
-            (bf - rf) / d + 2.0
-        } else {
-            (rf - gf) / d + 4.0
-        };
-        h /= 6.0;
-        (h * 360.0, s * 100.0)
-    };
-
-    // Standard sRGB to OKLab / OKLCH conversion (Bjorn Ottosson matrix).
-    let lin = |c: f64| {
-        if c <= 0.04045 {
-            c / 12.92
-        } else {
-            ((c + 0.055) / 1.055).powf(2.4)
-        }
-    };
-    let lr = lin(rf);
-    let lg = lin(gf);
-    let lb = lin(bf);
-    let l_ = (0.4122214708 * lr + 0.5363325363 * lg + 0.0514459929 * lb).cbrt();
-    let m_ = (0.2119034982 * lr + 0.6806995451 * lg + 0.1073969566 * lb).cbrt();
-    let s_ = (0.0883024619 * lr + 0.2817188376 * lg + 0.6299787005 * lb).cbrt();
-    let ok_l = 0.2104542553 * l_ + 0.7936177850 * m_ - 0.0040720468 * s_;
-    let ok_a = 1.9779984951 * l_ - 2.4285922050 * m_ + 0.4505937099 * s_;
-    let ok_b = 0.0259040371 * l_ + 0.7827717662 * m_ - 0.8086757660 * s_;
-    let ok_c = ok_a.hypot(ok_b);
-    let mut ok_h = ok_b.atan2(ok_a).to_degrees();
-    if ok_h < 0.0 {
-        ok_h += 360.0;
-    }
-
-    let rel_lum = 0.2126 * lr + 0.7152 * lg + 0.0722 * lb;
-    let vs_white = 1.05 / (rel_lum + 0.05);
-    let vs_black = (rel_lum + 0.05) / 0.05;
-
-    ColorFormats {
-        hex: format!("#{padded}").to_uppercase(),
-        rgb: format!("rgb({r}, {g}, {b})"),
-        hsl: format!("hsl({:.0}, {:.0}%, {:.0}%)", h, s, l * 100.0),
-        oklch: format!("oklch({:.3} {:.3} {:.1})", ok_l, ok_c, ok_h),
-        r,
-        g,
-        b,
-        vs_white,
-        vs_black,
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::*;
-
-    #[test]
-    fn computes_wcag_and_oklch_for_primary_blue() {
-        let info = compute_color_formats("#3B82F6");
-        assert_eq!(info.hex, "#3B82F6");
-        assert_eq!(info.rgb, "rgb(59, 130, 246)");
-        assert!(info.oklch.starts_with("oklch(0.62"));
-    }
 }

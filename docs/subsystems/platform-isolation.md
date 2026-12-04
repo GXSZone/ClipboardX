@@ -20,7 +20,7 @@
    - 每个 crate 内部按正交职责拆为单一小文件（`focus` / `input` / `window` / `display` / `drag_*` / `system` / 特有模块 `hotkey_hook`、`transition`、`objc_bridge`、`x11_dl`），实现“修任一端 bug 精准单点落刀、绝不波及核心与其他两端”。
 4. **纯安全统一门面（`clipboardx-platform`）**
    - `#![forbid(unsafe_code)]`，通过 `[target.'cfg(...)'.dependencies]` 仅条件链接当前 OS 对应的单个 OS crate，全仓零 `enigo`。
-   - 统一封装跨端安全机制：OS 序列号双保险防自回环（`privacy.rs`）、粘贴前前景验靶（`bridge.rs` / `autofill.rs`）、Wayland 轻量化采样指纹与退避（`clipboard.rs`）、双模热键与托盘。
+   - 统一封装跨端安全机制：OS 序列号双保险防自回环（`privacy.rs`）、粘贴前前景验靶（`bridge.rs` / `autofill.rs`）、Wayland 轻量化采样指纹与退避（`clipboard/`）、双模热键（`hotkey/`）、单实例唤醒信号协议（`wakeup.rs`）与托盘。
 5. **零胶水更新闭环（`clipboardx-updater`）**
    - `#![forbid(unsafe_code)]`，仅依赖 `clipboardx-model` 与 `clipboardx-platform`。
    - 内部完整吸收 macOS `.app` 整包事务状态机（`macos_bundle.rs`），对外只暴露无条件跨平台的 3 大生命周期接口（`handle_updater_cli_args`、`begin_startup_session`、`apply_staged_update`）与 `detect_self_update_strategy()`。
@@ -30,7 +30,7 @@
    - `clipboardx-app` 内部按领域职责拆分为独立模块：
      - `shell/`（桌面壳层与窗口编排：`policy.rs`、`workspace_view.rs`、`layout_transition.rs`、`popup_coordinator.rs`、`hover_preview_popup.rs`、`pin_sticker.rs`、`focus_arbiter.rs`、`hover_aim.rs`、`window_geometry.rs`、`dock.rs`、`capsule.rs`、`spring.rs`、`tray_menu.rs`）；
      - `history/` 与 `history/preview/`（历史面板与多模态预览：`mod.rs`、`list_view.rs`、`actions.rs`、`dialogs.rs`、`drag_paste.rs`、`undo.rs` 及 `preview/{mod,text_code,media_file,smart_cards}.rs`）；
-     - `vault/`、`settings/`、`theme/` 与全局状态 `state.rs`。
+     - `vault/`、`settings/`、`theme/` 与模块化全局运行时 `state/{mod,image_cache,workers,config_persister}.rs`。
 
 ---
 
@@ -50,8 +50,8 @@
 以下不变量由 `cargo test -p clipboardx-model --test architecture_axioms` 强制执行：
 - 11-crate 精确成员清单与严格无环 DAG 依赖边（含三端 OS crate 互不依赖、`clipboardx-app` 不直连 OS crate）；
 - `unsafe_code` 仅限 `crates/clipboardx-platform-{win,macos,linux}/`，其余 8 个 crate 均强制 `#![forbid(unsafe_code)]` 且源码零 `unsafe`；
-- 生产代码禁止 `#[allow(...)]` 绕过（遗留极少数 `too_many_arguments` 受严格只降不升棘轮锁死）；
-- 单文件生产源码行数棘轮门禁（`axiom_no_new_monolithic_source_files`）：默认硬红线为 `2,500` 行，存量超限文件受 `LEGACY_MONOLITH_LINE_RATCHET` 只降不升锁死，降至 `<= 2,500` 行后须从棘轮表移除；
+- 生产代码零 `#[allow(clippy::*)]` 门禁（`axiom_no_clippy_lint_bypass_in_production_code`）：全仓 11 个 crate 生产代码零 `#[allow(clippy::*)]`、零豁免；
+- 单文件生产源码行数零豁免门禁（`axiom_no_new_monolithic_source_files`）：全仓 11 个 crate 全部生产 `.rs` 文件严格 `<= 2,500` 行、零豁免；
 - 禁止旧 `crates/clipboardx-platform/src/ffi/`、`diagnostics.rs` 与 `crates/clipboardx-app/src/macos_update.rs` 死灰复燃；
 - 全仓禁止 `enigo` 依赖；
 - `clipboardx-app`（除白名单外）与 `clipboardx-storage` 零 `target_os` 泄漏；

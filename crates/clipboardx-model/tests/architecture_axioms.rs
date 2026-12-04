@@ -43,31 +43,16 @@ const PLATFORM_OS_CRATES: &[&str] = &[
 
 const APP_TARGET_OS_WHITELIST_FILES: &[&str] = &["crates/clipboardx-app/src/shell/policy.rs"];
 
-/// Pre-existing `#[allow(clippy::too_many_arguments)]` debt outside the active refactoring scope.
-/// Ratchet invariant: no new files, no other clippy lints, and no count increases are ever allowed.
-const LEGACY_CLIPPY_ALLOW_RATCHET: &[(&str, &str, usize)] = &[
-    (
-        "crates/clipboardx-app/src/shell/hover_preview_popup.rs",
-        "clippy::too_many_arguments",
-        2,
-    ),
-    (
-        "crates/clipboardx-storage/src/db.rs",
-        "clippy::too_many_arguments",
-        1,
-    ),
-];
+/// Zero-exemption production `#[allow(clippy::*)]` ratchet across all 11 workspace crates.
+/// Ratchet invariant: no files, no clippy lints, and no count increases are ever allowed.
+const LEGACY_CLIPPY_ALLOW_RATCHET: &[(&str, &str, usize)] = &[];
 
 /// Default hard line-count ceiling for production Rust source files (`crates/*/src/**/*.rs`).
 const MAX_SOURCE_FILE_LINES: usize = 2_500;
 
-/// Legacy monolithic source files tracked by a strict monotonic downward ratchet.
-/// Recorded files may never exceed their ratchet ceiling; once reduced to `<= MAX_SOURCE_FILE_LINES`,
-/// they must be removed from this table.
-const LEGACY_MONOLITH_LINE_RATCHET: &[(&str, usize)] = &[
-    ("crates/clipboardx-platform/src/clipboard.rs", 3_044),
-    ("crates/clipboardx-app/src/state.rs", 2_686),
-];
+/// Zero-exemption monolithic source file line-count ratchet across all 11 workspace crates.
+/// Every production `.rs` file must remain strictly `<= MAX_SOURCE_FILE_LINES` with zero waivers.
+const LEGACY_MONOLITH_LINE_RATCHET: &[(&str, usize)] = &[];
 
 const REQUIRED_GOVERNANCE_AND_SUBSYSTEM_DOCS: &[&str] = &[
     "AGENTS.md",

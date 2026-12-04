@@ -322,13 +322,7 @@ impl HistoryPanel {
             }
             ClipKind::Image => {
                 let hash = item.blob_ref.as_deref()?;
-                let png_bytes = self
-                    .runtime
-                    .service
-                    .store()
-                    .blobs()
-                    .get_image_png_bytes(hash)
-                    .ok()?;
+                let png_bytes = self.runtime.service.load_blob_png_bytes(hash).ok()?;
                 let temp_path = write_temp_drag_png(&png_bytes, &format!("clip-{}", id.0)).ok()?;
                 Some(NativeDragData::Files(vec![temp_path]))
             }

@@ -22,7 +22,7 @@ use rust_i18n::t;
 
 use crate::history::preview::{
     MAX_PREVIEW_TEXT_BYTES, PreparedPreview, clamp_textarea_preview_text, compute_color_formats,
-    format_relative_time, format_unix_timestamp, parse_url_parts, tokens_to_highlights,
+    format_relative_time, format_unix_timestamp_with_offset, parse_url_parts, tokens_to_highlights,
 };
 use crate::icons::{render_selectable_text_box, selected_textarea_snippet, sync_readonly_textarea};
 use crate::shell::window_shadow_margin;
@@ -52,6 +52,16 @@ pub const HOVER_CARD_GAP: f32 = 8.0;
 pub struct HoverCardGeometry {
     pub card_w: f32,
     pub card_h: f32,
+}
+
+/// Bundled rendering inputs for hover clip cards and bodies.
+struct HoverPreviewRenderParams<'a> {
+    item: &'a ClipItem,
+    prep: &'a PreparedPreview,
+    image: Option<Arc<Image>>,
+    image_orig_dims: (u32, u32),
+    copied_key: Option<&'a str>,
+    palette: &'a ThemePalette,
 }
 
 /// Estimates visual wrapped line count for mixed CJK/ASCII text inside a line budget measured
@@ -596,12 +606,14 @@ impl HoverPreviewPopupView {
                 }
 
                 self.render_structured_clip_card(
-                    item,
-                    prepared,
-                    image.clone(),
-                    *image_orig_dims,
-                    copied_key,
-                    palette,
+                    HoverPreviewRenderParams {
+                        item,
+                        prep: prepared,
+                        image: image.clone(),
+                        image_orig_dims: *image_orig_dims,
+                        copied_key,
+                        palette,
+                    },
                     cx,
                 )
             }
@@ -611,17 +623,19 @@ impl HoverPreviewPopupView {
         }
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_structured_clip_card(
         &mut self,
-        item: &ClipItem,
-        prep: &PreparedPreview,
-        image: Option<Arc<Image>>,
-        image_orig_dims: (u32, u32),
-        copied_key: Option<&str>,
-        palette: &ThemePalette,
+        params: HoverPreviewRenderParams<'_>,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
+        let HoverPreviewRenderParams {
+            item,
+            prep,
+            image,
+            image_orig_dims,
+            copied_key,
+            palette,
+        } = params;
         let summary = &item.summary;
         let source = summary.source_app_name.as_deref().unwrap_or("System");
         let alias_trimmed = summary.alias.trim();
@@ -676,8 +690,17 @@ impl HoverPreviewPopupView {
         };
 
         let header_action = self.render_header_chip(item, prep, copied_key, palette, cx);
-        let body =
-            self.render_clip_body(item, prep, image, image_orig_dims, copied_key, palette, cx);
+        let body = self.render_clip_body(
+            HoverPreviewRenderParams {
+                item,
+                prep,
+                image,
+                image_orig_dims,
+                copied_key,
+                palette,
+            },
+            cx,
+        );
         let resizable = hover_content_supports_custom_height(&self.spec.content);
         let is_resizing = self.resizing_height.is_some();
         let is_zh = rust_i18n::locale().to_lowercase().starts_with("zh");
@@ -1027,17 +1050,19 @@ impl HoverPreviewPopupView {
             .into_any_element()
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_clip_body(
         &self,
-        item: &ClipItem,
-        prep: &PreparedPreview,
-        image: Option<Arc<Image>>,
-        image_orig_dims: (u32, u32),
-        copied_key: Option<&str>,
-        palette: &ThemePalette,
+        params: HoverPreviewRenderParams<'_>,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
+        let HoverPreviewRenderParams {
+            item,
+            prep,
+            image,
+            image_orig_dims,
+            copied_key,
+            palette,
+        } = params;
         match item.summary.kind {
             ClipKind::Image => {
                 let (w, h) = image_orig_dims;
@@ -1592,10 +1617,12 @@ impl HoverPreviewPopupView {
                         .into_any_element()
                 }
                 SmartSubtype::Timestamp => {
-                    let info = prep
-                        .timestamp_formats
-                        .clone()
-                        .unwrap_or_else(|| format_unix_timestamp(item.full_text.trim()));
+                    let info = prep.timestamp_formats.clone().unwrap_or_else(|| {
+                        format_unix_timestamp_with_offset(
+                            item.full_text.trim(),
+                            clipboardx_platform::local_utc_offset_seconds(),
+                        )
+                    });
                     let rows = [
                         (t!("preview.local_time").to_string(), info.iso_local),
                         ("UTC".to_owned(), info.iso_utc),

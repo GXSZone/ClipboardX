@@ -1,0 +1,232 @@
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use clipboardx_core::{ConfigStore, is_high_confidence_secret_text, matches_any_ignore_regex};
+use clipboardx_model::{AppConfig, ClipboardPayload, PlatformError};
+use rust_i18n::t;
+
+use super::{PendingToastSlot, UiEvent, UiWakeupSlot, trigger_ui_wakeup};
+
+const CONFIG_FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
+
+enum ConfigPersistMsg {
+    Save { sync_startup: Option<bool> },
+    Flush(mpsc::SyncSender<()>),
+}
+
+/// Single-threaded serial `config.toml` writer that always snapshots the latest in-memory
+/// [`AppConfig`] before persisting, eliminating out-of-order stale overwrites across concurrent
+/// settings/window updates and supporting deterministic shutdown flushing.
+#[derive(Clone)]
+pub(crate) struct ConfigPersister {
+    tx: Sender<ConfigPersistMsg>,
+}
+
+impl ConfigPersister {
+    pub(crate) fn spawn(
+        config_store: ConfigStore,
+        config: Arc<Mutex<AppConfig>>,
+        startup_sync: Arc<dyn Fn(bool) + Send + Sync>,
+    ) -> Self {
+        let (tx, rx) = mpsc::channel::<ConfigPersistMsg>();
+        let _ = thread::Builder::new()
+            .name("clipboardx-config-writer".to_owned())
+            .spawn(move || {
+                while let Ok(first) = rx.recv() {
+                    let mut should_save = false;
+                    let mut pending_startup: Option<bool> = None;
+                    let mut flush_acks = Vec::new();
+
+                    let mut consume = |msg: ConfigPersistMsg| match msg {
+                        ConfigPersistMsg::Save { sync_startup } => {
+                            should_save = true;
+                            if sync_startup.is_some() {
+                                pending_startup = sync_startup;
+                            }
+                        }
+                        ConfigPersistMsg::Flush(ack) => {
+                            flush_acks.push(ack);
+                        }
+                    };
+                    consume(first);
+                    while let Ok(extra) = rx.try_recv() {
+                        consume(extra);
+                    }
+
+                    if should_save {
+                        let latest = config
+                            .lock()
+                            .map(|c| c.clone())
+                            .unwrap_or_else(|_| AppConfig::default());
+                        if let Err(err) = config_store.save(&latest) {
+                            tracing::warn!(error = %err, "serial config.toml persistence failed");
+                        }
+                    }
+                    if let Some(enabled) = pending_startup {
+                        startup_sync(enabled);
+                    }
+                    for ack in flush_acks {
+                        let _ = ack.send(());
+                    }
+                }
+            });
+        Self { tx }
+    }
+
+    pub(crate) fn schedule_save(&self, sync_startup: Option<bool>) {
+        let _ = self.tx.send(ConfigPersistMsg::Save { sync_startup });
+    }
+
+    pub(crate) fn flush(&self) {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if self.tx.send(ConfigPersistMsg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(CONFIG_FLUSH_TIMEOUT);
+        }
+    }
+}
+
+/// Evaluates whether a newly captured clipboard payload must be dropped before database
+/// ingestion according to high-confidence secret filtering and user-defined ignore regex rules.
+pub fn should_skip_captured_payload(payload: &ClipboardPayload, cfg: &AppConfig) -> bool {
+    let text = match payload {
+        ClipboardPayload::Text { plain } | ClipboardPayload::RichText { plain, .. } => {
+            plain.as_str()
+        }
+        ClipboardPayload::Image { .. } | ClipboardPayload::Files { .. } => return false,
+    };
+    if text.is_empty() {
+        return false;
+    }
+    if cfg.filter_sensitive_secrets && is_high_confidence_secret_text(text) {
+        return true;
+    }
+    if !cfg.ignore_regex_rules.is_empty() && matches_any_ignore_regex(text, &cfg.ignore_regex_rules)
+    {
+        return true;
+    }
+    false
+}
+
+/// Maps actionable cross-platform paste / autofill restriction errors to localized Toast copy.
+pub fn toast_message_for_platform_error(err: &PlatformError) -> Option<String> {
+    match err {
+        PlatformError::ElevatedTargetBlocked => {
+            Some(t!("toast.paste_elevated_blocked").to_string())
+        }
+        PlatformError::SecureInputBlocked => {
+            Some(t!("toast.paste_secure_input_blocked").to_string())
+        }
+        PlatformError::AccessibilityPermissionDenied => {
+            Some(t!("toast.paste_accessibility_denied").to_string())
+        }
+        _ => None,
+    }
+}
+
+pub(super) fn push_toast_to_slot(
+    slot: &PendingToastSlot,
+    ui_tx: &Sender<UiEvent>,
+    ui_wakeup: &UiWakeupSlot,
+    message: String,
+) {
+    if let Ok(mut guard) = slot.lock() {
+        *guard = Some(message);
+    }
+    let _ = ui_tx.send(UiEvent::ToastUpdated);
+    trigger_ui_wakeup(ui_wakeup);
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn serial_config_persister_always_writes_latest_snapshot_in_order() {
+        let dir = std::env::temp_dir().join(format!(
+            "clipboardx_serial_cfg_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_path = dir.join("config.toml");
+        let store = ConfigStore::new(cfg_path);
+        let shared = Arc::new(Mutex::new(AppConfig::default()));
+        let persister =
+            ConfigPersister::spawn(store.clone(), Arc::clone(&shared), Arc::new(|_| {}));
+
+        for step in 1..=25u32 {
+            if let Ok(mut cfg) = shared.lock() {
+                cfg.vault_timeout_minutes = step;
+                cfg.show_tray_icon = step % 2 == 1;
+            }
+            persister.schedule_save(None);
+        }
+        persister.flush();
+
+        let loaded = store.load_or_default().ok();
+        assert!(loaded.is_some());
+        if let Some(cfg) = loaded {
+            assert_eq!(cfg.vault_timeout_minutes, 25);
+            assert!(cfg.show_tray_icon);
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn payload_privacy_filter_skips_secrets_and_ignore_regex_rules() {
+        let mut cfg = AppConfig::default();
+        let secret = ClipboardPayload::Text {
+            plain: "ghp_1234567890abcdefghij1234567890abcd".to_owned(),
+        };
+        assert!(!should_skip_captured_payload(&secret, &cfg));
+
+        cfg.filter_sensitive_secrets = true;
+        assert!(should_skip_captured_payload(&secret, &cfg));
+
+        let ordinary = ClipboardPayload::Text {
+            plain: "INTERNAL_TOKEN_999".to_owned(),
+        };
+        assert!(!should_skip_captured_payload(&ordinary, &cfg));
+
+        cfg.ignore_regex_rules = vec![r"^INTERNAL_TOKEN_\d+$".to_owned()];
+        assert!(should_skip_captured_payload(&ordinary, &cfg));
+    }
+
+    #[test]
+    fn platform_paste_errors_map_to_localized_toast_messages() {
+        rust_i18n::set_locale("zh-CN");
+        let elevated_zh = toast_message_for_platform_error(&PlatformError::ElevatedTargetBlocked);
+        assert!(elevated_zh.as_deref().is_some_and(|s| s.contains("管理员")));
+        let secure_zh = toast_message_for_platform_error(&PlatformError::SecureInputBlocked);
+        assert!(secure_zh.as_deref().is_some_and(|s| s.contains("安全")));
+        let ax_zh = toast_message_for_platform_error(&PlatformError::AccessibilityPermissionDenied);
+        assert!(ax_zh.as_deref().is_some_and(|s| s.contains("辅助功能")));
+
+        rust_i18n::set_locale("en-US");
+        let elevated_en = toast_message_for_platform_error(&PlatformError::ElevatedTargetBlocked);
+        assert!(
+            elevated_en
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("elevated"))
+        );
+        let secure_en = toast_message_for_platform_error(&PlatformError::SecureInputBlocked);
+        assert!(
+            secure_en
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("secure"))
+        );
+        let ax_en = toast_message_for_platform_error(&PlatformError::AccessibilityPermissionDenied);
+        assert!(
+            ax_en
+                .as_deref()
+                .is_some_and(|s| s.to_ascii_lowercase().contains("accessibility"))
+        );
+        assert!(toast_message_for_platform_error(&PlatformError::Window("other".into())).is_none());
+        rust_i18n::set_locale("zh-CN");
+    }
+}

@@ -8,6 +8,11 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use clipboardx_core::inspector::strip_tracking_params;
+pub use clipboardx_core::parsers::{
+    ColorFormats, JwtParts, SyntaxTokenKind, TimestampFormats, UrlParts, compute_color_formats,
+    decode_base64_bytes, decode_base64_utf8, decode_jwt, format_unix_timestamp_with_offset,
+    parse_url_parts, tokenize_syntax,
+};
 use clipboardx_core::semantic::analyze_semantics;
 use clipboardx_core::service::format_bytes;
 use clipboardx_model::{ClipItem, ClipItemId, ClipKind, SemanticInsights, SmartSubtype};
@@ -20,18 +25,11 @@ use crate::theme::{ThemePalette, mono_font_family, ui_weight_bold};
 
 pub(crate) use self::media_file::{extract_file_paths_from_item, format_file_paths_for_copy};
 use self::media_file::{render_files_main, render_image_main};
-pub use self::smart_cards::ColorFormats;
-pub(crate) use self::smart_cards::compute_color_formats;
 use self::smart_cards::{
     render_color_main, render_masked_sensitive_body, render_semantic_insights_strip,
 };
-pub use self::text_code::{
-    JwtParts, TimestampFormats, UrlParts, build_query_highlights, decode_base64_bytes,
-};
-pub(crate) use self::text_code::{
-    decode_base64_utf8, decode_jwt, format_unix_timestamp, line_number_gutter_width,
-    parse_url_parts, tokenize_syntax, tokens_to_highlights,
-};
+pub use self::text_code::build_query_highlights;
+pub(crate) use self::text_code::{line_number_gutter_width, tokens_to_highlights};
 use self::text_code::{
     render_base64_main, render_code_main, render_jwt_main, render_plain_text_main,
     render_timestamp_main, render_url_main,
@@ -97,14 +95,6 @@ pub struct PreviewCallbacks {
     pub on_edit_content: WindowAction,
     pub on_delete: SaveImageAction,
     pub on_toggle_reveal_sensitive: AppAction,
-}
-
-#[derive(Clone, Copy, Debug, PartialEq, Eq)]
-pub enum SyntaxTokenKind {
-    Muted,
-    Purple,
-    Green,
-    Amber,
 }
 
 /// Precomputed heavy preview artifacts (JSON formatting, JWT decoding, URL parsing, color math,
@@ -232,7 +222,10 @@ impl PreparedPreview {
                     prep.jwt_parts = Some(decoded);
                 }
                 SmartSubtype::Timestamp => {
-                    prep.timestamp_formats = Some(format_unix_timestamp(item.full_text.trim()));
+                    prep.timestamp_formats = Some(format_unix_timestamp_with_offset(
+                        item.full_text.trim(),
+                        clipboardx_platform::local_utc_offset_seconds(),
+                    ));
                 }
                 SmartSubtype::Base64 => {
                     let raw = item.full_text.trim();

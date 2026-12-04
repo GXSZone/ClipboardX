@@ -2,6 +2,9 @@ use std::ops::Range;
 use std::rc::Rc;
 use std::sync::Arc;
 
+use clipboardx_core::parsers::{
+    SyntaxTokenKind, format_unix_timestamp_with_offset, parse_url_parts,
+};
 use clipboardx_model::{ClipItem, ClipKind, SmartSubtype};
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
@@ -15,8 +18,7 @@ use crate::icons::render_selectable_text_box;
 use crate::theme::{ThemePalette, mono_font_family, ui_font_family};
 
 use super::{
-    PreparedPreview, PreviewCallbacks, PreviewRenderProps, SnippetCopyAction, StringAction,
-    SyntaxTokenKind, spx,
+    PreparedPreview, PreviewCallbacks, PreviewRenderProps, SnippetCopyAction, StringAction, spx,
 };
 
 pub(crate) fn line_number_gutter_width(max_line: usize) -> f32 {
@@ -439,10 +441,12 @@ pub(super) fn render_timestamp_main(
     palette: &ThemePalette,
     on_copy_snippet: &SnippetCopyAction,
 ) -> AnyElement {
-    let info = prep
-        .timestamp_formats
-        .clone()
-        .unwrap_or_else(|| format_unix_timestamp(item.full_text.trim()));
+    let info = prep.timestamp_formats.clone().unwrap_or_else(|| {
+        format_unix_timestamp_with_offset(
+            item.full_text.trim(),
+            clipboardx_platform::local_utc_offset_seconds(),
+        )
+    });
     let rows = [
         (t!("preview.local_time").to_string(), info.iso_local),
         ("ISO 8601 (UTC)".to_owned(), info.iso_utc),
@@ -960,176 +964,6 @@ pub(super) fn render_plain_text_main(
         .into_any_element()
 }
 
-#[derive(Clone, Debug, PartialEq)]
-pub struct UrlParts {
-    pub scheme: String,
-    pub host: String,
-    pub params: Vec<(String, String)>,
-}
-
-pub(crate) fn parse_url_parts(raw: &str) -> UrlParts {
-    let (scheme, rest) = raw.split_once("://").unwrap_or(("http", raw));
-    let (authority_and_path, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let host = authority_and_path
-        .split('/')
-        .next()
-        .unwrap_or(authority_and_path)
-        .to_owned();
-    let params = query
-        .split('&')
-        .filter(|pair| !pair.is_empty())
-        .map(|pair| {
-            let (k, v) = pair.split_once('=').unwrap_or((pair, ""));
-            (k.to_owned(), v.to_owned())
-        })
-        .collect();
-    UrlParts {
-        scheme: scheme.to_owned(),
-        host,
-        params,
-    }
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct TimestampFormats {
-    pub iso_local: String,
-    pub iso_utc: String,
-    pub seconds: String,
-    pub millis: String,
-}
-
-pub(crate) fn format_unix_timestamp(raw: &str) -> TimestampFormats {
-    format_unix_timestamp_with_offset(raw, clipboardx_platform::local_utc_offset_seconds())
-}
-
-pub(crate) fn format_unix_timestamp_with_offset(raw: &str, offset_secs: i32) -> TimestampFormats {
-    let val = raw.parse::<i64>().unwrap_or(0);
-    let (secs, ms) = if raw.trim().trim_start_matches('-').len() >= 13 {
-        (val.div_euclid(1000), val)
-    } else {
-        (val, val.saturating_mul(1000))
-    };
-    let (year, month, day, hour, min, sec) = civil_from_unix_seconds(secs);
-    let local_secs = secs.saturating_add(i64::from(offset_secs));
-    let (ly, lm, ld, lh, lmin, lsec) = civil_from_unix_seconds(local_secs);
-    let sign = if offset_secs >= 0 { '+' } else { '-' };
-    let abs_off = offset_secs.unsigned_abs();
-    let off_h = abs_off / 3600;
-    let off_m = (abs_off % 3600) / 60;
-
-    TimestampFormats {
-        iso_local: format!(
-            "{ly:04}-{lm:02}-{ld:02} {lh:02}:{lmin:02}:{lsec:02} {sign}{off_h:02}:{off_m:02}"
-        ),
-        iso_utc: format!("{year:04}-{month:02}-{day:02}T{hour:02}:{min:02}:{sec:02}Z"),
-        seconds: secs.to_string(),
-        millis: ms.to_string(),
-    }
-}
-
-/// Howard Hinnant's civil-from-days algorithm in pure Rust without external date crates.
-fn civil_from_unix_seconds(unix_secs: i64) -> (i64, u32, u32, u32, u32, u32) {
-    let days = unix_secs.div_euclid(86_400);
-    let rem = unix_secs.rem_euclid(86_400);
-    let hour = (rem / 3600) as u32;
-    let min = ((rem % 3600) / 60) as u32;
-    let sec = (rem % 60) as u32;
-
-    let z = days + 719_468;
-    let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
-    let doe = (z - era * 146_097) as u64;
-    let yoe = (doe - doe / 1460 + doe / 36524 - doe / 146_096) / 365;
-    let y = (yoe as i64) + era * 400;
-    let doy = doe - (365 * yoe + yoe / 4 - yoe / 100);
-    let mp = (5 * doy + 2) / 153;
-    let d = doy - (153 * mp + 2) / 5 + 1;
-    let m = if mp < 10 { mp + 3 } else { mp - 9 };
-    let year = y + i64::from(m <= 2);
-    (year, m as u32, d as u32, hour, min, sec)
-}
-
-#[derive(Clone, Debug, PartialEq)]
-pub struct JwtParts {
-    pub alg: String,
-    pub header: String,
-    pub payload: String,
-    pub signature: String,
-    pub is_expired: Option<bool>,
-}
-
-pub(crate) fn decode_jwt(raw: &str) -> JwtParts {
-    let mut segments = raw.split('.');
-    let h_raw = segments.next().unwrap_or("");
-    let p_raw = segments.next().unwrap_or("");
-    let s_raw = segments.next().unwrap_or("");
-    let header_text = decode_base64_utf8(h_raw).unwrap_or_default();
-    let payload_text = decode_base64_utf8(p_raw).unwrap_or_default();
-
-    let alg = serde_json::from_str::<serde_json::Value>(&header_text)
-        .ok()
-        .and_then(|v| v["alg"].as_str().map(str::to_owned))
-        .unwrap_or_else(|| "JWT".to_owned());
-
-    let is_expired = serde_json::from_str::<serde_json::Value>(&payload_text)
-        .ok()
-        .and_then(|v| v["exp"].as_i64())
-        .map(|exp| {
-            let now_s = std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_secs() as i64)
-                .unwrap_or(0);
-            exp < now_s
-        });
-
-    JwtParts {
-        alg,
-        header: pretty_json_or_raw(&header_text),
-        payload: pretty_json_or_raw(&payload_text),
-        signature: s_raw.to_owned(),
-        is_expired,
-    }
-}
-
-fn pretty_json_or_raw(raw: &str) -> String {
-    serde_json::from_str::<serde_json::Value>(raw)
-        .and_then(|v| serde_json::to_string_pretty(&v))
-        .unwrap_or_else(|_| raw.to_owned())
-}
-
-pub(crate) fn decode_base64_utf8(input: &str) -> Option<String> {
-    let bytes = decode_base64_bytes(input)?;
-    String::from_utf8(bytes).ok()
-}
-
-/// Decodes raw Base64 or Base64URL payloads into owned bytes for UTF-8 text or inline image previews.
-pub fn decode_base64_bytes(input: &str) -> Option<Vec<u8>> {
-    let mut buf = Vec::with_capacity(input.len() * 3 / 4);
-    let mut acc: u32 = 0;
-    let mut bits: u8 = 0;
-
-    for b in input.bytes() {
-        if b == b'=' || b.is_ascii_whitespace() {
-            continue;
-        }
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            _ => return None,
-        };
-        acc = (acc << 6) | u32::from(val);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            buf.push(((acc >> bits) & 0xFF) as u8);
-        }
-    }
-
-    Some(buf)
-}
-
 /// Maps search query matches in `text` to amber highlight spans for list titles, snippets, and previews.
 pub fn build_query_highlights(
     text: &str,
@@ -1181,165 +1015,25 @@ pub(crate) fn tokens_to_highlights(
         .collect()
 }
 
-/// Lightweight deterministic lexical tokenizer emitting strictly ordered UTF-8 byte ranges.
-pub(crate) fn tokenize_syntax(text: &str, is_json: bool) -> Vec<(Range<usize>, SyntaxTokenKind)> {
-    let mut out = Vec::new();
-    let bytes = text.as_bytes();
-    let len = bytes.len();
-    let mut i = 0;
-
-    while i < len {
-        let b = bytes[i];
-
-        if !is_json && ((b == b'/' && i + 1 < len && bytes[i + 1] == b'/') || b == b'#') {
-            let start = i;
-            while i < len && bytes[i] != b'\n' {
-                i += 1;
-            }
-            out.push((start..i, SyntaxTokenKind::Muted));
-            continue;
-        }
-
-        if b == b'"' || (!is_json && b == b'\'') {
-            let quote = b;
-            let start = i;
-            i += 1;
-            while i < len {
-                if bytes[i] == b'\\' && i + 1 < len {
-                    i += 2;
-                    continue;
-                }
-                if bytes[i] == quote {
-                    i += 1;
-                    break;
-                }
-                if bytes[i] == b'\n' {
-                    break;
-                }
-                i += 1;
-            }
-            let mut look = i;
-            while look < len && bytes[look] == b' ' {
-                look += 1;
-            }
-            let is_json_key = is_json && look < len && bytes[look] == b':';
-            let kind = if is_json_key {
-                SyntaxTokenKind::Purple
-            } else {
-                SyntaxTokenKind::Green
-            };
-            out.push((start..i, kind));
-            continue;
-        }
-
-        if b.is_ascii_digit()
-            && (i == 0 || (!bytes[i - 1].is_ascii_alphanumeric() && bytes[i - 1] != b'_'))
-        {
-            let start = i;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'.') {
-                i += 1;
-            }
-            out.push((start..i, SyntaxTokenKind::Amber));
-            continue;
-        }
-
-        if b.is_ascii_alphabetic() || b == b'_' {
-            let start = i;
-            while i < len && (bytes[i].is_ascii_alphanumeric() || bytes[i] == b'_') {
-                i += 1;
-            }
-            let word = &text[start..i];
-            let is_kw = matches!(
-                word,
-                "fn" | "let"
-                    | "mut"
-                    | "pub"
-                    | "struct"
-                    | "enum"
-                    | "impl"
-                    | "return"
-                    | "async"
-                    | "await"
-                    | "const"
-                    | "function"
-                    | "import"
-                    | "export"
-                    | "def"
-                    | "class"
-                    | "SELECT"
-                    | "FROM"
-                    | "WHERE"
-                    | "INSERT"
-                    | "UPDATE"
-                    | "true"
-                    | "false"
-                    | "null"
-                    | "None"
-                    | "Some"
-                    | "Ok"
-                    | "Err"
-            );
-            if is_kw {
-                out.push((start..i, SyntaxTokenKind::Purple));
-            }
-            continue;
-        }
-
-        i += text[i..].chars().next().map_or(1, char::len_utf8);
-    }
-
-    out
-}
-
-#[cfg(test)]
-fn syntax_highlight_ranges(
-    text: &str,
-    is_json: bool,
-    palette: &ThemePalette,
-) -> Vec<(Range<usize>, HighlightStyle)> {
-    tokens_to_highlights(&tokenize_syntax(text, is_json), palette)
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clipboardx_core::parsers::tokenize_syntax;
     use clipboardx_model::ThemeId;
 
     #[test]
-    fn formats_unix_epoch_and_modern_timestamp() {
-        assert_eq!(format_unix_timestamp("0").iso_utc, "1970-01-01T00:00:00Z");
-        assert_eq!(
-            format_unix_timestamp("1700000000").iso_utc,
-            "2023-11-14T22:13:20Z"
-        );
-        assert_eq!(
-            format_unix_timestamp_with_offset("1700000000", 8 * 3600).iso_local,
-            "2023-11-15 06:13:20 +08:00"
-        );
-        assert_eq!(
-            format_unix_timestamp_with_offset("1700000000000", -5 * 3600).iso_local,
-            "2023-11-14 17:13:20 -05:00"
-        );
+    fn line_number_gutter_scales_with_digit_count() {
         assert_eq!(line_number_gutter_width(42), 18.0);
         assert_eq!(line_number_gutter_width(350), 24.0);
         assert_eq!(line_number_gutter_width(1200), 31.0);
+        assert_eq!(line_number_gutter_width(12_000), 38.0);
     }
 
     #[test]
-    fn decodes_base64_url_safe_jwt_segments() {
-        let jwt = "eyJhbGciOiJIUzI1NiIsInR5cCI6IkpXVCJ9.eyJzdWIiOiIxMjM0NTY3ODkwIn0.sig";
-        let parts = decode_jwt(jwt);
-        assert_eq!(parts.alg, "HS256");
-        assert!(parts.header.contains("HS256"));
-        assert!(parts.payload.contains("1234567890"));
-        assert_eq!(parts.signature, "sig");
-    }
-
-    #[test]
-    fn lexical_highlighter_respects_utf8_boundaries_and_non_overlapping_ranges() {
+    fn tokens_to_highlights_maps_core_tokens_with_valid_utf8_boundaries() {
         let palette = ThemePalette::from_theme_id(ThemeId::ZedOneDark);
         let sample = "{\n  \"title\": \"剪贴板\",\n  \"count\": 42,\n  \"ok\": true\n}";
-        let ranges = syntax_highlight_ranges(sample, true, &palette);
+        let ranges = tokens_to_highlights(&tokenize_syntax(sample, true), &palette);
         assert!(!ranges.is_empty());
         let mut prev_end = 0;
         for (range, _) in ranges {

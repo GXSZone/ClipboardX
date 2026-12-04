@@ -176,8 +176,12 @@ fn should_preinit_logging_for_cli(args: &[String]) -> bool {
         .any(|arg| arg != "--minimized" && arg != "--silent" && arg != "--toggle")
 }
 
-fn wakeup_signal_payload(toggle_requested: bool) -> &'static [u8] {
-    if toggle_requested { b"toggle" } else { b"wake" }
+fn wakeup_signal_kind(toggle_requested: bool) -> clipboardx_platform::SingleInstanceWakeup {
+    if toggle_requested {
+        clipboardx_platform::SingleInstanceWakeup::Toggle
+    } else {
+        clipboardx_platform::SingleInstanceWakeup::Wake
+    }
 }
 
 fn main() -> ExitCode {
@@ -204,10 +208,9 @@ fn main() -> ExitCode {
 
     let Some(_instance_guard) = clipboardx_platform::try_acquire_single_instance() else {
         if let Ok(paths) = AppPaths::resolve_default() {
-            let _ = std::fs::create_dir_all(&paths.data_dir);
-            let _ = std::fs::write(
-                paths.data_dir.join("wakeup.signal"),
-                wakeup_signal_payload(toggle_requested),
+            let _ = clipboardx_platform::send_single_instance_wakeup(
+                &paths.data_dir,
+                wakeup_signal_kind(toggle_requested),
             );
         }
         return ExitCode::SUCCESS;
@@ -348,9 +351,15 @@ mod tests {
     }
 
     #[test]
-    fn cli_wakeup_payload_and_helper_logging_heuristics_work() {
-        assert_eq!(super::wakeup_signal_payload(false), b"wake");
-        assert_eq!(super::wakeup_signal_payload(true), b"toggle");
+    fn cli_wakeup_signal_and_helper_logging_heuristics_work() {
+        assert_eq!(
+            super::wakeup_signal_kind(false),
+            clipboardx_platform::SingleInstanceWakeup::Wake
+        );
+        assert_eq!(
+            super::wakeup_signal_kind(true),
+            clipboardx_platform::SingleInstanceWakeup::Toggle
+        );
 
         assert!(!super::should_preinit_logging_for_cli(&[
             "ClipboardX".to_owned(),

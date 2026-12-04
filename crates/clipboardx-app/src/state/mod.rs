@@ -1,5 +1,9 @@
+mod config_persister;
+mod image_cache;
+mod workers;
+
 use std::cell::RefCell;
-use std::collections::{HashMap, HashSet, VecDeque};
+use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 use std::rc::Rc;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
@@ -10,13 +14,12 @@ use std::time::Duration;
 
 use clipboardx_core::{
     AppPaths, CbxArchive, CbxExportStats, CbxImportStats, ClipboardCoalescer, ClipboardService,
-    CoalesceDecision, ConfigStore, VaultService, is_high_confidence_secret_text,
-    matches_any_ignore_regex,
+    CoalesceDecision, ConfigStore, VaultService,
 };
 use clipboardx_model::{
-    AppConfig, ClipItemId, ClipKind, ClipSummary, ClipboardPayload, ClipboardXError,
-    ForegroundWindowToken, HotkeyEventKind, PasteActionMode, PlatformBridge, PlatformCapabilities,
-    PlatformError, SecretStore, SelfUpdateStrategy, UpdateClient, UpdateReleaseInfo, VaultEntry,
+    AppConfig, ClipItemId, ClipKind, ClipboardPayload, ClipboardXError, ForegroundWindowToken,
+    HotkeyEventKind, PasteActionMode, PlatformBridge, PlatformCapabilities, SecretStore,
+    SelfUpdateStrategy, UpdateReleaseInfo, VaultEntry,
 };
 use clipboardx_ocr::{
     InstalledOcrPlugin, OcrPluginManager, native_provider, resolve_active_provider,
@@ -26,16 +29,28 @@ use clipboardx_platform::hotkey::TriggerOutcome;
 use clipboardx_platform::{
     AutofillAction, CaptureGate, DesktopPlatformBridge, HotkeyService, HotkeyTriggerStateMachine,
     SelfWriteSuppressor, TrayAction, TrayService, cleanup_stale_temp_drag_pngs,
-    execute_account_autofill, load_image_file_as_png_bytes, query_active_window_info,
-    single_image_file_path_from_payload, start_clipboard_watcher, sync_launch_at_startup,
+    execute_account_autofill, query_active_window_info, start_clipboard_watcher,
+    sync_launch_at_startup,
 };
 use clipboardx_storage::{BlobStore, HistoryStore, OsSecretStore, VaultStore, crypto::CryptoKeys};
-use clipboardx_updater::{
-    GitHubUpdateClient, StagedUpdate, UpdateApplyOutcome, current_platform_key,
-    detect_self_update_strategy, download_and_verify_release,
-};
-use gpui_kit::{Image, ImageFormat};
+use clipboardx_updater::{StagedUpdate, UpdateApplyOutcome, detect_self_update_strategy};
+use gpui_kit::Image;
 use rust_i18n::t;
+
+use self::config_persister::{
+    ConfigPersister, push_toast_to_slot, should_skip_captured_payload,
+    toast_message_for_platform_error,
+};
+pub use self::image_cache::release_gpu_image;
+use self::image_cache::{
+    BoundedImageLruCache, MAX_FULL_IMAGE_BYTES, MAX_FULL_IMAGE_CACHE, MAX_SHARED_IMAGE_BYTES,
+    MAX_SHARED_IMAGE_CACHE,
+};
+use self::workers::{
+    spawn_background_maintenance, spawn_background_ocr_worker, spawn_manual_update_check,
+    spawn_periodic_update_check, spawn_rapidocr_download, spawn_restore_and_paste,
+    spawn_update_download,
+};
 
 /// Events sent from background listeners or settings window to the GPUI UI loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -122,273 +137,14 @@ impl StorageBreakdown {
     }
 }
 
-const MAX_SHARED_IMAGE_CACHE: usize = 24;
-/// Upper bound on decoded RGBA texture + encoded byte budget retained by the shared thumbnail LRU (`16 MiB`).
-pub const MAX_SHARED_IMAGE_BYTES: usize = 16 * 1024 * 1024;
-/// Strict entry cap for the dedicated full-resolution main preview image cache.
-pub const MAX_FULL_IMAGE_CACHE: usize = 3;
-/// Upper bound on decoded RGBA texture + encoded byte budget for full-resolution preview images (`24 MiB`).
-pub const MAX_FULL_IMAGE_BYTES: usize = 24 * 1024 * 1024;
-
-/// Reads width & height directly from a PNG IHDR chunk header with zero external dependencies.
-fn png_dimensions(bytes: &[u8]) -> Option<(u32, u32)> {
-    const PNG_SIG: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
-    if bytes.len() < 24 || &bytes[0..8] != PNG_SIG || &bytes[12..16] != b"IHDR" {
-        return None;
-    }
-    let w = u32::from_be_bytes([bytes[16], bytes[17], bytes[18], bytes[19]]);
-    let h = u32::from_be_bytes([bytes[20], bytes[21], bytes[22], bytes[23]]);
-    (w > 0 && h > 0).then_some((w, h))
-}
-
-/// Estimates total RAM + decoded RGBA GPU texture footprint in bytes for an image cache entry.
-pub fn estimate_image_memory_bytes(bytes: &[u8], fallback_w: u32, fallback_h: u32) -> usize {
-    let (w, h) = png_dimensions(bytes).unwrap_or((fallback_w, fallback_h));
-    let decoded_rgba = (w as usize).saturating_mul(h as usize).saturating_mul(4);
-    decoded_rgba.saturating_add(bytes.len()).max(bytes.len())
-}
-
 type UiWakeupCallback = Arc<dyn Fn() + Send + Sync>;
-type UiWakeupSlot = Arc<Mutex<Option<UiWakeupCallback>>>;
-type PendingToastSlot = Arc<Mutex<Option<String>>>;
+pub(super) type UiWakeupSlot = Arc<Mutex<Option<UiWakeupCallback>>>;
+pub(super) type PendingToastSlot = Arc<Mutex<Option<String>>>;
 
-const NATIVE_OCR_WORKER_TIMEOUT: Duration = Duration::from_secs(30);
-const CONFIG_FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
-
-enum ConfigPersistMsg {
-    Save { sync_startup: Option<bool> },
-    Flush(mpsc::SyncSender<()>),
-}
-
-/// Single-threaded serial `config.toml` writer that always snapshots the latest in-memory
-/// [`AppConfig`] before persisting, eliminating out-of-order stale overwrites across concurrent
-/// settings/window updates and supporting deterministic shutdown flushing.
-#[derive(Clone)]
-pub(crate) struct ConfigPersister {
-    tx: Sender<ConfigPersistMsg>,
-}
-
-impl ConfigPersister {
-    pub(crate) fn spawn(
-        config_store: ConfigStore,
-        config: Arc<Mutex<AppConfig>>,
-        startup_sync: Arc<dyn Fn(bool) + Send + Sync>,
-    ) -> Self {
-        let (tx, rx) = mpsc::channel::<ConfigPersistMsg>();
-        let _ = thread::Builder::new()
-            .name("clipboardx-config-writer".to_owned())
-            .spawn(move || {
-                while let Ok(first) = rx.recv() {
-                    let mut should_save = false;
-                    let mut pending_startup: Option<bool> = None;
-                    let mut flush_acks = Vec::new();
-
-                    let mut consume = |msg: ConfigPersistMsg| match msg {
-                        ConfigPersistMsg::Save { sync_startup } => {
-                            should_save = true;
-                            if sync_startup.is_some() {
-                                pending_startup = sync_startup;
-                            }
-                        }
-                        ConfigPersistMsg::Flush(ack) => {
-                            flush_acks.push(ack);
-                        }
-                    };
-                    consume(first);
-                    while let Ok(extra) = rx.try_recv() {
-                        consume(extra);
-                    }
-
-                    if should_save {
-                        let latest = config
-                            .lock()
-                            .map(|c| c.clone())
-                            .unwrap_or_else(|_| AppConfig::default());
-                        if let Err(err) = config_store.save(&latest) {
-                            tracing::warn!(error = %err, "serial config.toml persistence failed");
-                        }
-                    }
-                    if let Some(enabled) = pending_startup {
-                        startup_sync(enabled);
-                    }
-                    for ack in flush_acks {
-                        let _ = ack.send(());
-                    }
-                }
-            });
-        Self { tx }
-    }
-
-    pub(crate) fn schedule_save(&self, sync_startup: Option<bool>) {
-        let _ = self.tx.send(ConfigPersistMsg::Save { sync_startup });
-    }
-
-    pub(crate) fn flush(&self) {
-        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        if self.tx.send(ConfigPersistMsg::Flush(ack_tx)).is_ok() {
-            let _ = ack_rx.recv_timeout(CONFIG_FLUSH_TIMEOUT);
-        }
-    }
-}
-
-/// Evaluates whether a newly captured clipboard payload must be dropped before database
-/// ingestion according to high-confidence secret filtering and user-defined ignore regex rules.
-pub fn should_skip_captured_payload(payload: &ClipboardPayload, cfg: &AppConfig) -> bool {
-    let text = match payload {
-        ClipboardPayload::Text { plain } | ClipboardPayload::RichText { plain, .. } => {
-            plain.as_str()
-        }
-        ClipboardPayload::Image { .. } | ClipboardPayload::Files { .. } => return false,
-    };
-    if text.is_empty() {
-        return false;
-    }
-    if cfg.filter_sensitive_secrets && is_high_confidence_secret_text(text) {
-        return true;
-    }
-    if !cfg.ignore_regex_rules.is_empty() && matches_any_ignore_regex(text, &cfg.ignore_regex_rules)
-    {
-        return true;
-    }
-    false
-}
-
-/// Maps actionable cross-platform paste / autofill restriction errors to localized Toast copy.
-pub fn toast_message_for_platform_error(err: &PlatformError) -> Option<String> {
-    match err {
-        PlatformError::ElevatedTargetBlocked => {
-            Some(t!("toast.paste_elevated_blocked").to_string())
-        }
-        PlatformError::SecureInputBlocked => {
-            Some(t!("toast.paste_secure_input_blocked").to_string())
-        }
-        PlatformError::AccessibilityPermissionDenied => {
-            Some(t!("toast.paste_accessibility_denied").to_string())
-        }
-        _ => None,
-    }
-}
-
-fn push_toast_to_slot(
-    slot: &PendingToastSlot,
-    ui_tx: &Sender<UiEvent>,
-    ui_wakeup: &UiWakeupSlot,
-    message: String,
-) {
-    if let Ok(mut guard) = slot.lock() {
-        *guard = Some(message);
-    }
-    let _ = ui_tx.send(UiEvent::ToastUpdated);
-    trigger_ui_wakeup(ui_wakeup);
-}
-
-/// Releases a GPUI `Arc<Image>` from both the active GPU sprite atlas (`window.drop_image` /
-/// `cx.drop_image`) and GPUI's `ImageDecoder` asset cache (`image.remove_asset`).
-pub fn release_gpu_image(
-    image: Arc<Image>,
-    window: Option<&mut gpui_kit::Window>,
-    cx: &mut gpui_kit::App,
-) {
-    if let Some(win) = window
-        && let Some(render_img) = Arc::clone(&image).get_render_image(win, cx)
-    {
-        let _ = win.drop_image(Arc::clone(&render_img));
-        cx.drop_image(render_img, Some(win));
-    }
-    image.remove_asset(cx);
-}
-
-/// Cached GPUI image handle plus original pixel dimensions and estimated decoded byte footprint
-/// shared across list thumbnails, right preview pane, and hover preview popups.
-#[derive(Clone)]
-pub struct CachedImageThumb {
-    pub image: Arc<Image>,
-    pub orig_w: u32,
-    pub orig_h: u32,
-    pub estimated_bytes: usize,
-}
-
-/// Dual-bounded (entry count + decoded byte budget) LRU cache returning evicted `Arc<Image>`
-/// handles so the UI thread can explicitly release their GPU textures via `window.drop_image`.
-pub struct BoundedImageLruCache {
-    entries: HashMap<ClipItemId, CachedImageThumb>,
-    order: VecDeque<ClipItemId>,
-    total_bytes: usize,
-    max_entries: usize,
-    max_bytes: usize,
-}
-
-impl BoundedImageLruCache {
-    pub fn new(max_entries: usize, max_bytes: usize) -> Self {
-        Self {
-            entries: HashMap::new(),
-            order: VecDeque::new(),
-            total_bytes: 0,
-            max_entries: max_entries.max(1),
-            max_bytes: max_bytes.max(1),
-        }
-    }
-
-    pub fn get(&mut self, id: ClipItemId) -> Option<CachedImageThumb> {
-        let hit = self.entries.get(&id).cloned()?;
-        if self.order.back().copied() != Some(id) {
-            self.order.retain(|&x| x != id);
-            self.order.push_back(id);
-        }
-        Some(hit)
-    }
-
-    /// Inserts `entry` and evicts least-recently-used entries until both count and byte budget
-    /// constraints are satisfied (always retaining the newly inserted entry), returning every
-    /// evicted `Arc<Image>` for explicit GPU atlas release.
-    pub fn insert(&mut self, id: ClipItemId, entry: CachedImageThumb) -> Vec<Arc<Image>> {
-        let mut evicted = Vec::new();
-        if let Some(prev) = self.entries.remove(&id) {
-            self.total_bytes = self.total_bytes.saturating_sub(prev.estimated_bytes);
-            self.order.retain(|&x| x != id);
-            if !Arc::ptr_eq(&prev.image, &entry.image) {
-                evicted.push(prev.image);
-            }
-        }
-
-        let incoming_bytes = entry.estimated_bytes;
-        while !self.entries.is_empty()
-            && (self.entries.len() >= self.max_entries
-                || self.total_bytes.saturating_add(incoming_bytes) > self.max_bytes)
-        {
-            if let Some(old_id) = self.order.pop_front() {
-                if let Some(old_entry) = self.entries.remove(&old_id) {
-                    self.total_bytes = self.total_bytes.saturating_sub(old_entry.estimated_bytes);
-                    evicted.push(old_entry.image);
-                }
-            } else {
-                break;
-            }
-        }
-
-        self.total_bytes = self.total_bytes.saturating_add(incoming_bytes);
-        self.entries.insert(id, entry);
-        self.order.push_back(id);
-        evicted
-    }
-
-    pub fn drain(&mut self) -> Vec<Arc<Image>> {
-        self.order.clear();
-        self.order.shrink_to_fit();
-        self.total_bytes = 0;
-        let drained = self.entries.drain().map(|(_, entry)| entry.image).collect();
-        self.entries.shrink_to_fit();
-        drained
-    }
-
-    #[cfg(test)]
-    pub fn len(&self) -> usize {
-        self.entries.len()
-    }
-
-    #[cfg(test)]
-    pub fn total_bytes(&self) -> usize {
-        self.total_bytes
+pub(super) fn trigger_ui_wakeup(slot: &UiWakeupSlot) {
+    let cb = slot.lock().ok().and_then(|g| g.clone());
+    if let Some(cb) = cb {
+        cb();
     }
 }
 
@@ -448,9 +204,9 @@ pub struct AppRuntime {
     pub tray: Mutex<Option<TrayService>>,
     pub last_foreground: Mutex<Option<ForegroundWindowToken>>,
     pub last_foreground_app: Mutex<Option<String>>,
-    image_cache: RefCell<BoundedImageLruCache>,
-    full_image_cache: RefCell<BoundedImageLruCache>,
-    evicted_gpu_images: RefCell<Vec<Arc<Image>>>,
+    pub(super) image_cache: RefCell<BoundedImageLruCache>,
+    pub(super) full_image_cache: RefCell<BoundedImageLruCache>,
+    pub(super) evicted_gpu_images: RefCell<Vec<Arc<Image>>>,
     _watcher: Mutex<Option<ClipboardWatcherHandle>>,
     ui_rx: Mutex<Receiver<UiEvent>>,
     ui_tx: Sender<UiEvent>,
@@ -518,7 +274,7 @@ impl AppRuntime {
         spawn_background_ocr_worker(
             service.clone(),
             Arc::clone(&shared_config),
-            plugins_dir.clone(),
+            plugins_dir,
             Arc::clone(&ocr_in_flight),
             ocr_rx,
             ui_tx.clone(),
@@ -606,7 +362,7 @@ impl AppRuntime {
         spawn_background_maintenance(
             service.clone(),
             Arc::clone(&shared_config),
-            paths.data_dir.join("wakeup.signal"),
+            paths.data_dir.clone(),
             ui_tx.clone(),
             Arc::clone(&ui_wakeup),
         );
@@ -774,180 +530,10 @@ impl AppRuntime {
         trigger_ui_wakeup(&self.ui_wakeup);
     }
 
-    /// Returns an already warmed image thumbnail from the shared UI-thread LRU cache.
-    pub fn cached_image_thumb(&self, id: ClipItemId) -> Option<CachedImageThumb> {
-        self.image_cache.borrow_mut().get(id)
-    }
-
-    /// Returns an already loaded full-resolution preview image from the dedicated preview LRU.
-    pub fn cached_image_full(&self, id: ClipItemId) -> Option<CachedImageThumb> {
-        self.full_image_cache.borrow_mut().get(id)
-    }
-
-    fn insert_image_cache(&self, id: ClipItemId, entry: CachedImageThumb) {
-        let evicted = self.image_cache.borrow_mut().insert(id, entry);
-        if !evicted.is_empty() {
-            self.evicted_gpu_images.borrow_mut().extend(evicted);
-        }
-    }
-
-    fn insert_full_image_cache(&self, id: ClipItemId, entry: CachedImageThumb) {
-        let evicted = self.full_image_cache.borrow_mut().insert(id, entry);
-        if !evicted.is_empty() {
-            self.evicted_gpu_images.borrow_mut().extend(evicted);
-        }
-    }
-
-    /// Takes any `Arc<Image>` handles evicted by the byte-bounded LRU so the UI thread can drop
-    /// their GPU textures explicitly via `window.drop_image`.
-    pub fn take_evicted_gpu_images(&self) -> Vec<Arc<Image>> {
-        let mut pending = self.evicted_gpu_images.borrow_mut();
-        std::mem::take(&mut *pending)
-    }
-
-    /// Releases every LRU-evicted image from GPUI's GPU sprite atlas and asset cache.
-    pub fn flush_evicted_gpu_images(
-        &self,
-        mut window: Option<&mut gpui_kit::Window>,
-        cx: &mut gpui_kit::App,
-    ) {
-        for image in self.take_evicted_gpu_images() {
-            release_gpu_image(image, window.as_deref_mut(), cx);
-        }
-    }
-
-    /// Evicts all cached full-resolution preview handles (e.g. when hiding the panel or entering
-    /// standby) so large decoded bitmaps never stay resident in RAM/VRAM.
-    pub fn drain_full_image_cache(&self) -> Vec<Arc<Image>> {
-        self.full_image_cache.borrow_mut().drain()
-    }
-
-    /// Evicts all cached thumbnail & full-preview handles (plus any pending evicted handles)
-    /// during idle standby and shrinks backing storage.
-    pub fn drain_image_cache(&self) -> Vec<Arc<Image>> {
-        let mut drained = self.image_cache.borrow_mut().drain();
-        drained.extend(self.full_image_cache.borrow_mut().drain());
-        let mut pending = self.evicted_gpu_images.borrow_mut();
-        drained.append(&mut pending);
-        pending.shrink_to_fit();
-        drained
-    }
-
     /// Asks both encrypted SQLite stores to release non-essential page cache memory.
     pub fn reclaim_storage_memory(&self) {
         self.service.store().shrink_memory();
         self.vault.shrink_memory();
-    }
-
-    /// Loads and caches an image clip's thumbnail/blob handle from a summary row so list icons,
-    /// right preview pane, and hover popups reuse the exact same decoded GPUI `Arc<Image>`.
-    pub fn warm_image_thumb_from_summary(&self, summary: &ClipSummary) -> Option<CachedImageThumb> {
-        if summary.kind != ClipKind::Image {
-            return None;
-        }
-        if let Some(hit) = self.cached_image_thumb(summary.id) {
-            return Some(hit);
-        }
-        let meta: serde_json::Value = serde_json::from_str(&summary.meta_json).unwrap_or_default();
-        let orig_w = meta["width"].as_u64().unwrap_or(0) as u32;
-        let orig_h = meta["height"].as_u64().unwrap_or(0) as u32;
-
-        let blobs = self.service.store().blobs();
-        let bytes = summary
-            .thumb_ref
-            .as_deref()
-            .and_then(|r| blobs.get_image_png_bytes(r).ok())
-            .or_else(|| {
-                self.service
-                    .get_item(summary.id)
-                    .ok()
-                    .and_then(|it| it.blob_ref)
-                    .and_then(|r| blobs.get_image_png_bytes(&r).ok())
-            })?;
-        let estimated_bytes = estimate_image_memory_bytes(&bytes, orig_w, orig_h);
-        let entry = CachedImageThumb {
-            image: Arc::new(Image::from_bytes(ImageFormat::Png, bytes)),
-            orig_w,
-            orig_h,
-            estimated_bytes,
-        };
-        self.insert_image_cache(summary.id, entry.clone());
-        Some(entry)
-    }
-
-    /// Resolves a cached or freshly decrypted `CachedImageThumb` by `ClipItemId`.
-    pub fn get_or_load_image_thumb(&self, id: ClipItemId) -> Option<CachedImageThumb> {
-        if let Some(hit) = self.cached_image_thumb(id) {
-            return Some(hit);
-        }
-        let item = self.service.get_item(id).ok()?;
-        if item.summary.kind != ClipKind::Image {
-            return None;
-        }
-        let meta: serde_json::Value =
-            serde_json::from_str(&item.summary.meta_json).unwrap_or_default();
-        let orig_w = meta["width"].as_u64().unwrap_or(0) as u32;
-        let orig_h = meta["height"].as_u64().unwrap_or(0) as u32;
-
-        let blobs = self.service.store().blobs();
-        let bytes = item
-            .summary
-            .thumb_ref
-            .as_deref()
-            .and_then(|r| blobs.get_image_png_bytes(r).ok())
-            .or_else(|| {
-                item.blob_ref
-                    .as_deref()
-                    .and_then(|r| blobs.get_image_png_bytes(r).ok())
-            })?;
-        let estimated_bytes = estimate_image_memory_bytes(&bytes, orig_w, orig_h);
-        let entry = CachedImageThumb {
-            image: Arc::new(Image::from_bytes(ImageFormat::Png, bytes)),
-            orig_w,
-            orig_h,
-            estimated_bytes,
-        };
-        self.insert_image_cache(id, entry.clone());
-        Some(entry)
-    }
-
-    /// Resolves a cached or freshly decrypted full-resolution `CachedImageThumb` for the main
-    /// preview canvas and desktop stickers, preferring the original encrypted `blob_ref` payload
-    /// and falling back to `thumb_ref` only when the full blob is unavailable.
-    pub fn get_or_load_image_full(&self, id: ClipItemId) -> Option<CachedImageThumb> {
-        if let Some(hit) = self.cached_image_full(id) {
-            return Some(hit);
-        }
-        let item = self.service.get_item(id).ok()?;
-        if item.summary.kind != ClipKind::Image {
-            return None;
-        }
-        let meta: serde_json::Value =
-            serde_json::from_str(&item.summary.meta_json).unwrap_or_default();
-        let mut orig_w = meta["width"].as_u64().unwrap_or(0) as u32;
-        let mut orig_h = meta["height"].as_u64().unwrap_or(0) as u32;
-
-        let blobs = self.service.store().blobs();
-        let bytes = resolve_full_image_bytes(
-            item.blob_ref.as_deref(),
-            item.summary.thumb_ref.as_deref(),
-            |hash| blobs.get_image_png_bytes(hash).ok(),
-        )?;
-        if (orig_w == 0 || orig_h == 0)
-            && let Some((pw, ph)) = png_dimensions(&bytes)
-        {
-            orig_w = pw;
-            orig_h = ph;
-        }
-        let estimated_bytes = estimate_image_memory_bytes(&bytes, orig_w, orig_h);
-        let entry = CachedImageThumb {
-            image: Arc::new(Image::from_bytes(ImageFormat::Png, bytes)),
-            orig_w,
-            orig_h,
-            estimated_bytes,
-        };
-        self.insert_full_image_cache(id, entry.clone());
-        Some(entry)
     }
 
     pub fn drain_ui_events(&self) -> Vec<UiEvent> {
@@ -1262,7 +848,7 @@ impl AppRuntime {
     /// Writes an ad-hoc plain-text string (such as extracted image OCR text on `Shift+Enter`)
     /// to the OS clipboard and triggers focus restoration + paste when `AutoPaste` is enabled.
     pub fn execute_raw_text_paste(&self, plain: String) {
-        let payload = clipboardx_model::ClipboardPayload::Text { plain };
+        let payload = ClipboardPayload::Text { plain };
         if let Err(err) = self.platform.write_clipboard(&payload) {
             tracing::warn!(error = %err, "write raw text payload failed");
             return;
@@ -1582,9 +1168,7 @@ impl AppRuntime {
 
     /// Returns whether one-click RapidOCR download is supported on this platform/environment.
     pub fn supports_automatic_rapidocr_download(&self) -> bool {
-        self.capabilities().os_kind().is_windows()
-            || std::env::var("CLIPBOARDX_RAPIDOCR_MANIFEST_URL")
-                .is_ok_and(|url| !url.trim().is_empty())
+        clipboardx_ocr::supports_automatic_rapidocr_download()
     }
 
     /// Short label for the native platform OCR engine (`WinRT` / `Vision` / `Native`).
@@ -1672,45 +1256,14 @@ impl AppRuntime {
         }
         self.notify_ui(UiEvent::UpdateStateChanged);
 
-        let manager = self.ocr_plugins.clone();
-        let status_arc = Arc::clone(&self.ocr_download_status);
-        let config_arc = Arc::clone(&self.config);
-        let config_persister = self.config_persister.clone();
-        let ui_tx = self.ui_tx.clone();
-        let ui_wakeup = Arc::clone(&self.ui_wakeup);
-
-        thread::Builder::new()
-            .name("clipboardx-rapidocr-download".to_owned())
-            .spawn(move || {
-                let result = download_rapidocr_manifest_and_install(
-                    &manager,
-                    &status_arc,
-                    &ui_tx,
-                    &ui_wakeup,
-                );
-                match result {
-                    Ok(installed) => {
-                        let plugin_id = installed.manifest.id;
-                        if let Ok(mut cfg) = config_arc.lock() {
-                            cfg.active_ocr_plugin = Some(plugin_id);
-                        }
-                        config_persister.schedule_save(None);
-                        if let Ok(mut s) = status_arc.lock() {
-                            *s = OcrDownloadStatus::Idle;
-                        }
-                        let _ = ui_tx.send(UiEvent::ConfigUpdated);
-                        trigger_ui_wakeup(&ui_wakeup);
-                    }
-                    Err(err) => {
-                        if let Ok(mut s) = status_arc.lock() {
-                            *s = OcrDownloadStatus::Error(err);
-                        }
-                        let _ = ui_tx.send(UiEvent::UpdateStateChanged);
-                        trigger_ui_wakeup(&ui_wakeup);
-                    }
-                }
-            })
-            .ok();
+        spawn_rapidocr_download(
+            self.ocr_plugins.clone(),
+            Arc::clone(&self.ocr_download_status),
+            Arc::clone(&self.config),
+            self.config_persister.clone(),
+            self.ui_tx.clone(),
+            Arc::clone(&self.ui_wakeup),
+        );
     }
 
     /// Probes the live desktop capability matrix for the active OS session.
@@ -1763,26 +1316,12 @@ impl AppRuntime {
         self.update_banner_dismissed.store(false, Ordering::Release);
         self.notify_ui(UiEvent::UpdateStateChanged);
 
-        let channel = self.snapshot_config().update_channel;
-        let status_arc = Arc::clone(&self.update_status);
-        let ui_tx = self.ui_tx.clone();
-        let ui_wakeup = Arc::clone(&self.ui_wakeup);
-        thread::Builder::new()
-            .name("clipboardx-update-check".to_owned())
-            .spawn(move || {
-                let client = GitHubUpdateClient::new(env!("CARGO_PKG_VERSION"));
-                let next = match client.check_latest(channel) {
-                    Ok(Some(info)) => UpdateStatus::Available(info),
-                    Ok(None) => UpdateStatus::UpToDate,
-                    Err(err) => UpdateStatus::Error(err.to_string()),
-                };
-                if let Ok(mut s) = status_arc.lock() {
-                    *s = next;
-                }
-                let _ = ui_tx.send(UiEvent::UpdateStateChanged);
-                trigger_ui_wakeup(&ui_wakeup);
-            })
-            .ok();
+        spawn_manual_update_check(
+            self.snapshot_config().update_channel,
+            Arc::clone(&self.update_status),
+            self.ui_tx.clone(),
+            Arc::clone(&self.ui_wakeup),
+        );
     }
 
     pub fn download_update_async(&self, info: UpdateReleaseInfo) {
@@ -1795,36 +1334,13 @@ impl AppRuntime {
         self.update_banner_dismissed.store(false, Ordering::Release);
         self.notify_ui(UiEvent::UpdateStateChanged);
 
-        let staging_dir = self.updates_dir.clone();
-        let status_arc = Arc::clone(&self.update_status);
-        let ui_tx = self.ui_tx.clone();
-        let ui_wakeup = Arc::clone(&self.ui_wakeup);
-        thread::Builder::new()
-            .name("clipboardx-update-download".to_owned())
-            .spawn(move || {
-                let client = GitHubUpdateClient::new(env!("CARGO_PKG_VERSION"));
-                let staged = std::env::current_exe()
-                    .map_err(|err| clipboardx_model::UpdaterError::Install(err.to_string()))
-                    .and_then(|current_exe| {
-                        download_and_verify_release(
-                            &info,
-                            &staging_dir,
-                            client.public_key_hex(),
-                            current_platform_key(),
-                            &current_exe,
-                        )
-                    });
-                let next = match staged {
-                    Ok(staged) => UpdateStatus::ReadyToRestart { info, staged },
-                    Err(err) => UpdateStatus::Error(err.to_string()),
-                };
-                if let Ok(mut s) = status_arc.lock() {
-                    *s = next;
-                }
-                let _ = ui_tx.send(UiEvent::UpdateStateChanged);
-                trigger_ui_wakeup(&ui_wakeup);
-            })
-            .ok();
+        spawn_update_download(
+            info,
+            self.updates_dir.clone(),
+            Arc::clone(&self.update_status),
+            self.ui_tx.clone(),
+            Arc::clone(&self.ui_wakeup),
+        );
     }
 
     pub fn apply_staged_update(&self) -> Result<UpdateApplyOutcome, ClipboardXError> {
@@ -1854,125 +1370,6 @@ impl AppRuntime {
             }
         }
     }
-}
-
-fn download_rapidocr_manifest_and_install(
-    manager: &OcrPluginManager,
-    status_arc: &Arc<Mutex<OcrDownloadStatus>>,
-    ui_tx: &Sender<UiEvent>,
-    ui_wakeup: &UiWakeupSlot,
-) -> Result<InstalledOcrPlugin, String> {
-    let mut last_emit = std::time::Instant::now()
-        .checked_sub(Duration::from_millis(200))
-        .unwrap_or_else(std::time::Instant::now);
-    let mut last_stage = "";
-
-    manager
-        .install_official_rapidocr_with_progress(|downloaded, total, stage| {
-            let now = std::time::Instant::now();
-            if stage != last_stage || now.duration_since(last_emit) >= Duration::from_millis(80) {
-                last_stage = stage;
-                last_emit = now;
-                if let Ok(mut s) = status_arc.lock() {
-                    *s = OcrDownloadStatus::Downloading {
-                        stage: stage.to_owned(),
-                        downloaded_bytes: downloaded,
-                        total_bytes: total,
-                    };
-                }
-                let _ = ui_tx.send(UiEvent::UpdateStateChanged);
-                trigger_ui_wakeup(ui_wakeup);
-            }
-        })
-        .map_err(|err| err.to_string())
-}
-
-const UPDATE_CHECK_STARTUP_DELAY: Duration = Duration::from_secs(15);
-const UPDATE_CHECK_RETRY_DELAY: Duration = Duration::from_secs(180);
-const UPDATE_CHECK_PERIODIC_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
-
-fn next_periodic_update_delay(is_first_attempt: bool, failed: bool) -> Duration {
-    if is_first_attempt && failed {
-        UPDATE_CHECK_RETRY_DELAY
-    } else {
-        UPDATE_CHECK_PERIODIC_INTERVAL
-    }
-}
-
-fn spawn_periodic_update_check(
-    config: Arc<Mutex<AppConfig>>,
-    status_arc: Arc<Mutex<UpdateStatus>>,
-    ui_tx: Sender<UiEvent>,
-    ui_wakeup: UiWakeupSlot,
-) {
-    thread::Builder::new()
-        .name("clipboardx-periodic-update".to_owned())
-        .spawn(move || {
-            let mut next_sleep = UPDATE_CHECK_STARTUP_DELAY;
-            let mut is_first_attempt = true;
-
-            loop {
-                thread::sleep(next_sleep);
-
-                let (enabled, channel, ignored_version) = config
-                    .lock()
-                    .map(|c| {
-                        (
-                            c.background_auto_update,
-                            c.update_channel,
-                            c.ignored_update_version.clone(),
-                        )
-                    })
-                    .unwrap_or((false, clipboardx_model::UpdateChannel::Stable, None));
-
-                let already_actionable = status_arc.lock().is_ok_and(|s| {
-                    matches!(
-                        *s,
-                        UpdateStatus::Checking
-                            | UpdateStatus::Available(_)
-                            | UpdateStatus::Downloading(_)
-                            | UpdateStatus::ReadyToRestart { .. }
-                    )
-                });
-
-                if !enabled || already_actionable {
-                    is_first_attempt = false;
-                    next_sleep = UPDATE_CHECK_PERIODIC_INTERVAL;
-                    continue;
-                }
-
-                let client = GitHubUpdateClient::new(env!("CARGO_PKG_VERSION"));
-                let failed = match client.check_latest(channel) {
-                    Ok(Some(info)) => {
-                        let clean_found = info.version.trim().trim_start_matches(['v', 'V']);
-                        let is_ignored = ignored_version.as_deref().is_some_and(|ign| {
-                            ign.trim()
-                                .trim_start_matches(['v', 'V'])
-                                .eq_ignore_ascii_case(clean_found)
-                        });
-                        if !is_ignored {
-                            if let Ok(mut s) = status_arc.lock() {
-                                *s = UpdateStatus::Available(info);
-                            }
-                            let _ = ui_tx.send(UiEvent::UpdateStateChanged);
-                            trigger_ui_wakeup(&ui_wakeup);
-                        }
-                        false
-                    }
-                    Ok(None) => false,
-                    Err(err) => {
-                        // Offline or rate-limited checks remain quiet in background.
-                        tracing::debug!(error = %err, "background update check skipped");
-                        true
-                    }
-                };
-
-                clipboardx_platform::trim_process_working_set();
-                next_sleep = next_periodic_update_delay(is_first_attempt, failed);
-                is_first_attempt = false;
-            }
-        })
-        .ok();
 }
 
 /// Fast, zero-dependency 64-bit FNV-1a payload fingerprint for `ClipboardCoalescer` debouncing.
@@ -2025,268 +1422,6 @@ fn payload_coalesce_fingerprint(payload: &ClipboardPayload) -> String {
     }
 }
 
-fn trigger_ui_wakeup(slot: &UiWakeupSlot) {
-    let cb = slot.lock().ok().and_then(|g| g.clone());
-    if let Some(cb) = cb {
-        cb();
-    }
-}
-
-fn spawn_background_maintenance(
-    service: ClipboardService,
-    config: Arc<Mutex<AppConfig>>,
-    wakeup_signal_path: PathBuf,
-    ui_tx: Sender<UiEvent>,
-    ui_wakeup: UiWakeupSlot,
-) {
-    let _ = std::fs::remove_file(&wakeup_signal_path);
-    thread::Builder::new()
-        .name("clipboardx-maintenance".to_owned())
-        .spawn(move || {
-            let mut ticks: u64 = 0;
-            loop {
-                thread::sleep(Duration::from_millis(280));
-                ticks = ticks.wrapping_add(1);
-                if wakeup_signal_path.exists() {
-                    let signal = std::fs::read_to_string(&wakeup_signal_path).unwrap_or_default();
-                    let _ = std::fs::remove_file(&wakeup_signal_path);
-                    let ev = if signal.trim().eq_ignore_ascii_case("toggle") {
-                        UiEvent::TogglePanelFromCli
-                    } else {
-                        UiEvent::ActivateExistingInstance
-                    };
-                    let _ = ui_tx.send(ev);
-                    trigger_ui_wakeup(&ui_wakeup);
-                }
-                // Periodically auto-burn expired OTP codes every ~5s when enabled (`ttl > 0`).
-                if ticks.is_multiple_of(18) {
-                    let otp_ttl = config
-                        .lock()
-                        .map(|c| c.auto_expire_otp_seconds)
-                        .unwrap_or(0);
-                    if otp_ttl > 0
-                        && let Ok(burned) = service.purge_expired_otp(otp_ttl)
-                        && burned > 0
-                    {
-                        let _ = ui_tx.send(UiEvent::HistoryUpdated);
-                        trigger_ui_wakeup(&ui_wakeup);
-                    }
-                }
-                // Run initial retention prune ~8s after startup, then every ~30 minutes.
-                if ticks == 30 || ticks.is_multiple_of(6400) {
-                    let policy = config
-                        .lock()
-                        .map(|c| c.retention.clone())
-                        .unwrap_or_default();
-                    if let Ok(pruned) = service.prune_retention(&policy)
-                        && pruned > 0
-                    {
-                        let _ = ui_tx.send(UiEvent::HistoryUpdated);
-                        trigger_ui_wakeup(&ui_wakeup);
-                    }
-                    clipboardx_platform::trim_process_working_set();
-                }
-            }
-        })
-        .ok();
-}
-
-fn spawn_background_ocr_worker(
-    service: ClipboardService,
-    config: Arc<Mutex<AppConfig>>,
-    plugins_dir: PathBuf,
-    ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
-    ocr_rx: Receiver<ClipItemId>,
-    ui_tx: Sender<UiEvent>,
-    ui_wakeup: UiWakeupSlot,
-) {
-    thread::Builder::new()
-        .name("clipboardx-ocr-worker".to_owned())
-        .spawn(move || {
-            while let Ok(item_id) = ocr_rx.recv() {
-                {
-                    let ocr_png_bytes = match service.load_payload_for_paste(item_id, false) {
-                        Ok(ClipboardPayload::Image { png_bytes, .. }) => Some(png_bytes),
-                        Ok(payload) => single_image_file_path_from_payload(&payload)
-                            .and_then(|path| load_image_file_as_png_bytes(&path)),
-                        Err(_) => None,
-                    };
-                    let recognized = if let Some(png_bytes) = ocr_png_bytes {
-                        let active_plugin =
-                            config.lock().ok().and_then(|c| c.active_ocr_plugin.clone());
-                        if active_plugin.is_none()
-                            && clipboardx_platform::capabilities().os_kind().is_windows()
-                        {
-                            run_isolated_native_ocr(&png_bytes)
-                        } else {
-                            let provider =
-                                resolve_active_provider(active_plugin.as_deref(), &plugins_dir);
-                            if provider.is_available() {
-                                provider
-                                    .recognize_png(&png_bytes, None)
-                                    .ok()
-                                    .map(|out| out.full_text)
-                            } else {
-                                tracing::info!(
-                                    item_id = item_id.0,
-                                    provider = provider.display_name(),
-                                    "OCR skipped because no available engine is configured"
-                                );
-                                None
-                            }
-                        }
-                    } else {
-                        None
-                    };
-
-                    if let Ok(mut set) = ocr_in_flight.lock() {
-                        set.remove(&item_id);
-                    }
-                    if let Some(full_text) = recognized
-                        && !full_text.trim().is_empty()
-                        && let Err(err) = service.update_ocr_text(item_id, &full_text)
-                    {
-                        tracing::warn!(error = %err, "failed to store OCR text");
-                    }
-                    let _ = ui_tx.send(UiEvent::HistoryUpdated);
-                    trigger_ui_wakeup(&ui_wakeup);
-                }
-                clipboardx_platform::trim_process_working_set();
-            }
-        })
-        .ok();
-}
-
-/// Feeds `input` to `child`'s stdin on a dedicated writer thread while concurrently draining
-/// stdout/stderr and polling `try_wait()` up to `timeout` (killing the child on timeout) so
-/// pipe buffers can never deadlock and hung workers can never wedge the OCR queue.
-fn run_child_with_stdin_and_timeout(
-    mut child: std::process::Child,
-    input: Vec<u8>,
-    timeout: Duration,
-) -> Result<std::process::Output, String> {
-    use std::io::{Read, Write};
-
-    let writer = child.stdin.take().map(|mut stdin| {
-        thread::spawn(move || {
-            let _ = stdin.write_all(&input);
-            let _ = stdin.flush();
-        })
-    });
-    let stdout_reader = child.stdout.take().map(|mut stdout| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stdout.read_to_end(&mut buf);
-            buf
-        })
-    });
-    let stderr_reader = child.stderr.take().map(|mut stderr| {
-        thread::spawn(move || {
-            let mut buf = Vec::new();
-            let _ = stderr.read_to_end(&mut buf);
-            buf
-        })
-    });
-
-    let started = std::time::Instant::now();
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(status)) => break status,
-            Ok(None) => {
-                if started.elapsed() >= timeout {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    if let Some(h) = writer {
-                        let _ = h.join();
-                    }
-                    if let Some(h) = stdout_reader {
-                        let _ = h.join();
-                    }
-                    if let Some(h) = stderr_reader {
-                        let _ = h.join();
-                    }
-                    return Err(format!(
-                        "isolated native OCR worker timed out after {}s",
-                        timeout.as_secs()
-                    ));
-                }
-                thread::sleep(Duration::from_millis(25));
-            }
-            Err(err) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                return Err(format!("wait for native OCR worker failed: {err}"));
-            }
-        }
-    };
-
-    if let Some(h) = writer {
-        let _ = h.join();
-    }
-    let stdout = stdout_reader
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    let stderr = stderr_reader
-        .and_then(|h| h.join().ok())
-        .unwrap_or_default();
-    Ok(std::process::Output {
-        status,
-        stdout,
-        stderr,
-    })
-}
-
-/// Executes native Windows WinRT OCR inside a short-lived `--native-ocr-worker` child
-/// process so Windows.Media.Ocr language models and COM heaps never remain resident in
-/// the main ClipboardX UI process. Falls back to in-process recognition if spawning fails.
-fn run_isolated_native_ocr(png_bytes: &[u8]) -> Option<String> {
-    use std::process::{Command, Stdio};
-
-    let fallback_in_process = |bytes: &[u8]| {
-        clipboardx_ocr::native_provider()
-            .recognize_png(bytes, None)
-            .ok()
-            .map(|out| out.full_text.trim().to_owned())
-            .filter(|t| !t.is_empty())
-    };
-
-    let Ok(exe) = std::env::current_exe() else {
-        return fallback_in_process(png_bytes);
-    };
-    let mut cmd = Command::new(exe);
-    cmd.arg("--native-ocr-worker")
-        .stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped());
-    crate::shell::policy::configure_background_child_command(&mut cmd);
-
-    let Ok(child) = cmd.spawn() else {
-        return fallback_in_process(png_bytes);
-    };
-    let output = match run_child_with_stdin_and_timeout(
-        child,
-        png_bytes.to_vec(),
-        NATIVE_OCR_WORKER_TIMEOUT,
-    ) {
-        Ok(output) => output,
-        Err(err) => {
-            tracing::warn!(error = %err, "isolated native OCR worker aborted");
-            return None;
-        }
-    };
-    if !output.status.success() {
-        let err_msg = String::from_utf8_lossy(&output.stderr).trim().to_owned();
-        tracing::warn!(
-            code = output.status.code(),
-            error = %err_msg,
-            "isolated native OCR worker exited with failure"
-        );
-        return None;
-    }
-    let text = String::from_utf8_lossy(&output.stdout).trim().to_owned();
-    if text.is_empty() { None } else { Some(text) }
-}
-
 fn ensure_runtime_dirs(paths: &AppPaths) -> Result<(), ClipboardXError> {
     for dir in [
         &paths.data_dir,
@@ -2315,50 +1450,6 @@ fn sync_trigger_visibility(sm: &mut HotkeyTriggerStateMachine, panel_actually_vi
     } else {
         sm.mark_hidden();
     }
-}
-
-/// Restores focus to the previous external foreground window and verifies target ownership
-/// before emitting the native paste shortcut; degrades safely to clipboard-only copy on refusal
-/// and surfaces actionable platform restriction notices via Toast.
-fn spawn_restore_and_paste(
-    platform: Arc<DesktopPlatformBridge>,
-    token: Option<ForegroundWindowToken>,
-    label: &'static str,
-    toast_slot: PendingToastSlot,
-    ui_tx: Sender<UiEvent>,
-    ui_wakeup: UiWakeupSlot,
-) {
-    let Some(target) = token else {
-        tracing::debug!(
-            action = label,
-            "skipping simulated paste: no prior foreground window"
-        );
-        return;
-    };
-    thread::spawn(move || {
-        if let Err(err) = platform.restore_and_paste(target) {
-            tracing::warn!(
-                action = label,
-                error = %err,
-                "auto-paste restore/verify failed; degrading to clipboard-only copy"
-            );
-            if let Some(msg) = toast_message_for_platform_error(&err) {
-                push_toast_to_slot(&toast_slot, &ui_tx, &ui_wakeup, msg);
-            }
-        }
-    });
-}
-
-/// Resolves full-resolution image bytes for the main preview canvas, prioritizing `blob_ref`
-/// and falling back to `thumb_ref` only when the full blob is absent or unreadable.
-fn resolve_full_image_bytes(
-    blob_ref: Option<&str>,
-    thumb_ref: Option<&str>,
-    mut load_blob: impl FnMut(&str) -> Option<Vec<u8>>,
-) -> Option<Vec<u8>> {
-    blob_ref
-        .and_then(&mut load_blob)
-        .or_else(|| thumb_ref.and_then(load_blob))
 }
 
 fn dir_size(dir: &Path) -> u64 {
@@ -2418,262 +1509,6 @@ mod tests {
             sm.on_hotkey_pressed(HotkeyTriggerMode::Toggle, Instant::now()),
             TriggerOutcome::Hide
         );
-    }
-
-    #[test]
-    fn periodic_update_check_delay_policy_retries_startup_failure_then_runs_every_six_hours() {
-        assert_eq!(UPDATE_CHECK_STARTUP_DELAY, Duration::from_secs(15));
-        assert_eq!(
-            next_periodic_update_delay(true, true),
-            Duration::from_secs(180)
-        );
-        assert_eq!(
-            next_periodic_update_delay(true, false),
-            Duration::from_secs(6 * 60 * 60)
-        );
-        assert_eq!(
-            next_periodic_update_delay(false, true),
-            Duration::from_secs(6 * 60 * 60)
-        );
-        assert_eq!(
-            next_periodic_update_delay(false, false),
-            Duration::from_secs(6 * 60 * 60)
-        );
-    }
-
-    fn dummy_thumb(estimated_bytes: usize) -> CachedImageThumb {
-        CachedImageThumb {
-            image: Arc::new(Image::from_bytes(ImageFormat::Png, vec![0_u8; 8])),
-            orig_w: 100,
-            orig_h: 100,
-            estimated_bytes,
-        }
-    }
-
-    #[test]
-    fn bounded_image_lru_enforces_byte_budget_and_returns_evicted_handles() {
-        let mut cache = BoundedImageLruCache::new(24, 16 * 1024 * 1024);
-        let t1 = dummy_thumb(6 * 1024 * 1024);
-        let t2 = dummy_thumb(6 * 1024 * 1024);
-        let t3 = dummy_thumb(6 * 1024 * 1024);
-
-        let img1 = Arc::clone(&t1.image);
-        let img2 = Arc::clone(&t2.image);
-
-        assert!(cache.insert(ClipItemId(1), t1).is_empty());
-        assert!(cache.insert(ClipItemId(2), t2).is_empty());
-        assert_eq!(cache.len(), 2);
-        assert_eq!(cache.total_bytes(), 12 * 1024 * 1024);
-
-        // Touch item 1 so item 2 becomes the LRU victim.
-        assert!(cache.get(ClipItemId(1)).is_some());
-
-        // Inserting a 6 MiB item would exceed 16 MiB (18 MiB > 16 MiB) -> evicts item 2 only.
-        let evicted = cache.insert(ClipItemId(3), t3);
-        assert_eq!(evicted.len(), 1);
-        assert!(Arc::ptr_eq(&evicted[0], &img2));
-        assert_eq!(cache.len(), 2);
-        assert_eq!(cache.total_bytes(), 12 * 1024 * 1024);
-
-        // Inserting an oversized 20 MiB single entry evicts all older entries but keeps itself.
-        let huge = dummy_thumb(20 * 1024 * 1024);
-        let evicted_all = cache.insert(ClipItemId(4), huge);
-        assert_eq!(evicted_all.len(), 2);
-        assert!(evicted_all.iter().any(|img| Arc::ptr_eq(img, &img1)));
-        assert_eq!(cache.len(), 1);
-        assert_eq!(cache.total_bytes(), 20 * 1024 * 1024);
-
-        let drained = cache.drain();
-        assert_eq!(drained.len(), 1);
-        assert_eq!(cache.len(), 0);
-        assert_eq!(cache.total_bytes(), 0);
-    }
-
-    #[test]
-    fn bounded_image_lru_enforces_entry_count_cap() {
-        let mut cache = BoundedImageLruCache::new(3, MAX_SHARED_IMAGE_BYTES);
-        for i in 1..=5 {
-            let evicted = cache.insert(ClipItemId(i), dummy_thumb(1024));
-            if i <= 3 {
-                assert!(evicted.is_empty());
-            } else {
-                assert_eq!(evicted.len(), 1);
-            }
-        }
-        assert_eq!(cache.len(), 3);
-        assert_eq!(cache.total_bytes(), 3072);
-    }
-
-    #[test]
-    fn png_header_dimension_parser_computes_decoded_rgba_budget() {
-        let mut header = Vec::from(&b"\x89PNG\r\n\x1a\n\x00\x00\x00\x0dIHDR"[..]);
-        header.extend_from_slice(&400_u32.to_be_bytes());
-        header.extend_from_slice(&300_u32.to_be_bytes());
-        assert_eq!(png_dimensions(&header), Some((400, 300)));
-        assert_eq!(
-            estimate_image_memory_bytes(&header, 1920, 1080),
-            400 * 300 * 4 + header.len()
-        );
-        // Falls back to original dimensions when payload is not PNG.
-        assert_eq!(estimate_image_memory_bytes(b"raw", 10, 20), 10 * 20 * 4 + 3);
-    }
-
-    #[test]
-    fn resolve_full_image_bytes_prefers_blob_ref_and_falls_back_to_thumb_ref() {
-        let mut requested = Vec::new();
-        let bytes = resolve_full_image_bytes(Some("full_hash"), Some("thumb_hash"), |hash| {
-            requested.push(hash.to_owned());
-            match hash {
-                "full_hash" => Some(b"FULL-PNG".to_vec()),
-                "thumb_hash" => Some(b"THUMB-PNG".to_vec()),
-                _ => None,
-            }
-        });
-        assert_eq!(bytes.as_deref(), Some(b"FULL-PNG".as_slice()));
-        assert_eq!(requested, vec!["full_hash".to_owned()]);
-
-        // When blob_ref read fails, seamlessly falls back to thumb_ref.
-        let mut fallback_requested = Vec::new();
-        let fallback = resolve_full_image_bytes(Some("missing_full"), Some("thumb_hash"), |hash| {
-            fallback_requested.push(hash.to_owned());
-            (hash == "thumb_hash").then(|| b"THUMB-PNG".to_vec())
-        });
-        assert_eq!(fallback.as_deref(), Some(b"THUMB-PNG".as_slice()));
-        assert_eq!(
-            fallback_requested,
-            vec!["missing_full".to_owned(), "thumb_hash".to_owned()]
-        );
-
-        // When blob_ref is absent, loads thumb_ref directly.
-        let thumb_only = resolve_full_image_bytes(None, Some("thumb_hash"), |hash| {
-            (hash == "thumb_hash").then(|| b"THUMB-ONLY".to_vec())
-        });
-        assert_eq!(thumb_only.as_deref(), Some(b"THUMB-ONLY".as_slice()));
-    }
-
-    #[test]
-    fn full_image_cache_enforces_strict_entry_and_byte_budget() {
-        let mut cache = BoundedImageLruCache::new(MAX_FULL_IMAGE_CACHE, MAX_FULL_IMAGE_BYTES);
-        // Three 7 MiB full-resolution previews fit inside the 3-entry / 24 MiB budget.
-        assert!(
-            cache
-                .insert(ClipItemId(1), dummy_thumb(7 * 1024 * 1024))
-                .is_empty()
-        );
-        assert!(
-            cache
-                .insert(ClipItemId(2), dummy_thumb(7 * 1024 * 1024))
-                .is_empty()
-        );
-        assert!(
-            cache
-                .insert(ClipItemId(3), dummy_thumb(7 * 1024 * 1024))
-                .is_empty()
-        );
-        assert_eq!(cache.len(), MAX_FULL_IMAGE_CACHE);
-
-        // Fourth entry evicts oldest entry to honor strict entry cap.
-        let evicted = cache.insert(ClipItemId(4), dummy_thumb(7 * 1024 * 1024));
-        assert_eq!(evicted.len(), 1);
-        assert_eq!(cache.len(), MAX_FULL_IMAGE_CACHE);
-
-        // A single 32 MiB 4K screenshot evicts all prior entries so only 1 huge image stays resident.
-        let evicted_for_4k = cache.insert(ClipItemId(5), dummy_thumb(32 * 1024 * 1024));
-        assert_eq!(evicted_for_4k.len(), 3);
-        assert_eq!(cache.len(), 1);
-
-        // Hiding/standby drain releases everything immediately.
-        assert_eq!(cache.drain().len(), 1);
-        assert_eq!(cache.len(), 0);
-        assert_eq!(cache.total_bytes(), 0);
-    }
-
-    #[test]
-    fn serial_config_persister_always_writes_latest_snapshot_in_order() {
-        let dir = std::env::temp_dir().join(format!(
-            "clipboardx_serial_cfg_test_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let _ = std::fs::create_dir_all(&dir);
-        let cfg_path = dir.join("config.toml");
-        let store = ConfigStore::new(cfg_path.clone());
-        let shared = Arc::new(Mutex::new(AppConfig::default()));
-        let persister =
-            ConfigPersister::spawn(store.clone(), Arc::clone(&shared), Arc::new(|_| {}));
-
-        for step in 1..=25u32 {
-            if let Ok(mut cfg) = shared.lock() {
-                cfg.vault_timeout_minutes = step;
-                cfg.show_tray_icon = step % 2 == 1;
-            }
-            persister.schedule_save(None);
-        }
-        persister.flush();
-
-        let loaded = store.load_or_default().ok();
-        assert!(loaded.is_some());
-        if let Some(cfg) = loaded {
-            assert_eq!(cfg.vault_timeout_minutes, 25);
-            assert!(cfg.show_tray_icon);
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn payload_privacy_filter_skips_secrets_and_ignore_regex_rules() {
-        let mut cfg = AppConfig::default();
-        let secret = ClipboardPayload::Text {
-            plain: "ghp_1234567890abcdefghij1234567890abcd".to_owned(),
-        };
-        assert!(!should_skip_captured_payload(&secret, &cfg));
-
-        cfg.filter_sensitive_secrets = true;
-        assert!(should_skip_captured_payload(&secret, &cfg));
-
-        let ordinary = ClipboardPayload::Text {
-            plain: "INTERNAL_TOKEN_999".to_owned(),
-        };
-        assert!(!should_skip_captured_payload(&ordinary, &cfg));
-
-        cfg.ignore_regex_rules = vec![r"^INTERNAL_TOKEN_\d+$".to_owned()];
-        assert!(should_skip_captured_payload(&ordinary, &cfg));
-    }
-
-    #[test]
-    fn platform_paste_errors_map_to_localized_toast_messages() {
-        rust_i18n::set_locale("zh-CN");
-        let elevated_zh = toast_message_for_platform_error(&PlatformError::ElevatedTargetBlocked);
-        assert!(elevated_zh.as_deref().is_some_and(|s| s.contains("管理员")));
-        let secure_zh = toast_message_for_platform_error(&PlatformError::SecureInputBlocked);
-        assert!(secure_zh.as_deref().is_some_and(|s| s.contains("安全")));
-        let ax_zh = toast_message_for_platform_error(&PlatformError::AccessibilityPermissionDenied);
-        assert!(ax_zh.as_deref().is_some_and(|s| s.contains("辅助功能")));
-
-        rust_i18n::set_locale("en-US");
-        let elevated_en = toast_message_for_platform_error(&PlatformError::ElevatedTargetBlocked);
-        assert!(
-            elevated_en
-                .as_deref()
-                .is_some_and(|s| s.to_ascii_lowercase().contains("elevated"))
-        );
-        let secure_en = toast_message_for_platform_error(&PlatformError::SecureInputBlocked);
-        assert!(
-            secure_en
-                .as_deref()
-                .is_some_and(|s| s.to_ascii_lowercase().contains("secure"))
-        );
-        let ax_en = toast_message_for_platform_error(&PlatformError::AccessibilityPermissionDenied);
-        assert!(
-            ax_en
-                .as_deref()
-                .is_some_and(|s| s.to_ascii_lowercase().contains("accessibility"))
-        );
-        assert!(toast_message_for_platform_error(&PlatformError::Window("other".into())).is_none());
-        rust_i18n::set_locale("zh-CN");
     }
 
     #[test]
