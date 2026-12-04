@@ -7,26 +7,17 @@ pub use clipboardx_platform_shared::HotkeyModifiers;
 use clipboardx_platform_shared::{
     CanonicalKey, parse_hotkey_spec as parse_shared_hotkey_spec, windows_vk_for_key,
 };
-#[cfg(target_os = "windows")]
-pub use clipboardx_platform_win::hotkey_hook::CapturedHotkeyEvent;
-#[cfg(target_os = "windows")]
-use clipboardx_platform_win::hotkey_hook::{HookBinding, WinHotkeyCaptureGuard, WinHotkeyHook};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
+mod win_hook_adapter;
+
+pub use win_hook_adapter::{CapturedHotkeyEvent, HotkeyCaptureGuard, start_hotkey_capture};
+
+use win_hook_adapter::{ALLOW_WINDOWS_HOOK_FALLBACK, PlannedHookBinding, SystemHookBridge};
+
 const VK_DELETE: u32 = 0x2E;
 const VK_L: u32 = 0x4C;
-
-/// Events emitted by the short-lived Settings hotkey capture guard (Windows `WH_KEYBOARD_LL`).
-#[cfg(not(target_os = "windows"))]
-#[derive(Debug, Clone, PartialEq, Eq)]
-pub enum CapturedHotkeyEvent {
-    Cancelled,
-    MissingModifier,
-    ReservedBlocked(String),
-    Unsupported(String),
-    Captured(String),
-}
 
 /// Canonical parsed representation of a hotkey string (SSOT across `global-hotkey` and hooks).
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -59,39 +50,6 @@ fn to_global_modifiers(mods: HotkeyModifiers) -> Option<Modifiers> {
     if out.is_empty() { None } else { Some(out) }
 }
 
-/// RAII guard for short-lived Windows hotkey recording capture in Settings.
-/// Dropping the guard immediately unhooks `WH_KEYBOARD_LL` and joins its worker thread.
-pub struct HotkeyCaptureGuard {
-    #[cfg(target_os = "windows")]
-    inner: WinHotkeyCaptureGuard,
-}
-
-impl HotkeyCaptureGuard {
-    /// Non-blocking poll for captured shortcut events.
-    pub fn try_recv(&self) -> Option<CapturedHotkeyEvent> {
-        #[cfg(target_os = "windows")]
-        {
-            self.inner.try_recv()
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            None
-        }
-    }
-}
-
-/// Starts a short-lived OS hotkey capture hook on Windows (`Ok(None)` on macOS/Linux).
-pub fn start_hotkey_capture() -> Result<Option<HotkeyCaptureGuard>, PlatformError> {
-    #[cfg(target_os = "windows")]
-    {
-        WinHotkeyCaptureGuard::start().map(|opt| opt.map(|inner| HotkeyCaptureGuard { inner }))
-    }
-    #[cfg(not(target_os = "windows"))]
-    {
-        Ok(None)
-    }
-}
-
 /// Manages registration and translation of OS global hotkeys, with on-demand Windows
 /// `WH_KEYBOARD_LL` fallback exclusively for OS-claimed `Win+*` combinations.
 pub struct HotkeyService {
@@ -100,8 +58,7 @@ pub struct HotkeyService {
     compact_id: u32,
     pause_id: u32,
     registered: Vec<HotKey>,
-    #[cfg(target_os = "windows")]
-    hook: Option<WinHotkeyHook>,
+    hook: SystemHookBridge,
 }
 
 impl HotkeyService {
@@ -129,14 +86,7 @@ impl HotkeyService {
     /// Returns `true` when at least one `Win+*` slot is currently served via the Windows
     /// low-level keyboard hook instead of `RegisterHotKey`.
     pub const fn is_system_hook_active(&self) -> bool {
-        #[cfg(target_os = "windows")]
-        {
-            self.hook.is_some()
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            false
-        }
+        self.hook.is_active()
     }
 
     fn register_inner(
@@ -193,7 +143,7 @@ impl HotkeyService {
         let plan = register_slots_with(
             slots,
             required_slot,
-            cfg!(target_os = "windows"),
+            ALLOW_WINDOWS_HOOK_FALLBACK,
             |hk| manager.register(hk).map_err(|err| err.to_string()),
             |regs| {
                 let _ = manager.unregister_all(regs);
@@ -201,25 +151,11 @@ impl HotkeyService {
         )?;
         let registered = plan.registered;
 
-        #[cfg(target_os = "windows")]
-        let hook = if plan.hook_bindings.is_empty() {
-            None
-        } else {
-            let bindings = plan
-                .hook_bindings
-                .into_iter()
-                .map(|b| HookBinding {
-                    event: b.event,
-                    modifiers: b.modifiers,
-                    vk: b.vk,
-                })
-                .collect();
-            match WinHotkeyHook::start(bindings) {
-                Ok(h) => Some(h),
-                Err(err) => {
-                    let _ = manager.unregister_all(&registered);
-                    return Err(err);
-                }
+        let hook = match SystemHookBridge::start(plan.hook_bindings) {
+            Ok(bridge) => bridge,
+            Err(err) => {
+                let _ = manager.unregister_all(&registered);
+                return Err(err);
             }
         };
 
@@ -229,7 +165,6 @@ impl HotkeyService {
             compact_id: compact_hk.id(),
             pause_id: pause_hk.id(),
             registered,
-            #[cfg(target_os = "windows")]
             hook,
         })
     }
@@ -250,38 +185,19 @@ impl HotkeyService {
                 return Some(HotkeyEventKind::TogglePausePressed);
             }
         }
-        #[cfg(target_os = "windows")]
-        {
-            self.hook.as_ref().and_then(WinHotkeyHook::try_recv)
-        }
-        #[cfg(not(target_os = "windows"))]
-        {
-            None
-        }
+        self.hook.poll_event()
     }
 }
 
 impl Drop for HotkeyService {
     fn drop(&mut self) {
-        #[cfg(target_os = "windows")]
-        {
-            self.hook = None;
-        }
+        self.hook.stop();
         let _ = self.manager.unregister_all(&self.registered);
     }
 }
 
-#[cfg(any(target_os = "windows", test))]
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-struct PlannedHookBinding {
-    event: HotkeyEventKind,
-    modifiers: HotkeyModifiers,
-    vk: u32,
-}
-
 struct SlotRegistrationPlan {
     registered: Vec<HotKey>,
-    #[cfg(any(target_os = "windows", test))]
     hook_bindings: Vec<PlannedHookBinding>,
 }
 
@@ -297,7 +213,6 @@ where
     U: FnMut(&[HotKey]),
 {
     let mut registered = Vec::with_capacity(3);
-    #[cfg(any(target_os = "windows", test))]
     let mut hook_bindings = Vec::new();
 
     for (spec, parsed, hk, event) in slots {
@@ -305,7 +220,6 @@ where
         match register_fn(hk) {
             Ok(()) => registered.push(hk),
             Err(err) => {
-                #[cfg(any(target_os = "windows", test))]
                 if allow_windows_hook_fallback && can_fallback_to_windows_hook(&parsed) {
                     hook_bindings.push(PlannedHookBinding {
                         event,
@@ -314,8 +228,6 @@ where
                     });
                     continue;
                 }
-                #[cfg(not(any(target_os = "windows", test)))]
-                let _ = (allow_windows_hook_fallback, parsed, event);
                 if required {
                     rollback_fn(&registered);
                     return Err(PlatformError::Hotkey(format!(
@@ -333,12 +245,10 @@ where
 
     Ok(SlotRegistrationPlan {
         registered,
-        #[cfg(any(target_os = "windows", test))]
         hook_bindings,
     })
 }
 
-#[cfg(any(target_os = "windows", test))]
 const fn can_fallback_to_windows_hook(parsed: &ParsedHotkey) -> bool {
     parsed.modifiers.meta && !is_reserved_system_key(parsed.modifiers, parsed.vk)
 }
