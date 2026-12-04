@@ -485,8 +485,10 @@ mod tests {
 
     #[test]
     fn clipboard_sequence_number_and_utc_offset_succeed_on_windows() {
-        let seq = WindowsBackend::clipboard_sequence_number();
-        assert!(seq.is_some());
+        // Headless CI runners without an interactive window station legitimately return 0 (`None`).
+        if let Some(seq) = WindowsBackend::clipboard_sequence_number() {
+            assert!(seq > 0);
+        }
         let offset = WindowsBackend::local_utc_offset_seconds();
         assert!((-14 * 3600..=14 * 3600).contains(&offset));
     }

@@ -1340,6 +1340,83 @@ fn axiom_governance_and_subsystem_docs_present() -> TestResult {
     Ok(())
 }
 
+/// Detects `.chunks_exact(<integer literal>)` calls that fail Rust 1.100's
+/// `clippy::chunks_exact_to_as_chunks` lint on CI even when older local toolchains pass.
+fn find_constant_chunks_exact_lines(stripped_src: &str) -> Vec<usize> {
+    let bytes = stripped_src.as_bytes();
+    let needle = b"chunks_exact";
+    let mut lines = Vec::new();
+    let mut line_no = 1usize;
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'\n' {
+            line_no += 1;
+            i += 1;
+            continue;
+        }
+        if bytes[i..].starts_with(needle) {
+            let prev_ok = i == 0 || !is_ident_char(bytes[i - 1]);
+            let after_ident = i + needle.len();
+            let next_ok = after_ident >= bytes.len() || !is_ident_char(bytes[after_ident]);
+            if prev_ok && next_ok {
+                let mut j = after_ident;
+                while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                    j += 1;
+                }
+                if j < bytes.len() && bytes[j] == b'(' {
+                    j += 1;
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    let arg_start = j;
+                    while j < bytes.len() && (bytes[j].is_ascii_digit() || bytes[j] == b'_') {
+                        j += 1;
+                    }
+                    let has_digits =
+                        j > arg_start && bytes[arg_start..j].iter().any(u8::is_ascii_digit);
+                    while j < bytes.len() && bytes[j].is_ascii_whitespace() {
+                        j += 1;
+                    }
+                    if has_digits && j < bytes.len() && bytes[j] == b')' {
+                        lines.push(line_no);
+                    }
+                }
+            }
+            i = after_ident;
+            continue;
+        }
+        i += 1;
+    }
+
+    lines
+}
+
+#[test]
+fn axiom_no_constant_chunks_exact_in_workspace() -> TestResult {
+    let root = workspace_root()?;
+    let rs_files = collect_crate_src_rs_files(&root)?;
+    let mut violations = Vec::new();
+
+    for path in rs_files {
+        let rel = rel_posix(&root, &path)?;
+        let src = fs::read_to_string(&path)?;
+        let stripped = strip_rust_comments_and_literals(&src);
+        for line in find_constant_chunks_exact_lines(&stripped) {
+            violations.push(format!(
+                "{rel}:{line}: use `as_chunks::<N>()` instead of `chunks_exact(N)` (Rust 1.100 Clippy gate)"
+            ));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "constant `chunks_exact(N)` detected (banned to keep Rust 1.100 CI green):\n{}",
+        violations.join("\n")
+    );
+    Ok(())
+}
+
 #[test]
 fn lexer_strips_comments_strings_and_cfg_test_accurately() {
     let sample = r##"

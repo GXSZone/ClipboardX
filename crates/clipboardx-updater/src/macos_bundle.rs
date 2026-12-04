@@ -952,7 +952,7 @@ mod platform {
         use std::os::unix::fs::PermissionsExt;
         use std::path::PathBuf;
         use std::sync::atomic::{AtomicU64, Ordering};
-        use std::sync::{Arc, mpsc};
+        use std::sync::{Arc, OnceLock, mpsc};
         use std::time::{SystemTime, UNIX_EPOCH};
 
         use clipboardx_model::UpdateReleaseInfo;
@@ -1050,12 +1050,43 @@ mod platform {
             }
         }
 
+        fn fixture_executable_bytes() -> TestResult<Vec<u8>> {
+            static STUB_MACHO: OnceLock<Vec<u8>> = OnceLock::new();
+            if let Some(cached) = STUB_MACHO.get() {
+                return Ok(cached.clone());
+            }
+            let stamp = SystemTime::now().duration_since(UNIX_EPOCH)?.as_nanos();
+            let dir = std::env::temp_dir().join(format!(
+                "clipboardx-macos-stub-{}-{stamp}",
+                std::process::id()
+            ));
+            fs::create_dir_all(&dir)?;
+            let src = dir.join("stub.c");
+            let bin = dir.join("stub");
+            fs::write(&src, "int main(void) { return 0; }\n")?;
+            let compiled = Command::new("/usr/bin/cc")
+                .arg(&src)
+                .arg("-o")
+                .arg(&bin)
+                .status();
+            let bytes = match compiled {
+                Ok(status) if status.success() => fs::read(&bin)?,
+                _ => b"#!/bin/sh\nexit 0\n".to_vec(),
+            };
+            let _ = fs::remove_dir_all(&dir);
+            let _ = STUB_MACHO.set(bytes.clone());
+            Ok(bytes)
+        }
+
         fn make_bundle(bundle: &Path, version: &str) -> TestResult {
             let contents = bundle.join("Contents");
             let executable = contents.join("MacOS/ClipboardX");
             fs::create_dir_all(contents.join("MacOS"))?;
             fs::create_dir(contents.join("Resources"))?;
-            fs::copy("/usr/bin/true", executable)?;
+            // Avoid copying `/usr/bin/true` on Apple Silicon macOS 15: system binaries ship with
+            // an `arm64e` slice that AMFI kills with SIGKILL once ad-hoc re-signed via `codesign`.
+            fs::write(&executable, fixture_executable_bytes()?)?;
+            fs::set_permissions(&executable, fs::Permissions::from_mode(0o755))?;
             fs::write(contents.join("Resources/version.txt"), version)?;
             fs::write(
                 contents.join("Info.plist"),

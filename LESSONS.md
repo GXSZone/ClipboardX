@@ -1,4 +1,4 @@
-<!-- reviewed-through: 780076c (2026-12-04 19:47 +0800) -->
+<!-- reviewed-through: 686b4ff (2026-12-04 22:35 +0800) -->
 # ClipboardX 实战经验教训库 (`LESSONS.md`)
 
 > 本文件记录已合入变更、社区 Issue 与多 Agent 协作中真实踩过的坑。**改动代码前必读。**
@@ -54,10 +54,10 @@
 - **Seen**：1（2026-12-04）
 
 ### 7. Windows 宿主机改动非 Windows 平台代码必须交叉静态验证，并跟踪新版 Rust Clippy
-- **规则**：修改 `clipboardx-platform-{macos,linux}`、`clipboardx-updater` 或条件编译分支后，必须在提交前使用 `clippy-driver --edition=2024 -D warnings` 模拟对应 `target_os` + `aarch64`/`x86_64` 编译检查；固定大小切片分块统一使用 `as_chunks::<N>()`（禁用 `chunks_exact(N)`），C 字符串统一用 `c"..."` 字面量。
-- **原因**：仅在本机 Windows 跑 `cargo clippy` 会跳过 macOS/Linux 条件编译分支；Rust 1.100 新增的 `clippy::chunks_exact_to_as_chunks` 曾导致 CI 爆红。
-- **铁证**：commit `86eeda5`、`50f6dd1`、`569180b`。
-- **Seen**：2（2026-12-04）
+- **规则**：修改 `clipboardx-platform-{macos,linux}`、`clipboardx-updater` 或条件编译分支后，必须在提交前使用 `clippy-driver --edition=2024 -D warnings` 模拟对应 `target_os` + `aarch64`/`x86_64` 编译检查；固定大小切片分块（含测试代码）统一使用 `as_chunks::<N>()`（禁用 `chunks_exact(N)`），C 字符串统一用 `c"..."` 字面量。
+- **原因**：仅在本机 Windows 跑 `cargo clippy` 会跳过 macOS/Linux 条件编译分支；Rust 1.100 新增的 `clippy::chunks_exact_to_as_chunks` 已两次导致 CI `-D warnings` 爆红。
+- **铁证**：commit `86eeda5`、`50f6dd1`、`569180b`、`4f8a2b2`。
+- **Seen**：3（2026-12-04；已多次触发，新增代码含单测须全量遵守）
 
 ### 8. 多 Agent 并行协作与 Windows PowerShell 命令行纪律
 - **规则**：
@@ -65,6 +65,15 @@
   2. 在 Windows PowerShell 5.1 中发送含反引号的 Markdown（如 `gh issue comment`）必须使用单引号 here-string (`@' ... '@`)，严禁双引号包裹导致反引号被转义成 `\`。
 - **原因**：双引号中反引号是 PowerShell 转义符，会导致 GitHub 评论排版错乱；共享索引极易串入其他会话的文件。
 - **铁证**：Issue `#8` 评论排版修复、本次 11-crate 多波并行重构实践。
+- **Seen**：1（2026-12-04）
+
+### 9. 跨平台 CI 单测不得违背无头运行器、AppKit 主线程与 Apple Silicon `arm64e` 签名约束
+- **规则**：
+  1. Windows 单测不得假设无头 CI 运行器必然具备交互式窗口站（如 `GetClipboardSequenceNumber()` 无桌面会话时合法返回 `0` → `None`）。
+  2. macOS 单测不得在 `cargo test` 工作线程调用强制 AppKit 主线程的 GUI 对象（如 `muda::Menu::new()`）；纯逻辑映射须独立拆测。
+  3. macOS `.app` 签名集成测试不得复制系统自带二进制（如 `/usr/bin/true`）再 `codesign --force --sign -` 执行——须编译原生非 `arm64e` 测试桩二进制。
+- **原因**：GitHub Actions `windows-latest` 无交互式 WinSta0 会话；`macos-15`（Apple Silicon）下 `muda` 断言主线程 panic，且系统二进制携带 `arm64e` slice，ad-hoc 重签后会被内核 AMFI 直接 `SIGKILL`。
+- **铁证**：CI run `47350309145` / `47353502988`、commit `686b4ff` 及 `macos_bundle.rs` 修复。
 - **Seen**：1（2026-12-04）
 
 ---
@@ -76,3 +85,4 @@
 - **应用层与存储层零 `target_os` 业务泄漏** → `axiom_no_target_os_leak_in_app`、`axiom_no_target_os_leak_in_storage`
 - **严禁提交过程性 AI 草稿目录（`docs/superpowers/`）** → `axiom_no_process_docs_superpowers_directory`
 - **中英文 i18n 100% 键对称** → `i18n_symmetry`
+- **禁止常量 `chunks_exact(N)`（Rust 1.100 CI 兼容）** → `axiom_no_constant_chunks_exact_in_workspace`
