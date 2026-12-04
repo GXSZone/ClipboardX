@@ -1,4 +1,4 @@
-<!-- reviewed-through: 51e9ba2 (2026-12-04 16:38 +0800) -->
+<!-- reviewed-through: 780076c (2026-12-04 19:47 +0800) -->
 # ClipboardX 实战经验教训库 (`LESSONS.md`)
 
 > 本文件记录已合入变更、社区 Issue 与多 Agent 协作中真实踩过的坑。**改动代码前必读。**

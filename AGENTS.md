@@ -37,7 +37,7 @@ ClipboardX/
     ├── clipboardx-core/                 # [forbid(unsafe)] 纯业务逻辑：内容解析、多维检索(FTS5/拼音/正则/模糊)、去重淘汰、Ditto 迁移、.cbx 归档
     ├── clipboardx-ocr/                  # [forbid(unsafe)] OCR 适配器：系统原生 + 在线/本地插件管理 + 子进程池
     ├── clipboardx-updater/              # [forbid(unsafe)] 三端零胶水更新闭环：Releases 签名清单、Ed25519 验签、SHA-256 校验、策略探测与原子替换/事务回滚
-    └── clipboardx-app/                  # [forbid(unsafe)] GPUI 桌面端：消费 PlatformCapabilities 与 shell/policy.rs，业务/UI 层零 #[cfg(target_os)]（shell / history / vault / settings / theme）
+    └── clipboardx-app/                  # [forbid(unsafe)] GPUI 桌面端：消费 PlatformCapabilities 与 shell/policy.rs，业务/UI 层零 #[cfg(target_os)]（shell/ 壳层与弹窗几何编排、history/ 列表动作对话框与 preview/ 多模态预览、vault/、settings/、theme/）
 ```
 
 **严格 DAG 依赖边（严禁反向、越层或循环依赖）**：
@@ -96,7 +96,7 @@ ClipboardX/
 - **内存安全**：全仓 `unsafe_code = "forbid"`，唯一允许 `unsafe` 的物理隔离例外区收紧为 `crates/clipboardx-platform-{win,macos,linux}/`（其余 8 个 crate 全部强制 `#![forbid(unsafe_code)]` 且源码零 `unsafe`），且每块 `unsafe` 必须附带 `// SAFETY: ...` 不变式说明；密钥与口令字节统一使用 `zeroize::Zeroizing<...>`；剪贴板临时写回与还原操作必须封装 RAII Guard。
 - **错误处理与日志**：统一使用 `thiserror` 强类型错误与 `?` 传播；`tracing` 日志严禁输出剪贴板明文、账号或密码。
 - **注释与仓库洁净规范**：注释只说明代码明确意图与非显而易见的原因，不夹杂无关信息；**严禁在仓库中提交 `docs/superpowers/` 等过程性 AI 文档**；严禁引入 `enigo` 依赖或在 `clipboardx-app` 业务/UI 层散落 `#[cfg(target_os)]`（仅允许 `shell/policy.rs` 与 `main.rs` 顶部 `windows_subsystem` 声明）。
-- **提交前门禁**：`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace`（含 `crates/clipboardx-model/tests/architecture_axioms.rs` 架构公理门禁）必须全绿无警告，禁止通过 `#[allow(...)]` 绕过。
+- **提交前门禁**：`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 必须全绿无警告，禁止通过 `#[allow(...)]` 绕过；其中 `crates/clipboardx-model/tests/architecture_axioms.rs` 自动强制校验：11-crate 无环 DAG、`unsafe` 物理隔离、生产 `#[allow(...)]` 只降不升棘轮、单文件 `2,500` 行源码棘轮、零 `enigo`、应用/存储层零 `target_os` 泄漏、品牌资产 SSOT、核心治理与子系统文档在位及禁止 `docs/superpowers/`。
 - **测试组织**：单元测试内联于源码底部 `#[cfg(test)] mod tests`；集成/契约测试置于各 crate 的 `tests/` 目录。
 
 ---

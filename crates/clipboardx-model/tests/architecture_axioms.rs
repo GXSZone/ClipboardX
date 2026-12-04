@@ -47,11 +47,6 @@ const APP_TARGET_OS_WHITELIST_FILES: &[&str] = &["crates/clipboardx-app/src/shel
 /// Ratchet invariant: no new files, no other clippy lints, and no count increases are ever allowed.
 const LEGACY_CLIPPY_ALLOW_RATCHET: &[(&str, &str, usize)] = &[
     (
-        "crates/clipboardx-app/src/history/preview.rs",
-        "clippy::too_many_arguments",
-        3,
-    ),
-    (
         "crates/clipboardx-app/src/shell/hover_preview_popup.rs",
         "clippy::too_many_arguments",
         2,
@@ -61,6 +56,27 @@ const LEGACY_CLIPPY_ALLOW_RATCHET: &[(&str, &str, usize)] = &[
         "clippy::too_many_arguments",
         1,
     ),
+];
+
+/// Default hard line-count ceiling for production Rust source files (`crates/*/src/**/*.rs`).
+const MAX_SOURCE_FILE_LINES: usize = 2_500;
+
+/// Legacy monolithic source files tracked by a strict monotonic downward ratchet.
+/// Recorded files may never exceed their ratchet ceiling; once reduced to `<= MAX_SOURCE_FILE_LINES`,
+/// they must be removed from this table.
+const LEGACY_MONOLITH_LINE_RATCHET: &[(&str, usize)] = &[
+    ("crates/clipboardx-platform/src/clipboard.rs", 3_044),
+    ("crates/clipboardx-app/src/state.rs", 2_686),
+];
+
+const REQUIRED_GOVERNANCE_AND_SUBSYSTEM_DOCS: &[&str] = &[
+    "AGENTS.md",
+    "CLAUDE.md",
+    "LESSONS.md",
+    "docs/code-standards.md",
+    "docs/contributors.md",
+    "docs/subsystems/README.md",
+    "docs/subsystems/platform-isolation.md",
 ];
 
 const FORBIDDEN_PRODUCTION_LINTS: &[&str] = &[
@@ -984,6 +1000,18 @@ fn axiom_no_clippy_lint_bypass_in_production_code() -> TestResult {
         }
     }
 
+    for &(file, lint, limit) in LEGACY_CLIPPY_ALLOW_RATCHET {
+        let observed = ratchet_observed
+            .get(&(file.to_owned(), lint.to_owned()))
+            .copied()
+            .unwrap_or(0);
+        if observed < limit {
+            violations.push(format!(
+                "{file}: stale legacy ratchet for `#[allow({lint})]` (observed {observed} < limit {limit}); tighten or remove it from LEGACY_CLIPPY_ALLOW_RATCHET"
+            ));
+        }
+    }
+
     assert!(
         violations.is_empty(),
         "production clippy lint bypass axiom violated:\n{}",
@@ -1215,6 +1243,113 @@ fn axiom_no_target_os_leak_in_storage() -> TestResult {
     assert!(
         violations.is_empty(),
         "clipboardx-storage zero-target_os axiom violated:\n{}",
+        violations.join("\n")
+    );
+    Ok(())
+}
+
+#[test]
+fn axiom_no_new_monolithic_source_files() -> TestResult {
+    let root = workspace_root()?;
+    let rs_files = collect_crate_src_rs_files(&root)?;
+    assert!(
+        !rs_files.is_empty(),
+        "expected Rust source files under crates/"
+    );
+
+    let mut ratchet_limits: BTreeMap<&str, usize> = BTreeMap::new();
+    let mut violations = Vec::new();
+
+    for &(file, limit) in LEGACY_MONOLITH_LINE_RATCHET {
+        if ratchet_limits.insert(file, limit).is_some() {
+            violations.push(format!(
+                "{file}: duplicate entry in LEGACY_MONOLITH_LINE_RATCHET"
+            ));
+        }
+        if limit <= MAX_SOURCE_FILE_LINES {
+            violations.push(format!(
+                "{file}: ratchet limit ({limit}) is <= MAX_SOURCE_FILE_LINES ({MAX_SOURCE_FILE_LINES}); remove it from LEGACY_MONOLITH_LINE_RATCHET"
+            ));
+        }
+    }
+
+    let mut observed_files = BTreeSet::new();
+    for path in rs_files {
+        let rel = rel_posix(&root, &path)?;
+        let src = fs::read_to_string(&path)?;
+        let line_count = src.lines().count();
+        observed_files.insert(rel.clone());
+
+        match ratchet_limits.get(rel.as_str()).copied() {
+            Some(limit) => {
+                if line_count > limit {
+                    violations.push(format!(
+                        "{rel}: line count ({line_count}) exceeds legacy monolith ratchet limit ({limit})"
+                    ));
+                } else if line_count <= MAX_SOURCE_FILE_LINES {
+                    violations.push(format!(
+                        "{rel}: line count ({line_count}) is now <= MAX_SOURCE_FILE_LINES ({MAX_SOURCE_FILE_LINES}); remove it from LEGACY_MONOLITH_LINE_RATCHET"
+                    ));
+                }
+            }
+            None => {
+                if line_count > MAX_SOURCE_FILE_LINES {
+                    violations.push(format!(
+                        "{rel}: line count ({line_count}) exceeds MAX_SOURCE_FILE_LINES ({MAX_SOURCE_FILE_LINES}); split into focused modules"
+                    ));
+                }
+            }
+        }
+    }
+
+    for &(file, _) in LEGACY_MONOLITH_LINE_RATCHET {
+        if !observed_files.contains(file) {
+            violations.push(format!(
+                "{file}: listed in LEGACY_MONOLITH_LINE_RATCHET but file no longer exists; remove stale entry"
+            ));
+        }
+    }
+
+    assert!(
+        violations.is_empty(),
+        "monolithic source file line-count ratchet axiom violated:\n{}",
+        violations.join("\n")
+    );
+    Ok(())
+}
+
+#[test]
+fn axiom_governance_and_subsystem_docs_present() -> TestResult {
+    let root = workspace_root()?;
+    let mut violations = Vec::new();
+
+    for rel in REQUIRED_GOVERNANCE_AND_SUBSYSTEM_DOCS {
+        let full = root.join(rel);
+        if !full.is_file() {
+            violations.push(format!(
+                "{rel}: missing required governance or subsystem doc"
+            ));
+            continue;
+        }
+        let content = fs::read_to_string(&full)?;
+        if content.trim().is_empty() {
+            violations.push(format!(
+                "{rel}: required governance or subsystem doc must not be empty"
+            ));
+        }
+    }
+
+    let superpowers_dir = root.join("docs/superpowers");
+    if superpowers_dir.exists() {
+        violations.push(
+            "docs/superpowers: process AI document directory must not exist in the repository"
+                .to_owned(),
+        );
+    }
+
+    assert!(
+        violations.is_empty(),
+        "governance and subsystem documentation axiom violated:\n{}",
         violations.join("\n")
     );
     Ok(())

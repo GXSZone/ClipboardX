@@ -27,6 +27,10 @@
 6. **纯策略存储与去耦合应用层（`clipboardx-storage` & `clipboardx-app`）**
    - `clipboardx-storage` `#![forbid(unsafe_code)]` 且业务零 `target_os`，按 `SecretStorePolicy` 执行 OS 凭据库或 `0o600` 本地密钥文件 + 一次性自动迁移。
    - `clipboardx-app` `#![forbid(unsafe_code)]`，禁止直接依赖三端 OS crate；除 `main.rs` 顶部 `windows_subsystem` 声明与 `shell/policy.rs` 外，其余全部业务/UI 文件零 `target_os`，统一消费 `PlatformCapabilities`。
+   - `clipboardx-app` 内部按领域职责拆分为独立模块：
+     - `shell/`（桌面壳层与窗口编排：`policy.rs`、`workspace_view.rs`、`layout_transition.rs`、`popup_coordinator.rs`、`hover_preview_popup.rs`、`pin_sticker.rs`、`focus_arbiter.rs`、`hover_aim.rs`、`window_geometry.rs`、`dock.rs`、`capsule.rs`、`spring.rs`、`tray_menu.rs`）；
+     - `history/` 与 `history/preview/`（历史面板与多模态预览：`mod.rs`、`list_view.rs`、`actions.rs`、`dialogs.rs`、`drag_paste.rs`、`undo.rs` 及 `preview/{mod,text_code,media_file,smart_cards}.rs`）；
+     - `vault/`、`settings/`、`theme/` 与全局状态 `state.rs`。
 
 ---
 
@@ -47,8 +51,9 @@
 - 11-crate 精确成员清单与严格无环 DAG 依赖边（含三端 OS crate 互不依赖、`clipboardx-app` 不直连 OS crate）；
 - `unsafe_code` 仅限 `crates/clipboardx-platform-{win,macos,linux}/`，其余 8 个 crate 均强制 `#![forbid(unsafe_code)]` 且源码零 `unsafe`；
 - 生产代码禁止 `#[allow(...)]` 绕过（遗留极少数 `too_many_arguments` 受严格只降不升棘轮锁死）；
+- 单文件生产源码行数棘轮门禁（`axiom_no_new_monolithic_source_files`）：默认硬红线为 `2,500` 行，存量超限文件受 `LEGACY_MONOLITH_LINE_RATCHET` 只降不升锁死，降至 `<= 2,500` 行后须从棘轮表移除；
 - 禁止旧 `crates/clipboardx-platform/src/ffi/`、`diagnostics.rs` 与 `crates/clipboardx-app/src/macos_update.rs` 死灰复燃；
 - 全仓禁止 `enigo` 依赖；
 - `clipboardx-app`（除白名单外）与 `clipboardx-storage` 零 `target_os` 泄漏；
-- 仓库禁止出现 `docs/superpowers/` 过程性草稿目录；
+- 工程治理与子系统契约文档在位门禁（`axiom_governance_and_subsystem_docs_present`）：强制校验 `AGENTS.md`、`CLAUDE.md`、`LESSONS.md`、`docs/code-standards.md`、`docs/contributors.md`、`docs/subsystems/README.md`、`docs/subsystems/platform-isolation.md` 均存在且非空，同时禁止仓库出现 `docs/superpowers/` 过程性草稿目录；
 - 品牌资产 SSOT 完整性与 `locales/{zh-CN,en-US}.yml` 100% 键对称（`i18n_symmetry`）。
