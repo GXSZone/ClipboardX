@@ -4,6 +4,16 @@
 
 发版时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会优先提取本文件中对应版本标签（如 `## [v0.3.2]`）下的内容作为 GitHub Release 正文与应用内更新说明；若未手动编写，则自动基于两次标签之间的提交历史按类别生成变更列表。
 
+## [v0.7.1] - 2026-12-05
+
+### 🐛 问题修复
+- **Windows 托盘菜单点击外部关闭修复**：修复右键系统托盘图标弹出的自绘圆角菜单在 Windows 下点击外部桌面、任务栏、其他窗口或透明阴影边缘时无法自动关闭的问题。新增 Win32 前台激活突破（`SetForegroundWindow` + 必要时短暂 `AttachThreadInput`）、可见卡片区域精确命中判定（扣除透明阴影边）以及全局外部点击与系统前台失焦联动仲裁，同时支持点击阴影边缘与按 `Esc` 立即关闭。
+
+---
+
+### 🐛 Bug Fixes (English)
+- **Windows Tray Menu Outside-Click Dismissal**: Fixed an issue where the custom rounded Windows system tray context menu failed to dismiss when clicking outside on the desktop, taskbar, other windows, or its transparent shadow margin. Added reliable Win32 foreground activation (`SetForegroundWindow` with transient `AttachThreadInput` fallback), exact visible-card cursor hit-testing excluding the shadow margin, and combined outside-click + OS foreground-loss dismissal alongside immediate shadow-host click and `Esc` closing.
+
 ## [v0.7.0] - 2026-12-04
 
 ### ✨ 新功能与高频体验升级
