@@ -709,6 +709,61 @@ impl HistoryPanel {
         self.refresh_items_with_scroll(cx, false);
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_visible_row_count(&self) -> usize {
+        self.rows.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_active_tab(&self) -> FilterTab {
+        self.active_tab
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_switch_filter_tab(&mut self, tab: FilterTab, cx: &mut Context<'_, Self>) {
+        self.switch_filter_tab(tab, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_search_query(&mut self, query: &str, cx: &mut Context<'_, Self>) {
+        self.search_query = query.to_owned();
+        self.pending_search_query = None;
+        self.search_debounce_task = None;
+        self.refresh_items(cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_first_clip_id(&self) -> Option<ClipItemId> {
+        self.rows.iter().find_map(|row| match row {
+            RowEntry::Clip(summary) => Some(summary.id),
+            RowEntry::Vault(_) => None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_delete_clip_with_undo(
+        &mut self,
+        id: ClipItemId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.delete_clip_with_undo(id, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_undo_last_delete(&mut self, cx: &mut Context<'_, Self>) {
+        self.undo_last_delete(cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_has_undo_banner(&self) -> bool {
+        self.toast_banner.as_ref().is_some_and(|b| b.undoable)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_selected_vault_is_some(&self) -> bool {
+        self.selected_vault.is_some()
+    }
+
     pub(super) fn refresh_items_with_scroll(
         &mut self,
         cx: &mut Context<'_, Self>,

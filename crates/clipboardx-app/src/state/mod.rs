@@ -19,7 +19,7 @@ use clipboardx_core::{
 use clipboardx_model::{
     AppConfig, ClipItemId, ClipKind, ClipboardPayload, ClipboardXError, ForegroundWindowToken,
     HotkeyEventKind, PasteActionMode, PlatformBridge, PlatformCapabilities, SecretStore,
-    SelfUpdateStrategy, UpdateReleaseInfo, VaultEntry,
+    SecretStorePolicy, SelfUpdateStrategy, UpdateReleaseInfo, VaultEntry,
 };
 use clipboardx_ocr::{
     InstalledOcrPlugin, OcrPluginManager, native_provider, resolve_active_provider,
@@ -221,17 +221,47 @@ impl AppRuntime {
         before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
     ) -> Result<Rc<Self>, ClipboardXError> {
         let paths = AppPaths::resolve_default()?;
+        Self::bootstrap_with_options(paths, false, true, true, before_opening_data)
+    }
+
+    /// Initializes an isolated encrypted runtime for native `--smoke-test` startup verification
+    /// without touching the user's real data directory, OS keyring, autostart entries, or
+    /// background clipboard/update watchers.
+    pub fn bootstrap_smoke(paths: AppPaths) -> Result<Rc<Self>, ClipboardXError> {
+        Self::bootstrap_with_options(paths, true, false, false, || Ok(()))
+    }
+
+    /// Initializes a deterministic, fully encrypted isolated runtime for headless GPUI UI tests.
+    #[cfg(test)]
+    pub fn new_for_headless_ui_test(root: PathBuf) -> Result<Rc<Self>, ClipboardXError> {
+        Self::bootstrap_with_options(AppPaths::from_root(root), true, false, false, || Ok(()))
+    }
+
+    fn bootstrap_with_options(
+        paths: AppPaths,
+        isolated_local_secret: bool,
+        start_background_workers: bool,
+        sync_os_autostart: bool,
+        before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
+    ) -> Result<Rc<Self>, ClipboardXError> {
         ensure_runtime_dirs(&paths)?;
 
-        let _ = cleanup_stale_temp_drag_pngs(Duration::from_secs(300));
+        if start_background_workers {
+            let _ = cleanup_stale_temp_drag_pngs(Duration::from_secs(300));
+        }
 
         let config_store = ConfigStore::new(paths.config_path.clone());
         let config = config_store.load_or_default()?;
         rust_i18n::set_locale(config.locale.code());
 
         let caps = clipboardx_platform::detect_capabilities();
+        let secret_policy = if isolated_local_secret {
+            SecretStorePolicy::LocalProtectedFileWithKeyringMigration
+        } else {
+            caps.secret_store_policy
+        };
         let secret_store = Arc::new(OsSecretStore::with_policy(
-            caps.secret_store_policy,
+            secret_policy,
             paths.data_dir.as_path(),
         ));
         let master_key = secret_store.get_or_create_master_key()?;
@@ -244,7 +274,8 @@ impl AppRuntime {
 
         let vault_store = VaultStore::new(paths.vault_db_path.clone());
         let vault = VaultService::new(vault_store, secret_store);
-        if caps.supports_trusted_vault_keyring()
+        if !isolated_local_secret
+            && caps.supports_trusted_vault_keyring()
             && let Err(err) = vault.try_unlock_trusted(config.vault_unlock_policy)
         {
             tracing::warn!(error = %err, "trusted vault unlock skipped");
@@ -260,8 +291,8 @@ impl AppRuntime {
         let config_persister = ConfigPersister::spawn(
             config_store,
             Arc::clone(&shared_config),
-            Arc::new(|enabled| {
-                if let Err(err) = sync_launch_at_startup(enabled) {
+            Arc::new(move |enabled| {
+                if sync_os_autostart && let Err(err) = sync_launch_at_startup(enabled) {
                     tracing::warn!(error = %err, "launch-at-startup synchronization failed");
                 }
             }),
@@ -271,17 +302,19 @@ impl AppRuntime {
         let ocr_plugins = OcrPluginManager::new(plugins_dir.clone());
         let ocr_in_flight = Arc::new(Mutex::new(HashSet::new()));
         let (ocr_tx, ocr_rx) = mpsc::channel::<ClipItemId>();
-        spawn_background_ocr_worker(
-            service.clone(),
-            Arc::clone(&shared_config),
-            plugins_dir,
-            Arc::clone(&ocr_in_flight),
-            ocr_rx,
-            ui_tx.clone(),
-            Arc::clone(&ui_wakeup),
-        );
+        if start_background_workers {
+            spawn_background_ocr_worker(
+                service.clone(),
+                Arc::clone(&shared_config),
+                plugins_dir,
+                Arc::clone(&ocr_in_flight),
+                ocr_rx,
+                ui_tx.clone(),
+                Arc::clone(&ui_wakeup),
+            );
+        }
 
-        let watcher = {
+        let watcher = if start_background_workers {
             let service = service.clone();
             let config_arc = Arc::clone(&shared_config);
             let paused_flag = Arc::clone(&paused);
@@ -346,26 +379,30 @@ impl AppRuntime {
                     None
                 }
             }
+        } else {
+            None
         };
 
         let ocr_download_status = Arc::new(Mutex::new(OcrDownloadStatus::Idle));
         let update_status = Arc::new(Mutex::new(UpdateStatus::Idle));
         let updates_dir = paths.updates_dir.clone();
 
-        spawn_periodic_update_check(
-            Arc::clone(&shared_config),
-            Arc::clone(&update_status),
-            ui_tx.clone(),
-            Arc::clone(&ui_wakeup),
-        );
+        if start_background_workers {
+            spawn_periodic_update_check(
+                Arc::clone(&shared_config),
+                Arc::clone(&update_status),
+                ui_tx.clone(),
+                Arc::clone(&ui_wakeup),
+            );
 
-        spawn_background_maintenance(
-            service.clone(),
-            Arc::clone(&shared_config),
-            paths.data_dir.clone(),
-            ui_tx.clone(),
-            Arc::clone(&ui_wakeup),
-        );
+            spawn_background_maintenance(
+                service.clone(),
+                Arc::clone(&shared_config),
+                paths.data_dir.clone(),
+                ui_tx.clone(),
+                Arc::clone(&ui_wakeup),
+            );
+        }
 
         let thumbs_dir = paths.data_dir.join("thumbs");
         Ok(Rc::new(Self {

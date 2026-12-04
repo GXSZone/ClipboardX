@@ -126,6 +126,7 @@ impl Render for TrayMenuView {
 
         div()
             .id("tray-menu-shadow-host")
+            .debug_selector(|| "tray-menu-shadow-host".to_owned())
             .track_focus(&self.focus_handle)
             .on_key_down(cx.listener(Self::handle_key_down))
             .on_mouse_down(MouseButton::Left, |_, window, _| {
@@ -140,6 +141,7 @@ impl Render for TrayMenuView {
             .child(
                 div()
                     .id("tray-menu-card")
+                    .debug_selector(|| "tray-menu-card".to_owned())
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
                     })
@@ -310,8 +312,10 @@ fn tray_menu_row(
     palette: &ThemePalette,
     on_click: impl Fn(&gpui_kit::MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let row_id = spec.id;
     div()
         .id(spec.id)
+        .debug_selector(move || row_id.to_owned())
         .cursor_pointer()
         .w_full()
         .h(px(30.0))

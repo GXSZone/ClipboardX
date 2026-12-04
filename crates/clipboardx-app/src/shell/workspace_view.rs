@@ -189,6 +189,21 @@ impl AppWorkspaceView {
         self.page == ActivePage::Settings
     }
 
+    /// Creates a standalone workspace view without a resident `ShellController`
+    /// for `--smoke-test` startup checks and headless GPUI UI tests.
+    pub(crate) fn new_standalone(
+        runtime: Rc<AppRuntime>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
+        Self::new(runtime, Rc::new(|_| {}), window, cx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_history(&self) -> Entity<HistoryPanel> {
+        self.history.clone()
+    }
+
     pub(super) fn dual_width(&self) -> f32 {
         self.runtime.snapshot_config().effective_dual_width()
     }
