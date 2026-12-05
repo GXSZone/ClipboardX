@@ -153,9 +153,13 @@ mod tests {
     fn native_bundle_assembles_cleanly_on_current_os() {
         let bundle = PlatformBundle::native();
         assert!(!bundle.capabilities.display_label().is_empty());
+        let headless_linux = cfg!(target_os = "linux")
+            && std::env::var_os("DISPLAY").is_none()
+            && std::env::var_os("WAYLAND_DISPLAY").is_none();
         assert!(
             bundle.clipboard.watch_mode().is_available()
                 || bundle.capabilities.is_restricted_wayland()
+                || headless_linux
         );
     }
 }

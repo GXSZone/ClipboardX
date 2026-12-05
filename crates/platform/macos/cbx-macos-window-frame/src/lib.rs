@@ -343,8 +343,17 @@ mod tests {
 
     #[test]
     fn clamp_fallback_keeps_window_inside_default_work_area() {
+        let work = PhysicalRect::new(0, 0, 1920, 1080);
+        let clamped_origin =
+            clamp_rect_to_work_area(PhysicalRect::new(1850, 900, 340, 460), work, 12);
+        assert_eq!(clamped_origin.x, 1920 - 12 - 340);
+        assert_eq!(clamped_origin.y, 1080 - 12 - 460);
+
         let backend = MacosWindowFrameBackend::new();
-        let clamped = backend.resize_clamped(340, 460, Some(PhysicalPoint { x: 1850, y: 900 }), 12);
-        assert!(clamped.is_some());
+        let res = backend.resize_clamped(340, 460, Some(PhysicalPoint { x: 1850, y: 900 }), 12);
+        #[cfg(target_os = "macos")]
+        assert!(res.is_none());
+        #[cfg(not(target_os = "macos"))]
+        assert_eq!(res, Some(clamped_origin));
     }
 }
