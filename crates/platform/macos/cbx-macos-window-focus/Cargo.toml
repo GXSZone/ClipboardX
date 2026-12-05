@@ -11,3 +11,4 @@ workspace = true
 [dependencies]
 cbx-model.workspace = true
 cbx-plat-window-focus.workspace = true
+tracing.workspace = true

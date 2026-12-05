@@ -1,7 +1,11 @@
 #![allow(unsafe_code)]
 
-//! macOS: menu-bar `NSStatusItem` tray host, LaunchAgent/SMAppService
-//! autostart, and zero-polling Unix Domain Socket single-instance wakeup IPC.
+//! macOS desktop integration backend: `NSStatusItem` tray host, LaunchAgent autostart with
+//! App Translocation checks, and zero-polling Unix Domain Socket single-instance wakeup IPC.
+
+mod autostart;
+mod ipc;
+mod tray;
 
 use std::path::Path;
 
@@ -9,6 +13,12 @@ use cbx_model::{PlatformError, WakeupCommand};
 use cbx_plat_desktop::{
     DesktopIntegrationBackend, SingleInstanceGuard, TrayEventCallback, TrayHostHandle,
     TrayMenuLabels, WakeupCallback,
+};
+
+pub use autostart::{is_app_translocated_path, validate_macos_autostart_path};
+pub use ipc::{
+    ExclusiveFileLock, decode_wakeup_command, default_instance_paths, encode_wakeup_command,
+    instance_paths_for,
 };
 
 /// macOS desktop integration backend.
@@ -24,38 +34,38 @@ impl MacosDesktopBackend {
 impl DesktopIntegrationBackend for MacosDesktopBackend {
     fn start_tray(
         &self,
-        _icon_rgba: Vec<u8>,
-        _icon_width: u32,
-        _icon_height: u32,
-        _tooltip: &str,
+        icon_rgba: Vec<u8>,
+        icon_width: u32,
+        icon_height: u32,
+        tooltip: &str,
         _labels: &TrayMenuLabels,
-        _callback: TrayEventCallback,
+        callback: TrayEventCallback,
     ) -> Result<TrayHostHandle, PlatformError> {
-        Ok(TrayHostHandle::noop())
+        tray::start_tray(icon_rgba, icon_width, icon_height, tooltip, callback)
     }
 
     fn update_tray_menu_state(&self, _is_paused: bool, _labels: &TrayMenuLabels) {}
 
     fn set_launch_at_startup(
         &self,
-        _enabled: bool,
-        _executable_path: &Path,
+        enabled: bool,
+        executable_path: &Path,
     ) -> Result<(), PlatformError> {
-        Ok(())
+        autostart::set_launch_at_startup(enabled, executable_path)
     }
 
     fn is_launch_at_startup_enabled(&self) -> Result<bool, PlatformError> {
-        Ok(false)
+        autostart::is_launch_at_startup_enabled()
     }
 
     fn acquire_single_instance(
         &self,
-        _on_wakeup: WakeupCallback,
+        on_wakeup: WakeupCallback,
     ) -> Result<Option<SingleInstanceGuard>, PlatformError> {
-        Ok(Some(SingleInstanceGuard::new(|| {})))
+        ipc::acquire_single_instance(on_wakeup)
     }
 
-    fn notify_primary_instance(&self, _command: WakeupCommand) -> Result<(), PlatformError> {
-        Ok(())
+    fn notify_primary_instance(&self, command: WakeupCommand) -> Result<(), PlatformError> {
+        ipc::notify_primary_instance(command)
     }
 }

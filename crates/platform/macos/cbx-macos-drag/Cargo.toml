@@ -11,3 +11,4 @@ workspace = true
 [dependencies]
 cbx-model.workspace = true
 cbx-plat-drag.workspace = true
+tracing.workspace = true

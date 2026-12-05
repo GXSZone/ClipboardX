@@ -1,12 +1,18 @@
 #![allow(unsafe_code)]
 
-//! macOS: `SecCodeCopySelf` `TeamIdentifier` signing probe,
-//! Keychain / `0o600` key policy, `NSWorkspaceDidWakeNotification`, Apple Vision native OCR,
-//! and `.app` bundle `renamex_np(RENAME_SWAP)` atomic self-update transaction.
+//! macOS system platform backend: `SecCodeCopySelf` `TeamIdentifier` signing probe,
+//! Fail-Closed Keychain secret storage, `NSWorkspace` power-wake notifications,
+//! Apple Vision (`VNRecognizeTextRequest`) native OCR, `.app` bundle `renamex_np` atomic
+//! self-update transactions with RAII `flock` locking, and native dialogs/shell integration.
+
+mod bundle_updater;
+mod dialogs_and_shell;
+mod power;
+mod security;
+mod vision_ocr;
 
 use std::io;
 use std::path::Path;
-use std::sync::Arc;
 
 use cbx_model::{
     NativeOcrAvailability, OcrError, PlatformCapabilities, PlatformError, SecretStorePolicy,
@@ -14,6 +20,14 @@ use cbx_model::{
 };
 use cbx_plat_system::{PowerEventCallback, PowerSubscriptionGuard, SystemPlatformBackend};
 use zeroize::Zeroizing;
+
+pub use bundle_updater::{
+    InstallerLock, STARTUP_CONFIRM_TIMEOUT, StartupState, can_restore_after_launch_failure,
+    enclosing_app_bundle, is_app_translocated, is_valid_active_target_name, stage_prefix,
+};
+pub use dialogs_and_shell::parse_utc_offset_z;
+pub use security::classify_macos_secret_store_policy;
+pub use vision_ocr::{build_vision_swift_script, parse_existing_toolchain_path};
 
 /// macOS system security, power, Vision OCR, and `.app` bundle updater backend.
 #[derive(Debug, Default)]
@@ -27,105 +41,109 @@ impl MacosSystemBackend {
 
 impl SystemPlatformBackend for MacosSystemBackend {
     fn detect_capabilities(&self) -> PlatformCapabilities {
-        PlatformCapabilities::macos_cocoa(false)
+        security::detect_capabilities()
     }
 
     fn probe_secret_policy(&self) -> SecretStorePolicy {
-        SecretStorePolicy::LocalProtectedFileWithKeyringMigration
+        security::probe_secret_policy()
     }
 
     fn read_keyring_secret(
         &self,
-        _service: &str,
-        _account: &str,
+        service: &str,
+        account: &str,
     ) -> Result<Option<Zeroizing<Vec<u8>>>, PlatformError> {
-        Err(PlatformError::KeyringUnavailable(
-            "macOS Keychain requires macOS host".to_owned(),
-        ))
+        security::read_keyring_secret(service, account)
     }
 
     fn write_keyring_secret(
         &self,
-        _service: &str,
-        _account: &str,
-        _secret: &[u8],
+        service: &str,
+        account: &str,
+        secret: &[u8],
     ) -> Result<(), PlatformError> {
-        Err(PlatformError::KeyringUnavailable(
-            "macOS Keychain requires macOS host".to_owned(),
-        ))
+        security::write_keyring_secret(service, account, secret)
     }
 
-    fn delete_keyring_secret(&self, _service: &str, _account: &str) -> Result<(), PlatformError> {
-        Ok(())
+    fn delete_keyring_secret(&self, service: &str, account: &str) -> Result<(), PlatformError> {
+        security::delete_keyring_secret(service, account)
     }
 
     fn subscribe_power_events(
         &self,
-        _callback: PowerEventCallback,
+        callback: PowerEventCallback,
     ) -> Result<PowerSubscriptionGuard, PlatformError> {
-        Ok(PowerSubscriptionGuard::noop())
+        power::subscribe_power_events(callback)
     }
 
     fn probe_native_ocr(&self) -> NativeOcrAvailability {
-        NativeOcrAvailability::Available {
-            short_name: Arc::from("macOS Vision OCR"),
-        }
+        vision_ocr::probe_native_ocr()
     }
 
     fn run_native_ocr_png(
         &self,
-        _png_bytes: &[u8],
-        _lang_hint: Option<&str>,
+        png_bytes: &[u8],
+        lang_hint: Option<&str>,
     ) -> Result<String, OcrError> {
-        Err(OcrError::Unavailable(
-            "Apple Vision OCR requires macOS host".to_owned(),
-        ))
+        vision_ocr::run_native_ocr_png(png_bytes, lang_hint)
     }
 
-    fn detect_update_strategy(&self, _current_exe: &Path) -> SelfUpdateStrategy {
-        SelfUpdateStrategy::MacOsAppBundleTransaction
+    fn detect_update_strategy(&self, current_exe: &Path) -> SelfUpdateStrategy {
+        bundle_updater::detect_update_strategy(current_exe)
     }
 
     fn apply_verified_update(
         &self,
-        _staged_artifact: &Path,
-        _current_exe: &Path,
+        staged_artifact: &Path,
+        current_exe: &Path,
         release_url: &str,
     ) -> Result<UpdateApplyResult, UpdaterError> {
-        Ok(UpdateApplyResult::ManualOpenRequired {
-            release_url: release_url.to_owned(),
-        })
+        bundle_updater::apply_verified_update(staged_artifact, current_exe, release_url)
     }
 
-    fn atomic_swap_directories(&self, _a: &Path, _b: &Path) -> io::Result<()> {
-        Err(io::Error::new(
-            io::ErrorKind::Unsupported,
-            "macOS renamex_np requires macOS host",
-        ))
+    fn atomic_swap_directories(&self, a: &Path, b: &Path) -> io::Result<()> {
+        bundle_updater::atomic_swap_directories(a, b)
     }
 
     fn show_native_confirm_dialog(
         &self,
-        _title: &str,
-        _message: &str,
-        _confirm_label: &str,
+        title: &str,
+        message: &str,
+        confirm_label: &str,
     ) -> io::Result<bool> {
-        Ok(false)
+        dialogs_and_shell::show_native_confirm_dialog(title, message, confirm_label)
     }
 
-    fn show_fatal_startup_dialog(&self, _title: &str, _body: &str, _log_dir: &Path) {}
-
-    fn open_external_url(&self, _url: &str) -> Result<(), PlatformError> {
-        Err(PlatformError::Unsupported("not macOS".to_owned()))
+    fn show_fatal_startup_dialog(&self, title: &str, body: &str, log_dir: &Path) {
+        dialogs_and_shell::show_fatal_startup_dialog(title, body, log_dir);
     }
 
-    fn reveal_file_in_os(&self, _raw_path: &str) -> Result<(), PlatformError> {
-        Err(PlatformError::Unsupported("not macOS".to_owned()))
+    fn open_external_url(&self, url: &str) -> Result<(), PlatformError> {
+        dialogs_and_shell::open_external_url(url)
+    }
+
+    fn reveal_file_in_os(&self, raw_path: &str) -> Result<(), PlatformError> {
+        dialogs_and_shell::reveal_file_in_os(raw_path)
     }
 
     fn local_utc_offset_seconds(&self) -> i32 {
-        0
+        dialogs_and_shell::local_utc_offset_seconds()
     }
 
     fn trim_process_working_set(&self) {}
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn macos_system_backend_exposes_consistent_capability_flags() {
+        let backend = MacosSystemBackend::new();
+        let caps = backend.detect_capabilities();
+        assert!(caps.capture_protection_supported);
+        assert!(caps.primary_modifier_is_command);
+        assert!(caps.remember_window_on_launch);
+        assert!(!caps.uses_native_tray_menu);
+    }
 }
