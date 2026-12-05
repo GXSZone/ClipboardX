@@ -13,8 +13,8 @@ mod imp {
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        HWND_MESSAGE, MSG, PostMessageW, RegisterClassW, TranslateMessage, WINDOW_EX_STYLE,
-        WINDOW_STYLE, WM_CLOSE, WM_POWERBROADCAST, WNDCLASSW,
+        HWND_MESSAGE, MSG, PostMessageW, PostQuitMessage, RegisterClassW, TranslateMessage,
+        WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLOSE, WM_DESTROY, WM_POWERBROADCAST, WNDCLASSW,
     };
     use windows::core::PCWSTR;
 
@@ -44,6 +44,13 @@ mod imp {
             // SAFETY: Destroys our hidden message-only window when signaled to stop.
             unsafe {
                 let _ = DestroyWindow(hwnd);
+            }
+            return LRESULT(0);
+        }
+        if msg == WM_DESTROY {
+            // SAFETY: Posts `WM_QUIT` on the owning power-listener thread so `GetMessageW` exits cleanly.
+            unsafe {
+                PostQuitMessage(0);
             }
             return LRESULT(0);
         }
@@ -91,7 +98,7 @@ mod imp {
                     };
                     let _ = tx.send(hwnd.0 as usize);
                     let mut msg = MSG::default();
-                    while GetMessageW(&mut msg, None, 0, 0).as_bool() {
+                    while GetMessageW(&mut msg, None, 0, 0).0 > 0 {
                         let _ = TranslateMessage(&msg);
                         DispatchMessageW(&msg);
                     }
@@ -131,4 +138,24 @@ pub fn subscribe(callback: PowerEventCallback) -> Result<PowerSubscriptionGuard,
 #[cfg(not(windows))]
 pub fn subscribe(_: PowerEventCallback) -> Result<PowerSubscriptionGuard, PlatformError> {
     Ok(PowerSubscriptionGuard::noop())
+}
+
+#[cfg(test)]
+mod tests {
+    use std::time::{Duration, Instant};
+
+    use super::*;
+
+    #[test]
+    fn power_subscription_drops_cleanly_without_hanging() {
+        let guard = subscribe(Box::new(|_| {}));
+        assert!(guard.is_ok());
+        let start = Instant::now();
+        drop(guard);
+        assert!(
+            start.elapsed() < Duration::from_secs(2),
+            "dropping power subscription took too long: {:?}",
+            start.elapsed()
+        );
+    }
 }
