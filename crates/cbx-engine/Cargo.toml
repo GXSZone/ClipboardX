@@ -1,0 +1,22 @@
+[package]
+name = "cbx-engine"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+cbx-model.workspace = true
+cbx-ocr.workspace = true
+cbx-plat-clipboard.workspace = true
+cbx-plat-input.workspace = true
+cbx-storage-blob.workspace = true
+cbx-storage-sqlite.workspace = true
+crossbeam-channel.workspace = true
+nucleo-matcher.workspace = true
+pinyin.workspace = true
+regex.workspace = true

@@ -53,6 +53,13 @@ members = [
     "crates/platform/linux/cbx-linux-wayland-input-drag",
     # v2-next L4 pure-safe platform bundle facade
     "crates/platform/cbx-platform-bundle",
+    # v2-next L3 storage, pure FSM & peripheral crates
+    "crates/cbx-storage-blob",
+    "crates/cbx-storage-sqlite",
+    "crates/cbx-ocr",
+    "crates/cbx-updater",
+    "crates/cbx-engine",
+    "crates/cbx-shell-fsm",
 ]
 
 [workspace.package]
@@ -124,6 +131,14 @@ cbx-linux-wayland-window = { path = "crates/platform/linux/cbx-linux-wayland-win
 cbx-linux-wayland-clipboard = { path = "crates/platform/linux/cbx-linux-wayland-clipboard" }
 cbx-linux-wayland-input-drag = { path = "crates/platform/linux/cbx-linux-wayland-input-drag" }
 cbx-platform-bundle = { path = "crates/platform/cbx-platform-bundle" }
+cbx-storage-blob = { path = "crates/cbx-storage-blob" }
+cbx-storage-sqlite = { path = "crates/cbx-storage-sqlite" }
+cbx-ocr = { path = "crates/cbx-ocr" }
+cbx-updater = { path = "crates/cbx-updater" }
+cbx-engine = { path = "crates/cbx-engine" }
+cbx-shell-fsm = { path = "crates/cbx-shell-fsm" }
+arc-swap = "1.7"
+crossbeam-channel = "0.5"
 
 # UI & Rendering
 gpui-kit = { version = "0.10.0", features = ["syntect"] }
