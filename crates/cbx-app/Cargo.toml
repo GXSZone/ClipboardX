@@ -1,0 +1,50 @@
+[package]
+name = "cbx-app"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+build = "build.rs"
+
+[[bin]]
+name = "clipboardx"
+path = "src/main.rs"
+
+[lints]
+workspace = true
+
+[dependencies]
+arc-swap.workspace = true
+cbx-engine.workspace = true
+cbx-model.workspace = true
+cbx-ocr.workspace = true
+cbx-plat-clipboard.workspace = true
+cbx-plat-desktop.workspace = true
+cbx-plat-display.workspace = true
+cbx-plat-drag.workspace = true
+cbx-plat-input.workspace = true
+cbx-plat-system.workspace = true
+cbx-plat-window-focus.workspace = true
+cbx-plat-window-frame.workspace = true
+cbx-platform-bundle.workspace = true
+cbx-shell-fsm.workspace = true
+cbx-storage-blob.workspace = true
+cbx-storage-sqlite.workspace = true
+cbx-ui-primitives.workspace = true
+cbx-updater.workspace = true
+crossbeam-channel.workspace = true
+gpui-kit.workspace = true
+hex.workspace = true
+hkdf.workspace = true
+image.workspace = true
+rand.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+sha2.workspace = true
+toml.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+zeroize.workspace = true
+
+[target.'cfg(target_os = "windows")'.build-dependencies]
+winresource.workspace = true

@@ -321,6 +321,24 @@ impl HistoryRepository {
         Ok(())
     }
 
+    pub fn delete_clip(&self, id: ClipItemId) -> Result<bool, StorageError> {
+        let affected = self
+            .conn
+            .execute("DELETE FROM clip_items WHERE id = ?1", params![id.0])
+            .map_err(|e| StorageError::Database(e.to_string()))?;
+        Ok(affected > 0)
+    }
+
+    pub fn record_paste_use(&self, id: ClipItemId, now_ms: i64) -> Result<(), StorageError> {
+        self.conn
+            .execute(
+                "UPDATE clip_items SET use_count = use_count + 1, updated_at = ?1 WHERE id = ?2",
+                params![now_ms, id.0],
+            )
+            .map_err(|e| StorageError::Database(e.to_string()))?;
+        Ok(())
+    }
+
     pub fn save_ocr_text(&self, id: ClipItemId, ocr_text: &str) -> Result<(), StorageError> {
         self.conn
             .execute(

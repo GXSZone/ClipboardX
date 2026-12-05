@@ -14,4 +14,4 @@ pub mod ingest;
 
 pub use actor::{CoreEngineHandle, EngineCommand, RenderSnapshot};
 pub use hot_index::{HotIndex, QuerySpec, SearchOutcome};
-pub use ingest::truncate_preview_streaming;
+pub use ingest::{ClassifiedText, classify_text, truncate_preview_streaming};
