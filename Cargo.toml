@@ -22,6 +22,37 @@ members = [
     "crates/platform/contracts/cbx-plat-drag",
     "crates/platform/contracts/cbx-plat-desktop",
     "crates/platform/contracts/cbx-plat-system",
+    # v2-next L2 Windows isolated micro-crates
+    "crates/platform/win/cbx-win-window-frame",
+    "crates/platform/win/cbx-win-window-focus",
+    "crates/platform/win/cbx-win-display",
+    "crates/platform/win/cbx-win-clipboard",
+    "crates/platform/win/cbx-win-input",
+    "crates/platform/win/cbx-win-drag",
+    "crates/platform/win/cbx-win-desktop",
+    "crates/platform/win/cbx-win-system",
+    # v2-next L2 macOS isolated micro-crates
+    "crates/platform/macos/cbx-macos-window-frame",
+    "crates/platform/macos/cbx-macos-window-focus",
+    "crates/platform/macos/cbx-macos-display",
+    "crates/platform/macos/cbx-macos-clipboard",
+    "crates/platform/macos/cbx-macos-input",
+    "crates/platform/macos/cbx-macos-drag",
+    "crates/platform/macos/cbx-macos-desktop",
+    "crates/platform/macos/cbx-macos-system",
+    # v2-next L2 Linux isolated micro-crates (common + X11 + Wayland)
+    "crates/platform/linux/cbx-linux-display",
+    "crates/platform/linux/cbx-linux-desktop",
+    "crates/platform/linux/cbx-linux-system",
+    "crates/platform/linux/cbx-linux-x11-window-frame",
+    "crates/platform/linux/cbx-linux-x11-window-focus",
+    "crates/platform/linux/cbx-linux-x11-clipboard",
+    "crates/platform/linux/cbx-linux-x11-input-drag",
+    "crates/platform/linux/cbx-linux-wayland-window",
+    "crates/platform/linux/cbx-linux-wayland-clipboard",
+    "crates/platform/linux/cbx-linux-wayland-input-drag",
+    # v2-next L4 pure-safe platform bundle facade
+    "crates/platform/cbx-platform-bundle",
 ]
 
 [workspace.package]
@@ -66,6 +97,33 @@ cbx-plat-input = { path = "crates/platform/contracts/cbx-plat-input" }
 cbx-plat-drag = { path = "crates/platform/contracts/cbx-plat-drag" }
 cbx-plat-desktop = { path = "crates/platform/contracts/cbx-plat-desktop" }
 cbx-plat-system = { path = "crates/platform/contracts/cbx-plat-system" }
+cbx-win-window-frame = { path = "crates/platform/win/cbx-win-window-frame" }
+cbx-win-window-focus = { path = "crates/platform/win/cbx-win-window-focus" }
+cbx-win-display = { path = "crates/platform/win/cbx-win-display" }
+cbx-win-clipboard = { path = "crates/platform/win/cbx-win-clipboard" }
+cbx-win-input = { path = "crates/platform/win/cbx-win-input" }
+cbx-win-drag = { path = "crates/platform/win/cbx-win-drag" }
+cbx-win-desktop = { path = "crates/platform/win/cbx-win-desktop" }
+cbx-win-system = { path = "crates/platform/win/cbx-win-system" }
+cbx-macos-window-frame = { path = "crates/platform/macos/cbx-macos-window-frame" }
+cbx-macos-window-focus = { path = "crates/platform/macos/cbx-macos-window-focus" }
+cbx-macos-display = { path = "crates/platform/macos/cbx-macos-display" }
+cbx-macos-clipboard = { path = "crates/platform/macos/cbx-macos-clipboard" }
+cbx-macos-input = { path = "crates/platform/macos/cbx-macos-input" }
+cbx-macos-drag = { path = "crates/platform/macos/cbx-macos-drag" }
+cbx-macos-desktop = { path = "crates/platform/macos/cbx-macos-desktop" }
+cbx-macos-system = { path = "crates/platform/macos/cbx-macos-system" }
+cbx-linux-display = { path = "crates/platform/linux/cbx-linux-display" }
+cbx-linux-desktop = { path = "crates/platform/linux/cbx-linux-desktop" }
+cbx-linux-system = { path = "crates/platform/linux/cbx-linux-system" }
+cbx-linux-x11-window-frame = { path = "crates/platform/linux/cbx-linux-x11-window-frame" }
+cbx-linux-x11-window-focus = { path = "crates/platform/linux/cbx-linux-x11-window-focus" }
+cbx-linux-x11-clipboard = { path = "crates/platform/linux/cbx-linux-x11-clipboard" }
+cbx-linux-x11-input-drag = { path = "crates/platform/linux/cbx-linux-x11-input-drag" }
+cbx-linux-wayland-window = { path = "crates/platform/linux/cbx-linux-wayland-window" }
+cbx-linux-wayland-clipboard = { path = "crates/platform/linux/cbx-linux-wayland-clipboard" }
+cbx-linux-wayland-input-drag = { path = "crates/platform/linux/cbx-linux-wayland-input-drag" }
+cbx-platform-bundle = { path = "crates/platform/cbx-platform-bundle" }
 
 # UI & Rendering
 gpui-kit = { version = "0.10.0", features = ["syntect"] }

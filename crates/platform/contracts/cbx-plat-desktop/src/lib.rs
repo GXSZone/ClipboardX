@@ -24,13 +24,13 @@ pub type TrayEventCallback = Box<dyn Fn(TrayEvent) + Send + Sync>;
 /// Callback invoked immediately when a secondary process signals this primary instance.
 pub type WakeupCallback = Box<dyn Fn(WakeupCommand) + Send + Sync>;
 
-/// RAII handle keeping the system tray icon alive until dropped.
+/// RAII handle keeping the system tray icon alive on its owning thread until dropped.
 pub struct TrayHostHandle {
-    on_drop: Option<Box<dyn FnOnce() + Send>>,
+    on_drop: Option<Box<dyn FnOnce()>>,
 }
 
 impl TrayHostHandle {
-    pub fn new(on_drop: impl FnOnce() + Send + 'static) -> Self {
+    pub fn new(on_drop: impl FnOnce() + 'static) -> Self {
         Self {
             on_drop: Some(Box::new(on_drop)),
         }

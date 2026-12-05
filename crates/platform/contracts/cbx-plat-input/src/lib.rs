@@ -17,13 +17,13 @@ pub enum PasteShortcut {
 /// Callback invoked whenever a registered global hotkey fires.
 pub type HotkeyCallback = Box<dyn Fn(HotkeyEventKind) + Send + Sync>;
 
-/// RAII handle unregistering global hotkeys and low-level hooks on drop.
+/// RAII handle unregistering global hotkeys and low-level hooks on its owning thread on drop.
 pub struct HotkeyRegistrationGuard {
-    on_drop: Option<Box<dyn FnOnce() + Send>>,
+    on_drop: Option<Box<dyn FnOnce()>>,
 }
 
 impl HotkeyRegistrationGuard {
-    pub fn new(on_drop: impl FnOnce() + Send + 'static) -> Self {
+    pub fn new(on_drop: impl FnOnce() + 'static) -> Self {
         Self {
             on_drop: Some(Box::new(on_drop)),
         }

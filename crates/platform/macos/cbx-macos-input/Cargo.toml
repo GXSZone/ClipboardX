@@ -1,0 +1,16 @@
+[package]
+name = "cbx-macos-input"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cbx-model.workspace = true
+cbx-plat-input.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+global-hotkey.workspace = true
