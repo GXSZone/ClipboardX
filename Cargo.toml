@@ -12,6 +12,16 @@ members = [
     "crates/clipboardx-ocr",
     "crates/clipboardx-updater",
     "crates/clipboardx-app",
+    # v2-next L0 foundation & L1 platform contract micro-crates
+    "crates/cbx-model",
+    "crates/platform/contracts/cbx-plat-window-frame",
+    "crates/platform/contracts/cbx-plat-window-focus",
+    "crates/platform/contracts/cbx-plat-display",
+    "crates/platform/contracts/cbx-plat-clipboard",
+    "crates/platform/contracts/cbx-plat-input",
+    "crates/platform/contracts/cbx-plat-drag",
+    "crates/platform/contracts/cbx-plat-desktop",
+    "crates/platform/contracts/cbx-plat-system",
 ]
 
 [workspace.package]
@@ -47,6 +57,15 @@ clipboardx-platform-linux = { path = "crates/clipboardx-platform-linux" }
 clipboardx-platform = { path = "crates/clipboardx-platform" }
 clipboardx-ocr = { path = "crates/clipboardx-ocr" }
 clipboardx-updater = { path = "crates/clipboardx-updater" }
+cbx-model = { path = "crates/cbx-model" }
+cbx-plat-window-frame = { path = "crates/platform/contracts/cbx-plat-window-frame" }
+cbx-plat-window-focus = { path = "crates/platform/contracts/cbx-plat-window-focus" }
+cbx-plat-display = { path = "crates/platform/contracts/cbx-plat-display" }
+cbx-plat-clipboard = { path = "crates/platform/contracts/cbx-plat-clipboard" }
+cbx-plat-input = { path = "crates/platform/contracts/cbx-plat-input" }
+cbx-plat-drag = { path = "crates/platform/contracts/cbx-plat-drag" }
+cbx-plat-desktop = { path = "crates/platform/contracts/cbx-plat-desktop" }
+cbx-plat-system = { path = "crates/platform/contracts/cbx-plat-system" }
 
 # UI & Rendering
 gpui-kit = { version = "0.10.0", features = ["syntect"] }
