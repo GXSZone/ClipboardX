@@ -6,7 +6,7 @@
 > **运作规则（经验进化飞轮）**：
 > 1. 每次复盘近期提交时，重点审计三件事：**哪些改动很快被二次打补丁重修？哪些本不该合入？哪些验证过薄？**
 > 2. 每条教训必须包含 **规则（Rule）→ 原因（Why）→ 铁证（Evidence：真实 Commit / Issue / 日期）→ `Seen`（在不同日期被复盘命中的次数）**。
-> 3. **三犯入典**：同一模式在 **3 个不同日期** 反复出现时，将其晋升至 [docs/code-standards.md](docs/code-standards.md)，并优先转化为 `crates/clipboardx-model/tests/architecture_axioms.rs` 或单元测试的**机器强制门禁**。
+> 3. **三犯入典**：同一模式在 **3 个不同日期** 反复出现时，将其晋升至 [docs/code-standards.md](docs/code-standards.md)，并优先转化为 `crates/cbx-model/tests/architecture_axioms.rs` 或单元测试的**机器强制门禁**。
 > 4. **定期压缩防膨胀**：当历史条目过长时，将已固化的旧流水归档于 Git 历史，正文仅保留高信号速查规则，控制上下文开销。
 
 ---
@@ -26,14 +26,14 @@
 - **Seen**：1（2026-12-04）
 
 ### 3. macOS 自更新必须走 `.app` 整包原子事务，并守住超时与软链清理
-- **规则**：macOS 不得做单二进制原地覆盖；必须 `ditto` 解压验签后同卷 `renamex_np(RENAME_SWAP)` 交换整包，启动等待必须设置有限超时（60s），清理暂存目录时同步清理悬空 `active` 软链，且全部事务状态机收敛在 `clipboardx-updater`。
+- **规则**：macOS 不得做单二进制原地覆盖；必须 `ditto` 解压验签后同卷 `renamex_np(RENAME_SWAP)` 交换整包，启动等待必须设置有限超时（60s），清理暂存目录时同步清理悬空 `active` 软链，且全部事务状态机收敛在 `cbx-updater` 与 `cbx-macos-system`。
 - **原因**：仅替换 Mach-O 二进制会破坏 `.app` 整体签名；无上限轮询会导致升级 helper 永不退出；残留悬空软链会干扰下次更新探测。
 - **铁证**：Issue `#6`、PR `#7`、commit `60dc37c`、`a480885`、`6fc658f`（已固化为 `axiom_no_macos_update_module_in_app`）。
 - **Seen**：2（2026-12-04）
 
 ### 4. OS 凭据库稳定性属于平台能力，启动失败严禁静默退出
 - **规则**：
-  1. 严禁在 `clipboardx-storage` 或 `clipboardx-app` 里用 `#[cfg(target_os)]` 硬编码凭据存储差异；必须由三端 OS crate 在 `PlatformCapabilities.secret_store_policy` 动态探测（Windows 凭据库 / macOS 检测稳定 `TeamIdentifier` 区分正式签名与 ad-hoc / Linux 检测 D-Bus Secret Service 可用性）。
+  1. 严禁在 `cbx-storage-*` 或 `cbx-app` 里用 `#[cfg(target_os)]` 硬编码凭据存储差异；必须由三端 OS crate 在 `PlatformCapabilities.secret_store_policy` 动态探测（Windows 凭据库 / macOS 检测稳定 `TeamIdentifier` 区分正式签名与 ad-hoc / Linux 检测 D-Bus Secret Service 可用性）。
   2. `AppRuntime::bootstrap()` 失败时必须弹出跨平台原生错误框（`show_native_confirm_dialog`）展示具体原因与日志目录路径，严禁仅 `eprintln!` 后静默退出。
 - **原因**：macOS 开源包使用 ad-hoc 签名时每次发版 `cdhash` 变化，导致 `login.keychain-db` 反复弹窗授权，拒权后从 Finder 启动完全无提示闪退；Linux 极简 WM（如 Niri/Hyprland）若未安装 keyring daemon 也会遇到同类启动失败。
 - **铁证**：Issue `#10`、commit `d13de46` 及后续 `SecretStorePolicy` 架构演进（已固化为 `axiom_no_target_os_leak_in_storage`）。
@@ -54,7 +54,7 @@
 - **Seen**：1（2026-12-04）
 
 ### 7. Windows 宿主机改动非 Windows 平台代码必须交叉静态验证，并跟踪新版 Rust Clippy
-- **规则**：修改 `clipboardx-platform-{macos,linux}`、`clipboardx-updater` 或条件编译分支后，必须在提交前使用 `clippy-driver --edition=2024 -D warnings` 模拟对应 `target_os` + `aarch64`/`x86_64` 编译检查；固定大小切片分块（含测试代码）统一使用 `as_chunks::<N>()`（禁用 `chunks_exact(N)`），C 字符串统一用 `c"..."` 字面量。
+- **规则**：修改 `crates/platform/{macos,linux}/`、`cbx-updater` 或条件编译分支后，必须在提交前使用 `clippy-driver --edition=2024 -D warnings` 模拟对应 `target_os` + `aarch64`/`x86_64` 编译检查；固定大小切片分块（含测试代码）统一使用 `as_chunks::<N>()`（禁用 `chunks_exact(N)`），C 字符串统一用 `c"..."` 字面量。
 - **原因**：仅在本机 Windows 跑 `cargo clippy` 会跳过 macOS/Linux 条件编译分支；Rust 1.100 新增的 `clippy::chunks_exact_to_as_chunks` 已两次导致 CI `-D warnings` 爆红。
 - **铁证**：commit `86eeda5`、`50f6dd1`、`569180b`、`4f8a2b2`。
 - **Seen**：3（2026-12-04；已多次触发，新增代码含单测须全量遵守）

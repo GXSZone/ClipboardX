@@ -88,21 +88,20 @@
 
 ## 仓库架构
 
-ClipboardX 采用 **11-Crate 物理隔离六边形架构**与严格 DAG 依赖：8 个上层与核心 crate 全部强制 `#![forbid(unsafe_code)]`，所有 OS 原生 FFI 物理隔离在三个互不依赖的平台 crate（`clipboardx-platform-{win,macos,linux}`）中并按目标平台条件编译链接；全平台实现 **零 `enigo` 依赖**（Windows Win32 `SendInput`、macOS `CGEvent`、Linux `dlopen` `libXtst` + Wayland 优雅降级），并通过 `PlatformCapabilities` 能力表、OS 序列号防自回环与粘贴前精准验靶实现三端原生解耦，修改单端问题零跨端牵连。
+ClipboardX 采用 **44-Crate 物理隔离架构**与严格无环 DAG 依赖：18 个核心与上层 crate（领域模型、8 个纯安全平台契约、统一装配门面、双库与 Blob 存储、OCR、自更新、核心引擎、状态机、UI 原语与桌面应用）全部强制 `#![forbid(unsafe_code)]`；所有 OS 原生 FFI 物理隔离在 `crates/platform/{win,macos,linux}/` 下的 26 个单职责微 crate 中（彼此零横向依赖），并按目标平台条件编译链接；全平台实现 **零 `enigo`、零 `syntect`** 依赖，并通过 `PlatformCapabilities` 能力表、OS 序列号防自回环与粘贴前精准验靶实现三端原生解耦，修改单端单一能力零跨端牵连。
 
-| Crate | 职责 |
+| 分层 / Crate 组 | 职责 |
 | :--- | :--- |
-| `clipboardx-model` | 唯一事实来源（SSOT）：领域模型、`PlatformCapabilities`、`DisplaySession`、`SelfUpdateStrategy`、主题色表、布局常量、快捷键、配置 Schema 与端口 Trait |
-| `clipboardx-platform-shared` | 纯安全跨平台基座：6 大正交 OS 后端 Trait 及共享几何/多屏坐标算法、窗口角色互斥表、文件单实例锁、隐私保密标记规则表、拖放编解码与键位算法 |
-| `clipboardx-platform-win` | Windows 物理隔离后端（`unsafe` 边界）：Win32/DWM/OLE、`WH_KEYBOARD_LL` 低级热键钩子、`SendInput` 原子粘贴、冻帧幕布零撕裂切换与 OLE 原生拖出 |
-| `clipboardx-platform-macos` | macOS 物理隔离后端（`unsafe` 边界）：AppKit/CoreGraphics/AX、`CGEvent` 原子粘贴、异构 Retina 每屏独立缩放、全屏 Spaces 浮层与 `NSDraggingSession` 原生拖出 |
-| `clipboardx-platform-linux` | Linux 物理隔离后端（`unsafe` 边界）：动态 `dlopen` `libX11`/`libXrandr`/`libXtst`（零 `enigo`）、XDND v5 原生拖出、EWMH 窗口焦点控制与 Wayland 能力探测 |
-| `clipboardx-platform` | 纯安全统一平台门面（仅条件链接当前平台 OS crate）：剪贴板监听、OS 序列号双保险防自回环、Wayland 轻量防风暴、粘贴前验靶、双模热键状态机、系统托盘与自动连填 |
-| `clipboardx-storage` | 加密持久化：SQLCipher 双库、CAS `XChaCha20-Poly1305` 存储、缩略图缓存与系统密钥环 |
-| `clipboardx-core` | 纯业务逻辑：内容识别、多维检索、去重淘汰、Ditto 迁移与 `.cbx` 加密归档导入导出 |
-| `clipboardx-ocr` | OCR 适配层：系统原生识别（WinRT / macOS Vision）与子进程沙箱化离线插件管理 |
-| `clipboardx-updater` | 三端零胶水更新器：Ed25519 验签与 SHA-256 校验、跨平台更新策略探测与原子替换/事务回滚 |
-| `clipboardx-app` | GPUI 桌面应用：基于 `PlatformCapabilities` 能力驱动组装悬浮窗壳层、历史列表、账号保险箱、设置中心与主题动效 |
+| `cbx-model` | 唯一事实来源（SSOT）：领域模型、`PlatformCapabilities`、`HoverPopupSurfaceStrategy`、`DisplaySession`、`SelfUpdateStrategy`、主题色表、快捷键、配置 Schema 与自动化架构公理 |
+| `crates/platform/contracts/cbx-plat-*`（8 个） | 纯安全正交平台契约：窗口外观、焦点与辅助弹窗、多屏显示、剪贴板、输入与热键、原生拖出、桌面集成（托盘/自启/唤醒 IPC）、系统能力（密钥环/电源/OCR/更新） |
+| `crates/platform/win/cbx-win-*`（8 个） | Windows 物理隔离后端（`unsafe` 边界）：Win32/DWM/OLE、`WH_KEYBOARD_LL` 热键钩子、`SendInput` 原子粘贴、零依赖 COM OLE 拖出、Named Event 零轮询唤醒、WinRT OCR 与 `.exe/.old` 原子更新 |
+| `crates/platform/macos/cbx-macos-*`（8 个） | macOS 物理隔离后端（`unsafe` 边界）：AppKit/CoreGraphics/AX、`CGEvent` 原子粘贴、卡片贴合原生阴影弹窗、全屏 Spaces 浮层、`NSDraggingSession` 拖出、Vision OCR 与 `.app` 整包事务更新 |
+| `crates/platform/linux/cbx-linux-*`（10 个） | Linux 物理隔离后端（`unsafe` 边界）：共享显示/桌面/系统 + X11 `dlopen` `libX11`/`libXrandr`/`libXtst` 与 XDND v5 + Wayland 协议后端 |
+| `cbx-platform-bundle` | 纯安全统一平台装配门面（仅按目标 OS 条件链接对应微 crate 组并装配 `PlatformBundle`） |
+| `cbx-storage-blob` · `cbx-storage-sqlite` | 加密持久化：SQLCipher 双库（`history.db` + `vault.db`）、CAS `XChaCha20-Poly1305` 存储与策略驱动密钥存储 |
+| `cbx-engine` · `cbx-shell-fsm` | SoA 热索引与单写者无锁 `RenderSnapshot` 发布、内容解析、去重淘汰、`.cbx` 加密归档与纯函数壳层/焦点状态机 |
+| `cbx-ocr` · `cbx-updater` | 系统原生 OCR 与子进程沙箱化离线插件；Ed25519 + SHA-256 验签的三端零胶水更新器 |
+| `cbx-ui-primitives` · `cbx-app` | 瘦身 GPUI 原语（统一 `UiScale` 100%–140%、`GlassTokensCache`、精选本地 SVG 图标）与 `PlatformCapabilities` 驱动的桌面应用（`clipboardx` 主程序） |
 
 ---
 
@@ -110,7 +109,7 @@ ClipboardX 采用 **11-Crate 物理隔离六边形架构**与严格 DAG 依赖�
 
 ```bash
 # 启动桌面应用
-cargo run -p clipboardx-app
+cargo run -p cbx-app
 
 # 运行全仓编译检查、Clippy 门禁与单元测试
 cargo check --workspace --all-targets

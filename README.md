@@ -88,21 +88,20 @@ Pre-built binaries are available on [GitHub Releases](https://github.com/GXSZone
 
 ## Architecture
 
-ClipboardX uses an **11-crate physically isolated hexagonal architecture** with a strict DAG. Eight crates (core, storage, model, shared platform traits, pure-safe platform facade, OCR, updater, and GPUI app) enforce `#![forbid(unsafe_code)]`; all OS FFI lives strictly inside three mutually independent platform crates (`clipboardx-platform-{win,macos,linux}`) linked conditionally per target OS with **zero `enigo` dependency** (native Win32 `SendInput`, macOS `CGEvent`, and Linux `dlopen` `libXtst` + Wayland graceful fallback), OS sequence-number anti-loopback, pre-paste target verification, and capability-driven UI decoupling via `PlatformCapabilities`.
+ClipboardX uses a **44-crate physically isolated architecture** with a strictly acyclic DAG. Eighteen crates (model, 8 pure-safe platform contracts, platform bundle facade, blob & SQLite storage, OCR, updater, core engine, shell FSM, UI primitives, and GPUI app) enforce `#![forbid(unsafe_code)]`; all OS FFI lives strictly inside 26 mutually independent per-capability platform crates under `crates/platform/{win,macos,linux}/` linked conditionally per target OS with **zero `enigo` and zero `syntect` dependencies**, OS sequence-number anti-loopback, pre-paste target verification, and capability-driven UI decoupling via `PlatformCapabilities`.
 
-| Crate | Responsibility |
+| Layer / Crate Group | Responsibility |
 | :--- | :--- |
-| `clipboardx-model` | Single source of truth (SSOT) for domain models, `PlatformCapabilities`, `DisplaySession`, `SelfUpdateStrategy`, themes, layouts, shortcuts, config schema, and port traits |
-| `clipboardx-platform-shared` | Pure-safe platform foundation defining 6 orthogonal OS backend traits plus shared geometry/multi-DPI math, window-role registry, single-instance locking, privacy marker rules, drag codecs, and keymaps |
-| `clipboardx-platform-win` | Isolated Windows native backend (`unsafe` boundary): Win32/DWM/OLE, `WH_KEYBOARD_LL` hotkey hook, `SendInput` atomic paste, freeze-curtain transitions, and OLE drag-out |
-| `clipboardx-platform-macos` | Isolated macOS native backend (`unsafe` boundary): AppKit/CoreGraphics/AX, `CGEvent` atomic paste, per-screen Retina scaling, full-screen Spaces overlay, and `NSDraggingSession` drag-out |
-| `clipboardx-platform-linux` | Isolated Linux native backend (`unsafe` boundary): `dlopen` `libX11`/`libXrandr`/`libXtst` (zero `enigo`), XDND v5 drag-out, EWMH focus/window control, and Wayland protocol capability probing |
-| `clipboardx-platform` | Pure-safe unified platform facade linking only the active target OS crate; provides clipboard watcher, OS sequence-number anti-loopback, lightweight Wayland fingerprinting, pre-paste target verification, dual-mode hotkey state machine, tray, and auto-fill |
-| `clipboardx-storage` | SQLCipher dual-DB persistence, `XChaCha20-Poly1305` CAS blobs, thumbnails, and OS keyring integration |
-| `clipboardx-core` | Business logic, content inspector, search engine, deduplication, Ditto migration, and `.cbx` encrypted archive export/import |
-| `clipboardx-ocr` | Native OS OCR providers (WinRT / macOS Vision) and isolated child-process OCR plugin manager |
-| `clipboardx-updater` | Zero-glue cross-platform updater: Ed25519 + SHA-256 verification, self-update strategy probing, and atomic swap/rollback transactions |
-| `clipboardx-app` | GPUI desktop application assembling shell, history, vault, settings, and theme systems driven by `PlatformCapabilities` |
+| `cbx-model` | Single source of truth (SSOT) for domain models, `PlatformCapabilities`, `HoverPopupSurfaceStrategy`, `DisplaySession`, `SelfUpdateStrategy`, themes, shortcuts, config schema, and architectural axiom tests |
+| `crates/platform/contracts/cbx-plat-*` (8 crates) | Pure-safe orthogonal OS backend contracts: window frame, window focus & popups, display, clipboard, input & hotkeys, drag-out, desktop (tray/autostart/wakeup IPC), and system (keyring/power/OCR/updater) |
+| `crates/platform/win/cbx-win-*` (8 crates) | Isolated Windows native backends (`unsafe` boundary): Win32/DWM/OLE, `WH_KEYBOARD_LL` hotkey hook, `SendInput` atomic paste, zero-dep COM OLE drag-out, Named Event wakeup IPC, WinRT OCR, and `.exe/.old` atomic updates |
+| `crates/platform/macos/cbx-macos-*` (8 crates) | Isolated macOS native backends (`unsafe` boundary): AppKit/CoreGraphics/AX, `CGEvent` atomic paste, fit-to-card native-shadow popups, full-screen Spaces overlay, `NSDraggingSession` drag-out, Vision OCR, and `.app` bundle transactions |
+| `crates/platform/linux/cbx-linux-*` (10 crates) | Isolated Linux native backends (`unsafe` boundary): shared display/desktop/system + X11 `dlopen` `libX11`/`libXrandr`/`libXtst` & XDND v5 + Wayland protocol backends |
+| `cbx-platform-bundle` | Pure-safe unified platform facade linking only the active target OS crate group and assembling `PlatformBundle` |
+| `cbx-storage-blob` · `cbx-storage-sqlite` | SQLCipher dual-DB persistence (`history.db` + `vault.db`), `XChaCha20-Poly1305` CAS blobs, and policy-driven secret storage |
+| `cbx-engine` · `cbx-shell-fsm` | SoA hot index + single-writer actor publishing lock-free `RenderSnapshot`, deduplication, `.cbx` encrypted archive, and pure-function shell/focus state machines |
+| `cbx-ocr` · `cbx-updater` | Native OS OCR + sandboxed plugin manager; Ed25519 + SHA-256 verified cross-platform self-updater |
+| `cbx-ui-primitives` · `cbx-app` | Slim GPUI component primitives (`UiScale` 100%–140%, `GlassTokensCache`, curated local SVG icons) and desktop application (`clipboardx` binary) driven strictly by `PlatformCapabilities` |
 
 ---
 
@@ -110,7 +109,7 @@ ClipboardX uses an **11-crate physically isolated hexagonal architecture** with 
 
 ```bash
 # Run the desktop application
-cargo run -p clipboardx-app
+cargo run -p cbx-app
 
 # Run all workspace checks, linter, and tests
 cargo check --workspace --all-targets
