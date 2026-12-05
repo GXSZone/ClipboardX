@@ -293,12 +293,18 @@ impl AppRuntime {
         {
             let _ = self.storage_tx.try_send(StorageTask::RecordPaste(id));
             if auto_paste {
-                if let Ok(guard) = self.last_foreground.lock()
-                    && let Some(tok) = *guard
-                {
-                    let _ = self.platform.window_focus.restore_foreground_window(tok);
+                let target = self.last_foreground.lock().ok().and_then(|guard| *guard);
+                if let Some(tok) = target {
+                    if let Err(err) = self.platform.restore_and_paste(tok) {
+                        tracing::warn!(
+                            target_token = tok.0,
+                            error = %err,
+                            "auto-paste aborted cleanly after copying item to clipboard"
+                        );
+                    }
+                } else if !self.platform.input.is_secure_event_input_enabled() {
+                    let _ = self.platform.input.simulate_paste(PasteShortcut::Standard);
                 }
-                let _ = self.platform.input.simulate_paste(PasteShortcut::Standard);
             }
         }
     }

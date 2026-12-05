@@ -6,9 +6,11 @@
 //! Exposes a single immutable [`PlatformBundle`] of trait objects so `cbx-engine`, `cbx-ocr`,
 //! `cbx-updater`, and `cbx-app` remain 100% OS-agnostic and zero-`unsafe`.
 
+mod paste;
+
 use std::sync::Arc;
 
-use cbx_model::PlatformCapabilities;
+use cbx_model::{ForegroundWindowToken, PlatformCapabilities, PlatformError};
 use cbx_plat_clipboard::ClipboardBackend;
 use cbx_plat_desktop::DesktopIntegrationBackend;
 use cbx_plat_display::DisplayBackend;
@@ -17,6 +19,8 @@ use cbx_plat_input::InputAndHotkeyBackend;
 use cbx_plat_system::SystemPlatformBackend;
 use cbx_plat_window_focus::WindowFocusBackend;
 use cbx_plat_window_frame::WindowFrameBackend;
+
+pub use paste::{PasteTiming, preferred_paste_shortcut_for_app, restore_and_paste_with_timing};
 
 /// Aggregated pure-safe handle to all 8 orthogonal platform capability backends.
 #[derive(Clone)]
@@ -112,6 +116,19 @@ impl PlatformBundle {
                 }
             }
         }
+    }
+
+    /// Restores focus to `target`, verifies activation and Secure Event Input state after focus
+    /// returns, waits for held modifiers to release, re-verifies foreground ownership, and emits
+    /// the platform-appropriate paste shortcut.
+    pub fn restore_and_paste(&self, target: ForegroundWindowToken) -> Result<(), PlatformError> {
+        restore_and_paste_with_timing(
+            &self.capabilities,
+            self.window_focus.as_ref(),
+            self.input.as_ref(),
+            target,
+            PasteTiming::default(),
+        )
     }
 }
 
