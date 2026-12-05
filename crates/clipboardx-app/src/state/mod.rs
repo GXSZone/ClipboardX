@@ -10,7 +10,7 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use clipboardx_core::{
     AppPaths, CbxArchive, CbxExportStats, CbxImportStats, ClipboardCoalescer, ClipboardService,
@@ -38,8 +38,8 @@ use gpui_kit::Image;
 use rust_i18n::t;
 
 use self::config_persister::{
-    ConfigPersister, push_toast_to_slot, should_skip_captured_payload,
-    toast_message_for_platform_error,
+    ConfigPersister, PENDING_TOAST_TTL, push_toast_to_slot, should_skip_captured_payload,
+    take_fresh_toast_from_slot, toast_message_for_platform_error,
 };
 pub use self::image_cache::release_gpu_image;
 use self::image_cache::{
@@ -48,8 +48,8 @@ use self::image_cache::{
 };
 use self::workers::{
     spawn_background_maintenance, spawn_background_ocr_worker, spawn_manual_update_check,
-    spawn_periodic_update_check, spawn_rapidocr_download, spawn_restore_and_paste,
-    spawn_update_download,
+    spawn_periodic_update_check, spawn_rapidocr_download, spawn_update_download,
+    spawn_verify_and_paste,
 };
 
 /// Events sent from background listeners or settings window to the GPUI UI loop.
@@ -139,7 +139,7 @@ impl StorageBreakdown {
 
 type UiWakeupCallback = Arc<dyn Fn() + Send + Sync>;
 pub(super) type UiWakeupSlot = Arc<Mutex<Option<UiWakeupCallback>>>;
-pub(super) type PendingToastSlot = Arc<Mutex<Option<String>>>;
+pub(super) type PendingToastSlot = Arc<Mutex<Option<(String, Instant)>>>;
 
 pub(super) fn trigger_ui_wakeup(slot: &UiWakeupSlot) {
     let cb = slot.lock().ok().and_then(|g| g.clone());
@@ -212,6 +212,7 @@ pub struct AppRuntime {
     ui_tx: Sender<UiEvent>,
     ui_wakeup: UiWakeupSlot,
     pending_toast: PendingToastSlot,
+    pending_auto_paste: Mutex<Option<(Option<ForegroundWindowToken>, &'static str)>>,
 }
 
 impl AppRuntime {
@@ -442,6 +443,7 @@ impl AppRuntime {
             ui_tx,
             ui_wakeup,
             pending_toast: Arc::new(Mutex::new(None)),
+            pending_auto_paste: Mutex::new(None),
         }))
     }
 
@@ -545,9 +547,37 @@ impl AppRuntime {
         );
     }
 
-    /// Takes the latest queued Toast message, if any.
+    /// Takes the latest queued Toast message if it has not expired past [`PENDING_TOAST_TTL`].
     pub fn take_pending_toast(&self) -> Option<String> {
-        self.pending_toast.lock().ok().and_then(|mut g| g.take())
+        take_fresh_toast_from_slot(&self.pending_toast, Instant::now(), PENDING_TOAST_TTL)
+    }
+
+    /// Synchronously restores OS foreground focus to the last captured external application
+    /// on the UI thread (independent of AutoPaste settings, Accessibility trust, or Secure Input).
+    pub fn restore_foreground_now(&self) {
+        if let Some(target) = self.current_foreground_target() {
+            let _ = self.platform.restore_foreground_window(target);
+        }
+    }
+
+    /// Launches Stage-2 background foreground verification and native paste injection for any
+    /// queued paste action after the UI thread has hidden the panel and restored focus.
+    pub fn dispatch_pending_auto_paste(&self) {
+        let pending = self
+            .pending_auto_paste
+            .lock()
+            .ok()
+            .and_then(|mut guard| guard.take());
+        if let Some((token, label)) = pending {
+            spawn_verify_and_paste(
+                Arc::clone(&self.platform),
+                token,
+                label,
+                Arc::clone(&self.pending_toast),
+                self.ui_tx.clone(),
+                Arc::clone(&self.ui_wakeup),
+            );
+        }
     }
 
     /// Installs a thread-safe wakeup callback invoked whenever background threads or UI actions
@@ -862,24 +892,19 @@ impl AppRuntime {
             && self.capabilities().auto_paste;
 
         if should_auto_paste {
-            // Copy rather than `.take()` so pinned windows can auto-paste multiple items in a row
-            // into the same target application without pasting into ClipboardX's own search box.
+            // Queue Stage-2 verification & paste until `ShellController::handle_after_paste`
+            // finishes hiding the panel and restoring foreground focus on the UI thread.
             let token = self.current_foreground_target();
-            spawn_restore_and_paste(
-                Arc::clone(&self.platform),
-                token,
-                "auto-paste",
-                Arc::clone(&self.pending_toast),
-                self.ui_tx.clone(),
-                Arc::clone(&self.ui_wakeup),
-            );
+            if let Ok(mut guard) = self.pending_auto_paste.lock() {
+                *guard = Some((token, "auto-paste"));
+            }
         }
 
         Ok(())
     }
 
     /// Writes an ad-hoc plain-text string (such as extracted image OCR text on `Shift+Enter`)
-    /// to the OS clipboard and triggers focus restoration + paste when `AutoPaste` is enabled.
+    /// to the OS clipboard and queues Stage-2 verification + paste when `AutoPaste` is enabled.
     pub fn execute_raw_text_paste(&self, plain: String) {
         let payload = ClipboardPayload::Text { plain };
         if let Err(err) = self.platform.write_clipboard(&payload) {
@@ -891,14 +916,9 @@ impl AppRuntime {
             cfg.paste_mode == PasteActionMode::AutoPaste && self.capabilities().auto_paste;
         if should_auto_paste {
             let token = self.current_foreground_target();
-            spawn_restore_and_paste(
-                Arc::clone(&self.platform),
-                token,
-                "raw text auto-paste",
-                Arc::clone(&self.pending_toast),
-                self.ui_tx.clone(),
-                Arc::clone(&self.ui_wakeup),
-            );
+            if let Ok(mut guard) = self.pending_auto_paste.lock() {
+                *guard = Some((token, "raw text auto-paste"));
+            }
         }
     }
 

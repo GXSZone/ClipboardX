@@ -125,6 +125,8 @@ pub fn toast_message_for_platform_error(err: &PlatformError) -> Option<String> {
     }
 }
 
+pub(super) const PENDING_TOAST_TTL: Duration = Duration::from_secs(2);
+
 pub(super) fn push_toast_to_slot(
     slot: &PendingToastSlot,
     ui_tx: &Sender<UiEvent>,
@@ -132,10 +134,23 @@ pub(super) fn push_toast_to_slot(
     message: String,
 ) {
     if let Ok(mut guard) = slot.lock() {
-        *guard = Some(message);
+        *guard = Some((message, std::time::Instant::now()));
     }
     let _ = ui_tx.send(UiEvent::ToastUpdated);
     trigger_ui_wakeup(ui_wakeup);
+}
+
+pub(super) fn take_fresh_toast_from_slot(
+    slot: &PendingToastSlot,
+    now: std::time::Instant,
+    ttl: Duration,
+) -> Option<String> {
+    let entry = slot.lock().ok().and_then(|mut guard| guard.take())?;
+    if now.saturating_duration_since(entry.1) <= ttl {
+        Some(entry.0)
+    } else {
+        None
+    }
 }
 
 #[cfg(test)]
@@ -228,5 +243,30 @@ mod tests {
         );
         assert!(toast_message_for_platform_error(&PlatformError::Window("other".into())).is_none());
         rust_i18n::set_locale("zh-CN");
+    }
+
+    #[test]
+    fn pending_toast_slot_expires_stale_messages_after_ttl() {
+        let slot: PendingToastSlot = std::sync::Arc::new(std::sync::Mutex::new(None));
+        let t0 = std::time::Instant::now();
+        if let Ok(mut g) = slot.lock() {
+            *g = Some(("fresh".to_owned(), t0));
+        }
+        assert_eq!(
+            take_fresh_toast_from_slot(&slot, t0 + Duration::from_millis(500), PENDING_TOAST_TTL),
+            Some("fresh".to_owned())
+        );
+
+        if let Ok(mut g) = slot.lock() {
+            *g = Some(("stale".to_owned(), t0));
+        }
+        assert_eq!(
+            take_fresh_toast_from_slot(
+                &slot,
+                t0 + PENDING_TOAST_TTL + Duration::from_millis(1),
+                PENDING_TOAST_TTL
+            ),
+            None
+        );
     }
 }

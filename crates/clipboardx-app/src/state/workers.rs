@@ -493,10 +493,10 @@ fn run_isolated_native_ocr(png_bytes: &[u8]) -> Option<String> {
     if text.is_empty() { None } else { Some(text) }
 }
 
-/// Restores focus to the previous external foreground window and verifies target ownership
-/// before emitting the native paste shortcut; degrades safely to clipboard-only copy on refusal
-/// and surfaces actionable platform restriction notices via Toast.
-pub(super) fn spawn_restore_and_paste(
+/// Verifies that the previously restored external foreground window is active and safe before
+/// emitting the native paste shortcut; degrades safely to clipboard-only copy on refusal and
+/// surfaces actionable platform restriction notices via short-lived Toast.
+pub(super) fn spawn_verify_and_paste(
     platform: Arc<DesktopPlatformBridge>,
     token: Option<ForegroundWindowToken>,
     label: &'static str,
@@ -512,11 +512,11 @@ pub(super) fn spawn_restore_and_paste(
         return;
     };
     thread::spawn(move || {
-        if let Err(err) = platform.restore_and_paste(target) {
+        if let Err(err) = platform.verify_and_paste(target) {
             tracing::warn!(
                 action = label,
                 error = %err,
-                "auto-paste restore/verify failed; degrading to clipboard-only copy"
+                "auto-paste verify/inject failed; degrading to clipboard-only copy"
             );
             if let Some(msg) = toast_message_for_platform_error(&err) {
                 push_toast_to_slot(&toast_slot, &ui_tx, &ui_wakeup, msg);

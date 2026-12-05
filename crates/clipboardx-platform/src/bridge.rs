@@ -17,6 +17,8 @@ use crate::privacy::SelfWriteSuppressor;
 const FOCUS_VERIFY_MAX_WAIT: Duration = Duration::from_millis(180);
 const FOCUS_VERIFY_POLL_INTERVAL: Duration = Duration::from_millis(15);
 const FOCUS_SETTLE_DELAY: Duration = Duration::from_millis(25);
+const SECURE_INPUT_GRACE_WAIT: Duration = Duration::from_millis(60);
+const SECURE_INPUT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MODIFIER_RELEASE_MAX_WAIT: Duration = Duration::from_millis(220);
 const MODIFIER_RELEASE_POLL_INTERVAL: Duration = Duration::from_millis(8);
 
@@ -25,6 +27,8 @@ struct PasteTiming {
     focus_max_wait: Duration,
     focus_poll_interval: Duration,
     focus_settle_delay: Duration,
+    secure_input_grace_wait: Duration,
+    secure_input_poll_interval: Duration,
     modifier_max_wait: Duration,
     modifier_poll_interval: Duration,
 }
@@ -34,6 +38,8 @@ impl PasteTiming {
         focus_max_wait: FOCUS_VERIFY_MAX_WAIT,
         focus_poll_interval: FOCUS_VERIFY_POLL_INTERVAL,
         focus_settle_delay: FOCUS_SETTLE_DELAY,
+        secure_input_grace_wait: SECURE_INPUT_GRACE_WAIT,
+        secure_input_poll_interval: SECURE_INPUT_POLL_INTERVAL,
         modifier_max_wait: MODIFIER_RELEASE_MAX_WAIT,
         modifier_poll_interval: MODIFIER_RELEASE_POLL_INTERVAL,
     };
@@ -50,6 +56,28 @@ fn wait_for_modifiers_release(
             thread::sleep(poll_interval);
         }
     }
+}
+
+/// Polls `is_secure_event_input_enabled` briefly after focus returns so transient cross-process
+/// Secure Event Input release on macOS does not falsely abort automatic paste.
+fn wait_for_secure_input_clear(
+    platform: &dyn PlatformBridge,
+    max_wait: Duration,
+    poll_interval: Duration,
+) -> bool {
+    if !platform.is_secure_event_input_enabled() {
+        return true;
+    }
+    let deadline = Instant::now() + max_wait;
+    while Instant::now() < deadline {
+        if !poll_interval.is_zero() {
+            thread::sleep(poll_interval);
+        }
+        if !platform.is_secure_event_input_enabled() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Production desktop implementation of `clipboardx_model::PlatformBridge`.
@@ -76,6 +104,19 @@ impl DesktopPlatformBridge {
     /// native paste shortcut.
     pub fn restore_and_paste(&self, target: ForegroundWindowToken) -> Result<(), PlatformError> {
         restore_and_paste_with_timing(
+            self,
+            target,
+            PasteTiming::DEFAULT,
+            crate::are_any_modifiers_held,
+        )
+    }
+
+    /// Stage-2 paste pipeline invoked after the UI thread has hidden the panel and restored
+    /// focus to `target`: verifies target activation, waits briefly for transient Secure Event
+    /// Input release, waits for held modifiers to release, re-verifies foreground ownership, and
+    /// dispatches the native paste shortcut.
+    pub fn verify_and_paste(&self, target: ForegroundWindowToken) -> Result<(), PlatformError> {
+        verify_and_paste_with_timing(
             self,
             target,
             PasteTiming::DEFAULT,
@@ -151,7 +192,29 @@ fn restore_and_paste_with_timing(
     // Always restore focus to the target application before checking Secure Event Input so the
     // user returns to the target input box even if Secure Event Input remains enabled (allowing
     // immediate manual Cmd+V), and so transient secure input clears once focus returns.
-    restore_and_verify_foreground(
+    platform.restore_foreground_window(target)?;
+    verify_and_paste_with_timing(platform, target, timing, modifiers_held)
+}
+
+fn verify_and_paste_with_timing(
+    platform: &dyn PlatformBridge,
+    target: ForegroundWindowToken,
+    timing: PasteTiming,
+    modifiers_held: impl FnMut() -> bool,
+) -> Result<(), PlatformError> {
+    let caps = platform.capabilities();
+    if !caps.accessibility_granted {
+        tracing::warn!(
+            target_token = target.0,
+            "OS Accessibility permission denied; aborting simulated paste"
+        );
+        return Err(PlatformError::AccessibilityPermissionDenied);
+    }
+    if !caps.auto_paste {
+        return Err(auto_paste_unavailable_error(&caps));
+    }
+
+    verify_foreground_active(
         platform,
         target,
         timing.focus_max_wait,
@@ -159,10 +222,14 @@ fn restore_and_paste_with_timing(
         timing.focus_settle_delay,
     )?;
 
-    if platform.is_secure_event_input_enabled() {
+    if !wait_for_secure_input_clear(
+        platform,
+        timing.secure_input_grace_wait,
+        timing.secure_input_poll_interval,
+    ) {
         tracing::warn!(
             target_token = target.0,
-            "OS Secure Event Input is enabled after focus restore; aborting simulated paste"
+            "OS Secure Event Input remained enabled after focus restore; aborting simulated paste"
         );
         return Err(PlatformError::SecureInputBlocked);
     }
@@ -204,7 +271,16 @@ pub fn restore_and_verify_foreground(
     settle_delay: Duration,
 ) -> Result<(), PlatformError> {
     platform.restore_foreground_window(target)?;
+    verify_foreground_active(platform, target, max_wait, poll_interval, settle_delay)
+}
 
+fn verify_foreground_active(
+    platform: &dyn PlatformBridge,
+    target: ForegroundWindowToken,
+    max_wait: Duration,
+    poll_interval: Duration,
+    settle_delay: Duration,
+) -> Result<(), PlatformError> {
     let caps = platform.capabilities();
     if caps.foreground_window_capture {
         let deadline = Instant::now() + max_wait;
@@ -419,6 +495,8 @@ mod tests {
             focus_max_wait: Duration::from_millis(20),
             focus_poll_interval: Duration::from_millis(1),
             focus_settle_delay: Duration::from_millis(0),
+            secure_input_grace_wait: Duration::from_millis(12),
+            secure_input_poll_interval: Duration::from_millis(1),
             modifier_max_wait: Duration::from_millis(20),
             modifier_poll_interval: Duration::from_millis(1),
         }
@@ -655,28 +733,49 @@ mod tests {
         assert!(matches!(err_secure, Err(PlatformError::SecureInputBlocked)));
         assert_eq!(secure_input.restore_call_count(), 1);
         assert_eq!(secure_input.paste_call_count(), 0);
-        assert_eq!(
-            secure_input.recorded_events(),
-            vec!["restore", "secure_check"]
-        );
+        let events = secure_input.recorded_events();
+        assert_eq!(events.first().copied(), Some("restore"));
+        assert!(events.len() >= 2 && events[1..].iter().all(|&e| e == "secure_check"));
 
-        // When Secure Event Input is clear after restoring focus, automatic paste succeeds.
-        let cleared_after_restore =
+        // When Secure Event Input clears transiently within the short post-restore grace window,
+        // automatic paste succeeds without forcing the user to paste manually.
+        let cleared_within_grace =
             MockBridge::new(PlatformCapabilities::macos_cocoa(true), [true, true, true])
-                .with_secure_input_sequence([false, false]);
+                .with_secure_input_sequence([true, true, false, false]);
         let ok = restore_and_paste_with_timing(
-            &cleared_after_restore,
+            &cleared_within_grace,
             ForegroundWindowToken(880),
             fast_timing(),
             || false,
         );
         assert!(ok.is_ok());
-        assert_eq!(cleared_after_restore.restore_call_count(), 1);
-        assert_eq!(cleared_after_restore.paste_call_count(), 1);
+        assert_eq!(cleared_within_grace.restore_call_count(), 1);
+        assert_eq!(cleared_within_grace.paste_call_count(), 1);
         assert_eq!(
-            cleared_after_restore.recorded_events(),
-            vec!["restore", "secure_check", "secure_check", "paste"]
+            cleared_within_grace.recorded_events(),
+            vec![
+                "restore",
+                "secure_check",
+                "secure_check",
+                "secure_check",
+                "secure_check",
+                "paste"
+            ]
         );
+
+        // Stage-2 `verify_and_paste_with_timing` skips duplicate focus restore when the UI thread
+        // already restored focus after hiding the panel.
+        let stage2 = MockBridge::new(PlatformCapabilities::macos_cocoa(true), [true, true, true])
+            .with_secure_input_sequence([true, false, false]);
+        let ok_stage2 = verify_and_paste_with_timing(
+            &stage2,
+            ForegroundWindowToken(881),
+            fast_timing(),
+            || false,
+        );
+        assert!(ok_stage2.is_ok());
+        assert_eq!(stage2.restore_call_count(), 0);
+        assert_eq!(stage2.paste_call_count(), 1);
 
         let no_ax = MockBridge::new(PlatformCapabilities::macos_cocoa(false), [true, true, true]);
         let err_ax =

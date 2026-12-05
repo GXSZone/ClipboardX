@@ -323,18 +323,25 @@ impl ShellController {
             .active_window
             .as_ref()
             .is_some_and(|(_, view)| view.read(cx).is_window_pinned());
-        if is_pinned {
-            return;
+        if !is_pinned {
+            let cfg = self.runtime.snapshot_config();
+            if cfg.blur_behavior == WindowBlurBehavior::AutoHide {
+                self.hide_panel(cx);
+            } else {
+                self.suppress_focus_expand_until =
+                    Some(Instant::now() + Duration::from_millis(420));
+                self.last_window_focused = false;
+                self.blur_started_at = None;
+                self.enter_standby_for_config(cx);
+            }
         }
-        let cfg = self.runtime.snapshot_config();
-        if cfg.blur_behavior == WindowBlurBehavior::AutoHide {
-            self.hide_panel(cx);
-            return;
-        }
-        self.suppress_focus_expand_until = Some(Instant::now() + Duration::from_millis(420));
-        self.last_window_focused = false;
-        self.blur_started_at = None;
-        self.enter_standby_for_config(cx);
+        // Stage 1: Always restore focus to the previous external application on the UI thread
+        // once the panel has yielded focus (works even in CopyOnly mode, without Accessibility
+        // permission, or when macOS Secure Event Input is active).
+        self.runtime.restore_foreground_now();
+        // Stage 2: Launch background target verification, transient Secure Input grace check,
+        // modifier release wait, and synthetic paste injection if AutoPaste was queued.
+        self.runtime.dispatch_pending_auto_paste();
     }
 
     pub(super) fn poll_tray_menu_focus(&mut self, cx: &mut App) {

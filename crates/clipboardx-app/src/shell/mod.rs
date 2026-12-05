@@ -26,9 +26,7 @@ use std::time::{Duration, Instant};
 /// persisted custom widths/heights, and user resizes never stall behind stale async `Task` slots.
 static USER_RESIZE_ARMED: AtomicBool = AtomicBool::new(false);
 
-use clipboardx_model::{
-    HotkeyEventKind, LayoutSpec, PlatformBridge, SettingsTab, WindowBlurBehavior,
-};
+use clipboardx_model::{HotkeyEventKind, LayoutSpec, SettingsTab, WindowBlurBehavior};
 use clipboardx_platform::hotkey::TriggerOutcome;
 use clipboardx_platform::{
     all_monitor_work_areas, apply_own_window_visual_bounds, bring_own_window_to_front,
@@ -543,22 +541,15 @@ impl ShellController {
                     }
                     let blur_mode = self.runtime.snapshot_config().blur_behavior;
                     if blur_mode == WindowBlurBehavior::DockRightCapsule {
-                        let prev_token = self
-                            .runtime
-                            .last_foreground
-                            .lock()
-                            .ok()
-                            .and_then(|guard| *guard);
-                        if let Some(target) = prev_token {
-                            let _ = self.runtime.platform.restore_foreground_window(target);
-                        }
                         self.last_window_focused = false;
                         self.blur_started_at = None;
                         self.suppress_focus_expand_until =
                             Some(Instant::now() + Duration::from_millis(520));
                         self.enter_standby_for_config(cx);
+                        self.runtime.restore_foreground_now();
                     } else {
                         self.hide_panel(cx);
+                        self.runtime.restore_foreground_now();
                     }
                 }
                 ShellAction::Panel(PanelRequest::AfterPaste) => self.handle_after_paste(cx),
