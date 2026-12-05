@@ -24,19 +24,21 @@
 
 ---
 
-## 界面预览
+## 界面预览（Apple Liquid Glass v2 · 先行版）
 
-| 双栏主面板（Light 洁白） | 冰雾白贴边胶囊（38×58） |
-| :---: | :---: |
-| ![双栏主面板 Light](assets/screenshots/zh-light-dual.png) | ![冰雾白贴边胶囊](assets/screenshots/zh-light-capsule.png) |
+> 本分支 `feat/ui-apple-liquid-glass-v2` 为 Liquid Glass v2 独立先行分支，与稳定主分支 `main`（`v0.7.1`）完全分离。
 
-| 拼音极速检索与色卡 WCAG 解析 | 图片预览与离线 OCR 文字识别 |
+| 双栏主面板：图片预览 & 离线 OCR | 双栏主面板：代码高亮 & 分组浮层 |
 | :---: | :---: |
-| ![拼音检索与色卡解析](assets/screenshots/zh-light-search-color.png) | ![图片与离线 OCR](assets/screenshots/zh-light-ocr.png) |
+| ![双栏主面板：图片预览与离线 OCR](docs/preview/01-dual-panel-image-ocr.png) | ![双栏主面板：代码高亮与分组浮层](docs/preview/02-dual-panel-code-groups.png) |
 
-| 加密保险箱与实测低内存占用 | 同步内置 Night 暗夜模式 |
+| 简洁单栏悬浮窗：极速直贴 & 账号速查 | 账号保险箱：悬浮双栏凭证与自动连填 |
 | :---: | :---: |
-| ![加密保险箱与低内存实测](assets/screenshots/zh-light-vault-ram.png) | ![Night 暗夜主题](assets/screenshots/zh-night-theme.png) |
+| ![简洁单栏悬浮窗](docs/preview/03-slim-panel-quick-paste.png) | ![账号保险箱](docs/preview/04-password-vault.png) |
+
+| 设置中心：外观与双主题 | 桌面置顶贴纸全形态（图片 / 代码 / 色卡） |
+| :---: | :---: |
+| ![设置中心：外观与双主题](docs/preview/05-settings-appearance.png) | ![桌面置顶贴纸全形态](docs/preview/06-pin-stickers-hud.png) |
 
 ---
 

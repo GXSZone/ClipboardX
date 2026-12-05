@@ -24,19 +24,21 @@
 
 ---
 
-## Visual Showcase
+## Visual Showcase (Apple Liquid Glass v2 · Beta)
 
-| Dual-Pane Main Panel (Light) | Liquid Frosted Dock Capsule |
-| :---: | :---: |
-| ![Dual-Pane Main Panel](assets/screenshots/en-light-dual.png) | ![Liquid Frosted Dock Capsule](assets/screenshots/en-light-capsule.png) |
+> Preview branch `feat/ui-apple-liquid-glass-v2` — isolated from the stable `main` branch (`v0.7.1`).
 
-| Instant Search & Smart Color Preview | Image Preview & Offline Native OCR |
+| Dual-Pane: Image Preview & Offline OCR | Dual-Pane: Code Highlight & Group Popover |
 | :---: | :---: |
-| ![Instant Search and Smart Color Preview](assets/screenshots/en-light-search-color.png) | ![Image Preview and Offline OCR](assets/screenshots/en-light-ocr.png) |
+| ![Dual-Pane Image and OCR](docs/preview/01-dual-panel-image-ocr.png) | ![Dual-Pane Code and Groups](docs/preview/02-dual-panel-code-groups.png) |
 
-| Encrypted Vault & Real-World Low RAM | Night Mode Theme Included |
+| Compact Slim Panel & Quick Paste | Encrypted Password Vault & Auto-Fill |
 | :---: | :---: |
-| ![Encrypted Vault and Low RAM](assets/screenshots/en-light-vault-ram.png) | ![Night Mode Theme](assets/screenshots/en-night-theme.png) |
+| ![Compact Slim Panel](docs/preview/03-slim-panel-quick-paste.png) | ![Encrypted Password Vault](docs/preview/04-password-vault.png) |
+
+| Settings Center: Appearance & Themes | Desktop Pin Stickers HUD |
+| :---: | :---: |
+| ![Settings Appearance](docs/preview/05-settings-appearance.png) | ![Desktop Pin Stickers](docs/preview/06-pin-stickers-hud.png) |
 
 ---
 

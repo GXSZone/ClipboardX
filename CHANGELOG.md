@@ -4,6 +4,41 @@
 
 发版时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会优先提取本文件中对应版本标签（如 `## [v0.3.2]`）下的内容作为 GitHub Release 正文与应用内更新说明；若未手动编写，则自动基于两次标签之间的提交历史按类别生成变更列表。
 
+## [v0.8.0-beta.1] - 2026-12-05
+
+> **先行版（Beta / Pre-release）**：本版本来自独立实验分支 `feat/ui-apple-liquid-glass-v2`，与 `main` 稳定版通道（`v0.7.1`）完全分离，仅面向主动体验新视觉或订阅应用内 Beta 通道的用户发布。
+
+### 🖼️ Liquid Glass v2 界面预览
+
+| 双栏主面板：图片预览 & 离线 OCR | 双栏主面板：代码高亮 & 分组浮层 |
+| :---: | :---: |
+| ![双栏主面板：图片预览与离线 OCR](https://raw.githubusercontent.com/GXSZone/ClipboardX/v0.8.0-beta.1/docs/preview/01-dual-panel-image-ocr.png) | ![双栏主面板：代码高亮与分组浮层](https://raw.githubusercontent.com/GXSZone/ClipboardX/v0.8.0-beta.1/docs/preview/02-dual-panel-code-groups.png) |
+
+| 简洁单栏悬浮窗：极速直贴 & 账号速查 | 账号保险箱：悬浮双栏凭证与自动连填 |
+| :---: | :---: |
+| ![简洁单栏悬浮窗](https://raw.githubusercontent.com/GXSZone/ClipboardX/v0.8.0-beta.1/docs/preview/03-slim-panel-quick-paste.png) | ![账号保险箱](https://raw.githubusercontent.com/GXSZone/ClipboardX/v0.8.0-beta.1/docs/preview/04-password-vault.png) |
+
+| 设置中心：外观与双主题 | 桌面置顶贴纸全形态（图片 / 代码 / 色卡） |
+| :---: | :---: |
+| ![设置中心：外观与双主题](https://raw.githubusercontent.com/GXSZone/ClipboardX/v0.8.0-beta.1/docs/preview/05-settings-appearance.png) | ![桌面置顶贴纸全形态](https://raw.githubusercontent.com/GXSZone/ClipboardX/v0.8.0-beta.1/docs/preview/06-pin-stickers-hud.png) |
+
+### ✨ Apple Liquid Glass v2 全面重构与实机打磨
+- **四层光学液态玻璃体系与 20px 大圆角外壳**：落地 `GlassTokens` 连续参数化材质（L0 悬浮主壳 / L1 双栏玻璃岛屿 / L2 搜索与工具胶囊 / L3 悬浮选中卡与高光主按钮），配合 280ms 浅/深双主题丝滑交叉渐变与全仓圆角内缩 Hover 防溢出修复。
+- **物理弹簧动效与零抖动单双栏切换**：引入 120Hz `LiquidPillSpring` 液态滑块胶囊、高刚度分组浮层弹出弹簧、选中条弹性脉冲与原子幕布收缩交接；单/双栏全程统一显示全部 8 个分类 Tab（全部/收藏/账号/文本/图片/代码/颜色/文件），且 Tab 凹槽始终与下方列表卡片像素级齐平、收缩零跳动。
+- **全新密码保险箱 & 6 大悬浮侧栏设置中心**：全面重构账号保险箱（锁屏解锁、悬浮双栏凭证详情、新建/编辑表单）与 6 大设置子页，统一引入矢量 SVG 图标集，右侧预览底部操作坞支持三档真实响应式宽度自适应（宽屏图标+文案 / 中屏精简 / 窄屏图标）。
+- **原生拖拽限宽记忆与高频交互优化**：新增单栏（`>= 320px`）/ 双栏（`>= 620px`）/ 高度（`>= 360px`）原生边框拖拽最小尺寸保护与精确宽高记忆；支持右键菜单已打开时直接右键切换新条目重弹、搜索框默认不抢焦且点击空白立即失焦（收起/展开不残留焦点）、悬停展开点击面板移开后仍正常自动收回，以及备注/分组编辑卡片分组高亮修复。
+- **品牌图标体系统一为唯一冰霜浅色主标（FrostLight）**：应用主标、任务栏、系统托盘、悬浮胶囊、设置侧栏、关于页与右键托盘菜单全面统一使用冰霜浅色主标（唯一 SSOT `assets/brand/app_icon.svg`）。
+
+---
+
+### ✨ Apple Liquid Glass v2 Beta Highlights (English)
+> **Pre-release (Beta)**: Published from the dedicated `feat/ui-apple-liquid-glass-v2` branch, fully isolated from the stable `main` release channel (`v0.7.1`).
+
+- **Four-Layer Optical Liquid Glass System**: Parametric `GlassTokens` material stack with `20px` rounded floating shell, floating glass islands, `280ms` continuous Light/Dark cross-fades, and inset rounded hover highlights across all settings, preview, and sticker cards.
+- **Physics Motion & Zero-Jump Dual/Slim Transitions**: 120Hz `LiquidPillSpring` sliding filter thumb, snappy group popover spring, and atomic shrink handoff; displays all 8 filter tabs in both slim and dual modes with pixel-exact card alignment and zero transition jump.
+- **Redesigned Password Vault & 6-Tab Floating Settings**: Rebuilt Vault (lock screen, dual-pane credentials, editor) and Settings center with bundled vector SVG icons and a 3-tier responsive preview action dock.
+- **Native Resize Bounds & Ergonomic Refinements**: Enforced minimum drag-resize dimensions (`320px` slim / `620px` dual / `360px` height) with exact width persistence, one-click right-click context-menu switching across items, non-sticky search focus (click-outside blur + clean collapse/expand), reliable hover-expand auto-collapse after clicks, and unified **FrostLight** single-icon branding across app, tray, and capsule.
+
 ## [v0.7.1] - 2026-12-05
 
 ### 🐛 问题修复
