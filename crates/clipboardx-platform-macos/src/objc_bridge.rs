@@ -417,6 +417,28 @@ pub(crate) unsafe fn msg_bool2_ptr(
     unsafe { f(obj, s, a1, a2) }
 }
 
+pub(crate) unsafe fn msg_void0(obj: *mut c_void, s: *mut c_void) {
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: Exact non-variadic ObjC message send `() -> void`.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` match `() -> void`.
+    unsafe { f(obj, s) };
+}
+
+pub(crate) unsafe fn msg_void1_f64(obj: *mut c_void, s: *mut c_void, a1: f64) {
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: Exact non-variadic ObjC message send `(CGFloat) -> void`.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, f64) =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` match `(CGFloat) -> void`.
+    unsafe { f(obj, s, a1) };
+}
+
 pub(crate) unsafe fn msg_void1_ptr(obj: *mut c_void, s: *mut c_void, a1: *mut c_void) {
     if obj.is_null() {
         return;

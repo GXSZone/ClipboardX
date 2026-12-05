@@ -50,6 +50,16 @@ pub const fn sharing_type_for_capture_protection(enabled: bool) -> usize {
     }
 }
 
+/// Converts a physical corner radius in pixels into AppKit logical points using `backing_scale`.
+pub fn logical_corner_radius(phys_radius: i32, backing_scale: f64) -> f64 {
+    let scale = if backing_scale.is_finite() && (0.5..=8.0).contains(&backing_scale) {
+        backing_scale
+    } else {
+        1.0
+    };
+    (f64::from(phys_radius.max(0)) / scale).max(0.0)
+}
+
 #[cfg(target_os = "macos")]
 mod macos_impl {
     use std::ffi::c_void;
@@ -64,16 +74,18 @@ mod macos_impl {
     };
 
     use super::{
-        MAIN_WINDOW_VISIBLE_COLLECTION_BEHAVIOR, main_window_collection_behavior,
-        sharing_type_for_capture_protection,
+        MAIN_WINDOW_VISIBLE_COLLECTION_BEHAVIOR, logical_corner_radius,
+        main_window_collection_behavior, sharing_type_for_capture_protection,
     };
     use crate::MacOsBackend;
-    use crate::display::{cocoa_frame_to_phys_rect, phys_rect_to_cocoa_frame};
+    use crate::display::{
+        cocoa_frame_to_phys_rect, phys_rect_to_cocoa_frame, snapshot_display_space,
+    };
     use crate::objc_bridge::{
-        AutoreleasePool, NS_FLOATING_WINDOW_LEVEL, NS_NORMAL_WINDOW_LEVEL,
-        ensure_accessory_activation_policy, msg_bool0, msg_ptr0, msg_ptr1_usize, msg_rect0,
-        msg_usize0, msg_void_set_frame, msg_void1_bool, msg_void1_isize, msg_void1_ptr,
-        msg_void1_usize, sel, shared_application,
+        AutoreleasePool, NS_FLOATING_WINDOW_LEVEL, NS_NORMAL_WINDOW_LEVEL, cls,
+        ensure_accessory_activation_policy, msg_bool0, msg_f64_0, msg_ptr0, msg_ptr1_usize,
+        msg_rect0, msg_usize0, msg_void_set_frame, msg_void0, msg_void1_bool, msg_void1_f64,
+        msg_void1_isize, msg_void1_ptr, msg_void1_usize, sel, shared_application,
     };
 
     static WINDOW_ROLES: WindowRoleRegistry = WindowRoleRegistry::new();
@@ -234,6 +246,50 @@ mod macos_impl {
         }
     }
 
+    unsafe fn window_backing_scale(win: *mut c_void, fallback_scale: f64) -> f64 {
+        // SAFETY: Caller verified `win` is a live `NSWindow*`.
+        let raw = unsafe { msg_f64_0(win, sel(c"backingScaleFactor")) };
+        if raw.is_finite() && (0.5..=8.0).contains(&raw) {
+            raw
+        } else if fallback_scale.is_finite() && (0.5..=8.0).contains(&fallback_scale) {
+            fallback_scale
+        } else {
+            1.0
+        }
+    }
+
+    /// Configures a fit-to-card macOS popup `NSWindow` with transparent backing, clipped rounded
+    /// `CALayer` content view, and native WindowServer outer shadow (no surplus transparent canvas).
+    unsafe fn apply_fit_to_card_native_surface(win: *mut c_void, corner_radius_pt: f64) {
+        if win.is_null() {
+            return;
+        }
+        // SAFETY: Caller verified `win` is a live `NSWindow*`; configures standard AppKit /
+        // CoreAnimation transparency, rounded layer clipping, and hardware WindowServer shadow.
+        unsafe {
+            msg_void1_bool(win, sel(c"setOpaque:"), false);
+            let clear = msg_ptr0(cls(c"NSColor"), sel(c"clearColor"));
+            if !clear.is_null() {
+                msg_void1_ptr(win, sel(c"setBackgroundColor:"), clear);
+            }
+            let radius_pt = if corner_radius_pt.is_finite() {
+                corner_radius_pt.max(0.0)
+            } else {
+                0.0
+            };
+            let content_view = msg_ptr0(win, sel(c"contentView"));
+            if !content_view.is_null() {
+                msg_void1_bool(content_view, sel(c"setWantsLayer:"), true);
+                let layer = msg_ptr0(content_view, sel(c"layer"));
+                if !layer.is_null() {
+                    msg_void1_f64(layer, sel(c"setCornerRadius:"), radius_pt);
+                    msg_void1_bool(layer, sel(c"setMasksToBounds:"), true);
+                }
+            }
+            msg_void1_bool(win, sel(c"setHasShadow:"), true);
+        }
+    }
+
     impl WindowBackend for MacOsBackend {
         fn remember_own_window_hwnd() {
             let _pool = AutoreleasePool::new();
@@ -383,7 +439,9 @@ mod macos_impl {
                         sel(c"setCollectionBehavior:"),
                         MAIN_WINDOW_VISIBLE_COLLECTION_BEHAVIOR,
                     );
+                    apply_fit_to_card_native_surface(win, 12.0);
                     set_window_bounds_phys(win, x, y, phys_visual_w, phys_visual_h);
+                    msg_void0(win, sel(c"invalidateShadow"));
                     msg_void1_ptr(win, sel(c"makeKeyAndOrderFront:"), null_mut());
                 }
             }
@@ -548,25 +606,29 @@ mod macos_impl {
                 return true;
             };
             let work = Self::own_window_monitor_work_area().unwrap_or((0, 0, 1920, 1080));
-            let ((canvas_x, canvas_y), on_left, card_rect) =
-                compute_hover_popup_layout(main_rect, work, placement);
+            let (_, on_left, card_rect) = compute_hover_popup_layout(main_rect, work, placement);
             if let Ok(mut guard) = HOVER_CARD_RECT_PHYS.lock() {
                 *guard = Some(card_rect);
             }
+            let card_w = (card_rect.2 - card_rect.0).max(24);
+            let card_h = (card_rect.3 - card_rect.1).max(24);
+            let (_, display_space) = snapshot_display_space();
+            let fallback_scale = display_space
+                .scale_for_point_phys(card_rect.0 + card_w / 2, card_rect.1 + card_h / 2);
             let _pool = AutoreleasePool::new();
-            // SAFETY: Positions and shows the hover preview `NSWindow` without stealing focus.
+            // SAFETY: Fits the hover preview `NSWindow` tightly to `card_rect` with clipped
+            // rounded corners, recomputes native WindowServer drop shadow via `invalidateShadow`,
+            // and orders the window front without stealing main-panel focus.
             unsafe {
                 if let Some(win) = resolve_role_window(WindowRole::HoverPreview) {
                     msg_void1_isize(win, sel(c"setLevel:"), NS_FLOATING_WINDOW_LEVEL + 1);
                     apply_collection_behavior_to_nswindow(win, true);
-                    set_window_bounds_phys(
-                        win,
-                        canvas_x,
-                        canvas_y,
-                        placement.phys_canvas_w,
-                        placement.phys_canvas_h,
-                    );
-                    msg_void1_ptr(win, sel(c"orderFrontRegardless"), null_mut());
+                    let scale = window_backing_scale(win, fallback_scale);
+                    let radius_pt = logical_corner_radius(placement.phys_card_radius, scale);
+                    apply_fit_to_card_native_surface(win, radius_pt);
+                    set_window_bounds_phys(win, card_rect.0, card_rect.1, card_w, card_h);
+                    msg_void0(win, sel(c"invalidateShadow"));
+                    msg_void0(win, sel(c"orderFrontRegardless"));
                 }
             }
             on_left
@@ -660,6 +722,14 @@ mod tests {
             sharing_type_for_capture_protection(false),
             NS_WINDOW_SHARING_READ_ONLY
         );
+    }
+
+    #[test]
+    fn logical_corner_radius_converts_retina_and_handles_invalid_scale() {
+        assert_eq!(logical_corner_radius(24, 2.0), 12.0);
+        assert_eq!(logical_corner_radius(12, 1.0), 12.0);
+        assert_eq!(logical_corner_radius(12, 0.0), 12.0);
+        assert_eq!(logical_corner_radius(-8, 2.0), 0.0);
     }
 
     #[test]

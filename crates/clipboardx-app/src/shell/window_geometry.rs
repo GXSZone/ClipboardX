@@ -7,9 +7,7 @@ use gpui_kit::{AnyWindowHandle, AsyncApp, Bounds, WeakEntity, Window, point, px,
 use std::time::Duration;
 
 use crate::shell::focus_arbiter::clamp_remembered_origin_to_online_monitors;
-use crate::shell::hover_preview_popup::{
-    HOVER_CARD_GAP, HOVER_POPUP_CANVAS_HEIGHT, HOVER_POPUP_CANVAS_WIDTH,
-};
+use crate::shell::hover_preview_popup::HOVER_CARD_GAP;
 use crate::shell::{AppWorkspaceView, DOCK_MARGIN_LOGICAL, window_shadow_margin};
 
 /// Input parameters for resolving main panel invocation coordinates across monitor layouts.
@@ -327,24 +325,23 @@ pub(super) fn compute_logical_popup_bounds(
     total_w: f32,
     total_h: f32,
 ) -> (Bounds<gpui_kit::Pixels>, bool) {
-    let main_vis_x = f32::from(main_bounds.origin.x) + window_shadow_margin();
-    let main_vis_y = f32::from(main_bounds.origin.y) + window_shadow_margin();
-    let main_vis_r =
-        f32::from(main_bounds.origin.x + main_bounds.size.width) - window_shadow_margin();
+    let margin = window_shadow_margin();
+    let canvas_w = (total_w - margin * 2.0).max(card_w);
+    let canvas_h = (total_h - margin * 2.0).max(24.0);
+    let main_vis_x = f32::from(main_bounds.origin.x) + margin;
+    let main_vis_y = f32::from(main_bounds.origin.y) + margin;
+    let main_vis_r = f32::from(main_bounds.origin.x + main_bounds.size.width) - margin;
     let fits_left = main_vis_x - HOVER_CARD_GAP - card_w >= 4.0;
     let (vis_x, on_left) = if fits_left {
-        (main_vis_x - HOVER_CARD_GAP - HOVER_POPUP_CANVAS_WIDTH, true)
+        (main_vis_x - HOVER_CARD_GAP - canvas_w, true)
     } else {
         (main_vis_r + HOVER_CARD_GAP, false)
     };
     let anchor_y = main_vis_y + row_visual_center_y;
-    let vis_y = (anchor_y - HOVER_POPUP_CANVAS_HEIGHT * 0.5).max(4.0);
+    let vis_y = (anchor_y - canvas_h * 0.5).max(4.0);
     (
         Bounds::new(
-            point(
-                px(vis_x - window_shadow_margin()),
-                px(vis_y - window_shadow_margin()),
-            ),
+            point(px(vis_x - margin), px(vis_y - margin)),
             size(px(total_w), px(total_h)),
         ),
         on_left,

@@ -32,6 +32,7 @@ use crate::shell::pin_sticker::{
     PinStickerPayload, PinStickerView, compute_pin_base_size, next_cascade_offset,
     pin_window_total_size,
 };
+use crate::shell::policy::hover_popup_canvas_size;
 use crate::shell::tray_menu::{TRAY_MENU_HEIGHT, TRAY_MENU_WIDTH, TrayMenuCommand, TrayMenuView};
 use crate::shell::window_geometry::compute_logical_popup_bounds;
 use crate::shell::{
@@ -664,9 +665,15 @@ impl ShellController {
             cursor_screen_y().unwrap_or(300)
         };
 
+        let (canvas_w, canvas_h) = hover_popup_canvas_size(
+            geom.card_w,
+            geom.card_h,
+            HOVER_POPUP_CANVAS_WIDTH,
+            HOVER_POPUP_CANVAS_HEIGHT,
+        );
         let placement = HoverPopupPlacement {
-            phys_canvas_w: (HOVER_POPUP_CANVAS_WIDTH * scale).round() as i32,
-            phys_canvas_h: (HOVER_POPUP_CANVAS_HEIGHT * scale).round() as i32,
+            phys_canvas_w: (canvas_w * scale).round() as i32,
+            phys_canvas_h: (canvas_h * scale).round() as i32,
             phys_card_w: (geom.card_w * scale).round() as i32,
             phys_card_h: (geom.card_h * scale).round() as i32,
             phys_card_radius: (HOVER_CARD_RADIUS * scale).round() as i32,
@@ -676,8 +683,8 @@ impl ShellController {
         };
 
         let pad = window_shadow_margin() * 2.0;
-        let total_w = HOVER_POPUP_CANVAS_WIDTH + pad;
-        let total_h = HOVER_POPUP_CANVAS_HEIGHT + pad;
+        let total_w = canvas_w + pad;
+        let total_h = canvas_h + pad;
 
         if let Some((handle, view)) = &self.hover_preview_window {
             let view = view.clone();
@@ -739,15 +746,12 @@ impl ShellController {
                 let inv_scale = 1.0 / scale.max(0.5);
                 let fits_left = main_l as f32 * inv_scale - HOVER_CARD_GAP - geom.card_w >= 4.0;
                 let (vis_x, on_left) = if fits_left {
-                    (
-                        main_l as f32 * inv_scale - HOVER_CARD_GAP - HOVER_POPUP_CANVAS_WIDTH,
-                        true,
-                    )
+                    (main_l as f32 * inv_scale - HOVER_CARD_GAP - canvas_w, true)
                 } else {
                     (main_r as f32 * inv_scale + HOVER_CARD_GAP, false)
                 };
                 let anchor_y = row_center_y.clamp(main_t, main_b) as f32 * inv_scale;
-                let vis_y = (anchor_y - HOVER_POPUP_CANVAS_HEIGHT * 0.5).max(4.0);
+                let vis_y = (anchor_y - canvas_h * 0.5).max(4.0);
                 (
                     WindowBounds::Windowed(Bounds::new(
                         point(

@@ -8,7 +8,7 @@
 ## 1. 分层边界与唯一事实来源
 
 1. **SSOT 能力与策略层（`clipboardx-model`）**
-   - 唯一定义 `OsKind`、`DisplaySession`、`ClipboardWatchMode`、`SelfUpdateStrategy`、`SecretStorePolicy`、`PlatformCapabilities` 及 `PlatformBridge` / `SecretStore` / `OcrProvider` / `UpdateVerifier` 端口 Trait。
+   - 唯一定义 `OsKind`、`DisplaySession`、`ClipboardWatchMode`、`SelfUpdateStrategy`、`SecretStorePolicy`、`HoverPopupSurfaceStrategy`、`PlatformCapabilities` 及 `PlatformBridge` / `SecretStore` / `OcrProvider` / `UpdateVerifier` 端口 Trait。
    - 不依赖任何内部 crate；`tests/architecture_axioms.rs` 作为全仓编译/测试期架构护栏。
 2. **纯安全共享基座（`clipboardx-platform-shared`）**
    - `#![forbid(unsafe_code)]`，仅依赖 `clipboardx-model`。

@@ -25,6 +25,7 @@ use crate::history::preview::{
     format_relative_time, format_unix_timestamp_with_offset, parse_url_parts, tokens_to_highlights,
 };
 use crate::icons::{render_selectable_text_box, selected_textarea_snippet, sync_readonly_textarea};
+use crate::shell::policy::{hover_popup_canvas_size, uses_fixed_hover_popup_canvas};
 use crate::shell::window_shadow_margin;
 use crate::state::AppRuntime;
 use crate::theme::{
@@ -444,9 +445,15 @@ impl HoverPreviewPopupView {
     fn sync_popup_hitbox(&self, window: &Window) {
         let scale = window.scale_factor().max(0.5);
         let geom = self.spec.geometry;
+        let (canvas_w, canvas_h) = hover_popup_canvas_size(
+            geom.card_w,
+            geom.card_h,
+            HOVER_POPUP_CANVAS_WIDTH,
+            HOVER_POPUP_CANVAS_HEIGHT,
+        );
         let placement = HoverPopupPlacement {
-            phys_canvas_w: (HOVER_POPUP_CANVAS_WIDTH * scale).round() as i32,
-            phys_canvas_h: (HOVER_POPUP_CANVAS_HEIGHT * scale).round() as i32,
+            phys_canvas_w: (canvas_w * scale).round() as i32,
+            phys_canvas_h: (canvas_h * scale).round() as i32,
             phys_card_w: (geom.card_w * scale).round() as i32,
             phys_card_h: (geom.card_h * scale).round() as i32,
             phys_card_radius: (HOVER_CARD_RADIUS * scale).round() as i32,
@@ -1944,13 +1951,20 @@ impl Render for HoverPreviewPopupView {
             1.0
         };
 
+        let fixed_canvas = uses_fixed_hover_popup_canvas();
         let on_left = self.spec.opened_on_left;
         let slide_from = if on_left {
             MotionSpec::IMAGE_HOVER_SLIDE_X
         } else {
             -MotionSpec::IMAGE_HOVER_SLIDE_X
         };
-        let slide_x = lerp_f32(slide_from, 0.0, p);
+        // Only offset horizontally inside a fixed oversized canvas; in fit-to-card native-shadow
+        // windows, horizontal translation would clip against the tight CALayer/window boundary.
+        let slide_x = if fixed_canvas {
+            lerp_f32(slide_from, 0.0, p)
+        } else {
+            0.0
+        };
         let cur_opacity = lerp_f32(0.72, 1.0, p);
         let interior = self.render_card_interior(copied_key.as_deref(), &palette, cx);
 
@@ -2004,7 +2018,7 @@ impl Render for HoverPreviewPopupView {
                     .opacity(cur_opacity)
                     .rounded(px(HOVER_CARD_RADIUS))
                     .bg(palette.bg_surface)
-                    .shadow(palette.window_shadows())
+                    .when(fixed_canvas, |d| d.shadow(palette.window_shadows()))
                     .child(
                         div()
                             .size_full()

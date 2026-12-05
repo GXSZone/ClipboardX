@@ -35,6 +35,38 @@ pub fn window_shadow_margin() -> f32 {
     static_capabilities().custom_shadow_margin_logical
 }
 
+/// Returns whether the hover preview popup uses a fixed maximum-size canvas with transparent
+/// hit-test passthrough outside the card (`true` on Windows; `false` on macOS/Linux).
+pub fn uses_fixed_hover_popup_canvas() -> bool {
+    uses_fixed_hover_popup_canvas_for(static_capabilities())
+}
+
+/// Pure policy helper for [`uses_fixed_hover_popup_canvas`].
+pub const fn uses_fixed_hover_popup_canvas_for(caps: &PlatformCapabilities) -> bool {
+    caps.uses_fixed_hover_popup_canvas()
+}
+
+/// Resolves the logical visual canvas `(width, height)` for a hover preview popup card according
+/// to the active platform's [`PlatformCapabilities::hover_popup_strategy`].
+pub fn hover_popup_canvas_size(card_w: f32, card_h: f32, fixed_w: f32, fixed_h: f32) -> (f32, f32) {
+    hover_popup_canvas_size_for(static_capabilities(), card_w, card_h, fixed_w, fixed_h)
+}
+
+/// Pure policy helper for [`hover_popup_canvas_size`].
+pub fn hover_popup_canvas_size_for(
+    caps: &PlatformCapabilities,
+    card_w: f32,
+    card_h: f32,
+    fixed_w: f32,
+    fixed_h: f32,
+) -> (f32, f32) {
+    if caps.uses_fixed_hover_popup_canvas() {
+        (fixed_w.max(card_w), fixed_h.max(card_h))
+    } else {
+        (card_w.max(24.0), card_h.max(24.0))
+    }
+}
+
 /// Returns whether bold UI headings should use `FontWeight::SEMIBOLD` (600) to compensate
 /// for DirectWrite variable-font synthetic bold weight inflation.
 pub fn prefer_semibold_for_ui_bold() -> bool {
@@ -249,6 +281,24 @@ mod tests {
         assert!(win.prefer_semibold_for_ui_bold);
         assert!(!mac.prefer_semibold_for_ui_bold);
         assert!(!linux_x11.prefer_semibold_for_ui_bold);
+
+        assert!(uses_fixed_hover_popup_canvas_for(&win));
+        assert!(!uses_fixed_hover_popup_canvas_for(&mac));
+        assert!(!uses_fixed_hover_popup_canvas_for(&linux_x11));
+        assert!(!uses_fixed_hover_popup_canvas_for(&linux_wayland));
+
+        assert_eq!(
+            hover_popup_canvas_size_for(&win, 260.0, 146.0, 340.0, 560.0),
+            (340.0, 560.0)
+        );
+        assert_eq!(
+            hover_popup_canvas_size_for(&mac, 260.0, 146.0, 340.0, 560.0),
+            (260.0, 146.0)
+        );
+        assert_eq!(
+            hover_popup_canvas_size_for(&linux_x11, 260.0, 146.0, 340.0, 560.0),
+            (260.0, 146.0)
+        );
     }
 
     #[test]

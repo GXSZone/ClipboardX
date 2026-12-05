@@ -162,6 +162,17 @@ impl SecretStorePolicy {
     }
 }
 
+/// Host window sizing and shadow strategy for the hover preview popup (SSOT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HoverPopupSurfaceStrategy {
+    /// Fixed maximum-height canvas with hit-test passthrough outside the rounded card
+    /// (avoids DXGI swapchain resize jitter on Windows while rendering diffused custom shadows).
+    FixedCanvasWithHitTestPassthrough,
+    /// Window frame tracks the exact card dimensions with zero surplus transparent margin and
+    /// delegates outer drop shadow to the native OS compositor (macOS WindowServer / Linux).
+    FitToCardNativeShadow,
+}
+
 /// Cross-platform desktop capability matrix (SSOT).
 #[derive(Debug, Clone, PartialEq)]
 pub struct PlatformCapabilities {
@@ -189,6 +200,8 @@ pub struct PlatformCapabilities {
     pub foreground_caret_tracking: bool,
     /// Logical shadow expansion margin required by transparent floating windows (Windows = `52.0`, macOS/Linux = `0.0`).
     pub custom_shadow_margin_logical: f32,
+    /// Host window sizing and drop-shadow strategy for the hover preview popup.
+    pub hover_popup_strategy: HoverPopupSurfaceStrategy,
     /// Whether borderless window resizing uses OS native resize messages (Windows = `true`, macOS/Linux = `false`).
     pub native_window_resize: bool,
     /// Whether pinned sticker dragging is driven by toolkit `window.start_window_move()` (Windows `HTCAPTION` = `false`, macOS/Linux = `true`).
@@ -232,6 +245,7 @@ impl PlatformCapabilities {
             absolute_screen_coords: true,
             foreground_caret_tracking: true,
             custom_shadow_margin_logical: WINDOWS_CUSTOM_SHADOW_MARGIN_LOGICAL,
+            hover_popup_strategy: HoverPopupSurfaceStrategy::FixedCanvasWithHitTestPassthrough,
             native_window_resize: true,
             toolkit_window_move_for_stickers: false,
             atomic_window_transition: true,
@@ -260,6 +274,7 @@ impl PlatformCapabilities {
             absolute_screen_coords: true,
             foreground_caret_tracking: accessibility_granted,
             custom_shadow_margin_logical: 0.0,
+            hover_popup_strategy: HoverPopupSurfaceStrategy::FitToCardNativeShadow,
             native_window_resize: false,
             toolkit_window_move_for_stickers: true,
             atomic_window_transition: false,
@@ -288,6 +303,7 @@ impl PlatformCapabilities {
             absolute_screen_coords: true,
             foreground_caret_tracking: false,
             custom_shadow_margin_logical: 0.0,
+            hover_popup_strategy: HoverPopupSurfaceStrategy::FitToCardNativeShadow,
             native_window_resize: false,
             toolkit_window_move_for_stickers: true,
             atomic_window_transition: false,
@@ -323,6 +339,7 @@ impl PlatformCapabilities {
             absolute_screen_coords: has_xwayland,
             foreground_caret_tracking: false,
             custom_shadow_margin_logical: 0.0,
+            hover_popup_strategy: HoverPopupSurfaceStrategy::FitToCardNativeShadow,
             native_window_resize: false,
             toolkit_window_move_for_stickers: true,
             atomic_window_transition: false,
@@ -375,6 +392,15 @@ impl PlatformCapabilities {
     /// Returns `true` when transparent floating windows require an outer custom shadow margin.
     pub const fn has_custom_shadow_margin(&self) -> bool {
         self.custom_shadow_margin_logical > 0.0
+    }
+
+    /// Returns `true` when the hover preview popup should keep a fixed maximum-size canvas
+    /// with transparent hit-test passthrough outside the active card.
+    pub const fn uses_fixed_hover_popup_canvas(&self) -> bool {
+        matches!(
+            self.hover_popup_strategy,
+            HoverPopupSurfaceStrategy::FixedCanvasWithHitTestPassthrough
+        )
     }
 }
 
@@ -470,6 +496,11 @@ mod tests {
             WINDOWS_CUSTOM_SHADOW_MARGIN_LOGICAL
         );
         assert!(caps.has_custom_shadow_margin());
+        assert!(caps.uses_fixed_hover_popup_canvas());
+        assert_eq!(
+            caps.hover_popup_strategy,
+            HoverPopupSurfaceStrategy::FixedCanvasWithHitTestPassthrough
+        );
         assert!(caps.native_window_resize);
         assert!(!caps.toolkit_window_move_for_stickers);
         assert!(caps.atomic_window_transition);
@@ -496,6 +527,11 @@ mod tests {
         assert!(!untrusted.foreground_caret_tracking);
         assert!(untrusted.requires_accessibility_permission());
         assert!(!untrusted.has_custom_shadow_margin());
+        assert!(!untrusted.uses_fixed_hover_popup_canvas());
+        assert_eq!(
+            untrusted.hover_popup_strategy,
+            HoverPopupSurfaceStrategy::FitToCardNativeShadow
+        );
         assert!(!untrusted.native_window_resize);
         assert!(untrusted.toolkit_window_move_for_stickers);
         assert!(!untrusted.atomic_window_transition);
@@ -539,6 +575,7 @@ mod tests {
         assert!(!x11.remember_window_on_launch);
         assert!(!x11.primary_modifier_is_command);
         assert!(x11.uses_native_tray_menu);
+        assert!(!x11.uses_fixed_hover_popup_canvas());
         assert_eq!(x11.secret_store_policy, SecretStorePolicy::OsKeyring);
         assert!(x11.supports_trusted_vault_keyring());
         assert!(!x11.is_restricted_wayland());
@@ -578,6 +615,7 @@ mod tests {
         assert!(!pure_wayland.remember_window_on_launch);
         assert!(!pure_wayland.primary_modifier_is_command);
         assert!(pure_wayland.uses_native_tray_menu);
+        assert!(!pure_wayland.uses_fixed_hover_popup_canvas());
 
         // If a Wayland compositor eventually supports auto-paste, restricted flag clears.
         let mut capable_wayland = pure_wayland

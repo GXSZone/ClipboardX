@@ -40,8 +40,8 @@ pub use window::{
     NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES,
     NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY,
     NS_WINDOW_COLLECTION_BEHAVIOR_MOVE_TO_ACTIVE_SPACE, NS_WINDOW_COLLECTION_BEHAVIOR_STATIONARY,
-    NS_WINDOW_SHARING_NONE, NS_WINDOW_SHARING_READ_ONLY, main_window_collection_behavior,
-    sharing_type_for_capture_protection,
+    NS_WINDOW_SHARING_NONE, NS_WINDOW_SHARING_READ_ONLY, logical_corner_radius,
+    main_window_collection_behavior, sharing_type_for_capture_protection,
 };
 
 /// macOS platform backend implementing all six orthogonal OS traits from
