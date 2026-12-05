@@ -19,3 +19,6 @@ cbx-storage-sqlite.workspace = true
 crossbeam-channel.workspace = true
 nucleo-matcher.workspace = true
 pinyin.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

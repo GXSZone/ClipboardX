@@ -20,4 +20,5 @@ ureq.workspace = true
 zip.workspace = true
 
 [dev-dependencies]
+proptest.workspace = true
 zeroize.workspace = true

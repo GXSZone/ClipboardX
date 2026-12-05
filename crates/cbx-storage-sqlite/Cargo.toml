@@ -23,3 +23,6 @@ zeroize.workspace = true
 [build-dependencies]
 cc.workspace = true
 sqlite3mc-src.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

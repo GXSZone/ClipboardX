@@ -15,3 +15,6 @@ cbx-plat-system.workspace = true
 crossbeam-channel.workspace = true
 serde.workspace = true
 serde_json.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

@@ -10,3 +10,6 @@ workspace = true
 
 [dependencies]
 cbx-model.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

@@ -50,3 +50,6 @@ cbx-linux-x11-clipboard.workspace = true
 cbx-linux-x11-input-drag.workspace = true
 cbx-linux-x11-window-focus.workspace = true
 cbx-linux-x11-window-frame.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true
