@@ -5,4 +5,4 @@ pub mod preview_pane;
 pub mod settings_view;
 pub mod shell;
 
-pub use shell::ClipboardXApp;
+pub use shell::{ClipboardXApp, InitialPanelAction};

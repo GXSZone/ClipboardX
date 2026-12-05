@@ -40,9 +40,18 @@ struct PaintCtx<'a> {
     prefer_semibold: bool,
 }
 
+/// Initial view state requested when the host recreates the main GPUI window on demand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InitialPanelAction {
+    Normal,
+    OpenSettings,
+    QuickClearConfirm,
+}
+
 /// Root desktop application entity driven purely by snapshots, FSM transitions, and OS events.
 pub struct ClipboardXApp {
     runtime: Rc<AppRuntime>,
+    on_window_destroyed: Rc<dyn Fn(&mut App)>,
     fsm: ShellFsm,
     focus: FocusDriver,
     glass_cache: GlassTokensCache,
@@ -57,10 +66,17 @@ pub struct ClipboardXApp {
     settings_tab: SettingsTab,
     status_banner: Option<String>,
     window_configured: bool,
+    dirty_while_hidden: bool,
 }
 
 impl ClipboardXApp {
-    pub fn new(runtime: Rc<AppRuntime>, window: &mut Window, cx: &mut Context<'_, Self>) -> Self {
+    pub fn new(
+        runtime: Rc<AppRuntime>,
+        initial_action: InitialPanelAction,
+        on_window_destroyed: Rc<dyn Fn(&mut App)>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
         let initial_cfg = runtime.snapshot().config.clone();
         let copy = CopyBook(initial_cfg.locale);
         let search_input =
@@ -76,42 +92,30 @@ impl ClipboardXApp {
         });
 
         let focus = FocusDriver::new(cx);
-        let initial_mode = if initial_cfg.is_compact_mode {
-            PanelLayoutMode::SlimSingleColumn
-        } else {
-            PanelLayoutMode::DualPane
+        let initial_mode = match initial_action {
+            InitialPanelAction::OpenSettings => PanelLayoutMode::Settings,
+            InitialPanelAction::Normal | InitialPanelAction::QuickClearConfirm => {
+                if initial_cfg.is_compact_mode {
+                    PanelLayoutMode::SlimSingleColumn
+                } else {
+                    PanelLayoutMode::DualPane
+                }
+            }
+        };
+        let initial_overlay = match initial_action {
+            InitialPanelAction::QuickClearConfirm => Some(ActiveOverlay::ConfirmQuickClear),
+            InitialPanelAction::Normal | InitialPanelAction::OpenSettings => None,
         };
         let fsm = ShellFsm::new(ShellState::Panel {
             mode: initial_mode,
             expand_reason: ExpandReason::Hotkey,
             locked: false,
-            overlay: None,
+            overlay: initial_overlay,
         });
 
-        // Zero-polling event-driven signal loop waking GPUI only when a real event arrives.
-        let rx = runtime.ui_rx.clone();
-        cx.spawn_in(window, async move |weak_view, cx| {
-            loop {
-                let rx_bg = rx.clone();
-                let next = cx
-                    .background_executor()
-                    .spawn(async move { rx_bg.recv().ok() })
-                    .await;
-                let Some(signal) = next else {
-                    break;
-                };
-                let ok = weak_view.update_in(cx, |this, window, cx| {
-                    this.handle_signal(signal, window, cx);
-                });
-                if ok.is_err() {
-                    break;
-                }
-            }
-        })
-        .detach();
-
-        Self {
+        let mut app = Self {
             runtime,
+            on_window_destroyed,
             fsm,
             focus,
             glass_cache: GlassTokensCache::new(),
@@ -126,7 +130,56 @@ impl ClipboardXApp {
             settings_tab: SettingsTab::General,
             status_banner: None,
             window_configured: false,
+            dirty_while_hidden: false,
+        };
+        app.prefetch_visible_snapshot_assets();
+        app
+    }
+
+    fn is_panel_visible(&self) -> bool {
+        !matches!(self.fsm.state(), ShellState::Hidden | ShellState::Capsule)
+    }
+
+    fn prefetch_visible_snapshot_assets(&mut self) {
+        let snap = self.runtime.snapshot();
+        if self.selected_id.is_none()
+            && let Some(first) = snap.rows.first()
+        {
+            self.select_item(first.id);
         }
+        for row in snap.rows.iter().take(24) {
+            if let Some(hash) = row.thumb_hash {
+                let hex = hash.to_hex();
+                if self.images.get_thumb(&hex).is_none() {
+                    self.runtime.request_blob(hex, true);
+                }
+            }
+        }
+    }
+
+    fn schedule_eviction_chain(
+        &mut self,
+        deadline: std::time::Instant,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let wait = deadline.saturating_duration_since(std::time::Instant::now());
+        cx.spawn_in(window, async move |weak, cx| {
+            cx.background_executor().timer(wait).await;
+            let _ = weak.update_in(cx, |this, win, cx| {
+                if this.is_panel_visible() {
+                    return;
+                }
+                let next_deadline = this
+                    .images
+                    .run_due_evictions(std::time::Instant::now(), win);
+                this.runtime.trim_idle_memory();
+                if let Some(next) = next_deadline {
+                    this.schedule_eviction_chain(next, win, cx);
+                }
+            });
+        })
+        .detach();
     }
 
     fn dispatch_query(&self) {
@@ -160,24 +213,32 @@ impl ClipboardXApp {
                 ShellEffect::ShowPanel(_) => {
                     self.runtime.capture_external_foreground();
                     self.images.mark_visible();
+                    if self.dirty_while_hidden {
+                        self.dirty_while_hidden = false;
+                        self.prefetch_visible_snapshot_assets();
+                    }
                     self.runtime.platform.window_focus.bring_main_to_front(true);
                     self.focus.invalidate();
                     self.focus.sync_layer(self.fsm.focus_layer(), window, cx);
                 }
-                ShellEffect::CollapseToCapsule | ShellEffect::HideWindow => {
+                ShellEffect::HideWindow => {
+                    // Destroy the GPUI window and swapchain completely under AutoHide so idle
+                    // background memory drops to minimal working-set levels (~2 MiB).
+                    let _ = self.images.clear_cached_images(window);
+                    self.selected_detail = None;
+                    window.remove_window();
+                    let _ = self.runtime.restore_foreground_now();
+                    let on_destroyed = Rc::clone(&self.on_window_destroyed);
+                    on_destroyed(cx);
+                    return;
+                }
+                ShellEffect::CollapseToCapsule => {
                     let deadline = self.images.mark_hidden(std::time::Instant::now());
+                    self.selected_detail = None;
                     window.minimize_window();
                     let _ = self.runtime.restore_foreground_now();
-                    let wait = deadline.saturating_duration_since(std::time::Instant::now());
-                    cx.spawn_in(window, async move |weak, cx| {
-                        cx.background_executor().timer(wait).await;
-                        let _ = weak.update_in(cx, |this, win, _cx| {
-                            let _ = this
-                                .images
-                                .run_due_evictions(std::time::Instant::now(), win);
-                        });
-                    })
-                    .detach();
+                    self.runtime.trim_idle_memory();
+                    self.schedule_eviction_chain(deadline, window, cx);
                 }
                 ShellEffect::SyncFocus(layer) => {
                     self.focus.sync_layer(layer, window, cx);
@@ -195,26 +256,26 @@ impl ClipboardXApp {
         cx.notify();
     }
 
-    fn handle_signal(&mut self, signal: UiSignal, window: &mut Window, cx: &mut Context<'_, Self>) {
+    pub fn handle_signal(
+        &mut self,
+        signal: UiSignal,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         match signal {
             UiSignal::SnapshotUpdated => {
-                let snap = self.runtime.snapshot();
-                if self.selected_id.is_none()
-                    && let Some(first) = snap.rows.first()
-                {
-                    self.select_item(first.id);
+                if !self.is_panel_visible() {
+                    self.dirty_while_hidden = true;
+                    return;
                 }
-                for row in snap.rows.iter().take(24) {
-                    if let Some(hash) = row.thumb_hash {
-                        let hex = hash.to_hex();
-                        if self.images.get_thumb(&hex).is_none() {
-                            self.runtime.request_blob(hex, true);
-                        }
-                    }
-                }
+                self.prefetch_visible_snapshot_assets();
                 cx.notify();
             }
             UiSignal::DetailLoaded(detail) => {
+                if !self.is_panel_visible() {
+                    self.dirty_while_hidden = true;
+                    return;
+                }
                 if self.selected_id == Some(detail.id) {
                     if let Some(ref hash) = detail.blob_ref
                         && self.images.get_preview(hash).is_none()
@@ -230,6 +291,10 @@ impl ClipboardXApp {
                 is_thumb,
                 bytes,
             } => {
+                if !self.is_panel_visible() {
+                    self.dirty_while_hidden = true;
+                    return;
+                }
                 if is_thumb {
                     let _ = self.images.put_thumb(hash, bytes);
                 } else {
@@ -349,6 +414,10 @@ impl ClipboardXApp {
                 cx.notify();
             }
             UiSignal::OcrFinished(ev) => {
+                if !self.is_panel_visible() {
+                    self.dirty_while_hidden = true;
+                    return;
+                }
                 if let Ok(out) = ev.result {
                     if self.selected_id == Some(ev.item_id) {
                         self.runtime.request_detail(ev.item_id);

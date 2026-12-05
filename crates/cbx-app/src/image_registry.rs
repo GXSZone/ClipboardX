@@ -146,25 +146,37 @@ impl GpuImageRegistry {
         now + TIER1_PREVIEW_EVICT_AFTER
     }
 
-    pub fn run_due_evictions(&mut self, now: Instant, window: &mut Window) -> Option<Instant> {
-        let since = self.hidden_since?;
+    fn run_due_cpu_evictions(&mut self, now: Instant) -> (bool, Option<Instant>) {
+        let Some(since) = self.hidden_since else {
+            return (false, None);
+        };
         let elapsed = now.saturating_duration_since(since);
+        let mut drop_gpu = false;
         if !self.tier1_cleared && elapsed >= TIER1_PREVIEW_EVICT_AFTER {
             self.previews.clear();
-            self.drop_gpu_handles(window);
+            drop_gpu = true;
             self.tier1_cleared = true;
         }
         if !self.tier2_cleared && elapsed >= TIER2_THUMB_EVICT_AFTER {
             self.thumbs.clear();
             self.tier2_cleared = true;
         }
-        if !self.tier1_cleared {
+        let next = if !self.tier1_cleared {
             Some(since + TIER1_PREVIEW_EVICT_AFTER)
         } else if !self.tier2_cleared {
             Some(since + TIER2_THUMB_EVICT_AFTER)
         } else {
             None
+        };
+        (drop_gpu, next)
+    }
+
+    pub fn run_due_evictions(&mut self, now: Instant, window: &mut Window) -> Option<Instant> {
+        let (drop_gpu, next) = self.run_due_cpu_evictions(now);
+        if drop_gpu {
+            self.drop_gpu_handles(window);
         }
+        next
     }
 
     pub fn put_preview(&mut self, key: String, png_bytes: Vec<u8>) -> Arc<Image> {
@@ -195,5 +207,36 @@ mod tests {
         assert!(lru.used_bytes <= 1024);
         assert!(lru.get("a").is_none());
         assert!(lru.get("b").is_some());
+    }
+
+    #[test]
+    fn hidden_eviction_chain_advances_from_tier1_to_tier2_then_completes() {
+        let mut reg = GpuImageRegistry::new();
+        reg.put_thumb("t1".to_owned(), vec![1u8; 128]);
+        reg.put_preview("p1".to_owned(), vec![2u8; 256]);
+
+        let t0 = Instant::now();
+        let d1 = reg.mark_hidden(t0);
+        assert_eq!(d1, t0 + TIER1_PREVIEW_EVICT_AFTER);
+
+        // Before Tier-1 deadline: nothing evicted, next deadline remains Tier-1.
+        let (drop_gpu_early, next_early) = reg.run_due_cpu_evictions(t0 + Duration::from_secs(10));
+        assert!(!drop_gpu_early);
+        assert_eq!(next_early, Some(d1));
+        assert!(reg.get_preview("p1").is_some());
+        assert!(reg.get_thumb("t1").is_some());
+
+        // At Tier-1 deadline: previews cleared, thumbs kept, next deadline is Tier-2.
+        let (drop_gpu_t1, next_t2) = reg.run_due_cpu_evictions(d1);
+        assert!(drop_gpu_t1);
+        assert_eq!(next_t2, Some(t0 + TIER2_THUMB_EVICT_AFTER));
+        assert!(reg.get_preview("p1").is_none());
+        assert!(reg.get_thumb("t1").is_some());
+
+        // At Tier-2 deadline: thumbnails cleared too, eviction chain finishes.
+        let (drop_gpu_t2, done) = reg.run_due_cpu_evictions(t0 + TIER2_THUMB_EVICT_AFTER);
+        assert!(!drop_gpu_t2);
+        assert_eq!(done, None);
+        assert!(reg.get_thumb("t1").is_none());
     }
 }
