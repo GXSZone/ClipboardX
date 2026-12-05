@@ -5,6 +5,8 @@
 
 mod privacy;
 
+pub use privacy::attach_windows_confidential_marker;
+
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use cbx_model::{ClipboardPayload, ClipboardWatchMode, PlatformError};

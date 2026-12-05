@@ -6,6 +6,12 @@
 mod hook_ll;
 mod vk_map;
 
+pub use hook_ll::{
+    HookBinding, HookDecision, HookDecisionEngine, HookModifiers, RawKeyInput,
+    is_power_resume_event, is_reserved_system_key,
+};
+pub use vk_map::map_key_to_vk;
+
 use cbx_model::{PlatformError, SimulatedKey};
 use cbx_plat_input::{
     HotkeyCallback, HotkeyRegistrationGuard, InputAndHotkeyBackend, PasteShortcut,

@@ -12,7 +12,6 @@ workspace = true
 cbx-model.workspace = true
 cbx-plat-drag.workspace = true
 cbx-plat-input.workspace = true
-tracing.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]
 global-hotkey.workspace = true
