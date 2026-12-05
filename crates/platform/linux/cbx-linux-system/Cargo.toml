@@ -11,6 +11,7 @@ workspace = true
 [dependencies]
 cbx-model.workspace = true
 cbx-plat-system.workspace = true
+tracing.workspace = true
 zeroize.workspace = true
 
 [target.'cfg(target_os = "linux")'.dependencies]

@@ -11,3 +11,7 @@ workspace = true
 [dependencies]
 cbx-model.workspace = true
 cbx-plat-clipboard.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+clipboard-rs.workspace = true

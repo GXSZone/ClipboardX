@@ -12,3 +12,4 @@ workspace = true
 cbx-model.workspace = true
 cbx-plat-drag.workspace = true
 cbx-plat-input.workspace = true
+tracing.workspace = true
