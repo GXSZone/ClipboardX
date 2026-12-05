@@ -58,6 +58,133 @@ pub struct StagedUpdate {
     pub verified_sha256: String,
 }
 
+/// Strictly validates and sanitizes a release version token so staged artifact paths
+/// can never escape `staging_dir` (`../`, `/`, `\`, control characters, or empty strings).
+pub fn sanitize_version_token(version: &str) -> Result<String, UpdaterError> {
+    let trimmed = version.trim();
+    if trimmed.is_empty()
+        || trimmed.contains("..")
+        || trimmed.contains('/')
+        || trimmed.contains('\\')
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || trimmed.contains('\0')
+        || !trimmed
+            .bytes()
+            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'.' | b'-' | b'_' | b'+'))
+    {
+        return Err(UpdaterError::VerificationFailed);
+    }
+    Ok(trimmed.to_owned())
+}
+
+/// SemVer 2.0.0 pre-release identifier (numeric identifiers compare numerically, < alphanumeric).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum PreIdentifier {
+    Numeric(u128),
+    AlphaNumeric(String),
+}
+
+impl Ord for PreIdentifier {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        match (self, other) {
+            (Self::Numeric(a), Self::Numeric(b)) => a.cmp(b),
+            (Self::Numeric(_), Self::AlphaNumeric(_)) => std::cmp::Ordering::Less,
+            (Self::AlphaNumeric(_), Self::Numeric(_)) => std::cmp::Ordering::Greater,
+            (Self::AlphaNumeric(a), Self::AlphaNumeric(b)) => a.cmp(b),
+        }
+    }
+}
+
+impl PartialOrd for PreIdentifier {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Parsed SemVer 2.0.0 version (ignoring `+build` metadata per spec §10).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SemVer {
+    pub major: u64,
+    pub minor: u64,
+    pub patch: u64,
+    pub pre: Vec<PreIdentifier>,
+}
+
+impl Ord for SemVer {
+    fn cmp(&self, other: &Self) -> std::cmp::Ordering {
+        (self.major, self.minor, self.patch)
+            .cmp(&(other.major, other.minor, other.patch))
+            .then_with(|| match (self.pre.is_empty(), other.pre.is_empty()) {
+                (true, true) => std::cmp::Ordering::Equal,
+                (true, false) => std::cmp::Ordering::Greater,
+                (false, true) => std::cmp::Ordering::Less,
+                (false, false) => self.pre.cmp(&other.pre),
+            })
+    }
+}
+
+impl PartialOrd for SemVer {
+    fn partial_cmp(&self, other: &Self) -> Option<std::cmp::Ordering> {
+        Some(self.cmp(other))
+    }
+}
+
+/// Parses a SemVer 2.0.0 string with optional leading `v`/`V` prefix.
+pub fn parse_semver(raw: &str) -> Option<SemVer> {
+    let trimmed = raw.trim();
+    let stripped = trimmed
+        .strip_prefix('v')
+        .or_else(|| trimmed.strip_prefix('V'))
+        .unwrap_or(trimmed);
+    let core_and_pre = stripped.split('+').next()?;
+    let (core, pre_str) = match core_and_pre.split_once('-') {
+        Some((c, p)) => (c, Some(p)),
+        None => (core_and_pre, None),
+    };
+    let mut nums = core.split('.');
+    let major = nums.next()?.parse::<u64>().ok()?;
+    let minor = nums.next()?.parse::<u64>().ok()?;
+    let patch = nums.next()?.parse::<u64>().ok()?;
+    if nums.next().is_some() {
+        return None;
+    }
+    let mut pre = Vec::new();
+    if let Some(p) = pre_str {
+        if p.is_empty() {
+            return None;
+        }
+        for seg in p.split('.') {
+            if seg.is_empty() {
+                return None;
+            }
+            if seg.bytes().all(|b| b.is_ascii_digit()) {
+                if let Ok(n) = seg.parse::<u128>() {
+                    pre.push(PreIdentifier::Numeric(n));
+                } else {
+                    pre.push(PreIdentifier::AlphaNumeric(seg.to_owned()));
+                }
+            } else {
+                pre.push(PreIdentifier::AlphaNumeric(seg.to_owned()));
+            }
+        }
+    }
+    Some(SemVer {
+        major,
+        minor,
+        patch,
+        pre,
+    })
+}
+
+/// Returns `true` iff `candidate` is strictly newer than `current` under SemVer 2.0.0 ordering.
+pub fn is_newer_semver(candidate: &str, current: &str) -> bool {
+    match (parse_semver(candidate), parse_semver(current)) {
+        (Some(cand), Some(curr)) => cand > curr,
+        _ => false,
+    }
+}
+
 /// RAII temporary `.part` file guard guaranteeing zero `.part` files remain after staging.
 pub struct PartFileGuard {
     path: PathBuf,
@@ -67,10 +194,7 @@ impl PartFileGuard {
     pub fn create_unique(staging_dir: &Path, version: &str) -> Result<Self, UpdaterError> {
         fs::create_dir_all(staging_dir)
             .map_err(|e| UpdaterError::Install(format!("create staging dir failed: {e}")))?;
-        let clean: String = version
-            .chars()
-            .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '.' | '-' | '_'))
-            .collect();
+        let clean = sanitize_version_token(version)?;
         let seq = PART_SEQ.fetch_add(1, Ordering::Relaxed);
         let path = staging_dir.join(format!(
             "download-{clean}-{}-{seq}.part",
@@ -233,6 +357,20 @@ impl UpdateOrchestrator {
         removed
     }
 
+    /// Rejects downgrade/replay attacks by enforcing strict SemVer monotonicity before staging.
+    pub fn stage_if_newer<R: Read>(
+        &self,
+        current_version: &str,
+        info: &UpdateReleaseInfo,
+        reader: &mut R,
+        on_progress: impl FnMut(u64),
+    ) -> Result<StagedUpdate, UpdaterError> {
+        if !is_newer_semver(&info.version, current_version) {
+            return Err(UpdaterError::VerificationFailed);
+        }
+        self.stage_from_reader(info, reader, on_progress)
+    }
+
     /// Verifies signature, streams payload once to `.part` with inline SHA-256, promotes to
     /// `staged-<version>`, and guarantees zero `.part` files remain on exit.
     pub fn stage_from_reader<R: Read>(
@@ -241,11 +379,12 @@ impl UpdateOrchestrator {
         reader: &mut R,
         on_progress: impl FnMut(u64),
     ) -> Result<StagedUpdate, UpdaterError> {
+        let clean_version = sanitize_version_token(&info.version)?;
         let canonical =
-            canonical_asset_signing_bytes(&info.version, &self.platform_key, &info.sha256_hex);
+            canonical_asset_signing_bytes(&clean_version, &self.platform_key, &info.sha256_hex);
         verify_ed25519_hex(&self.public_key_hex, &canonical, &info.signature_hex)?;
 
-        let part_guard = PartFileGuard::create_unique(&self.staging_dir, &info.version)?;
+        let part_guard = PartFileGuard::create_unique(&self.staging_dir, &clean_version)?;
         let actual_sha = stream_to_file_and_sha256(
             reader,
             part_guard.path(),
@@ -256,16 +395,14 @@ impl UpdateOrchestrator {
             return Err(UpdaterError::VerificationFailed);
         }
 
-        let staged_path = self
-            .staging_dir
-            .join(format!("staged-{}.bin", info.version.trim()));
+        let staged_path = self.staging_dir.join(format!("staged-{clean_version}.bin"));
         fs::copy(part_guard.path(), &staged_path)
             .map_err(|e| UpdaterError::Install(format!("promote staged payload failed: {e}")))?;
         // Dropping `part_guard` deletes `.part` immediately so staging_dir has 0 `.part` residue.
         drop(part_guard);
 
         Ok(StagedUpdate {
-            version: info.version.clone(),
+            version: clean_version,
             release_url: info.release_url.clone(),
             staged_path,
             verified_sha256: actual_sha,

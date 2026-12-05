@@ -233,7 +233,19 @@ pub fn validate_plugin_executable(
             "plugin executable contains non-normal path component".to_owned(),
         ));
     }
-    Ok(install_dir.join(normalized))
+    let candidate = install_dir.join(normalized);
+    if candidate.exists()
+        && let (Ok(canon_dir), Ok(canon_exe)) = (
+            std::fs::canonicalize(install_dir),
+            std::fs::canonicalize(&candidate),
+        )
+        && !canon_exe.starts_with(&canon_dir)
+    {
+        return Err(OcrError::PluginInvalid(
+            "plugin executable symlink escapes install_dir".to_owned(),
+        ));
+    }
+    Ok(candidate)
 }
 
 /// Reads a single `\n`-terminated UTF-8 line from `reader` with a hard `max_bytes` ceiling

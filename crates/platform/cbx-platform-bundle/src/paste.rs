@@ -116,7 +116,7 @@ pub fn restore_and_paste_with_timing(
     target: ForegroundWindowToken,
     timing: PasteTiming,
 ) -> Result<(), PlatformError> {
-    if !caps.accessibility_granted {
+    if !input.is_accessibility_trusted() {
         return Err(PlatformError::AccessibilityPermissionDenied);
     }
     if !caps.auto_paste {
@@ -136,7 +136,7 @@ pub fn verify_and_paste_with_timing(
     target: ForegroundWindowToken,
     timing: PasteTiming,
 ) -> Result<(), PlatformError> {
-    if !caps.accessibility_granted {
+    if !input.is_accessibility_trusted() {
         return Err(PlatformError::AccessibilityPermissionDenied);
     }
     if !caps.auto_paste {
@@ -188,6 +188,11 @@ pub fn verify_and_paste_with_timing(
         if !timing.modifier_poll_interval.is_zero() {
             thread::sleep(timing.modifier_poll_interval);
         }
+    }
+    if input.are_any_modifiers_held() {
+        return Err(PlatformError::InputSimulation(
+            "physical modifier keys remained held before paste".to_owned(),
+        ));
     }
 
     if caps.foreground_window_capture && !window_focus.is_foreground_window(target) {

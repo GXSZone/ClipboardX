@@ -48,11 +48,20 @@ pub fn apply_swap(
     }
     fs::rename(current_exe, &backup)
         .map_err(|e| UpdaterError::Install(format!("move current exe to .old failed: {e}")))?;
-    if let Err(err) = fs::rename(staged_artifact, current_exe) {
-        let _ = fs::rename(&backup, current_exe);
-        return Err(UpdaterError::Install(format!(
-            "promote staged exe failed (rolled back): {err}"
-        )));
+    if let Err(rename_err) = fs::rename(staged_artifact, current_exe) {
+        // Cross-volume fallback (e.g. staging on C:\ while portable exe lives on D:\):
+        // copy into a sibling temporary file on the destination volume, then atomically rename.
+        let same_vol_tmp = current_exe.with_extension("exe.new");
+        let fallback_ok = fs::copy(staged_artifact, &same_vol_tmp)
+            .and_then(|_| fs::rename(&same_vol_tmp, current_exe));
+        if let Err(copy_err) = fallback_ok {
+            let _ = fs::remove_file(&same_vol_tmp);
+            let _ = fs::rename(&backup, current_exe);
+            return Err(UpdaterError::Install(format!(
+                "promote staged exe failed (rolled back): rename={rename_err}; copy={copy_err}"
+            )));
+        }
+        let _ = fs::remove_file(staged_artifact);
     }
     Ok(UpdateApplyResult::RestartRequired {
         strategy: SelfUpdateStrategy::AtomicBinarySwap,

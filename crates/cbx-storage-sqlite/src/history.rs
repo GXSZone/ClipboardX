@@ -10,7 +10,8 @@ use cbx_model::{
     BlobHash, ClipItemId, ClipKind, ClipRowMeta, ColdClipDetail, Group, GroupId, SemanticInsights,
     SmartSubtype, StorageError,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Row, params};
+use zeroize::Zeroizing;
 
 use crate::migrations::migrate_history_db;
 
@@ -53,6 +54,11 @@ pub struct HistoryRepository {
 impl HistoryRepository {
     /// Opens or creates an encrypted `history.db` with `PRAGMA temp_store = MEMORY` enforced.
     pub fn open(db_path: &Path, db_key_hex: &str) -> Result<Self, StorageError> {
+        if db_key_hex.len() != 64 || !db_key_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(StorageError::Crypto(
+                "invalid history.db key: expected 64 ASCII hex chars".to_owned(),
+            ));
+        }
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| StorageError::Database(format!("create db dir failed: {e}")))?;
@@ -62,7 +68,7 @@ impl HistoryRepository {
         conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
             .map_err(|e| StorageError::Database(format!("set busy_timeout failed: {e}")))?;
 
-        let pragma_sql = format!(
+        let pragma_sql = Zeroizing::new(format!(
             "PRAGMA cipher = 'chacha20'; \
              PRAGMA key = \"x'{db_key_hex}'\"; \
              PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}; \
@@ -72,7 +78,7 @@ impl HistoryRepository {
              PRAGMA foreign_keys = ON; \
              PRAGMA cache_size = -4096; \
              PRAGMA temp_store = MEMORY;"
-        );
+        ));
         conn.execute_batch(&pragma_sql)
             .map_err(|e| StorageError::Crypto(format!("unlock history.db failed: {e}")))?;
         let _: i64 = conn
@@ -158,7 +164,7 @@ impl HistoryRepository {
                     rec.meta_json,
                     rec.source_app_name,
                     rec.source_app_id,
-                    rec.byte_size as i64,
+                    i64::try_from(rec.byte_size).unwrap_or(i64::MAX),
                     i32::from(rec.is_sensitive),
                     rec.timestamp_ms,
                 ],
@@ -171,11 +177,71 @@ impl HistoryRepository {
         Ok(ClipItemId(id))
     }
 
-    /// Hydrates up to `limit` hot metadata rows (default `5,000`) for `cbx-engine`'s `HotIndex`.
-    pub fn hydrate_hot_rows(
+    fn map_hot_row(r: &Row<'_>) -> rusqlite::Result<(ClipRowMeta, String, String, String)> {
+        let id = ClipItemId(r.get(0)?);
+        let kind_raw: String = r.get(1)?;
+        let sub_raw: String = r.get(2)?;
+        let lang: Option<String> = r.get(3)?;
+        let preview: String = r.get(4)?;
+        let alias: String = r.get(5)?;
+        let group_id: Option<i64> = r.get(6)?;
+        let pin_order: Option<i64> = r.get(7)?;
+        let is_fav: i64 = r.get(8)?;
+        let has_ocr: i64 = r.get(9)?;
+        let is_sens_col: i64 = r.get(10)?;
+        let meta_json: String = r.get(11)?;
+        let source_app: Option<String> = r.get(12)?;
+        let byte_size: i64 = r.get(13)?;
+        let thumb_ref: Option<String> = r.get(14)?;
+        let created_at_ms: i64 = r.get(15)?;
+        let updated_at_ms: i64 = r.get(16)?;
+        let pinyin: String = r.get(17)?;
+        let ocr_text: String = r.get(18)?;
+
+        let insights = if meta_json.len() <= 2 && meta_json == "{}" {
+            None
+        } else {
+            serde_json::from_str::<SemanticInsights>(&meta_json).ok()
+        };
+        let is_sensitive = is_sens_col != 0
+            || insights
+                .as_ref()
+                .is_some_and(SemanticInsights::is_sensitive);
+        let is_otp = insights.as_ref().is_some_and(SemanticInsights::is_otp);
+        let masked_title = insights
+            .as_ref()
+            .and_then(|i| i.sensitive.as_ref())
+            .map(|s| Arc::<str>::from(s.masked_preview.as_str()));
+
+        let meta = ClipRowMeta {
+            id,
+            kind: ClipKind::parse(&kind_raw).unwrap_or(ClipKind::Text),
+            subtype: SmartSubtype::parse(&sub_raw),
+            detected_lang: lang.map(Arc::from),
+            title: Arc::from(preview.as_str()),
+            subtitle: Arc::from(source_app.as_deref().unwrap_or("")),
+            masked_title,
+            alias: (!alias.is_empty()).then(|| Arc::from(alias.as_str())),
+            group_id: group_id.map(GroupId),
+            pin_order,
+            is_favorite: is_fav != 0,
+            has_ocr: has_ocr != 0,
+            is_sensitive,
+            is_otp,
+            byte_size: byte_size.max(0) as u64,
+            thumb_hash: thumb_ref.as_deref().and_then(BlobHash::from_hex),
+            match_snippet: None,
+            created_at_ms,
+            updated_at_ms,
+        };
+        Ok((meta, preview, pinyin, ocr_text))
+    }
+
+    /// Loads a single hot row by primary key (`O(1)`) for incremental `HotIndex` updates.
+    pub fn load_hot_row(
         &self,
-        limit: usize,
-    ) -> Result<Vec<(ClipRowMeta, String, String, String)>, StorageError> {
+        id: ClipItemId,
+    ) -> Result<Option<(ClipRowMeta, String, String, String)>, StorageError> {
         let mut stmt = self
             .conn
             .prepare_cached(
@@ -184,72 +250,63 @@ impl HistoryRepository {
                         meta_json, source_app_name, byte_size, thumb_ref, created_at,
                         updated_at, pinyin_index, ocr_text
                  FROM clip_items
-                 ORDER BY (pin_order IS NULL) ASC, pin_order ASC, updated_at DESC
-                 LIMIT ?1",
+                 WHERE id = ?1",
             )
             .map_err(|e| StorageError::Database(e.to_string()))?;
+        stmt.query_row(params![id.0], Self::map_hot_row)
+            .optional()
+            .map_err(|e| StorageError::Database(e.to_string()))
+    }
 
-        let rows = stmt
-            .query_map(params![limit as i64], |r| {
-                let id = ClipItemId(r.get(0)?);
-                let kind_raw: String = r.get(1)?;
-                let sub_raw: String = r.get(2)?;
-                let lang: Option<String> = r.get(3)?;
-                let preview: String = r.get(4)?;
-                let alias: String = r.get(5)?;
-                let group_id: Option<i64> = r.get(6)?;
-                let pin_order: Option<i64> = r.get(7)?;
-                let is_fav: i64 = r.get(8)?;
-                let has_ocr: i64 = r.get(9)?;
-                let is_sens_col: i64 = r.get(10)?;
-                let meta_json: String = r.get(11)?;
-                let source_app: Option<String> = r.get(12)?;
-                let byte_size: i64 = r.get(13)?;
-                let thumb_ref: Option<String> = r.get(14)?;
-                let created_at_ms: i64 = r.get(15)?;
-                let updated_at_ms: i64 = r.get(16)?;
-                let pinyin: String = r.get(17)?;
-                let ocr_text: String = r.get(18)?;
-
-                let insights = serde_json::from_str::<SemanticInsights>(&meta_json).ok();
-                let is_sensitive = is_sens_col != 0
-                    || insights
-                        .as_ref()
-                        .is_some_and(SemanticInsights::is_sensitive);
-                let is_otp = insights.as_ref().is_some_and(SemanticInsights::is_otp);
-                let masked_title = insights
-                    .as_ref()
-                    .and_then(|i| i.sensitive.as_ref())
-                    .map(|s| Arc::<str>::from(s.masked_preview.as_str()));
-
-                let meta = ClipRowMeta {
-                    id,
-                    kind: ClipKind::parse(&kind_raw).unwrap_or(ClipKind::Text),
-                    subtype: SmartSubtype::parse(&sub_raw),
-                    detected_lang: lang.map(Arc::from),
-                    title: Arc::from(preview.as_str()),
-                    subtitle: Arc::from(source_app.as_deref().unwrap_or("")),
-                    masked_title,
-                    alias: (!alias.is_empty()).then(|| Arc::from(alias.as_str())),
-                    group_id: group_id.map(GroupId),
-                    pin_order,
-                    is_favorite: is_fav != 0,
-                    has_ocr: has_ocr != 0,
-                    is_sensitive,
-                    is_otp,
-                    byte_size: byte_size.max(0) as u64,
-                    thumb_hash: thumb_ref.as_deref().and_then(BlobHash::from_hex),
-                    match_snippet: None,
-                    created_at_ms,
-                    updated_at_ms,
-                };
-                Ok((meta, preview, pinyin, ocr_text))
-            })
-            .map_err(|e| StorageError::Database(e.to_string()))?;
-
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(|e| StorageError::Database(e.to_string()))?);
+    /// Hydrates up to `limit` hot metadata rows (default `5,000`) using two partial-index scans
+    /// (`idx_items_pin_order` + `idx_items_unpinned_updated`) to eliminate full-table sort scans.
+    pub fn hydrate_hot_rows(
+        &self,
+        limit: usize,
+    ) -> Result<Vec<(ClipRowMeta, String, String, String)>, StorageError> {
+        let mut out = Vec::with_capacity(limit.min(512));
+        {
+            let mut stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT id, kind, detected_subtype, detected_lang, preview_text, alias,
+                            group_id, pin_order, is_pinned, (ocr_text != ''), is_sensitive,
+                            meta_json, source_app_name, byte_size, thumb_ref, created_at,
+                            updated_at, pinyin_index, ocr_text
+                     FROM clip_items
+                     WHERE pin_order IS NOT NULL
+                     ORDER BY pin_order ASC, updated_at DESC
+                     LIMIT ?1",
+                )
+                .map_err(|e| StorageError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![limit as i64], Self::map_hot_row)
+                .map_err(|e| StorageError::Database(e.to_string()))?;
+            for row in rows {
+                out.push(row.map_err(|e| StorageError::Database(e.to_string()))?);
+            }
+        }
+        let remaining = limit.saturating_sub(out.len());
+        if remaining > 0 {
+            let mut stmt = self
+                .conn
+                .prepare_cached(
+                    "SELECT id, kind, detected_subtype, detected_lang, preview_text, alias,
+                            group_id, pin_order, is_pinned, (ocr_text != ''), is_sensitive,
+                            meta_json, source_app_name, byte_size, thumb_ref, created_at,
+                            updated_at, pinyin_index, ocr_text
+                     FROM clip_items
+                     WHERE pin_order IS NULL
+                     ORDER BY updated_at DESC
+                     LIMIT ?1",
+                )
+                .map_err(|e| StorageError::Database(e.to_string()))?;
+            let rows = stmt
+                .query_map(params![remaining as i64], Self::map_hot_row)
+                .map_err(|e| StorageError::Database(e.to_string()))?;
+            for row in rows {
+                out.push(row.map_err(|e| StorageError::Database(e.to_string()))?);
+            }
         }
         Ok(out)
     }
@@ -329,13 +386,99 @@ impl HistoryRepository {
         Ok(affected > 0)
     }
 
-    pub fn record_paste_use(&self, id: ClipItemId, now_ms: i64) -> Result<(), StorageError> {
-        self.conn
-            .execute(
-                "UPDATE clip_items SET use_count = use_count + 1, updated_at = ?1 WHERE id = ?2",
-                params![now_ms, id.0],
+    /// Deletes a clip and returns any `(blob_ref, thumb_ref)` hashes it held so callers can
+    /// immediately garbage-collect unreferenced CAS blobs without leaking disk space.
+    pub fn delete_clip_returning_blobs(
+        &mut self,
+        id: ClipItemId,
+    ) -> Result<(bool, Vec<String>), StorageError> {
+        let tx = self
+            .conn
+            .transaction()
+            .map_err(|e| StorageError::Database(e.to_string()))?;
+        let refs: Option<(Option<String>, Option<String>)> = tx
+            .query_row(
+                "SELECT blob_ref, thumb_ref FROM clip_items WHERE id = ?1",
+                params![id.0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|e| StorageError::Database(e.to_string()))?;
+        let affected = tx
+            .execute("DELETE FROM clip_items WHERE id = ?1", params![id.0])
+            .map_err(|e| StorageError::Database(e.to_string()))?;
+        tx.commit()
+            .map_err(|e| StorageError::Database(e.to_string()))?;
+        let mut blobs = Vec::new();
+        if let Some((b, t)) = refs {
+            if let Some(h) = b {
+                blobs.push(h);
+            }
+            if let Some(h) = t
+                && !blobs.contains(&h)
+            {
+                blobs.push(h);
+            }
+        }
+        Ok((affected > 0, blobs))
+    }
+
+    /// Checks via partial indexes whether any surviving clip still references `hash`.
+    pub fn is_blob_referenced(&self, hash: &str) -> Result<bool, StorageError> {
+        let in_blob: bool = self
+            .conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM clip_items WHERE blob_ref = ?1)",
+                params![hash],
+                |r| r.get(0),
             )
             .map_err(|e| StorageError::Database(e.to_string()))?;
+        if in_blob {
+            return Ok(true);
+        }
+        self.conn
+            .query_row(
+                "SELECT EXISTS(SELECT 1 FROM clip_items WHERE thumb_ref = ?1)",
+                params![hash],
+                |r| r.get(0),
+            )
+            .map_err(|e| StorageError::Database(e.to_string()))
+    }
+
+    pub fn record_paste_use(&self, id: ClipItemId, now_ms: i64) -> Result<(), StorageError> {
+        self.record_paste_use_with_policy(id, now_ms, true)
+    }
+
+    pub fn record_paste_use_with_policy(
+        &self,
+        id: ClipItemId,
+        now_ms: i64,
+        move_to_top: bool,
+    ) -> Result<(), StorageError> {
+        if move_to_top {
+            self.conn
+                .execute(
+                    "UPDATE clip_items
+                     SET use_count = use_count + 1,
+                         paste_count = paste_count + 1,
+                         last_pasted_at = ?1,
+                         updated_at = ?1
+                     WHERE id = ?2",
+                    params![now_ms, id.0],
+                )
+                .map_err(|e| StorageError::Database(e.to_string()))?;
+        } else {
+            self.conn
+                .execute(
+                    "UPDATE clip_items
+                     SET use_count = use_count + 1,
+                         paste_count = paste_count + 1,
+                         last_pasted_at = ?1
+                     WHERE id = ?2",
+                    params![now_ms, id.0],
+                )
+                .map_err(|e| StorageError::Database(e.to_string()))?;
+        }
         Ok(())
     }
 
@@ -350,8 +493,8 @@ impl HistoryRepository {
     }
 
     /// One-click clear history preserving:
-    /// 1. All favorites (`is_pinned != 0`),
-    /// 2. All sensitive/account-credential clips (`is_sensitive != 0` or `sensitive_credential` tag),
+    /// 1. All favorites (`is_pinned != 0`) and top-pinned clips (`pin_order IS NOT NULL`),
+    /// 2. All sensitive/account-credential clips (`is_sensitive != 0`, indexed),
     /// 3. The entire isolated `vault.db` account vault (never touched by history operations).
     pub fn clear_history_keep_favorites_and_accounts(
         &mut self,
@@ -363,7 +506,8 @@ impl HistoryRepository {
         let deleted = tx
             .execute(
                 "DELETE FROM clip_items
-                 WHERE is_pinned = 0
+                 WHERE pin_order IS NULL
+                   AND is_pinned = 0
                    AND is_sensitive = 0
                    AND meta_json NOT LIKE '%\"sensitive_credential\"%'",
                 [],
@@ -371,7 +515,7 @@ impl HistoryRepository {
             .map_err(|e| StorageError::Database(e.to_string()))?;
         let preserved_favorites: i64 = tx
             .query_row(
-                "SELECT COUNT(*) FROM clip_items WHERE is_pinned != 0",
+                "SELECT COUNT(*) FROM clip_items WHERE is_pinned != 0 OR pin_order IS NOT NULL",
                 [],
                 |r| r.get(0),
             )
@@ -380,6 +524,7 @@ impl HistoryRepository {
             .query_row(
                 "SELECT COUNT(*) FROM clip_items
                  WHERE is_pinned = 0
+                   AND pin_order IS NULL
                    AND (is_sensitive != 0 OR meta_json LIKE '%\"sensitive_credential\"%')",
                 [],
                 |r| r.get(0),

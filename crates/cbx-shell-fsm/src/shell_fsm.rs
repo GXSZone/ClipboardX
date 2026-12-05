@@ -109,9 +109,19 @@ impl Default for ShellFsm {
 
 impl ShellFsm {
     pub fn new(initial: ShellState) -> Self {
+        let mut focus = FocusStack::new();
+        if matches!(
+            initial,
+            ShellState::Panel {
+                overlay: Some(_),
+                ..
+            }
+        ) {
+            focus.push(FocusLayer::OverlayMenu);
+        }
         Self {
             state: initial,
-            focus: FocusStack::new(),
+            focus,
         }
     }
 
@@ -229,7 +239,7 @@ impl ShellFsm {
                 }
             }
             ShellEvent::FocusSearchInput => {
-                if matches!(self.state, ShellState::Panel { .. }) {
+                if matches!(self.state, ShellState::Panel { overlay: None, .. }) {
                     let top = self.focus.push(FocusLayer::SearchInput);
                     effects.push(ShellEffect::SyncFocus(top));
                 }
@@ -267,7 +277,9 @@ impl ShellFsm {
                 }
             }
             ShellEvent::CommitPaste { blur_behavior } => {
-                self.collapse_or_hide(blur_behavior, &mut effects);
+                if matches!(self.state, ShellState::Panel { .. }) {
+                    self.collapse_or_hide(blur_behavior, &mut effects);
+                }
             }
         }
         effects

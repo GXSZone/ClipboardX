@@ -75,6 +75,12 @@ const HISTORY_INDEXES_V3: &str = r#"
 CREATE INDEX IF NOT EXISTS idx_items_pin_order
     ON clip_items(pin_order ASC, updated_at DESC)
     WHERE pin_order IS NOT NULL;
+CREATE INDEX IF NOT EXISTS idx_items_unpinned_updated
+    ON clip_items(updated_at DESC)
+    WHERE pin_order IS NULL;
+CREATE INDEX IF NOT EXISTS idx_items_clear_guard
+    ON clip_items(is_pinned, is_sensitive)
+    WHERE pin_order IS NULL;
 CREATE INDEX IF NOT EXISTS idx_items_last_pasted
     ON clip_items(last_pasted_at DESC);
 CREATE INDEX IF NOT EXISTS idx_items_subtype_updated
@@ -85,36 +91,14 @@ CREATE INDEX IF NOT EXISTS idx_items_blob_ref
 CREATE INDEX IF NOT EXISTS idx_items_thumb_ref
     ON clip_items(thumb_ref)
     WHERE thumb_ref IS NOT NULL;
+DROP TRIGGER IF EXISTS clip_items_ai;
+DROP TRIGGER IF EXISTS clip_items_ad;
 DROP TRIGGER IF EXISTS clip_items_au;
-CREATE TRIGGER clip_items_au
-AFTER UPDATE OF search_text, alias, pinyin_index, ocr_text, source_app_name ON clip_items BEGIN
-    INSERT INTO clip_items_fts(clip_items_fts, rowid, search_text, alias, pinyin_index, ocr_text, source_app_name)
-    VALUES ('delete', old.id, old.search_text, old.alias, old.pinyin_index, old.ocr_text, COALESCE(old.source_app_name, ''));
-    INSERT INTO clip_items_fts(rowid, search_text, alias, pinyin_index, ocr_text, source_app_name)
-    VALUES (new.id, new.search_text, new.alias, new.pinyin_index, new.ocr_text, COALESCE(new.source_app_name, ''));
-END;
+UPDATE clip_items
+   SET is_sensitive = 1
+ WHERE is_sensitive = 0
+   AND (meta_json LIKE '%"sensitive_credential"%' OR meta_json LIKE '%"sensitive":{%');
 INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', '3');
-"#;
-
-const VAULT_SCHEMA_V1: &str = r#"
-CREATE TABLE IF NOT EXISTS vault_meta (
-    key   TEXT PRIMARY KEY,
-    value TEXT NOT NULL
-);
-
-CREATE TABLE IF NOT EXISTS vault_entries (
-    id           INTEGER PRIMARY KEY AUTOINCREMENT,
-    title        TEXT NOT NULL,
-    username     TEXT NOT NULL,
-    password     TEXT NOT NULL,
-    note         TEXT NOT NULL DEFAULT '',
-    auto_submit  INTEGER NOT NULL DEFAULT 1,
-    pinyin_index TEXT NOT NULL DEFAULT '',
-    updated_at   INTEGER NOT NULL
-);
-
-CREATE INDEX IF NOT EXISTS idx_vault_updated ON vault_entries(updated_at DESC);
-INSERT OR REPLACE INTO schema_meta_ignore(key, value) VALUES ('noop', '1');
 "#;
 
 const VAULT_SCHEMA_CLEAN: &str = r#"
@@ -139,7 +123,6 @@ INSERT OR REPLACE INTO vault_meta(key, value) VALUES ('version', '1');
 "#;
 
 pub fn migrate_history_db(conn: &Connection) -> Result<(), StorageError> {
-    let _ = VAULT_SCHEMA_V1;
     conn.execute_batch(HISTORY_SCHEMA_V1)
         .map_err(|e| StorageError::Database(format!("history v1 migration failed: {e}")))?;
 

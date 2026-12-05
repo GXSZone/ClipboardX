@@ -38,13 +38,18 @@ mod tests {
     #[test]
     fn empty_drag_payloads_cancel_safely() {
         let backend = WinDragBackend::new();
+        let expected = if cfg!(windows) {
+            NativeDragOutcome::Cancelled
+        } else {
+            NativeDragOutcome::Unsupported
+        };
         assert_eq!(
             backend.start_native_drag(&NativeDragData::Text(String::new())),
-            NativeDragOutcome::Cancelled
+            expected
         );
         assert_eq!(
             backend.start_native_drag(&NativeDragData::Files(Vec::new())),
-            NativeDragOutcome::Cancelled
+            expected
         );
         assert!(is_http_url("https://example.com"));
         assert!(!is_http_url("not a url"));

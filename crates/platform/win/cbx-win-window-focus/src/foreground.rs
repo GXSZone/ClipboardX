@@ -15,8 +15,8 @@ mod imp {
         GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
     };
     use windows::Win32::System::Threading::{
-        GetCurrentProcess, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        AttachThreadInput, GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
         EnumWindows, GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo, GetWindowTextLengthW,
@@ -94,9 +94,19 @@ mod imp {
     }
 
     pub fn capture_foreground() -> Option<ForegroundWindowToken> {
-        // SAFETY: Read-only Win32 foreground query.
-        let hwnd = unsafe { GetForegroundWindow() };
-        (!hwnd.0.is_null()).then_some(ForegroundWindowToken(hwnd.0 as isize))
+        // SAFETY: Read-only Win32 foreground query and PID filter preventing self-capture.
+        unsafe {
+            let hwnd = GetForegroundWindow();
+            if hwnd.0.is_null() {
+                return None;
+            }
+            let mut pid = 0u32;
+            GetWindowThreadProcessId(hwnd, Some(&mut pid));
+            if pid == std::process::id() {
+                return None;
+            }
+            Some(ForegroundWindowToken(hwnd.0 as isize))
+        }
     }
 
     pub fn restore_foreground(token: ForegroundWindowToken) -> Result<(), PlatformError> {
@@ -109,7 +119,26 @@ mod imp {
             if IsIconic(hwnd).as_bool() {
                 let _ = ShowWindow(hwnd, SW_RESTORE);
             }
-            if !SetForegroundWindow(hwnd).as_bool() {
+            if SetForegroundWindow(hwnd).as_bool() {
+                return Ok(());
+            }
+            // Fallback: transiently attach current input thread to foreground thread to bypass
+            // Windows foreground lock when restoring the previous external target window.
+            let fg = GetForegroundWindow();
+            let fg_tid = if fg.0.is_null() {
+                0
+            } else {
+                GetWindowThreadProcessId(fg, None)
+            };
+            let cur_tid = GetCurrentThreadId();
+            let attached = fg_tid != 0
+                && fg_tid != cur_tid
+                && AttachThreadInput(cur_tid, fg_tid, true).as_bool();
+            let restored = SetForegroundWindow(hwnd).as_bool();
+            if attached {
+                let _ = AttachThreadInput(cur_tid, fg_tid, false);
+            }
+            if !restored {
                 return Err(PlatformError::Window(
                     "SetForegroundWindow returned false".to_owned(),
                 ));
@@ -174,21 +203,22 @@ mod imp {
             match OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, false, pid) {
                 Ok(proc_h) => {
                     let mut ptok = HANDLE::default();
-                    let res = if OpenProcessToken(proc_h, TOKEN_QUERY, &mut ptok).is_ok() {
-                        let mut elev = TOKEN_ELEVATION::default();
-                        let mut ret = 0u32;
-                        let ok = GetTokenInformation(
-                            ptok,
-                            TokenElevation,
-                            Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
-                            std::mem::size_of::<TOKEN_ELEVATION>() as u32,
-                            &mut ret,
-                        )
-                        .is_ok();
-                        let _ = CloseHandle(ptok);
-                        ok && elev.TokenIsElevated != 0
-                    } else {
-                        false
+                    let res = match OpenProcessToken(proc_h, TOKEN_QUERY, &mut ptok) {
+                        Ok(()) => {
+                            let mut elev = TOKEN_ELEVATION::default();
+                            let mut ret = 0u32;
+                            let ok = GetTokenInformation(
+                                ptok,
+                                TokenElevation,
+                                Some((&mut elev as *mut TOKEN_ELEVATION).cast()),
+                                std::mem::size_of::<TOKEN_ELEVATION>() as u32,
+                                &mut ret,
+                            )
+                            .is_ok();
+                            let _ = CloseHandle(ptok);
+                            ok && elev.TokenIsElevated != 0
+                        }
+                        Err(e) => e.code() == ERROR_ACCESS_DENIED.to_hresult(),
                     };
                     let _ = CloseHandle(proc_h);
                     res

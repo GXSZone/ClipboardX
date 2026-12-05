@@ -116,7 +116,11 @@ impl<B: ClipboardBackend + ?Sized> Drop for ClipboardRestoreGuard<'_, B> {
         }
         match &self.previous {
             Some(payload) => {
-                let _ = self.backend.write_payload(payload, false);
+                // Fail-safe: if restoring the previous clipboard fails (e.g. lock contention),
+                // force-clear so plaintext autofill secrets can never linger on the clipboard.
+                if self.backend.write_payload(payload, false).is_err() {
+                    let _ = self.backend.clear();
+                }
             }
             None => {
                 let _ = self.backend.clear();

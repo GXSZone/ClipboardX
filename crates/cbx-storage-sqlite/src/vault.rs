@@ -23,6 +23,11 @@ pub struct VaultRepository {
 impl VaultRepository {
     /// Opens an unlocked `vault.db` with `PRAGMA temp_store = MEMORY` enforced.
     pub fn open(db_path: &Path, dek_hex: &str) -> Result<Self, StorageError> {
+        if dek_hex.len() != 64 || !dek_hex.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(StorageError::Crypto(
+                "invalid vault key: expected 64 ASCII hex chars".to_owned(),
+            ));
+        }
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent)
                 .map_err(|e| StorageError::Database(format!("create vault dir failed: {e}")))?;
@@ -32,7 +37,7 @@ impl VaultRepository {
         conn.busy_timeout(Duration::from_millis(SQLITE_BUSY_TIMEOUT_MS))
             .map_err(|e| StorageError::Database(e.to_string()))?;
 
-        let pragma_sql = format!(
+        let pragma_sql = Zeroizing::new(format!(
             "PRAGMA cipher = 'chacha20'; \
              PRAGMA key = \"x'{dek_hex}'\"; \
              PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}; \
@@ -41,7 +46,7 @@ impl VaultRepository {
              PRAGMA foreign_keys = ON; \
              PRAGMA cache_size = -1024; \
              PRAGMA temp_store = MEMORY;"
-        );
+        ));
         conn.execute_batch(&pragma_sql)
             .map_err(|e| StorageError::Crypto(format!("unlock vault.db failed: {e}")))?;
         let _: i64 = conn

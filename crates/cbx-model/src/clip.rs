@@ -395,7 +395,7 @@ impl ClipRowMeta {
 
     /// Returns whether this item must be preserved during "Clear History (Keep Favorites & Accounts)".
     pub const fn is_protected_from_quick_clear(&self) -> bool {
-        self.is_favorite || self.is_sensitive
+        self.is_favorite || self.is_sensitive || self.pin_order.is_some()
     }
 }
 

@@ -11,8 +11,8 @@ use cbx_model::{CapturedClipboardEvent, ClipboardPayload, PlatformError};
 use cbx_plat_clipboard::{ClipboardEventCallback, ClipboardWatchHandle, PrivacyProbeVerdict};
 use clipboard_rs::common::RustImage;
 use clipboard_rs::{
-    Clipboard, ClipboardContext, ClipboardHandler, ClipboardWatcher, ClipboardWatcherContext,
-    ContentFormat, RustImageData,
+    Clipboard, ClipboardContent, ClipboardContext, ClipboardHandler, ClipboardWatcher,
+    ClipboardWatcherContext, ContentFormat, RustImageData,
 };
 
 use crate::privacy::{
@@ -354,12 +354,21 @@ pub(crate) fn write_payload(
             .set_text(plain.clone())
             .map_err(|e| PlatformError::Clipboard(e.to_string()))?,
         ClipboardPayload::RichText { plain, html, rtf } => {
+            let mut contents = Vec::with_capacity(3);
+            if !plain.is_empty() {
+                contents.push(ClipboardContent::Text(plain.clone()));
+            }
             if let Some(h) = html {
-                let _ = ctx.set_html(h.clone());
-            } else if let Some(r) = rtf {
-                let _ = ctx.set_rich_text(r.clone());
-            } else {
+                contents.push(ClipboardContent::Html(h.clone()));
+            }
+            if let Some(r) = rtf {
+                contents.push(ClipboardContent::Rtf(r.clone()));
+            }
+            if contents.is_empty() {
                 ctx.set_text(plain.clone())
+                    .map_err(|e| PlatformError::Clipboard(e.to_string()))?;
+            } else {
+                ctx.set(contents)
                     .map_err(|e| PlatformError::Clipboard(e.to_string()))?;
             }
         }
