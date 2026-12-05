@@ -3,6 +3,7 @@
 //! Windows: zero-`enigo` `SendInput` atomic key injection,
 //! physical key/mouse polling, and event-driven global hotkeys.
 
+mod hook_ll;
 mod vk_map;
 
 use cbx_model::{PlatformError, SimulatedKey};
@@ -186,37 +187,90 @@ mod imp {
         ))
     }
 
+    fn to_ll_binding(
+        spec: &str,
+        pressed_event: HotkeyEventKind,
+        released_event: Option<HotkeyEventKind>,
+    ) -> Option<crate::hook_ll::HookBinding> {
+        let parsed = parse_hotkey_spec(spec)?;
+        let vk = u32::from(map_key_to_vk(&parsed.main_key)?);
+        let mods = crate::hook_ll::HookModifiers {
+            ctrl: parsed.ctrl,
+            alt: parsed.alt,
+            shift: parsed.shift,
+            meta: parsed.meta,
+        };
+        if crate::hook_ll::is_reserved_system_key(mods, vk) {
+            return None;
+        }
+        Some(crate::hook_ll::HookBinding {
+            pressed_event,
+            released_event,
+            modifiers: mods,
+            vk,
+        })
+    }
+
     pub fn register_hotkeys(
         toggle_spec: &str,
         compact_spec: &str,
         pause_spec: &str,
         callback: HotkeyCallback,
     ) -> Result<HotkeyRegistrationGuard, PlatformError> {
+        let shared_cb = std::sync::Arc::new(callback);
         let manager = GlobalHotKeyManager::new()
             .map_err(|e| PlatformError::Hotkey(format!("init hotkey manager failed: {e}")))?;
         let mut registered = Vec::new();
-        let toggle_id = to_hotkey(toggle_spec).and_then(|hk| {
-            manager.register(hk).ok().map(|()| {
+        let mut ll_bindings = Vec::new();
+
+        let mut register_one = |spec: &str,
+                                pressed: HotkeyEventKind,
+                                released: Option<HotkeyEventKind>|
+         -> Option<u32> {
+            let parsed = parse_hotkey_spec(spec)?;
+            if parsed.meta {
+                if let Some(binding) = to_ll_binding(spec, pressed, released) {
+                    ll_bindings.push(binding);
+                }
+                return None;
+            }
+            if let Some(hk) = to_hotkey(spec)
+                && manager.register(hk).is_ok()
+            {
                 registered.push(hk);
-                hk.id()
-            })
-        });
-        let compact_id = to_hotkey(compact_spec).and_then(|hk| {
-            manager.register(hk).ok().map(|()| {
-                registered.push(hk);
-                hk.id()
-            })
-        });
-        let pause_id = to_hotkey(pause_spec).and_then(|hk| {
-            manager.register(hk).ok().map(|()| {
-                registered.push(hk);
-                hk.id()
-            })
-        });
+                return Some(hk.id());
+            }
+            if let Some(binding) = to_ll_binding(spec, pressed, released) {
+                ll_bindings.push(binding);
+            }
+            None
+        };
+
+        let toggle_id = register_one(
+            toggle_spec,
+            HotkeyEventKind::TogglePanelPressed,
+            Some(HotkeyEventKind::TogglePanelReleased),
+        );
+        let compact_id = register_one(compact_spec, HotkeyEventKind::ToggleCompactPressed, None);
+        let pause_id = register_one(pause_spec, HotkeyEventKind::TogglePausePressed, None);
+
+        let ll_guard = if ll_bindings.is_empty() {
+            None
+        } else {
+            let cb_ll = std::sync::Arc::clone(&shared_cb);
+            crate::hook_ll::runtime::start_ll_hook(
+                ll_bindings,
+                Box::new(move |ev| {
+                    cb_ll(ev);
+                }),
+            )
+            .ok()
+        };
 
         let stop_flag = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
         let stop_worker = std::sync::Arc::clone(&stop_flag);
         let receiver = GlobalHotKeyEvent::receiver().clone();
+        let cb_ghk = std::sync::Arc::clone(&shared_cb);
         let _ = std::thread::Builder::new()
             .name("cbx-win-hotkey".to_owned())
             .spawn(move || {
@@ -243,13 +297,14 @@ mod imp {
                         _ => None,
                     };
                     if let Some(k) = kind {
-                        callback(k);
+                        cb_ghk(k);
                     }
                 }
             });
 
         Ok(HotkeyRegistrationGuard::new(move || {
             stop_flag.store(true, std::sync::atomic::Ordering::Relaxed);
+            drop(ll_guard);
             for hk in registered {
                 let _ = manager.unregister(hk);
             }

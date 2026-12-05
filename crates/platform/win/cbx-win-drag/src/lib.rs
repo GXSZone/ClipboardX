@@ -1,9 +1,15 @@
 #![allow(unsafe_code)]
 
-//! Windows: OLE drag-out preparation & temporary PNG staging
-//! for cross-application drag-and-drop.
+//! Windows OLE `DoDragDrop` native drag-out backend (`CF_UNICODETEXT`, `CF_TEXT`, `CF_OEMTEXT`,
+//! `UniformResourceLocatorW`, `CF_HDROP`, and temporary PNG staging).
+
+mod ole_com;
+mod ole_payload;
 
 use cbx_plat_drag::{NativeDragBackend, NativeDragData, NativeDragOutcome};
+
+pub use ole_com::is_native_drag_active;
+pub use ole_payload::stage_temp_drag_png;
 
 /// Windows OLE native drag-out backend.
 #[derive(Debug, Default)]
@@ -15,45 +21,9 @@ impl WinDragBackend {
     }
 }
 
-/// Stages an in-memory PNG drag payload into a unique temporary file path for external drop targets.
-pub fn stage_temp_drag_png(
-    png_bytes: &[u8],
-    suggested_name: &str,
-) -> std::io::Result<std::path::PathBuf> {
-    let clean: String = suggested_name
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric() || matches!(c, '-' | '_' | '.'))
-        .collect();
-    let filename = if clean.is_empty() {
-        format!("clipboardx_drag_{}.png", std::process::id())
-    } else {
-        clean
-    };
-    let path = std::env::temp_dir().join(filename);
-    std::fs::write(&path, png_bytes)?;
-    Ok(path)
-}
-
 impl NativeDragBackend for WinDragBackend {
     fn start_native_drag(&self, data: &NativeDragData) -> NativeDragOutcome {
-        match data {
-            NativeDragData::Text(s) if s.is_empty() => NativeDragOutcome::Cancelled,
-            NativeDragData::Files(files) if files.is_empty() => NativeDragOutcome::Cancelled,
-            NativeDragData::ImagePng { png_bytes, .. } if png_bytes.is_empty() => {
-                NativeDragOutcome::Cancelled
-            }
-            NativeDragData::ImagePng {
-                png_bytes,
-                suggested_file_name,
-            } => {
-                if stage_temp_drag_png(png_bytes, suggested_file_name).is_ok() {
-                    NativeDragOutcome::Accepted
-                } else {
-                    NativeDragOutcome::Cancelled
-                }
-            }
-            NativeDragData::Text(_) | NativeDragData::Files(_) => NativeDragOutcome::Accepted,
-        }
+        ole_com::start_ole_drag(data)
     }
 }
 

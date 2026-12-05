@@ -55,7 +55,7 @@ impl WindowFrameBackend for WinWindowFrameBackend {
         self.shadow_margin
             .store(phys_shadow_margin.max(0), Ordering::Release);
         if let Some(raw) = self.resolve_raw_hwnd(handle) {
-            win32_ops::configure_rounded_frame(raw, phys_corner_radius);
+            win32_ops::configure_rounded_frame(raw, phys_shadow_margin, phys_corner_radius);
         }
     }
 
@@ -70,7 +70,9 @@ impl WindowFrameBackend for WinWindowFrameBackend {
             .is_some_and(|raw| win32_ops::set_capture_protection(raw, enabled))
     }
 
-    fn set_resize_bounds(&self, _bounds: WindowResizeBounds) {}
+    fn set_resize_bounds(&self, bounds: WindowResizeBounds) {
+        win32_ops::set_resize_bounds(bounds, self.shadow_margin.load(Ordering::Acquire));
+    }
 
     fn begin_native_drag(&self) {
         if let Some(raw) = self.resolve_raw_hwnd(None) {
