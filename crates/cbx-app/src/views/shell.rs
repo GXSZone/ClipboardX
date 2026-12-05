@@ -167,6 +167,7 @@ impl ClipboardXApp {
                 ShellEffect::CollapseToCapsule | ShellEffect::HideWindow => {
                     let deadline = self.images.mark_hidden(std::time::Instant::now());
                     window.minimize_window();
+                    let _ = self.runtime.restore_foreground_now();
                     let wait = deadline.saturating_duration_since(std::time::Instant::now());
                     cx.spawn_in(window, async move |weak, cx| {
                         cx.background_executor().timer(wait).await;
@@ -410,16 +411,23 @@ impl ClipboardXApp {
             .filter(|d| d.id == meta.id && !d.full_text.is_empty())
             .map(|d| d.full_text.as_ref())
             .unwrap_or(meta.title.as_ref());
-        self.runtime.paste_text_item(meta.id, text, auto_paste);
+        if !self.runtime.copy_text_item(meta.id, text) {
+            return;
+        }
+        // Stage 1: Yield panel focus on the UI thread before restoring external focus so window
+        // hiding never races with target activation or Secure Event Input transitions.
+        let blur = snap.config.blur_behavior;
+        self.apply_fsm_event(
+            ShellEvent::CommitPaste {
+                blur_behavior: blur,
+            },
+            window,
+            cx,
+        );
+        let target = self.runtime.restore_foreground_now();
+        // Stage 2: Only run background target verification and synthetic paste when AutoPaste is on.
         if auto_paste {
-            let blur = snap.config.blur_behavior;
-            self.apply_fsm_event(
-                ShellEvent::CommitPaste {
-                    blur_behavior: blur,
-                },
-                window,
-                cx,
-            );
+            self.runtime.spawn_verify_and_paste(target);
         }
     }
 

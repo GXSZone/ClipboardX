@@ -281,7 +281,8 @@ impl AppRuntime {
         next
     }
 
-    pub fn paste_text_item(&self, id: ClipItemId, text: &str, auto_paste: bool) {
+    /// Writes the selected text item to the system clipboard and records paste usage.
+    pub fn copy_text_item(&self, id: ClipItemId, text: &str) -> bool {
         let payload = ClipboardPayload::Text {
             plain: text.to_owned(),
         };
@@ -292,21 +293,39 @@ impl AppRuntime {
             .is_ok()
         {
             let _ = self.storage_tx.try_send(StorageTask::RecordPaste(id));
-            if auto_paste {
-                let target = self.last_foreground.lock().ok().and_then(|guard| *guard);
-                if let Some(tok) = target {
-                    if let Err(err) = self.platform.restore_and_paste(tok) {
-                        tracing::warn!(
-                            target_token = tok.0,
-                            error = %err,
-                            "auto-paste aborted cleanly after copying item to clipboard"
-                        );
-                    }
-                } else if !self.platform.input.is_secure_event_input_enabled() {
-                    let _ = self.platform.input.simulate_paste(PasteShortcut::Standard);
-                }
-            }
+            true
+        } else {
+            false
         }
+    }
+
+    /// Stage 1: Synchronously restores OS foreground focus to the last captured external app on
+    /// the UI thread regardless of AutoPaste settings, Accessibility trust, or Secure Input state.
+    pub fn restore_foreground_now(&self) -> Option<ForegroundWindowToken> {
+        let target = self.last_foreground.lock().ok().and_then(|guard| *guard);
+        if let Some(tok) = target {
+            let _ = self.platform.window_focus.restore_foreground_window(tok);
+        }
+        target
+    }
+
+    /// Stage 2: Runs foreground verification, transient Secure Event Input grace polling,
+    /// modifier release waiting, and native paste dispatch off the GPUI render thread.
+    pub fn spawn_verify_and_paste(&self, target: Option<ForegroundWindowToken>) {
+        let platform = self.platform.clone();
+        std::thread::spawn(move || {
+            if let Some(tok) = target {
+                if let Err(err) = platform.verify_and_paste(tok) {
+                    tracing::warn!(
+                        target_token = tok.0,
+                        error = %err,
+                        "auto-paste aborted cleanly after copying item to clipboard"
+                    );
+                }
+            } else if !platform.input.is_secure_event_input_enabled() {
+                let _ = platform.input.simulate_paste(PasteShortcut::Standard);
+            }
+        });
     }
 
     pub fn request_ocr(&self, item_id: ClipItemId, png_bytes: Vec<u8>) {

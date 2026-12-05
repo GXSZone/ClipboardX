@@ -11,15 +11,20 @@ use cbx_plat_window_focus::WindowFocusBackend;
 const FOCUS_VERIFY_MAX_WAIT: Duration = Duration::from_millis(180);
 const FOCUS_VERIFY_POLL_INTERVAL: Duration = Duration::from_millis(15);
 const FOCUS_SETTLE_DELAY: Duration = Duration::from_millis(25);
+const SECURE_INPUT_GRACE_WAIT: Duration = Duration::from_millis(60);
+const SECURE_INPUT_POLL_INTERVAL: Duration = Duration::from_millis(10);
 const MODIFIER_RELEASE_MAX_WAIT: Duration = Duration::from_millis(220);
 const MODIFIER_RELEASE_POLL_INTERVAL: Duration = Duration::from_millis(8);
 
-/// Timing budgets governing foreground activation verification and modifier release waits.
+/// Timing budgets governing foreground activation verification, transient Secure Input grace,
+/// and modifier release waits.
 #[derive(Debug, Clone, Copy)]
 pub struct PasteTiming {
     pub focus_max_wait: Duration,
     pub focus_poll_interval: Duration,
     pub focus_settle_delay: Duration,
+    pub secure_input_grace_wait: Duration,
+    pub secure_input_poll_interval: Duration,
     pub modifier_max_wait: Duration,
     pub modifier_poll_interval: Duration,
 }
@@ -30,10 +35,32 @@ impl Default for PasteTiming {
             focus_max_wait: FOCUS_VERIFY_MAX_WAIT,
             focus_poll_interval: FOCUS_VERIFY_POLL_INTERVAL,
             focus_settle_delay: FOCUS_SETTLE_DELAY,
+            secure_input_grace_wait: SECURE_INPUT_GRACE_WAIT,
+            secure_input_poll_interval: SECURE_INPUT_POLL_INTERVAL,
             modifier_max_wait: MODIFIER_RELEASE_MAX_WAIT,
             modifier_poll_interval: MODIFIER_RELEASE_POLL_INTERVAL,
         }
     }
+}
+
+fn wait_for_secure_input_clear(
+    input: &dyn InputAndHotkeyBackend,
+    max_wait: Duration,
+    poll_interval: Duration,
+) -> bool {
+    if !input.is_secure_event_input_enabled() {
+        return true;
+    }
+    let deadline = Instant::now() + max_wait;
+    while Instant::now() < deadline {
+        if !poll_interval.is_zero() {
+            thread::sleep(poll_interval);
+        }
+        if !input.is_secure_event_input_enabled() {
+            return true;
+        }
+    }
+    false
 }
 
 /// Selects the appropriate paste chord for the foreground application on `os`.
@@ -81,9 +108,7 @@ fn auto_paste_unavailable_error(caps: &PlatformCapabilities) -> PlatformError {
     }
 }
 
-/// Restores focus to `target`, verifies activation, checks Secure Event Input *after* focus
-/// returns so the user still lands back in the target app if secure input persists, waits for
-/// held modifiers to release, re-verifies that `target` is still foreground, and dispatches paste.
+/// Restores focus to `target`, then runs Stage-2 verification and paste dispatch.
 pub fn restore_and_paste_with_timing(
     caps: &PlatformCapabilities,
     window_focus: &dyn WindowFocusBackend,
@@ -97,8 +122,26 @@ pub fn restore_and_paste_with_timing(
     if !caps.auto_paste {
         return Err(auto_paste_unavailable_error(caps));
     }
-
     window_focus.restore_foreground_window(target)?;
+    verify_and_paste_with_timing(caps, window_focus, input, target, timing)
+}
+
+/// Stage-2 paste pipeline executed after the UI thread has hidden the panel and restored focus
+/// to `target`: verifies activation, waits briefly for transient Secure Event Input release,
+/// waits for held modifiers to release, re-verifies foreground ownership, and dispatches paste.
+pub fn verify_and_paste_with_timing(
+    caps: &PlatformCapabilities,
+    window_focus: &dyn WindowFocusBackend,
+    input: &dyn InputAndHotkeyBackend,
+    target: ForegroundWindowToken,
+    timing: PasteTiming,
+) -> Result<(), PlatformError> {
+    if !caps.accessibility_granted {
+        return Err(PlatformError::AccessibilityPermissionDenied);
+    }
+    if !caps.auto_paste {
+        return Err(auto_paste_unavailable_error(caps));
+    }
 
     if caps.foreground_window_capture {
         let deadline = Instant::now() + timing.focus_max_wait;
@@ -132,7 +175,11 @@ pub fn restore_and_paste_with_timing(
         return Err(PlatformError::ElevatedTargetBlocked);
     }
 
-    if input.is_secure_event_input_enabled() {
+    if !wait_for_secure_input_clear(
+        input,
+        timing.secure_input_grace_wait,
+        timing.secure_input_poll_interval,
+    ) {
         return Err(PlatformError::SecureInputBlocked);
     }
 
@@ -313,6 +360,8 @@ mod tests {
             focus_max_wait: Duration::from_millis(20),
             focus_poll_interval: Duration::from_millis(1),
             focus_settle_delay: Duration::from_millis(0),
+            secure_input_grace_wait: Duration::from_millis(12),
+            secure_input_poll_interval: Duration::from_millis(1),
             modifier_max_wait: Duration::from_millis(20),
             modifier_poll_interval: Duration::from_millis(1),
         }
@@ -352,9 +401,45 @@ mod tests {
                 .map(|g| g.is_empty())
                 .unwrap_or(false)
         );
+        let recorded = events.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(recorded.first().copied(), Some("restore"));
+        assert!(recorded.len() >= 2 && recorded[1..].iter().all(|&e| e == "secure_check"));
+    }
+
+    #[test]
+    fn stage2_verify_and_paste_succeeds_when_transient_secure_input_clears_within_grace() {
+        let events = std::sync::Arc::new(Mutex::new(Vec::new()));
+        let focus = MockFocus {
+            checks: Mutex::new([true, true, true].into_iter().collect()),
+            elevated: false,
+            app_name: Some("Notes".to_owned()),
+            restore_calls: AtomicUsize::new(0),
+            events: std::sync::Arc::clone(&events),
+        };
+        let input = MockInput {
+            secure_checks: Mutex::new([true, true, false, false].into_iter().collect()),
+            default_secure: false,
+            modifier_checks: Mutex::new(VecDeque::new()),
+            paste_shortcuts: Mutex::new(Vec::new()),
+            events: std::sync::Arc::clone(&events),
+        };
+
+        let res = verify_and_paste_with_timing(
+            &PlatformCapabilities::macos_cocoa(true),
+            &focus,
+            &input,
+            ForegroundWindowToken(102),
+            fast_timing(),
+        );
+        assert!(res.is_ok());
+        assert_eq!(focus.restore_calls.load(Ordering::Acquire), 0);
         assert_eq!(
-            events.lock().map(|g| g.clone()).unwrap_or_default(),
-            vec!["restore", "secure_check"]
+            input
+                .paste_shortcuts
+                .lock()
+                .map(|g| g.clone())
+                .unwrap_or_default(),
+            vec![PasteShortcut::Standard]
         );
     }
 

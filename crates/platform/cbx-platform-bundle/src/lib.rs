@@ -20,7 +20,10 @@ use cbx_plat_system::SystemPlatformBackend;
 use cbx_plat_window_focus::WindowFocusBackend;
 use cbx_plat_window_frame::WindowFrameBackend;
 
-pub use paste::{PasteTiming, preferred_paste_shortcut_for_app, restore_and_paste_with_timing};
+pub use paste::{
+    PasteTiming, preferred_paste_shortcut_for_app, restore_and_paste_with_timing,
+    verify_and_paste_with_timing,
+};
 
 /// Aggregated pure-safe handle to all 8 orthogonal platform capability backends.
 #[derive(Clone)]
@@ -118,11 +121,21 @@ impl PlatformBundle {
         }
     }
 
-    /// Restores focus to `target`, verifies activation and Secure Event Input state after focus
-    /// returns, waits for held modifiers to release, re-verifies foreground ownership, and emits
-    /// the platform-appropriate paste shortcut.
+    /// Restores focus to `target`, then runs Stage-2 verification and paste injection.
     pub fn restore_and_paste(&self, target: ForegroundWindowToken) -> Result<(), PlatformError> {
         restore_and_paste_with_timing(
+            &self.capabilities,
+            self.window_focus.as_ref(),
+            self.input.as_ref(),
+            target,
+            PasteTiming::default(),
+        )
+    }
+
+    /// Stage-2 paste pipeline executed after the UI thread has hidden the panel and restored
+    /// focus to `target`.
+    pub fn verify_and_paste(&self, target: ForegroundWindowToken) -> Result<(), PlatformError> {
+        verify_and_paste_with_timing(
             &self.capabilities,
             self.window_focus.as_ref(),
             self.input.as_ref(),
