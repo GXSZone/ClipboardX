@@ -9,7 +9,11 @@ mod ole_payload;
 use cbx_plat_drag::{NativeDragBackend, NativeDragData, NativeDragOutcome};
 
 pub use ole_com::is_native_drag_active;
-pub use ole_payload::stage_temp_drag_png;
+pub use ole_payload::{
+    CF_HDROP, CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT, DROPEFFECT_COPY, DROPEFFECT_LINK,
+    DROPEFFECT_MOVE, OLE_ANSI_TEXT_MAX_BYTES, encode_drop_files, encode_unicode_text, is_http_url,
+    should_include_legacy_ansi_formats, stage_temp_drag_png,
+};
 
 /// Windows OLE native drag-out backend.
 #[derive(Debug, Default)]
@@ -42,5 +46,13 @@ mod tests {
             backend.start_native_drag(&NativeDragData::Files(Vec::new())),
             NativeDragOutcome::Cancelled
         );
+        assert!(is_http_url("https://example.com"));
+        assert!(!is_http_url("not a url"));
+        assert!(should_include_legacy_ansi_formats(1024));
+        assert!(!should_include_legacy_ansi_formats(
+            OLE_ANSI_TEXT_MAX_BYTES + 1
+        ));
+        assert_eq!(encode_unicode_text("A"), vec![b'A', 0, 0, 0]);
+        assert!(encode_drop_files(&[std::path::PathBuf::from("a.txt")]).len() > 20);
     }
 }

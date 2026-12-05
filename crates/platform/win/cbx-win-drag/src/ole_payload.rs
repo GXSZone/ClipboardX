@@ -3,31 +3,29 @@
 
 use std::path::{Path, PathBuf};
 
-use cbx_plat_drag::NativeDragData;
-
-pub(crate) const CF_TEXT: u16 = 1;
-pub(crate) const CF_OEMTEXT: u16 = 7;
-pub(crate) const CF_UNICODETEXT: u16 = 13;
-pub(crate) const CF_HDROP: u16 = 15;
-pub(crate) const DROPEFFECT_COPY: u32 = 1;
-pub(crate) const DROPEFFECT_MOVE: u32 = 2;
-pub(crate) const DROPEFFECT_LINK: u32 = 4;
+pub const CF_TEXT: u16 = 1;
+pub const CF_OEMTEXT: u16 = 7;
+pub const CF_UNICODETEXT: u16 = 13;
+pub const CF_HDROP: u16 = 15;
+pub const DROPEFFECT_COPY: u32 = 1;
+pub const DROPEFFECT_MOVE: u32 = 2;
+pub const DROPEFFECT_LINK: u32 = 4;
 
 /// Byte length ceiling above which text drag omits legacy code-page conversions so startup stays instant.
-pub(crate) const OLE_ANSI_TEXT_MAX_BYTES: usize = 512 * 1024;
+pub const OLE_ANSI_TEXT_MAX_BYTES: usize = 512 * 1024;
 
-pub(crate) const fn should_include_legacy_ansi_formats(byte_len: usize) -> bool {
+pub const fn should_include_legacy_ansi_formats(byte_len: usize) -> bool {
     byte_len <= OLE_ANSI_TEXT_MAX_BYTES
 }
 
-pub(crate) fn is_http_url(text: &str) -> bool {
+pub fn is_http_url(text: &str) -> bool {
     let trimmed = text.trim();
     (trimmed.starts_with("http://") || trimmed.starts_with("https://"))
         && !trimmed.chars().any(char::is_whitespace)
 }
 
 /// Encodes UTF-8 text as NUL-terminated UTF-16LE bytes for `CF_UNICODETEXT`.
-pub(crate) fn encode_unicode_text(text: &str) -> Vec<u8> {
+pub fn encode_unicode_text(text: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity((text.len() + 1) * 2);
     for unit in text.encode_utf16() {
         if unit != 0 {
@@ -39,7 +37,7 @@ pub(crate) fn encode_unicode_text(text: &str) -> Vec<u8> {
 }
 
 /// Encodes local file paths into a Windows `DROPFILES` + double-NUL UTF-16LE payload for `CF_HDROP`.
-pub(crate) fn encode_drop_files(paths: &[PathBuf]) -> Vec<u8> {
+pub fn encode_drop_files(paths: &[PathBuf]) -> Vec<u8> {
     // DROPFILES header (20 bytes): pFiles=20, pt=(0,0), fNC=0, fWide=1.
     let mut out = Vec::with_capacity(64);
     out.extend_from_slice(&20u32.to_le_bytes());
@@ -85,6 +83,7 @@ pub fn stage_temp_drag_png(png_bytes: &[u8], suggested_name: &str) -> std::io::R
 pub(crate) mod win_entries {
     use std::ptr::null_mut;
 
+    use cbx_plat_drag::NativeDragData;
     use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
     use windows::core::PCWSTR;
 
