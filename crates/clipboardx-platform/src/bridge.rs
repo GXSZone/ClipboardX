@@ -17,6 +17,40 @@ use crate::privacy::SelfWriteSuppressor;
 const FOCUS_VERIFY_MAX_WAIT: Duration = Duration::from_millis(180);
 const FOCUS_VERIFY_POLL_INTERVAL: Duration = Duration::from_millis(15);
 const FOCUS_SETTLE_DELAY: Duration = Duration::from_millis(25);
+const MODIFIER_RELEASE_MAX_WAIT: Duration = Duration::from_millis(220);
+const MODIFIER_RELEASE_POLL_INTERVAL: Duration = Duration::from_millis(8);
+
+#[derive(Debug, Clone, Copy)]
+struct PasteTiming {
+    focus_max_wait: Duration,
+    focus_poll_interval: Duration,
+    focus_settle_delay: Duration,
+    modifier_max_wait: Duration,
+    modifier_poll_interval: Duration,
+}
+
+impl PasteTiming {
+    const DEFAULT: Self = Self {
+        focus_max_wait: FOCUS_VERIFY_MAX_WAIT,
+        focus_poll_interval: FOCUS_VERIFY_POLL_INTERVAL,
+        focus_settle_delay: FOCUS_SETTLE_DELAY,
+        modifier_max_wait: MODIFIER_RELEASE_MAX_WAIT,
+        modifier_poll_interval: MODIFIER_RELEASE_POLL_INTERVAL,
+    };
+}
+
+fn wait_for_modifiers_release(
+    mut modifiers_held: impl FnMut() -> bool,
+    max_wait: Duration,
+    poll_interval: Duration,
+) {
+    let deadline = Instant::now() + max_wait;
+    while modifiers_held() && Instant::now() < deadline {
+        if !poll_interval.is_zero() {
+            thread::sleep(poll_interval);
+        }
+    }
+}
 
 /// Production desktop implementation of `clipboardx_model::PlatformBridge`.
 ///
@@ -41,12 +75,11 @@ impl DesktopPlatformBridge {
     /// `target` belongs to a higher-privilege UAC-elevated process, and only then dispatches the
     /// native paste shortcut.
     pub fn restore_and_paste(&self, target: ForegroundWindowToken) -> Result<(), PlatformError> {
-        restore_and_paste_with(
+        restore_and_paste_with_timing(
             self,
             target,
-            FOCUS_VERIFY_MAX_WAIT,
-            FOCUS_VERIFY_POLL_INTERVAL,
-            FOCUS_SETTLE_DELAY,
+            PasteTiming::DEFAULT,
+            crate::are_any_modifiers_held,
         )
     }
 
@@ -64,9 +97,14 @@ impl DesktopPlatformBridge {
 
         // Wait up to 220ms for any held physical shortcut modifiers (Alt / Shift / Win / Cmd)
         // to release so synthetic paste chords never collide into an unintended shortcut.
-        let deadline = Instant::now() + Duration::from_millis(220);
-        while crate::are_any_modifiers_held() && Instant::now() < deadline {
-            thread::sleep(Duration::from_millis(8));
+        wait_for_modifiers_release(
+            crate::are_any_modifiers_held,
+            MODIFIER_RELEASE_MAX_WAIT,
+            MODIFIER_RELEASE_POLL_INTERVAL,
+        );
+
+        if self.is_secure_event_input_enabled() {
+            return Err(PlatformError::SecureInputBlocked);
         }
 
         match crate::send_native_paste_with_shortcut(shortcut) {
@@ -92,20 +130,12 @@ pub(crate) fn simulate_paste_for_foreground(
     }
 }
 
-fn restore_and_paste_with(
+fn restore_and_paste_with_timing(
     platform: &dyn PlatformBridge,
     target: ForegroundWindowToken,
-    max_wait: Duration,
-    poll_interval: Duration,
-    settle_delay: Duration,
+    timing: PasteTiming,
+    modifiers_held: impl FnMut() -> bool,
 ) -> Result<(), PlatformError> {
-    if platform.is_secure_event_input_enabled() {
-        tracing::warn!(
-            target_token = target.0,
-            "OS Secure Event Input is enabled; aborting simulated paste"
-        );
-        return Err(PlatformError::SecureInputBlocked);
-    }
     let caps = platform.capabilities();
     if !caps.accessibility_granted {
         tracing::warn!(
@@ -117,7 +147,50 @@ fn restore_and_paste_with(
     if !caps.auto_paste {
         return Err(auto_paste_unavailable_error(&caps));
     }
-    restore_and_verify_foreground(platform, target, max_wait, poll_interval, settle_delay)?;
+
+    // Always restore focus to the target application before checking Secure Event Input so the
+    // user returns to the target input box even if Secure Event Input remains enabled (allowing
+    // immediate manual Cmd+V), and so transient secure input clears once focus returns.
+    restore_and_verify_foreground(
+        platform,
+        target,
+        timing.focus_max_wait,
+        timing.focus_poll_interval,
+        timing.focus_settle_delay,
+    )?;
+
+    if platform.is_secure_event_input_enabled() {
+        tracing::warn!(
+            target_token = target.0,
+            "OS Secure Event Input is enabled after focus restore; aborting simulated paste"
+        );
+        return Err(PlatformError::SecureInputBlocked);
+    }
+
+    wait_for_modifiers_release(
+        modifiers_held,
+        timing.modifier_max_wait,
+        timing.modifier_poll_interval,
+    );
+
+    if caps.foreground_window_capture && !platform.is_foreground_window(target) {
+        tracing::warn!(
+            target_token = target.0,
+            "foreground window changed while waiting for modifiers to release; aborting paste"
+        );
+        return Err(PlatformError::Window(
+            "target foreground window changed before paste".to_owned(),
+        ));
+    }
+
+    if platform.is_secure_event_input_enabled() {
+        tracing::warn!(
+            target_token = target.0,
+            "OS Secure Event Input became enabled before simulated paste; aborting paste"
+        );
+        return Err(PlatformError::SecureInputBlocked);
+    }
+
     simulate_paste_for_foreground(platform, caps.os_kind())
 }
 
@@ -280,9 +353,12 @@ mod tests {
         foreground_checks: Mutex<VecDeque<bool>>,
         target_elevated: bool,
         secure_input_enabled: bool,
+        secure_input_checks: Mutex<VecDeque<bool>>,
         foreground_app: Option<String>,
+        restore_calls: AtomicUsize,
         paste_calls: AtomicUsize,
         ctrl_shift_paste_calls: AtomicUsize,
+        events: Mutex<Vec<&'static str>>,
     }
 
     impl MockBridge {
@@ -292,9 +368,12 @@ mod tests {
                 foreground_checks: Mutex::new(checks.into_iter().collect()),
                 target_elevated: false,
                 secure_input_enabled: false,
+                secure_input_checks: Mutex::new(VecDeque::new()),
                 foreground_app: None,
+                restore_calls: AtomicUsize::new(0),
                 paste_calls: AtomicUsize::new(0),
                 ctrl_shift_paste_calls: AtomicUsize::new(0),
+                events: Mutex::new(Vec::new()),
             }
         }
 
@@ -308,9 +387,18 @@ mod tests {
             self
         }
 
+        fn with_secure_input_sequence(mut self, seq: impl IntoIterator<Item = bool>) -> Self {
+            self.secure_input_checks = Mutex::new(seq.into_iter().collect());
+            self
+        }
+
         fn with_foreground_app(mut self, app_name: impl Into<String>) -> Self {
             self.foreground_app = Some(app_name.into());
             self
+        }
+
+        fn restore_call_count(&self) -> usize {
+            self.restore_calls.load(Ordering::Acquire)
         }
 
         fn paste_call_count(&self) -> usize {
@@ -319,6 +407,20 @@ mod tests {
 
         fn ctrl_shift_paste_call_count(&self) -> usize {
             self.ctrl_shift_paste_calls.load(Ordering::Acquire)
+        }
+
+        fn recorded_events(&self) -> Vec<&'static str> {
+            self.events.lock().map(|g| g.clone()).unwrap_or_default()
+        }
+    }
+
+    fn fast_timing() -> PasteTiming {
+        PasteTiming {
+            focus_max_wait: Duration::from_millis(20),
+            focus_poll_interval: Duration::from_millis(1),
+            focus_settle_delay: Duration::from_millis(0),
+            modifier_max_wait: Duration::from_millis(20),
+            modifier_poll_interval: Duration::from_millis(1),
         }
     }
 
@@ -336,6 +438,10 @@ mod tests {
             None
         }
         fn restore_foreground_window(&self, _: ForegroundWindowToken) -> Result<(), PlatformError> {
+            self.restore_calls.fetch_add(1, Ordering::AcqRel);
+            if let Ok(mut ev) = self.events.lock() {
+                ev.push("restore");
+            }
             Ok(())
         }
         fn is_foreground_window(&self, _: ForegroundWindowToken) -> bool {
@@ -349,13 +455,23 @@ mod tests {
             self.target_elevated
         }
         fn is_secure_event_input_enabled(&self) -> bool {
-            self.secure_input_enabled
+            if let Ok(mut ev) = self.events.lock() {
+                ev.push("secure_check");
+            }
+            self.secure_input_checks
+                .lock()
+                .ok()
+                .and_then(|mut q| q.pop_front())
+                .unwrap_or(self.secure_input_enabled)
         }
         fn foreground_app_name(&self) -> Option<String> {
             self.foreground_app.clone()
         }
         fn simulate_paste(&self) -> Result<(), PlatformError> {
             self.paste_calls.fetch_add(1, Ordering::AcqRel);
+            if let Ok(mut ev) = self.events.lock() {
+                ev.push("paste");
+            }
             Ok(())
         }
         fn simulate_paste_ctrl_shift_v(&self) -> Result<(), PlatformError> {
@@ -434,14 +550,13 @@ mod tests {
 
     #[test]
     fn restore_and_paste_blocks_elevated_uac_target_without_simulating_paste() {
-        let elevated = MockBridge::new(PlatformCapabilities::windows_desktop(), [true, true])
+        let elevated = MockBridge::new(PlatformCapabilities::windows_desktop(), [true, true, true])
             .with_elevated_target(true);
-        let err = restore_and_paste_with(
+        let err = restore_and_paste_with_timing(
             &elevated,
             ForegroundWindowToken(77),
-            Duration::from_millis(20),
-            Duration::from_millis(1),
-            Duration::from_millis(0),
+            fast_timing(),
+            || false,
         );
         assert!(matches!(err, Err(PlatformError::ElevatedTargetBlocked)));
         assert_eq!(elevated.paste_call_count(), 0);
@@ -450,14 +565,13 @@ mod tests {
             "target window is elevated (UAC); copied to clipboard without simulated paste"
         );
 
-        let normal = MockBridge::new(PlatformCapabilities::windows_desktop(), [true, true])
+        let normal = MockBridge::new(PlatformCapabilities::windows_desktop(), [true, true, true])
             .with_elevated_target(false);
-        let ok = restore_and_paste_with(
+        let ok = restore_and_paste_with_timing(
             &normal,
             ForegroundWindowToken(78),
-            Duration::from_millis(20),
-            Duration::from_millis(1),
-            Duration::from_millis(0),
+            fast_timing(),
+            || false,
         );
         assert!(ok.is_ok());
         assert_eq!(normal.paste_call_count(), 1);
@@ -465,30 +579,29 @@ mod tests {
 
     #[test]
     fn restore_and_paste_dispatches_ctrl_shift_v_for_linux_and_windows_terminals_only() {
-        let linux_term = MockBridge::new(PlatformCapabilities::linux_x11(), [true, true])
+        let linux_term = MockBridge::new(PlatformCapabilities::linux_x11(), [true, true, true])
             .with_foreground_app("Alacritty");
         assert!(
-            restore_and_paste_with(
+            restore_and_paste_with_timing(
                 &linux_term,
                 ForegroundWindowToken(10),
-                Duration::from_millis(20),
-                Duration::from_millis(1),
-                Duration::from_millis(0),
+                fast_timing(),
+                || false,
             )
             .is_ok()
         );
         assert_eq!(linux_term.ctrl_shift_paste_call_count(), 1);
         assert_eq!(linux_term.paste_call_count(), 0);
 
-        let win_wezterm = MockBridge::new(PlatformCapabilities::windows_desktop(), [true, true])
-            .with_foreground_app("wezterm-gui.exe");
+        let win_wezterm =
+            MockBridge::new(PlatformCapabilities::windows_desktop(), [true, true, true])
+                .with_foreground_app("wezterm-gui.exe");
         assert!(
-            restore_and_paste_with(
+            restore_and_paste_with_timing(
                 &win_wezterm,
                 ForegroundWindowToken(11),
-                Duration::from_millis(20),
-                Duration::from_millis(1),
-                Duration::from_millis(0),
+                fast_timing(),
+                || false,
             )
             .is_ok()
         );
@@ -496,30 +609,29 @@ mod tests {
         assert_eq!(win_wezterm.paste_call_count(), 0);
 
         // Windows Terminal, VS Code, and macOS terminals stay on PrimaryV (Ctrl+V / Cmd+V).
-        let win_wt = MockBridge::new(PlatformCapabilities::windows_desktop(), [true, true])
+        let win_wt = MockBridge::new(PlatformCapabilities::windows_desktop(), [true, true, true])
             .with_foreground_app("WindowsTerminal.exe");
         assert!(
-            restore_and_paste_with(
+            restore_and_paste_with_timing(
                 &win_wt,
                 ForegroundWindowToken(12),
-                Duration::from_millis(20),
-                Duration::from_millis(1),
-                Duration::from_millis(0),
+                fast_timing(),
+                || false,
             )
             .is_ok()
         );
         assert_eq!(win_wt.paste_call_count(), 1);
         assert_eq!(win_wt.ctrl_shift_paste_call_count(), 0);
 
-        let mac_kitty = MockBridge::new(PlatformCapabilities::macos_cocoa(true), [true, true])
-            .with_foreground_app("kitty");
+        let mac_kitty =
+            MockBridge::new(PlatformCapabilities::macos_cocoa(true), [true, true, true])
+                .with_foreground_app("kitty");
         assert!(
-            restore_and_paste_with(
+            restore_and_paste_with_timing(
                 &mac_kitty,
                 ForegroundWindowToken(13),
-                Duration::from_millis(20),
-                Duration::from_millis(1),
-                Duration::from_millis(0),
+                fast_timing(),
+                || false,
             )
             .is_ok()
         );
@@ -528,31 +640,75 @@ mod tests {
     }
 
     #[test]
-    fn restore_and_paste_blocks_secure_input_and_missing_accessibility_permission() {
-        let secure_input = MockBridge::new(PlatformCapabilities::macos_cocoa(true), [true, true])
-            .with_secure_input(true);
-        let err_secure = restore_and_paste_with(
+    fn restore_and_paste_restores_focus_before_checking_secure_input_and_blocks_missing_ax() {
+        // Even when Secure Event Input stays enabled, focus MUST be restored to the target app
+        // first so the user can manually Cmd+V without switching windows back.
+        let secure_input =
+            MockBridge::new(PlatformCapabilities::macos_cocoa(true), [true, true, true])
+                .with_secure_input(true);
+        let err_secure = restore_and_paste_with_timing(
             &secure_input,
             ForegroundWindowToken(88),
-            Duration::from_millis(20),
-            Duration::from_millis(1),
-            Duration::from_millis(0),
+            fast_timing(),
+            || false,
         );
         assert!(matches!(err_secure, Err(PlatformError::SecureInputBlocked)));
+        assert_eq!(secure_input.restore_call_count(), 1);
         assert_eq!(secure_input.paste_call_count(), 0);
-
-        let no_ax = MockBridge::new(PlatformCapabilities::macos_cocoa(false), [true, true]);
-        let err_ax = restore_and_paste_with(
-            &no_ax,
-            ForegroundWindowToken(89),
-            Duration::from_millis(20),
-            Duration::from_millis(1),
-            Duration::from_millis(0),
+        assert_eq!(
+            secure_input.recorded_events(),
+            vec!["restore", "secure_check"]
         );
+
+        // When Secure Event Input is clear after restoring focus, automatic paste succeeds.
+        let cleared_after_restore =
+            MockBridge::new(PlatformCapabilities::macos_cocoa(true), [true, true, true])
+                .with_secure_input_sequence([false, false]);
+        let ok = restore_and_paste_with_timing(
+            &cleared_after_restore,
+            ForegroundWindowToken(880),
+            fast_timing(),
+            || false,
+        );
+        assert!(ok.is_ok());
+        assert_eq!(cleared_after_restore.restore_call_count(), 1);
+        assert_eq!(cleared_after_restore.paste_call_count(), 1);
+        assert_eq!(
+            cleared_after_restore.recorded_events(),
+            vec!["restore", "secure_check", "secure_check", "paste"]
+        );
+
+        let no_ax = MockBridge::new(PlatformCapabilities::macos_cocoa(false), [true, true, true]);
+        let err_ax =
+            restore_and_paste_with_timing(&no_ax, ForegroundWindowToken(89), fast_timing(), || {
+                false
+            });
         assert!(matches!(
             err_ax,
             Err(PlatformError::AccessibilityPermissionDenied)
         ));
         assert_eq!(no_ax.paste_call_count(), 0);
+    }
+
+    #[test]
+    fn restore_and_paste_aborts_if_foreground_changes_while_waiting_for_modifiers() {
+        // Focus restore and settle checks succeed (`true, true`), then the user switches apps
+        // while holding/releasing modifiers so the pre-paste check returns `false`.
+        let switched_during_wait =
+            MockBridge::new(PlatformCapabilities::macos_cocoa(true), [true, true, false]);
+        let mut modifier_polls = 0_u8;
+        let err = restore_and_paste_with_timing(
+            &switched_during_wait,
+            ForegroundWindowToken(90),
+            fast_timing(),
+            || {
+                modifier_polls += 1;
+                modifier_polls <= 2
+            },
+        );
+        assert!(matches!(err, Err(PlatformError::Window(_))));
+        assert_eq!(switched_during_wait.restore_call_count(), 1);
+        assert_eq!(switched_during_wait.paste_call_count(), 0);
+        assert!(modifier_polls >= 3);
     }
 }
