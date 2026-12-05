@@ -3,8 +3,8 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use clipboardx_model::{
-    ClipItemId, ClipKind, ClipboardPayload, FilterTab, PlatformBridge, SmartSubtype, VaultEntryId,
-    VaultUnlockPolicy,
+    ClipItemId, ClipKind, ClipboardPayload, FilterTab, LayoutSpec, PlatformBridge, SmartSubtype,
+    VaultEntryId, VaultUnlockPolicy,
 };
 use clipboardx_platform::{open_external_url, reveal_file_in_os};
 use gpui_kit::component::input::{Input, Textarea};
@@ -15,11 +15,24 @@ use gpui_kit::{
 use rust_i18n::t;
 
 use crate::history::preview::{PreviewCallbacks, PreviewRenderProps, render_preview_card};
-use crate::icons::{input_shield, selected_textarea_snippet, was_blind_drag_consumed};
-use crate::theme::{ThemePalette, ui_weight_bold};
+use crate::icons::{
+    input_shield, reset_blind_drag_click_guard, selected_textarea_snippet, was_blind_drag_consumed,
+};
+use crate::shell::policy::primary_modifier_is_command;
+use crate::theme::{GlassTokens, ThemePalette, ui_weight_bold};
 use crate::vault::{VaultCallbacks, VaultPaneProps, render_vault_right_pane};
 
 use super::{HistoryPanel, PanelRequest};
+
+pub(super) struct RightPaneCtx<'a> {
+    pub(super) vault_unlocked: bool,
+    pub(super) cfg: &'a clipboardx_model::AppConfig,
+    pub(super) right_pane_w: f32,
+    pub(super) cached_image: Option<Arc<Image>>,
+    pub(super) copied_badge: Option<&'a str>,
+    pub(super) palette: &'a ThemePalette,
+    pub(super) glass: &'a GlassTokens,
+}
 
 impl HistoryPanel {
     /// Clears sensitive vault editor buffers immediately when the vault is locked externally
@@ -36,8 +49,8 @@ impl HistoryPanel {
             self.total_count = 0;
             self.active_index = None;
             let cfg = self.runtime.snapshot_config();
-            self.list_state
-                .reset_with_uniform_height(0, px(cfg.scaled_list_row_stride()));
+            let stride = self.effective_row_stride(&cfg);
+            self.list_state.reset_with_uniform_height(0, px(stride));
         }
         cx.notify();
     }
@@ -87,8 +100,7 @@ impl HistoryPanel {
                 self.vault_ui
                     .passphrase_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
-                let search_focus = self.search_input.read(cx).focus_handle(cx);
-                window.focus(&search_focus, cx);
+                self.focus_panel_host(window, cx);
                 self.refresh_items(cx);
             }
             Err(err) => {
@@ -110,7 +122,11 @@ impl HistoryPanel {
     pub(super) fn save_vault_editor(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         let draft = self.vault_ui.read_draft(cx);
         if draft.title.trim().is_empty() || draft.username.trim().is_empty() {
-            self.vault_ui.editor_error = Some("请输入名称与账号".to_owned());
+            self.vault_ui.editor_error = Some(format!(
+                "{} / {}",
+                t!("vault.title_label"),
+                t!("vault.username_label")
+            ));
             cx.notify();
             return;
         }
@@ -126,8 +142,7 @@ impl HistoryPanel {
                 self.vault_ui.editor_open = false;
                 self.vault_ui.editing_id = None;
                 self.vault_ui.editor_error = None;
-                let search_focus = self.search_input.read(cx).focus_handle(cx);
-                window.focus(&search_focus, cx);
+                self.focus_panel_host(window, cx);
                 self.refresh_items(cx);
             }
             Err(err) => {
@@ -139,19 +154,25 @@ impl HistoryPanel {
 
     pub(super) fn build_right_pane(
         &self,
-        vault_unlocked: bool,
-        cfg: &clipboardx_model::AppConfig,
-        cached_image: Option<Arc<Image>>,
-        copied_badge: Option<&str>,
-        palette: &ThemePalette,
+        ctx: RightPaneCtx<'_>,
+        window: &Window,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
+        let RightPaneCtx {
+            vault_unlocked,
+            cfg,
+            right_pane_w,
+            cached_image,
+            copied_badge,
+            palette,
+            glass,
+        } = ctx;
         if self.content_editing_id.is_some() {
-            return self.render_content_editor_card(palette, cx);
+            return self.render_content_editor_card(palette, glass, cx);
         }
 
         if let Some(target_item_id) = self.alias_editing_id.or(self.group_editing_id) {
-            return self.render_note_and_group_card(target_item_id, palette, cx);
+            return self.render_note_and_group_card(target_item_id, palette, glass, window, cx);
         }
 
         let is_vault_context = self.active_tab == FilterTab::Accounts
@@ -200,8 +221,7 @@ impl HistoryPanel {
                             Ok(true) => {
                                 p.vault_ui.unlock_error = None;
                                 p.vault_ui.unlock_key_mismatch = false;
-                                let sf = p.search_input.read(cx).focus_handle(cx);
-                                window.focus(&sf, cx);
+                                p.focus_panel_host(window, cx);
                                 p.refresh_items(cx);
                             }
                             Ok(false) => {
@@ -564,6 +584,8 @@ impl HistoryPanel {
             .selected_item
             .as_ref()
             .is_some_and(|it| self.revealed_sensitive_id == Some(it.summary.id));
+        let ui_scale = cfg.ui_scale_factor();
+        let right_pane_logical_w = (right_pane_w / ui_scale.max(0.5)).max(200.0);
         render_preview_card(
             PreviewRenderProps {
                 item: self.selected_item.as_ref(),
@@ -577,89 +599,125 @@ impl HistoryPanel {
                 ocr_engine_available: self.runtime.has_available_ocr_engine(),
                 ocr_running,
                 search_query: &self.search_query,
-                ui_scale: cfg.ui_scale_factor(),
+                ui_scale,
+                right_pane_logical_w,
                 selectable_textarea: Some(&self.preview_textarea),
                 selected_snippet,
                 mask_sensitive: cfg.mask_sensitive_preview,
                 reveal_sensitive,
+                glass,
             },
             palette,
             &callbacks,
         )
     }
 
-    /// Renders the unified note (alias) and group management card in the right pane.
+    /// Renders the unified note (alias) and group management card inside the right glass island.
     pub(super) fn render_note_and_group_card(
         &self,
         target_item_id: ClipItemId,
         palette: &ThemePalette,
+        glass: &GlassTokens,
+        window: &Window,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let current_gid = self
-            .selected_item
-            .as_ref()
-            .and_then(|it| it.summary.group_id);
-        let (ctx_tag, ctx_bg, ctx_fg, ctx_preview) = self
-            .selected_item
-            .as_ref()
-            .map(|it| {
-                let (tag, bg, fg) = match it.summary.kind {
+        let target_summary = self
+            .rows
+            .iter()
+            .find_map(|row| match row {
+                super::RowEntry::Clip(summary) if summary.id == target_item_id => Some(summary),
+                _ => None,
+            })
+            .or_else(|| {
+                self.selected_item
+                    .as_ref()
+                    .filter(|it| it.summary.id == target_item_id)
+                    .map(|it| &it.summary)
+            });
+        let current_gid = target_summary.and_then(|summary| summary.group_id);
+        let (ctx_tag, ctx_bg, ctx_fg, ctx_preview) = target_summary
+            .map(|summary| {
+                let (tag, bg, fg) = match summary.kind {
                     ClipKind::Image => ("IMG", palette.accent_purple_soft, palette.accent_purple),
-                    ClipKind::Files => ("FILE", palette.bg_elevated, palette.text_secondary),
-                    ClipKind::Text | ClipKind::RichText => match it.summary.subtype {
+                    ClipKind::Files => ("FILE", glass.recessed_track_bg, glass.text_secondary),
+                    ClipKind::Text | ClipKind::RichText => match summary.subtype {
                         SmartSubtype::Json => {
                             ("JSON", palette.accent_green_soft, palette.accent_green)
                         }
                         SmartSubtype::Code => {
                             ("CODE", palette.accent_purple_soft, palette.accent_purple)
                         }
-                        SmartSubtype::Url => ("URL", palette.accent_blue_soft, palette.accent_blue),
+                        SmartSubtype::Url => ("URL", glass.accent_soft_bg, glass.accent_text),
                         SmartSubtype::Jwt => {
                             ("JWT", palette.accent_amber_soft, palette.accent_amber)
                         }
-                        SmartSubtype::Color => {
-                            ("CLR", palette.accent_blue_soft, palette.accent_blue)
-                        }
-                        _ => ("TXT", palette.bg_elevated, palette.text_secondary),
+                        SmartSubtype::Color => ("CLR", glass.accent_soft_bg, glass.accent_text),
+                        _ => ("TXT", glass.recessed_track_bg, glass.text_secondary),
                     },
                 };
-                (tag, bg, fg, it.summary.preview_text.clone())
+                (tag, bg, fg, summary.preview_text.clone())
             })
             .unwrap_or((
                 "TXT",
-                palette.bg_elevated,
-                palette.text_secondary,
+                glass.recessed_track_bg,
+                glass.text_secondary,
                 String::new(),
             ));
 
         let alias_len = self.alias_input.read(cx).value().chars().count();
+        let alias_focused = self
+            .alias_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let group_focused = self
+            .group_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
         let group_count = self.groups.len();
+        let save_shortcut = if primary_modifier_is_command() {
+            format!("⌘S {}", t!("preview.alias_save"))
+        } else {
+            format!("Ctrl+S {}", t!("preview.alias_save"))
+        };
 
         let mut group_chips = div().w_full().flex().flex_wrap().gap(px(6.0)).child({
             let active = current_gid.is_none();
             div()
                 .id("group-chip-none")
                 .cursor_pointer()
+                .h(px(23.0))
                 .px(px(10.0))
-                .py(px(4.0))
-                .rounded(px(7.0))
+                .rounded_full()
                 .bg(if active {
-                    palette.accent_blue_soft
+                    glass.accent_soft_bg
                 } else {
-                    palette.bg_elevated
+                    glass.recessed_track_bg
                 })
-                .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
-                .text_size(px(11.0))
+                .border_1()
+                .border_color(if active {
+                    glass.accent_soft_border
+                } else {
+                    gpui_kit::transparent_black()
+                })
+                .hover(|s| if active { s } else { s.bg(glass.row_hover_bg) })
+                .flex()
+                .items_center()
+                .text_size(px(10.5))
                 .line_height(px(14.0))
                 .font_weight(if active {
-                    FontWeight::MEDIUM
+                    ui_weight_bold()
                 } else {
-                    FontWeight::NORMAL
+                    FontWeight::MEDIUM
                 })
                 .text_color(if active {
-                    palette.accent_blue
+                    glass.accent_text
                 } else {
-                    palette.text_secondary
+                    glass.text_secondary
+                })
+                .on_mouse_down(MouseButton::Left, |_, _, _| {
+                    reset_blind_drag_click_guard();
                 })
                 .on_click(cx.listener(move |this, _, _, cx| {
                     if !was_blind_drag_consumed() {
@@ -676,29 +734,38 @@ impl HistoryPanel {
                 div()
                     .id(SharedString::from(format!("group-chip-{}", gid.0)))
                     .cursor_pointer()
+                    .h(px(23.0))
                     .px(px(10.0))
-                    .py(px(4.0))
-                    .rounded(px(7.0))
+                    .rounded_full()
                     .bg(if active {
-                        palette.accent_blue_soft
+                        glass.accent_soft_bg
                     } else {
-                        palette.bg_elevated
+                        glass.recessed_track_bg
                     })
-                    .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
+                    .border_1()
+                    .border_color(if active {
+                        glass.accent_soft_border
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .hover(|s| if active { s } else { s.bg(glass.row_hover_bg) })
                     .flex()
                     .items_center()
                     .gap(px(5.0))
-                    .text_size(px(11.0))
+                    .text_size(px(10.5))
                     .line_height(px(14.0))
                     .font_weight(if active {
-                        FontWeight::MEDIUM
+                        ui_weight_bold()
                     } else {
-                        FontWeight::NORMAL
+                        FontWeight::MEDIUM
                     })
                     .text_color(if active {
-                        palette.accent_blue
+                        glass.accent_text
                     } else {
-                        palette.text_primary
+                        glass.text_body
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                        reset_blind_drag_click_guard();
                     })
                     .on_click(cx.listener(move |this, _, _, cx| {
                         if !was_blind_drag_consumed() {
@@ -713,12 +780,7 @@ impl HistoryPanel {
                         }),
                     )
                     .when(active, |el| {
-                        el.child(
-                            div()
-                                .size(px(6.0))
-                                .rounded(px(999.0))
-                                .bg(palette.accent_blue),
-                        )
+                        el.child(div().size(px(5.5)).rounded_full().bg(glass.accent_primary))
                     })
                     .child(g.name.clone()),
             );
@@ -726,9 +788,12 @@ impl HistoryPanel {
 
         div()
             .size_full()
-            .rounded(px(12.0))
-            .bg(palette.bg_surface)
-            .pt(px(14.0))
+            .rounded(px(LayoutSpec::ISLAND_RADIUS))
+            .bg(glass.island_right_bg)
+            .border_1()
+            .border_color(glass.island_right_border)
+            .shadow(glass.island_card_shadow())
+            .pt(px(13.0))
             .px(px(16.0))
             .pb(px(12.0))
             .flex()
@@ -741,47 +806,59 @@ impl HistoryPanel {
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(8.0))
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(6.0))
+                            .child(div().size(px(7.0)).rounded_full().bg(glass.accent_primary))
                             .child(
                                 div()
-                                    .size(px(7.0))
-                                    .rounded(px(999.0))
-                                    .bg(palette.accent_blue),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(12.5))
                                     .line_height(px(17.0))
                                     .font_weight(ui_weight_bold())
-                                    .text_color(palette.text_primary)
-                                    .child("备注与分组"),
+                                    .text_color(glass.text_strong)
+                                    .child(t!("preview.note_edit_title").to_string()),
                             ),
                     )
                     .child(
                         div()
-                            .id("note-group-esc-btn")
-                            .cursor_pointer()
-                            .text_size(px(10.0))
-                            .line_height(px(13.0))
-                            .text_color(palette.text_muted)
-                            .hover(|s| s.text_color(palette.text_primary))
-                            .on_click(cx.listener(|this, _, win, cx| {
-                                if !was_blind_drag_consumed() {
-                                    this.close_note_and_group_editor(win, cx);
-                                }
-                            }))
-                            .child("Esc 返回预览"),
+                            .flex()
+                            .items_center()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .line_height(px(14.0))
+                                    .font_weight(ui_weight_bold())
+                                    .text_color(glass.accent_primary)
+                                    .child(save_shortcut),
+                            )
+                            .child(
+                                div()
+                                    .id("note-group-esc-btn")
+                                    .cursor_pointer()
+                                    .text_size(px(10.0))
+                                    .line_height(px(13.0))
+                                    .text_color(glass.text_muted)
+                                    .hover(|s| s.text_color(glass.text_strong))
+                                    .on_click(cx.listener(|this, _, win, cx| {
+                                        if !was_blind_drag_consumed() {
+                                            this.close_note_and_group_editor(win, cx);
+                                        }
+                                    }))
+                                    .child(t!("vault.esc_cancel").to_string()),
+                            ),
                     ),
             )
             .child(
                 div()
                     .w_full()
-                    .rounded(px(8.0))
-                    .bg(palette.bg_code)
+                    .rounded(px(LayoutSpec::CARD_RADIUS - 2.0))
+                    .bg(glass.card_bg_subtle)
+                    .border_1()
+                    .border_color(glass.hairline_border)
                     .px(px(10.0))
                     .py(px(6.0))
                     .flex()
@@ -790,9 +867,9 @@ impl HistoryPanel {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .px(px(6.0))
+                            .px(px(7.0))
                             .py(px(2.0))
-                            .rounded(px(4.0))
+                            .rounded_full()
                             .bg(ctx_bg)
                             .font_family(crate::theme::mono_font_family())
                             .text_size(px(9.0))
@@ -805,9 +882,9 @@ impl HistoryPanel {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(10.0))
+                            .text_size(px(10.5))
                             .line_height(px(14.0))
-                            .text_color(palette.text_secondary)
+                            .text_color(glass.text_secondary)
                             .truncate()
                             .child(ctx_preview),
                     ),
@@ -829,8 +906,8 @@ impl HistoryPanel {
                                     .text_size(px(10.0))
                                     .line_height(px(13.0))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text_secondary)
-                                    .child("自定义备注 / 别名（优先显示于列表首行）"),
+                                    .text_color(glass.text_secondary)
+                                    .child(t!("preview.alias").to_string()),
                             )
                             .child(
                                 div()
@@ -838,42 +915,60 @@ impl HistoryPanel {
                                     .cursor_pointer()
                                     .text_size(px(10.0))
                                     .line_height(px(13.0))
-                                    .text_color(palette.text_muted)
-                                    .hover(|s| s.text_color(palette.text_primary))
+                                    .text_color(glass.text_muted)
+                                    .hover(|s| s.text_color(glass.text_strong))
                                     .on_click(cx.listener(|this, _, win, cx| {
                                         this.alias_input
                                             .update(cx, |s, cx| s.set_value("", win, cx));
                                         cx.notify();
                                     }))
-                                    .child("清空"),
+                                    .child(t!("settings.appearance.custom_reset").to_string()),
                             ),
                     )
                     .child(
                         div()
                             .w_full()
-                            .h(px(32.0))
-                            .rounded(px(8.0))
-                            .bg(palette.bg_code)
-                            .px(px(10.0))
+                            .h(px(34.0))
+                            .rounded(px(LayoutSpec::SUBCARD_RADIUS))
+                            .bg(if alias_focused {
+                                glass.search_bg_focused
+                            } else {
+                                glass.search_bg
+                            })
+                            .border_1()
+                            .border_color(if alias_focused {
+                                glass.search_border_focused
+                            } else {
+                                glass.search_border
+                            })
+                            .shadow(glass.search_capsule_shadow(alias_focused))
+                            .px(px(11.0))
                             .flex()
                             .items_center()
                             .gap(px(8.0))
                             .child(
-                                div().flex_1().min_w_0().child(input_shield(
-                                    "alias-input-shield",
-                                    Input::new(&self.alias_input)
-                                        .appearance(false)
-                                        .bordered(false)
-                                        .focus_bordered(false)
-                                        .into_any_element(),
-                                )),
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_size(px(12.0))
+                                    .line_height(px(16.0))
+                                    .child(input_shield(
+                                        "alias-input-shield",
+                                        Input::new(&self.alias_input)
+                                            .appearance(false)
+                                            .bordered(false)
+                                            .focus_bordered(false)
+                                            .text_size(px(12.0))
+                                            .into_any_element(),
+                                    )),
                             )
                             .child(
                                 div()
                                     .flex_shrink_0()
                                     .font_family(crate::theme::mono_font_family())
-                                    .text_size(px(9.0))
-                                    .text_color(palette.text_muted)
+                                    .text_size(px(9.5))
+                                    .text_color(glass.text_muted)
                                     .child(format!("{alias_len}/40")),
                             ),
                     ),
@@ -898,15 +993,17 @@ impl HistoryPanel {
                                     .text_size(px(10.0))
                                     .line_height(px(13.0))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text_secondary)
-                                    .child("所属分组（单击切换，右键删除）"),
+                                    .text_color(glass.text_secondary)
+                                    .child(t!("preview.group_short").to_string()),
                             )
                             .child(
                                 div()
                                     .text_size(px(10.0))
                                     .line_height(px(13.0))
-                                    .text_color(palette.text_muted)
-                                    .child(format!("{group_count} 个分组")),
+                                    .text_color(glass.text_muted)
+                                    .child(
+                                        t!("search.count_items", count = group_count).to_string(),
+                                    ),
                             ),
                     )
                     .child(
@@ -920,44 +1017,61 @@ impl HistoryPanel {
                     .child(
                         div()
                             .w_full()
-                            .h(px(30.0))
-                            .rounded(px(8.0))
-                            .bg(palette.bg_code)
-                            .pl(px(10.0))
+                            .h(px(32.0))
+                            .rounded(px(LayoutSpec::SUBCARD_RADIUS))
+                            .bg(if group_focused {
+                                glass.search_bg_focused
+                            } else {
+                                glass.card_bg
+                            })
+                            .border_1()
+                            .border_color(if group_focused {
+                                glass.search_border_focused
+                            } else {
+                                glass.hairline_border_strong
+                            })
+                            .pl(px(11.0))
                             .pr(px(5.0))
                             .flex()
                             .items_center()
                             .gap(px(6.0))
                             .child(
-                                div().flex_1().min_w_0().child(input_shield(
-                                    "group-input-shield",
-                                    Input::new(&self.group_input)
-                                        .appearance(false)
-                                        .bordered(false)
-                                        .focus_bordered(false)
-                                        .into_any_element(),
-                                )),
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
+                                    .text_size(px(12.0))
+                                    .line_height(px(16.0))
+                                    .child(input_shield(
+                                        "group-input-shield",
+                                        Input::new(&self.group_input)
+                                            .appearance(false)
+                                            .bordered(false)
+                                            .focus_bordered(false)
+                                            .text_size(px(12.0))
+                                            .into_any_element(),
+                                    )),
                             )
                             .child(
                                 div()
                                     .id("group-create-btn")
                                     .cursor_pointer()
                                     .flex_shrink_0()
-                                    .px(px(8.0))
+                                    .px(px(9.0))
                                     .py(px(3.0))
-                                    .rounded(px(5.0))
-                                    .bg(palette.bg_elevated)
-                                    .hover(|s| s.bg(palette.bg_hover))
+                                    .rounded_full()
+                                    .bg(glass.accent_soft_bg)
+                                    .hover(|s| s.bg(glass.row_hover_bg))
                                     .text_size(px(10.0))
                                     .line_height(px(13.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text_secondary)
+                                    .font_weight(ui_weight_bold())
+                                    .text_color(glass.accent_text)
                                     .on_click(cx.listener(|this, _, win, cx| {
                                         if !was_blind_drag_consumed() {
                                             this.commit_group_create(win, cx);
                                         }
                                     }))
-                                    .child("+ 新建"),
+                                    .child(t!("preview.add_tag").to_string()),
                             ),
                     ),
             )
@@ -966,66 +1080,63 @@ impl HistoryPanel {
                     .w_full()
                     .flex()
                     .items_center()
-                    .justify_between()
+                    .justify_end()
+                    .gap(px(8.0))
                     .child(
                         div()
-                            .text_size(px(10.0))
-                            .line_height(px(13.0))
-                            .text_color(palette.text_muted)
-                            .child("右键分组标签可删除分组"),
+                            .id("alias-cancel-btn")
+                            .cursor_pointer()
+                            .h(px(27.0))
+                            .px(px(13.0))
+                            .rounded_full()
+                            .bg(glass.recessed_track_bg)
+                            .hover(|s| s.bg(glass.row_hover_bg))
+                            .flex()
+                            .items_center()
+                            .text_size(px(11.0))
+                            .line_height(px(15.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(glass.text_secondary)
+                            .on_click(cx.listener(|this, _, win, cx| {
+                                if !was_blind_drag_consumed() {
+                                    this.close_note_and_group_editor(win, cx);
+                                }
+                            }))
+                            .child(t!("vault.cancel_btn").to_string()),
                     )
                     .child(
                         div()
+                            .id("alias-save-btn")
+                            .cursor_pointer()
+                            .h(px(27.0))
+                            .px(px(15.0))
+                            .rounded_full()
+                            .bg(glass.primary_cta_bg())
+                            .border_1()
+                            .border_color(glass.cta_border)
+                            .shadow(glass.primary_cta_compact_shadow())
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .id("alias-cancel-btn")
-                                    .cursor_pointer()
-                                    .px(px(11.0))
-                                    .py(px(5.0))
-                                    .rounded(px(7.0))
-                                    .bg(palette.bg_elevated)
-                                    .hover(|s| s.bg(palette.bg_hover))
-                                    .text_size(px(11.0))
-                                    .line_height(px(15.0))
-                                    .text_color(palette.text_secondary)
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        if !was_blind_drag_consumed() {
-                                            this.close_note_and_group_editor(win, cx);
-                                        }
-                                    }))
-                                    .child(t!("vault.cancel_btn").to_string()),
-                            )
-                            .child(
-                                div()
-                                    .id("alias-save-btn")
-                                    .cursor_pointer()
-                                    .px(px(13.0))
-                                    .py(px(5.0))
-                                    .rounded(px(7.0))
-                                    .bg(palette.accent_blue)
-                                    .text_size(px(11.0))
-                                    .line_height(px(15.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.accent_on_primary)
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        if !was_blind_drag_consumed() {
-                                            this.commit_alias_edit(win, cx);
-                                        }
-                                    }))
-                                    .child("保存更改"),
-                            ),
+                            .text_size(px(11.0))
+                            .line_height(px(15.0))
+                            .font_weight(ui_weight_bold())
+                            .text_color(glass.accent_on_primary)
+                            .on_click(cx.listener(|this, _, win, cx| {
+                                if !was_blind_drag_consumed() {
+                                    this.commit_alias_edit(win, cx);
+                                }
+                            }))
+                            .child(t!("preview.save_changes").to_string()),
                     ),
             )
             .into_any_element()
     }
 
-    /// Renders the inline multi-line text/code content editor in the right pane.
+    /// Renders the inline multi-line text/code content editor inside the right glass island.
     pub(super) fn render_content_editor_card(
         &self,
         palette: &ThemePalette,
+        glass: &GlassTokens,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let current_val = self.content_input.read(cx).value();
@@ -1037,16 +1148,25 @@ impl HistoryPanel {
             .map(|it| match it.summary.subtype {
                 SmartSubtype::Json => ("JSON", palette.accent_green_soft, palette.accent_green),
                 SmartSubtype::Code => ("CODE", palette.accent_purple_soft, palette.accent_purple),
-                SmartSubtype::Url => ("URL", palette.accent_blue_soft, palette.accent_blue),
-                _ => ("TEXT", palette.bg_elevated, palette.text_secondary),
+                SmartSubtype::Url => ("URL", glass.accent_soft_bg, glass.accent_text),
+                _ => ("TEXT", glass.recessed_track_bg, glass.text_secondary),
             })
-            .unwrap_or(("TEXT", palette.bg_elevated, palette.text_secondary));
+            .unwrap_or(("TEXT", glass.recessed_track_bg, glass.text_secondary));
+
+        let save_shortcut = if primary_modifier_is_command() {
+            format!("⌘S {}", t!("preview.alias_save"))
+        } else {
+            format!("Ctrl+S {}", t!("preview.alias_save"))
+        };
 
         div()
             .size_full()
-            .rounded(px(12.0))
-            .bg(palette.bg_surface)
-            .pt(px(14.0))
+            .rounded(px(LayoutSpec::ISLAND_RADIUS))
+            .bg(glass.island_right_bg)
+            .border_1()
+            .border_color(glass.island_right_border)
+            .shadow(glass.island_card_shadow())
+            .pt(px(13.0))
             .px(px(16.0))
             .pb(px(12.0))
             .flex()
@@ -1065,25 +1185,20 @@ impl HistoryPanel {
                             .flex()
                             .items_center()
                             .gap(px(6.0))
+                            .child(div().size(px(7.0)).rounded_full().bg(palette.accent_green))
                             .child(
                                 div()
-                                    .size(px(7.0))
-                                    .rounded(px(999.0))
-                                    .bg(palette.accent_green),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(13.0))
+                                    .text_size(px(12.5))
                                     .line_height(px(17.0))
                                     .font_weight(ui_weight_bold())
-                                    .text_color(palette.text_primary)
+                                    .text_color(glass.text_strong)
                                     .child(t!("editor.title").to_string()),
                             )
                             .child(
                                 div()
-                                    .px(px(6.0))
+                                    .px(px(7.0))
                                     .py(px(2.0))
-                                    .rounded(px(4.0))
+                                    .rounded_full()
                                     .bg(badge_bg)
                                     .font_family(crate::theme::mono_font_family())
                                     .text_size(px(9.0))
@@ -1102,15 +1217,15 @@ impl HistoryPanel {
                                 div()
                                     .id("content-edit-format-btn")
                                     .cursor_pointer()
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .bg(palette.bg_elevated)
-                                    .hover(|s| s.bg(palette.bg_hover))
-                                    .text_size(px(9.0))
+                                    .px(px(9.0))
+                                    .py(px(3.0))
+                                    .rounded_full()
+                                    .bg(glass.recessed_track_bg)
+                                    .hover(|s| s.bg(glass.row_hover_bg))
+                                    .text_size(px(9.5))
                                     .line_height(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text_secondary)
+                                    .text_color(glass.text_secondary)
                                     .on_click(cx.listener(|this, _, win, cx| {
                                         if !was_blind_drag_consumed() {
                                             this.format_content_editor(win, cx);
@@ -1122,15 +1237,15 @@ impl HistoryPanel {
                                 div()
                                     .id("content-edit-trim-btn")
                                     .cursor_pointer()
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .bg(palette.bg_elevated)
-                                    .hover(|s| s.bg(palette.bg_hover))
-                                    .text_size(px(9.0))
+                                    .px(px(9.0))
+                                    .py(px(3.0))
+                                    .rounded_full()
+                                    .bg(glass.recessed_track_bg)
+                                    .hover(|s| s.bg(glass.row_hover_bg))
+                                    .text_size(px(9.5))
                                     .line_height(px(12.0))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text_secondary)
+                                    .text_color(glass.text_secondary)
                                     .on_click(cx.listener(|this, _, win, cx| {
                                         if !was_blind_drag_consumed() {
                                             this.trim_content_editor(win, cx);
@@ -1145,19 +1260,21 @@ impl HistoryPanel {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .rounded(px(10.0))
-                    .bg(palette.bg_code)
+                    .rounded(px(LayoutSpec::SUBCARD_RADIUS))
+                    .bg(glass.search_bg_focused)
+                    .border_1()
+                    .border_color(glass.search_border_focused)
+                    .shadow(glass.search_capsule_shadow(true))
                     .overflow_hidden()
                     .flex()
                     .flex_col()
-                    .child(div().w_full().h(px(2.0)).bg(palette.accent_blue))
                     .child(
                         div()
                             .flex_1()
                             .min_h_0()
                             .w_full()
-                            .px(px(10.0))
-                            .py(px(8.0))
+                            .px(px(12.0))
+                            .py(px(10.0))
                             .font_family(crate::theme::mono_font_family())
                             .text_size(px(11.0))
                             .child(input_shield(
@@ -1181,7 +1298,8 @@ impl HistoryPanel {
                         div()
                             .text_size(px(10.0))
                             .line_height(px(13.0))
-                            .text_color(palette.accent_blue)
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(glass.accent_text)
                             .child(
                                 t!("editor.status", lines = line_count, chars = char_count)
                                     .to_string(),
@@ -1191,8 +1309,12 @@ impl HistoryPanel {
                         div()
                             .text_size(px(10.0))
                             .line_height(px(13.0))
-                            .text_color(palette.text_muted)
-                            .child(t!("editor.shortcut_hint").to_string()),
+                            .text_color(glass.text_muted)
+                            .child(format!(
+                                "{} · {}",
+                                save_shortcut,
+                                t!("editor.shortcut_hint")
+                            )),
                     ),
             )
             .child(
@@ -1205,19 +1327,22 @@ impl HistoryPanel {
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
+                            .gap(px(6.0))
                             .child(
                                 div()
                                     .id("content-edit-cancel")
                                     .cursor_pointer()
-                                    .px(px(10.0))
-                                    .py(px(5.0))
-                                    .rounded(px(7.0))
-                                    .bg(palette.bg_elevated)
-                                    .hover(|s| s.bg(palette.bg_hover))
+                                    .h(px(27.0))
+                                    .px(px(12.0))
+                                    .rounded_full()
+                                    .bg(glass.recessed_track_bg)
+                                    .hover(|s| s.bg(glass.row_hover_bg))
+                                    .flex()
+                                    .items_center()
                                     .text_size(px(11.0))
                                     .line_height(px(15.0))
-                                    .text_color(palette.text_secondary)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(glass.text_secondary)
                                     .on_click(cx.listener(|this, _, win, cx| {
                                         if !was_blind_drag_consumed() {
                                             this.close_content_editor(win, cx);
@@ -1229,14 +1354,19 @@ impl HistoryPanel {
                                 div()
                                     .id("content-edit-save-new")
                                     .cursor_pointer()
-                                    .px(px(10.0))
-                                    .py(px(5.0))
-                                    .rounded(px(7.0))
-                                    .bg(palette.bg_elevated)
-                                    .hover(|s| s.bg(palette.bg_hover))
+                                    .h(px(27.0))
+                                    .px(px(12.0))
+                                    .rounded_full()
+                                    .bg(glass.card_bg)
+                                    .border_1()
+                                    .border_color(glass.hairline_border_strong)
+                                    .hover(|s| s.bg(glass.row_hover_bg))
+                                    .flex()
+                                    .items_center()
                                     .text_size(px(11.0))
                                     .line_height(px(15.0))
-                                    .text_color(palette.text_secondary)
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(glass.text_body)
                                     .on_click(cx.listener(|this, _, win, cx| {
                                         if !was_blind_drag_consumed() {
                                             this.save_content_edit(true, false, win, cx);
@@ -1249,14 +1379,19 @@ impl HistoryPanel {
                         div()
                             .id("content-edit-save-paste")
                             .cursor_pointer()
-                            .px(px(13.0))
-                            .py(px(5.0))
-                            .rounded(px(7.0))
-                            .bg(palette.accent_blue)
+                            .h(px(27.0))
+                            .px(px(15.0))
+                            .rounded_full()
+                            .bg(glass.primary_cta_bg())
+                            .border_1()
+                            .border_color(glass.cta_border)
+                            .shadow(glass.primary_cta_compact_shadow())
+                            .flex()
+                            .items_center()
                             .text_size(px(11.0))
                             .line_height(px(15.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.accent_on_primary)
+                            .font_weight(ui_weight_bold())
+                            .text_color(glass.accent_on_primary)
                             .on_click(cx.listener(|this, _, win, cx| {
                                 if !was_blind_drag_consumed() {
                                     this.save_content_edit(false, true, win, cx);

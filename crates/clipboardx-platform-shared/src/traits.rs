@@ -194,6 +194,18 @@ pub trait WindowBackend {
     /// Initiates an OS-native borderless window drag on the currently active window.
     fn begin_native_window_drag();
 
+    /// Sets interactive border-resize visual bounds `(min_w, min_h, max_w, max_h)` in physical
+    /// pixels for the upcoming user drag-resize operation. Backends that enforce OS-level track
+    /// bounds (e.g. Win32 `WM_GETMINMAXINFO`) reset automatically once the resize loop ends so
+    /// programmatic capsule shrinks are never constrained.
+    fn set_own_window_resize_bounds(
+        _min_vis_w: i32,
+        _min_vis_h: i32,
+        _max_vis_w: i32,
+        _max_vis_h: i32,
+    ) {
+    }
+
     /// Initiates an OS-native borderless window resize from the specified edge or corner.
     fn begin_native_window_resize(edge: WindowResizeEdge);
 

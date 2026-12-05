@@ -36,8 +36,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_DISPLAY_AFFINITY, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETICON, WNDPROC, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WM_EXITSIZEMOVE, WM_GETMINMAXINFO, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETICON, WNDPROC,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, PCSTR, PCWSTR};
 
@@ -66,6 +66,10 @@ static SHADOW_MARGIN_FALLBACK_PHYS: AtomicI32 = AtomicI32::new(0);
 static CORNER_RADIUS_FALLBACK_PHYS: AtomicI32 = AtomicI32::new(0);
 static TRAY_SHADOW_MARGIN_PHYS: AtomicI32 = AtomicI32::new(0);
 static DESIRED_CAPTURE_PROTECTION: AtomicBool = AtomicBool::new(false);
+static INTERACTIVE_MIN_TRACK_W: AtomicI32 = AtomicI32::new(32);
+static INTERACTIVE_MIN_TRACK_H: AtomicI32 = AtomicI32::new(32);
+static INTERACTIVE_MAX_TRACK_W: AtomicI32 = AtomicI32::new(0);
+static INTERACTIVE_MAX_TRACK_H: AtomicI32 = AtomicI32::new(0);
 
 impl WindowBackend for WindowsBackend {
     fn remember_own_window_hwnd() {
@@ -131,6 +135,15 @@ impl WindowBackend for WindowsBackend {
 
     fn begin_native_window_drag() {
         post_nc_lbutton_down(HTCAPTION);
+    }
+
+    fn set_own_window_resize_bounds(
+        min_vis_w: i32,
+        min_vis_h: i32,
+        max_vis_w: i32,
+        max_vis_h: i32,
+    ) {
+        set_own_window_resize_bounds(min_vis_w, min_vis_h, max_vis_w, max_vis_h);
     }
 
     fn begin_native_window_resize(edge: WindowResizeEdge) {
@@ -491,11 +504,25 @@ unsafe extern "system" fn shadow_passthrough_wndproc(
     if msg == WM_ERASEBKGND {
         return LRESULT(1);
     }
+    if msg == WM_EXITSIZEMOVE {
+        INTERACTIVE_MIN_TRACK_W.store(32, Ordering::Release);
+        INTERACTIVE_MIN_TRACK_H.store(32, Ordering::Release);
+        INTERACTIVE_MAX_TRACK_W.store(0, Ordering::Release);
+        INTERACTIVE_MAX_TRACK_H.store(0, Ordering::Release);
+    }
     if msg == WM_GETMINMAXINFO && lparam.0 != 0 {
         // SAFETY: For `WM_GETMINMAXINFO`, Win32 passes a valid mutable `MINMAXINFO` pointer in `lparam`.
         let mmi = unsafe { &mut *(lparam.0 as *mut MINMAXINFO) };
-        mmi.ptMinTrackSize.x = 32;
-        mmi.ptMinTrackSize.y = 32;
+        mmi.ptMinTrackSize.x = INTERACTIVE_MIN_TRACK_W.load(Ordering::Acquire).max(32);
+        mmi.ptMinTrackSize.y = INTERACTIVE_MIN_TRACK_H.load(Ordering::Acquire).max(32);
+        let max_w = INTERACTIVE_MAX_TRACK_W.load(Ordering::Acquire);
+        let max_h = INTERACTIVE_MAX_TRACK_H.load(Ordering::Acquire);
+        if max_w > 0 {
+            mmi.ptMaxTrackSize.x = max_w.max(mmi.ptMinTrackSize.x);
+        }
+        if max_h > 0 {
+            mmi.ptMaxTrackSize.y = max_h.max(mmi.ptMinTrackSize.y);
+        }
         return LRESULT(0);
     }
     if msg == WM_NCHITTEST {
@@ -529,7 +556,7 @@ unsafe extern "system" fn shadow_passthrough_wndproc(
 ///
 /// # Safety
 /// `hwnd` must be a live Win32 window handle belonging to the current process.
-unsafe fn suppress_dwm_frame_and_shadow(hwnd: HWND) {
+pub(crate) unsafe fn suppress_dwm_frame_and_shadow(hwnd: HWND) {
     const DWM_COLOR_NONE: u32 = 0xFFFF_FFFE;
     let nc_policy: DWMNCRENDERINGPOLICY = DWMNCRP_DISABLED;
     // SAFETY: Caller guarantees `hwnd` is live; stack attribute pointers match byte sizes.
@@ -1479,6 +1506,22 @@ fn position_hover_preview_popup(placement: HoverPopupPlacement) -> bool {
         }
         on_left
     }
+}
+
+fn set_own_window_resize_bounds(min_vis_w: i32, min_vis_h: i32, max_vis_w: i32, max_vis_h: i32) {
+    let pad = resolve_own_hwnd()
+        .map(|hwnd| shadow_margin_for_hwnd(hwnd) * 2)
+        .unwrap_or(0);
+    INTERACTIVE_MIN_TRACK_W.store((min_vis_w + pad).max(32), Ordering::Release);
+    INTERACTIVE_MIN_TRACK_H.store((min_vis_h + pad).max(32), Ordering::Release);
+    INTERACTIVE_MAX_TRACK_W.store(
+        if max_vis_w > 0 { max_vis_w + pad } else { 0 },
+        Ordering::Release,
+    );
+    INTERACTIVE_MAX_TRACK_H.store(
+        if max_vis_h > 0 { max_vis_h + pad } else { 0 },
+        Ordering::Release,
+    );
 }
 
 fn begin_window_resize(edge: WindowResizeEdge) {

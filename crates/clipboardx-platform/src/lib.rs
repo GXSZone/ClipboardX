@@ -388,6 +388,17 @@ pub fn begin_native_window_drag() {
     ActiveBackend::begin_native_window_drag();
 }
 
+/// Sets interactive drag-resize visual bounds `(min_w, min_h, max_w, max_h)` in physical pixels
+/// for the upcoming user border-resize drag; resets automatically when the drag ends.
+pub fn set_own_window_resize_bounds(
+    min_vis_w: i32,
+    min_vis_h: i32,
+    max_vis_w: i32,
+    max_vis_h: i32,
+) {
+    ActiveBackend::set_own_window_resize_bounds(min_vis_w, min_vis_h, max_vis_w, max_vis_h);
+}
+
 /// Initiates an OS-native borderless window resize from the specified edge or corner.
 pub fn begin_native_window_resize(edge: WindowResizeEdge) {
     ActiveBackend::begin_native_window_resize(edge);

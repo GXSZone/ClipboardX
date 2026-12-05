@@ -420,6 +420,7 @@ impl ShellController {
             ws_hover_entered,
             ws_hover_left,
             ws_hover_expanded,
+            ws_closing_to_idle,
             on_settings,
             window_pinned,
         ) = {
@@ -430,6 +431,7 @@ impl ShellController {
                 ws.hover_entered_at,
                 ws.hover_left_at,
                 ws.hover_expanded_panel,
+                ws.shell_morph.is_some_and(|m| m.is_closing_to_idle()),
                 ws.is_on_settings(),
                 ws.is_window_pinned(),
             )
@@ -501,6 +503,7 @@ impl ShellController {
         self.last_any_mouse_down = any_mouse_down;
 
         if !in_capsule
+            && !ws_closing_to_idle
             && !over_preview
             && !any_mouse_down
             && is_cursor_over_own_window() == Some(true)

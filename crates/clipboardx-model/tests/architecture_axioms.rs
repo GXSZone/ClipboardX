@@ -81,10 +81,6 @@ const REQUIRED_BRAND_ASSETS: &[&str] = &[
     "assets/brand/app_icon_1024.png",
     "assets/brand/clipboardx.ico",
     "assets/brand/tray_icon_64.png",
-    "assets/brand/capsule_mark_light.svg",
-    "assets/brand/capsule_mark_light_128.png",
-    "assets/brand/capsule_mark_night.svg",
-    "assets/brand/capsule_mark_night_128.png",
 ];
 
 fn workspace_root() -> Result<PathBuf, Box<dyn std::error::Error>> {
@@ -1043,6 +1039,22 @@ fn axiom_brand_asset_ssot_integrity() -> TestResult {
         missing_or_invalid.is_empty(),
         "brand asset SSOT integrity failed:\n{}",
         missing_or_invalid.join("\n")
+    );
+
+    let brand_dir = root.join("assets").join("brand");
+    let mut brand_files = Vec::new();
+    collect_files_recursive(&brand_dir, &mut brand_files)?;
+    let mut unexpected_brand_files = Vec::new();
+    for file in brand_files {
+        let rel = rel_posix(&root, &file)?;
+        if !REQUIRED_BRAND_ASSETS.contains(&rel.as_str()) {
+            unexpected_brand_files.push(rel);
+        }
+    }
+    assert!(
+        unexpected_brand_files.is_empty(),
+        "unexpected/deprecated brand assets under assets/brand/: {:?}",
+        unexpected_brand_files
     );
 
     let icons_dir = root.join("assets").join("icons");

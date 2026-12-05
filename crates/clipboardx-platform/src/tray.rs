@@ -159,7 +159,7 @@ impl TrayService {
     }
 }
 
-/// Decodes the embedded 64x64 ClipboardX brand tray icon derived from `assets/brand/app_icon.svg`.
+/// Decodes the embedded 64x64 unified FrostLight ClipboardX tray icon derived from `assets/brand/app_icon.svg`.
 fn build_brand_tray_icon() -> Result<Icon, PlatformError> {
     let decoded = image::load_from_memory(BRAND_TRAY_ICON_PNG)
         .map_err(|err| PlatformError::Tray(format!("decode brand tray icon failed: {err}")))?

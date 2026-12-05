@@ -2,22 +2,25 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use clipboardx_model::{ClipItem, ClipKind, ClipboardPayload, PlatformBridge, SmartSubtype};
+use clipboardx_model::{
+    ClipItem, ClipKind, ClipboardPayload, LayoutSpec, PlatformBridge, SmartSubtype,
+};
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Image, ImageSource,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla, Image, ImageSource,
     KeyDownEvent, MouseButton, MouseDownEvent, ObjectFit, Pixels, Render, ScrollDelta, ScrollEvent,
     SharedString, Window, WindowControlArea, div, img, px, size,
 };
 use rust_i18n::t;
 
 use crate::history::preview::{PreparedPreview, compute_color_formats};
-use crate::icons::{render_selectable_text_box, selected_textarea_snippet};
+use crate::icons::{AppIcon, app_icon, render_selectable_text_box, selected_textarea_snippet};
+use crate::shell::spring::{SpringConfig, SpringState};
 use crate::state::AppRuntime;
 use crate::theme::{
-    ThemePalette, contrasting_fg_for_hex, mono_font_family, parse_hex_str_hsla, ui_font_family,
-    ui_weight_bold,
+    GlassTokens, ThemePalette, contrasting_fg_for_hex, lerp_f32, liquid_close_button_style,
+    mono_font_family, parse_hex_str_hsla, ui_font_family, ui_weight_bold, vertical_gradient,
 };
 
 /// Logical outer transparent margin around pinned sticker windows reserved for soft ambient
@@ -25,7 +28,8 @@ use crate::theme::{
 /// Because `configure_pin_sticker_window()` suppresses Win11 DWM frames/borders, this compact
 /// `16px` margin renders pure diffused shadow without any rectangular frame artifact.
 pub const PIN_WINDOW_MARGIN: f32 = 16.0;
-pub const PIN_CARD_RADIUS: f32 = 12.0;
+pub const PIN_CARD_RADIUS: f32 = LayoutSpec::STICKER_RADIUS;
+pub const PIN_CLOSE_BUTTON_SIZE: f32 = 22.0;
 pub const PIN_SCALE_MIN: f32 = 0.50;
 pub const PIN_SCALE_MAX: f32 = 2.50;
 pub const PIN_SCALE_STEP: f32 = 0.10;
@@ -43,7 +47,7 @@ pub const PIN_NOTE_MIN_W: f32 = 252.0;
 pub const PIN_NOTE_MIN_H: f32 = 152.0;
 pub const PIN_NOTE_MAX_H: f32 = 360.0;
 pub const PIN_NOTE_CARD_PAD: f32 = 10.0;
-pub const PIN_NOTE_HEADER_H: f32 = 22.0;
+pub const PIN_NOTE_HEADER_H: f32 = 26.0;
 pub const PIN_NOTE_FOOTER_H: f32 = 28.0;
 pub const PIN_NOTE_GAP: f32 = 7.0;
 pub const PIN_NOTE_WELL_PAD_X: f32 = 10.0;
@@ -279,6 +283,8 @@ pub struct PinStickerView {
     card_hovered: bool,
     toolbar_hovered: bool,
     copied_feedback: Option<(String, Instant)>,
+    entrance_spring: Option<(SpringState, Instant)>,
+    entrance_frame_scheduled: bool,
 }
 
 fn initial_pin_note_text(payload: &PinStickerPayload) -> String {
@@ -325,6 +331,14 @@ impl PinStickerView {
         });
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        let entrance_spring = if cfg.smooth_collapse_animation {
+            Some((
+                SpringState::new(0.0, 1.0, SpringConfig::popover_bounce()),
+                Instant::now(),
+            ))
+        } else {
+            None
+        };
         Self {
             runtime,
             payload,
@@ -337,7 +351,34 @@ impl PinStickerView {
             card_hovered: false,
             toolbar_hovered: false,
             copied_feedback: None,
+            entrance_spring,
+            entrance_frame_scheduled: false,
         }
+    }
+
+    fn schedule_entrance_frame(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
+        if self.entrance_frame_scheduled || self.entrance_spring.is_none() {
+            return;
+        }
+        self.entrance_frame_scheduled = true;
+        let weak = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.entrance_frame_scheduled = false;
+                if let Some((mut spring, last_at)) = this.entrance_spring {
+                    let now = Instant::now();
+                    let dt = now.saturating_duration_since(last_at).as_secs_f32();
+                    spring.step(dt);
+                    if spring.is_settled() {
+                        this.entrance_spring = None;
+                    } else {
+                        this.entrance_spring = Some((spring, now));
+                        this.schedule_entrance_frame(window, cx);
+                    }
+                    cx.notify();
+                }
+            });
+        });
     }
 
     pub fn sync_theme(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
@@ -537,12 +578,13 @@ impl PinStickerView {
         crate::shell::policy::start_sticker_window_drag(window);
     }
 
-    /// Builds the compact zero-border interactive action bar shared by note and color stickers.
+    /// Builds the compact Liquid Glass v2 pill toolbar shared by note and color stickers.
     fn render_footer_toolbar(
         &self,
         id_prefix: &'static str,
         include_copy: bool,
         palette: &ThemePalette,
+        glass: &GlassTokens,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let scale_pct = (self.scale * 100.0).round() as u32;
@@ -565,11 +607,13 @@ impl PinStickerView {
                 cx.stop_propagation();
             })
             .child(
-                // Segmented zoom capsule: [-] [100%] [+]
+                // Recessed liquid zoom pill: [-] [100%] [+]
                 div()
                     .p(px(2.0))
-                    .rounded(px(7.0))
-                    .bg(palette.bg_code)
+                    .rounded(px(999.0))
+                    .bg(glass.recessed_dock_bg)
+                    .border(px(0.75))
+                    .border_color(glass.recessed_track_border)
                     .flex()
                     .items_center()
                     .gap(px(2.0))
@@ -577,7 +621,7 @@ impl PinStickerView {
                         SharedString::from(format!("{id_prefix}-zoom-out")),
                         "−",
                         can_zoom_out,
-                        palette,
+                        glass,
                         cx.listener(|this, _, win, cx| {
                             this.adjust_scale(-1.0, win, cx);
                         }),
@@ -586,13 +630,13 @@ impl PinStickerView {
                         SharedString::from(format!("{id_prefix}-zoom-pct")),
                         format!("{scale_pct}%"),
                         if (self.scale - 1.0).abs() > 0.001 {
-                            palette.accent_blue
+                            glass.accent_text
                         } else {
-                            palette.text_primary
+                            glass.text_strong
                         },
-                        palette.bg_surface,
+                        glass.pill_thumb_bg,
                         true,
-                        palette,
+                        glass,
                         cx.listener(|this, _, win, cx| {
                             this.reset_scale_only(win, cx);
                         }),
@@ -601,7 +645,7 @@ impl PinStickerView {
                         SharedString::from(format!("{id_prefix}-zoom-in")),
                         "+",
                         can_zoom_in,
-                        palette,
+                        glass,
                         cx.listener(|this, _, win, cx| {
                             this.adjust_scale(1.0, win, cx);
                         }),
@@ -618,15 +662,15 @@ impl PinStickerView {
                 if (self.opacity - 1.0).abs() > 0.001 {
                     palette.accent_purple
                 } else {
-                    palette.text_secondary
+                    glass.text_secondary
                 },
                 if (self.opacity - 1.0).abs() > 0.001 {
                     palette.accent_purple_soft
                 } else {
-                    palette.bg_elevated
+                    glass.close_btn_bg
                 },
                 false,
-                palette,
+                glass,
                 cx.listener(|this, _, _, cx| {
                     this.cycle_opacity(cx);
                 }),
@@ -635,17 +679,17 @@ impl PinStickerView {
                 SharedString::from(format!("{id_prefix}-reset")),
                 "1:1".to_owned(),
                 if is_modified {
-                    palette.accent_blue
+                    glass.accent_text
                 } else {
-                    palette.text_muted
+                    glass.text_muted
                 },
                 if is_modified {
-                    palette.accent_blue_soft
+                    glass.accent_soft_bg
                 } else {
-                    palette.bg_elevated
+                    glass.close_btn_bg
                 },
                 true,
-                palette,
+                glass,
                 cx.listener(|this, _, win, cx| {
                     this.reset_view(win, cx);
                 }),
@@ -655,10 +699,10 @@ impl PinStickerView {
             right_group = right_group.child(pin_inline_pill(
                 SharedString::from(format!("{id_prefix}-copy")),
                 t!("pin.copy").to_string(),
-                palette.accent_blue,
-                palette.accent_blue_soft,
+                glass.accent_text,
+                glass.accent_soft_bg,
                 false,
-                palette,
+                glass,
                 cx.listener(|this, _, _, cx| {
                     this.copy_primary_content(cx);
                 }),
@@ -674,6 +718,7 @@ impl PinStickerView {
         w: f32,
         h: f32,
         palette: &ThemePalette,
+        glass: &GlassTokens,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let scale_pct = (self.scale * 100.0).round() as u32;
@@ -685,31 +730,52 @@ impl PinStickerView {
         let compact_bar = w < 268.0;
         let can_zoom_out = self.scale > PIN_SCALE_MIN + 0.001;
         let can_zoom_in = self.scale < PIN_SCALE_MAX - 0.001;
+        let inner_radius = (PIN_CARD_RADIUS - 1.25).max(0.0);
 
         let mut root = div()
             .id("pin-image-body")
             .relative()
             .w(px(w))
             .h(px(h))
-            .rounded(px(PIN_CARD_RADIUS))
+            .rounded(px(inner_radius))
             .overflow_hidden()
-            .bg(palette.bg_surface)
+            .bg(glass.sticker_bg)
             .flex()
             .items_center()
             .justify_center()
             .child(if let Some(image) = &self.payload.image {
                 img(ImageSource::Image(Arc::clone(image)))
                     .size_full()
-                    .rounded(px(PIN_CARD_RADIUS))
+                    .rounded(px(inner_radius))
                     .object_fit(ObjectFit::Cover)
                     .into_any_element()
             } else {
                 div()
                     .text_size(px(11.0))
-                    .text_color(palette.text_muted)
+                    .text_color(glass.text_muted)
                     .child(t!("preview.image_loading").to_string())
                     .into_any_element()
-            });
+            })
+            // Unified top-right circular liquid `×` close button (Decision D-07, zero traffic lights).
+            .child(
+                div()
+                    .absolute()
+                    .top(px(8.0))
+                    .right(px(8.0))
+                    .opacity(if self.is_image_toolbar_visible() {
+                        1.0
+                    } else {
+                        0.72
+                    })
+                    .child(pin_liquid_close_button(
+                        "pin-act-close",
+                        glass,
+                        true,
+                        cx.listener(|this, _, win, cx| {
+                            this.close_self(win, cx);
+                        }),
+                    )),
+            );
 
         if self.is_image_toolbar_visible() {
             let mut bar = div()
@@ -718,8 +784,10 @@ impl PinStickerView {
                 .px(px(6.0))
                 .py(px(4.0))
                 .rounded(px(999.0))
-                .bg(palette.bg_elevated)
-                .shadow(palette.window_shadows())
+                .bg(glass.popover_bg)
+                .border(px(0.75))
+                .border_color(glass.popover_border)
+                .shadow(glass.tool_capsule_shadow())
                 .flex()
                 .items_center()
                 .gap(px(4.0))
@@ -739,11 +807,11 @@ impl PinStickerView {
                         .px(px(8.0))
                         .py(px(2.0))
                         .rounded(px(999.0))
-                        .bg(palette.accent_green_soft)
+                        .bg(glass.status_green_bg)
                         .text_size(px(10.0))
                         .line_height(px(13.0))
                         .font_weight(ui_weight_bold())
-                        .text_color(palette.accent_green)
+                        .text_color(glass.status_green_text)
                         .child(msg),
                 );
             } else {
@@ -752,12 +820,13 @@ impl PinStickerView {
                         "pin-img-zoom-out",
                         "−",
                         if can_zoom_out {
-                            palette.text_primary
+                            glass.text_strong
                         } else {
-                            palette.text_muted
+                            glass.text_muted
                         },
+                        glass.close_btn_bg,
                         true,
-                        palette,
+                        glass,
                         cx.listener(|this, _, win, cx| {
                             this.adjust_scale(-1.0, win, cx);
                         }),
@@ -766,9 +835,10 @@ impl PinStickerView {
                 bar = bar.child(pin_action_chip(
                     "pin-img-zoom-reset",
                     &format!("{scale_pct}%"),
-                    palette.text_primary,
+                    glass.text_strong,
+                    glass.close_btn_bg,
                     true,
-                    palette,
+                    glass,
                     cx.listener(|this, _, win, cx| {
                         this.reset_view(win, cx);
                     }),
@@ -778,12 +848,13 @@ impl PinStickerView {
                         "pin-img-zoom-in",
                         "+",
                         if can_zoom_in {
-                            palette.text_primary
+                            glass.text_strong
                         } else {
-                            palette.text_muted
+                            glass.text_muted
                         },
+                        glass.close_btn_bg,
                         true,
-                        palette,
+                        glass,
                         cx.listener(|this, _, win, cx| {
                             this.adjust_scale(1.0, win, cx);
                         }),
@@ -797,10 +868,15 @@ impl PinStickerView {
                         if (self.opacity - 1.0).abs() > 0.001 {
                             palette.accent_purple
                         } else {
-                            palette.text_secondary
+                            glass.text_secondary
+                        },
+                        if (self.opacity - 1.0).abs() > 0.001 {
+                            palette.accent_purple_soft
+                        } else {
+                            glass.close_btn_bg
                         },
                         true,
-                        palette,
+                        glass,
                         cx.listener(|this, _, _, cx| {
                             this.cycle_opacity(cx);
                         }),
@@ -808,9 +884,10 @@ impl PinStickerView {
                     .child(pin_action_chip(
                         "pin-act-ocr",
                         "OCR",
-                        palette.accent_purple,
+                        glass.accent_text,
+                        glass.accent_soft_bg,
                         true,
-                        palette,
+                        glass,
                         cx.listener(move |this, _, _, cx| {
                             if has_ocr {
                                 this.copy_plain_snippet(ocr_text.clone(), cx);
@@ -823,21 +900,12 @@ impl PinStickerView {
                     .child(pin_action_chip(
                         "pin-act-copy",
                         &t!("pin.copy"),
-                        palette.accent_blue,
+                        glass.text_strong,
+                        glass.close_btn_bg,
                         false,
-                        palette,
+                        glass,
                         cx.listener(|this, _, _, cx| {
                             this.copy_primary_content(cx);
-                        }),
-                    ))
-                    .child(pin_action_chip(
-                        "pin-act-close",
-                        "×",
-                        palette.accent_red,
-                        false,
-                        palette,
-                        cx.listener(|this, _, win, cx| {
-                            this.close_self(win, cx);
                         }),
                     ));
             }
@@ -862,6 +930,7 @@ impl PinStickerView {
         w: f32,
         h: f32,
         palette: &ThemePalette,
+        glass: &GlassTokens,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let hex_raw = if self.payload.prepared.color_hex.is_empty() {
@@ -876,6 +945,16 @@ impl PinStickerView {
             .clone()
             .unwrap_or_else(|| compute_color_formats(&hex_raw));
         let swatch_bg = parse_hex_str_hsla(&fmt.hex).unwrap_or(palette.accent_blue);
+        let swatch_grad = vertical_gradient(
+            Hsla {
+                l: (swatch_bg.l + 0.06).clamp(0.0, 1.0),
+                ..swatch_bg
+            },
+            Hsla {
+                l: (swatch_bg.l - 0.05).clamp(0.0, 1.0),
+                ..swatch_bg
+            },
+        );
         let swatch_fg = contrasting_fg_for_hex(&fmt.hex);
         let swatch_w = (96.0 * self.scale).round().clamp(72.0, 180.0);
         let toast = self.copied_feedback.as_ref().map(|(m, _)| m.clone());
@@ -888,9 +967,7 @@ impl PinStickerView {
             .id("pin-color-body")
             .w(px(w))
             .h(px(h))
-            .rounded(px(PIN_CARD_RADIUS))
-            .overflow_hidden()
-            .bg(palette.bg_surface)
+            .bg(glass.sticker_bg)
             .p(px(10.0))
             .flex()
             .flex_col()
@@ -908,8 +985,10 @@ impl PinStickerView {
                             .w(px(swatch_w))
                             .h_full()
                             .flex_shrink_0()
-                            .rounded(px(9.0))
-                            .bg(swatch_bg)
+                            .rounded(px(LayoutSpec::CARD_RADIUS))
+                            .bg(swatch_grad)
+                            .border(px(0.75))
+                            .border_color(glass.hairline_border)
                             .p(px(8.0))
                             .flex()
                             .flex_col()
@@ -940,7 +1019,7 @@ impl PinStickerView {
                             .flex()
                             .flex_col()
                             .justify_between()
-                            .gap(px(4.0))
+                            .gap(px(5.0))
                             .child(
                                 div()
                                     .w_full()
@@ -954,68 +1033,67 @@ impl PinStickerView {
                                             .line_height(px(14.0))
                                             .font_weight(ui_weight_bold())
                                             .text_color(if toast.is_some() {
-                                                palette.accent_green
+                                                glass.status_green_text
                                             } else {
-                                                palette.text_primary
+                                                glass.text_strong
                                             })
                                             .truncate()
                                             .child(toast.unwrap_or_else(|| {
                                                 t!("pin.color_title").to_string()
                                             })),
                                     )
-                                    .child(
-                                        div()
-                                            .id("pin-color-close")
-                                            .occlude()
-                                            .cursor_pointer()
-                                            .size(px(18.0))
-                                            .rounded(px(5.0))
-                                            .bg(palette.bg_elevated)
-                                            .hover(|s| s.bg(palette.bg_hover))
-                                            .flex()
-                                            .items_center()
-                                            .justify_center()
-                                            .text_size(px(11.0))
-                                            .text_color(palette.text_muted)
-                                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                                cx.stop_propagation();
-                                            })
-                                            .on_click(cx.listener(|this, _, win, cx| {
-                                                this.close_self(win, cx);
-                                            }))
-                                            .child("×"),
-                                    ),
+                                    .child(pin_liquid_close_button(
+                                        "pin-color-close",
+                                        glass,
+                                        false,
+                                        cx.listener(|this, _, win, cx| {
+                                            this.close_self(win, cx);
+                                        }),
+                                    )),
                             )
-                            .child(color_copy_row(
-                                "pin-c-hex",
-                                "HEX",
-                                &fmt.hex,
-                                palette,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.copy_plain_snippet(hex_val.clone(), cx);
-                                }),
-                            ))
-                            .child(color_copy_row(
-                                "pin-c-rgb",
-                                "RGB",
-                                &fmt.rgb,
-                                palette,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.copy_plain_snippet(rgb_val.clone(), cx);
-                                }),
-                            ))
-                            .child(color_copy_row(
-                                "pin-c-oklch",
-                                "OKLCH",
-                                &fmt.oklch,
-                                palette,
-                                cx.listener(move |this, _, _, cx| {
-                                    this.copy_plain_snippet(oklch_val.clone(), cx);
-                                }),
-                            )),
+                            .child(
+                                div()
+                                    .w_full()
+                                    .rounded(px(11.0))
+                                    .bg(glass.card_bg)
+                                    .border(px(0.75))
+                                    .border_color(glass.hairline_border)
+                                    .overflow_hidden()
+                                    .flex()
+                                    .flex_col()
+                                    .child(color_copy_row(
+                                        "pin-c-hex",
+                                        "HEX",
+                                        &fmt.hex,
+                                        glass,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.copy_plain_snippet(hex_val.clone(), cx);
+                                        }),
+                                    ))
+                                    .child(div().w_full().h(px(1.0)).bg(glass.divider))
+                                    .child(color_copy_row(
+                                        "pin-c-rgb",
+                                        "RGB",
+                                        &fmt.rgb,
+                                        glass,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.copy_plain_snippet(rgb_val.clone(), cx);
+                                        }),
+                                    ))
+                                    .child(div().w_full().h(px(1.0)).bg(glass.divider))
+                                    .child(color_copy_row(
+                                        "pin-c-oklch",
+                                        "OKLCH",
+                                        &fmt.oklch,
+                                        glass,
+                                        cx.listener(move |this, _, _, cx| {
+                                            this.copy_plain_snippet(oklch_val.clone(), cx);
+                                        }),
+                                    )),
+                            ),
                     ),
             )
-            .child(self.render_footer_toolbar("pin-color", false, palette, cx))
+            .child(self.render_footer_toolbar("pin-color", false, palette, glass, cx))
             .into_any_element()
     }
 
@@ -1024,6 +1102,7 @@ impl PinStickerView {
         w: f32,
         h: f32,
         palette: &ThemePalette,
+        glass: &GlassTokens,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let summary = &self.payload.item.summary;
@@ -1053,15 +1132,17 @@ impl PinStickerView {
                             .w_full()
                             .px(px(8.0))
                             .py(px(4.0))
-                            .rounded(px(6.0))
-                            .bg(palette.bg_surface)
+                            .rounded(px(8.0))
+                            .bg(glass.card_bg_subtle)
+                            .border(px(0.75))
+                            .border_color(glass.hairline_border)
                             .font_family(mono_font_family())
                             .text_size(px(10.0))
                             .line_height(px(14.0))
                             .text_color(if *exists {
-                                palette.text_primary
+                                glass.text_strong
                             } else {
-                                palette.text_muted
+                                glass.text_muted
                             })
                             .truncate()
                             .child(path.clone())
@@ -1076,7 +1157,7 @@ impl PinStickerView {
                 font_px,
                 line_px,
                 mono_font_family(),
-                palette.text_primary,
+                glass.text_strong,
                 Rc::new(move |sel, cx| {
                     let _ = weak_copy.update(cx, |this, cx| {
                         this.copy_plain_snippet(sel, cx);
@@ -1091,7 +1172,7 @@ impl PinStickerView {
                 font_px,
                 line_px,
                 ui_font_family(),
-                palette.text_primary,
+                glass.text_strong,
                 Rc::new(move |sel, cx| {
                     let _ = weak_copy.update(cx, |this, cx| {
                         this.copy_plain_snippet(sel, cx);
@@ -1100,14 +1181,13 @@ impl PinStickerView {
             )
         };
         let has_selection = selected_textarea_snippet(&self.note_textarea, cx).is_some();
+        let copy_hover_bg = glass.accent_soft_border;
 
         div()
             .id("pin-note-body")
             .w(px(w))
             .h(px(h))
-            .rounded(px(PIN_CARD_RADIUS))
-            .overflow_hidden()
-            .bg(palette.bg_surface)
+            .bg(glass.sticker_bg)
             .p(px(PIN_NOTE_CARD_PAD))
             .flex()
             .flex_col()
@@ -1117,6 +1197,9 @@ impl PinStickerView {
                     .w_full()
                     .h(px(PIN_NOTE_HEADER_H))
                     .flex_shrink_0()
+                    .px(px(6.0))
+                    .rounded(px(999.0))
+                    .bg(glass.sticker_header_bg)
                     .flex()
                     .items_center()
                     .justify_between()
@@ -1133,7 +1216,7 @@ impl PinStickerView {
                                     .size(px(7.0))
                                     .flex_shrink_0()
                                     .rounded(px(999.0))
-                                    .bg(palette.accent_blue),
+                                    .bg(glass.accent_primary),
                             )
                             .child(
                                 div()
@@ -1141,9 +1224,9 @@ impl PinStickerView {
                                     .line_height(px(15.0))
                                     .font_weight(ui_weight_bold())
                                     .text_color(if toast.is_some() {
-                                        palette.accent_green
+                                        glass.status_green_text
                                     } else {
-                                        palette.text_primary
+                                        glass.text_strong
                                     })
                                     .truncate()
                                     .child(toast.unwrap_or(title)),
@@ -1164,15 +1247,17 @@ impl PinStickerView {
                                 div()
                                     .id("pin-note-copy")
                                     .cursor_pointer()
-                                    .px(px(8.0))
+                                    .px(px(9.0))
                                     .py(px(3.0))
-                                    .rounded(px(6.0))
-                                    .bg(palette.accent_blue_soft)
-                                    .hover(|s| s.bg(palette.bg_selected))
+                                    .rounded(px(999.0))
+                                    .bg(glass.accent_soft_bg)
+                                    .border(px(0.75))
+                                    .border_color(glass.accent_soft_border)
+                                    .hover(move |s| s.bg(copy_hover_bg))
                                     .text_size(px(10.0))
                                     .line_height(px(13.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.accent_blue)
+                                    .font_weight(FontWeight::SEMIBOLD)
+                                    .text_color(glass.accent_text)
                                     .on_click(cx.listener(|this, _, _, cx| {
                                         this.copy_primary_content(cx);
                                     }))
@@ -1182,24 +1267,14 @@ impl PinStickerView {
                                         t!("pin.copy").to_string()
                                     }),
                             )
-                            .child(
-                                div()
-                                    .id("pin-note-close")
-                                    .cursor_pointer()
-                                    .size(px(20.0))
-                                    .rounded(px(6.0))
-                                    .bg(palette.bg_elevated)
-                                    .hover(|s| s.bg(palette.bg_hover))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(12.0))
-                                    .text_color(palette.text_muted)
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        this.close_self(win, cx);
-                                    }))
-                                    .child("×"),
-                            ),
+                            .child(pin_liquid_close_button(
+                                "pin-note-close",
+                                glass,
+                                false,
+                                cx.listener(|this, _, win, cx| {
+                                    this.close_self(win, cx);
+                                }),
+                            )),
                     ),
             )
             .child(if summary.kind == ClipKind::Files {
@@ -1209,8 +1284,10 @@ impl PinStickerView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .rounded(px(8.0))
-                    .bg(palette.bg_window)
+                    .rounded(px(LayoutSpec::SUBCARD_RADIUS))
+                    .bg(glass.card_bg)
+                    .border(px(0.75))
+                    .border_color(glass.hairline_border)
                     .overflow_y_scroll()
                     .on_mouse_down(MouseButton::Left, |_, _, cx| {
                         cx.stop_propagation();
@@ -1234,12 +1311,14 @@ impl PinStickerView {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .rounded(px(8.0))
+                    .rounded(px(LayoutSpec::SUBCARD_RADIUS))
                     .bg(if is_code {
-                        palette.bg_code
+                        glass.card_bg
                     } else {
-                        palette.bg_window
+                        glass.card_bg_tinted
                     })
+                    .border(px(0.75))
+                    .border_color(glass.hairline_border)
                     .px(px(PIN_NOTE_WELL_PAD_X))
                     .pt(px(PIN_NOTE_WELL_PAD_TOP))
                     .pb(px(PIN_NOTE_WELL_PAD_BOTTOM))
@@ -1247,54 +1326,59 @@ impl PinStickerView {
                     .child(body_el)
                     .into_any_element()
             })
-            .child(self.render_footer_toolbar("pin-note", false, palette, cx))
+            .child(self.render_footer_toolbar("pin-note", false, palette, glass, cx))
             .into_any_element()
     }
 }
 
-fn pin_sticker_shadows(is_dark: bool) -> Vec<gpui_kit::BoxShadow> {
-    let (primary_alpha, contact_alpha) = if is_dark { (0.42, 0.24) } else { (0.20, 0.10) };
-    vec![
-        gpui_kit::BoxShadow {
-            color: gpui_kit::hsla(0.0, 0.0, 0.0, primary_alpha),
-            offset: gpui_kit::point(px(0.0), px(4.0)),
-            blur_radius: px(12.0),
-            spread_radius: px(-2.0),
-            inset: false,
-        },
-        gpui_kit::BoxShadow {
-            color: gpui_kit::hsla(0.0, 0.0, 0.0, contact_alpha),
-            offset: gpui_kit::point(px(0.0), px(1.0)),
-            blur_radius: px(4.0),
-            spread_radius: px(0.0),
-            inset: false,
-        },
-    ]
-}
-
 impl Render for PinStickerView {
-    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let cfg = self.runtime.snapshot_config();
         let palette = self.palette.clone();
+        let glass = palette.glass_for_config(&cfg);
         let style = pin_window_style_spec();
         let (w, h) = self.visual_size();
+        let inner_radius = (style.card_radius - 1.25).max(0.0);
+
+        let (entrance_offset_y, entrance_opacity) =
+            if let Some((mut spring, last_at)) = self.entrance_spring {
+                let dt = Instant::now()
+                    .saturating_duration_since(last_at)
+                    .as_secs_f32();
+                let pos = if dt > 0.0 {
+                    spring.step(dt)
+                } else {
+                    spring.position
+                };
+                self.schedule_entrance_frame(window, cx);
+                let offset = lerp_f32(10.0, 0.0, pos).clamp(-4.0, 12.0);
+                (offset, pos.clamp(0.0, 1.0))
+            } else {
+                (0.0, 1.0)
+            };
 
         let card: AnyElement = match self.payload.item.summary.kind {
-            ClipKind::Image => self.render_image_sticker(w, h, &palette, cx),
+            ClipKind::Image => self.render_image_sticker(w, h, &palette, &glass, cx),
             ClipKind::Text | ClipKind::RichText
                 if self.payload.item.summary.subtype == SmartSubtype::Color =>
             {
-                self.render_color_sticker(w, h, &palette, cx)
+                self.render_color_sticker(w, h, &palette, &glass, cx)
             }
-            _ => self.render_note_sticker(w, h, &palette, cx),
+            _ => self.render_note_sticker(w, h, &palette, &glass, cx),
         };
 
         let mut shell = div()
             .id("pin-sticker-shell")
+            .relative()
+            .top(px(entrance_offset_y))
             .w(px(w))
             .h(px(h))
             .rounded(px(style.card_radius))
-            .shadow(pin_sticker_shadows(palette.is_dark))
-            .opacity(self.opacity)
+            .bg(glass.sticker_bg)
+            .border(px(1.25))
+            .border_color(glass.sticker_border)
+            .shadow(glass.sticker_glass_shadow())
+            .opacity((self.opacity * entrance_opacity).clamp(0.0, 1.0))
             .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
                 if this.card_hovered != *hovered {
                     this.card_hovered = *hovered;
@@ -1306,7 +1390,7 @@ impl Render for PinStickerView {
             .child(
                 div()
                     .size_full()
-                    .rounded(px(style.card_radius))
+                    .rounded(px(inner_radius))
                     .overflow_hidden()
                     .child(card),
             );
@@ -1329,19 +1413,66 @@ impl Render for PinStickerView {
     }
 }
 
+/// Unified `22x22 r=999` circular Liquid Glass close button for all 3 desktop sticker kinds (D-07).
+fn pin_liquid_close_button(
+    id: &'static str,
+    glass: &GlassTokens,
+    floating_over_image: bool,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let style = liquid_close_button_style(glass);
+    let bg = if floating_over_image {
+        glass.popover_bg
+    } else {
+        style.bg
+    };
+    let hover_bg = style.hover_bg;
+    let icon_hover_color = style.icon_hover_color;
+    let border_color = if floating_over_image {
+        glass.popover_border
+    } else {
+        style.border_color
+    };
+    let mut btn = div()
+        .id(id)
+        .occlude()
+        .cursor_pointer()
+        .flex_shrink_0()
+        .size(px(PIN_CLOSE_BUTTON_SIZE))
+        .rounded(px(999.0))
+        .bg(bg)
+        .border(px(0.75))
+        .border_color(border_color)
+        .text_color(style.icon_color)
+        .hover(move |s| s.bg(hover_bg).text_color(icon_hover_color))
+        .flex()
+        .items_center()
+        .justify_center()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_click(on_click)
+        .child(app_icon(AppIcon::Close, 10.0, style.icon_color));
+    if floating_over_image {
+        btn = btn.shadow(glass.tool_capsule_shadow());
+    }
+    btn.into_any_element()
+}
+
 fn pin_step_button(
     id: SharedString,
     label: &'static str,
     enabled: bool,
-    palette: &ThemePalette,
+    glass: &GlassTokens,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let hover_bg = glass.close_btn_hover_bg;
     let mut el = div()
         .id(id)
         .w(px(20.0))
         .h(px(20.0))
-        .rounded(px(5.0))
-        .bg(palette.bg_surface)
+        .rounded(px(999.0))
+        .bg(gpui_kit::transparent_black())
         .flex()
         .items_center()
         .justify_center()
@@ -1350,14 +1481,14 @@ fn pin_step_button(
         .line_height(px(12.0))
         .font_weight(FontWeight::BOLD)
         .text_color(if enabled {
-            palette.text_primary
+            glass.text_strong
         } else {
-            palette.text_muted
+            glass.text_subtle
         });
     if enabled {
         el = el
             .cursor_pointer()
-            .hover(|s| s.bg(palette.bg_hover))
+            .hover(move |s| s.bg(hover_bg))
             .on_click(on_click);
     }
     el.child(label).into_any_element()
@@ -1366,20 +1497,23 @@ fn pin_step_button(
 fn pin_inline_pill(
     id: SharedString,
     label: String,
-    color: gpui_kit::Hsla,
-    bg: gpui_kit::Hsla,
+    color: Hsla,
+    bg: Hsla,
     mono: bool,
-    palette: &ThemePalette,
+    glass: &GlassTokens,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let hover_bg = glass.close_btn_hover_bg;
     let mut el = div()
         .id(id)
         .cursor_pointer()
         .h(px(20.0))
-        .px(px(7.0))
-        .rounded(px(5.0))
+        .px(px(8.0))
+        .rounded(px(999.0))
         .bg(bg)
-        .hover(|s| s.bg(palette.bg_hover))
+        .border(px(0.75))
+        .border_color(glass.hairline_border)
+        .hover(move |s| s.bg(hover_bg))
         .flex()
         .items_center()
         .justify_center()
@@ -1397,19 +1531,21 @@ fn pin_inline_pill(
 fn pin_action_chip(
     id: &'static str,
     label: &str,
-    color: gpui_kit::Hsla,
+    color: Hsla,
+    bg: Hsla,
     mono: bool,
-    palette: &ThemePalette,
+    glass: &GlassTokens,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let hover_bg = glass.close_btn_hover_bg;
     let mut el = div()
         .id(id)
         .cursor_pointer()
-        .px(px(7.0))
+        .px(px(8.0))
         .py(px(2.5))
         .rounded(px(999.0))
-        .bg(palette.bg_surface)
-        .hover(|s| s.bg(palette.bg_hover))
+        .bg(bg)
+        .hover(move |s| s.bg(hover_bg))
         .text_size(px(9.5))
         .line_height(px(12.0))
         .font_weight(FontWeight::BOLD)
@@ -1425,19 +1561,20 @@ fn color_copy_row(
     id: &'static str,
     tag: &'static str,
     value: &str,
-    palette: &ThemePalette,
+    glass: &GlassTokens,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let hover_bg = glass.row_hover_bg;
     div()
         .id(id)
         .occlude()
         .cursor_pointer()
         .w_full()
+        .rounded(px(7.0))
         .px(px(8.0))
-        .py(px(3.0))
-        .rounded(px(6.0))
-        .bg(palette.bg_window)
-        .hover(|s| s.bg(palette.bg_hover))
+        .py(px(3.5))
+        .bg(gpui_kit::transparent_black())
+        .hover(move |s| s.bg(hover_bg))
         .flex()
         .items_center()
         .justify_between()
@@ -1451,7 +1588,7 @@ fn color_copy_row(
                 .font_family(mono_font_family())
                 .text_size(px(9.0))
                 .font_weight(FontWeight::BOLD)
-                .text_color(palette.text_muted)
+                .text_color(glass.text_muted)
                 .child(tag),
         )
         .child(
@@ -1459,7 +1596,7 @@ fn color_copy_row(
                 .font_family(mono_font_family())
                 .text_size(px(9.5))
                 .font_weight(FontWeight::MEDIUM)
-                .text_color(palette.text_primary)
+                .text_color(glass.text_strong)
                 .truncate()
                 .child(value.to_owned()),
         )
@@ -1513,13 +1650,31 @@ mod tests {
         assert_eq!(spec.outer_margin, PIN_WINDOW_MARGIN);
         assert!(spec.outer_margin > 0.0 && spec.outer_margin <= 20.0);
         assert!(spec.uses_native_drag_control_area);
-        assert_eq!(spec.card_radius, PIN_CARD_RADIUS);
+        assert_eq!(spec.card_radius, LayoutSpec::STICKER_RADIUS);
+        assert_eq!(PIN_CLOSE_BUTTON_SIZE, 22.0);
 
         let (tw, th) = pin_window_total_size(336.0, 210.0);
         assert_eq!(f32::from(tw), 336.0 + PIN_WINDOW_MARGIN * 2.0);
         assert_eq!(f32::from(th), 210.0 + PIN_WINDOW_MARGIN * 2.0);
-        assert_eq!(pin_sticker_shadows(false).len(), 2);
-        assert_eq!(pin_sticker_shadows(true).len(), 2);
+
+        for theme_id in [
+            clipboardx_model::ThemeId::MinimalLight,
+            clipboardx_model::ThemeId::ZedOneDark,
+        ] {
+            let shadows = ThemePalette::from_theme_id(theme_id)
+                .glass(true, false)
+                .sticker_glass_shadow();
+            assert_eq!(shadows.len(), 2);
+            for s in shadows {
+                let reach = f32::from(s.offset.y).abs()
+                    + f32::from(s.blur_radius)
+                    + f32::from(s.spread_radius);
+                assert!(
+                    reach <= PIN_WINDOW_MARGIN,
+                    "sticker shadow reach {reach} exceeds PIN_WINDOW_MARGIN {PIN_WINDOW_MARGIN}"
+                );
+            }
+        }
     }
 
     #[test]

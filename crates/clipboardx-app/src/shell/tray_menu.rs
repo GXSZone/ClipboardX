@@ -1,25 +1,27 @@
 use std::rc::Rc;
 use std::time::Instant;
 
+use clipboardx_model::LayoutSpec;
 use clipboardx_platform::TrayAction;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton,
+    AnyElement, App, Context, FocusHandle, Focusable, FontWeight, Hsla, KeyDownEvent, MouseButton,
     Render, Window, div, px,
 };
 use rust_i18n::t;
 
 use crate::icons::{AppIcon, app_icon, brand_app_icon};
+use crate::shell::spring::{SpringConfig, SpringState};
 use crate::shell::window_shadow_margin;
 use crate::state::AppRuntime;
 use crate::theme::{
-    MotionSpec, ThemePalette, ease_out_expo_cubic, lerp_f32, mono_font_family, ui_font_family,
+    GlassTokens, MotionSpec, ThemePalette, lerp_f32, mono_font_family, ui_font_family,
     ui_weight_bold,
 };
 
-/// Visual logical dimensions of the minimalist borderless GPUI tray context menu.
-pub const TRAY_MENU_WIDTH: f32 = 208.0;
-pub const TRAY_MENU_HEIGHT: f32 = 210.0;
+/// Visual logical dimensions of the Liquid Glass v2 GPUI tray context menu.
+pub const TRAY_MENU_WIDTH: f32 = 216.0;
+pub const TRAY_MENU_HEIGHT: f32 = 214.0;
 
 /// Actions dispatched from the custom GPUI tray context menu to `ShellController`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -28,12 +30,13 @@ pub enum TrayMenuCommand {
     IgnoreNextCopy,
 }
 
-/// Minimalist 0px-border GPUI tray context menu matching ClipboardX's tonal rounded aesthetic.
+/// Liquid Glass v2 GPUI tray context menu (`r = 18px` popover card + `r = 999px` pill rows).
 pub struct TrayMenuView {
     runtime: Rc<AppRuntime>,
     on_action: Rc<dyn Fn(TrayMenuCommand)>,
     focus_handle: FocusHandle,
-    entrance_started_at: Option<Instant>,
+    entrance_spring: Option<(SpringState, Instant)>,
+    entrance_frame_scheduled: bool,
 }
 
 impl Focusable for TrayMenuView {
@@ -51,13 +54,45 @@ impl TrayMenuView {
     ) -> Self {
         let focus_handle = cx.focus_handle();
         window.focus(&focus_handle, cx);
+        let animate = runtime.snapshot_config().smooth_collapse_animation;
 
         Self {
             runtime,
             on_action,
             focus_handle,
-            entrance_started_at: Some(Instant::now()),
+            entrance_spring: animate.then(|| {
+                (
+                    SpringState::new(0.0, 1.0, SpringConfig::popover_bounce()),
+                    Instant::now(),
+                )
+            }),
+            entrance_frame_scheduled: false,
         }
+    }
+
+    fn schedule_entrance_frame(&mut self, window: &Window, cx: &mut Context<'_, Self>) {
+        if self.entrance_frame_scheduled || self.entrance_spring.is_none() {
+            return;
+        }
+        self.entrance_frame_scheduled = true;
+        let weak = cx.weak_entity();
+        window.on_next_frame(move |window, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.entrance_frame_scheduled = false;
+                if let Some((mut spring, last_at)) = this.entrance_spring {
+                    let now = Instant::now();
+                    let dt = now.saturating_duration_since(last_at).as_secs_f32();
+                    spring.step(dt);
+                    if spring.is_settled() {
+                        this.entrance_spring = None;
+                    } else {
+                        this.entrance_spring = Some((spring, now));
+                        this.schedule_entrance_frame(window, cx);
+                    }
+                    cx.notify();
+                }
+            });
+        });
     }
 
     fn handle_key_down(
@@ -82,24 +117,26 @@ impl Render for TrayMenuView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let cfg = self.runtime.snapshot_config();
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
+        let glass = palette.glass_for_config(&cfg);
         let is_paused = self.runtime.is_paused();
         let ignore_next_armed = self.runtime.is_ignore_next_copy_armed();
 
-        let p = if let Some(started_at) = self.entrance_started_at {
-            let raw = (started_at.elapsed().as_secs_f32() * 1000.0
-                / MotionSpec::TRAY_MENU_ENTER_MS)
-                .clamp(0.0, 1.0);
-            if raw < 1.0 {
-                window.request_animation_frame();
-                ease_out_expo_cubic(raw)
+        let p = if let Some((mut spring, last_at)) = self.entrance_spring {
+            let dt = Instant::now()
+                .saturating_duration_since(last_at)
+                .as_secs_f32();
+            let pos = if dt > 0.0 {
+                spring.step(dt)
             } else {
-                self.entrance_started_at = None;
-                1.0
-            }
+                spring.position
+            };
+            self.schedule_entrance_frame(window, cx);
+            pos
         } else {
             1.0
         };
-        let offset_y = lerp_f32(MotionSpec::TRAY_MENU_SLIDE_Y, 0.0, p);
+        let offset_y = lerp_f32(MotionSpec::TRAY_MENU_SLIDE_Y, 0.0, p).clamp(-2.5, 6.0);
+        let card_opacity = lerp_f32(0.78, 1.0, p.clamp(0.0, 1.0));
 
         let pause_label = if is_paused {
             t!("tray.resume").to_string()
@@ -111,10 +148,21 @@ impl Render for TrayMenuView {
         } else {
             t!("tray.ignore_next_copy").to_string()
         };
-        let status_dot = if is_paused || ignore_next_armed {
+        let is_amber_state = is_paused || ignore_next_armed;
+        let status_dot = if is_amber_state {
             palette.accent_amber
         } else {
-            palette.accent_green
+            glass.status_green_dot
+        };
+        let status_bg = if is_amber_state {
+            palette.accent_amber_soft
+        } else {
+            glass.status_green_bg
+        };
+        let status_fg = if is_amber_state {
+            palette.accent_amber
+        } else {
+            glass.status_green_text
         };
         let status_text = if is_paused {
             t!("footer.paused").to_string()
@@ -151,22 +199,24 @@ impl Render for TrayMenuView {
                     .relative()
                     .top(px(offset_y))
                     .size_full()
-                    .opacity(p)
+                    .opacity(card_opacity)
                     .font_family(ui_font_family())
-                    .rounded(px(12.0))
-                    .bg(palette.bg_surface)
-                    .shadow(palette.window_shadows())
-                    .p(px(6.0))
+                    .rounded(px(LayoutSpec::POPOVER_RADIUS))
+                    .bg(glass.popover_bg)
+                    .border(px(1.25))
+                    .border_color(glass.popover_border)
+                    .shadow(glass.popover_glass_shadow())
+                    .p(px(7.0))
                     .flex()
                     .flex_col()
                     .gap(px(2.0))
-                    // Minimalist brand + live status header (0px borders)
+                    // Non-button brand + live status header preserving `(16, 10)` safe header zone.
                     .child(
                         div()
                             .w_full()
                             .px(px(8.0))
-                            .pt(px(4.0))
-                            .pb(px(6.0))
+                            .pt(px(3.0))
+                            .pb(px(5.0))
                             .flex()
                             .items_center()
                             .justify_between()
@@ -181,21 +231,26 @@ impl Render for TrayMenuView {
                                             .text_size(px(11.5))
                                             .line_height(px(14.0))
                                             .font_weight(ui_weight_bold())
-                                            .text_color(palette.text_primary)
+                                            .text_color(glass.text_strong)
                                             .child("ClipboardX"),
                                     ),
                             )
                             .child(
                                 div()
+                                    .px(px(6.5))
+                                    .py(px(2.0))
+                                    .rounded(px(999.0))
+                                    .bg(status_bg)
                                     .flex()
                                     .items_center()
                                     .gap(px(4.0))
-                                    .child(div().size(px(5.5)).rounded(px(999.0)).bg(status_dot))
+                                    .child(div().size(px(5.0)).rounded(px(999.0)).bg(status_dot))
                                     .child(
                                         div()
-                                            .text_size(px(9.5))
-                                            .line_height(px(12.0))
-                                            .text_color(palette.text_muted)
+                                            .text_size(px(9.0))
+                                            .line_height(px(11.0))
+                                            .font_weight(FontWeight::MEDIUM)
+                                            .text_color(status_fg)
                                             .child(status_text),
                                     ),
                             ),
@@ -206,10 +261,10 @@ impl Render for TrayMenuView {
                             icon: AppIcon::Clipboard,
                             label: &t!("tray.show_hide"),
                             shortcut: Some(cfg.toggle_hotkey.as_str()),
-                            icon_color: palette.accent_blue,
-                            label_color: palette.text_primary,
+                            icon_color: glass.accent_primary,
+                            label_color: glass.text_strong,
                         },
-                        &palette,
+                        &glass,
                         cx.listener(|this, _, window, _| {
                             this.trigger(TrayMenuCommand::Platform(TrayAction::ShowOrHide), window);
                         }),
@@ -223,15 +278,15 @@ impl Render for TrayMenuView {
                             icon_color: if is_paused {
                                 palette.accent_amber
                             } else {
-                                palette.text_secondary
+                                glass.text_secondary
                             },
                             label_color: if is_paused {
                                 palette.accent_amber
                             } else {
-                                palette.text_primary
+                                glass.text_strong
                             },
                         },
-                        &palette,
+                        &glass,
                         cx.listener(|this, _, window, _| {
                             this.trigger(
                                 TrayMenuCommand::Platform(TrayAction::TogglePause),
@@ -248,15 +303,15 @@ impl Render for TrayMenuView {
                             icon_color: if ignore_next_armed {
                                 palette.accent_amber
                             } else {
-                                palette.text_secondary
+                                glass.text_secondary
                             },
                             label_color: if ignore_next_armed {
                                 palette.accent_amber
                             } else {
-                                palette.text_primary
+                                glass.text_strong
                             },
                         },
-                        &palette,
+                        &glass,
                         cx.listener(|this, _, window, _| {
                             this.trigger(TrayMenuCommand::IgnoreNextCopy, window);
                         }),
@@ -267,10 +322,10 @@ impl Render for TrayMenuView {
                             icon: AppIcon::Settings,
                             label: &t!("tray.settings"),
                             shortcut: None,
-                            icon_color: palette.text_secondary,
-                            label_color: palette.text_primary,
+                            icon_color: glass.text_secondary,
+                            label_color: glass.text_strong,
                         },
-                        &palette,
+                        &glass,
                         cx.listener(|this, _, window, _| {
                             this.trigger(
                                 TrayMenuCommand::Platform(TrayAction::OpenSettings),
@@ -278,18 +333,17 @@ impl Render for TrayMenuView {
                             );
                         }),
                     ))
-                    // Subtle tonal breathing space instead of a 1px divider line
-                    .child(div().h(px(4.0)).w_full())
+                    .child(div().mx(px(8.0)).my(px(2.0)).h(px(1.0)).bg(glass.divider))
                     .child(tray_menu_row(
                         TrayRowSpec {
                             id: "tray-item-quit",
                             icon: AppIcon::Close,
                             label: &t!("tray.quit"),
                             shortcut: None,
-                            icon_color: palette.accent_red,
-                            label_color: palette.accent_red,
+                            icon_color: glass.danger_text,
+                            label_color: glass.danger_text,
                         },
-                        &palette,
+                        &glass,
                         cx.listener(|this, _, window, _| {
                             this.trigger(TrayMenuCommand::Platform(TrayAction::Quit), window);
                         }),
@@ -303,25 +357,30 @@ struct TrayRowSpec<'a> {
     icon: AppIcon,
     label: &'a str,
     shortcut: Option<&'a str>,
-    icon_color: gpui_kit::Hsla,
-    label_color: gpui_kit::Hsla,
+    icon_color: Hsla,
+    label_color: Hsla,
 }
 
 fn tray_menu_row(
     spec: TrayRowSpec<'_>,
-    palette: &ThemePalette,
+    glass: &GlassTokens,
     on_click: impl Fn(&gpui_kit::MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let row_id = spec.id;
+    let hover_bg = if spec.id == "tray-menu-quit" {
+        glass.danger_hover_bg
+    } else {
+        glass.menu_hover_bg
+    };
     div()
         .id(spec.id)
         .debug_selector(move || row_id.to_owned())
         .cursor_pointer()
         .w_full()
-        .h(px(30.0))
-        .px(px(8.0))
-        .rounded(px(8.0))
-        .hover(|s| s.bg(palette.bg_hover))
+        .h(px(29.0))
+        .px(px(9.0))
+        .rounded(px(999.0))
+        .hover(move |s| s.bg(hover_bg))
         .on_mouse_down(MouseButton::Left, on_click)
         .flex()
         .items_center()
@@ -348,10 +407,16 @@ fn tray_menu_row(
             el.child(
                 div()
                     .flex_shrink_0()
+                    .px(px(6.0))
+                    .py(px(1.5))
+                    .rounded(px(999.0))
+                    .bg(glass.keycap_bg)
+                    .border(px(0.75))
+                    .border_color(glass.keycap_border)
                     .font_family(mono_font_family())
-                    .text_size(px(9.5))
-                    .line_height(px(12.0))
-                    .text_color(palette.text_muted)
+                    .text_size(px(9.0))
+                    .line_height(px(11.0))
+                    .text_color(glass.text_muted)
                     .child(sc.to_owned()),
             )
         })

@@ -14,7 +14,9 @@ use std::process::Command;
 use std::sync::OnceLock;
 
 use clipboardx_model::PlatformCapabilities;
-use clipboardx_platform::{WindowResizeEdge, begin_native_window_resize, capabilities};
+use clipboardx_platform::{
+    WindowResizeEdge, begin_native_window_resize, capabilities, set_own_window_resize_bounds,
+};
 use gpui_kit::{ResizeEdge, Window};
 
 /// Process-lifetime immutable subset of desktop capabilities cached on first access.
@@ -97,9 +99,12 @@ pub const fn should_remember_window_on_launch_for(caps: &PlatformCapabilities) -
 pub fn start_borderless_window_resize(
     native_edge: WindowResizeEdge,
     gpui_edge: ResizeEdge,
+    vis_bounds_phys: (i32, i32, i32, i32),
     window: &mut Window,
 ) {
     if static_capabilities().native_window_resize {
+        let (min_w, min_h, max_w, max_h) = vis_bounds_phys;
+        set_own_window_resize_bounds(min_w, min_h, max_w, max_h);
         begin_native_window_resize(native_edge);
     } else {
         window.start_window_resize(gpui_edge);

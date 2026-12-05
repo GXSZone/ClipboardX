@@ -5,7 +5,8 @@ use std::collections::VecDeque;
 use std::time::{Duration, Instant};
 
 use crate::shell::capsule::{
-    CAPSULE_IDLE_HEIGHT, CAPSULE_IDLE_WIDTH, CAPSULE_TOP_HEIGHT, CAPSULE_TOP_WIDTH,
+    CAPSULE_EXPANDED_HEIGHT, CAPSULE_EXPANDED_WIDTH, CAPSULE_IDLE_HEIGHT, CAPSULE_IDLE_WIDTH,
+    CAPSULE_TOP_EXPANDED_HEIGHT, CAPSULE_TOP_EXPANDED_WIDTH, CAPSULE_TOP_HEIGHT, CAPSULE_TOP_WIDTH,
 };
 
 /// Snaps a logical coordinate or dimension onto the exact physical display pixel grid for `scale`
@@ -166,12 +167,21 @@ pub enum DockEdge {
 }
 
 impl DockEdge {
-    /// Returns the logical `(width, height)` of the capsule for this edge:
-    /// vertical pill (`38x58`) along left/right edges, horizontal pill (`58x38`) along the top edge.
+    /// Returns the resting idle logical `(width, height)` of the docked edge capsule:
+    /// vertical edge strip (`16x56`) along left/right edges, horizontal strip (`56x16`) along top.
     pub const fn capsule_logical_size(self) -> (f32, f32) {
         match self {
             Self::Left | Self::Right => (CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_HEIGHT),
             Self::Top => (CAPSULE_TOP_WIDTH, CAPSULE_TOP_HEIGHT),
+        }
+    }
+
+    /// Returns the expanded (hover / captured) logical `(width, height)` of the docked capsule:
+    /// vertical (`44x66`) along left/right edges, horizontal (`66x44`) along the top edge.
+    pub const fn expanded_capsule_logical_size(self) -> (f32, f32) {
+        match self {
+            Self::Left | Self::Right => (CAPSULE_EXPANDED_WIDTH, CAPSULE_EXPANDED_HEIGHT),
+            Self::Top => (CAPSULE_TOP_EXPANDED_WIDTH, CAPSULE_TOP_EXPANDED_HEIGHT),
         }
     }
 
@@ -203,11 +213,30 @@ impl Default for CapsulePlacement {
 }
 
 impl CapsulePlacement {
-    /// Logical `(width, height)` of the idle mini-capsule for this placement.
+    /// Logical `(width, height)` of the resting mini-capsule for this placement:
+    /// `16x56` (left/right docked), `56x16` (top docked), or `44x66` (free-floating full pill).
     pub const fn capsule_logical_size(self) -> (f32, f32) {
         match self {
             Self::Docked { edge, .. } => edge.capsule_logical_size(),
-            Self::Free { .. } => (CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_HEIGHT),
+            Self::Free { .. } => (CAPSULE_EXPANDED_WIDTH, CAPSULE_EXPANDED_HEIGHT),
+        }
+    }
+
+    /// Logical `(width, height)` when hovered, capturing a new clip, or floating freely:
+    /// `44x66` (left/right/free) or `66x44` (top docked).
+    pub const fn expanded_logical_size(self) -> (f32, f32) {
+        match self {
+            Self::Docked { edge, .. } => edge.expanded_capsule_logical_size(),
+            Self::Free { .. } => (CAPSULE_EXPANDED_WIDTH, CAPSULE_EXPANDED_HEIGHT),
+        }
+    }
+
+    /// Logical `(width, height)` for the requested expanded/idle state.
+    pub const fn logical_size_for_state(self, expanded: bool) -> (f32, f32) {
+        if expanded {
+            self.expanded_logical_size()
+        } else {
+            self.capsule_logical_size()
         }
     }
 
@@ -218,10 +247,73 @@ impl CapsulePlacement {
         ((lw * s).round() as i32, (lh * s).round() as i32)
     }
 
+    /// Physical `(width, height)` for the requested expanded/idle state.
+    pub fn physical_size_for_state(self, expanded: bool, scale: f32) -> (i32, i32) {
+        let (lw, lh) = self.logical_size_for_state(expanded);
+        let s = scale.max(0.5);
+        ((lw * s).round() as i32, (lh * s).round() as i32)
+    }
+
     pub const fn is_horizontal(self) -> bool {
         match self {
             Self::Docked { edge, .. } => edge.is_horizontal(),
             Self::Free { .. } => false,
+        }
+    }
+}
+
+/// Computes exact edge-anchored physical `(vis_x, vis_y, phys_w, phys_h)` when transitioning
+/// a docked capsule between its `Idle` edge strip (`16x56` / `56x16`) and its `Hover`/`Captured`
+/// expanded glass pill (`44x66` / `66x44`) while preserving the docked edge and center axis.
+pub fn compute_capsule_bounds_for_state(
+    cur_rect: ScreenRect,
+    work: ScreenRect,
+    placement: CapsulePlacement,
+    expanded: bool,
+    edge_margin: i32,
+    scale: f32,
+) -> (i32, i32, i32, i32) {
+    let margin = edge_margin.max(0);
+    let (phys_w, phys_h) = placement.physical_size_for_state(expanded, scale);
+    match placement {
+        CapsulePlacement::Docked {
+            edge: DockEdge::Right,
+            anchor_center,
+        } => {
+            let min_x = work.left + margin;
+            let vis_x = (work.right - phys_w - margin).max(min_x);
+            let min_y = work.top + margin;
+            let max_y = (work.bottom - phys_h - margin).max(min_y);
+            let cy = anchor_center.unwrap_or(cur_rect.center_y());
+            let vis_y = (cy - phys_h / 2).clamp(min_y, max_y);
+            (vis_x, vis_y, phys_w, phys_h)
+        }
+        CapsulePlacement::Docked {
+            edge: DockEdge::Left,
+            anchor_center,
+        } => {
+            let vis_x = work.left + margin;
+            let min_y = work.top + margin;
+            let max_y = (work.bottom - phys_h - margin).max(min_y);
+            let cy = anchor_center.unwrap_or(cur_rect.center_y());
+            let vis_y = (cy - phys_h / 2).clamp(min_y, max_y);
+            (vis_x, vis_y, phys_w, phys_h)
+        }
+        CapsulePlacement::Docked {
+            edge: DockEdge::Top,
+            anchor_center,
+        } => {
+            let min_x = work.left + margin;
+            let max_x = (work.right - phys_w - margin).max(min_x);
+            let cx = anchor_center.unwrap_or(cur_rect.center_x());
+            let vis_x = (cx - phys_w / 2).clamp(min_x, max_x);
+            let vis_y = work.top + margin;
+            (vis_x, vis_y, phys_w, phys_h)
+        }
+        CapsulePlacement::Free { vis_x, vis_y } => {
+            let safe_x = vis_x.clamp(work.left, (work.right - phys_w).max(work.left));
+            let safe_y = vis_y.clamp(work.top, (work.bottom - phys_h).max(work.top));
+            (safe_x, safe_y, phys_w, phys_h)
         }
     }
 }
@@ -268,6 +360,8 @@ pub fn compute_capsule_snap_after_drag_with_velocity(
         anchor_center: None,
     }
     .capsule_physical_size(scale);
+    let (free_w, free_h) =
+        CapsulePlacement::Free { vis_x: 0, vis_y: 0 }.capsule_physical_size(scale);
 
     // Measure distances from the projected rect's edges to the monitor's 3 dock edges.
     let dist_left = (projected.left - (work.left + margin)).max(0);
@@ -348,16 +442,16 @@ pub fn compute_capsule_snap_after_drag_with_velocity(
             }
         }
         None => {
-            // Free placement uses actual release rect so deliberate mid-screen placement stays put.
+            // Free placement uses actual release rect and preserves full `44x66` floating pill.
             let cx = cur_rect.center_x();
             let cy = cur_rect.center_y();
-            let safe_x = (cx - vert_w / 2).clamp(work.left, (work.right - vert_w).max(work.left));
-            let safe_y = (cy - vert_h / 2).clamp(work.top, (work.bottom - vert_h).max(work.top));
+            let safe_x = (cx - free_w / 2).clamp(work.left, (work.right - free_w).max(work.left));
+            let safe_y = (cy - free_h / 2).clamp(work.top, (work.bottom - free_h).max(work.top));
             CapsuleSnapOutcome {
                 vis_x: safe_x,
                 vis_y: safe_y,
-                phys_w: vert_w,
-                phys_h: vert_h,
+                phys_w: free_w,
+                phys_h: free_h,
                 placement: CapsulePlacement::Free {
                     vis_x: safe_x,
                     vis_y: safe_y,
@@ -642,12 +736,12 @@ mod tests {
 
     #[test]
     fn capsule_snap_supports_top_left_right_and_free_orientation_switching() {
-        // 1. Drag near top edge -> snaps horizontally (58x38) to Top edge centered on drop x.
+        // 1. Drag near top edge -> snaps horizontally (56x16 idle strip) to Top edge centered on drop x.
         let near_top = ScreenRect {
             left: 920,
             top: 22,
-            right: 958,
-            bottom: 80,
+            right: 964,
+            bottom: 88,
         };
         let top_res = compute_capsule_snap_after_drag_with_velocity(
             near_top,
@@ -657,7 +751,7 @@ mod tests {
             1.0,
             (0.0, 0.0),
         );
-        assert_eq!((top_res.phys_w, top_res.phys_h), (58, 38));
+        assert_eq!((top_res.phys_w, top_res.phys_h), (56, 16));
         assert_eq!(top_res.vis_y, 10);
         assert!(matches!(
             top_res.placement,
@@ -667,12 +761,12 @@ mod tests {
             }
         ));
 
-        // 2. Drag horizontal top capsule back into middle -> restores vertical 38x58 free pill.
+        // 2. Drag horizontal top capsule back into middle -> restores full 44x66 free floating pill.
         let middle = ScreenRect {
             left: 880,
             top: 400,
-            right: 938,
-            bottom: 438,
+            right: 936,
+            bottom: 416,
         };
         let free_res = compute_capsule_snap_after_drag_with_velocity(
             middle,
@@ -682,15 +776,15 @@ mod tests {
             1.0,
             (0.0, 0.0),
         );
-        assert_eq!((free_res.phys_w, free_res.phys_h), (38, 58));
+        assert_eq!((free_res.phys_w, free_res.phys_h), (44, 66));
         assert!(matches!(free_res.placement, CapsulePlacement::Free { .. }));
 
-        // 3. Drag near left edge -> snaps vertically (38x58) to Left edge.
+        // 3. Drag near left edge -> snaps vertically (16x56 idle strip) to Left edge.
         let near_left = ScreenRect {
             left: 24,
             top: 300,
-            right: 62,
-            bottom: 358,
+            right: 68,
+            bottom: 366,
         };
         let left_res = compute_capsule_snap_after_drag_with_velocity(
             near_left,
@@ -700,7 +794,7 @@ mod tests {
             1.0,
             (0.0, 0.0),
         );
-        assert_eq!((left_res.phys_w, left_res.phys_h), (38, 58));
+        assert_eq!((left_res.phys_w, left_res.phys_h), (16, 56));
         assert_eq!(left_res.vis_x, 10);
         assert!(matches!(
             left_res.placement,
@@ -710,12 +804,12 @@ mod tests {
             }
         ));
 
-        // 4. Drag near right edge -> snaps vertically (38x58) to Right edge.
+        // 4. Drag near right edge -> snaps vertically (16x56 idle strip) to Right edge.
         let near_right = ScreenRect {
             left: 1860,
             top: 300,
-            right: 1898,
-            bottom: 358,
+            right: 1904,
+            bottom: 366,
         };
         let right_res = compute_capsule_snap_after_drag_with_velocity(
             near_right,
@@ -725,8 +819,8 @@ mod tests {
             1.0,
             (0.0, 0.0),
         );
-        assert_eq!((right_res.phys_w, right_res.phys_h), (38, 58));
-        assert_eq!(right_res.vis_x, 1920 - 38 - 10);
+        assert_eq!((right_res.phys_w, right_res.phys_h), (16, 56));
+        assert_eq!(right_res.vis_x, 1920 - 16 - 10);
         assert!(matches!(
             right_res.placement,
             CapsulePlacement::Docked {
@@ -739,32 +833,67 @@ mod tests {
     #[test]
     fn top_docked_capsule_expands_downward_and_collapses_back_in_place() {
         let cap_rect = ScreenRect {
-            left: 931,
+            left: 932,
             top: 10,
-            right: 989,
-            bottom: 48,
+            right: 988,
+            bottom: 26,
         };
         let placement = CapsulePlacement::Docked {
             edge: DockEdge::Top,
             anchor_center: Some(960),
         };
         let (px_x, px_y, offset) =
-            compute_panel_bounds_from_capsule(cap_rect, WORK_1080P, placement, None, 680, 420, 12);
-        assert_eq!((px_x, px_y), (620, 12));
+            compute_panel_bounds_from_capsule(cap_rect, WORK_1080P, placement, None, 716, 460, 12);
+        assert_eq!((px_x, px_y), (602, 12));
         assert!(offset.is_none());
 
         let panel_rect = ScreenRect {
             left: px_x,
             top: px_y,
-            right: px_x + 680,
-            bottom: px_y + 420,
+            right: px_x + 716,
+            bottom: px_y + 460,
         };
         let plan = compute_capsule_collapse_plan(panel_rect, WORK_1080P, placement, 10, 16, 1.0);
-        assert_eq!((plan.cap_x, plan.cap_y), (931, 10));
-        assert_eq!((plan.cap_logical_w, plan.cap_logical_h), (58.0, 38.0));
+        assert_eq!((plan.cap_x, plan.cap_y), (932, 10));
+        assert_eq!((plan.cap_logical_w, plan.cap_logical_h), (56.0, 16.0));
         assert!(plan.glide_window.is_none());
-        assert_eq!(plan.to_local_x, (931 - 620) as f32);
+        assert_eq!(plan.to_local_x, (932 - 602) as f32);
         assert_eq!(plan.to_local_y, (10 - 12) as f32);
+    }
+
+    #[test]
+    fn capsule_bounds_for_state_anchors_docked_edge_and_preserves_center() {
+        let idle_right = ScreenRect {
+            left: 1904,
+            top: 492,
+            right: 1920,
+            bottom: 548,
+        };
+        let right_placement = CapsulePlacement::Docked {
+            edge: DockEdge::Right,
+            anchor_center: Some(520),
+        };
+        let (ex, ey, ew, eh) =
+            compute_capsule_bounds_for_state(idle_right, WORK_1080P, right_placement, true, 0, 1.0);
+        assert_eq!((ew, eh), (44, 66));
+        assert_eq!(ex + ew, 1920);
+        assert_eq!(ey + eh / 2, 520);
+
+        let top_placement = CapsulePlacement::Docked {
+            edge: DockEdge::Top,
+            anchor_center: Some(960),
+        };
+        let idle_top = ScreenRect {
+            left: 932,
+            top: 0,
+            right: 988,
+            bottom: 16,
+        };
+        let (tx, ty, tw, th) =
+            compute_capsule_bounds_for_state(idle_top, WORK_1080P, top_placement, true, 0, 1.0);
+        assert_eq!((tw, th), (66, 44));
+        assert_eq!(ty, 0);
+        assert_eq!(tx + tw / 2, 960);
     }
 
     #[test]
@@ -816,8 +945,8 @@ mod tests {
         let left_mid = ScreenRect {
             left: 180,
             top: 400,
-            right: 218,
-            bottom: 458,
+            right: 224,
+            bottom: 466,
         };
         let left_snap = compute_capsule_snap_after_drag_with_velocity(
             left_mid,
@@ -840,8 +969,8 @@ mod tests {
         let right_mid = ScreenRect {
             left: 1700,
             top: 400,
-            right: 1738,
-            bottom: 458,
+            right: 1744,
+            bottom: 466,
         };
         let right_snap = compute_capsule_snap_after_drag_with_velocity(
             right_mid,
@@ -858,14 +987,14 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!(right_snap.vis_x, 1920 - 38 - 10);
+        assert_eq!(right_snap.vis_x, 1920 - 16 - 10);
 
         // 3. Released 160px below top edge, flicked upward -> magnetically snaps horizontally Top.
         let top_mid = ScreenRect {
             left: 900,
             top: 160,
-            right: 938,
-            bottom: 218,
+            right: 944,
+            bottom: 226,
         };
         let top_snap = compute_capsule_snap_after_drag_with_velocity(
             top_mid,
@@ -882,7 +1011,7 @@ mod tests {
                 ..
             }
         ));
-        assert_eq!((top_snap.phys_w, top_snap.phys_h), (58, 38));
+        assert_eq!((top_snap.phys_w, top_snap.phys_h), (56, 16));
 
         // 4. Slow deliberate placement in middle -> stays Free at exact drop coordinates.
         let slow_free = compute_capsule_snap_after_drag_with_velocity(

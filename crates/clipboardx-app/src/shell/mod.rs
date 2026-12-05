@@ -48,7 +48,7 @@ use crate::icons::{
     arm_hotkey_hold, is_blind_dragging, is_hotkey_held, poll_hotkey_physical_release,
     reset_window_input_arbiter,
 };
-use crate::shell::capsule::{CAPSULE_IDLE_HEIGHT, CAPSULE_IDLE_WIDTH};
+use crate::shell::capsule::{CAPSULE_CORNER_RADIUS, CAPSULE_IDLE_WIDTH, CAPSULE_TOP_HEIGHT};
 use crate::shell::focus_arbiter::{IdleReclaimTier, capture_caret_context, next_idle_reclaim_tier};
 use crate::shell::hover_aim::HoverAimTracker;
 use crate::shell::hover_preview_popup::HoverPreviewPopupView;
@@ -62,11 +62,10 @@ use crate::shell::window_geometry::{
 use crate::state::{AppRuntime, UiEvent, release_gpu_image};
 
 const DOCK_MARGIN_LOGICAL: f32 = 12.0;
-const CAPSULE_DOCK_MARGIN_LOGICAL: f32 = 10.0;
+const CAPSULE_DOCK_MARGIN_LOGICAL: f32 = 0.0;
 const CAPSULE_SNAP_THRESHOLD_LOGICAL: f32 = 42.0;
 const CAPSULE_OVERHANG_ALLOWANCE_LOGICAL: f32 = 16.0;
-const CAPSULE_IDLE_RADIUS: f32 = CAPSULE_IDLE_WIDTH * 0.5;
-const CAPSULE_LEAVE_COLLAPSE_MS: u64 = 650;
+const CAPSULE_IDLE_RADIUS: f32 = CAPSULE_CORNER_RADIUS;
 const HOVER_OPEN_DEBOUNCE_MS: u64 = 110;
 const HOVER_SCRUB_COALESCE_MS: u64 = 20;
 const HOVER_BRIDGE_GRACE_MS: u64 = 140;
@@ -374,9 +373,10 @@ impl ShellController {
             is_resizable: true,
             is_minimizable: false,
             inactive_frame_interval: None,
+            low_power_frame_interval: None,
             window_min_size: Some(size(
-                px(CAPSULE_IDLE_WIDTH + pad),
-                px(CAPSULE_IDLE_HEIGHT + pad),
+                px(CAPSULE_IDLE_WIDTH.min(CAPSULE_TOP_HEIGHT) + pad),
+                px(CAPSULE_IDLE_WIDTH.min(CAPSULE_TOP_HEIGHT) + pad),
             )),
             window_background: WindowBackgroundAppearance::Transparent,
             ..Default::default()
@@ -721,7 +721,7 @@ impl ShellController {
             let _ = handle.update(cx, |_, window, cx| {
                 view.update(cx, |ws, cx| {
                     ws.history.update(cx, |h, cx| {
-                        h.focus_search_if_unlocked(window, cx);
+                        h.focus_panel_host_if_unlocked(window, cx);
                     });
                 });
             });

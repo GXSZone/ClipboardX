@@ -1,7 +1,7 @@
 use std::time::Instant;
 
 use clipboardx_model::{
-    ClipItemId, ClipKind, ClipboardPayload, FilterTab, GroupId, HotkeyKeyDecision,
+    ClipItemId, ClipKind, ClipboardPayload, FilterTab, GroupId, HotkeyKeyDecision, LayoutSpec,
     PinMoveDirection, PlatformBridge,
 };
 use clipboardx_platform::AutofillAction;
@@ -15,9 +15,9 @@ use rust_i18n::t;
 
 use crate::history::preview::{extract_file_paths_from_item, format_file_paths_for_copy};
 use crate::history::undo::{UNDO_MAX_BLOB_BYTES, UndoBatch};
-use crate::icons::{handle_hotkey_key_down, kit_icon};
+use crate::icons::{AppIcon, app_icon, handle_hotkey_key_down, kit_icon};
 use crate::shell::policy::primary_shortcut_modifier_label;
-use crate::theme::ThemePalette;
+use crate::theme::{GlassTokens, ThemePalette, ui_weight_bold};
 
 use super::{
     ContextMenuAction, ContextMenuEntry, ContextMenuItem, ContextMenuLayout, ContextMenuTone,
@@ -25,11 +25,11 @@ use super::{
     TextCleanTransform,
 };
 
-pub(super) const CONTEXT_MENU_WIDTH: f32 = 176.0;
+pub(super) const CONTEXT_MENU_WIDTH: f32 = 184.0;
 pub(super) const CONTEXT_MENU_MARGIN: f32 = 8.0;
-pub(super) const CONTEXT_MENU_PAD_Y: f32 = 4.0;
-pub(super) const CONTEXT_MENU_ITEM_H: f32 = 24.0;
-pub(super) const CONTEXT_MENU_CLEAN_BAR_H: f32 = 52.0;
+pub(super) const CONTEXT_MENU_PAD_Y: f32 = 6.0;
+pub(super) const CONTEXT_MENU_ITEM_H: f32 = 26.0;
+pub(super) const CONTEXT_MENU_CLEAN_BAR_H: f32 = 54.0;
 pub(super) const CONTEXT_MENU_ITEM_GAP: f32 = 2.0;
 
 /// Returns the search debounce delay in milliseconds:
@@ -112,8 +112,7 @@ impl HistoryPanel {
     ) {
         self.alias_editing_id = None;
         self.group_editing_id = None;
-        let search_focus = self.search_input.read(cx).focus_handle(cx);
-        window.focus(&search_focus, cx);
+        self.focus_panel_host(window, cx);
         cx.notify();
     }
 
@@ -133,8 +132,7 @@ impl HistoryPanel {
         }
         self.alias_editing_id = None;
         self.group_editing_id = None;
-        let search_focus = self.search_input.read(cx).focus_handle(cx);
-        window.focus(&search_focus, cx);
+        self.focus_panel_host(window, cx);
         self.refresh_items(cx);
     }
 
@@ -213,8 +211,7 @@ impl HistoryPanel {
             self.runtime.service.update_item_text(source_id, &next_text)
         };
 
-        let search_focus = self.search_input.read(cx).focus_handle(cx);
-        window.focus(&search_focus, cx);
+        self.focus_panel_host(window, cx);
         self.item_cache.clear();
         self.refresh_items(cx);
 
@@ -228,8 +225,7 @@ impl HistoryPanel {
 
     pub(super) fn close_content_editor(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.content_editing_id = None;
-        let search_focus = self.search_input.read(cx).focus_handle(cx);
-        window.focus(&search_focus, cx);
+        self.focus_panel_host(window, cx);
         cx.notify();
     }
 
@@ -521,7 +517,7 @@ impl HistoryPanel {
                 return;
             }
             HotkeyKeyDecision::ReleasedAndFocusSearch => {
-                self.focus_search_if_unlocked(window, cx);
+                self.focus_panel_host_if_unlocked(window, cx);
             }
             HotkeyKeyDecision::PassThrough => {}
         }
@@ -541,7 +537,7 @@ impl HistoryPanel {
             }
             if self.vault_ui.editor_open {
                 self.vault_ui.editor_open = false;
-                self.focus_search(window, cx);
+                self.focus_panel_host(window, cx);
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -570,7 +566,7 @@ impl HistoryPanel {
                         .update(cx, |s, cx| s.set_value("", window, cx));
                 } else {
                     self.active_tab = FilterTab::All;
-                    self.focus_search(window, cx);
+                    self.focus_panel_host(window, cx);
                     self.refresh_items_with_scroll(cx, true);
                 }
                 cx.stop_propagation();
@@ -582,6 +578,19 @@ impl HistoryPanel {
             self.save_content_edit(false, true, window, cx);
             cx.stop_propagation();
             return;
+        }
+
+        if key == "s" && secondary && !mods.alt {
+            if self.content_editing_id.is_some() {
+                self.save_content_edit(false, false, window, cx);
+                cx.stop_propagation();
+                return;
+            }
+            if self.alias_editing_id.is_some() || self.group_editing_id.is_some() {
+                self.commit_alias_edit(window, cx);
+                cx.stop_propagation();
+                return;
+            }
         }
 
         let in_subform = self.is_subform_focused(window, cx);
@@ -812,11 +821,14 @@ impl HistoryPanel {
         }
     }
 
-    /// Renders the floating group filter popover anchored under the filter strip.
+    /// Renders the floating Apple Liquid Glass group filter popover (`w=182, r=18`) anchored under
+    /// the filter strip with live per-group counts, check indicator, hairline divider, and `+ New Group`.
     pub(super) fn render_group_popover_overlay(
         &self,
         slim_visual: bool,
+        popover_progress: f32,
         palette: &ThemePalette,
+        glass: &GlassTokens,
         cx: &mut Context<'_, Self>,
     ) -> Option<AnyElement> {
         if !self.group_popover_open || slim_visual || self.active_tab == FilterTab::Accounts {
@@ -825,44 +837,58 @@ impl HistoryPanel {
 
         let dot_colors = [
             palette.accent_blue,
-            palette.accent_purple,
             palette.accent_green,
+            palette.accent_purple,
             palette.accent_amber,
-            palette.text_muted,
+            glass.text_muted,
         ];
+
+        let all_active = self.active_group.is_none();
+        let all_count_str = self.total_count.to_string();
+        let popover_top = 86.0 - (1.0 - popover_progress) * 6.0;
+        let popover_opacity = (popover_progress * 1.8).clamp(0.0, 1.0);
 
         let mut card = div()
             .id("group-popover-card")
             .occlude()
             .absolute()
-            .right(px(28.0))
-            .top(px(68.0))
-            .w(px(172.0))
-            .rounded(px(10.0))
-            .bg(palette.bg_surface)
-            .shadow(palette.window_shadows())
-            .p(px(6.0))
+            .right(px(46.0))
+            .top(px(popover_top))
+            .opacity(popover_opacity)
+            .w(px(182.0))
+            .rounded(px(LayoutSpec::POPOVER_RADIUS))
+            .bg(glass.popover_bg)
+            .border_1()
+            .border_color(glass.popover_border)
+            .shadow(glass.popover_glass_shadow())
+            .p(px(7.0))
             .flex()
             .flex_col()
             .gap(px(2.0))
-            .child({
-                let active = self.active_group.is_none();
+            .child(
                 div()
                     .id("group-pop-all")
                     .cursor_pointer()
                     .w_full()
-                    .rounded(px(7.0))
-                    .bg(if active {
-                        palette.accent_blue_soft
+                    .h(px(27.0))
+                    .rounded_full()
+                    .bg(if all_active {
+                        glass.accent_soft_bg
                     } else {
                         gpui_kit::transparent_black()
                     })
-                    .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
-                    .px(px(8.0))
-                    .py(px(5.0))
+                    .hover(|s| {
+                        if all_active {
+                            s
+                        } else {
+                            s.bg(glass.menu_hover_bg)
+                        }
+                    })
+                    .px(px(10.0))
                     .flex()
                     .items_center()
                     .justify_between()
+                    .gap(px(6.0))
                     .on_click(cx.listener(|this, _, _, cx| {
                         this.active_group = None;
                         this.group_popover_open = false;
@@ -870,25 +896,52 @@ impl HistoryPanel {
                     }))
                     .child(
                         div()
-                            .text_size(px(11.0))
-                            .line_height(px(14.0))
-                            .font_weight(if active {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .when(all_active, |el| {
+                                el.child(app_icon(AppIcon::Check, 11.0, glass.accent_text))
                             })
-                            .text_color(if active {
-                                palette.accent_blue
-                            } else {
-                                palette.text_primary
-                            })
-                            .child(t!("groups.all").to_string()),
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.5))
+                                    .line_height(px(15.0))
+                                    .font_weight(if all_active {
+                                        ui_weight_bold()
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if all_active {
+                                        glass.accent_text
+                                    } else {
+                                        glass.text_body
+                                    })
+                                    .truncate()
+                                    .child(t!("groups.all_groups").to_string()),
+                            ),
                     )
-            });
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.5))
+                            .line_height(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(if all_active {
+                                glass.accent_text
+                            } else {
+                                glass.text_subtle
+                            })
+                            .child(all_count_str),
+                    ),
+            );
 
         let mut scroll_list = div()
             .id("group-popover-scroll")
-            .max_h(px(208.0))
+            .max_h(px(210.0))
             .overflow_y_scroll()
             .flex()
             .flex_col()
@@ -898,48 +951,85 @@ impl HistoryPanel {
             let gid = g.id;
             let active = self.active_group == Some(gid);
             let dot_color = dot_colors[idx % dot_colors.len()];
+            let count_str = self
+                .group_counts
+                .get(&gid)
+                .copied()
+                .unwrap_or(0)
+                .to_string();
             scroll_list = scroll_list.child(
                 div()
                     .id(SharedString::from(format!("group-pop-{}", gid.0)))
                     .cursor_pointer()
                     .w_full()
+                    .h(px(27.0))
                     .flex_shrink_0()
-                    .rounded(px(7.0))
+                    .rounded_full()
                     .bg(if active {
-                        palette.accent_blue_soft
+                        glass.accent_soft_bg
                     } else {
                         gpui_kit::transparent_black()
                     })
-                    .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
-                    .px(px(8.0))
-                    .py(px(5.0))
+                    .hover(|s| if active { s } else { s.bg(glass.menu_hover_bg) })
+                    .px(px(10.0))
                     .flex()
                     .items_center()
-                    .gap(px(7.0))
+                    .justify_between()
+                    .gap(px(6.0))
                     .on_click(cx.listener(move |this, _, _, cx| {
                         this.active_group = Some(gid);
                         this.group_popover_open = false;
                         this.refresh_items(cx);
                     }))
-                    .child(div().size(px(6.0)).rounded(px(999.0)).bg(dot_color))
                     .child(
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(11.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(if active {
+                                app_icon(AppIcon::Check, 11.0, glass.accent_text)
+                            } else {
+                                div()
+                                    .size(px(6.0))
+                                    .flex_shrink_0()
+                                    .rounded_full()
+                                    .bg(dot_color)
+                                    .into_any_element()
+                            })
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(11.5))
+                                    .line_height(px(15.0))
+                                    .font_weight(if active {
+                                        ui_weight_bold()
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(if active {
+                                        glass.accent_text
+                                    } else {
+                                        glass.text_body
+                                    })
+                                    .truncate()
+                                    .child(g.name.clone()),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .text_size(px(10.5))
                             .line_height(px(14.0))
-                            .font_weight(if active {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
+                            .font_weight(FontWeight::SEMIBOLD)
                             .text_color(if active {
-                                palette.accent_blue
+                                glass.accent_text
                             } else {
-                                palette.text_primary
+                                glass.text_subtle
                             })
-                            .truncate()
-                            .child(g.name.clone()),
+                            .child(count_str),
                     ),
             );
         }
@@ -947,34 +1037,37 @@ impl HistoryPanel {
         if self.groups.is_empty() {
             scroll_list = scroll_list.child(
                 div()
-                    .px(px(8.0))
-                    .py(px(4.0))
-                    .text_size(px(10.0))
-                    .text_color(palette.text_muted)
+                    .px(px(10.0))
+                    .py(px(5.0))
+                    .text_size(px(10.5))
+                    .text_color(glass.text_muted)
                     .child(t!("groups.empty").to_string()),
             );
         }
 
         card = card.child(scroll_list);
-
+        card = card.child(
+            div()
+                .w_full()
+                .px(px(6.0))
+                .py(px(2.0))
+                .child(div().w_full().h(px(1.0)).bg(glass.divider)),
+        );
         card = card.child(
             div()
                 .id("group-pop-new")
                 .cursor_pointer()
-                .mt(px(3.0))
                 .w_full()
-                .rounded(px(7.0))
-                .bg(palette.bg_elevated)
-                .hover(|s| s.bg(palette.bg_hover))
-                .px(px(8.0))
-                .py(px(5.0))
+                .h(px(28.0))
+                .rounded_full()
+                .hover(|s| s.bg(glass.accent_soft_bg))
                 .flex()
                 .items_center()
                 .justify_center()
-                .text_size(px(10.0))
-                .line_height(px(14.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette.accent_blue)
+                .text_size(px(11.5))
+                .line_height(px(15.0))
+                .font_weight(ui_weight_bold())
+                .text_color(glass.accent_primary)
                 .on_click(cx.listener(|this, _, window, cx| {
                     this.group_popover_open = false;
                     this.open_note_and_group_editor(false, window, cx);
@@ -1078,12 +1171,14 @@ impl HistoryPanel {
         }
     }
 
-    /// Renders a borderless elevated context menu on right-click whose rendered entries, exact height,
-    /// and bottom-edge upward flip coordinates all derive from a single `Vec<ContextMenuEntry>` list.
+    /// Renders a Liquid Glass elevated context menu (`r=16`) on right-click whose rendered entries,
+    /// exact height, and bottom-edge upward flip coordinates all derive from a single `Vec<ContextMenuEntry>` list.
     pub(super) fn render_context_menu_overlay(
         &self,
         slim_visual: bool,
         palette: &ThemePalette,
+        glass: &GlassTokens,
+        window: &Window,
         cx: &mut Context<'_, Self>,
     ) -> Option<AnyElement> {
         let menu_state = self.context_menu.as_ref()?;
@@ -1094,17 +1189,24 @@ impl HistoryPanel {
         }
 
         let cfg = self.runtime.snapshot_config();
-        let win_w = if slim_visual {
-            cfg.scaled_slim_width()
-        } else {
-            cfg.scaled_dual_width()
-        };
-        let win_h = cfg.effective_window_height();
-
         let shadow_margin = crate::shell::window_shadow_margin();
-        let raw_x: f32 = f32::from(menu_state.position.x) - shadow_margin;
-        let raw_y: f32 = f32::from(menu_state.position.y) - shadow_margin;
+        let shell_border = 1.5_f32;
+        let viewport = window.viewport_size();
+        let live_w = f32::from(viewport.width) - shadow_margin * 2.0 - shell_border * 2.0;
+        let live_h = f32::from(viewport.height) - shadow_margin * 2.0 - shell_border * 2.0;
+        let fallback_w = if slim_visual {
+            cfg.effective_slim_width()
+        } else {
+            cfg.effective_dual_width()
+        } - shell_border * 2.0;
+        let fallback_h = cfg.effective_window_height() - shell_border * 2.0;
+        let win_w = if live_w >= 160.0 { live_w } else { fallback_w };
+        let win_h = if live_h >= 160.0 { live_h } else { fallback_h };
+
+        let raw_x: f32 = f32::from(menu_state.position.x) - shadow_margin - shell_border;
+        let raw_y: f32 = f32::from(menu_state.position.y) - shadow_margin - shell_border;
         let layout = compute_context_menu_layout(&entries, raw_x, raw_y, win_w, win_h);
+        let max_card_h = (win_h - CONTEXT_MENU_MARGIN * 2.0).max(120.0);
 
         let mut card = div()
             .id("context-menu-card")
@@ -1113,14 +1215,21 @@ impl HistoryPanel {
             .left(px(layout.left))
             .top(px(layout.top))
             .w(px(layout.width))
-            .rounded(px(9.0))
-            .bg(palette.bg_surface)
-            .shadow(palette.window_shadows())
+            .max_h(px(max_card_h))
+            .overflow_y_scroll()
+            .rounded(px(16.0))
+            .bg(glass.popover_bg)
+            .border_1()
+            .border_color(glass.popover_border)
+            .shadow(glass.popover_glass_shadow())
             .p(px(CONTEXT_MENU_PAD_Y))
             .flex()
             .flex_col()
             .gap(px(CONTEXT_MENU_ITEM_GAP))
             .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                cx.stop_propagation();
+            })
+            .on_mouse_down(MouseButton::Right, |_, _, cx| {
                 cx.stop_propagation();
             });
 
@@ -1128,20 +1237,22 @@ impl HistoryPanel {
             match entry {
                 ContextMenuEntry::Action(item) => {
                     let fg = item.tone.resolve(palette);
+                    let is_danger = matches!(item.tone, ContextMenuTone::Danger);
                     let action = item.action;
                     card = card.child(ctx_menu_item(
                         item.id,
                         item.icon,
                         &item.label,
                         fg,
-                        palette,
+                        is_danger,
+                        glass,
                         cx.listener(move |this, _, win, cx| {
                             this.execute_context_menu_action(action.clone(), win, cx);
                         }),
                     ));
                 }
                 ContextMenuEntry::CleanPasteBar { id } => {
-                    card = card.child(render_clean_paste_strip(id, palette, cx));
+                    card = card.child(render_clean_paste_strip(id, glass, cx));
                 }
             }
         }
@@ -1161,8 +1272,30 @@ impl HistoryPanel {
                 )
                 .on_mouse_down(
                     MouseButton::Right,
-                    cx.listener(|this, _, _, cx| {
-                        this.context_menu = None;
+                    cx.listener(|this, ev: &gpui_kit::MouseDownEvent, _, cx| {
+                        let cfg = this.runtime.snapshot_config();
+                        let row_stride = this.effective_row_stride(&cfg);
+                        let scroll_top = this.list_state.logical_scroll_top();
+                        let hit_row = this.list_viewport_bounds.get().and_then(|bounds| {
+                            hit_test_list_row_index(
+                                ev.position,
+                                bounds,
+                                scroll_top,
+                                row_stride,
+                                this.rows.len(),
+                            )
+                        });
+                        if let Some(idx) = hit_row {
+                            (this.on_request)(PanelRequest::HoverPreview(None));
+                            this.select_index(idx, cx);
+                            this.pointer_hovered_index = None;
+                            this.context_menu = Some(super::ContextMenuState {
+                                row_index: idx,
+                                position: ev.position,
+                            });
+                        } else {
+                            this.context_menu = None;
+                        }
                         cx.notify();
                     }),
                 )
@@ -1174,7 +1307,7 @@ impl HistoryPanel {
 
 fn render_clean_paste_strip(
     id: ClipItemId,
-    palette: &ThemePalette,
+    glass: &GlassTokens,
     cx: &mut Context<'_, HistoryPanel>,
 ) -> AnyElement {
     let make_btn = |btn_id: &'static str, label: String, mode: TextCleanTransform| {
@@ -1182,20 +1315,19 @@ fn render_clean_paste_strip(
             .id(btn_id)
             .cursor_pointer()
             .flex_1()
-            .h(px(21.0))
-            .rounded(px(5.0))
-            .bg(palette.bg_elevated)
-            .hover(|s| {
-                s.bg(palette.accent_blue_soft)
-                    .text_color(palette.accent_blue)
-            })
+            .h(px(21.5))
+            .rounded_full()
+            .bg(glass.card_bg)
+            .border_1()
+            .border_color(glass.hairline_border)
+            .hover(|s| s.bg(glass.accent_soft_bg).text_color(glass.accent_text))
             .flex()
             .items_center()
             .justify_center()
             .text_size(px(9.5))
             .line_height(px(12.0))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(palette.text_secondary)
+            .text_color(glass.text_secondary)
             .on_click(cx.listener(move |this, _, win, cx| {
                 this.execute_context_menu_action(
                     ContextMenuAction::ClipCleanPaste { id, mode },
@@ -1209,10 +1341,12 @@ fn render_clean_paste_strip(
     div()
         .w_full()
         .h(px(CONTEXT_MENU_CLEAN_BAR_H))
-        .rounded(px(6.0))
-        .bg(palette.bg_code)
+        .rounded(px(11.0))
+        .bg(glass.recessed_dock_bg)
+        .border_1()
+        .border_color(glass.hairline_border)
         .px(px(5.0))
-        .py(px(3.5))
+        .py(px(4.0))
         .flex()
         .flex_col()
         .justify_between()
@@ -1468,6 +1602,26 @@ pub(super) fn compute_context_menu_height(entries: &[ContextMenuEntry]) -> f32 {
         + entries.len().saturating_sub(1) as f32 * CONTEXT_MENU_ITEM_GAP
 }
 
+pub(super) fn hit_test_list_row_index(
+    pos: gpui_kit::Point<gpui_kit::Pixels>,
+    bounds: gpui_kit::Bounds<gpui_kit::Pixels>,
+    scroll_top: gpui_kit::ListOffset,
+    row_stride: f32,
+    row_count: usize,
+) -> Option<usize> {
+    if row_count == 0 || row_stride <= 0.0 || !bounds.contains(&pos) {
+        return None;
+    }
+    let rel_y = f32::from(pos.y) - f32::from(bounds.origin.y);
+    let scrolled_y = rel_y + f32::from(scroll_top.offset_in_item);
+    if scrolled_y < 0.0 {
+        return None;
+    }
+    let offset = (scrolled_y / row_stride).floor() as usize;
+    let idx = scroll_top.item_ix.saturating_add(offset);
+    (idx < row_count).then_some(idx)
+}
+
 pub(super) fn compute_context_menu_layout(
     entries: &[ContextMenuEntry],
     raw_x: f32,
@@ -1475,14 +1629,15 @@ pub(super) fn compute_context_menu_layout(
     win_w: f32,
     win_h: f32,
 ) -> ContextMenuLayout {
-    let width = CONTEXT_MENU_WIDTH;
+    let width = CONTEXT_MENU_WIDTH.min((win_w - CONTEXT_MENU_MARGIN * 2.0).max(140.0));
     let height = compute_context_menu_height(entries);
+    let visible_h = height.min((win_h - CONTEXT_MENU_MARGIN * 2.0).max(120.0));
     let max_left = (win_w - width - CONTEXT_MENU_MARGIN).max(CONTEXT_MENU_MARGIN);
-    let max_top = (win_h - height - CONTEXT_MENU_MARGIN).max(CONTEXT_MENU_MARGIN);
+    let max_top = (win_h - visible_h - CONTEXT_MENU_MARGIN).max(CONTEXT_MENU_MARGIN);
     let left = raw_x.clamp(CONTEXT_MENU_MARGIN, max_left);
-    let flipped_upward = raw_y + height + CONTEXT_MENU_MARGIN > win_h;
+    let flipped_upward = raw_y + visible_h + CONTEXT_MENU_MARGIN > win_h;
     let preferred_top = if flipped_upward {
-        raw_y - height
+        raw_y - visible_h
     } else {
         raw_y
     };
@@ -1501,26 +1656,38 @@ fn ctx_menu_item(
     icon: IconName,
     label: &str,
     fg: gpui_kit::Hsla,
-    palette: &ThemePalette,
+    is_danger: bool,
+    glass: &GlassTokens,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let hover_bg = if is_danger {
+        glass.danger_hover_bg
+    } else {
+        glass.menu_hover_bg
+    };
+    let active_bg = if is_danger {
+        crate::theme::glass::with_alpha(glass.danger_text, 0.18)
+    } else {
+        glass.accent_soft_bg
+    };
     div()
         .id(id)
         .cursor_pointer()
         .w_full()
         .h(px(CONTEXT_MENU_ITEM_H))
-        .px(px(8.0))
-        .rounded(px(6.0))
-        .hover(|s| s.bg(palette.bg_hover))
+        .px(px(10.0))
+        .rounded_full()
+        .hover(move |s| s.bg(hover_bg))
+        .active(move |s| s.bg(active_bg))
         .flex()
         .items_center()
-        .gap(px(7.0))
+        .gap(px(7.5))
         .text_size(px(11.0))
         .line_height(px(14.0))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
         .on_click(on_click)
-        .child(kit_icon(icon, 11.0, fg))
+        .child(kit_icon(icon, 11.5, fg))
         .child(label.to_owned())
         .into_any_element()
 }
@@ -1569,6 +1736,62 @@ mod tests {
     }
 
     #[test]
+    fn hit_test_list_row_index_switches_context_menu_target_across_scrolled_rows() {
+        let bounds = gpui_kit::Bounds {
+            origin: gpui_kit::point(px(20.0), px(100.0)),
+            size: gpui_kit::size(px(300.0), px(300.0)),
+        };
+        let scroll = gpui_kit::ListOffset {
+            item_ix: 4,
+            offset_in_item: px(15.0),
+        };
+        // Row 4 occupies y in [100 - 15, 100 + 35) => pos.y = 120 hits row 4.
+        assert_eq!(
+            hit_test_list_row_index(
+                gpui_kit::point(px(80.0), px(120.0)),
+                bounds,
+                scroll,
+                50.0,
+                20
+            ),
+            Some(4)
+        );
+        // Row 5 occupies y in [135, 185) => pos.y = 150 hits row 5.
+        assert_eq!(
+            hit_test_list_row_index(
+                gpui_kit::point(px(80.0), px(150.0)),
+                bounds,
+                scroll,
+                50.0,
+                20
+            ),
+            Some(5)
+        );
+        // Outside horizontal bounds => None (dismisses menu).
+        assert_eq!(
+            hit_test_list_row_index(
+                gpui_kit::point(px(350.0), px(150.0)),
+                bounds,
+                scroll,
+                50.0,
+                20
+            ),
+            None
+        );
+        // Beyond existing rows => None.
+        assert_eq!(
+            hit_test_list_row_index(
+                gpui_kit::point(px(80.0), px(380.0)),
+                bounds,
+                scroll,
+                50.0,
+                6
+            ),
+            None
+        );
+    }
+
+    #[test]
     fn text_clean_transforms_handle_whitespace_lines_and_casing() {
         let sample = "  Hello\t  World \r\n\n  Rust 2024  ";
         assert_eq!(
@@ -1610,7 +1833,7 @@ mod tests {
         let img_entries =
             build_context_menu_entries(&RowEntry::Clip(sample_clip_summary(ClipKind::Image, "")));
         assert_eq!(img_entries.len(), 9);
-        assert_eq!(compute_context_menu_height(&img_entries), 240.0);
+        assert_eq!(compute_context_menu_height(&img_entries), 262.0);
 
         let file_entries =
             build_context_menu_entries(&RowEntry::Clip(sample_clip_summary(ClipKind::Files, "")));
@@ -1634,12 +1857,12 @@ mod tests {
                 .iter()
                 .any(|e| matches!(e, ContextMenuEntry::Action(it) if it.id == "ctx-edit-content"))
         );
-        // 11 standard items (24px each) + 1 clean bar (52px) + 11 gaps (2px) + 8px padding = 346px
-        assert_eq!(compute_context_menu_height(&text_entries), 346.0);
+        // 11 standard items (26px each) + 1 clean bar (54px) + 11 gaps (2px) + 12px padding = 374px
+        assert_eq!(compute_context_menu_height(&text_entries), 374.0);
 
         let vault_entries = build_context_menu_entries(&RowEntry::Vault(sample_vault_entry()));
         assert_eq!(vault_entries.len(), 5);
-        assert_eq!(compute_context_menu_height(&vault_entries), 136.0);
+        assert_eq!(compute_context_menu_height(&vault_entries), 150.0);
     }
 
     #[test]
@@ -1656,7 +1879,7 @@ mod tests {
             LayoutSpec::WINDOW_HEIGHT,
         );
         assert!(layout.flipped_upward);
-        assert_eq!(layout.height, 346.0);
+        assert_eq!(layout.height, 374.0);
         assert!(
             layout.left >= CONTEXT_MENU_MARGIN
                 && layout.left + layout.width
@@ -1677,5 +1900,11 @@ mod tests {
         assert!(!upper.flipped_upward);
         assert_eq!(upper.top, 40.0);
         assert_eq!(upper.left, 80.0);
+
+        // Narrower custom slim window (e.g. 280px live viewport) clamps right edge cleanly inside bounds.
+        let narrow = compute_context_menu_layout(&entries, 250.0, 200.0, 280.0, 360.0);
+        assert!(narrow.left >= CONTEXT_MENU_MARGIN);
+        assert!(narrow.left + narrow.width <= 280.0 - CONTEXT_MENU_MARGIN + 0.01);
+        assert!(narrow.top >= CONTEXT_MENU_MARGIN);
     }
 }

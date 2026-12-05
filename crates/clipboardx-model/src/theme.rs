@@ -222,16 +222,16 @@ impl ThemeTokens {
                 self.bg_elevated = win.mix(RgbHex(0x0F172A), 0.07);
                 self.bg_hover = win.mix(RgbHex(0x0F172A), 0.10);
                 self.bg_code = win.mix(RgbHex(0x0F172A), 0.055);
-                self.text_primary = RgbHex(0x0F172A);
+                self.text_primary = RgbHex(0x111827);
                 self.text_secondary = RgbHex(0x475569);
                 self.text_muted = RgbHex(0x64748B);
-                self.accent_green = RgbHex(0x16A34A);
+                self.accent_green = RgbHex(0x34C759);
                 self.accent_green_soft = win.mix(self.accent_green, 0.15);
-                self.accent_amber = RgbHex(0xD97706);
+                self.accent_amber = RgbHex(0xFF9500);
                 self.accent_amber_soft = win.mix(self.accent_amber, 0.16);
-                self.accent_purple = RgbHex(0x7C3AED);
+                self.accent_purple = RgbHex(0xAF52DE);
                 self.accent_purple_soft = win.mix(self.accent_purple, 0.14);
-                self.accent_red = RgbHex(0xDC2626);
+                self.accent_red = RgbHex(0xFF3B30);
                 self.shadow_primary_alpha = 61;
                 self.shadow_tight_alpha = 26;
             }
@@ -290,30 +290,30 @@ pub const ONE_DARK_TOKENS: ThemeTokens = ThemeTokens {
     shadow_tight_alpha: 41,    // 0.16 * 255
 };
 
-/// Color tokens for the default light theme (`Minimal Light`).
+/// Color tokens for the default light theme (`Minimal Light`, Apple Liquid Glass v2).
 pub const MINIMAL_LIGHT_TOKENS: ThemeTokens = ThemeTokens {
-    bg_window: RgbHex(0xFBFCFE),
+    bg_window: RgbHex(0xF5F8FC),
     bg_surface: RgbHex(0xFFFFFF),
-    bg_elevated: RgbHex(0xF0F4F9),
+    bg_elevated: RgbHex(0xEEF3FA),
     bg_hover: RgbHex(0xF2F6FC),
-    bg_selected: RgbHex(0xE8F1FF),
-    bg_input: RgbHex(0xF3F6FA),
+    bg_selected: RgbHex(0xE8F2FF),
+    bg_input: RgbHex(0xF3F6FB),
     bg_code: RgbHex(0xF7F9FC),
-    text_primary: RgbHex(0x0F172A),
-    text_secondary: RgbHex(0x475569),
-    text_muted: RgbHex(0x738296),
-    accent_blue: RgbHex(0x2563EB),
-    accent_blue_soft: RgbHex(0xDBEAFE),
-    accent_green: RgbHex(0x16A34A),
+    text_primary: RgbHex(0x111827),
+    text_secondary: RgbHex(0x4B5563),
+    text_muted: RgbHex(0x6B7280),
+    accent_blue: RgbHex(0x007AFF),
+    accent_blue_soft: RgbHex(0xDCEEFF),
+    accent_green: RgbHex(0x34C759),
     accent_green_soft: RgbHex(0xDCFCE7),
-    accent_amber: RgbHex(0xD97706),
-    accent_amber_soft: RgbHex(0xFEF3C7),
-    accent_purple: RgbHex(0x7C3AED),
-    accent_purple_soft: RgbHex(0xEDE9FE),
-    accent_red: RgbHex(0xDC2626),
+    accent_amber: RgbHex(0xFF9500),
+    accent_amber_soft: RgbHex(0xFFF3DB),
+    accent_purple: RgbHex(0xAF52DE),
+    accent_purple_soft: RgbHex(0xF3E8FF),
+    accent_red: RgbHex(0xFF3B30),
     accent_on_primary: RgbHex(0xFFFFFF),
-    shadow_primary_alpha: 61, // 0.24 * 255
-    shadow_tight_alpha: 26,   // 0.10 * 255
+    shadow_primary_alpha: 56, // ~0.22 * 255
+    shadow_tight_alpha: 24,   // ~0.095 * 255
 };
 
 /// Soft dark theme: `Catppuccin Mocha`.
@@ -368,34 +368,48 @@ pub const CATPPUCCIN_LATTE_TOKENS: ThemeTokens = ThemeTokens {
     shadow_tight_alpha: 34,
 };
 
-/// Shared pixel dimensions and timing constants for the desktop UI.
+/// Shared pixel dimensions and timing constants for the desktop UI (Apple Liquid Glass v2).
 pub struct LayoutSpec;
 
 impl LayoutSpec {
-    pub const WINDOW_DUAL_WIDTH: f32 = 680.0;
-    pub const WINDOW_SLIM_WIDTH: f32 = 328.0;
-    pub const WINDOW_HEIGHT: f32 = 420.0;
-    pub const WINDOW_RADIUS: f32 = 14.0;
+    pub const WINDOW_DUAL_WIDTH: f32 = 716.0;
+    pub const WINDOW_SLIM_WIDTH: f32 = 342.0;
+    pub const WINDOW_HEIGHT: f32 = 460.0;
+    pub const WINDOW_RADIUS: f32 = 24.0;
 
-    pub const TOPBAR_DUAL_HEIGHT: f32 = 38.0;
-    pub const TOPBAR_SLIM_HEIGHT: f32 = 36.0;
-    pub const FILTER_STRIP_HEIGHT: f32 = 29.0;
-    pub const FOOTER_HEIGHT: f32 = 27.0;
+    pub const TOPBAR_DUAL_HEIGHT: f32 = 34.0;
+    pub const TOPBAR_SLIM_HEIGHT: f32 = 34.0;
+    pub const SEARCH_DUAL_HEIGHT: f32 = 34.0;
+    pub const SEARCH_SLIM_HEIGHT: f32 = 34.0;
+    pub const FILTER_STRIP_HEIGHT: f32 = 30.0;
+    pub const FILTER_TRACK_DUAL_HEIGHT: f32 = 28.0;
+    pub const FILTER_TRACK_SLIM_HEIGHT: f32 = 28.0;
+    pub const FOOTER_HEIGHT: f32 = 22.0;
 
-    pub const LEFT_LIST_WIDTH: f32 = 246.0;
-    pub const RIGHT_PREVIEW_WIDTH: f32 = 410.0;
-    pub const RIGHT_SURFACE_RADIUS: f32 = 10.0;
+    pub const LEFT_LIST_WIDTH: f32 = 264.0;
+    pub const RIGHT_PREVIEW_WIDTH: f32 = 420.0;
+    pub const RIGHT_SURFACE_RADIUS: f32 = 17.0;
+    pub const ISLAND_RADIUS: f32 = 17.0;
+    pub const CARD_RADIUS: f32 = 14.0;
+    pub const SUBCARD_RADIUS: f32 = 13.0;
+    pub const POPOVER_RADIUS: f32 = 18.0;
+    pub const STICKER_RADIUS: f32 = 20.0;
+    pub const SMART_CARD_RADIUS: f32 = 22.0;
 
-    pub const LIST_ROW_HEIGHT: f32 = 40.0;
-    pub const LIST_ROW_GAP: f32 = 2.0;
+    pub const LIST_ROW_HEIGHT: f32 = 47.0;
+    pub const LIST_ROW_SLIM_HEIGHT: f32 = 47.0;
+    pub const LIST_ROW_GAP: f32 = 3.0;
+    pub const LIST_ROW_STRIDE: f32 = Self::LIST_ROW_HEIGHT + Self::LIST_ROW_GAP;
+    pub const LIST_ROW_SLIM_STRIDE: f32 = Self::LIST_ROW_SLIM_HEIGHT + Self::LIST_ROW_GAP;
     pub const IMAGE_ROW_HEIGHT: f32 = 82.0;
     pub const IMAGE_THUMB_HEIGHT: f32 = 70.0;
-    pub const LIST_ROW_RADIUS: f32 = 8.0;
-    pub const TYPE_BADGE_SIZE: f32 = 22.0;
-    pub const TYPE_BADGE_RADIUS: f32 = 6.0;
+    pub const LIST_ROW_RADIUS: f32 = 12.0;
+    pub const TYPE_BADGE_SIZE: f32 = 28.0;
+    pub const TYPE_BADGE_SLIM_SIZE: f32 = 28.0;
+    pub const TYPE_BADGE_RADIUS: f32 = 8.0;
 
-    pub const SETTINGS_NAV_WIDTH: f32 = 164.0;
-    pub const SETTINGS_CARD_RADIUS: f32 = 9.0;
+    pub const SETTINGS_NAV_WIDTH: f32 = 178.0;
+    pub const SETTINGS_CARD_RADIUS: f32 = 14.0;
 
     pub const COLLAPSE_DURATION_MS: u64 = 180;
 }
@@ -460,5 +474,27 @@ mod tests {
         assert_ne!(dark_tokens.bg_window, dark_tokens.bg_surface);
         assert_ne!(dark_tokens.bg_window, dark_tokens.bg_code);
         assert_eq!(dark_tokens.accent_on_primary, RgbHex(0x0F172A));
+    }
+
+    #[test]
+    fn minimal_light_and_layout_spec_match_apple_liquid_glass_v2() {
+        let light = ThemeId::MinimalLight.tokens();
+        assert_eq!(light.accent_blue, RgbHex(0x007AFF));
+        assert_eq!(light.accent_green, RgbHex(0x34C759));
+        assert_eq!(light.accent_red, RgbHex(0xFF3B30));
+        assert_eq!(light.accent_purple, RgbHex(0xAF52DE));
+        assert_eq!(light.accent_amber, RgbHex(0xFF9500));
+        assert_eq!(light.text_primary, RgbHex(0x111827));
+
+        assert_eq!(LayoutSpec::WINDOW_DUAL_WIDTH, 716.0);
+        assert_eq!(LayoutSpec::WINDOW_SLIM_WIDTH, 342.0);
+        assert_eq!(LayoutSpec::WINDOW_HEIGHT, 460.0);
+        assert_eq!(LayoutSpec::WINDOW_RADIUS, 24.0);
+        assert_eq!(LayoutSpec::LEFT_LIST_WIDTH, 264.0);
+        assert_eq!(LayoutSpec::SETTINGS_NAV_WIDTH, 178.0);
+        assert_eq!(LayoutSpec::LIST_ROW_HEIGHT, 47.0);
+        assert_eq!(LayoutSpec::LIST_ROW_STRIDE, 50.0);
+        assert_eq!(LayoutSpec::LIST_ROW_SLIM_HEIGHT, 47.0);
+        assert_eq!(LayoutSpec::LIST_ROW_SLIM_STRIDE, 50.0);
     }
 }

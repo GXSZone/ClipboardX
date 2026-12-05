@@ -5,7 +5,7 @@ use std::sync::Arc;
 use clipboardx_core::parsers::{
     SyntaxTokenKind, format_unix_timestamp_with_offset, parse_url_parts,
 };
-use clipboardx_model::{ClipItem, ClipKind, SmartSubtype};
+use clipboardx_model::{ClipItem, ClipKind, LayoutSpec, SmartSubtype};
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -14,8 +14,9 @@ use gpui_kit::{
 };
 use rust_i18n::t;
 
-use crate::icons::render_selectable_text_box;
-use crate::theme::{ThemePalette, mono_font_family, ui_font_family};
+use crate::icons::{AppIcon, app_icon, render_selectable_text_box};
+use crate::theme::glass::with_alpha;
+use crate::theme::{GlassTokens, ThemePalette, mono_font_family, ui_font_family, ui_weight_bold};
 
 use super::{
     PreparedPreview, PreviewCallbacks, PreviewRenderProps, SnippetCopyAction, StringAction, spx,
@@ -33,11 +34,13 @@ pub(crate) fn line_number_gutter_width(max_line: usize) -> f32 {
     }
 }
 
-/// Renders the decoded JWT preview layout: status strip and three sunken code sections.
+/// Renders the decoded JWT Liquid Glass preview: status pills, soft-purple `HEADER` card (`r=12`),
+/// white `PAYLOAD` card (`r=12`), and subtle glass `SIGNATURE` section (`r=12`).
 pub(super) fn render_jwt_main(
     prep: &PreparedPreview,
     copied_badge: Option<&str>,
     palette: &ThemePalette,
+    glass: &GlassTokens,
     on_copy_snippet: &SnippetCopyAction,
 ) -> AnyElement {
     let Some(decoded) = prep.jwt_parts.as_ref() else {
@@ -49,34 +52,38 @@ pub(super) fn render_jwt_main(
 
     let status_pill = match decoded.is_expired {
         Some(false) => div()
-            .px(px(7.0))
-            .py(px(2.0))
-            .rounded(px(5.0))
-            .bg(palette.accent_green_soft)
-            .text_size(px(10.0))
+            .px(px(8.0))
+            .py(px(2.5))
+            .rounded_full()
+            .bg(glass.status_green_bg)
+            .border_1()
+            .border_color(glass.status_green_border)
+            .text_size(px(9.5))
             .line_height(px(13.0))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(palette.accent_green)
+            .font_weight(ui_weight_bold())
+            .text_color(glass.status_green_text)
             .child(t!("preview.jwt_valid").to_string()),
         Some(true) => div()
-            .px(px(7.0))
-            .py(px(2.0))
-            .rounded(px(5.0))
-            .bg(palette.accent_amber_soft)
-            .text_size(px(10.0))
+            .px(px(8.0))
+            .py(px(2.5))
+            .rounded_full()
+            .bg(with_alpha(palette.accent_red, 0.12))
+            .border_1()
+            .border_color(with_alpha(palette.accent_red, 0.25))
+            .text_size(px(9.5))
             .line_height(px(13.0))
-            .font_weight(FontWeight::MEDIUM)
+            .font_weight(ui_weight_bold())
             .text_color(palette.accent_red)
             .child(t!("preview.jwt_expired").to_string()),
         None => div()
-            .px(px(7.0))
-            .py(px(2.0))
-            .rounded(px(5.0))
-            .bg(palette.bg_elevated)
-            .text_size(px(10.0))
+            .px(px(8.0))
+            .py(px(2.5))
+            .rounded_full()
+            .bg(glass.recessed_track_bg)
+            .text_size(px(9.5))
             .line_height(px(13.0))
             .font_weight(FontWeight::MEDIUM)
-            .text_color(palette.text_secondary)
+            .text_color(glass.text_secondary)
             .child("JWT Claims"),
     };
 
@@ -104,12 +111,12 @@ pub(super) fn render_jwt_main(
                         .gap(px(6.0))
                         .child(
                             div()
-                                .px(px(7.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
+                                .px(px(8.0))
+                                .py(px(2.5))
+                                .rounded_full()
                                 .bg(palette.accent_amber_soft)
                                 .font_family(mono_font_family())
-                                .text_size(px(10.0))
+                                .text_size(px(9.5))
                                 .line_height(px(13.0))
                                 .font_weight(FontWeight::BOLD)
                                 .text_color(palette.accent_amber)
@@ -121,28 +128,28 @@ pub(super) fn render_jwt_main(
                     div()
                         .id("jwt-copy-json")
                         .cursor_pointer()
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded(px(5.0))
+                        .px(px(9.0))
+                        .py(px(2.5))
+                        .rounded_full()
                         .bg(if json_copied {
-                            palette.accent_green_soft
+                            glass.status_green_bg
                         } else {
-                            palette.bg_elevated
+                            glass.recessed_track_bg
                         })
                         .hover(|s| {
                             if json_copied {
                                 s
                             } else {
-                                s.bg(palette.bg_hover)
+                                s.bg(glass.row_hover_bg)
                             }
                         })
                         .text_size(px(10.0))
                         .line_height(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
+                        .font_weight(ui_weight_bold())
                         .text_color(if json_copied {
-                            palette.accent_green
+                            glass.status_green_text
                         } else {
-                            palette.text_secondary
+                            glass.text_secondary
                         })
                         .on_click(move |_, _, cx| {
                             cb(
@@ -161,10 +168,12 @@ pub(super) fn render_jwt_main(
         .child(
             div()
                 .w_full()
-                .rounded(px(8.0))
-                .bg(palette.bg_code)
-                .px(px(10.0))
-                .py(px(7.0))
+                .rounded(px(12.0))
+                .bg(with_alpha(palette.accent_purple, 0.09))
+                .border_1()
+                .border_color(with_alpha(palette.accent_purple, 0.16))
+                .px(px(12.0))
+                .py(px(8.0))
                 .flex()
                 .flex_col()
                 .gap(px(2.0))
@@ -174,15 +183,15 @@ pub(super) fn render_jwt_main(
                         .text_size(px(9.0))
                         .line_height(px(12.0))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(palette.text_muted)
+                        .text_color(palette.accent_purple)
                         .child("HEADER"),
                 )
                 .child(
                     div()
                         .font_family(mono_font_family())
-                        .text_size(px(11.0))
-                        .line_height(px(14.0))
-                        .text_color(palette.text_primary)
+                        .text_size(px(10.5))
+                        .line_height(px(14.5))
+                        .text_color(glass.text_body)
                         .truncate()
                         .child(StyledText::new(header_compact).with_highlights(header_hl)),
                 ),
@@ -192,22 +201,24 @@ pub(super) fn render_jwt_main(
                 .flex_1()
                 .min_h_0()
                 .w_full()
-                .rounded(px(8.0))
-                .bg(palette.bg_code)
-                .px(px(10.0))
-                .py(px(7.0))
+                .rounded(px(12.0))
+                .bg(glass.card_bg)
+                .border_1()
+                .border_color(glass.hairline_border)
+                .px(px(12.0))
+                .py(px(9.0))
                 .overflow_hidden()
                 .flex()
                 .flex_col()
-                .gap(px(2.0))
+                .gap(px(3.5))
                 .child(
                     div()
                         .font_family(mono_font_family())
                         .text_size(px(9.0))
                         .line_height(px(12.0))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(palette.text_muted)
-                        .child("PAYLOAD · 本地离线解码"),
+                        .text_color(glass.accent_primary)
+                        .child("PAYLOAD"),
                 )
                 .child(
                     div()
@@ -216,18 +227,20 @@ pub(super) fn render_jwt_main(
                         .min_h_0()
                         .overflow_y_scroll()
                         .font_family(mono_font_family())
-                        .text_size(px(11.0))
-                        .line_height(px(14.0))
-                        .text_color(palette.text_primary)
+                        .text_size(px(10.5))
+                        .line_height(px(15.0))
+                        .text_color(glass.text_body)
                         .child(StyledText::new(payload_vis).with_highlights(payload_hl)),
                 ),
         )
         .child(
             div()
                 .w_full()
-                .rounded(px(8.0))
-                .bg(palette.bg_code)
-                .px(px(10.0))
+                .rounded(px(12.0))
+                .bg(glass.card_bg_subtle)
+                .border_1()
+                .border_color(glass.hairline_border)
+                .px(px(12.0))
                 .py(px(7.0))
                 .flex()
                 .flex_col()
@@ -238,15 +251,15 @@ pub(super) fn render_jwt_main(
                         .text_size(px(9.0))
                         .line_height(px(12.0))
                         .font_weight(FontWeight::BOLD)
-                        .text_color(palette.text_muted)
+                        .text_color(glass.text_muted)
                         .child("SIGNATURE"),
                 )
                 .child(
                     div()
                         .font_family(mono_font_family())
-                        .text_size(px(11.0))
+                        .text_size(px(10.5))
                         .line_height(px(14.0))
-                        .text_color(palette.text_secondary)
+                        .text_color(glass.text_secondary)
                         .truncate()
                         .child(decoded.signature.clone()),
                 ),
@@ -254,20 +267,177 @@ pub(super) fn render_jwt_main(
         .into_any_element()
 }
 
+fn extract_url_path(raw_url: &str) -> String {
+    let after_scheme = raw_url.split_once("://").map_or(raw_url, |(_, rest)| rest);
+    let without_query = after_scheme
+        .split(['?', '#'])
+        .next()
+        .unwrap_or(after_scheme);
+    match without_query.find('/') {
+        Some(slash_idx) => without_query[slash_idx..].to_owned(),
+        None => String::new(),
+    }
+}
+
 pub(super) fn render_url_main(
     item: &ClipItem,
     prep: &PreparedPreview,
     copied_badge: Option<&str>,
     palette: &ThemePalette,
+    glass: &GlassTokens,
     on_copy_snippet: &SnippetCopyAction,
     _on_open_url: &StringAction,
 ) -> AnyElement {
     let raw_url = item.full_text.trim().to_owned();
+    let url_path = extract_url_path(&raw_url);
     let parsed = prep
         .url_parts
         .clone()
         .unwrap_or_else(|| parse_url_parts(&raw_url));
-    let mut query_list = div().w_full().flex().flex_col().gap(px(5.0));
+
+    let mut kv_table = div()
+        .w_full()
+        .flex_shrink_0()
+        .rounded(px(LayoutSpec::SUBCARD_RADIUS))
+        .bg(glass.card_bg)
+        .border_1()
+        .border_color(glass.hairline_border)
+        .overflow_hidden()
+        .p(px(3.0))
+        .flex()
+        .flex_col();
+
+    let mut row_count = 0usize;
+    let host_copied = copied_badge == Some("url-kv-host");
+    let host_cb = Rc::clone(on_copy_snippet);
+    let host_val = parsed.host.clone();
+    kv_table = kv_table.child(
+        div()
+            .id("url-kv-host")
+            .cursor_pointer()
+            .w_full()
+            .h(px(29.0))
+            .rounded(px(8.0))
+            .bg(if host_copied {
+                glass.status_green_bg
+            } else {
+                gpui_kit::transparent_black()
+            })
+            .hover(|s| {
+                if host_copied {
+                    s
+                } else {
+                    s.bg(glass.row_hover_bg)
+                }
+            })
+            .px(px(9.0))
+            .on_click(move |_, _, cx| {
+                host_cb(SharedString::from("url-kv-host"), host_val.clone(), cx)
+            })
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .font_family(mono_font_family())
+                    .text_size(px(10.0))
+                    .line_height(px(14.0))
+                    .font_weight(FontWeight::SEMIBOLD)
+                    .text_color(glass.text_muted)
+                    .child("Host"),
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .font_family(mono_font_family())
+                    .text_size(px(10.5))
+                    .line_height(px(14.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(if host_copied {
+                        glass.status_green_text
+                    } else {
+                        glass.text_body
+                    })
+                    .truncate()
+                    .text_right()
+                    .child(if host_copied {
+                        format!("{} ✓", t!("preview.copied"))
+                    } else {
+                        parsed.host.clone()
+                    }),
+            ),
+    );
+    row_count += 1;
+
+    if !url_path.is_empty() && url_path != "/" {
+        let path_copied = copied_badge == Some("url-kv-path");
+        let path_cb = Rc::clone(on_copy_snippet);
+        let path_val = url_path.clone();
+        kv_table = kv_table
+            .child(div().w_full().h(px(1.0)).bg(glass.divider))
+            .child(
+                div()
+                    .id("url-kv-path")
+                    .cursor_pointer()
+                    .w_full()
+                    .h(px(29.0))
+                    .rounded(px(8.0))
+                    .bg(if path_copied {
+                        glass.status_green_bg
+                    } else {
+                        gpui_kit::transparent_black()
+                    })
+                    .hover(|s| {
+                        if path_copied {
+                            s
+                        } else {
+                            s.bg(glass.row_hover_bg)
+                        }
+                    })
+                    .px(px(9.0))
+                    .on_click(move |_, _, cx| {
+                        path_cb(SharedString::from("url-kv-path"), path_val.clone(), cx)
+                    })
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(8.0))
+                    .child(
+                        div()
+                            .font_family(mono_font_family())
+                            .text_size(px(10.0))
+                            .line_height(px(14.0))
+                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_color(glass.text_muted)
+                            .child("Path"),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .font_family(mono_font_family())
+                            .text_size(px(10.5))
+                            .line_height(px(14.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(if path_copied {
+                                glass.status_green_text
+                            } else {
+                                glass.text_body
+                            })
+                            .truncate()
+                            .text_right()
+                            .child(if path_copied {
+                                format!("{} ✓", t!("preview.copied"))
+                            } else {
+                                url_path
+                            }),
+                    ),
+            );
+        row_count += 1;
+    }
+
     for (idx, (k, v)) in parsed.params.iter().enumerate() {
         let cb = Rc::clone(on_copy_snippet);
         let v_copy = v.clone();
@@ -279,27 +449,30 @@ pub(super) fn render_url_main(
                 k.to_ascii_lowercase().as_str(),
                 "fbclid" | "gclid" | "spm" | "ref" | "igshid"
             );
-        query_list = query_list.child(
+        if row_count > 0 {
+            kv_table = kv_table.child(div().w_full().h(px(1.0)).bg(glass.divider));
+        }
+        kv_table = kv_table.child(
             div()
                 .id(row_key)
                 .cursor_pointer()
                 .w_full()
+                .h(px(29.0))
+                .rounded(px(8.0))
                 .flex_shrink_0()
-                .rounded(px(7.0))
                 .bg(if show_copied {
-                    palette.accent_green_soft
+                    glass.status_green_bg
                 } else {
-                    palette.bg_elevated
+                    gpui_kit::transparent_black()
                 })
                 .hover(|s| {
                     if show_copied {
                         s
                     } else {
-                        s.bg(palette.bg_hover)
+                        s.bg(glass.row_hover_bg)
                     }
                 })
-                .px(px(10.0))
-                .py(px(6.0))
+                .px(px(9.0))
                 .on_click(move |_, _, cx| cb(row_key_click.clone(), v_copy.clone(), cx))
                 .flex()
                 .items_center()
@@ -310,11 +483,11 @@ pub(super) fn render_url_main(
                         .font_family(mono_font_family())
                         .text_size(px(10.0))
                         .line_height(px(14.0))
-                        .font_weight(FontWeight::BOLD)
+                        .font_weight(FontWeight::SEMIBOLD)
                         .text_color(if is_tracking {
                             palette.accent_amber
                         } else {
-                            palette.accent_blue
+                            glass.text_muted
                         })
                         .child(k.clone()),
                 )
@@ -323,26 +496,26 @@ pub(super) fn render_url_main(
                         .flex_1()
                         .min_w_0()
                         .font_family(mono_font_family())
-                        .text_size(px(10.0))
+                        .text_size(px(10.5))
                         .line_height(px(14.0))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(if show_copied {
-                            palette.accent_green
+                            glass.status_green_text
                         } else if is_tracking {
-                            palette.text_muted
+                            palette.accent_amber
                         } else {
-                            palette.text_primary
+                            glass.text_body
                         })
                         .truncate()
                         .text_right()
                         .child(if show_copied {
                             format!("{} ✓", t!("preview.copied"))
-                        } else if is_tracking {
-                            format!("{v} · 可净化")
                         } else {
                             v.clone()
                         }),
                 ),
         );
+        row_count += 1;
     }
 
     div()
@@ -351,56 +524,32 @@ pub(super) fn render_url_main(
         .overflow_y_scroll()
         .flex()
         .flex_col()
-        .gap(px(8.0))
+        .gap(px(9.0))
         .child(
             div()
                 .w_full()
                 .flex_shrink_0()
-                .rounded(px(9.0))
-                .bg(palette.bg_code)
+                .min_h(px(29.0))
+                .rounded_full()
+                .bg(with_alpha(glass.accent_primary, 0.08))
+                .border_1()
+                .border_color(glass.accent_soft_border)
                 .px(px(12.0))
-                .py(px(10.0))
+                .py(px(6.5))
                 .flex()
-                .flex_col()
-                .gap(px(6.0))
+                .items_center()
+                .gap(px(7.0))
+                .child(app_icon(AppIcon::Link, 12.0, glass.accent_text))
                 .child(
                     div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
+                        .flex_1()
                         .min_w_0()
-                        .child(
-                            div()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(palette.accent_blue_soft)
-                                .font_family(mono_font_family())
-                                .text_size(px(9.0))
-                                .line_height(px(12.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(palette.accent_blue)
-                                .child(parsed.scheme.to_uppercase()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_family(mono_font_family())
-                                .text_size(px(12.0))
-                                .line_height(px(16.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.text_primary)
-                                .truncate()
-                                .child(parsed.host),
-                        ),
-                )
-                .child(
-                    div()
                         .font_family(mono_font_family())
-                        .text_size(px(11.0))
-                        .line_height(px(16.0))
-                        .text_color(palette.text_secondary)
+                        .text_size(px(10.5))
+                        .line_height(px(14.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(glass.accent_text)
+                        .truncate()
                         .child(prep.url_truncated.clone()),
                 ),
         )
@@ -418,19 +567,21 @@ pub(super) fn render_url_main(
                             .text_size(px(10.0))
                             .line_height(px(13.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.text_muted)
+                            .text_color(glass.text_muted)
                             .child(t!("preview.url_params_title").to_string()),
                     )
                     .child(
                         div()
                             .text_size(px(10.0))
                             .line_height(px(13.0))
-                            .text_color(palette.text_muted)
-                            .child(format!("{} 项", parsed.params.len())),
+                            .text_color(glass.text_muted)
+                            .child(
+                                t!("search.count_items", count = parsed.params.len()).to_string(),
+                            ),
                     ),
             )
-            .child(query_list)
         })
+        .child(kv_table)
         .into_any_element()
 }
 
@@ -438,7 +589,8 @@ pub(super) fn render_timestamp_main(
     item: &ClipItem,
     prep: &PreparedPreview,
     copied_badge: Option<&str>,
-    palette: &ThemePalette,
+    _palette: &ThemePalette,
+    glass: &GlassTokens,
     on_copy_snippet: &SnippetCopyAction,
 ) -> AnyElement {
     let info = prep.timestamp_formats.clone().unwrap_or_else(|| {
@@ -454,13 +606,16 @@ pub(super) fn render_timestamp_main(
         ("Milliseconds".to_owned(), info.millis),
     ];
 
-    let mut list = div()
-        .id("preview-ts-scroll")
-        .size_full()
-        .overflow_y_scroll()
+    let mut table = div()
+        .w_full()
+        .rounded(px(LayoutSpec::SUBCARD_RADIUS))
+        .bg(glass.card_bg)
+        .border_1()
+        .border_color(glass.hairline_border)
+        .overflow_hidden()
+        .p(px(3.0))
         .flex()
-        .flex_col()
-        .gap(px(6.0));
+        .flex_col();
 
     for (idx, (label, val)) in rows.into_iter().enumerate() {
         let cb = Rc::clone(on_copy_snippet);
@@ -468,28 +623,31 @@ pub(super) fn render_timestamp_main(
         let row_key = SharedString::from(format!("ts-row-{idx}"));
         let row_key_click = row_key.clone();
         let show_copied = copied_badge == Some(row_key.as_ref());
-        list = list.child(
+        if idx > 0 {
+            table = table.child(div().w_full().h(px(1.0)).bg(glass.divider));
+        }
+        table = table.child(
             div()
                 .id(row_key)
                 .cursor_pointer()
                 .w_full()
+                .h(px(34.0))
+                .rounded(px(8.0))
                 .flex_shrink_0()
-                .rounded(px(7.0))
                 .bg(if show_copied {
-                    palette.accent_green_soft
+                    glass.status_green_bg
                 } else {
-                    palette.bg_elevated
+                    gpui_kit::transparent_black()
                 })
                 .hover(|s| {
                     if show_copied {
                         s
                     } else {
-                        s.bg(palette.bg_hover)
+                        s.bg(glass.row_hover_bg)
                     }
                 })
-                .pl(px(10.0))
-                .pr(px(6.0))
-                .py(px(6.0))
+                .pl(px(9.0))
+                .pr(px(7.0))
                 .on_click(move |_, _, cx| cb(row_key_click.clone(), val_copy.clone(), cx))
                 .flex()
                 .items_center()
@@ -499,8 +657,8 @@ pub(super) fn render_timestamp_main(
                     div()
                         .text_size(px(10.0))
                         .line_height(px(13.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(palette.text_muted)
+                        .font_weight(FontWeight::SEMIBOLD)
+                        .text_color(glass.text_muted)
                         .child(label),
                 )
                 .child(
@@ -514,21 +672,26 @@ pub(super) fn render_timestamp_main(
                                 .text_size(px(11.0))
                                 .line_height(px(15.0))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.text_primary)
+                                .text_color(glass.text_body)
                                 .child(val),
                         )
                         .child(
                             div()
-                                .px(px(7.0))
+                                .px(px(8.0))
                                 .py(px(2.0))
-                                .rounded(px(5.0))
-                                .bg(palette.bg_surface)
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
-                                .text_color(if show_copied {
-                                    palette.accent_green
+                                .rounded_full()
+                                .bg(if show_copied {
+                                    glass.status_green_bg
                                 } else {
-                                    palette.text_secondary
+                                    glass.recessed_track_bg
+                                })
+                                .text_size(px(9.5))
+                                .line_height(px(13.0))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if show_copied {
+                                    glass.status_green_text
+                                } else {
+                                    glass.text_secondary
                                 })
                                 .child(if show_copied {
                                     format!("{} ✓", t!("preview.copied"))
@@ -540,7 +703,12 @@ pub(super) fn render_timestamp_main(
         );
     }
 
-    list.into_any_element()
+    div()
+        .id("preview-ts-scroll")
+        .size_full()
+        .overflow_y_scroll()
+        .child(table)
+        .into_any_element()
 }
 
 pub(super) fn render_base64_main(
@@ -548,14 +716,17 @@ pub(super) fn render_base64_main(
     inline_image: Option<Arc<Image>>,
     copied_badge: Option<&str>,
     palette: &ThemePalette,
+    glass: &GlassTokens,
     on_copy_snippet: &SnippetCopyAction,
 ) -> AnyElement {
     if let Some(decoded_img) = inline_image {
         return div()
             .size_full()
-            .rounded(px(8.0))
-            .bg(palette.bg_code)
-            .p(px(10.0))
+            .rounded(px(LayoutSpec::CARD_RADIUS))
+            .bg(glass.card_bg_tinted)
+            .border_1()
+            .border_color(glass.hairline_border)
+            .p(px(12.0))
             .flex()
             .flex_col()
             .items_center()
@@ -574,16 +745,16 @@ pub(super) fn render_base64_main(
                             .max_w_full()
                             .max_h(px(184.0))
                             .object_fit(ObjectFit::Contain)
-                            .rounded(px(6.0)),
+                            .rounded(px(10.0)),
                     ),
             )
             .child(
                 div()
-                    .px(px(7.0))
-                    .py(px(2.0))
-                    .rounded(px(5.0))
-                    .bg(palette.accent_purple_soft)
-                    .text_size(px(9.0))
+                    .px(px(9.0))
+                    .py(px(2.5))
+                    .rounded_full()
+                    .bg(with_alpha(palette.accent_purple, 0.12))
+                    .text_size(px(9.5))
                     .font_weight(FontWeight::BOLD)
                     .text_color(palette.accent_purple)
                     .child(t!("preview.inline_image").to_string()),
@@ -609,10 +780,10 @@ pub(super) fn render_base64_main(
                     .justify_between()
                     .child(
                         div()
-                            .px(px(6.0))
-                            .py(px(2.0))
-                            .rounded(px(4.0))
-                            .bg(palette.accent_purple_soft)
+                            .px(px(8.0))
+                            .py(px(2.5))
+                            .rounded_full()
+                            .bg(with_alpha(palette.accent_purple, 0.12))
                             .font_family(mono_font_family())
                             .text_size(px(9.0))
                             .font_weight(FontWeight::BOLD)
@@ -623,28 +794,28 @@ pub(super) fn render_base64_main(
                         div()
                             .id("base64-copy-decoded")
                             .cursor_pointer()
-                            .px(px(8.0))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
+                            .px(px(9.0))
+                            .py(px(2.5))
+                            .rounded_full()
                             .bg(if decoded_copied {
-                                palette.accent_green_soft
+                                glass.status_green_bg
                             } else {
-                                palette.bg_elevated
+                                glass.recessed_track_bg
                             })
                             .hover(|s| {
                                 if decoded_copied {
                                     s
                                 } else {
-                                    s.bg(palette.bg_hover)
+                                    s.bg(glass.row_hover_bg)
                                 }
                             })
                             .text_size(px(10.0))
                             .line_height(px(13.0))
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(ui_weight_bold())
                             .text_color(if decoded_copied {
-                                palette.accent_green
+                                glass.status_green_text
                             } else {
-                                palette.text_secondary
+                                glass.text_secondary
                             })
                             .on_click(move |_, _, cx| {
                                 copy_cb(
@@ -666,26 +837,30 @@ pub(super) fn render_base64_main(
                 .id("base64-decoded-scroll")
                 .flex_1()
                 .min_h_0()
-                .rounded(px(8.0))
-                .bg(palette.bg_code)
-                .p(px(9.0))
+                .rounded(px(LayoutSpec::CARD_RADIUS))
+                .bg(glass.card_bg)
+                .border_1()
+                .border_color(glass.hairline_border)
+                .p(px(11.0))
                 .overflow_y_scroll()
                 .font_family(mono_font_family())
                 .text_size(px(11.0))
-                .line_height(px(15.0))
-                .text_color(palette.text_primary)
+                .line_height(px(15.5))
+                .text_color(glass.text_body)
                 .child(prep.base64_decoded_truncated.clone()),
         )
         .child(
             div()
                 .flex_shrink_0()
-                .rounded(px(8.0))
-                .bg(palette.bg_elevated)
-                .p(px(8.0))
+                .rounded(px(12.0))
+                .bg(glass.card_bg_subtle)
+                .border_1()
+                .border_color(glass.hairline_border)
+                .p(px(9.0))
                 .font_family(mono_font_family())
                 .text_size(px(10.0))
-                .line_height(px(13.0))
-                .text_color(palette.text_muted)
+                .line_height(px(13.5))
+                .text_color(glass.text_muted)
                 .child(prep.base64_raw_truncated.clone()),
         )
         .into_any_element()
@@ -697,6 +872,7 @@ pub(super) fn render_code_main(
     selectable_textarea: Option<&Entity<TextareaState>>,
     ui_scale: f32,
     palette: &ThemePalette,
+    glass: &GlassTokens,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
     let lang = item
@@ -715,11 +891,12 @@ pub(super) fn render_code_main(
     } else {
         lang
     };
-    let footer_hint = if is_json {
-        format!("{} 字符 · 已自动缩进", prep.char_count)
-    } else {
-        format!("{} 行 · {} 字符", prep.code_total_lines, prep.char_count)
-    };
+    let footer_hint = t!(
+        "editor.status",
+        lines = prep.code_total_lines,
+        chars = prep.char_count
+    )
+    .to_string();
 
     let code_body = if let Some(textarea) = selectable_textarea {
         let on_copy_sel = Rc::clone(&callbacks.on_copy_snippet);
@@ -728,18 +905,20 @@ pub(super) fn render_code_main(
             .flex_1()
             .min_h_0()
             .w_full()
-            .rounded(px(9.0))
-            .bg(palette.bg_code)
-            .px(px(6.0))
-            .py(px(5.0))
+            .rounded(px(LayoutSpec::CARD_RADIUS))
+            .bg(glass.card_bg)
+            .border_1()
+            .border_color(glass.hairline_border)
+            .px(px(10.0))
+            .py(px(9.0))
             .overflow_hidden()
             .child(render_selectable_text_box(
                 "preview-code-selectable",
                 textarea,
-                spx(ui_scale, 11.0),
-                spx(ui_scale, 16.0),
+                spx(ui_scale, 11.5),
+                spx(ui_scale, 16.5),
                 mono_font_family(),
-                palette.text_primary,
+                glass.text_body,
                 Rc::new(move |sel, cx| {
                     on_copy_sel(SharedString::from("preview-copy-selected"), sel, cx);
                 }),
@@ -751,22 +930,24 @@ pub(super) fn render_code_main(
             .flex_1()
             .min_h_0()
             .w_full()
-            .rounded(px(9.0))
-            .bg(palette.bg_code)
-            .px(px(10.0))
-            .py(px(9.0))
+            .rounded(px(LayoutSpec::CARD_RADIUS))
+            .bg(glass.card_bg)
+            .border_1()
+            .border_color(glass.hairline_border)
+            .px(px(14.0))
+            .py(px(12.0))
             .overflow_y_scroll()
             .flex()
             .items_start()
-            .gap(px(9.0))
+            .gap(px(12.0))
             .child(
                 div()
                     .w(px((gutter_w * ui_scale).round()))
                     .flex_shrink_0()
                     .font_family(mono_font_family())
-                    .text_size(px(spx(ui_scale, 10.0)))
-                    .line_height(px(spx(ui_scale, 16.0)))
-                    .text_color(palette.text_muted)
+                    .text_size(px(spx(ui_scale, 10.5)))
+                    .line_height(px(spx(ui_scale, 16.5)))
+                    .text_color(glass.text_subtle)
                     .text_right()
                     .child(line_numbers),
             )
@@ -775,9 +956,9 @@ pub(super) fn render_code_main(
                     .flex_1()
                     .min_w_0()
                     .font_family(mono_font_family())
-                    .text_size(px(spx(ui_scale, 11.0)))
-                    .line_height(px(spx(ui_scale, 16.0)))
-                    .text_color(palette.text_primary)
+                    .text_size(px(spx(ui_scale, 11.5)))
+                    .line_height(px(spx(ui_scale, 16.5)))
+                    .text_color(glass.text_body)
                     .child(StyledText::new(visible).with_highlights(highlights)),
             )
             .into_any_element()
@@ -799,20 +980,20 @@ pub(super) fn render_code_main(
                 .justify_between()
                 .child(
                     div()
-                        .px(px(6.0))
+                        .px(px(8.0))
                         .py(px(2.0))
-                        .rounded(px(4.0))
+                        .rounded_full()
                         .bg(if is_json {
-                            palette.accent_green_soft
+                            glass.status_green_bg
                         } else {
-                            palette.accent_purple_soft
+                            with_alpha(palette.accent_purple, 0.12)
                         })
                         .font_family(mono_font_family())
                         .text_size(px(9.0))
                         .line_height(px(12.0))
                         .font_weight(FontWeight::BOLD)
                         .text_color(if is_json {
-                            palette.accent_green
+                            glass.status_green_text
                         } else {
                             palette.accent_purple
                         })
@@ -822,7 +1003,7 @@ pub(super) fn render_code_main(
                     div()
                         .text_size(px(10.0))
                         .line_height(px(13.0))
-                        .text_color(palette.text_muted)
+                        .text_color(glass.text_muted)
                         .child(footer_hint),
                 ),
         )
@@ -836,6 +1017,7 @@ pub(super) fn render_plain_text_main(
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
+    let glass = props.glass;
     let selectable_textarea = props.selectable_textarea;
     let copied_badge = props.copied_badge;
     let search_query = props.search_query;
@@ -862,40 +1044,41 @@ pub(super) fn render_plain_text_main(
                     .justify_between()
                     .child(
                         div()
-                            .px(px(6.0))
+                            .px(px(8.0))
                             .py(px(2.0))
-                            .rounded(px(5.0))
-                            .bg(palette.accent_blue_soft)
+                            .rounded_full()
+                            .bg(glass.accent_soft_bg)
                             .font_family(mono_font_family())
                             .text_size(px(9.0))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(palette.accent_blue)
+                            .text_color(glass.accent_text)
                             .child("RTF"),
                     )
                     .child(
                         div()
                             .id("plain-copy-btn")
                             .cursor_pointer()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
+                            .px(px(9.0))
+                            .py(px(2.5))
+                            .rounded_full()
                             .bg(if plain_copied {
-                                palette.accent_green_soft
+                                glass.status_green_bg
                             } else {
-                                palette.bg_elevated
+                                glass.recessed_track_bg
                             })
                             .hover(|s| {
                                 if plain_copied {
                                     s
                                 } else {
-                                    s.bg(palette.bg_hover)
+                                    s.bg(glass.row_hover_bg)
                                 }
                             })
                             .text_size(px(10.0))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(if plain_copied {
-                                palette.accent_green
+                                glass.status_green_text
                             } else {
-                                palette.text_secondary
+                                glass.text_secondary
                             })
                             .on_click(move |_, _, cx| {
                                 on_copy_snippet(
@@ -922,10 +1105,12 @@ pub(super) fn render_plain_text_main(
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .rounded(px(8.0))
-                    .bg(palette.bg_code)
-                    .px(px(6.0))
-                    .py(px(5.0))
+                    .rounded(px(LayoutSpec::CARD_RADIUS))
+                    .bg(glass.card_bg)
+                    .border_1()
+                    .border_color(glass.hairline_border)
+                    .px(px(10.0))
+                    .py(px(9.0))
                     .overflow_hidden()
                     .child(render_selectable_text_box(
                         "preview-plain-selectable",
@@ -933,7 +1118,7 @@ pub(super) fn render_plain_text_main(
                         spx(ui_scale, 12.0),
                         spx(ui_scale, 18.0),
                         ui_font_family(),
-                        palette.text_primary,
+                        glass.text_body,
                         Rc::new(move |sel, cx| {
                             on_copy_sel(SharedString::from("preview-copy-selected"), sel, cx);
                         }),
@@ -944,14 +1129,16 @@ pub(super) fn render_plain_text_main(
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .rounded(px(8.0))
-                    .bg(palette.bg_code)
-                    .px(px(10.0))
-                    .py(px(9.0))
+                    .rounded(px(LayoutSpec::CARD_RADIUS))
+                    .bg(glass.card_bg)
+                    .border_1()
+                    .border_color(glass.hairline_border)
+                    .px(px(13.0))
+                    .py(px(11.0))
                     .overflow_y_scroll()
                     .text_size(px(spx(ui_scale, 12.0)))
                     .line_height(px(spx(ui_scale, 18.0)))
-                    .text_color(palette.text_primary)
+                    .text_color(glass.text_body)
                     .child(if highlights.is_empty() {
                         StyledText::new(body_text).into_any_element()
                     } else {

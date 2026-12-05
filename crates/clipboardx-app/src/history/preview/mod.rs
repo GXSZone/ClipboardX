@@ -15,13 +15,17 @@ pub use clipboardx_core::parsers::{
 };
 use clipboardx_core::semantic::analyze_semantics;
 use clipboardx_core::service::format_bytes;
-use clipboardx_model::{ClipItem, ClipItemId, ClipKind, SemanticInsights, SmartSubtype};
+use clipboardx_model::{
+    ClipItem, ClipItemId, ClipKind, LayoutSpec, SemanticInsights, SmartSubtype,
+};
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Entity, FontWeight, Image, SharedString, Window, div, px};
 use rust_i18n::t;
 
-use crate::theme::{ThemePalette, mono_font_family, ui_weight_bold};
+use crate::icons::{AppIcon, app_icon};
+use crate::theme::glass::with_alpha;
+use crate::theme::{GlassTokens, ThemePalette, mono_font_family, ui_weight_bold};
 
 pub(crate) use self::media_file::{extract_file_paths_from_item, format_file_paths_for_copy};
 use self::media_file::{render_files_main, render_image_main};
@@ -307,10 +311,12 @@ pub struct PreviewRenderProps<'a> {
     pub ocr_running: bool,
     pub search_query: &'a str,
     pub ui_scale: f32,
+    pub right_pane_logical_w: f32,
     pub selectable_textarea: Option<&'a Entity<TextareaState>>,
     pub selected_snippet: Option<String>,
     pub mask_sensitive: bool,
     pub reveal_sensitive: bool,
+    pub glass: &'a GlassTokens,
 }
 
 #[inline]
@@ -318,13 +324,15 @@ pub(super) fn spx(ui_scale: f32, base: f32) -> f32 {
     ((base * ui_scale) * 2.0).round() / 2.0
 }
 
-/// Renders the right-side preview surface (`bg/surface`, radius `12px`,
-/// `16px` padding, top single-line meta, main preview body, and action footer bar).
+/// Renders the right-side Apple Liquid Glass floating preview island (`r=17`,
+/// `glass.island_right_bg/border` + `island_card_shadow`, top single-line meta,
+/// main preview body, and recessed action dock + 3D gradient CTA).
 pub fn render_preview_card(
     props: PreviewRenderProps<'_>,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
+    let glass = props.glass;
     let Some(item) = props.item else {
         let (title_text, hint_text) = if props.has_items {
             (
@@ -339,39 +347,44 @@ pub fn render_preview_card(
         };
         return div()
             .size_full()
-            .rounded(px(12.0))
-            .bg(palette.bg_surface)
+            .rounded(px(LayoutSpec::ISLAND_RADIUS))
+            .bg(glass.island_right_bg)
+            .border_1()
+            .border_color(glass.island_right_border)
+            .shadow(glass.island_card_shadow())
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(6.0))
+            .gap(px(7.0))
             .px(px(24.0))
             .child(
                 div()
-                    .size(px(36.0))
-                    .rounded(px(10.0))
-                    .bg(palette.bg_elevated)
+                    .size(px(38.0))
+                    .rounded(px(12.0))
+                    .bg(glass.accent_soft_bg)
+                    .border_1()
+                    .border_color(glass.accent_soft_border)
                     .flex()
                     .items_center()
                     .justify_center()
                     .font_family(mono_font_family())
                     .text_size(px(13.0))
                     .font_weight(FontWeight::BOLD)
-                    .text_color(palette.accent_blue)
+                    .text_color(glass.accent_text)
                     .child("CX"),
             )
             .child(
                 div()
                     .text_size(px(13.0))
                     .font_weight(ui_weight_bold())
-                    .text_color(palette.text_primary)
+                    .text_color(glass.text_strong)
                     .child(title_text),
             )
             .child(
                 div()
                     .text_size(px(11.0))
-                    .text_color(palette.text_muted)
+                    .text_color(glass.text_muted)
                     .text_center()
                     .child(hint_text),
             )
@@ -393,36 +406,38 @@ pub fn render_preview_card(
         props.mask_sensitive,
         props.reveal_sensitive,
         palette,
+        glass,
         callbacks,
     );
     let is_masked_sensitive =
         props.mask_sensitive && !props.reveal_sensitive && prep.semantic.sensitive.is_some();
     let main_body = if is_masked_sensitive && let Some(sensitive) = prep.semantic.sensitive.as_ref()
     {
-        render_masked_sensitive_body(sensitive, palette, callbacks)
+        render_masked_sensitive_body(sensitive, palette, glass, callbacks)
     } else {
         render_main_section(item, prep, &props, palette, callbacks)
     };
 
-    let bottom_actions = render_clean_action_bar(
-        item,
-        props.ui_scale,
-        props.selected_snippet,
-        props.copied_badge,
-        palette,
-        callbacks,
-    );
+    let bottom_actions = render_clean_action_bar(item, &props, palette, callbacks);
+    let card_px = if props.right_pane_logical_w < 380.0 {
+        12.0
+    } else {
+        16.0
+    };
     div()
         .size_full()
-        .rounded(px(clipboardx_model::LayoutSpec::RIGHT_SURFACE_RADIUS))
-        .bg(palette.bg_surface)
+        .rounded(px(LayoutSpec::ISLAND_RADIUS))
+        .bg(glass.island_right_bg)
+        .border_1()
+        .border_color(glass.island_right_border)
+        .shadow(glass.island_card_shadow())
         .overflow_hidden()
-        .pt(px(14.0))
-        .px(px(16.0))
+        .pt(px(13.0))
+        .px(px(card_px))
         .pb(px(12.0))
         .flex()
         .flex_col()
-        .gap(px(10.0))
+        .gap(px(11.0))
         .child(top_meta)
         .when_some(semantic_strip, |el, strip| el.child(strip))
         .child(
@@ -448,35 +463,47 @@ fn render_main_section(
     let copied_badge = props.copied_badge;
     let ui_scale = props.ui_scale;
     let selectable_textarea = props.selectable_textarea;
+    let glass = props.glass;
     match item.summary.kind {
         ClipKind::Image => render_image_main(item, prep, props, palette, callbacks),
         ClipKind::Files => render_files_main(
             prep,
             copied_badge,
             palette,
+            glass,
             &callbacks.on_copy_snippet,
             &callbacks.on_reveal_file,
         ),
         ClipKind::Text | ClipKind::RichText => match item.summary.subtype {
-            SmartSubtype::Color => {
-                render_color_main(prep, copied_badge, palette, &callbacks.on_copy_snippet)
-            }
+            SmartSubtype::Color => render_color_main(
+                prep,
+                copied_badge,
+                palette,
+                glass,
+                &callbacks.on_copy_snippet,
+            ),
             SmartSubtype::Url => render_url_main(
                 item,
                 prep,
                 copied_badge,
                 palette,
+                glass,
                 &callbacks.on_copy_snippet,
                 &callbacks.on_open_url,
             ),
-            SmartSubtype::Jwt => {
-                render_jwt_main(prep, copied_badge, palette, &callbacks.on_copy_snippet)
-            }
+            SmartSubtype::Jwt => render_jwt_main(
+                prep,
+                copied_badge,
+                palette,
+                glass,
+                &callbacks.on_copy_snippet,
+            ),
             SmartSubtype::Timestamp => render_timestamp_main(
                 item,
                 prep,
                 copied_badge,
                 palette,
+                glass,
                 &callbacks.on_copy_snippet,
             ),
             SmartSubtype::Base64 => render_base64_main(
@@ -484,6 +511,7 @@ fn render_main_section(
                 props.image_preview.clone(),
                 copied_badge,
                 palette,
+                glass,
                 &callbacks.on_copy_snippet,
             ),
             SmartSubtype::Json | SmartSubtype::Code => render_code_main(
@@ -492,6 +520,7 @@ fn render_main_section(
                 selectable_textarea,
                 ui_scale,
                 palette,
+                glass,
                 callbacks,
             ),
             SmartSubtype::Plain => render_plain_text_main(item, prep, props, palette, callbacks),
@@ -499,7 +528,7 @@ fn render_main_section(
     }
 }
 
-/// Renders the top metadata header with type indicator, title/alias, group tag, and utility action.
+/// Renders the top metadata header with type indicator, title/alias, `r=999` group tag, and utility capsules.
 fn render_clean_top_meta(
     item: &ClipItem,
     prep: &PreparedPreview,
@@ -507,6 +536,7 @@ fn render_clean_top_meta(
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
+    let glass = props.glass;
     let group_name = props.group_name;
     let image_actual_size = props.image_actual_size;
     let copied_badge = props.copied_badge;
@@ -516,17 +546,17 @@ fn render_clean_top_meta(
     let has_alias = !alias_trimmed.is_empty();
 
     let (kind_label, dot_color) = match summary.kind {
-        ClipKind::Image => (t!("filter.image").to_string(), palette.accent_purple),
-        ClipKind::Files => (t!("filter.files").to_string(), palette.text_secondary),
+        ClipKind::Image => (t!("filter.image").to_string(), glass.accent_primary),
+        ClipKind::Files => (t!("filter.files").to_string(), palette.accent_amber),
         ClipKind::Text | ClipKind::RichText => match summary.subtype {
-            SmartSubtype::Color => (t!("filter.color").to_string(), palette.accent_blue),
-            SmartSubtype::Url => ("链接".to_owned(), palette.accent_blue),
-            SmartSubtype::Jwt => ("JWT 令牌".to_owned(), palette.accent_amber),
+            SmartSubtype::Color => (t!("filter.color").to_string(), glass.accent_primary),
+            SmartSubtype::Url => ("URL".to_owned(), glass.accent_primary),
+            SmartSubtype::Jwt => ("JWT".to_owned(), palette.accent_amber),
             SmartSubtype::Json => ("JSON".to_owned(), palette.accent_green),
             SmartSubtype::Code => (t!("filter.code").to_string(), palette.accent_purple),
-            SmartSubtype::Timestamp => ("时间戳".to_owned(), palette.accent_amber),
+            SmartSubtype::Timestamp => (t!("preview.local_time").to_string(), palette.accent_amber),
             SmartSubtype::Base64 => ("Base64".to_owned(), palette.accent_purple),
-            SmartSubtype::Plain => (t!("filter.text").to_string(), palette.accent_blue),
+            SmartSubtype::Plain => (t!("filter.text").to_string(), glass.accent_primary),
         },
     };
     let time_str = format_relative_time(summary.updated_at_ms);
@@ -534,7 +564,7 @@ fn render_clean_top_meta(
         ClipKind::Text | ClipKind::RichText
             if matches!(summary.subtype, SmartSubtype::Json | SmartSubtype::Code) =>
         {
-            format!("{} 行", prep.code_total_lines)
+            format!("{}L", prep.code_total_lines)
         }
         ClipKind::Text | ClipKind::RichText if summary.subtype != SmartSubtype::Color => {
             format!("{} ch", prep.char_count)
@@ -558,20 +588,20 @@ fn render_clean_top_meta(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(5.0))
                     .child(
                         div()
                             .id("top-img-scale-chip")
                             .cursor_pointer()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
-                            .bg(palette.bg_elevated)
-                            .hover(|s| s.bg(palette.bg_hover))
-                            .text_size(px(9.0))
-                            .line_height(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.text_secondary)
+                            .px(px(8.0))
+                            .py(px(2.5))
+                            .rounded_full()
+                            .bg(glass.recessed_track_bg)
+                            .hover(|s| s.bg(glass.row_hover_bg))
+                            .text_size(px(9.5))
+                            .line_height(px(13.0))
+                            .font_weight(ui_weight_bold())
+                            .text_color(glass.text_secondary)
                             .on_click(move |_, _, cx| toggle_cb(cx))
                             .child(label),
                     )
@@ -579,22 +609,28 @@ fn render_clean_top_meta(
                         div()
                             .id("top-img-save-chip")
                             .cursor_pointer()
-                            .px(px(7.0))
-                            .py(px(2.0))
-                            .rounded(px(5.0))
+                            .px(px(8.0))
+                            .py(px(2.5))
+                            .rounded_full()
                             .bg(if img_saved {
-                                palette.accent_green_soft
+                                glass.status_green_bg
                             } else {
-                                palette.bg_elevated
+                                glass.recessed_track_bg
                             })
-                            .hover(|s| if img_saved { s } else { s.bg(palette.bg_hover) })
-                            .text_size(px(9.0))
-                            .line_height(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
+                            .hover(|s| {
+                                if img_saved {
+                                    s
+                                } else {
+                                    s.bg(glass.row_hover_bg)
+                                }
+                            })
+                            .text_size(px(9.5))
+                            .line_height(px(13.0))
+                            .font_weight(ui_weight_bold())
                             .text_color(if img_saved {
-                                palette.accent_green
+                                glass.status_green_text
                             } else {
-                                palette.text_secondary
+                                glass.text_secondary
                             })
                             .on_click(move |_, _, cx| save_cb(img_id, cx))
                             .child(if img_saved {
@@ -619,28 +655,28 @@ fn render_clean_top_meta(
                     div()
                         .id("top-code-copy-chip")
                         .cursor_pointer()
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded(px(5.0))
+                        .px(px(8.0))
+                        .py(px(2.5))
+                        .rounded_full()
                         .bg(if show_copied {
-                            palette.accent_green_soft
+                            glass.status_green_bg
                         } else {
-                            palette.bg_elevated
+                            glass.recessed_track_bg
                         })
                         .hover(|s| {
                             if show_copied {
                                 s
                             } else {
-                                s.bg(palette.bg_hover)
+                                s.bg(glass.row_hover_bg)
                             }
                         })
-                        .text_size(px(9.0))
-                        .line_height(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(9.5))
+                        .line_height(px(13.0))
+                        .font_weight(ui_weight_bold())
                         .text_color(if show_copied {
-                            palette.accent_green
+                            glass.status_green_text
                         } else {
-                            palette.text_secondary
+                            glass.text_secondary
                         })
                         .on_click(move |_, _, cx| {
                             cb(SharedString::from("top-code-copy-chip"), text.clone(), cx)
@@ -663,28 +699,28 @@ fn render_clean_top_meta(
                     div()
                         .id("top-url-clean-chip")
                         .cursor_pointer()
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded(px(5.0))
+                        .px(px(8.0))
+                        .py(px(2.5))
+                        .rounded_full()
                         .bg(if show_copied {
-                            palette.accent_green_soft
+                            glass.status_green_bg
                         } else {
-                            palette.bg_elevated
+                            glass.accent_soft_bg
                         })
                         .hover(|s| {
                             if show_copied {
                                 s
                             } else {
-                                s.bg(palette.bg_hover)
+                                s.bg(glass.row_hover_bg)
                             }
                         })
-                        .text_size(px(9.0))
-                        .line_height(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(9.5))
+                        .line_height(px(13.0))
+                        .font_weight(ui_weight_bold())
                         .text_color(if show_copied {
-                            palette.accent_green
+                            glass.status_green_text
                         } else {
-                            palette.text_secondary
+                            glass.accent_text
                         })
                         .on_click(move |_, _, cx| {
                             cb(SharedString::from("top-url-clean-chip"), clean.clone(), cx)
@@ -711,28 +747,28 @@ fn render_clean_top_meta(
                     div()
                         .id("top-files-copy-paths")
                         .cursor_pointer()
-                        .px(px(7.0))
-                        .py(px(2.0))
-                        .rounded(px(5.0))
+                        .px(px(8.0))
+                        .py(px(2.5))
+                        .rounded_full()
                         .bg(if show_copied {
-                            palette.accent_green_soft
+                            glass.status_green_bg
                         } else {
-                            palette.bg_elevated
+                            glass.recessed_track_bg
                         })
                         .hover(|s| {
                             if show_copied {
                                 s
                             } else {
-                                s.bg(palette.bg_hover)
+                                s.bg(glass.row_hover_bg)
                             }
                         })
-                        .text_size(px(9.0))
-                        .line_height(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
+                        .text_size(px(9.5))
+                        .line_height(px(13.0))
+                        .font_weight(ui_weight_bold())
                         .text_color(if show_copied {
-                            palette.accent_green
+                            glass.status_green_text
                         } else {
-                            palette.text_secondary
+                            glass.text_secondary
                         })
                         .on_click(move |_, _, cx| {
                             cb(
@@ -768,20 +804,17 @@ fn render_clean_top_meta(
                 .child(
                     div()
                         .size(px(7.0))
-                        .rounded(px(999.0))
+                        .rounded_full()
                         .flex_shrink_0()
                         .bg(dot_color),
                 )
                 .child(
                     div()
+                        .when(!has_alias, |el| el.flex_shrink_0())
                         .text_size(px(12.0))
-                        .line_height(px(16.0))
-                        .font_weight(if has_alias {
-                            ui_weight_bold()
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(palette.text_primary)
+                        .line_height(px(17.0))
+                        .font_weight(ui_weight_bold())
+                        .text_color(glass.text_strong)
                         .truncate()
                         .child(if has_alias {
                             alias_trimmed.to_owned()
@@ -792,9 +825,11 @@ fn render_clean_top_meta(
                 .when(!has_alias, |el| {
                     el.child(
                         div()
-                            .text_size(px(11.0))
-                            .line_height(px(15.0))
-                            .text_color(palette.text_muted)
+                            .min_w_0()
+                            .flex_1()
+                            .text_size(px(11.5))
+                            .line_height(px(16.0))
+                            .text_color(glass.text_muted)
                             .truncate()
                             .child(format!("· {source}")),
                     )
@@ -806,15 +841,15 @@ fn render_clean_top_meta(
                             .id("meta-group-tag")
                             .cursor_pointer()
                             .flex_shrink_0()
-                            .px(px(6.0))
-                            .py(px(1.5))
-                            .rounded(px(4.0))
-                            .bg(palette.accent_blue_soft)
-                            .hover(|s| s.bg(palette.bg_hover))
-                            .text_size(px(9.0))
-                            .line_height(px(12.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.accent_blue)
+                            .px(px(8.0))
+                            .py(px(2.5))
+                            .rounded_full()
+                            .bg(glass.accent_soft_bg)
+                            .hover(|s| s.bg(with_alpha(glass.accent_primary, 0.20)))
+                            .text_size(px(9.5))
+                            .line_height(px(13.0))
+                            .font_weight(ui_weight_bold())
+                            .text_color(glass.accent_text)
                             .on_click(move |_, win, cx| cb(win, cx))
                             .child(gname.to_owned()),
                     )
@@ -825,12 +860,13 @@ fn render_clean_top_meta(
                 .flex_shrink_0()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(7.0))
                 .child(
                     div()
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
-                        .text_color(palette.text_muted)
+                        .text_size(px(10.5))
+                        .line_height(px(14.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(glass.text_muted)
                         .child(format!("{time_str} · {size_metric}")),
                 )
                 .when_some(utility_chip, |el, chip| el.child(chip)),
@@ -838,17 +874,102 @@ fn render_clean_top_meta(
         .into_any_element()
 }
 
-/// Renders the bottom action bar with secondary item operations and the primary paste action.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum ActionDockMode {
+    /// Wide preview pane: icons + text labels in the recessed dock.
+    IconAndLabel,
+    /// Standard dual-pane width: crisp text labels without icons so all actions + primary CTA fit.
+    LabelOnly,
+    /// Narrow / resized preview pane (or extra secondary action present): compact icon-only pills.
+    IconOnly,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct ActionBarLayout {
+    dock_mode: ActionDockMode,
+    show_cta_enter_glyph: bool,
+    compact_cta_label: bool,
+}
+
+fn resolve_action_bar_layout(
+    right_pane_logical_w: f32,
+    dock_btn_count: usize,
+    extra_right_btn_count: usize,
+) -> ActionBarLayout {
+    let card_px = if right_pane_logical_w < 380.0 {
+        24.0
+    } else {
+        32.0
+    };
+    let avail_w = (right_pane_logical_w - card_px).max(160.0);
+    let btns = dock_btn_count as f32;
+    let extra_w = extra_right_btn_count as f32 * 70.0;
+    let gap_w = 8.0;
+
+    let icon_label_dock_w = 8.0 + btns * 56.0 + (btns - 1.0).max(0.0) * 2.0;
+    let label_only_dock_w = 8.0 + btns * 40.0 + (btns - 1.0).max(0.0) * 2.0;
+    let icon_only_dock_w = 8.0 + btns * 26.0 + (btns - 1.0).max(0.0) * 2.0;
+
+    let full_cta_w = 96.0;
+    let mid_cta_w = 78.0;
+    let short_cta_w = 56.0;
+
+    if icon_label_dock_w + gap_w + extra_w + full_cta_w <= avail_w {
+        ActionBarLayout {
+            dock_mode: ActionDockMode::IconAndLabel,
+            show_cta_enter_glyph: true,
+            compact_cta_label: false,
+        }
+    } else if label_only_dock_w + gap_w + extra_w + full_cta_w <= avail_w {
+        ActionBarLayout {
+            dock_mode: ActionDockMode::LabelOnly,
+            show_cta_enter_glyph: true,
+            compact_cta_label: false,
+        }
+    } else if label_only_dock_w + gap_w + extra_w + mid_cta_w <= avail_w {
+        ActionBarLayout {
+            dock_mode: ActionDockMode::LabelOnly,
+            show_cta_enter_glyph: false,
+            compact_cta_label: false,
+        }
+    } else if icon_only_dock_w + gap_w + extra_w + full_cta_w <= avail_w {
+        ActionBarLayout {
+            dock_mode: ActionDockMode::IconOnly,
+            show_cta_enter_glyph: true,
+            compact_cta_label: false,
+        }
+    } else if icon_only_dock_w + gap_w + extra_w + mid_cta_w <= avail_w {
+        ActionBarLayout {
+            dock_mode: ActionDockMode::IconOnly,
+            show_cta_enter_glyph: false,
+            compact_cta_label: false,
+        }
+    } else {
+        ActionBarLayout {
+            dock_mode: ActionDockMode::IconOnly,
+            show_cta_enter_glyph: false,
+            compact_cta_label: icon_only_dock_w + gap_w + extra_w + short_cta_w > avail_w - 4.0
+                || icon_only_dock_w + gap_w + extra_w + mid_cta_w > avail_w,
+        }
+    }
+}
+
+/// Renders the floating bottom action dock: recessed `r=999` capsule dock on the left
+/// (responsive across `IconAndLabel` / `LabelOnly` / `IconOnly` tiers; danger red `@0.92`),
+/// conditional secondary glass pills, and the 3D gradient `Paste Now ↵` primary CTA on the right.
 fn render_clean_action_bar(
     item: &ClipItem,
-    ui_scale: f32,
-    selected_snippet: Option<String>,
-    copied_badge: Option<&str>,
+    props: &PreviewRenderProps<'_>,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
-    let act_font = spx(ui_scale, 11.0);
-    let act_lh = spx(ui_scale, 15.0);
+    let ui_scale = props.ui_scale;
+    let right_pane_logical_w = props.right_pane_logical_w;
+    let selected_snippet = props.selected_snippet.clone();
+    let copied_badge = props.copied_badge;
+    let glass = props.glass;
+    let act_font = spx(ui_scale, 10.5);
+    let act_lh = spx(ui_scale, 14.0);
     let id = item.summary.id;
     let is_pinned = item.summary.is_pinned;
     let has_alias = !item.summary.alias.trim().is_empty();
@@ -860,6 +981,22 @@ fn render_clean_action_bar(
             item.summary.subtype,
             SmartSubtype::Json | SmartSubtype::Code
         );
+    let dock_btn_count = if is_editable_text { 6 } else { 5 };
+    let extra_right_btn_count = usize::from(is_url)
+        + usize::from(!is_url && show_plain_btn)
+        + usize::from(selected_snippet.is_some());
+    let bar_layout =
+        resolve_action_bar_layout(right_pane_logical_w, dock_btn_count, extra_right_btn_count);
+    let show_dock_icons = matches!(
+        bar_layout.dock_mode,
+        ActionDockMode::IconAndLabel | ActionDockMode::IconOnly
+    );
+    let show_dock_labels = matches!(
+        bar_layout.dock_mode,
+        ActionDockMode::IconAndLabel | ActionDockMode::LabelOnly
+    );
+    let icon_only_dock = bar_layout.dock_mode == ActionDockMode::IconOnly;
+    let dock_icon_sz = if icon_only_dock { 13.0 } else { 12.0 };
 
     let on_pin = Rc::clone(&callbacks.on_toggle_pin);
     let on_pin_screen = Rc::clone(&callbacks.on_pin_to_screen);
@@ -874,14 +1011,27 @@ fn render_clean_action_bar(
     let selected_copied = copied_badge == Some("preview-copy-selected");
     let raw_url = item.full_text.trim().to_owned();
 
+    let dock_px = match bar_layout.dock_mode {
+        ActionDockMode::IconAndLabel => 8.0,
+        ActionDockMode::LabelOnly => 7.5,
+        ActionDockMode::IconOnly => 0.0,
+    };
+
     div()
         .w_full()
+        .h(px(31.0))
         .flex()
         .items_center()
         .justify_between()
         .gap(px(6.0))
         .child(
             div()
+                .flex_shrink_0()
+                .h(px(29.0))
+                .px(px(4.0))
+                .py(px(3.0))
+                .rounded_full()
+                .bg(glass.recessed_dock_bg)
                 .flex()
                 .items_center()
                 .gap(px(2.0))
@@ -889,89 +1039,228 @@ fn render_clean_action_bar(
                     div()
                         .id("preview-act-favorite")
                         .cursor_pointer()
-                        .px(px(7.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
-                        .hover(|s| s.bg(palette.bg_elevated).text_color(palette.text_primary))
-                        .text_size(px(11.0))
-                        .line_height(px(14.0))
+                        .h(px(23.0))
+                        .when(icon_only_dock, |el| el.w(px(26.0)).justify_center())
+                        .when(!icon_only_dock, |el| el.px(px(dock_px)))
+                        .rounded_full()
+                        .when(is_pinned, |el| {
+                            el.bg(glass.pill_thumb_bg).shadow(glass.pill_thumb_shadow())
+                        })
+                        .hover(|s| {
+                            if is_pinned {
+                                s
+                            } else {
+                                s.bg(glass.row_hover_bg).text_color(glass.text_strong)
+                            }
+                        })
+                        .active(|s| s.opacity(0.82))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(act_font))
+                        .line_height(px(act_lh))
+                        .font_weight(if is_pinned {
+                            ui_weight_bold()
+                        } else {
+                            FontWeight::MEDIUM
+                        })
                         .text_color(if is_pinned {
                             palette.accent_amber
                         } else {
-                            palette.text_muted
+                            glass.text_body
                         })
                         .on_click(move |_, _, _| on_pin(id))
-                        .child(if is_pinned {
-                            t!("footer.favorited_state").to_string()
-                        } else {
-                            t!("footer.favorite").to_string()
+                        .when(show_dock_icons, |el| {
+                            el.child(app_icon(
+                                AppIcon::Star,
+                                dock_icon_sz,
+                                if is_pinned {
+                                    palette.accent_amber
+                                } else {
+                                    glass.text_secondary
+                                },
+                            ))
+                        })
+                        .when(show_dock_labels, |el| {
+                            el.child(if is_pinned {
+                                t!("footer.favorited_state").to_string()
+                            } else {
+                                t!("footer.favorite").to_string()
+                            })
                         }),
                 )
                 .child(
                     div()
                         .id("preview-act-alias")
                         .cursor_pointer()
-                        .px(px(7.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
-                        .hover(|s| s.bg(palette.bg_elevated).text_color(palette.text_primary))
-                        .text_size(px(11.0))
-                        .line_height(px(14.0))
-                        .text_color(if has_alias {
-                            palette.text_primary
+                        .h(px(23.0))
+                        .when(icon_only_dock, |el| el.w(px(26.0)).justify_center())
+                        .when(!icon_only_dock, |el| el.px(px(dock_px)))
+                        .rounded_full()
+                        .when(has_alias, |el| {
+                            el.bg(glass.pill_thumb_bg).shadow(glass.pill_thumb_shadow())
+                        })
+                        .hover(|s| {
+                            if has_alias {
+                                s
+                            } else {
+                                s.bg(glass.row_hover_bg).text_color(glass.text_strong)
+                            }
+                        })
+                        .active(|s| s.opacity(0.82))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(act_font))
+                        .line_height(px(act_lh))
+                        .font_weight(if has_alias {
+                            ui_weight_bold()
                         } else {
-                            palette.text_muted
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if has_alias {
+                            glass.text_strong
+                        } else {
+                            glass.text_body
                         })
                         .on_click(move |_, win, cx| on_alias(win, cx))
-                        .child(t!("preview.alias").to_string()),
+                        .when(show_dock_icons, |el| {
+                            el.child(app_icon(AppIcon::Edit, dock_icon_sz, glass.text_secondary))
+                        })
+                        .when(show_dock_labels, |el| {
+                            el.child(t!("preview.alias").to_string())
+                        }),
                 )
                 .child(
                     div()
                         .id("preview-act-group")
                         .cursor_pointer()
-                        .px(px(7.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
-                        .hover(|s| s.bg(palette.bg_elevated).text_color(palette.text_primary))
-                        .text_size(px(11.0))
-                        .line_height(px(14.0))
-                        .text_color(if has_group {
-                            palette.accent_blue
+                        .h(px(23.0))
+                        .when(icon_only_dock, |el| el.w(px(26.0)).justify_center())
+                        .when(!icon_only_dock, |el| el.px(px(dock_px)))
+                        .rounded_full()
+                        .when(has_group, |el| {
+                            el.bg(glass.pill_thumb_bg).shadow(glass.pill_thumb_shadow())
+                        })
+                        .hover(|s| {
+                            if has_group {
+                                s
+                            } else {
+                                s.bg(glass.row_hover_bg).text_color(glass.text_strong)
+                            }
+                        })
+                        .active(|s| s.opacity(0.82))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(act_font))
+                        .line_height(px(act_lh))
+                        .font_weight(if has_group {
+                            ui_weight_bold()
                         } else {
-                            palette.text_muted
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(if has_group {
+                            glass.accent_text
+                        } else {
+                            glass.text_body
                         })
                         .on_click(move |_, win, cx| on_group(win, cx))
-                        .child("分组"),
+                        .when(show_dock_icons, |el| {
+                            el.child(app_icon(
+                                AppIcon::Folder,
+                                dock_icon_sz,
+                                if has_group {
+                                    glass.accent_text
+                                } else {
+                                    glass.text_secondary
+                                },
+                            ))
+                        })
+                        .when(show_dock_labels, |el| {
+                            el.child(t!("preview.group_short").to_string())
+                        }),
                 )
                 .when(is_editable_text, |el| {
                     el.child(
                         div()
                             .id("preview-act-edit")
                             .cursor_pointer()
-                            .px(px(7.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
-                            .hover(|s| s.bg(palette.bg_elevated).text_color(palette.text_primary))
-                            .text_size(px(11.0))
-                            .line_height(px(14.0))
-                            .text_color(palette.text_muted)
+                            .h(px(23.0))
+                            .when(icon_only_dock, |d| d.w(px(26.0)).justify_center())
+                            .when(!icon_only_dock, |d| d.px(px(dock_px)))
+                            .rounded_full()
+                            .hover(|s| s.bg(glass.row_hover_bg).text_color(glass.text_strong))
+                            .active(|s| s.opacity(0.82))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(act_font))
+                            .line_height(px(act_lh))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(glass.text_body)
                             .on_click(move |_, win, cx| on_edit(win, cx))
-                            .child(t!("preview.edit").to_string()),
+                            .when(show_dock_icons, |d| {
+                                d.child(app_icon(AppIcon::Code, dock_icon_sz, glass.text_secondary))
+                            })
+                            .when(show_dock_labels, |d| {
+                                d.child(t!("preview.edit").to_string())
+                            }),
                     )
                 })
                 .child(
                     div()
+                        .id("preview-act-pin-screen")
+                        .cursor_pointer()
+                        .h(px(23.0))
+                        .when(icon_only_dock, |el| el.w(px(26.0)).justify_center())
+                        .when(!icon_only_dock, |el| el.px(px(dock_px)))
+                        .rounded_full()
+                        .hover(|s| s.bg(glass.row_hover_bg).text_color(glass.accent_text))
+                        .active(|s| s.opacity(0.82))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(act_font))
+                        .line_height(px(act_lh))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(glass.text_body)
+                        .on_click(move |_, _, _| on_pin_screen(id))
+                        .when(show_dock_icons, |el| {
+                            el.child(app_icon(
+                                AppIcon::PinScreen,
+                                dock_icon_sz,
+                                glass.text_secondary,
+                            ))
+                        })
+                        .when(show_dock_labels, |el| {
+                            el.child(t!("preview.pin_screen_short").to_string())
+                        }),
+                )
+                .child(
+                    div()
                         .id("preview-act-del")
                         .cursor_pointer()
-                        .px(px(7.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
-                        .hover(|s| s.bg(palette.bg_elevated).text_color(palette.accent_red))
-                        .text_size(px(11.0))
-                        .line_height(px(14.0))
-                        .text_color(palette.text_muted)
+                        .h(px(23.0))
+                        .when(icon_only_dock, |el| el.w(px(26.0)).justify_center())
+                        .when(!icon_only_dock, |el| el.px(px(dock_px)))
+                        .rounded_full()
+                        .hover(|s| s.bg(with_alpha(palette.accent_red, 0.12)))
+                        .active(|s| s.opacity(0.82))
+                        .flex()
+                        .items_center()
+                        .gap(px(4.0))
+                        .text_size(px(act_font))
+                        .line_height(px(act_lh))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(glass.danger_text)
                         .on_click(move |_, _, cx| on_del(id, cx))
-                        .child(t!("preview.delete").to_string()),
+                        .when(show_dock_icons, |el| {
+                            el.child(app_icon(AppIcon::Trash, dock_icon_sz, glass.danger_text))
+                        })
+                        .when(show_dock_labels, |el| {
+                            el.child(t!("preview.delete").to_string())
+                        }),
                 ),
         )
         .child(
@@ -986,16 +1275,23 @@ fn render_clean_action_bar(
                         div()
                             .id("preview-act-open-url")
                             .cursor_pointer()
+                            .h(px(29.0))
                             .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(7.0))
-                            .bg(palette.bg_elevated)
-                            .hover(|s| s.bg(palette.bg_hover))
-                            .text_size(px(11.0))
-                            .line_height(px(15.0))
-                            .text_color(palette.text_secondary)
+                            .rounded_full()
+                            .bg(glass.card_bg)
+                            .border_1()
+                            .border_color(glass.hairline_border_strong)
+                            .hover(|s| s.bg(glass.accent_soft_bg).text_color(glass.accent_text))
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .text_size(px(act_font))
+                            .line_height(px(act_lh))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(glass.text_secondary)
                             .on_click(move |_, _, _| on_open_url(u.clone()))
-                            .child(t!("url.open_browser").to_string()),
+                            .child(app_icon(AppIcon::External, 11.0, glass.accent_text))
+                            .child(t!("preview.open_short").to_string()),
                     )
                 })
                 .when(!is_url && show_plain_btn, |el| {
@@ -1003,14 +1299,20 @@ fn render_clean_action_bar(
                         div()
                             .id("preview-act-paste-plain")
                             .cursor_pointer()
+                            .h(px(29.0))
                             .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(7.0))
-                            .bg(palette.bg_elevated)
-                            .hover(|s| s.bg(palette.bg_hover))
-                            .text_size(px(11.0))
-                            .line_height(px(15.0))
-                            .text_color(palette.text_secondary)
+                            .rounded_full()
+                            .bg(glass.card_bg)
+                            .border_1()
+                            .border_color(glass.hairline_border_strong)
+                            .hover(|s| s.bg(glass.row_hover_bg).text_color(glass.text_strong))
+                            .active(|s| s.opacity(0.82))
+                            .flex()
+                            .items_center()
+                            .text_size(px(act_font))
+                            .line_height(px(act_lh))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(glass.text_secondary)
                             .on_click(move |_, _, _| on_paste_plain(id, true))
                             .child(t!("footer.paste_plain").to_string()),
                     )
@@ -1021,28 +1323,29 @@ fn render_clean_action_bar(
                         div()
                             .id("preview-act-copy-selected")
                             .cursor_pointer()
+                            .h(px(29.0))
                             .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(7.0))
+                            .rounded_full()
                             .bg(if selected_copied {
-                                palette.accent_green_soft
+                                glass.status_green_bg
                             } else {
-                                palette.accent_blue_soft
+                                glass.accent_soft_bg
                             })
-                            .hover(|s| {
-                                if selected_copied {
-                                    s
-                                } else {
-                                    s.bg(palette.bg_selected)
-                                }
+                            .border_1()
+                            .border_color(if selected_copied {
+                                glass.status_green_border
+                            } else {
+                                glass.accent_soft_border
                             })
+                            .flex()
+                            .items_center()
                             .text_size(px(act_font))
                             .line_height(px(act_lh))
-                            .font_weight(FontWeight::MEDIUM)
+                            .font_weight(ui_weight_bold())
                             .text_color(if selected_copied {
-                                palette.accent_green
+                                glass.status_green_text
                             } else {
-                                palette.accent_blue
+                                glass.accent_text
                             })
                             .on_click(move |_, _, cx| {
                                 cb(
@@ -1060,36 +1363,64 @@ fn render_clean_action_bar(
                 })
                 .child(
                     div()
-                        .id("preview-act-pin-screen")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(7.0))
-                        .bg(palette.accent_blue_soft)
-                        .hover(|s| s.bg(palette.bg_hover))
-                        .text_size(px(act_font))
-                        .line_height(px(act_lh))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.accent_blue)
-                        .on_click(move |_, _, _| on_pin_screen(id))
-                        .child(t!("preview.pin_to_screen").to_string()),
-                )
-                .child(
-                    div()
                         .id("preview-act-paste")
                         .cursor_pointer()
                         .flex_shrink_0()
-                        .px(px(spx(ui_scale, 13.0)))
-                        .py(px(spx(ui_scale, 5.0)))
-                        .rounded(px(7.0))
-                        .bg(palette.accent_blue)
-                        .text_size(px(act_font))
-                        .line_height(px(act_lh))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.accent_on_primary)
+                        .h(px(31.0))
+                        .pl(px(spx(
+                            ui_scale,
+                            if bar_layout.compact_cta_label {
+                                11.0
+                            } else if bar_layout.show_cta_enter_glyph {
+                                14.0
+                            } else {
+                                12.0
+                            },
+                        )))
+                        .pr(px(spx(
+                            ui_scale,
+                            if bar_layout.compact_cta_label {
+                                11.0
+                            } else if bar_layout.show_cta_enter_glyph {
+                                13.0
+                            } else {
+                                12.0
+                            },
+                        )))
+                        .rounded_full()
+                        .bg(glass.primary_cta_bg())
+                        .border_1()
+                        .border_color(glass.cta_border)
+                        .shadow(glass.primary_cta_shadow())
+                        .hover(|s| s.opacity(0.94))
+                        .active(|s| s.opacity(0.84))
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .gap(px(6.0))
                         .on_click(move |_, _, _| on_paste(id, false))
-                        .child(t!("footer.paste_now").to_string()),
+                        .child(
+                            div()
+                                .text_size(px(spx(ui_scale, 11.5)))
+                                .line_height(px(spx(ui_scale, 16.0)))
+                                .font_weight(ui_weight_bold())
+                                .text_color(glass.accent_on_primary)
+                                .child(if bar_layout.compact_cta_label {
+                                    t!("footer.paste").to_string()
+                                } else {
+                                    t!("footer.paste_now").to_string()
+                                }),
+                        )
+                        .when(bar_layout.show_cta_enter_glyph, |el| {
+                            el.child(
+                                div()
+                                    .text_size(px(spx(ui_scale, 10.5)))
+                                    .line_height(px(spx(ui_scale, 14.0)))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(with_alpha(glass.accent_on_primary, 0.85))
+                                    .child("↵"),
+                            )
+                        }),
                 ),
         )
         .into_any_element()
@@ -1283,5 +1614,30 @@ mod tests {
             SmartSubtype::Plain,
         ));
         assert!(secret_prep.semantic.sensitive.is_some());
+    }
+
+    #[test]
+    fn action_bar_layout_adapts_cleanly_across_wide_default_and_narrow_panes() {
+        // Wide user-resized pane: full icons + labels + enter glyph.
+        let wide = resolve_action_bar_layout(460.0, 5, 0);
+        assert_eq!(wide.dock_mode, ActionDockMode::IconAndLabel);
+        assert!(wide.show_cta_enter_glyph);
+        assert!(!wide.compact_cta_label);
+
+        // Default 716px dual pane (~364px right pane) for images (5 dock buttons):
+        // fits crisp text labels + full primary CTA without clipping.
+        let default_img = resolve_action_bar_layout(364.0, 5, 0);
+        assert_eq!(default_img.dock_mode, ActionDockMode::LabelOnly);
+        assert!(default_img.show_cta_enter_glyph);
+        assert!(!default_img.compact_cta_label);
+
+        // Default 716px dual pane with extra secondary button (e.g. URL/Code + 6 dock buttons):
+        // collapses dock cleanly to compact icon-only pills so all right CTAs fit.
+        let default_code = resolve_action_bar_layout(364.0, 6, 1);
+        assert_eq!(default_code.dock_mode, ActionDockMode::IconOnly);
+
+        // Minimum 560px dual pane (~261px right pane): compact icons + unobstructed CTA.
+        let min_narrow = resolve_action_bar_layout(261.0, 5, 0);
+        assert_eq!(min_narrow.dock_mode, ActionDockMode::IconOnly);
     }
 }

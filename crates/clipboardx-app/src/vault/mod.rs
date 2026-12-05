@@ -1,20 +1,29 @@
+mod detail;
+mod editor;
+mod locked;
+mod motion;
+mod row;
+
 use std::rc::Rc;
 
-use clipboardx_model::{VaultEntry, VaultEntryDraft, VaultEntryId, VaultUnlockPolicy};
+use clipboardx_model::{
+    LayoutSpec, ThemeId, VaultEntry, VaultEntryDraft, VaultEntryId, VaultUnlockPolicy,
+};
 use clipboardx_platform::AutofillAction;
 use clipboardx_storage::crypto::generate_strong_password;
-use gpui_kit::component::input::{Input, InputEvent, InputState};
+use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, Entity, Focusable, FontWeight, Hsla, SharedString, Subscription,
-    Window, div, px,
+    AnyElement, App, Background, BoxShadow, Context, Entity, Focusable, Hsla, Subscription, Window,
+    div, point, px,
 };
 use rust_i18n::t;
 
-use crate::icons::{
-    input_shield, is_blind_dragging, reset_blind_drag_click_guard, was_blind_drag_consumed,
-};
-use crate::theme::{ThemePalette, mono_font_family, ui_weight_bold};
+use crate::icons::{AppIcon, app_icon, was_blind_drag_consumed};
+use crate::theme::glass::{lighten_rgb, with_alpha};
+use crate::theme::{GlassTokens, ThemePalette, lerp_hsla, ui_weight_bold, vertical_gradient};
+
+pub use self::row::render_vault_list_row;
 
 /// Local UI state managing vault unlock prompts, inline credential editor,
 /// and password masking visibility.
@@ -53,15 +62,16 @@ impl VaultUiState {
         let title_input = cx
             .new(|cx| InputState::new(window, cx).placeholder(t!("vault.title_label").to_string()));
         let user_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(t!("vault.username_label").to_string())
+            InputState::new(window, cx).placeholder(t!("vault.username_email_label").to_string())
         });
         let pass_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder(t!("vault.password_label").to_string())
+                .placeholder(t!("vault.encrypted_password_label").to_string())
         });
-        let note_input = cx
-            .new(|cx| InputState::new(window, cx).placeholder(t!("vault.note_label").to_string()));
+        let note_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(t!("vault.note_optional").to_string())
+        });
 
         let sub_unlock =
             cx.subscribe_in(&passphrase_input, window, move |view, _st, ev, win, cx| {
@@ -258,220 +268,6 @@ pub struct VaultRowActions {
     pub on_quick_delete: VaultEntryActionCb,
 }
 
-/// Extracts a 1-to-2 character monogram from a credential title for its identity badge.
-pub(crate) fn vault_title_monogram(title: &str) -> String {
-    let trimmed = title.trim();
-    if trimmed.is_empty() {
-        return "KY".to_owned();
-    }
-    let words: Vec<&str> = trimmed.split_whitespace().collect();
-    let first = trimmed.chars().next().unwrap_or('K');
-    if !first.is_ascii() {
-        return first.to_string();
-    }
-    if words.len() >= 2
-        && let (Some(a), Some(b)) = (words[0].chars().next(), words[1].chars().next())
-        && a.is_ascii_alphanumeric()
-        && b.is_ascii_alphanumeric()
-    {
-        return format!("{}{}", a.to_ascii_uppercase(), b.to_ascii_uppercase());
-    }
-    let alnum: Vec<char> = trimmed
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(2)
-        .collect();
-    if alnum.is_empty() {
-        "KY".to_owned()
-    } else {
-        alnum.into_iter().map(|c| c.to_ascii_uppercase()).collect()
-    }
-}
-
-/// Picks a deterministic soft badge color pair from the entry title hash.
-fn vault_badge_colors(title: &str, palette: &ThemePalette) -> (Hsla, Hsla) {
-    let hash = title.bytes().fold(0usize, |acc, b| {
-        acc.wrapping_mul(31).wrapping_add(b as usize)
-    });
-    match hash % 4 {
-        0 => (palette.accent_amber_soft, palette.accent_amber),
-        1 => (palette.accent_blue_soft, palette.accent_blue),
-        2 => (palette.accent_purple_soft, palette.accent_purple),
-        _ => (palette.accent_green_soft, palette.accent_green),
-    }
-}
-
-/// Evaluates password strength into `(segments 0..=4, label)` based on length and character diversity.
-pub(crate) fn evaluate_password_strength(pw: &str) -> (u8, &'static str) {
-    let len = pw.chars().count();
-    if len == 0 {
-        return (0, "未输入");
-    }
-    let has_lower = pw.chars().any(|c| c.is_ascii_lowercase());
-    let has_upper = pw.chars().any(|c| c.is_ascii_uppercase());
-    let has_digit = pw.chars().any(|c| c.is_ascii_digit());
-    let has_symbol = pw.chars().any(|c| !c.is_ascii_alphanumeric());
-    let classes =
-        u8::from(has_lower) + u8::from(has_upper) + u8::from(has_digit) + u8::from(has_symbol);
-
-    let score = if len >= 14 && classes >= 3 {
-        4
-    } else if len >= 10 && classes >= 3 {
-        3
-    } else if len >= 8 && classes >= 2 {
-        2
-    } else {
-        1
-    };
-
-    let label = match score {
-        4 => "高强度",
-        3 => "较强",
-        2 => "一般",
-        _ => "偏弱",
-    };
-    (score, label)
-}
-
-/// Renders a single vault credential row in the left list.
-pub fn render_vault_list_row(
-    ix: usize,
-    entry: &VaultEntry,
-    is_active: bool,
-    is_pointer_hovered: bool,
-    ui_scale: f32,
-    palette: &ThemePalette,
-    actions: VaultRowActions,
-) -> AnyElement {
-    let spx = |base: f32| ((base * ui_scale) * 2.0).round() / 2.0;
-    let row_stride = (clipboardx_model::LayoutSpec::LIST_ROW_HEIGHT * ui_scale).round()
-        + (4.0 * ui_scale).round().max(3.0);
-    let row_bg = if is_active {
-        palette.bg_selected
-    } else if is_pointer_hovered {
-        palette.bg_hover
-    } else {
-        gpui_kit::transparent_black()
-    };
-
-    let subtitle = if entry.auto_submit {
-        format!("{} · 回车", entry.username)
-    } else {
-        entry.username.clone()
-    };
-
-    let monogram = vault_title_monogram(&entry.title);
-    let (badge_bg, badge_fg) = vault_badge_colors(&entry.title, palette);
-
-    let on_activate = Rc::clone(&actions.on_activate);
-    let on_hover = Rc::clone(&actions.on_hover);
-    let on_ctx = Rc::clone(&actions.on_context_menu);
-    let _ = &actions.on_quick_delete;
-
-    div()
-        .id(SharedString::from(format!("vault-row-{}", entry.id.0)))
-        .w_full()
-        .h(px(row_stride))
-        .pb(px(2.0))
-        .on_hover(move |hovered, _, cx| {
-            if !is_blind_dragging() {
-                on_hover(ix, *hovered, cx);
-            }
-        })
-        .on_mouse_down(gpui_kit::MouseButton::Left, |_, _, _| {
-            reset_blind_drag_click_guard();
-        })
-        .on_mouse_up(gpui_kit::MouseButton::Left, move |_, _, cx| {
-            if !is_blind_dragging() && !was_blind_drag_consumed() {
-                on_activate(ix, cx);
-            }
-        })
-        .on_mouse_down(gpui_kit::MouseButton::Right, move |ev, _, cx| {
-            cx.stop_propagation();
-            on_ctx(ix, ev.position, cx);
-        })
-        .child(
-            div()
-                .size_full()
-                .rounded(px(9.0))
-                .bg(row_bg)
-                .px(px(9.0))
-                .py(px(6.0))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(px(9.0))
-                .child(
-                    div()
-                        .size(px(26.0))
-                        .rounded(px(7.0))
-                        .bg(badge_bg)
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .font_family(mono_font_family())
-                        .text_size(px(9.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(badge_fg)
-                        .child(monogram),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .justify_center()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_size(px(spx(12.0)))
-                                .line_height(px(spx(15.5)))
-                                .font_weight(if is_active {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(palette.text_primary)
-                                .truncate()
-                                .child(entry.title.clone()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(spx(10.0)))
-                                .line_height(px(spx(13.0)))
-                                .text_color(palette.text_muted)
-                                .truncate()
-                                .child(subtitle),
-                        ),
-                )
-                .when(is_active, |el| {
-                    el.child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(10.0))
-                            .line_height(px(13.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.accent_blue)
-                            .child(t!("footer.autofill").to_string()),
-                    )
-                })
-                .when(!is_active && ix < 9, |el| {
-                    el.child(
-                        div()
-                            .flex_shrink_0()
-                            .font_family(mono_font_family())
-                            .text_size(px(9.5))
-                            .line_height(px(12.0))
-                            .text_color(palette.text_muted)
-                            .child(format!("^{}", ix + 1)),
-                    )
-                }),
-        )
-        .into_any_element()
-}
-
 /// Bundled state for rendering the right-side vault pane.
 pub struct VaultPaneProps<'a> {
     pub vault_unlocked: bool,
@@ -524,7 +320,7 @@ pub fn render_vault_right_pane(
         state.editor_open,
         props.selected_entry.is_some(),
     ) {
-        VaultRightPaneMode::Locked => render_locked_card(
+        VaultRightPaneMode::Locked => locked::render_locked_card(
             props.vault_initialized,
             props.has_passphrase,
             props.policy,
@@ -534,50 +330,12 @@ pub fn render_vault_right_pane(
             callbacks,
         ),
         VaultRightPaneMode::Editor => {
-            render_editor_card(state, props.editor_password_value, palette, callbacks)
+            editor::render_editor_card(state, props.editor_password_value, palette, callbacks)
         }
-        VaultRightPaneMode::Empty => div()
-            .size_full()
-            .rounded(px(12.0))
-            .bg(palette.bg_surface)
-            .p(px(24.0))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .size(px(40.0))
-                    .rounded(px(11.0))
-                    .bg(palette.accent_amber_soft)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .font_family(mono_font_family())
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(palette.accent_amber)
-                    .child("KEY"),
-            )
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .font_weight(ui_weight_bold())
-                    .text_color(palette.text_primary)
-                    .child(t!("vault.empty_title").to_string()),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(palette.text_muted)
-                    .text_center()
-                    .child(t!("vault.empty_hint").to_string()),
-            )
-            .into_any_element(),
+        VaultRightPaneMode::Empty => render_empty_card(palette),
         VaultRightPaneMode::Detail => {
             if let Some(entry) = props.selected_entry {
-                render_entry_detail_card(
+                detail::render_entry_detail_card(
                     entry,
                     props.policy,
                     state.reveal_password,
@@ -586,7 +344,7 @@ pub fn render_vault_right_pane(
                     callbacks,
                 )
             } else {
-                render_locked_card(
+                locked::render_locked_card(
                     props.vault_initialized,
                     props.has_passphrase,
                     props.policy,
@@ -600,1110 +358,270 @@ pub fn render_vault_right_pane(
     }
 }
 
-/// Renders the vault lock or initial passphrase setup card.
-fn render_locked_card(
-    vault_initialized: bool,
-    has_passphrase: bool,
-    policy: VaultUnlockPolicy,
-    supports_trusted_keyring: bool,
-    state: &VaultUiState,
-    palette: &ThemePalette,
-    callbacks: &VaultCallbacks,
-) -> AnyElement {
-    let is_init = !vault_initialized || !has_passphrase;
-    let title = if is_init {
-        t!("vault.init_title").to_string()
-    } else {
-        t!("vault.locked_title").to_string()
-    };
-    let hint = if is_init {
-        t!("vault.init_hint").to_string()
-    } else {
-        t!("vault.unlock_hint").to_string()
-    };
-    let btn_label = if is_init {
-        t!("vault.create_btn").to_string()
-    } else {
-        t!("vault.unlock_btn").to_string()
-    };
-
-    let show_trusted_btn = supports_trusted_keyring
-        && (!vault_initialized
-            || !has_passphrase
-            || policy == VaultUnlockPolicy::TrustedDeviceNoPrompt);
-    let on_unlock = Rc::clone(&callbacks.on_unlock_passphrase);
-    let on_trusted = Rc::clone(&callbacks.on_unlock_trusted);
-    let on_reset = Rc::clone(&callbacks.on_reset_vault);
-    let on_toggle_mask = Rc::clone(&callbacks.on_toggle_passphrase_mask);
-
+fn render_empty_card(palette: &ThemePalette) -> AnyElement {
+    let glass = vault_glass(palette);
     div()
         .size_full()
-        .rounded(px(12.0))
-        .bg(palette.bg_surface)
-        .px(px(20.0))
-        .py(px(16.0))
+        .rounded(px(LayoutSpec::RIGHT_SURFACE_RADIUS))
+        .bg(glass.island_right_bg)
+        .border_1()
+        .border_color(glass.island_right_border)
+        .shadow(glass.island_card_shadow())
+        .p(px(24.0))
         .flex()
         .flex_col()
-        .justify_between()
-        // Top security status strip
+        .items_center()
+        .justify_center()
+        .gap(px(10.0))
         .child(
             div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(
-                            div()
-                                .size(px(6.0))
-                                .rounded(px(999.0))
-                                .bg(palette.accent_amber),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .line_height(px(14.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.text_secondary)
-                                .child("账号保险箱"),
-                        ),
-                )
-                .child(
-                    div()
-                        .px(px(6.0))
-                        .py(px(2.0))
-                        .rounded(px(4.0))
-                        .bg(palette.bg_elevated)
-                        .font_family(mono_font_family())
-                        .text_size(px(9.0))
-                        .line_height(px(12.0))
-                        .text_color(palette.text_muted)
-                        .child("Argon2id · AES-256"),
-                ),
-        )
-        // Center unlock form
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .items_center()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .size(px(44.0))
-                        .rounded(px(12.0))
-                        .bg(palette.accent_amber_soft)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .font_family(mono_font_family())
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(palette.accent_amber)
-                        .child("KEY"),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .flex_col()
-                        .items_center()
-                        .gap(px(3.0))
-                        .child(
-                            div()
-                                .text_size(px(15.0))
-                                .line_height(px(20.0))
-                                .font_weight(ui_weight_bold())
-                                .text_color(palette.text_primary)
-                                .child(title),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .line_height(px(15.0))
-                                .text_color(palette.text_secondary)
-                                .text_center()
-                                .child(hint),
-                        ),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .max_w(px(314.0))
-                        .h(px(36.0))
-                        .rounded(px(9.0))
-                        .bg(palette.bg_code)
-                        .pl(px(12.0))
-                        .pr(px(8.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            div().flex_1().min_w_0().child(input_shield(
-                                "vault-passphrase-shield",
-                                Input::new(&state.passphrase_input)
-                                    .appearance(false)
-                                    .bordered(false)
-                                    .focus_bordered(false)
-                                    .into_any_element(),
-                            )),
-                        )
-                        .child(
-                            div()
-                                .id("vault-unlock-toggle-mask")
-                                .cursor_pointer()
-                                .flex_shrink_0()
-                                .px(px(6.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .bg(palette.bg_elevated)
-                                .hover(|s| s.bg(palette.bg_hover))
-                                .text_size(px(9.0))
-                                .line_height(px(12.0))
-                                .text_color(palette.text_muted)
-                                .on_click(move |_, win, cx| on_toggle_mask(win, cx))
-                                .child(if state.reveal_unlock_passphrase {
-                                    t!("vault.hide").to_string()
-                                } else {
-                                    t!("vault.show").to_string()
-                                }),
-                        )
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(5.0))
-                                .py(px(2.0))
-                                .rounded(px(4.0))
-                                .bg(palette.bg_surface)
-                                .font_family(mono_font_family())
-                                .text_size(px(9.0))
-                                .line_height(px(12.0))
-                                .text_color(palette.text_muted)
-                                .child("Enter"),
-                        ),
-                )
-                .when_some(state.unlock_error.clone(), |el, err| {
-                    el.child(
-                        div()
-                            .text_size(px(10.0))
-                            .text_color(palette.accent_red)
-                            .text_center()
-                            .child(err),
-                    )
-                })
-                .child(
-                    div()
-                        .id("btn-vault-unlock")
-                        .cursor_pointer()
-                        .w_full()
-                        .max_w(px(314.0))
-                        .h(px(34.0))
-                        .rounded(px(8.0))
-                        .bg(palette.accent_blue)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(12.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.accent_on_primary)
-                        .on_click(move |_, window, cx| on_unlock(window, cx))
-                        .child(btn_label),
-                ),
-        )
-        // Bottom secondary action (trusted-device unlock or reset on mismatch)
-        .child(
-            div()
-                .w_full()
+                .size(px(48.0))
+                .rounded(px(16.0))
+                .bg(glass.accent_soft_bg)
+                .border_1()
+                .border_color(glass.accent_soft_border)
                 .flex()
                 .items_center()
                 .justify_center()
-                .gap(px(8.0))
-                .when(show_trusted_btn && !state.unlock_key_mismatch, |el| {
-                    el.child(
-                        div()
-                            .id("btn-vault-trusted-init")
-                            .cursor_pointer()
-                            .px(px(12.0))
-                            .py(px(5.0))
-                            .rounded(px(7.0))
-                            .bg(palette.bg_elevated)
-                            .hover(|s| s.bg(palette.bg_hover))
-                            .text_size(px(10.0))
-                            .line_height(px(13.0))
-                            .text_color(palette.text_secondary)
-                            .on_click(move |_, window, cx| on_trusted(window, cx))
-                            .child(t!("vault.trusted_unlock_btn").to_string()),
-                    )
-                })
-                .when(
-                    !supports_trusted_keyring && !state.unlock_key_mismatch,
-                    |el| {
-                        el.child(
-                            div()
-                                .text_size(px(9.5))
-                                .line_height(px(13.0))
-                                .text_color(palette.text_muted)
-                                .text_center()
-                                .child(t!("vault.trusted_unavailable_hint").to_string()),
-                        )
-                    },
-                )
-                .when(state.unlock_key_mismatch, |el| {
-                    el.child(
-                        div()
-                            .id("btn-vault-reset")
-                            .cursor_pointer()
-                            .px(px(12.0))
-                            .py(px(5.0))
-                            .rounded(px(7.0))
-                            .bg(palette.bg_elevated)
-                            .hover(|s| s.bg(palette.bg_hover))
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.accent_red)
-                            .on_click(move |_, window, cx| on_reset(window, cx))
-                            .child(t!("vault.reset_vault_btn").to_string()),
-                    )
-                }),
+                .child(app_icon(AppIcon::Lock, 22.0, glass.accent_text)),
+        )
+        .child(
+            div()
+                .text_size(px(14.0))
+                .line_height(px(19.0))
+                .font_weight(ui_weight_bold())
+                .text_color(glass.text_strong)
+                .child(t!("vault.empty_title").to_string()),
+        )
+        .child(
+            div()
+                .max_w(px(260.0))
+                .text_size(px(11.0))
+                .line_height(px(15.5))
+                .text_color(glass.text_muted)
+                .text_center()
+                .child(t!("vault.empty_hint").to_string()),
         )
         .into_any_element()
 }
 
-/// Renders the unlocked credential detail card with paired fields and autofill sequence preview.
-fn render_entry_detail_card(
-    entry: &VaultEntry,
-    policy: VaultUnlockPolicy,
-    reveal_password: bool,
-    confirm_delete: bool,
+/// Derives Liquid Glass v2 tokens for vault surfaces directly from `palette`, automatically
+/// honoring Apple Green default toggles while following any user custom accent HEX.
+pub(crate) fn vault_glass(palette: &ThemePalette) -> GlassTokens {
+    let matches_preset_accent = ThemeId::ALL.iter().any(|id| {
+        let preset = ThemePalette::from_theme_id(*id);
+        (preset.accent_blue.h - palette.accent_blue.h).abs() < 0.005
+            && (preset.accent_blue.s - palette.accent_blue.s).abs() < 0.01
+            && (preset.accent_blue.l - palette.accent_blue.l).abs() < 0.01
+    });
+    palette.glass(true, !matches_preset_accent)
+}
+
+/// Extracts a 1-to-2 character monogram from a credential title for its identity badge.
+pub(crate) fn vault_title_monogram(title: &str) -> String {
+    let trimmed = title.trim();
+    if trimmed.is_empty() {
+        return "KY".to_owned();
+    }
+    let words: Vec<&str> = trimmed.split_whitespace().collect();
+    let first = trimmed.chars().next().unwrap_or('K');
+    if !first.is_ascii() {
+        return first.to_string();
+    }
+    if words.len() >= 2
+        && let (Some(a), Some(b)) = (words[0].chars().next(), words[1].chars().next())
+        && a.is_ascii_alphanumeric()
+        && b.is_ascii_alphanumeric()
+    {
+        return format!("{}{}", a.to_ascii_uppercase(), b.to_ascii_uppercase());
+    }
+    let alnum: Vec<char> = trimmed
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric())
+        .take(2)
+        .collect();
+    if alnum.is_empty() {
+        "KY".to_owned()
+    } else {
+        alnum.into_iter().map(|c| c.to_ascii_uppercase()).collect()
+    }
+}
+
+fn title_color_bucket(title: &str) -> usize {
+    title.bytes().fold(0usize, |acc, b| {
+        acc.wrapping_mul(31).wrapping_add(b as usize)
+    }) % 4
+}
+
+/// Picks a deterministic soft badge color pair `(bg, fg)` from the entry title hash.
+pub(crate) fn vault_badge_colors(
+    title: &str,
     palette: &ThemePalette,
-    callbacks: &VaultCallbacks,
-) -> AnyElement {
-    let status_pill_text = if policy == VaultUnlockPolicy::TrustedDeviceNoPrompt {
-        "信任本机"
-    } else {
-        "已解锁"
-    };
-
-    let mask_str = if reveal_password {
-        entry.password.clone()
-    } else {
-        "•".repeat(entry.password.chars().count().clamp(8, 14))
-    };
-
-    let monogram = vault_title_monogram(&entry.title);
-    let (badge_bg, badge_fg) = vault_badge_colors(&entry.title, palette);
-
-    let on_autofill_full = Rc::clone(&callbacks.on_autofill);
-    let on_autofill_user = Rc::clone(&callbacks.on_autofill);
-    let on_autofill_pass = Rc::clone(&callbacks.on_autofill);
-    let entry_full = entry.clone();
-    let entry_user = entry.clone();
-    let entry_pass = entry.clone();
-
-    let on_edit = Rc::clone(&callbacks.on_edit_entry);
-    let entry_edit = entry.clone();
-    let on_delete = Rc::clone(&callbacks.on_delete_entry);
-    let entry_id = entry.id;
-    let on_lock = Rc::clone(&callbacks.on_lock);
-    let on_reveal = Rc::clone(&callbacks.on_toggle_reveal);
-    let on_toggle_submit = Rc::clone(&callbacks.on_toggle_entry_submit);
-
-    div()
-        .size_full()
-        .rounded(px(12.0))
-        .bg(palette.bg_surface)
-        .overflow_hidden()
-        .pt(px(15.0))
-        .px(px(16.0))
-        .pb(px(12.0))
-        .flex()
-        .flex_col()
-        .gap(px(11.0))
-        // Identity header
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .min_w_0()
-                        .flex_1()
-                        .child(
-                            div()
-                                .size(px(34.0))
-                                .rounded(px(9.0))
-                                .bg(badge_bg)
-                                .flex_shrink_0()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .font_family(mono_font_family())
-                                .text_size(px(12.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(badge_fg)
-                                .child(monogram),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .flex()
-                                .flex_col()
-                                .gap(px(2.0))
-                                .child(
-                                    div()
-                                        .text_size(px(14.0))
-                                        .line_height(px(18.0))
-                                        .font_weight(ui_weight_bold())
-                                        .text_color(palette.text_primary)
-                                        .truncate()
-                                        .child(entry.title.clone()),
-                                )
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .line_height(px(13.0))
-                                        .text_color(palette.text_muted)
-                                        .child("SQLCipher 信封加密 · 本地离线"),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .px(px(8.0))
-                        .py(px(3.0))
-                        .rounded(px(999.0))
-                        .bg(palette.accent_green_soft)
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(
-                            div()
-                                .size(px(6.0))
-                                .rounded(px(999.0))
-                                .bg(palette.accent_green),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(9.0))
-                                .line_height(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.accent_green)
-                                .child(status_pill_text),
-                        ),
-                ),
-        )
-        // Paired username & password well
-        .child(
-            div()
-                .w_full()
-                .rounded(px(10.0))
-                .bg(palette.bg_code)
-                .p(px(6.0))
-                .flex()
-                .flex_col()
-                .gap(px(5.0))
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(34.0))
-                        .rounded(px(7.0))
-                        .bg(palette.bg_elevated)
-                        .pl(px(10.0))
-                        .pr(px(7.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(8.0))
-                        .child(
-                            div()
-                                .w(px(30.0))
-                                .flex_shrink_0()
-                                .text_size(px(10.0))
-                                .line_height(px(14.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.text_muted)
-                                .child("账号"),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_family(mono_font_family())
-                                .text_size(px(11.0))
-                                .line_height(px(15.0))
-                                .text_color(palette.text_primary)
-                                .truncate()
-                                .child(entry.username.clone()),
-                        )
-                        .child(small_pill(
-                            "vault-copy-user",
-                            "填账号".to_owned(),
-                            palette.bg_surface,
-                            palette.bg_hover,
-                            palette.text_secondary,
-                            move |_, _| {
-                                on_autofill_user(entry_user.clone(), AutofillAction::UsernameOnly);
-                            },
-                        )),
-                )
-                .child(
-                    div()
-                        .w_full()
-                        .h(px(34.0))
-                        .rounded(px(7.0))
-                        .bg(palette.bg_elevated)
-                        .pl(px(10.0))
-                        .pr(px(7.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .w(px(30.0))
-                                .flex_shrink_0()
-                                .text_size(px(10.0))
-                                .line_height(px(14.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.text_muted)
-                                .child("密码"),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .font_family(mono_font_family())
-                                .text_size(px(12.0))
-                                .line_height(px(15.0))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(palette.text_primary)
-                                .truncate()
-                                .child(mask_str),
-                        )
-                        .child(small_pill(
-                            "vault-reveal-pw",
-                            if reveal_password {
-                                t!("vault.hide").to_string()
-                            } else {
-                                t!("vault.show").to_string()
-                            },
-                            palette.bg_surface,
-                            palette.bg_hover,
-                            palette.text_muted,
-                            move |_, cx| on_reveal(cx),
-                        ))
-                        .child(small_pill(
-                            "vault-copy-pass",
-                            "填密码".to_owned(),
-                            palette.bg_surface,
-                            palette.bg_hover,
-                            palette.text_secondary,
-                            move |_, _| {
-                                on_autofill_pass(entry_pass.clone(), AutofillAction::PasswordOnly);
-                            },
-                        )),
-                ),
-        )
-        // Visual autofill sequence preview card with auto-submit toggle
-        .child(
-            div()
-                .id("vault-auto-submit-row")
-                .cursor_pointer()
-                .w_full()
-                .rounded(px(9.0))
-                .bg(palette.bg_code)
-                .px(px(11.0))
-                .py(px(9.0))
-                .on_click(move |_, _, cx| on_toggle_submit(entry_id, cx))
-                .flex()
-                .flex_col()
-                .gap(px(7.0))
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .items_center()
-                        .justify_between()
-                        .child(
-                            div()
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.text_secondary)
-                                .child("连填序列预览 · 完成后自动还原剪贴板"),
-                        )
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .text_size(px(10.0))
-                                        .line_height(px(13.0))
-                                        .text_color(palette.text_muted)
-                                        .child("自动回车"),
-                                )
-                                .child(mini_toggle(entry.auto_submit, palette)),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(step_chip(
-                            "账号",
-                            false,
-                            palette.bg_elevated,
-                            palette.text_primary,
-                        ))
-                        .child(step_arrow(palette))
-                        .child(step_chip(
-                            "Tab",
-                            true,
-                            palette.bg_elevated,
-                            palette.text_secondary,
-                        ))
-                        .child(step_arrow(palette))
-                        .child(step_chip(
-                            "密码",
-                            false,
-                            palette.bg_elevated,
-                            palette.text_primary,
-                        ))
-                        .child(step_arrow(palette))
-                        .child(step_chip(
-                            "Enter",
-                            true,
-                            if entry.auto_submit {
-                                palette.accent_blue_soft
-                            } else {
-                                palette.bg_elevated
-                            },
-                            if entry.auto_submit {
-                                palette.accent_blue
-                            } else {
-                                palette.text_muted
-                            },
-                        )),
-                ),
-        )
-        // Optional note line
-        .when(!entry.note.trim().is_empty(), |el| {
-            el.child(
-                div()
-                    .px(px(2.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(10.0))
-                            .line_height(px(14.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.text_muted)
-                            .child("备注"),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(10.0))
-                            .line_height(px(14.0))
-                            .text_color(palette.text_secondary)
-                            .truncate()
-                            .child(entry.note.trim().to_owned()),
-                    ),
-            )
-        })
-        .child(div().flex_1())
-        // Bottom action bar
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(8.0))
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .id("vault-edit-btn")
-                                .cursor_pointer()
-                                .px(px(7.0))
-                                .py(px(4.0))
-                                .rounded(px(6.0))
-                                .hover(|s| {
-                                    s.bg(palette.bg_elevated).text_color(palette.text_primary)
-                                })
-                                .text_size(px(11.0))
-                                .line_height(px(14.0))
-                                .text_color(palette.text_muted)
-                                .on_click(move |_, window, cx| {
-                                    on_edit(entry_edit.clone(), window, cx)
-                                })
-                                .child(t!("preview.edit").to_string()),
-                        )
-                        .child(
-                            div()
-                                .id("vault-lock-btn")
-                                .cursor_pointer()
-                                .px(px(7.0))
-                                .py(px(4.0))
-                                .rounded(px(6.0))
-                                .hover(|s| {
-                                    s.bg(palette.bg_elevated).text_color(palette.text_primary)
-                                })
-                                .text_size(px(11.0))
-                                .line_height(px(14.0))
-                                .text_color(palette.text_muted)
-                                .on_click(move |_, window, cx| on_lock(window, cx))
-                                .child(t!("vault.lock_btn").to_string()),
-                        )
-                        .child(
-                            div()
-                                .id("vault-del-btn")
-                                .cursor_pointer()
-                                .px(px(7.0))
-                                .py(px(4.0))
-                                .rounded(px(6.0))
-                                .bg(if confirm_delete {
-                                    palette.bg_elevated
-                                } else {
-                                    gpui_kit::transparent_black()
-                                })
-                                .hover(|s| s.bg(palette.bg_elevated).text_color(palette.accent_red))
-                                .text_size(px(11.0))
-                                .line_height(px(14.0))
-                                .font_weight(if confirm_delete {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if confirm_delete {
-                                    palette.accent_red
-                                } else {
-                                    palette.text_muted
-                                })
-                                .on_click(move |_, _, cx| on_delete(entry_id, cx))
-                                .child(if confirm_delete {
-                                    t!("vault.confirm_delete").to_string()
-                                } else {
-                                    t!("preview.delete").to_string()
-                                }),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("vault-autofill-cta")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .px(px(13.0))
-                        .py(px(5.0))
-                        .rounded(px(7.0))
-                        .bg(palette.accent_blue)
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .on_click(move |_, _, _| {
-                            if !was_blind_drag_consumed() {
-                                on_autofill_full(entry_full.clone(), AutofillAction::FullSequence);
-                            }
-                        })
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .line_height(px(15.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.accent_on_primary)
-                                .child(t!("footer.autofill").to_string()),
-                        )
-                        .child(
-                            div()
-                                .px(px(5.0))
-                                .py(px(1.0))
-                                .rounded(px(4.0))
-                                .bg(gpui_kit::hsla(0.0, 0.0, 1.0, 0.2))
-                                .font_family(mono_font_family())
-                                .text_size(px(9.0))
-                                .line_height(px(12.0))
-                                .text_color(palette.accent_on_primary)
-                                .child("Enter"),
-                        ),
-                ),
-        )
-        .into_any_element()
+    glass: &GlassTokens,
+) -> (Hsla, Hsla) {
+    let soft_alpha = if glass.is_dark { 0.22 } else { 0.14 };
+    match title_color_bucket(title) {
+        0 => (
+            with_alpha(palette.accent_amber, soft_alpha),
+            palette.accent_amber,
+        ),
+        1 => (
+            with_alpha(palette.accent_blue, soft_alpha),
+            palette.accent_blue,
+        ),
+        2 => (
+            with_alpha(palette.accent_purple, soft_alpha),
+            palette.accent_purple,
+        ),
+        _ => (
+            with_alpha(palette.accent_green, soft_alpha),
+            palette.accent_green,
+        ),
+    }
 }
 
-/// Renders the inline credential creation/editing form with live strength meter and generator.
-fn render_editor_card(
-    state: &VaultUiState,
-    password_value: &str,
-    palette: &ThemePalette,
-    callbacks: &VaultCallbacks,
-) -> AnyElement {
-    let heading = if state.editing_id.is_some() {
-        t!("vault.edit_title").to_string()
-    } else {
-        t!("vault.new_title").to_string()
+/// Derives a smooth 180° vertical gradient for the 38×38 detail monogram emblem.
+pub(crate) fn vault_badge_gradient(title: &str, palette: &ThemePalette) -> Background {
+    let base = match title_color_bucket(title) {
+        0 => palette.accent_amber,
+        1 => palette.accent_blue,
+        2 => palette.accent_purple,
+        _ => palette.accent_green,
     };
-
-    let (strength_segs, strength_label) = evaluate_password_strength(password_value);
-    let pw_len = password_value.chars().count();
-    let strength_color = match strength_segs {
-        4 => palette.accent_green,
-        3 => palette.accent_blue,
-        2 => palette.accent_amber,
-        1 => palette.accent_red,
-        _ => palette.text_muted,
-    };
-    let strength_text = if pw_len > 0 {
-        format!("{strength_label} · {pw_len} 位")
-    } else {
-        "支持一键生成 16 位强密码".to_owned()
-    };
-
-    let on_save = Rc::clone(&callbacks.on_save_editor);
-    let on_cancel = Rc::clone(&callbacks.on_cancel_editor);
-    let on_cancel_top = Rc::clone(&callbacks.on_cancel_editor);
-    let on_toggle = Rc::clone(&callbacks.on_toggle_editor_submit);
-    let on_gen = Rc::clone(&callbacks.on_generate_password);
-    let on_mask = Rc::clone(&callbacks.on_toggle_editor_pass_mask);
-
-    div()
-        .size_full()
-        .rounded(px(12.0))
-        .bg(palette.bg_surface)
-        .pt(px(14.0))
-        .px(px(16.0))
-        .pb(px(12.0))
-        .flex()
-        .flex_col()
-        .gap(px(8.0))
-        // Header
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .size(px(7.0))
-                                .rounded(px(999.0))
-                                .bg(palette.accent_amber),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(13.0))
-                                .line_height(px(17.0))
-                                .font_weight(ui_weight_bold())
-                                .text_color(palette.text_primary)
-                                .child(heading),
-                        ),
-                )
-                .child(if let Some(err) = &state.editor_error {
-                    div()
-                        .text_size(px(10.0))
-                        .text_color(palette.accent_red)
-                        .child(err.clone())
-                        .into_any_element()
-                } else {
-                    div()
-                        .id("vault-editor-esc-top")
-                        .cursor_pointer()
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
-                        .text_color(palette.text_muted)
-                        .hover(|s| s.text_color(palette.text_primary))
-                        .on_click(move |_, _, cx| on_cancel_top(cx))
-                        .child("Esc 取消")
-                        .into_any_element()
-                }),
-        )
-        // Form fields
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .flex_col()
-                .gap(px(6.0))
-                .child(editor_field_row("标题", &state.title_input, None, palette))
-                .child(editor_field_row("账号", &state.user_input, None, palette))
-                .child(editor_field_row(
-                    "密码",
-                    &state.pass_input,
-                    Some(
-                        div()
-                            .flex()
-                            .items_center()
-                            .gap(px(4.0))
-                            .flex_shrink_0()
-                            .child(
-                                div()
-                                    .id("vault-gen-strong-pw")
-                                    .cursor_pointer()
-                                    .px(px(7.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .bg(palette.accent_blue_soft)
-                                    .hover(|s| s.bg(palette.bg_hover))
-                                    .text_size(px(9.0))
-                                    .line_height(px(12.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.accent_blue)
-                                    .on_click(move |_, win, cx| on_gen(win, cx))
-                                    .child(t!("vault.generate_pw").to_string()),
-                            )
-                            .child(
-                                div()
-                                    .id("vault-editor-toggle-mask")
-                                    .cursor_pointer()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(5.0))
-                                    .bg(palette.bg_elevated)
-                                    .hover(|s| s.bg(palette.bg_hover))
-                                    .text_size(px(9.0))
-                                    .line_height(px(12.0))
-                                    .text_color(palette.text_muted)
-                                    .on_click(move |_, win, cx| on_mask(win, cx))
-                                    .child(if state.reveal_editor_password {
-                                        t!("vault.hide").to_string()
-                                    } else {
-                                        t!("vault.show").to_string()
-                                    }),
-                            )
-                            .into_any_element(),
-                    ),
-                    palette,
-                ))
-                // 4-segment password strength indicator
-                .child(
-                    div()
-                        .w_full()
-                        .px(px(2.0))
-                        .pb(px(2.0))
-                        .flex()
-                        .items_center()
-                        .gap(px(12.0))
-                        .child(div().flex_1().flex().items_center().gap(px(4.0)).children(
-                            (1..=4u8).map(|idx| {
-                                div().flex_1().h(px(4.0)).rounded(px(999.0)).bg(
-                                    if idx <= strength_segs {
-                                        strength_color
-                                    } else {
-                                        palette.bg_elevated
-                                    },
-                                )
-                            }),
-                        ))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .text_size(px(9.0))
-                                .line_height(px(12.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(strength_color)
-                                .child(strength_text),
-                        ),
-                )
-                .child(editor_field_row("备注", &state.note_input, None, palette)),
-        )
-        .child(div().flex_1())
-        // Footer with auto-submit toggle and Save/Cancel actions
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .child(
-                    div()
-                        .id("vault-editor-auto-submit")
-                        .cursor_pointer()
-                        .flex()
-                        .items_center()
-                        .gap(px(7.0))
-                        .on_click(move |_, _, cx| on_toggle(cx))
-                        .child(mini_toggle(state.editor_auto_submit, palette))
-                        .child(
-                            div()
-                                .text_size(px(11.0))
-                                .line_height(px(14.0))
-                                .text_color(palette.text_secondary)
-                                .child("连填后自动回车"),
-                        ),
-                )
-                .child(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .id("vault-editor-cancel")
-                                .cursor_pointer()
-                                .px(px(11.0))
-                                .py(px(5.0))
-                                .rounded(px(7.0))
-                                .bg(palette.bg_elevated)
-                                .hover(|s| s.bg(palette.bg_hover))
-                                .text_size(px(11.0))
-                                .line_height(px(15.0))
-                                .text_color(palette.text_secondary)
-                                .on_click(move |_, _, cx| on_cancel(cx))
-                                .child(t!("vault.cancel_btn").to_string()),
-                        )
-                        .child(
-                            div()
-                                .id("vault-editor-save")
-                                .cursor_pointer()
-                                .px(px(13.0))
-                                .py(px(5.0))
-                                .rounded(px(7.0))
-                                .bg(palette.accent_blue)
-                                .text_size(px(11.0))
-                                .line_height(px(15.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.accent_on_primary)
-                                .on_click(move |_, window, cx| on_save(window, cx))
-                                .child(t!("vault.save_btn").to_string()),
-                        ),
-                ),
-        )
-        .into_any_element()
+    vertical_gradient(lighten_rgb(base, 0.22), base)
 }
 
-fn editor_field_row(
-    label: &str,
-    input: &Entity<InputState>,
-    right_slot: Option<AnyElement>,
-    palette: &ThemePalette,
-) -> AnyElement {
-    div()
-        .w_full()
-        .h(px(34.0))
-        .rounded(px(8.0))
-        .bg(palette.bg_code)
-        .pl(px(10.0))
-        .pr(px(8.0))
-        .flex()
-        .items_center()
-        .gap(px(8.0))
-        .child(
-            div()
-                .w(px(36.0))
-                .flex_shrink_0()
-                .text_size(px(10.0))
-                .line_height(px(14.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette.text_muted)
-                .child(label.to_owned()),
-        )
-        .child(
-            div().flex_1().min_w_0().child(input_shield(
-                SharedString::from(format!("vault-field-{label}")),
-                Input::new(input)
-                    .appearance(false)
-                    .bordered(false)
-                    .focus_bordered(false)
-                    .into_any_element(),
-            )),
-        )
-        .when_some(right_slot, |el, slot| el.child(slot))
-        .into_any_element()
+/// Evaluates password strength into `(segments 0..=4, semantic_tier_key)` based on length
+/// and character class diversity.
+pub(crate) fn evaluate_password_strength(pw: &str) -> (u8, &'static str) {
+    let len = pw.chars().count();
+    if len == 0 {
+        return (0, "empty");
+    }
+    let has_lower = pw.chars().any(|c| c.is_ascii_lowercase());
+    let has_upper = pw.chars().any(|c| c.is_ascii_uppercase());
+    let has_digit = pw.chars().any(|c| c.is_ascii_digit());
+    let has_symbol = pw.chars().any(|c| !c.is_ascii_alphanumeric());
+    let classes =
+        u8::from(has_lower) + u8::from(has_upper) + u8::from(has_digit) + u8::from(has_symbol);
+
+    let score = if len >= 14 && classes >= 3 {
+        4
+    } else if len >= 10 && classes >= 3 {
+        3
+    } else if len >= 8 && classes >= 2 {
+        2
+    } else {
+        1
+    };
+
+    let tier = match score {
+        4 => "strong",
+        3 => "good",
+        2 => "medium",
+        _ => "weak",
+    };
+    (score, tier)
 }
 
-fn mini_toggle(on: bool, palette: &ThemePalette) -> AnyElement {
+/// Renders a spring-animated Apple Liquid Glass `32×18` pill toggle (`progress` in `0.0..=1.0`).
+///
+/// Smoothly cross-fades the track between off/on colors and glides the circular knob with subtle
+/// mid-flight horizontal elasticity matching macOS Liquid Glass toggles.
+pub(crate) fn liquid_toggle_animated(progress: f32, glass: &GlassTokens) -> AnyElement {
+    let p = progress.clamp(0.0, 1.0);
+    let off_style = glass.liquid_toggle_style(false);
+    let on_style = glass.liquid_toggle_style(true);
+    let track_bg = lerp_hsla(off_style.track_bg, on_style.track_bg, p);
+    let mid_flight = (4.0 * p * (1.0 - p)).clamp(0.0, 1.0);
+    let stretch_w = 2.0 * mid_flight;
+    let knob_w = on_style.knob_size_px + stretch_w;
+    let travel = (on_style.width_px - 2.0 * on_style.padding_px - knob_w).max(0.0);
+    let knob_left = on_style.padding_px + travel * p;
+
+    let knob_shadow = vec![BoxShadow {
+        color: gpui_kit::hsla(0.0, 0.0, 0.0, if glass.is_dark { 0.35 } else { 0.16 }),
+        offset: point(px(0.0), px(1.0)),
+        blur_radius: px(2.0),
+        spread_radius: px(0.0),
+        inset: false,
+    }];
     div()
-        .w(px(28.0))
-        .h(px(16.0))
+        .relative()
+        .w(px(on_style.width_px))
+        .h(px(on_style.height_px))
         .rounded(px(999.0))
-        .bg(if on {
-            palette.accent_blue
-        } else {
-            palette.bg_elevated
-        })
-        .p(px(2.0))
-        .flex()
-        .items_center()
-        .when(on, |el| el.justify_end())
-        .when(!on, |el| el.justify_start())
+        .bg(track_bg)
+        .flex_shrink_0()
         .child(
             div()
-                .size(px(12.0))
+                .absolute()
+                .top(px(on_style.padding_px))
+                .left(px(knob_left))
+                .w(px(knob_w))
+                .h(px(on_style.knob_size_px))
                 .rounded(px(999.0))
-                .bg(gpui_kit::rgb(0xFFFFFF)),
+                .bg(on_style.knob_bg)
+                .shadow(knob_shadow),
         )
         .into_any_element()
 }
 
-fn step_chip(label: &'static str, mono: bool, bg: Hsla, fg: Hsla) -> AnyElement {
-    div()
-        .px(px(7.0))
-        .py(px(2.5))
-        .rounded(px(5.0))
-        .bg(bg)
-        .when(mono, |el| el.font_family(mono_font_family()))
-        .text_size(px(if mono { 9.0 } else { 10.0 }))
-        .line_height(px(13.0))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(fg)
-        .child(label)
-        .into_any_element()
+/// Returns a subtly brightened hover gradient for 3D blue primary CTA pills.
+pub(crate) fn primary_cta_hover_bg(glass: &GlassTokens) -> Background {
+    vertical_gradient(
+        lighten_rgb(glass.cta_grad_top, 0.08),
+        lighten_rgb(glass.cta_grad_bottom, 0.06),
+    )
 }
 
-fn step_arrow(palette: &ThemePalette) -> AnyElement {
-    div()
-        .font_family(mono_font_family())
-        .text_size(px(10.0))
-        .text_color(palette.text_muted)
-        .child("→")
-        .into_any_element()
-}
-
-fn small_pill(
+/// Renders an inline `r=999` soft gray glass capsule button (`Fill User`, `Fill Pass`).
+pub(crate) fn capsule_pill(
     id: &'static str,
     label: String,
-    bg_idle: Hsla,
-    bg_hover: Hsla,
-    fg: Hsla,
+    glass: &GlassTokens,
     on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    capsule_pill_toggle(id, label, false, glass, on_click)
+}
+
+/// Renders an inline `r=999` glass capsule button supporting an active/revealed soft-accent state
+/// plus tactile hover and active press feedback (used for password reveal/hide & fill actions).
+pub(crate) fn capsule_pill_toggle(
+    id: &'static str,
+    label: String,
+    active_tint: bool,
+    glass: &GlassTokens,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let idle_bg = if active_tint {
+        glass.accent_soft_bg
+    } else {
+        glass.close_btn_bg
+    };
+    let hover_bg = if active_tint {
+        glass.accent_soft_border
+    } else {
+        glass.close_btn_hover_bg
+    };
+    let fg = if active_tint {
+        glass.accent_text
+    } else {
+        glass.text_body
+    };
     div()
         .id(id)
         .cursor_pointer()
         .flex_shrink_0()
-        .px(px(8.0))
-        .py(px(3.0))
-        .rounded(px(5.0))
-        .bg(bg_idle)
-        .hover(|s| s.bg(bg_hover))
+        .px(px(10.0))
+        .py(px(4.0))
+        .rounded(px(999.0))
+        .bg(idle_bg)
+        .hover(move |s| s.bg(hover_bg))
+        .active(|s| s.opacity(0.76))
         .text_size(px(10.0))
-        .line_height(px(13.0))
-        .font_weight(FontWeight::MEDIUM)
+        .line_height(px(13.5))
+        .font_weight(ui_weight_bold())
         .text_color(fg)
         .on_click(move |_, window, cx| {
             if !was_blind_drag_consumed() {
@@ -1717,6 +635,7 @@ fn small_pill(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use clipboardx_model::AppConfig;
 
     #[test]
     fn monogram_handles_latin_multiword_and_cjk() {
@@ -1733,6 +652,10 @@ mod tests {
         assert_eq!(evaluate_password_strength("Abcd1234").0, 2);
         assert_eq!(evaluate_password_strength("Abcd1234!x").0, 3);
         assert_eq!(evaluate_password_strength("Kp9#vL2m!xR8qW4z").0, 4);
+
+        assert!(editor::localized_password_strength_summary(0, 0).is_none());
+        let strong = editor::localized_password_strength_summary(4, 16);
+        assert!(strong.as_deref().is_some_and(|s| s.contains("16")));
     }
 
     #[test]
@@ -1765,5 +688,58 @@ mod tests {
             resolve_vault_right_pane_mode(true, false, true),
             VaultRightPaneMode::Detail
         );
+    }
+
+    #[test]
+    fn trusted_unlock_button_respects_runtime_capability_probe_and_mismatch_guard() {
+        assert!(locked::should_show_trusted_unlock_button(
+            false,
+            false,
+            VaultUnlockPolicy::PromptWithTimeout,
+            true,
+            false
+        ));
+        assert!(locked::should_show_trusted_unlock_button(
+            true,
+            true,
+            VaultUnlockPolicy::TrustedDeviceNoPrompt,
+            true,
+            false
+        ));
+        // Capability probe false (e.g. ad-hoc macOS or headless Linux without Secret Service)
+        // MUST suppress trusted keyring unlock CTA (LESSONS #4/#5).
+        assert!(!locked::should_show_trusted_unlock_button(
+            true,
+            true,
+            VaultUnlockPolicy::TrustedDeviceNoPrompt,
+            false,
+            false
+        ));
+        // Key mismatch MUST suppress trusted unlock so reset CTA takes over cleanly.
+        assert!(!locked::should_show_trusted_unlock_button(
+            true,
+            true,
+            VaultUnlockPolicy::TrustedDeviceNoPrompt,
+            true,
+            true
+        ));
+    }
+
+    #[test]
+    fn vault_glass_derives_apple_green_toggle_for_presets_and_follows_custom_accent() {
+        let light = ThemePalette::from_theme_id(ThemeId::MinimalLight);
+        let preset_glass = vault_glass(&light);
+        let green_rgba: gpui_kit::Rgba = preset_glass.toggle_on_bg.into();
+        assert!(green_rgba.g > 0.70 && green_rgba.r < 0.30);
+
+        let cfg = AppConfig {
+            theme_mode: clipboardx_model::ThemeMode::AlwaysLight,
+            custom_accent_hex: Some("#AF52DE".to_owned()),
+            ..AppConfig::default()
+        };
+        let custom_palette =
+            ThemePalette::resolve_for_config(&cfg, gpui_kit::WindowAppearance::Light);
+        let custom_glass = vault_glass(&custom_palette);
+        assert_eq!(custom_glass.toggle_on_bg, custom_palette.accent_blue);
     }
 }

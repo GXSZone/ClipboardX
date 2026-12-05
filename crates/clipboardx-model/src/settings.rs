@@ -222,15 +222,15 @@ impl UiFontScale {
     /// Logical height of a single history/vault list row.
     pub const fn list_row_height(self) -> f32 {
         match self {
-            Self::Compact => 40.0,
-            Self::Standard => 44.0,
-            Self::Comfortable => 48.0,
+            Self::Compact => LayoutSpec::LIST_ROW_HEIGHT,
+            Self::Standard => 51.0,
+            Self::Comfortable => 56.0,
         }
     }
 
     /// Uniform list stride (row height + vertical gap).
     pub const fn list_row_stride(self) -> f32 {
-        self.list_row_height() + 4.0
+        self.list_row_height() + LayoutSpec::LIST_ROW_GAP
     }
 
     /// Scales a base font size in logical pixels, rounded to 0.5px increments for crisp rendering.
@@ -292,6 +292,10 @@ pub struct AppConfig {
     pub pin_default_opacity_percent: u8,
     #[serde(default)]
     pub capsule_expand_trigger: CapsuleExpandTrigger,
+    /// Delay (in milliseconds) before a hover-expanded panel collapses back into the edge
+    /// capsule after the pointer leaves the panel (`0` = immediate collapse, default).
+    #[serde(default)]
+    pub capsule_leave_collapse_delay_ms: u64,
     #[serde(default = "default_true")]
     pub auto_edge_snap: bool,
     pub launch_at_startup: bool,
@@ -378,6 +382,7 @@ impl Default for AppConfig {
             pin_hide_panel_after_pin: true,
             pin_default_opacity_percent: 100,
             capsule_expand_trigger: CapsuleExpandTrigger::Hover,
+            capsule_leave_collapse_delay_ms: 0,
             auto_edge_snap: true,
             launch_at_startup: false,
             remember_compact_mode: true,
@@ -427,6 +432,8 @@ impl Default for AppConfig {
 }
 
 impl AppConfig {
+    /// Maximum customizable hover-leave collapse delay in milliseconds (`5000ms`).
+    pub const CAPSULE_LEAVE_COLLAPSE_DELAY_MAX_MS: u64 = 5_000;
     /// Minimum customizable global UI scale percentage (`90%`).
     pub const UI_SCALE_MIN: u16 = 90;
     /// Default global UI scale percentage (`100%`).
@@ -435,22 +442,31 @@ impl AppConfig {
     pub const UI_SCALE_MAX: u16 = 150;
     /// Fine step increment for `-` / `+` buttons (`5%`).
     pub const UI_SCALE_STEP: u16 = 5;
-    /// Minimum user-resizable logical main panel height (`320px`).
-    pub const WINDOW_HEIGHT_MIN: f32 = 320.0;
+    /// Minimum user-resizable logical main panel height (`360px`).
+    pub const WINDOW_HEIGHT_MIN: f32 = 360.0;
     /// Maximum user-resizable logical main panel height (`1400px`).
     pub const WINDOW_HEIGHT_MAX: f32 = 1400.0;
-    /// Minimum user-resizable logical slim single-column panel width (`280px`).
-    pub const SLIM_WIDTH_MIN: f32 = 280.0;
+    /// Minimum user-resizable logical slim single-column panel width (`320px`).
+    pub const SLIM_WIDTH_MIN: f32 = 320.0;
     /// Maximum user-resizable logical slim single-column panel width (`640px`).
     pub const SLIM_WIDTH_MAX: f32 = 640.0;
-    /// Minimum user-resizable logical dual-pane panel width (`560px`).
-    pub const DUAL_WIDTH_MIN: f32 = 560.0;
+    /// Minimum user-resizable logical dual-pane panel width (`620px`).
+    pub const DUAL_WIDTH_MIN: f32 = 620.0;
     /// Maximum user-resizable logical dual-pane panel width (`1280px`).
     pub const DUAL_WIDTH_MAX: f32 = 1280.0;
     /// Minimum user-resizable logical hover preview card height (`160px`).
     pub const HOVER_PREVIEW_HEIGHT_MIN: f32 = 160.0;
     /// Maximum user-resizable logical hover preview card height (`560px`).
     pub const HOVER_PREVIEW_HEIGHT_MAX: f32 = 560.0;
+
+    /// Returns the hover-leave auto-collapse delay in milliseconds clamped to `[0, 5000]`.
+    pub const fn normalized_capsule_leave_collapse_delay_ms(&self) -> u64 {
+        if self.capsule_leave_collapse_delay_ms > Self::CAPSULE_LEAVE_COLLAPSE_DELAY_MAX_MS {
+            Self::CAPSULE_LEAVE_COLLAPSE_DELAY_MAX_MS
+        } else {
+            self.capsule_leave_collapse_delay_ms
+        }
+    }
 
     /// Returns the active global UI scale percentage clamped to `[90, 150]`.
     pub const fn normalized_ui_scale_percent(&self) -> u16 {
@@ -473,17 +489,17 @@ impl AppConfig {
         ((base * self.ui_scale_factor()) * 2.0).round() / 2.0
     }
 
-    /// Scaled dual-pane logical window width (e.g. `680px` at 100%, `850px` at 125%).
+    /// Scaled dual-pane logical window width (e.g. `716px` at 100%, `895px` at 125%).
     pub fn scaled_dual_width(&self) -> f32 {
         (LayoutSpec::WINDOW_DUAL_WIDTH * self.ui_scale_factor()).round()
     }
 
-    /// Scaled slim single-column logical window width (e.g. `328px` at 100%, `410px` at 125%).
+    /// Scaled slim single-column logical window width (e.g. `342px` at 100%, `428px` at 125%).
     pub fn scaled_slim_width(&self) -> f32 {
         (LayoutSpec::WINDOW_SLIM_WIDTH * self.ui_scale_factor()).round()
     }
 
-    /// Scaled default logical window height (e.g. `420px` at 100%, `525px` at 125%).
+    /// Scaled default logical window height (e.g. `460px` at 100%, `575px` at 125%).
     pub fn scaled_window_height(&self) -> f32 {
         (LayoutSpec::WINDOW_HEIGHT * self.ui_scale_factor()).round()
     }
@@ -571,14 +587,30 @@ impl AppConfig {
         (LayoutSpec::SETTINGS_NAV_WIDTH * self.ui_scale_factor()).round()
     }
 
-    /// Effective list row height scaling cleanly with `ui_scale_percent`.
+    /// Effective dual-pane list row height scaling cleanly with `ui_scale_percent`.
     pub fn scaled_list_row_height(&self) -> f32 {
         (LayoutSpec::LIST_ROW_HEIGHT * self.ui_scale_factor()).round()
     }
 
-    /// Effective list row stride (row height + vertical gap).
+    /// Effective dual-pane list row stride (row height + vertical gap, `50px` at 100%).
     pub fn scaled_list_row_stride(&self) -> f32 {
-        self.scaled_list_row_height() + (4.0 * self.ui_scale_factor()).round().max(3.0)
+        self.scaled_list_row_height()
+            + (LayoutSpec::LIST_ROW_GAP * self.ui_scale_factor())
+                .round()
+                .max(2.0)
+    }
+
+    /// Effective compact single-column list row height (`44px` at 100%).
+    pub fn scaled_slim_list_row_height(&self) -> f32 {
+        (LayoutSpec::LIST_ROW_SLIM_HEIGHT * self.ui_scale_factor()).round()
+    }
+
+    /// Effective compact single-column list row stride (`47px` at 100%).
+    pub fn scaled_slim_list_row_stride(&self) -> f32 {
+        self.scaled_slim_list_row_height()
+            + (LayoutSpec::LIST_ROW_GAP * self.ui_scale_factor())
+                .round()
+                .max(2.0)
     }
 
     /// Steps the UI scale percentage safely within `[90, 150]`.
@@ -647,7 +679,7 @@ mod tests {
     #[test]
     fn effective_window_height_honors_and_clamps_custom_height() {
         let mut cfg = AppConfig::default();
-        assert_eq!(cfg.effective_window_height(), 420.0);
+        assert_eq!(cfg.effective_window_height(), 460.0);
 
         cfg.remembered_window_height = Some(640.0);
         assert_eq!(cfg.effective_window_height(), 640.0);
@@ -682,10 +714,26 @@ mod tests {
             ui_scale_percent: 125,
             ..Default::default()
         };
-        assert_eq!(cfg.scaled_dual_width(), 850.0);
-        assert_eq!(cfg.scaled_slim_width(), 410.0);
-        assert_eq!(cfg.scaled_window_height(), 525.0);
-        assert_eq!(cfg.scaled_list_row_height(), 50.0);
+        assert_eq!(cfg.scaled_dual_width(), 895.0);
+        assert_eq!(cfg.scaled_slim_width(), 428.0);
+        assert_eq!(cfg.scaled_window_height(), 575.0);
+        assert_eq!(cfg.scaled_left_list_width(), 330.0);
+        assert_eq!(cfg.scaled_settings_nav_width(), 223.0);
+        assert_eq!(cfg.scaled_list_row_height(), 59.0);
+        assert_eq!(cfg.scaled_list_row_stride(), 63.0);
+        assert_eq!(cfg.scaled_slim_list_row_height(), 59.0);
+        assert_eq!(cfg.scaled_slim_list_row_stride(), 63.0);
+
+        let base = AppConfig::default();
+        assert_eq!(base.scaled_dual_width(), 716.0);
+        assert_eq!(base.scaled_slim_width(), 342.0);
+        assert_eq!(base.scaled_window_height(), 460.0);
+        assert_eq!(base.scaled_left_list_width(), 264.0);
+        assert_eq!(base.scaled_settings_nav_width(), 178.0);
+        assert_eq!(base.scaled_list_row_height(), 47.0);
+        assert_eq!(base.scaled_list_row_stride(), 50.0);
+        assert_eq!(base.scaled_slim_list_row_height(), 47.0);
+        assert_eq!(base.scaled_slim_list_row_stride(), 50.0);
 
         cfg.ui_scale_percent = 40;
         assert_eq!(cfg.normalized_ui_scale_percent(), AppConfig::UI_SCALE_MIN);

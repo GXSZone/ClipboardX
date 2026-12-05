@@ -1,8 +1,14 @@
+pub mod glass;
+pub mod liquid_pill;
+
 use std::borrow::Cow;
 
 use clipboardx_model::{AppConfig, RgbHex, ThemeId, ThemeMode, ThemeTokens};
 use gpui_kit::component::{Theme as ComponentTheme, ThemeMode as ComponentThemeMode};
-use gpui_kit::{App, BoxShadow, FontWeight, Hsla, Rgba, Window, WindowAppearance, point, px};
+use gpui_kit::{App, FontWeight, Hsla, Rgba, Window, WindowAppearance};
+
+pub use self::glass::{GlassTokens, liquid_close_button_style, vertical_gradient};
+pub use self::liquid_pill::{LiquidPillSpring, PillSlotLayout};
 
 /// Embedded Fira Code static font weights for monospace rendering.
 const FIRA_CODE_REGULAR: &[u8] = include_bytes!("../../../../assets/fonts/FiraCode-Regular.ttf");
@@ -46,6 +52,9 @@ pub fn ui_weight_bold() -> FontWeight {
 #[derive(Clone, Debug)]
 pub struct ThemePalette {
     pub is_dark: bool,
+    /// Continuous polarity blend (`0.0` = light, `1.0` = dark) interpolated during 280ms
+    /// Light <-> Dark theme cross-fades so [`GlassTokens`] transitions without a midpoint snap.
+    pub dark_factor: f32,
     pub bg_window: Hsla,
     pub bg_surface: Hsla,
     pub bg_elevated: Hsla,
@@ -89,10 +98,20 @@ impl ThemeSignature {
 }
 
 impl ThemePalette {
-    /// Builds a GPUI palette from the SSOT theme identifier (used in unit tests).
-    #[cfg(test)]
+    /// Builds a GPUI palette from the SSOT theme identifier.
     pub fn from_theme_id(theme_id: ThemeId) -> Self {
         Self::from_tokens(theme_id.tokens(), theme_id.is_dark())
+    }
+
+    /// Derives Apple Liquid Glass v2 material tokens for the requested translucency and accent mode.
+    pub fn glass(&self, vibrancy: bool, has_custom_accent: bool) -> GlassTokens {
+        GlassTokens::derive(self, vibrancy, has_custom_accent)
+    }
+
+    /// Derives Apple Liquid Glass v2 material tokens using `window_vibrancy` and
+    /// `custom_accent_hex` from `config`.
+    pub fn glass_for_config(&self, config: &AppConfig) -> GlassTokens {
+        GlassTokens::from_palette_and_config(self, config)
     }
 
     /// Resolves the effective GPUI palette from `AppConfig` and OS appearance, applying
@@ -111,6 +130,7 @@ impl ThemePalette {
     pub fn from_tokens(tokens: ThemeTokens, is_dark: bool) -> Self {
         Self {
             is_dark,
+            dark_factor: if is_dark { 1.0 } else { 0.0 },
             bg_window: hex_to_hsla(tokens.bg_window, 1.0),
             bg_surface: hex_to_hsla(tokens.bg_surface, 1.0),
             bg_elevated: hex_to_hsla(tokens.bg_elevated, 1.0),
@@ -136,71 +156,6 @@ impl ThemePalette {
         }
     }
 
-    /// Three-layer progressive ambient drop shadow sized well inside the `52px` outer
-    /// transparent shadow margin (`max extent <= 41px < 52px`) so every Gaussian tail
-    /// decays smoothly to exact `0.0` alpha with zero rectangular clipping artifacts.
-    pub fn window_shadows(&self) -> Vec<BoxShadow> {
-        if self.is_dark {
-            vec![
-                BoxShadow {
-                    color: rgba_black(self.shadow_primary_alpha * 0.68),
-                    offset: point(px(0.0), px(7.0)),
-                    blur_radius: px(18.0),
-                    spread_radius: px(-2.0),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: rgba_black(self.shadow_primary_alpha * 0.42),
-                    offset: point(px(0.0), px(3.0)),
-                    blur_radius: px(8.0),
-                    spread_radius: px(-1.0),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: rgba_black(self.shadow_tight_alpha * 0.90),
-                    offset: point(px(0.0), px(1.0)),
-                    blur_radius: px(2.5),
-                    spread_radius: px(0.0),
-                    inset: false,
-                },
-            ]
-        } else {
-            let mut tint = self.text_primary;
-            vec![
-                BoxShadow {
-                    color: {
-                        tint.a = self.shadow_primary_alpha * 0.31;
-                        tint
-                    },
-                    offset: point(px(0.0), px(7.0)),
-                    blur_radius: px(18.0),
-                    spread_radius: px(-2.0),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: {
-                        tint.a = self.shadow_primary_alpha * 0.23;
-                        tint
-                    },
-                    offset: point(px(0.0), px(3.0)),
-                    blur_radius: px(8.0),
-                    spread_radius: px(-1.0),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: {
-                        tint.a = self.shadow_tight_alpha * 0.45;
-                        tint
-                    },
-                    offset: point(px(0.0), px(0.5)),
-                    blur_radius: px(2.5),
-                    spread_radius: px(0.0),
-                    inset: false,
-                },
-            ]
-        }
-    }
-
     /// Smoothly interpolates every semantic color token between two themes for the
     /// 280ms dark/light hot theme cross-fade.
     pub fn lerp(from: &Self, to: &Self, t: f32) -> Self {
@@ -213,6 +168,7 @@ impl ThemePalette {
         }
         Self {
             is_dark: if p < 0.5 { from.is_dark } else { to.is_dark },
+            dark_factor: lerp_f32(from.dark_factor, to.dark_factor, p),
             bg_window: lerp_hsla(from.bg_window, to.bg_window, p),
             bg_surface: lerp_hsla(from.bg_surface, to.bg_surface, p),
             bg_elevated: lerp_hsla(from.bg_elevated, to.bg_elevated, p),
@@ -262,18 +218,14 @@ impl MotionSpec {
     /// Global dark/light theme cross-fade duration.
     pub const THEME_CROSSFADE_MS: f32 = 280.0;
 
-    /// Settings view enter and exit transition durations and offsets.
-    pub const SETTINGS_ENTER_MS: f32 = 220.0;
+    /// Settings view enter and exit transition horizontal slide offsets.
     pub const SETTINGS_ENTER_SLIDE_X: f32 = 16.0;
-    pub const SETTINGS_EXIT_MS: f32 = 220.0;
     pub const SETTINGS_EXIT_SLIDE_X: f32 = -12.0;
 
-    /// Smart hover preview card entrance duration and horizontal slide offset.
-    pub const IMAGE_HOVER_ENTER_MS: f32 = 150.0;
+    /// Smart hover preview card horizontal slide offset.
     pub const IMAGE_HOVER_SLIDE_X: f32 = 6.0;
 
-    /// Tray context menu pop-in duration (`160ms`, `+6px -> 0`).
-    pub const TRAY_MENU_ENTER_MS: f32 = 160.0;
+    /// Tray context menu pop-in vertical slide offset (`+6px -> 0`).
     pub const TRAY_MENU_SLIDE_Y: f32 = 6.0;
 }
 
@@ -424,16 +376,6 @@ pub fn contrasting_fg_for_hex(raw: &str) -> Hsla {
     }
 }
 
-fn rgba_black(alpha: f32) -> Hsla {
-    Rgba {
-        r: 0.0,
-        g: 0.0,
-        b: 0.0,
-        a: alpha,
-    }
-    .into()
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -478,8 +420,8 @@ mod tests {
         assert_eq!(MotionSpec::FULL_EXPAND_MS, 180.0);
         assert_eq!(MotionSpec::CAPSULE_COLLAPSE_MS, 180.0);
         assert_eq!(MotionSpec::THEME_CROSSFADE_MS, 280.0);
-        assert_eq!(MotionSpec::IMAGE_HOVER_ENTER_MS, 150.0);
         assert_eq!(MotionSpec::IMAGE_HOVER_SLIDE_X, 6.0);
+        assert_eq!(MotionSpec::TRAY_MENU_SLIDE_Y, 6.0);
     }
 
     #[test]

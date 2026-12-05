@@ -14,7 +14,7 @@ use gpui_kit::{Context, Window};
 use crate::history::DrawerTransitionVisual;
 use crate::shell::capsule::{CAPSULE_IDLE_HEIGHT, CAPSULE_IDLE_WIDTH, CAPSULE_PULSE_MS};
 use crate::shell::dock::{
-    ScreenRect, compute_capsule_collapse_plan, compute_panel_bounds_from_capsule,
+    CapsulePlacement, ScreenRect, compute_capsule_collapse_plan, compute_panel_bounds_from_capsule,
 };
 use crate::shell::focus_arbiter::capture_caret_context;
 use crate::shell::spring::{SpringConfig, SpringState};
@@ -81,6 +81,7 @@ pub(super) struct ShellMorphAnim {
     pub(super) fluid_drawer: Option<FluidDrawerSpec>,
     pub(super) hold_at_start: bool,
     pub(super) glide_window: Option<((i32, i32), (i32, i32))>,
+    pub(super) last_glide_pos: Option<(i32, i32)>,
     pub(super) completion: MorphCompletion,
     pub(super) spring: Option<SpringState>,
     pub(super) last_step_at: Instant,
@@ -136,11 +137,12 @@ impl ShellMorphAnim {
         if let Some(spring) = self.spring.as_mut() {
             let dt = now
                 .saturating_duration_since(self.last_step_at)
-                .as_secs_f32();
+                .as_secs_f32()
+                .min(1.0 / 30.0);
             self.last_step_at = now;
             let p = spring.step(dt).clamp(0.0, 1.0);
             let done = spring.is_settled()
-                || now.saturating_duration_since(self.started_at).as_secs_f32() >= 1.2;
+                || now.saturating_duration_since(self.started_at).as_secs_f32() >= 0.7;
             return (
                 lerp_f32(self.from_x, self.to_x, p),
                 lerp_f32(self.from_y, self.to_y, p),
@@ -169,14 +171,15 @@ impl ShellMorphAnim {
         if let Some(mut spring) = self.spring {
             let dt = now
                 .saturating_duration_since(self.last_step_at)
-                .as_secs_f32();
+                .as_secs_f32()
+                .min(1.0 / 30.0);
             let p = if dt > 0.0 {
                 spring.step(dt).clamp(0.0, 1.0)
             } else {
                 spring.position.clamp(0.0, 1.0)
             };
             let done = spring.is_settled()
-                || now.saturating_duration_since(self.started_at).as_secs_f32() >= 1.2;
+                || now.saturating_duration_since(self.started_at).as_secs_f32() >= 0.7;
             return (
                 lerp_f32(self.from_x, self.to_x, p),
                 lerp_f32(self.from_y, self.to_y, p),
@@ -212,22 +215,32 @@ impl ShellMorphAnim {
     }
 }
 
-/// Bidirectional main-panel <-> settings page transition (`220ms`).
+/// Bidirectional main-panel <-> settings page transition (`SpringConfig::fluid_gentle()`).
 #[derive(Debug, Clone, Copy)]
 pub(super) struct PageTransition {
     pub(super) to_settings: bool,
+    pub(super) spring: SpringState,
+    pub(super) last_step_at: Instant,
     pub(super) started_at: Instant,
-    pub(super) duration_ms: f32,
 }
 
 impl PageTransition {
-    pub(super) fn raw_progress(&self, now: Instant) -> f32 {
-        (now.saturating_duration_since(self.started_at).as_secs_f32() * 1000.0 / self.duration_ms)
-            .clamp(0.0, 1.0)
+    pub(super) fn eased_progress(&self, now: Instant) -> f32 {
+        let mut s = self.spring;
+        let dt = now
+            .saturating_duration_since(self.last_step_at)
+            .as_secs_f32();
+        if dt > 0.0 { s.step(dt) } else { s.position }
     }
 
-    pub(super) fn eased_progress(&self, now: Instant) -> f32 {
-        ease_out_expo_cubic(self.raw_progress(now))
+    pub(super) fn advance(&mut self, now: Instant) -> bool {
+        let dt = now
+            .saturating_duration_since(self.last_step_at)
+            .as_secs_f32();
+        self.spring.step(dt);
+        self.last_step_at = now;
+        self.spring.is_settled()
+            || now.saturating_duration_since(self.started_at).as_secs_f32() >= 0.8
     }
 }
 
@@ -247,7 +260,10 @@ impl AppWorkspaceView {
             || self.page_transition.is_some()
             || self.capsule_hover_pop_start.is_some()
             || self.capsule_scale_spring.is_some()
+            || !self.capsule_expand_spring.is_settled()
             || self.capsule_pulse_start.is_some()
+            || self.capsule_badge_spring.is_some()
+            || self.panel_reveal_spring.is_some()
     }
 
     /// Schedules a VSync-aligned `window.on_next_frame` callback to step active animations.
@@ -299,7 +315,10 @@ impl AppWorkspaceView {
                 if let Some(((sx, sy), (ex, ey))) = morph.glide_window {
                     let gx = (sx as f32 + (ex - sx) as f32 * p).round() as i32;
                     let gy = (sy as f32 + (ey - sy) as f32 * p).round() as i32;
-                    let _ = move_own_window_visual_to(gx, gy);
+                    if morph.last_glide_pos != Some((gx, gy)) {
+                        morph.last_glide_pos = Some((gx, gy));
+                        let _ = move_own_window_visual_to(gx, gy);
+                    }
                 }
                 self.shell_morph = Some(morph);
             } else {
@@ -320,41 +339,35 @@ impl AppWorkspaceView {
                         self.hover_open_task = None;
                         self.hover_expanded_panel = false;
                         self.is_focused = false;
+                        self.pending_stage_transition = true;
                         self.locked_shell_rect =
                             Some((morph.to_x, morph.to_y, morph.to_w, morph.to_h));
                         self.locked_shell_hide_content = true;
                         self.capsule_hover_pop_start = None;
+                        let pre_handoff_render = self.render_count;
                         let scale = window.scale_factor();
                         let win_handle = window.window_handle();
                         let phys_w = (capsule_w * scale).round() as i32;
                         let phys_h = (capsule_h * scale).round() as i32;
                         self.window_geom_task = Some(cx.spawn(async move |this, cx| {
+                            if !wait_for_render_advance(
+                                &this,
+                                win_handle,
+                                geom_token,
+                                pre_handoff_render,
+                                true,
+                                cx,
+                            )
+                            .await
+                            {
+                                return;
+                            }
+                            let transition_guard = target_vis_origin.map(|(tx, ty)| {
+                                begin_atomic_window_transition(tx, ty, phys_w, phys_h, true)
+                            });
                             let mut still_valid = false;
-                            let _ = win_handle.update(cx, |_, _, cx| {
-                                let _ = this.update(cx, |ws, _| {
-                                    if ws.geom_gen != geom_token {
-                                        return;
-                                    }
-                                    still_valid = true;
-                                    if ws.page == ActivePage::Settings {
-                                        ws.page = ActivePage::History;
-                                    }
-                                    ws.stage = FloatingStage::MiniCapsuleIdle;
-                                    ws.locked_shell_rect = None;
-                                    ws.locked_shell_hide_content = false;
-                                    ws.capsule_scale_spring = Some((
-                                        SpringState::with_velocity(
-                                            1.0,
-                                            1.0,
-                                            -2.5,
-                                            SpringConfig::capsule_bounce(),
-                                        ),
-                                        Instant::now(),
-                                    ));
-                                    if let Ok(mut sm) = ws.runtime.trigger_sm.lock() {
-                                        sm.mark_hidden();
-                                    }
-                                });
+                            let _ = this.update(cx, |ws, _| {
+                                still_valid = ws.geom_gen == geom_token;
                             });
                             if !still_valid {
                                 return;
@@ -363,12 +376,57 @@ impl AppWorkspaceView {
                             let placed = target_vis_origin.is_some_and(|(tx, ty)| {
                                 apply_own_window_visual_bounds(tx, ty, phys_w, phys_h, Some(true))
                             });
-                            if placed {
-                                flush_own_window_paint();
-                            } else {
-                                let _ = win_handle.update(cx, |_, window, _| {
-                                    resize_visual_window(window, capsule_w, capsule_h);
+                            let mut post_resize_baseline = 0u64;
+                            let _ = win_handle.update(cx, |_, window, cx| {
+                                let _ = this.update(cx, |ws, cx| {
+                                    if ws.geom_gen != geom_token {
+                                        return;
+                                    }
+                                    if ws.page == ActivePage::Settings {
+                                        ws.page = ActivePage::History;
+                                    }
+                                    ws.stage = FloatingStage::MiniCapsuleIdle;
+                                    ws.locked_shell_rect = None;
+                                    ws.locked_shell_hide_content = false;
+                                    let is_free = matches!(
+                                        ws.capsule_placement,
+                                        CapsulePlacement::Free { .. }
+                                    );
+                                    ws.capsule_window_expanded = is_free;
+                                    let init_t = if is_free { 1.0 } else { 0.0 };
+                                    ws.capsule_expand_spring = SpringState::new(
+                                        init_t,
+                                        init_t,
+                                        SpringConfig::popover_bounce(),
+                                    );
+                                    ws.capsule_expand_last_step = Instant::now();
+                                    ws.capsule_scale_spring = None;
+                                    if let Ok(mut sm) = ws.runtime.trigger_sm.lock() {
+                                        sm.mark_hidden();
+                                    }
+                                    post_resize_baseline = ws.render_count;
+                                    cx.notify();
                                 });
+                                if !placed {
+                                    resize_visual_window(window, capsule_w, capsule_h);
+                                }
+                                window.refresh();
+                            });
+                            if placed
+                                && !wait_for_render_advance(
+                                    &this,
+                                    win_handle,
+                                    geom_token,
+                                    post_resize_baseline,
+                                    true,
+                                    cx,
+                                )
+                                .await
+                            {
+                                return;
+                            }
+                            if let Some(guard) = transition_guard {
+                                guard.finish_after_paint();
                             }
                             let cursor_still_on_capsule =
                                 is_cursor_over_own_window().unwrap_or(false);
@@ -377,6 +435,7 @@ impl AppWorkspaceView {
                                     if ws.geom_gen != geom_token {
                                         return;
                                     }
+                                    ws.pending_stage_transition = false;
                                     ws.is_pointer_over = cursor_still_on_capsule;
                                     ws.suppress_hover_until_leave = cursor_still_on_capsule;
                                     if !cursor_still_on_capsule {
@@ -412,41 +471,29 @@ impl AppWorkspaceView {
                         let phys_w = (target_width * scale).round() as i32;
                         let phys_h = (target_height * scale).round() as i32;
                         let edge_margin_phys = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
-                        let needs_curtain = morph.to_x.abs() > 0.5 || morph.to_y.abs() > 0.5;
                         self.window_geom_task = Some(cx.spawn(async move |this, cx| {
                             if !wait_for_render_advance(
                                 &this,
                                 win_handle,
                                 geom_token,
                                 pre_handoff_render,
-                                false,
+                                true,
                                 cx,
                             )
                             .await
                             {
                                 return;
                             }
-                            let transition_guard = if needs_curtain {
-                                target_origin.map(|(tx, ty)| {
-                                    begin_atomic_window_transition(tx, ty, phys_w, phys_h, true)
-                                })
-                            } else {
-                                None
-                            };
-                            let mut post_resize_baseline = 0u64;
+                            // Always freeze the final slim frame behind an atomic curtain while
+                            // releasing `locked_shell_rect` and shrinking the native HWND; even
+                            // when `to_x == 0`, clearing the lock before `SetWindowPos` would
+                            // otherwise paint one wide frame that stretches the slim list card.
+                            let transition_guard = target_origin.map(|(tx, ty)| {
+                                begin_atomic_window_transition(tx, ty, phys_w, phys_h, true)
+                            });
                             let mut still_valid = false;
-                            let _ = win_handle.update(cx, |_, window, cx| {
-                                let _ = this.update(cx, |ws, cx| {
-                                    if ws.geom_gen != geom_token {
-                                        return;
-                                    }
-                                    still_valid = true;
-                                    ws.locked_shell_rect = None;
-                                    ws.locked_shell_hide_content = false;
-                                    post_resize_baseline = ws.render_count;
-                                    cx.notify();
-                                });
-                                window.refresh();
+                            let _ = this.update(cx, |ws, _| {
+                                still_valid = ws.geom_gen == geom_token;
                             });
                             if !still_valid {
                                 return;
@@ -458,8 +505,24 @@ impl AppWorkspaceView {
                                 resize_own_window_clamped(phys_w, phys_h, None, edge_margin_phys)
                                     .is_some()
                             };
-                            if placed {
-                                if !wait_for_render_advance(
+                            let mut post_resize_baseline = 0u64;
+                            let _ = win_handle.update(cx, |_, window, cx| {
+                                let _ = this.update(cx, |ws, cx| {
+                                    if ws.geom_gen != geom_token {
+                                        return;
+                                    }
+                                    ws.locked_shell_rect = None;
+                                    ws.locked_shell_hide_content = false;
+                                    post_resize_baseline = ws.render_count;
+                                    cx.notify();
+                                });
+                                if !placed {
+                                    resize_visual_window(window, target_width, target_height);
+                                }
+                                window.refresh();
+                            });
+                            if placed
+                                && !wait_for_render_advance(
                                     &this,
                                     win_handle,
                                     geom_token,
@@ -468,13 +531,8 @@ impl AppWorkspaceView {
                                     cx,
                                 )
                                 .await
-                                {
-                                    return;
-                                }
-                            } else {
-                                let _ = win_handle.update(cx, |_, window, _| {
-                                    resize_visual_window(window, target_width, target_height);
-                                });
+                            {
+                                return;
                             }
                             if let Some(guard) = transition_guard {
                                 guard.finish_after_paint();
@@ -516,15 +574,55 @@ impl AppWorkspaceView {
             && now.saturating_duration_since(s).as_secs_f32() * 1000.0 >= CAPSULE_PULSE_MS
         {
             self.capsule_pulse_start = None;
+            self.capsule_badge_spring = None;
+            if self.stage == FloatingStage::MiniCapsuleIdle && !self.should_capsule_be_expanded() {
+                self.sync_capsule_expanded_state(false, window, cx);
+            }
+        }
+        if let Some((mut spring, last_at)) = self.capsule_badge_spring {
+            let dt = now.saturating_duration_since(last_at).as_secs_f32();
+            spring.step(dt);
+            if spring.is_settled() {
+                self.capsule_badge_spring = None;
+            } else {
+                self.capsule_badge_spring = Some((spring, now));
+            }
+        }
+        if let Some((mut spring, last_at)) = self.panel_reveal_spring {
+            let dt = now.saturating_duration_since(last_at).as_secs_f32();
+            spring.step(dt);
+            if spring.is_settled() {
+                self.panel_reveal_spring = None;
+            } else {
+                self.panel_reveal_spring = Some((spring, now));
+            }
+        }
+        if !self.capsule_expand_spring.is_settled() {
+            let dt = now
+                .saturating_duration_since(self.capsule_expand_last_step)
+                .as_secs_f32();
+            self.capsule_expand_spring.step(dt);
+            self.capsule_expand_last_step = now;
+            if self.capsule_expand_spring.is_settled()
+                && self.capsule_expand_spring.target <= 0.01
+                && self.stage == FloatingStage::MiniCapsuleIdle
+                && self.capsule_window_expanded
+                && matches!(self.capsule_placement, CapsulePlacement::Docked { .. })
+            {
+                self.apply_capsule_native_bounds(false, window);
+                self.capsule_window_expanded = false;
+            }
         }
 
-        // 4. 220ms main-panel <-> settings transition.
-        if let Some(tr) = self.page_transition
-            && tr.raw_progress(now) >= 1.0
-        {
-            self.page_transition = None;
-            if !tr.to_settings && self.page == ActivePage::History {
-                self.settings = None;
+        // 4. Main-panel <-> settings spring transition (`fluid_gentle`).
+        if let Some(mut tr) = self.page_transition {
+            if tr.advance(now) {
+                self.page_transition = None;
+                if !tr.to_settings && self.page == ActivePage::History {
+                    self.settings = None;
+                }
+            } else {
+                self.page_transition = Some(tr);
             }
         }
 
@@ -661,6 +759,7 @@ impl AppWorkspaceView {
                 }),
                 hold_at_start: false,
                 glide_window: None,
+                last_glide_pos: None,
                 completion: MorphCompletion::None,
                 spring: Some(SpringState::with_velocity(
                     0.0,
@@ -682,8 +781,10 @@ impl AppWorkspaceView {
         }
 
         let geom_token = self.cancel_pending_geometry();
-        self.history
-            .update(cx, |h, cx| h.set_drawer_transition(None, cx));
+        self.history.update(cx, |h, cx| {
+            h.set_drawer_transition(None, cx);
+            h.focus_panel_host(window, cx);
+        });
 
         if !target_slim {
             let (pre_origin, phys_start_w, phys_start_h, start_slim_w) =
@@ -730,6 +831,7 @@ impl AppWorkspaceView {
                     }),
                     hold_at_start: false,
                     glide_window: None,
+                    last_glide_pos: None,
                     completion: MorphCompletion::ShrinkToPanel {
                         target_origin,
                         target_width: dual_w,
@@ -854,6 +956,7 @@ impl AppWorkspaceView {
                                 }),
                                 hold_at_start,
                                 glide_window: None,
+                                last_glide_pos: None,
                                 completion: MorphCompletion::None,
                                 spring: Some(SpringState::new(0.0, 1.0, SpringConfig::drawer())),
                                 last_step_at: Instant::now(),
@@ -938,13 +1041,6 @@ impl AppWorkspaceView {
 
             if !cfg.smooth_collapse_animation {
                 self.pending_stage_transition = true;
-                let needs_curtain = to_x.abs() > 0.5
-                    || to_y.abs() > 0.5
-                    || cur_origin
-                        .zip(target_origin)
-                        .is_some_and(|((cx0, cy0), (tx, ty))| {
-                            (cx0 - tx).abs() > 1 || (cy0 - ty).abs() > 1
-                        });
                 self.window_geom_task = Some(cx.spawn(async move |this, cx| {
                     let mut still_valid = false;
                     let _ = this.update(cx, |ws, _| {
@@ -953,13 +1049,9 @@ impl AppWorkspaceView {
                     if !still_valid {
                         return;
                     }
-                    let transition_guard = if needs_curtain {
-                        cur_origin.map(|(cx0, cy0)| {
-                            begin_atomic_window_transition(cx0, cy0, phys_dual_w, phys_cur_h, false)
-                        })
-                    } else {
-                        None
-                    };
+                    let transition_guard = cur_origin.map(|(cx0, cy0)| {
+                        begin_atomic_window_transition(cx0, cy0, phys_dual_w, phys_cur_h, false)
+                    });
                     let mut post_resize_baseline = 0u64;
                     let _ = win_handle.update(cx, |_, window, cx| {
                         let _ = this.update(cx, |ws, cx| {
@@ -1075,6 +1167,7 @@ impl AppWorkspaceView {
                 }),
                 hold_at_start: false,
                 glide_window: None,
+                last_glide_pos: None,
                 completion: MorphCompletion::ShrinkToPanel {
                     target_origin,
                     target_width: slim_w,
@@ -1101,15 +1194,20 @@ impl AppWorkspaceView {
     }
 
     pub(super) fn start_page_transition(&mut self, to_settings: bool, cx: &mut Context<'_, Self>) {
-        let duration_ms = if to_settings {
-            MotionSpec::SETTINGS_ENTER_MS
-        } else {
-            MotionSpec::SETTINGS_EXIT_MS
-        };
+        if !self.runtime.snapshot_config().smooth_collapse_animation {
+            self.page_transition = None;
+            if !to_settings && self.page == ActivePage::History {
+                self.settings = None;
+            }
+            cx.notify();
+            return;
+        }
+        let now = Instant::now();
         self.page_transition = Some(PageTransition {
             to_settings,
-            started_at: Instant::now(),
-            duration_ms,
+            spring: SpringState::new(0.0, 1.0, SpringConfig::fluid_gentle()),
+            last_step_at: now,
+            started_at: now,
         });
         cx.notify();
     }
@@ -1151,6 +1249,7 @@ impl AppWorkspaceView {
         }
         self.commit_user_resize_if_armed(window, cx);
         self.is_focused = false;
+        self.hover_open_task = None;
         self.hover_entered_at = None;
         self.hover_left_at = None;
         self.suppress_hover_until_leave = self.is_pointer_over;
@@ -1158,8 +1257,10 @@ impl AppWorkspaceView {
         self.page_transition = None;
         let prev_morph = self.shell_morph;
         let _ = self.cancel_pending_geometry();
-        self.history
-            .update(cx, |h, cx| h.set_drawer_transition(None, cx));
+        self.history.update(cx, |h, cx| {
+            h.set_drawer_transition(None, cx);
+            h.focus_panel_host(window, cx);
+        });
         if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
             sm.mark_hidden();
         }
@@ -1172,8 +1273,7 @@ impl AppWorkspaceView {
         } else {
             self.slim_width()
         };
-        let actual_w =
-            (f32::from(window.viewport_size().width) - window_shadow_margin() * 2.0).round();
+        let actual_w = f32::from(window.viewport_size().width) - window_shadow_margin() * 2.0;
         let cur_w =
             if (AppConfig::SLIM_WIDTH_MIN..=AppConfig::DUAL_WIDTH_MAX + 4.0).contains(&actual_w) {
                 actual_w
@@ -1223,6 +1323,7 @@ impl AppWorkspaceView {
                 )
             };
 
+        let smooth = self.runtime.snapshot_config().smooth_collapse_animation;
         self.shell_morph = Some(ShellMorphAnim {
             from_x,
             from_y,
@@ -1240,15 +1341,20 @@ impl AppWorkspaceView {
             fluid_drawer: None,
             hold_at_start: false,
             glide_window,
+            last_glide_pos: glide_window.map(|(start, _)| start),
             completion: MorphCompletion::ShrinkToCapsuleIdle {
                 target_vis_origin,
                 capsule_w: cap_w,
                 capsule_h: cap_h,
             },
-            spring: None,
+            spring: smooth.then(|| SpringState::new(0.0, 1.0, SpringConfig::shell_morph())),
             last_step_at: now,
             started_at: now,
-            duration_ms: MotionSpec::CAPSULE_COLLAPSE_MS,
+            duration_ms: if smooth {
+                MotionSpec::CAPSULE_COLLAPSE_MS
+            } else {
+                1.0
+            },
         });
         self.schedule_animation_frame(window, cx);
         cx.notify();
@@ -1267,7 +1373,9 @@ impl AppWorkspaceView {
         let now = Instant::now();
         if !from_hover {
             self.is_focused = true;
-            self.hover_expanded_panel = false;
+            if self.stage != FloatingStage::FullPanel {
+                self.hover_expanded_panel = false;
+            }
         }
         self.hover_entered_at = None;
         self.hover_left_at = None;
@@ -1308,6 +1416,7 @@ impl AppWorkspaceView {
             if from_hover {
                 self.hover_expanded_panel = true;
             }
+            let smooth = self.runtime.snapshot_config().smooth_collapse_animation;
             self.shell_morph = Some(ShellMorphAnim {
                 from_x: cx_loc,
                 from_y: cy_loc,
@@ -1325,11 +1434,16 @@ impl AppWorkspaceView {
                 fluid_drawer: None,
                 hold_at_start: false,
                 glide_window: None,
+                last_glide_pos: None,
                 completion: MorphCompletion::None,
-                spring: None,
+                spring: smooth.then(|| SpringState::new(0.0, 1.0, SpringConfig::shell_morph())),
                 last_step_at: now,
                 started_at: now,
-                duration_ms: MotionSpec::FULL_EXPAND_MS,
+                duration_ms: if smooth {
+                    MotionSpec::FULL_EXPAND_MS
+                } else {
+                    1.0
+                },
             });
             self.schedule_animation_frame(window, cx);
             cx.notify();
@@ -1349,7 +1463,9 @@ impl AppWorkspaceView {
             sm.mark_shown();
         }
 
-        let (start_w, start_h) = self.capsule_placement.capsule_logical_size();
+        let (start_w, start_h) = self
+            .capsule_placement
+            .logical_size_for_state(self.capsule_window_expanded);
         let start_r = CAPSULE_IDLE_RADIUS;
 
         let target_w = if self.page == ActivePage::Settings || !self.history.read(cx).is_slim() {
@@ -1415,11 +1531,15 @@ impl AppWorkspaceView {
                     still_valid = true;
                     ws.pending_stage_transition = false;
                     ws.locked_shell_rect = None;
+                    ws.capsule_window_expanded = false;
+                    ws.capsule_expand_spring =
+                        SpringState::new(0.0, 0.0, SpringConfig::popover_bounce());
                     ws.stage = FloatingStage::FullPanel;
                     if ws.page == ActivePage::History && ws.history_snapshot_dirty {
                         ws.history_snapshot_dirty = false;
                         ws.history.update(cx, |h, cx| h.refresh_items(cx));
                     }
+                    let smooth = ws.runtime.snapshot_config().smooth_collapse_animation;
                     ws.shell_morph = Some(ShellMorphAnim {
                         from_x,
                         from_y,
@@ -1435,13 +1555,19 @@ impl AppWorkspaceView {
                         inner_h: target_h,
                         fade_content: true,
                         fluid_drawer: None,
-                        hold_at_start: false,
+                        hold_at_start: smooth,
                         glide_window: None,
+                        last_glide_pos: None,
                         completion: MorphCompletion::None,
-                        spring: None,
+                        spring: smooth
+                            .then(|| SpringState::new(0.0, 1.0, SpringConfig::shell_morph())),
                         last_step_at: Instant::now(),
                         started_at: Instant::now(),
-                        duration_ms: MotionSpec::FULL_EXPAND_MS,
+                        duration_ms: if smooth {
+                            MotionSpec::FULL_EXPAND_MS
+                        } else {
+                            1.0
+                        },
                     });
                 });
             });
@@ -1470,14 +1596,24 @@ impl AppWorkspaceView {
                         return;
                     }
                     active_gen = true;
+                    if let Some(morph) = ws.shell_morph.as_mut() {
+                        let release_at = Instant::now();
+                        morph.hold_at_start = false;
+                        morph.started_at = release_at;
+                        morph.last_step_at = release_at;
+                    }
                     if !from_hover {
                         if ws.page == ActivePage::Settings {
                             if let Some(settings) = &ws.settings {
                                 settings.update(cx, |s, cx| s.focus_self(window, cx));
                             }
                         } else {
-                            ws.history.update(cx, |h, cx| h.focus_search(window, cx));
+                            ws.history
+                                .update(cx, |h, cx| h.focus_panel_host(window, cx));
                         }
+                    } else if ws.page == ActivePage::History {
+                        ws.history
+                            .update(cx, |h, cx| h.focus_panel_host(window, cx));
                     }
                     ws.schedule_animation_frame(window, cx);
                     cx.notify();
@@ -1520,6 +1656,7 @@ mod tests {
             fluid_drawer: None,
             hold_at_start: false,
             glide_window: None,
+            last_glide_pos: None,
             completion: MorphCompletion::None,
             spring: None,
             last_step_at: start,
@@ -1530,7 +1667,15 @@ mod tests {
         let (x0, y0, w0, h0, r0, p0, done0) = morph.sample(start);
         assert_eq!(
             (x0, y0, w0, h0, r0, p0, done0),
-            (145.0, 181.0, 38.0, 58.0, 19.0, 0.0, false)
+            (
+                145.0,
+                181.0,
+                CAPSULE_IDLE_WIDTH,
+                CAPSULE_IDLE_HEIGHT,
+                CAPSULE_IDLE_RADIUS,
+                0.0,
+                false
+            )
         );
 
         let (xm, ym, wm, hm, rm, pm, donem) = morph.sample(start + Duration::from_millis(90));
@@ -1538,7 +1683,7 @@ mod tests {
         assert!(ym > 0.0 && ym < 181.0);
         assert!(wm > CAPSULE_IDLE_WIDTH && wm < LayoutSpec::WINDOW_SLIM_WIDTH);
         assert!(hm > CAPSULE_IDLE_HEIGHT && hm < LayoutSpec::WINDOW_HEIGHT);
-        assert!(rm < CAPSULE_IDLE_RADIUS && rm > LayoutSpec::WINDOW_RADIUS);
+        assert!(rm > CAPSULE_IDLE_RADIUS && rm < LayoutSpec::WINDOW_RADIUS);
         assert!(pm > 0.85 && pm < 1.0);
         assert!(!donem);
 
@@ -1560,20 +1705,20 @@ mod tests {
     #[test]
     fn free_mid_screen_capsule_expand_and_collapse_preserve_exact_pixel_continuity() {
         let work = ScreenRect::from_tuple((0, 0, 1920, 1040));
-        let cap_rect = ScreenRect::from_tuple((1820, 60, 1858, 118));
+        let cap_rect = ScreenRect::from_tuple((1820, 60, 1864, 126));
         let placement = CapsulePlacement::Free {
             vis_x: 1820,
             vis_y: 60,
         };
         let (px_x, px_y, offset) =
-            compute_panel_bounds_from_capsule(cap_rect, work, placement, None, 680, 420, 12);
-        assert_eq!((px_x, px_y), (1228, 12));
-        assert_eq!(offset, Some((592, 48)));
-        assert_eq!(px_x + 592, cap_rect.left);
+            compute_panel_bounds_from_capsule(cap_rect, work, placement, None, 716, 460, 12);
+        assert_eq!((px_x, px_y), (1192, 12));
+        assert_eq!(offset, Some((628, 48)));
+        assert_eq!(px_x + 628, cap_rect.left);
         assert_eq!(px_y + 48, cap_rect.top);
 
         let plan = compute_capsule_collapse_plan(
-            ScreenRect::from_tuple((1228, 12, 1908, 432)),
+            ScreenRect::from_tuple((1192, 12, 1908, 472)),
             work,
             placement,
             10,
@@ -1581,17 +1726,17 @@ mod tests {
             1.0,
         );
         assert_eq!((plan.cap_x, plan.cap_y), (1820, 60));
-        assert_eq!((plan.to_local_x, plan.to_local_y), (592.0, 48.0));
+        assert_eq!((plan.to_local_x, plan.to_local_y), (628.0, 48.0));
         assert!(plan.glide_window.is_none());
     }
 
     #[test]
     fn distant_panel_glides_smoothly_into_docked_capsule_with_zero_end_jump() {
         let work = ScreenRect::from_tuple((0, 0, 1920, 1040));
-        let centered_panel = ScreenRect::from_tuple((796, 310, 1124, 730));
+        let centered_panel = ScreenRect::from_tuple((796, 310, 1138, 770));
         let placement = CapsulePlacement::default();
         let plan = compute_capsule_collapse_plan(centered_panel, work, placement, 10, 16, 1.0);
-        assert_eq!(plan.cap_x, 1920 - 38 - 10);
+        assert_eq!(plan.cap_x, 1920 - 16 - 10);
         assert!(plan.glide_window.is_some());
         if let Some(((sx, sy), (ex, ey))) = plan.glide_window {
             assert_eq!((sx, sy), (796, 310));
@@ -1620,6 +1765,7 @@ mod tests {
             fluid_drawer: None,
             hold_at_start: true,
             glide_window: None,
+            last_glide_pos: None,
             completion: MorphCompletion::None,
             spring: None,
             last_step_at: start,

@@ -37,8 +37,13 @@ pub enum AppIcon {
     Settings,
     Close,
     ArrowLeft,
+    ChevronLeft,
+    ChevronRight,
+    ChevronDown,
+    Check,
     Shield,
     Priv,
+    Lock,
     Plus,
     Key,
     Bolt,
@@ -52,11 +57,37 @@ pub enum AppIcon {
     Link,
     Text,
     File,
+    Image,
+    Folder,
     Copy,
+    Paste,
     Clipboard,
+    Pin,
+    PinScreen,
+    Star,
+    Edit,
+    Trash,
+    Sparkles,
+    Sliders,
+    Palette,
+    Database,
+    ScanText,
+    Info,
 }
 
 impl AppIcon {
+    /// Returns the dedicated sidebar icon for each [`clipboardx_model::SettingsTab`].
+    pub const fn for_settings_tab(tab: clipboardx_model::SettingsTab) -> Self {
+        match tab {
+            clipboardx_model::SettingsTab::General => Self::Sliders,
+            clipboardx_model::SettingsTab::Appearance => Self::Palette,
+            clipboardx_model::SettingsTab::VaultPrivacy => Self::Lock,
+            clipboardx_model::SettingsTab::StorageBackup => Self::Database,
+            clipboardx_model::SettingsTab::OcrPlugins => Self::ScanText,
+            clipboardx_model::SettingsTab::AboutUpdates => Self::Info,
+        }
+    }
+
     pub const fn asset_path(self) -> &'static str {
         match self {
             Self::Search => "icons/search.svg",
@@ -66,8 +97,13 @@ impl AppIcon {
             Self::Settings => "icons/settings.svg",
             Self::Close => "icons/close.svg",
             Self::ArrowLeft => "icons/arrow_left.svg",
+            Self::ChevronLeft => "icons/chevron_left.svg",
+            Self::ChevronRight => "icons/chevron_right.svg",
+            Self::ChevronDown => "icons/chevron_down.svg",
+            Self::Check => "icons/check.svg",
             Self::Shield => "icons/shield.svg",
             Self::Priv => "icons/priv.svg",
+            Self::Lock => "icons/lock.svg",
             Self::Plus => "icons/plus.svg",
             Self::Key => "icons/key.svg",
             Self::Bolt => "icons/bolt.svg",
@@ -81,8 +117,22 @@ impl AppIcon {
             Self::Link => "icons/link.svg",
             Self::Text => "icons/text.svg",
             Self::File => "icons/file.svg",
+            Self::Image => "icons/image.svg",
+            Self::Folder => "icons/folder.svg",
             Self::Copy => "icons/copy.svg",
+            Self::Paste => "icons/paste.svg",
             Self::Clipboard => "icons/clipboard.svg",
+            Self::Pin => "icons/pin.svg",
+            Self::PinScreen => "icons/pin_screen.svg",
+            Self::Star => "icons/star.svg",
+            Self::Edit => "icons/edit.svg",
+            Self::Trash => "icons/trash.svg",
+            Self::Sparkles => "icons/sparkles.svg",
+            Self::Sliders => "icons/sliders.svg",
+            Self::Palette => "icons/palette.svg",
+            Self::Database => "icons/database.svg",
+            Self::ScanText => "icons/scan_text.svg",
+            Self::Info => "icons/info.svg",
         }
     }
 }
@@ -117,12 +167,32 @@ const APP_SVG_ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../../../assets/icons/arrow_left.svg"),
     ),
     (
+        AppIcon::ChevronLeft.asset_path(),
+        include_bytes!("../../../assets/icons/chevron_left.svg"),
+    ),
+    (
+        AppIcon::ChevronRight.asset_path(),
+        include_bytes!("../../../assets/icons/chevron_right.svg"),
+    ),
+    (
+        AppIcon::ChevronDown.asset_path(),
+        include_bytes!("../../../assets/icons/chevron_down.svg"),
+    ),
+    (
+        AppIcon::Check.asset_path(),
+        include_bytes!("../../../assets/icons/check.svg"),
+    ),
+    (
         AppIcon::Shield.asset_path(),
         include_bytes!("../../../assets/icons/shield.svg"),
     ),
     (
         AppIcon::Priv.asset_path(),
         include_bytes!("../../../assets/icons/priv.svg"),
+    ),
+    (
+        AppIcon::Lock.asset_path(),
+        include_bytes!("../../../assets/icons/lock.svg"),
     ),
     (
         AppIcon::Plus.asset_path(),
@@ -177,20 +247,72 @@ const APP_SVG_ASSETS: &[(&str, &[u8])] = &[
         include_bytes!("../../../assets/icons/file.svg"),
     ),
     (
+        AppIcon::Image.asset_path(),
+        include_bytes!("../../../assets/icons/image.svg"),
+    ),
+    (
+        AppIcon::Folder.asset_path(),
+        include_bytes!("../../../assets/icons/folder.svg"),
+    ),
+    (
         AppIcon::Copy.asset_path(),
         include_bytes!("../../../assets/icons/copy.svg"),
+    ),
+    (
+        AppIcon::Paste.asset_path(),
+        include_bytes!("../../../assets/icons/paste.svg"),
     ),
     (
         AppIcon::Clipboard.asset_path(),
         include_bytes!("../../../assets/icons/clipboard.svg"),
     ),
+    (
+        AppIcon::Pin.asset_path(),
+        include_bytes!("../../../assets/icons/pin.svg"),
+    ),
+    (
+        AppIcon::PinScreen.asset_path(),
+        include_bytes!("../../../assets/icons/pin_screen.svg"),
+    ),
+    (
+        AppIcon::Star.asset_path(),
+        include_bytes!("../../../assets/icons/star.svg"),
+    ),
+    (
+        AppIcon::Edit.asset_path(),
+        include_bytes!("../../../assets/icons/edit.svg"),
+    ),
+    (
+        AppIcon::Trash.asset_path(),
+        include_bytes!("../../../assets/icons/trash.svg"),
+    ),
+    (
+        AppIcon::Sparkles.asset_path(),
+        include_bytes!("../../../assets/icons/sparkles.svg"),
+    ),
+    (
+        AppIcon::Sliders.asset_path(),
+        include_bytes!("../../../assets/icons/sliders.svg"),
+    ),
+    (
+        AppIcon::Palette.asset_path(),
+        include_bytes!("../../../assets/icons/palette.svg"),
+    ),
+    (
+        AppIcon::Database.asset_path(),
+        include_bytes!("../../../assets/icons/database.svg"),
+    ),
+    (
+        AppIcon::ScanText.asset_path(),
+        include_bytes!("../../../assets/icons/scan_text.svg"),
+    ),
+    (
+        AppIcon::Info.asset_path(),
+        include_bytes!("../../../assets/icons/info.svg"),
+    ),
 ];
 
 const BRAND_APP_ICON_PNG: &[u8] = include_bytes!("../../../assets/brand/app_icon_256.png");
-const BRAND_CAPSULE_LIGHT_PNG: &[u8] =
-    include_bytes!("../../../assets/brand/capsule_mark_light_128.png");
-const BRAND_CAPSULE_NIGHT_PNG: &[u8] =
-    include_bytes!("../../../assets/brand/capsule_mark_night_128.png");
 
 fn brand_app_icon_image() -> Arc<Image> {
     static ICON: OnceLock<Arc<Image>> = OnceLock::new();
@@ -200,26 +322,6 @@ fn brand_app_icon_image() -> Arc<Image> {
             BRAND_APP_ICON_PNG.to_vec(),
         ))
     }))
-}
-
-fn brand_capsule_mark_image(is_dark: bool) -> Arc<Image> {
-    static LIGHT_ICON: OnceLock<Arc<Image>> = OnceLock::new();
-    static NIGHT_ICON: OnceLock<Arc<Image>> = OnceLock::new();
-    if is_dark {
-        Arc::clone(NIGHT_ICON.get_or_init(|| {
-            Arc::new(Image::from_bytes(
-                ImageFormat::Png,
-                BRAND_CAPSULE_NIGHT_PNG.to_vec(),
-            ))
-        }))
-    } else {
-        Arc::clone(LIGHT_ICON.get_or_init(|| {
-            Arc::new(Image::from_bytes(
-                ImageFormat::Png,
-                BRAND_CAPSULE_LIGHT_PNG.to_vec(),
-            ))
-        }))
-    }
 }
 
 /// Unified asset source serving bundled application SVG icons first,
@@ -256,16 +358,7 @@ pub fn app_icon(icon: AppIcon, size_px: f32, color: Hsla) -> AnyElement {
         .into_any_element()
 }
 
-/// Renders the frameless glass-embedded ClipboardX sapphire-X mark inside the floating capsule.
-pub fn brand_capsule_mark(size_px: f32, is_dark: bool) -> AnyElement {
-    img(ImageSource::Image(brand_capsule_mark_image(is_dark)))
-        .size(px(size_px))
-        .object_fit(ObjectFit::Contain)
-        .flex_shrink_0()
-        .into_any_element()
-}
-
-/// Renders the full-color ClipboardX squircle application icon derived from `assets/brand/app_icon.svg`.
+/// Renders the unified FrostLight ClipboardX squircle application icon derived from `assets/brand/app_icon.svg`.
 pub fn brand_app_icon(size_px: f32) -> AnyElement {
     img(ImageSource::Image(brand_app_icon_image()))
         .size(px(size_px))
@@ -401,11 +494,6 @@ pub fn arm_hotkey_hold(hotkey_spec: &str) -> bool {
     with_input_arbiter(|arbiter| arbiter.arm_hotkey_hold(hotkey_spec))
 }
 
-/// Returns whether the search box is currently permitted to claim keyboard focus.
-pub fn allows_search_focus() -> bool {
-    with_input_arbiter(|arbiter| arbiter.allows_search_focus())
-}
-
 /// Returns whether the global toggle hotkey main trigger key is still guarded as held.
 pub fn is_hotkey_held() -> bool {
     with_input_arbiter(|arbiter| arbiter.is_hotkey_held())
@@ -484,19 +572,19 @@ mod tests {
         reset_window_input_arbiter();
         assert!(!is_blind_dragging());
         assert!(!was_blind_drag_consumed());
-        assert!(allows_search_focus());
+        assert!(with_input_arbiter(|a| a.allows_search_focus()));
 
         // Arm hotkey hold -> search focus blocked and 'v' repeats swallowed.
         assert!(arm_hotkey_hold("Alt+V"));
         assert!(is_hotkey_held());
-        assert!(!allows_search_focus());
+        assert!(!with_input_arbiter(|a| a.allows_search_focus()));
         assert_eq!(
             handle_hotkey_key_down("v"),
             HotkeyKeyDecision::SwallowRepeat
         );
         assert!(poll_hotkey_physical_release(false));
         assert!(!is_hotkey_held());
-        assert!(allows_search_focus());
+        assert!(with_input_arbiter(|a| a.allows_search_focus()));
 
         // Simulate DPI-scaled drag via arbiter bridge and verify consumption stays armed until next press.
         with_input_arbiter(|a| {
@@ -534,5 +622,24 @@ mod tests {
         assert!(!was_blind_drag_consumed());
 
         reset_window_input_arbiter();
+    }
+
+    #[test]
+    fn all_embedded_svg_icons_and_settings_tab_icons_load_cleanly() {
+        for tab in clipboardx_model::SettingsTab::ALL {
+            let icon = AppIcon::for_settings_tab(*tab);
+            let loaded = AppAssets.load(icon.asset_path());
+            assert!(loaded.is_ok(), "failed loading icon for {tab:?}");
+            let bytes = loaded.ok().flatten();
+            assert!(bytes.is_some(), "missing svg bytes for {tab:?}");
+        }
+        for &(path, bytes) in APP_SVG_ASSETS {
+            assert!(
+                bytes.starts_with(b"<svg"),
+                "embedded asset {path} must be a valid SVG document"
+            );
+            let loaded = AppAssets.load(path).ok().flatten();
+            assert!(loaded.is_some(), "AppAssets failed to resolve {path}");
+        }
     }
 }

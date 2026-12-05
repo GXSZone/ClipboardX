@@ -53,12 +53,67 @@ impl SpringConfig {
         }
     }
 
+    /// Monotonic critically damped preset (`zeta = 1.0`, `k = 1050`, `~230ms`) for floating panel
+    /// <-> edge capsule geometry morphs. Guarantees zero overshoot clipping stall and crisp
+    /// deceleration into the resting edge capsule or full floating frame.
+    pub fn shell_morph() -> Self {
+        Self {
+            rest_position_eps: 0.003,
+            rest_velocity_eps: 0.04,
+            ..Self::critically_damped(1050.0)
+        }
+    }
+
     /// Lightly underdamped preset (`zeta ~ 0.68`) for tactile mini-capsule dock snap & hover bounce.
     pub fn capsule_bounce() -> Self {
         Self {
             rest_position_eps: 0.001,
             rest_velocity_eps: 0.008,
             ..Self::with_damping_ratio(520.0, 0.68)
+        }
+    }
+
+    /// Apple Liquid Glass `Snappy Reveal` preset (`k = 380, d = 30`, `zeta ~ 0.77`, 360–420ms).
+    /// Used for main floating panel, compact panel, and settings shell reveal transitions.
+    pub const fn snappy_reveal() -> Self {
+        Self {
+            stiffness: 380.0,
+            damping: 30.0,
+            rest_position_eps: 0.001,
+            rest_velocity_eps: 0.01,
+        }
+    }
+
+    /// Apple Liquid Glass `Popover Bounce` preset (`k = 340, d = 24`, `zeta ~ 0.65`, 420–460ms).
+    /// Used for group popovers, desktop stickers, and edge capsule expand/collapse bounces.
+    pub const fn popover_bounce() -> Self {
+        Self {
+            stiffness: 340.0,
+            damping: 24.0,
+            rest_position_eps: 0.001,
+            rest_velocity_eps: 0.01,
+        }
+    }
+
+    /// Apple Liquid Glass `Fluid Gentle` preset (`k = 420, d = 36`, `zeta ~ 0.88`, 300–380ms).
+    /// Used for staggered list entrances and settings content island cross-slides.
+    pub const fn fluid_gentle() -> Self {
+        Self {
+            stiffness: 420.0,
+            damping: 36.0,
+            rest_position_eps: 0.001,
+            rest_velocity_eps: 0.01,
+        }
+    }
+
+    /// Apple Liquid Glass `Liquid Pill` preset (`k = 380, d = 28`, `zeta ~ 0.72`).
+    /// Tuned in logical-pixel coordinates for sliding segmented pill thumbs with elastic stretch.
+    pub const fn liquid_pill() -> Self {
+        Self {
+            stiffness: 380.0,
+            damping: 28.0,
+            rest_position_eps: 0.05,
+            rest_velocity_eps: 0.5,
         }
     }
 }
@@ -265,5 +320,83 @@ mod tests {
         let after_stall = spring.step(5.0);
         assert!(after_stall.is_finite());
         assert!(after_stall > 0.0 && after_stall <= 1.0);
+    }
+
+    #[test]
+    fn apple_liquid_glass_presets_match_exact_physics_and_converge() {
+        let snappy = SpringConfig::snappy_reveal();
+        assert_eq!(snappy.stiffness, 380.0);
+        assert_eq!(snappy.damping, 30.0);
+
+        let popover = SpringConfig::popover_bounce();
+        assert_eq!(popover.stiffness, 340.0);
+        assert_eq!(popover.damping, 24.0);
+
+        let gentle = SpringConfig::fluid_gentle();
+        assert_eq!(gentle.stiffness, 420.0);
+        assert_eq!(gentle.damping, 36.0);
+
+        let pill = SpringConfig::liquid_pill();
+        assert_eq!(pill.stiffness, 380.0);
+        assert_eq!(pill.damping, 28.0);
+
+        // Normalized [0 -> 1] presets converge cleanly within 0.8s and popover bounces more than gentle.
+        let mut s_popover = SpringState::new(0.0, 1.0, popover);
+        let mut s_gentle = SpringState::new(0.0, 1.0, gentle);
+        let mut s_snappy = SpringState::new(0.0, 1.0, snappy);
+        let (mut max_pop, mut max_gen, mut max_snap) = (0.0_f32, 0.0_f32, 0.0_f32);
+        for _ in 0..100 {
+            max_pop = max_pop.max(s_popover.step(1.0 / 120.0));
+            max_gen = max_gen.max(s_gentle.step(1.0 / 120.0));
+            max_snap = max_snap.max(s_snappy.step(1.0 / 120.0));
+        }
+        assert!(max_pop > max_snap && max_snap > max_gen);
+        assert!(max_pop > 1.04 && max_pop < 1.15);
+        assert!(s_popover.is_settled());
+        assert!(s_gentle.is_settled());
+        assert!(s_snappy.is_settled());
+
+        // Pixel-coordinate liquid pill spring converges across a 200px jump within 0.8s.
+        let mut s_pill = SpringState::new(0.0, 200.0, pill);
+        let mut peak_vel = 0.0_f32;
+        for _ in 0..100 {
+            s_pill.step(1.0 / 120.0);
+            peak_vel = peak_vel.max(s_pill.velocity.abs());
+        }
+        assert!(
+            peak_vel > 500.0,
+            "expected brisk initial pill velocity, got {peak_vel}"
+        );
+        assert!(
+            s_pill.is_settled(),
+            "liquid pill spring did not settle: {s_pill:?}"
+        );
+        assert_eq!(s_pill.position, 200.0);
+    }
+
+    #[test]
+    fn shell_morph_spring_is_monotonic_and_settles_swiftly_without_clamp_stall() {
+        let mut s = SpringState::new(0.0, 1.0, SpringConfig::shell_morph());
+        let mut prev = 0.0_f32;
+        let mut frames = 0u32;
+        while !s.is_settled() && frames < 120 {
+            let pos = s.step(1.0 / 120.0);
+            assert!(
+                pos >= prev - 1e-5,
+                "shell_morph moved backwards: {pos} < {prev}"
+            );
+            assert!(
+                pos <= 1.0 + 1e-4,
+                "shell_morph must never overshoot window bounds: {pos}"
+            );
+            prev = pos;
+            frames += 1;
+        }
+        assert!(s.is_settled(), "shell_morph did not settle cleanly: {s:?}");
+        // Must finish swiftly (~200-270ms at 120Hz) instead of stalling for 500ms+.
+        assert!(
+            (18..=36).contains(&frames),
+            "expected shell_morph to settle in 150-300ms (18..=36 frames @ 120Hz), got {frames}"
+        );
     }
 }

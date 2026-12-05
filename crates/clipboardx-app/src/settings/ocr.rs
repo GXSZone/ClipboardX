@@ -3,15 +3,20 @@ use std::rc::Rc;
 use clipboardx_model::AppConfig;
 use clipboardx_ocr::InstalledOcrPlugin;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, FontWeight, PathPromptOptions, SharedString, div, px};
+use gpui_kit::{
+    AnyElement, Context, FontWeight, MouseButton, PathPromptOptions, SharedString, div, px,
+};
 use rust_i18n::t;
 
-use crate::icons::was_blind_drag_consumed;
+use crate::icons::{reset_blind_drag_click_guard, was_blind_drag_consumed};
 use crate::state::OcrDownloadStatus;
-use crate::theme::ThemePalette;
+use crate::theme::{GlassTokens, ThemePalette, ui_weight_bold};
 
 use super::SettingsView;
-use super::shared::{section_header, soft_group, toggle_switch};
+use super::shared::{
+    divided_card, primary_cta_pill, secondary_pill, section_header, soft_group,
+    status_green_capsule, toggle_switch,
+};
 
 impl SettingsView {
     pub(super) fn open_ocr_zip_picker(&mut self, cx: &mut Context<'_, Self>) {
@@ -57,50 +62,42 @@ impl SettingsView {
         &self,
         cfg: &AppConfig,
         palette: &ThemePalette,
+        glass: &GlassTokens,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let plugins = self.cached_ocr_plugins.clone();
         let dl_status = self.runtime.ocr_download_status();
-        let mut engine_group = soft_group(12.0, 14.0, 12.0, palette)
-            .child(self.render_native_ocr_row(cfg, palette, cx));
+        let mut engine_rows = vec![self.render_native_ocr_row(cfg, palette, glass, cx)];
 
         if plugins.is_empty() {
-            engine_group = self.append_rapid_download_rows(engine_group, &dl_status, palette, cx);
+            engine_rows.push(self.render_rapid_download_row(&dl_status, glass, cx));
         } else {
             for (idx, plugin) in plugins.into_iter().enumerate() {
-                engine_group = engine_group
-                    .child(self.render_installed_plugin_row(idx, plugin, cfg, palette, cx));
+                engine_rows.push(self.render_installed_plugin_row(idx, plugin, cfg, glass, cx));
             }
         }
 
         div()
             .flex()
             .flex_col()
-            .gap(px(12.0))
-            .child(section_header("识别引擎", None, palette))
-            .child(engine_group)
-            .child(section_header("本地离线包", None, palette))
-            .child(self.render_offline_zip_card(palette, cx))
-            .child(
-                div()
-                    .pt(px(6.0))
-                    .flex()
-                    .items_center()
-                    .gap(px(6.0))
-                    .child(
-                        div()
-                            .size(px(6.0))
-                            .rounded(px(999.0))
-                            .bg(palette.accent_green),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .line_height(px(14.0))
-                            .text_color(palette.text_muted)
-                            .child("全程纯离线本地识别，零云端上传"),
-                    ),
-            )
+            .gap(px(9.0))
+            .child(section_header(
+                &t!("settings.ocr.engine_section"),
+                None,
+                glass,
+            ))
+            .child(divided_card(engine_rows, glass))
+            .child(section_header(
+                &t!("settings.ocr.local_pack_section"),
+                None,
+                glass,
+            ))
+            .child(self.render_offline_zip_card(glass, cx))
+            .child(status_green_capsule(
+                t!("settings.ocr.offline_banner").to_string(),
+                None,
+                glass,
+            ))
             .into_any_element()
     }
 
@@ -108,16 +105,18 @@ impl SettingsView {
         &self,
         cfg: &AppConfig,
         palette: &ThemePalette,
+        glass: &GlassTokens,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let rt_ocr = Rc::clone(&self.runtime);
         let rt_native = Rc::clone(&self.runtime);
+        // LESSONS #5: Always consume live backend capability probes, never fake readiness.
         let native_badge_name = self.runtime.native_ocr_short_name();
         let native_available = self.runtime.native_ocr_available();
         let using_native = cfg.active_ocr_plugin.is_none();
         let (status_color, status_text) = if native_available {
             (
-                palette.accent_green,
+                glass.status_green_text,
                 t!("settings.ocr.native_ready_badge", name = native_badge_name).to_string(),
             )
         } else {
@@ -134,6 +133,8 @@ impl SettingsView {
 
         div()
             .w_full()
+            .px(px(13.0))
+            .py(px(10.0))
             .flex()
             .items_center()
             .justify_between()
@@ -144,20 +145,20 @@ impl SettingsView {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(1.5))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(11.5))
                             .line_height(px(16.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.text_primary)
+                            .text_color(glass.text_body)
                             .child(t!("settings.ocr.auto_native").to_string()),
                     )
                     .child(
                         div()
-                            .text_size(px(10.0))
-                            .line_height(px(14.0))
-                            .text_color(palette.text_muted)
+                            .text_size(px(9.5))
+                            .line_height(px(13.0))
+                            .text_color(glass.text_muted)
                             .truncate()
                             .child(subtitle),
                     ),
@@ -166,40 +167,41 @@ impl SettingsView {
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
+                    .gap(px(9.0))
                     .flex_shrink_0()
                     .child(
                         div()
                             .text_size(px(10.0))
-                            .line_height(px(13.0))
-                            .font_weight(FontWeight::MEDIUM)
+                            .line_height(px(14.0))
+                            .font_weight(ui_weight_bold())
                             .text_color(status_color)
                             .child(status_text),
                     )
                     .when(!using_native && native_available, |el| {
-                        el.child(
-                            div()
-                                .id("ocr-use-native-btn")
-                                .cursor_pointer()
-                                .text_size(px(10.0))
-                                .text_color(palette.accent_blue)
-                                .on_click(cx.listener(move |_, _, _, cx| {
-                                    if !was_blind_drag_consumed() {
-                                        rt_native.update_config(|c| {
-                                            c.active_ocr_plugin = None;
-                                        });
-                                        cx.notify();
-                                    }
-                                }))
-                                .child(t!("settings.ocr.use_native").to_string()),
-                        )
+                        el.child(secondary_pill(
+                            "ocr-use-native-btn",
+                            t!("settings.ocr.use_native").to_string(),
+                            22.0,
+                            true,
+                            glass,
+                            cx.listener(move |_, _, _, cx| {
+                                rt_native.update_config(|c| {
+                                    c.active_ocr_plugin = None;
+                                });
+                                cx.notify();
+                            }),
+                        ))
                     })
                     .child(toggle_switch(
                         "toggle-auto-ocr",
                         cfg.auto_ocr_native,
-                        palette,
-                        cx.listener(move |_, _, _, cx| {
-                            rt_ocr.update_config(|c| c.auto_ocr_native = !c.auto_ocr_native);
+                        self.toggle_motion("toggle-auto-ocr", cfg.auto_ocr_native),
+                        glass,
+                        cx.listener(move |this, _, _, cx| {
+                            let updated = rt_ocr.update_config(|c| {
+                                c.auto_ocr_native = !c.auto_ocr_native;
+                            });
+                            this.trigger_toggle_motion("toggle-auto-ocr", updated.auto_ocr_native);
                             cx.notify();
                         }),
                     )),
@@ -207,21 +209,15 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn append_rapid_download_rows(
+    fn render_rapid_download_row(
         &self,
-        mut group: gpui_kit::Div,
         dl_status: &OcrDownloadStatus,
-        palette: &ThemePalette,
+        glass: &GlassTokens,
         cx: &mut Context<'_, Self>,
-    ) -> gpui_kit::Div {
+    ) -> AnyElement {
         let rt_dl = Rc::clone(&self.runtime);
-        let (btn_bg, btn_fg, btn_label, is_busy) = match dl_status {
-            OcrDownloadStatus::Idle => (
-                palette.accent_blue,
-                palette.accent_on_primary,
-                t!("settings.ocr.download_load_btn").to_string(),
-                false,
-            ),
+        let (btn_label, is_busy) = match dl_status {
+            OcrDownloadStatus::Idle => (t!("settings.ocr.download_load_btn").to_string(), false),
             OcrDownloadStatus::Downloading {
                 stage,
                 downloaded_bytes,
@@ -236,14 +232,11 @@ impl SettingsView {
                 } else {
                     t!("settings.ocr.connecting_btn").to_string()
                 };
-                (palette.bg_selected, palette.accent_blue, label, true)
+                (label, true)
             }
-            OcrDownloadStatus::Error(_) => (
-                palette.accent_blue,
-                palette.accent_on_primary,
-                t!("settings.ocr.retry_download_btn").to_string(),
-                false,
-            ),
+            OcrDownloadStatus::Error(_) => {
+                (t!("settings.ocr.retry_download_btn").to_string(), false)
+            }
         };
 
         let auto_download_supported = self.runtime.supports_automatic_rapidocr_download();
@@ -257,74 +250,74 @@ impl SettingsView {
             t!("settings.ocr.rapid_manual_import_hint").to_string()
         };
 
-        group = group.child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(10.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .text_size(px(12.0))
-                                .line_height(px(16.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.text_primary)
-                                .child(t!("settings.ocr.rapid_title").to_string()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(10.0))
-                                .line_height(px(14.0))
-                                .text_color(palette.text_muted)
-                                .truncate()
-                                .child(rapid_subtitle),
-                        ),
-                )
-                .child(if auto_download_supported {
-                    div()
-                        .id("ocr-download-primary-btn")
-                        .when(!is_busy, |el| el.cursor_pointer())
-                        .flex_shrink_0()
-                        .px(px(12.0))
-                        .py(px(5.0))
-                        .rounded(px(7.0))
-                        .bg(btn_bg)
-                        .text_size(px(11.0))
-                        .line_height(px(14.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(btn_fg)
-                        .on_click(cx.listener(move |this, _, _, cx| {
-                            if !is_busy && !was_blind_drag_consumed() {
+        let mut container = div()
+            .w_full()
+            .px(px(13.0))
+            .py(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(10.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(1.5))
+                            .child(
+                                div()
+                                    .text_size(px(11.5))
+                                    .line_height(px(16.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(glass.text_body)
+                                    .child(t!("settings.ocr.rapid_title").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(9.5))
+                                    .line_height(px(13.0))
+                                    .text_color(glass.text_muted)
+                                    .truncate()
+                                    .child(rapid_subtitle),
+                            ),
+                    )
+                    .child(if auto_download_supported {
+                        primary_cta_pill(
+                            "ocr-download-primary-btn",
+                            btn_label,
+                            25.0,
+                            is_busy,
+                            glass,
+                            cx.listener(move |this, _, _, cx| {
                                 this.ocr_status = None;
                                 rt_dl.download_rapidocr_async();
                                 cx.notify();
-                            }
-                        }))
-                        .child(btn_label)
-                        .into_any_element()
-                } else {
-                    div()
-                        .flex_shrink_0()
-                        .px(px(10.0))
-                        .py(px(4.0))
-                        .rounded(px(7.0))
-                        .bg(palette.bg_elevated)
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.text_muted)
-                        .child(t!("settings.ocr.rapid_windows_only_badge").to_string())
-                        .into_any_element()
-                }),
-        );
+                            }),
+                        )
+                    } else {
+                        div()
+                            .flex_shrink_0()
+                            .h(px(25.0))
+                            .px(px(10.0))
+                            .rounded_full()
+                            .bg(glass.close_btn_bg)
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.0))
+                            .line_height(px(13.0))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(glass.text_muted)
+                            .child(t!("settings.ocr.rapid_windows_only_badge").to_string())
+                            .into_any_element()
+                    }),
+            );
 
         if let OcrDownloadStatus::Downloading {
             downloaded_bytes,
@@ -333,42 +326,43 @@ impl SettingsView {
         } = dl_status
         {
             let ratio = ocr_download_bar_ratio(*downloaded_bytes, *total_bytes);
-            group = group.child(
+            container = container.child(
                 div()
                     .w_full()
                     .h(px(5.0))
-                    .rounded(px(999.0))
-                    .bg(palette.bg_surface)
+                    .rounded_full()
+                    .bg(glass.recessed_track_bg)
                     .overflow_hidden()
                     .child(
                         div()
                             .w(gpui_kit::relative(ratio))
                             .min_w(px(6.0))
                             .h_full()
-                            .rounded(px(999.0))
-                            .bg(palette.accent_blue),
+                            .rounded_full()
+                            .bg(glass.accent_primary),
                     ),
             );
         } else if let OcrDownloadStatus::Error(err_msg) = dl_status {
-            group = group.child(
+            container = container.child(
                 div()
                     .text_size(px(10.0))
                     .line_height(px(13.0))
-                    .text_color(palette.accent_red)
+                    .text_color(glass.danger_text)
                     .truncate()
                     .child(err_msg.clone()),
             );
         } else if let Some(msg) = &self.ocr_status {
-            group = group.child(
+            container = container.child(
                 div()
                     .text_size(px(10.0))
                     .line_height(px(13.0))
-                    .text_color(palette.text_muted)
+                    .text_color(glass.text_muted)
                     .truncate()
                     .child(msg.clone()),
             );
         }
-        group
+
+        container.into_any_element()
     }
 
     fn render_installed_plugin_row(
@@ -376,7 +370,7 @@ impl SettingsView {
         idx: usize,
         plugin: InstalledOcrPlugin,
         cfg: &AppConfig,
-        palette: &ThemePalette,
+        glass: &GlassTokens,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let id_activate = plugin.manifest.id.clone();
@@ -387,6 +381,8 @@ impl SettingsView {
 
         div()
             .w_full()
+            .px(px(13.0))
+            .py(px(10.0))
             .flex()
             .items_center()
             .justify_between()
@@ -397,13 +393,13 @@ impl SettingsView {
                     .min_w_0()
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(1.5))
                     .child(
                         div()
-                            .text_size(px(12.0))
+                            .text_size(px(11.5))
                             .line_height(px(16.0))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.text_primary)
+                            .text_color(glass.text_body)
                             .truncate()
                             .child(format!(
                                 "{} v{}",
@@ -412,9 +408,9 @@ impl SettingsView {
                     )
                     .child(
                         div()
-                            .text_size(px(10.0))
+                            .text_size(px(9.5))
                             .line_height(px(13.0))
-                            .text_color(palette.text_muted)
+                            .text_color(glass.text_muted)
                             .truncate()
                             .child(if plugin.manifest.description.is_empty() {
                                 t!("settings.ocr.rapid_sub").to_string()
@@ -433,20 +429,31 @@ impl SettingsView {
                         div()
                             .id(SharedString::from(format!("ocr-use-{idx}")))
                             .cursor_pointer()
-                            .px(px(9.0))
-                            .py(px(4.0))
-                            .rounded(px(6.0))
+                            .h(px(24.0))
+                            .px(px(10.0))
+                            .rounded_full()
                             .bg(if active {
-                                palette.accent_green_soft
+                                glass.status_green_bg
                             } else {
-                                palette.bg_selected
+                                glass.accent_soft_bg
                             })
-                            .text_size(px(10.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if active {
-                                palette.accent_green
+                            .border(px(0.75))
+                            .border_color(if active {
+                                glass.status_green_border
                             } else {
-                                palette.accent_blue
+                                glass.accent_soft_border
+                            })
+                            .flex()
+                            .items_center()
+                            .text_size(px(10.0))
+                            .font_weight(ui_weight_bold())
+                            .text_color(if active {
+                                glass.status_green_text
+                            } else {
+                                glass.accent_text
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                reset_blind_drag_click_guard();
                             })
                             .on_click(cx.listener(move |_, _, _, cx| {
                                 if !was_blind_drag_consumed() {
@@ -466,8 +473,19 @@ impl SettingsView {
                         div()
                             .id(SharedString::from(format!("ocr-del-{idx}")))
                             .cursor_pointer()
+                            .h(px(24.0))
+                            .px(px(9.0))
+                            .rounded_full()
+                            .bg(glass.close_btn_bg)
+                            .hover(|s| s.bg(glass.close_btn_hover_bg))
+                            .flex()
+                            .items_center()
                             .text_size(px(10.0))
-                            .text_color(palette.accent_red)
+                            .font_weight(ui_weight_bold())
+                            .text_color(glass.danger_text)
+                            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                reset_blind_drag_click_guard();
+                            })
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 if !was_blind_drag_consumed() {
                                     rt_rem.clear_ocr_download_error();
@@ -486,10 +504,10 @@ impl SettingsView {
 
     fn render_offline_zip_card(
         &self,
-        palette: &ThemePalette,
+        glass: &GlassTokens,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        soft_group(12.0, 14.0, 10.0, palette)
+        soft_group(11.0, 13.0, 0.0, glass)
             .child(
                 div()
                     .w_full()
@@ -503,45 +521,34 @@ impl SettingsView {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(1.5))
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(11.5))
                                     .line_height(px(16.0))
                                     .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text_primary)
+                                    .text_color(glass.text_body)
                                     .child(t!("settings.ocr.import_card_title").to_string()),
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.0))
-                                    .line_height(px(14.0))
-                                    .text_color(palette.text_muted)
+                                    .text_size(px(9.5))
+                                    .line_height(px(13.0))
+                                    .text_color(glass.text_muted)
                                     .truncate()
                                     .child(t!("settings.ocr.import_card_sub").to_string()),
                             ),
                     )
-                    .child(
-                        div()
-                            .id("ocr-import-zip-btn")
-                            .cursor_pointer()
-                            .flex_shrink_0()
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(7.0))
-                            .bg(palette.bg_elevated)
-                            .hover(|s| s.bg(palette.bg_hover))
-                            .text_size(px(11.0))
-                            .line_height(px(14.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.text_primary)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if !was_blind_drag_consumed() {
-                                    this.open_ocr_zip_picker(cx);
-                                }
-                            }))
-                            .child(t!("settings.ocr.import_btn").to_string()),
-                    ),
+                    .child(secondary_pill(
+                        "ocr-import-zip-btn",
+                        t!("settings.ocr.import_btn").to_string(),
+                        25.0,
+                        false,
+                        glass,
+                        cx.listener(|this, _, _, cx| {
+                            this.open_ocr_zip_picker(cx);
+                        }),
+                    )),
             )
             .into_any_element()
     }

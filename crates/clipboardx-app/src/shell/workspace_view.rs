@@ -1,6 +1,7 @@
 //! Unified floating workspace view hosting the history panel, inline settings center,
 //! docked mini-capsule chrome, borderless resize handles, and blind-drag handling.
 
+use std::cell::Cell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
@@ -23,10 +24,11 @@ use crate::history::HistoryPanel;
 use crate::icons::{BlindDragTracker, is_blind_dragging, reset_blind_drag_click_guard};
 use crate::settings::SettingsView;
 use crate::shell::capsule::{
-    CAPSULE_PULSE_MS, capsule_liquid_glass_style, render_idle_mini_capsule,
+    CAPSULE_PULSE_MS, CapsuleRenderSpec, CapsuleVisualState, capsule_corner_radii,
+    capsule_liquid_glass_style, render_idle_mini_capsule,
 };
 use crate::shell::dock::{
-    CapsulePlacement, DragVelocityTracker, ScreenRect,
+    CapsulePlacement, DockEdge, DragVelocityTracker, ScreenRect, compute_capsule_bounds_for_state,
     compute_capsule_snap_after_drag_with_velocity, snap_to_physical_px,
     update_placement_after_panel_drag,
 };
@@ -41,18 +43,17 @@ use crate::shell::window_geometry::{
     wait_for_render_advance,
 };
 use crate::shell::{
-    ActivePage, CAPSULE_DOCK_MARGIN_LOGICAL, CAPSULE_IDLE_RADIUS, CAPSULE_LEAVE_COLLAPSE_MS,
-    CAPSULE_SNAP_THRESHOLD_LOGICAL, DOCK_MARGIN_LOGICAL, FloatingStage, ShellAction,
-    USER_RESIZE_ARMED, window_shadow_margin,
+    ActivePage, CAPSULE_DOCK_MARGIN_LOGICAL, CAPSULE_IDLE_RADIUS, CAPSULE_SNAP_THRESHOLD_LOGICAL,
+    DOCK_MARGIN_LOGICAL, FloatingStage, ShellAction, USER_RESIZE_ARMED, window_shadow_margin,
 };
 use crate::state::AppRuntime;
 use crate::theme::{
     MotionSpec, ThemePalette, ThemeSignature, lerp_f32, spring_overshoot, sync_component_theme,
 };
 /// Unified single floating window workspace hosting the 3 clean window forms:
-/// 1. Pure-icon floating mini-capsule (`38x58`)
-/// 2. Full slim single-column panel (`328x420`)
-/// 3. Full dual-pane panel & Settings center (`680x420`)
+/// 1. 3-state Liquid Glass floating wake capsule (`16x56` idle edge bar <-> `44x66` expanded pill)
+/// 2. Full slim single-column panel (`342x460`)
+/// 3. Full dual-pane panel & Settings center (`716x460`)
 ///
 /// All stage transitions share the unified zero-reflow VSync GPU morph architecture.
 pub struct AppWorkspaceView {
@@ -61,6 +62,7 @@ pub struct AppWorkspaceView {
     pub(super) page: ActivePage,
     pub(super) stage: FloatingStage,
     pub(super) capsule_expand_trigger: CapsuleExpandTrigger,
+    pub(super) capsule_leave_collapse_delay_ms: u64,
     pub(super) window_pinned: bool,
     pub(super) hover_expanded_panel: bool,
     pub(super) capsule_placement: CapsulePlacement,
@@ -88,6 +90,7 @@ pub struct AppWorkspaceView {
     pub(super) pending_stage_transition: bool,
     pub(super) locked_shell_rect: Option<(f32, f32, f32, f32)>,
     pub(super) locked_shell_hide_content: bool,
+    pub(super) live_shell_width_override: Rc<Cell<Option<f32>>>,
     pub(super) last_observed_visual_height: f32,
     pub(super) pending_height_persist: Option<f32>,
     pub(super) last_observed_visual_width: f32,
@@ -98,7 +101,12 @@ pub struct AppWorkspaceView {
     pub(super) shell_morph: Option<ShellMorphAnim>,
     pub(super) capsule_hover_pop_start: Option<Instant>,
     pub(super) capsule_scale_spring: Option<(SpringState, Instant)>,
+    pub(super) capsule_expand_spring: SpringState,
+    pub(super) capsule_expand_last_step: Instant,
+    pub(super) capsule_window_expanded: bool,
     pub(super) capsule_pulse_start: Option<Instant>,
+    pub(super) capsule_badge_spring: Option<(SpringState, Instant)>,
+    pub(super) panel_reveal_spring: Option<(SpringState, Instant)>,
 
     pub(super) active_theme_sig: ThemeSignature,
     pub(super) active_ui_scale_percent: u16,
@@ -122,10 +130,13 @@ impl AppWorkspaceView {
 
         let history_rt = Rc::clone(&runtime);
         let action_for_panel = Rc::clone(&on_action);
+        let live_shell_width_override = Rc::new(Cell::new(None));
+        let history_shell_width = Rc::clone(&live_shell_width_override);
         let history = cx.new(|cx| {
             HistoryPanel::new(
                 history_rt,
                 Rc::new(move |req| action_for_panel(ShellAction::Panel(req))),
+                history_shell_width,
                 window,
                 cx,
             )
@@ -137,6 +148,7 @@ impl AppWorkspaceView {
             page: ActivePage::History,
             stage: FloatingStage::FullPanel,
             capsule_expand_trigger: cfg.capsule_expand_trigger,
+            capsule_leave_collapse_delay_ms: cfg.normalized_capsule_leave_collapse_delay_ms(),
             window_pinned: false,
             hover_expanded_panel: false,
             capsule_placement: CapsulePlacement::default(),
@@ -163,6 +175,7 @@ impl AppWorkspaceView {
             pending_stage_transition: false,
             locked_shell_rect: None,
             locked_shell_hide_content: false,
+            live_shell_width_override,
             last_observed_visual_height: cfg.effective_window_height(),
             pending_height_persist: None,
             last_observed_visual_width: if cfg.is_compact_mode {
@@ -176,7 +189,17 @@ impl AppWorkspaceView {
             shell_morph: None,
             capsule_hover_pop_start: None,
             capsule_scale_spring: None,
+            capsule_expand_spring: SpringState::new(0.0, 0.0, SpringConfig::popover_bounce()),
+            capsule_expand_last_step: Instant::now(),
+            capsule_window_expanded: false,
             capsule_pulse_start: None,
+            capsule_badge_spring: None,
+            panel_reveal_spring: cfg.smooth_collapse_animation.then(|| {
+                (
+                    SpringState::new(0.0, 1.0, SpringConfig::snappy_reveal()),
+                    Instant::now(),
+                )
+            }),
             active_theme_sig,
             active_ui_scale_percent: cfg.normalized_ui_scale_percent(),
             rendered_palette,
@@ -457,6 +480,7 @@ impl AppWorkspaceView {
                             fluid_drawer: None,
                             hold_at_start,
                             glide_window: None,
+                            last_glide_pos: None,
                             completion: MorphCompletion::None,
                             spring: Some(SpringState::new(0.0, 1.0, SpringConfig::drawer())),
                             last_step_at: Instant::now(),
@@ -544,7 +568,7 @@ impl AppWorkspaceView {
             if need_refresh {
                 h.refresh_items(cx);
             }
-            h.focus_search(window, cx);
+            h.focus_panel_host(window, cx);
         });
 
         if self.was_slim_before_settings || slim_restore {
@@ -590,6 +614,7 @@ impl AppWorkspaceView {
                 fluid_drawer: None,
                 hold_at_start: false,
                 glide_window: None,
+                last_glide_pos: None,
                 completion: MorphCompletion::ShrinkToPanel {
                     target_origin,
                     target_width: slim_w,
@@ -615,13 +640,95 @@ impl AppWorkspaceView {
 
     /// Returns `true` when resting peacefully in mini-capsule standby with no active animations.
     pub fn is_quiet_capsule_idle(&self) -> bool {
+        let settled_docked = matches!(self.capsule_placement, CapsulePlacement::Free { .. })
+            || !self.capsule_window_expanded;
         self.stage == FloatingStage::MiniCapsuleIdle
             && !self.is_pointer_over
             && self.shell_morph.is_none()
             && self.capsule_hover_pop_start.is_none()
             && self.capsule_scale_spring.is_none()
+            && self.capsule_expand_spring.is_settled()
+            && settled_docked
             && self.capsule_pulse_start.is_none()
+            && self.capsule_badge_spring.is_none()
+            && self.panel_reveal_spring.is_none()
             && self.page_transition.is_none()
+    }
+
+    /// Synchronizes the docked wake capsule's spring target (`0.0` idle `16x56` <-> `1.0`
+    /// expanded `44x66`) and expands the native window frame immediately on reveal so the
+    /// spring animates at 120Hz inside the host without clipping or mid-flight resize jitter.
+    pub(super) fn sync_capsule_expanded_state(
+        &mut self,
+        should_expand: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.stage != FloatingStage::MiniCapsuleIdle {
+            return;
+        }
+        if matches!(self.capsule_placement, CapsulePlacement::Free { .. }) {
+            self.capsule_expand_spring.position = 1.0;
+            self.capsule_expand_spring.target = 1.0;
+            self.capsule_expand_spring.velocity = 0.0;
+            self.capsule_window_expanded = true;
+            return;
+        }
+        let target = if should_expand { 1.0 } else { 0.0 };
+        let smooth = self.runtime.snapshot_config().smooth_collapse_animation;
+        if !smooth {
+            self.capsule_expand_spring.position = target;
+            self.capsule_expand_spring.target = target;
+            self.capsule_expand_spring.velocity = 0.0;
+            self.capsule_expand_last_step = Instant::now();
+            if should_expand != self.capsule_window_expanded {
+                self.apply_capsule_native_bounds(should_expand, window);
+                self.capsule_window_expanded = should_expand;
+            }
+            return;
+        }
+        if (self.capsule_expand_spring.target - target).abs() > 0.001 {
+            self.capsule_expand_spring.retarget(target);
+            self.capsule_expand_last_step = Instant::now();
+        }
+        if should_expand && !self.capsule_window_expanded {
+            self.apply_capsule_native_bounds(true, window);
+            self.capsule_window_expanded = true;
+        }
+        if !self.capsule_expand_spring.is_settled() {
+            self.schedule_animation_frame(window, cx);
+        }
+    }
+
+    /// Resizes and repositions the native mini-capsule window anchored to its docked screen edge.
+    pub(super) fn apply_capsule_native_bounds(&self, expanded: bool, window: &mut Window) {
+        let scale = window.scale_factor().max(0.5);
+        let phys_margin = (CAPSULE_DOCK_MARGIN_LOGICAL * scale).round() as i32;
+        sync_native_shadow_region_scaled(scale, CAPSULE_IDLE_RADIUS);
+        if let (Some(cur_rect), Some(work)) =
+            (own_window_visual_rect(), own_window_monitor_work_area())
+        {
+            let (vx, vy, pw, ph) = compute_capsule_bounds_for_state(
+                ScreenRect::from_tuple(cur_rect),
+                ScreenRect::from_tuple(work),
+                self.capsule_placement,
+                expanded,
+                phys_margin,
+                scale,
+            );
+            let _ = apply_own_window_visual_bounds(vx, vy, pw, ph, Some(true));
+        } else {
+            let (lw, lh) = self.capsule_placement.logical_size_for_state(expanded);
+            resize_visual_window(window, lw, lh);
+        }
+    }
+
+    /// Returns whether the mini-capsule should currently display its expanded `44x66` / `66x44` form.
+    pub(super) fn should_capsule_be_expanded(&self) -> bool {
+        matches!(self.capsule_placement, CapsulePlacement::Free { .. })
+            || self.is_pointer_over
+            || self.capsule_pulse_start.is_some()
+            || is_blind_dragging()
     }
 
     pub fn release_full_preview_image(&mut self, cx: &mut Context<'_, Self>) -> Option<Arc<Image>> {
@@ -677,12 +784,8 @@ impl AppWorkspaceView {
                     {
                         self.capsule_hover_pop_start = Some(now);
                         self.capsule_scale_spring = None;
+                        self.sync_capsule_expanded_state(true, window, cx);
                         self.schedule_animation_frame(window, cx);
-                    } else if self.stage == FloatingStage::FullPanel
-                        && self.capsule_expand_trigger == CapsuleExpandTrigger::Hover
-                        && self.shell_morph.is_some_and(|m| m.is_closing_to_idle())
-                    {
-                        self.restore_full_panel(true, true, window, cx);
                     }
                 }
             } else {
@@ -692,6 +795,8 @@ impl AppWorkspaceView {
                 self.hover_entered_at = None;
                 if self.stage == FloatingStage::MiniCapsuleIdle {
                     self.capsule_hover_pop_start = None;
+                    let keep_expanded = self.should_capsule_be_expanded();
+                    self.sync_capsule_expanded_state(keep_expanded, window, cx);
                 }
             }
             cx.notify();
@@ -715,16 +820,29 @@ impl AppWorkspaceView {
             }
             FloatingStage::FullPanel => {
                 let already_closing = self.shell_morph.is_some_and(|m| m.is_closing_to_idle());
-                let editing = self.history.read(cx).is_editing_inline();
+                let (editing, dragging, search_focused) = {
+                    let history = self.history.read(cx);
+                    (
+                        history.is_editing_inline(),
+                        history.is_dragging_clip(),
+                        history.is_search_focused(window, cx),
+                    )
+                };
+                let resizing = USER_RESIZE_ARMED.load(Ordering::Acquire)
+                    || clipboardx_platform::is_any_mouse_button_down();
                 if self.hover_expanded_panel
                     && !self.window_pinned
-                    && !self.is_focused
                     && !self.is_on_settings()
                     && !editing
+                    && !dragging
+                    && !search_focused
+                    && !resizing
+                    && !self.runtime.has_active_modal_dialog()
                     && !already_closing
                     && !self.is_pointer_over
                     && let Some(left) = self.hover_left_at
-                    && now.duration_since(left) >= Duration::from_millis(CAPSULE_LEAVE_COLLAPSE_MS)
+                    && now.duration_since(left)
+                        >= Duration::from_millis(self.capsule_leave_collapse_delay_ms)
                 {
                     self.enter_mini_capsule_idle(window, cx);
                 }
@@ -745,6 +863,7 @@ impl AppWorkspaceView {
         if config_changed {
             let cfg = self.runtime.snapshot_config();
             self.capsule_expand_trigger = cfg.capsule_expand_trigger;
+            self.capsule_leave_collapse_delay_ms = cfg.normalized_capsule_leave_collapse_delay_ms();
             self.sync_theme_transition(window, cx);
             let next_scale_pct = cfg.normalized_ui_scale_percent();
             if next_scale_pct != self.active_ui_scale_percent {
@@ -780,7 +899,21 @@ impl AppWorkspaceView {
         if history_changed {
             if self.stage == FloatingStage::MiniCapsuleIdle {
                 self.history_snapshot_dirty = true;
-                self.capsule_pulse_start = Some(Instant::now());
+                let now = Instant::now();
+                self.capsule_pulse_start = Some(now);
+                self.capsule_badge_spring = if self
+                    .runtime
+                    .snapshot_config()
+                    .smooth_collapse_animation
+                {
+                    Some((
+                        SpringState::with_velocity(0.62, 1.0, 3.4, SpringConfig::popover_bounce()),
+                        now,
+                    ))
+                } else {
+                    None
+                };
+                self.sync_capsule_expanded_state(true, window, cx);
                 self.schedule_animation_frame(window, cx);
             } else if self.page == ActivePage::Settings {
                 self.history_snapshot_dirty = true;
@@ -825,8 +958,8 @@ impl Render for AppWorkspaceView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         self.render_count = self.render_count.wrapping_add(1);
         let now = Instant::now();
+        let cfg = self.runtime.snapshot_config();
         if !self.has_active_animations() {
-            let cfg = self.runtime.snapshot_config();
             let resolved = ThemeSignature::from_config(&cfg, window.appearance());
             if resolved != self.active_theme_sig && self.theme_transition.is_none() {
                 self.sync_theme_transition(window, cx);
@@ -836,6 +969,7 @@ impl Render for AppWorkspaceView {
         self.schedule_animation_frame(window, cx);
 
         let palette = self.rendered_palette.clone();
+        let glass = palette.glass_for_config(&cfg);
         let is_capsule_mode = self.stage == FloatingStage::MiniCapsuleIdle;
 
         if !is_capsule_mode
@@ -873,6 +1007,7 @@ impl Render for AppWorkspaceView {
             }
         }
 
+        let scale = window.scale_factor().max(0.5);
         let morph_sample = self.shell_morph.map(|m| (m, m.sample(now)));
         let locked_rect = self.locked_shell_rect;
 
@@ -895,9 +1030,9 @@ impl Render for AppWorkspaceView {
         let morph_content_opacity = match morph_sample {
             Some((m, (_, _, _, _, _, p, _))) if m.fade_content => {
                 if m.is_closing_to_idle() {
-                    (1.0 - p * 1.35).clamp(0.0, 1.0)
+                    (1.0 - p * 2.2).clamp(0.0, 1.0)
                 } else {
-                    (0.22 + p * 0.78).clamp(0.0, 1.0)
+                    ((p - 0.12) / 0.62).clamp(0.0, 1.0)
                 }
             }
             _ => 1.0,
@@ -918,67 +1053,125 @@ impl Render for AppWorkspaceView {
             0.0
         };
 
+        let capsule_expand_t = if is_capsule_mode {
+            if matches!(self.capsule_placement, CapsulePlacement::Free { .. }) {
+                1.0
+            } else {
+                let mut spring = self.capsule_expand_spring;
+                let dt = now
+                    .saturating_duration_since(self.capsule_expand_last_step)
+                    .as_secs_f32();
+                if dt > 0.0 {
+                    spring.step(dt);
+                }
+                spring.position.clamp(0.0, 1.0)
+            }
+        } else {
+            0.0
+        };
+
+        let capsule_visual_state = if capsule_pulse_strength > 0.02 {
+            CapsuleVisualState::Captured
+        } else if capsule_expand_t > 0.15
+            || self.is_pointer_over
+            || is_blind_dragging()
+            || matches!(self.capsule_placement, CapsulePlacement::Free { .. })
+        {
+            CapsuleVisualState::Hover
+        } else {
+            CapsuleVisualState::Idle
+        };
+
+        let capsule_badge_scale = if is_capsule_mode {
+            if let Some((mut spring, last_at)) = self.capsule_badge_spring {
+                let dt = now.saturating_duration_since(last_at).as_secs_f32();
+                if dt > 0.0 {
+                    spring.step(dt)
+                } else {
+                    spring.position
+                }
+            } else {
+                1.0
+            }
+        } else {
+            1.0
+        };
+
         let body: AnyElement = match self.stage {
             FloatingStage::MiniCapsuleIdle => {
                 let act = Rc::clone(&self.on_action);
-                render_idle_mini_capsule(
-                    self.capsule_placement.is_horizontal(),
-                    capsule_scale,
-                    1.0,
-                    capsule_pulse_strength,
-                    &palette,
-                    Rc::new(move || act(ShellAction::CapsuleExpandFull)),
-                )
+                render_idle_mini_capsule(CapsuleRenderSpec {
+                    placement: self.capsule_placement,
+                    state: capsule_visual_state,
+                    expand_t: capsule_expand_t,
+                    icon_scale: capsule_scale,
+                    badge_scale: capsule_badge_scale,
+                    pulse_strength: capsule_pulse_strength,
+                    is_paused: self.runtime.is_paused(),
+                    palette: &palette,
+                    on_expand: Rc::new(move || act(ShellAction::CapsuleExpandFull)),
+                })
             }
             FloatingStage::FullPanel => {
-                let base_content = match self.page {
-                    ActivePage::History => self.history.clone().into_any_element(),
-                    ActivePage::Settings => self.settings.clone().map_or_else(
-                        || self.history.clone().into_any_element(),
-                        |s| s.into_any_element(),
-                    ),
-                };
-                let content_with_morph = if let Some((m, _)) = morph_sample {
-                    if m.fluid_drawer.is_some() {
-                        div()
-                            .size_full()
-                            .opacity(morph_content_opacity)
-                            .child(base_content)
-                            .into_any_element()
-                    } else {
-                        div()
-                            .w(px(m.inner_w))
-                            .h(px(m.inner_h))
-                            .flex_shrink_0()
-                            .opacity(morph_content_opacity)
-                            .child(base_content)
-                            .into_any_element()
-                    }
-                } else if self.locked_shell_hide_content {
-                    div()
-                        .size_full()
-                        .opacity(0.0)
-                        .child(base_content)
-                        .into_any_element()
+                let skip_heavy_content = self.locked_shell_hide_content
+                    || morph_sample
+                        .is_some_and(|(m, _)| m.fade_content && morph_content_opacity <= 0.01);
+                if skip_heavy_content {
+                    div().size_full().into_any_element()
                 } else {
-                    base_content
-                };
-                if let Some(tr) = self.page_transition {
-                    let p = tr.eased_progress(now);
-                    let offset_x = if tr.to_settings {
-                        lerp_f32(MotionSpec::SETTINGS_ENTER_SLIDE_X, 0.0, p)
-                    } else {
-                        lerp_f32(MotionSpec::SETTINGS_EXIT_SLIDE_X, 0.0, p)
+                    let base_content = match self.page {
+                        ActivePage::History => self.history.clone().into_any_element(),
+                        ActivePage::Settings => self.settings.clone().map_or_else(
+                            || self.history.clone().into_any_element(),
+                            |s| s.into_any_element(),
+                        ),
                     };
-                    div()
-                        .relative()
-                        .left(px(offset_x))
-                        .size_full()
-                        .opacity(p)
-                        .child(content_with_morph)
-                        .into_any_element()
-                } else {
-                    content_with_morph
+                    let content_with_morph = if let Some((m, _)) = morph_sample {
+                        if m.fluid_drawer.is_some() {
+                            div()
+                                .size_full()
+                                .opacity(morph_content_opacity)
+                                .child(base_content)
+                                .into_any_element()
+                        } else {
+                            // Subtract `shell_el`'s `border(px(1.5))` on both edges so morphing
+                            // content matches the resting `.size_full()` interior pixel-for-pixel
+                            // (preventing a +3px rightward/downward shift on collapse start).
+                            const SHELL_BORDER_TWICE: f32 = 3.0;
+                            let content_w = (snap_to_physical_px(m.inner_w, scale)
+                                - SHELL_BORDER_TWICE)
+                                .max(1.0);
+                            let content_h = (snap_to_physical_px(m.inner_h, scale)
+                                - SHELL_BORDER_TWICE)
+                                .max(1.0);
+                            div()
+                                .w(px(content_w))
+                                .h(px(content_h))
+                                .flex_shrink_0()
+                                .opacity(morph_content_opacity)
+                                .child(base_content)
+                                .into_any_element()
+                        }
+                    } else {
+                        base_content
+                    };
+                    if let Some(tr) = self.page_transition {
+                        let p = tr.eased_progress(now);
+                        let offset_x = if tr.to_settings {
+                            lerp_f32(MotionSpec::SETTINGS_ENTER_SLIDE_X, 0.0, p)
+                        } else {
+                            lerp_f32(MotionSpec::SETTINGS_EXIT_SLIDE_X, 0.0, p)
+                        };
+                        div()
+                            .relative()
+                            .left(px(offset_x))
+                            .size_full()
+                            .opacity(p.clamp(0.0, 1.0))
+                            .child(content_with_morph)
+                            .into_any_element()
+                    } else {
+                        content_with_morph
+                    }
                 }
             }
         };
@@ -987,15 +1180,33 @@ impl Render for AppWorkspaceView {
             r
         } else {
             match self.stage {
-                FloatingStage::MiniCapsuleIdle => 999.0,
+                FloatingStage::MiniCapsuleIdle => CAPSULE_IDLE_RADIUS,
                 FloatingStage::FullPanel => LayoutSpec::WINDOW_RADIUS,
             }
         };
 
-        let capsule_glass = if is_capsule_mode {
+        let closing_capsule_t = if let Some((m, (_, _, _, _, _, p, _))) = morph_sample {
+            if m.is_closing_to_idle() {
+                Some(p.clamp(0.0, 1.0))
+            } else {
+                None
+            }
+        } else if !is_capsule_mode && self.locked_shell_hide_content {
+            Some(1.0)
+        } else {
+            None
+        };
+
+        let capsule_glass = if is_capsule_mode || closing_capsule_t.is_some() {
+            let target_state = if is_capsule_mode {
+                capsule_visual_state
+            } else {
+                CapsuleVisualState::Idle
+            };
             Some(capsule_liquid_glass_style(
+                self.capsule_placement,
+                target_state,
                 palette.is_dark,
-                self.is_pointer_over,
                 is_blind_dragging(),
                 capsule_pulse_strength,
             ))
@@ -1003,20 +1214,82 @@ impl Render for AppWorkspaceView {
             None
         };
 
-        let shell_shadows = capsule_glass
-            .as_ref()
-            .map_or_else(|| palette.window_shadows(), |glass| glass.shadows.clone());
+        let shell_shadows = if is_capsule_mode {
+            capsule_glass.as_ref().map_or_else(
+                || glass.window_glass_shadows(),
+                |cap_glass| cap_glass.shadows.clone(),
+            )
+        } else if closing_capsule_t.is_some_and(|t| t >= 0.88) {
+            capsule_glass.as_ref().map_or_else(
+                || glass.window_glass_shadows(),
+                |cap_glass| cap_glass.shadows.clone(),
+            )
+        } else {
+            glass.window_glass_shadows()
+        };
+        let shell_border_color = if is_capsule_mode {
+            capsule_glass
+                .as_ref()
+                .map_or(glass.shell_border, |cap_glass| cap_glass.border_color)
+        } else if let (Some(t), Some(cap_glass)) = (closing_capsule_t, capsule_glass.as_ref()) {
+            crate::theme::lerp_hsla(glass.shell_border, cap_glass.border_color, t)
+        } else {
+            glass.shell_border
+        };
+        let cap_radii = capsule_corner_radii(self.capsule_placement);
+        let effective_radii = if is_capsule_mode && morph_sample.is_none() {
+            Some(cap_radii)
+        } else {
+            closing_capsule_t.map(|t| crate::shell::capsule::CapsuleCornerRadii {
+                top_left: lerp_f32(LayoutSpec::WINDOW_RADIUS, cap_radii.top_left, t),
+                top_right: lerp_f32(LayoutSpec::WINDOW_RADIUS, cap_radii.top_right, t),
+                bottom_right: lerp_f32(LayoutSpec::WINDOW_RADIUS, cap_radii.bottom_right, t),
+                bottom_left: lerp_f32(LayoutSpec::WINDOW_RADIUS, cap_radii.bottom_left, t),
+            })
+        };
+        let inner_panel_radius = (shell_radius - 1.5).max(0.0);
+
+        let mut inner_clip = div().size_full().overflow_hidden().child(body);
+        inner_clip = if let Some(radii) = effective_radii {
+            let inner = radii.inset(1.5);
+            inner_clip
+                .rounded_tl(px(inner.top_left))
+                .rounded_tr(px(inner.top_right))
+                .rounded_br(px(inner.bottom_right))
+                .rounded_bl(px(inner.bottom_left))
+        } else {
+            inner_clip.rounded(px(inner_panel_radius))
+        };
+
+        let shell_bg = if is_capsule_mode {
+            capsule_glass
+                .map(|cap_glass| cap_glass.bg)
+                .unwrap_or_else(|| glass.shell_bg.into())
+        } else if closing_capsule_t.is_some_and(|t| t >= 0.85) {
+            capsule_glass
+                .map(|cap_glass| cap_glass.bg)
+                .unwrap_or_else(|| glass.shell_bg.into())
+        } else {
+            glass.shell_bg.into()
+        };
 
         let mut shell_el = div()
             .id("clipboardx-window-shell")
             .font_family(crate::theme::ui_font_family())
-            .rounded(px(shell_radius))
-            .bg(if let Some(glass) = capsule_glass {
-                glass.bg
-            } else {
-                palette.bg_window.into()
-            })
-            .shadow(shell_shadows)
+            .bg(shell_bg)
+            .border(px(1.5))
+            .border_color(shell_border_color)
+            .shadow(shell_shadows);
+        shell_el = if let Some(radii) = effective_radii {
+            shell_el
+                .rounded_tl(px(radii.top_left))
+                .rounded_tr(px(radii.top_right))
+                .rounded_br(px(radii.bottom_right))
+                .rounded_bl(px(radii.bottom_left))
+        } else {
+            shell_el.rounded(px(shell_radius))
+        };
+        shell_el = shell_el
             .on_mouse_down(
                 MouseButton::Left,
                 cx.listener(|this, ev: &gpui_kit::MouseDownEvent, window, _| {
@@ -1047,16 +1320,14 @@ impl Render for AppWorkspaceView {
                     this.finish_blind_drag(window, cx);
                 }),
             )
-            .child(
-                div()
-                    .size_full()
-                    .rounded(px(shell_radius))
-                    .overflow_hidden()
-                    .child(body),
-            )
+            .child(inner_clip)
             .when(
                 !is_capsule_mode && locked_rect.is_none() && morph_sample.is_none(),
-                |el| el.children(window_resize_handles()),
+                |el| {
+                    let cur_is_slim =
+                        self.page == ActivePage::History && self.history.read(cx).is_slim();
+                    el.children(window_resize_handles(cur_is_slim))
+                },
             );
 
         shell_el = shell_el.on_hover(cx.listener(|this, hovered: &bool, window, cx| {
@@ -1074,6 +1345,7 @@ impl Render for AppWorkspaceView {
                         this.hover_left_at = None;
                         this.capsule_hover_pop_start = Some(now);
                         this.capsule_scale_spring = None;
+                        this.sync_capsule_expanded_state(true, window, cx);
                         this.schedule_animation_frame(window, cx);
                         if this.capsule_expand_trigger == CapsuleExpandTrigger::Hover {
                             let geom_token = this.geom_gen;
@@ -1117,6 +1389,8 @@ impl Render for AppWorkspaceView {
                 if let Some((ref mut spring, _)) = this.capsule_scale_spring {
                     spring.retarget(1.0);
                 }
+                let keep_expanded = this.should_capsule_be_expanded();
+                this.sync_capsule_expanded_state(keep_expanded, window, cx);
                 cx.notify();
             } else if is_cursor_over_own_window().is_none() && this.is_pointer_over {
                 this.is_pointer_over = false;
@@ -1127,7 +1401,16 @@ impl Render for AppWorkspaceView {
             }
         }));
 
-        let scale = window.scale_factor().max(0.5);
+        self.live_shell_width_override.set(
+            if let Some((_, _, lw, _)) = locked_rect
+                && !self.locked_shell_hide_content
+            {
+                Some(snap_to_physical_px(lw, scale))
+            } else {
+                None
+            },
+        );
+
         if let Some((lx, ly, lw, lh)) = locked_rect {
             shell_el = shell_el
                 .absolute()
@@ -1142,8 +1425,48 @@ impl Render for AppWorkspaceView {
                 .top(px(snap_to_physical_px(window_shadow_margin() + my, scale)))
                 .w(px(snap_to_physical_px(mw, scale)))
                 .h(px(snap_to_physical_px(mh, scale)));
+        } else if is_capsule_mode && self.capsule_window_expanded {
+            if let CapsulePlacement::Docked { edge, .. } = self.capsule_placement {
+                let (idle_w, idle_h) = edge.capsule_logical_size();
+                let (exp_w, exp_h) = edge.expanded_capsule_logical_size();
+                let cur_w = snap_to_physical_px(lerp_f32(idle_w, exp_w, capsule_expand_t), scale);
+                let cur_h = snap_to_physical_px(lerp_f32(idle_h, exp_h, capsule_expand_t), scale);
+                let margin = window_shadow_margin();
+                let (lx, ly) = match edge {
+                    DockEdge::Right => (exp_w - cur_w, (exp_h - cur_h) * 0.5),
+                    DockEdge::Left => (0.0, (exp_h - cur_h) * 0.5),
+                    DockEdge::Top => ((exp_w - cur_w) * 0.5, 0.0),
+                };
+                shell_el = shell_el
+                    .absolute()
+                    .left(px(snap_to_physical_px(margin + lx, scale)))
+                    .top(px(snap_to_physical_px(margin + ly, scale)))
+                    .w(px(cur_w))
+                    .h(px(cur_h));
+            } else {
+                shell_el = shell_el.relative().size_full();
+            }
         } else {
-            shell_el = shell_el.relative().size_full();
+            let (reveal_offset_y, reveal_opacity) =
+                if !is_capsule_mode && let Some((mut spring, last_at)) = self.panel_reveal_spring {
+                    let dt = now.saturating_duration_since(last_at).as_secs_f32();
+                    let pos = if dt > 0.0 {
+                        spring.step(dt)
+                    } else {
+                        spring.position
+                    };
+                    (
+                        lerp_f32(10.0, 0.0, pos).clamp(-3.0, 12.0),
+                        lerp_f32(0.84, 1.0, pos.clamp(0.0, 1.0)),
+                    )
+                } else {
+                    (0.0, 1.0)
+                };
+            shell_el = shell_el
+                .relative()
+                .top(px(reveal_offset_y))
+                .opacity(reveal_opacity)
+                .size_full();
         }
 
         div()
@@ -1174,7 +1497,7 @@ impl Render for AppWorkspaceView {
     }
 }
 
-fn window_resize_handles() -> Vec<AnyElement> {
+fn window_resize_handles(is_slim: bool) -> Vec<AnyElement> {
     const EDGE: f32 = 4.0;
     const CORNER: f32 = 10.0;
 
@@ -1184,6 +1507,7 @@ fn window_resize_handles() -> Vec<AnyElement> {
             WindowResizeEdge::Top,
             ResizeEdge::Top,
             CursorStyle::ResizeUpDown,
+            is_slim,
             |d| d.top_0().left(px(CORNER)).right(px(CORNER)).h(px(EDGE)),
         ),
         resize_handle(
@@ -1191,6 +1515,7 @@ fn window_resize_handles() -> Vec<AnyElement> {
             WindowResizeEdge::Bottom,
             ResizeEdge::Bottom,
             CursorStyle::ResizeUpDown,
+            is_slim,
             |d| d.bottom_0().left(px(CORNER)).right(px(CORNER)).h(px(EDGE)),
         ),
         resize_handle(
@@ -1198,6 +1523,7 @@ fn window_resize_handles() -> Vec<AnyElement> {
             WindowResizeEdge::Left,
             ResizeEdge::Left,
             CursorStyle::ResizeLeftRight,
+            is_slim,
             |d| d.left_0().top(px(CORNER)).bottom(px(CORNER)).w(px(EDGE)),
         ),
         resize_handle(
@@ -1205,6 +1531,7 @@ fn window_resize_handles() -> Vec<AnyElement> {
             WindowResizeEdge::Right,
             ResizeEdge::Right,
             CursorStyle::ResizeLeftRight,
+            is_slim,
             |d| d.right_0().top(px(CORNER)).bottom(px(CORNER)).w(px(EDGE)),
         ),
         resize_handle(
@@ -1212,6 +1539,7 @@ fn window_resize_handles() -> Vec<AnyElement> {
             WindowResizeEdge::TopLeft,
             ResizeEdge::TopLeft,
             CursorStyle::ResizeUpLeftDownRight,
+            is_slim,
             |d| d.top_0().left_0().size(px(CORNER)),
         ),
         resize_handle(
@@ -1219,6 +1547,7 @@ fn window_resize_handles() -> Vec<AnyElement> {
             WindowResizeEdge::TopRight,
             ResizeEdge::TopRight,
             CursorStyle::ResizeUpRightDownLeft,
+            is_slim,
             |d| d.top_0().right_0().size(px(CORNER)),
         ),
         resize_handle(
@@ -1226,6 +1555,7 @@ fn window_resize_handles() -> Vec<AnyElement> {
             WindowResizeEdge::BottomLeft,
             ResizeEdge::BottomLeft,
             CursorStyle::ResizeUpRightDownLeft,
+            is_slim,
             |d| d.bottom_0().left_0().size(px(CORNER)),
         ),
         resize_handle(
@@ -1233,6 +1563,7 @@ fn window_resize_handles() -> Vec<AnyElement> {
             WindowResizeEdge::BottomRight,
             ResizeEdge::BottomRight,
             CursorStyle::ResizeUpLeftDownRight,
+            is_slim,
             |d| d.bottom_0().right_0().size(px(CORNER)),
         ),
     ]
@@ -1243,6 +1574,7 @@ fn resize_handle(
     native_edge: WindowResizeEdge,
     gpui_edge: ResizeEdge,
     cursor: CursorStyle,
+    is_slim: bool,
     position: impl FnOnce(gpui_kit::Stateful<gpui_kit::Div>) -> gpui_kit::Stateful<gpui_kit::Div>,
 ) -> AnyElement {
     position(div().id(id).absolute().cursor(cursor))
@@ -1250,7 +1582,19 @@ fn resize_handle(
             reset_blind_drag_click_guard();
             USER_RESIZE_ARMED.store(true, Ordering::Release);
             cx.stop_propagation();
-            policy::start_borderless_window_resize(native_edge, gpui_edge, window);
+            let scale = window.scale_factor().max(0.5);
+            let (min_w, max_w) = if is_slim {
+                (AppConfig::SLIM_WIDTH_MIN, AppConfig::SLIM_WIDTH_MAX)
+            } else {
+                (AppConfig::DUAL_WIDTH_MIN, AppConfig::DUAL_WIDTH_MAX)
+            };
+            let vis_bounds_phys = (
+                (min_w * scale).ceil() as i32,
+                (AppConfig::WINDOW_HEIGHT_MIN * scale).ceil() as i32,
+                (max_w * scale).floor() as i32,
+                (AppConfig::WINDOW_HEIGHT_MAX * scale).floor() as i32,
+            );
+            policy::start_borderless_window_resize(native_edge, gpui_edge, vis_bounds_phys, window);
         })
         .into_any_element()
 }
@@ -1386,6 +1730,12 @@ impl AppWorkspaceView {
                     }
                     self.free_capsule_panel_offset = None;
                     self.capsule_placement = outcome.placement;
+                    let is_free = matches!(outcome.placement, CapsulePlacement::Free { .. });
+                    self.capsule_window_expanded = is_free;
+                    let target_t = if is_free { 1.0 } else { 0.0 };
+                    self.capsule_expand_spring =
+                        SpringState::new(target_t, target_t, SpringConfig::popover_bounce());
+                    self.capsule_expand_last_step = now;
                     if moved_to_snap || size_changed {
                         self.capsule_scale_spring = Some((
                             SpringState::with_velocity(
