@@ -9,7 +9,7 @@
 
 1. **领域模型层（`crates/cbx-model`）**
    - `#![forbid(unsafe_code)]`，零内部依赖。
-   - 唯一定义 `ClipRowMeta` / `ColdClipDetail`、`VaultRowMeta` / `VaultSecretDetail`、`FilterTab`、`SmartSubtype`、`SettingsTab`、`ThemeTokens`、`ThemeSignature`、`AppConfig`、`PlatformCapabilities`、`SecretStorePolicy`、`SelfUpdateStrategy`、`TrayMenuAction` 与领域错误。
+   - 唯一定义 `ClipRowMeta` / `ColdClipDetail`、`VaultRowMeta` / `VaultSecretDetail`、`FilterTab`、`SmartSubtype`、`SettingsTab`、`ThemeTokens`、`ThemeSignature`、`AppConfig`、`PlatformCapabilities`、`HoverPopupSurfaceStrategy`、`SecretStorePolicy`、`SelfUpdateStrategy`、`TrayMenuAction` 与领域错误。
    - `tests/architecture_axioms.rs` 作为全仓编译与测试期架构护栏。
 2. **8 个纯安全平台契约微 Crate（`crates/platform/contracts/cbx-plat-*`）**
    - 全部 `#![forbid(unsafe_code)]`，仅依赖 `cbx-model`：
@@ -45,6 +45,7 @@
 | Windows 拖出文本/图片/文件到外部应用 | `crates/platform/win/cbx-win-drag` |
 | Windows 托盘/自启/单实例 Named Event 唤醒 | `crates/platform/win/cbx-win-desktop` |
 | macOS 无边框/Space 切换/Accessory 策略 | `crates/platform/macos/cbx-macos-window-frame` |
+| macOS 悬停预览/托盘弹窗尺寸贴合、圆角裁剪与原生阴影 | `crates/platform/macos/cbx-macos-window-focus` |
 | macOS Vision OCR / Keychain / `.app` 事务更新 | `crates/platform/macos/cbx-macos-system` |
 | Linux X11 粘贴注入或 XDND 拖拽 | `crates/platform/linux/cbx-linux-x11-input-drag` |
 | Linux Wayland 剪贴板读写与隐私提示 | `crates/platform/linux/cbx-linux-wayland-clipboard` |

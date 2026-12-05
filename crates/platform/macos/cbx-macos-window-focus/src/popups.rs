@@ -14,7 +14,8 @@ use cbx_plat_window_focus::{
 
 use crate::focus_ax::{capture_foreground_window, is_own_process_foreground};
 use crate::layout::{
-    WindowRoleRegistry, compute_hover_popup_layout, compute_transient_popup_origin, point_in_rect,
+    WindowRoleRegistry, compute_hover_popup_layout, compute_transient_popup_origin,
+    logical_corner_radius, point_in_rect,
 };
 use crate::objc::{
     AutoreleasePool, CGDisplayBounds, CGEventCreate, CGEventGetLocation, CGMainDisplayID, CfGuard,
@@ -22,7 +23,7 @@ use crate::objc::{
     MAIN_WINDOW_VISIBLE_COLLECTION_BEHAVIOR, NS_FLOATING_WINDOW_LEVEL, NS_NORMAL_WINDOW_LEVEL,
     NS_STATUS_WINDOW_LEVEL, class_addMethod, cls, ensure_accessory_activation_policy, msg_bool0,
     msg_f64_0, msg_ptr0, msg_ptr1_usize, msg_rect0, msg_usize0, msg_void_set_frame, msg_void0,
-    msg_void1_bool, msg_void1_isize, msg_void1_ptr, msg_void1_usize, msg_void4_ptr,
+    msg_void1_bool, msg_void1_f64, msg_void1_isize, msg_void1_ptr, msg_void1_usize, msg_void4_ptr,
     nsstring_from_str, objc_allocateClassPair, objc_registerClassPair, sel, shared_application,
     shared_workspace,
 };
@@ -345,6 +346,54 @@ pub(crate) fn bring_main_to_front(
     }
 }
 
+/// Resolves the active backing scale factor of `win`, falling back to `default_scale`.
+///
+/// # Safety
+/// `win` must be a live `NSWindow*` owned by this process on the AppKit main thread.
+unsafe fn window_backing_scale(win: *mut c_void, default_scale: f64) -> f64 {
+    // SAFETY: Caller guarantees `win` is a live `NSWindow*`.
+    let raw = unsafe { msg_f64_0(win, sel(c"backingScaleFactor")) };
+    if raw.is_finite() && (0.5..=8.0).contains(&raw) {
+        raw
+    } else if default_scale.is_finite() && (0.5..=8.0).contains(&default_scale) {
+        default_scale
+    } else {
+        1.0
+    }
+}
+
+/// Configures a fit-to-card macOS popup `NSWindow` with transparent backing, clipped rounded
+/// `CALayer` content view, and native WindowServer outer shadow (no surplus transparent canvas).
+///
+/// # Safety
+/// `win` must be a live `NSWindow*` owned by this process on the AppKit main thread.
+unsafe fn apply_fit_to_card_native_surface(win: *mut c_void, corner_radius_pt: f64) {
+    // SAFETY: Caller guarantees `win` is a live `NSWindow*`; configures standard AppKit/CoreAnimation
+    // transparency, rounded clipping mask, and hardware WindowServer drop shadow.
+    unsafe {
+        msg_void1_bool(win, sel(c"setOpaque:"), false);
+        let clear = msg_ptr0(cls(c"NSColor"), sel(c"clearColor"));
+        if !clear.is_null() {
+            msg_void1_ptr(win, sel(c"setBackgroundColor:"), clear);
+        }
+        let radius_pt = if corner_radius_pt.is_finite() {
+            corner_radius_pt.max(0.0)
+        } else {
+            0.0
+        };
+        let content_view = msg_ptr0(win, sel(c"contentView"));
+        if !content_view.is_null() {
+            msg_void1_bool(content_view, sel(c"setWantsLayer:"), true);
+            let layer = msg_ptr0(content_view, sel(c"layer"));
+            if !layer.is_null() {
+                msg_void1_f64(layer, sel(c"setCornerRadius:"), radius_pt);
+                msg_void1_bool(layer, sel(c"setMasksToBounds:"), true);
+            }
+        }
+        msg_void1_bool(win, sel(c"setHasShadow:"), true);
+    }
+}
+
 pub(crate) fn configure_tray_popup(
     roles: &WindowRoleRegistry,
     anchor: PhysicalPoint,
@@ -364,10 +413,12 @@ pub(crate) fn configure_tray_popup(
                 sel(c"setCollectionBehavior:"),
                 MAIN_WINDOW_VISIBLE_COLLECTION_BEHAVIOR,
             );
+            apply_fit_to_card_native_surface(win, 12.0);
             set_window_rect_phys(
                 win,
                 PhysicalRect::new(origin.x, origin.y, visual_w, visual_h),
             );
+            msg_void0(win, sel(c"invalidateShadow"));
             msg_void1_ptr(win, sel(c"makeKeyAndOrderFront:"), null_mut());
         }
     }
@@ -394,13 +445,14 @@ pub(crate) fn position_hover_popup(
     hover_card_rect: &Mutex<Option<PhysicalRect>>,
     placement: HoverPopupPlacement,
 ) -> bool {
-    let (_, _, work) = primary_display_metrics();
+    let (_, default_scale, work) = primary_display_metrics();
     let (rect, on_left) = compute_hover_popup_layout(work, placement);
     if let Ok(mut guard) = hover_card_rect.lock() {
         *guard = Some(rect);
     }
     let _pool = AutoreleasePool::new();
-    // SAFETY: Positions and displays the hover preview `NSWindow` without stealing focus.
+    // SAFETY: Fits the hover preview `NSWindow` tightly to the card bounds with clipped rounded
+    // corners and recomputes the native WindowServer drop shadow via `invalidateShadow`.
     unsafe {
         if let Some(win) = resolve_role_window(roles, WindowRole::HoverPreview) {
             msg_void1_isize(win, sel(c"setLevel:"), NS_STATUS_WINDOW_LEVEL + 1);
@@ -409,8 +461,12 @@ pub(crate) fn position_hover_popup(
                 sel(c"setCollectionBehavior:"),
                 MAIN_WINDOW_VISIBLE_COLLECTION_BEHAVIOR,
             );
+            let scale = window_backing_scale(win, default_scale);
+            let radius_pt = logical_corner_radius(placement.corner_radius, scale);
+            apply_fit_to_card_native_surface(win, radius_pt);
             set_window_rect_phys(win, rect);
-            msg_void1_ptr(win, sel(c"orderFrontRegardless"), null_mut());
+            msg_void0(win, sel(c"invalidateShadow"));
+            msg_void0(win, sel(c"orderFrontRegardless"));
         }
     }
     on_left

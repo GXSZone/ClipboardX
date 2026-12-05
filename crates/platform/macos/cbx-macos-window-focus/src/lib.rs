@@ -25,7 +25,8 @@ use cbx_plat_window_focus::{
 };
 
 pub use layout::{
-    WindowRoleRegistry, compute_hover_popup_layout, compute_transient_popup_origin, point_in_rect,
+    WindowRoleRegistry, compute_hover_popup_layout, compute_transient_popup_origin,
+    logical_corner_radius, point_in_rect,
 };
 
 /// macOS AppKit and Accessibility focus arbitration and auxiliary popup host backend.

@@ -6,6 +6,16 @@ use std::sync::Mutex;
 use cbx_model::{PhysicalPoint, PhysicalRect};
 use cbx_plat_window_focus::{HoverPopupPlacement, WindowRole};
 
+/// Converts a physical corner radius in pixels into AppKit logical points using `backing_scale`.
+pub fn logical_corner_radius(phys_radius: i32, backing_scale: f64) -> f64 {
+    let scale = if backing_scale.is_finite() && (0.5..=8.0).contains(&backing_scale) {
+        backing_scale
+    } else {
+        1.0
+    };
+    (f64::from(phys_radius.max(0)) / scale).max(0.0)
+}
+
 /// Returns `true` when `(px, py)` falls inside the half-open physical rectangle `rect`.
 pub const fn point_in_rect(rect: PhysicalRect, px: i32, py: i32) -> bool {
     px >= rect.x
@@ -234,14 +244,20 @@ mod tests {
             main_rect: PhysicalRect::new(1560, 120, 340, 460),
             row_top_y: 260,
             popup_width: 300,
-            popup_height: 220,
+            popup_height: 110,
+            corner_radius: 28,
             shadow_margin: 8,
             gap: 8,
         };
         let (rect, on_left) = compute_hover_popup_layout(work, placement);
         assert!(on_left);
         assert_eq!(rect.x, 1560 - 8 - 300);
+        // Fit-to-card layout matches card dimensions 1:1 with zero surplus canvas height.
+        assert_eq!(rect.width, 300);
+        assert_eq!(rect.height, 110);
         assert!(point_in_rect(rect, rect.x + 10, rect.y + 10));
+        assert_eq!(logical_corner_radius(28, 2.0), 14.0);
+        assert_eq!(logical_corner_radius(14, 0.0), 14.0);
 
         let tray =
             compute_transient_popup_origin(PhysicalPoint { x: 1850, y: 24 }, 220, 180, work, 8);

@@ -30,6 +30,7 @@ pub struct HoverPopupPlacement {
     pub row_top_y: i32,
     pub popup_width: i32,
     pub popup_height: i32,
+    pub corner_radius: i32,
     pub shadow_margin: i32,
     pub gap: i32,
 }

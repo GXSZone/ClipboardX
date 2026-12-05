@@ -275,6 +275,17 @@ pub(crate) unsafe fn msg_f64_0(obj: *mut c_void, s: *mut c_void) -> f64 {
     unsafe { f(obj, s) }
 }
 
+pub(crate) unsafe fn msg_void1_f64(obj: *mut c_void, s: *mut c_void, a1: f64) {
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: Non-variadic `(id, SEL, CGFloat) -> void` Objective-C message send.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, f64) =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees matching ObjC selector signature.
+    unsafe { f(obj, s, a1) }
+}
+
 pub(crate) unsafe fn msg_bool0(obj: *mut c_void, s: *mut c_void) -> bool {
     if obj.is_null() {
         return false;

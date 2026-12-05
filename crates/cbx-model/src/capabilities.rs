@@ -131,6 +131,17 @@ impl SecretStorePolicy {
     }
 }
 
+/// Host window sizing and shadow strategy for the hover preview popup (SSOT).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum HoverPopupSurfaceStrategy {
+    /// Fixed maximum-height canvas with hit-test passthrough outside the rounded card
+    /// (avoids DXGI swapchain resize jitter on Windows while rendering diffused custom shadows).
+    FixedCanvasWithHitTestPassthrough,
+    /// Window frame tracks the exact card dimensions with zero surplus transparent margin and
+    /// delegates outer drop shadow to the native OS compositor (macOS WindowServer / Linux).
+    FitToCardNativeShadow,
+}
+
 /// Cross-platform desktop capability matrix (SSOT).
 ///
 /// Absorbs every OS-specific UI and shell behavioral flag so `cbx-app` and `cbx-shell-fsm`
@@ -149,6 +160,7 @@ pub struct PlatformCapabilities {
     pub absolute_screen_coords: bool,
     pub foreground_caret_tracking: bool,
     pub custom_shadow_margin_logical: f32,
+    pub hover_popup_strategy: HoverPopupSurfaceStrategy,
     pub native_window_resize: bool,
     pub toolkit_window_move_for_stickers: bool,
     pub atomic_window_transition: bool,
@@ -176,6 +188,7 @@ impl PlatformCapabilities {
             absolute_screen_coords: true,
             foreground_caret_tracking: true,
             custom_shadow_margin_logical: WINDOWS_CUSTOM_SHADOW_MARGIN_LOGICAL,
+            hover_popup_strategy: HoverPopupSurfaceStrategy::FixedCanvasWithHitTestPassthrough,
             native_window_resize: true,
             toolkit_window_move_for_stickers: false,
             atomic_window_transition: true,
@@ -203,6 +216,7 @@ impl PlatformCapabilities {
             absolute_screen_coords: true,
             foreground_caret_tracking: accessibility_granted,
             custom_shadow_margin_logical: 0.0,
+            hover_popup_strategy: HoverPopupSurfaceStrategy::FitToCardNativeShadow,
             native_window_resize: false,
             toolkit_window_move_for_stickers: true,
             atomic_window_transition: false,
@@ -230,6 +244,7 @@ impl PlatformCapabilities {
             absolute_screen_coords: true,
             foreground_caret_tracking: false,
             custom_shadow_margin_logical: 0.0,
+            hover_popup_strategy: HoverPopupSurfaceStrategy::FitToCardNativeShadow,
             native_window_resize: false,
             toolkit_window_move_for_stickers: true,
             atomic_window_transition: false,
@@ -264,6 +279,7 @@ impl PlatformCapabilities {
             absolute_screen_coords: has_xwayland,
             foreground_caret_tracking: false,
             custom_shadow_margin_logical: 0.0,
+            hover_popup_strategy: HoverPopupSurfaceStrategy::FitToCardNativeShadow,
             native_window_resize: false,
             toolkit_window_move_for_stickers: true,
             atomic_window_transition: false,
@@ -309,6 +325,13 @@ impl PlatformCapabilities {
     pub const fn has_custom_shadow_margin(&self) -> bool {
         self.custom_shadow_margin_logical > 0.0
     }
+
+    pub const fn uses_fixed_hover_popup_canvas(&self) -> bool {
+        matches!(
+            self.hover_popup_strategy,
+            HoverPopupSurfaceStrategy::FixedCanvasWithHitTestPassthrough
+        )
+    }
 }
 
 #[cfg(test)]
@@ -320,18 +343,25 @@ mod tests {
         let win = PlatformCapabilities::windows_desktop();
         assert_eq!(win.os_kind(), OsKind::Windows);
         assert!(win.has_custom_shadow_margin());
+        assert!(win.uses_fixed_hover_popup_canvas());
         assert!(win.atomic_window_transition);
         assert!(win.global_hotkey_capture_hook);
         assert!(!win.uses_native_tray_menu);
 
         let mac = PlatformCapabilities::macos_cocoa(false);
         assert_eq!(mac.os_kind(), OsKind::MacOs);
+        assert!(!mac.uses_fixed_hover_popup_canvas());
+        assert_eq!(
+            mac.hover_popup_strategy,
+            HoverPopupSurfaceStrategy::FitToCardNativeShadow
+        );
         assert!(mac.requires_accessibility_permission());
         assert!(mac.primary_modifier_is_command);
         assert!(!mac.supports_trusted_vault_keyring());
 
         let x11 = PlatformCapabilities::linux_x11();
         assert_eq!(x11.os_kind(), OsKind::Linux);
+        assert!(!x11.uses_fixed_hover_popup_canvas());
         assert!(x11.uses_native_tray_menu);
         assert!(x11.auto_paste);
 
@@ -339,6 +369,7 @@ mod tests {
             false,
             ClipboardWatchMode::WaylandDataControlEventStream,
         );
+        assert!(!wl.uses_fixed_hover_popup_canvas());
         assert!(wl.is_restricted_wayland());
         assert!(wl.requires_wayland_toggle_binding());
         assert!(wl.clipboard_watch_mode.is_available());

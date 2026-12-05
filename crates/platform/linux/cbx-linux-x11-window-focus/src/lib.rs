@@ -195,6 +195,7 @@ mod tests {
             row_top_y: 260,
             popup_width: 300,
             popup_height: 200,
+            corner_radius: 12,
             shadow_margin: 8,
             gap: 8,
         };
