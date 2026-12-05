@@ -103,13 +103,33 @@ fn main() {
                     let rx_bg = rx.clone();
                     let next = cx
                         .background_executor()
-                        .spawn(async move { rx_bg.recv().ok() })
+                        .spawn(async move {
+                            let first = rx_bg.recv().ok()?;
+                            let mut batch = Vec::with_capacity(8);
+                            let mut saw_snapshot = matches!(first, UiSignal::SnapshotUpdated);
+                            batch.push(first);
+                            while let Ok(more) = rx_bg.try_recv() {
+                                if matches!(more, UiSignal::SnapshotUpdated) {
+                                    if saw_snapshot {
+                                        continue;
+                                    }
+                                    saw_snapshot = true;
+                                }
+                                batch.push(more);
+                                if batch.len() >= 32 {
+                                    break;
+                                }
+                            }
+                            Some(batch)
+                        })
                         .await;
-                    let Some(signal) = next else {
+                    let Some(signals) = next else {
                         break;
                     };
                     cx.update(|cx| {
-                        dispatch_app_signal(signal, &win_slot, &gen_slot, &rt_loop, cx);
+                        for signal in signals {
+                            dispatch_app_signal(signal, &win_slot, &gen_slot, &rt_loop, cx);
+                        }
                     });
                 }
             })
@@ -160,7 +180,6 @@ fn open_main_window(
     cx: &mut App,
 ) {
     runtime.capture_external_foreground();
-    hide_generation.set(hide_generation.get().wrapping_add(1));
 
     let scale = UiScale::from_config(&runtime.snapshot().config);
     let bounds = Bounds::centered(None, size(scale.px(720.0), scale.px(500.0)), cx);
@@ -186,6 +205,7 @@ fn open_main_window(
     );
 
     if let Ok((handle, entity)) = opened {
+        hide_generation.set(hide_generation.get().wrapping_add(1));
         *active_window.borrow_mut() = Some((handle, entity));
         cx.activate(true);
     }
@@ -255,10 +275,16 @@ fn dispatch_app_signal(
                 cx,
             );
         }
-        UiSignal::Tray(
-            TrayEvent::Action(TrayMenuAction::ClearHistoryKeepFavoritesAndAccounts)
-            | TrayEvent::OpenCustomMenu { .. },
-        ) => {
+        UiSignal::Tray(TrayEvent::OpenCustomMenu { .. }) => {
+            open_main_window(
+                active_window,
+                hide_generation,
+                runtime,
+                InitialPanelAction::Normal,
+                cx,
+            );
+        }
+        UiSignal::Tray(TrayEvent::Action(TrayMenuAction::ClearHistoryKeepFavoritesAndAccounts)) => {
             open_main_window(
                 active_window,
                 hide_generation,

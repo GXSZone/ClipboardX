@@ -17,7 +17,7 @@ use cbx_model::{
 use cbx_ocr::{OcrRequest, OcrServiceHandle};
 use cbx_plat_clipboard::ClipboardWatchHandle;
 use cbx_plat_desktop::{SingleInstanceGuard, TrayHostHandle, TrayMenuLabels};
-use cbx_plat_input::{HotkeyRegistrationGuard, PasteShortcut};
+use cbx_plat_input::HotkeyRegistrationGuard;
 use cbx_plat_system::PowerSubscriptionGuard;
 use cbx_platform_bundle::PlatformBundle;
 use cbx_storage_blob::{CasBlobStore, sha256_hex};
@@ -50,11 +50,30 @@ enum StorageTask {
     HydrateInitial,
     IngestClipboard(CapturedClipboardEvent),
     LoadDetail(ClipItemId),
-    LoadBlob { hash: String, is_thumb: bool },
-    SetFavorite { id: ClipItemId, favorite: bool },
+    LoadBlob {
+        hash: String,
+        is_thumb: bool,
+    },
+    RunOcrForBlob {
+        item_id: ClipItemId,
+        hash: String,
+    },
+    PreparePasteItem {
+        id: ClipItemId,
+        kind: ClipKind,
+        target: Option<ForegroundWindowToken>,
+        auto_paste: bool,
+        move_to_top: bool,
+    },
+    SetFavorite {
+        id: ClipItemId,
+        favorite: bool,
+    },
     DeleteClip(ClipItemId),
-    RecordPaste(ClipItemId),
-    SaveOcrText { id: ClipItemId, text: String },
+    SaveOcrText {
+        id: ClipItemId,
+        text: String,
+    },
     ClearHistoryKeepFavoritesAndAccounts,
     SaveConfig(Arc<AppConfig>),
     TrimIdleMemory,
@@ -70,7 +89,6 @@ pub struct AppRuntime {
     storage_tx: Sender<StorageTask>,
     paused_flag: Arc<AtomicBool>,
     last_foreground: Mutex<Option<ForegroundWindowToken>>,
-    ocr_req_seq: AtomicU64,
     _single_instance: Option<SingleInstanceGuard>,
     _clipboard_watch: Option<ClipboardWatchHandle>,
     _hotkey_guard: Option<HotkeyRegistrationGuard>,
@@ -133,17 +151,9 @@ impl AppRuntime {
             let _ = HistoryRepository::open(&data_dir.join("history.db"), &derived.db_key_hex);
         }
 
-        spawn_storage_worker(
-            data_dir.clone(),
-            derived,
-            engine.clone(),
-            ui_tx.clone(),
-            storage_rx,
-        );
-        let _ = storage_tx.send(StorageTask::HydrateInitial);
-
         let ocr_ui_tx = ui_tx.clone();
         let ocr_storage_tx = storage_tx.clone();
+        let ocr_engine = engine.clone();
         let ocr = OcrServiceHandle::spawn(
             Arc::clone(&platform.system),
             data_dir.join("plugins").join("ocr"),
@@ -158,6 +168,20 @@ impl AppRuntime {
                 let _ = ocr_ui_tx.try_send(UiSignal::OcrFinished(ev));
             }),
         );
+        ocr_engine.send(EngineCommand::UpdateOcrCapability(
+            ocr.capability_snapshot(),
+        ));
+
+        spawn_storage_worker(
+            data_dir.clone(),
+            derived,
+            platform.clone(),
+            engine.clone(),
+            ocr.clone(),
+            ui_tx.clone(),
+            storage_rx,
+        );
+        let _ = storage_tx.send(StorageTask::HydrateInitial);
 
         let clip_storage_tx = storage_tx.clone();
         let clip_paused = Arc::clone(&paused_flag);
@@ -205,7 +229,6 @@ impl AppRuntime {
             storage_tx,
             paused_flag,
             last_foreground: Mutex::new(None),
-            ocr_req_seq: AtomicU64::new(1),
             _single_instance: single_instance,
             _clipboard_watch: clipboard_watch,
             _hotkey_guard: hotkey_guard,
@@ -257,8 +280,17 @@ impl AppRuntime {
     }
 
     pub fn update_config(&self, config: AppConfig) {
+        let prev_autostart = self.snapshot().config.launch_at_startup;
         let mut sanitized = config;
         sanitized.ui_scale_percent = sanitized.ui_scale_percent.clamp(100, 140);
+        if sanitized.launch_at_startup != prev_autostart
+            && let Ok(exe) = std::env::current_exe()
+        {
+            let _ = self
+                .platform
+                .desktop
+                .set_launch_at_startup(sanitized.launch_at_startup, &exe);
+        }
         let arc = Arc::new(sanitized);
         let labels = build_tray_labels(&arc);
         let paused = self.paused_flag.load(Ordering::Acquire);
@@ -281,61 +313,45 @@ impl AppRuntime {
         next
     }
 
-    /// Writes the selected text item to the system clipboard and records paste usage.
-    pub fn copy_text_item(&self, id: ClipItemId, text: &str) -> bool {
-        let payload = ClipboardPayload::Text {
-            plain: text.to_owned(),
-        };
-        if self
-            .platform
-            .clipboard
-            .write_payload(&payload, false)
-            .is_ok()
-        {
-            let _ = self.storage_tx.try_send(StorageTask::RecordPaste(id));
-            true
-        } else {
-            false
-        }
+    /// Loads the full item payload by primary key (image blob, file list, or untruncated text) on
+    /// the I/O thread, writes it to the OS clipboard, records usage according to `move_to_top`,
+    /// and dispatches Stage-2 verified auto-paste when `auto_paste` is enabled with a valid target.
+    pub fn commit_item_paste(
+        &self,
+        id: ClipItemId,
+        kind: ClipKind,
+        target: Option<ForegroundWindowToken>,
+        auto_paste: bool,
+        move_to_top: bool,
+    ) {
+        let _ = self.storage_tx.try_send(StorageTask::PreparePasteItem {
+            id,
+            kind,
+            target,
+            auto_paste,
+            move_to_top,
+        });
+    }
+
+    pub fn last_captured_foreground(&self) -> Option<ForegroundWindowToken> {
+        self.last_foreground.lock().ok().and_then(|guard| *guard)
     }
 
     /// Stage 1: Synchronously restores OS foreground focus to the last captured external app on
     /// the UI thread regardless of AutoPaste settings, Accessibility trust, or Secure Input state.
     pub fn restore_foreground_now(&self) -> Option<ForegroundWindowToken> {
-        let target = self.last_foreground.lock().ok().and_then(|guard| *guard);
+        let target = self.last_captured_foreground();
         if let Some(tok) = target {
             let _ = self.platform.window_focus.restore_foreground_window(tok);
         }
         target
     }
 
-    /// Stage 2: Runs foreground verification, transient Secure Event Input grace polling,
-    /// modifier release waiting, and native paste dispatch off the GPUI render thread.
-    pub fn spawn_verify_and_paste(&self, target: Option<ForegroundWindowToken>) {
-        let platform = self.platform.clone();
-        std::thread::spawn(move || {
-            if let Some(tok) = target {
-                if let Err(err) = platform.verify_and_paste(tok) {
-                    tracing::warn!(
-                        target_token = tok.0,
-                        error = %err,
-                        "auto-paste aborted cleanly after copying item to clipboard"
-                    );
-                }
-            } else if !platform.input.is_secure_event_input_enabled() {
-                let _ = platform.input.simulate_paste(PasteShortcut::Standard);
-            }
-        });
-    }
-
-    pub fn request_ocr(&self, item_id: ClipItemId, png_bytes: Vec<u8>) {
-        let seq = self.ocr_req_seq.fetch_add(1, Ordering::Relaxed);
-        let _ = self.ocr.submit_recognize(OcrRequest {
-            request_id: seq,
-            item_id,
-            png_bytes: Arc::from(png_bytes),
-            lang_hint: None,
-        });
+    /// Decrypts the image blob on the storage thread and submits its PNG bytes directly to OCR.
+    pub fn request_ocr_for_blob(&self, item_id: ClipItemId, hash: String) {
+        let _ = self
+            .storage_tx
+            .try_send(StorageTask::RunOcrForBlob { item_id, hash });
     }
 
     pub fn trim_idle_memory(&self) {
@@ -392,7 +408,9 @@ fn start_tray_host(
 fn spawn_storage_worker(
     data_dir: PathBuf,
     keys: DerivedStorageKeys,
+    platform: PlatformBundle,
     engine: CoreEngineHandle,
+    ocr: OcrServiceHandle,
     ui_tx: Sender<UiSignal>,
     rx: Receiver<StorageTask>,
 ) {
@@ -409,6 +427,7 @@ fn spawn_storage_worker(
                 tracing::error!("failed to initialize encrypted blob store");
                 return;
             };
+            let ocr_seq = AtomicU64::new(1);
 
             let rehydrate = |repo: &HistoryRepository, engine: &CoreEngineHandle| {
                 if let Ok(rows) = repo.hydrate_hot_rows(5_000) {
@@ -423,12 +442,25 @@ fn spawn_storage_worker(
                 }
             };
 
+            let sync_single_row =
+                |repo: &HistoryRepository, engine: &CoreEngineHandle, id: ClipItemId| {
+                    if let Ok(Some((meta, preview, pinyin, ocr))) = repo.load_hot_row(id) {
+                        let haystack = format!("{preview} {pinyin} {ocr}");
+                        engine.send(EngineCommand::UpsertHotRow { meta, haystack });
+                    }
+                };
+
             while let Ok(task) = rx.recv() {
                 match task {
-                    StorageTask::HydrateInitial => rehydrate(&repo, &engine),
+                    StorageTask::HydrateInitial => {
+                        rehydrate(&repo, &engine);
+                        engine.send(EngineCommand::UpdateOcrCapability(
+                            ocr.capability_snapshot(),
+                        ));
+                    }
                     StorageTask::IngestClipboard(ev) => {
-                        if ingest_event(&mut repo, &blobs, ev).is_ok() {
-                            rehydrate(&repo, &engine);
+                        if let Ok(Some(id)) = ingest_event(&mut repo, &blobs, ev) {
+                            sync_single_row(&repo, &engine, id);
                         }
                     }
                     StorageTask::LoadDetail(id) => {
@@ -445,27 +477,129 @@ fn spawn_storage_worker(
                             });
                         }
                     }
-                    StorageTask::SetFavorite { id, favorite } => {
-                        if repo.set_favorite(id, favorite).is_ok() {
-                            rehydrate(&repo, &engine);
+                    StorageTask::RunOcrForBlob { item_id, hash } => {
+                        engine.send(EngineCommand::UpdateOcrCapability(
+                            ocr.capability_snapshot(),
+                        ));
+                        match blobs.get_bytes(&hash) {
+                            Ok(png_bytes) => {
+                                let seq = ocr_seq.fetch_add(1, Ordering::Relaxed);
+                                let _ = ocr.submit_recognize(OcrRequest {
+                                    request_id: seq,
+                                    item_id,
+                                    png_bytes: Arc::from(png_bytes),
+                                    lang_hint: None,
+                                });
+                            }
+                            Err(err) => {
+                                let _ = ui_tx.try_send(UiSignal::OcrFinished(OcrResultEvent {
+                                    request_id: 0,
+                                    item_id,
+                                    result: Err(cbx_model::OcrError::Inference(format!(
+                                        "load image blob failed: {err}"
+                                    ))),
+                                }));
+                            }
                         }
                     }
-                    StorageTask::DeleteClip(id) => {
-                        if repo.delete_clip(id).is_ok() {
-                            rehydrate(&repo, &engine);
+                    StorageTask::PreparePasteItem {
+                        id,
+                        kind,
+                        target,
+                        auto_paste,
+                        move_to_top,
+                    } => {
+                        let Ok(Some(detail)) = repo.load_cold_detail(id) else {
+                            continue;
+                        };
+                        let payload = match kind {
+                            ClipKind::Image => {
+                                let Some(ref hash) = detail.blob_ref else {
+                                    continue;
+                                };
+                                let Ok(png_bytes) = blobs.get_bytes(hash) else {
+                                    continue;
+                                };
+                                ClipboardPayload::Image {
+                                    png_bytes,
+                                    width: 0,
+                                    height: 0,
+                                }
+                            }
+                            ClipKind::Files => {
+                                let raw = detail
+                                    .payload_inline
+                                    .as_deref()
+                                    .unwrap_or(detail.full_text.as_ref());
+                                let paths: Vec<String> = raw
+                                    .lines()
+                                    .map(str::trim)
+                                    .filter(|s| !s.is_empty())
+                                    .map(ToOwned::to_owned)
+                                    .collect();
+                                if paths.is_empty() {
+                                    continue;
+                                }
+                                ClipboardPayload::Files { paths }
+                            }
+                            ClipKind::Text | ClipKind::RichText => {
+                                let text = if !detail.full_text.is_empty() {
+                                    detail.full_text.to_string()
+                                } else if let Some(ref inline) = detail.payload_inline {
+                                    inline.to_string()
+                                } else {
+                                    continue;
+                                };
+                                ClipboardPayload::Text { plain: text }
+                            }
+                        };
+
+                        if platform.clipboard.write_payload(&payload, false).is_err() {
+                            continue;
                         }
-                    }
-                    StorageTask::RecordPaste(id) => {
                         let now_ms = std::time::SystemTime::now()
                             .duration_since(std::time::UNIX_EPOCH)
                             .map_or(0, |d| d.as_millis() as i64);
-                        if repo.record_paste_use(id, now_ms).is_ok() {
-                            rehydrate(&repo, &engine);
+                        if repo
+                            .record_paste_use_with_policy(id, now_ms, move_to_top)
+                            .is_ok()
+                            && move_to_top
+                        {
+                            sync_single_row(&repo, &engine, id);
+                        }
+                        if auto_paste && let Some(tok) = target {
+                            let plat = platform.clone();
+                            std::thread::spawn(move || {
+                                if let Err(err) = plat.verify_and_paste(tok) {
+                                    tracing::warn!(
+                                        target_token = tok.0,
+                                        error = %err,
+                                        "auto-paste aborted cleanly after copying item to clipboard"
+                                    );
+                                }
+                            });
+                        }
+                    }
+                    StorageTask::SetFavorite { id, favorite } => {
+                        if repo.set_favorite(id, favorite).is_ok() {
+                            sync_single_row(&repo, &engine, id);
+                        }
+                    }
+                    StorageTask::DeleteClip(id) => {
+                        if let Ok((deleted, candidate_blobs)) = repo.delete_clip_returning_blobs(id)
+                            && deleted
+                        {
+                            engine.send(EngineCommand::RemoveHotRow(id));
+                            for hash in candidate_blobs {
+                                if let Ok(false) = repo.is_blob_referenced(&hash) {
+                                    let _ = blobs.remove_blob(&hash);
+                                }
+                            }
                         }
                     }
                     StorageTask::SaveOcrText { id, text } => {
                         if repo.save_ocr_text(id, &text).is_ok() {
-                            rehydrate(&repo, &engine);
+                            sync_single_row(&repo, &engine, id);
                         }
                     }
                     StorageTask::ClearHistoryKeepFavoritesAndAccounts => {
@@ -482,7 +616,6 @@ fn spawn_storage_worker(
                             }
                             repo.checkpoint_wal_passive();
                             repo.shrink_memory();
-                            rehydrate(&repo, &engine);
                             let _ = ui_tx.try_send(UiSignal::QuickClearFinished(report));
                         }
                     }
@@ -501,27 +634,48 @@ fn spawn_storage_worker(
         });
 }
 
+fn domain_prefixed_hash(domain: &str, bytes: &[u8]) -> String {
+    let mut buf = Vec::with_capacity(domain.len() + 1 + bytes.len());
+    buf.extend_from_slice(domain.as_bytes());
+    buf.push(0);
+    buf.extend_from_slice(bytes);
+    sha256_hex(&buf)
+}
+
+fn bounded_search_text(text: &str) -> String {
+    const MAX_SEARCH_BYTES: usize = 8 * 1024;
+    if text.len() <= MAX_SEARCH_BYTES {
+        return text.to_owned();
+    }
+    let mut end = MAX_SEARCH_BYTES;
+    while end > 0 && !text.is_char_boundary(end) {
+        end -= 1;
+    }
+    text[..end].to_owned()
+}
+
 fn ingest_event(
     repo: &mut HistoryRepository,
     blobs: &CasBlobStore,
     ev: CapturedClipboardEvent,
-) -> Result<(), String> {
+) -> Result<Option<ClipItemId>, String> {
     let now_ms = ev.captured_at_ms;
     match ev.payload {
         ClipboardPayload::Text { plain: text } => {
             if text.trim().is_empty() {
-                return Ok(());
+                return Ok(None);
             }
-            let hash = sha256_hex(text.as_bytes());
+            let hash = domain_prefixed_hash("text", text.as_bytes());
             let parsed = classify_text(&text);
             let preview = truncate_preview_streaming(&text, 240);
+            let search = bounded_search_text(&text);
             let input = NewClipInput {
                 content_hash: hash,
                 kind: ClipKind::Text,
                 subtype: parsed.subtype,
                 detected_lang: parsed.detected_lang,
                 preview_text: preview,
-                search_text: text.clone(),
+                search_text: search,
                 pinyin_index: String::new(),
                 payload_inline: Some(text.clone()),
                 blob_ref: None,
@@ -534,20 +688,24 @@ fn ingest_event(
                 timestamp_ms: now_ms,
             };
             repo.upsert_clip(&input)
-                .map(|_| ())
+                .map(Some)
                 .map_err(|e| e.to_string())
         }
         ClipboardPayload::RichText { plain, .. } => {
-            let hash = sha256_hex(plain.as_bytes());
+            if plain.trim().is_empty() {
+                return Ok(None);
+            }
+            let hash = domain_prefixed_hash("richtext", plain.as_bytes());
             let parsed = classify_text(&plain);
             let preview = truncate_preview_streaming(&plain, 240);
+            let search = bounded_search_text(&plain);
             let input = NewClipInput {
                 content_hash: hash,
                 kind: ClipKind::RichText,
                 subtype: parsed.subtype,
                 detected_lang: parsed.detected_lang,
                 preview_text: preview,
-                search_text: plain.clone(),
+                search_text: search,
                 pinyin_index: String::new(),
                 payload_inline: Some(plain.clone()),
                 blob_ref: None,
@@ -560,7 +718,7 @@ fn ingest_event(
                 timestamp_ms: now_ms,
             };
             repo.upsert_clip(&input)
-                .map(|_| ())
+                .map(Some)
                 .map_err(|e| e.to_string())
         }
         ClipboardPayload::Image {
@@ -573,7 +731,7 @@ fn ingest_event(
                 .map_err(|e| e.to_string())?;
             let preview = format!("Image {width}×{height}");
             let input = NewClipInput {
-                content_hash: stored.blob_ref.clone(),
+                content_hash: domain_prefixed_hash("image", stored.blob_ref.as_bytes()),
                 kind: ClipKind::Image,
                 subtype: SmartSubtype::Plain,
                 detected_lang: None,
@@ -591,15 +749,15 @@ fn ingest_event(
                 timestamp_ms: now_ms,
             };
             repo.upsert_clip(&input)
-                .map(|_| ())
+                .map(Some)
                 .map_err(|e| e.to_string())
         }
         ClipboardPayload::Files { paths } => {
             if paths.is_empty() {
-                return Ok(());
+                return Ok(None);
             }
             let joined = paths.join("\n");
-            let hash = sha256_hex(joined.as_bytes());
+            let hash = domain_prefixed_hash("files", joined.as_bytes());
             let first_name = paths
                 .first()
                 .and_then(|p| std::path::Path::new(p).file_name())
@@ -616,7 +774,7 @@ fn ingest_event(
                 subtype: SmartSubtype::Plain,
                 detected_lang: None,
                 preview_text: preview,
-                search_text: joined.clone(),
+                search_text: bounded_search_text(&joined),
                 pinyin_index: String::new(),
                 payload_inline: Some(joined),
                 blob_ref: None,
@@ -629,7 +787,7 @@ fn ingest_event(
                 timestamp_ms: now_ms,
             };
             repo.upsert_clip(&input)
-                .map(|_| ())
+                .map(Some)
                 .map_err(|e| e.to_string())
         }
     }

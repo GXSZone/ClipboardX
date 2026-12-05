@@ -5,7 +5,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
 use arc_swap::ArcSwap;
-use cbx_model::{AppConfig, ClipRowMeta, GroupId, OcrCapabilitySnapshot, VaultRowMeta};
+use cbx_model::{AppConfig, ClipItemId, ClipRowMeta, GroupId, OcrCapabilitySnapshot, VaultRowMeta};
 use crossbeam_channel::{Sender, bounded};
 
 use crate::hot_index::{HotIndex, QuerySpec};
@@ -44,6 +44,7 @@ pub enum EngineCommand {
     SetQuery(QuerySpec),
     HydrateHotRows(Vec<(ClipRowMeta, String)>),
     UpsertHotRow { meta: ClipRowMeta, haystack: String },
+    RemoveHotRow(ClipItemId),
     ClearHistoryKeepFavoritesAndAccounts,
     UpdateConfig(Arc<AppConfig>),
     UpdateOcrCapability(Arc<OcrCapabilitySnapshot>),
@@ -65,6 +66,7 @@ impl CoreEngineHandle {
         initial_config: Arc<AppConfig>,
         on_snapshot_published: Box<dyn Fn(u64) + Send + Sync>,
     ) -> Self {
+        let initial_hide_fav = initial_config.hide_favorites_in_all;
         let initial = RenderSnapshot {
             config: initial_config,
             ..RenderSnapshot::default()
@@ -77,43 +79,63 @@ impl CoreEngineHandle {
             .name("cbx-engine-actor".to_owned())
             .spawn(move || {
                 let mut index = HotIndex::new();
-                let mut active_query = QuerySpec::default();
+                let mut active_query = QuerySpec {
+                    hide_favorites_in_all: initial_hide_fav,
+                    ..QuerySpec::default()
+                };
                 let gen_counter = AtomicU64::new(1);
 
-                while let Ok(cmd) = cmd_rx.recv() {
+                while let Ok(first_cmd) = cmd_rx.recv() {
                     let prev = snap_worker.load_full();
                     let mut next = (*prev).clone();
                     let mut recompute_query = false;
+                    let mut should_shutdown = false;
 
-                    match cmd {
-                        EngineCommand::SetQuery(q) => {
-                            active_query = q;
-                            recompute_query = true;
+                    // Drain and coalesce all queued commands before running a single query pass.
+                    let mut pending = Some(first_cmd);
+                    while let Some(cmd) = pending.take().or_else(|| cmd_rx.try_recv().ok()) {
+                        match cmd {
+                            EngineCommand::SetQuery(q) => {
+                                active_query = q;
+                                recompute_query = true;
+                            }
+                            EngineCommand::HydrateHotRows(rows) => {
+                                index.hydrate(rows);
+                                recompute_query = true;
+                            }
+                            EngineCommand::UpsertHotRow { meta, haystack } => {
+                                index.upsert_front(meta, haystack);
+                                recompute_query = true;
+                            }
+                            EngineCommand::RemoveHotRow(id) => {
+                                if index.remove_by_id(id) {
+                                    recompute_query = true;
+                                }
+                            }
+                            EngineCommand::ClearHistoryKeepFavoritesAndAccounts => {
+                                let _ = index.retain_favorites_and_accounts();
+                                recompute_query = true;
+                            }
+                            EngineCommand::UpdateConfig(cfg) => {
+                                active_query.hide_favorites_in_all = cfg.hide_favorites_in_all;
+                                next.config = cfg;
+                                recompute_query = true;
+                            }
+                            EngineCommand::UpdateOcrCapability(cap) => {
+                                next.ocr_capability = cap;
+                            }
+                            EngineCommand::SetMonitoringPaused(paused) => {
+                                next.is_monitoring_paused = paused;
+                            }
+                            EngineCommand::Shutdown => {
+                                should_shutdown = true;
+                                break;
+                            }
                         }
-                        EngineCommand::HydrateHotRows(rows) => {
-                            index.hydrate(rows);
-                            recompute_query = true;
-                        }
-                        EngineCommand::UpsertHotRow { meta, haystack } => {
-                            index.upsert_front(meta, haystack);
-                            recompute_query = true;
-                        }
-                        EngineCommand::ClearHistoryKeepFavoritesAndAccounts => {
-                            let _ = index.retain_favorites_and_accounts();
-                            recompute_query = true;
-                        }
-                        EngineCommand::UpdateConfig(cfg) => {
-                            active_query.hide_favorites_in_all = cfg.hide_favorites_in_all;
-                            next.config = cfg;
-                            recompute_query = true;
-                        }
-                        EngineCommand::UpdateOcrCapability(cap) => {
-                            next.ocr_capability = cap;
-                        }
-                        EngineCommand::SetMonitoringPaused(paused) => {
-                            next.is_monitoring_paused = paused;
-                        }
-                        EngineCommand::Shutdown => break,
+                    }
+
+                    if should_shutdown {
+                        break;
                     }
 
                     if recompute_query {
@@ -193,8 +215,25 @@ mod tests {
         engine.send(EngineCommand::ClearHistoryKeepFavoritesAndAccounts);
         assert!(rx.recv_timeout(Duration::from_secs(1)).is_ok());
 
+        // Default config sets `hide_favorites_in_all = true`: only the sensitive item is shown in All.
         let snap = engine.snapshot();
-        assert_eq!(snap.total_matched, 2);
+        assert_eq!(snap.total_matched, 1);
+
+        // Switching to Favorites verifies the favorite item was preserved across quick clear.
+        engine.send(EngineCommand::SetQuery(QuerySpec {
+            tab: cbx_model::FilterTab::Favorites,
+            ..QuerySpec::default()
+        }));
+        assert!(rx.recv_timeout(Duration::from_secs(1)).is_ok());
+        assert_eq!(engine.snapshot().total_matched, 1);
+
+        // Disabling `hide_favorites_in_all` shows both preserved items (favorite + sensitive).
+        engine.send(EngineCommand::SetQuery(QuerySpec {
+            hide_favorites_in_all: false,
+            ..QuerySpec::default()
+        }));
+        assert!(rx.recv_timeout(Duration::from_secs(1)).is_ok());
+        assert_eq!(engine.snapshot().total_matched, 2);
         engine.send(EngineCommand::Shutdown);
     }
 }

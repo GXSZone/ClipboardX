@@ -1,6 +1,7 @@
 //! Root GPUI view orchestrating the Liquid Glass floating shell, search bar, 8-Tab filter track,
 //! virtualized clipboard list, preview island, settings view, and confirmation modals.
 
+use std::collections::HashSet;
 use std::rc::Rc;
 use std::sync::Arc;
 
@@ -67,6 +68,8 @@ pub struct ClipboardXApp {
     status_banner: Option<String>,
     window_configured: bool,
     dirty_while_hidden: bool,
+    eviction_gen: u64,
+    in_flight_blobs: HashSet<(String, bool)>,
 }
 
 impl ClipboardXApp {
@@ -131,6 +134,8 @@ impl ClipboardXApp {
             status_banner: None,
             window_configured: false,
             dirty_while_hidden: false,
+            eviction_gen: 0,
+            in_flight_blobs: HashSet::new(),
         };
         app.prefetch_visible_snapshot_assets();
         app
@@ -150,7 +155,9 @@ impl ClipboardXApp {
         for row in snap.rows.iter().take(24) {
             if let Some(hash) = row.thumb_hash {
                 let hex = hash.to_hex();
-                if self.images.get_thumb(&hex).is_none() {
+                if self.images.get_thumb(&hex).is_none()
+                    && self.in_flight_blobs.insert((hex.clone(), true))
+                {
                     self.runtime.request_blob(hex, true);
                 }
             }
@@ -160,6 +167,7 @@ impl ClipboardXApp {
     fn schedule_eviction_chain(
         &mut self,
         deadline: std::time::Instant,
+        eviction_gen: u64,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
@@ -167,7 +175,7 @@ impl ClipboardXApp {
         cx.spawn_in(window, async move |weak, cx| {
             cx.background_executor().timer(wait).await;
             let _ = weak.update_in(cx, |this, win, cx| {
-                if this.is_panel_visible() {
+                if this.eviction_gen != eviction_gen || this.is_panel_visible() {
                     return;
                 }
                 let next_deadline = this
@@ -175,7 +183,7 @@ impl ClipboardXApp {
                     .run_due_evictions(std::time::Instant::now(), win);
                 this.runtime.trim_idle_memory();
                 if let Some(next) = next_deadline {
-                    this.schedule_eviction_chain(next, win, cx);
+                    this.schedule_eviction_chain(next, eviction_gen, win, cx);
                 }
             });
         })
@@ -207,11 +215,28 @@ impl ClipboardXApp {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        let was_visible = self.is_panel_visible();
         let effects = self.fsm.handle(event);
+        self.execute_fsm_effects(effects, was_visible, window, cx);
+    }
+
+    fn execute_fsm_effects(
+        &mut self,
+        effects: Vec<ShellEffect>,
+        was_visible: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
         for effect in effects {
             match effect {
                 ShellEffect::ShowPanel(_) => {
-                    self.runtime.capture_external_foreground();
+                    // Only capture external foreground when expanding from Hidden/Capsule;
+                    // layout/settings switches inside an already-visible panel must never
+                    // overwrite `last_foreground` with our own window.
+                    if !was_visible {
+                        self.runtime.capture_external_foreground();
+                    }
+                    self.eviction_gen = self.eviction_gen.wrapping_add(1);
                     self.images.mark_visible();
                     if self.dirty_while_hidden {
                         self.dirty_while_hidden = false;
@@ -224,6 +249,8 @@ impl ClipboardXApp {
                 ShellEffect::HideWindow => {
                     // Destroy the GPUI window and swapchain completely under AutoHide so idle
                     // background memory drops to minimal working-set levels (~2 MiB).
+                    self.eviction_gen = self.eviction_gen.wrapping_add(1);
+                    self.in_flight_blobs.clear();
                     let _ = self.images.clear_cached_images(window);
                     self.selected_detail = None;
                     window.remove_window();
@@ -233,19 +260,21 @@ impl ClipboardXApp {
                     return;
                 }
                 ShellEffect::CollapseToCapsule => {
+                    self.eviction_gen = self.eviction_gen.wrapping_add(1);
+                    let eviction_gen = self.eviction_gen;
                     let deadline = self.images.mark_hidden(std::time::Instant::now());
                     self.selected_detail = None;
                     window.minimize_window();
                     let _ = self.runtime.restore_foreground_now();
                     self.runtime.trim_idle_memory();
-                    self.schedule_eviction_chain(deadline, window, cx);
+                    self.schedule_eviction_chain(deadline, eviction_gen, window, cx);
                 }
                 ShellEffect::SyncFocus(layer) => {
                     self.focus.sync_layer(layer, window, cx);
                 }
                 ShellEffect::LockTransitionWidth(_) => {}
                 ShellEffect::TriggerTier0MemoryReclaim => {
-                    let _ = self.images.clear_cached_images(window);
+                    let _ = self.images.clear_previews_only(window);
                     self.runtime.trim_idle_memory();
                 }
                 ShellEffect::ExecuteQuickClearHistory => {
@@ -291,6 +320,7 @@ impl ClipboardXApp {
                 is_thumb,
                 bytes,
             } => {
+                self.in_flight_blobs.remove(&(hash.clone(), is_thumb));
                 if !self.is_panel_visible() {
                     self.dirty_while_hidden = true;
                     return;
@@ -405,8 +435,15 @@ impl ClipboardXApp {
                     TrayMenuAction::Quit => cx.quit(),
                 },
                 TrayEvent::OpenCustomMenu { .. } => {
-                    self.runtime.platform.window_focus.bring_main_to_front(true);
-                    self.apply_fsm_event(ShellEvent::RequestQuickClearConfirm, window, cx);
+                    let cfg = self.runtime.snapshot().config.clone();
+                    self.apply_fsm_event(
+                        ShellEvent::ToggleHotkeyPressed {
+                            default_mode: PanelLayoutMode::DualPane,
+                            blur_behavior: cfg.blur_behavior,
+                        },
+                        window,
+                        cx,
+                    );
                 }
             },
             UiSignal::Wakeup => {
@@ -418,17 +455,22 @@ impl ClipboardXApp {
                     self.dirty_while_hidden = true;
                     return;
                 }
-                if let Ok(out) = ev.result {
-                    if self.selected_id == Some(ev.item_id) {
-                        self.runtime.request_detail(ev.item_id);
+                match ev.result {
+                    Ok(out) => {
+                        if self.selected_id == Some(ev.item_id) {
+                            self.runtime.request_detail(ev.item_id);
+                        }
+                        self.status_banner = Some(format!(
+                            "OCR ({}): {} chars",
+                            out.provider_id,
+                            out.full_text.chars().count()
+                        ));
                     }
-                    self.status_banner = Some(format!(
-                        "OCR ({}): {} chars",
-                        out.provider_id,
-                        out.full_text.chars().count()
-                    ));
-                    cx.notify();
+                    Err(err) => {
+                        self.status_banner = Some(format!("OCR failed: {err}"));
+                    }
                 }
+                cx.notify();
             }
             UiSignal::Power => {}
         }
@@ -474,18 +516,12 @@ impl ClipboardXApp {
         else {
             return;
         };
-        let text = self
-            .selected_detail
-            .as_ref()
-            .filter(|d| d.id == meta.id && !d.full_text.is_empty())
-            .map(|d| d.full_text.as_ref())
-            .unwrap_or(meta.title.as_ref());
-        if !self.runtime.copy_text_item(meta.id, text) {
-            return;
-        }
-        // Stage 1: Yield panel focus on the UI thread before restoring external focus so window
-        // hiding never races with target activation or Secure Event Input transitions.
+        let item_id = meta.id;
+        let item_kind = meta.kind;
         let blur = snap.config.blur_behavior;
+        let move_to_top = snap.config.move_to_top_on_use;
+        // Stage 1: Dismiss/hide the panel and restore OS foreground focus on the UI thread
+        // (performed once inside HideWindow / CollapseToCapsule without duplicate restore calls).
         self.apply_fsm_event(
             ShellEvent::CommitPaste {
                 blur_behavior: blur,
@@ -493,11 +529,11 @@ impl ClipboardXApp {
             window,
             cx,
         );
-        let target = self.runtime.restore_foreground_now();
-        // Stage 2: Only run background target verification and synthetic paste when AutoPaste is on.
-        if auto_paste {
-            self.runtime.spawn_verify_and_paste(target);
-        }
+        let target = self.runtime.last_captured_foreground();
+        // Stage 2: Load the untruncated payload (image blob / file list / full text) on the
+        // storage thread, write to clipboard, and run verified auto-paste if enabled.
+        self.runtime
+            .commit_item_paste(item_id, item_kind, target, auto_paste, move_to_top);
     }
 
     fn on_key_down(&mut self, ev: &KeyDownEvent, window: &mut Window, cx: &mut Context<'_, Self>) {
@@ -514,6 +550,27 @@ impl ClipboardXApp {
                 );
             }
             "enter" => {
+                if matches!(
+                    self.fsm.state(),
+                    ShellState::Panel {
+                        overlay: Some(ActiveOverlay::ConfirmQuickClear),
+                        ..
+                    }
+                ) {
+                    let was_visible = self.is_panel_visible();
+                    let effects = self.fsm.confirm_quick_clear();
+                    self.execute_fsm_effects(effects, was_visible, window, cx);
+                    return;
+                }
+                if matches!(
+                    self.fsm.state(),
+                    ShellState::Panel {
+                        overlay: Some(_),
+                        ..
+                    }
+                ) {
+                    return;
+                }
                 self.commit_selected_paste(
                     snap.config.paste_mode == PasteActionMode::AutoPaste,
                     window,
@@ -1078,8 +1135,7 @@ impl Render for ClipboardXApp {
                         detail_ref.and_then(|d| d.blob_ref.as_ref().map(|s| s.to_string()));
                     Box::new(cx.listener(move |this, _, _, _| {
                         if let Some(ref hash) = blob_hash {
-                            this.runtime.request_blob(hash.clone(), false);
-                            this.runtime.request_ocr(item_id, Vec::new());
+                            this.runtime.request_ocr_for_blob(item_id, hash.clone());
                         }
                     })) as cbx_ui_primitives::ClickCallback
                 });
@@ -1163,12 +1219,14 @@ impl Render for ClipboardXApp {
                     &glass,
                     scale,
                     prefer_semibold,
+                    &self.focus.overlay,
                     Box::new(cx.listener(|this, _, win, cx| {
                         this.apply_fsm_event(ShellEvent::DismissOverlay, win, cx);
                     })),
                     Box::new(cx.listener(|this, _, win, cx| {
-                        this.runtime.execute_quick_clear();
-                        this.apply_fsm_event(ShellEvent::DismissOverlay, win, cx);
+                        let was_visible = this.is_panel_visible();
+                        let effects = this.fsm.confirm_quick_clear();
+                        this.execute_fsm_effects(effects, was_visible, win, cx);
                     })),
                 ))
             })

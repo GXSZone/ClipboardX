@@ -5,7 +5,7 @@ use cbx_ui_primitives::{
     secondary_pill_button, ui_weight_bold, with_alpha,
 };
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, BoxShadow, MouseButton, div, point, px};
+use gpui_kit::{AnyElement, BoxShadow, FocusHandle, MouseButton, div, point, px};
 
 use crate::i18n::CopyBook;
 
@@ -15,6 +15,7 @@ pub fn render_quick_clear_confirm_modal(
     glass: &GlassTokens,
     scale: UiScale,
     prefer_semibold: bool,
+    overlay_focus: &FocusHandle,
     on_cancel: ClickCallback,
     on_confirm: ClickCallback,
 ) -> AnyElement {
@@ -22,6 +23,7 @@ pub fn render_quick_clear_confirm_modal(
 
     div()
         .id("quick-clear-confirm-backdrop")
+        .track_focus(overlay_focus)
         .absolute()
         .inset_0()
         .bg(backdrop)

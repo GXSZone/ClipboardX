@@ -183,6 +183,13 @@ impl GpuImageRegistry {
         self.previews.insert(key, png_bytes, ImageFormat::Png)
     }
 
+    /// Tier-0 soft reclaim: drops full-resolution previews & GPU handles while keeping thumbnails
+    /// warm for fast re-open until the Tier-2 deep-idle deadline fires.
+    pub fn clear_previews_only(&mut self, window: &mut Window) -> usize {
+        self.drop_gpu_handles(window);
+        self.previews.clear()
+    }
+
     pub fn clear_cached_images(&mut self, window: &mut Window) -> usize {
         self.drop_gpu_handles(window);
         self.previews.clear() + self.thumbs.clear()

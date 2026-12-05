@@ -97,28 +97,36 @@ impl HotIndex {
         }
     }
 
-    /// Inserts or bumps an entry to the front of the hot index while maintaining `O(1)` counts.
+    /// Inserts or updates an entry while preserving top-pinned ordering (`pin_order ASC` before
+    /// unpinned items) and never evicting favorites, pinned, or sensitive clips on capacity overflow.
     pub fn upsert_front(&mut self, meta: ClipRowMeta, haystack: String) {
-        if let Some(pos) = self.metas.iter().position(|m| m.id == meta.id) {
-            let old = self.metas.remove(pos);
-            let _ = self.haystacks.remove(pos);
-            if let Some(gid) = old.group_id
-                && let Some(cnt) = self.group_counts.get_mut(&gid)
-            {
-                *cnt = cnt.saturating_sub(1);
-                if *cnt == 0 {
-                    self.group_counts.remove(&gid);
-                }
-            }
-        }
+        self.remove_by_id(meta.id);
         if let Some(gid) = meta.group_id {
             *self.group_counts.entry(gid).or_insert(0) += 1;
         }
-        self.metas.insert(0, meta);
-        self.haystacks.insert(0, haystack.into_boxed_str());
+        let insert_idx = match meta.pin_order {
+            Some(order) => self
+                .metas
+                .iter()
+                .position(|m| m.pin_order.is_none_or(|o| o > order))
+                .unwrap_or(self.metas.len()),
+            None => self
+                .metas
+                .iter()
+                .position(|m| m.pin_order.is_none())
+                .unwrap_or(self.metas.len()),
+        };
+        self.metas.insert(insert_idx, meta);
+        self.haystacks.insert(insert_idx, haystack.into_boxed_str());
         if self.metas.len() > MAX_HOT_INDEX_ITEMS {
-            if let Some(evicted) = self.metas.pop()
-                && let Some(gid) = evicted.group_id
+            let evict_idx = self
+                .metas
+                .iter()
+                .rposition(|m| !m.is_protected_from_quick_clear())
+                .unwrap_or(self.metas.len() - 1);
+            let evicted = self.metas.remove(evict_idx);
+            let _ = self.haystacks.remove(evict_idx);
+            if let Some(gid) = evicted.group_id
                 && let Some(cnt) = self.group_counts.get_mut(&gid)
             {
                 *cnt = cnt.saturating_sub(1);
@@ -126,8 +134,25 @@ impl HotIndex {
                     self.group_counts.remove(&gid);
                 }
             }
-            let _ = self.haystacks.pop();
         }
+    }
+
+    /// Removes a single entry by ID while keeping `group_counts` and parallel arrays in sync.
+    pub fn remove_by_id(&mut self, id: ClipItemId) -> bool {
+        let Some(pos) = self.metas.iter().position(|m| m.id == id) else {
+            return false;
+        };
+        let old = self.metas.remove(pos);
+        let _ = self.haystacks.remove(pos);
+        if let Some(gid) = old.group_id
+            && let Some(cnt) = self.group_counts.get_mut(&gid)
+        {
+            *cnt = cnt.saturating_sub(1);
+            if *cnt == 0 {
+                self.group_counts.remove(&gid);
+            }
+        }
+        true
     }
 
     /// Applies "Clear History (Keep Favorites & Accounts)" directly on the in-memory hot index.

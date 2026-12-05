@@ -215,7 +215,19 @@ pub fn render_preview_pane(params: PreviewPaneParams<'_>) -> AnyElement {
         if is_code_like {
             text_box = text_box.font_family(mono_font_family());
         }
-        content = content.child(text_box.child(body_text.to_owned()));
+        // Cap rendered preview text to a bounded UTF-8 prefix (16 KiB) so multi-megabyte clips
+        // never clone megabytes or stall GPUI text shaping on every frame.
+        const MAX_PREVIEW_RENDER_BYTES: usize = 16 * 1024;
+        let display_text = if body_text.len() > MAX_PREVIEW_RENDER_BYTES {
+            let mut end = MAX_PREVIEW_RENDER_BYTES;
+            while end > 0 && !body_text.is_char_boundary(end) {
+                end -= 1;
+            }
+            format!("{}…", &body_text[..end])
+        } else {
+            body_text.to_owned()
+        };
+        content = content.child(text_box.child(display_text));
     }
 
     let mut shell = div()
