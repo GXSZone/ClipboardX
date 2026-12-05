@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! Linux L2 micro-crate (`PL-07`): AppIndicator/KSNI native tray menu (including
+//! Linux: AppIndicator/KSNI native tray menu (including
 //! "Clear History (Keep Favorites & Accounts)"), `$APPIMAGE`-aware `.desktop` autostart,
 //! and zero-polling Unix Domain Socket single-instance wakeup IPC.
 

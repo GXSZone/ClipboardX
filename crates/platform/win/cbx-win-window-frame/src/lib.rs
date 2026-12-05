@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! Windows L2 micro-crate (`PL-01`): borderless window frame, DWM rounded corners,
+//! Windows: borderless window frame, DWM rounded corners,
 //! capture exclusion (`WDA_EXCLUDEFROMCAPTURE`), resize bounds, clamped movement,
 //! and zero-tear DWM Cloak transitions.
 

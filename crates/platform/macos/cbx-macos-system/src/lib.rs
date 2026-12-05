@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! macOS L2 micro-crate (`PL-08`): `SecCodeCopySelf` `TeamIdentifier` signing probe,
+//! macOS: `SecCodeCopySelf` `TeamIdentifier` signing probe,
 //! Keychain / `0o600` key policy, `NSWorkspaceDidWakeNotification`, Apple Vision native OCR,
 //! and `.app` bundle `renamex_np(RENAME_SWAP)` atomic self-update transaction.
 

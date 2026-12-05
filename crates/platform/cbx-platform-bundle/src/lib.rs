@@ -1,7 +1,7 @@
 #![forbid(unsafe_code)]
 
-//! Pure-safe L4 assembly facade (`cbx-platform-bundle`): the ONLY crate in the workspace
-//! permitted to link OS-specific L2 micro-crates via `#[cfg(target_os)]`.
+//! Pure-safe assembly facade (`cbx-platform-bundle`): the ONLY crate in the workspace
+//! permitted to link OS-specific micro-crates via `#[cfg(target_os)]`.
 //!
 //! Exposes a single immutable [`PlatformBundle`] of trait objects so `cbx-engine`, `cbx-ocr`,
 //! `cbx-updater`, and `cbx-app` remain 100% OS-agnostic and zero-`unsafe`.

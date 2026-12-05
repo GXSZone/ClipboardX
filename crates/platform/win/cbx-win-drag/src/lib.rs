@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! Windows L2 micro-crate (`PL-06`): OLE drag-out preparation & temporary PNG staging
+//! Windows: OLE drag-out preparation & temporary PNG staging
 //! for cross-application drag-and-drop.
 
 use cbx_plat_drag::{NativeDragBackend, NativeDragData, NativeDragOutcome};

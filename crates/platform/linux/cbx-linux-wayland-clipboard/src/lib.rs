@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! Linux Wayland L2 micro-crate (`PL-04`): `ext-data-control` / `wlr-data-control`
+//! Linux Wayland: `ext-data-control` / `wlr-data-control`
 //! event-stream clipboard backend with single-connection adaptive backoff fallback
 //! (strictly isolated from X11).
 

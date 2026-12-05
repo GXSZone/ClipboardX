@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! macOS L2 micro-crate (`PL-02`): NSWorkspace frontmost app capture/restore,
+//! macOS: NSWorkspace frontmost app capture/restore,
 //! AX caret lookup, non-activating NSPanel hover/tray/sticker hosts, and outside-click hooks.
 
 use cbx_model::{

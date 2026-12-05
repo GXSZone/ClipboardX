@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! macOS L2 micro-crate (`PL-07`): menu-bar `NSStatusItem` tray host, LaunchAgent/SMAppService
+//! macOS: menu-bar `NSStatusItem` tray host, LaunchAgent/SMAppService
 //! autostart, and zero-polling Unix Domain Socket single-instance wakeup IPC.
 
 use std::path::Path;

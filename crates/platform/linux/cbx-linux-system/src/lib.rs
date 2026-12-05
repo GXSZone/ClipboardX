@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! Linux L2 micro-crate (`PL-08`): SecretService / `0o600` credential policy detection,
+//! Linux: SecretService / `0o600` credential policy detection,
 //! D-Bus `PrepareForSleep` power-resume notifications, native OCR (`Unsupported` guiding plugin),
 //! and `$APPIMAGE` / writable binary atomic replacement.
 

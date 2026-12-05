@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! macOS L2 micro-crate (`PL-03`): NSScreen multi-display visibleFrame enumeration,
+//! macOS: NSScreen multi-display visibleFrame enumeration,
 //! flipped-Y Quartz coordinate conversion, and cached fullscreen-space detection.
 
 use cbx_model::{PhysicalPoint, PhysicalRect};

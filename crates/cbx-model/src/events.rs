@@ -111,7 +111,7 @@ pub enum TrayMenuAction {
     Quit,
 }
 
-/// Event emitted by the system tray backend (`PL-07`).
+/// Event emitted by the system tray backend.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum TrayEvent {
     PrimaryClick,
@@ -119,21 +119,21 @@ pub enum TrayEvent {
     Action(TrayMenuAction),
 }
 
-/// Cross-process single-instance wakeup payload (`PL-07`).
+/// Cross-process single-instance wakeup payload.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WakeupCommand {
     ShowPanel,
     TogglePanel,
 }
 
-/// OS power-state transition notifications (`PL-08`).
+/// OS power-state transition notifications.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum PowerEvent {
     SystemResumed,
     SessionUnlocked,
 }
 
-/// Unified OS-event-driven stream fed to the shell and engine (zero polling, `ADR-05`).
+/// Unified OS-event-driven stream fed to the shell and engine (zero polling).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum DesktopEvent {
     ClipboardChanged(CapturedClipboardEvent),
@@ -148,14 +148,14 @@ pub enum DesktopEvent {
     OutsideClick,
 }
 
-/// Native OS OCR availability probed once in background (`PL-08`).
+/// Native OS OCR availability probed once in background.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeOcrAvailability {
     Available { short_name: Arc<str> },
     Unsupported { reason: Arc<str> },
 }
 
-/// Immutable OCR capability snapshot published via `ArcSwap` for 0ns UI reads (`OC-01`).
+/// Immutable OCR capability snapshot published via `ArcSwap` for 0ns UI reads.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OcrCapabilitySnapshot {
     pub active_engine_id: Arc<str>,
@@ -187,7 +187,7 @@ pub struct OcrOutput {
 }
 
 /// Pure domain event emitted by `cbx-ocr` when a recognition job finishes,
-/// decoupling `OC-01` from `EN-02` without circular crate dependencies.
+/// decoupling OCR workers from the core engine without circular crate dependencies.
 #[derive(Debug)]
 pub struct OcrResultEvent {
     pub request_id: u64,
@@ -195,7 +195,7 @@ pub struct OcrResultEvent {
     pub result: Result<OcrOutput, OcrError>,
 }
 
-/// Metadata for an available signed release update (`UP-01`).
+/// Metadata for an available signed release update.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct UpdateReleaseInfo {
     pub version: String,
@@ -251,7 +251,7 @@ impl UpdateReleaseInfo {
     }
 }
 
-/// Outcome returned by `PL-08::apply_verified_update`.
+/// Outcome returned by `SystemPlatformBackend::apply_verified_update`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum UpdateApplyResult {
     /// Replacement succeeded or helper launched; the current process should exit cleanly.

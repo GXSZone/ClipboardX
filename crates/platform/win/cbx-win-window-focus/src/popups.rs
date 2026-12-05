@@ -1,4 +1,4 @@
-//! Windows HoverPreview, TrayMenu, and PinSticker popup positioning helpers (`PL-02`).
+//! Windows HoverPreview, TrayMenu, and PinSticker popup positioning helpers.
 
 #[cfg(windows)]
 mod imp {

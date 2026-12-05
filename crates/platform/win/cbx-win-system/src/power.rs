@@ -1,4 +1,4 @@
-//! Independent Windows `WM_POWERBROADCAST` listener decoupled from keyboard hooks (`PL-08`).
+//! Independent Windows `WM_POWERBROADCAST` listener decoupled from keyboard hooks.
 
 use cbx_model::PlatformError;
 use cbx_plat_system::{PowerEventCallback, PowerSubscriptionGuard};

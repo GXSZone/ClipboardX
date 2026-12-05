@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! Linux X11 L2 micro-crate (`PL-05` + `PL-06`): zero-`enigo` `libXtst` synthetic key injection,
+//! Linux X11: zero-`enigo` `libXtst` synthetic key injection,
 //! X11 global hotkeys, and XDND cross-app drag-out isolated completely from Wayland.
 
 use cbx_model::{PlatformError, SimulatedKey};

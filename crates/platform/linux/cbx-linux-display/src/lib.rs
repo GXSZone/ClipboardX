@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! Linux L2 micro-crate (`PL-03`): XRandR multi-monitor work areas, cursor queries,
+//! Linux: XRandR multi-monitor work areas, cursor queries,
 //! and cached `_NET_WM_STATE_FULLSCREEN` detection.
 
 use cbx_model::{PhysicalPoint, PhysicalRect};

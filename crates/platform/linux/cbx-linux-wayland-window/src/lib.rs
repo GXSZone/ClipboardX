@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! Linux Wayland L2 micro-crate (`PL-01` + `PL-02`): Wayland-native graceful window frame
+//! Linux Wayland: Wayland-native graceful window frame
 //! and focus adapter isolated completely from X11.
 
 use cbx_model::{

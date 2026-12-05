@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! L1 contract micro-crate (`PL-02`): external foreground focus capture/restore,
+//! Platform contract: external foreground focus capture/restore,
 //! event-driven outside-click observation, and auxiliary window role hosts
 //! (HoverPreview, TrayMenu, PinSticker).
 

@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! Windows L2 micro-crate (`PL-04`): event-driven clipboard watching, multi-format codec,
+//! Windows: event-driven clipboard watching, multi-format codec,
 //! self-capture sequence suppression, and native Win32 confidentiality marker probing.
 
 mod privacy;

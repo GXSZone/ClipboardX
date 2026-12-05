@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! L1 contract micro-crate (`PL-06`): cross-application OS-native drag-out export
+//! Platform contract: cross-application OS-native drag-out export
 //! (Windows OLE `DoDragDrop`, macOS `NSDraggingSession`, Linux X11 XDND / Wayland fallback).
 
 use std::path::PathBuf;

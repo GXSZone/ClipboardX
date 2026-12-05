@@ -1,6 +1,6 @@
 use thiserror::Error;
 
-/// Top-level standardized domain error type for ClipboardX v2-next.
+/// Top-level standardized domain error type for ClipboardX.
 #[derive(Debug, Error)]
 pub enum DomainError {
     #[error("storage error: {0}")]

@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! macOS L2 micro-crate (`PL-01`): Cocoa floating borderless window chrome,
+//! macOS: Cocoa floating borderless window chrome,
 //! `NSWindowSharingNone` capture exclusion, `NSApplicationActivationPolicyAccessory` enforcement,
 //! and clamped screen geometry.
 

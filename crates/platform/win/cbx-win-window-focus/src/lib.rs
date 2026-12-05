@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! Windows L2 micro-crate (`PL-02`): external foreground capture/restore/UAC elevation probe,
+//! Windows: external foreground capture/restore/UAC elevation probe,
 //! text caret screen rect, HoverPreview/TrayMenu/PinSticker host control, and cursor hit-tests.
 
 mod foreground;

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! L1 contract micro-crate (`PL-03`): multi-monitor HiDPI topology, cursor screen queries,
+//! Platform contract: multi-monitor HiDPI topology, cursor screen queries,
 //! and cached fullscreen-application detection.
 
 use cbx_model::{PhysicalPoint, PhysicalRect};

@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! Windows L2 micro-crate (`PL-08`): Win32 Credential Manager Fail-Closed keyring,
+//! Windows: Win32 Credential Manager Fail-Closed keyring,
 //! independent `WM_POWERBROADCAST` sleep-resume notifications, WinRT native OCR,
 //! Windows `.exe/.old` atomic self-update swap, native dialogs, and shell openers.
 

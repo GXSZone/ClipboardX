@@ -1,4 +1,4 @@
-//! Windows native clipboard privacy marker probing & writing (`PL-04`).
+//! Windows native clipboard privacy marker probing & writing.
 
 #[cfg(windows)]
 mod imp {

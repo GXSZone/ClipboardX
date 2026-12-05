@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! Linux X11 L2 micro-crate (`PL-01`): EWMH borderless frame, `_NET_WM_STATE_ABOVE`,
+//! Linux X11: EWMH borderless frame, `_NET_WM_STATE_ABOVE`,
 //! `_NET_WM_MOVERESIZE`, and clamped geometry isolated completely from Wayland.
 
 use cbx_model::{NativeWindowHandle, PhysicalPoint, PhysicalRect};

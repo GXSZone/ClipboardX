@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! Windows L2 micro-crate (`PL-05`): zero-`enigo` `SendInput` atomic key injection,
+//! Windows: zero-`enigo` `SendInput` atomic key injection,
 //! physical key/mouse polling, and event-driven global hotkeys.
 
 mod vk_map;

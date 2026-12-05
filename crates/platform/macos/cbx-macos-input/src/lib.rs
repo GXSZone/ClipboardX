@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! macOS L2 micro-crate (`PL-05`): thread-safe CoreGraphics `CGEvent` Cmd+V / Tab / Enter
+//! macOS: thread-safe CoreGraphics `CGEvent` Cmd+V / Tab / Enter
 //! synthesis (strictly zero `enigo`), `AXIsProcessTrusted`, Secure Event Input check,
 //! and global hotkey registration.
 

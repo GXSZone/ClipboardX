@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! L1 contract micro-crate (`PL-08`): OS capabilities probe, Fail-Closed keyring & signing policy,
+//! Platform contract: OS capabilities probe, Fail-Closed keyring & signing policy,
 //! power-resume notifications, native OS OCR bridge, OS-specific atomic update swap/rollback,
 //! native dialogs, working-set trim, and external URL/file opening.
 

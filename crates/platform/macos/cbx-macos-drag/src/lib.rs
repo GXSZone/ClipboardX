@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! macOS L2 micro-crate (`PL-06`): Cocoa `NSDraggingSession` cross-app drag-out.
+//! macOS: Cocoa `NSDraggingSession` cross-app drag-out.
 
 use cbx_plat_drag::{NativeDragBackend, NativeDragData, NativeDragOutcome};
 

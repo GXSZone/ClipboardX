@@ -1,4 +1,4 @@
-//! Windows `.exe/.old` atomic binary replacement and directory swap helpers (`PL-08`).
+//! Windows `.exe/.old` atomic binary replacement and directory swap helpers.
 
 use std::fs::{self, OpenOptions};
 use std::io;

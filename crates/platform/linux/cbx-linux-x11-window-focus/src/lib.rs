@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! Linux X11 L2 micro-crate (`PL-02`): `_NET_ACTIVE_WINDOW` focus capture/restore
+//! Linux X11: `_NET_ACTIVE_WINDOW` focus capture/restore
 //! and X11 auxiliary popup role tracking.
 
 use cbx_model::{

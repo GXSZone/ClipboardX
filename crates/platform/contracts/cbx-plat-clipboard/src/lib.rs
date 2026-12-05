@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! L1 contract micro-crate (`PL-04`): event-driven clipboard watching, multi-format codec,
+//! Platform contract: event-driven clipboard watching, multi-format codec,
 //! self-capture loop suppression, RAII clipboard restore guards, and OS privacy marker probing.
 
 use cbx_model::{CapturedClipboardEvent, ClipboardPayload, ClipboardWatchMode, PlatformError};

@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! Windows L2 micro-crate (`PL-07`): FrostLight system tray host, HKCU startup registration,
+//! Windows: FrostLight system tray host, HKCU startup registration,
 //! and zero-polling Named Mutex + blocking Named Event single-instance wakeup IPC.
 
 mod ipc;

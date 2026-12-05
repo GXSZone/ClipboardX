@@ -1,4 +1,4 @@
-//! Win32 borderless frame, DWM corner, capture affinity & geometry operations (`PL-01`).
+//! Win32 borderless frame, DWM corner, capture affinity & geometry operations.
 
 #[cfg(windows)]
 mod imp {

@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! L1 contract micro-crate (`PL-07`): system tray host (unified FrostLight icon + clear-history
+//! Platform contract: system tray host (unified FrostLight icon + clear-history
 //! menu item), launch-at-startup registration, and zero-polling blocking single-instance IPC.
 
 use std::path::Path;

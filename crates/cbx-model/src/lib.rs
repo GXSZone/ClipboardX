@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! Single Source of Truth (SSOT) L0 domain contract layer for ClipboardX v2-next.
+//! Single Source of Truth (SSOT) domain contract layer for ClipboardX.
 //!
 //! Zero internal crate dependencies, zero OS/UI dependencies, and zero `cfg(target_os)` branches.
 //! Centralizes strongly typed IDs, hot/cold clip and vault DTOs, immutable `Arc<AppConfig>`

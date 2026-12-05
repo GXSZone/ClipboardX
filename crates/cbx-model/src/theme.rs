@@ -52,7 +52,7 @@ pub enum ThemeMode {
     AlwaysLight,
 }
 
-/// Lightweight cache key uniquely identifying a derived glass/theme palette (`UI-02`).
+/// Lightweight cache key uniquely identifying a derived glass/theme palette.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct ThemeSignature {
     pub resolved_theme: ThemeId,

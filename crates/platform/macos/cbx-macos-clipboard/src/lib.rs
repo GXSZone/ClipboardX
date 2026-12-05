@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! macOS L2 micro-crate (`PL-04`): `NSPasteboard` change-count observation,
+//! macOS: `NSPasteboard` change-count observation,
 //! `org.nspasteboard.ConcealedType` / `TransientType` / Word deferred-link filtering,
 //! and self-write suppression.
 

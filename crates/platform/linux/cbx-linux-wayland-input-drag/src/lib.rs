@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! Linux Wayland L2 micro-crate (`PL-05` + `PL-06`): explicit copy-only fallback on
+//! Linux Wayland: explicit copy-only fallback on
 //! restricted Wayland sessions (never blindly injecting keystrokes).
 
 use cbx_model::{PlatformError, SimulatedKey};

@@ -1,4 +1,4 @@
-//! Win32 external foreground window tracking, UAC elevation probe & caret lookup (`PL-02`).
+//! Win32 external foreground window tracking, UAC elevation probe & caret lookup.
 
 #[cfg(windows)]
 mod imp {

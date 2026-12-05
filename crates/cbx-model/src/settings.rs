@@ -442,7 +442,7 @@ impl AppConfig {
         ((base * self.ui_scale_factor()) * 2.0).round() / 2.0
     }
 
-    /// Computes a deterministic zero-allocation cache key for `GlassTokensCache` (`UI-02`).
+    /// Computes a deterministic zero-allocation cache key for `GlassTokensCache`.
     pub fn theme_signature(&self, system_is_dark: bool) -> ThemeSignature {
         let resolved_theme = match self.theme_mode {
             ThemeMode::AlwaysDark => self.dark_theme,
@@ -580,7 +580,7 @@ impl AppConfig {
     }
 }
 
-/// Immutable copy-on-write config store contract (`DM-01`).
+/// Immutable copy-on-write config store contract.
 pub trait ConfigStore: Send + Sync {
     /// Returns an `Arc<AppConfig>` snapshot in O(1) without cloning any strings or vectors.
     fn snapshot(&self) -> Arc<AppConfig>;

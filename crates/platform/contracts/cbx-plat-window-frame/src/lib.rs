@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! L1 contract micro-crate (`PL-01`): native borderless window frame, rounded shadow geometry,
+//! Platform contract: native borderless window frame, rounded shadow geometry,
 //! resize bounds, atomic freeze-curtain transitions, and screen-capture exclusion.
 
 use cbx_model::{NativeWindowHandle, PhysicalPoint, PhysicalRect};

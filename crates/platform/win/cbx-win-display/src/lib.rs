@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! Windows L2 micro-crate (`PL-03`): multi-monitor HiDPI work areas, cursor queries,
+//! Windows: multi-monitor HiDPI work areas, cursor queries,
 //! and cached fullscreen-application detection via `SHQueryUserNotificationState`.
 
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};

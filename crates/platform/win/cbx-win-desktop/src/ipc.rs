@@ -1,4 +1,4 @@
-//! Zero-polling Windows single-instance Mutex + blocking Named Event wakeup IPC (`ADR-05`).
+//! Zero-polling Windows single-instance Mutex + blocking Named Event wakeup IPC.
 
 use cbx_model::{PlatformError, WakeupCommand};
 use cbx_plat_desktop::{SingleInstanceGuard, WakeupCallback};

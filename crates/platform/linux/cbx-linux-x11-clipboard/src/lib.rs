@@ -1,6 +1,6 @@
 #![allow(unsafe_code)]
 
-//! Linux X11 L2 micro-crate (`PL-04`): `XFixesSelectSelectionInput` event-driven clipboard
+//! Linux X11: `XFixesSelectSelectionInput` event-driven clipboard
 //! observation and `x-kde-passwordManagerHint` privacy filtering isolated from Wayland.
 
 use cbx_model::{ClipboardPayload, ClipboardWatchMode, PlatformError};

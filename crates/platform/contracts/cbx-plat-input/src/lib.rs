@@ -1,6 +1,6 @@
 #![forbid(unsafe_code)]
 
-//! L1 contract micro-crate (`PL-05`): zero-`enigo` OS-native synthetic paste/key injection,
+//! Platform contract: zero-`enigo` OS-native synthetic paste/key injection,
 //! physical key/mouse polling, and event-driven global hotkey registration (including `Win+V`).
 
 use cbx_model::{HotkeyEventKind, PlatformError, SimulatedKey};
