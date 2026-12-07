@@ -1,0 +1,30 @@
+#![forbid(unsafe_code)]
+
+//! Single Source of Truth (SSOT) domain contract layer for ClipboardX.
+//!
+//! Centralizes domain models, hot/cold storage projections, strongly typed IDs,
+//! theme semantic tokens, layout constants, shortcut actions, application settings,
+//! multi-monitor display geometry, mutually exclusive window-role registries,
+//! standardized domain errors, and cross-subsystem event contracts.
+
+pub mod capabilities;
+pub mod clip;
+pub mod display_space;
+pub mod error;
+pub mod events;
+pub mod interaction;
+pub mod settings;
+pub mod shortcuts;
+pub mod theme;
+pub mod window_roles;
+
+pub use capabilities::*;
+pub use clip::*;
+pub use display_space::*;
+pub use error::*;
+pub use events::*;
+pub use interaction::*;
+pub use settings::*;
+pub use shortcuts::*;
+pub use theme::*;
+pub use window_roles::*;

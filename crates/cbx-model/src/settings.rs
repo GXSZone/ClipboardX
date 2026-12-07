@@ -1,0 +1,605 @@
+//! Persistent application configuration schema, retention policies, and proportional UI scaling.
+
+use serde::{Deserialize, Serialize};
+
+use crate::{LayoutSpec, OsKind, PlatformCapabilities, ThemeId, ThemeMode};
+
+/// Supported UI locales.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+pub enum Locale {
+    #[default]
+    #[serde(rename = "zh-CN")]
+    ZhCn,
+    #[serde(rename = "en-US")]
+    EnUs,
+}
+
+impl Locale {
+    pub const fn code(self) -> &'static str {
+        match self {
+            Self::ZhCn => "zh-CN",
+            Self::EnUs => "en-US",
+        }
+    }
+}
+
+/// Global hotkey activation mode (Toggle / Hold-to-Peek / Smart Hybrid).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum HotkeyTriggerMode {
+    #[default]
+    SmartHybrid,
+    HoldToPeek,
+    Toggle,
+}
+
+/// Default action when pressing Enter on a selected item.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum PasteActionMode {
+    #[default]
+    AutoPaste,
+    CopyOnly,
+}
+
+/// Behavior when the floating panel loses focus to another desktop window.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowBlurBehavior {
+    #[default]
+    DockRightCapsule,
+    AutoHide,
+}
+
+/// Positioning strategy when the main floating panel is invoked via hotkey or tray.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum WindowPopupPosition {
+    #[default]
+    AutoEdge,
+    FollowCursor,
+    FollowCaret,
+    RememberLast,
+}
+
+impl WindowPopupPosition {
+    pub const ALL: &'static [Self] = &[
+        Self::AutoEdge,
+        Self::FollowCursor,
+        Self::FollowCaret,
+        Self::RememberLast,
+    ];
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::AutoEdge => "settings.general.popup_pos_edge",
+            Self::FollowCursor => "settings.general.popup_pos_cursor",
+            Self::FollowCaret => "settings.general.popup_pos_caret",
+            Self::RememberLast => "settings.general.popup_pos_remember",
+        }
+    }
+
+    pub const fn desc_i18n_key(self) -> &'static str {
+        match self {
+            Self::AutoEdge => "settings.general.popup_pos_edge_sub",
+            Self::FollowCursor => "settings.general.popup_pos_cursor_sub",
+            Self::FollowCaret => "settings.general.popup_pos_caret_sub",
+            Self::RememberLast => "settings.general.popup_pos_remember_sub",
+        }
+    }
+}
+
+/// Gesture that expands the docked `38x58` mini-capsule into the full floating panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum CapsuleExpandTrigger {
+    #[default]
+    Hover,
+    Click,
+}
+
+/// Unlock policy for the separate encrypted account vault.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultUnlockPolicy {
+    TrustedDeviceNoPrompt,
+    #[default]
+    PromptWithTimeout,
+    OncePerSession,
+}
+
+/// Release channel for background auto-update checks.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UpdateChannel {
+    #[default]
+    Stable,
+    Beta,
+}
+
+/// Borderless settings window navigation sections.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum SettingsTab {
+    #[default]
+    General,
+    Appearance,
+    VaultPrivacy,
+    StorageBackup,
+    OcrPlugins,
+    AboutUpdates,
+}
+
+impl SettingsTab {
+    pub const ALL: &'static [Self] = &[
+        Self::General,
+        Self::Appearance,
+        Self::VaultPrivacy,
+        Self::StorageBackup,
+        Self::OcrPlugins,
+        Self::AboutUpdates,
+    ];
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::General => "settings.nav.general",
+            Self::Appearance => "settings.nav.appearance",
+            Self::VaultPrivacy => "settings.nav.vault_privacy",
+            Self::StorageBackup => "settings.nav.storage_backup",
+            Self::OcrPlugins => "settings.nav.ocr_plugins",
+            Self::AboutUpdates => "settings.nav.about_updates",
+        }
+    }
+}
+
+/// Retention and size bounds for clipboard history pruning.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct RetentionPolicy {
+    pub max_days: u32,
+    pub max_items: u32,
+    pub max_item_bytes: u64,
+}
+
+impl Default for RetentionPolicy {
+    fn default() -> Self {
+        Self {
+            max_days: 30,
+            max_items: 2000,
+            max_item_bytes: 20 * 1024 * 1024,
+        }
+    }
+}
+
+fn default_true() -> bool {
+    true
+}
+
+fn default_ui_scale_percent() -> u16 {
+    AppConfig::UI_SCALE_DEFAULT
+}
+
+fn default_pin_opacity_percent() -> u8 {
+    100
+}
+
+/// Three-tier UI typography and row-density scale preset.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum UiFontScale {
+    #[default]
+    Compact,
+    Standard,
+    Comfortable,
+}
+
+impl UiFontScale {
+    pub const ALL: &'static [Self] = &[Self::Compact, Self::Standard, Self::Comfortable];
+
+    pub const fn factor(self) -> f32 {
+        match self {
+            Self::Compact => 1.0,
+            Self::Standard => 1.12,
+            Self::Comfortable => 1.25,
+        }
+    }
+
+    pub const fn list_row_height(self) -> f32 {
+        match self {
+            Self::Compact => 40.0,
+            Self::Standard => 44.0,
+            Self::Comfortable => 48.0,
+        }
+    }
+
+    pub const fn list_row_stride(self) -> f32 {
+        self.list_row_height() + 4.0
+    }
+
+    pub fn px(self, base: f32) -> f32 {
+        ((base * self.factor()) * 2.0).round() / 2.0
+    }
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Compact => "settings.appearance.font_compact",
+            Self::Standard => "settings.appearance.font_standard",
+            Self::Comfortable => "settings.appearance.font_comfortable",
+        }
+    }
+}
+
+/// Persistent application configuration schema (100% backward-compatible with `v0.7.4` `config.toml`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    pub locale: Locale,
+    pub toggle_hotkey: String,
+    pub compact_hotkey: String,
+    pub pause_hotkey: String,
+    pub hotkey_trigger_mode: HotkeyTriggerMode,
+    pub hold_threshold_ms: u64,
+    pub paste_mode: PasteActionMode,
+    #[serde(default)]
+    pub paste_plain_text_by_default: bool,
+    #[serde(default = "default_true")]
+    pub show_tray_icon: bool,
+    #[serde(default = "default_true")]
+    pub hide_capsule_in_fullscreen: bool,
+    #[serde(default = "default_true")]
+    pub move_to_top_on_use: bool,
+    #[serde(default)]
+    pub blur_behavior: WindowBlurBehavior,
+    #[serde(default)]
+    pub popup_position: WindowPopupPosition,
+    #[serde(default)]
+    pub remembered_window_origin: Option<(i32, i32)>,
+    #[serde(default)]
+    pub remembered_window_height: Option<f32>,
+    #[serde(default)]
+    pub remembered_slim_width: Option<f32>,
+    #[serde(default)]
+    pub remembered_dual_width: Option<f32>,
+    #[serde(default)]
+    pub hover_preview_height: Option<f32>,
+    #[serde(default = "default_true")]
+    pub pin_double_click_close: bool,
+    #[serde(default = "default_true")]
+    pub pin_hide_panel_after_pin: bool,
+    #[serde(default = "default_pin_opacity_percent")]
+    pub pin_default_opacity_percent: u8,
+    #[serde(default)]
+    pub capsule_expand_trigger: CapsuleExpandTrigger,
+    #[serde(default = "default_true")]
+    pub auto_edge_snap: bool,
+    pub launch_at_startup: bool,
+    pub remember_compact_mode: bool,
+    pub is_compact_mode: bool,
+    pub smooth_collapse_animation: bool,
+    #[serde(default = "default_true")]
+    pub hide_favorites_in_all: bool,
+    pub theme_mode: ThemeMode,
+    pub dark_theme: ThemeId,
+    pub light_theme: ThemeId,
+    #[serde(default)]
+    pub custom_surface_hex: Option<String>,
+    #[serde(default)]
+    pub custom_accent_hex: Option<String>,
+    #[serde(default)]
+    pub ui_font_scale: UiFontScale,
+    #[serde(default = "default_ui_scale_percent")]
+    pub ui_scale_percent: u16,
+    pub window_vibrancy: bool,
+    pub vault_unlock_policy: VaultUnlockPolicy,
+    pub vault_timeout_minutes: u32,
+    pub ignore_confidential_clipboard: bool,
+    #[serde(default)]
+    pub hide_from_screen_capture: bool,
+    #[serde(default)]
+    pub filter_sensitive_secrets: bool,
+    #[serde(default = "default_true")]
+    pub ignore_private_browsing: bool,
+    #[serde(default)]
+    pub ignored_window_titles: Vec<String>,
+    #[serde(default)]
+    pub ignore_regex_rules: Vec<String>,
+    pub restore_clipboard_after_autofill: bool,
+    #[serde(default)]
+    pub auto_expire_otp_seconds: u32,
+    #[serde(default = "default_true")]
+    pub mask_sensitive_preview: bool,
+    pub app_blacklist: Vec<String>,
+    pub retention: RetentionPolicy,
+    pub auto_ocr_native: bool,
+    pub active_ocr_plugin: Option<String>,
+    pub background_auto_update: bool,
+    pub update_channel: UpdateChannel,
+    #[serde(default)]
+    pub ignored_update_version: Option<String>,
+}
+
+impl Default for AppConfig {
+    fn default() -> Self {
+        Self::default_for_os(OsKind::Windows)
+    }
+}
+
+impl AppConfig {
+    pub const UI_SCALE_MIN: u16 = 90;
+    pub const UI_SCALE_DEFAULT: u16 = 100;
+    pub const UI_SCALE_MAX: u16 = 150;
+    pub const UI_SCALE_STEP: u16 = 5;
+    pub const WINDOW_HEIGHT_MIN: f32 = 320.0;
+    pub const WINDOW_HEIGHT_MAX: f32 = 1400.0;
+    pub const SLIM_WIDTH_MIN: f32 = 280.0;
+    pub const SLIM_WIDTH_MAX: f32 = 640.0;
+    pub const DUAL_WIDTH_MIN: f32 = 560.0;
+    pub const DUAL_WIDTH_MAX: f32 = 1280.0;
+    pub const HOVER_PREVIEW_HEIGHT_MIN: f32 = 160.0;
+    pub const HOVER_PREVIEW_HEIGHT_MAX: f32 = 560.0;
+
+    /// Returns the default configuration tailored to `os` without `target_os` conditional compilation.
+    pub fn default_for_os(os: OsKind) -> Self {
+        let toggle_hotkey = if os.is_macos() {
+            "Cmd+Shift+V".to_owned()
+        } else {
+            "Alt+V".to_owned()
+        };
+
+        Self {
+            locale: Locale::ZhCn,
+            toggle_hotkey,
+            compact_hotkey: "Ctrl+\\".to_owned(),
+            pause_hotkey: "Ctrl+Alt+P".to_owned(),
+            hotkey_trigger_mode: HotkeyTriggerMode::SmartHybrid,
+            hold_threshold_ms: 260,
+            paste_mode: PasteActionMode::AutoPaste,
+            paste_plain_text_by_default: false,
+            show_tray_icon: true,
+            hide_capsule_in_fullscreen: true,
+            move_to_top_on_use: true,
+            blur_behavior: WindowBlurBehavior::DockRightCapsule,
+            popup_position: WindowPopupPosition::AutoEdge,
+            remembered_window_origin: None,
+            remembered_window_height: None,
+            remembered_slim_width: None,
+            remembered_dual_width: None,
+            hover_preview_height: None,
+            pin_double_click_close: true,
+            pin_hide_panel_after_pin: true,
+            pin_default_opacity_percent: 100,
+            capsule_expand_trigger: CapsuleExpandTrigger::Hover,
+            auto_edge_snap: true,
+            launch_at_startup: false,
+            remember_compact_mode: true,
+            is_compact_mode: false,
+            smooth_collapse_animation: true,
+            hide_favorites_in_all: true,
+            theme_mode: ThemeMode::System,
+            dark_theme: ThemeId::ZedOneDark,
+            light_theme: ThemeId::MinimalLight,
+            custom_surface_hex: None,
+            custom_accent_hex: None,
+            ui_font_scale: UiFontScale::Compact,
+            ui_scale_percent: Self::UI_SCALE_DEFAULT,
+            window_vibrancy: false,
+            vault_unlock_policy: VaultUnlockPolicy::PromptWithTimeout,
+            vault_timeout_minutes: 10,
+            ignore_confidential_clipboard: true,
+            hide_from_screen_capture: false,
+            filter_sensitive_secrets: false,
+            ignore_private_browsing: true,
+            ignored_window_titles: Vec::new(),
+            ignore_regex_rules: Vec::new(),
+            restore_clipboard_after_autofill: true,
+            auto_expire_otp_seconds: 0,
+            mask_sensitive_preview: true,
+            app_blacklist: vec![
+                "1Password".to_owned(),
+                "Bitwarden".to_owned(),
+                "KeePassXC".to_owned(),
+                "KeePass".to_owned(),
+                "Enpass".to_owned(),
+                "Keychain Access".to_owned(),
+                "Passwords".to_owned(),
+                "LastPass".to_owned(),
+                "Proton Pass".to_owned(),
+                "Dashlane".to_owned(),
+                "NordPass".to_owned(),
+            ],
+            retention: RetentionPolicy::default(),
+            auto_ocr_native: true,
+            active_ocr_plugin: None,
+            background_auto_update: true,
+            update_channel: UpdateChannel::Stable,
+            ignored_update_version: None,
+        }
+    }
+
+    /// Returns the default configuration matching the detected [`PlatformCapabilities`].
+    pub fn default_for_capabilities(caps: &PlatformCapabilities) -> Self {
+        let mut cfg = Self::default_for_os(caps.os_kind());
+        if caps.primary_modifier_is_command {
+            cfg.toggle_hotkey = "Cmd+Shift+V".to_owned();
+        }
+        cfg
+    }
+
+    pub const fn normalized_ui_scale_percent(&self) -> u16 {
+        if self.ui_scale_percent < Self::UI_SCALE_MIN {
+            Self::UI_SCALE_MIN
+        } else if self.ui_scale_percent > Self::UI_SCALE_MAX {
+            Self::UI_SCALE_MAX
+        } else {
+            self.ui_scale_percent
+        }
+    }
+
+    pub fn ui_scale_factor(&self) -> f32 {
+        f32::from(self.normalized_ui_scale_percent()) / 100.0
+    }
+
+    pub fn scale_px(&self, base: f32) -> f32 {
+        ((base * self.ui_scale_factor()) * 2.0).round() / 2.0
+    }
+
+    pub fn scaled_dual_width(&self) -> f32 {
+        (LayoutSpec::WINDOW_DUAL_WIDTH * self.ui_scale_factor()).round()
+    }
+
+    pub fn scaled_slim_width(&self) -> f32 {
+        (LayoutSpec::WINDOW_SLIM_WIDTH * self.ui_scale_factor()).round()
+    }
+
+    pub fn scaled_window_height(&self) -> f32 {
+        (LayoutSpec::WINDOW_HEIGHT * self.ui_scale_factor()).round()
+    }
+
+    pub fn clamp_window_height(height: f32) -> f32 {
+        if height.is_finite() {
+            height
+                .round()
+                .clamp(Self::WINDOW_HEIGHT_MIN, Self::WINDOW_HEIGHT_MAX)
+        } else {
+            LayoutSpec::WINDOW_HEIGHT
+        }
+    }
+
+    pub fn clamp_hover_preview_height(height: f32) -> f32 {
+        if height.is_finite() {
+            height.round().clamp(
+                Self::HOVER_PREVIEW_HEIGHT_MIN,
+                Self::HOVER_PREVIEW_HEIGHT_MAX,
+            )
+        } else {
+            240.0
+        }
+    }
+
+    pub fn clamp_slim_width(width: f32) -> f32 {
+        if width.is_finite() {
+            width
+                .round()
+                .clamp(Self::SLIM_WIDTH_MIN, Self::SLIM_WIDTH_MAX)
+        } else {
+            LayoutSpec::WINDOW_SLIM_WIDTH
+        }
+    }
+
+    pub fn clamp_dual_width(width: f32) -> f32 {
+        if width.is_finite() {
+            width
+                .round()
+                .clamp(Self::DUAL_WIDTH_MIN, Self::DUAL_WIDTH_MAX)
+        } else {
+            LayoutSpec::WINDOW_DUAL_WIDTH
+        }
+    }
+
+    pub fn effective_slim_width(&self) -> f32 {
+        match self.remembered_slim_width {
+            Some(w) if w.is_finite() => Self::clamp_slim_width(w),
+            _ => self.scaled_slim_width(),
+        }
+    }
+
+    pub fn effective_dual_width(&self) -> f32 {
+        match self.remembered_dual_width {
+            Some(w) if w.is_finite() => Self::clamp_dual_width(w),
+            _ => self.scaled_dual_width(),
+        }
+    }
+
+    pub fn effective_window_height(&self) -> f32 {
+        match self.remembered_window_height {
+            Some(h) if h.is_finite() => Self::clamp_window_height(h),
+            _ => self.scaled_window_height(),
+        }
+    }
+
+    pub fn scaled_left_list_width(&self) -> f32 {
+        (LayoutSpec::LEFT_LIST_WIDTH * self.ui_scale_factor()).round()
+    }
+
+    pub fn scaled_settings_nav_width(&self) -> f32 {
+        (LayoutSpec::SETTINGS_NAV_WIDTH * self.ui_scale_factor()).round()
+    }
+
+    pub fn scaled_list_row_height(&self) -> f32 {
+        (LayoutSpec::LIST_ROW_HEIGHT * self.ui_scale_factor()).round()
+    }
+
+    pub fn scaled_list_row_stride(&self) -> f32 {
+        self.scaled_list_row_height() + (4.0 * self.ui_scale_factor()).round().max(3.0)
+    }
+
+    pub fn step_ui_scale(current: u16, delta: i16) -> u16 {
+        let next = i32::from(current) + i32::from(delta);
+        next.clamp(i32::from(Self::UI_SCALE_MIN), i32::from(Self::UI_SCALE_MAX)) as u16
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn default_config_is_valid_and_capability_aware() {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.toggle_hotkey, "Alt+V");
+        assert_eq!(
+            AppConfig::default_for_os(OsKind::MacOs).toggle_hotkey,
+            "Cmd+Shift+V"
+        );
+        assert_eq!(
+            AppConfig::default_for_capabilities(&PlatformCapabilities::macos_cocoa(true))
+                .toggle_hotkey,
+            "Cmd+Shift+V"
+        );
+        assert_eq!(cfg.retention.max_days, 30);
+        assert_eq!(cfg.retention.max_items, 2000);
+        assert!(cfg.ignore_confidential_clipboard);
+        assert!(!cfg.hide_from_screen_capture);
+        assert!(!cfg.filter_sensitive_secrets);
+        assert!(cfg.ignore_private_browsing);
+        assert!(cfg.ignored_window_titles.is_empty());
+        assert!(cfg.ignore_regex_rules.is_empty());
+        assert_eq!(cfg.app_blacklist.len(), 11);
+        assert_eq!(cfg.ui_scale_percent, 100);
+        assert_eq!(cfg.effective_window_height(), LayoutSpec::WINDOW_HEIGHT);
+    }
+
+    #[test]
+    fn effective_window_dimensions_honor_and_clamp_custom_bounds() {
+        let mut cfg = AppConfig {
+            remembered_window_height: Some(640.0),
+            ..Default::default()
+        };
+        assert_eq!(cfg.effective_window_height(), 640.0);
+        cfg.remembered_window_height = Some(180.0);
+        assert_eq!(cfg.effective_window_height(), AppConfig::WINDOW_HEIGHT_MIN);
+        cfg.remembered_window_height = Some(2600.0);
+        assert_eq!(cfg.effective_window_height(), AppConfig::WINDOW_HEIGHT_MAX);
+        cfg.remembered_window_height = Some(f32::NAN);
+        assert_eq!(cfg.effective_window_height(), cfg.scaled_window_height());
+
+        cfg.remembered_slim_width = Some(412.6);
+        assert_eq!(cfg.effective_slim_width(), 413.0);
+        cfg.remembered_dual_width = Some(820.2);
+        assert_eq!(cfg.effective_dual_width(), 820.0);
+    }
+
+    #[test]
+    fn ui_scale_clamps_and_scales_window_geometry_proportionally() {
+        let cfg = AppConfig {
+            ui_scale_percent: 125,
+            ..Default::default()
+        };
+        assert_eq!(cfg.scaled_dual_width(), 850.0);
+        assert_eq!(cfg.scaled_slim_width(), 410.0);
+        assert_eq!(cfg.scaled_window_height(), 525.0);
+        assert_eq!(cfg.scaled_list_row_height(), 50.0);
+        assert_eq!(AppConfig::step_ui_scale(100, 5), 105);
+        assert_eq!(AppConfig::step_ui_scale(150, 5), 150);
+        assert_eq!(AppConfig::step_ui_scale(90, -5), 90);
+    }
+}
