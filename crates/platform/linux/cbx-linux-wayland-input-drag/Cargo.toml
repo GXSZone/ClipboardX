@@ -12,3 +12,8 @@ workspace = true
 cbx-model.workspace = true
 cbx-plat-drag.workspace = true
 cbx-plat-input.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+crossbeam-channel.workspace = true
+tracing.workspace = true
+zbus.workspace = true

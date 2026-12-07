@@ -532,6 +532,19 @@ fn lean_dependencies_and_app_zero_rusqlite() {
         "ksni must disable default tokio feature and enable blocking + async-io"
     );
 
+    if let Some(zbus_line) = root_toml
+        .lines()
+        .map(strip_toml_comment)
+        .find(|line| line.trim_start().starts_with("zbus"))
+    {
+        assert!(
+            zbus_line.contains("default-features = false")
+                && zbus_line.contains("\"async-io\"")
+                && !zbus_line.contains("\"tokio\""),
+            "zbus must disable default tokio feature and use async-io"
+        );
+    }
+
     let lock = fs::read_to_string(root.join("Cargo.lock")).unwrap_or_default();
     for forbidden_pkg in [
         "enigo",
@@ -546,6 +559,20 @@ fn lean_dependencies_and_app_zero_rusqlite() {
             !lock.contains(&format!("name = \"{forbidden_pkg}\"")),
             "Cargo.lock must never resolve `{forbidden_pkg}`"
         );
+    }
+
+    for pkg_block in lock.split("[[package]]").skip(1) {
+        let pkg_name = pkg_block
+            .lines()
+            .find_map(|line| line.trim().strip_prefix("name = \"")?.strip_suffix('"'))
+            .unwrap_or("");
+        let is_guarded_pkg = pkg_name.starts_with("cbx-") || matches!(pkg_name, "ksni" | "zbus");
+        if is_guarded_pkg {
+            assert!(
+                !pkg_block.contains("\"tokio\"") && !pkg_block.contains("\"tokio "),
+                "Package `{pkg_name}` in Cargo.lock must never pull in `tokio`"
+            );
+        }
     }
 
     let app_manifest = parse_crate_manifest(&root.join("crates/cbx-app"));
@@ -810,6 +837,31 @@ fn cbx_app_enforces_single_focus_driver_single_storage_boundary_and_binary_name(
         app_cargo.contains("[[bin]]") && app_cargo.contains("name = \"clipboardx\""),
         "cbx-app/Cargo.toml must declare `[[bin]] name = \"clipboardx\"`"
     );
+
+    // Verify Settings UI consumes tri-state `CapabilityState` gates instead of assuming uniform capabilities.
+    let mut settings_files = Vec::new();
+    collect_rs_files(
+        &root.join("crates/cbx-app/src/settings"),
+        &mut settings_files,
+    );
+    let mut combined_settings = String::new();
+    for f in settings_files {
+        combined_settings.push_str(&fs::read_to_string(f).unwrap_or_default());
+        combined_settings.push('\n');
+    }
+    for required_gate in [
+        "global_hotkey_state()",
+        "auto_paste_state()",
+        "foreground_caret_state()",
+        "clipboard_watch_state()",
+        "capture_protection_state()",
+        "secret_store_state()",
+    ] {
+        assert!(
+            combined_settings.contains(required_gate),
+            "cbx-app settings UI must consume tri-state capability gate `{required_gate}`"
+        );
+    }
     for forbidden_dep in [
         "rust-i18n",
         "tracing-appender",

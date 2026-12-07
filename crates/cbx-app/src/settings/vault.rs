@@ -3,13 +3,12 @@
 
 use std::rc::Rc;
 
-use cbx_model::{AppConfig, VaultUnlockPolicy};
+use cbx_model::{AppConfig, CapabilityState, VaultUnlockPolicy};
 use cbx_ui_primitives::{ThemePalette, was_blind_drag_consumed};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, FontWeight, PathPromptOptions, SharedString, Window, div, px};
 
 use crate::focus_driver::focus_text_input;
-use crate::platform_bridge::{capture_protection_supported, supports_trusted_vault_keyring};
 use crate::runtime::UiEvent;
 
 use super::SettingsView;
@@ -62,7 +61,8 @@ impl SettingsView {
                 .change_vault_passphrase(old_pass.as_bytes(), new_pass.as_bytes())
         } else {
             let cfg = self.runtime.snapshot_config();
-            let cache_trusted = supports_trusted_vault_keyring()
+            let cache_trusted = self.cached_capabilities.secret_store_state()
+                == CapabilityState::Supported
                 && cfg.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt;
             if snap.vault_unlocked {
                 self.runtime
@@ -164,7 +164,7 @@ impl SettingsView {
         let rt_timeout = Rc::clone(&self.runtime);
         let rt_lock = Rc::clone(&self.runtime);
         let rt_otp = Rc::clone(&self.runtime);
-        let supports_trusted = supports_trusted_vault_keyring();
+        let supports_trusted = self.cached_capabilities.secret_store_state().is_supported();
         let snap = self.runtime.render_snapshot();
         let _ = snap.vault_exists;
         let has_envelope = snap.vault_has_passphrase;
@@ -385,7 +385,10 @@ impl SettingsView {
         let rt_private = Rc::clone(&self.runtime);
         let rt_rest = Rc::clone(&self.runtime);
         let rt_mask = Rc::clone(&self.runtime);
-        let supports_capture_protection = capture_protection_supported();
+        let supports_capture_protection = self
+            .cached_capabilities
+            .capture_protection_state()
+            .is_supported();
         let capture_sub = if supports_capture_protection {
             crate::t!("settings.vault_privacy.hide_screen_capture_sub")
         } else {

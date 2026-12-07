@@ -168,6 +168,7 @@ keyring = "4.2.0"
 global-hotkey = "0.10.0"
 tray-icon = { version = "0.26.1", default-features = false }
 ksni = { version = "0.3.8", default-features = false, features = ["blocking", "async-io"] }
+zbus = { version = "5.19.0", default-features = false, features = ["blocking-api", "async-io"] }
 auto-launch = "0.6.0"
 windows = { version = "0.62.2", features = [
     "Foundation",

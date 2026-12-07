@@ -103,14 +103,47 @@ pub fn parse_secret_collection_unlocked_reply(exit_ok: bool, stdout: &str) -> bo
         .any(|pair| pair == ["boolean", "false"])
 }
 
+/// Parses a `dbus-send` `Properties.Get("org.freedesktop.portal.GlobalShortcuts", "version")` reply,
+/// returning `true` exclusively when the portal interface exists and reports `uint32 >= 1`.
+pub fn parse_portal_global_shortcuts_version_reply(exit_ok: bool, stdout: &str) -> bool {
+    if !exit_ok {
+        return false;
+    }
+    stdout
+        .split_whitespace()
+        .collect::<Vec<_>>()
+        .windows(2)
+        .any(|pair| pair[0] == "uint32" && pair[1].parse::<u32>().is_ok_and(|ver| ver >= 1))
+}
+
 /// Pure capability classifier distinguishing native X11, Wayland+XWayland, and pure Wayland
-/// sessions while applying fail-closed Secret Service policy and XTest paste availability.
+/// sessions while applying fail-closed Secret Service policy, Portal GlobalShortcuts availability,
+/// and XTest paste availability.
 pub const fn classify_linux_capabilities(
     is_wayland: bool,
     has_wayland_display: bool,
     has_x11_bridge: bool,
     has_xtest: bool,
     secret_service_unlocked: bool,
+) -> PlatformCapabilities {
+    classify_linux_capabilities_with_portal(
+        is_wayland,
+        has_wayland_display,
+        has_x11_bridge,
+        has_xtest,
+        secret_service_unlocked,
+        false,
+    )
+}
+
+/// Extended Linux capability classifier incorporating XDG Desktop Portal `GlobalShortcuts` state.
+pub const fn classify_linux_capabilities_with_portal(
+    is_wayland: bool,
+    has_wayland_display: bool,
+    has_x11_bridge: bool,
+    has_xtest: bool,
+    secret_service_unlocked: bool,
+    portal_global_shortcuts: bool,
 ) -> PlatformCapabilities {
     let secret_policy = linux_secret_store_policy(secret_service_unlocked);
     if is_wayland {
@@ -121,6 +154,7 @@ pub const fn classify_linux_capabilities(
         };
         PlatformCapabilities::linux_wayland(has_x11_bridge, watch_mode)
             .with_secret_store_policy(secret_policy)
+            .with_portal_global_shortcuts(portal_global_shortcuts)
     } else {
         let mut caps = PlatformCapabilities::linux_x11().with_secret_store_policy(secret_policy);
         caps.auto_paste = has_x11_bridge && has_xtest;
@@ -171,7 +205,8 @@ mod linux_imp {
     use cbx_model::PlatformError;
 
     use super::{
-        encode_dbus_file_uri, has_dbus_session_bus_with, parse_secret_collection_unlocked_reply,
+        encode_dbus_file_uri, has_dbus_session_bus_with,
+        parse_portal_global_shortcuts_version_reply, parse_secret_collection_unlocked_reply,
     };
 
     pub(super) fn probe_secret_service_unlocked() -> bool {
@@ -203,6 +238,41 @@ mod linux_imp {
                 Ok(out) => {
                     let stdout = String::from_utf8_lossy(&out.stdout);
                     parse_secret_collection_unlocked_reply(out.status.success(), &stdout)
+                }
+                Err(_) => false,
+            }
+        })
+    }
+
+    pub(super) fn probe_portal_global_shortcuts() -> bool {
+        static PORTAL_READY: OnceLock<bool> = OnceLock::new();
+        *PORTAL_READY.get_or_init(|| {
+            let dbus_addr = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
+            let xdg_runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok();
+            if !has_dbus_session_bus_with(
+                dbus_addr.as_deref(),
+                xdg_runtime_dir.as_deref(),
+                |path| path.exists(),
+            ) {
+                return false;
+            }
+
+            let output = Command::new("dbus-send")
+                .args([
+                    "--session",
+                    "--print-reply",
+                    "--reply-timeout=150",
+                    "--dest=org.freedesktop.portal.Desktop",
+                    "/org/freedesktop/portal/desktop",
+                    "org.freedesktop.DBus.Properties.Get",
+                    "string:org.freedesktop.portal.GlobalShortcuts",
+                    "string:version",
+                ])
+                .output();
+            match output {
+                Ok(out) => {
+                    let stdout = String::from_utf8_lossy(&out.stdout);
+                    parse_portal_global_shortcuts_version_reply(out.status.success(), &stdout)
                 }
                 Err(_) => false,
             }
@@ -324,24 +394,31 @@ impl SystemBackend for LinuxSystemBackend {
         let is_wayland = is_linux_wayland_env(has_wayland_display, xdg_session_type.as_deref());
 
         #[cfg(target_os = "linux")]
-        let (has_x11_bridge, has_xtest, secret_ready) = {
+        let (has_x11_bridge, has_xtest, secret_ready, portal_shortcuts) = {
             let (has_bridge, xtest) = crate::x11_ffi::probe_x11_and_xtest(!is_wayland);
             let secret = linux_imp::probe_secret_service_unlocked();
-            (has_bridge, xtest, secret)
+            let portal = if is_wayland {
+                linux_imp::probe_portal_global_shortcuts()
+            } else {
+                false
+            };
+            (has_bridge, xtest, secret, portal)
         };
         #[cfg(not(target_os = "linux"))]
-        let (has_x11_bridge, has_xtest, secret_ready) = (
+        let (has_x11_bridge, has_xtest, secret_ready, portal_shortcuts) = (
             std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()),
+            false,
             false,
             false,
         );
 
-        classify_linux_capabilities(
+        classify_linux_capabilities_with_portal(
             is_wayland,
             has_wayland_display,
             has_x11_bridge,
             has_xtest,
             secret_ready,
+            portal_shortcuts,
         )
     }
 
@@ -438,7 +515,7 @@ impl SystemBackend for LinuxSystemBackend {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::DisplaySession;
+    use cbx_model::{CapabilityState, DisplaySession};
 
     use super::*;
 
@@ -476,6 +553,20 @@ mod tests {
             pure_wayland.secret_store_policy,
             SecretStorePolicy::LocalProtectedFileWithKeyringMigration
         );
+        assert_eq!(
+            pure_wayland.global_hotkey_state(),
+            CapabilityState::Unsupported
+        );
+        assert!(pure_wayland.requires_wayland_toggle_binding());
+
+        let wayland_with_portal =
+            classify_linux_capabilities_with_portal(true, true, false, false, true, true);
+        assert!(wayland_with_portal.portal_global_shortcuts);
+        assert_eq!(
+            wayland_with_portal.global_hotkey_state(),
+            CapabilityState::Degraded
+        );
+        assert!(!wayland_with_portal.requires_wayland_toggle_binding());
     }
 
     #[test]
@@ -516,6 +607,18 @@ mod tests {
             "   variant       boolean false\n"
         ));
         assert!(!parse_secret_collection_unlocked_reply(true, ""));
+        assert!(parse_portal_global_shortcuts_version_reply(
+            true,
+            "   variant       uint32 1\n"
+        ));
+        assert!(!parse_portal_global_shortcuts_version_reply(
+            true,
+            "   variant       uint32 0\n"
+        ));
+        assert!(!parse_portal_global_shortcuts_version_reply(
+            false,
+            "   variant       uint32 2\n"
+        ));
     }
 
     #[test]

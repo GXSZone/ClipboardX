@@ -4,7 +4,7 @@
 use std::rc::Rc;
 use std::sync::Arc;
 
-use cbx_model::{AppConfig, UpdateChannel, UpdateReleaseInfo};
+use cbx_model::{AppConfig, CapabilityState, UpdateChannel, UpdateReleaseInfo};
 use cbx_platform_bundle::SystemBackend;
 use cbx_ui_primitives::{
     AppIcon, ThemePalette, app_icon, brand_app_icon, mono_font_family, was_blind_drag_consumed,
@@ -40,9 +40,11 @@ impl SettingsView {
         let update_state = self.runtime.update_status();
         let update_strategy = self.cached_update_strategy;
 
-        let env_warning = if caps.is_restricted_wayland() {
+        let env_warning = if caps.clipboard_watch_state() == CapabilityState::Unsupported {
+            Some(crate::t!("settings.about.clipboard_watch_restricted_hint").into_owned())
+        } else if caps.auto_paste_state() == CapabilityState::Unsupported {
             Some(crate::t!("settings.about.wayland_hint").into_owned())
-        } else if caps.requires_accessibility_permission() {
+        } else if caps.auto_paste_state() == CapabilityState::Degraded {
             Some(crate::t!("settings.about.macos_ax_warn").into_owned())
         } else if !update_strategy.supports_in_app_update() {
             Some(crate::t!("settings.about.readonly_install_hint").into_owned())

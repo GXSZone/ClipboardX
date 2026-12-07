@@ -213,6 +213,7 @@ pub struct PlatformCapabilities {
     pub foreground_window_capture: bool,
     pub confidential_marker_probe: bool,
     pub global_hotkey_supported: bool,
+    pub portal_global_shortcuts: bool,
     pub global_hotkey_capture_hook: bool,
     pub native_drag_out: bool,
     pub absolute_screen_coords: bool,
@@ -241,6 +242,7 @@ impl PlatformCapabilities {
             foreground_window_capture: true,
             confidential_marker_probe: true,
             global_hotkey_supported: true,
+            portal_global_shortcuts: false,
             global_hotkey_capture_hook: true,
             native_drag_out: true,
             absolute_screen_coords: true,
@@ -269,6 +271,7 @@ impl PlatformCapabilities {
             foreground_window_capture: true,
             confidential_marker_probe: true,
             global_hotkey_supported: true,
+            portal_global_shortcuts: false,
             global_hotkey_capture_hook: false,
             native_drag_out: true,
             absolute_screen_coords: true,
@@ -297,6 +300,7 @@ impl PlatformCapabilities {
             foreground_window_capture: true,
             confidential_marker_probe: true,
             global_hotkey_supported: true,
+            portal_global_shortcuts: false,
             global_hotkey_capture_hook: false,
             native_drag_out: true,
             absolute_screen_coords: true,
@@ -332,6 +336,7 @@ impl PlatformCapabilities {
             foreground_window_capture: false,
             confidential_marker_probe: has_xwayland,
             global_hotkey_supported: false,
+            portal_global_shortcuts: false,
             global_hotkey_capture_hook: false,
             native_drag_out: has_xwayland,
             absolute_screen_coords: has_xwayland,
@@ -356,6 +361,11 @@ impl PlatformCapabilities {
         self
     }
 
+    pub const fn with_portal_global_shortcuts(mut self, supported: bool) -> Self {
+        self.portal_global_shortcuts = supported;
+        self
+    }
+
     pub const fn supports_trusted_vault_keyring(&self) -> bool {
         self.secret_store_policy.supports_trusted_vault_keyring()
     }
@@ -377,7 +387,7 @@ impl PlatformCapabilities {
     }
 
     pub const fn requires_wayland_toggle_binding(&self) -> bool {
-        self.session.is_wayland() && !self.global_hotkey_supported
+        self.session.is_wayland() && !self.global_hotkey_supported && !self.portal_global_shortcuts
     }
 
     pub const fn has_custom_shadow_margin(&self) -> bool {
@@ -426,6 +436,18 @@ impl PlatformCapabilities {
     pub const fn global_hotkey_state(&self) -> CapabilityState {
         if self.global_hotkey_supported {
             CapabilityState::Supported
+        } else if self.portal_global_shortcuts {
+            CapabilityState::Degraded
+        } else {
+            CapabilityState::Unsupported
+        }
+    }
+
+    pub const fn foreground_caret_state(&self) -> CapabilityState {
+        if self.foreground_caret_tracking {
+            CapabilityState::Supported
+        } else if self.requires_accessibility_permission() {
+            CapabilityState::Degraded
         } else {
             CapabilityState::Unsupported
         }
@@ -554,6 +576,14 @@ mod tests {
         assert_eq!(xwayland.native_drag_state(), CapabilityState::Degraded);
         assert_eq!(xwayland.clipboard_watch_state(), CapabilityState::Degraded);
         assert_eq!(xwayland.global_hotkey_state(), CapabilityState::Unsupported);
+        assert!(xwayland.requires_wayland_toggle_binding());
+
+        let wayland_portal = xwayland.clone().with_portal_global_shortcuts(true);
+        assert_eq!(
+            wayland_portal.global_hotkey_state(),
+            CapabilityState::Degraded
+        );
+        assert!(!wayland_portal.requires_wayland_toggle_binding());
 
         let pure_wayland =
             PlatformCapabilities::linux_wayland(false, ClipboardWatchMode::Unavailable);

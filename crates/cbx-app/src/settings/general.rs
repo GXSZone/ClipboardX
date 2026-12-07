@@ -4,8 +4,8 @@
 use std::rc::Rc;
 
 use cbx_model::{
-    AppConfig, CapsuleExpandTrigger, HotkeyTriggerMode, PasteActionMode, WindowBlurBehavior,
-    WindowPopupPosition,
+    AppConfig, CapabilityState, CapsuleExpandTrigger, HotkeyTriggerMode, PasteActionMode,
+    WindowBlurBehavior, WindowPopupPosition,
 };
 use cbx_ui_primitives::{ThemePalette, mono_font_family, was_blind_drag_consumed};
 use gpui_kit::prelude::*;
@@ -15,7 +15,9 @@ use crate::platform_bridge::primary_shortcut_modifier_label;
 use crate::runtime::HotkeySlot;
 
 use super::SettingsView;
-use super::shared::{clean_segment_bar, clean_toggle_row, section_header, soft_group};
+use super::shared::{
+    clean_segment_bar, clean_toggle_row, clean_toggle_row_stateful, section_header, soft_group,
+};
 
 const PIN_OPACITY_PRESETS: &[u8] = &[100, 90, 80];
 
@@ -198,9 +200,10 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let rt_reset_hk = Rc::clone(&self.runtime);
+        let hotkey_usable = self.cached_capabilities.global_hotkey_state().is_usable();
         section_header(
-            "全局快捷键",
-            Some(
+            &crate::t!("settings.general.title"),
+            hotkey_usable.then(|| {
                 div()
                     .id("settings-reset-hotkeys")
                     .cursor_pointer()
@@ -217,8 +220,8 @@ impl SettingsView {
                         }
                     }))
                     .child(crate::t!("settings.general.reset_hotkeys").into_owned())
-                    .into_any_element(),
-            ),
+                    .into_any_element()
+            }),
             palette,
         )
     }
@@ -229,15 +232,22 @@ impl SettingsView {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
+        let hotkey_state = self.cached_capabilities.global_hotkey_state();
+        let disabled = !hotkey_state.is_usable();
+        let runtime_issue = self.runtime.last_hotkey_issue();
+
         soft_group(10.0, 14.0, 8.0, palette)
             .child(interactive_hotkey_row(
                 "hotkey-row-toggle",
                 &crate::t!("settings.general.hotkeys_toggle"),
                 &cfg.toggle_hotkey,
                 self.recording_hotkey == Some(HotkeySlot::Toggle),
+                disabled,
                 palette,
-                cx.listener(|this, _, window, cx| {
-                    this.begin_hotkey_recording(HotkeySlot::Toggle, window, cx);
+                cx.listener(move |this, _, window, cx| {
+                    if !disabled {
+                        this.begin_hotkey_recording(HotkeySlot::Toggle, window, cx);
+                    }
                 }),
             ))
             .child(interactive_hotkey_row(
@@ -245,9 +255,12 @@ impl SettingsView {
                 &crate::t!("settings.general.hotkeys_compact"),
                 &cfg.compact_hotkey,
                 self.recording_hotkey == Some(HotkeySlot::Compact),
+                disabled,
                 palette,
-                cx.listener(|this, _, window, cx| {
-                    this.begin_hotkey_recording(HotkeySlot::Compact, window, cx);
+                cx.listener(move |this, _, window, cx| {
+                    if !disabled {
+                        this.begin_hotkey_recording(HotkeySlot::Compact, window, cx);
+                    }
                 }),
             ))
             .child(interactive_hotkey_row(
@@ -255,9 +268,12 @@ impl SettingsView {
                 &crate::t!("settings.general.hotkeys_pause"),
                 &cfg.pause_hotkey,
                 self.recording_hotkey == Some(HotkeySlot::Pause),
+                disabled,
                 palette,
-                cx.listener(|this, _, window, cx| {
-                    this.begin_hotkey_recording(HotkeySlot::Pause, window, cx);
+                cx.listener(move |this, _, window, cx| {
+                    if !disabled {
+                        this.begin_hotkey_recording(HotkeySlot::Pause, window, cx);
+                    }
                 }),
             ))
             .when_some(self.hotkey_error.clone(), |el, err| {
@@ -269,6 +285,18 @@ impl SettingsView {
                         .child(err),
                 )
             })
+            .when_some(
+                runtime_issue.filter(|_| self.hotkey_error.is_none() && !disabled),
+                |el, issue| {
+                    el.child(
+                        div()
+                            .text_size(px(10.0))
+                            .line_height(px(13.5))
+                            .text_color(palette.accent_amber)
+                            .child(issue),
+                    )
+                },
+            )
             .when(self.runtime.is_hotkey_hook_active(), |el| {
                 el.child(
                     div()
@@ -280,18 +308,24 @@ impl SettingsView {
                         ),
                 )
             })
-            .when(
-                self.cached_capabilities.requires_wayland_toggle_binding(),
-                |el| {
-                    el.child(
-                        div()
-                            .text_size(px(10.0))
-                            .line_height(px(13.5))
-                            .text_color(palette.accent_amber)
-                            .child(crate::t!("settings.general.wayland_toggle_hint").into_owned()),
-                    )
-                },
-            )
+            .when(hotkey_state == CapabilityState::Degraded, |el| {
+                el.child(
+                    div()
+                        .text_size(px(10.0))
+                        .line_height(px(13.5))
+                        .text_color(palette.accent_amber)
+                        .child(crate::t!("settings.general.wayland_portal_hint").into_owned()),
+                )
+            })
+            .when(hotkey_state == CapabilityState::Unsupported, |el| {
+                el.child(
+                    div()
+                        .text_size(px(10.0))
+                        .line_height(px(13.5))
+                        .text_color(palette.accent_amber)
+                        .child(crate::t!("settings.general.wayland_toggle_hint").into_owned()),
+                )
+            })
             .into_any_element()
     }
 
@@ -372,7 +406,21 @@ impl SettingsView {
                                     } else {
                                         palette.text_muted
                                     })
-                                    .child(crate::t!(pos.desc_i18n_key()).into_owned()),
+                                    .child(
+                                        if pos == WindowPopupPosition::FollowCaret
+                                            && !self
+                                                .cached_capabilities
+                                                .foreground_caret_state()
+                                                .is_supported()
+                                        {
+                                            crate::t!(
+                                                "settings.general.popup_pos_caret_fallback_sub"
+                                            )
+                                            .into_owned()
+                                        } else {
+                                            crate::t!(pos.desc_i18n_key()).into_owned()
+                                        },
+                                    ),
                             )
                     }),
                 )
@@ -521,6 +569,16 @@ impl SettingsView {
         let rt_smooth = Rc::clone(&self.runtime);
         let rt_hide_fav = Rc::clone(&self.runtime);
 
+        let auto_paste_state = self.cached_capabilities.auto_paste_state();
+        let auto_paste_supported = auto_paste_state.is_supported();
+        let auto_paste_sub = match auto_paste_state {
+            CapabilityState::Supported => crate::t!("settings.general.paste_auto_sub"),
+            CapabilityState::Degraded => crate::t!("settings.general.paste_auto_degraded_sub"),
+            CapabilityState::Unsupported => {
+                crate::t!("settings.general.paste_auto_unsupported_sub")
+            }
+        };
+
         soft_group(10.0, 14.0, 10.0, palette)
             .child(clean_toggle_row(
                 "toggle-edge-snap",
@@ -533,13 +591,17 @@ impl SettingsView {
                     cx.notify();
                 }),
             ))
-            .child(clean_toggle_row(
+            .child(clean_toggle_row_stateful(
                 "toggle-paste-auto",
-                "单击条目直接粘贴",
-                "左键单击立即粘贴至原焦点窗口，关闭后仅写入剪贴板",
-                cfg.paste_mode == PasteActionMode::AutoPaste,
+                &crate::t!("settings.general.paste_auto"),
+                &auto_paste_sub,
+                auto_paste_supported && cfg.paste_mode == PasteActionMode::AutoPaste,
+                !auto_paste_supported,
                 palette,
                 cx.listener(move |_, _, _, cx| {
+                    if !auto_paste_supported {
+                        return;
+                    }
                     rt_paste.update_config(|c| {
                         c.paste_mode = if c.paste_mode == PasteActionMode::AutoPaste {
                             PasteActionMode::CopyOnly
@@ -674,6 +736,7 @@ fn interactive_hotkey_row(
     label: &str,
     combo: &str,
     recording: bool,
+    disabled: bool,
     palette: &ThemePalette,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
@@ -684,14 +747,15 @@ fn interactive_hotkey_row(
     };
     div()
         .id(id)
-        .cursor_pointer()
+        .when(!disabled, |el| el.cursor_pointer())
+        .when(disabled, |el| el.opacity(0.55))
         .w_full()
         .flex()
         .items_center()
         .justify_between()
         .gap(px(8.0))
         .on_click(move |ev, win, cx| {
-            if !was_blind_drag_consumed() {
+            if !disabled && !was_blind_drag_consumed() {
                 on_click(ev, win, cx);
             }
         })
@@ -699,7 +763,11 @@ fn interactive_hotkey_row(
             div()
                 .text_size(px(12.0))
                 .line_height(px(16.0))
-                .text_color(palette.text_primary)
+                .text_color(if disabled {
+                    palette.text_muted
+                } else {
+                    palette.text_primary
+                })
                 .child(label.to_owned()),
         )
         .child(
@@ -712,13 +780,21 @@ fn interactive_hotkey_row(
                 } else {
                     palette.bg_elevated
                 })
-                .hover(|s| if recording { s } else { s.bg(palette.bg_hover) })
+                .hover(|s| {
+                    if recording || disabled {
+                        s
+                    } else {
+                        s.bg(palette.bg_hover)
+                    }
+                })
                 .font_family(mono_font_family())
                 .text_size(px(10.0))
                 .line_height(px(13.0))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(if recording {
                     palette.accent_blue
+                } else if disabled {
+                    palette.text_muted
                 } else {
                     palette.text_primary
                 })

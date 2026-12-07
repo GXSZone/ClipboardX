@@ -198,6 +198,7 @@ pub struct AppRuntime {
     pub suppressor: SelfWriteSuppressor,
     pub paused: Arc<AtomicBool>,
     hotkey_sub: Mutex<Option<Box<dyn HotkeySubscription>>>,
+    last_hotkey_issue: Arc<Mutex<Option<String>>>,
     pub trigger_sm: Mutex<HotkeyTriggerStateMachine>,
     tray: Mutex<Option<Box<dyn TrayController>>>,
     pub last_foreground: Mutex<Option<ForegroundWindowToken>>,
@@ -447,6 +448,7 @@ impl AppRuntime {
             ui_wakeup,
             pending_toast: Arc::new(Mutex::new(None)),
             pending_auto_paste: Mutex::new(None),
+            last_hotkey_issue: Arc::new(Mutex::new(None)),
         }))
     }
 
@@ -462,14 +464,35 @@ impl AppRuntime {
     }
 
     fn build_hotkey_issue_callback(&self) -> HotkeyRegistrationIssueCallback {
-        Arc::new(|issue| {
+        let sink = Arc::clone(&self.last_hotkey_issue);
+        let ui_tx = self.ui_tx.clone();
+        let wakeup = Arc::clone(&self.ui_wakeup);
+        Arc::new(move |issue| {
             tracing::warn!(
                 slot = ?issue.slot,
                 shortcut = %issue.shortcut,
                 reason = %issue.reason,
                 "global hotkey registration reported issue"
             );
+            if let Ok(mut guard) = sink.lock() {
+                *guard = Some(format!("{}: {}", issue.shortcut, issue.reason));
+            }
+            let _ = ui_tx.send(UiEvent::ConfigUpdated);
+            if let Ok(guard) = wakeup.lock()
+                && let Some(cb) = guard.as_ref()
+            {
+                cb();
+            }
         })
+    }
+
+    /// Returns the most recent asynchronous global hotkey registration diagnostic (e.g. Wayland
+    /// Portal cancellation or secondary shortcut conflict), if any.
+    pub fn last_hotkey_issue(&self) -> Option<String> {
+        self.last_hotkey_issue
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
     }
 
     fn register_hotkeys_with_slot(
@@ -479,6 +502,9 @@ impl AppRuntime {
         pause: &str,
         required_slot: Option<HotkeyEventKind>,
     ) -> Result<Box<dyn HotkeySubscription>, cbx_model::PlatformError> {
+        if let Ok(mut guard) = self.last_hotkey_issue.lock() {
+            *guard = None;
+        }
         self.platform.input.register_hotkeys(
             toggle,
             compact,
@@ -990,7 +1016,7 @@ impl AppRuntime {
 
     /// Resets all three global hotkeys back to platform defaults and re-registers them.
     pub fn reset_default_hotkeys(&self) -> Result<(), String> {
-        let defaults = AppConfig::default();
+        let defaults = AppConfig::default_for_capabilities(&self.capabilities());
         let prev = self.snapshot_config();
         {
             let mut guard = self
