@@ -4,6 +4,30 @@
 
 发版时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会优先提取本文件中对应版本标签（如 `## [v0.3.2]`）下的内容作为 GitHub Release 正文与应用内更新说明；若未手动编写，则自动基于两次标签之间的提交历史按类别生成变更列表。
 
+## [v0.7.4] - 2026-12-07
+
+### 🐛 问题修复
+- **Linux Wayland 主面板设置稳定 `app_id`（#17 / PR #18）**：在 Wayland 会话中为主悬浮面板显式上报 `app_id = "clipboardx"`，并在 Niri / Hyprland / Sway 等 Wayland 合成器下支持按 `app_id` 配置浮动、位置与透明度等窗口规则；非 Wayland 桌面保持默认行为不变（感谢 `@DabengBa` 反馈与 PR #18 贡献）。
+- **Windows 11 窗口句柄泄漏、日志泛洪与 `0xC0000409` 崩溃根治**：
+  - 将 `clipboardx-platform-win` 中的单槽 `GWLP_WNDPROC` 静态变量重构为按 HWND 独立索引的子类化转发表，并在 `window.remove_window()` 异步销毁期间完整保留原 GPUI `WNDPROC` 直至 `WM_NCDESTROY` 转发完成才自动清理，彻底消除死句柄滞留 VSync 重绘列表引发的每日数百万行 `ERROR : 无效的窗口句柄。 (0x80070578)` 刷屏与后续闪退；
+  - 将主面板、胶囊拖动、动画滑行与悬浮预览中所有触发同步 `WndProc` 的 Win32 定位/激活调用全部移出 GPUI `&mut App` / `&mut Context` 借用区间（通过 `cx.spawn` 配合单调代号异步执行），彻底根治启动期 `RefCell already borrowed` 刷屏及跨屏/重入触发的 `0xC0000409 / FAST_FAIL_FATAL_APP_EXIT` 崩溃；
+  - 新增单会话 `16 MiB` 日志体积硬上限防盘满，注册脱敏 Panic Hook（仅落盘线程与源码 `file:line:column`，零剪贴板/密码泄漏），并将 `--smoke-test` 扩展至覆盖「开窗 → 子类化 → 异步销毁 → 二次开窗」完整生命周期。
+- **Windows 剪贴板跨格式串台乱码根治（#19）**：
+  - 新增 Windows 原生单锁原子剪贴板快照（单次 `OpenClipboard` 内连读 `CF_UNICODETEXT`、`HTML Format`、`Rich Text Format` 与 `CF_LOCALE`，并在锁内复核前后 `GetClipboardSequenceNumber()` 一致性与大小上限，抢锁失败或序列号漂移时触发退避重试而绝不降级回无锁读取）；
+  - 实现确定性跨格式污染检测与三层自愈：精准识别 `CF_LOCALE`（如 `0x0804` → `ࠄ`）与 UTF-8 `CF_HTML` 头部（如 `Version:0.9...` → `敖獲潩...`）误按 UTF-16LE 解码的串台，先执行 `35ms / 60ms` 短退避重读，仍污染则从同快照 `CF_HTML` 无损提取真实可读纯文本，无可用回退时宁可跳过也绝不将乱码写入历史库，且对所有正常中英文单字保持零误杀（感谢 `@Sun1827` 详尽复现反馈）。
+
+---
+
+### 🐛 Bug Fixes (English)
+- **Stable Wayland `app_id` for Main Panel (#17 / PR #18)**: Set `app_id = "clipboardx"` for the main floating panel on Wayland sessions so compositors such as Niri, Hyprland, and Sway can reliably match window rules, while leaving non-Wayland sessions unchanged (thanks to `@DabengBa` for reporting and contributing PR #18).
+- **Windows 11 HWND Leak, Log Flood & `0xC0000409` Crash Fix**:
+  - Replaced single-slot `GWLP_WNDPROC` statics in `clipboardx-platform-win` with a per-HWND subclass forwarding table that keeps each window's original GPUI `WNDPROC` intact through asynchronous `DestroyWindow` until `WM_NCDESTROY` finishes propagating, eliminating dead-HWND leaks in GPUI's VSync redraw list (`0x80070578` log floods) and subsequent crashes.
+  - Deferred all Win32 `SetWindowPos` / `ShowWindow` / `SetForegroundWindow` calls across the main panel, blind drag, glide animations, and hover preview outside active GPUI `App` / `Context` borrows via generation-guarded `cx.spawn` tasks, eliminating `RefCell already borrowed` storms and `0xC0000409 / FAST_FAIL_FATAL_APP_EXIT` aborts.
+  - Added a `16 MiB` per-session rolling log cap, installed a privacy-sanitized panic hook recording only thread and `file:line:column` without user data, and extended `--smoke-test` to verify the open -> async destroy -> reopen window lifecycle.
+- **Windows Clipboard Cross-Format Mojibake Fix (`ࠄ` / `敖獲潩...`) (#19)**:
+  - Added a Windows native single-lock atomic text snapshot (`OpenClipboard` transaction reading `CF_UNICODETEXT` with strict NUL-bounded UTF-16LE decoding, `HTML Format`, `Rich Text Format`, and `CF_LOCALE` together while verifying `GetClipboardSequenceNumber()` consistency and size caps, retrying cleanly on lock contention or sequence drift instead of falling back to multi-lock reads).
+  - Implemented deterministic detection and 3-tier recovery for `CF_LOCALE` (`0x0804` -> `ࠄ`) and UTF-8 `CF_HTML` header (`Version:0.9...` -> `敖獲潩...`) UTF-16LE misreads: short `35ms / 60ms` backoff retries, lossless plain-text extraction from the accompanying `CF_HTML` fragment, and safe skipping of unrecoverable corrupted snapshots—with zero false positives on ordinary Chinese/English single characters (thanks to `@Sun1827`).
+
 ## [v0.7.3] - 2026-12-07
 
 ### 🐛 问题修复
