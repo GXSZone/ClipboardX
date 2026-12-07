@@ -11,8 +11,8 @@ use clipboardx_model::{ForegroundWindowToken, PlatformCapabilities, PlatformErro
 
 use crate::keymap::PasteShortcut;
 use crate::types::{
-    ActiveWindowInfo, HoverPopupPlacement, NativeDragData, NativeDragOutcome, ScreenPoint,
-    ScreenRect, WindowResizeEdge,
+    ActiveWindowInfo, AtomicTextSnapshotResult, HoverPopupPlacement, NativeDragData,
+    NativeDragOutcome, ScreenPoint, ScreenRect, WindowResizeEdge,
 };
 
 /// System-level capabilities, single-instance locking, clipboard privacy/sequence probes,
@@ -42,6 +42,13 @@ pub trait SystemBackend {
     /// Returns the monotonic OS clipboard change sequence counter when supported
     /// (Win32 `GetClipboardSequenceNumber` / macOS `NSPasteboard.changeCount`).
     fn clipboard_sequence_number() -> Option<u64>;
+
+    /// Atomically captures plain text, HTML, RTF, and locale metadata within a single OS
+    /// clipboard lock when supported by the platform backend.
+    fn read_atomic_text_snapshot(max_bytes: usize) -> AtomicTextSnapshotResult {
+        let _ = max_bytes;
+        AtomicTextSnapshotResult::Unsupported
+    }
 
     /// Returns the local timezone offset relative to UTC in seconds (e.g. `+28800` for `UTC+08:00`).
     fn local_utc_offset_seconds() -> i32;
@@ -320,6 +327,7 @@ pub fn assert_platform_backend_contract<T: PlatformBackend>() {
     let _: fn() -> bool = T::has_deferred_word_link_object;
     let _: fn() -> bool = T::is_secure_event_input_enabled;
     let _: fn() -> Option<u64> = T::clipboard_sequence_number;
+    let _: fn(usize) -> AtomicTextSnapshotResult = T::read_atomic_text_snapshot;
     let _: fn() -> i32 = T::local_utc_offset_seconds;
     let _: fn() = T::trim_process_working_set;
     let _: fn() -> Option<T::SingleInstanceHandle> = T::try_acquire_single_instance;

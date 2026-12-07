@@ -1,6 +1,7 @@
 #![forbid(unsafe_code)]
 
 use clipboardx_model::ClipboardPayload;
+use clipboardx_platform_shared::AtomicClipboardTextSnapshot;
 use sha2::{Digest, Sha256};
 
 /// Hard byte ceiling (`16 MiB`) for text, HTML, and RTF clipboard payloads so huge Office /
@@ -102,6 +103,29 @@ struct SingleImageHtmlShell {
     title: Option<String>,
 }
 
+fn decode_html_entity(entity: &str) -> Option<char> {
+    if let Some(hex) = entity
+        .strip_prefix("#x")
+        .or_else(|| entity.strip_prefix("#X"))
+    {
+        let code = u32::from_str_radix(hex, 16).ok()?;
+        return char::from_u32(code);
+    }
+    if let Some(dec) = entity.strip_prefix('#') {
+        let code = dec.parse::<u32>().ok()?;
+        return char::from_u32(code);
+    }
+    match entity {
+        "amp" | "AMP" => Some('&'),
+        "quot" | "QUOT" => Some('"'),
+        "apos" | "APOS" => Some('\''),
+        "lt" | "LT" => Some('<'),
+        "gt" | "GT" => Some('>'),
+        "nbsp" | "NBSP" => Some(' '),
+        _ => None,
+    }
+}
+
 fn decode_basic_html_entities(input: &str) -> String {
     if !input.contains('&') {
         return input.to_owned();
@@ -113,16 +137,7 @@ fn decode_basic_html_entities(input: &str) -> String {
             && let Some(rel_semi) = input[i..].find(';')
         {
             let entity = &input[i + 1..i + rel_semi];
-            let decoded = match entity {
-                "amp" | "AMP" => Some('&'),
-                "quot" | "QUOT" => Some('"'),
-                "apos" | "APOS" | "#39" | "#x27" | "#X27" => Some('\''),
-                "lt" | "LT" => Some('<'),
-                "gt" | "GT" => Some('>'),
-                "nbsp" | "NBSP" | "#160" | "#xa0" | "#xA0" | "#XA0" => Some(' '),
-                _ => None,
-            };
-            if let Some(ch) = decoded {
+            if let Some(ch) = decode_html_entity(entity) {
                 out.push(ch);
                 i += rel_semi + 1;
                 continue;
@@ -856,11 +871,369 @@ fn has_substantive_rtf(rtf: &str) -> bool {
     false
 }
 
+/// Extracts readable plain text from an HTML snippet or Windows `CF_HTML` payload by stripping
+/// `CF_HTML` headers, comments, `<head>`/`<style>`/`<script>`/`<title>` blocks, and HTML tags,
+/// while preserving block/line breaks and decoding named and numeric HTML entities.
+pub(super) fn extract_visible_text_from_html(html: &str) -> Option<String> {
+    let normalized = normalize_html_for_clipboard_write(html);
+    let src = normalized.as_str();
+    let bytes = src.as_bytes();
+    let len = bytes.len();
+    let mut out = String::with_capacity(len.min(4096));
+    let mut i = 0usize;
+
+    while i < len {
+        if bytes[i] == b'<' {
+            if src[i..].starts_with("<!--") {
+                if let Some(rel_end) = src[i + 4..].find("-->") {
+                    i = i + 4 + rel_end + 3;
+                    continue;
+                }
+                break;
+            }
+            let next = bytes.get(i + 1).copied();
+            let starts_tag = matches!(
+                next,
+                Some(b'/' | b'!' | b'?') | Some(b'a'..=b'z') | Some(b'A'..=b'Z')
+            );
+            if starts_tag {
+                let Some(tag_end) = find_html_tag_end(src, i + 1) else {
+                    break;
+                };
+                let is_closing = next == Some(b'/');
+                if !matches!(next, Some(b'!' | b'?')) {
+                    let mut name_start = if is_closing { i + 2 } else { i + 1 };
+                    while name_start < tag_end && bytes[name_start].is_ascii_whitespace() {
+                        name_start += 1;
+                    }
+                    let mut name_end = name_start;
+                    while name_end < tag_end
+                        && (bytes[name_end].is_ascii_alphanumeric() || bytes[name_end] == b'-')
+                    {
+                        name_end += 1;
+                    }
+                    let tag_name = &src[name_start..name_end];
+                    let is_self_closing = src[name_end..tag_end].trim_end().ends_with('/');
+                    if !is_closing
+                        && !is_self_closing
+                        && (tag_name.eq_ignore_ascii_case("style")
+                            || tag_name.eq_ignore_ascii_case("script")
+                            || tag_name.eq_ignore_ascii_case("title")
+                            || tag_name.eq_ignore_ascii_case("head"))
+                    {
+                        if let Some(after_close) =
+                            find_closing_tag_end_ci(src, tag_end + 1, tag_name)
+                        {
+                            i = after_close;
+                            continue;
+                        }
+                        break;
+                    }
+                    let emits_newline = tag_name.eq_ignore_ascii_case("br")
+                        || (is_closing
+                            && (tag_name.eq_ignore_ascii_case("p")
+                                || tag_name.eq_ignore_ascii_case("div")
+                                || tag_name.eq_ignore_ascii_case("li")
+                                || tag_name.eq_ignore_ascii_case("tr")
+                                || tag_name.eq_ignore_ascii_case("h1")
+                                || tag_name.eq_ignore_ascii_case("h2")
+                                || tag_name.eq_ignore_ascii_case("h3")
+                                || tag_name.eq_ignore_ascii_case("h4")
+                                || tag_name.eq_ignore_ascii_case("h5")
+                                || tag_name.eq_ignore_ascii_case("h6")));
+                    if emits_newline && !out.is_empty() && !out.ends_with('\n') {
+                        out.push('\n');
+                    }
+                }
+                i = tag_end + 1;
+                continue;
+            }
+        }
+
+        if bytes[i] == b'&'
+            && let Some(rel_semi) = src[i..].find(';')
+            && rel_semi <= 12
+        {
+            let entity = &src[i + 1..i + rel_semi];
+            if let Some(ch) = decode_html_entity(entity) {
+                out.push(ch);
+                i += rel_semi + 1;
+                continue;
+            }
+        }
+
+        let Some(ch) = src[i..].chars().next() else {
+            break;
+        };
+        if ch != '\r' {
+            out.push(ch);
+        }
+        i += ch.len_utf8();
+    }
+
+    let trimmed = out.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+/// Deterministic classification of cross-format Windows clipboard corruption where raw bytes from
+/// `CF_LOCALE` (4-byte LCID) or `CF_HTML` (UTF-8 `Version:0.9\r\nStartHTML:...`) were decoded as
+/// UTF-16LE text (GitHub Issue #19).
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum WindowsPlainTextCorruption {
+    /// UTF-8 `CF_HTML` bytes were decoded as UTF-16LE (producing CJK mojibake such as `敖獲潩...`).
+    CfHtmlHeaderMisreadAsUtf16 { recovered_html: String },
+    /// Single character matches the clipboard's `CF_LOCALE` LCID (e.g. `0x0804` -> `ࠄ`).
+    LocaleLcidMisread { lcid: u32, html_contradicts: bool },
+}
+
+fn utf16_le_bytes_of_str(text: &str) -> Vec<u8> {
+    let mut bytes = Vec::with_capacity(text.len().saturating_mul(2));
+    for unit in text.encode_utf16() {
+        bytes.extend_from_slice(&unit.to_le_bytes());
+    }
+    bytes
+}
+
+/// Returns `true` when `raw_bytes` begins with an ASCII Windows `CF_HTML` header signature
+/// (`Version:` + `StartHTML:`/`EndHTML:`/`StartFragment:`, or `StartHTML:` + `EndHTML:`).
+/// Genuine UTF-16LE plain text containing `"Version:0.9"` has interleaved `0x00` high bytes and
+/// therefore can never match this ASCII signature.
+fn is_cf_html_ascii_prefix(raw_bytes: &[u8]) -> bool {
+    let end = raw_bytes
+        .iter()
+        .position(|&b| b == 0)
+        .unwrap_or(raw_bytes.len());
+    let prefix = &raw_bytes[..end.min(512)];
+    let Ok(ascii_head) = std::str::from_utf8(prefix) else {
+        return false;
+    };
+    let trimmed = ascii_head
+        .strip_prefix('\u{FEFF}')
+        .unwrap_or(ascii_head)
+        .trim_start_matches([' ', '\t', '\r', '\n']);
+    let mut saw_version = false;
+    let mut saw_start_html = false;
+    let mut saw_other_cf_header = false;
+    for line in trimmed.lines().take(8) {
+        let clean = line.trim_end_matches('\r').trim();
+        if clean.is_empty() {
+            break;
+        }
+        if !is_cf_html_header_line(clean) {
+            break;
+        }
+        if let Some((key, _)) = clean.split_once(':') {
+            let key = key.trim();
+            if key.eq_ignore_ascii_case("Version") {
+                saw_version = true;
+            } else if key.eq_ignore_ascii_case("StartHTML") {
+                saw_start_html = true;
+            } else {
+                saw_other_cf_header = true;
+            }
+        }
+    }
+    (saw_version && (saw_start_html || saw_other_cf_header))
+        || (saw_start_html && saw_other_cf_header)
+}
+
+pub(super) fn detect_corrupted_windows_plain_text(
+    plain: &str,
+    raw_utf16_le: Option<&[u8]>,
+    html: Option<&str>,
+    locale_lcid: Option<u32>,
+) -> Option<WindowsPlainTextCorruption> {
+    if plain.is_empty() {
+        return None;
+    }
+
+    // Signature A: raw UTF-16LE bytes actually begin with an ASCII `CF_HTML` header.
+    let owned_bytes;
+    let candidate_bytes = match raw_utf16_le {
+        Some(bytes) if !bytes.is_empty() => bytes,
+        _ => {
+            owned_bytes = utf16_le_bytes_of_str(plain);
+            &owned_bytes
+        }
+    };
+    if is_cf_html_ascii_prefix(candidate_bytes) {
+        let end = candidate_bytes
+            .iter()
+            .position(|&b| b == 0)
+            .unwrap_or(candidate_bytes.len());
+        let recovered_html = String::from_utf8_lossy(&candidate_bytes[..end]).into_owned();
+        return Some(WindowsPlainTextCorruption::CfHtmlHeaderMisreadAsUtf16 { recovered_html });
+    }
+
+    // Signature B: single non-ASCII, non-CJK character whose Unicode scalar equals `CF_LOCALE`
+    // low 16 bits (e.g. `zh-CN` LCID `0x0804` -> U+0804 `ࠄ`).
+    let mut chars = plain.chars();
+    if let (Some(ch), None) = (chars.next(), chars.next()) {
+        let cp = ch as u32;
+        let is_cjk = (0x4E00..=0x9FFF).contains(&cp);
+        if cp >= 0x0400
+            && !is_cjk
+            && let Some(lcid) = locale_lcid
+            && (lcid & 0xFFFF) == cp
+        {
+            let html_contradicts = html.is_some_and(|h| {
+                extract_visible_text_from_html(h).is_some_and(|text| text != plain)
+                    || (cp == 0x0804 && !h.trim().is_empty())
+            });
+            // Samaritan letter U+0804 (`ࠄ`) matching zh-CN `CF_LOCALE` (`0x0804`) is a known
+            // cross-format clipboard corruption signature and is never written dirty even if
+            // no HTML fallback is available.
+            let unrecoverable_locale_artifact = html_contradicts || cp == 0x0804;
+            return Some(WindowsPlainTextCorruption::LocaleLcidMisread {
+                lcid,
+                html_contradicts: unrecoverable_locale_artifact,
+            });
+        }
+    }
+
+    None
+}
+
+#[derive(Debug, PartialEq, Eq)]
+pub(super) enum AtomicTextResolution {
+    Ready {
+        plain: Option<String>,
+        html: Option<String>,
+        rtf: Option<String>,
+    },
+    SkipCorrupted,
+}
+
+/// Validates and self-heals a Windows atomic clipboard text snapshot.
+///
+/// When `CF_UNICODETEXT` matches a deterministic `CF_LOCALE` or `CF_HTML` misread signature:
+/// 1. Retries up to two short backoffs (`30ms`, `60ms`) to capture clean `CF_UNICODETEXT` once
+///    the source app finishes committing formats.
+/// 2. If still corrupted, losslessly recovers readable plain text from the accompanying `HTML`
+///    fragment (or re-decoded UTF-8 `CF_HTML` bytes), refusing to ingest mojibake when recovery
+///    is impossible.
+/// 3. Preserves genuine user copies of rare single characters when no contradicting HTML exists.
+pub(super) fn resolve_atomic_text_snapshot<R, S>(
+    initial: AtomicClipboardTextSnapshot,
+    mut reread: R,
+    mut sleep_fn: S,
+) -> AtomicTextResolution
+where
+    R: FnMut() -> Option<AtomicClipboardTextSnapshot>,
+    S: FnMut(std::time::Duration),
+{
+    const CORRUPTION_RETRY_BACKOFFS_MS: [u64; 2] = [35, 60];
+
+    let mut current = initial;
+    let mut corruption = current.plain_text.as_deref().and_then(|plain| {
+        detect_corrupted_windows_plain_text(
+            plain,
+            current.plain_utf16_le_bytes.as_deref(),
+            current.html_raw.as_deref(),
+            current.locale_lcid,
+        )
+    });
+
+    if corruption.is_some() {
+        for delay_ms in CORRUPTION_RETRY_BACKOFFS_MS {
+            sleep_fn(std::time::Duration::from_millis(delay_ms));
+            let Some(next) = reread() else {
+                continue;
+            };
+            let next_corruption = next.plain_text.as_deref().and_then(|plain| {
+                detect_corrupted_windows_plain_text(
+                    plain,
+                    next.plain_utf16_le_bytes.as_deref(),
+                    next.html_raw.as_deref(),
+                    next.locale_lcid,
+                )
+            });
+            current = next;
+            corruption = next_corruption;
+            if corruption.is_none() {
+                break;
+            }
+        }
+    }
+
+    match corruption {
+        None => AtomicTextResolution::Ready {
+            plain: current.plain_text,
+            html: current.html_raw,
+            rtf: current.rtf_raw,
+        },
+        Some(WindowsPlainTextCorruption::CfHtmlHeaderMisreadAsUtf16 { recovered_html }) => {
+            let effective_html = current.html_raw.or(Some(recovered_html));
+            if let Some(recovered_plain) = effective_html
+                .as_deref()
+                .and_then(extract_visible_text_from_html)
+            {
+                tracing::warn!(
+                    reason = "cf_html_utf16_misread",
+                    "recovered corrupted Windows clipboard plain text from accompanying CF_HTML"
+                );
+                AtomicTextResolution::Ready {
+                    plain: Some(recovered_plain),
+                    html: effective_html,
+                    rtf: current.rtf_raw,
+                }
+            } else {
+                tracing::warn!(
+                    reason = "cf_html_utf16_misread_unrecoverable",
+                    "skipping corrupted Windows clipboard text whose UTF-16LE payload is a CF_HTML header"
+                );
+                AtomicTextResolution::SkipCorrupted
+            }
+        }
+        Some(WindowsPlainTextCorruption::LocaleLcidMisread {
+            lcid,
+            html_contradicts,
+        }) => {
+            if let Some(recovered_plain) = current
+                .html_raw
+                .as_deref()
+                .and_then(extract_visible_text_from_html)
+                .filter(|text| Some(text.as_str()) != current.plain_text.as_deref())
+            {
+                tracing::warn!(
+                    reason = "cf_locale_lcid_misread",
+                    lcid,
+                    "recovered Windows clipboard plain text corrupted by CF_LOCALE bytes from HTML"
+                );
+                AtomicTextResolution::Ready {
+                    plain: Some(recovered_plain),
+                    html: current.html_raw,
+                    rtf: current.rtf_raw,
+                }
+            } else if html_contradicts {
+                tracing::warn!(
+                    reason = "cf_locale_lcid_misread_unrecoverable",
+                    lcid,
+                    "skipping Windows clipboard entry corrupted by CF_LOCALE bytes"
+                );
+                AtomicTextResolution::SkipCorrupted
+            } else {
+                // No contradicting HTML exists: preserve the literal single character copied by the user.
+                AtomicTextResolution::Ready {
+                    plain: current.plain_text,
+                    html: current.html_raw,
+                    rtf: current.rtf_raw,
+                }
+            }
+        }
+    }
+}
+
 #[derive(Debug, PartialEq, Eq)]
 pub(super) enum ClipboardReadOutcome {
     Captured(ClipboardPayload, String),
     Skipped,
     Empty,
+    TransientFailure,
 }
 
 pub(super) fn resolve_clipboard_text_or_image_payload<F>(
@@ -1472,5 +1845,171 @@ mod tests {
         // Ordinary HTML (even mentioning Version:0.9 in text) passes through untouched.
         let plain_html = "<p>Version:0.9 StartHTML:0000000105</p>";
         assert_eq!(normalize_html_for_clipboard_write(plain_html), plain_html);
+    }
+
+    #[test]
+    fn extract_visible_text_from_html_decodes_cf_html_fragments_and_entities() {
+        let cf_html = concat!(
+            "Version:0.9\r\n",
+            "StartHTML:0000000105\r\n",
+            "EndHTML:0000000300\r\n",
+            "StartFragment:0000000141\r\n",
+            "EndFragment:0000000270\r\n",
+            "<html><head><style>.a{color:red}</style></head><body>",
+            "<!--StartFragment--><div>Hello &amp; &#x4E2D;&#25991;<br>Line 2</div><!--EndFragment-->",
+            "</body></html>"
+        );
+        assert_eq!(
+            extract_visible_text_from_html(cf_html),
+            Some("Hello & 中文\nLine 2".to_owned())
+        );
+    }
+
+    #[test]
+    fn detects_and_recovers_cf_html_utf16le_mojibake_without_false_positives() {
+        let cf_html_ascii = concat!(
+            "Version:0.9\r\n",
+            "StartHTML:0000000105\r\n",
+            "EndHTML:0000000240\r\n",
+            "StartFragment:0000000141\r\n",
+            "EndFragment:0000000204\r\n",
+            "<html><body><!--StartFragment--><span>Real Copied Text</span><!--EndFragment--></body></html>"
+        );
+        // Simulate misinterpreting the UTF-8 CF_HTML bytes as UTF-16LE (produces `敖獲潩...`).
+        let (pairs, _) = cf_html_ascii.as_bytes().as_chunks::<2>();
+        let units: Vec<u16> = pairs.iter().map(|p| u16::from_le_bytes(*p)).collect();
+        let mojibake = String::from_utf16_lossy(&units);
+        assert!(mojibake.starts_with("敖獲潩"));
+
+        let snap = AtomicClipboardTextSnapshot {
+            sequence: Some(42),
+            plain_utf16_le_bytes: Some(cf_html_ascii.as_bytes().to_vec()),
+            plain_text: Some(mojibake.clone()),
+            html_raw: None,
+            rtf_raw: None,
+            locale_lcid: Some(0x0804),
+        };
+        let mut retries = 0usize;
+        let res = resolve_atomic_text_snapshot(
+            snap,
+            || {
+                retries += 1;
+                None
+            },
+            |_| {},
+        );
+        assert_eq!(retries, 2);
+        match res {
+            AtomicTextResolution::Ready { plain, html, .. } => {
+                assert_eq!(plain.as_deref(), Some("Real Copied Text"));
+                assert!(
+                    html.as_deref()
+                        .is_some_and(|h| h.contains("Real Copied Text"))
+                );
+            }
+            AtomicTextResolution::SkipCorrupted => {
+                panic!("expected lossless recovery from embedded CF_HTML bytes");
+            }
+        }
+
+        // Genuine plain text that happens to say "Version:0.9\r\nStartHTML:0000000105" in UTF-16LE
+        // must NEVER trigger a false positive.
+        assert_eq!(
+            detect_corrupted_windows_plain_text(cf_html_ascii, None, None, Some(0x0804)),
+            None
+        );
+    }
+
+    #[test]
+    fn detects_and_heals_cf_locale_misread_via_retry_or_html_without_blocking_literal_char() {
+        // Case 1: Transient CF_LOCALE (0x0804 -> U+0804 `ࠄ`) resolves cleanly on retry #1.
+        let transient = AtomicClipboardTextSnapshot {
+            sequence: Some(10),
+            plain_utf16_le_bytes: Some(vec![0x04, 0x08]),
+            plain_text: Some("\u{0804}".to_owned()),
+            html_raw: Some(
+                "<html><body><!--StartFragment-->你好世界<!--EndFragment--></body></html>"
+                    .to_owned(),
+            ),
+            rtf_raw: None,
+            locale_lcid: Some(0x0804),
+        };
+        let healed_by_retry = resolve_atomic_text_snapshot(
+            transient,
+            || {
+                Some(AtomicClipboardTextSnapshot {
+                    sequence: Some(10),
+                    plain_utf16_le_bytes: None,
+                    plain_text: Some("你好世界".to_owned()),
+                    html_raw: Some(
+                        "<html><body><!--StartFragment-->你好世界<!--EndFragment--></body></html>"
+                            .to_owned(),
+                    ),
+                    rtf_raw: None,
+                    locale_lcid: Some(0x0804),
+                })
+            },
+            |_| {},
+        );
+        assert!(matches!(
+            healed_by_retry,
+            AtomicTextResolution::Ready {
+                plain: Some(ref p),
+                ..
+            } if p == "你好世界"
+        ));
+
+        // Case 2: Persistent CF_LOCALE misread with contradicting HTML recovers text from HTML.
+        let persistent = AtomicClipboardTextSnapshot {
+            sequence: Some(11),
+            plain_utf16_le_bytes: Some(vec![0x04, 0x08]),
+            plain_text: Some("\u{0804}".to_owned()),
+            html_raw: Some("<html><body><!--StartFragment-->Kettu chat message<!--EndFragment--></body></html>".to_owned()),
+            rtf_raw: None,
+            locale_lcid: Some(0x0804),
+        };
+        let healed_by_html = resolve_atomic_text_snapshot(persistent, || None, |_| {});
+        assert!(matches!(
+            healed_by_html,
+            AtomicTextResolution::Ready {
+                plain: Some(ref p),
+                ..
+            } if p == "Kettu chat message"
+        ));
+
+        // Case 3: Persistent zh-CN CF_LOCALE (`0x0804` -> `ࠄ`) without any HTML fallback is
+        // refused rather than writing dirty mojibake into history.
+        let unrecoverable_zh_locale = AtomicClipboardTextSnapshot {
+            sequence: Some(12),
+            plain_utf16_le_bytes: Some(vec![0x04, 0x08]),
+            plain_text: Some("\u{0804}".to_owned()),
+            html_raw: None,
+            rtf_raw: None,
+            locale_lcid: Some(0x0804),
+        };
+        assert_eq!(
+            resolve_atomic_text_snapshot(unrecoverable_zh_locale, || None, |_| {}),
+            AtomicTextResolution::SkipCorrupted
+        );
+
+        // Case 4: Ordinary single Chinese/English characters must never be false-positived.
+        for literal in ["中", "好", "A", "1"] {
+            let normal = AtomicClipboardTextSnapshot {
+                sequence: Some(13),
+                plain_utf16_le_bytes: None,
+                plain_text: Some(literal.to_owned()),
+                html_raw: None,
+                rtf_raw: None,
+                locale_lcid: Some(0x0804),
+            };
+            assert_eq!(
+                resolve_atomic_text_snapshot(normal, || None, |_| {}),
+                AtomicTextResolution::Ready {
+                    plain: Some(literal.to_owned()),
+                    html: None,
+                    rtf: None,
+                }
+            );
+        }
     }
 }

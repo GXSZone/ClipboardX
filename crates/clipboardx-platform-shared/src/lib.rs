@@ -55,7 +55,7 @@ pub use traits::{
     WindowBackend, assert_platform_backend_contract,
 };
 pub use types::{
-    ActiveWindowInfo, HoverPopupPlacement, NativeDragData, NativeDragOutcome, ScreenPoint,
-    ScreenRect, WindowResizeEdge,
+    ActiveWindowInfo, AtomicClipboardTextSnapshot, AtomicTextSnapshotResult, HoverPopupPlacement,
+    NativeDragData, NativeDragOutcome, ScreenPoint, ScreenRect, WindowResizeEdge,
 };
 pub use window_roles::{WindowRole, WindowRoleRegistry, register_pin_sticker_in};

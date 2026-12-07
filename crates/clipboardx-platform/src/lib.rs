@@ -13,15 +13,15 @@ use std::path::{Path, PathBuf};
 
 use clipboardx_model::{ForegroundWindowToken, PlatformCapabilities, PlatformError, SimulatedKey};
 pub use clipboardx_platform_shared::{
-    ActiveNativeDragGuard, ActiveWindowInfo, DROPFILES_HEADER_BYTES, DisplayBackend, DragBackend,
-    FocusBackend, HoverPopupPlacement, InputBackend, NATIVE_DRAG_STALE_TIMEOUT_MS, NativeDragData,
-    NativeDragOutcome, PasteShortcut, PlatformBackend, ScreenPoint, ScreenRect, SystemBackend,
-    WindowBackend, WindowResizeEdge, WindowRole, WindowRoleRegistry, cleanup_stale_temp_drag_pngs,
-    cleanup_temp_drag_dir_older_than, clipboard_read_backoff_ms_for_app, encode_drop_files,
-    encode_unicode_text, encode_uri_list, has_delay_saving_format, is_heavy_deferred_design_format,
-    is_http_url, is_native_drag_active, is_private_browser_window_title,
-    preferred_paste_shortcut_for_app, rect_covers_display, temp_drag_dir, write_temp_drag_png,
-    write_temp_drag_png_in,
+    ActiveNativeDragGuard, ActiveWindowInfo, AtomicClipboardTextSnapshot, AtomicTextSnapshotResult,
+    DROPFILES_HEADER_BYTES, DisplayBackend, DragBackend, FocusBackend, HoverPopupPlacement,
+    InputBackend, NATIVE_DRAG_STALE_TIMEOUT_MS, NativeDragData, NativeDragOutcome, PasteShortcut,
+    PlatformBackend, ScreenPoint, ScreenRect, SystemBackend, WindowBackend, WindowResizeEdge,
+    WindowRole, WindowRoleRegistry, cleanup_stale_temp_drag_pngs, cleanup_temp_drag_dir_older_than,
+    clipboard_read_backoff_ms_for_app, encode_drop_files, encode_unicode_text, encode_uri_list,
+    has_delay_saving_format, is_heavy_deferred_design_format, is_http_url, is_native_drag_active,
+    is_private_browser_window_title, preferred_paste_shortcut_for_app, rect_covers_display,
+    temp_drag_dir, write_temp_drag_png, write_temp_drag_png_in,
 };
 
 pub mod autofill;
@@ -115,6 +115,12 @@ pub fn is_secure_event_input_enabled() -> bool {
 /// (Windows `GetClipboardSequenceNumber` / macOS `NSPasteboard.changeCount`).
 pub fn clipboard_sequence_number() -> Option<u64> {
     ActiveBackend::clipboard_sequence_number()
+}
+
+/// Atomically captures plain text, HTML, RTF, and locale metadata inside a single OS clipboard
+/// lock when supported by the active platform backend.
+pub fn read_atomic_text_snapshot(max_bytes: usize) -> AtomicTextSnapshotResult {
+    ActiveBackend::read_atomic_text_snapshot(max_bytes)
 }
 
 /// Returns the local timezone offset relative to UTC in seconds (e.g. `+28800` for `UTC+08:00`).

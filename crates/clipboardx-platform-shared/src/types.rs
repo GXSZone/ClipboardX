@@ -54,6 +54,40 @@ pub enum NativeDragData {
     Files(Vec<PathBuf>),
 }
 
+/// Consistent text/rich-text snapshot captured inside a single OS clipboard lock.
+///
+/// On Windows, reading `CF_UNICODETEXT`, `HTML Format`, `Rich Text Format`, and `CF_LOCALE`
+/// within one `OpenClipboard`/`CloseClipboard` transaction prevents cross-format tearing when
+/// Chromium/Electron/WebView apps lazily materialize clipboard formats, and retains raw
+/// UTF-16LE bytes alongside `CF_LOCALE` for deterministic corruption detection and recovery.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct AtomicClipboardTextSnapshot {
+    /// OS clipboard sequence counter observed inside the lock, when supported.
+    pub sequence: Option<u64>,
+    /// Raw `CF_UNICODETEXT` bytes up to (excluding) the first NUL UTF-16 code unit.
+    pub plain_utf16_le_bytes: Option<Vec<u8>>,
+    /// Decoded UTF-8 plain text truncated cleanly at the first NUL terminator.
+    pub plain_text: Option<String>,
+    /// Decoded UTF-8 HTML payload (`HTML Format`), when available.
+    pub html_raw: Option<String>,
+    /// Decoded RTF payload (`Rich Text Format`), when available.
+    pub rtf_raw: Option<String>,
+    /// 32-bit Windows `CF_LOCALE` LCID (e.g. `0x0804` for `zh-CN`), when advertised.
+    pub locale_lcid: Option<u32>,
+}
+
+/// Outcome of an atomic single-lock clipboard text snapshot attempt.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum AtomicTextSnapshotResult {
+    /// Platform does not use the atomic single-lock text snapshot path; use standard reader.
+    Unsupported,
+    /// Platform supports atomic snapshots, but the clipboard lock was contended or the sequence
+    /// counter changed mid-read; caller must retry rather than falling back to multi-lock reads.
+    RetryableFailure,
+    /// Consistent snapshot captured within a single OS clipboard lock.
+    Snapshot(AtomicClipboardTextSnapshot),
+}
+
 /// Terminal outcome of a native OS drag-and-drop operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NativeDragOutcome {

@@ -12,10 +12,12 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use clipboardx_model::{PlatformCapabilities, PlatformError};
-use clipboardx_platform_shared::SystemBackend;
 use clipboardx_platform_shared::privacy_markers::{
     WINDOWS_DWORD_FLAG_CONFIDENTIAL_FORMATS, WINDOWS_PRESENCE_CONFIDENTIAL_FORMATS,
     is_windows_confidential_format_value,
+};
+use clipboardx_platform_shared::{
+    AtomicClipboardTextSnapshot, AtomicTextSnapshotResult, SystemBackend,
 };
 use windows::Win32::Foundation::{
     CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE, HGLOBAL,
@@ -39,6 +41,10 @@ use crate::WindowsBackend;
 
 /// Suppresses transient console windows when spawning Windows helper utilities (`rundll32`).
 const CREATE_NO_WINDOW: u32 = 0x0800_0000;
+/// Win32 standard clipboard format ID for `CF_UNICODETEXT`.
+const CF_UNICODETEXT_ID: u32 = 13;
+/// Win32 standard clipboard format ID for `CF_LOCALE`.
+const CF_LOCALE_ID: u32 = 16;
 
 /// Owned Win32 named mutex handle enforcing single-instance execution per Windows user session.
 #[derive(Debug)]
@@ -73,6 +79,10 @@ impl SystemBackend for WindowsBackend {
         // Returns 0 only when the caller lacks `WINSTA_ACCESSCLIPBOARD` access.
         let seq = unsafe { GetClipboardSequenceNumber() };
         if seq == 0 { None } else { Some(u64::from(seq)) }
+    }
+
+    fn read_atomic_text_snapshot(max_bytes: usize) -> AtomicTextSnapshotResult {
+        read_atomic_text_snapshot_impl(max_bytes)
     }
 
     fn local_utc_offset_seconds() -> i32 {
@@ -214,6 +224,152 @@ unsafe fn read_clipboard_dword_unlocked(format_id: u32) -> Option<u32> {
         let _ = GlobalUnlock(hglobal);
     }
     Some(value)
+}
+
+struct CachedRichTextFormats {
+    html_id: u32,
+    rtf_id: u32,
+}
+
+fn cached_rich_text_formats() -> &'static CachedRichTextFormats {
+    static FORMATS: OnceLock<CachedRichTextFormats> = OnceLock::new();
+    FORMATS.get_or_init(|| CachedRichTextFormats {
+        html_id: register_format_id("HTML Format"),
+        rtf_id: register_format_id("Rich Text Format"),
+    })
+}
+
+/// Decodes a Win32 `CF_UNICODETEXT` byte buffer up to the first NUL UTF-16 code unit within
+/// `GlobalSize` bounds, returning both the raw pre-NUL UTF-16LE bytes and the UTF-8 string.
+fn decode_win32_utf16le_nul_terminated(raw: &[u8]) -> (Vec<u8>, String) {
+    let (pairs, _) = raw.as_chunks::<2>();
+    let mut units = Vec::with_capacity(pairs.len());
+    let mut raw_le = Vec::with_capacity(pairs.len() * 2);
+    for pair in pairs {
+        let unit = u16::from_le_bytes(*pair);
+        if unit == 0 {
+            break;
+        }
+        units.push(unit);
+        raw_le.extend_from_slice(pair);
+    }
+    (raw_le, String::from_utf16_lossy(&units))
+}
+
+/// Decodes a NUL-terminated UTF-8 Win32 clipboard buffer (`HTML Format` / `Rich Text Format`).
+fn decode_win32_nul_terminated_utf8(raw: &[u8]) -> String {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    String::from_utf8_lossy(&raw[..end]).into_owned()
+}
+
+struct GlobalLockGuard {
+    handle: HGLOBAL,
+}
+
+impl Drop for GlobalLockGuard {
+    fn drop(&mut self) {
+        // SAFETY: Paired strictly with a successful `GlobalLock` on the same live `HGLOBAL`.
+        unsafe {
+            let _ = GlobalUnlock(self.handle);
+        }
+    }
+}
+
+/// Copies up to `max_bytes` from an already-opened Win32 clipboard format handle.
+/// Returns `None` when the format is absent, empty, or exceeds `reject_above_bytes` when set.
+///
+/// # Safety
+/// The calling thread must currently hold the Win32 clipboard open via `OpenClipboard`.
+unsafe fn read_clipboard_bytes_unlocked(
+    format_id: u32,
+    max_copy_bytes: usize,
+    reject_oversized: bool,
+) -> Option<Vec<u8>> {
+    // SAFETY: Caller guarantees clipboard is open; handle is owned by the system clipboard.
+    let handle = unsafe { GetClipboardData(format_id).ok()? };
+    if handle.0.is_null() {
+        return None;
+    }
+    let hglobal = HGLOBAL(handle.0);
+    // SAFETY: `hglobal` is a live clipboard memory handle while the clipboard lock is held.
+    let total_size = unsafe { GlobalSize(hglobal) };
+    if total_size == 0 {
+        return None;
+    }
+    if reject_oversized && total_size > max_copy_bytes {
+        return None;
+    }
+    let copy_len = total_size.min(max_copy_bytes);
+    // SAFETY: Locks `hglobal` for read-only access; `GlobalLockGuard` guarantees `GlobalUnlock`.
+    let locked = unsafe { GlobalLock(hglobal) };
+    if locked.is_null() {
+        return None;
+    }
+    let _unlock_guard = GlobalLockGuard { handle: hglobal };
+    // SAFETY: `copy_len <= total_size` and `locked` remains pinned until `_unlock_guard` drops.
+    let slice = unsafe { std::slice::from_raw_parts(locked.cast::<u8>(), copy_len) };
+    Some(slice.to_vec())
+}
+
+fn read_atomic_text_snapshot_impl(max_bytes: usize) -> AtomicTextSnapshotResult {
+    let Some(_guard) = ClipboardOpenGuard::open() else {
+        return AtomicTextSnapshotResult::RetryableFailure;
+    };
+    // SAFETY: `GetClipboardSequenceNumber` is a lock-free Win32 query.
+    let seq_before = unsafe { GetClipboardSequenceNumber() };
+
+    let mut snapshot = AtomicClipboardTextSnapshot {
+        sequence: (seq_before != 0).then_some(u64::from(seq_before)),
+        ..AtomicClipboardTextSnapshot::default()
+    };
+
+    // SAFETY: `_guard` holds the Win32 clipboard open for every format read below so all
+    // formats come from one consistent clipboard snapshot.
+    unsafe {
+        if IsClipboardFormatAvailable(CF_UNICODETEXT_ID).is_ok() {
+            let utf16_cap = max_bytes.saturating_mul(2).saturating_add(4);
+            if let Some(raw_bytes) =
+                read_clipboard_bytes_unlocked(CF_UNICODETEXT_ID, utf16_cap, false)
+            {
+                let (raw_le, plain) = decode_win32_utf16le_nul_terminated(&raw_bytes);
+                snapshot.plain_utf16_le_bytes = Some(raw_le);
+                snapshot.plain_text = Some(plain);
+            }
+        }
+
+        let rich = cached_rich_text_formats();
+        if rich.html_id != 0
+            && IsClipboardFormatAvailable(rich.html_id).is_ok()
+            && let Some(raw_html) = read_clipboard_bytes_unlocked(rich.html_id, max_bytes, true)
+        {
+            let html = decode_win32_nul_terminated_utf8(&raw_html);
+            if !html.is_empty() {
+                snapshot.html_raw = Some(html);
+            }
+        }
+
+        if rich.rtf_id != 0
+            && IsClipboardFormatAvailable(rich.rtf_id).is_ok()
+            && let Some(raw_rtf) = read_clipboard_bytes_unlocked(rich.rtf_id, max_bytes, true)
+        {
+            let rtf = decode_win32_nul_terminated_utf8(&raw_rtf);
+            if !rtf.is_empty() {
+                snapshot.rtf_raw = Some(rtf);
+            }
+        }
+
+        if IsClipboardFormatAvailable(CF_LOCALE_ID).is_ok() {
+            snapshot.locale_lcid = read_clipboard_dword_unlocked(CF_LOCALE_ID);
+        }
+    }
+
+    // SAFETY: Verify the clipboard sequence did not mutate mid-snapshot.
+    let seq_after = unsafe { GetClipboardSequenceNumber() };
+    if seq_before != 0 && seq_after != 0 && seq_before != seq_after {
+        return AtomicTextSnapshotResult::RetryableFailure;
+    }
+
+    AtomicTextSnapshotResult::Snapshot(snapshot)
 }
 
 fn has_confidential_marker() -> bool {
@@ -550,5 +706,26 @@ mod tests {
         assert!(WindowsBackend::open_external_url("javascript:alert(1)").is_err());
         assert!(WindowsBackend::reveal_file_in_os("   ").is_err());
         assert!(WindowsBackend::reveal_file_in_os(r"Z:\__definitely_missing__\a\b\c.txt").is_err());
+    }
+
+    #[test]
+    fn win32_utf16le_and_utf8_decoders_stop_at_first_nul_and_preserve_raw_bytes() {
+        // Normal UTF-16LE text followed by trailing garbage past the first NUL terminator.
+        let mut buf: Vec<u8> = "你好Hi".encode_utf16().flat_map(u16::to_le_bytes).collect();
+        buf.extend_from_slice(&[0x00, 0x00, b'X', 0x00, b'Y', 0x00, 0xFF]);
+        let (raw_le, text) = decode_win32_utf16le_nul_terminated(&buf);
+        assert_eq!(text, "你好Hi");
+        assert_eq!(raw_le.len(), "你好Hi".encode_utf16().count() * 2);
+
+        // Simulated CF_LOCALE (zh-CN = 0x0804) misread as UTF-16LE preserves exact raw bytes.
+        let (lcid_raw, lcid_text) = decode_win32_utf16le_nul_terminated(&[0x04, 0x08, 0x00, 0x00]);
+        assert_eq!(lcid_raw, vec![0x04, 0x08]);
+        assert_eq!(lcid_text, "\u{0804}");
+
+        // UTF-8 decoder truncates cleanly at the first NUL byte.
+        assert_eq!(
+            decode_win32_nul_terminated_utf8(b"Version:0.9\r\n<html>ok</html>\0TRAILING"),
+            "Version:0.9\r\n<html>ok</html>"
+        );
     }
 }

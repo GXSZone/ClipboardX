@@ -14,7 +14,7 @@ use clipboard_rs::{
 use clipboardx_model::{
     CapturedClipboardEvent, ClipboardEventHandler, ClipboardPayload, PlatformError,
 };
-use clipboardx_platform_shared::has_delay_saving_format;
+use clipboardx_platform_shared::{AtomicTextSnapshotResult, has_delay_saving_format};
 use image::ImageFormat;
 
 use crate::privacy::{CaptureGate, SelfWriteSuppressor};
@@ -27,8 +27,10 @@ mod wayland_poll;
 pub use codec::{MAX_CLIP_TEXT_BYTES, normalize_html_for_clipboard_write};
 
 use codec::{
-    ClipboardReadOutcome, MAX_IMAGE_DECODE_DIMENSION, dimensions_within_decode_budget, hex_nibble,
-    payload_hash, read_png_ihdr_dimensions, resolve_clipboard_image_payload,
+    AtomicTextResolution, ClipboardReadOutcome, MAX_IMAGE_DECODE_DIMENSION,
+    WindowsPlainTextCorruption, detect_corrupted_windows_plain_text,
+    dimensions_within_decode_budget, extract_visible_text_from_html, hex_nibble, payload_hash,
+    read_png_ihdr_dimensions, resolve_atomic_text_snapshot, resolve_clipboard_image_payload,
     resolve_clipboard_text_or_image_payload, secondary_payload_fingerprint,
 };
 use driver::{
@@ -254,6 +256,9 @@ impl ClipboardHandler for HandlerAdapter {
             ) {
                 ClipboardReadOutcome::Captured(payload, hash) => Ok(Some((payload, hash))),
                 ClipboardReadOutcome::Skipped => Ok(None),
+                ClipboardReadOutcome::TransientFailure => {
+                    Err("transient atomic clipboard snapshot lock or sequence drift".to_owned())
+                }
                 ClipboardReadOutcome::Empty => {
                     if !formats.is_empty() {
                         Err("transient empty clipboard read while formats advertised".to_owned())
@@ -530,7 +535,9 @@ fn read_clipboard_payload(
     let formats = ctx.available_formats().unwrap_or_default();
     match read_clipboard_payload_outcome(ctx, source_app_name, source_app_id, &formats) {
         ClipboardReadOutcome::Captured(payload, hash) => Some((payload, hash)),
-        ClipboardReadOutcome::Skipped | ClipboardReadOutcome::Empty => None,
+        ClipboardReadOutcome::Skipped
+        | ClipboardReadOutcome::Empty
+        | ClipboardReadOutcome::TransientFailure => None,
     }
 }
 
@@ -578,20 +585,67 @@ fn read_clipboard_payload_outcome(
         return ClipboardReadOutcome::Captured(payload, hash);
     }
 
-    let plain = if ctx.has(ContentFormat::Text) {
-        ctx.get_text().ok()
-    } else {
-        None
-    };
-    let html = if ctx.has(ContentFormat::Html) {
-        ctx.get_html().ok().filter(|s| !s.is_empty())
-    } else {
-        None
-    };
-    let rtf = if ctx.has(ContentFormat::Rtf) {
-        ctx.get_rich_text().ok().filter(|s| !s.is_empty())
-    } else {
-        None
+    let (plain, html, rtf) = match crate::read_atomic_text_snapshot(MAX_CLIP_TEXT_BYTES) {
+        AtomicTextSnapshotResult::Snapshot(snapshot) => {
+            match resolve_atomic_text_snapshot(
+                snapshot,
+                || match crate::read_atomic_text_snapshot(MAX_CLIP_TEXT_BYTES) {
+                    AtomicTextSnapshotResult::Snapshot(next) => Some(next),
+                    AtomicTextSnapshotResult::RetryableFailure
+                    | AtomicTextSnapshotResult::Unsupported => None,
+                },
+                thread::sleep,
+            ) {
+                AtomicTextResolution::Ready { plain, html, rtf } => (plain, html, rtf),
+                AtomicTextResolution::SkipCorrupted => return ClipboardReadOutcome::Skipped,
+            }
+        }
+        AtomicTextSnapshotResult::RetryableFailure => {
+            return ClipboardReadOutcome::TransientFailure;
+        }
+        AtomicTextSnapshotResult::Unsupported => {
+            let raw_plain = if ctx.has(ContentFormat::Text) {
+                ctx.get_text().ok()
+            } else {
+                None
+            };
+            let raw_html = if ctx.has(ContentFormat::Html) {
+                ctx.get_html().ok().filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            let raw_rtf = if ctx.has(ContentFormat::Rtf) {
+                ctx.get_rich_text().ok().filter(|s| !s.is_empty())
+            } else {
+                None
+            };
+            if let Some(plain_str) = raw_plain.as_deref()
+                && let Some(WindowsPlainTextCorruption::CfHtmlHeaderMisreadAsUtf16 {
+                    recovered_html,
+                }) =
+                    detect_corrupted_windows_plain_text(plain_str, None, raw_html.as_deref(), None)
+            {
+                let effective_html = raw_html.or(Some(recovered_html));
+                if let Some(recovered_plain) = effective_html
+                    .as_deref()
+                    .and_then(extract_visible_text_from_html)
+                {
+                    tracing::warn!(
+                        reason = "cf_html_utf16_misread_fallback",
+                        "recovered corrupted clipboard plain text from CF_HTML header"
+                    );
+                    (Some(recovered_plain), effective_html, raw_rtf)
+                } else {
+                    tracing::warn!(
+                        reason = "cf_html_utf16_misread_fallback_unrecoverable",
+                        "skipping corrupted clipboard text whose payload is a CF_HTML header"
+                    );
+                    return ClipboardReadOutcome::Skipped;
+                }
+            } else {
+                (raw_plain, raw_html, raw_rtf)
+            }
+        }
     };
     let has_image = ctx.has(ContentFormat::Image);
 
