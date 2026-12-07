@@ -16,12 +16,14 @@ use std::path::Path;
 use std::sync::Arc;
 
 use cbx_model::{ClipboardEventHandler, ClipboardPayload, PlatformError, is_network_unc_path};
-use cbx_plat_clipboard::{
-    AtomicTextSnapshotResult, CaptureGate, ClipboardBackend, ClipboardWatchSubscription,
-    ForegroundWindowProbe, SelfWriteSuppressor,
-};
 #[cfg(target_os = "windows")]
-use cbx_plat_clipboard::{execute_suppressed_clear, execute_suppressed_write};
+use cbx_plat_clipboard::{
+    AtomicTextSnapshotResult, execute_suppressed_clear, execute_suppressed_write,
+};
+use cbx_plat_clipboard::{
+    CaptureGate, ClipboardBackend, ClipboardWatchSubscription, ForegroundWindowProbe,
+    SelfWriteSuppressor,
+};
 
 /// Windows native implementation of [`ClipboardBackend`].
 #[derive(Debug, Default, Clone, Copy)]

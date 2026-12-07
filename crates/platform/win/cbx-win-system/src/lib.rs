@@ -14,7 +14,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_model::{OcrProvider, PlatformCapabilities, PlatformError};
-use cbx_plat_system::SystemBackend;
+use cbx_plat_system::{SystemBackend, validate_external_http_url, validate_reveal_path};
 
 pub use ocr::WindowsNativeOcrProvider;
 
@@ -104,8 +104,8 @@ mod win_impl {
     use std::path::Path;
     use std::process::Command;
 
+    use super::{validate_external_http_url, validate_reveal_path};
     use cbx_model::PlatformError;
-    use cbx_plat_system::{validate_external_http_url, validate_reveal_path};
     use windows::Win32::System::Memory::{
         SETPROCESSWORKINGSETSIZEEX_FLAGS, SetProcessWorkingSetSizeEx,
     };
