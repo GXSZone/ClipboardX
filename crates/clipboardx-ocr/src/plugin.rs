@@ -154,6 +154,31 @@ impl Drop for WarmWorker {
     }
 }
 
+fn is_executable_file_busy(err: &std::io::Error) -> bool {
+    err.kind() == std::io::ErrorKind::ExecutableFileBusy || err.raw_os_error() == Some(26)
+}
+
+/// Retries `Command::spawn` across transient Linux `ETXTBSY` (`os error 26`) races that can occur
+/// when another thread forks right after an executable script or extracted plugin was written.
+fn spawn_with_etxtbsy_retry(cmd: &mut Command) -> Result<Child, OcrError> {
+    const RETRY_DELAYS_MS: [u64; 5] = [10, 20, 40, 80, 120];
+    let mut attempt = 0usize;
+    loop {
+        match cmd.spawn() {
+            Ok(child) => return Ok(child),
+            Err(err) if is_executable_file_busy(&err) && attempt < RETRY_DELAYS_MS.len() => {
+                thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
+                attempt += 1;
+            }
+            Err(err) => {
+                return Err(OcrError::Unavailable(format!(
+                    "spawn OCR plugin failed: {err}"
+                )));
+            }
+        }
+    }
+}
+
 fn spawn_stdout_reader(stdout: ChildStdout) -> Result<Receiver<WorkerLineEvent>, OcrError> {
     let (tx, rx) = mpsc::sync_channel::<WorkerLineEvent>(WORKER_STDOUT_CHANNEL_BOUND);
     thread::Builder::new()
@@ -296,9 +321,7 @@ impl JsonRpcOcrProvider {
             cmd.creation_flags(CREATE_NO_WINDOW);
         }
 
-        let mut child = cmd
-            .spawn()
-            .map_err(|err| OcrError::Unavailable(format!("spawn OCR plugin failed: {err}")))?;
+        let mut child = spawn_with_etxtbsy_retry(&mut cmd)?;
 
         let stdin = child
             .stdin
