@@ -954,3 +954,27 @@ fn cbx_app_enforces_single_focus_driver_single_storage_boundary_and_binary_name(
         }
     }
 }
+
+#[test]
+fn linux_session_sandbox_provides_wl_seat_and_isolates_wayland_client_env() {
+    let root = workspace_root();
+    let script_path = root.join("tools/linux-sandbox/verify-linux-sessions.sh");
+    let script = fs::read_to_string(&script_path).unwrap_or_default();
+    assert!(
+        !script.is_empty(),
+        "Linux dual-session verification script must exist at {:?}",
+        script_path
+    );
+    assert!(
+        !script.contains("--backend=headless-backend.so"),
+        "Weston `headless-backend.so` omits `wl_seat` and breaks GPUI Wayland initialization"
+    );
+    assert!(
+        script.contains("--backend=x11-backend.so") && script.contains("--use-pixman"),
+        "Wayland smoke sandbox must host Weston via `x11-backend.so --use-pixman` so `wl_seat` is exposed without GPU hardware"
+    );
+    assert!(
+        script.contains("env -u DISPLAY") && script.contains("WAYLAND_DISPLAY=cbx-wl-0"),
+        "Wayland smoke sandbox must strip `DISPLAY` from the ClipboardX process so GPUI connects strictly over Wayland"
+    );
+}

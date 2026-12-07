@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Verifies ClipboardX native startup, encrypted database bootstrap, KSNI D-Bus tray
 # initialization, and full window close/reopen lifecycle across isolated X11 (Xvfb)
-# and headless Wayland (Weston) sessions.
+# and headless Wayland (Weston X11-nested software compositor with wl_seat) sessions.
 
 set -euo pipefail
 
@@ -19,7 +19,7 @@ trap cleanup EXIT
 
 echo "[1/2] Running X11 session smoke test (Xvfb + D-Bus + Lavapipe)..."
 X11_DATA="$WORK_ROOT/x11-data"
-dbus-run-session -- xvfb-run -a env \
+dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" env \
   LIBGL_ALWAYS_SOFTWARE=1 \
   WAYLAND_DISPLAY="" \
   XDG_SESSION_TYPE=x11 \
@@ -28,31 +28,50 @@ test -f "$X11_DATA/history.db"
 echo "X11 smoke test passed."
 
 if command -v weston >/dev/null 2>&1; then
-  echo "[2/2] Running headless Wayland session smoke test (Weston + D-Bus + Lavapipe)..."
+  echo "[2/2] Running headless Wayland session smoke test (Weston + wl_seat + D-Bus + Lavapipe)..."
   WL_RUNTIME="$WORK_ROOT/xdg-runtime"
   WL_DATA="$WORK_ROOT/wayland-data"
+  WL_LOG="$WORK_ROOT/weston.log"
   mkdir -p "$WL_RUNTIME"
   chmod 0700 "$WL_RUNTIME"
 
-  dbus-run-session -- bash -c '
+  # Host Weston inside an isolated 24-bit Xvfb screen with `--backend=x11-backend.so --use-pixman`
+  # so the compositor exposes a real `wl_seat` (keyboard + pointer) and `xdg_wm_base` without GPU
+  # hardware or seatd/logind permissions, then strip `DISPLAY` from ClipboardX so GPUI connects
+  # strictly as a pure native Wayland client.
+  dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" bash -c '
     set -euo pipefail
     export XDG_RUNTIME_DIR="$1"
-    export XDG_SESSION_TYPE=wayland
-    export LIBGL_ALWAYS_SOFTWARE=1
-    weston --backend=headless-backend.so --socket=cbx-wl-0 --idle-time=0 >/dev/null 2>&1 &
+    weston --no-config --backend=x11-backend.so --use-pixman --socket=cbx-wl-0 --idle-time=0 >"$4" 2>&1 &
     WESTON_PID=$!
     trap "kill $WESTON_PID >/dev/null 2>&1 || true" EXIT
-    for _ in $(seq 1 40); do
+    for _ in $(seq 1 50); do
       if [[ -S "$XDG_RUNTIME_DIR/cbx-wl-0" ]]; then
         break
       fi
+      if ! kill -0 "$WESTON_PID" >/dev/null 2>&1; then
+        echo "error: weston exited prematurely before creating Wayland socket:" >&2
+        cat "$4" >&2 || true
+        exit 1
+      fi
       sleep 0.1
     done
-    export WAYLAND_DISPLAY=cbx-wl-0
-    unset DISPLAY
-    "$2" --smoke-test --data-dir "$3"
+    if [[ ! -S "$XDG_RUNTIME_DIR/cbx-wl-0" ]]; then
+      echo "error: timed out waiting for Wayland socket $XDG_RUNTIME_DIR/cbx-wl-0:" >&2
+      cat "$4" >&2 || true
+      exit 1
+    fi
+    if ! env -u DISPLAY \
+      WAYLAND_DISPLAY=cbx-wl-0 \
+      XDG_SESSION_TYPE=wayland \
+      LIBGL_ALWAYS_SOFTWARE=1 \
+      "$2" --smoke-test --data-dir "$3"; then
+      echo "error: Wayland smoke test failed; weston compositor log:" >&2
+      cat "$4" >&2 || true
+      exit 1
+    fi
     test -f "$3/history.db"
-  ' _ "$WL_RUNTIME" "$BIN_PATH" "$WL_DATA"
+  ' _ "$WL_RUNTIME" "$BIN_PATH" "$WL_DATA" "$WL_LOG"
   echo "Wayland smoke test passed."
 else
   echo "[2/2] Weston not installed; skipping headless Wayland session check."
