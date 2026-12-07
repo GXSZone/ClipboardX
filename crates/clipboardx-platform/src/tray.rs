@@ -81,9 +81,8 @@ fn build_native_tray_menu(
 ///
 /// - On Windows and macOS (`uses_native_tray_menu == false`), routes left-click to direct panel
 ///   toggle and right-click to our custom borderless GPUI tray context menu.
-/// - On Linux (`uses_native_tray_menu == true`, tray-icon #104), attaches a native
-///   `tray_icon::menu::Menu` so AppIndicator / KSNI trays respond reliably to clicks and dispatch
-///   actions through [`MenuEvent`].
+/// - On Linux (`uses_native_tray_menu == true`), exports the menu over D-Bus via KSNI
+///   and dispatches menu actions through [`MenuEvent`].
 pub struct TrayService {
     _tray: TrayIcon,
     native_menu: Option<NativeTrayMenu>,

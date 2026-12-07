@@ -302,6 +302,19 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
             gpui_kit::init(cx);
             crate::theme::register_embedded_fonts(cx);
 
+            if clipboardx_platform::detect_capabilities().uses_native_tray_menu
+                && !runtime.ensure_tray_created()
+            {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "CLIPBOARDX_SMOKE_TRAY_ERR: tray creation failed"
+                );
+                runtime.shutdown_gracefully();
+                // On Linux, the event loop starts after this callback returns.
+                cx.spawn(async move |cx| cx.update(|cx| cx.quit())).detach();
+                return;
+            }
+
             let options = WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                     point(px(32.0), px(32.0)),

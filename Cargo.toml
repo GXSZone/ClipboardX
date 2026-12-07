@@ -82,7 +82,7 @@ mimalloc = { version = "0.1", default-features = false }
 keyring = "4.2.0"
 clipboard-rs = { version = "0.3.5", features = ["wayland"] }
 global-hotkey = "0.10.0"
-tray-icon = "0.26.1"
+tray-icon = { version = "0.26.1", default-features = false }
 auto-launch = "0.6.0"
 windows = { version = "0.62.2", features = [
     "Foundation",
