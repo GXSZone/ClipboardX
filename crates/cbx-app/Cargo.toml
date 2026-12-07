@@ -4,11 +4,6 @@ version.workspace = true
 edition.workspace = true
 rust-version.workspace = true
 license.workspace = true
-build = "build.rs"
-
-[lib]
-name = "cbx_app"
-path = "src/lib.rs"
 
 [[bin]]
 name = "clipboardx"
@@ -18,24 +13,26 @@ path = "src/main.rs"
 workspace = true
 
 [dependencies]
-cbx-engine.workspace = true
 cbx-model.workspace = true
-cbx-ocr.workspace = true
-cbx-plat-clipboard.workspace = true
-cbx-plat-desktop.workspace = true
-cbx-plat-display.workspace = true
-cbx-plat-drag.workspace = true
-cbx-plat-input.workspace = true
-cbx-plat-system.workspace = true
-cbx-plat-window-focus.workspace = true
-cbx-plat-window-frame.workspace = true
 cbx-platform-bundle.workspace = true
-cbx-shell-fsm.workspace = true
 cbx-storage-blob.workspace = true
 cbx-storage-sqlite.workspace = true
-cbx-ui-primitives.workspace = true
+cbx-ocr.workspace = true
 cbx-updater.workspace = true
+cbx-engine.workspace = true
+cbx-shell-fsm.workspace = true
+cbx-ui-primitives.workspace = true
+arc-swap.workspace = true
+crossbeam-channel.workspace = true
+gpui-kit.workspace = true
 mimalloc.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde_json.workspace = true
+zeroize.workspace = true
 
-[target.'cfg(target_os = "windows")'.build-dependencies]
+[target.'cfg(windows)'.build-dependencies]
 winresource.workspace = true
+
+[dev-dependencies]
+gpui-kit = { workspace = true, features = ["test-support"] }

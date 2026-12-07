@@ -1,0 +1,930 @@
+//! Borderless settings center view coordinating six preference sections, live hotkey capture,
+//! theme cross-fading, and bilingual UI switching.
+
+mod about;
+mod appearance;
+mod general;
+mod ocr;
+mod shared;
+mod storage;
+mod vault;
+
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::time::Duration;
+
+use cbx_engine::detect_default_ditto_db_path;
+use cbx_model::{LayoutSpec, Locale, PlatformCapabilities, SelfUpdateStrategy, SettingsTab};
+use cbx_ocr::InstalledOcrPlugin;
+use cbx_platform_bundle::{
+    CapturedHotkeyEvent, HotkeyCaptureSubscription, is_reserved_system_hotkey, parse_hotkey,
+};
+use cbx_ui_primitives::{
+    AppIcon, ThemePalette, app_icon, brand_app_icon, mono_font_family,
+    reset_blind_drag_click_guard, sync_component_theme, ui_font_family, was_blind_drag_consumed,
+};
+use gpui_kit::component::input::{InputEvent, InputState};
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    App, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, Render,
+    SharedString, Subscription, Window, div, px,
+};
+
+use crate::focus_driver::focus_raw_handle;
+use crate::platform_bridge::{platform_meta_key_label, ui_weight_bold};
+use crate::runtime::{AppRuntime, HotkeySlot, StorageBreakdown};
+
+use self::shared::{CloseCallback, lang_pill, spx};
+use self::vault::push_unique_blacklist_app;
+
+/// Borderless settings center with a calm left navigation rail and tonal content surface.
+pub struct SettingsView {
+    pub(super) runtime: Rc<AppRuntime>,
+    pub(super) on_close: CloseCallback,
+    focus_handle: FocusHandle,
+    pub active_tab: SettingsTab,
+    palette: ThemePalette,
+    pub(super) blacklist_input: Entity<InputState>,
+    pub(super) blacklist_adding: bool,
+    pub(super) ignore_regex_input: Entity<InputState>,
+    pub(super) ignore_regex_adding: bool,
+    pub(super) ignore_regex_error: Option<String>,
+    pub(super) running_apps: Vec<String>,
+    pub(super) recording_hotkey: Option<HotkeySlot>,
+    hotkey_capture_guard: Option<Box<dyn HotkeyCaptureSubscription>>,
+    hotkey_capture_epoch: u64,
+    pub(super) hotkey_error: Option<String>,
+    pub(super) vault_old_pass_input: Entity<InputState>,
+    pub(super) vault_new_pass_input: Entity<InputState>,
+    pub(super) vault_pass_changing: bool,
+    pub(super) vault_pass_status: Option<(String, bool)>,
+    pub(super) cbx_pass_input: Entity<InputState>,
+    pub(super) cbx_pass_expanded: bool,
+    pub(super) storage_status: Option<(String, bool)>,
+    pub(super) ocr_status: Option<String>,
+    pub(super) cached_total_count: u64,
+    pub(super) cached_storage_usage: StorageBreakdown,
+    pub(super) cached_ditto_path: Option<PathBuf>,
+    pub(super) ditto_importing: bool,
+    pub(super) cached_ocr_plugins: Vec<InstalledOcrPlugin>,
+    pub(super) cached_capabilities: PlatformCapabilities,
+    pub(super) cached_update_strategy: SelfUpdateStrategy,
+    pub(super) surface_hex_input: Entity<InputState>,
+    pub(super) accent_hex_input: Entity<InputState>,
+    pub(super) custom_color_error: Option<String>,
+    _subscriptions: Vec<Subscription>,
+}
+
+impl Focusable for SettingsView {
+    fn focus_handle(&self, _cx: &App) -> FocusHandle {
+        self.focus_handle.clone()
+    }
+}
+
+impl SettingsView {
+    /// Initializes the settings center view and binds inline input submission listeners.
+    pub fn new(
+        runtime: Rc<AppRuntime>,
+        on_close: cbx_ui_primitives::CloseCallback,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Self {
+        let cfg = runtime.snapshot_config();
+        let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
+        sync_component_theme(&palette, Some(window), cx);
+
+        let focus_handle = cx.focus_handle();
+        let blacklist_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::t!("settings.vault_privacy.blacklist_placeholder").into_owned())
+        });
+        let ignore_regex_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(
+                crate::t!("settings.vault_privacy.ignore_regex_placeholder").into_owned(),
+            )
+        });
+        let cbx_pass_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder(crate::t!("settings.storage.cbx_pass_placeholder").into_owned())
+        });
+        let vault_old_pass_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("输入当前主密码...")
+        });
+        let vault_new_pass_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .masked(true)
+                .placeholder("输入新主密码（至少 4 位）...")
+        });
+        let init_surface = cfg.custom_surface_hex.clone().unwrap_or_default();
+        let init_accent = cfg.custom_accent_hex.clone().unwrap_or_default();
+        let surface_hex_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("#F3F1EC");
+            if !init_surface.is_empty() {
+                st.set_value(init_surface, window, cx);
+            }
+            st
+        });
+        let accent_hex_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder("#475569");
+            if !init_accent.is_empty() {
+                st.set_value(init_accent, window, cx);
+            }
+            st
+        });
+
+        let sub = cx.subscribe_in(&blacklist_input, window, |this, state, ev, win, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) {
+                let raw = state.read(cx).value().to_string();
+                let trimmed = raw.trim().to_owned();
+                if !trimmed.is_empty() {
+                    this.runtime.update_config(|cfg| {
+                        push_unique_blacklist_app(&mut cfg.app_blacklist, trimmed);
+                    });
+                    state.update(cx, |s, cx| s.set_value("", win, cx));
+                    this.blacklist_adding = false;
+                    cx.notify();
+                }
+            }
+        });
+        let sub_ignore_regex =
+            cx.subscribe_in(&ignore_regex_input, window, |this, _state, ev, win, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.submit_ignore_regex_rule(win, cx);
+                }
+            });
+        let sub_vault_pw = cx.subscribe_in(
+            &vault_new_pass_input,
+            window,
+            |this, _state, ev, win, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.submit_vault_passphrase_change(win, cx);
+                }
+            },
+        );
+        let sub_surface_hex =
+            cx.subscribe_in(&surface_hex_input, window, |this, _state, ev, win, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.apply_surface_hex_input(win, cx);
+                }
+            });
+        let sub_accent_hex =
+            cx.subscribe_in(&accent_hex_input, window, |this, _state, ev, win, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) {
+                    this.apply_accent_hex_input(win, cx);
+                }
+            });
+
+        let cached_capabilities = runtime.capabilities();
+        let cached_update_strategy = runtime.self_update_strategy();
+
+        Self {
+            runtime,
+            on_close,
+            focus_handle,
+            active_tab: SettingsTab::General,
+            palette,
+            blacklist_input,
+            blacklist_adding: false,
+            ignore_regex_input,
+            ignore_regex_adding: false,
+            ignore_regex_error: None,
+            running_apps: Vec::new(),
+            recording_hotkey: None,
+            hotkey_capture_guard: None,
+            hotkey_capture_epoch: 0,
+            hotkey_error: None,
+            vault_old_pass_input,
+            vault_new_pass_input,
+            vault_pass_changing: false,
+            vault_pass_status: None,
+            cbx_pass_input,
+            cbx_pass_expanded: false,
+            storage_status: None,
+            ocr_status: None,
+            cached_total_count: 0,
+            cached_storage_usage: StorageBreakdown::default(),
+            cached_ditto_path: detect_default_ditto_db_path(),
+            ditto_importing: false,
+            cached_ocr_plugins: Vec::new(),
+            cached_capabilities,
+            cached_update_strategy,
+            surface_hex_input,
+            accent_hex_input,
+            custom_color_error: None,
+            _subscriptions: vec![
+                sub,
+                sub_ignore_regex,
+                sub_vault_pw,
+                sub_surface_hex,
+                sub_accent_hex,
+            ],
+        }
+    }
+
+    /// Transfers keyboard focus to the root settings view handle via the focus driver.
+    pub fn focus_self(&self, window: &mut Window, cx: &mut App) {
+        focus_raw_handle(&self.focus_handle, window, cx);
+    }
+
+    /// Refreshes disk and snapshot metrics for the currently active tab outside animation frames.
+    pub fn refresh_active_tab_metrics(&mut self) {
+        self.refresh_tab_metrics(self.active_tab);
+    }
+
+    /// Switches the settings center to `tab`, clearing any transient inline form state.
+    pub fn select_tab(&mut self, tab: SettingsTab, cx: &mut Context<'_, Self>) {
+        self.active_tab = tab;
+        self.storage_status = None;
+        self.ocr_status = None;
+        self.blacklist_adding = false;
+        self.ignore_regex_adding = false;
+        self.ignore_regex_error = None;
+        self.stop_hotkey_recording();
+        self.hotkey_error = None;
+        self.vault_pass_changing = false;
+        self.vault_pass_status = None;
+        self.refresh_tab_metrics(tab);
+        cx.notify();
+    }
+
+    pub(super) fn refresh_tab_metrics(&mut self, tab: SettingsTab) {
+        match tab {
+            SettingsTab::StorageBackup => {
+                self.cached_total_count = self.runtime.render_snapshot().total_clip_count;
+                self.cached_storage_usage = self.runtime.storage_breakdown();
+                self.cached_ditto_path = detect_default_ditto_db_path();
+            }
+            SettingsTab::OcrPlugins => {
+                self.cached_ocr_plugins = self.runtime.list_ocr_plugins();
+            }
+            SettingsTab::AboutUpdates => {
+                self.cached_capabilities = self.runtime.capabilities();
+                self.cached_update_strategy = self.runtime.self_update_strategy();
+            }
+            _ => {}
+        }
+    }
+
+    /// Updates the rendered theme palette smoothly during theme cross-fade animations.
+    pub fn set_animated_palette(&mut self, palette: ThemePalette, cx: &mut Context<'_, Self>) {
+        self.palette = palette;
+        cx.notify();
+    }
+
+    /// Synchronizes input placeholder texts after an interactive UI locale change.
+    pub fn refresh_locale_placeholders(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.blacklist_input.update(cx, |state, cx| {
+            state.set_placeholder(
+                crate::t!("settings.vault_privacy.blacklist_placeholder").into_owned(),
+                window,
+                cx,
+            );
+        });
+        self.ignore_regex_input.update(cx, |state, cx| {
+            state.set_placeholder(
+                crate::t!("settings.vault_privacy.ignore_regex_placeholder").into_owned(),
+                window,
+                cx,
+            );
+        });
+        self.cbx_pass_input.update(cx, |state, cx| {
+            state.set_placeholder(
+                crate::t!("settings.storage.cbx_pass_placeholder").into_owned(),
+                window,
+                cx,
+            );
+        });
+        cx.notify();
+    }
+
+    fn has_active_ime_composition(&self, window: &mut Window, cx: &mut App) -> bool {
+        for input in [
+            &self.blacklist_input,
+            &self.ignore_regex_input,
+            &self.cbx_pass_input,
+            &self.vault_old_pass_input,
+            &self.vault_new_pass_input,
+            &self.surface_hex_input,
+            &self.accent_hex_input,
+        ] {
+            if input.update(cx, |s, cx| {
+                gpui_kit::EntityInputHandler::marked_text_range(s, window, cx).is_some()
+            }) {
+                return true;
+            }
+        }
+        false
+    }
+
+    pub(super) fn stop_hotkey_recording(&mut self) {
+        self.recording_hotkey = None;
+        self.hotkey_capture_guard = None;
+        self.hotkey_capture_epoch = self.hotkey_capture_epoch.wrapping_add(1);
+    }
+
+    pub(super) fn begin_hotkey_recording(
+        &mut self,
+        slot: HotkeySlot,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.hotkey_error = None;
+        if self.recording_hotkey == Some(slot) {
+            self.stop_hotkey_recording();
+            self.focus_self(window, cx);
+            cx.notify();
+            return;
+        }
+
+        self.stop_hotkey_recording();
+        self.recording_hotkey = Some(slot);
+        self.focus_self(window, cx);
+
+        if let Some(guard) = self.runtime.start_hotkey_capture() {
+            self.hotkey_capture_guard = Some(guard);
+            let epoch = self.hotkey_capture_epoch;
+            cx.spawn(async move |this, cx| {
+                loop {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(20))
+                        .await;
+                    let keep_running = this
+                        .update(cx, |view, cx| {
+                            if view.hotkey_capture_epoch != epoch {
+                                return false;
+                            }
+                            let Some(active_slot) = view.recording_hotkey else {
+                                view.stop_hotkey_recording();
+                                return false;
+                            };
+                            if !view
+                                .runtime
+                                .platform
+                                .window_focus
+                                .is_own_process_foreground()
+                            {
+                                view.stop_hotkey_recording();
+                                cx.notify();
+                                return false;
+                            }
+                            let mut captured = None;
+                            if let Some(guard) = view.hotkey_capture_guard.as_ref() {
+                                while let Some(ev) = guard.try_recv() {
+                                    captured = Some(ev);
+                                }
+                            } else {
+                                return false;
+                            }
+                            if let Some(ev) = captured {
+                                view.apply_captured_hotkey_event(active_slot, ev);
+                                cx.notify();
+                            }
+                            view.recording_hotkey.is_some() && view.hotkey_capture_guard.is_some()
+                        })
+                        .unwrap_or(false);
+                    if !keep_running {
+                        break;
+                    }
+                }
+            })
+            .detach();
+        }
+
+        cx.notify();
+    }
+
+    fn apply_captured_hotkey_event(&mut self, slot: HotkeySlot, event: CapturedHotkeyEvent) {
+        match event {
+            CapturedHotkeyEvent::Cancelled => {
+                self.stop_hotkey_recording();
+                self.hotkey_error = None;
+            }
+            CapturedHotkeyEvent::MissingModifier => {
+                self.hotkey_error =
+                    Some(crate::t!("settings.general.hotkey_err_missing_modifier").into_owned());
+            }
+            CapturedHotkeyEvent::ReservedBlocked(spec) => {
+                self.stop_hotkey_recording();
+                self.hotkey_error = Some(
+                    crate::t!("settings.general.hotkey_err_reserved", hotkey = spec).into_owned(),
+                );
+            }
+            CapturedHotkeyEvent::Unsupported(raw) => {
+                self.hotkey_error = Some(
+                    crate::t!("settings.general.hotkey_err_unsupported", key = raw).into_owned(),
+                );
+            }
+            CapturedHotkeyEvent::Captured(spec) => {
+                // Release the capture hook before registering the new runtime hotkey or hook.
+                self.stop_hotkey_recording();
+                if is_reserved_system_hotkey(&spec) {
+                    self.hotkey_error = Some(
+                        crate::t!("settings.general.hotkey_err_reserved", hotkey = spec)
+                            .into_owned(),
+                    );
+                    return;
+                }
+                match self.runtime.update_hotkey(slot, spec) {
+                    Ok(()) => {
+                        self.hotkey_error = None;
+                    }
+                    Err(err) => {
+                        self.hotkey_error = Some(
+                            crate::t!("settings.general.hotkey_err_conflict", reason = err)
+                                .into_owned(),
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    fn handle_capture_key_down(
+        &mut self,
+        ev: &KeyDownEvent,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.has_active_ime_composition(window, cx) {
+            return;
+        }
+
+        if let Some(slot) = self.recording_hotkey {
+            if self.hotkey_capture_guard.is_some() {
+                cx.stop_propagation();
+                return;
+            }
+            let key = ev.keystroke.key.as_str();
+            if key == "escape" {
+                self.stop_hotkey_recording();
+                self.hotkey_error = None;
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            match format_recorded_hotkey(&ev.keystroke) {
+                RecordedHotkeyOutcome::IgnoreModifierOnly => {
+                    cx.stop_propagation();
+                }
+                RecordedHotkeyOutcome::MissingModifier => {
+                    self.hotkey_error = Some(
+                        crate::t!("settings.general.hotkey_err_missing_modifier").into_owned(),
+                    );
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                RecordedHotkeyOutcome::Unsupported(raw) => {
+                    self.hotkey_error = Some(
+                        crate::t!("settings.general.hotkey_err_unsupported", key = raw)
+                            .into_owned(),
+                    );
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+                RecordedHotkeyOutcome::Valid(spec) => {
+                    self.apply_captured_hotkey_event(slot, CapturedHotkeyEvent::Captured(spec));
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }
+            return;
+        }
+
+        if ev.keystroke.key.as_str() == "escape" {
+            if self.blacklist_adding || self.ignore_regex_adding {
+                self.blacklist_adding = false;
+                self.ignore_regex_adding = false;
+                self.ignore_regex_error = None;
+                self.focus_self(window, cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.vault_pass_changing {
+                self.vault_pass_changing = false;
+                self.focus_self(window, cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            if self.cbx_pass_expanded {
+                self.cbx_pass_expanded = false;
+                self.focus_self(window, cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
+            (self.on_close)(window, cx);
+            cx.stop_propagation();
+        }
+    }
+}
+
+impl Render for SettingsView {
+    fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        if self.recording_hotkey.is_some() && !window.is_window_active() {
+            self.stop_hotkey_recording();
+        }
+        let palette = self.palette.clone();
+        let cfg = self.runtime.snapshot_config();
+
+        let (title, content) = match self.active_tab {
+            SettingsTab::General => (
+                crate::t!("settings.general.title").into_owned(),
+                self.render_general(&cfg, &palette, cx),
+            ),
+            SettingsTab::Appearance => (
+                crate::t!("settings.appearance.title").into_owned(),
+                self.render_appearance(&cfg, &palette, cx),
+            ),
+            SettingsTab::VaultPrivacy => (
+                crate::t!("settings.vault_privacy.title").into_owned(),
+                self.render_vault_privacy(&cfg, &palette, cx),
+            ),
+            SettingsTab::StorageBackup => (
+                crate::t!("settings.storage.title").into_owned(),
+                self.render_storage_backup(&cfg, &palette, cx),
+            ),
+            SettingsTab::OcrPlugins => (
+                crate::t!("settings.ocr.title").into_owned(),
+                self.render_ocr_plugins(&cfg, &palette, cx),
+            ),
+            SettingsTab::AboutUpdates => (
+                crate::t!("settings.about.title").into_owned(),
+                self.render_about_updates(&cfg, &palette, cx),
+            ),
+        };
+
+        let rt_zh = Rc::clone(&self.runtime);
+        let rt_en = Rc::clone(&self.runtime);
+        let ui_scale = cfg.ui_scale_factor();
+        let nav_width = cfg.scaled_settings_nav_width();
+
+        div()
+            .id("settings-root")
+            .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(Self::handle_capture_key_down))
+            .size_full()
+            .font_family(ui_font_family())
+            .text_color(palette.text_primary)
+            .p(px(8.0))
+            .flex()
+            .gap(px(8.0))
+            .overflow_hidden()
+            // Left navigation rail scaling proportionally with global UI scale
+            .child(
+                div()
+                    .w(px(nav_width))
+                    .h_full()
+                    .flex_shrink_0()
+                    .pt(px(10.0))
+                    .px(px(6.0))
+                    .pb(px(6.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(3.0))
+                    .child(
+                        div()
+                            .id("settings-nav-brand-drag")
+                            .pl(px(8.0))
+                            .pb(px(12.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(7.0))
+                            .child(brand_app_icon(spx(ui_scale, 22.0)))
+                            .child(
+                                div()
+                                    .text_size(px(spx(ui_scale, 13.0)))
+                                    .line_height(px(spx(ui_scale, 16.0)))
+                                    .font_weight(ui_weight_bold())
+                                    .text_color(palette.text_primary)
+                                    .child("ClipboardX"),
+                            ),
+                    )
+                    .children(SettingsTab::ALL.iter().copied().map(|tab| {
+                        let active = self.active_tab == tab;
+                        let show_new_badge = tab == SettingsTab::AboutUpdates
+                            && self.runtime.update_status().has_actionable_update();
+                        div()
+                            .id(SharedString::from(format!(
+                                "settings-nav-{}",
+                                tab.i18n_key()
+                            )))
+                            .cursor_pointer()
+                            .w_full()
+                            .h(px(spx(ui_scale, 30.0)))
+                            .rounded(px(8.0))
+                            .bg(if active {
+                                palette.bg_selected
+                            } else {
+                                gpui_kit::transparent_black()
+                            })
+                            .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
+                            .px(px(10.0))
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(6.0))
+                            .text_size(px(spx(ui_scale, 12.0)))
+                            .line_height(px(spx(ui_scale, 16.0)))
+                            .font_weight(if active {
+                                FontWeight::MEDIUM
+                            } else {
+                                FontWeight::NORMAL
+                            })
+                            .text_color(if active {
+                                palette.accent_blue
+                            } else {
+                                palette.text_secondary
+                            })
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                if !was_blind_drag_consumed() && this.active_tab != tab {
+                                    this.select_tab(tab, cx);
+                                }
+                            }))
+                            .child(crate::t!(tab.i18n_key()).into_owned())
+                            .when(show_new_badge, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .px(px(5.0))
+                                        .py(px(1.0))
+                                        .rounded(px(99.0))
+                                        .bg(palette.accent_green_soft)
+                                        .font_family(mono_font_family())
+                                        .text_size(px(8.0))
+                                        .line_height(px(11.0))
+                                        .font_weight(FontWeight::BOLD)
+                                        .text_color(palette.accent_green)
+                                        .child(
+                                            crate::t!("settings.about.nav_new_badge").into_owned(),
+                                        ),
+                                )
+                            })
+                    }))
+                    .child(div().id("settings-nav-drag-spacer").flex_1().w_full())
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(28.0))
+                            .rounded(px(8.0))
+                            .bg(palette.bg_surface)
+                            .p(px(3.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(3.0))
+                            .child(lang_pill(
+                                "lang-zh",
+                                "中文",
+                                cfg.locale == Locale::ZhCn,
+                                &palette,
+                                cx.listener(move |this, _, win, cx| {
+                                    rt_zh.update_config(|c| c.locale = Locale::ZhCn);
+                                    this.refresh_locale_placeholders(win, cx);
+                                }),
+                            ))
+                            .child(lang_pill(
+                                "lang-en",
+                                "EN",
+                                cfg.locale == Locale::EnUs,
+                                &palette,
+                                cx.listener(move |this, _, win, cx| {
+                                    rt_en.update_config(|c| c.locale = Locale::EnUs);
+                                    this.refresh_locale_placeholders(win, cx);
+                                }),
+                            )),
+                    ),
+            )
+            // Right clean content surface
+            .child(
+                div()
+                    .flex_1()
+                    .min_w_0()
+                    .h_full()
+                    .rounded(px(LayoutSpec::RIGHT_SURFACE_RADIUS))
+                    .bg(palette.bg_surface)
+                    .pt(px(18.0))
+                    .px(px(22.0))
+                    .pb(px(16.0))
+                    .flex()
+                    .flex_col()
+                    .gap(px(12.0))
+                    .overflow_hidden()
+                    // Single-line minimal header
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .justify_between()
+                            .gap(px(8.0))
+                            .child(
+                                div()
+                                    .id("settings-header-drag-title")
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(15.0))
+                                    .line_height(px(20.0))
+                                    .font_weight(ui_weight_bold())
+                                    .text_color(palette.text_primary)
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .id("settings-back-btn")
+                                    .cursor_pointer()
+                                    .flex_shrink_0()
+                                    .size(px(26.0))
+                                    .rounded(px(7.0))
+                                    .bg(gpui_kit::transparent_black())
+                                    .hover(|s| s.bg(palette.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                        reset_blind_drag_click_guard();
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if !was_blind_drag_consumed() {
+                                            (this.on_close)(window, cx);
+                                        }
+                                    }))
+                                    .child(app_icon(AppIcon::Close, 13.0, palette.text_secondary)),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .id("settings-content-scroll")
+                            .flex_1()
+                            .min_h_0()
+                            .w_full()
+                            .overflow_y_scroll()
+                            .child(div().w_full().child(content)),
+                    ),
+            )
+    }
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum RecordedHotkeyOutcome {
+    IgnoreModifierOnly,
+    MissingModifier,
+    Unsupported(String),
+    Valid(String),
+}
+
+fn format_recorded_hotkey(ks: &gpui_kit::Keystroke) -> RecordedHotkeyOutcome {
+    let raw_key = ks.key.trim();
+    let lower = raw_key.to_ascii_lowercase();
+    if matches!(
+        lower.as_str(),
+        "control"
+            | "ctrl"
+            | "alt"
+            | "option"
+            | "shift"
+            | "platform"
+            | "cmd"
+            | "super"
+            | "win"
+            | "capslock"
+    ) {
+        return RecordedHotkeyOutcome::IgnoreModifierOnly;
+    }
+
+    let is_fn_key = lower.starts_with('f')
+        && lower[1..]
+            .parse::<u8>()
+            .is_ok_and(|n| (1..=12).contains(&n));
+    let has_primary_mod = ks.modifiers.control || ks.modifiers.alt || ks.modifiers.platform;
+    if !has_primary_mod && !is_fn_key {
+        return RecordedHotkeyOutcome::MissingModifier;
+    }
+
+    let canonical_key = match lower.as_str() {
+        "a" | "b" | "c" | "d" | "e" | "f" | "g" | "h" | "i" | "j" | "k" | "l" | "m" | "n" | "o"
+        | "p" | "q" | "r" | "s" | "t" | "u" | "v" | "w" | "x" | "y" | "z" | "0" | "1" | "2"
+        | "3" | "4" | "5" | "6" | "7" | "8" | "9" => raw_key.to_ascii_uppercase(),
+        _ if is_fn_key => raw_key.to_ascii_uppercase(),
+        "space" | " " => "Space".to_owned(),
+        "tab" => "Tab".to_owned(),
+        "enter" | "return" => "Enter".to_owned(),
+        "backspace" => "Backspace".to_owned(),
+        "insert" => "Insert".to_owned(),
+        "delete" => "Delete".to_owned(),
+        "home" => "Home".to_owned(),
+        "end" => "End".to_owned(),
+        "pageup" => "PageUp".to_owned(),
+        "pagedown" => "PageDown".to_owned(),
+        "up" => "Up".to_owned(),
+        "down" => "Down".to_owned(),
+        "left" => "Left".to_owned(),
+        "right" => "Right".to_owned(),
+        "\\" | "backslash" => "\\".to_owned(),
+        "`" | "backquote" => "`".to_owned(),
+        "-" | "minus" => "-".to_owned(),
+        "=" | "equal" => "=".to_owned(),
+        "[" => "[".to_owned(),
+        "]" => "]".to_owned(),
+        ";" => ";".to_owned(),
+        "'" => "'".to_owned(),
+        "," => ",".to_owned(),
+        "." => ".".to_owned(),
+        "/" => "/".to_owned(),
+        _ => return RecordedHotkeyOutcome::Unsupported(raw_key.to_owned()),
+    };
+
+    let mut parts = Vec::with_capacity(5);
+    if ks.modifiers.control {
+        parts.push("Ctrl".to_owned());
+    }
+    if ks.modifiers.alt {
+        parts.push("Alt".to_owned());
+    }
+    if ks.modifiers.shift {
+        parts.push("Shift".to_owned());
+    }
+    if ks.modifiers.platform {
+        parts.push(platform_meta_key_label().to_owned());
+    }
+    parts.push(canonical_key);
+
+    let spec = parts.join("+");
+    if parse_hotkey(&spec).is_ok() {
+        RecordedHotkeyOutcome::Valid(spec)
+    } else {
+        RecordedHotkeyOutcome::Unsupported(raw_key.to_owned())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hotkey_recorder_rejects_bare_letters_and_normalizes_valid_combos() {
+        let bare = gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers::default(),
+            key: "v".to_owned(),
+            key_char: Some("v".to_owned()),
+        };
+        assert_eq!(
+            format_recorded_hotkey(&bare),
+            RecordedHotkeyOutcome::MissingModifier
+        );
+
+        let mod_only = gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers {
+                control: true,
+                ..Default::default()
+            },
+            key: "control".to_owned(),
+            key_char: None,
+        };
+        assert_eq!(
+            format_recorded_hotkey(&mod_only),
+            RecordedHotkeyOutcome::IgnoreModifierOnly
+        );
+
+        let combo = gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers {
+                control: true,
+                shift: true,
+                ..Default::default()
+            },
+            key: "\\".to_owned(),
+            key_char: None,
+        };
+        assert_eq!(
+            format_recorded_hotkey(&combo),
+            RecordedHotkeyOutcome::Valid("Ctrl+Shift+\\".to_owned())
+        );
+
+        let fn_key = gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers::default(),
+            key: "f9".to_owned(),
+            key_char: None,
+        };
+        assert_eq!(
+            format_recorded_hotkey(&fn_key),
+            RecordedHotkeyOutcome::Valid("F9".to_owned())
+        );
+
+        let unsupported = gpui_kit::Keystroke {
+            modifiers: gpui_kit::Modifiers {
+                alt: true,
+                ..Default::default()
+            },
+            key: "media_play".to_owned(),
+            key_char: None,
+        };
+        assert_eq!(
+            format_recorded_hotkey(&unsupported),
+            RecordedHotkeyOutcome::Unsupported("media_play".to_owned())
+        );
+    }
+}

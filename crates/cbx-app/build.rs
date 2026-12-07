@@ -1,12 +1,16 @@
+//! Build script embedding Windows executable icon and version metadata when targeting Windows.
+
 fn main() {
     println!("cargo:rerun-if-changed=build.rs");
     println!("cargo:rerun-if-changed=../../assets/brand/clipboardx.ico");
 
-    #[cfg(target_os = "windows")]
-    windows_icon::embed();
+    #[cfg(windows)]
+    if std::env::var("CARGO_CFG_TARGET_OS").as_deref() == Ok("windows") {
+        windows_icon::embed();
+    }
 }
 
-#[cfg(target_os = "windows")]
+#[cfg(windows)]
 mod windows_icon {
     use std::env;
     use std::path::PathBuf;

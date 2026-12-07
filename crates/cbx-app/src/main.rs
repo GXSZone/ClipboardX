@@ -1,7 +1,697 @@
 #![forbid(unsafe_code)]
 #![cfg_attr(all(not(test), target_os = "windows"), windows_subsystem = "windows")]
 
-#[global_allocator]
-static GLOBAL: mimalloc::MiMalloc = mimalloc::MiMalloc;
+//! ClipboardX GPUI desktop host binary assembling the zero-macro localization engine,
+//! rate-limited daily rolling file logger, single-source-of-truth focus driver,
+//! dual-layer GPU image registry, single-writer engine runtime, and desktop views.
 
-fn main() {}
+#[global_allocator]
+static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
+
+pub mod focus_driver;
+#[cfg(test)]
+mod headless_ui_tests;
+pub mod history;
+pub mod i18n;
+pub mod image_registry;
+pub mod logging;
+pub mod platform_bridge;
+pub mod runtime;
+pub mod settings;
+pub mod shell;
+pub mod vault;
+pub mod view_types;
+
+use std::io::{Read, Write};
+use std::path::{Path, PathBuf};
+use std::process::ExitCode;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use cbx_engine::AppPaths;
+use cbx_model::{
+    AppWindowRole, CapturedClipboardEvent, ClipboardPayload, LayoutSpec, SingleInstanceWakeup,
+};
+use cbx_platform_bundle::send_single_instance_wakeup;
+use cbx_ui_primitives::{AppAssets, register_embedded_fonts};
+use cbx_updater::{UpdateRecoveryNotice, begin_startup_session, handle_updater_cli_args};
+use gpui_kit::{
+    AppContext, Bounds, QuitMode, Styled, WindowBackgroundAppearance, WindowBounds, WindowKind,
+    WindowOptions, point, px, size,
+};
+
+use crate::platform_bridge::{
+    global_platform_bundle, resolve_window_role_app_id, should_remember_window_on_launch,
+    window_shadow_margin,
+};
+use crate::runtime::AppRuntime;
+use crate::shell::{AppWorkspaceView, ShellController};
+
+fn run_native_ocr_worker_and_exit() -> ! {
+    let mut png_bytes = Vec::new();
+    let provider = global_platform_bundle().system.native_ocr_provider();
+    let exit_code = match std::io::stdin().read_to_end(&mut png_bytes) {
+        Ok(_) => match provider.recognize_png(&png_bytes, None) {
+            Ok(output) => {
+                let _ = std::io::stdout().write_all(output.full_text.as_bytes());
+                let _ = std::io::stdout().flush();
+                0
+            }
+            Err(err) => {
+                let _ = writeln!(std::io::stderr(), "{err}");
+                1
+            }
+        },
+        Err(err) => {
+            let _ = writeln!(std::io::stderr(), "read stdin failed: {err}");
+            1
+        }
+    };
+    std::process::exit(exit_code);
+}
+
+fn present_update_recovery_notice(notice: &UpdateRecoveryNotice) {
+    let title = crate::t!("settings.about.recovery_title");
+    let message = crate::t!(
+        "settings.about.recovery_message",
+        error = notice.error_message,
+        path = notice.retained_previous_path.display()
+    );
+    let reveal = crate::t!("settings.about.recovery_reveal");
+    let system = global_platform_bundle().system.as_ref();
+    match system.show_native_confirm_dialog(&title, &message, &reveal) {
+        Ok(true) => {
+            if let Err(err) = notice.reveal_retained_backup(system) {
+                tracing::warn!(error = %err, "could not reveal previous ClipboardX application");
+            }
+        }
+        Ok(false) => {}
+        Err(err) => {
+            tracing::warn!(error = %err, "could not display ClipboardX update recovery dialog");
+        }
+    }
+}
+
+fn detect_saved_locale(config_path: &Path) -> &'static str {
+    let Ok(raw) = std::fs::read_to_string(config_path) else {
+        return "zh-CN";
+    };
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.starts_with('[') {
+            break;
+        }
+        let Some((key, val)) = trimmed.split_once('=') else {
+            continue;
+        };
+        if key.trim() == "locale" {
+            let val = val.split('#').next().unwrap_or(val).trim();
+            let unquoted = val
+                .strip_prefix('"')
+                .and_then(|s| s.strip_suffix('"'))
+                .or_else(|| val.strip_prefix('\'').and_then(|s| s.strip_suffix('\'')))
+                .unwrap_or(val);
+            if unquoted == "en-US" {
+                return "en-US";
+            }
+            if unquoted == "zh-CN" {
+                return "zh-CN";
+            }
+        }
+    }
+    "zh-CN"
+}
+
+fn format_bootstrap_failure_dialog(
+    locale: &str,
+    error_message: &str,
+    logs_dir: &Path,
+) -> (String, String, String) {
+    let logs_display = logs_dir.display().to_string();
+    let title = crate::t!("app.startup_failed_title", locale = locale).into_owned();
+    let message = crate::t!(
+        "app.startup_failed_message",
+        locale = locale,
+        error = error_message,
+        logs_dir = logs_display
+    )
+    .into_owned();
+    let open_logs = crate::t!("app.startup_failed_open_logs", locale = locale).into_owned();
+    (title, message, open_logs)
+}
+
+fn present_bootstrap_failure_dialog(paths: &AppPaths, error_message: &str) {
+    let locale = detect_saved_locale(&paths.config_path);
+    crate::i18n::set_locale(locale);
+    let (title, message, open_logs_label) =
+        format_bootstrap_failure_dialog(locale, error_message, &paths.logs_dir);
+    let system = global_platform_bundle().system.as_ref();
+    match system.show_native_confirm_dialog(&title, &message, &open_logs_label) {
+        Ok(true) => {
+            let _ = std::fs::create_dir_all(&paths.logs_dir);
+            if let Err(err) = system.reveal_file_in_os(&paths.logs_dir.to_string_lossy()) {
+                tracing::warn!(error = %err, "could not open ClipboardX logs directory");
+            }
+        }
+        Ok(false) => {}
+        Err(err) => {
+            tracing::warn!(error = %err, "could not display ClipboardX startup failure dialog");
+        }
+    }
+}
+
+fn is_update_handoff_launch(args: &[String]) -> bool {
+    args.iter().skip(1).any(|arg| arg == "--start-macos-update")
+}
+
+#[derive(Debug, Clone, PartialEq, Eq)]
+struct SmokeLaunchConfig {
+    enabled: bool,
+    data_dir: Option<PathBuf>,
+}
+
+fn parse_smoke_launch_config(
+    args: &[String],
+    env_smoke: Option<&str>,
+    env_data_dir: Option<&str>,
+) -> SmokeLaunchConfig {
+    let cli_smoke = args.iter().skip(1).any(|arg| arg == "--smoke-test");
+    let env_smoke_on = env_smoke.is_some_and(|v| {
+        let trimmed = v.trim();
+        trimmed == "1"
+            || trimmed.eq_ignore_ascii_case("true")
+            || trimmed.eq_ignore_ascii_case("yes")
+    });
+
+    let mut cli_data_dir: Option<PathBuf> = None;
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if let Some(val) = arg.strip_prefix("--data-dir=") {
+            if !val.trim().is_empty() {
+                cli_data_dir = Some(PathBuf::from(val));
+            }
+        } else if arg == "--data-dir"
+            && let Some(next) = iter.next()
+            && !next.trim().is_empty()
+        {
+            cli_data_dir = Some(PathBuf::from(next));
+        }
+    }
+
+    let data_dir = cli_data_dir.or_else(|| {
+        env_data_dir
+            .filter(|v| !v.trim().is_empty())
+            .map(PathBuf::from)
+    });
+
+    SmokeLaunchConfig {
+        enabled: cli_smoke || env_smoke_on,
+        data_dir,
+    }
+}
+
+struct TempSmokeDirGuard(Option<PathBuf>);
+
+impl Drop for TempSmokeDirGuard {
+    fn drop(&mut self) {
+        if let Some(dir) = self.0.take() {
+            let _ = std::fs::remove_dir_all(dir);
+        }
+    }
+}
+
+fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
+    let (data_dir, _cleanup_guard) = match data_dir_override {
+        Some(dir) => (dir, TempSmokeDirGuard(None)),
+        None => {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir()
+                .join(format!("clipboardx_smoke_{}_{nanos}", std::process::id()));
+            (dir.clone(), TempSmokeDirGuard(Some(dir)))
+        }
+    };
+
+    let completed = Arc::new(AtomicBool::new(false));
+    let watchdog_done = Arc::clone(&completed);
+    let _ = std::thread::Builder::new()
+        .name("clipboardx-smoke-watchdog".to_owned())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_secs(25));
+            if !watchdog_done.load(Ordering::Acquire) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "CLIPBOARDX_SMOKE_TIMEOUT: native startup smoke test did not finish within 25s"
+                );
+                std::process::exit(2);
+            }
+        });
+
+    let paths = AppPaths::from_root(data_dir);
+    let runtime = match AppRuntime::bootstrap_smoke(paths) {
+        Ok(rt) => rt,
+        Err(err) => {
+            completed.store(true, Ordering::Release);
+            let _ = writeln!(std::io::stderr(), "CLIPBOARDX_SMOKE_BOOTSTRAP_ERR: {err}");
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let smoke_event = CapturedClipboardEvent {
+        payload: ClipboardPayload::Text {
+            plain: "ClipboardX smoke check".to_owned(),
+        },
+        source_app_name: Some("SmokeTest".to_owned()),
+        source_app_id: None,
+        captured_at_ms: 1_700_000_000_000,
+    };
+    if let Err(err) = runtime.engine.ingest_event(smoke_event) {
+        completed.store(true, Ordering::Release);
+        runtime.shutdown_gracefully();
+        runtime.engine.shutdown();
+        let _ = writeln!(std::io::stderr(), "CLIPBOARDX_SMOKE_STORAGE_ERR: {err}");
+        return ExitCode::FAILURE;
+    }
+
+    let ok_flag = Arc::new(AtomicBool::new(false));
+    let ok_in_app = Arc::clone(&ok_flag);
+    let completed_in_app = Arc::clone(&completed);
+
+    gpui_kit::application()
+        .with_assets(AppAssets)
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            register_embedded_fonts(cx);
+
+            if runtime.capabilities().uses_native_tray_menu {
+                if !runtime.ensure_tray_created() {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "CLIPBOARDX_SMOKE_TRAY_ERR: tray creation failed"
+                    );
+                    completed_in_app.store(true, Ordering::Release);
+                    runtime.shutdown_gracefully();
+                    runtime.engine.shutdown();
+                    cx.spawn(async move |cx| cx.update(|cx| cx.quit())).detach();
+                    return;
+                }
+                let _ = runtime.toggle_pause();
+                let _ = runtime.toggle_pause();
+                runtime.ignore_next_copy();
+            }
+
+            let make_smoke_options = |compositor: &str| WindowOptions {
+                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                    point(px(32.0), px(32.0)),
+                    size(px(680.0), px(420.0)),
+                ))),
+                app_id: resolve_window_role_app_id(compositor, AppWindowRole::MainPanel),
+                titlebar: None,
+                focus: false,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                window_background: WindowBackgroundAppearance::Transparent,
+                ..Default::default()
+            };
+
+            let compositor = cx.compositor_name().to_owned();
+            let rt_for_win = Rc::clone(&runtime);
+            let frame_for_open = Arc::clone(&runtime.platform.window_frame);
+            let opened = cx.open_window(make_smoke_options(&compositor), move |window, cx| {
+                frame_for_open.remember_main_window();
+                let scale = window.scale_factor().max(0.5);
+                frame_for_open.configure_custom_shadow_window(
+                    (window_shadow_margin() * scale).round() as i32,
+                    (LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
+                );
+                let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt_for_win, window, cx));
+                cx.new(|cx| {
+                    gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+                })
+            });
+
+            let Ok(first_handle) = opened else {
+                completed_in_app.store(true, Ordering::Release);
+                runtime.shutdown_gracefully();
+                runtime.engine.shutdown();
+                cx.quit();
+                return;
+            };
+            let frame_for_bounds = Arc::clone(&runtime.platform.window_frame);
+            cx.spawn(async move |_| {
+                let _ = frame_for_bounds.apply_main_window_visual_bounds(48, 48, 680, 420, None);
+            })
+            .detach();
+
+            let active_handle = Rc::new(std::cell::RefCell::new(Some(first_handle)));
+            let finish_once = Arc::new(AtomicBool::new(false));
+            let finish = {
+                let finish_once = Arc::clone(&finish_once);
+                let ok_flag = Arc::clone(&ok_in_app);
+                let completed = Arc::clone(&completed_in_app);
+                let rt = Rc::clone(&runtime);
+                let active_handle = Rc::clone(&active_handle);
+                Rc::new(move |cx: &mut gpui_kit::App| {
+                    if finish_once.swap(true, Ordering::AcqRel) {
+                        return;
+                    }
+                    if let Some(handle) = active_handle.borrow_mut().take() {
+                        let _ = handle.update(cx, |_, window, _| {
+                            window.remove_window();
+                        });
+                    }
+                    rt.platform.window_frame.reset_main_window();
+                    rt.shutdown_gracefully();
+                    rt.engine.shutdown();
+                    ok_flag.store(true, Ordering::Release);
+                    completed.store(true, Ordering::Release);
+                    cx.quit();
+                })
+            };
+
+            // Exercise the full window close -> async DestroyWindow -> reopen lifecycle so
+            // subclass forwarding (`WM_DESTROY` / `WM_NCDESTROY`) and non-reentrant positioning
+            // are verified on live native windows.
+            let finish_cycle = Rc::clone(&finish);
+            let active_for_cycle = Rc::clone(&active_handle);
+            let rt_for_reopen = Rc::clone(&runtime);
+            cx.spawn(async move |cx| {
+                cx.background_executor()
+                    .timer(Duration::from_millis(120))
+                    .await;
+                cx.update(|cx| {
+                    if let Some(handle) = active_for_cycle.borrow_mut().take() {
+                        let _ = handle.update(cx, |_, window, _| {
+                            window.remove_window();
+                        });
+                    }
+                    rt_for_reopen.platform.window_frame.reset_main_window();
+                });
+
+                cx.background_executor()
+                    .timer(Duration::from_millis(180))
+                    .await;
+
+                cx.update(|cx| {
+                    let rt_second = Rc::clone(&rt_for_reopen);
+                    let frame_second = Arc::clone(&rt_for_reopen.platform.window_frame);
+                    let comp = cx.compositor_name().to_owned();
+                    if let Ok(second_handle) =
+                        cx.open_window(make_smoke_options(&comp), move |window, cx| {
+                            frame_second.remember_main_window();
+                            let scale = window.scale_factor().max(0.5);
+                            frame_second.configure_custom_shadow_window(
+                                (window_shadow_margin() * scale).round() as i32,
+                                (LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
+                            );
+                            let view = cx
+                                .new(|cx| AppWorkspaceView::new_standalone(rt_second, window, cx));
+                            cx.new(|cx| {
+                                gpui_kit::base::Root::new(view, window, cx)
+                                    .bg(gpui_kit::transparent_black())
+                            })
+                        })
+                    {
+                        *active_for_cycle.borrow_mut() = Some(second_handle);
+                        let finish_on_second = Rc::clone(&finish_cycle);
+                        let _ = second_handle.update(cx, |_, window, _| {
+                            window.refresh();
+                            window.on_next_frame(move |_, cx| {
+                                finish_on_second(cx);
+                            });
+                        });
+                    } else {
+                        finish_cycle(cx);
+                    }
+                });
+
+                cx.background_executor()
+                    .timer(Duration::from_millis(700))
+                    .await;
+                cx.update(|cx| {
+                    finish_cycle(cx);
+                });
+            })
+            .detach();
+        });
+
+    completed.store(true, Ordering::Release);
+    if ok_flag.load(Ordering::Acquire) {
+        let _ = writeln!(std::io::stdout(), "CLIPBOARDX_SMOKE_OK");
+        ExitCode::SUCCESS
+    } else {
+        let _ = writeln!(
+            std::io::stderr(),
+            "CLIPBOARDX_SMOKE_FAILED: GPUI application exited before window verification completed"
+        );
+        ExitCode::FAILURE
+    }
+}
+
+fn should_preinit_logging_for_cli(args: &[String]) -> bool {
+    args.iter().skip(1).any(|arg| {
+        arg != "--minimized"
+            && arg != "--silent"
+            && arg != "--toggle"
+            && arg != "--smoke-test"
+            && arg != "--data-dir"
+            && !arg.starts_with("--data-dir=")
+    })
+}
+
+const fn wakeup_signal_kind(toggle_requested: bool) -> SingleInstanceWakeup {
+    if toggle_requested {
+        SingleInstanceWakeup::Toggle
+    } else {
+        SingleInstanceWakeup::Wake
+    }
+}
+
+fn main() -> ExitCode {
+    if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--native-ocr-worker")) {
+        run_native_ocr_worker_and_exit();
+    }
+
+    let cli_args: Vec<String> = std::env::args().collect();
+    let smoke_cfg = parse_smoke_launch_config(
+        &cli_args,
+        std::env::var("CLIPBOARDX_SMOKE_TEST").ok().as_deref(),
+        std::env::var("CLIPBOARDX_DATA_DIR").ok().as_deref(),
+    );
+    if smoke_cfg.enabled {
+        return run_smoke_test(smoke_cfg.data_dir);
+    }
+
+    let helper_log_guard = if should_preinit_logging_for_cli(&cli_args) {
+        logging::init_logging()
+    } else {
+        None
+    };
+    let platform = global_platform_bundle();
+    if let Some(exit_code) = handle_updater_cli_args(&cli_args, platform.system.as_ref()) {
+        return exit_code;
+    }
+
+    let toggle_requested = cli_args.iter().skip(1).any(|arg| arg == "--toggle");
+    let start_minimized = !toggle_requested
+        && cli_args
+            .iter()
+            .skip(1)
+            .any(|arg| arg == "--minimized" || arg == "--silent");
+
+    let Some(_instance_guard) = platform.desktop.try_acquire_single_instance() else {
+        if let Ok(paths) = AppPaths::resolve_default() {
+            let _ =
+                send_single_instance_wakeup(&paths.data_dir, wakeup_signal_kind(toggle_requested));
+        }
+        return ExitCode::SUCCESS;
+    };
+
+    let _log_guard = helper_log_guard.or_else(logging::init_logging);
+
+    let paths = match AppPaths::resolve_default() {
+        Ok(paths) => paths,
+        Err(err) => {
+            tracing::error!(error = %err, "failed to resolve ClipboardX data directory");
+            let _ = writeln!(
+                std::io::stderr(),
+                "ClipboardX failed to resolve data directory: {err}"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let mut startup_guard = begin_startup_session(&paths.data_dir);
+    if startup_guard.should_abort_startup() {
+        tracing::error!("invalid ClipboardX update startup request");
+        return ExitCode::FAILURE;
+    }
+
+    let runtime = match AppRuntime::bootstrap(|| {
+        startup_guard
+            .mark_opening_data()
+            .map_err(cbx_model::ClipboardXError::from)
+    }) {
+        Ok(rt) => rt,
+        Err(err) => {
+            let err_text = err.to_string();
+            startup_guard.mark_startup_failed(&err_text);
+            tracing::error!(error = %err, "ClipboardX runtime bootstrap failed");
+            let _ = writeln!(std::io::stderr(), "ClipboardX failed to initialize: {err}");
+            if !is_update_handoff_launch(&cli_args) {
+                present_bootstrap_failure_dialog(&paths, &err_text);
+            }
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let recovery_notice = startup_guard.take_recovery_notice();
+
+    tracing::info!(
+        start_minimized,
+        toggle_requested,
+        "ClipboardX runtime initialized; starting GPUI event loop"
+    );
+
+    gpui_kit::application()
+        .with_assets(AppAssets)
+        .with_quit_mode(QuitMode::Explicit)
+        .run(move |cx| {
+            gpui_kit::init(cx);
+            register_embedded_fonts(cx);
+            runtime.init_desktop_integrations();
+            if should_remember_window_on_launch() {
+                runtime.platform.window_frame.remember_main_window();
+            }
+            ShellController::start(runtime, start_minimized, cx);
+            startup_guard.confirm_startup_ready();
+            if let Some(notice) = recovery_notice {
+                std::thread::spawn(move || present_update_recovery_notice(&notice));
+            }
+        });
+
+    ExitCode::SUCCESS
+}
+
+#[cfg(test)]
+mod tests {
+    use std::path::PathBuf;
+
+    use cbx_model::SingleInstanceWakeup;
+
+    #[test]
+    fn cli_wakeup_signal_and_helper_logging_heuristics_work() {
+        assert_eq!(super::wakeup_signal_kind(false), SingleInstanceWakeup::Wake);
+        assert_eq!(
+            super::wakeup_signal_kind(true),
+            SingleInstanceWakeup::Toggle
+        );
+
+        assert!(!super::should_preinit_logging_for_cli(&[
+            "clipboardx".to_owned(),
+            "--toggle".to_owned(),
+        ]));
+        assert!(!super::should_preinit_logging_for_cli(&[
+            "clipboardx".to_owned(),
+            "--minimized".to_owned(),
+        ]));
+        assert!(super::should_preinit_logging_for_cli(&[
+            "clipboardx".to_owned(),
+            "--install-macos-update".to_owned(),
+        ]));
+    }
+
+    #[test]
+    fn format_bootstrap_failure_dialog_includes_error_and_logs_dir() {
+        let logs_dir = std::path::Path::new("/tmp/clipboardx/logs");
+        let err = "keyring access denied by user";
+
+        let (zh_title, zh_msg, zh_btn) =
+            super::format_bootstrap_failure_dialog("zh-CN", err, logs_dir);
+        assert_ne!(zh_title, "app.startup_failed_title");
+        assert!(zh_msg.contains(err), "zh message missing error: {zh_msg}");
+        assert!(
+            zh_msg.contains(&logs_dir.display().to_string()),
+            "zh message missing logs_dir: {zh_msg}"
+        );
+        assert_eq!(zh_btn, "打开日志目录");
+
+        let (en_title, en_msg, en_btn) =
+            super::format_bootstrap_failure_dialog("en-US", err, logs_dir);
+        assert_ne!(en_title, "app.startup_failed_title");
+        assert!(en_msg.contains(err), "en message missing error: {en_msg}");
+        assert!(
+            en_msg.contains(&logs_dir.display().to_string()),
+            "en message missing logs_dir: {en_msg}"
+        );
+        assert_eq!(en_btn, "Open Logs Folder");
+    }
+
+    #[test]
+    fn update_handoff_and_saved_locale_detection_work() {
+        assert!(!super::is_update_handoff_launch(&["clipboardx".to_owned()]));
+        assert!(!super::is_update_handoff_launch(&[
+            "clipboardx".to_owned(),
+            "--minimized".to_owned(),
+        ]));
+        assert!(super::is_update_handoff_launch(&[
+            "clipboardx".to_owned(),
+            "--start-macos-update".to_owned(),
+            "/Applications/Previous.app".to_owned(),
+        ]));
+
+        let temp_path = std::env::temp_dir().join(format!(
+            "clipboardx_startup_locale_{}.toml",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_file(&temp_path);
+        assert_eq!(super::detect_saved_locale(&temp_path), "zh-CN");
+
+        let write_ok = std::fs::write(&temp_path, "locale = \"en-US\" # preferred\n[retention]\n");
+        assert!(write_ok.is_ok());
+        assert_eq!(super::detect_saved_locale(&temp_path), "en-US");
+        let _ = std::fs::remove_file(&temp_path);
+    }
+
+    #[test]
+    fn smoke_launch_config_parses_cli_and_env_overrides() {
+        let disabled = super::parse_smoke_launch_config(&["clipboardx".to_owned()], None, None);
+        assert!(!disabled.enabled);
+        assert!(disabled.data_dir.is_none());
+
+        let cli = super::parse_smoke_launch_config(
+            &[
+                "clipboardx".to_owned(),
+                "--smoke-test".to_owned(),
+                "--data-dir".to_owned(),
+                "/tmp/cbx-smoke".to_owned(),
+            ],
+            None,
+            None,
+        );
+        assert!(cli.enabled);
+        assert_eq!(cli.data_dir, Some(PathBuf::from("/tmp/cbx-smoke")));
+
+        let env_cfg = super::parse_smoke_launch_config(
+            &["clipboardx".to_owned()],
+            Some("1"),
+            Some("/tmp/env-smoke"),
+        );
+        assert!(env_cfg.enabled);
+        assert_eq!(env_cfg.data_dir, Some(PathBuf::from("/tmp/env-smoke")));
+
+        assert!(!super::should_preinit_logging_for_cli(&[
+            "clipboardx".to_owned(),
+            "--smoke-test".to_owned(),
+            "--data-dir=/tmp/cbx".to_owned(),
+        ]));
+    }
+}

@@ -786,3 +786,63 @@ fn platform_micro_crates_enforce_safety_comments_xinitthreads_and_clean_comments
         }
     }
 }
+
+#[test]
+fn cbx_app_enforces_single_focus_driver_single_storage_boundary_and_binary_name() {
+    let root = workspace_root();
+    let app_cargo = fs::read_to_string(root.join("crates/cbx-app/Cargo.toml")).unwrap_or_default();
+    assert!(
+        app_cargo.contains("[[bin]]") && app_cargo.contains("name = \"clipboardx\""),
+        "cbx-app/Cargo.toml must declare `[[bin]] name = \"clipboardx\"`"
+    );
+    for forbidden_dep in [
+        "rust-i18n",
+        "tracing-appender",
+        "syntect",
+        "rusqlite",
+        "gpui-kit-assets",
+    ] {
+        assert!(
+            !app_cargo.contains(forbidden_dep),
+            "cbx-app/Cargo.toml must not depend on `{forbidden_dep}`"
+        );
+    }
+
+    let app_src = root.join("crates/cbx-app/src");
+    let mut app_files = Vec::new();
+    collect_rs_files(&app_src, &mut app_files);
+
+    for file in app_files {
+        let rel = file
+            .strip_prefix(&app_src)
+            .unwrap_or(&file)
+            .to_string_lossy()
+            .replace('\\', "/");
+        let content = fs::read_to_string(&file).unwrap_or_default();
+
+        for (idx, raw_line) in content.lines().enumerate() {
+            let code = raw_line.split("//").next().unwrap_or("");
+            if rel != "focus_driver.rs" {
+                assert!(
+                    !code.contains("window.focus(") && !code.contains(".focus(window,"),
+                    "focus transfer outside `focus_driver.rs` is forbidden at {rel}:{}",
+                    idx + 1
+                );
+            }
+            if rel != "runtime/storage_worker.rs" {
+                for store_ctor in [
+                    "HistoryStore::open",
+                    "VaultStore::new",
+                    "BlobStore::new",
+                    "OsSecretStore::",
+                ] {
+                    assert!(
+                        !code.contains(store_ctor),
+                        "storage construction `{store_ctor}` outside `runtime/storage_worker.rs` is forbidden at {rel}:{}",
+                        idx + 1
+                    );
+                }
+            }
+        }
+    }
+}

@@ -652,6 +652,72 @@ impl CoreEngine {
         self.vault.checkpoint_wal_passive();
     }
 
+    pub fn reclaim_disk_space(&self) -> Result<(), ClipboardXError> {
+        Ok(self.service.store().reclaim_disk_space()?)
+    }
+
+    pub fn cas_thumb_bytes(&self) -> u64 {
+        self.service
+            .store()
+            .distinct_thumb_refs()
+            .unwrap_or_default()
+            .iter()
+            .map(|h| self.service.store().blobs().blob_file_len(h))
+            .fold(0_u64, u64::saturating_add)
+    }
+
+    pub fn export_cbx(
+        &self,
+        path: &std::path::Path,
+        passphrase: Option<&[u8]>,
+    ) -> Result<crate::archive::CbxExportStats, ClipboardXError> {
+        let vault_opt = self
+            .vault
+            .is_unlocked(
+                self.config.vault_unlock_policy,
+                self.config.vault_timeout_minutes,
+            )
+            .then_some(&self.vault);
+        crate::archive::CbxArchive::export_to_path_with_config(
+            path,
+            self.service.store(),
+            vault_opt,
+            Some(&self.config),
+            passphrase,
+        )
+    }
+
+    pub fn import_cbx(
+        &mut self,
+        path: &std::path::Path,
+        passphrase: Option<&[u8]>,
+    ) -> Result<(crate::archive::CbxImportStats, Option<AppConfig>), ClipboardXError> {
+        let vault_opt = self
+            .vault
+            .is_unlocked(
+                self.config.vault_unlock_policy,
+                self.config.vault_timeout_minutes,
+            )
+            .then_some(&self.vault);
+        let outcome = crate::archive::CbxArchive::import_from_path_with_config(
+            path,
+            self.service.store(),
+            vault_opt,
+            passphrase,
+        )?;
+        self.reload_from_storage()?;
+        Ok(outcome)
+    }
+
+    pub fn import_ditto(
+        &mut self,
+        ditto_db_path: &std::path::Path,
+    ) -> Result<crate::ditto::DittoImportStats, ClipboardXError> {
+        let stats = crate::ditto::import_ditto_database(self.service.store(), ditto_db_path)?;
+        self.reload_from_storage()?;
+        Ok(stats)
+    }
+
     fn reload_hot_index(&mut self) -> Result<(), ClipboardXError> {
         self.hot_index =
             hydrate_hot_index_from_service(&self.service, &self.groups_cache, self.hot_soft_cap)?;

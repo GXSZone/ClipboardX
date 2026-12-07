@@ -1,6 +1,7 @@
 //! Background channel actor ([`CoreEngineActor`]) and serialized command protocol
 //! ([`EngineCommand`]) decoupling UI threads from SQLite locks.
 
+use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
@@ -12,6 +13,8 @@ use cbx_model::{
 use crossbeam_channel::{Receiver, Sender};
 use zeroize::Zeroizing;
 
+use crate::archive::{CbxExportStats, CbxImportStats};
+use crate::ditto::DittoImportStats;
 pub use crate::engine::{CoreEngine, DEFAULT_SNAPSHOT_QUERY_LIMIT, EngineWakeup, ViewFilterState};
 use crate::service::DeletedClipSnapshot;
 use crate::snapshot::{RenderSnapshot, SnapshotReadHandle};
@@ -186,6 +189,29 @@ pub enum EngineCommand {
         ids: Vec<ClipItemId>,
         separator: String,
         reply: Sender<Result<String, ClipboardXError>>,
+    },
+    ReclaimDiskSpace {
+        reply: Sender<Result<(), ClipboardXError>>,
+    },
+    CasThumbBytes {
+        reply: Sender<u64>,
+    },
+    CheckpointWalPassive {
+        reply: Option<Sender<()>>,
+    },
+    ExportCbx {
+        path: PathBuf,
+        passphrase: Option<Zeroizing<Vec<u8>>>,
+        reply: Sender<Result<CbxExportStats, ClipboardXError>>,
+    },
+    ImportCbx {
+        path: PathBuf,
+        passphrase: Option<Zeroizing<Vec<u8>>>,
+        reply: Sender<Result<(CbxImportStats, Option<AppConfig>), ClipboardXError>>,
+    },
+    ImportDitto {
+        path: PathBuf,
+        reply: Sender<Result<DittoImportStats, ClipboardXError>>,
     },
     Shutdown,
 }
@@ -590,6 +616,71 @@ impl CoreEngineActor {
         })
     }
 
+    pub fn reclaim_disk_space(&self) -> Result<(), ClipboardXError> {
+        self.request(|reply| EngineCommand::ReclaimDiskSpace { reply })
+    }
+
+    pub fn cas_thumb_bytes(&self) -> u64 {
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        if self
+            .tx
+            .send(EngineCommand::CasThumbBytes { reply: reply_tx })
+            .is_err()
+        {
+            return 0;
+        }
+        reply_rx.recv().unwrap_or(0)
+    }
+
+    pub fn checkpoint_wal_passive(&self) {
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        if self
+            .tx
+            .send(EngineCommand::CheckpointWalPassive {
+                reply: Some(reply_tx),
+            })
+            .is_ok()
+        {
+            let _ = reply_rx.recv();
+        }
+    }
+
+    pub fn export_cbx(
+        &self,
+        path: &Path,
+        passphrase: Option<&[u8]>,
+    ) -> Result<CbxExportStats, ClipboardXError> {
+        let pass = passphrase.map(|p| Zeroizing::new(p.to_vec()));
+        let target = path.to_path_buf();
+        self.request(|reply| EngineCommand::ExportCbx {
+            path: target,
+            passphrase: pass,
+            reply,
+        })
+    }
+
+    pub fn import_cbx(
+        &self,
+        path: &Path,
+        passphrase: Option<&[u8]>,
+    ) -> Result<(CbxImportStats, Option<AppConfig>), ClipboardXError> {
+        let pass = passphrase.map(|p| Zeroizing::new(p.to_vec()));
+        let target = path.to_path_buf();
+        self.request(|reply| EngineCommand::ImportCbx {
+            path: target,
+            passphrase: pass,
+            reply,
+        })
+    }
+
+    pub fn import_ditto(&self, path: &Path) -> Result<DittoImportStats, ClipboardXError> {
+        let target = path.to_path_buf();
+        self.request(|reply| EngineCommand::ImportDitto {
+            path: target,
+            reply,
+        })
+    }
+
     /// Signals the background actor thread to flush WAL checkpoints and terminate cleanly.
     pub fn shutdown(&self) {
         let _ = self.tx.send(EngineCommand::Shutdown);
@@ -857,6 +948,37 @@ fn run_actor_loop(mut engine: CoreEngine, rx: Receiver<EngineCommand>) {
                 reply,
             } => {
                 let _ = reply.send(engine.service().load_merged_plain_text(&ids, &separator));
+            }
+            EngineCommand::ReclaimDiskSpace { reply } => {
+                let _ = reply.send(engine.reclaim_disk_space());
+            }
+            EngineCommand::CasThumbBytes { reply } => {
+                let _ = reply.send(engine.cas_thumb_bytes());
+            }
+            EngineCommand::CheckpointWalPassive { reply } => {
+                engine.checkpoint_wal_passive();
+                if let Some(tx) = reply {
+                    let _ = tx.send(());
+                }
+            }
+            EngineCommand::ExportCbx {
+                path,
+                passphrase,
+                reply,
+            } => {
+                let pass_ref = passphrase.as_deref().map(Vec::as_slice);
+                let _ = reply.send(engine.export_cbx(&path, pass_ref));
+            }
+            EngineCommand::ImportCbx {
+                path,
+                passphrase,
+                reply,
+            } => {
+                let pass_ref = passphrase.as_deref().map(Vec::as_slice);
+                let _ = reply.send(engine.import_cbx(&path, pass_ref));
+            }
+            EngineCommand::ImportDitto { path, reply } => {
+                let _ = reply.send(engine.import_ditto(&path));
             }
             EngineCommand::Shutdown => break,
         }

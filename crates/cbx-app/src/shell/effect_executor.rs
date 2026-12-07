@@ -1,0 +1,852 @@
+//! Non-reentrant native window effect executor, toolkit geometry bridges, custom shadow
+//! synchronization, and borderless blind-drag tracking.
+//!
+//! Every native window placement, z-order, activation, and popup positioning call that could
+//! synchronously trigger OS window messages is deferred via `cx.spawn` outside active GPUI
+//! `App` / `Context` borrows and guarded by monotonic generation tokens so stale async tasks
+//! never overwrite newer state.
+
+use std::cell::Cell;
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use cbx_model::{BlindDragMoveDecision, BlindDragOrigin, HoverPopupPlacement, LayoutSpec};
+use cbx_shell_fsm::{
+    DOCK_MARGIN_LOGICAL, LogicalRect, PopupPositionInput, compute_drawer_expand_origin,
+    compute_initial_popup_logical_rect, compute_initial_tray_menu_logical_rect,
+    compute_logical_hover_popup_rect,
+};
+use cbx_ui_primitives::{
+    MotionSpec, SpringConfig, SpringState, arm_shell_blind_drag, evaluate_shell_blind_drag_move,
+    finish_shell_blind_drag,
+};
+use gpui_kit::{
+    AnyWindowHandle, App, AsyncApp, Bounds, Context, MouseButton, MouseMoveEvent, Pixels, Point,
+    WeakEntity, Window, point, px, size,
+};
+
+use crate::history::DrawerTransitionVisual;
+use crate::platform_bridge::{PlatformBundle, global_platform_bundle, window_shadow_margin};
+use crate::shell::layout_transition::{AtomicDrawerExpandTarget, FluidDrawerSpec, ShellMorphAnim};
+use crate::shell::{ActivePage, AppWorkspaceView};
+
+/// Advances a monotonic generation counter and returns a shared cell plus the newly minted token.
+pub(super) fn bump_effect_gen(cell: &Rc<Cell<u64>>) -> (Rc<Cell<u64>>, u64) {
+    let next = cell.get().wrapping_add(1);
+    cell.set(next);
+    (Rc::clone(cell), next)
+}
+
+/// Converts a toolkit-agnostic [`LogicalRect`] into GPUI [`Bounds<Pixels>`].
+pub(super) fn logical_rect_to_bounds(rect: LogicalRect) -> Bounds<Pixels> {
+    Bounds::new(
+        point(px(rect.x), px(rect.y)),
+        size(px(rect.width), px(rect.height)),
+    )
+}
+
+/// Converts GPUI [`Bounds<Pixels>`] into a toolkit-agnostic [`LogicalRect`].
+pub(super) fn bounds_to_logical_rect(bounds: Bounds<Pixels>) -> LogicalRect {
+    LogicalRect::new(
+        f32::from(bounds.origin.x),
+        f32::from(bounds.origin.y),
+        f32::from(bounds.size.width),
+        f32::from(bounds.size.height),
+    )
+}
+
+/// Pre-computes logical `Bounds<Pixels>` for opening the main floating panel directly at its
+/// target popup origin without first-frame centered flashing.
+pub(super) fn compute_initial_popup_window_bounds(
+    visual_size: (f32, f32),
+    scale: f32,
+    input: PopupPositionInput<'_>,
+) -> Option<Bounds<Pixels>> {
+    compute_initial_popup_logical_rect(visual_size, scale, window_shadow_margin(), input)
+        .map(logical_rect_to_bounds)
+}
+
+/// Pre-computes logical `Bounds<Pixels>` for opening the custom tray context menu directly
+/// beside the tray anchor `(anchor_x, anchor_y)`.
+pub(super) fn compute_initial_tray_menu_bounds(
+    anchor_x: i32,
+    anchor_y: i32,
+    work_area: Option<(i32, i32, i32, i32)>,
+    scale: f32,
+) -> Option<Bounds<Pixels>> {
+    compute_initial_tray_menu_logical_rect(
+        anchor_x,
+        anchor_y,
+        work_area,
+        scale,
+        window_shadow_margin(),
+    )
+    .map(logical_rect_to_bounds)
+}
+
+/// Computes logical hover-preview popup bounds beside the main window on sessions without
+/// physical screen rectangle introspection.
+pub(super) fn compute_logical_popup_bounds(
+    main_bounds: Bounds<Pixels>,
+    row_visual_center_y: f32,
+    card_w: f32,
+    total_w: f32,
+    total_h: f32,
+) -> (Bounds<Pixels>, bool) {
+    let (rect, on_left) = compute_logical_hover_popup_rect(
+        bounds_to_logical_rect(main_bounds),
+        row_visual_center_y,
+        card_w,
+        total_w,
+        total_h,
+        window_shadow_margin(),
+    );
+    (logical_rect_to_bounds(rect), on_left)
+}
+
+/// Synchronizes the native custom shadow hit-test region for `window` at `visual_radius`.
+pub(super) fn sync_native_shadow_region(window: &Window, visual_radius: f32) {
+    sync_native_shadow_region_scaled(window.scale_factor(), visual_radius);
+}
+
+/// Synchronizes the native custom shadow hit-test region using an explicit DPI `scale`.
+pub(super) fn sync_native_shadow_region_scaled(scale: f32, visual_radius: f32) {
+    let safe_scale = if scale.is_finite() {
+        scale.max(0.5)
+    } else {
+        1.0
+    };
+    global_platform_bundle()
+        .window_frame
+        .configure_custom_shadow_window(
+            (window_shadow_margin() * safe_scale).round() as i32,
+            (visual_radius * safe_scale).round() as i32,
+        );
+}
+
+/// Resizes `window`'s outer GPUI bounds to fit `(visual_w, visual_h)` plus the custom shadow margin.
+pub(super) fn resize_visual_window(window: &mut Window, visual_w: f32, visual_h: f32) {
+    let pad = window_shadow_margin() * 2.0;
+    window.resize(size(px(visual_w + pad), px(visual_h + pad)));
+}
+
+/// Defers OS main-window visual bounds, foreground activation, or topmost z-order changes
+/// outside active GPUI `App` borrows, cancelling any superseded in-flight placement task.
+pub(super) fn schedule_main_window_placement(
+    gen_cell: &Rc<Cell<u64>>,
+    bounds: Option<(i32, i32, i32, i32, bool)>,
+    bring_to_front: Option<bool>,
+    topmost_only: Option<bool>,
+    cx: &mut App,
+) {
+    let (guard_cell, token) = bump_effect_gen(gen_cell);
+    cx.spawn(async move |_| {
+        if guard_cell.get() != token {
+            return;
+        }
+        let platform = global_platform_bundle();
+        if let Some((px_x, px_y, phys_w, phys_h, keep_topmost)) = bounds {
+            let _ = platform.window_frame.apply_main_window_visual_bounds(
+                px_x,
+                px_y,
+                phys_w,
+                phys_h,
+                Some(keep_topmost),
+            );
+        }
+        if let Some(keep_topmost) = bring_to_front {
+            platform
+                .window_frame
+                .bring_main_window_to_front(keep_topmost);
+        } else if let Some(topmost) = topmost_only {
+            platform.window_frame.set_main_window_topmost(topmost);
+        }
+    })
+    .detach();
+}
+
+/// Defers non-activating hover-preview popup positioning outside active GPUI `App` borrows.
+pub(super) fn schedule_hover_popup_position(
+    gen_cell: &Rc<Cell<u64>>,
+    placement: HoverPopupPlacement,
+    cx: &mut App,
+) {
+    let (guard_cell, token) = bump_effect_gen(gen_cell);
+    cx.spawn(async move |_| {
+        if guard_cell.get() == token {
+            let _ = global_platform_bundle()
+                .window_focus
+                .position_hover_preview_popup(placement);
+        }
+    })
+    .detach();
+}
+
+/// Defers hiding the pooled hover-preview popup window outside active GPUI `App` borrows.
+pub(super) fn schedule_hover_popup_hide(gen_cell: &Rc<Cell<u64>>, cx: &mut App) {
+    let (guard_cell, token) = bump_effect_gen(gen_cell);
+    cx.spawn(async move |_| {
+        if guard_cell.get() == token {
+            global_platform_bundle()
+                .window_focus
+                .hide_hover_preview_popup();
+        }
+    })
+    .detach();
+}
+
+/// Defers hover-preview popup foreground activation outside active GPUI `Context` borrows,
+/// skipping activation if a newer show/hide generation superseded the request.
+pub(super) fn schedule_hover_popup_activate(gen_cell: &Rc<Cell<u64>>, cx: &mut App) {
+    let guard_cell = Rc::clone(gen_cell);
+    let token = guard_cell.get();
+    cx.spawn(async move |_| {
+        if guard_cell.get() == token {
+            global_platform_bundle()
+                .window_focus
+                .activate_hover_preview_popup();
+        }
+    })
+    .detach();
+}
+
+/// Defers restoring keyboard focus from the hover-preview popup back to the main panel
+/// outside active GPUI `Context` borrows.
+pub(super) fn schedule_hover_popup_restore_main_focus(gen_cell: &Rc<Cell<u64>>, cx: &mut App) {
+    let guard_cell = Rc::clone(gen_cell);
+    let token = guard_cell.get();
+    cx.spawn(async move |_| {
+        if guard_cell.get() == token {
+            global_platform_bundle()
+                .window_focus
+                .restore_main_window_focus_from_hover_preview();
+        }
+    })
+    .detach();
+}
+
+/// Defers transient tray-menu popup positioning and topmost configuration outside active
+/// GPUI `App` borrows.
+pub(super) fn schedule_transient_tray_popup_config(
+    anchor_x: i32,
+    anchor_y: i32,
+    phys_w: i32,
+    phys_h: i32,
+    phys_margin: i32,
+    cx: &mut App,
+) {
+    cx.spawn(async move |_| {
+        global_platform_bundle()
+            .window_focus
+            .configure_transient_popup_window(anchor_x, anchor_y, phys_w, phys_h, phys_margin);
+    })
+    .detach();
+}
+
+/// Defers floating desktop pin-sticker window chrome and topmost setup outside active GPUI borrows.
+pub(super) fn schedule_pin_sticker_window_config(cx: &mut App) {
+    cx.spawn(async move |_| {
+        global_platform_bundle()
+            .window_frame
+            .configure_pin_sticker_window();
+    })
+    .detach();
+}
+
+/// Waits until `AppWorkspaceView::render` advances past `baseline_render` before revealing
+/// an atomic freeze-curtain window resize.
+pub(super) async fn wait_for_render_advance(
+    this: &WeakEntity<AppWorkspaceView>,
+    win_handle: AnyWindowHandle,
+    geom_token: u64,
+    baseline_render: u64,
+    trigger_flush: bool,
+    cx: &mut AsyncApp,
+) -> bool {
+    let platform = global_platform_bundle();
+    if trigger_flush {
+        platform.window_frame.flush_main_window_paint();
+    }
+    for attempt in 0..8 {
+        let mut valid = false;
+        let mut advanced = false;
+        let _ = this.update(cx, |ws, _| {
+            valid = ws.geom_gen == geom_token;
+            advanced = ws.render_count != baseline_render;
+        });
+        if !valid {
+            return false;
+        }
+        if advanced {
+            return true;
+        }
+        let _ = win_handle.update(cx, |_, window, _| {
+            window.refresh();
+        });
+        if attempt > 0 && trigger_flush {
+            platform.window_frame.flush_main_window_paint();
+        }
+        cx.background_executor()
+            .timer(Duration::from_millis(8))
+            .await;
+    }
+    let mut valid = false;
+    let _ = this.update(cx, |ws, _| {
+        valid = ws.geom_gen == geom_token;
+    });
+    valid
+}
+
+/// Parameters for non-reentrant physical panel placement and post-resize render synchronization.
+pub(super) struct PanelPlaceSpec {
+    pub(super) geom_token: u64,
+    pub(super) baseline_render: u64,
+    pub(super) scale: f32,
+    pub(super) exact_origin: Option<(i32, i32)>,
+    pub(super) fallback_origin: Option<(i32, i32)>,
+    pub(super) phys_size: (i32, i32),
+    pub(super) logical_size: (f32, f32),
+    pub(super) edge_margin_phys: i32,
+}
+
+/// Synchronizes native custom shadow margins, places or clamps the physical panel window, and
+/// awaits one GPUI render pass before lifting an active atomic freeze curtain.
+pub(super) async fn place_panel_and_wait(
+    this: &WeakEntity<AppWorkspaceView>,
+    win_handle: AnyWindowHandle,
+    platform: &PlatformBundle,
+    spec: PanelPlaceSpec,
+    cx: &mut AsyncApp,
+) -> bool {
+    sync_native_shadow_region_scaled(spec.scale, LayoutSpec::WINDOW_RADIUS);
+    let placed = if let Some((tx, ty)) = spec.exact_origin {
+        platform.window_frame.apply_main_window_visual_bounds(
+            tx,
+            ty,
+            spec.phys_size.0,
+            spec.phys_size.1,
+            None,
+        )
+    } else {
+        platform
+            .window_frame
+            .resize_main_window_clamped(
+                spec.phys_size.0,
+                spec.phys_size.1,
+                spec.fallback_origin,
+                spec.edge_margin_phys,
+            )
+            .is_some()
+    };
+    if placed {
+        if !wait_for_render_advance(
+            this,
+            win_handle,
+            spec.geom_token,
+            spec.baseline_render,
+            true,
+            cx,
+        )
+        .await
+        {
+            return false;
+        }
+    } else {
+        let _ = win_handle.update(cx, |_, window, _| {
+            resize_visual_window(window, spec.logical_size.0, spec.logical_size.1);
+        });
+    }
+    true
+}
+
+impl AppWorkspaceView {
+    /// Finalizes `MorphCompletion::ShrinkToPanel` via an atomic freeze-curtain handoff once the
+    /// pure-GPU morph reaches its target slim or custom-dual width.
+    pub(super) fn finish_shrink_to_panel(
+        &mut self,
+        morph: ShellMorphAnim,
+        target_origin: Option<(i32, i32)>,
+        target_size: (f32, f32),
+        apply_slim: Option<bool>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let (target_width, target_height) = target_size;
+        self.geom_gen = self.geom_gen.wrapping_add(1);
+        let geom_token = self.geom_gen;
+        if let Some(slim_flag) = apply_slim {
+            self.history
+                .update(cx, |h, cx| h.apply_slim_mode(slim_flag, window, cx));
+        }
+        self.pending_stage_transition = true;
+        self.locked_shell_rect = Some((morph.to_x, morph.to_y, target_width, target_height));
+        self.locked_shell_hide_content = false;
+        let pre_handoff_render = self.render_count;
+        let scale = window.scale_factor();
+        let win_handle = window.window_handle();
+        let phys_w = (target_width * scale).round() as i32;
+        let phys_h = (target_height * scale).round() as i32;
+        let edge_margin_phys = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
+        let needs_curtain = morph.to_x.abs() > 0.5 || morph.to_y.abs() > 0.5;
+        let platform = Arc::clone(&self.runtime.platform);
+
+        self.window_geom_task = Some(cx.spawn(async move |this, cx| {
+            if !wait_for_render_advance(
+                &this,
+                win_handle,
+                geom_token,
+                pre_handoff_render,
+                false,
+                cx,
+            )
+            .await
+            {
+                return;
+            }
+            let transition_guard = if needs_curtain {
+                target_origin.map(|(tx, ty)| {
+                    platform.enter_atomic_window_transition(tx, ty, phys_w, phys_h, true)
+                })
+            } else {
+                None
+            };
+            let mut post_resize_baseline = 0u64;
+            let mut still_valid = false;
+            let _ = win_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |ws, cx| {
+                    if ws.geom_gen != geom_token {
+                        return;
+                    }
+                    still_valid = true;
+                    ws.locked_shell_rect = None;
+                    ws.locked_shell_hide_content = false;
+                    post_resize_baseline = ws.render_count;
+                    cx.notify();
+                });
+                window.refresh();
+            });
+            if !still_valid {
+                return;
+            }
+            if !place_panel_and_wait(
+                &this,
+                win_handle,
+                platform.as_ref(),
+                PanelPlaceSpec {
+                    geom_token,
+                    baseline_render: post_resize_baseline,
+                    scale,
+                    exact_origin: target_origin,
+                    fallback_origin: None,
+                    phys_size: (phys_w, phys_h),
+                    logical_size: (target_width, target_height),
+                    edge_margin_phys,
+                },
+                cx,
+            )
+            .await
+            {
+                return;
+            }
+            if let Some(guard) = transition_guard {
+                guard.finish_after_paint();
+            }
+            let _ = win_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |ws, cx| {
+                    if ws.geom_gen == geom_token {
+                        ws.pending_stage_transition = false;
+                        ws.schedule_animation_frame(window, cx);
+                        cx.notify();
+                    }
+                });
+                window.refresh();
+            });
+        }));
+    }
+
+    /// Schedules a work-area clamped main window resize outside active GPUI borrows.
+    pub(super) fn schedule_clamped_resize(
+        &mut self,
+        visual_w: f32,
+        visual_h: f32,
+        preferred_origin: Option<(i32, i32)>,
+        record_settings_origin: bool,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let geom_token = self.cancel_pending_geometry();
+        let scale = window.scale_factor();
+        let win_handle = window.window_handle();
+        let phys_w = (visual_w * scale).round() as i32;
+        let phys_h = (visual_h * scale).round() as i32;
+        let phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
+        let platform = Arc::clone(&self.runtime.platform);
+        self.window_geom_task = Some(cx.spawn(async move |this, cx| {
+            let still_valid = this
+                .read_with(cx, |ws, _| ws.geom_gen == geom_token)
+                .unwrap_or(false);
+            if !still_valid {
+                return;
+            }
+            sync_native_shadow_region_scaled(scale, LayoutSpec::WINDOW_RADIUS);
+            let settled = platform.window_frame.resize_main_window_clamped(
+                phys_w,
+                phys_h,
+                preferred_origin,
+                phys_margin,
+            );
+            if settled.is_none() {
+                let _ = win_handle.update(cx, |_, window, _| {
+                    resize_visual_window(window, visual_w, visual_h);
+                });
+            }
+            if record_settings_origin {
+                let _ = this.update(cx, |ws, _| {
+                    if ws.geom_gen == geom_token {
+                        ws.settings_settled_origin = settled;
+                    }
+                });
+            }
+        }));
+    }
+
+    /// Executes an atomic freeze-curtain native window expansion from slim width to dual width
+    /// for either `HistoryDual` or `Settings`, preventing any one-frame right-edge flash.
+    pub(super) fn spawn_atomic_drawer_expand(
+        &mut self,
+        geom_token: u64,
+        cur_h: f32,
+        target: AtomicDrawerExpandTarget,
+        window: &Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let dual_w = self.dual_width();
+        let slim_w = self.slim_width();
+        let scale = window.scale_factor().max(0.5);
+        let win_handle = window.window_handle();
+        let platform = Arc::clone(&self.runtime.platform);
+        let (pre_origin, phys_start_w, phys_start_h, start_w) =
+            Self::current_physical_visual_metrics(window, slim_w, cur_h, scale);
+        match target {
+            AtomicDrawerExpandTarget::HistoryDual { .. } => {
+                self.pre_expand_origin = pre_origin;
+                self.expanded_settled_origin = None;
+            }
+            AtomicDrawerExpandTarget::Settings => {
+                self.pre_settings_origin = pre_origin;
+                self.settings_settled_origin = None;
+            }
+        }
+        let phys_w = (dual_w * scale).round() as i32;
+        let phys_h = (cur_h * scale).round() as i32;
+        let edge_margin_phys = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
+        let work_area = platform.display.main_window_monitor_work_area();
+        let predicted = pre_origin
+            .map(|orig| {
+                compute_drawer_expand_origin(
+                    orig,
+                    phys_start_w,
+                    phys_w,
+                    phys_start_h,
+                    work_area,
+                    edge_margin_phys,
+                )
+            })
+            .or_else(|| {
+                platform.window_frame.predict_clamped_visual_origin(
+                    phys_w,
+                    phys_h,
+                    pre_origin,
+                    edge_margin_phys,
+                )
+            });
+        let (raw_from_x, origin_shifted) = match (pre_origin, predicted) {
+            (Some((px_x, px_y)), Some((sx, sy))) => (
+                (px_x - sx) as f32 / scale,
+                (px_x - sx).abs() > 1 || (px_y - sy).abs() > 1,
+            ),
+            _ => (0.0, false),
+        };
+        let from_x = raw_from_x.clamp(0.0, (dual_w - start_w).max(0.0));
+        let needs_curtain = origin_shifted || from_x.abs() > 0.5;
+
+        self.window_geom_task = Some(cx.spawn(async move |this, cx| {
+            let still_valid = this
+                .read_with(cx, |ws, _| ws.geom_gen == geom_token)
+                .unwrap_or(false);
+            if !still_valid {
+                return;
+            }
+            let transition_guard = if needs_curtain {
+                pre_origin.map(|(px_x, px_y)| {
+                    platform.enter_atomic_window_transition(
+                        px_x,
+                        px_y,
+                        phys_start_w,
+                        phys_start_h,
+                        false,
+                    )
+                })
+            } else {
+                None
+            };
+            let hold_at_start = transition_guard.as_ref().is_some_and(|g| g.is_active());
+            let mut post_resize_baseline = 0u64;
+
+            let _ = win_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |ws, cx| {
+                    if ws.geom_gen != geom_token {
+                        return;
+                    }
+                    ws.locked_shell_rect = None;
+                    ws.locked_shell_hide_content = false;
+                    let clamped_slim_w = start_w.min(dual_w);
+                    let r = LayoutSpec::WINDOW_RADIUS;
+                    let now = Instant::now();
+                    match target {
+                        AtomicDrawerExpandTarget::Settings => {
+                            ws.page = ActivePage::Settings;
+                            ws.settings_settled_origin = predicted;
+                            ws.shell_morph = Some(
+                                ShellMorphAnim::new(
+                                    (from_x, 0.0, clamped_slim_w, cur_h, r),
+                                    (0.0, 0.0, dual_w, cur_h, r),
+                                    (dual_w, cur_h),
+                                    now,
+                                    MotionSpec::DRAWER_EXPAND_MS,
+                                )
+                                .with_fade(true)
+                                .with_hold(hold_at_start)
+                                .with_spring(SpringState::new(0.0, 1.0, SpringConfig::drawer())),
+                            );
+                        }
+                        AtomicDrawerExpandTarget::HistoryDual { animate } => {
+                            ws.expanded_settled_origin = predicted;
+                            ws.history.update(cx, |h, cx| {
+                                h.apply_slim_mode(false, window, cx);
+                                let vis = animate.then_some(DrawerTransitionVisual {
+                                    open: 0.0,
+                                    current_w: clamped_slim_w,
+                                    slim_w: clamped_slim_w,
+                                    dual_w,
+                                });
+                                h.set_drawer_transition(vis, cx);
+                            });
+                            if animate {
+                                ws.shell_morph = Some(
+                                    ShellMorphAnim::new(
+                                        (from_x, 0.0, clamped_slim_w, cur_h, r),
+                                        (0.0, 0.0, dual_w, cur_h, r),
+                                        (dual_w, cur_h),
+                                        now,
+                                        MotionSpec::DRAWER_EXPAND_MS,
+                                    )
+                                    .with_drawer(FluidDrawerSpec {
+                                        from_open: 0.0,
+                                        to_open: 1.0,
+                                        slim_w: clamped_slim_w,
+                                        dual_w,
+                                    })
+                                    .with_hold(hold_at_start)
+                                    .with_spring(
+                                        SpringState::new(0.0, 1.0, SpringConfig::drawer()),
+                                    ),
+                                );
+                            }
+                        }
+                    }
+                    post_resize_baseline = ws.render_count;
+                    cx.notify();
+                });
+                window.refresh();
+            });
+
+            if !place_panel_and_wait(
+                &this,
+                win_handle,
+                platform.as_ref(),
+                PanelPlaceSpec {
+                    geom_token,
+                    baseline_render: post_resize_baseline,
+                    scale,
+                    exact_origin: predicted,
+                    fallback_origin: pre_origin,
+                    phys_size: (phys_w, phys_h),
+                    logical_size: (dual_w, cur_h),
+                    edge_margin_phys,
+                },
+                cx,
+            )
+            .await
+            {
+                return;
+            }
+            if let Some(guard) = transition_guard {
+                guard.finish_after_paint();
+            }
+            let _ = win_handle.update(cx, |_, window, cx| {
+                let _ = this.update(cx, |ws, cx| {
+                    if ws.geom_gen != geom_token {
+                        return;
+                    }
+                    if let Some(morph) = ws.shell_morph.as_mut() {
+                        let release_at = Instant::now();
+                        morph.hold_at_start = false;
+                        morph.started_at = release_at;
+                        morph.last_step_at = release_at;
+                    }
+                    ws.schedule_animation_frame(window, cx);
+                    cx.notify();
+                });
+                window.refresh();
+            });
+        }));
+    }
+}
+
+/// Non-reentrant shell pointer bridge forwarding borderless blind-drag gestures into the
+/// process-wide `WindowInputArbiter` and coalescing OS window moves via generation tokens.
+#[derive(Clone, Default)]
+pub(super) struct BlindDragTracker {
+    move_gen: Rc<Cell<u64>>,
+}
+
+impl BlindDragTracker {
+    pub(super) fn new() -> Self {
+        Self {
+            move_gen: Rc::new(Cell::new(0)),
+        }
+    }
+
+    pub(super) fn move_gen(&self) -> &Rc<Cell<u64>> {
+        &self.move_gen
+    }
+
+    pub(super) fn on_mouse_down(&mut self, position: Point<Pixels>, scale_factor: f32) {
+        let platform = global_platform_bundle();
+        arm_shell_blind_drag(BlindDragOrigin {
+            window_x: f32::from(position.x),
+            window_y: f32::from(position.y),
+            screen_cursor: platform.display.cursor_screen_pos(),
+            visual_origin: platform.window_frame.main_window_visual_origin(),
+            scale_factor,
+        });
+    }
+
+    /// Completes the current pointer press/drag cycle and returns `true` if the window moved.
+    pub(super) fn on_mouse_up(&mut self) -> bool {
+        finish_shell_blind_drag()
+    }
+
+    pub(super) fn on_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut App,
+    ) -> bool {
+        let left_pressed = ev.pressed_button == Some(MouseButton::Left);
+        let screen_cursor = global_platform_bundle().display.cursor_screen_pos();
+        let decision = evaluate_shell_blind_drag_move(
+            left_pressed,
+            f32::from(ev.position.x),
+            f32::from(ev.position.y),
+            screen_cursor,
+        );
+        match decision {
+            BlindDragMoveDecision::Idle => false,
+            BlindDragMoveDecision::MoveVisualTo { x, y } => {
+                let (guard_cell, token) = bump_effect_gen(&self.move_gen);
+                cx.spawn(async move |_| {
+                    if guard_cell.get() == token {
+                        let _ = global_platform_bundle()
+                            .window_frame
+                            .move_main_window_visual_to(x, y);
+                    }
+                })
+                .detach();
+                true
+            }
+            BlindDragMoveDecision::StartNativeDrag => {
+                window.start_window_move();
+                let (guard_cell, token) = bump_effect_gen(&self.move_gen);
+                cx.spawn(async move |_| {
+                    if guard_cell.get() == token {
+                        global_platform_bundle()
+                            .window_frame
+                            .begin_native_window_drag();
+                    }
+                })
+                .detach();
+                true
+            }
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cbx_model::WindowPopupPosition;
+    use cbx_shell_fsm::{DOCK_MARGIN_LOGICAL, TRAY_MENU_HEIGHT, TRAY_MENU_WIDTH};
+
+    use super::*;
+
+    #[test]
+    fn monotonic_effect_generation_advances_and_invalidates_older_tokens() {
+        let cell = Rc::new(Cell::new(0));
+        let (c1, t1) = bump_effect_gen(&cell);
+        assert_eq!(t1, 1);
+        assert_eq!(c1.get(), 1);
+
+        let (c2, t2) = bump_effect_gen(&cell);
+        assert_eq!(t2, 2);
+        assert_ne!(c1.get(), t1);
+        assert_eq!(c2.get(), t2);
+    }
+
+    #[test]
+    fn logical_rect_and_gpui_bounds_roundtrip_cleanly() {
+        let rect = LogicalRect::new(-52.0, 128.5, 784.0, 524.0);
+        let bounds = logical_rect_to_bounds(rect);
+        let roundtrip = bounds_to_logical_rect(bounds);
+        assert_eq!(roundtrip, rect);
+    }
+
+    #[test]
+    fn initial_popup_and_tray_bounds_include_active_shadow_padding() {
+        let work = Some((0, 0, 2880, 1728));
+        let monitors = [(0, 0, 2880, 1728)];
+        let scale = 1.5;
+        let pad = window_shadow_margin() * 2.0;
+
+        let popup = compute_initial_popup_window_bounds(
+            (680.0, 420.0),
+            scale,
+            PopupPositionInput {
+                mode: WindowPopupPosition::AutoEdge,
+                phys_w: (680.0 * scale).round() as i32,
+                phys_h: (420.0 * scale).round() as i32,
+                margin: (DOCK_MARGIN_LOGICAL * scale).round() as i32,
+                cursor_pos: Some((1000, 800)),
+                cursor_work_area: work,
+                caret_rect: None,
+                caret_work_area: None,
+                remembered_origin: None,
+                fallback_work_area: work,
+                all_work_areas: &monitors,
+            },
+        );
+        assert!(popup.is_some());
+        if let Some(b) = popup {
+            assert_eq!(f32::from(b.size.width), 680.0 + pad);
+            assert_eq!(f32::from(b.size.height), 420.0 + pad);
+        }
+
+        let tray = compute_initial_tray_menu_bounds(2600, 1700, work, scale);
+        assert!(tray.is_some());
+        if let Some(tb) = tray {
+            assert_eq!(f32::from(tb.size.width), TRAY_MENU_WIDTH + pad);
+            assert_eq!(f32::from(tb.size.height), TRAY_MENU_HEIGHT + pad);
+        }
+    }
+}

@@ -1,0 +1,1225 @@
+//! Shared desktop application runtime assembling the single-writer [`CoreEngineActor`],
+//! wait-free [`RenderSnapshot`] read handle, OS capability bundle, global hotkeys, system tray,
+//! OCR plugins, background self-updater, and dual-layer GPU image LRU caches.
+
+pub mod config_persister;
+mod paste_executor;
+mod services;
+mod storage_worker;
+mod updater_worker;
+
+use std::cell::RefCell;
+use std::collections::HashSet;
+use std::path::{Path, PathBuf};
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::{Arc, Mutex};
+use std::time::{Duration, Instant};
+
+use cbx_engine::{
+    AppPaths, ClipboardCoalescer, CoalesceDecision, ConfigStore, CoreEngineActor, EngineWakeup,
+    RenderSnapshot, SnapshotReadHandle,
+};
+use cbx_model::{
+    AppConfig, ClipItemId, ClipKind, ClipboardPayload, ClipboardXError, ForegroundWindowToken,
+    HotkeyEventKind, Locale, NativeTrayLabels, TrayAction, UpdateReleaseInfo,
+};
+use cbx_ocr::OcrPluginManager;
+use cbx_platform_bundle::{
+    CaptureGate, ClipboardWatchSubscription, HotkeyCaptureSubscription,
+    HotkeyRegistrationIssueCallback, HotkeySubscription, HotkeyTriggerStateMachine, PlatformBundle,
+    SelfWriteSuppressor, TrayController, TriggerOutcome, cleanup_stale_temp_drag_pngs,
+    is_reserved_system_hotkey, parse_hotkey,
+};
+use cbx_updater::StagedUpdate;
+use gpui_kit::Image;
+
+use crate::image_registry::{
+    BoundedImageLruCache, MAX_FULL_IMAGE_BYTES, MAX_FULL_IMAGE_CACHE, MAX_SHARED_IMAGE_BYTES,
+    MAX_SHARED_IMAGE_CACHE,
+};
+
+use self::config_persister::{
+    ConfigPersister, PENDING_TOAST_TTL, push_toast_to_slot, should_skip_captured_payload,
+    take_fresh_toast_from_slot,
+};
+use self::storage_worker::spawn_isolated_engine_actor;
+use self::updater_worker::{
+    OcrWorkerDeps, spawn_background_maintenance, spawn_background_ocr_worker,
+    spawn_periodic_update_check,
+};
+
+/// Events sent from background listeners, engine snapshots, or settings to the GPUI UI loop.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UiEvent {
+    HistoryUpdated,
+    ConfigUpdated,
+    UpdateStateChanged,
+    ToastUpdated,
+    ActivateExistingInstance,
+    TogglePanelFromCli,
+}
+
+/// Identifies one of the three configurable global shortcut bindings.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum HotkeySlot {
+    Toggle,
+    Compact,
+    Pause,
+}
+
+/// Runtime state machine for zero-telemetry background and manual software updates.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum UpdateStatus {
+    #[default]
+    Idle,
+    Checking,
+    UpToDate,
+    Available(UpdateReleaseInfo),
+    Downloading(UpdateReleaseInfo),
+    ReadyToRestart {
+        info: UpdateReleaseInfo,
+        staged: StagedUpdate,
+    },
+    AppliedPendingRelaunch(String),
+    Error(String),
+}
+
+impl UpdateStatus {
+    /// Returns the active release metadata across `Available`, `Downloading`, and `ReadyToRestart`.
+    pub fn release_info(&self) -> Option<&UpdateReleaseInfo> {
+        match self {
+            Self::Available(info) | Self::Downloading(info) | Self::ReadyToRestart { info, .. } => {
+                Some(info)
+            }
+            _ => None,
+        }
+    }
+
+    /// Returns whether an actionable update should surface subtle indicators in the UI.
+    pub fn has_actionable_update(&self) -> bool {
+        matches!(
+            self,
+            Self::Available(_) | Self::Downloading(_) | Self::ReadyToRestart { .. }
+        )
+    }
+}
+
+/// Download and SHA-256 verification state machine for the optional RapidOCR ONNX plugin.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub enum OcrDownloadStatus {
+    #[default]
+    Idle,
+    Downloading {
+        stage: String,
+        downloaded_bytes: u64,
+        total_bytes: Option<u64>,
+    },
+    Error(String),
+}
+
+/// Breakdown of local encrypted storage disk usage in bytes.
+#[derive(Debug, Clone, Copy, Default)]
+pub struct StorageBreakdown {
+    pub db_bytes: u64,
+    pub blobs_bytes: u64,
+    pub thumbs_bytes: u64,
+}
+
+impl StorageBreakdown {
+    pub fn total_bytes(self) -> u64 {
+        self.db_bytes
+            .saturating_add(self.blobs_bytes)
+            .saturating_add(self.thumbs_bytes)
+    }
+}
+
+type UiWakeupCallback = Arc<dyn Fn() + Send + Sync>;
+pub(crate) type UiWakeupSlot = Arc<Mutex<Option<UiWakeupCallback>>>;
+pub(crate) type PendingToastSlot = Arc<Mutex<Option<(String, Instant)>>>;
+
+pub(crate) fn trigger_ui_wakeup(slot: &UiWakeupSlot) {
+    let cb = slot.lock().ok().and_then(|g| g.clone());
+    if let Some(cb) = cb {
+        cb();
+    }
+}
+
+/// RAII scope guard incremented while an OS native modal file dialog is open so focus-blur
+/// auto-hide or capsule collapse never dismisses the floating panel mid-dialog.
+pub struct ModalDialogGuard {
+    depth: Arc<AtomicUsize>,
+}
+
+impl ModalDialogGuard {
+    fn acquire(depth: Arc<AtomicUsize>) -> Self {
+        depth.fetch_add(1, Ordering::AcqRel);
+        Self { depth }
+    }
+}
+
+impl Drop for ModalDialogGuard {
+    fn drop(&mut self) {
+        let mut cur = self.depth.load(Ordering::Acquire);
+        while let Err(next) = self.depth.compare_exchange_weak(
+            cur,
+            cur.saturating_sub(1),
+            Ordering::AcqRel,
+            Ordering::Acquire,
+        ) {
+            cur = next;
+        }
+    }
+}
+
+/// Shared application runtime coordinating [`CoreEngineActor`], wait-free [`RenderSnapshot`]
+/// reads, cross-platform [`PlatformBundle`] services, and UI-thread GPU image caches.
+pub struct AppRuntime {
+    data_dir: PathBuf,
+    history_db_path: PathBuf,
+    vault_db_path: PathBuf,
+    blobs_dir: PathBuf,
+    thumbs_dir: PathBuf,
+    updates_dir: PathBuf,
+    config_persister: ConfigPersister,
+    pub config: Arc<Mutex<AppConfig>>,
+    pub engine: CoreEngineActor,
+    snapshot: SnapshotReadHandle,
+    pub ocr_plugins: OcrPluginManager,
+    ocr_tx: Sender<ClipItemId>,
+    ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
+    ocr_download_status: Arc<Mutex<OcrDownloadStatus>>,
+    update_status: Arc<Mutex<UpdateStatus>>,
+    update_banner_dismissed: AtomicBool,
+    modal_dialog_depth: Arc<AtomicUsize>,
+    pub platform: Arc<PlatformBundle>,
+    capture_gate: CaptureGate,
+    pub suppressor: SelfWriteSuppressor,
+    pub paused: Arc<AtomicBool>,
+    hotkey_sub: Mutex<Option<Box<dyn HotkeySubscription>>>,
+    pub trigger_sm: Mutex<HotkeyTriggerStateMachine>,
+    tray: Mutex<Option<Box<dyn TrayController>>>,
+    pub last_foreground: Mutex<Option<ForegroundWindowToken>>,
+    pub last_foreground_app: Mutex<Option<String>>,
+    pub(crate) image_cache: RefCell<BoundedImageLruCache>,
+    pub(crate) full_image_cache: RefCell<BoundedImageLruCache>,
+    pub(crate) evicted_gpu_images: RefCell<Vec<Arc<Image>>>,
+    _watcher: Mutex<Option<Box<dyn ClipboardWatchSubscription>>>,
+    ui_rx: Mutex<Receiver<UiEvent>>,
+    pub(super) ui_tx: Sender<UiEvent>,
+    pub(super) ui_wakeup: UiWakeupSlot,
+    pub(super) pending_toast: PendingToastSlot,
+    pub(super) pending_auto_paste: Mutex<Option<(Option<ForegroundWindowToken>, &'static str)>>,
+}
+
+impl AppRuntime {
+    /// Initializes directories, master keys, single-writer encrypted engine actor,
+    /// OS tray, global hotkeys, and background clipboard capture.
+    pub fn bootstrap(
+        before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
+    ) -> Result<Rc<Self>, ClipboardXError> {
+        let paths = AppPaths::resolve_default()?;
+        Self::bootstrap_with_options(paths, false, true, true, before_opening_data)
+    }
+
+    /// Initializes an isolated encrypted runtime for native `--smoke-test` startup verification
+    /// without touching the user's real data directory, OS keyring, autostart entries, or
+    /// background clipboard/update watchers.
+    pub fn bootstrap_smoke(paths: AppPaths) -> Result<Rc<Self>, ClipboardXError> {
+        Self::bootstrap_with_options(paths, true, false, false, || Ok(()))
+    }
+
+    /// Initializes a deterministic, fully encrypted isolated runtime for headless GPUI UI tests.
+    #[cfg(test)]
+    pub fn new_for_headless_ui_test(root: PathBuf) -> Result<Rc<Self>, ClipboardXError> {
+        Self::bootstrap_with_options(AppPaths::from_root(root), true, false, false, || Ok(()))
+    }
+
+    fn bootstrap_with_options(
+        paths: AppPaths,
+        isolated_local_secret: bool,
+        start_background_workers: bool,
+        sync_os_autostart: bool,
+        before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
+    ) -> Result<Rc<Self>, ClipboardXError> {
+        ensure_runtime_dirs(&paths)?;
+
+        if start_background_workers {
+            let _ = cleanup_stale_temp_drag_pngs(Duration::from_secs(300));
+        }
+
+        let config_store = ConfigStore::new(paths.config_path.clone());
+        let config = config_store.load_or_default()?;
+        crate::i18n::set_locale(config.locale.code());
+
+        let suppressor = SelfWriteSuppressor::new();
+        let platform = Arc::new(PlatformBundle::detect_with_suppressor(suppressor.clone()));
+        let caps = platform.capabilities();
+
+        let (ui_tx, ui_rx) = mpsc::channel();
+        let ui_wakeup: UiWakeupSlot = Arc::new(Mutex::new(None));
+
+        let engine_tx = ui_tx.clone();
+        let engine_wakeup_slot = Arc::clone(&ui_wakeup);
+        let engine_wakeup: EngineWakeup = Arc::new(move |_rev| {
+            let _ = engine_tx.send(UiEvent::HistoryUpdated);
+            trigger_ui_wakeup(&engine_wakeup_slot);
+        });
+
+        let engine = spawn_isolated_engine_actor(
+            &paths,
+            config.clone(),
+            &caps,
+            isolated_local_secret,
+            Some(engine_wakeup),
+            before_opening_data,
+        )?;
+        let snapshot = engine.snapshot_handle();
+
+        let gate = CaptureGate::from_config(&config);
+        let paused = Arc::new(AtomicBool::new(false));
+        let shared_config = Arc::new(Mutex::new(config));
+        let desktop_for_autostart = Arc::clone(&platform.desktop);
+        let config_persister = ConfigPersister::spawn(
+            config_store,
+            Arc::clone(&shared_config),
+            Arc::new(move |enabled| {
+                if sync_os_autostart
+                    && let Err(err) = desktop_for_autostart.sync_launch_at_startup(enabled)
+                {
+                    tracing::warn!(error = %err, "launch-at-startup synchronization failed");
+                }
+            }),
+        );
+
+        let plugins_dir = paths.plugins_dir.clone();
+        let system_for_plugins = Arc::clone(&platform.system);
+        let ocr_plugins = OcrPluginManager::new(plugins_dir.clone()).with_command_configurator(
+            Arc::new(move |cmd| {
+                system_for_plugins.configure_background_child_command(cmd);
+            }),
+        );
+        let ocr_in_flight = Arc::new(Mutex::new(HashSet::new()));
+        let (ocr_tx, ocr_rx) = mpsc::channel::<ClipItemId>();
+        if start_background_workers {
+            spawn_background_ocr_worker(
+                OcrWorkerDeps {
+                    platform: Arc::clone(&platform),
+                    engine: engine.clone(),
+                    config: Arc::clone(&shared_config),
+                    plugins_dir,
+                    ocr_in_flight: Arc::clone(&ocr_in_flight),
+                    ui_tx: ui_tx.clone(),
+                    ui_wakeup: Arc::clone(&ui_wakeup),
+                },
+                ocr_rx,
+            );
+        }
+
+        let watcher = if start_background_workers {
+            let engine_for_watch = engine.clone();
+            let platform_for_watch = Arc::clone(&platform);
+            let config_arc = Arc::clone(&shared_config);
+            let paused_flag = Arc::clone(&paused);
+            let ocr_queue = ocr_tx.clone();
+            let in_flight = Arc::clone(&ocr_in_flight);
+            let coalescer = Arc::new(Mutex::new(ClipboardCoalescer::default()));
+            match platform.start_clipboard_watcher(
+                gate.clone(),
+                Box::new(move |event| {
+                    if paused_flag.load(Ordering::Acquire) {
+                        return;
+                    }
+                    let fingerprint = payload_coalesce_fingerprint(&event.payload);
+                    if let Ok(mut guard) = coalescer.lock()
+                        && matches!(
+                            guard.evaluate(
+                                &fingerprint,
+                                event.source_app_name.as_deref(),
+                                event.captured_at_ms
+                            ),
+                            CoalesceDecision::DropDuplicate
+                        )
+                    {
+                        return;
+                    }
+                    let cfg_snap = config_arc
+                        .lock()
+                        .map(|c| c.clone())
+                        .unwrap_or_else(|_| AppConfig::default());
+                    if should_skip_captured_payload(&event.payload, &cfg_snap) {
+                        return;
+                    }
+                    let is_image_event = event.payload.kind() == ClipKind::Image;
+                    match engine_for_watch.ingest_event(event) {
+                        Ok(Some(id)) => {
+                            if is_image_event && cfg_snap.auto_ocr_native {
+                                if let Ok(mut set) = in_flight.lock() {
+                                    set.insert(id);
+                                }
+                                let _ = ocr_queue.send(id);
+                            }
+                            if is_image_event {
+                                platform_for_watch.system.trim_process_working_set();
+                            }
+                        }
+                        Ok(None) => {}
+                        Err(err) => {
+                            tracing::warn!(error = %err, "clipboard event ingestion failed");
+                        }
+                    }
+                }),
+            ) {
+                Ok(handle) => Some(handle),
+                Err(err) => {
+                    tracing::warn!(error = %err, "clipboard watcher initialization failed");
+                    None
+                }
+            }
+        } else {
+            None
+        };
+
+        let ocr_download_status = Arc::new(Mutex::new(OcrDownloadStatus::Idle));
+        let update_status = Arc::new(Mutex::new(UpdateStatus::Idle));
+        let updates_dir = paths.updates_dir.clone();
+
+        if start_background_workers {
+            spawn_periodic_update_check(
+                Arc::clone(&platform),
+                Arc::clone(&shared_config),
+                Arc::clone(&update_status),
+                ui_tx.clone(),
+                Arc::clone(&ui_wakeup),
+            );
+
+            spawn_background_maintenance(
+                Arc::clone(&platform),
+                engine.clone(),
+                Arc::clone(&shared_config),
+                paths.data_dir.clone(),
+                ui_tx.clone(),
+                Arc::clone(&ui_wakeup),
+            );
+        }
+
+        let thumbs_dir = paths.data_dir.join("thumbs");
+        Ok(Rc::new(Self {
+            data_dir: paths.data_dir,
+            history_db_path: paths.history_db_path,
+            vault_db_path: paths.vault_db_path,
+            blobs_dir: paths.blobs_dir,
+            thumbs_dir,
+            updates_dir,
+            config_persister,
+            config: shared_config,
+            engine,
+            snapshot,
+            ocr_plugins,
+            ocr_tx,
+            ocr_in_flight,
+            ocr_download_status,
+            update_status,
+            update_banner_dismissed: AtomicBool::new(false),
+            modal_dialog_depth: Arc::new(AtomicUsize::new(0)),
+            platform,
+            capture_gate: gate,
+            suppressor,
+            paused,
+            hotkey_sub: Mutex::new(None),
+            trigger_sm: Mutex::new(HotkeyTriggerStateMachine::new()),
+            tray: Mutex::new(None),
+            last_foreground: Mutex::new(None),
+            last_foreground_app: Mutex::new(None),
+            image_cache: RefCell::new(BoundedImageLruCache::new(
+                MAX_SHARED_IMAGE_CACHE,
+                MAX_SHARED_IMAGE_BYTES,
+            )),
+            full_image_cache: RefCell::new(BoundedImageLruCache::new(
+                MAX_FULL_IMAGE_CACHE,
+                MAX_FULL_IMAGE_BYTES,
+            )),
+            evicted_gpu_images: RefCell::new(Vec::new()),
+            _watcher: Mutex::new(watcher),
+            ui_rx: Mutex::new(ui_rx),
+            ui_tx,
+            ui_wakeup,
+            pending_toast: Arc::new(Mutex::new(None)),
+            pending_auto_paste: Mutex::new(None),
+        }))
+    }
+
+    /// Returns a wait-free [`SnapshotReadHandle`] for high-refresh UI views.
+    pub fn snapshot_handle(&self) -> SnapshotReadHandle {
+        self.snapshot.clone()
+    }
+
+    /// Loads the latest immutable [`RenderSnapshot`] (`ClipRowMeta`, `Group`, password-free
+    /// `VaultRowMeta`) with zero SQLite locking.
+    pub fn render_snapshot(&self) -> Arc<RenderSnapshot> {
+        self.snapshot.load_full()
+    }
+
+    fn build_hotkey_issue_callback(&self) -> HotkeyRegistrationIssueCallback {
+        Arc::new(|issue| {
+            tracing::warn!(
+                slot = ?issue.slot,
+                shortcut = %issue.shortcut,
+                reason = %issue.reason,
+                "global hotkey registration reported issue"
+            );
+        })
+    }
+
+    fn register_hotkeys_with_slot(
+        &self,
+        toggle: &str,
+        compact: &str,
+        pause: &str,
+        required_slot: Option<HotkeyEventKind>,
+    ) -> Result<Box<dyn HotkeySubscription>, cbx_model::PlatformError> {
+        self.platform.input.register_hotkeys(
+            toggle,
+            compact,
+            pause,
+            required_slot,
+            self.build_hotkey_issue_callback(),
+        )
+    }
+
+    /// Initializes the OS tray icon and global hotkeys **after** GPUI has started its native
+    /// application loop (`Application::run`).
+    pub fn init_desktop_integrations(&self) {
+        let cfg = self.snapshot_config();
+        let sub = match self.register_hotkeys_with_slot(
+            &cfg.toggle_hotkey,
+            &cfg.compact_hotkey,
+            &cfg.pause_hotkey,
+            None,
+        ) {
+            Ok(sub) => Some(sub),
+            Err(err) => {
+                tracing::warn!(error = %err, "global hotkey registration partially unavailable");
+                None
+            }
+        };
+        if let Ok(mut guard) = self.hotkey_sub.lock() {
+            *guard = sub;
+        }
+
+        if cfg.show_tray_icon {
+            let _ = self.ensure_tray_created();
+        } else {
+            self.destroy_tray();
+        }
+    }
+
+    /// Starts an interactive global hotkey capture session for Settings when supported by the OS.
+    pub fn start_hotkey_capture(&self) -> Option<Box<dyn HotkeyCaptureSubscription>> {
+        self.platform.input.start_hotkey_capture().ok().flatten()
+    }
+
+    /// Returns `true` when the system tray icon is currently registered and active.
+    pub fn has_tray(&self) -> bool {
+        self.tray.lock().is_ok_and(|g| g.is_some())
+    }
+
+    /// Builds a localized snapshot of OS-native tray menu labels matching current pause,
+    /// one-shot privacy bypass, and active UI locale state.
+    pub fn current_tray_labels(&self) -> NativeTrayLabels {
+        let pause_toggle = if self.is_paused() {
+            crate::t!("tray.resume").into_owned()
+        } else {
+            crate::t!("tray.pause_manual").into_owned()
+        };
+        let ignore_next_copy = if self.is_ignore_next_copy_armed() {
+            crate::t!("tray.ignore_next_copy_armed").into_owned()
+        } else {
+            crate::t!("tray.ignore_next_copy").into_owned()
+        };
+        NativeTrayLabels {
+            show_hide: crate::t!("tray.show_hide").into_owned(),
+            pause_toggle,
+            ignore_next_copy,
+            settings: crate::t!("tray.settings").into_owned(),
+            quit: crate::t!("tray.quit").into_owned(),
+        }
+    }
+
+    /// Synchronizes live OS-native tray menu labels in place when the tray is active.
+    pub fn sync_tray_labels(&self) {
+        let labels = self.current_tray_labels();
+        if let Ok(guard) = self.tray.lock()
+            && let Some(tray) = guard.as_ref()
+        {
+            tray.sync_labels(&labels);
+        }
+    }
+
+    /// Attempts to create and attach the OS tray icon if not already present.
+    pub fn ensure_tray_created(&self) -> bool {
+        if self.has_tray() {
+            return true;
+        }
+        let labels = self.current_tray_labels();
+        match self.platform.desktop.create_tray(&labels) {
+            Ok(svc) => {
+                if let Ok(mut guard) = self.tray.lock() {
+                    *guard = Some(svc);
+                }
+                true
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "system tray initialization failed");
+                false
+            }
+        }
+    }
+
+    /// Explicitly removes and drops the OS tray icon when `show_tray_icon` is disabled or on exit.
+    pub fn destroy_tray(&self) {
+        if let Ok(mut guard) = self.tray.lock() {
+            *guard = None;
+        }
+    }
+
+    /// Blocks until any queued serial `config.toml` write has finished persisting to disk.
+    pub fn flush_pending_config(&self) {
+        self.config_persister.flush();
+    }
+
+    /// Flushes pending config writes, checkpoints both SQLite WAL files passively via the single-writer
+    /// actor, and drops global OS hotkey and tray registrations cleanly before process exit.
+    pub fn shutdown_gracefully(&self) {
+        self.flush_pending_config();
+        self.engine.checkpoint_wal_passive();
+        if let Ok(mut guard) = self.hotkey_sub.lock() {
+            *guard = None;
+        }
+        self.destroy_tray();
+    }
+
+    /// Enqueues a transient user-facing Toast notification and wakes the UI loop immediately.
+    pub fn push_toast(&self, message: impl Into<String>) {
+        push_toast_to_slot(
+            &self.pending_toast,
+            &self.ui_tx,
+            &self.ui_wakeup,
+            message.into(),
+        );
+    }
+
+    /// Takes the latest queued Toast message if it has not expired past [`PENDING_TOAST_TTL`].
+    pub fn take_pending_toast(&self) -> Option<String> {
+        take_fresh_toast_from_slot(&self.pending_toast, Instant::now(), PENDING_TOAST_TTL)
+    }
+
+    /// Installs a thread-safe wakeup callback invoked whenever background threads enqueue a `UiEvent`.
+    pub fn set_ui_wakeup(&self, cb: Arc<dyn Fn() + Send + Sync>) {
+        if let Ok(mut slot) = self.ui_wakeup.lock() {
+            *slot = Some(cb);
+        }
+    }
+
+    pub fn notify_ui(&self, ev: UiEvent) {
+        let _ = self.ui_tx.send(ev);
+        trigger_ui_wakeup(&self.ui_wakeup);
+    }
+
+    /// Asks the single-writer engine actor to shrink non-essential hot-index and SQLite heap caches.
+    pub fn reclaim_storage_memory(&self) {
+        let _ = self.engine.shrink_memory();
+    }
+
+    pub fn drain_ui_events(&self) -> Vec<UiEvent> {
+        let mut events = Vec::new();
+        if let Ok(rx) = self.ui_rx.lock() {
+            while let Ok(ev) = rx.try_recv() {
+                events.push(ev);
+            }
+        }
+        events
+    }
+
+    pub fn poll_tray_action(&self) -> Option<TrayAction> {
+        let guard = self.tray.lock().ok()?;
+        guard.as_ref()?.poll_action()
+    }
+
+    pub fn is_paused(&self) -> bool {
+        self.paused.load(Ordering::Acquire)
+    }
+
+    /// Arms a one-shot privacy bypass that skips the next external clipboard copy.
+    pub fn ignore_next_copy(&self) {
+        self.capture_gate.ignore_next_once();
+        self.sync_tray_labels();
+    }
+
+    /// Returns `true` while the one-shot "ignore next copy" privacy bypass is armed.
+    pub fn is_ignore_next_copy_armed(&self) -> bool {
+        self.capture_gate.is_ignore_next_once_armed()
+    }
+
+    pub fn toggle_pause(&self) -> bool {
+        let next = !self.paused.load(Ordering::Acquire);
+        if next {
+            self.capture_gate.pause_indefinitely();
+            self.paused.store(true, Ordering::Release);
+        } else {
+            self.platform.resume_capture(&self.capture_gate);
+            self.paused.store(false, Ordering::Release);
+        }
+        self.sync_tray_labels();
+        next
+    }
+
+    pub fn snapshot_config(&self) -> AppConfig {
+        self.config
+            .lock()
+            .map(|c| c.clone())
+            .unwrap_or_else(|_| AppConfig::default())
+    }
+
+    /// Mutates persistent settings atomically, updates runtime locale/autostart/engine config,
+    /// schedules a serial `config.toml` save off the UI thread, and notifies open UI windows.
+    pub fn update_config(&self, mutator: impl FnOnce(&mut AppConfig)) -> AppConfig {
+        let mut prev_locale = Locale::ZhCn;
+        let mut prev_startup = false;
+        let snapshot = if let Ok(mut cfg) = self.config.lock() {
+            prev_locale = cfg.locale;
+            prev_startup = cfg.launch_at_startup;
+            mutator(&mut cfg);
+            cfg.clone()
+        } else {
+            AppConfig::default()
+        };
+
+        if snapshot.locale != prev_locale {
+            crate::i18n::set_locale(snapshot.locale.code());
+            self.sync_tray_labels();
+        }
+        self.capture_gate.update_from_config(&snapshot);
+        let _ = self.engine.update_config(snapshot.clone());
+        self.notify_ui(UiEvent::ConfigUpdated);
+
+        let sync_startup =
+            (snapshot.launch_at_startup != prev_startup).then_some(snapshot.launch_at_startup);
+        self.config_persister.schedule_save(sync_startup);
+        snapshot
+    }
+
+    pub fn set_compact_mode(&self, compact: bool) {
+        let mut updated_for_engine = None;
+        let should_save = if let Ok(mut cfg) = self.config.lock() {
+            if cfg.is_compact_mode == compact {
+                return;
+            }
+            cfg.is_compact_mode = compact;
+            updated_for_engine = Some(cfg.clone());
+            cfg.remember_compact_mode
+        } else {
+            false
+        };
+        if let Some(cfg) = updated_for_engine {
+            let _ = self.engine.update_config(cfg);
+        }
+        if should_save {
+            self.config_persister.schedule_save(None);
+        }
+    }
+
+    /// Silently persists the last manually dragged panel origin without broadcasting `ConfigUpdated`.
+    pub fn persist_window_origin(&self, origin: (i32, i32)) {
+        let changed = if let Ok(mut cfg) = self.config.lock() {
+            if cfg.remembered_window_origin == Some(origin) {
+                return;
+            }
+            cfg.remembered_window_origin = Some(origin);
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.config_persister.schedule_save(None);
+        }
+    }
+
+    /// Silently persists the user's custom logical panel height without broadcasting `ConfigUpdated`.
+    pub fn persist_window_height(&self, height: Option<f32>) {
+        let normalized = height
+            .filter(|h| h.is_finite())
+            .map(AppConfig::clamp_window_height);
+        let changed = if let Ok(mut cfg) = self.config.lock() {
+            let unchanged = match (cfg.remembered_window_height, normalized) {
+                (None, None) => true,
+                (Some(a), Some(b)) => (a - b).abs() < 0.5,
+                _ => false,
+            };
+            if unchanged {
+                return;
+            }
+            cfg.remembered_window_height = normalized;
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.config_persister.schedule_save(None);
+        }
+    }
+
+    /// Silently persists the user's custom logical panel width for slim or dual mode independently.
+    pub fn persist_window_width(&self, is_slim: bool, width: Option<f32>) {
+        let normalized = width.filter(|w| w.is_finite()).map(|w| {
+            if is_slim {
+                AppConfig::clamp_slim_width(w)
+            } else {
+                AppConfig::clamp_dual_width(w)
+            }
+        });
+        let changed = if let Ok(mut cfg) = self.config.lock() {
+            let slot = if is_slim {
+                &mut cfg.remembered_slim_width
+            } else {
+                &mut cfg.remembered_dual_width
+            };
+            let unchanged = match (*slot, normalized) {
+                (None, None) => true,
+                (Some(a), Some(b)) => (a - b).abs() < 0.5,
+                _ => false,
+            };
+            if unchanged {
+                return;
+            }
+            *slot = normalized;
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.config_persister.schedule_save(None);
+        }
+    }
+
+    /// Silently persists the user's preferred hover preview card height without broadcasting `ConfigUpdated`.
+    pub fn persist_hover_preview_height(&self, height: Option<f32>) {
+        let normalized = height
+            .filter(|h| h.is_finite())
+            .map(AppConfig::clamp_hover_preview_height);
+        let changed = if let Ok(mut cfg) = self.config.lock() {
+            let unchanged = match (cfg.hover_preview_height, normalized) {
+                (None, None) => true,
+                (Some(a), Some(b)) => (a - b).abs() < 0.5,
+                _ => false,
+            };
+            if unchanged {
+                return;
+            }
+            cfg.hover_preview_height = normalized;
+            true
+        } else {
+            false
+        };
+        if changed {
+            self.config_persister.schedule_save(None);
+        }
+    }
+
+    /// Acquires a RAII guard indicating an OS modal dialog (open/save file picker) is active.
+    pub fn enter_modal_dialog(&self) -> ModalDialogGuard {
+        ModalDialogGuard::acquire(Arc::clone(&self.modal_dialog_depth))
+    }
+
+    /// Returns `true` while any OS modal file dialog initiated by the panel is currently open.
+    pub fn has_active_modal_dialog(&self) -> bool {
+        self.modal_dialog_depth.load(Ordering::Acquire) > 0
+    }
+
+    pub fn remember_foreground_window(&self) {
+        if self.platform.window_focus.is_own_process_foreground() {
+            return;
+        }
+        let token = self.platform.window_focus.capture_foreground_window();
+        if token.is_some()
+            && let Ok(mut guard) = self.last_foreground.lock()
+        {
+            *guard = token;
+        }
+        let app_info = self.platform.window_focus.query_active_window_info();
+        if let Some(app_name) = app_info.app_name.filter(|name| !name.trim().is_empty()) {
+            if let Ok(mut guard) = self.last_foreground_app.lock() {
+                *guard = Some(app_name.clone());
+            }
+            let _ = self.engine.set_active_app(Some(app_name));
+        }
+    }
+
+    /// Returns the last captured external foreground application name for contextual Frecency.
+    pub fn last_foreground_app_name(&self) -> Option<String> {
+        self.last_foreground_app
+            .lock()
+            .ok()
+            .and_then(|guard| guard.clone())
+    }
+
+    pub(super) fn current_foreground_target(&self) -> Option<ForegroundWindowToken> {
+        self.last_foreground.lock().ok().and_then(|guard| *guard)
+    }
+
+    /// Consumes and translates global hotkey state transitions cleanly, reconciling
+    /// `trigger_sm.visible` against the true window visibility before evaluating toggle presses.
+    pub fn handle_hotkey_tick(
+        &self,
+        panel_actually_visible: bool,
+    ) -> (Option<HotkeyEventKind>, TriggerOutcome) {
+        let cfg = self.snapshot_config();
+        let ev = self
+            .hotkey_sub
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().and_then(|sub| sub.poll_event()));
+
+        let toggle_outcome = match ev {
+            Some(HotkeyEventKind::TogglePanelPressed) => self
+                .trigger_sm
+                .lock()
+                .map(|mut sm| {
+                    sync_trigger_visibility(&mut sm, panel_actually_visible);
+                    sm.on_hotkey_pressed(cfg.hotkey_trigger_mode, Instant::now())
+                })
+                .unwrap_or(TriggerOutcome::None),
+            Some(HotkeyEventKind::TogglePanelReleased) => self
+                .trigger_sm
+                .lock()
+                .map(|mut sm| {
+                    sm.on_modifier_tick(
+                        cfg.hotkey_trigger_mode,
+                        false,
+                        cfg.hold_threshold_ms,
+                        Instant::now(),
+                    )
+                })
+                .unwrap_or(TriggerOutcome::None),
+            _ => TriggerOutcome::None,
+        };
+
+        (ev, toggle_outcome)
+    }
+
+    /// Returns `true` when at least one `Win+*` hotkey is currently overridden via Windows
+    /// low-level keyboard hook instead of `RegisterHotKey`.
+    pub fn is_hotkey_hook_active(&self) -> bool {
+        self.hotkey_sub
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|s| s.is_system_hook_active()))
+            .unwrap_or(false)
+    }
+
+    /// Dynamically validates, re-registers, and persists a modified global hotkey binding,
+    /// rolling back to the previous OS registration if the target shortcut is already claimed.
+    pub fn update_hotkey(&self, slot: HotkeySlot, new_spec: String) -> Result<(), String> {
+        parse_hotkey(&new_spec).map_err(|err| err.to_string())?;
+        if is_reserved_system_hotkey(&new_spec) {
+            return Err(format!(
+                "reserved system security shortcut '{new_spec}' cannot be overridden"
+            ));
+        }
+        let prev = self.snapshot_config();
+        let (next_toggle, next_compact, next_pause) = match slot {
+            HotkeySlot::Toggle => (
+                new_spec,
+                prev.compact_hotkey.clone(),
+                prev.pause_hotkey.clone(),
+            ),
+            HotkeySlot::Compact => (
+                prev.toggle_hotkey.clone(),
+                new_spec,
+                prev.pause_hotkey.clone(),
+            ),
+            HotkeySlot::Pause => (
+                prev.toggle_hotkey.clone(),
+                prev.compact_hotkey.clone(),
+                new_spec,
+            ),
+        };
+
+        {
+            let mut guard = self
+                .hotkey_sub
+                .lock()
+                .map_err(|_| "hotkey mutex poisoned".to_owned())?;
+            let required_event = match slot {
+                HotkeySlot::Toggle => HotkeyEventKind::TogglePanelPressed,
+                HotkeySlot::Compact => HotkeyEventKind::ToggleCompactPressed,
+                HotkeySlot::Pause => HotkeyEventKind::TogglePausePressed,
+            };
+            *guard = None;
+            match self.register_hotkeys_with_slot(
+                &next_toggle,
+                &next_compact,
+                &next_pause,
+                Some(required_event),
+            ) {
+                Ok(sub) => {
+                    *guard = Some(sub);
+                }
+                Err(err) => {
+                    *guard = self
+                        .register_hotkeys_with_slot(
+                            &prev.toggle_hotkey,
+                            &prev.compact_hotkey,
+                            &prev.pause_hotkey,
+                            None,
+                        )
+                        .ok();
+                    return Err(err.to_string());
+                }
+            }
+        }
+
+        self.update_config(|c| {
+            c.toggle_hotkey = next_toggle;
+            c.compact_hotkey = next_compact;
+            c.pause_hotkey = next_pause;
+        });
+        Ok(())
+    }
+
+    /// Resets all three global hotkeys back to platform defaults and re-registers them.
+    pub fn reset_default_hotkeys(&self) -> Result<(), String> {
+        let defaults = AppConfig::default();
+        let prev = self.snapshot_config();
+        {
+            let mut guard = self
+                .hotkey_sub
+                .lock()
+                .map_err(|_| "hotkey mutex poisoned".to_owned())?;
+            *guard = None;
+            match self.register_hotkeys_with_slot(
+                &defaults.toggle_hotkey,
+                &defaults.compact_hotkey,
+                &defaults.pause_hotkey,
+                None,
+            ) {
+                Ok(sub) => *guard = Some(sub),
+                Err(err) => {
+                    *guard = self
+                        .register_hotkeys_with_slot(
+                            &prev.toggle_hotkey,
+                            &prev.compact_hotkey,
+                            &prev.pause_hotkey,
+                            None,
+                        )
+                        .ok();
+                    return Err(err.to_string());
+                }
+            }
+        }
+        self.update_config(|c| {
+            c.toggle_hotkey = defaults.toggle_hotkey;
+            c.compact_hotkey = defaults.compact_hotkey;
+            c.pause_hotkey = defaults.pause_hotkey;
+        });
+        Ok(())
+    }
+}
+
+/// Fast, zero-dependency 64-bit FNV-1a payload fingerprint for `ClipboardCoalescer` debouncing.
+fn payload_coalesce_fingerprint(payload: &ClipboardPayload) -> String {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    let mut mix = |bytes: &[u8]| {
+        for &b in bytes {
+            hash ^= u64::from(b);
+            hash = hash.wrapping_mul(0x0100_0000_01b3);
+        }
+    };
+    match payload {
+        ClipboardPayload::Text { plain } => {
+            mix(b"T:");
+            mix(plain.as_bytes());
+            format!("t:{}:{hash:016x}", plain.len())
+        }
+        ClipboardPayload::RichText { plain, html, rtf } => {
+            mix(b"R:");
+            mix(plain.as_bytes());
+            if let Some(h) = html {
+                mix(h.as_bytes());
+            }
+            if let Some(r) = rtf {
+                mix(r.as_bytes());
+            }
+            format!("r:{}:{hash:016x}", plain.len())
+        }
+        ClipboardPayload::Image {
+            png_bytes,
+            width,
+            height,
+        } => {
+            mix(b"I:");
+            mix(&width.to_le_bytes());
+            mix(&height.to_le_bytes());
+            mix(png_bytes);
+            format!("i:{width}x{height}:{}:{hash:016x}", png_bytes.len())
+        }
+        ClipboardPayload::Files { paths } => {
+            mix(b"F:");
+            for p in paths {
+                mix(p.as_bytes());
+                mix(b"\0");
+            }
+            format!("f:{}:{hash:016x}", paths.len())
+        }
+    }
+}
+
+/// Reconciles `HotkeyTriggerStateMachine::visible` against actual window visibility.
+pub fn sync_trigger_visibility(sm: &mut HotkeyTriggerStateMachine, panel_actually_visible: bool) {
+    if sm.is_visible() != panel_actually_visible {
+        if panel_actually_visible {
+            sm.mark_shown();
+        } else {
+            sm.mark_hidden();
+        }
+    }
+}
+
+fn ensure_runtime_dirs(paths: &AppPaths) -> Result<(), ClipboardXError> {
+    if let Some(cfg_parent) = paths.config_path.parent() {
+        std::fs::create_dir_all(cfg_parent).map_err(|err| {
+            ClipboardXError::Storage(cbx_model::StorageError::BlobIo(err.to_string()))
+        })?;
+    }
+    for dir in [
+        &paths.data_dir,
+        &paths.blobs_dir,
+        &paths.plugins_dir,
+        &paths.logs_dir,
+        &paths.updates_dir,
+    ] {
+        std::fs::create_dir_all(dir).map_err(|err| {
+            ClipboardXError::Storage(cbx_model::StorageError::BlobIo(err.to_string()))
+        })?;
+    }
+    Ok(())
+}
+
+fn file_len(path: &Path) -> u64 {
+    std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
+}
+
+fn dir_size(dir: &Path) -> u64 {
+    let Ok(entries) = std::fs::read_dir(dir) else {
+        return 0;
+    };
+    let mut total: u64 = 0;
+    for entry in entries.flatten() {
+        if let Ok(meta) = entry.metadata() {
+            if meta.is_file() {
+                total = total.saturating_add(meta.len());
+            } else if meta.is_dir() {
+                total = total.saturating_add(dir_size(&entry.path()));
+            }
+        }
+    }
+    total
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use cbx_model::HotkeyTriggerMode;
+
+    #[test]
+    fn hotkey_trigger_syncs_after_external_focus_blur_hide() {
+        let mut sm = HotkeyTriggerStateMachine::new();
+        let t0 = Instant::now();
+
+        assert_eq!(
+            sm.on_hotkey_pressed(HotkeyTriggerMode::Toggle, t0),
+            TriggerOutcome::Show
+        );
+        assert!(sm.is_visible());
+
+        sync_trigger_visibility(&mut sm, false);
+        assert!(!sm.is_visible());
+
+        assert_eq!(
+            sm.on_hotkey_pressed(HotkeyTriggerMode::Toggle, t0),
+            TriggerOutcome::Show
+        );
+    }
+
+    #[test]
+    fn paste_plain_mode_resolves_default_toggle_xor_shift_override() {
+        assert!(!AppRuntime::resolve_paste_plain_mode(false, false));
+        assert!(AppRuntime::resolve_paste_plain_mode(false, true));
+        assert!(AppRuntime::resolve_paste_plain_mode(true, false));
+        assert!(!AppRuntime::resolve_paste_plain_mode(true, true));
+    }
+
+    #[test]
+    fn modal_dialog_guard_tracks_nested_native_pickers_with_raii_cleanup() {
+        let depth = Arc::new(AtomicUsize::new(0));
+        assert_eq!(depth.load(Ordering::Acquire), 0);
+        {
+            let _g1 = ModalDialogGuard::acquire(Arc::clone(&depth));
+            assert_eq!(depth.load(Ordering::Acquire), 1);
+            {
+                let _g2 = ModalDialogGuard::acquire(Arc::clone(&depth));
+                assert_eq!(depth.load(Ordering::Acquire), 2);
+            }
+            assert_eq!(depth.load(Ordering::Acquire), 1);
+        }
+        assert_eq!(depth.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn update_status_helpers_reflect_actionable_release_states() {
+        assert_eq!(UpdateStatus::Idle.release_info(), None);
+        assert!(!UpdateStatus::Idle.has_actionable_update());
+        assert!(!UpdateStatus::Checking.has_actionable_update());
+        assert!(!UpdateStatus::UpToDate.has_actionable_update());
+        assert!(!UpdateStatus::Error("net".into()).has_actionable_update());
+
+        let sample = UpdateReleaseInfo {
+            version: "0.8.0".into(),
+            published_at: "2026-12-08".into(),
+            release_url: "https://example.com/releases/v0.8.0".into(),
+            notes: "notes".into(),
+            download_url: "https://example.com/a.zip".into(),
+            sha256_hex: "00".repeat(32),
+            signature_hex: "11".repeat(64),
+        };
+        let avail = UpdateStatus::Available(sample);
+        assert!(avail.has_actionable_update());
+        assert_eq!(
+            avail.release_info().map(|i| i.version.as_str()),
+            Some("0.8.0")
+        );
+    }
+
+    #[test]
+    fn isolated_headless_runtime_bootstraps_and_publishes_empty_snapshot() {
+        let dir = std::env::temp_dir().join(format!(
+            "cbx_app_runtime_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let rt = AppRuntime::new_for_headless_ui_test(dir.clone());
+        assert!(rt.is_ok());
+        if let Ok(rt) = rt {
+            let snap = rt.render_snapshot();
+            assert_eq!(snap.total_clip_count, 0);
+            assert!(snap.clips.is_empty());
+            assert!(snap.vault_rows.is_empty());
+            rt.engine.shutdown();
+        }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+}

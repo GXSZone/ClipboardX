@@ -1,0 +1,814 @@
+//! Rendering surfaces and interactive toolbars for pinned desktop stickers (`PinStickerView`),
+//! covering frameless image cards, WCAG color swatch cards, and selectable text/code/file notes.
+
+use std::rc::Rc;
+use std::sync::Arc;
+
+use cbx_model::{ClipKind, SmartSubtype};
+use cbx_ui_primitives::{
+    SelectableTextSpec, ThemePalette, contrasting_fg_for_hex, mono_font_family, parse_hex_str_hsla,
+    render_selectable_text_box, selected_textarea_snippet, ui_font_family,
+};
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    AnyElement, App, ClickEvent, Context, FontWeight, Hsla, ImageSource, MouseButton, ObjectFit,
+    Render, SharedString, Window, WindowControlArea, div, img, px,
+};
+
+use crate::history::preview::compute_color_formats;
+use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
+use crate::shell::pin_sticker::{
+    PIN_CARD_RADIUS, PIN_NOTE_CARD_PAD, PIN_NOTE_FOOTER_H, PIN_NOTE_GAP, PIN_NOTE_HEADER_H,
+    PIN_NOTE_WELL_PAD_BOTTOM, PIN_NOTE_WELL_PAD_TOP, PIN_NOTE_WELL_PAD_X, PIN_SCALE_MAX,
+    PIN_SCALE_MIN, PinStickerView, compute_note_typography, pin_close_button, pin_step_button,
+    pin_sticker_shadows, pin_window_style_spec,
+};
+use crate::t;
+
+impl PinStickerView {
+    /// Builds the compact borderless interactive action bar shared by note and color stickers.
+    fn render_footer_toolbar(
+        &self,
+        id_prefix: &'static str,
+        include_copy: bool,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let scale_pct = (self.scale * 100.0).round() as u32;
+        let opacity_pct = (self.opacity * 100.0).round() as u32;
+        let can_zoom_out = self.scale > PIN_SCALE_MIN + 0.001;
+        let can_zoom_in = self.scale < PIN_SCALE_MAX - 0.001;
+        let scale_changed = (self.scale - 1.0).abs() > 0.001;
+        let opacity_changed = (self.opacity - 1.0).abs() > 0.001;
+        let is_modified = scale_changed || opacity_changed;
+        let zoom_fg = if scale_changed {
+            palette.accent_blue
+        } else {
+            palette.text_primary
+        };
+
+        let zoom_capsule = div()
+            .p(px(2.0))
+            .rounded(px(7.0))
+            .bg(palette.bg_code)
+            .flex()
+            .items_center()
+            .gap(px(2.0))
+            .child(pin_step_button(
+                SharedString::from(format!("{id_prefix}-zoom-out")),
+                "−",
+                can_zoom_out,
+                palette,
+                cx.listener(|this, _, win, cx| this.adjust_scale(-1.0, win, cx)),
+            ))
+            .child(pin_inline_pill(
+                SharedString::from(format!("{id_prefix}-zoom-pct")),
+                format!("{scale_pct}%"),
+                (zoom_fg, palette.bg_surface),
+                true,
+                palette,
+                cx.listener(|this, _, win, cx| this.reset_scale_only(win, cx)),
+            ))
+            .child(pin_step_button(
+                SharedString::from(format!("{id_prefix}-zoom-in")),
+                "+",
+                can_zoom_in,
+                palette,
+                cx.listener(|this, _, win, cx| this.adjust_scale(1.0, win, cx)),
+            ));
+
+        let op_colors = if opacity_changed {
+            (palette.accent_purple, palette.accent_purple_soft)
+        } else {
+            (palette.text_secondary, palette.bg_elevated)
+        };
+        let reset_colors = if is_modified {
+            (palette.accent_blue, palette.accent_blue_soft)
+        } else {
+            (palette.text_muted, palette.bg_elevated)
+        };
+
+        let mut right_group = div()
+            .flex()
+            .items_center()
+            .gap(px(4.0))
+            .child(pin_inline_pill(
+                SharedString::from(format!("{id_prefix}-opacity")),
+                format!("{} {opacity_pct}%", t!("pin.opacity_short")),
+                op_colors,
+                false,
+                palette,
+                cx.listener(|this, _, _, cx| this.cycle_opacity(cx)),
+            ))
+            .child(pin_inline_pill(
+                SharedString::from(format!("{id_prefix}-reset")),
+                "1:1".to_owned(),
+                reset_colors,
+                true,
+                palette,
+                cx.listener(|this, _, win, cx| this.reset_view(win, cx)),
+            ));
+
+        if include_copy {
+            right_group = right_group.child(pin_inline_pill(
+                SharedString::from(format!("{id_prefix}-copy")),
+                t!("pin.copy").into_owned(),
+                (palette.accent_blue, palette.accent_blue_soft),
+                false,
+                palette,
+                cx.listener(|this, _, _, cx| this.copy_primary_content(cx)),
+            ));
+        }
+
+        div()
+            .id(SharedString::from(format!("{id_prefix}-toolbar")))
+            .occlude()
+            .w_full()
+            .h(px(PIN_NOTE_FOOTER_H))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(zoom_capsule)
+            .child(right_group)
+            .into_any_element()
+    }
+
+    fn render_image_sticker(
+        &self,
+        w: f32,
+        h: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let scale_pct = (self.scale * 100.0).round() as u32;
+        let opacity_pct = (self.opacity * 100.0).round() as u32;
+        let ocr_text = self.payload.item.summary.ocr_text.trim().to_owned();
+        let has_ocr = !ocr_text.is_empty();
+        let item_id = self.payload.item.summary.id;
+        let toast = self.copied_feedback.as_ref().map(|(m, _)| m.clone());
+        let compact_bar = w < 268.0;
+        let can_zoom_out = self.scale > PIN_SCALE_MIN + 0.001;
+        let can_zoom_in = self.scale < PIN_SCALE_MAX - 0.001;
+        let copy_label = t!("pin.copy");
+
+        let media = if let Some(image) = &self.payload.image {
+            img(ImageSource::Image(Arc::clone(image)))
+                .size_full()
+                .rounded(px(PIN_CARD_RADIUS))
+                .object_fit(ObjectFit::Cover)
+                .into_any_element()
+        } else {
+            div()
+                .text_size(px(11.0))
+                .text_color(palette.text_muted)
+                .child(t!("preview.image_loading").into_owned())
+                .into_any_element()
+        };
+
+        let mut root = div()
+            .id("pin-image-body")
+            .relative()
+            .w(px(w))
+            .h(px(h))
+            .rounded(px(PIN_CARD_RADIUS))
+            .overflow_hidden()
+            .bg(palette.bg_surface)
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(media);
+
+        if self.is_image_toolbar_visible() {
+            let mut bar = div()
+                .id("pin-image-hover-bar")
+                .occlude()
+                .px(px(6.0))
+                .py(px(4.0))
+                .rounded(px(999.0))
+                .bg(palette.bg_elevated)
+                .shadow(palette.window_shadows())
+                .flex()
+                .items_center()
+                .gap(px(4.0))
+                .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                    if this.toolbar_hovered != *hovered {
+                        this.toolbar_hovered = *hovered;
+                        cx.notify();
+                    }
+                }))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
+
+            if let Some(msg) = toast {
+                bar = bar.child(
+                    div()
+                        .px(px(8.0))
+                        .py(px(2.0))
+                        .rounded(px(999.0))
+                        .bg(palette.accent_green_soft)
+                        .text_size(px(10.0))
+                        .line_height(px(13.0))
+                        .font_weight(ui_weight_bold())
+                        .text_color(palette.accent_green)
+                        .child(msg),
+                );
+            } else {
+                if !compact_bar {
+                    let fg = if can_zoom_out {
+                        palette.text_primary
+                    } else {
+                        palette.text_muted
+                    };
+                    bar = bar.child(pin_action_chip(
+                        "pin-img-zoom-out",
+                        "−",
+                        fg,
+                        true,
+                        palette,
+                        cx.listener(|this, _, win, cx| this.adjust_scale(-1.0, win, cx)),
+                    ));
+                }
+                bar = bar.child(pin_action_chip(
+                    "pin-img-zoom-reset",
+                    &format!("{scale_pct}%"),
+                    palette.text_primary,
+                    true,
+                    palette,
+                    cx.listener(|this, _, win, cx| this.reset_view(win, cx)),
+                ));
+                if !compact_bar {
+                    let fg = if can_zoom_in {
+                        palette.text_primary
+                    } else {
+                        palette.text_muted
+                    };
+                    bar = bar.child(pin_action_chip(
+                        "pin-img-zoom-in",
+                        "+",
+                        fg,
+                        true,
+                        palette,
+                        cx.listener(|this, _, win, cx| this.adjust_scale(1.0, win, cx)),
+                    ));
+                }
+                let opacity_color = if (self.opacity - 1.0).abs() > 0.001 {
+                    palette.accent_purple
+                } else {
+                    palette.text_secondary
+                };
+                bar = bar
+                    .child(pin_action_chip(
+                        "pin-img-opacity",
+                        &format!("{opacity_pct}%"),
+                        opacity_color,
+                        true,
+                        palette,
+                        cx.listener(|this, _, _, cx| this.cycle_opacity(cx)),
+                    ))
+                    .child(pin_action_chip(
+                        "pin-act-ocr",
+                        "OCR",
+                        palette.accent_purple,
+                        true,
+                        palette,
+                        cx.listener(move |this, _, _, cx| {
+                            if has_ocr {
+                                this.copy_plain_snippet(ocr_text.clone(), cx);
+                            } else {
+                                this.runtime.trigger_ocr_now(item_id);
+                                this.set_copied_toast(t!("pin.ocr_triggered").into_owned(), cx);
+                            }
+                        }),
+                    ))
+                    .child(pin_action_chip(
+                        "pin-act-copy",
+                        copy_label.as_ref(),
+                        palette.accent_blue,
+                        false,
+                        palette,
+                        cx.listener(|this, _, _, cx| this.copy_primary_content(cx)),
+                    ))
+                    .child(pin_action_chip(
+                        "pin-act-close",
+                        "×",
+                        palette.accent_red,
+                        false,
+                        palette,
+                        cx.listener(|this, _, win, cx| this.close_self(win, cx)),
+                    ));
+            }
+
+            root = root.child(
+                div()
+                    .absolute()
+                    .bottom(px(8.0))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(bar),
+            );
+        }
+        root.into_any_element()
+    }
+
+    fn render_color_sticker(
+        &self,
+        w: f32,
+        h: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let hex_raw = if self.payload.prepared.color_hex.is_empty() {
+            self.payload.item.summary.preview_text.trim().to_owned()
+        } else {
+            self.payload.prepared.color_hex.clone()
+        };
+        let fmt = self
+            .payload
+            .prepared
+            .color_formats
+            .clone()
+            .unwrap_or_else(|| compute_color_formats(&hex_raw));
+        let swatch_bg = parse_hex_str_hsla(&fmt.hex).unwrap_or(palette.accent_blue);
+        let swatch_fg = contrasting_fg_for_hex(&fmt.hex);
+        let swatch_w = (96.0 * self.scale).round().clamp(72.0, 180.0);
+        let toast = self.copied_feedback.as_ref().map(|(m, _)| m.clone());
+        let title_fg = if toast.is_some() {
+            palette.accent_green
+        } else {
+            palette.text_primary
+        };
+
+        let header = div()
+            .w_full()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .text_size(px(10.5))
+                    .line_height(px(14.0))
+                    .font_weight(ui_weight_bold())
+                    .text_color(title_fg)
+                    .truncate()
+                    .child(toast.unwrap_or_else(|| t!("pin.color_title").into_owned())),
+            )
+            .child(pin_close_button(
+                "pin-color-close",
+                18.0,
+                palette,
+                cx.listener(|this, _, win, cx| this.close_self(win, cx)),
+            ));
+
+        let mut right_col = div()
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .gap(px(4.0))
+            .child(header);
+
+        for (id, tag, val) in [
+            ("pin-c-hex", "HEX", fmt.hex.clone()),
+            ("pin-c-rgb", "RGB", fmt.rgb.clone()),
+            ("pin-c-oklch", "OKLCH", fmt.oklch.clone()),
+        ] {
+            let val_copy = val.clone();
+            right_col = right_col.child(color_copy_row(
+                id,
+                tag,
+                &val,
+                palette,
+                cx.listener(move |this, _, _, cx| this.copy_plain_snippet(val_copy.clone(), cx)),
+            ));
+        }
+
+        let swatch_box = div()
+            .w(px(swatch_w))
+            .h_full()
+            .flex_shrink_0()
+            .rounded(px(9.0))
+            .bg(swatch_bg)
+            .p(px(8.0))
+            .flex()
+            .flex_col()
+            .justify_between()
+            .child(
+                div()
+                    .font_family(mono_font_family())
+                    .text_size(px(9.0))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(swatch_fg)
+                    .child(format!("WCAG {:.1}", fmt.vs_white.max(fmt.vs_black))),
+            )
+            .child(
+                div()
+                    .font_family(mono_font_family())
+                    .text_size(px((12.0 * self.scale.clamp(0.85, 1.35)).round()))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(swatch_fg)
+                    .truncate()
+                    .child(fmt.hex),
+            );
+
+        div()
+            .id("pin-color-body")
+            .w(px(w))
+            .h(px(h))
+            .rounded(px(PIN_CARD_RADIUS))
+            .overflow_hidden()
+            .bg(palette.bg_surface)
+            .p(px(10.0))
+            .flex()
+            .flex_col()
+            .gap(px(8.0))
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .gap(px(10.0))
+                    .child(swatch_box)
+                    .child(right_col),
+            )
+            .child(self.render_footer_toolbar("pin-color", false, palette, cx))
+            .into_any_element()
+    }
+
+    fn render_note_sticker(
+        &self,
+        w: f32,
+        h: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let summary = &self.payload.item.summary;
+        let is_code = matches!(
+            summary.subtype,
+            SmartSubtype::Code | SmartSubtype::Json | SmartSubtype::Jwt | SmartSubtype::Url
+        );
+        let title = if !summary.alias.trim().is_empty() {
+            summary.alias.trim().to_owned()
+        } else if let Some(app) = &summary.source_app_name {
+            format!("{app} · {}", t!("pin.note_tag"))
+        } else {
+            t!("pin.note_title").into_owned()
+        };
+        let (font_px, line_px) = compute_note_typography(self.scale);
+        let toast = self.copied_feedback.as_ref().map(|(m, _)| m.clone());
+
+        let body_el: AnyElement = if summary.kind == ClipKind::Files {
+            let entries =
+                self.payload
+                    .prepared
+                    .file_entries
+                    .iter()
+                    .take(24)
+                    .map(|(path, exists)| {
+                        let fg = if *exists {
+                            palette.text_primary
+                        } else {
+                            palette.text_muted
+                        };
+                        div()
+                            .w_full()
+                            .px(px(8.0))
+                            .py(px(4.0))
+                            .rounded(px(6.0))
+                            .bg(palette.bg_surface)
+                            .font_family(mono_font_family())
+                            .text_size(px(10.0))
+                            .line_height(px(14.0))
+                            .text_color(fg)
+                            .truncate()
+                            .child(path.clone())
+                    });
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(4.0))
+                .children(entries)
+                .into_any_element()
+        } else {
+            let use_mono = is_code && !self.payload.prepared.code_visible.is_empty();
+            let (box_id, font_family) = if use_mono {
+                ("pin-note-code-selectable", mono_font_family())
+            } else {
+                ("pin-note-plain-selectable", ui_font_family())
+            };
+            let weak_copy = cx.weak_entity();
+            render_selectable_text_box(
+                box_id,
+                &self.note_textarea,
+                SelectableTextSpec {
+                    font_px,
+                    line_px,
+                    font_family: font_family.into(),
+                    text_color: palette.text_primary,
+                    primary_modifier_is_command: primary_modifier_is_command(),
+                },
+                Rc::new(move |sel, cx| {
+                    let _ = weak_copy.update(cx, |this, cx| this.copy_plain_snippet(sel, cx));
+                }),
+            )
+        };
+        let has_selection = selected_textarea_snippet(&self.note_textarea, cx).is_some();
+        let copy_text = if has_selection {
+            t!("pin.copy_selected")
+        } else {
+            t!("pin.copy")
+        };
+        let title_fg = if toast.is_some() {
+            palette.accent_green
+        } else {
+            palette.text_primary
+        };
+
+        let title_group = div()
+            .flex_1()
+            .min_w_0()
+            .flex()
+            .items_center()
+            .gap(px(6.0))
+            .child(
+                div()
+                    .size(px(7.0))
+                    .flex_shrink_0()
+                    .rounded(px(999.0))
+                    .bg(palette.accent_blue),
+            )
+            .child(
+                div()
+                    .text_size(px(11.0))
+                    .line_height(px(15.0))
+                    .font_weight(ui_weight_bold())
+                    .text_color(title_fg)
+                    .truncate()
+                    .child(toast.unwrap_or(title)),
+            );
+
+        let actions = div()
+            .id("pin-note-header-actions")
+            .occlude()
+            .flex()
+            .items_center()
+            .gap(px(5.0))
+            .flex_shrink_0()
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .id("pin-note-copy")
+                    .cursor_pointer()
+                    .px(px(8.0))
+                    .py(px(3.0))
+                    .rounded(px(6.0))
+                    .bg(palette.accent_blue_soft)
+                    .hover(|s| s.bg(palette.bg_selected))
+                    .text_size(px(10.0))
+                    .line_height(px(13.0))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.accent_blue)
+                    .on_click(cx.listener(|this, _, _, cx| this.copy_primary_content(cx)))
+                    .child(copy_text.into_owned()),
+            )
+            .child(pin_close_button(
+                "pin-note-close",
+                20.0,
+                palette,
+                cx.listener(|this, _, win, cx| this.close_self(win, cx)),
+            ));
+
+        let header = div()
+            .w_full()
+            .h(px(PIN_NOTE_HEADER_H))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_between()
+            .gap(px(8.0))
+            .child(title_group)
+            .child(actions);
+
+        let well: AnyElement = if summary.kind == ClipKind::Files {
+            let inner = div()
+                .w_full()
+                .px(px(PIN_NOTE_WELL_PAD_X))
+                .pt(px(PIN_NOTE_WELL_PAD_TOP))
+                .pb(px(PIN_NOTE_WELL_PAD_BOTTOM))
+                .child(body_el);
+            div()
+                .id("pin-note-scroll")
+                .occlude()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .rounded(px(8.0))
+                .bg(palette.bg_window)
+                .overflow_y_scroll()
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .child(inner)
+                .into_any_element()
+        } else {
+            // `Textarea` manages its own viewport scroll; keeping the outer container
+            // `overflow_hidden` prevents nested scroll collapse and click-jump artifacts.
+            let well_bg = if is_code {
+                palette.bg_code
+            } else {
+                palette.bg_window
+            };
+            div()
+                .id("pin-note-scroll")
+                .occlude()
+                .flex_1()
+                .min_h_0()
+                .w_full()
+                .rounded(px(8.0))
+                .bg(well_bg)
+                .px(px(PIN_NOTE_WELL_PAD_X))
+                .pt(px(PIN_NOTE_WELL_PAD_TOP))
+                .pb(px(PIN_NOTE_WELL_PAD_BOTTOM))
+                .overflow_hidden()
+                .child(body_el)
+                .into_any_element()
+        };
+
+        div()
+            .id("pin-note-body")
+            .w(px(w))
+            .h(px(h))
+            .rounded(px(PIN_CARD_RADIUS))
+            .overflow_hidden()
+            .bg(palette.bg_surface)
+            .p(px(PIN_NOTE_CARD_PAD))
+            .flex()
+            .flex_col()
+            .gap(px(PIN_NOTE_GAP))
+            .child(header)
+            .child(well)
+            .child(self.render_footer_toolbar("pin-note", false, palette, cx))
+            .into_any_element()
+    }
+}
+
+impl Render for PinStickerView {
+    fn render(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
+        let palette = self.palette.clone();
+        let style = pin_window_style_spec();
+        let (w, h) = self.visual_size();
+        let kind = self.payload.item.summary.kind;
+        let subtype = self.payload.item.summary.subtype;
+        let card: AnyElement = if kind == ClipKind::Image {
+            self.render_image_sticker(w, h, &palette, cx)
+        } else if matches!(kind, ClipKind::Text | ClipKind::RichText)
+            && subtype == SmartSubtype::Color
+        {
+            self.render_color_sticker(w, h, &palette, cx)
+        } else {
+            self.render_note_sticker(w, h, &palette, cx)
+        };
+
+        let mut shell = div()
+            .id("pin-sticker-shell")
+            .w(px(w))
+            .h(px(h))
+            .rounded(px(style.card_radius))
+            .shadow(pin_sticker_shadows(palette.is_dark))
+            .opacity(self.opacity)
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if this.card_hovered != *hovered {
+                    this.card_hovered = *hovered;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, cx.listener(Self::handle_card_mouse_down))
+            .on_scroll(cx.listener(Self::handle_scroll_wheel))
+            .child(
+                div()
+                    .size_full()
+                    .rounded(px(style.card_radius))
+                    .overflow_hidden()
+                    .child(card),
+            );
+        if style.uses_native_drag_control_area {
+            shell = shell.window_control_area(WindowControlArea::Drag);
+        }
+
+        div()
+            .id(SharedString::from(format!(
+                "pin-sticker-host-{}",
+                self.payload.sticker_id
+            )))
+            .track_focus(&self.focus_handle)
+            .on_key_down(cx.listener(Self::handle_key_down))
+            .size_full()
+            .p(px(style.outer_margin))
+            .bg(gpui_kit::transparent_black())
+            .font_family(ui_font_family())
+            .child(shell)
+    }
+}
+
+fn pin_inline_pill(
+    id: SharedString,
+    label: String,
+    colors: (Hsla, Hsla),
+    mono: bool,
+    palette: &ThemePalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .h(px(20.0))
+        .px(px(7.0))
+        .rounded(px(5.0))
+        .bg(colors.1)
+        .hover(|s| s.bg(palette.bg_hover))
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(9.5))
+        .line_height(px(12.0))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(colors.0)
+        .when(mono, |d| d.font_family(mono_font_family()))
+        .on_click(on_click)
+        .child(label)
+        .into_any_element()
+}
+
+fn pin_action_chip(
+    id: &'static str,
+    label: &str,
+    color: Hsla,
+    mono: bool,
+    palette: &ThemePalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px(px(7.0))
+        .py(px(2.5))
+        .rounded(px(999.0))
+        .bg(palette.bg_surface)
+        .hover(|s| s.bg(palette.bg_hover))
+        .text_size(px(9.5))
+        .line_height(px(12.0))
+        .font_weight(FontWeight::BOLD)
+        .text_color(color)
+        .when(mono, |d| d.font_family(mono_font_family()))
+        .on_click(on_click)
+        .child(label.to_owned())
+        .into_any_element()
+}
+
+fn color_copy_row(
+    id: &'static str,
+    tag: &'static str,
+    value: &str,
+    palette: &ThemePalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let tag_el = div()
+        .font_family(mono_font_family())
+        .text_size(px(9.0))
+        .font_weight(FontWeight::BOLD)
+        .text_color(palette.text_muted)
+        .child(tag);
+    let val_el = div()
+        .font_family(mono_font_family())
+        .text_size(px(9.5))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(palette.text_primary)
+        .truncate()
+        .child(value.to_owned());
+    div()
+        .id(id)
+        .occlude()
+        .cursor_pointer()
+        .w_full()
+        .px(px(8.0))
+        .py(px(3.0))
+        .rounded(px(6.0))
+        .bg(palette.bg_window)
+        .hover(|s| s.bg(palette.bg_hover))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(6.0))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        .on_click(on_click)
+        .child(tag_el)
+        .child(val_el)
+        .into_any_element()
+}

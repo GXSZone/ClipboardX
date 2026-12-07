@@ -1,0 +1,768 @@
+//! Card shell, header badges, quick-copy micro chips, and image/file body renderers
+//! for smart clipboard hover previews (`HoverPreviewPopupView`).
+
+use std::rc::Rc;
+use std::sync::Arc;
+
+use cbx_engine::format_bytes;
+use cbx_model::{ClipItem, ClipKind, SmartSubtype};
+use cbx_ui_primitives::{
+    SelectableTextSpec, ThemePalette, mono_font_family, render_selectable_text_box,
+    selected_textarea_snippet, ui_font_family,
+};
+use gpui_kit::prelude::*;
+use gpui_kit::{
+    AnyElement, Context, FontWeight, Hsla, Image, ImageSource, MouseButton, ObjectFit,
+    SharedString, div, img, px,
+};
+
+use crate::history::HoverPreviewContent;
+use crate::history::preview::{MAX_PREVIEW_TEXT_BYTES, PreparedPreview, format_relative_time};
+use crate::i18n::current_locale;
+use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
+use crate::shell::hover_preview::HoverPreviewPopupView;
+use crate::shell::hover_preview::spec::{HOVER_CARD_RADIUS, hover_content_supports_custom_height};
+use crate::t;
+
+/// Bundled rendering inputs for hover clip cards and type-specific bodies.
+pub(super) struct HoverPreviewRenderParams<'a> {
+    pub(super) item: &'a ClipItem,
+    pub(super) prep: &'a PreparedPreview,
+    pub(super) image: Option<Arc<Image>>,
+    pub(super) image_orig_dims: (u32, u32),
+    pub(super) copied_key: Option<&'a str>,
+    pub(super) palette: &'a ThemePalette,
+}
+
+impl HoverPreviewPopupView {
+    pub(super) fn render_card_interior(
+        &mut self,
+        copied_key: Option<&str>,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        match &self.spec.content.clone() {
+            HoverPreviewContent::Clip {
+                item,
+                prepared,
+                image,
+                image_orig_dims,
+            } => {
+                // Full-bleed borderless image card when no OCR text is attached.
+                if item.summary.kind == ClipKind::Image && item.summary.ocr_text.trim().is_empty() {
+                    if let Some(decoded) = image {
+                        return img(ImageSource::Image(Arc::clone(decoded)))
+                            .size_full()
+                            .rounded(px(HOVER_CARD_RADIUS))
+                            .object_fit(ObjectFit::Cover)
+                            .into_any_element();
+                    }
+                    let (w, h) = *image_orig_dims;
+                    return div()
+                        .size_full()
+                        .rounded(px(HOVER_CARD_RADIUS))
+                        .bg(palette.bg_surface)
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .font_family(mono_font_family())
+                        .text_size(px(11.0))
+                        .text_color(palette.text_muted)
+                        .child(format!("PNG {w} × {h}"))
+                        .into_any_element();
+                }
+
+                self.render_structured_clip_card(
+                    HoverPreviewRenderParams {
+                        item,
+                        prep: prepared,
+                        image: image.clone(),
+                        image_orig_dims: *image_orig_dims,
+                        copied_key,
+                        palette,
+                    },
+                    cx,
+                )
+            }
+            HoverPreviewContent::Vault(entry) => {
+                self.render_vault_hover_card(entry, copied_key, palette, cx)
+            }
+        }
+    }
+
+    fn render_structured_clip_card(
+        &mut self,
+        params: HoverPreviewRenderParams<'_>,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let HoverPreviewRenderParams {
+            item,
+            prep,
+            image,
+            image_orig_dims,
+            copied_key,
+            palette,
+        } = params;
+        let summary = &item.summary;
+        let source = summary.source_app_name.as_deref().unwrap_or("System");
+        let alias_trimmed = summary.alias.trim();
+        let has_alias = !alias_trimmed.is_empty();
+        let time_str = format_relative_time(summary.updated_at_ms);
+
+        let (kind_label, dot_color) = match summary.kind {
+            ClipKind::Image => (t!("filter.image").into_owned(), palette.accent_purple),
+            ClipKind::Files => (t!("filter.files").into_owned(), palette.text_secondary),
+            ClipKind::Text | ClipKind::RichText => match summary.subtype {
+                SmartSubtype::Color => (t!("filter.color").into_owned(), palette.accent_blue),
+                SmartSubtype::Url => ("URL".to_owned(), palette.accent_blue),
+                SmartSubtype::Jwt => ("JWT".to_owned(), palette.accent_amber),
+                SmartSubtype::Json => ("JSON".to_owned(), palette.accent_green),
+                SmartSubtype::Code => (
+                    summary
+                        .detected_lang
+                        .as_deref()
+                        .unwrap_or("CODE")
+                        .to_uppercase(),
+                    palette.accent_purple,
+                ),
+                SmartSubtype::Timestamp => ("TIMESTAMP".to_owned(), palette.accent_amber),
+                SmartSubtype::Base64 => ("BASE64".to_owned(), palette.accent_purple),
+                SmartSubtype::Plain => {
+                    if summary.kind == ClipKind::RichText {
+                        ("RTF".to_owned(), palette.accent_blue)
+                    } else {
+                        (t!("filter.text").into_owned(), palette.accent_blue)
+                    }
+                }
+            },
+        };
+
+        let is_zh = current_locale().to_ascii_lowercase().starts_with("zh");
+        let metric = match summary.kind {
+            ClipKind::Image => {
+                let (w, h) = image_orig_dims;
+                if w > 0 && h > 0 {
+                    format!("{w}×{h}")
+                } else {
+                    format_bytes(summary.byte_size)
+                }
+            }
+            ClipKind::Files => {
+                if is_zh {
+                    format!("{} 项", prep.file_entries.len())
+                } else {
+                    format!("{} items", prep.file_entries.len())
+                }
+            }
+            ClipKind::Text | ClipKind::RichText => match summary.subtype {
+                SmartSubtype::Color => String::new(),
+                SmartSubtype::Json | SmartSubtype::Code => {
+                    if is_zh {
+                        format!("{} 行 · {} ch", prep.code_total_lines, prep.char_count)
+                    } else {
+                        format!("{} ln · {} ch", prep.code_total_lines, prep.char_count)
+                    }
+                }
+                _ => {
+                    if is_zh {
+                        format!("{} 行 · {} ch", prep.line_count, prep.char_count)
+                    } else {
+                        format!("{} ln · {} ch", prep.line_count, prep.char_count)
+                    }
+                }
+            },
+        };
+
+        let header_action = self.render_header_chip(item, prep, copied_key, palette, cx);
+        let body = self.render_clip_body(
+            HoverPreviewRenderParams {
+                item,
+                prep,
+                image,
+                image_orig_dims,
+                copied_key,
+                palette,
+            },
+            cx,
+        );
+        let resizable = hover_content_supports_custom_height(&self.spec.content);
+        let is_resizing = self.resizing_height.is_some();
+        let hover_semantic_badge: Option<(String, String, Hsla, Hsla)> =
+            if let Some(cron) = prep.semantic.cron.as_ref() {
+                Some((
+                    t!("preview.semantic_cron").into_owned(),
+                    if is_zh {
+                        cron.zh_cn.clone()
+                    } else {
+                        cron.en_us.clone()
+                    },
+                    palette.accent_blue_soft,
+                    palette.accent_blue,
+                ))
+            } else if let Some(sens) = prep.semantic.sensitive.as_ref() {
+                Some((
+                    t!("preview.semantic_sensitive_badge").into_owned(),
+                    sens.label.clone(),
+                    palette.accent_amber_soft,
+                    palette.accent_amber,
+                ))
+            } else {
+                prep.semantic.otp_code.as_ref().map(|otp| {
+                    (
+                        t!("preview.semantic_otp_badge").into_owned(),
+                        otp.clone(),
+                        palette.accent_amber_soft,
+                        palette.accent_amber,
+                    )
+                })
+            };
+
+        div()
+            .size_full()
+            .rounded(px(HOVER_CARD_RADIUS))
+            .font_family(ui_font_family())
+            .text_color(palette.text_primary)
+            .pt(px(10.0))
+            .px(px(11.0))
+            .pb(px(if resizable { 2.0 } else { 10.0 }))
+            .flex()
+            .flex_col()
+            .gap(px(7.0))
+            .overflow_hidden()
+            .child(
+                div()
+                    .w_full()
+                    .flex_shrink_0()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .min_w_0()
+                            .flex_1()
+                            .child(
+                                div()
+                                    .size(px(6.5))
+                                    .rounded(px(999.0))
+                                    .flex_shrink_0()
+                                    .bg(dot_color),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(11.0))
+                                    .line_height(px(14.0))
+                                    .font_weight(if has_alias {
+                                        ui_weight_bold()
+                                    } else {
+                                        FontWeight::MEDIUM
+                                    })
+                                    .text_color(palette.text_primary)
+                                    .truncate()
+                                    .child(if has_alias {
+                                        alias_trimmed.to_owned()
+                                    } else {
+                                        kind_label
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(10.0))
+                                    .line_height(px(13.0))
+                                    .text_color(palette.text_muted)
+                                    .truncate()
+                                    .child(if metric.is_empty() {
+                                        format!("· {source} · {time_str}")
+                                    } else {
+                                        format!("· {source} · {metric}")
+                                    }),
+                            ),
+                    )
+                    .when_some(header_action, |el, chip| el.child(chip)),
+            )
+            .when_some(
+                hover_semantic_badge,
+                |el, (tag, detail, pill_bg, pill_fg)| {
+                    el.child(
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .rounded(px(6.0))
+                            .bg(palette.bg_code)
+                            .px(px(7.0))
+                            .py(px(4.0))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .flex_shrink_0()
+                                    .px(px(5.0))
+                                    .py(px(1.0))
+                                    .rounded(px(4.0))
+                                    .bg(pill_bg)
+                                    .text_size(px(8.5))
+                                    .line_height(px(11.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(pill_fg)
+                                    .child(tag),
+                            )
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(10.0))
+                                    .line_height(px(13.0))
+                                    .text_color(palette.text_secondary)
+                                    .truncate()
+                                    .child(detail),
+                            ),
+                    )
+                },
+            )
+            .child(
+                div()
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_hidden()
+                    .child(body),
+            )
+            .when(resizable, |el| {
+                el.child(
+                    div()
+                        .id("hover-preview-resize-handle")
+                        .occlude()
+                        .w_full()
+                        .h(px(10.0))
+                        .flex_shrink_0()
+                        .cursor_ns_resize()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .on_mouse_down(MouseButton::Left, cx.listener(Self::start_height_resize))
+                        .child(div().w(px(34.0)).h(px(3.0)).rounded(px(999.0)).bg(
+                            if is_resizing {
+                                palette.accent_blue
+                            } else {
+                                palette.bg_hover
+                            },
+                        )),
+                )
+            })
+            .into_any_element()
+    }
+
+    fn render_header_chip(
+        &self,
+        item: &ClipItem,
+        prep: &PreparedPreview,
+        copied_key: Option<&str>,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<AnyElement> {
+        match item.summary.kind {
+            ClipKind::Image | ClipKind::Files => {
+                let ocr = item.summary.ocr_text.trim().to_owned();
+                if ocr.is_empty() {
+                    return None;
+                }
+                let selected = selected_textarea_snippet(&self.selectable_text, cx);
+                let (label, payload) = if let Some(sel) = selected {
+                    (t!("preview.copy_selected").into_owned(), sel)
+                } else {
+                    (t!("preview.ocr_copy").into_owned(), ocr)
+                };
+                Some(self.copy_micro_chip("hov-copy-ocr", &label, payload, copied_key, palette, cx))
+            }
+            ClipKind::Text | ClipKind::RichText => match item.summary.subtype {
+                SmartSubtype::Json | SmartSubtype::Code => {
+                    let selected = selected_textarea_snippet(&self.selectable_text, cx);
+                    let full_payload = if item.full_text.len() > MAX_PREVIEW_TEXT_BYTES {
+                        item.full_text.clone()
+                    } else {
+                        prep.code_formatted.clone()
+                    };
+                    let (label, payload) = if let Some(sel) = selected {
+                        (t!("preview.copy_selected").into_owned(), sel)
+                    } else if item.summary.subtype == SmartSubtype::Json {
+                        (t!("preview.copy_formatted").into_owned(), full_payload)
+                    } else {
+                        (t!("preview.copy").into_owned(), full_payload)
+                    };
+                    Some(self.copy_micro_chip(
+                        "hov-copy-code",
+                        &label,
+                        payload,
+                        copied_key,
+                        palette,
+                        cx,
+                    ))
+                }
+                SmartSubtype::Url => {
+                    let raw_url = item.full_text.trim().to_owned();
+                    let system = Arc::clone(&self.runtime.platform.system);
+                    let clean_label = t!("url.copy_clean");
+                    let clean_chip = self.copy_micro_chip(
+                        "hov-copy-clean-url",
+                        clean_label.as_ref(),
+                        prep.url_clean.clone(),
+                        copied_key,
+                        palette,
+                        cx,
+                    );
+                    Some(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(4.0))
+                            .child(clean_chip)
+                            .child(
+                                div()
+                                    .id("hov-open-url")
+                                    .cursor_pointer()
+                                    .px(px(6.5))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(palette.accent_blue_soft)
+                                    .hover(|s| s.bg(palette.bg_hover))
+                                    .text_size(px(9.5))
+                                    .line_height(px(12.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.accent_blue)
+                                    .on_click(move |_, _, cx| {
+                                        cx.stop_propagation();
+                                        let _ = system.open_external_url(&raw_url);
+                                    })
+                                    .child(t!("url.open_browser").into_owned()),
+                            )
+                            .into_any_element(),
+                    )
+                }
+                SmartSubtype::Jwt => {
+                    let payload = prep
+                        .jwt_parts
+                        .as_ref()
+                        .map(|p| p.payload.clone())
+                        .unwrap_or_default();
+                    let label = t!("preview.copy_json");
+                    Some(self.copy_micro_chip(
+                        "hov-copy-jwt",
+                        label.as_ref(),
+                        payload,
+                        copied_key,
+                        palette,
+                        cx,
+                    ))
+                }
+                SmartSubtype::Base64 => {
+                    let decoded = prep.base64_decoded_full.clone()?;
+                    let label = t!("preview.copy_decoded");
+                    Some(self.copy_micro_chip(
+                        "hov-copy-b64",
+                        label.as_ref(),
+                        decoded,
+                        copied_key,
+                        palette,
+                        cx,
+                    ))
+                }
+                SmartSubtype::Plain => {
+                    let selected = selected_textarea_snippet(&self.selectable_text, cx);
+                    let (label, payload) = if let Some(sel) = selected {
+                        (t!("preview.copy_selected").into_owned(), sel)
+                    } else if item.summary.kind == ClipKind::RichText {
+                        (
+                            t!("footer.paste_plain").into_owned(),
+                            item.full_text.clone(),
+                        )
+                    } else {
+                        (t!("preview.copy").into_owned(), item.full_text.clone())
+                    };
+                    Some(self.copy_micro_chip(
+                        "hov-copy-plain",
+                        &label,
+                        payload,
+                        copied_key,
+                        palette,
+                        cx,
+                    ))
+                }
+                SmartSubtype::Color | SmartSubtype::Timestamp => None,
+            },
+        }
+    }
+
+    pub(super) fn copy_micro_chip(
+        &self,
+        id: &'static str,
+        label: &str,
+        payload: String,
+        copied_key: Option<&str>,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let is_copied = copied_key == Some(id);
+        div()
+            .id(id)
+            .cursor_pointer()
+            .flex_shrink_0()
+            .px(px(6.5))
+            .py(px(2.0))
+            .rounded(px(5.0))
+            .bg(if is_copied {
+                palette.accent_green_soft
+            } else {
+                palette.bg_elevated
+            })
+            .hover(|s| if is_copied { s } else { s.bg(palette.bg_hover) })
+            .text_size(px(9.5))
+            .line_height(px(12.0))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(if is_copied {
+                palette.accent_green
+            } else {
+                palette.text_secondary
+            })
+            .on_click(cx.listener(move |this, _, _, cx| {
+                cx.stop_propagation();
+                this.copy_text_with_feedback(id, payload.clone(), cx);
+            }))
+            .child(if is_copied {
+                format!("{} ✓", t!("preview.copied"))
+            } else {
+                label.to_owned()
+            })
+            .into_any_element()
+    }
+
+    fn render_clip_body(
+        &self,
+        params: HoverPreviewRenderParams<'_>,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let use_cmd = primary_modifier_is_command();
+        match params.item.summary.kind {
+            ClipKind::Image => {
+                let (w, h) = params.image_orig_dims;
+                let palette = params.palette;
+                let weak_copy = cx.weak_entity();
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(6.0))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_h(px(88.0))
+                            .w_full()
+                            .rounded(px(8.0))
+                            .bg(palette.bg_code)
+                            .p(px(6.0))
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .overflow_hidden()
+                            .child(if let Some(decoded) = params.image {
+                                img(ImageSource::Image(decoded))
+                                    .max_w_full()
+                                    .max_h_full()
+                                    .rounded(px(6.0))
+                                    .object_fit(ObjectFit::Contain)
+                                    .into_any_element()
+                            } else {
+                                div()
+                                    .font_family(mono_font_family())
+                                    .text_size(px(10.5))
+                                    .text_color(palette.text_muted)
+                                    .child(format!("PNG {w} × {h}"))
+                                    .into_any_element()
+                            }),
+                    )
+                    .child(
+                        div()
+                            .id("hover-img-ocr-scroll")
+                            .w_full()
+                            .flex_1()
+                            .min_h(px(74.0))
+                            .rounded(px(7.0))
+                            .bg(palette.bg_code)
+                            .px(px(9.0))
+                            .py(px(7.0))
+                            .overflow_hidden()
+                            .child(render_selectable_text_box(
+                                "hover-img-ocr-selectable",
+                                &self.selectable_text,
+                                SelectableTextSpec {
+                                    font_px: 10.5,
+                                    line_px: 15.5,
+                                    font_family: ui_font_family().into(),
+                                    text_color: palette.text_primary,
+                                    primary_modifier_is_command: use_cmd,
+                                },
+                                Rc::new(move |sel, cx| {
+                                    let _ = weak_copy.update(cx, |this, cx| {
+                                        this.copy_text_with_feedback("hov-copy-ocr", sel, cx);
+                                    });
+                                }),
+                            )),
+                    )
+                    .into_any_element()
+            }
+            ClipKind::Files => {
+                let palette = params.palette;
+                let has_ocr = !params.item.summary.ocr_text.trim().is_empty();
+                let mut list = div()
+                    .id("hover-files-scroll")
+                    .w_full()
+                    .when(has_ocr, |el| el.flex_shrink_0().max_h(px(116.0)))
+                    .when(!has_ocr, |el| el.size_full())
+                    .rounded(px(8.0))
+                    .bg(palette.bg_code)
+                    .p(px(6.0))
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(4.0));
+                for (idx, (path, exists)) in params.prep.file_entries.iter().enumerate() {
+                    let exists = *exists;
+                    let row_id = SharedString::from(format!("hov-file-{idx}"));
+                    let row_id_click = row_id.clone();
+                    let is_copied = params.copied_key == Some(row_id.as_ref());
+                    let path_copy = path.clone();
+                    let path_reveal = path.clone();
+                    let system = Arc::clone(&self.runtime.platform.system);
+                    list = list.child(
+                        div()
+                            .id(row_id)
+                            .cursor_pointer()
+                            .w_full()
+                            .flex_shrink_0()
+                            .rounded(px(6.0))
+                            .bg(if is_copied {
+                                palette.accent_green_soft
+                            } else {
+                                palette.bg_elevated
+                            })
+                            .hover(|s| if is_copied { s } else { s.bg(palette.bg_hover) })
+                            .px(px(7.0))
+                            .py(px(4.5))
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .on_click(cx.listener(move |this, _, _, cx| {
+                                cx.stop_propagation();
+                                this.copy_text_with_feedback(
+                                    row_id_click.clone(),
+                                    path_copy.clone(),
+                                    cx,
+                                );
+                            }))
+                            .child(div().size(px(5.5)).rounded(px(999.0)).flex_shrink_0().bg(
+                                if exists {
+                                    palette.accent_green
+                                } else {
+                                    palette.text_muted
+                                },
+                            ))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .font_family(mono_font_family())
+                                    .text_size(px(10.5))
+                                    .line_height(px(14.0))
+                                    .text_color(if exists {
+                                        palette.text_primary
+                                    } else {
+                                        palette.text_muted
+                                    })
+                                    .truncate()
+                                    .child(path.clone()),
+                            )
+                            .when(is_copied, |el| {
+                                el.child(
+                                    div()
+                                        .flex_shrink_0()
+                                        .text_size(px(9.5))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.accent_green)
+                                        .child("✓"),
+                                )
+                            })
+                            .when(exists && !is_copied, |el| {
+                                el.child(
+                                    div()
+                                        .id(SharedString::from(format!("hov-reveal-{idx}")))
+                                        .cursor_pointer()
+                                        .flex_shrink_0()
+                                        .px(px(5.5))
+                                        .py(px(1.5))
+                                        .rounded(px(4.0))
+                                        .bg(palette.bg_surface)
+                                        .hover(|s| {
+                                            s.bg(palette.accent_blue_soft)
+                                                .text_color(palette.accent_blue)
+                                        })
+                                        .text_size(px(9.0))
+                                        .line_height(px(12.0))
+                                        .text_color(palette.text_secondary)
+                                        .on_click(move |_, _, cx| {
+                                            cx.stop_propagation();
+                                            let _ = system.reveal_file_in_os(&path_reveal);
+                                        })
+                                        .child(t!("preview.reveal_file").into_owned()),
+                                )
+                            }),
+                    );
+                }
+                if has_ocr {
+                    let weak_copy = cx.weak_entity();
+                    div()
+                        .size_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(6.0))
+                        .child(list)
+                        .child(
+                            div()
+                                .id("hover-file-ocr-scroll")
+                                .flex_1()
+                                .min_h(px(72.0))
+                                .w_full()
+                                .rounded(px(7.0))
+                                .bg(palette.bg_code)
+                                .px(px(9.0))
+                                .py(px(7.0))
+                                .overflow_hidden()
+                                .child(render_selectable_text_box(
+                                    "hover-file-ocr-selectable",
+                                    &self.selectable_text,
+                                    SelectableTextSpec {
+                                        font_px: 10.5,
+                                        line_px: 15.5,
+                                        font_family: ui_font_family().into(),
+                                        text_color: palette.text_primary,
+                                        primary_modifier_is_command: use_cmd,
+                                    },
+                                    Rc::new(move |sel, cx| {
+                                        let _ = weak_copy.update(cx, |this, cx| {
+                                            this.copy_text_with_feedback("hov-copy-ocr", sel, cx);
+                                        });
+                                    }),
+                                )),
+                        )
+                        .into_any_element()
+                } else {
+                    list.into_any_element()
+                }
+            }
+            ClipKind::Text | ClipKind::RichText => self.render_text_subtype_body(params, cx),
+        }
+    }
+}

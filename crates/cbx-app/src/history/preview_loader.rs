@@ -1,0 +1,743 @@
+//! Snapshot list synchronization, thumbnail warming, two-tier standby cache reclamation,
+//! hover-preview resolution, active entry loading, and transient feedback for [`HistoryPanel`].
+
+use std::rc::Rc;
+use std::sync::Arc;
+use std::time::{Duration, Instant};
+
+use cbx_engine::{ViewFilterState, parse_data_image_uri, parse_query};
+use cbx_model::{ClipItemId, ClipKind, FilterTab, SmartSubtype, VaultRowMeta};
+use cbx_ui_primitives::sync_readonly_textarea;
+use gpui_kit::{Context, Image, ImageFormat, Window, px};
+
+use crate::history::preview::{PreparedPreview, decode_base64_bytes};
+use crate::history::undo::UNDO_TTL;
+use crate::platform_bridge::supports_trusted_vault_keyring;
+
+use super::{
+    HistoryPanel, HoverPreviewContent, HoverPreviewRequest, HoverPreviewTarget,
+    INITIAL_FETCH_LIMIT, MAX_FETCH_LIMIT, PanelRequest, RowEntry, SLIM_LIST_TOP_LOGICAL_Y,
+    ToastBanner, WARM_THUMB_BATCH,
+};
+
+/// Resolves the active row index after a list refresh while locking onto `anchored_clip_id`
+/// whenever present (so `move_to_top_on_use` or background reorders never silently shift focus
+/// onto an unrelated entry).
+pub(crate) fn resolve_anchored_active_index(
+    rows: &[RowEntry],
+    prev_index: Option<usize>,
+    anchored_clip_id: Option<ClipItemId>,
+) -> Option<usize> {
+    if rows.is_empty() {
+        return None;
+    }
+    if let Some(target_id) = anchored_clip_id
+        && let Some(pos) = rows
+            .iter()
+            .position(|row| matches!(row, RowEntry::Clip(summary) if summary.id == target_id))
+    {
+        return Some(pos);
+    }
+    match prev_index {
+        None => Some(0),
+        Some(idx) if idx >= rows.len() => Some(rows.len() - 1),
+        Some(idx) => Some(idx),
+    }
+}
+
+/// Filters password-free [`VaultRowMeta`] entries against the `All`-tab search query
+/// (case-insensitive across `title`, `username`, `note`, and `pinyin_index`), returning up to `limit` hits.
+pub(crate) fn filter_vault_rows_for_all_tab(
+    vault_rows: &[VaultRowMeta],
+    raw_query: &str,
+    limit: usize,
+) -> Vec<VaultRowMeta> {
+    let trimmed = raw_query.trim();
+    if trimmed.is_empty() || limit == 0 || vault_rows.is_empty() {
+        return Vec::new();
+    }
+    let parsed = parse_query(trimmed);
+    if let Some(tf) = parsed.type_filter
+        && tf != FilterTab::Accounts
+    {
+        return Vec::new();
+    }
+    let needle_src = if parsed.type_filter == Some(FilterTab::Accounts) {
+        parsed.free_text.trim()
+    } else {
+        trimmed
+    };
+    if needle_src.is_empty() {
+        return vault_rows.iter().take(limit).cloned().collect();
+    }
+    let tokens: Vec<String> = needle_src
+        .split_whitespace()
+        .map(str::to_lowercase)
+        .collect();
+    vault_rows
+        .iter()
+        .filter(|row| {
+            let title = row.title.to_lowercase();
+            let user = row.username.to_lowercase();
+            let note = row.note.to_lowercase();
+            let py = row.pinyin_index.to_lowercase();
+            tokens.iter().all(|tok| {
+                title.contains(tok) || user.contains(tok) || note.contains(tok) || py.contains(tok)
+            })
+        })
+        .take(limit)
+        .cloned()
+        .collect()
+}
+
+pub(crate) fn load_data_uri_image(raw: &str) -> Option<Arc<Image>> {
+    let (mime_sub, b64) = parse_data_image_uri(raw)?;
+    let bytes = decode_base64_bytes(b64)?;
+    let fmt = match mime_sub {
+        "png" => ImageFormat::Png,
+        "jpeg" | "jpg" => ImageFormat::Jpeg,
+        "webp" => ImageFormat::Webp,
+        "gif" => ImageFormat::Gif,
+        _ => return None,
+    };
+    Some(Arc::new(Image::from_bytes(fmt, bytes)))
+}
+
+impl HistoryPanel {
+    /// Shows a standard transient toast message (`3.6s`).
+    pub(super) fn show_toast(&mut self, msg: String, cx: &mut Context<'_, Self>) {
+        let now = Instant::now();
+        self.toast_banner = Some(ToastBanner {
+            message: msg,
+            shown_at: now,
+            undoable: false,
+        });
+        self.toast_clear_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(3600))
+                .await;
+            let _ = weak.update(cx, |panel, cx| {
+                if panel.toast_banner.as_ref().is_some_and(|b| {
+                    !b.undoable && b.shown_at.elapsed() >= Duration::from_millis(3500)
+                }) {
+                    panel.toast_banner = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Shows a deletion Undo toast (`30s` TTL aligned with the in-memory undo stack).
+    pub(super) fn show_undo_toast(&mut self, msg: String, cx: &mut Context<'_, Self>) {
+        let now = Instant::now();
+        self.toast_banner = Some(ToastBanner {
+            message: msg,
+            shown_at: now,
+            undoable: true,
+        });
+        self.toast_clear_task = Some(cx.spawn(async move |weak, cx| {
+            cx.background_executor().timer(UNDO_TTL).await;
+            let _ = weak.update(cx, |panel, cx| {
+                panel.undo_stack.prune_expired_at(Instant::now());
+                if panel
+                    .toast_banner
+                    .as_ref()
+                    .is_some_and(|b| b.undoable && b.shown_at.elapsed() >= UNDO_TTL)
+                {
+                    panel.toast_banner = None;
+                    cx.notify();
+                }
+            });
+        }));
+        cx.notify();
+    }
+
+    /// Pulls any queued transient Toast notification from `AppRuntime` and schedules auto-dismissal.
+    pub fn sync_pending_toast(&mut self, cx: &mut Context<'_, Self>) {
+        let Some(msg) = self.runtime.take_pending_toast() else {
+            return;
+        };
+        self.show_toast(msg, cx);
+    }
+
+    /// Reloads visible rows from `CoreEngineActor` snapshots without moving the scroll viewport.
+    pub fn refresh_items(&mut self, cx: &mut Context<'_, Self>) {
+        self.refresh_items_with_scroll(cx, false);
+    }
+
+    pub(super) fn refresh_items_with_scroll(
+        &mut self,
+        cx: &mut Context<'_, Self>,
+        reset_scroll: bool,
+    ) {
+        let prev_scroll = self.list_state.logical_scroll_top();
+        let anchored_clip_id = if reset_scroll {
+            None
+        } else {
+            self.active_index
+                .and_then(|idx| self.rows.get(idx))
+                .and_then(|row| match row {
+                    RowEntry::Clip(summary) => Some(summary.id),
+                    RowEntry::Vault(_) => None,
+                })
+        };
+        let cfg = self.runtime.snapshot_config();
+        let tab = self.active_tab;
+        let query = self.search_query.clone();
+        let group = self.active_group;
+
+        self.pointer_hovered_index = None;
+
+        let pre_snap = self.runtime.render_snapshot();
+        if tab == FilterTab::Accounts
+            && supports_trusted_vault_keyring()
+            && !pre_snap.vault_unlocked
+        {
+            let _ = self.runtime.engine.try_unlock_vault_trusted();
+        }
+
+        let _ = self.runtime.engine.set_filter(ViewFilterState {
+            active_tab: tab,
+            active_group_id: group,
+            search_query: query.clone(),
+            active_app: self.runtime.last_foreground_app_name(),
+            limit: self.fetch_limit,
+        });
+        // Synchronize with the FIFO single-writer actor queue so the snapshot read below
+        // deterministically reflects any preceding `SetFilter` or `LockVault` command.
+        let _ = self.runtime.engine.cas_thumb_bytes();
+
+        let snap = self.runtime.render_snapshot();
+        self.groups = snap.groups.to_vec();
+        let vault_unlocked = snap.vault_unlocked;
+        self.vault_initialized = snap.vault_exists;
+        self.vault_has_passphrase = snap.vault_has_passphrase;
+        if !vault_unlocked {
+            self.revealed_vault_secret = None;
+            self.vault_ui.reveal_password = false;
+        }
+
+        let mut combined = Vec::new();
+        if tab == FilterTab::Accounts {
+            if vault_unlocked {
+                self.total_count = snap.vault_rows.len() as u64;
+                for entry in snap.vault_rows.iter().take(200) {
+                    combined.push(RowEntry::Vault(entry.clone()));
+                }
+            } else {
+                self.total_count = 0;
+            }
+        } else {
+            if tab == FilterTab::All && vault_unlocked && !query.trim().is_empty() {
+                for entry in filter_vault_rows_for_all_tab(&snap.vault_rows, &query, 5) {
+                    combined.push(RowEntry::Vault(entry));
+                }
+            }
+            for clip in snap.clips.iter() {
+                combined.push(RowEntry::Clip(clip.clone()));
+            }
+            self.total_count = snap.total_clip_count;
+        }
+
+        self.rows = Rc::from(combined);
+        self.multi_selection.retain_in_rows(&self.rows);
+        self.selected_item = None;
+        self.prepared_preview = None;
+        self.list_state
+            .reset_with_uniform_height(self.rows.len(), px(cfg.scaled_list_row_stride()));
+        if !reset_scroll
+            && !self.rows.is_empty()
+            && (prev_scroll.item_ix > 0 || f32::from(prev_scroll.offset_in_item) > 0.5)
+        {
+            let mut clamped_scroll = prev_scroll;
+            clamped_scroll.item_ix = clamped_scroll.item_ix.min(self.rows.len() - 1);
+            self.list_state.scroll_to(clamped_scroll);
+        }
+        self.warm_visible_thumbnails();
+
+        if self.rows.is_empty() {
+            self.active_index = None;
+            self.pointer_hovered_index = None;
+            self.context_menu = None;
+            self.selected_item = None;
+            self.prepared_preview = None;
+            self.selected_vault = None;
+            self.revealed_vault_secret = None;
+            self.vault_ui.reveal_password = false;
+            self.cached_image = None;
+            if self.is_slim {
+                (self.on_request)(PanelRequest::HoverPreview(None));
+            }
+        } else {
+            if let Some(menu) = &self.context_menu
+                && menu.row_index >= self.rows.len()
+            {
+                self.context_menu = None;
+            }
+            self.active_index =
+                resolve_anchored_active_index(&self.rows, self.active_index, anchored_clip_id);
+            self.load_preview_entry();
+        }
+        cx.notify();
+    }
+
+    pub(super) fn maybe_load_more(&mut self, cx: &mut Context<'_, Self>) -> bool {
+        if self.active_tab != FilterTab::Accounts
+            && self.rows.len() >= self.fetch_limit
+            && (self.rows.len() as u64) < self.total_count
+            && self.fetch_limit < MAX_FETCH_LIMIT
+        {
+            self.fetch_limit = (self.fetch_limit + INITIAL_FETCH_LIMIT).min(MAX_FETCH_LIMIT);
+            self.refresh_items_with_scroll(cx, false);
+            true
+        } else {
+            false
+        }
+    }
+
+    pub(super) fn switch_filter_tab(&mut self, tab: FilterTab, cx: &mut Context<'_, Self>) {
+        if self.active_tab == tab {
+            return;
+        }
+        self.active_tab = tab;
+        self.fetch_limit = INITIAL_FETCH_LIMIT;
+        self.vault_ui.editor_open = false;
+        self.vault_ui.reveal_password = false;
+        self.vault_ui.confirm_delete_id = None;
+        self.revealed_vault_secret = None;
+        self.alias_editing_id = None;
+        self.group_editing_id = None;
+        self.context_menu = None;
+        self.active_index = None;
+        self.pointer_hovered_index = None;
+        self.multi_selection.clear();
+        (self.on_request)(PanelRequest::HoverPreview(None));
+        self.refresh_items_with_scroll(cx, true);
+    }
+
+    /// Loads encrypted image thumbnails into the shared runtime cache and precomputes the first
+    /// visible `PreparedPreview` entries so rapid pointer sweeps across list rows hit in-memory cache.
+    fn warm_visible_thumbnails(&mut self) {
+        let mut loaded_thumbs = 0usize;
+        let mut loaded_previews = 0usize;
+        for row in self.rows.iter() {
+            if loaded_thumbs >= WARM_THUMB_BATCH && loaded_previews >= 2 {
+                break;
+            }
+            let RowEntry::Clip(summary) = row else {
+                continue;
+            };
+            if summary.kind == ClipKind::Image && loaded_thumbs < WARM_THUMB_BATCH {
+                loaded_thumbs += 1;
+                let _ = self.runtime.warm_image_thumb_from_row(summary);
+            }
+            if loaded_previews < 2 {
+                loaded_previews += 1;
+                let valid_cached = self.item_cache.get(&summary.id).is_some_and(|(it, _)| {
+                    it.summary.updated_at_ms == summary.updated_at_ms
+                        && it.summary.is_pinned == summary.is_pinned
+                        && it.summary.pin_order == summary.pin_order
+                        && it.summary.group_id == summary.group_id
+                        && it.summary.alias == summary.alias
+                        && it.summary.ocr_text == summary.ocr_text
+                });
+                if !valid_cached && let Ok(item) = self.runtime.engine.load_cold_clip(summary.id) {
+                    let prep = PreparedPreview::from_item(&item);
+                    if self.item_cache.len() >= 16 {
+                        self.item_cache.clear();
+                    }
+                    self.item_cache.insert(summary.id, (item, prep));
+                }
+            }
+        }
+    }
+
+    /// Releases the currently displayed full-resolution preview image handle, clears multi-selection,
+    /// and zeroizes any revealed vault password when hiding the panel or collapsing to the mini-capsule.
+    pub fn release_full_preview_image(&mut self) -> Option<Arc<Image>> {
+        self.multi_selection.clear();
+        self.revealed_vault_secret = None;
+        self.vault_ui.reveal_password = false;
+        self.cached_image.take().map(|(_, img)| img)
+    }
+
+    /// Light standby (`10s`) reclamation: drops `item_cache` parsed previews, active preview
+    /// state, full-resolution preview image, revealed secrets, and text buffers while preserving
+    /// lightweight list thumbnails for instant re-open within the `10s..60s` window.
+    pub fn reclaim_light_idle_caches(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<Arc<Image>> {
+        self.item_cache.clear();
+        self.item_cache.shrink_to_fit();
+        self.prepared_preview = None;
+        self.selected_item = None;
+        self.selected_vault = None;
+        self.revealed_vault_secret = None;
+        self.vault_ui.reveal_password = false;
+        self.row_icon_drag = None;
+        self.revealed_sensitive_id = None;
+        self.multi_selection.clear();
+        self.undo_stack.prune_expired_at(Instant::now());
+        sync_readonly_textarea(&self.preview_textarea, "", window, cx);
+        if self.content_editing_id.is_none() {
+            sync_readonly_textarea(&self.content_input, "", window, cx);
+        }
+        self.cached_image.take().map(|(_, img)| img)
+    }
+
+    /// Deep standby (`60s`) reclamation: runs light cleanup and also releases any retained
+    /// `Arc<Image>` preview handle so the shell can drop its GPU sprite atlas texture explicitly.
+    pub fn reclaim_deep_idle_caches(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<Arc<Image>> {
+        let light_img = self.reclaim_light_idle_caches(window, cx);
+        self.cached_image.take().map(|(_, img)| img).or(light_img)
+    }
+
+    fn active_preview_index(&self) -> Option<usize> {
+        self.active_index
+    }
+
+    /// Computes the logical vertical center coordinate of list row `ix` inside the visual shell.
+    pub(crate) fn row_visual_center_y(&self, ix: usize) -> f32 {
+        let cfg = self.runtime.snapshot_config();
+        let stride = cfg.scaled_list_row_stride();
+        let top = self.list_state.logical_scroll_top();
+        let delta_rows = (ix as isize - top.item_ix as isize) as f32;
+        let rel_y = delta_rows * stride - f32::from(top.offset_in_item);
+        let half = stride * 0.5;
+        let top_y = (SLIM_LIST_TOP_LOGICAL_Y * cfg.ui_scale_factor()).round();
+        let center = top_y + rel_y + half;
+        center.clamp(top_y + half, cfg.effective_window_height() - 33.0)
+    }
+
+    pub(crate) fn hover_preview_request_for_index(
+        &self,
+        ix: usize,
+        immediate: bool,
+    ) -> Option<HoverPreviewRequest> {
+        let target = match self.rows.get(ix)? {
+            RowEntry::Clip(summary) => HoverPreviewTarget::Clip(summary.id),
+            RowEntry::Vault(entry) => HoverPreviewTarget::Vault(entry.id),
+        };
+        Some(HoverPreviewRequest {
+            target,
+            row_visual_center_y: self.row_visual_center_y(ix),
+            immediate,
+        })
+    }
+
+    /// Resolves full preview data for the external slim-mode hover popup, reusing `item_cache`
+    /// and warmed GPU thumbnail handles while keeping vault rows strictly password-free.
+    pub fn resolve_hover_preview_content(
+        &mut self,
+        target: HoverPreviewTarget,
+    ) -> Option<HoverPreviewContent> {
+        match target {
+            HoverPreviewTarget::Clip(id) => {
+                let summary_hint = self.rows.iter().find_map(|r| match r {
+                    RowEntry::Clip(s) if s.id == id => Some(s),
+                    _ => None,
+                });
+                let (item, prepared) = if let Some(cached) =
+                    self.item_cache.get(&id).filter(|(it, _)| {
+                        summary_hint.is_none_or(|s| {
+                            it.summary.updated_at_ms == s.updated_at_ms
+                                && it.summary.is_pinned == s.is_pinned
+                                && it.summary.pin_order == s.pin_order
+                                && it.summary.group_id == s.group_id
+                                && it.summary.alias == s.alias
+                                && it.summary.ocr_text == s.ocr_text
+                        })
+                    }) {
+                    cached.clone()
+                } else {
+                    let fetched = self.runtime.engine.load_cold_clip(id).ok()?;
+                    let prep = PreparedPreview::from_item(&fetched);
+                    if self.item_cache.len() >= 16 {
+                        self.item_cache.clear();
+                    }
+                    self.item_cache.insert(id, (fetched.clone(), prep.clone()));
+                    (fetched, prep)
+                };
+
+                let (image, image_orig_dims) = if item.summary.kind == ClipKind::Image {
+                    if let Some(cached) = self.runtime.get_or_load_image_thumb(id) {
+                        (Some(cached.image), (cached.orig_w, cached.orig_h))
+                    } else {
+                        (
+                            None,
+                            (prepared.image_dims.0 as u32, prepared.image_dims.1 as u32),
+                        )
+                    }
+                } else if item.summary.subtype == SmartSubtype::Base64 {
+                    (load_data_uri_image(item.full_text.trim()), (0, 0))
+                } else {
+                    (None, (0, 0))
+                };
+
+                Some(HoverPreviewContent::Clip {
+                    item: Rc::new(item),
+                    prepared: Rc::new(prepared),
+                    image,
+                    image_orig_dims,
+                })
+            }
+            HoverPreviewTarget::Vault(vid) => self.rows.iter().find_map(|r| match r {
+                RowEntry::Vault(entry) if entry.id == vid => {
+                    Some(HoverPreviewContent::Vault(Rc::new(entry.clone())))
+                }
+                _ => None,
+            }),
+        }
+    }
+
+    pub(super) fn load_preview_entry(&mut self) {
+        let target = self
+            .active_preview_index()
+            .and_then(|idx| self.rows.get(idx));
+        match target {
+            Some(RowEntry::Clip(summary)) => {
+                self.selected_vault = None;
+                self.revealed_vault_secret = None;
+                self.vault_ui.reveal_password = false;
+                self.vault_ui.confirm_delete_id = None;
+                let id = summary.id;
+                if self.revealed_sensitive_id != Some(id) {
+                    self.revealed_sensitive_id = None;
+                }
+                let image_ready = summary.kind != ClipKind::Image
+                    || self
+                        .cached_image
+                        .as_ref()
+                        .is_some_and(|(cached_id, _)| *cached_id == id);
+                if self
+                    .selected_item
+                    .as_ref()
+                    .is_some_and(|it| it.summary.id == id)
+                    && self
+                        .prepared_preview
+                        .as_ref()
+                        .is_some_and(|p| p.item_id == id)
+                    && image_ready
+                {
+                    return;
+                }
+                let resolved = if let Some(cached) = self.item_cache.get(&id).filter(|(it, _)| {
+                    it.summary.updated_at_ms == summary.updated_at_ms
+                        && it.summary.is_pinned == summary.is_pinned
+                        && it.summary.pin_order == summary.pin_order
+                        && it.summary.group_id == summary.group_id
+                        && it.summary.alias == summary.alias
+                        && it.summary.ocr_text == summary.ocr_text
+                }) {
+                    Some(cached.clone())
+                } else {
+                    self.runtime.engine.load_cold_clip(id).ok().map(|item| {
+                        let prep = PreparedPreview::from_item(&item);
+                        if self.item_cache.len() >= 16 {
+                            self.item_cache.clear();
+                        }
+                        self.item_cache.insert(id, (item.clone(), prep.clone()));
+                        (item, prep)
+                    })
+                };
+                match resolved {
+                    Some((item, mut prep)) => {
+                        let same_cached = self
+                            .cached_image
+                            .as_ref()
+                            .is_some_and(|(cached_id, _)| *cached_id == id);
+                        if !same_cached {
+                            self.cached_image = if item.summary.kind == ClipKind::Image {
+                                self.runtime.get_or_load_image_full(id).map(|entry| {
+                                    if (prep.image_dims.0 == 0 || prep.image_dims.1 == 0)
+                                        && entry.orig_w > 0
+                                        && entry.orig_h > 0
+                                    {
+                                        prep.image_dims =
+                                            (u64::from(entry.orig_w), u64::from(entry.orig_h));
+                                    }
+                                    (id, entry.image)
+                                })
+                            } else if item.summary.subtype == SmartSubtype::Base64 {
+                                load_data_uri_image(item.full_text.trim())
+                                    .map(|decoded| (id, decoded))
+                            } else {
+                                None
+                            };
+                        }
+                        self.selected_item = Some(item);
+                        self.prepared_preview = Some(prep);
+                    }
+                    None => {
+                        self.selected_item = None;
+                        self.prepared_preview = None;
+                        self.cached_image = None;
+                    }
+                }
+            }
+            Some(RowEntry::Vault(entry)) => {
+                self.selected_item = None;
+                self.prepared_preview = None;
+                self.cached_image = None;
+                if self.selected_vault.as_ref().map(|e| e.id) != Some(entry.id) {
+                    self.revealed_vault_secret = None;
+                    self.vault_ui.reveal_password = false;
+                    self.vault_ui.confirm_delete_id = None;
+                }
+                self.selected_vault = Some(entry.clone());
+            }
+            None => {
+                self.selected_item = None;
+                self.prepared_preview = None;
+                self.selected_vault = None;
+                self.revealed_vault_secret = None;
+                self.vault_ui.reveal_password = false;
+                self.vault_ui.confirm_delete_id = None;
+                self.cached_image = None;
+            }
+        }
+    }
+
+    pub(super) fn select_index(&mut self, index: usize, cx: &mut Context<'_, Self>) {
+        if self.rows.is_empty() {
+            return;
+        }
+        let clamped = index.min(self.rows.len() - 1);
+        if self.active_index != Some(clamped)
+            || (self.selected_item.is_none() && self.selected_vault.is_none())
+        {
+            self.active_index = Some(clamped);
+            self.alias_editing_id = None;
+            self.context_menu = None;
+            self.list_state.scroll_to_reveal_item(clamped);
+            if self.is_slim {
+                self.revealed_vault_secret = None;
+                self.vault_ui.reveal_password = false;
+                let req = self.hover_preview_request_for_index(clamped, true);
+                (self.on_request)(PanelRequest::HoverPreview(req));
+            } else {
+                self.load_preview_entry();
+            }
+            cx.notify();
+        }
+    }
+
+    pub(super) fn select_clip_by_id(&mut self, id: ClipItemId, cx: &mut Context<'_, Self>) {
+        if let Some(new_idx) = self
+            .rows
+            .iter()
+            .position(|row| matches!(row, RowEntry::Clip(s) if s.id == id))
+        {
+            self.select_index(new_idx, cx);
+        }
+    }
+
+    pub(super) fn current_copied_label(&mut self) -> Option<String> {
+        if let Some((label, at)) = &self.copied_feedback {
+            if at.elapsed() < Duration::from_millis(1500) {
+                return Some(label.clone());
+            }
+            self.copied_feedback = None;
+        }
+        None
+    }
+
+    pub(super) fn record_copied_feedback(&mut self, key: String, cx: &mut Context<'_, Self>) {
+        self.copied_feedback = Some((key, Instant::now()));
+        cx.notify();
+        self.copied_clear_task = Some(cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(1550))
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                if panel
+                    .copied_feedback
+                    .as_ref()
+                    .is_some_and(|(_, at)| at.elapsed() >= Duration::from_millis(1500))
+                {
+                    panel.copied_feedback = None;
+                    cx.notify();
+                }
+            });
+        }));
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cbx_model::{ClipRowMeta, VaultEntryId};
+
+    use super::*;
+
+    #[test]
+    fn anchored_active_index_tracks_clip_id_across_move_to_top_reorder() {
+        let make_row = |id: i64| {
+            RowEntry::Clip(ClipRowMeta {
+                id: ClipItemId(id),
+                content_hash: format!("h-{id}"),
+                kind: ClipKind::Text,
+                subtype: SmartSubtype::Plain,
+                detected_lang: None,
+                preview_text: format!("clip-{id}"),
+                alias: String::new(),
+                ocr_text: String::new(),
+                thumb_ref: None,
+                source_app_name: None,
+                is_pinned: false,
+                pin_order: None,
+                group_id: None,
+                use_count: 1,
+                byte_size: 6,
+                meta_json: String::new(),
+                created_at_ms: 0,
+                updated_at_ms: 0,
+                match_snippet: None,
+            })
+        };
+        let reordered = vec![make_row(42), make_row(10), make_row(11)];
+        assert_eq!(
+            resolve_anchored_active_index(&reordered, Some(2), Some(ClipItemId(42))),
+            Some(0)
+        );
+        assert_eq!(
+            resolve_anchored_active_index(&reordered, Some(5), Some(ClipItemId(999))),
+            Some(2)
+        );
+        assert_eq!(resolve_anchored_active_index(&[], Some(0), None), None);
+    }
+
+    #[test]
+    fn filter_vault_rows_for_all_tab_matches_case_insensitively_and_caps_at_five() {
+        let rows: Vec<VaultRowMeta> = (1..=8)
+            .map(|i| VaultRowMeta {
+                id: VaultEntryId(i),
+                title: format!("GitHub Org {i}"),
+                username: format!("dev{i}@example.com"),
+                note: "production token".to_owned(),
+                auto_submit: false,
+                pinyin_index: "github".to_owned(),
+                updated_at_ms: i * 100,
+            })
+            .collect();
+        assert_eq!(
+            filter_vault_rows_for_all_tab(&rows, "GITHUB prod", 5).len(),
+            5
+        );
+        assert_eq!(
+            filter_vault_rows_for_all_tab(&rows, "dev3@EXAMPLE", 5).len(),
+            1
+        );
+        assert!(filter_vault_rows_for_all_tab(&rows, "type:code github", 5).is_empty());
+        assert_eq!(
+            filter_vault_rows_for_all_tab(&rows, "type:accounts dev4", 5).len(),
+            1
+        );
+    }
+}

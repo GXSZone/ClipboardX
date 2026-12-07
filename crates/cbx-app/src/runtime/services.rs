@@ -1,0 +1,345 @@
+//! Runtime facade methods for `.cbx` archives, Ditto migration, OCR plugin management,
+//! and background/manual self-update orchestration.
+
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
+use std::sync::atomic::Ordering;
+
+use cbx_engine::{CbxExportStats, CbxImportStats, DittoImportStats};
+use cbx_model::{
+    ClipItemId, ClipboardXError, PlatformCapabilities, SelfUpdateStrategy, UpdateReleaseInfo,
+};
+use cbx_ocr::{
+    ChildCommandConfigurator, InstalledOcrPlugin, resolve_active_provider_with_configurator,
+    supports_automatic_rapidocr_download,
+};
+use cbx_updater::{UpdateApplyOutcome, detect_self_update_strategy};
+
+use super::updater_worker::{
+    spawn_manual_update_check, spawn_rapidocr_download, spawn_update_download,
+};
+use super::{
+    AppRuntime, OcrDownloadStatus, StorageBreakdown, UiEvent, UpdateStatus, dir_size, file_len,
+};
+
+impl AppRuntime {
+    /// Default directory under user data directory for `.cbx` offline backup dialogs.
+    pub fn backup_dir(&self) -> PathBuf {
+        let dir = self.data_dir.join("backups");
+        let _ = std::fs::create_dir_all(&dir);
+        dir
+    }
+
+    /// Computes real local disk usage across encrypted databases, blobs, and thumbnails.
+    pub fn storage_breakdown(&self) -> StorageBreakdown {
+        let db_bytes =
+            file_len(&self.history_db_path).saturating_add(file_len(&self.vault_db_path));
+        let all_blobs = dir_size(&self.blobs_dir);
+        let legacy_thumbs = dir_size(&self.thumbs_dir);
+        let cas_thumbs = self.engine.cas_thumb_bytes();
+        let thumbs_bytes = legacy_thumbs.saturating_add(cas_thumbs.min(all_blobs));
+        let blobs_bytes = all_blobs.saturating_sub(cas_thumbs);
+        StorageBreakdown {
+            db_bytes,
+            blobs_bytes,
+            thumbs_bytes,
+        }
+    }
+
+    pub fn export_cbx(
+        &self,
+        path: &Path,
+        passphrase: Option<&[u8]>,
+    ) -> Result<CbxExportStats, ClipboardXError> {
+        self.engine.export_cbx(path, passphrase)
+    }
+
+    pub fn data_dir(&self) -> &Path {
+        &self.data_dir
+    }
+
+    pub fn import_cbx(
+        &self,
+        path: &Path,
+        passphrase: Option<&[u8]>,
+    ) -> Result<CbxImportStats, ClipboardXError> {
+        let (stats, restored_cfg_opt) = self.engine.import_cbx(path, passphrase)?;
+        if let Some(restored) = restored_cfg_opt {
+            self.update_config(|current| {
+                let local_origin = current.remembered_window_origin;
+                let local_height = current.remembered_window_height;
+                let local_slim_w = current.remembered_slim_width;
+                let local_dual_w = current.remembered_dual_width;
+                let local_hover_h = current.hover_preview_height;
+                let local_ignored_ver = current.ignored_update_version.clone();
+                *current = restored;
+                current.remembered_window_origin = local_origin;
+                current.remembered_window_height = local_height;
+                current.remembered_slim_width = local_slim_w;
+                current.remembered_dual_width = local_dual_w;
+                current.hover_preview_height = local_hover_h;
+                current.ignored_update_version = local_ignored_ver;
+            });
+        }
+        self.notify_ui(UiEvent::HistoryUpdated);
+        Ok(stats)
+    }
+
+    pub fn import_ditto(&self, path: &Path) -> Result<DittoImportStats, ClipboardXError> {
+        let stats = self.engine.import_ditto(path)?;
+        self.notify_ui(UiEvent::HistoryUpdated);
+        Ok(stats)
+    }
+
+    pub fn trigger_ocr_now(&self, id: ClipItemId) {
+        if !self.has_available_ocr_engine() {
+            tracing::info!(
+                item_id = id.0,
+                "skipping OCR request: no native or plugin OCR engine is available on this platform"
+            );
+            return;
+        }
+        if let Ok(mut set) = self.ocr_in_flight.lock() {
+            set.insert(id);
+        }
+        self.notify_ui(UiEvent::HistoryUpdated);
+        let _ = self.ocr_tx.send(id);
+    }
+
+    pub fn is_ocr_running(&self, id: ClipItemId) -> bool {
+        self.ocr_in_flight
+            .lock()
+            .map(|set| set.contains(&id))
+            .unwrap_or(false)
+    }
+
+    /// Returns whether the built-in OS native OCR engine is available on this platform.
+    pub fn native_ocr_available(&self) -> bool {
+        self.platform.system.native_ocr_provider().is_available()
+    }
+
+    /// Returns whether either the selected OCR plugin or the OS native OCR engine is available.
+    pub fn has_available_ocr_engine(&self) -> bool {
+        let active_plugin = self.snapshot_config().active_ocr_plugin;
+        let system_for_hook = Arc::clone(&self.platform.system);
+        let hook: ChildCommandConfigurator = Arc::new(move |cmd| {
+            system_for_hook.configure_background_child_command(cmd);
+        });
+        resolve_active_provider_with_configurator(
+            active_plugin.as_deref(),
+            self.ocr_plugins.plugins_dir(),
+            self.platform.system.native_ocr_provider(),
+            Some(hook),
+        )
+        .is_available()
+    }
+
+    /// Returns whether one-click RapidOCR download is supported on this platform/environment.
+    pub fn supports_automatic_rapidocr_download(&self) -> bool {
+        supports_automatic_rapidocr_download()
+    }
+
+    /// Short label for the native platform OCR engine (`WinRT` / `Vision` / `Native`).
+    pub fn native_ocr_short_name(&self) -> &'static str {
+        let provider = self.platform.system.native_ocr_provider();
+        let full = provider.display_name();
+        if full.contains("WinRT") {
+            "WinRT"
+        } else if full.contains("Vision") {
+            "Vision"
+        } else {
+            "Native"
+        }
+    }
+
+    /// Short label for whichever OCR engine is currently active (plugin or native).
+    pub fn active_ocr_short_name(&self) -> String {
+        if let Some(plugin_id) = self.snapshot_config().active_ocr_plugin {
+            if plugin_id.to_ascii_lowercase().contains("rapidocr") {
+                return "RapidOCR".to_owned();
+            }
+            return plugin_id;
+        }
+        self.native_ocr_short_name().to_owned()
+    }
+
+    pub fn list_ocr_plugins(&self) -> Vec<InstalledOcrPlugin> {
+        self.ocr_plugins.list_installed().unwrap_or_default()
+    }
+
+    pub fn install_ocr_plugin(
+        &self,
+        source: &str,
+        expected_sha256: Option<&str>,
+    ) -> Result<InstalledOcrPlugin, ClipboardXError> {
+        let trimmed = source.trim();
+        let installed = if trimmed.to_ascii_lowercase().starts_with("https://") {
+            let sha = expected_sha256.unwrap_or("").trim();
+            self.ocr_plugins.install_from_url(trimmed, sha)?
+        } else {
+            self.ocr_plugins
+                .install_from_local_zip(Path::new(trimmed), expected_sha256)?
+        };
+        let plugin_id = installed.manifest.id.clone();
+        self.update_config(|c| c.active_ocr_plugin = Some(plugin_id));
+        Ok(installed)
+    }
+
+    pub fn uninstall_ocr_plugin(&self, plugin_id: &str) -> Result<(), ClipboardXError> {
+        self.ocr_plugins.uninstall(plugin_id)?;
+        let cfg = self.snapshot_config();
+        if cfg.active_ocr_plugin.as_deref() == Some(plugin_id) {
+            self.update_config(|c| c.active_ocr_plugin = None);
+        }
+        Ok(())
+    }
+
+    pub fn ocr_download_status(&self) -> OcrDownloadStatus {
+        self.ocr_download_status
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn clear_ocr_download_error(&self) {
+        if let Ok(mut s) = self.ocr_download_status.lock()
+            && matches!(*s, OcrDownloadStatus::Error(_))
+        {
+            *s = OcrDownloadStatus::Idle;
+        }
+    }
+
+    /// Downloads the RapidOCR ONNX offline plugin package from the official release manifest.
+    pub fn download_rapidocr_async(&self) {
+        if let Ok(mut s) = self.ocr_download_status.lock() {
+            if matches!(*s, OcrDownloadStatus::Downloading { .. }) {
+                return;
+            }
+            *s = OcrDownloadStatus::Downloading {
+                stage: "connecting".to_owned(),
+                downloaded_bytes: 0,
+                total_bytes: None,
+            };
+        }
+        self.notify_ui(UiEvent::UpdateStateChanged);
+
+        spawn_rapidocr_download(
+            self.ocr_plugins.clone(),
+            Arc::clone(&self.ocr_download_status),
+            Arc::clone(&self.config),
+            self.engine.clone(),
+            self.config_persister.clone(),
+            self.ui_tx.clone(),
+            Arc::clone(&self.ui_wakeup),
+        );
+    }
+
+    /// Probes the live desktop capability matrix for the active OS session.
+    pub fn capabilities(&self) -> PlatformCapabilities {
+        self.platform.capabilities()
+    }
+
+    /// Detects the active cross-platform self-update strategy for the running executable.
+    pub fn self_update_strategy(&self) -> SelfUpdateStrategy {
+        detect_self_update_strategy()
+    }
+
+    pub fn update_status(&self) -> UpdateStatus {
+        self.update_status
+            .lock()
+            .map(|s| s.clone())
+            .unwrap_or_default()
+    }
+
+    pub fn is_update_banner_dismissed(&self) -> bool {
+        self.update_banner_dismissed.load(Ordering::Acquire)
+    }
+
+    pub fn dismiss_update_banner(&self) {
+        self.update_banner_dismissed.store(true, Ordering::Release);
+        self.notify_ui(UiEvent::UpdateStateChanged);
+    }
+
+    pub fn ignore_update_version(&self, version: &str) {
+        let normalized = version.trim().trim_start_matches(['v', 'V']).to_owned();
+        if !normalized.is_empty() {
+            self.update_config(|cfg| {
+                cfg.ignored_update_version = Some(normalized);
+            });
+        }
+        if let Ok(mut s) = self.update_status.lock() {
+            *s = UpdateStatus::Idle;
+        }
+        self.update_banner_dismissed.store(true, Ordering::Release);
+        self.notify_ui(UiEvent::UpdateStateChanged);
+    }
+
+    pub fn check_updates_manual(&self) {
+        if let Ok(mut s) = self.update_status.lock() {
+            if matches!(*s, UpdateStatus::Checking | UpdateStatus::Downloading(_)) {
+                return;
+            }
+            *s = UpdateStatus::Checking;
+        }
+        self.update_banner_dismissed.store(false, Ordering::Release);
+        self.notify_ui(UiEvent::UpdateStateChanged);
+
+        spawn_manual_update_check(
+            self.snapshot_config().update_channel,
+            Arc::clone(&self.update_status),
+            self.ui_tx.clone(),
+            Arc::clone(&self.ui_wakeup),
+        );
+    }
+
+    pub fn download_update_async(&self, info: UpdateReleaseInfo) {
+        if let Ok(mut s) = self.update_status.lock() {
+            if matches!(*s, UpdateStatus::Downloading(_)) {
+                return;
+            }
+            *s = UpdateStatus::Downloading(info.clone());
+        }
+        self.update_banner_dismissed.store(false, Ordering::Release);
+        self.notify_ui(UiEvent::UpdateStateChanged);
+
+        spawn_update_download(
+            info,
+            self.updates_dir.clone(),
+            Arc::clone(&self.update_status),
+            self.ui_tx.clone(),
+            Arc::clone(&self.ui_wakeup),
+        );
+    }
+
+    pub fn apply_staged_update(&self) -> Result<UpdateApplyOutcome, ClipboardXError> {
+        let (version, staged) = match self.update_status() {
+            UpdateStatus::ReadyToRestart { info, staged } => (info.version, staged),
+            _ => return Ok(UpdateApplyOutcome::AppliedManualRestartRequired),
+        };
+
+        let locale = self.snapshot_config().locale.code().to_owned();
+        let staged = staged.with_locale(locale);
+        match cbx_updater::apply_staged_update(
+            staged,
+            &self.data_dir,
+            self.platform.system.as_ref(),
+        ) {
+            Ok(outcome) => {
+                if !matches!(outcome, UpdateApplyOutcome::OpenedExternalDownload { .. })
+                    && let Ok(mut s) = self.update_status.lock()
+                {
+                    *s = UpdateStatus::AppliedPendingRelaunch(version);
+                }
+                self.notify_ui(UiEvent::UpdateStateChanged);
+                Ok(outcome)
+            }
+            Err(err) => {
+                if let Ok(mut s) = self.update_status.lock() {
+                    *s = UpdateStatus::Error(err.to_string());
+                }
+                self.notify_ui(UiEvent::UpdateStateChanged);
+                Err(ClipboardXError::Updater(err))
+            }
+        }
+    }
+}
