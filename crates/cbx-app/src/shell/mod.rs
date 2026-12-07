@@ -18,7 +18,7 @@ pub use crate::platform_bridge::window_shadow_margin;
 pub use workspace_view::AppWorkspaceView;
 
 use std::cell::{Cell, RefCell};
-use std::rc::Rc;
+use std::rc::{Rc, Weak};
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
@@ -46,8 +46,8 @@ use crate::platform_bridge::{is_panel_initially_focused, resolve_window_role_app
 use crate::runtime::{AppRuntime, UiEvent};
 use crate::shell::capsule::{CAPSULE_IDLE_HEIGHT, CAPSULE_IDLE_WIDTH};
 use crate::shell::effect_executor::{
-    bump_effect_gen, compute_initial_popup_window_bounds, schedule_main_window_placement,
-    sync_native_shadow_region,
+    bump_effect_gen, compute_initial_popup_window_bounds, resize_visual_window,
+    schedule_main_window_hide, schedule_main_window_placement, sync_native_shadow_region,
 };
 use crate::shell::focus_controller::capture_caret_context;
 use crate::shell::hover_preview::HoverPreviewPopupView;
@@ -88,10 +88,18 @@ pub(super) enum ShellAction {
 /// docked capsule hover/expand lifecycle, non-activating pooled smart hover preview popup,
 /// custom GPUI tray context menu, dual-mode hotkeys, and progressive standby reclamation.
 pub struct ShellController {
+    pub(super) weak_self: Weak<RefCell<Self>>,
     pub(super) runtime: Rc<AppRuntime>,
     pub(super) active_window: Option<(AnyWindowHandle, Entity<AppWorkspaceView>)>,
+    pub(super) main_window_hidden: bool,
+    pub(super) main_window_opening: bool,
+    pub(super) pending_open_settings: Option<Option<SettingsTab>>,
+    pub(super) pending_open_standby: bool,
     pub(super) tray_menu_window: Option<(AnyWindowHandle, Instant)>,
+    pub(super) tray_menu_opening: bool,
+    pub(super) tray_menu_gen: Rc<Cell<u64>>,
     pub(super) hover_preview_window: Option<(AnyWindowHandle, Entity<HoverPreviewPopupView>)>,
+    pub(super) hover_preview_opening: bool,
     pub(super) hover_preview_visible: bool,
     pub(super) hover_preview_active_target: Option<HoverPreviewTarget>,
     pub(super) hover_preview_last_req: Option<HoverPreviewRequest>,
@@ -137,10 +145,18 @@ impl ShellController {
         let (pin_close_tx, pin_close_rx) = mpsc::channel();
         let runtime_for_wake = Rc::clone(&runtime);
         let controller = Rc::new(RefCell::new(Self {
+            weak_self: Weak::new(),
             runtime,
             active_window: None,
+            main_window_hidden: false,
+            main_window_opening: false,
+            pending_open_settings: None,
+            pending_open_standby: false,
             tray_menu_window: None,
+            tray_menu_opening: false,
+            tray_menu_gen: Rc::new(Cell::new(0)),
             hover_preview_window: None,
+            hover_preview_opening: false,
             hover_preview_visible: false,
             hover_preview_active_target: None,
             hover_preview_last_req: None,
@@ -176,6 +192,7 @@ impl ShellController {
             window_placement_gen: Rc::new(Cell::new(0)),
             hover_op_gen: Rc::new(Cell::new(0)),
         }));
+        controller.borrow_mut().weak_self = Rc::downgrade(&controller);
 
         let async_app = cx.to_async();
         let wake_ctrl = Rc::clone(&controller);
@@ -201,6 +218,7 @@ impl ShellController {
         runtime_for_wake.set_ui_wakeup(Arc::new(move || {
             let _ = bg_wake_tx.send(ShellAction::WakeStandby);
         }));
+        controller.borrow_mut().weak_self = Rc::downgrade(&controller);
 
         if start_minimized {
             let blur_mode = controller.borrow().runtime.snapshot_config().blur_behavior;
@@ -232,9 +250,11 @@ impl ShellController {
     }
 
     fn is_full_panel_visible(&self, cx: &App) -> bool {
-        self.active_window
-            .as_ref()
-            .is_some_and(|(_, view)| view.read(cx).stage == FloatingStage::FullPanel)
+        !self.main_window_hidden
+            && self
+                .active_window
+                .as_ref()
+                .is_some_and(|(_, view)| view.read(cx).stage == FloatingStage::FullPanel)
     }
 
     pub(super) fn estimated_target_scale(
@@ -268,15 +288,60 @@ impl ShellController {
         let platform = Arc::clone(&self.runtime.platform);
 
         if let Some((handle, view)) = &self.active_window {
+            let was_hidden = self.main_window_hidden;
+            self.main_window_hidden = false;
+            self.pending_open_standby = false;
             let view = view.clone();
             let mut is_pinned = false;
             let mut was_capsule_standby = false;
+            let mut live_scale = 1.0_f32;
             let plat_in_win = Arc::clone(&platform);
             let hide_capture = cfg.hide_from_screen_capture;
+
+            let hidden_popup_ctx = was_hidden.then(|| {
+                let cursor_pos = platform.display.cursor_screen_pos();
+                let cursor_work = platform.display.cursor_monitor_work_area();
+                let fallback_work = platform.display.main_window_monitor_work_area();
+                let all_monitors = platform.display.all_monitor_work_areas();
+                let (caret_rect, caret_work) =
+                    capture_caret_context(platform.as_ref(), cfg.popup_position);
+                let scale_est = self.estimated_target_scale(
+                    caret_work
+                        .or(cursor_work)
+                        .or(fallback_work)
+                        .or_else(|| all_monitors.first().copied()),
+                    cx,
+                );
+                let visual_w = if open_settings_immediately || !cfg.is_compact_mode {
+                    cfg.effective_dual_width()
+                } else {
+                    cfg.effective_slim_width()
+                };
+                let visual_h = clamp_height_to_work_area(
+                    cfg.effective_window_height(),
+                    caret_work.or(cursor_work).or(fallback_work),
+                    scale_est,
+                );
+                (
+                    visual_w,
+                    visual_h,
+                    cursor_pos,
+                    cursor_work,
+                    fallback_work,
+                    all_monitors,
+                    caret_rect,
+                    caret_work,
+                )
+            });
+
             let res = handle.update(cx, |_, window, cx| {
+                live_scale = window.scale_factor().max(0.5);
+                if let Some((vis_w, vis_h, ..)) = &hidden_popup_ctx {
+                    resize_visual_window(window, *vis_w, *vis_h);
+                }
                 view.update(cx, |ws, cx| {
                     is_pinned = ws.is_window_pinned();
-                    was_capsule_standby = ws.stage != FloatingStage::FullPanel;
+                    was_capsule_standby = !was_hidden && ws.stage != FloatingStage::FullPanel;
                     if was_capsule_standby && open_settings_immediately {
                         ws.prepare_settings_for_capsule_expand(target_tab, window, cx);
                         ws.restore_full_panel(true, false, window, cx);
@@ -284,9 +349,14 @@ impl ShellController {
                         ws.restore_full_panel(true, false, window, cx);
                         if open_settings_immediately {
                             ws.open_settings(target_tab, window, cx);
-                        } else if ws.history_snapshot_dirty && !was_capsule_standby {
-                            ws.history_snapshot_dirty = false;
-                            ws.history.update(cx, |h, cx| h.refresh_items(cx));
+                        } else {
+                            if ws.history_snapshot_dirty && !was_capsule_standby {
+                                ws.history_snapshot_dirty = false;
+                                ws.history.update(cx, |h, cx| h.refresh_items(cx));
+                            }
+                            if was_hidden && !ws.is_on_settings() {
+                                ws.history.update(cx, |h, cx| h.focus_search(window, cx));
+                            }
                         }
                     }
                 });
@@ -295,13 +365,50 @@ impl ShellController {
                     .window_frame
                     .set_main_window_capture_protection(hide_capture);
                 if !was_capsule_standby {
-                    window.activate_window();
+                    if !was_hidden {
+                        window.activate_window();
+                    }
                     sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
                 }
             });
             if res.is_ok() {
                 let keep_topmost = is_pinned || cfg.blur_behavior != WindowBlurBehavior::AutoHide;
-                if !was_capsule_standby {
+                if let Some((
+                    vis_w,
+                    vis_h,
+                    cursor_pos,
+                    cursor_work,
+                    fallback_work,
+                    all_monitors,
+                    caret_rect,
+                    caret_work,
+                )) = hidden_popup_ctx
+                {
+                    let phys_w = (vis_w * live_scale).round() as i32;
+                    let phys_h = (vis_h * live_scale).round() as i32;
+                    let phys_margin = (DOCK_MARGIN_LOGICAL * live_scale).round() as i32;
+                    let target_bounds = compute_popup_visual_origin(PopupPositionInput {
+                        mode: cfg.popup_position,
+                        phys_w,
+                        phys_h,
+                        margin: phys_margin,
+                        cursor_pos,
+                        cursor_work_area: cursor_work,
+                        caret_rect,
+                        caret_work_area: caret_work,
+                        remembered_origin: cfg.remembered_window_origin,
+                        fallback_work_area: fallback_work,
+                        all_work_areas: &all_monitors,
+                    })
+                    .map(|(px_x, px_y)| (px_x, px_y, phys_w, phys_h, keep_topmost));
+                    schedule_main_window_placement(
+                        &self.window_placement_gen,
+                        target_bounds,
+                        Some(keep_topmost),
+                        None,
+                        cx,
+                    );
+                } else if !was_capsule_standby {
                     schedule_main_window_placement(
                         &self.window_placement_gen,
                         None,
@@ -333,7 +440,16 @@ impl ShellController {
             self.active_window = None;
         }
 
+        if self.main_window_opening {
+            self.pending_open_settings = settings_target;
+            self.pending_open_standby = false;
+            return;
+        }
+
         self.runtime.remember_foreground_window();
+        self.main_window_opening = true;
+        self.pending_open_settings = settings_target;
+        self.pending_open_standby = false;
 
         let visual_w = if open_settings_immediately || !cfg.is_compact_mode {
             cfg.effective_dual_width()
@@ -381,7 +497,7 @@ impl ShellController {
         )
         .map(WindowBounds::Windowed)
         .unwrap_or_else(|| {
-            WindowBounds::centered(size(px(visual_w + pad), px(visual_h + pad)), cx)
+            WindowBounds::centered(None, size(px(visual_w + pad), px(visual_h + pad)), cx)
         });
         let options = WindowOptions {
             window_bounds: Some(bounds),
@@ -406,8 +522,10 @@ impl ShellController {
         let tx = self.action_tx.clone();
         let wake_actions = Rc::clone(&self.wake_drain);
         let plat_open = Arc::clone(&platform);
-        let mut built_view: Option<Entity<AppWorkspaceView>> = None;
-        let opened = cx.open_window(options, |window, cx| {
+        let built_view_slot: Rc<RefCell<Option<Entity<AppWorkspaceView>>>> =
+            Rc::new(RefCell::new(None));
+        let built_view_capture = Rc::clone(&built_view_slot);
+        let open_task = cx.open_window(options, move |window, cx| {
             plat_open.window_frame.remember_main_window();
             sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
             let rt = Rc::clone(&runtime);
@@ -428,68 +546,112 @@ impl ShellController {
                 }
                 ws
             });
-            built_view = Some(view.clone());
+            *built_view_capture.borrow_mut() = Some(view.clone());
             cx.new(|cx| {
                 gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
             })
         });
 
-        match (opened, built_view) {
-            (Ok(handle), Some(view)) => {
-                let any_handle: AnyWindowHandle = handle.into();
-                platform.window_frame.remember_main_window();
-                let _ = platform
-                    .window_frame
-                    .set_main_window_capture_protection(cfg.hide_from_screen_capture);
-                let mut scale = 1.0_f32;
-                let _ = any_handle.update(cx, |_, window, _| {
-                    scale = window.scale_factor().max(0.5);
-                    sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
-                });
-                let phys_w = (visual_w * scale).round() as i32;
-                let phys_h = (visual_h * scale).round() as i32;
-                let phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
-                let keep_topmost = cfg.blur_behavior != WindowBlurBehavior::AutoHide;
-                let target_bounds = compute_popup_visual_origin(PopupPositionInput {
-                    mode: cfg.popup_position,
-                    phys_w,
-                    phys_h,
-                    margin: phys_margin,
-                    cursor_pos,
-                    cursor_work_area: cursor_work,
-                    caret_rect,
-                    caret_work_area: caret_work,
-                    remembered_origin: cfg.remembered_window_origin,
-                    fallback_work_area: fallback_work,
-                    all_work_areas: &all_monitors,
-                })
-                .map(|(px_x, px_y)| (px_x, px_y, phys_w, phys_h, keep_topmost));
-                schedule_main_window_placement(
-                    &self.window_placement_gen,
-                    target_bounds,
-                    Some(keep_topmost),
-                    None,
-                    cx,
-                );
-                let focused_now = is_panel_initially_focused(
-                    platform.window_focus.is_own_process_foreground(),
-                    platform.window_frame.main_window_visual_rect().is_some(),
-                );
-                self.active_window = Some((any_handle, view));
-                self.last_window_focused = focused_now;
-                self.awaiting_initial_focus = !focused_now;
-                self.panel_opened_at = Some(Instant::now());
-                if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
-                    sm.mark_shown();
+        let weak_ctrl = self.weak_self.clone();
+        cx.spawn(async move |cx| {
+            let opened = open_task.await;
+            let built_view = built_view_slot.borrow_mut().take();
+            cx.update(|cx| {
+                let Some(ctrl) = weak_ctrl.upgrade() else {
+                    if let Ok(handle) = opened {
+                        let any: AnyWindowHandle = handle.into();
+                        let _ = any.update(cx, |_, window, _| {
+                            window.remove_window();
+                        });
+                    }
+                    return;
+                };
+                let mut shell = ctrl.borrow_mut();
+                shell.main_window_opening = false;
+                let latest_settings = shell.pending_open_settings.take();
+                let should_standby = shell.pending_open_standby;
+                shell.pending_open_standby = false;
+
+                match (opened, built_view) {
+                    (Ok(handle), Some(view)) => {
+                        let any_handle: AnyWindowHandle = handle.into();
+                        let latest_cfg = shell.runtime.snapshot_config();
+                        platform.window_frame.remember_main_window();
+                        let _ = platform.window_frame.set_main_window_capture_protection(
+                            latest_cfg.hide_from_screen_capture,
+                        );
+                        let mut scale = 1.0_f32;
+                        let _ = any_handle.update(cx, |_, window, cx| {
+                            scale = window.scale_factor().max(0.5);
+                            sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
+                            if let Some(tab_opt) = latest_settings {
+                                view.update(cx, |ws, cx| ws.open_settings(tab_opt, window, cx));
+                            }
+                        });
+                        shell.active_window = Some((any_handle, view));
+                        shell.main_window_hidden = false;
+
+                        if should_standby {
+                            shell.enter_standby_for_config(cx);
+                            return;
+                        }
+
+                        let effective_w = if latest_settings.is_some()
+                            || open_settings_immediately
+                            || !latest_cfg.is_compact_mode
+                        {
+                            latest_cfg.effective_dual_width()
+                        } else {
+                            latest_cfg.effective_slim_width()
+                        };
+                        let phys_w = (effective_w * scale).round() as i32;
+                        let phys_h = (visual_h * scale).round() as i32;
+                        let phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
+                        let keep_topmost = latest_cfg.blur_behavior != WindowBlurBehavior::AutoHide;
+                        let target_bounds = compute_popup_visual_origin(PopupPositionInput {
+                            mode: latest_cfg.popup_position,
+                            phys_w,
+                            phys_h,
+                            margin: phys_margin,
+                            cursor_pos,
+                            cursor_work_area: cursor_work,
+                            caret_rect,
+                            caret_work_area: caret_work,
+                            remembered_origin: latest_cfg.remembered_window_origin,
+                            fallback_work_area: fallback_work,
+                            all_work_areas: &all_monitors,
+                        })
+                        .map(|(px_x, px_y)| (px_x, px_y, phys_w, phys_h, keep_topmost));
+                        schedule_main_window_placement(
+                            &shell.window_placement_gen,
+                            target_bounds,
+                            Some(keep_topmost),
+                            None,
+                            cx,
+                        );
+                        let focused_now = is_panel_initially_focused(
+                            platform.window_focus.is_own_process_foreground(),
+                            platform.window_frame.main_window_visual_rect().is_some(),
+                        );
+                        shell.last_window_focused = focused_now;
+                        shell.awaiting_initial_focus = !focused_now;
+                        shell.panel_opened_at = Some(Instant::now());
+                        if let Ok(mut sm) = shell.runtime.trigger_sm.lock() {
+                            sm.mark_shown();
+                        }
+                    }
+                    (Err(err), _) => {
+                        tracing::error!(error = %err, "failed to open ClipboardX floating panel");
+                    }
+                    (Ok(_), None) => {
+                        tracing::error!(
+                            "floating panel opened without constructing workspace view"
+                        );
+                    }
                 }
-            }
-            (Err(err), _) => {
-                tracing::error!(error = %err, "failed to open ClipboardX floating panel");
-            }
-            (Ok(_), None) => {
-                tracing::error!("floating panel opened without constructing workspace view");
-            }
-        }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn show_panel(&mut self, cx: &mut App) {
@@ -504,10 +666,78 @@ impl ShellController {
         self.ensure_window(Some(Some(tab)), cx);
     }
 
+    /// Hides the resident main panel via OS-native visibility toggle (`set_main_window_visible(false)`)
+    /// so subsequent hotkey summons reuse the warm GPU surface and view state instantaneously,
+    /// falling back to `remove_window()` only on compositors without client-driven remap support.
     pub(super) fn hide_panel(&mut self, cx: &mut App) {
-        let _ = bump_effect_gen(&self.window_placement_gen);
+        if self.main_window_opening && self.active_window.is_none() {
+            self.pending_open_standby = true;
+            if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
+                sm.mark_hidden();
+            }
+            return;
+        }
         reset_window_input_arbiter();
-        self.destroy_hover_preview(cx);
+        self.close_hover_preview(cx);
+        let mut full_images = self.runtime.drain_full_image_cache();
+        full_images.extend(self.runtime.take_evicted_gpu_images());
+        let mut fallback_handle = None;
+        if let Some((handle, view)) = self.active_window.as_ref().cloned() {
+            let alive = handle
+                .update(cx, |_, window, cx| {
+                    view.update(cx, |ws, cx| {
+                        let _ = ws.cancel_pending_geometry();
+                        ws.dismiss_transient_popovers(cx);
+                    });
+                    if let Some(extra) = view.update(cx, |ws, cx| ws.release_full_preview_image(cx))
+                    {
+                        full_images.push(extra);
+                    }
+                    for image in full_images.drain(..) {
+                        release_gpu_image(image, Some(window), cx);
+                    }
+                })
+                .is_ok();
+            if alive {
+                self.main_window_hidden = true;
+                fallback_handle = Some(handle);
+            } else {
+                self.active_window = None;
+                self.main_window_hidden = false;
+                self.runtime.platform.window_frame.reset_main_window();
+            }
+        } else {
+            let _ = bump_effect_gen(&self.window_placement_gen);
+        }
+        for image in full_images {
+            release_gpu_image(image, None, cx);
+        }
+        if fallback_handle.is_some() {
+            schedule_main_window_hide(
+                &self.window_placement_gen,
+                self.weak_self.clone(),
+                fallback_handle,
+                cx,
+            );
+        }
+        self.last_window_focused = false;
+        self.awaiting_initial_focus = false;
+        self.panel_opened_at = None;
+        self.blur_started_at = None;
+        if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
+            sm.mark_hidden();
+        }
+        self.quiet_idle_since = None;
+        self.idle_reclaim_tier = IdleReclaimTier::Active;
+    }
+
+    /// Permanently tears down the resident main window on application exit.
+    fn destroy_main_window(&mut self, cx: &mut App) {
+        let _ = bump_effect_gen(&self.window_placement_gen);
+        self.main_window_opening = false;
+        self.pending_open_standby = false;
+        self.main_window_hidden = false;
+        reset_window_input_arbiter();
         let mut full_images = self.runtime.drain_full_image_cache();
         full_images.extend(self.runtime.take_evicted_gpu_images());
         if let Some((handle, view)) = self.active_window.take() {
@@ -532,8 +762,6 @@ impl ShellController {
         if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
             sm.mark_hidden();
         }
-        self.quiet_idle_since = None;
-        self.idle_reclaim_tier = IdleReclaimTier::Active;
     }
 
     /// Gracefully closes all auxiliary windows, flushes pending config writes, checkpoints both
@@ -542,7 +770,7 @@ impl ShellController {
         self.close_all_pin_stickers(cx);
         self.destroy_hover_preview(cx);
         self.close_tray_menu(cx);
-        self.hide_panel(cx);
+        self.destroy_main_window(cx);
         self.runtime.shutdown_gracefully();
         cx.quit();
     }
@@ -570,6 +798,9 @@ impl ShellController {
                             });
                         });
                     }
+                    // Restore foreground focus to the target external window BEFORE hiding the
+                    // resident panel while ClipboardX still owns foreground focus rights.
+                    self.runtime.restore_foreground_now();
                     let blur_mode = self.runtime.snapshot_config().blur_behavior;
                     if blur_mode == WindowBlurBehavior::DockRightCapsule {
                         self.last_window_focused = false;
@@ -577,10 +808,8 @@ impl ShellController {
                         self.suppress_focus_expand_until =
                             Some(Instant::now() + Duration::from_millis(520));
                         self.enter_standby_for_config(cx);
-                        self.runtime.restore_foreground_now();
                     } else {
                         self.hide_panel(cx);
-                        self.runtime.restore_foreground_now();
                     }
                 }
                 ShellAction::Panel(PanelRequest::AfterPaste) => self.handle_after_paste(cx),
@@ -807,18 +1036,22 @@ impl ShellController {
             let toast_changed = updates.contains(&UiEvent::ToastUpdated);
             if config_changed {
                 let latest_cfg = self.runtime.snapshot_config();
-                let is_pinned = self
-                    .active_window
-                    .as_ref()
-                    .is_some_and(|(_, view)| view.read(cx).is_window_pinned());
-                let topmost = is_pinned || latest_cfg.blur_behavior != WindowBlurBehavior::AutoHide;
-                schedule_main_window_placement(
-                    &self.window_placement_gen,
-                    None,
-                    None,
-                    Some(topmost),
-                    cx,
-                );
+                let is_pinned = !self.main_window_hidden
+                    && self
+                        .active_window
+                        .as_ref()
+                        .is_some_and(|(_, view)| view.read(cx).is_window_pinned());
+                if !self.main_window_hidden {
+                    let topmost =
+                        is_pinned || latest_cfg.blur_behavior != WindowBlurBehavior::AutoHide;
+                    schedule_main_window_placement(
+                        &self.window_placement_gen,
+                        None,
+                        None,
+                        Some(topmost),
+                        cx,
+                    );
+                }
                 let _ = self
                     .runtime
                     .platform
@@ -829,20 +1062,35 @@ impl ShellController {
             }
             if let Some((handle, view)) = &self.active_window {
                 let view = view.clone();
+                let is_hidden = self.main_window_hidden;
                 let res = handle.update(cx, |_, window, cx| {
-                    view.update(cx, |ws, cx| {
-                        ws.refresh_events(
-                            history_changed,
-                            config_changed,
-                            update_changed,
-                            toast_changed,
-                            window,
-                            cx,
-                        )
-                    });
+                    if is_hidden && !config_changed {
+                        if history_changed {
+                            view.update(cx, |ws, cx| {
+                                ws.history_snapshot_dirty = true;
+                                if !ws.runtime.render_snapshot().vault_unlocked {
+                                    ws.history.update(cx, |h, cx| {
+                                        h.clear_vault_editor_if_locked(window, cx);
+                                    });
+                                }
+                            });
+                        }
+                    } else {
+                        view.update(cx, |ws, cx| {
+                            ws.refresh_events(
+                                history_changed,
+                                config_changed,
+                                update_changed,
+                                toast_changed,
+                                window,
+                                cx,
+                            )
+                        });
+                    }
                 });
                 if res.is_err() {
                     self.active_window = None;
+                    self.main_window_hidden = false;
                     if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
                         sm.mark_hidden();
                     }

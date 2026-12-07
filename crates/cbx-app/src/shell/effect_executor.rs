@@ -6,8 +6,8 @@
 //! `App` / `Context` borrows and guarded by monotonic generation tokens so stale async tasks
 //! never overwrite newer state.
 
-use std::cell::Cell;
-use std::rc::Rc;
+use std::cell::{Cell, RefCell};
+use std::rc::{Rc, Weak};
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
@@ -29,7 +29,7 @@ use gpui_kit::{
 use crate::history::DrawerTransitionVisual;
 use crate::platform_bridge::{PlatformBundle, global_platform_bundle, window_shadow_margin};
 use crate::shell::layout_transition::{AtomicDrawerExpandTarget, FluidDrawerSpec, ShellMorphAnim};
-use crate::shell::{ActivePage, AppWorkspaceView};
+use crate::shell::{ActivePage, AppWorkspaceView, ShellController};
 
 /// Advances a monotonic generation counter and returns a shared cell plus the newly minted token.
 pub(super) fn bump_effect_gen(cell: &Rc<Cell<u64>>) -> (Rc<Cell<u64>>, u64) {
@@ -162,6 +162,46 @@ pub(super) fn schedule_main_window_placement(
         } else if let Some(topmost) = topmost_only {
             platform.window_frame.set_main_window_topmost(topmost);
         }
+    })
+    .detach();
+}
+
+/// Defers resident main-window native hiding outside active GPUI `App` borrows, falling back to
+/// `window.remove_window()` only on compositors (such as native Wayland) where client-driven
+/// unmap/remap is unsupported.
+pub(super) fn schedule_main_window_hide(
+    gen_cell: &Rc<Cell<u64>>,
+    weak_ctrl: Weak<RefCell<ShellController>>,
+    fallback_handle: Option<AnyWindowHandle>,
+    cx: &mut App,
+) {
+    let (guard_cell, token) = bump_effect_gen(gen_cell);
+    cx.spawn(async move |cx| {
+        if guard_cell.get() != token {
+            return;
+        }
+        let platform = global_platform_bundle();
+        if platform.window_frame.set_main_window_visible(false) {
+            return;
+        }
+        cx.update(|cx| {
+            if guard_cell.get() != token {
+                return;
+            }
+            if let Some(handle) = fallback_handle {
+                let _ = handle.update(cx, |_, window, _| {
+                    window.remove_window();
+                });
+            }
+            if let Some(ctrl) = weak_ctrl.upgrade() {
+                let mut shell = ctrl.borrow_mut();
+                if shell.main_window_hidden {
+                    shell.active_window = None;
+                    shell.main_window_hidden = false;
+                    shell.runtime.platform.window_frame.reset_main_window();
+                }
+            }
+        });
     })
     .detach();
 }

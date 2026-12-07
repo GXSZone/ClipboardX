@@ -56,6 +56,12 @@ impl ShellController {
         if needs_hotkey_poll {
             return false;
         }
+        if self.main_window_hidden {
+            return true;
+        }
+        if self.main_window_opening {
+            return false;
+        }
         match &self.active_window {
             None => true,
             Some((_, view)) => view.read(cx).is_quiet_capsule_idle(),
@@ -81,14 +87,22 @@ impl ShellController {
         if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
             sm.mark_hidden();
         }
+        if self.main_window_opening && self.active_window.is_none() {
+            self.pending_open_standby = true;
+            return;
+        }
         let cfg = self.runtime.snapshot_config();
         match cfg.blur_behavior {
             WindowBlurBehavior::DockRightCapsule => {
+                self.main_window_hidden = false;
                 let mut full_images = self.runtime.drain_full_image_cache();
                 full_images.extend(self.runtime.take_evicted_gpu_images());
                 if let Some((handle, view)) = &self.active_window {
                     let view = view.clone();
                     let _ = handle.update(cx, |_, window, cx| {
+                        view.update(cx, |ws, cx| {
+                            ws.dismiss_transient_popovers(cx);
+                        });
                         if let Some(extra) =
                             view.update(cx, |ws, cx| ws.release_full_preview_image(cx))
                         {
@@ -116,10 +130,11 @@ impl ShellController {
     /// parsed `HistoryPanel` preview cache, full-resolution preview images, and editor buffers
     /// while retaining warm thumbnails and the pooled hover popup window for instant re-open.
     pub(super) fn perform_light_idle_reclaim(&mut self, cx: &mut App) {
-        let can_reclaim = match &self.active_window {
-            None => true,
-            Some((_, view)) => view.read(cx).is_quiet_capsule_idle(),
-        };
+        let can_reclaim = self.main_window_hidden
+            || match &self.active_window {
+                None => true,
+                Some((_, view)) => view.read(cx).is_quiet_capsule_idle(),
+            };
         if !can_reclaim {
             return;
         }
@@ -153,10 +168,11 @@ impl ShellController {
     /// OS window, drops all cached GPU thumbnail textures, shrinks engine caches, cleans stale
     /// drag temp files, and trims the OS process working set.
     pub(super) fn perform_deep_idle_reclaim(&mut self, cx: &mut App) {
-        let can_reclaim = match &self.active_window {
-            None => true,
-            Some((_, view)) => view.read(cx).is_quiet_capsule_idle(),
-        };
+        let can_reclaim = self.main_window_hidden
+            || match &self.active_window {
+                None => true,
+                Some((_, view)) => view.read(cx).is_quiet_capsule_idle(),
+            };
         if !can_reclaim {
             return;
         }
@@ -187,10 +203,14 @@ impl ShellController {
 
     pub(super) fn handle_after_paste(&mut self, cx: &mut App) {
         self.close_hover_preview(cx);
-        let is_pinned = self
-            .active_window
-            .as_ref()
-            .is_some_and(|(_, view)| view.read(cx).is_window_pinned());
+        // Stage 1: Restore OS foreground focus to the last captured external target on the UI
+        // thread BEFORE hiding the resident panel so ClipboardX still holds Win32 foreground rights.
+        self.runtime.restore_foreground_now();
+        let is_pinned = !self.main_window_hidden
+            && self
+                .active_window
+                .as_ref()
+                .is_some_and(|(_, view)| view.read(cx).is_window_pinned());
         if !is_pinned {
             let cfg = self.runtime.snapshot_config();
             if cfg.blur_behavior == WindowBlurBehavior::AutoHide {
@@ -203,8 +223,6 @@ impl ShellController {
                 self.enter_standby_for_config(cx);
             }
         }
-        // Stage 1: Restore OS foreground focus to the last captured external target on the UI thread.
-        self.runtime.restore_foreground_now();
         // Stage 2: Launch background foreground verification and synthetic paste injection if queued.
         self.runtime.dispatch_pending_auto_paste();
     }
@@ -283,6 +301,9 @@ impl ShellController {
         if !os_fg {
             self.runtime.remember_foreground_window();
         }
+        if self.main_window_hidden {
+            return;
+        }
 
         let Some((handle, view)) = self.active_window.as_ref().cloned() else {
             return;
@@ -342,7 +363,7 @@ impl ShellController {
                 let ok = handle
                     .update(cx, |_, window, cx| {
                         main_active = window.is_window_active();
-                        blur_exempt = view.update(cx, |ws, cx| ws.is_blur_exempt(window, cx));
+                        blur_exempt = view.read(cx).is_blur_exempt(cx);
                         if hover_state_changed || capsule_timer_pending {
                             view.update(cx, |ws, cx| {
                                 left_window =
@@ -353,6 +374,7 @@ impl ShellController {
                     .is_ok();
                 if !ok {
                     self.active_window = None;
+                    self.main_window_hidden = false;
                     if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
                         sm.mark_hidden();
                     }

@@ -14,8 +14,7 @@ use cbx_model::{
     CapturedClipboardEvent, ClipboardPayload, FilterTab, SettingsTab, TrayAction, VaultEntryDraft,
 };
 use gpui_kit::{
-    AppContext, Bounds, Modifiers, MouseButton, Styled, TestAppContext, VisualTestContext,
-    WindowBounds, WindowOptions, point, px, size,
+    AppContext, Modifiers, MouseButton, Styled, TestAppContext, VisualTestContext, point, px, size,
 };
 use zeroize::Zeroizing;
 
@@ -85,17 +84,11 @@ fn open_tray_menu_for_test(
     received: Rc<RefCell<Vec<TrayMenuCommand>>>,
 ) -> Option<(VisualTestContext, gpui_kit::AnyWindowHandle)> {
     let pad = window_shadow_margin() * 2.0;
-    let opts = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-            point(px(0.0), px(0.0)),
-            size(px(TRAY_MENU_WIDTH + pad), px(TRAY_MENU_HEIGHT + pad)),
-        ))),
-        ..Default::default()
-    };
-    let window = cx.update(|cx| {
-        gpui_kit::init(cx);
-        let opened = cx.open_window(opts, |window, cx| {
-            let sink = Rc::clone(&received);
+    cx.update(gpui_kit::init);
+    let sink = Rc::clone(&received);
+    let handle = cx.open_window(
+        size(px(TRAY_MENU_WIDTH + pad), px(TRAY_MENU_HEIGHT + pad)),
+        move |window, cx| {
             let view = cx.new(|cx| {
                 TrayMenuView::new(
                     runtime,
@@ -106,15 +99,9 @@ fn open_tray_menu_for_test(
                     cx,
                 )
             });
-            cx.new(|cx| {
-                gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
-            })
-        });
-        assert!(opened.is_ok(), "open headless tray menu window failed");
-        opened.ok()
-    });
-    assert!(window.is_some());
-    let handle = window?;
+            gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+        },
+    );
     let any_handle: gpui_kit::AnyWindowHandle = handle.into();
     let mut vcx = VisualTestContext::from_window(any_handle, cx);
     vcx.update(|window, cx| {
@@ -253,33 +240,22 @@ fn workspace_headless_renders_history_filters_search_and_settings(cx: &mut TestA
     );
     ingest_text(&runtime, "#3B82F6", "Figma", 1_700_000_003_000);
 
-    let opts = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-            point(px(0.0), px(0.0)),
-            size(px(820.0), px(540.0)),
-        ))),
-        ..Default::default()
-    };
-
-    let mut ws_entity = None;
-    let handle = cx.update(|cx| {
-        gpui_kit::init(cx);
-        let rt = Rc::clone(&runtime);
-        let opened = cx.open_window(opts, |window, cx| {
-            let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
-            ws_entity = Some(view.clone());
-            cx.new(|cx| {
-                gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
-            })
-        });
-        assert!(opened.is_ok(), "open headless workspace window failed");
-        opened.ok()
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(820.0), px(540.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
+    let ws_entity = ws_slot.borrow_mut().take();
     assert!(
-        handle.is_some() && ws_entity.is_some(),
+        ws_entity.is_some(),
         "workspace window and entity should be initialized"
     );
-    let (Some(handle), Some(workspace)) = (handle, ws_entity) else {
+    let Some(workspace) = ws_entity else {
         return;
     };
 
@@ -380,33 +356,22 @@ fn workspace_headless_vault_lock_screen_enforces_lock_and_unlocks(cx: &mut TestA
     let _ = runtime.engine.cas_thumb_bytes();
     assert!(!runtime.render_snapshot().vault_unlocked);
 
-    let opts = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-            point(px(0.0), px(0.0)),
-            size(px(820.0), px(540.0)),
-        ))),
-        ..Default::default()
-    };
-
-    let mut ws_entity = None;
-    let handle = cx.update(|cx| {
-        gpui_kit::init(cx);
-        let rt = Rc::clone(&runtime);
-        let opened = cx.open_window(opts, |window, cx| {
-            let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
-            ws_entity = Some(view.clone());
-            cx.new(|cx| {
-                gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
-            })
-        });
-        assert!(opened.is_ok());
-        opened.ok()
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(820.0), px(540.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
+    let ws_entity = ws_slot.borrow_mut().take();
     assert!(
-        handle.is_some() && ws_entity.is_some(),
+        ws_entity.is_some(),
         "vault workspace window should initialize"
     );
-    let (Some(handle), Some(workspace)) = (handle, ws_entity) else {
+    let Some(workspace) = ws_entity else {
         return;
     };
 
@@ -464,33 +429,22 @@ fn workspace_headless_delete_and_undo_restores_history_item(cx: &mut TestAppCont
     ingest_text(&runtime, "first-clip", "Editor", 1_700_000_010_000);
     ingest_text(&runtime, "second-clip", "Editor", 1_700_000_020_000);
 
-    let opts = WindowOptions {
-        window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-            point(px(0.0), px(0.0)),
-            size(px(820.0), px(540.0)),
-        ))),
-        ..Default::default()
-    };
-
-    let mut ws_entity = None;
-    let handle = cx.update(|cx| {
-        gpui_kit::init(cx);
-        let rt = Rc::clone(&runtime);
-        let opened = cx.open_window(opts, |window, cx| {
-            let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
-            ws_entity = Some(view.clone());
-            cx.new(|cx| {
-                gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
-            })
-        });
-        assert!(opened.is_ok());
-        opened.ok()
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(820.0), px(540.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
     });
+    let ws_entity = ws_slot.borrow_mut().take();
     assert!(
-        handle.is_some() && ws_entity.is_some(),
+        ws_entity.is_some(),
         "undo workspace window should initialize"
     );
-    let (Some(handle), Some(workspace)) = (handle, ws_entity) else {
+    let Some(workspace) = ws_entity else {
         return;
     };
 

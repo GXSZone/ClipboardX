@@ -509,6 +509,20 @@ fn lean_dependencies_and_app_zero_rusqlite() {
         }
     }
 
+    let gpui_kit_line = root_toml
+        .lines()
+        .map(strip_toml_comment)
+        .find(|line| line.trim_start().starts_with("gpui-kit"))
+        .unwrap_or("");
+    assert!(
+        gpui_kit_line.contains("default-features = false")
+            && gpui_kit_line.contains("\"gpui-pre\"")
+            && gpui_kit_line.contains("\"component\"")
+            && gpui_kit_line.contains("\"x11\"")
+            && !gpui_kit_line.contains("\"assets\""),
+        "gpui-kit must disable default features and explicitly enable gpui-pre + component + x11 without assets"
+    );
+
     let tray_line = root_toml
         .lines()
         .map(strip_toml_comment)
@@ -862,6 +876,33 @@ fn cbx_app_enforces_single_focus_driver_single_storage_boundary_and_binary_name(
             "cbx-app settings UI must consume tri-state capability gate `{required_gate}`"
         );
     }
+    // Verify resident main-window reuse, foreground focus restoration ordering before panel hide,
+    // and read-only IME `is_composing()` guards across `cbx-app`.
+    let effect_exec = fs::read_to_string(root.join("crates/cbx-app/src/shell/effect_executor.rs"))
+        .unwrap_or_default();
+    assert!(
+        effect_exec.contains("set_main_window_visible(false)"),
+        "effect_executor.rs must hide the resident main window via `set_main_window_visible(false)`"
+    );
+
+    let focus_ctrl = fs::read_to_string(root.join("crates/cbx-app/src/shell/focus_controller.rs"))
+        .unwrap_or_default();
+    let after_paste_start = focus_ctrl.find("fn handle_after_paste").unwrap_or(0);
+    let after_paste_body = &focus_ctrl[after_paste_start..];
+    let restore_pos = after_paste_body.find("restore_foreground_now()");
+    let hide_pos = after_paste_body.find("hide_panel(");
+    assert!(
+        matches!((restore_pos, hide_pos), (Some(r), Some(h)) if r < h),
+        "handle_after_paste must call `restore_foreground_now()` before `hide_panel()` while ClipboardX still holds foreground permission"
+    );
+
+    let history_actions =
+        fs::read_to_string(root.join("crates/cbx-app/src/history/actions.rs")).unwrap_or_default();
+    assert!(
+        history_actions.contains("is_composing()"),
+        "history/actions.rs must guard key handling with `InputState::is_composing()`"
+    );
+
     for forbidden_dep in [
         "rust-i18n",
         "tracing-appender",

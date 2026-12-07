@@ -226,12 +226,11 @@ impl AppWorkspaceView {
         self.window_pinned
     }
 
-    pub fn is_blur_exempt(&self, window: &mut Window, cx: &mut App) -> bool {
+    pub fn is_blur_exempt(&self, cx: &App) -> bool {
         if self.is_on_settings() || self.window_pinned || self.runtime.has_active_modal_dialog() {
             return true;
         }
-        self.history
-            .update(cx, |h, cx| h.is_blur_exempt(window, cx))
+        self.history.read(cx).is_blur_exempt(cx)
     }
 
     /// Dismisses transient history overlays (context menu or group dropdown) on outside clicks or blur.

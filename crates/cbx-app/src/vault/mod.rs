@@ -74,8 +74,8 @@ impl VaultUiState {
         });
 
         let sub_unlock =
-            cx.subscribe_in(&passphrase_input, window, move |view, _st, ev, win, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) {
+            cx.subscribe_in(&passphrase_input, window, move |view, st, ev, win, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) && !st.read(cx).is_composing() {
                     on_unlock_submit(view, win, cx);
                 }
             });
@@ -85,8 +85,8 @@ impl VaultUiState {
         for field in [&title_input, &user_input, &pass_input, &note_input] {
             let cb = Rc::clone(&editor_cb);
             subs.push(
-                cx.subscribe_in(field, window, move |view, _st, ev, win, cx| {
-                    if matches!(ev, InputEvent::PressEnter { .. }) {
+                cx.subscribe_in(field, window, move |view, st, ev, win, cx| {
+                    if matches!(ev, InputEvent::PressEnter { .. }) && !st.read(cx).is_composing() {
                         cb(view, win, cx);
                     }
                 }),
@@ -114,21 +114,16 @@ impl VaultUiState {
     }
 
     /// Returns whether any vault input field currently has an active IME preedit composition.
-    pub fn has_ime_composition(&self, window: &mut Window, cx: &mut App) -> bool {
-        for input in [
+    pub fn has_ime_composition(&self, cx: &App) -> bool {
+        [
             &self.passphrase_input,
             &self.title_input,
             &self.user_input,
             &self.pass_input,
             &self.note_input,
-        ] {
-            if input.update(cx, |s, cx| {
-                gpui_kit::EntityInputHandler::marked_text_range(s, window, cx).is_some()
-            }) {
-                return true;
-            }
-        }
-        false
+        ]
+        .into_iter()
+        .any(|input| input.read(cx).is_composing())
     }
 
     /// Resets and opens the inline editor for creating a new vault entry.

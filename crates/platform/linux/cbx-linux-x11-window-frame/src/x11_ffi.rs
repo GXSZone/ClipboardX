@@ -740,11 +740,15 @@ impl FrameX11Conn {
     }
 
     pub(crate) fn activate_window(&mut self, win: c_ulong) {
-        let active_atom = self.atom("_NET_ACTIVE_WINDOW");
-        self.send_root_client_msg(win, active_atom, [1, ulong_to_clong(CURRENT_TIME), 0, 0, 0]);
-        // SAFETY: Maps, raises, and requests X11 keyboard focus for `win`.
+        // SAFETY: Maps `win` back to NormalState before dispatching `_NET_ACTIVE_WINDOW` so
+        // EWMH window managers do not ignore activation on a resident unmapped window.
         unsafe {
             let _ = (self.api.map_raised)(self.dpy, win);
+        }
+        let active_atom = self.atom("_NET_ACTIVE_WINDOW");
+        self.send_root_client_msg(win, active_atom, [1, ulong_to_clong(CURRENT_TIME), 0, 0, 0]);
+        // SAFETY: Raises and requests X11 keyboard focus for `win`.
+        unsafe {
             let _ = (self.api.raise_window)(self.dpy, win);
             let _ = (self.api.set_input_focus)(self.dpy, win, REVERT_TO_POINTER_ROOT, CURRENT_TIME);
             let _ = (self.api.flush)(self.dpy);

@@ -136,7 +136,7 @@ impl SettingsView {
         });
 
         let sub = cx.subscribe_in(&blacklist_input, window, |this, state, ev, win, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
+            if matches!(ev, InputEvent::PressEnter { .. }) && !state.read(cx).is_composing() {
                 let raw = state.read(cx).value().to_string();
                 let trimmed = raw.trim().to_owned();
                 if !trimmed.is_empty() {
@@ -150,29 +150,26 @@ impl SettingsView {
             }
         });
         let sub_ignore_regex =
-            cx.subscribe_in(&ignore_regex_input, window, |this, _state, ev, win, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) {
+            cx.subscribe_in(&ignore_regex_input, window, |this, state, ev, win, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) && !state.read(cx).is_composing() {
                     this.submit_ignore_regex_rule(win, cx);
                 }
             });
-        let sub_vault_pw = cx.subscribe_in(
-            &vault_new_pass_input,
-            window,
-            |this, _state, ev, win, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) {
+        let sub_vault_pw =
+            cx.subscribe_in(&vault_new_pass_input, window, |this, state, ev, win, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) && !state.read(cx).is_composing() {
                     this.submit_vault_passphrase_change(win, cx);
                 }
-            },
-        );
+            });
         let sub_surface_hex =
-            cx.subscribe_in(&surface_hex_input, window, |this, _state, ev, win, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) {
+            cx.subscribe_in(&surface_hex_input, window, |this, state, ev, win, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) && !state.read(cx).is_composing() {
                     this.apply_surface_hex_input(win, cx);
                 }
             });
         let sub_accent_hex =
-            cx.subscribe_in(&accent_hex_input, window, |this, _state, ev, win, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) {
+            cx.subscribe_in(&accent_hex_input, window, |this, state, ev, win, cx| {
+                if matches!(ev, InputEvent::PressEnter { .. }) && !state.read(cx).is_composing() {
                     this.apply_accent_hex_input(win, cx);
                 }
             });
@@ -300,8 +297,8 @@ impl SettingsView {
         cx.notify();
     }
 
-    fn has_active_ime_composition(&self, window: &mut Window, cx: &mut App) -> bool {
-        for input in [
+    fn has_active_ime_composition(&self, cx: &App) -> bool {
+        [
             &self.blacklist_input,
             &self.ignore_regex_input,
             &self.cbx_pass_input,
@@ -309,14 +306,9 @@ impl SettingsView {
             &self.vault_new_pass_input,
             &self.surface_hex_input,
             &self.accent_hex_input,
-        ] {
-            if input.update(cx, |s, cx| {
-                gpui_kit::EntityInputHandler::marked_text_range(s, window, cx).is_some()
-            }) {
-                return true;
-            }
-        }
-        false
+        ]
+        .into_iter()
+        .any(|input| input.read(cx).is_composing())
     }
 
     pub(super) fn stop_hotkey_recording(&mut self) {
@@ -448,7 +440,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.has_active_ime_composition(window, cx) {
+        if self.has_active_ime_composition(cx) {
             return;
         }
 

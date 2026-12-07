@@ -276,22 +276,17 @@ impl HistoryPanel {
         pass_focus.is_focused(window)
     }
 
-    pub(super) fn has_active_ime_composition(&self, window: &mut Window, cx: &mut App) -> bool {
-        for input in [&self.search_input, &self.alias_input, &self.group_input] {
-            if input.update(cx, |s, cx| {
-                gpui_kit::EntityInputHandler::marked_text_range(s, window, cx).is_some()
-            }) {
-                return true;
-            }
-        }
-        if self.content_editing_id.is_some()
-            && self.content_input.update(cx, |s, cx| {
-                gpui_kit::EntityInputHandler::marked_text_range(s, window, cx).is_some()
-            })
+    pub(super) fn has_active_ime_composition(&self, cx: &App) -> bool {
+        if [&self.search_input, &self.alias_input, &self.group_input]
+            .into_iter()
+            .any(|input| input.read(cx).is_composing())
         {
             return true;
         }
-        self.vault_ui.has_ime_composition(window, cx)
+        if self.content_editing_id.is_some() && self.content_input.read(cx).is_composing() {
+            return true;
+        }
+        self.vault_ui.has_ime_composition(cx)
     }
 
     pub(super) fn handle_capture_key_down(
@@ -300,7 +295,7 @@ impl HistoryPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if self.has_active_ime_composition(window, cx) {
+        if self.has_active_ime_composition(cx) {
             return;
         }
 

@@ -203,6 +203,7 @@ mod imp {
     pub(super) fn bring_main_window_to_front(keep_topmost: bool) {
         let _ = with_x11(|conn| {
             if let Some(win) = resolve_main_window(conn) {
+                conn.map_raised(win);
                 conn.set_window_above(win, keep_topmost);
                 conn.activate_window(win);
             }

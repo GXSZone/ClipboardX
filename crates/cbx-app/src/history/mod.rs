@@ -301,14 +301,14 @@ impl HistoryPanel {
             }
         });
 
-        let alias_sub = cx.subscribe_in(&alias_input, window, |this, _state, ev, window, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
+        let alias_sub = cx.subscribe_in(&alias_input, window, |this, state, ev, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) && !state.read(cx).is_composing() {
                 this.commit_alias_edit(window, cx);
             }
         });
 
-        let group_sub = cx.subscribe_in(&group_input, window, |this, _state, ev, window, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) {
+        let group_sub = cx.subscribe_in(&group_input, window, |this, state, ev, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) && !state.read(cx).is_composing() {
                 this.commit_group_create(window, cx);
             }
         });
@@ -414,9 +414,9 @@ impl HistoryPanel {
 
     /// Returns `true` when focus loss should be ignored (editing form, active IME composition,
     /// active clip drag, or OS modal file dialog).
-    pub fn is_blur_exempt(&self, window: &mut Window, cx: &mut App) -> bool {
+    pub fn is_blur_exempt(&self, cx: &App) -> bool {
         self.is_editing_inline_form()
-            || self.has_active_ime_composition(window, cx)
+            || self.has_active_ime_composition(cx)
             || self.is_dragging_clip()
             || self.runtime.has_active_modal_dialog()
     }

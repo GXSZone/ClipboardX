@@ -65,7 +65,7 @@ members = [
 [workspace.package]
 version = "0.8.0-alpha.1"
 edition = "2024"
-rust-version = "1.89"
+rust-version = "1.94"
 license = "MIT OR Apache-2.0"
 authors = ["ClipboardX Contributors"]
 repository = "https://github.com/GXSZone/ClipboardX"
@@ -134,7 +134,7 @@ arc-swap = "1.7"
 crossbeam-channel = "0.5"
 
 # Lean UI & Rendering (zero syntect, zero gpui-kit-assets)
-gpui-kit = { version = "0.10.0", default-features = false, features = ["component"] }
+gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "component", "x11"] }
 
 # Storage, Allocator & Crypto
 mimalloc = { version = "0.1", default-features = false }

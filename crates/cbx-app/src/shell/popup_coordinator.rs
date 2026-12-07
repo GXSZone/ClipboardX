@@ -2,6 +2,7 @@
 //! custom GPUI tray menu lifecycle, tray backoff recovery, fullscreen capsule auto-hide,
 //! and independent desktop pin-sticker windows.
 
+use std::cell::RefCell;
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
@@ -95,10 +96,11 @@ impl ShellController {
         now: Instant,
         cx: &mut App,
     ) {
-        let is_capsule_idle = self
-            .active_window
-            .as_ref()
-            .is_some_and(|(_, view)| view.read(cx).is_quiet_capsule_idle());
+        let is_capsule_idle = !self.main_window_hidden
+            && self
+                .active_window
+                .as_ref()
+                .is_some_and(|(_, view)| view.read(cx).is_quiet_capsule_idle());
 
         if !self.capsule_hidden_for_fullscreen
             && (!cfg.hide_capsule_in_fullscreen
@@ -141,7 +143,7 @@ impl ShellController {
             }
             FullscreenCapsuleAction::RestoreCapsule => {
                 self.capsule_hidden_for_fullscreen = false;
-                if self.active_window.is_none() {
+                if self.active_window.is_none() || self.main_window_hidden {
                     self.show_panel(cx);
                     self.last_window_focused = false;
                     self.awaiting_initial_focus = false;
@@ -155,6 +157,8 @@ impl ShellController {
     }
 
     pub(super) fn close_tray_menu(&mut self, cx: &mut App) {
+        let _ = bump_effect_gen(&self.tray_menu_gen);
+        self.tray_menu_opening = false;
         if let Some((handle, _)) = self.tray_menu_window.take() {
             let _ = handle.update(cx, |_, window, _| {
                 window.remove_window();
@@ -176,11 +180,12 @@ impl ShellController {
         match action {
             TrayAction::ShowOrHide => {
                 self.close_tray_menu(cx);
-                let is_full_visible_and_active =
-                    (self.last_window_focused || self.awaiting_initial_focus)
-                        && self.active_window.as_ref().is_some_and(|(_, view)| {
-                            view.read(cx).stage == FloatingStage::FullPanel
-                        });
+                let is_full_visible_and_active = !self.main_window_hidden
+                    && (self.last_window_focused || self.awaiting_initial_focus)
+                    && self
+                        .active_window
+                        .as_ref()
+                        .is_some_and(|(_, view)| view.read(cx).stage == FloatingStage::FullPanel);
                 if is_full_visible_and_active {
                     let blur_mode = self.runtime.snapshot_config().blur_behavior;
                     if blur_mode == WindowBlurBehavior::AutoHide {
@@ -290,6 +295,7 @@ impl ShellController {
     /// Permanently tears down the cached hover preview popup window on exit or deep standby.
     pub(super) fn destroy_hover_preview(&mut self, cx: &mut App) {
         let _ = bump_effect_gen(&self.hover_op_gen);
+        self.hover_preview_opening = false;
         self.hover_preview_active_target = None;
         self.hover_preview_last_req = None;
         self.hover_preview_pending = None;
@@ -604,6 +610,12 @@ impl ShellController {
             platform.window_focus.reset_hover_preview_window();
         }
 
+        if self.hover_preview_opening {
+            self.hover_preview_pending = Some((req, Instant::now()));
+            return;
+        }
+        self.hover_preview_opening = true;
+
         let (bounds, initial_on_left) =
             if let Some((main_l, main_t, main_r, main_b)) = main_rect_opt {
                 let inv_scale = 1.0 / scale.max(0.5);
@@ -636,7 +648,7 @@ impl ShellController {
                 (WindowBounds::Windowed(b), on_left)
             } else {
                 (
-                    WindowBounds::centered(size(px(total_w), px(total_h)), cx),
+                    WindowBounds::centered(None, size(px(total_w), px(total_h)), cx),
                     true,
                 )
             };
@@ -656,87 +668,121 @@ impl ShellController {
             ..Default::default()
         };
 
+        let (gen_cell, open_token) = bump_effect_gen(&self.hover_op_gen);
         let runtime = Rc::clone(&self.runtime);
         let hover_op_gen = Rc::clone(&self.hover_op_gen);
         let plat_register = Arc::clone(&platform);
-        let mut built_view: Option<Entity<HoverPreviewPopupView>> = None;
+        let built_view_slot: Rc<RefCell<Option<Entity<HoverPreviewPopupView>>>> =
+            Rc::new(RefCell::new(None));
+        let built_view_capture = Rc::clone(&built_view_slot);
         let initial_spec = HoverPreviewSpec {
             content,
             geometry: geom,
             opened_on_left: initial_on_left,
             anchor_row_center_y: row_center_y,
         };
-        let opened = cx.open_window(options, |window, cx| {
+        let open_task = cx.open_window(options, move |window, cx| {
             plat_register.window_focus.register_hover_preview_window();
             let view = cx.new(|cx| {
                 HoverPreviewPopupView::new(runtime, initial_spec, hover_op_gen, window, cx)
             });
-            built_view = Some(view.clone());
+            *built_view_capture.borrow_mut() = Some(view.clone());
             cx.new(|cx| {
                 gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
             })
         });
 
-        if let (Ok(handle), Some(view)) = (opened, built_view) {
-            let any_handle: AnyWindowHandle = handle.into();
-            let live_main_rect = platform.window_frame.main_window_visual_rect();
-            let live_work_area = platform.display.main_window_monitor_work_area();
-            let effective_on_left = if let Some(main_rect) = live_main_rect {
-                let predicted_on_left =
-                    estimate_hover_popup_on_left(main_rect, live_work_area, layout_input);
-                if predicted_on_left != initial_on_left {
-                    let _ = any_handle.update(cx, |_, _, cx| {
-                        view.update(cx, |v, cx| v.set_opened_on_left(predicted_on_left, cx));
-                    });
-                }
-                let (gen_cell, token) = bump_effect_gen(&self.hover_op_gen);
-                let handle_async = any_handle;
-                let view_async = view.clone();
-                let plat_async = Arc::clone(&platform);
-                cx.spawn(async move |cx| {
-                    if gen_cell.get() != token {
-                        return;
-                    }
-                    let actual_on_left = plat_async
-                        .window_focus
-                        .position_hover_preview_popup(placement);
-                    if actual_on_left != predicted_on_left {
-                        let _ = handle_async.update(cx, |_, _, cx| {
-                            view_async.update(cx, |v, cx| v.set_opened_on_left(actual_on_left, cx));
+        let weak_ctrl = self.weak_self.clone();
+        cx.spawn(async move |cx| {
+            let opened = open_task.await;
+            let built_view = built_view_slot.borrow_mut().take();
+            cx.update(|cx| {
+                let Some(ctrl) = weak_ctrl.upgrade() else {
+                    if let Ok(handle) = opened {
+                        let any: AnyWindowHandle = handle.into();
+                        let _ = any.update(cx, |_, window, _| {
+                            window.remove_window();
                         });
                     }
-                })
-                .detach();
-                predicted_on_left
-            } else {
-                initial_on_left
-            };
-            let now = Instant::now();
-            self.hover_preview_window = Some((any_handle, view));
-            self.hover_preview_visible = true;
-            self.hover_preview_active_target = Some(req.target);
-            self.hover_preview_last_req = Some(req);
-            self.hover_preview_last_shown_at = Some(now);
-            self.hover_preview_aim_deferred = false;
-            if let Some(main_rect) = live_main_rect {
-                let card_rect = compute_hover_card_screen_rect(
-                    main_rect,
-                    live_work_area,
-                    layout_input,
-                    effective_on_left,
-                );
-                self.hover_aim.set_target_card(
-                    card_rect,
-                    platform.display.cursor_screen_pos(),
-                    now,
-                );
-            }
-        }
+                    return;
+                };
+                let mut shell = ctrl.borrow_mut();
+                shell.hover_preview_opening = false;
+                if let (Ok(handle), Some(view)) = (opened, built_view) {
+                    let any_handle: AnyWindowHandle = handle.into();
+                    if gen_cell.get() != open_token || shell.main_window_hidden {
+                        let _ = any_handle.update(cx, |_, window, _| {
+                            window.remove_window();
+                        });
+                        platform.window_focus.reset_hover_preview_window();
+                        return;
+                    }
+                    let live_main_rect = platform.window_frame.main_window_visual_rect();
+                    let live_work_area = platform.display.main_window_monitor_work_area();
+                    let effective_on_left = if let Some(main_rect) = live_main_rect {
+                        let predicted_on_left =
+                            estimate_hover_popup_on_left(main_rect, live_work_area, layout_input);
+                        if predicted_on_left != initial_on_left {
+                            let _ = any_handle.update(cx, |_, _, cx| {
+                                view.update(cx, |v, cx| {
+                                    v.set_opened_on_left(predicted_on_left, cx)
+                                });
+                            });
+                        }
+                        let (pos_gen, pos_token) = bump_effect_gen(&shell.hover_op_gen);
+                        let handle_async = any_handle;
+                        let view_async = view.clone();
+                        let plat_async = Arc::clone(&platform);
+                        cx.spawn(async move |cx| {
+                            if pos_gen.get() != pos_token {
+                                return;
+                            }
+                            let actual_on_left = plat_async
+                                .window_focus
+                                .position_hover_preview_popup(placement);
+                            if actual_on_left != predicted_on_left {
+                                let _ = handle_async.update(cx, |_, _, cx| {
+                                    view_async.update(cx, |v, cx| {
+                                        v.set_opened_on_left(actual_on_left, cx)
+                                    });
+                                });
+                            }
+                        })
+                        .detach();
+                        predicted_on_left
+                    } else {
+                        initial_on_left
+                    };
+                    let now = Instant::now();
+                    shell.hover_preview_window = Some((any_handle, view));
+                    shell.hover_preview_visible = true;
+                    shell.hover_preview_active_target = Some(req.target);
+                    shell.hover_preview_last_req = Some(req);
+                    shell.hover_preview_last_shown_at = Some(now);
+                    shell.hover_preview_aim_deferred = false;
+                    if let Some(main_rect) = live_main_rect {
+                        let card_rect = compute_hover_card_screen_rect(
+                            main_rect,
+                            live_work_area,
+                            layout_input,
+                            effective_on_left,
+                        );
+                        shell.hover_aim.set_target_card(
+                            card_rect,
+                            platform.display.cursor_screen_pos(),
+                            now,
+                        );
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn open_tray_menu(&mut self, anchor_x: i32, anchor_y: i32, cx: &mut App) {
         self.close_hover_preview(cx);
         self.close_tray_menu(cx);
+        self.tray_menu_opening = true;
 
         let pad = window_shadow_margin() * 2.0;
         let platform = Arc::clone(&self.runtime.platform);
@@ -749,6 +795,7 @@ impl ShellController {
             .map(WindowBounds::Windowed)
             .unwrap_or_else(|| {
                 WindowBounds::centered(
+                    None,
                     size(px(TRAY_MENU_WIDTH + pad), px(TRAY_MENU_HEIGHT + pad)),
                     cx,
                 )
@@ -767,11 +814,12 @@ impl ShellController {
             ..Default::default()
         };
 
+        let (tray_gen, tray_token) = bump_effect_gen(&self.tray_menu_gen);
         let runtime = Rc::clone(&self.runtime);
         let tx = self.tray_menu_tx.clone();
         let wake_tray = Rc::clone(&self.wake_drain);
         let plat_register = Arc::clone(&platform);
-        let opened = cx.open_window(options, |window, cx| {
+        let open_task = cx.open_window(options, move |window, cx| {
             plat_register.window_focus.register_tray_popup_window();
             let scale = window.scale_factor();
             let phys_w = (TRAY_MENU_WIDTH * scale).round() as i32;
@@ -802,15 +850,42 @@ impl ShellController {
             })
         });
 
-        match opened {
-            Ok(handle) => {
-                self.last_any_mouse_down = platform.input.is_any_mouse_button_down();
-                self.tray_menu_window = Some((handle.into(), Instant::now()));
-            }
-            Err(err) => {
-                tracing::warn!(error = %err, "failed to open custom tray context menu");
-            }
-        }
+        let weak_ctrl = self.weak_self.clone();
+        cx.spawn(async move |cx| {
+            let opened = open_task.await;
+            cx.update(|cx| {
+                let Some(ctrl) = weak_ctrl.upgrade() else {
+                    if let Ok(handle) = opened {
+                        let any: AnyWindowHandle = handle.into();
+                        let _ = any.update(cx, |_, window, _| {
+                            window.remove_window();
+                        });
+                    }
+                    return;
+                };
+                let mut shell = ctrl.borrow_mut();
+                if tray_gen.get() != tray_token {
+                    if let Ok(handle) = opened {
+                        let any: AnyWindowHandle = handle.into();
+                        let _ = any.update(cx, |_, window, _| {
+                            window.remove_window();
+                        });
+                    }
+                    return;
+                }
+                shell.tray_menu_opening = false;
+                match opened {
+                    Ok(handle) => {
+                        shell.last_any_mouse_down = platform.input.is_any_mouse_button_down();
+                        shell.tray_menu_window = Some((handle.into(), Instant::now()));
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "failed to open custom tray context menu");
+                    }
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn open_pin_sticker(&mut self, item_id: ClipItemId, cx: &mut App) {
@@ -848,7 +923,7 @@ impl ShellController {
         self.pin_sticker_seq = self.pin_sticker_seq.wrapping_add(1);
         let (dx, dy) = next_cascade_offset(sticker_id);
 
-        let base_bounds = WindowBounds::centered(size(total_w, total_h), cx);
+        let base_bounds = WindowBounds::centered(None, size(total_w, total_h), cx);
         let cascaded_bounds = match base_bounds {
             WindowBounds::Windowed(b) => WindowBounds::Windowed(Bounds::new(
                 point(b.origin.x + px(dx), b.origin.y + px(dy)),
@@ -883,33 +958,53 @@ impl ShellController {
         let runtime = Rc::clone(&self.runtime);
         let close_tx = self.pin_close_tx.clone();
         let wake = Rc::clone(&self.wake_drain);
-        let mut built_view: Option<Entity<PinStickerView>> = None;
+        let built_view_slot: Rc<RefCell<Option<Entity<PinStickerView>>>> =
+            Rc::new(RefCell::new(None));
+        let built_view_capture = Rc::clone(&built_view_slot);
 
-        let opened = cx.open_window(options, |window, cx| {
+        let open_task = cx.open_window(options, move |window, cx| {
             let on_close = Rc::new(move |sid: u64, _cx: &mut App| {
                 let _ = close_tx.send(sid);
                 wake();
             });
             let view = cx.new(|cx| PinStickerView::new(runtime, payload, on_close, window, cx));
-            built_view = Some(view.clone());
+            *built_view_capture.borrow_mut() = Some(view.clone());
             cx.new(|cx| {
                 gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
             })
         });
 
-        match (opened, built_view) {
-            (Ok(handle), Some(view)) => {
-                self.pin_stickers.push((sticker_id, handle.into(), view));
-                schedule_pin_sticker_window_config(cx);
-                if self.runtime.snapshot_config().pin_hide_panel_after_pin {
-                    self.handle_after_paste(cx);
+        let weak_ctrl = self.weak_self.clone();
+        cx.spawn(async move |cx| {
+            let opened = open_task.await;
+            let built_view = built_view_slot.borrow_mut().take();
+            cx.update(|cx| {
+                let Some(ctrl) = weak_ctrl.upgrade() else {
+                    if let Ok(handle) = opened {
+                        let any: AnyWindowHandle = handle.into();
+                        let _ = any.update(cx, |_, window, _| {
+                            window.remove_window();
+                        });
+                    }
+                    return;
+                };
+                let mut shell = ctrl.borrow_mut();
+                match (opened, built_view) {
+                    (Ok(handle), Some(view)) => {
+                        shell.pin_stickers.push((sticker_id, handle.into(), view));
+                        schedule_pin_sticker_window_config(cx);
+                        if shell.runtime.snapshot_config().pin_hide_panel_after_pin {
+                            shell.handle_after_paste(cx);
+                        }
+                    }
+                    (Err(err), _) => {
+                        tracing::warn!(error = %err, "failed to open pinned desktop sticker window");
+                    }
+                    (Ok(_), None) => {}
                 }
-            }
-            (Err(err), _) => {
-                tracing::warn!(error = %err, "failed to open pinned desktop sticker window");
-            }
-            (Ok(_), None) => {}
-        }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn sync_pin_stickers_theme(&mut self, cx: &mut App) {

@@ -323,35 +323,8 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
             };
 
             let compositor = cx.compositor_name().to_owned();
-            let rt_for_win = Rc::clone(&runtime);
-            let frame_for_open = Arc::clone(&runtime.platform.window_frame);
-            let opened = cx.open_window(make_smoke_options(&compositor), move |window, cx| {
-                frame_for_open.remember_main_window();
-                let scale = window.scale_factor().max(0.5);
-                frame_for_open.configure_custom_shadow_window(
-                    (window_shadow_margin() * scale).round() as i32,
-                    (LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
-                );
-                let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt_for_win, window, cx));
-                cx.new(|cx| {
-                    gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
-                })
-            });
-
-            let Ok(first_handle) = opened else {
-                completed_in_app.store(true, Ordering::Release);
-                runtime.shutdown_gracefully();
-                runtime.engine.shutdown();
-                cx.quit();
-                return;
-            };
-            let frame_for_bounds = Arc::clone(&runtime.platform.window_frame);
-            cx.spawn(async move |_| {
-                let _ = frame_for_bounds.apply_main_window_visual_bounds(48, 48, 680, 420, None);
-            })
-            .detach();
-
-            let active_handle = Rc::new(std::cell::RefCell::new(Some(first_handle)));
+            let active_handle: Rc<std::cell::RefCell<Option<gpui_kit::AnyWindowHandle>>> =
+                Rc::new(std::cell::RefCell::new(None));
             let finish_once = Arc::new(AtomicBool::new(false));
             let finish = {
                 let finish_once = Arc::clone(&finish_once);
@@ -377,15 +350,66 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
                 })
             };
 
-            // Exercise the full window close -> async DestroyWindow -> reopen lifecycle so
-            // subclass forwarding (`WM_DESTROY` / `WM_NCDESTROY`) and non-reentrant positioning
-            // are verified on live native windows.
+            // Exercise both resident window hide/show reuse and full close -> async DestroyWindow -> reopen
+            // lifecycles on live native windows.
             let finish_cycle = Rc::clone(&finish);
             let active_for_cycle = Rc::clone(&active_handle);
-            let rt_for_reopen = Rc::clone(&runtime);
+            let rt_for_cycle = Rc::clone(&runtime);
+            let completed_fail = Arc::clone(&completed_in_app);
             cx.spawn(async move |cx| {
+                let rt_first = Rc::clone(&rt_for_cycle);
+                let frame_first = Arc::clone(&rt_for_cycle.platform.window_frame);
+                let first_task = cx.update(|cx| {
+                    cx.open_window(make_smoke_options(&compositor), move |window, cx| {
+                        frame_first.remember_main_window();
+                        let scale = window.scale_factor().max(0.5);
+                        frame_first.configure_custom_shadow_window(
+                            (window_shadow_margin() * scale).round() as i32,
+                            (LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
+                        );
+                        let view =
+                            cx.new(|cx| AppWorkspaceView::new_standalone(rt_first, window, cx));
+                        cx.new(|cx| {
+                            gpui_kit::base::Root::new(view, window, cx)
+                                .bg(gpui_kit::transparent_black())
+                        })
+                    })
+                });
+
+                let Ok(first_handle) = first_task.await else {
+                    completed_fail.store(true, Ordering::Release);
+                    cx.update(|cx| {
+                        rt_for_cycle.shutdown_gracefully();
+                        rt_for_cycle.engine.shutdown();
+                        cx.quit();
+                    });
+                    return;
+                };
+                *active_for_cycle.borrow_mut() = Some(first_handle.into());
+                let _ = rt_for_cycle
+                    .platform
+                    .window_frame
+                    .apply_main_window_visual_bounds(48, 48, 680, 420, None);
+
                 cx.background_executor()
-                    .timer(Duration::from_millis(120))
+                    .timer(Duration::from_millis(80))
+                    .await;
+                if rt_for_cycle
+                    .platform
+                    .window_frame
+                    .set_main_window_visible(false)
+                {
+                    cx.background_executor()
+                        .timer(Duration::from_millis(60))
+                        .await;
+                    let _ = rt_for_cycle
+                        .platform
+                        .window_frame
+                        .set_main_window_visible(true);
+                }
+
+                cx.background_executor()
+                    .timer(Duration::from_millis(80))
                     .await;
                 cx.update(|cx| {
                     if let Some(handle) = active_for_cycle.borrow_mut().take() {
@@ -393,45 +417,54 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
                             window.remove_window();
                         });
                     }
-                    rt_for_reopen.platform.window_frame.reset_main_window();
+                    rt_for_cycle.platform.window_frame.reset_main_window();
                 });
 
                 cx.background_executor()
-                    .timer(Duration::from_millis(180))
+                    .timer(Duration::from_millis(160))
                     .await;
 
-                cx.update(|cx| {
-                    let rt_second = Rc::clone(&rt_for_reopen);
-                    let frame_second = Arc::clone(&rt_for_reopen.platform.window_frame);
+                let second_task = cx.update(|cx| {
+                    let rt_second = Rc::clone(&rt_for_cycle);
+                    let frame_second = Arc::clone(&rt_for_cycle.platform.window_frame);
                     let comp = cx.compositor_name().to_owned();
-                    if let Ok(second_handle) =
-                        cx.open_window(make_smoke_options(&comp), move |window, cx| {
-                            frame_second.remember_main_window();
-                            let scale = window.scale_factor().max(0.5);
-                            frame_second.configure_custom_shadow_window(
-                                (window_shadow_margin() * scale).round() as i32,
-                                (LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
-                            );
-                            let view = cx
-                                .new(|cx| AppWorkspaceView::new_standalone(rt_second, window, cx));
-                            cx.new(|cx| {
-                                gpui_kit::base::Root::new(view, window, cx)
-                                    .bg(gpui_kit::transparent_black())
-                            })
+                    cx.open_window(make_smoke_options(&comp), move |window, cx| {
+                        frame_second.remember_main_window();
+                        let scale = window.scale_factor().max(0.5);
+                        frame_second.configure_custom_shadow_window(
+                            (window_shadow_margin() * scale).round() as i32,
+                            (LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
+                        );
+                        let view =
+                            cx.new(|cx| AppWorkspaceView::new_standalone(rt_second, window, cx));
+                        cx.new(|cx| {
+                            gpui_kit::base::Root::new(view, window, cx)
+                                .bg(gpui_kit::transparent_black())
                         })
-                    {
-                        *active_for_cycle.borrow_mut() = Some(second_handle);
+                    })
+                });
+
+                match second_task.await {
+                    Ok(second_handle) => {
+                        let any_second: gpui_kit::AnyWindowHandle = second_handle.into();
+                        *active_for_cycle.borrow_mut() = Some(any_second);
                         let finish_on_second = Rc::clone(&finish_cycle);
-                        let _ = second_handle.update(cx, |_, window, _| {
-                            window.refresh();
-                            window.on_next_frame(move |_, cx| {
-                                finish_on_second(cx);
+                        cx.update(|cx| {
+                            let _ = any_second.update(cx, |_, window, _| {
+                                window.refresh();
+                                window.on_next_frame(move |_, cx| {
+                                    finish_on_second(cx);
+                                });
                             });
                         });
-                    } else {
-                        finish_cycle(cx);
                     }
-                });
+                    Err(_) => {
+                        cx.update(|cx| {
+                            finish_cycle(cx);
+                        });
+                        return;
+                    }
+                }
 
                 cx.background_executor()
                     .timer(Duration::from_millis(700))
