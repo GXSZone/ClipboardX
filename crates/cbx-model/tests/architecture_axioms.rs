@@ -500,6 +500,13 @@ fn lean_dependencies_and_app_zero_rusqlite() {
             "tracing-appender must stay stripped in Cargo.toml:{}",
             idx + 1
         );
+        for forbidden_clip in ["clipboard-rs", "clipboard-win", "arboard"] {
+            assert!(
+                !code.contains(forbidden_clip),
+                "black-box clipboard dependency `{forbidden_clip}` is forbidden in Cargo.toml:{}",
+                idx + 1
+            );
+        }
     }
 
     let tray_line = root_toml
@@ -526,7 +533,15 @@ fn lean_dependencies_and_app_zero_rusqlite() {
     );
 
     let lock = fs::read_to_string(root.join("Cargo.lock")).unwrap_or_default();
-    for forbidden_pkg in ["enigo", "syntect", "tracing-appender", "libappindicator"] {
+    for forbidden_pkg in [
+        "enigo",
+        "syntect",
+        "tracing-appender",
+        "libappindicator",
+        "clipboard-rs",
+        "clipboard-win",
+        "arboard",
+    ] {
         assert!(
             !lock.contains(&format!("name = \"{forbidden_pkg}\"")),
             "Cargo.lock must never resolve `{forbidden_pkg}`"

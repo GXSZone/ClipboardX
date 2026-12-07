@@ -6,12 +6,14 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-use cbx_model::{ClipboardPayload, extract_visible_text_from_html, is_network_unc_path};
+use cbx_model::{
+    ClipboardPayload, PlatformError, extract_visible_text_from_html, is_network_unc_path,
+};
 use image::ImageFormat;
 use sha2::{Digest, Sha256};
 
 use crate::html_codec::{
-    apply_text_budget, has_substantive_html, has_substantive_rtf, hex_nibble,
+    apply_text_budget, has_substantive_html, has_substantive_rtf, percent_decode_bytes,
     prefer_rich_text_over_image,
 };
 
@@ -325,25 +327,6 @@ pub fn is_supported_image_file_path(path: &Path) -> bool {
     )
 }
 
-fn percent_decode_uri_path(input: &str) -> String {
-    let bytes = input.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && i + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
-        {
-            out.push((hi << 4) | lo);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
-}
-
 pub(crate) fn normalize_local_file_path(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim().trim_matches('"');
     if trimmed.is_empty()
@@ -360,10 +343,10 @@ pub(crate) fn normalize_local_file_path(raw: &str) -> Option<PathBuf> {
         } else {
             &trimmed["file://".len()..]
         };
-        decoded = percent_decode_uri_path(raw_slice);
+        decoded = percent_decode_bytes(raw_slice);
         decoded.as_str()
     } else if let Some(rest) = trimmed.strip_prefix("file://") {
-        decoded = percent_decode_uri_path(rest);
+        decoded = percent_decode_bytes(rest);
         decoded.as_str()
     } else {
         trimmed
@@ -464,6 +447,203 @@ pub fn load_image_file_as_png_with_dims(path: &Path) -> Option<(Vec<u8>, u32, u3
 /// Reads a local image file (`<= 16 MiB`) and returns PNG-encoded bytes suitable for OCR.
 pub fn load_image_file_as_png_bytes(path: &Path) -> Option<Vec<u8>> {
     load_image_file_as_png_with_dims(path).map(|(bytes, _, _)| bytes)
+}
+
+/// Encodes an RGBA8 pixel buffer into PNG bytes under anti-OOM dimension budgets.
+pub fn encode_rgba8_to_png(width: u32, height: u32, rgba: Vec<u8>) -> Option<(Vec<u8>, u32, u32)> {
+    if !dimensions_within_decode_budget(width, height) {
+        return None;
+    }
+    let expected_len =
+        usize::try_from(u64::from(width).saturating_mul(u64::from(height)) * 4).ok()?;
+    if rgba.len() < expected_len {
+        return None;
+    }
+    let img = image::RgbaImage::from_raw(width, height, rgba)?;
+    let mut cursor = Cursor::new(Vec::new());
+    img.write_to(&mut cursor, ImageFormat::Png).ok()?;
+    Some((cursor.into_inner(), width, height))
+}
+
+/// Decodes a Windows `CF_DIB` or `CF_DIBV5` memory block into `(png_bytes, width, height)` with
+/// decompression-bomb protection and automatic 32-bit `BI_RGB` zero-alpha healing.
+pub fn decode_win32_dib_to_png(dib_bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    if dib_bytes.len() < 40 {
+        return None;
+    }
+    let header_size =
+        u32::from_le_bytes([dib_bytes[0], dib_bytes[1], dib_bytes[2], dib_bytes[3]]) as usize;
+    if header_size < 40 || header_size > dib_bytes.len() {
+        return None;
+    }
+    let raw_w = i32::from_le_bytes([dib_bytes[4], dib_bytes[5], dib_bytes[6], dib_bytes[7]]);
+    let raw_h = i32::from_le_bytes([dib_bytes[8], dib_bytes[9], dib_bytes[10], dib_bytes[11]]);
+    if raw_w <= 0 || raw_h == 0 {
+        return None;
+    }
+    let width = u32::try_from(raw_w).ok()?;
+    let top_down = raw_h < 0;
+    let height = raw_h.unsigned_abs();
+    if !dimensions_within_decode_budget(width, height) {
+        tracing::warn!(
+            width,
+            height,
+            "skipping oversized Win32 DIB clipboard payload before decode to prevent OOM"
+        );
+        return None;
+    }
+
+    let bpp = u16::from_le_bytes([dib_bytes[14], dib_bytes[15]]);
+    let compression =
+        u32::from_le_bytes([dib_bytes[16], dib_bytes[17], dib_bytes[18], dib_bytes[19]]);
+
+    // Fast, exact path for 32-bit and 24-bit uncompressed BI_RGB (0) and 32-bit standard BGRA BI_BITFIELDS (3).
+    if (bpp == 32 && compression == 0) || (bpp == 24 && compression == 0) {
+        let mut pixel_offset = header_size;
+        if bpp == 32 && header_size == 40 && compression == 3 {
+            pixel_offset = pixel_offset.saturating_add(12);
+        }
+        let stride = (usize::from(bpp) * (width as usize)).div_ceil(32) * 4;
+        let needed = pixel_offset.checked_add(stride.checked_mul(height as usize)?)?;
+        if dib_bytes.len() < needed {
+            return None;
+        }
+
+        let mut rgba = vec![0u8; (width as usize) * (height as usize) * 4];
+        let mut any_non_zero_alpha = false;
+
+        for y in 0..(height as usize) {
+            let src_row_idx = if top_down {
+                y
+            } else {
+                (height as usize) - 1 - y
+            };
+            let src_start = pixel_offset + src_row_idx * stride;
+            let dst_start = y * (width as usize) * 4;
+            if bpp == 32 {
+                let src_row = &dib_bytes[src_start..src_start + (width as usize) * 4];
+                let dst_row = &mut rgba[dst_start..dst_start + (width as usize) * 4];
+                let (src_px, _) = src_row.as_chunks::<4>();
+                let (dst_px, _) = dst_row.as_chunks_mut::<4>();
+                for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+                    if s[3] != 0 {
+                        any_non_zero_alpha = true;
+                    }
+                    *d = [s[2], s[1], s[0], s[3]];
+                }
+            } else {
+                let src_row = &dib_bytes[src_start..src_start + (width as usize) * 3];
+                let dst_row = &mut rgba[dst_start..dst_start + (width as usize) * 4];
+                let (src_px, _) = src_row.as_chunks::<3>();
+                let (dst_px, _) = dst_row.as_chunks_mut::<4>();
+                for (s, d) in src_px.iter().zip(dst_px.iter_mut()) {
+                    *d = [s[2], s[1], s[0], 255];
+                }
+                any_non_zero_alpha = true;
+            }
+        }
+
+        // Legacy Win32 GDI writers populate 32-bit BI_RGB with 0x00 in every alpha byte.
+        if !any_non_zero_alpha {
+            let (pixels, _) = rgba.as_chunks_mut::<4>();
+            for px in pixels {
+                px[3] = 255;
+            }
+        }
+        return encode_rgba8_to_png(width, height, rgba);
+    }
+
+    // General fallback for indexed (1/4/8-bit), 16-bit, or BI_BITFIELDS DIBs via synthesized BMP file header.
+    let clr_used =
+        u32::from_le_bytes([dib_bytes[32], dib_bytes[33], dib_bytes[34], dib_bytes[35]]) as usize;
+    let palette_entries = if bpp <= 8 {
+        if clr_used > 0 {
+            clr_used
+        } else {
+            1usize << usize::from(bpp)
+        }
+    } else {
+        0
+    };
+    let mask_bytes = if header_size == 40 && compression == 3 {
+        12usize
+    } else if header_size == 40 && compression == 6 {
+        16usize
+    } else {
+        0
+    };
+    let bf_off_bits = 14usize
+        .saturating_add(header_size)
+        .saturating_add(mask_bytes)
+        .saturating_add(palette_entries.saturating_mul(4));
+    let file_size = 14usize.saturating_add(dib_bytes.len());
+    let mut bmp = Vec::with_capacity(file_size);
+    bmp.extend_from_slice(b"BM");
+    bmp.extend_from_slice(&(u32::try_from(file_size).ok()?).to_le_bytes());
+    bmp.extend_from_slice(&0u32.to_le_bytes());
+    bmp.extend_from_slice(&(u32::try_from(bf_off_bits.min(file_size)).ok()?).to_le_bytes());
+    bmp.extend_from_slice(dib_bytes);
+
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DECODE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DECODE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC_BYTES);
+
+    let mut reader = image::ImageReader::with_format(Cursor::new(&bmp), ImageFormat::Bmp);
+    reader.limits(limits);
+    let decoded = reader.decode().ok()?.into_rgba8();
+    let (w, h) = (decoded.width(), decoded.height());
+    encode_rgba8_to_png(w, h, decoded.into_raw())
+}
+
+/// Encodes PNG bytes into a standard 40-byte `BITMAPINFOHEADER` 32-bit bottom-up BGRA `CF_DIB` buffer.
+pub fn encode_png_to_win32_dib(png_bytes: &[u8]) -> Result<Vec<u8>, PlatformError> {
+    let mut limits = image::Limits::default();
+    limits.max_image_width = Some(MAX_IMAGE_DECODE_DIMENSION);
+    limits.max_image_height = Some(MAX_IMAGE_DECODE_DIMENSION);
+    limits.max_alloc = Some(MAX_IMAGE_DECODE_ALLOC_BYTES);
+
+    let mut reader = image::ImageReader::new(Cursor::new(png_bytes))
+        .with_guessed_format()
+        .map_err(|err| PlatformError::Clipboard(format!("probe image format failed: {err}")))?;
+    reader.limits(limits);
+    let dyn_img = reader
+        .decode()
+        .map_err(|err| PlatformError::Clipboard(format!("decode png for DIB failed: {err}")))?;
+    let width = dyn_img.width();
+    let height = dyn_img.height();
+    if !dimensions_within_decode_budget(width, height) {
+        return Err(PlatformError::Clipboard(format!(
+            "image dimensions {width}x{height} exceed clipboard budget"
+        )));
+    }
+    let rgba = dyn_img.into_rgba8();
+    let raw = rgba.as_raw();
+    let row_bytes = (width as usize) * 4;
+    let pixel_bytes = row_bytes * (height as usize);
+    let mut dib = Vec::with_capacity(40 + pixel_bytes);
+
+    // BITMAPINFOHEADER (40 bytes)
+    dib.extend_from_slice(&40u32.to_le_bytes());
+    dib.extend_from_slice(&(width as i32).to_le_bytes());
+    dib.extend_from_slice(&(height as i32).to_le_bytes());
+    dib.extend_from_slice(&1u16.to_le_bytes());
+    dib.extend_from_slice(&32u16.to_le_bytes());
+    dib.extend_from_slice(&0u32.to_le_bytes()); // BI_RGB
+    dib.extend_from_slice(&(pixel_bytes as u32).to_le_bytes());
+    dib.extend_from_slice(&2835u32.to_le_bytes()); // ~72 DPI
+    dib.extend_from_slice(&2835u32.to_le_bytes());
+    dib.extend_from_slice(&0u32.to_le_bytes());
+    dib.extend_from_slice(&0u32.to_le_bytes());
+
+    for y in (0..(height as usize)).rev() {
+        let src_row = &raw[y * row_bytes..(y + 1) * row_bytes];
+        let (pixels, _) = src_row.as_chunks::<4>();
+        for &[r, g, b, a] in pixels {
+            dib.extend_from_slice(&[b, g, r, a]);
+        }
+    }
+    Ok(dib)
 }
 
 /// Adaptive throttle state for Wayland pure-image clipboard polling.
@@ -791,6 +971,41 @@ mod tests {
                 load_image_file_as_png_with_dims(Path::new(raw_unc)).is_none(),
                 "expected UNC Path to skip synchronous fs::metadata probe: {raw_unc}"
             );
+        }
+    }
+
+    #[test]
+    fn win32_dib_png_roundtrip_and_zero_alpha_gdi_healing_behave_accurately() {
+        // 1. Roundtrip translucent RGBA8 PNG -> CF_DIB -> PNG preserves exact pixel values & alpha.
+        let mut img = image::RgbaImage::new(4, 3);
+        img.put_pixel(0, 0, image::Rgba([220, 40, 90, 128]));
+        img.put_pixel(3, 2, image::Rgba([10, 200, 150, 255]));
+        let mut cursor = Cursor::new(Vec::new());
+        assert!(img.write_to(&mut cursor, ImageFormat::Png).is_ok());
+        let src_png = cursor.into_inner();
+
+        let dib = encode_png_to_win32_dib(&src_png).unwrap_or_default();
+        assert!(!dib.is_empty());
+        let (roundtrip_png, w, h) = decode_win32_dib_to_png(&dib).unwrap_or_default();
+        assert_eq!((w, h), (4, 3));
+        let decoded = image::load_from_memory(&roundtrip_png)
+            .ok()
+            .map(|d| d.into_rgba8());
+        assert!(decoded.is_some());
+        if let Some(rgba) = decoded {
+            assert_eq!(*rgba.get_pixel(0, 0), image::Rgba([220, 40, 90, 128]));
+            assert_eq!(*rgba.get_pixel(3, 2), image::Rgba([10, 200, 150, 255]));
+        }
+
+        // 2. Legacy GDI 32-bit BI_RGB with all-zero alpha channel heals to opaque 255.
+        let mut gdi_dib = dib;
+        let (bgra_pixels, _) = gdi_dib[40..].as_chunks_mut::<4>();
+        for px in bgra_pixels {
+            px[3] = 0;
+        }
+        let (healed_png, _, _) = decode_win32_dib_to_png(&gdi_dib).unwrap_or_default();
+        if let Ok(healed) = image::load_from_memory(&healed_png) {
+            assert_eq!(healed.into_rgba8().get_pixel(0, 0)[3], 255);
         }
     }
 }

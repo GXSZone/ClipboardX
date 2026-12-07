@@ -675,6 +675,126 @@ pub fn has_substantive_rtf(rtf: &str) -> bool {
     false
 }
 
+/// Wraps an HTML snippet in a valid Windows `CF_HTML` (`HTML Format`) envelope with exact UTF-8
+/// byte offsets after stripping any pre-existing `CF_HTML` header layers.
+pub fn wrap_windows_cf_html(html_fragment: &str) -> String {
+    let fragment = normalize_html_for_clipboard_write(html_fragment);
+    const PREFIX: &str = "<html>\r\n<body>\r\n<!--StartFragment-->";
+    const SUFFIX: &str = "<!--EndFragment-->\r\n</body>\r\n</html>";
+    const HEADER_LEN: usize = 105;
+    let start_html = HEADER_LEN;
+    let start_fragment = start_html + PREFIX.len();
+    let end_fragment = start_fragment + fragment.len();
+    let end_html = end_fragment + SUFFIX.len();
+    format!(
+        "Version:0.9\r\nStartHTML:{start_html:010}\r\nEndHTML:{end_html:010}\r\nStartFragment:{start_fragment:010}\r\nEndFragment:{end_fragment:010}\r\n{PREFIX}{fragment}{SUFFIX}"
+    )
+}
+
+/// Percent-decodes an RFC 8089 `text/uri-list` payload into local or remote file paths,
+/// ignoring `#` comment lines and blank lines.
+pub fn parse_uri_list_paths(raw: &str) -> Vec<String> {
+    let mut paths = Vec::new();
+    for line in raw.lines() {
+        let trimmed = line.trim();
+        if trimmed.is_empty() || trimmed.starts_with('#') {
+            continue;
+        }
+        if let Some(rest) = trimmed.strip_prefix("file:///") {
+            let slice = if rest.as_bytes().get(1) == Some(&b':') {
+                rest
+            } else {
+                &trimmed["file://".len()..]
+            };
+            let decoded = percent_decode_bytes(slice);
+            if !decoded.is_empty() {
+                paths.push(decoded);
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("file://localhost/") {
+            let slice = if rest.as_bytes().get(1) == Some(&b':') {
+                rest
+            } else {
+                &trimmed["file://localhost".len()..]
+            };
+            let decoded = percent_decode_bytes(slice);
+            if !decoded.is_empty() {
+                paths.push(decoded);
+            }
+        } else if let Some(rest) = trimmed.strip_prefix("file://") {
+            let decoded = percent_decode_bytes(rest);
+            if !decoded.is_empty() {
+                paths.push(format!("//{decoded}"));
+            }
+        } else {
+            paths.push(trimmed.to_owned());
+        }
+    }
+    paths
+}
+
+/// Encodes file paths into an RFC 2483 / RFC 8089 `text/uri-list` payload (`\r\n`-terminated).
+pub fn encode_uri_list_paths(paths: &[String]) -> String {
+    const HEX: &[u8; 16] = b"0123456789ABCDEF";
+    let mut out = String::new();
+    for raw in paths {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.starts_with("file://") {
+            out.push_str(trimmed);
+            out.push_str("\r\n");
+            continue;
+        }
+        let normalized = trimmed.replace('\\', "/");
+        if let Some(remote) = normalized.strip_prefix("//") {
+            out.push_str("file://");
+            percent_encode_uri_segment(remote, &mut out, HEX);
+        } else if normalized.starts_with('/') {
+            out.push_str("file://");
+            percent_encode_uri_segment(&normalized, &mut out, HEX);
+        } else {
+            out.push_str("file:///");
+            percent_encode_uri_segment(&normalized, &mut out, HEX);
+        }
+        out.push_str("\r\n");
+    }
+    out
+}
+
+fn percent_encode_uri_segment(normalized: &str, out: &mut String, hex: &[u8; 16]) {
+    for &b in normalized.as_bytes() {
+        let keep =
+            b.is_ascii_alphanumeric() || matches!(b, b'/' | b':' | b'-' | b'_' | b'.' | b'~');
+        if keep {
+            out.push(char::from(b));
+        } else {
+            out.push('%');
+            out.push(char::from(hex[(b >> 4) as usize]));
+            out.push(char::from(hex[(b & 0x0F) as usize]));
+        }
+    }
+}
+
+pub(crate) fn percent_decode_bytes(input: &str) -> String {
+    let bytes = input.as_bytes();
+    let mut out = Vec::with_capacity(bytes.len());
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i] == b'%'
+            && i + 2 < bytes.len()
+            && let (Some(hi), Some(lo)) = (hex_nibble(bytes[i + 1]), hex_nibble(bytes[i + 2]))
+        {
+            out.push((hi << 4) | lo);
+            i += 3;
+            continue;
+        }
+        out.push(bytes[i]);
+        i += 1;
+    }
+    String::from_utf8(out).unwrap_or_else(|_| input.to_owned())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -785,5 +905,26 @@ mod tests {
         assert!(!has_substantive_rtf(ghost_rtf));
         assert!(has_substantive_rtf(r"{\rtf1\ansi Hello}"));
         assert!(has_substantive_rtf(r"{\rtf1\ansi \u20013?}"));
+    }
+
+    #[test]
+    fn cf_html_wrapper_and_uri_list_codec_preserve_exact_utf8_offsets_and_paths() {
+        let snippet = "<p>你好 &amp; <b>ClipboardX</b></p>";
+        let wrapped = wrap_windows_cf_html(snippet);
+        assert_eq!(normalize_html_for_clipboard_write(&wrapped), snippet);
+        assert!(
+            wrapped
+                .as_bytes()
+                .get(105..)
+                .is_some_and(|b| b.starts_with(b"<html>"))
+        );
+
+        let paths = vec![
+            "/home/alice/My Photos/截图 01.png".to_owned(),
+            "//nas-offline/design/hero.png".to_owned(),
+        ];
+        let encoded = encode_uri_list_paths(&paths);
+        let parsed = parse_uri_list_paths(&format!("# comment\r\n{encoded}"));
+        assert_eq!(parsed, paths);
     }
 }

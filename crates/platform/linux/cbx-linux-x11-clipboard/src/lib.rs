@@ -1,21 +1,25 @@
-#![forbid(unsafe_code)]
+#![allow(unsafe_code)]
 
-//! Pure-safe Linux X11 [`ClipboardBackend`] implementation.
+//! Linux X11 native [`ClipboardBackend`] implementation with zero third-party clipboard crate.
 //!
-//! Uses dual-fingerprint [`SelfWriteSuppressor`] tracking (`sequence_number` returns `None`),
-//! relies on [`CaptureGate`] scanning advertised X11 selection targets against
-//! [`cbx_plat_clipboard::LINUX_CONFIDENTIAL_TARGET_NAMES`] (`x-kde-passwordManagerHint`,
-//! KeePassXC, Bitwarden, CopyQ, and secret MIME hints), reads raw `"image/png"` buffers directly,
-//! and runs the recoverable event-driven X11 clipboard watcher.
+//! Dynamically loads `libX11.so.6` and `libXfixes.so.3` (`XInitThreads`), listens for event-driven
+//! `XFixesSelectSelectionInput` selection owner notifications, reads/writes multi-target X11
+//! selections (`UTF8_STRING`, `text/html`, `text/rtf`, `image/png`, `text/uri-list`), and filters
+//! confidential X11 targets (`x-kde-passwordManagerHint`, KeePassXC, CopyQ, and secret MIME hints).
 
+#[cfg(target_os = "linux")]
+mod x11_native;
+
+#[cfg(target_os = "linux")]
 use std::sync::Arc;
 
-use cbx_model::{ClipboardEventHandler, ClipboardPayload, PlatformError};
+use cbx_model::{ClipboardEventHandler, ClipboardPayload, ClipboardWatchMode, PlatformError};
 use cbx_plat_clipboard::{
     CaptureGate, ClipboardBackend, ClipboardWatchSubscription, ForegroundWindowProbe,
-    SelfWriteSuppressor, shared_clear_clipboard, shared_read_payload_snapshot,
-    shared_write_clipboard_payload, start_standard_clipboard_watcher,
+    SelfWriteSuppressor,
 };
+#[cfg(target_os = "linux")]
+use cbx_plat_clipboard::{execute_suppressed_clear, execute_suppressed_write};
 
 /// Isolated Linux X11 clipboard reading, writing, and event-driven change monitoring backend.
 #[derive(Debug, Default, Clone, Copy)]
@@ -28,6 +32,17 @@ impl LinuxX11ClipboardBackend {
 }
 
 impl ClipboardBackend for LinuxX11ClipboardBackend {
+    fn detect_watch_mode(&self) -> ClipboardWatchMode {
+        #[cfg(target_os = "linux")]
+        {
+            x11_native::detect_watch_mode()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            ClipboardWatchMode::Unavailable
+        }
+    }
+
     fn sequence_number(&self) -> Option<u64> {
         None
     }
@@ -45,7 +60,16 @@ impl ClipboardBackend for LinuxX11ClipboardBackend {
     }
 
     fn read_snapshot(&self) -> Result<Option<ClipboardPayload>, PlatformError> {
-        shared_read_payload_snapshot(self)
+        #[cfg(target_os = "linux")]
+        {
+            x11_native::read_snapshot()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(PlatformError::Unsupported(
+                "Linux X11 clipboard backend is unavailable on non-Linux targets".to_owned(),
+            ))
+        }
     }
 
     fn write_payload(
@@ -53,11 +77,33 @@ impl ClipboardBackend for LinuxX11ClipboardBackend {
         payload: &ClipboardPayload,
         suppressor: &SelfWriteSuppressor,
     ) -> Result<(), PlatformError> {
-        shared_write_clipboard_payload(self, payload, suppressor)
+        #[cfg(target_os = "linux")]
+        {
+            execute_suppressed_write(self, payload, suppressor, || {
+                x11_native::write_payload(payload)
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (payload, suppressor);
+            Err(PlatformError::Unsupported(
+                "Linux X11 clipboard backend is unavailable on non-Linux targets".to_owned(),
+            ))
+        }
     }
 
     fn clear(&self, suppressor: &SelfWriteSuppressor) -> Result<(), PlatformError> {
-        shared_clear_clipboard(self, suppressor)
+        #[cfg(target_os = "linux")]
+        {
+            execute_suppressed_clear(self, suppressor, x11_native::clear_clipboard)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = suppressor;
+            Err(PlatformError::Unsupported(
+                "Linux X11 clipboard backend is unavailable on non-Linux targets".to_owned(),
+            ))
+        }
     }
 
     fn start_watcher(
@@ -67,13 +113,23 @@ impl ClipboardBackend for LinuxX11ClipboardBackend {
         foreground_probe: ForegroundWindowProbe,
         on_event: ClipboardEventHandler,
     ) -> Result<Box<dyn ClipboardWatchSubscription>, PlatformError> {
-        start_standard_clipboard_watcher(
-            Arc::new(*self),
-            gate,
-            suppressor,
-            foreground_probe,
-            on_event,
-        )
+        #[cfg(target_os = "linux")]
+        {
+            x11_native::start_native_watcher(
+                Arc::new(*self),
+                gate,
+                suppressor,
+                foreground_probe,
+                on_event,
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (gate, suppressor, foreground_probe, on_event);
+            Err(PlatformError::Unsupported(
+                "Linux X11 clipboard watcher is unavailable on non-Linux targets".to_owned(),
+            ))
+        }
     }
 }
 

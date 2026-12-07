@@ -165,7 +165,6 @@ image = { version = "0.25.10", default-features = false, features = [
 
 # Platform Native Bridges
 keyring = "4.2.0"
-clipboard-rs = { version = "0.3.5", features = ["wayland"] }
 global-hotkey = "0.10.0"
 tray-icon = { version = "0.26.1", default-features = false }
 ksni = { version = "0.3.8", default-features = false, features = ["blocking", "async-io"] }

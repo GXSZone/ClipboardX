@@ -225,9 +225,11 @@ impl PlatformBundle {
         }
     }
 
-    /// Queries live platform capabilities from the active [`SystemBackend`].
+    /// Queries live platform capabilities from the active [`SystemBackend`] and [`ClipboardBackend`].
     pub fn capabilities(&self) -> PlatformCapabilities {
-        self.system.detect_capabilities()
+        let mut caps = self.system.detect_capabilities();
+        caps.clipboard_watch_mode = self.clipboard.detect_watch_mode();
+        caps
     }
 
     /// Creates an RAII guard around an atomic main-window transition.
@@ -715,6 +717,9 @@ mod tests {
     }
 
     impl ClipboardBackend for MockAll {
+        fn detect_watch_mode(&self) -> ClipboardWatchMode {
+            self.0.caps.clipboard_watch_mode
+        }
         fn sequence_number(&self) -> Option<u64> {
             None
         }
