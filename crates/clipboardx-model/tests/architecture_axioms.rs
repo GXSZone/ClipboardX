@@ -1121,6 +1121,76 @@ fn axiom_no_enigo_dependency_in_workspace() -> TestResult {
 }
 
 #[test]
+fn axiom_linux_tray_uses_ksni_without_gtk_appindicator() -> TestResult {
+    let root = workspace_root()?;
+    let root_manifest_path = root.join("Cargo.toml");
+    let platform_manifest_path = root.join("crates/clipboardx-platform/Cargo.toml");
+
+    let root_manifest = fs::read_to_string(&root_manifest_path)?;
+    let platform_manifest = fs::read_to_string(&platform_manifest_path)?;
+
+    let mut root_tray_decl = None;
+    for raw_line in root_manifest.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.starts_with("tray-icon") && line.contains('=') {
+            root_tray_decl = Some(line.to_owned());
+            break;
+        }
+    }
+    let root_tray_line = root_tray_decl
+        .ok_or("root Cargo.toml must declare `tray-icon` in [workspace.dependencies]")?;
+    assert!(
+        root_tray_line.contains("default-features = false"),
+        "root Cargo.toml must disable default `libappindicator` GTK feature on `tray-icon`: {root_tray_line}"
+    );
+
+    for (rel, content) in [
+        ("Cargo.toml", root_manifest.as_str()),
+        (
+            "crates/clipboardx-platform/Cargo.toml",
+            platform_manifest.as_str(),
+        ),
+    ] {
+        for (idx, raw_line) in content.lines().enumerate() {
+            let line = strip_toml_comment(raw_line);
+            for forbidden in ["libappindicator", "muda-gtk3", "muda-gtk4"] {
+                assert!(
+                    !toml_line_contains_word_ci(line, forbidden),
+                    "{rel}:{}: forbidden GTK tray feature `{forbidden}` (GPUI does not initialize GTK; Linux must use `ksni`)",
+                    idx + 1
+                );
+            }
+        }
+    }
+
+    let mut current_section = String::new();
+    let mut linux_has_ksni = false;
+    for raw_line in platform_manifest.lines() {
+        let line = strip_toml_comment(raw_line).trim();
+        if line.is_empty() {
+            continue;
+        }
+        if line.starts_with('[') && line.ends_with(']') {
+            current_section = line[1..line.len() - 1].trim().to_owned();
+            continue;
+        }
+        if current_section.contains("target_os = \"linux\"")
+            && current_section.ends_with(".dependencies")
+            && line.starts_with("tray-icon")
+            && line.contains("\"ksni\"")
+        {
+            linux_has_ksni = true;
+        }
+    }
+    assert!(
+        linux_has_ksni,
+        "crates/clipboardx-platform/Cargo.toml must enable `tray-icon` feature `ksni` under Linux target dependencies"
+    );
+
+    Ok(())
+}
+
+#[test]
 fn axiom_no_process_docs_superpowers_directory() -> TestResult {
     let root = workspace_root()?;
     let superpowers_dir = root.join("docs/superpowers");

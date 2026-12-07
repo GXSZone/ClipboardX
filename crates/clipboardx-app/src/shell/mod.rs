@@ -127,6 +127,7 @@ pub struct ShellController {
     idle_reclaim_tier: IdleReclaimTier,
     startup_trim_at: Option<Instant>,
     tray_retry: TrayRetryState,
+    last_tray_ignore_next_armed: bool,
     capsule_hidden_for_fullscreen: bool,
     last_fullscreen_check_at: Option<Instant>,
 }
@@ -173,6 +174,7 @@ impl ShellController {
             idle_reclaim_tier: IdleReclaimTier::Active,
             startup_trim_at: Some(Instant::now() + Duration::from_millis(450)),
             tray_retry: TrayRetryState::new(),
+            last_tray_ignore_next_armed: false,
             capsule_hidden_for_fullscreen: false,
             last_fullscreen_check_at: None,
         }));

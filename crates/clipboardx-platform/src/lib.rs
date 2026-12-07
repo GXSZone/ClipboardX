@@ -46,7 +46,7 @@ pub use hotkey::{
 };
 pub use privacy::{CaptureGate, SelfWriteSuppressor};
 pub use startup::{resolve_autostart_executable_path, sync_launch_at_startup};
-pub use tray::{TrayAction, TrayService};
+pub use tray::{NativeTrayLabels, TrayAction, TrayService};
 pub use wakeup::{
     SingleInstanceWakeup, clear_stale_single_instance_wakeup, poll_single_instance_wakeup,
     send_single_instance_wakeup,

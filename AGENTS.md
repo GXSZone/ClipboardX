@@ -61,5 +61,5 @@ crates/
 
 - **工具链与 Lint**：`edition = "2024"`、`rust-version = "1.89"`；生产代码严禁 `unwrap` / `expect` / `panic` / `todo` / `unimplemented` 与任何 `#[allow(clippy::*)]`。
 - **内存与隐私安全**：全仓仅 `crates/clipboardx-platform-{win,macos,linux}/` 允许 `unsafe` 且每块必附 `// SAFETY:`，其余 8 个 crate 强制 `#![forbid(unsafe_code)]`；密钥字节统一用 `zeroize::Zeroizing<...>`，剪贴板写回/还原用 RAII Guard；`tracing` 日志严禁输出剪贴板明文、账号、密码或窗口标题。
-- **提交前强门禁**：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；由 `crates/clipboardx-model/tests/architecture_axioms.rs` 自动强制校验全部 **14 条架构公理**（11-crate DAG、`unsafe` 隔离、全仓零 `#[allow(clippy::*)]`、全仓单文件 `<= 2,500` 行零豁免、零 `enigo`、应用/存储层零 `target_os` 泄漏、禁止常量 `chunks_exact(N)`、品牌资产 SSOT、治理文档在位及禁止 `docs/superpowers/`）。
+- **提交前强门禁**：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；由 `crates/clipboardx-model/tests/architecture_axioms.rs` 自动强制校验全部 **15 条架构公理**（11-crate DAG、`unsafe` 隔离、全仓零 `#[allow(clippy::*)]`、全仓单文件 `<= 2,500` 行零豁免、零 `enigo`、Linux 托盘纯 KSNI 零 GTK/AppIndicator、应用/存储层零 `target_os` 泄漏、禁止常量 `chunks_exact(N)`、品牌资产 SSOT、治理文档在位及禁止 `docs/superpowers/`）。
 - **测试组织**：单元测试内联于源码底部 `#[cfg(test)] mod tests`；集成/契约测试置于各 crate 的 `tests/` 目录。

@@ -1,4 +1,4 @@
-<!-- reviewed-through: 686b4ff (2026-12-04 22:35 +0800) -->
+<!-- reviewed-through: 480649c (2026-12-07 11:15 +0800) -->
 # ClipboardX 实战经验教训库 (`LESSONS.md`)
 
 > 本文件记录已合入变更、社区 Issue 与多 Agent 协作中真实踩过的坑。**改动代码前必读。**
@@ -90,11 +90,20 @@
 - **铁证**：CI run `47361489260` 与已撤回的过早 Release run `47361517966`。
 - **Seen**：1（2026-12-04）
 
+### 12. Linux GPUI 应用严禁引入 GTK 托盘后端，且启动烟雾测试必须覆盖托盘生命周期
+- **规则**：
+  1. `tray-icon` 必须在根 `Cargo.toml` 声明 `default-features = false`，仅在 Linux 目标启用纯 Rust D-Bus `ksni` 特性，严禁启用依赖 GTK 初始化与主循环的 `libappindicator` / `muda-gtk3` / `muda-gtk4`。
+  2. `--smoke-test` 必须执行与真实启动一致的托盘创建、动态标签同步与退出清理路径，严禁绕过 `ensure_tray_created()` 造成假绿。
+- **原因**：GPUI 进程不初始化 GTK3 运行时，使用 `tray-icon` 默认 `libappindicator` 挂载原生菜单时会直接触发 `GTK has not been initialized` 导致 `SIGABRT`（退出码 `134`）；而 `v0.7.2` 烟雾测试因跳过托盘初始化漏过了该 100% 必现崩溃。
+- **铁证**：Issue `#15`、PR `#16`（commit `480649c`）（已固化为 `axiom_linux_tray_uses_ksni_without_gtk_appindicator`）。
+- **Seen**：1（2026-12-07）
+
 ---
 
 ## 已晋升至 `docs/code-standards.md` / `architecture_axioms.rs` 的规则索引
 
 - **全仓零 `enigo` 依赖** → `axiom_no_enigo_dependency_in_workspace`
+- **Linux 托盘强制 KSNI、禁止 GTK / `libappindicator`** → `axiom_linux_tray_uses_ksni_without_gtk_appindicator`
 - **`unsafe` 严格锁定在三端独立 OS Crate** → `axiom_unsafe_strictly_isolated_to_platform_os_crates`
 - **应用层与存储层零 `target_os` 业务泄漏** → `axiom_no_target_os_leak_in_app`、`axiom_no_target_os_leak_in_storage`
 - **严禁提交过程性 AI 草稿目录（`docs/superpowers/`）** → `axiom_no_process_docs_superpowers_directory`

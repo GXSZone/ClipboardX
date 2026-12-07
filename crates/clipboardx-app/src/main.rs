@@ -302,17 +302,22 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
             gpui_kit::init(cx);
             crate::theme::register_embedded_fonts(cx);
 
-            if clipboardx_platform::detect_capabilities().uses_native_tray_menu
-                && !runtime.ensure_tray_created()
-            {
-                let _ = writeln!(
-                    std::io::stderr(),
-                    "CLIPBOARDX_SMOKE_TRAY_ERR: tray creation failed"
-                );
-                runtime.shutdown_gracefully();
-                // On Linux, the event loop starts after this callback returns.
-                cx.spawn(async move |cx| cx.update(|cx| cx.quit())).detach();
-                return;
+            if clipboardx_platform::detect_capabilities().uses_native_tray_menu {
+                if !runtime.ensure_tray_created() {
+                    let _ = writeln!(
+                        std::io::stderr(),
+                        "CLIPBOARDX_SMOKE_TRAY_ERR: tray creation failed"
+                    );
+                    completed_in_app.store(true, Ordering::Release);
+                    runtime.shutdown_gracefully();
+                    // On Linux, the event loop starts after this callback returns.
+                    cx.spawn(async move |cx| cx.update(|cx| cx.quit())).detach();
+                    return;
+                }
+                // Exercise live D-Bus menu label updates via the KSNI menu watcher thread.
+                let _ = runtime.toggle_pause();
+                let _ = runtime.toggle_pause();
+                runtime.ignore_next_copy();
             }
 
             let options = WindowOptions {

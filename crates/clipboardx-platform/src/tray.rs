@@ -5,6 +5,8 @@ use tray_icon::menu::{Menu, MenuEvent, MenuId, MenuItem, PredefinedMenuItem};
 use tray_icon::{Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent};
 
 const BRAND_TRAY_ICON_PNG: &[u8] = include_bytes!("../../../assets/brand/tray_icon_64.png");
+const TRAY_ICON_ID: &str = "clipboardx";
+const TRAY_APP_TITLE: &str = "ClipboardX";
 
 /// Actions triggered from the system tray icon, native Linux tray menu, or custom GPUI tray menu.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -12,14 +14,26 @@ pub enum TrayAction {
     ShowOrHide,
     OpenMenu { x: i32, y: i32 },
     TogglePause,
+    IgnoreNextCopy,
     OpenSettings,
     Quit,
+}
+
+/// Localized label snapshot for OS-native tray menus (Linux KSNI).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeTrayLabels {
+    pub show_hide: String,
+    pub pause_toggle: String,
+    pub ignore_next_copy: String,
+    pub settings: String,
+    pub quit: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
 struct NativeTrayMenuIds {
     show_id: MenuId,
     pause_id: MenuId,
+    ignore_next_id: MenuId,
     settings_id: MenuId,
     quit_id: MenuId,
 }
@@ -30,6 +44,8 @@ impl NativeTrayMenuIds {
             Some(TrayAction::ShowOrHide)
         } else if id == &self.pause_id {
             Some(TrayAction::TogglePause)
+        } else if id == &self.ignore_next_id {
+            Some(TrayAction::IgnoreNextCopy)
         } else if id == &self.settings_id {
             Some(TrayAction::OpenSettings)
         } else if id == &self.quit_id {
@@ -42,25 +58,48 @@ impl NativeTrayMenuIds {
 
 struct NativeTrayMenu {
     ids: NativeTrayMenuIds,
+    show_item: MenuItem,
     pause_item: MenuItem,
+    ignore_next_item: MenuItem,
+    settings_item: MenuItem,
+    quit_item: MenuItem,
+}
+
+impl NativeTrayMenu {
+    fn sync_labels(&self, labels: &NativeTrayLabels) {
+        if self.show_item.text() != labels.show_hide {
+            self.show_item.set_text(&labels.show_hide);
+        }
+        if self.pause_item.text() != labels.pause_toggle {
+            self.pause_item.set_text(&labels.pause_toggle);
+        }
+        if self.ignore_next_item.text() != labels.ignore_next_copy {
+            self.ignore_next_item.set_text(&labels.ignore_next_copy);
+        }
+        if self.settings_item.text() != labels.settings {
+            self.settings_item.set_text(&labels.settings);
+        }
+        if self.quit_item.text() != labels.quit {
+            self.quit_item.set_text(&labels.quit);
+        }
+    }
 }
 
 fn build_native_tray_menu(
-    show_label: &str,
-    pause_label: &str,
-    settings_label: &str,
-    quit_label: &str,
+    labels: &NativeTrayLabels,
 ) -> Result<(Menu, NativeTrayMenu), PlatformError> {
     let menu = Menu::new();
-    let show_item = MenuItem::new(show_label, true, None);
-    let pause_item = MenuItem::new(pause_label, true, None);
-    let settings_item = MenuItem::new(settings_label, true, None);
+    let show_item = MenuItem::new(&labels.show_hide, true, None);
+    let pause_item = MenuItem::new(&labels.pause_toggle, true, None);
+    let ignore_next_item = MenuItem::new(&labels.ignore_next_copy, true, None);
+    let settings_item = MenuItem::new(&labels.settings, true, None);
     let separator = PredefinedMenuItem::separator();
-    let quit_item = MenuItem::new(quit_label, true, None);
+    let quit_item = MenuItem::new(&labels.quit, true, None);
 
     menu.append_items(&[
         &show_item,
         &pause_item,
+        &ignore_next_item,
         &settings_item,
         &separator,
         &quit_item,
@@ -70,40 +109,47 @@ fn build_native_tray_menu(
     let ids = NativeTrayMenuIds {
         show_id: show_item.id().clone(),
         pause_id: pause_item.id().clone(),
+        ignore_next_id: ignore_next_item.id().clone(),
         settings_id: settings_item.id().clone(),
         quit_id: quit_item.id().clone(),
     };
 
-    Ok((menu, NativeTrayMenu { ids, pause_item }))
+    Ok((
+        menu,
+        NativeTrayMenu {
+            ids,
+            show_item,
+            pause_item,
+            ignore_next_item,
+            settings_item,
+            quit_item,
+        },
+    ))
 }
 
 /// Manages the persistent minimalist desktop tray icon.
 ///
 /// - On Windows and macOS (`uses_native_tray_menu == false`), routes left-click to direct panel
 ///   toggle and right-click to our custom borderless GPUI tray context menu.
-/// - On Linux (`uses_native_tray_menu == true`), exports the menu over D-Bus via KSNI
-///   and dispatches menu actions through [`MenuEvent`].
+/// - On Linux (`uses_native_tray_menu == true`), exports a pure-Rust D-Bus StatusNotifierItem
+///   via KSNI (zero GTK runtime dependency), dispatching left-click activation through
+///   [`TrayIconEvent`] and context-menu commands through [`MenuEvent`].
 pub struct TrayService {
     _tray: TrayIcon,
     native_menu: Option<NativeTrayMenu>,
 }
 
 impl TrayService {
-    pub fn create(
-        show_label: &str,
-        pause_label: &str,
-        settings_label: &str,
-        quit_label: &str,
-    ) -> Result<Self, PlatformError> {
+    pub fn create(labels: &NativeTrayLabels) -> Result<Self, PlatformError> {
         let icon = build_brand_tray_icon()?;
         let mut builder = TrayIconBuilder::new()
-            .with_tooltip("ClipboardX")
+            .with_id(TRAY_ICON_ID)
+            .with_tooltip(TRAY_APP_TITLE)
             .with_icon(icon);
 
         let native_menu = if crate::detect_capabilities().uses_native_tray_menu {
-            let (menu, handle) =
-                build_native_tray_menu(show_label, pause_label, settings_label, quit_label)?;
-            builder = builder.with_menu(Box::new(menu));
+            let (menu, handle) = build_native_tray_menu(labels)?;
+            builder = builder.with_title(TRAY_APP_TITLE).with_menu(Box::new(menu));
             Some(handle)
         } else {
             None
@@ -119,9 +165,10 @@ impl TrayService {
         })
     }
 
-    pub fn set_paused_label(&self, label: &str) {
+    /// Synchronizes all localized native tray menu item labels in place when changed.
+    pub fn sync_labels(&self, labels: &NativeTrayLabels) {
         if let Some(native) = &self.native_menu {
-            native.pause_item.set_text(label);
+            native.sync_labels(labels);
         }
     }
 
@@ -172,6 +219,16 @@ fn build_brand_tray_icon() -> Result<Icon, PlatformError> {
 mod tests {
     use super::*;
 
+    fn sample_labels() -> NativeTrayLabels {
+        NativeTrayLabels {
+            show_hide: "Show / Hide".to_owned(),
+            pause_toggle: "Pause Monitoring".to_owned(),
+            ignore_next_copy: "Ignore Next Copy".to_owned(),
+            settings: "Settings".to_owned(),
+            quit: "Quit".to_owned(),
+        }
+    }
+
     #[test]
     fn embedded_brand_tray_icon_decodes_to_64x64_rgba() {
         let decoded = image::load_from_memory(BRAND_TRAY_ICON_PNG);
@@ -183,10 +240,11 @@ mod tests {
     }
 
     #[test]
-    fn native_tray_menu_ids_map_all_four_actions() {
+    fn native_tray_menu_ids_map_all_five_actions() {
         let ids = NativeTrayMenuIds {
             show_id: MenuId::new("show"),
             pause_id: MenuId::new("pause"),
+            ignore_next_id: MenuId::new("ignore-next"),
             settings_id: MenuId::new("settings"),
             quit_id: MenuId::new("quit"),
         };
@@ -194,6 +252,10 @@ mod tests {
         assert_eq!(
             ids.map_menu_id(&ids.pause_id),
             Some(TrayAction::TogglePause)
+        );
+        assert_eq!(
+            ids.map_menu_id(&ids.ignore_next_id),
+            Some(TrayAction::IgnoreNextCopy)
         );
         assert_eq!(
             ids.map_menu_id(&ids.settings_id),
@@ -208,8 +270,9 @@ mod tests {
     // worker threads.
     #[cfg(not(target_os = "macos"))]
     #[test]
-    fn native_tray_menu_maps_all_four_actions_and_updates_pause_label() {
-        let built = build_native_tray_menu("Show / Hide", "Pause Monitoring", "Settings", "Quit");
+    fn native_tray_menu_maps_all_five_actions_and_syncs_localized_labels() {
+        let initial = sample_labels();
+        let built = build_native_tray_menu(&initial);
         assert!(built.is_ok());
         if let Ok((_menu, native)) = built {
             assert_eq!(
@@ -221,6 +284,10 @@ mod tests {
                 Some(TrayAction::TogglePause)
             );
             assert_eq!(
+                native.ids.map_menu_id(&native.ids.ignore_next_id),
+                Some(TrayAction::IgnoreNextCopy)
+            );
+            assert_eq!(
                 native.ids.map_menu_id(&native.ids.settings_id),
                 Some(TrayAction::OpenSettings)
             );
@@ -230,9 +297,25 @@ mod tests {
             );
             assert_eq!(native.ids.map_menu_id(&MenuId::new("unrelated-id")), None);
 
+            assert_eq!(native.show_item.text(), "Show / Hide");
             assert_eq!(native.pause_item.text(), "Pause Monitoring");
-            native.pause_item.set_text("Resume Monitoring");
-            assert_eq!(native.pause_item.text(), "Resume Monitoring");
+            assert_eq!(native.ignore_next_item.text(), "Ignore Next Copy");
+            assert_eq!(native.settings_item.text(), "Settings");
+            assert_eq!(native.quit_item.text(), "Quit");
+
+            let updated = NativeTrayLabels {
+                show_hide: "显示 / 隐藏 ClipboardX".to_owned(),
+                pause_toggle: "恢复剪贴板监听".to_owned(),
+                ignore_next_copy: "将跳过下一次复制…".to_owned(),
+                settings: "打开设置".to_owned(),
+                quit: "退出 ClipboardX".to_owned(),
+            };
+            native.sync_labels(&updated);
+            assert_eq!(native.show_item.text(), updated.show_hide);
+            assert_eq!(native.pause_item.text(), updated.pause_toggle);
+            assert_eq!(native.ignore_next_item.text(), updated.ignore_next_copy);
+            assert_eq!(native.settings_item.text(), updated.settings);
+            assert_eq!(native.quit_item.text(), updated.quit);
         }
     }
 }

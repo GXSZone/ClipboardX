@@ -266,11 +266,19 @@ impl ShellController {
 
         if self.runtime.has_tray() {
             self.tray_retry.reset();
+            let ignore_armed = self.runtime.is_ignore_next_copy_armed();
+            if ignore_armed != self.last_tray_ignore_next_armed {
+                self.last_tray_ignore_next_armed = ignore_armed;
+                self.runtime.sync_tray_labels();
+            }
             return;
         }
 
         if self.tray_retry.should_retry(now) {
             let ok = self.runtime.ensure_tray_created();
+            if ok {
+                self.last_tray_ignore_next_armed = self.runtime.is_ignore_next_copy_armed();
+            }
             self.tray_retry.record_attempt(now, ok);
         }
     }
@@ -352,11 +360,7 @@ impl ShellController {
         match command {
             TrayMenuCommand::Platform(action) => self.handle_tray_action(action, cx),
             TrayMenuCommand::IgnoreNextCopy => {
-                self.close_tray_menu(cx);
-                self.runtime.ignore_next_copy();
-                self.runtime
-                    .push_toast(t!("toast.ignore_next_copy_armed").to_string());
-                self.runtime.notify_ui(UiEvent::HistoryUpdated);
+                self.handle_tray_action(TrayAction::IgnoreNextCopy, cx);
             }
         }
     }
@@ -391,6 +395,14 @@ impl ShellController {
             TrayAction::TogglePause => {
                 self.close_tray_menu(cx);
                 let _ = self.runtime.toggle_pause();
+                self.runtime.notify_ui(UiEvent::HistoryUpdated);
+            }
+            TrayAction::IgnoreNextCopy => {
+                self.close_tray_menu(cx);
+                self.runtime.ignore_next_copy();
+                self.last_tray_ignore_next_armed = true;
+                self.runtime
+                    .push_toast(t!("toast.ignore_next_copy_armed").to_string());
                 self.runtime.notify_ui(UiEvent::HistoryUpdated);
             }
             TrayAction::OpenSettings => {

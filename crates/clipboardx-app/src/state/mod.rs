@@ -28,7 +28,7 @@ use clipboardx_platform::clipboard::ClipboardWatcherHandle;
 use clipboardx_platform::hotkey::TriggerOutcome;
 use clipboardx_platform::{
     AutofillAction, CaptureGate, DesktopPlatformBridge, HotkeyService, HotkeyTriggerStateMachine,
-    SelfWriteSuppressor, TrayAction, TrayService, cleanup_stale_temp_drag_pngs,
+    NativeTrayLabels, SelfWriteSuppressor, TrayAction, TrayService, cleanup_stale_temp_drag_pngs,
     execute_account_autofill, query_active_window_info, start_clipboard_watcher,
     sync_launch_at_startup,
 };
@@ -482,23 +482,46 @@ impl AppRuntime {
         self.tray.lock().is_ok_and(|g| g.is_some())
     }
 
+    /// Builds a localized snapshot of OS-native tray menu labels matching current pause,
+    /// one-shot privacy bypass, and active UI locale state.
+    pub fn current_tray_labels(&self) -> NativeTrayLabels {
+        let pause_toggle = if self.is_paused() {
+            t!("tray.resume").into_owned()
+        } else {
+            t!("tray.pause_manual").into_owned()
+        };
+        let ignore_next_copy = if self.is_ignore_next_copy_armed() {
+            t!("tray.ignore_next_copy_armed").into_owned()
+        } else {
+            t!("tray.ignore_next_copy").into_owned()
+        };
+        NativeTrayLabels {
+            show_hide: t!("tray.show_hide").into_owned(),
+            pause_toggle,
+            ignore_next_copy,
+            settings: t!("tray.settings").into_owned(),
+            quit: t!("tray.quit").into_owned(),
+        }
+    }
+
+    /// Synchronizes live OS-native tray menu labels in place when the tray is active.
+    pub fn sync_tray_labels(&self) {
+        let labels = self.current_tray_labels();
+        if let Ok(guard) = self.tray.lock()
+            && let Some(tray) = guard.as_ref()
+        {
+            tray.sync_labels(&labels);
+        }
+    }
+
     /// Attempts to create and attach the OS tray icon if not already present.
     /// Returns `true` if a live tray icon is now active.
     pub fn ensure_tray_created(&self) -> bool {
         if self.has_tray() {
             return true;
         }
-        let pause_label = if self.is_paused() {
-            t!("tray.resume")
-        } else {
-            t!("tray.pause_manual")
-        };
-        match TrayService::create(
-            &t!("tray.show_hide"),
-            &pause_label,
-            &t!("tray.settings"),
-            &t!("tray.quit"),
-        ) {
+        let labels = self.current_tray_labels();
+        match TrayService::create(&labels) {
             Ok(svc) => {
                 if let Ok(mut guard) = self.tray.lock() {
                     *guard = Some(svc);
@@ -621,6 +644,7 @@ impl AppRuntime {
     /// Arms a one-shot privacy bypass that skips the next external clipboard copy.
     pub fn ignore_next_copy(&self) {
         self.capture_gate.ignore_next_once();
+        self.sync_tray_labels();
     }
 
     /// Returns `true` while the one-shot "ignore next copy" privacy bypass is armed.
@@ -639,16 +663,7 @@ impl AppRuntime {
             self.capture_gate.resume_and_sync(&self.suppressor);
             self.paused.store(false, Ordering::Release);
         }
-        if let Ok(guard) = self.tray.lock()
-            && let Some(tray) = guard.as_ref()
-        {
-            let label = if next {
-                t!("tray.resume")
-            } else {
-                t!("tray.pause_manual")
-            };
-            tray.set_paused_label(&label);
-        }
+        self.sync_tray_labels();
         next
     }
 
@@ -675,6 +690,7 @@ impl AppRuntime {
 
         if snapshot.locale != prev_locale {
             rust_i18n::set_locale(snapshot.locale.code());
+            self.sync_tray_labels();
         }
         self.capture_gate.update_from_config(&snapshot);
         self.notify_ui(UiEvent::ConfigUpdated);

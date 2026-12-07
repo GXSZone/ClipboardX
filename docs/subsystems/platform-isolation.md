@@ -20,7 +20,7 @@
    - 每个 crate 内部按正交职责拆为单一小文件（`focus` / `input` / `window` / `display` / `drag_*` / `system` / 特有模块 `hotkey_hook`、`transition`、`objc_bridge`、`x11_dl`），实现“修任一端 bug 精准单点落刀、绝不波及核心与其他两端”。
 4. **纯安全统一门面（`clipboardx-platform`）**
    - `#![forbid(unsafe_code)]`，通过 `[target.'cfg(...)'.dependencies]` 仅条件链接当前 OS 对应的单个 OS crate，全仓零 `enigo`。
-   - 统一封装跨端安全机制：OS 序列号双保险防自回环（`privacy.rs`）、粘贴前前景验靶（`bridge.rs` / `autofill.rs`）、Wayland 轻量化采样指纹与退避（`clipboard/`）、双模热键（`hotkey/`）、单实例唤醒信号协议（`wakeup.rs`）与托盘。
+   - 统一封装跨端安全机制：OS 序列号双保险防自回环（`privacy.rs`）、粘贴前前景验靶（`bridge.rs` / `autofill.rs`）、Wayland 轻量化采样指纹与退避（`clipboard/`）、双模热键（`hotkey/`）、单实例唤醒信号协议（`wakeup.rs`）与托盘（Linux 采用纯 Rust D-Bus `ksni` 后端，零 GTK3/AppIndicator 依赖）。
 5. **零胶水更新闭环（`clipboardx-updater`）**
    - `#![forbid(unsafe_code)]`，仅依赖 `clipboardx-model` 与 `clipboardx-platform`。
    - 内部完整吸收 macOS `.app` 整包事务状态机（`macos_bundle.rs`），对外只暴露无条件跨平台的 3 大生命周期接口（`handle_updater_cli_args`、`begin_startup_session`、`apply_staged_update`）与 `detect_self_update_strategy()`。
@@ -53,7 +53,7 @@
 - 生产代码零 `#[allow(clippy::*)]` 门禁（`axiom_no_clippy_lint_bypass_in_production_code`）：全仓 11 个 crate 生产代码零 `#[allow(clippy::*)]`、零豁免；
 - 单文件生产源码行数零豁免门禁（`axiom_no_new_monolithic_source_files`）：全仓 11 个 crate 全部生产 `.rs` 文件严格 `<= 2,500` 行、零豁免；
 - 禁止旧 `crates/clipboardx-platform/src/ffi/`、`diagnostics.rs` 与 `crates/clipboardx-app/src/macos_update.rs` 死灰复燃；
-- 全仓禁止 `enigo` 依赖；
+- 全仓禁止 `enigo` 依赖，且禁止 Linux 托盘启用 GTK / `libappindicator` 后端（强制 `tray-icon` 禁用默认特性并在 Linux 启用 `ksni`）；
 - `clipboardx-app`（除白名单外）与 `clipboardx-storage` 零 `target_os` 泄漏；
 - 工程治理与子系统契约文档在位门禁（`axiom_governance_and_subsystem_docs_present`）：强制校验 `AGENTS.md`、`CLAUDE.md`、`LESSONS.md`、`docs/code-standards.md`、`docs/contributors.md`、`docs/subsystems/README.md`、`docs/subsystems/platform-isolation.md` 均存在且非空，同时禁止仓库出现 `docs/superpowers/` 过程性草稿目录；
 - 品牌资产 SSOT 完整性与 `locales/{zh-CN,en-US}.yml` 100% 键对称（`i18n_symmetry`）。
