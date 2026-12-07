@@ -219,6 +219,7 @@ fn build_brand_tray_icon() -> Result<Icon, PlatformError> {
 mod tests {
     use super::*;
 
+    #[cfg(not(target_os = "macos"))]
     fn sample_labels() -> NativeTrayLabels {
         NativeTrayLabels {
             show_hide: "Show / Hide".to_owned(),
