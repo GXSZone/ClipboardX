@@ -10,3 +10,5 @@ workspace = true
 
 [dependencies]
 cbx-model.workspace = true
+gpui-kit.workspace = true
+tracing.workspace = true
