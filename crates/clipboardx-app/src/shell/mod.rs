@@ -130,6 +130,8 @@ pub struct ShellController {
     last_tray_ignore_next_armed: bool,
     capsule_hidden_for_fullscreen: bool,
     last_fullscreen_check_at: Option<Instant>,
+    window_placement_gen: Rc<Cell<u64>>,
+    hover_op_gen: Rc<Cell<u64>>,
 }
 
 impl ShellController {
@@ -177,6 +179,8 @@ impl ShellController {
             last_tray_ignore_next_armed: false,
             capsule_hidden_for_fullscreen: false,
             last_fullscreen_check_at: None,
+            window_placement_gen: Rc::new(Cell::new(0)),
+            hover_op_gen: Rc::new(Cell::new(0)),
         }));
 
         let async_app = cx.to_async();
@@ -228,6 +232,46 @@ impl ShellController {
                 cx.update(|cx| {
                     pump_ctrl.borrow_mut().tick(cx);
                 });
+            }
+        })
+        .detach();
+    }
+
+    fn bump_window_placement_gen(&self) -> (Rc<Cell<u64>>, u64) {
+        let next = self.window_placement_gen.get().wrapping_add(1);
+        self.window_placement_gen.set(next);
+        (Rc::clone(&self.window_placement_gen), next)
+    }
+
+    pub(super) fn bump_hover_op_gen(&self) -> (Rc<Cell<u64>>, u64) {
+        let next = self.hover_op_gen.get().wrapping_add(1);
+        self.hover_op_gen.set(next);
+        (Rc::clone(&self.hover_op_gen), next)
+    }
+
+    /// Defers OS window placement/z-order/foreground calls outside the active GPUI `App` borrow so
+    /// synchronous Win32 `WM_MOVE`/`WM_WINDOWPOSCHANGED`/`WM_DISPLAYCHANGE` callbacks never
+    /// re-enter GPUI's `RefCell<AppCell>`.
+    fn schedule_main_window_placement(
+        &self,
+        bounds: Option<(i32, i32, i32, i32, bool)>,
+        bring_to_front: Option<bool>,
+        topmost_only: Option<bool>,
+        cx: &mut App,
+    ) {
+        let (gen_cell, token) = self.bump_window_placement_gen();
+        cx.spawn(async move |_| {
+            if gen_cell.get() != token {
+                return;
+            }
+            if let Some((px_x, px_y, phys_w, phys_h, keep_topmost)) = bounds {
+                let _ =
+                    apply_own_window_visual_bounds(px_x, px_y, phys_w, phys_h, Some(keep_topmost));
+            }
+            if let Some(keep_topmost) = bring_to_front {
+                bring_own_window_to_front(keep_topmost);
+            } else if let Some(topmost) = topmost_only {
+                set_own_window_topmost(topmost);
             }
         })
         .detach();
@@ -295,9 +339,9 @@ impl ShellController {
             if res.is_ok() {
                 let keep_topmost = is_pinned || cfg.blur_behavior != WindowBlurBehavior::AutoHide;
                 if !was_capsule_standby {
-                    bring_own_window_to_front(keep_topmost);
+                    self.schedule_main_window_placement(None, Some(keep_topmost), None, cx);
                 } else {
-                    set_own_window_topmost(keep_topmost);
+                    self.schedule_main_window_placement(None, None, Some(keep_topmost), cx);
                 }
                 let focused_now = policy::is_panel_initially_focused(
                     is_own_process_foreground(),
@@ -428,7 +472,7 @@ impl ShellController {
                 let phys_h = (visual_h * scale).round() as i32;
                 let phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
                 let keep_topmost = cfg.blur_behavior != WindowBlurBehavior::AutoHide;
-                if let Some((px_x, px_y)) = compute_popup_visual_origin(PopupPositionInput {
+                let target_bounds = compute_popup_visual_origin(PopupPositionInput {
                     mode: cfg.popup_position,
                     phys_w,
                     phys_h,
@@ -440,10 +484,9 @@ impl ShellController {
                     remembered_origin: cfg.remembered_window_origin,
                     fallback_work_area: fallback_work,
                     all_work_areas: &all_monitors,
-                }) {
-                    apply_own_window_visual_bounds(px_x, px_y, phys_w, phys_h, Some(keep_topmost));
-                }
-                bring_own_window_to_front(keep_topmost);
+                })
+                .map(|(px_x, px_y)| (px_x, px_y, phys_w, phys_h, keep_topmost));
+                self.schedule_main_window_placement(target_bounds, Some(keep_topmost), None, cx);
                 let focused_now = policy::is_panel_initially_focused(
                     is_own_process_foreground(),
                     own_window_visual_rect().is_some(),
@@ -478,6 +521,7 @@ impl ShellController {
     }
 
     fn hide_panel(&mut self, cx: &mut App) {
+        let _ = self.bump_window_placement_gen();
         reset_window_input_arbiter();
         self.destroy_hover_preview(cx);
         let mut full_images = self.runtime.drain_full_image_cache();
@@ -579,9 +623,8 @@ impl ShellController {
                             });
                         });
                         let cfg = self.runtime.snapshot_config();
-                        set_own_window_topmost(
-                            pinned || cfg.blur_behavior != WindowBlurBehavior::AutoHide,
-                        );
+                        let topmost = pinned || cfg.blur_behavior != WindowBlurBehavior::AutoHide;
+                        self.schedule_main_window_placement(None, None, Some(topmost), cx);
                     }
                 }
                 ShellAction::Panel(PanelRequest::HoverPreview(req)) => {
@@ -755,7 +798,7 @@ impl ShellController {
                     .as_ref()
                     .is_some_and(|(_, view)| view.read(cx).is_window_pinned());
                 let topmost = is_pinned || latest_cfg.blur_behavior != WindowBlurBehavior::AutoHide;
-                set_own_window_topmost(topmost);
+                self.schedule_main_window_placement(None, None, Some(topmost), cx);
                 let _ = set_own_window_capture_protection(latest_cfg.hide_from_screen_capture);
                 self.sync_tray_visibility_and_retry(latest_cfg.show_tray_icon, Instant::now(), cx);
                 self.sync_pin_stickers_theme(cx);

@@ -448,7 +448,12 @@ impl BlindDragTracker {
         with_input_arbiter(WindowInputArbiter::on_pointer_up)
     }
 
-    pub fn on_mouse_move(&mut self, ev: &MouseMoveEvent, window: &mut Window) -> bool {
+    pub fn on_mouse_move(
+        &mut self,
+        ev: &MouseMoveEvent,
+        window: &mut Window,
+        cx: &mut gpui_kit::App,
+    ) -> bool {
         let left_pressed = ev.pressed_button == Some(MouseButton::Left);
         let decision = with_input_arbiter(|arbiter| {
             arbiter.on_pointer_move(
@@ -461,7 +466,12 @@ impl BlindDragTracker {
         match decision {
             BlindDragMoveDecision::Idle => false,
             BlindDragMoveDecision::MoveVisualTo { x, y } => {
-                let _ = move_own_window_visual_to(x, y);
+                // Defer Win32 `SetWindowPos` outside the active GPUI `App` borrow so synchronous
+                // `WM_MOVE` / `WM_DISPLAYCHANGE` callbacks never re-enter GPUI's `RefCell`.
+                cx.spawn(async move |_| {
+                    let _ = move_own_window_visual_to(x, y);
+                })
+                .detach();
                 true
             }
             BlindDragMoveDecision::StartNativeDrag => {

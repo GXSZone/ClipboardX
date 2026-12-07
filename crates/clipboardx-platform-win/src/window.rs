@@ -3,8 +3,9 @@
 
 #![allow(unsafe_code)]
 
-use std::sync::OnceLock;
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicIsize, AtomicUsize, Ordering};
+use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
+use std::sync::{Mutex, OnceLock};
 
 use clipboardx_platform_shared::{
     BASE_DPI, HoverPopupPlacement, RoundedBox, ScreenPoint, ScreenRect, WindowBackend,
@@ -36,8 +37,8 @@ use windows::Win32::UI::WindowsAndMessaging::{
     SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SWP_SHOWWINDOW,
     SendMessageW, SetForegroundWindow, SetWindowDisplayAffinity, SetWindowLongPtrW, SetWindowPos,
     ShowWindow, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_DISPLAY_AFFINITY, WM_ERASEBKGND,
-    WM_GETMINMAXINFO, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETICON, WNDPROC, WS_EX_LAYERED,
-    WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
+    WM_GETMINMAXINFO, WM_NCDESTROY, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETICON, WNDPROC,
+    WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_EX_TOOLWINDOW, WS_EX_TRANSPARENT,
 };
 use windows::core::{BOOL, PCSTR, PCWSTR};
 
@@ -50,22 +51,138 @@ use crate::transition;
 pub(crate) static WINDOW_ROLES: WindowRoleRegistry = WindowRoleRegistry::new();
 
 static CONFIGURED_PREVIEW_HWND: AtomicUsize = AtomicUsize::new(0);
-static PREVIEW_SUBCLASSED_HWND: AtomicUsize = AtomicUsize::new(0);
-static PREVIEW_ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 static PREVIEW_CARD_REL_L: AtomicI32 = AtomicI32::new(0);
 static PREVIEW_CARD_REL_T: AtomicI32 = AtomicI32::new(0);
 static PREVIEW_CARD_REL_R: AtomicI32 = AtomicI32::new(0);
 static PREVIEW_CARD_REL_B: AtomicI32 = AtomicI32::new(0);
 static PREVIEW_CARD_RADIUS_PHYS: AtomicI32 = AtomicI32::new(10);
 
-static SUBCLASSED_HWND: AtomicUsize = AtomicUsize::new(0);
-static ORIG_WNDPROC: AtomicIsize = AtomicIsize::new(0);
 static SHADOW_MARGIN_LOGICAL_X100: AtomicI32 = AtomicI32::new(-1);
 static CORNER_RADIUS_LOGICAL_X100: AtomicI32 = AtomicI32::new(-1);
 static SHADOW_MARGIN_FALLBACK_PHYS: AtomicI32 = AtomicI32::new(0);
 static CORNER_RADIUS_FALLBACK_PHYS: AtomicI32 = AtomicI32::new(0);
 static TRAY_SHADOW_MARGIN_PHYS: AtomicI32 = AtomicI32::new(0);
 static DESIRED_CAPTURE_PROTECTION: AtomicBool = AtomicBool::new(false);
+
+/// Per-HWND subclass forwarding table.
+///
+/// GPUI destroys native Win32 windows asynchronously after `window.remove_window()`, so each
+/// subclassed HWND must keep its own original `WNDPROC` intact until `WM_NCDESTROY` has been
+/// forwarded to GPUI. Dropping the entry prematurely causes `WM_DESTROY`/`WM_NCDESTROY` to fall
+/// back to `DefWindowProcW`, leaking dead HWNDs in GPUI's VSync redraw list.
+#[derive(Default)]
+struct SubclassTable {
+    entries: HashMap<usize, isize>,
+}
+
+impl SubclassTable {
+    fn can_install(&self, hwnd_raw: usize, current_proc: isize, our_procs: &[isize]) -> bool {
+        hwnd_raw != 0
+            && current_proc != 0
+            && !self.entries.contains_key(&hwnd_raw)
+            && !our_procs.contains(&current_proc)
+    }
+
+    fn insert(&mut self, hwnd_raw: usize, orig_wndproc: isize) -> bool {
+        if hwnd_raw == 0 || orig_wndproc == 0 || self.entries.contains_key(&hwnd_raw) {
+            return false;
+        }
+        self.entries.insert(hwnd_raw, orig_wndproc);
+        true
+    }
+
+    fn update_orig_wndproc(&mut self, hwnd_raw: usize, orig_wndproc: isize) {
+        if let Some(slot) = self.entries.get_mut(&hwnd_raw)
+            && orig_wndproc != 0
+        {
+            *slot = orig_wndproc;
+        }
+    }
+
+    fn lookup_orig_wndproc(&self, hwnd_raw: usize) -> Option<isize> {
+        self.entries.get(&hwnd_raw).copied()
+    }
+
+    fn remove_on_ncdestroy(&mut self, hwnd_raw: usize) -> Option<isize> {
+        self.entries.remove(&hwnd_raw)
+    }
+}
+
+static SUBCLASS_TABLE: OnceLock<Mutex<SubclassTable>> = OnceLock::new();
+
+fn subclass_table() -> &'static Mutex<SubclassTable> {
+    SUBCLASS_TABLE.get_or_init(|| Mutex::new(SubclassTable::default()))
+}
+
+fn our_subclass_procs() -> [isize; 2] {
+    [
+        shadow_passthrough_wndproc as *const () as usize as isize,
+        preview_passthrough_wndproc as *const () as usize as isize,
+    ]
+}
+
+/// Installs one of our passthrough `WNDPROC`s on `hwnd` at most once and records its original
+/// procedure in `SUBCLASS_TABLE` until `WM_NCDESTROY` finishes.
+///
+/// # Safety
+/// `hwnd` must be a live Win32 window handle belonging to the current process.
+unsafe fn install_wndproc_subclass(hwnd: HWND, new_proc: isize) {
+    let hwnd_raw = hwnd.0 as usize;
+    let our_procs = our_subclass_procs();
+    // SAFETY: Caller guarantees `hwnd` is live; `GetWindowLongPtrW` is a read-only query.
+    let current_proc = unsafe { GetWindowLongPtrW(hwnd, GWLP_WNDPROC) };
+    {
+        let mut table = subclass_table().lock().unwrap_or_else(|e| e.into_inner());
+        if !table.can_install(hwnd_raw, current_proc, &our_procs) {
+            return;
+        }
+        // Pre-register `current_proc` before swapping `GWLP_WNDPROC` so any synchronous message
+        // dispatched during `SetWindowLongPtrW` still resolves the original procedure.
+        table.insert(hwnd_raw, current_proc);
+    }
+
+    // SAFETY: Caller guarantees `hwnd` is live and `new_proc` is a valid `WNDPROC` pointer.
+    let prev = unsafe { SetWindowLongPtrW(hwnd, GWLP_WNDPROC, new_proc) };
+    let mut table = subclass_table().lock().unwrap_or_else(|e| e.into_inner());
+    if prev == 0 || our_procs.contains(&prev) {
+        table.remove_on_ncdestroy(hwnd_raw);
+    } else if prev != current_proc {
+        table.update_orig_wndproc(hwnd_raw, prev);
+    }
+}
+
+/// Forwards a window message to the HWND's original `WNDPROC` and retires the subclass table
+/// entry once `WM_NCDESTROY` has finished propagating to GPUI.
+unsafe fn forward_to_original_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    let hwnd_raw = hwnd.0 as usize;
+    let orig_ptr = subclass_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .lookup_orig_wndproc(hwnd_raw);
+    let result = if let Some(orig_ptr) = orig_ptr {
+        // SAFETY: `orig_ptr` was captured from `SetWindowLongPtrW(hwnd, GWLP_WNDPROC, ...)` for
+        // this exact HWND and remains valid through the completion of `WM_NCDESTROY`.
+        unsafe {
+            let orig: WNDPROC = std::mem::transmute(orig_ptr);
+            CallWindowProcW(orig, hwnd, msg, wparam, lparam)
+        }
+    } else {
+        // SAFETY: Standard Win32 fallback when no subclass entry is active for `hwnd`.
+        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+    };
+    if msg == WM_NCDESTROY {
+        subclass_table()
+            .lock()
+            .unwrap_or_else(|e| e.into_inner())
+            .remove_on_ncdestroy(hwnd_raw);
+    }
+    result
+}
 
 impl WindowBackend for WindowsBackend {
     fn remember_own_window_hwnd() {
@@ -365,9 +482,9 @@ fn set_own_window_capture_protection(enabled: bool) -> bool {
 
 pub(crate) fn reset_own_window_hwnd() {
     transition::hide_freeze_curtain();
+    // Only clear the active role binding; keep any pending-destroy HWND entry in `SUBCLASS_TABLE`
+    // so GPUI's asynchronous `DestroyWindow` still delivers `WM_DESTROY`/`WM_NCDESTROY`.
     WINDOW_ROLES.unregister(WindowRole::Main);
-    SUBCLASSED_HWND.store(0, Ordering::Release);
-    ORIG_WNDPROC.store(0, Ordering::Release);
 }
 
 fn remember_own_window_hwnd() {
@@ -509,18 +626,9 @@ unsafe extern "system" fn shadow_passthrough_wndproc(
             return LRESULT(HTTRANSPARENT as isize);
         }
     }
-    let orig_ptr = ORIG_WNDPROC.load(Ordering::Acquire);
-    if orig_ptr != 0 {
-        // SAFETY: `orig_ptr` was returned by `SetWindowLongPtrW(hwnd, GWLP_WNDPROC, ...)`
-        // for this exact window class and remains valid for the window's lifetime.
-        unsafe {
-            let orig: WNDPROC = std::mem::transmute(orig_ptr);
-            CallWindowProcW(orig, hwnd, msg, wparam, lparam)
-        }
-    } else {
-        // SAFETY: Fallback to standard Win32 default window procedure.
-        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-    }
+    // SAFETY: Forwards the message to this HWND's original GPUI WNDPROC and cleans up on
+    // `WM_NCDESTROY`.
+    unsafe { forward_to_original_wndproc(hwnd, msg, wparam, lparam) }
 }
 
 /// Disables OS DWM non-client shadow, Win11 system 8px rounding, and Win11 1px rectangular
@@ -568,7 +676,12 @@ fn configure_custom_shadow_window(phys_shadow_margin: i32, phys_corner_radius: i
     SHADOW_MARGIN_LOGICAL_X100.store(phys_to_logical_x100(clamped_margin, dpi), Ordering::Release);
     CORNER_RADIUS_LOGICAL_X100.store(phys_to_logical_x100(clamped_radius, dpi), Ordering::Release);
     let hwnd_raw = hwnd.0 as usize;
-    if SUBCLASSED_HWND.load(Ordering::Acquire) == hwnd_raw {
+    let already_subclassed = subclass_table()
+        .lock()
+        .unwrap_or_else(|e| e.into_inner())
+        .lookup_orig_wndproc(hwnd_raw)
+        .is_some();
+    if already_subclassed {
         return;
     }
 
@@ -576,15 +689,10 @@ fn configure_custom_shadow_window(phys_shadow_margin: i32, phys_corner_radius: i
     // and chains `GWLP_WNDPROC` once per HWND for shadow hit-test passthrough.
     unsafe {
         suppress_dwm_frame_and_shadow(hwnd);
-        let prev = SetWindowLongPtrW(
+        install_wndproc_subclass(
             hwnd,
-            GWLP_WNDPROC,
             shadow_passthrough_wndproc as *const () as usize as isize,
         );
-        if prev != 0 && prev != (shadow_passthrough_wndproc as *const () as usize as isize) {
-            ORIG_WNDPROC.store(prev, Ordering::Release);
-            SUBCLASSED_HWND.store(hwnd_raw, Ordering::Release);
-        }
 
         // Bind embedded exe icon resource (ID 1 generated by winresource) to the live HWND
         // so Alt+Tab and window switchers display the brand icon.
@@ -1203,9 +1311,10 @@ fn hide_hover_preview_popup() {
 }
 
 fn reset_hover_preview_popup_hwnd() {
+    // Only clear the active role/config cache; retain any pending-destroy HWND entry in
+    // `SUBCLASS_TABLE` until `WM_NCDESTROY` finishes propagating to GPUI.
     WINDOW_ROLES.unregister(WindowRole::HoverPreview);
     CONFIGURED_PREVIEW_HWND.store(0, Ordering::Release);
-    PREVIEW_SUBCLASSED_HWND.store(0, Ordering::Release);
 }
 
 fn point_inside_preview_card_rect(rect: &RECT, screen_x: i32, screen_y: i32) -> bool {
@@ -1243,18 +1352,9 @@ unsafe extern "system" fn preview_passthrough_wndproc(
             return LRESULT(HTTRANSPARENT as isize);
         }
     }
-    let orig_ptr = PREVIEW_ORIG_WNDPROC.load(Ordering::Acquire);
-    if orig_ptr != 0 {
-        // SAFETY: `orig_ptr` was returned by `SetWindowLongPtrW(hwnd, GWLP_WNDPROC, ...)`
-        // for this preview window and remains valid for the window's lifetime.
-        unsafe {
-            let orig: WNDPROC = std::mem::transmute(orig_ptr);
-            CallWindowProcW(orig, hwnd, msg, wparam, lparam)
-        }
-    } else {
-        // SAFETY: Fallback to standard Win32 default window procedure.
-        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-    }
+    // SAFETY: Forwards the message to this preview HWND's original GPUI WNDPROC and cleans up on
+    // `WM_NCDESTROY`.
+    unsafe { forward_to_original_wndproc(hwnd, msg, wparam, lparam) }
 }
 
 fn is_cursor_over_hover_preview() -> Option<bool> {
@@ -1384,18 +1484,10 @@ fn position_hover_preview_popup(placement: HoverPopupPlacement) -> bool {
             if desired_ex != cur_ex {
                 let _ = SetWindowLongPtrW(preview_hwnd, GWL_EXSTYLE, desired_ex);
             }
-            if PREVIEW_SUBCLASSED_HWND.load(Ordering::Acquire) != preview_raw {
-                let prev = SetWindowLongPtrW(
-                    preview_hwnd,
-                    GWLP_WNDPROC,
-                    preview_passthrough_wndproc as *const () as usize as isize,
-                );
-                if prev != 0 && prev != (preview_passthrough_wndproc as *const () as usize as isize)
-                {
-                    PREVIEW_ORIG_WNDPROC.store(prev, Ordering::Release);
-                    PREVIEW_SUBCLASSED_HWND.store(preview_raw, Ordering::Release);
-                }
-            }
+            install_wndproc_subclass(
+                preview_hwnd,
+                preview_passthrough_wndproc as *const () as usize as isize,
+            );
             CONFIGURED_PREVIEW_HWND.store(preview_raw, Ordering::Release);
         }
 
@@ -1575,5 +1667,41 @@ mod tests {
         assert!(DESIRED_CAPTURE_PROTECTION.load(Ordering::Acquire));
         assert!(!WindowsBackend::set_own_window_capture_protection(false));
         assert!(!DESIRED_CAPTURE_PROTECTION.load(Ordering::Acquire));
+    }
+
+    #[test]
+    fn subclass_table_tracks_multiple_hwnds_prevents_nesting_and_retires_on_ncdestroy() {
+        let mut table = SubclassTable::default();
+        let our_procs = [0x1000_isize, 0x2000_isize];
+        let gpui_proc_a = 0x5000_isize;
+        let gpui_proc_b = 0x6000_isize;
+
+        // First main HWND can be subclassed once; duplicate or self-proc installs are rejected.
+        assert!(table.can_install(0x101, gpui_proc_a, &our_procs));
+        assert!(table.insert(0x101, gpui_proc_a));
+        assert!(!table.can_install(0x101, gpui_proc_a, &our_procs));
+        assert!(!table.can_install(0x101, our_procs[0], &our_procs));
+        assert!(!table.can_install(0x101, our_procs[1], &our_procs));
+        assert!(!table.insert(0x101, gpui_proc_b));
+
+        // A second concurrently live HWND (e.g. reopened panel before old HWND finishes async
+        // DestroyWindow, or a hover preview popup) keeps its own independent forwarding entry.
+        assert!(table.can_install(0x202, gpui_proc_b, &our_procs));
+        assert!(table.insert(0x202, gpui_proc_b));
+        assert_eq!(table.lookup_orig_wndproc(0x101), Some(gpui_proc_a));
+        assert_eq!(table.lookup_orig_wndproc(0x202), Some(gpui_proc_b));
+
+        // Unregistering role bindings never drops pending-destroy forwarding entries.
+        reset_own_window_hwnd();
+        reset_hover_preview_popup_hwnd();
+        assert_eq!(table.lookup_orig_wndproc(0x101), Some(gpui_proc_a));
+        assert_eq!(table.lookup_orig_wndproc(0x202), Some(gpui_proc_b));
+
+        // Only `WM_NCDESTROY` retires an HWND entry, after which handle reuse is cleanly allowed.
+        let retired = table.remove_on_ncdestroy(0x101);
+        assert_eq!(retired, Some(gpui_proc_a));
+        assert_eq!(table.lookup_orig_wndproc(0x101), None);
+        assert_eq!(table.lookup_orig_wndproc(0x202), Some(gpui_proc_b));
+        assert!(table.can_install(0x101, gpui_proc_a, &our_procs));
     }
 }

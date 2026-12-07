@@ -512,7 +512,10 @@ impl ShellController {
             && !any_mouse_down
             && is_cursor_over_own_window() == Some(true)
         {
-            clipboardx_platform::restore_main_window_focus_from_hover_preview();
+            cx.spawn(async move |_| {
+                clipboardx_platform::restore_main_window_focus_from_hover_preview();
+            })
+            .detach();
         }
 
         // Immediately dismiss transient popovers (context menu / group dropdown) whenever the user

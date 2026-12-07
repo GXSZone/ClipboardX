@@ -98,6 +98,18 @@
 - **铁证**：Issue `#15`、PR `#16`（commit `480649c`）（已固化为 `axiom_linux_tray_uses_ksni_without_gtk_appindicator`）。
 - **Seen**：1（2026-12-07）
 
+### 13. Windows `GWLP_WNDPROC` 子类化必须按 HWND 独立映射并保留至 `WM_NCDESTROY` 完成
+- **规则**：对 GPUI 窗口安装 `GWLP_WNDPROC` 子类化时，严禁用单槽全局静态变量缓存 `ORIG_WNDPROC`，也严禁在调用 `window.remove_window()` 后同步清空 `ORIG_WNDPROC`。必须使用每 HWND 独立转发映射表，并在 `WM_DESTROY` / `WM_NCDESTROY` 完整转发回原始 GPUI `WNDPROC` 后，仅于 `WM_NCDESTROY` 末尾移除该 HWND 条目。
+- **原因**：GPUI 在 Windows 上将 `DestroyWindow(hwnd)` 延后到异步任务中执行；若在 `reset_own_window_hwnd()` 时提前清零 `ORIG_WNDPROC`，异步销毁触发的 `WM_DESTROY`/`WM_NCDESTROY` 会改走 `DefWindowProcW` 而被 GPUI 彻底漏接，导致死句柄永久滞留在 GPUI `raw_window_handles` 中，VSync 线程每帧刷屏 `ERROR : 无效的窗口句柄。 (0x80070578)` 并在句柄槽位复用或设备丢失时崩溃。
+- **铁证**：Windows 11 崩溃诊断报告（单日 150 万行 `0x80070578` 刷屏 + `0xC0000409` 崩溃）、`crates/clipboardx-platform-win/src/window.rs`。
+- **Seen**：1（2026-12-07）
+
+### 14. 持 GPUI `&mut App` / `&mut Context` 借用期间严禁同步调用触发 `WndProc` 的 Win32 定位/激活 API
+- **规则**：凡会同步向当前线程窗口派发 `WM_MOVE`、`WM_WINDOWPOSCHANGED`、`WM_DISPLAYCHANGE`、`WM_ACTIVATE` 或 `WM_SHOWWINDOW` 的 Win32 API（`SetWindowPos`、`ShowWindow`、`SetForegroundWindow` 等），严禁在 `ShellController` / `AppWorkspaceView` / `HoverPreviewPopupView` 持 `&mut App` 或 `&mut Context` 借用期间同步调用，必须通过 `cx.spawn(async move |...| { ... }).detach()` 延后至借用释放后执行，并辅以单调代号防旧异步任务覆盖新状态。
+- **原因**：Win32 同步派发的 `WM_MOVE` / `WM_DISPLAYCHANGE` 会直接重入 GPUI 窗口过程并二次借用 `RefCell<AppCell>`：`on_moved` 触发 `RefCell already borrowed` 刷屏，而 `on_display_changed` 走 `AsyncApp::update` 裸 `borrow_mut()` 直接 `panic = "abort"`（Windows `__fastfail` `0xC0000409 / FAST_FAIL_FATAL_APP_EXIT`）。
+- **铁证**：Windows 11 崩溃诊断报告（启动 254 行 `RefCell already borrowed` + 固定偏移 `0x943345` `0xC0000409` 崩溃）、`crates/clipboardx-app/src/shell/`。
+- **Seen**：1（2026-12-07）
+
 ---
 
 ## 已晋升至 `docs/code-standards.md` / `architecture_axioms.rs` 的规则索引

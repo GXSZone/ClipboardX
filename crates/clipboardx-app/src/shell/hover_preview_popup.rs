@@ -442,7 +442,7 @@ impl HoverPreviewPopupView {
         true
     }
 
-    fn sync_popup_hitbox(&self, window: &Window) {
+    fn sync_popup_hitbox(&self, window: &Window, cx: &mut Context<'_, Self>) {
         let scale = window.scale_factor().max(0.5);
         let geom = self.spec.geometry;
         let (canvas_w, canvas_h) = hover_popup_canvas_size(
@@ -461,7 +461,10 @@ impl HoverPreviewPopupView {
             phys_row_center_y: self.spec.anchor_row_center_y,
             gap_phys: (HOVER_CARD_GAP * scale).round() as i32,
         };
-        let _ = position_hover_preview_popup(placement);
+        cx.spawn(async move |_, _| {
+            let _ = position_hover_preview_popup(placement);
+        })
+        .detach();
     }
 
     fn start_height_resize(
@@ -477,7 +480,7 @@ impl HoverPreviewPopupView {
             self.resize_finished_at = Some(Instant::now());
             self.runtime.persist_hover_preview_height(None);
             self.spec.geometry = compute_spec_geometry(&self.spec.content);
-            self.sync_popup_hitbox(window);
+            self.sync_popup_hitbox(window, cx);
             cx.notify();
             return;
         }
@@ -505,7 +508,7 @@ impl HoverPreviewPopupView {
             .min(HOVER_POPUP_CANVAS_HEIGHT);
         if (next_h - self.spec.geometry.card_h).abs() >= 1.0 {
             self.spec.geometry.card_h = next_h;
-            self.sync_popup_hitbox(window);
+            self.sync_popup_hitbox(window, cx);
             cx.notify();
         }
     }
@@ -1994,7 +1997,10 @@ impl Render for HoverPreviewPopupView {
                             // cycle finishes upfront instead of cancelling `TextareaState.selecting`
                             // mid-drag on the very first text selection.
                             if !window.is_window_active() && is_own_process_foreground() {
-                                activate_hover_preview_popup();
+                                cx.spawn(async move |_, _| {
+                                    activate_hover_preview_popup();
+                                })
+                                .detach();
                             }
                             let text_focus = this.selectable_text.read(cx).focus_handle(cx);
                             if !text_focus.is_focused(window) {
@@ -2004,7 +2010,10 @@ impl Render for HoverPreviewPopupView {
                             && this.resizing_height.is_none()
                             && is_cursor_over_own_window() == Some(true)
                         {
-                            restore_main_window_focus_from_hover_preview();
+                            cx.spawn(async move |_, _| {
+                                restore_main_window_focus_from_hover_preview();
+                            })
+                            .detach();
                         }
                         if this.pointer_inside != *hovered {
                             this.pointer_inside = *hovered;

@@ -299,7 +299,16 @@ impl AppWorkspaceView {
                 if let Some(((sx, sy), (ex, ey))) = morph.glide_window {
                     let gx = (sx as f32 + (ex - sx) as f32 * p).round() as i32;
                     let gy = (sy as f32 + (ey - sy) as f32 * p).round() as i32;
-                    let _ = move_own_window_visual_to(gx, gy);
+                    let geom_token = self.geom_gen;
+                    cx.spawn(async move |this, cx| {
+                        let still_valid = this
+                            .read_with(cx, |ws, _| ws.geom_gen == geom_token)
+                            .unwrap_or(false);
+                        if still_valid {
+                            let _ = move_own_window_visual_to(gx, gy);
+                        }
+                    })
+                    .detach();
                 }
                 self.shell_morph = Some(morph);
             } else {

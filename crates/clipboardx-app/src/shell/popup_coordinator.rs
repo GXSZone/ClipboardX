@@ -169,6 +169,26 @@ pub(super) fn next_hover_bridge_action(
     }
 }
 
+/// Predicts whether the hover preview card opens on the left side of the main panel using the
+/// exact work-area fit rule implemented by `position_hover_preview_popup`.
+fn estimate_hover_popup_on_left(
+    main_rect: (i32, i32, i32, i32),
+    work_area: Option<(i32, i32, i32, i32)>,
+    placement: HoverPopupPlacement,
+) -> bool {
+    let (main_l, _, main_r, _) = main_rect;
+    let gap = placement.gap_phys.max(0);
+    let canvas_w = placement.phys_canvas_w.max(24);
+    let card_w = placement.phys_card_w.clamp(24, canvas_w);
+    if let Some((wl, _, wr, _)) = work_area {
+        let fits_left = main_l - gap - card_w >= wl + 4;
+        let fits_right = main_r + gap + card_w <= wr - 4;
+        fits_left || !fits_right
+    } else {
+        true
+    }
+}
+
 /// Computes the physical screen rectangle of the hover preview card using the exact same layout
 /// rules as `position_hover_preview_popup` so the Safe Hover Triangle matches the on-screen card.
 pub(super) fn compute_hover_card_screen_rect(
@@ -455,8 +475,14 @@ impl ShellController {
             return;
         }
         self.hover_preview_visible = false;
+        let (gen_cell, token) = self.bump_hover_op_gen();
         if own_window_visual_rect().is_some() {
-            hide_hover_preview_popup();
+            cx.spawn(async move |_| {
+                if gen_cell.get() == token {
+                    hide_hover_preview_popup();
+                }
+            })
+            .detach();
         } else {
             if let Some((handle, _)) = self.hover_preview_window.take() {
                 let _ = handle.update(cx, |_, window, _| {
@@ -469,6 +495,7 @@ impl ShellController {
 
     /// Permanently tears down the cached hover preview popup window on application quit or deep standby.
     pub(super) fn destroy_hover_preview(&mut self, cx: &mut App) {
+        let _ = self.bump_hover_op_gen();
         self.hover_preview_active_target = None;
         self.hover_preview_last_req = None;
         self.hover_preview_pending = None;
@@ -698,12 +725,11 @@ impl ShellController {
         let total_w = canvas_w + pad;
         let total_h = canvas_h + pad;
 
-        if let Some((handle, view)) = &self.hover_preview_window {
-            let view = view.clone();
+        if let Some((handle, view)) = self.hover_preview_window.as_ref().cloned() {
             let animate_entrance = !self.hover_preview_visible;
-            let has_native_positioning = own_window_visual_rect().is_some();
-            let on_left = if has_native_positioning {
-                position_hover_preview_popup(placement)
+            let main_rect_opt = own_window_visual_rect();
+            let on_left = if let Some(main_rect) = main_rect_opt {
+                estimate_hover_popup_on_left(main_rect, own_window_monitor_work_area(), placement)
             } else {
                 main_bounds_opt
                     .map(|mb| {
@@ -736,7 +762,23 @@ impl ShellController {
                 self.hover_preview_last_req = Some(req);
                 self.hover_preview_last_shown_at = Some(now);
                 self.hover_preview_aim_deferred = false;
-                if let Some(main_rect) = own_window_visual_rect() {
+                if let Some(main_rect) = main_rect_opt {
+                    let (gen_cell, token) = self.bump_hover_op_gen();
+                    let handle_async = handle;
+                    let view_async = view;
+                    cx.spawn(async move |cx| {
+                        if gen_cell.get() != token {
+                            return;
+                        }
+                        let actual_on_left = position_hover_preview_popup(placement);
+                        if actual_on_left != on_left {
+                            let _ = handle_async.update(cx, |_, _, cx| {
+                                view_async
+                                    .update(cx, |v, cx| v.set_opened_on_left(actual_on_left, cx));
+                            });
+                        }
+                    })
+                    .detach();
                     let card_rect = compute_hover_card_screen_rect(
                         main_rect,
                         own_window_monitor_work_area(),
@@ -822,25 +864,46 @@ impl ShellController {
         });
 
         if let (Ok(handle), Some(view)) = (opened, built_view) {
-            let effective_on_left = if own_window_visual_rect().is_some() {
-                let on_left = position_hover_preview_popup(placement);
-                if on_left != initial_on_left {
-                    let _ = handle.update(cx, |_, _, cx| {
-                        view.update(cx, |v, cx| v.set_opened_on_left(on_left, cx));
+            let any_handle: gpui_kit::AnyWindowHandle = handle.into();
+            let main_rect_opt = own_window_visual_rect();
+            let effective_on_left = if let Some(main_rect) = main_rect_opt {
+                let predicted_on_left = estimate_hover_popup_on_left(
+                    main_rect,
+                    own_window_monitor_work_area(),
+                    placement,
+                );
+                if predicted_on_left != initial_on_left {
+                    let _ = any_handle.update(cx, |_, _, cx| {
+                        view.update(cx, |v, cx| v.set_opened_on_left(predicted_on_left, cx));
                     });
                 }
-                on_left
+                let (gen_cell, token) = self.bump_hover_op_gen();
+                let handle_async = any_handle;
+                let view_async = view.clone();
+                cx.spawn(async move |cx| {
+                    if gen_cell.get() != token {
+                        return;
+                    }
+                    let actual_on_left = position_hover_preview_popup(placement);
+                    if actual_on_left != predicted_on_left {
+                        let _ = handle_async.update(cx, |_, _, cx| {
+                            view_async.update(cx, |v, cx| v.set_opened_on_left(actual_on_left, cx));
+                        });
+                    }
+                })
+                .detach();
+                predicted_on_left
             } else {
                 initial_on_left
             };
             let now = Instant::now();
-            self.hover_preview_window = Some((handle.into(), view));
+            self.hover_preview_window = Some((any_handle, view));
             self.hover_preview_visible = true;
             self.hover_preview_active_target = Some(req.target);
             self.hover_preview_last_req = Some(req);
             self.hover_preview_last_shown_at = Some(now);
             self.hover_preview_aim_deferred = false;
-            if let Some(main_rect) = own_window_visual_rect() {
+            if let Some(main_rect) = main_rect_opt {
                 let card_rect = compute_hover_card_screen_rect(
                     main_rect,
                     own_window_monitor_work_area(),

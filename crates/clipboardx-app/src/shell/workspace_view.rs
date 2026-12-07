@@ -1030,7 +1030,7 @@ impl Render for AppWorkspaceView {
                 }),
             )
             .on_mouse_move(cx.listener(|this, ev, window, cx| {
-                if this.drag.on_mouse_move(ev, window) {
+                if this.drag.on_mouse_move(ev, window, cx) {
                     if let Some(pos) = cursor_screen_pos() {
                         this.drag_velocity.record(pos, Instant::now());
                     }
@@ -1153,7 +1153,7 @@ impl Render for AppWorkspaceView {
             .p(px(window_shadow_margin()))
             .bg(gpui_kit::transparent_black())
             .on_mouse_move(cx.listener(|this, ev, window, cx| {
-                if this.drag.on_mouse_move(ev, window) {
+                if this.drag.on_mouse_move(ev, window, cx) {
                     if let Some(pos) = cursor_screen_pos() {
                         this.drag_velocity.record(pos, Instant::now());
                     }
@@ -1372,18 +1372,28 @@ impl AppWorkspaceView {
                     let moved_to_snap = cur_rect.0 != outcome.vis_x || cur_rect.1 != outcome.vis_y;
                     let size_changed = (cur_rect.2 - cur_rect.0) != outcome.phys_w
                         || (cur_rect.3 - cur_rect.1) != outcome.phys_h;
-                    if size_changed {
-                        sync_native_shadow_region_scaled(scale, CAPSULE_IDLE_RADIUS);
-                        let _ = apply_own_window_visual_bounds(
-                            outcome.vis_x,
-                            outcome.vis_y,
-                            outcome.phys_w,
-                            outcome.phys_h,
-                            None,
-                        );
-                    } else {
-                        let _ = move_own_window_visual_to(outcome.vis_x, outcome.vis_y);
-                    }
+                    let geom_token = self.geom_gen;
+                    let target_x = outcome.vis_x;
+                    let target_y = outcome.vis_y;
+                    let target_w = outcome.phys_w;
+                    let target_h = outcome.phys_h;
+                    cx.spawn(async move |this, cx| {
+                        let still_valid = this
+                            .read_with(cx, |ws, _| ws.geom_gen == geom_token)
+                            .unwrap_or(false);
+                        if !still_valid {
+                            return;
+                        }
+                        if size_changed {
+                            sync_native_shadow_region_scaled(scale, CAPSULE_IDLE_RADIUS);
+                            let _ = apply_own_window_visual_bounds(
+                                target_x, target_y, target_w, target_h, None,
+                            );
+                        } else {
+                            let _ = move_own_window_visual_to(target_x, target_y);
+                        }
+                    })
+                    .detach();
                     self.free_capsule_panel_offset = None;
                     self.capsule_placement = outcome.placement;
                     if moved_to_snap || size_changed {

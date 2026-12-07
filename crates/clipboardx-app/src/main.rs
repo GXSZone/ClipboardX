@@ -38,6 +38,124 @@ use crate::state::AppRuntime;
 
 rust_i18n::i18n!("../../locales", fallback = "zh-CN");
 
+const MAX_LOG_BYTES_PER_SESSION: usize = 16 * 1024 * 1024;
+const MAX_CRASH_LOG_BYTES: u64 = 1024 * 1024;
+const LOG_TRUNCATED_NOTICE: &[u8] =
+    b"\n[ClipboardX] log size limit reached for this session; further log entries suppressed\n";
+
+struct BoundedLogWriter<W: Write> {
+    inner: W,
+    written_bytes: usize,
+    max_bytes: usize,
+    truncated: bool,
+}
+
+impl<W: Write> BoundedLogWriter<W> {
+    fn new(inner: W, max_bytes: usize) -> Self {
+        Self {
+            inner,
+            written_bytes: 0,
+            max_bytes,
+            truncated: false,
+        }
+    }
+}
+
+impl<W: Write> Write for BoundedLogWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        if self.truncated {
+            return Ok(buf.len());
+        }
+        if self.written_bytes.saturating_add(buf.len()) > self.max_bytes {
+            self.truncated = true;
+            let _ = self.inner.write_all(LOG_TRUNCATED_NOTICE);
+            let _ = self.inner.flush();
+            return Ok(buf.len());
+        }
+        let n = self.inner.write(buf)?;
+        self.written_bytes = self.written_bytes.saturating_add(n);
+        Ok(n)
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        self.inner.flush()
+    }
+}
+
+fn format_sanitized_panic_record(
+    epoch_secs: u64,
+    thread_name: &str,
+    location: Option<(&str, u32, u32)>,
+    static_payload: Option<&'static str>,
+    is_dynamic_string: bool,
+) -> String {
+    let loc = match location {
+        Some((file, line, col)) => format!("{file}:{line}:{col}"),
+        None => "unknown:0:0".to_owned(),
+    };
+    let summary = if let Some(msg) = static_payload {
+        let single_line: String = msg
+            .chars()
+            .take(160)
+            .map(|c| if c == '\r' || c == '\n' { ' ' } else { c })
+            .collect();
+        single_line
+    } else if is_dynamic_string {
+        "<redacted dynamic panic payload>".to_owned()
+    } else {
+        "<non-string panic payload>".to_owned()
+    };
+    format!("ts={epoch_secs} thread={thread_name} location={loc} reason={summary}\n")
+}
+
+fn install_sanitized_panic_hook(logs_dir: PathBuf) {
+    let prev_hook = std::panic::take_hook();
+    std::panic::set_hook(Box::new(move |info| {
+        let epoch_secs = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_secs())
+            .unwrap_or(0);
+        let thread = std::thread::current();
+        let thread_name = thread.name().unwrap_or("unnamed");
+        let location = info.location().map(|l| (l.file(), l.line(), l.column()));
+        let static_payload = info.payload().downcast_ref::<&'static str>().copied();
+        let is_dynamic_string = info.payload().downcast_ref::<String>().is_some();
+        let record = format_sanitized_panic_record(
+            epoch_secs,
+            thread_name,
+            location,
+            static_payload,
+            is_dynamic_string,
+        );
+
+        tracing::error!(
+            thread = thread_name,
+            location = location
+                .map(|(f, l, c)| format!("{f}:{l}:{c}"))
+                .as_deref()
+                .unwrap_or("unknown:0:0"),
+            "ClipboardX encountered an unrecoverable panic"
+        );
+
+        let crash_path = logs_dir.join("clipboardx-crash.log");
+        let _ = std::fs::create_dir_all(&logs_dir);
+        let reset_file = std::fs::metadata(&crash_path)
+            .map(|m| m.len() >= MAX_CRASH_LOG_BYTES)
+            .unwrap_or(false);
+        let open_res = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .append(!reset_file)
+            .truncate(reset_file)
+            .open(&crash_path);
+        if let Ok(mut file) = open_res {
+            let _ = file.write_all(record.as_bytes());
+            let _ = file.flush();
+        }
+        prev_hook(info);
+    }));
+}
+
 fn build_rolling_log_appender(
     logs_dir: &Path,
 ) -> Option<tracing_appender::rolling::RollingFileAppender> {
@@ -53,7 +171,8 @@ fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
     let paths = AppPaths::resolve_default().ok()?;
     let _ = std::fs::create_dir_all(&paths.logs_dir);
     let appender = build_rolling_log_appender(&paths.logs_dir)?;
-    let (non_blocking, guard) = tracing_appender::non_blocking(appender);
+    let bounded = BoundedLogWriter::new(appender, MAX_LOG_BYTES_PER_SESSION);
+    let (non_blocking, guard) = tracing_appender::non_blocking(bounded);
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
     let _ = tracing_subscriber::registry()
@@ -61,6 +180,7 @@ fn init_logging() -> Option<tracing_appender::non_blocking::WorkerGuard> {
         .with(tracing_subscriber::fmt::layer().with_writer(non_blocking))
         .try_init();
 
+    install_sanitized_panic_hook(paths.logs_dir);
     Some(guard)
 }
 
@@ -320,7 +440,7 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
                 runtime.ignore_next_copy();
             }
 
-            let options = WindowOptions {
+            let make_smoke_options = || WindowOptions {
                 window_bounds: Some(WindowBounds::Windowed(Bounds::new(
                     point(px(32.0), px(32.0)),
                     size(px(680.0), px(420.0)),
@@ -337,33 +457,48 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
             };
 
             let rt_for_win = Rc::clone(&runtime);
-            let opened = cx.open_window(options, |window, cx| {
+            let opened = cx.open_window(make_smoke_options(), |window, cx| {
+                clipboardx_platform::remember_own_window_hwnd();
+                let scale = window.scale_factor().max(0.5);
+                clipboardx_platform::configure_custom_shadow_window(
+                    (crate::shell::window_shadow_margin() * scale).round() as i32,
+                    (clipboardx_model::LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
+                );
                 let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt_for_win, window, cx));
                 cx.new(|cx| {
                     gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
                 })
             });
 
-            let Ok(handle) = opened else {
+            let Ok(first_handle) = opened else {
                 completed_in_app.store(true, Ordering::Release);
                 runtime.shutdown_gracefully();
                 cx.quit();
                 return;
             };
+            cx.spawn(async move |_| {
+                let _ = clipboardx_platform::apply_own_window_visual_bounds(48, 48, 680, 420, None);
+            })
+            .detach();
 
+            let active_handle = Rc::new(std::cell::RefCell::new(Some(first_handle)));
             let finish_once = Arc::new(AtomicBool::new(false));
             let finish = {
                 let finish_once = Arc::clone(&finish_once);
                 let ok_flag = Arc::clone(&ok_in_app);
                 let completed = Arc::clone(&completed_in_app);
                 let rt = Rc::clone(&runtime);
+                let active_handle = Rc::clone(&active_handle);
                 Rc::new(move |cx: &mut gpui_kit::App| {
                     if finish_once.swap(true, Ordering::AcqRel) {
                         return;
                     }
-                    let _ = handle.update(cx, |_, window, _| {
-                        window.remove_window();
-                    });
+                    if let Some(handle) = active_handle.borrow_mut().take() {
+                        let _ = handle.update(cx, |_, window, _| {
+                            window.remove_window();
+                        });
+                    }
+                    clipboardx_platform::reset_own_window_hwnd();
                     rt.shutdown_gracefully();
                     ok_flag.store(true, Ordering::Release);
                     completed.store(true, Ordering::Release);
@@ -371,26 +506,65 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
                 })
             };
 
-            let finish_on_frame = Rc::clone(&finish);
-            let _ = handle.update(cx, |_, window, _| {
-                window.refresh();
-                window.on_next_frame(move |window, _| {
-                    let finish_second = Rc::clone(&finish_on_frame);
-                    window.on_next_frame(move |_, cx| {
-                        finish_second(cx);
-                    });
-                });
-            });
-
-            // Fallback timer for headless runners without a hardware VSync signal: once the native
-            // window stays alive past startup settlement, complete cleanly.
-            let finish_fallback = Rc::clone(&finish);
+            // Exercise the full window close -> async DestroyWindow -> reopen lifecycle so
+            // subclass forwarding (`WM_DESTROY`/`WM_NCDESTROY`) and non-reentrant positioning
+            // are verified on live native windows.
+            let finish_cycle = Rc::clone(&finish);
+            let active_for_cycle = Rc::clone(&active_handle);
+            let rt_for_reopen = Rc::clone(&runtime);
             cx.spawn(async move |cx| {
                 cx.background_executor()
-                    .timer(Duration::from_millis(800))
+                    .timer(Duration::from_millis(120))
                     .await;
                 cx.update(|cx| {
-                    finish_fallback(cx);
+                    if let Some(handle) = active_for_cycle.borrow_mut().take() {
+                        let _ = handle.update(cx, |_, window, _| {
+                            window.remove_window();
+                        });
+                    }
+                    clipboardx_platform::reset_own_window_hwnd();
+                });
+
+                // Give GPUI's asynchronous native window teardown time to deliver WM_NCDESTROY.
+                cx.background_executor()
+                    .timer(Duration::from_millis(180))
+                    .await;
+
+                cx.update(|cx| {
+                    let rt_second = Rc::clone(&rt_for_reopen);
+                    if let Ok(second_handle) = cx.open_window(make_smoke_options(), |window, cx| {
+                        clipboardx_platform::remember_own_window_hwnd();
+                        let scale = window.scale_factor().max(0.5);
+                        clipboardx_platform::configure_custom_shadow_window(
+                            (crate::shell::window_shadow_margin() * scale).round() as i32,
+                            (clipboardx_model::LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
+                        );
+                        let view =
+                            cx.new(|cx| AppWorkspaceView::new_standalone(rt_second, window, cx));
+                        cx.new(|cx| {
+                            gpui_kit::base::Root::new(view, window, cx)
+                                .bg(gpui_kit::transparent_black())
+                        })
+                    }) {
+                        *active_for_cycle.borrow_mut() = Some(second_handle);
+                        let finish_on_second = Rc::clone(&finish_cycle);
+                        let _ = second_handle.update(cx, |_, window, _| {
+                            window.refresh();
+                            window.on_next_frame(move |_, cx| {
+                                finish_on_second(cx);
+                            });
+                        });
+                    } else {
+                        finish_cycle(cx);
+                    }
+                });
+
+                // Fallback timer for headless runners without a hardware VSync signal.
+                cx.background_executor()
+                    .timer(Duration::from_millis(700))
+                    .await;
+                cx.update(|cx| {
+                    finish_cycle(cx);
                 });
             })
             .detach();
@@ -695,6 +869,48 @@ mod tests {
         assert!(appender.is_some());
         drop(appender);
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn bounded_log_writer_caps_session_output_and_emits_notice_once() {
+        use std::io::Write;
+
+        let mut writer = super::BoundedLogWriter::new(Vec::<u8>::new(), 16);
+        assert_eq!(writer.write(b"12345678").ok(), Some(8));
+        assert_eq!(writer.write(b"abcdefgh").ok(), Some(8));
+        // Exceeding the 16-byte budget triggers the single truncation notice and drops floods.
+        assert_eq!(writer.write(b"overflow").ok(), Some(8));
+        assert_eq!(writer.write(b"more-flood").ok(), Some(10));
+        assert!(writer.flush().is_ok());
+
+        let out = String::from_utf8_lossy(&writer.inner);
+        assert!(out.starts_with("12345678abcdefgh"));
+        assert!(!out.contains("overflow"));
+        assert!(!out.contains("more-flood"));
+        assert_eq!(
+            out.matches("log size limit reached for this session")
+                .count(),
+            1
+        );
+    }
+
+    #[test]
+    fn sanitized_panic_record_preserves_static_literals_and_redacts_dynamic_strings() {
+        let static_rec = super::format_sanitized_panic_record(
+            1_700_000_000,
+            "main",
+            Some(("crates/clipboardx-app/src/main.rs", 42, 9)),
+            Some("already borrowed: BorrowMutError"),
+            false,
+        );
+        assert!(static_rec.contains("thread=main"));
+        assert!(static_rec.contains("location=crates/clipboardx-app/src/main.rs:42:9"));
+        assert!(static_rec.contains("already borrowed: BorrowMutError"));
+
+        let dynamic_rec =
+            super::format_sanitized_panic_record(1_700_000_001, "worker", None, None, true);
+        assert!(dynamic_rec.contains("location=unknown:0:0"));
+        assert!(dynamic_rec.contains("<redacted dynamic panic payload>"));
     }
 
     #[test]
