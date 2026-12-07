@@ -22,17 +22,17 @@ jobs:
         include:
           - os: windows-latest
             target: windows-x86_64
-            bin: clipboardx-app.exe
+            bin: clipboardx.exe
           - os: macos-15
             target: macos-aarch64
-            bin: clipboardx-app
+            bin: clipboardx
           - os: macos-15
             target: macos-x86_64
             rust_target: x86_64-apple-darwin
-            bin: clipboardx-app
+            bin: clipboardx
           - os: ubuntu-latest
             target: linux-x86_64
-            bin: clipboardx-app
+            bin: clipboardx
     runs-on: ${{ matrix.os }}
     steps:
       - uses: actions/checkout@v4
@@ -56,9 +56,9 @@ jobs:
       - name: Build release binary
         run: |
           if [ -n "${{ matrix.rust_target }}" ]; then
-            cargo build --release --target ${{ matrix.rust_target }} -p clipboardx-app
+            cargo build --release --target ${{ matrix.rust_target }} -p cbx-app --bin clipboardx
           else
-            cargo build --release -p clipboardx-app
+            cargo build --release -p cbx-app --bin clipboardx
           fi
         shell: bash
 
@@ -226,14 +226,15 @@ jobs:
         run: |
           mkdir -p dist AppDir/usr/bin AppDir/usr/share/icons/hicolor/scalable/apps
           tar -C target/release -czf dist/clipboardx-linux-x86_64.tar.gz ${{ matrix.bin }}
-          cp target/release/${{ matrix.bin }} AppDir/usr/bin/clipboardx-app
-          chmod +x AppDir/usr/bin/clipboardx-app
+          cp target/release/${{ matrix.bin }} AppDir/usr/bin/clipboardx
+          chmod +x AppDir/usr/bin/clipboardx
           cp assets/brand/app_icon.svg AppDir/clipboardx.svg
           cp assets/brand/app_icon.svg AppDir/usr/share/icons/hicolor/scalable/apps/clipboardx.svg
           cat <<'EOF' > AppDir/clipboardx.desktop
           [Desktop Entry]
           Name=ClipboardX
-          Exec=clipboardx-app
+          Exec=clipboardx
+          StartupWMClass=clipboardx
           Icon=clipboardx
           Type=Application
           Categories=Utility;
@@ -241,7 +242,7 @@ jobs:
           cat <<'EOF' > AppDir/AppRun
           #!/bin/sh
           HERE="$(dirname "$(readlink -f "$0")")"
-          exec "$HERE/usr/bin/clipboardx-app" "$@"
+          exec "$HERE/usr/bin/clipboardx" "$@"
           EOF
           chmod +x AppDir/AppRun
           curl -f -L -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage
@@ -301,7 +302,7 @@ jobs:
           fi
           PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           MANIFEST_NOTES=$(cat manifest_notes.txt)
-          cargo run --release -p clipboardx-updater --example sign_manifest -- \
+          cargo run --release -p cbx-updater --example sign_manifest -- \
             "${{ github.ref_name }}" \
             "${{ github.repository }}" \
             "artifacts" \

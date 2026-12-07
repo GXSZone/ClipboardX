@@ -55,14 +55,14 @@ jobs:
       - name: Clippy zero-warning gate
         run: cargo clippy --workspace --all-targets -- -D warnings
 
-      - name: Architecture and i18n axiom gates
-        run: cargo test -p clipboardx-model --test architecture_axioms --test i18n_symmetry
+      - name: Architecture, property, and i18n axiom gates
+        run: cargo test -p cbx-model --test architecture_axioms --test property_invariants
 
       - name: Full workspace test suite (including headless GPUI UI tests)
         run: cargo test --workspace
 
       - name: Build binary for native startup smoke test
-        run: cargo build -p clipboardx-app
+        run: cargo build -p cbx-app --bin clipboardx
 
       - name: Native startup smoke test (Windows)
         if: runner.os == 'Windows'
@@ -71,7 +71,7 @@ jobs:
         run: |
           $smokeDir = Join-Path $env:RUNNER_TEMP "clipboardx-smoke"
           if (Test-Path $smokeDir) { Remove-Item -Recurse -Force $smokeDir }
-          $proc = Start-Process -FilePath ".\target\debug\clipboardx-app.exe" -ArgumentList @("--smoke-test", "--data-dir", $smokeDir) -Wait -PassThru
+          $proc = Start-Process -FilePath ".\target\debug\clipboardx.exe" -ArgumentList @("--smoke-test", "--data-dir", $smokeDir) -Wait -PassThru
           if ($proc.ExitCode -ne 0) {
             throw "Windows native startup smoke test failed with exit code $($proc.ExitCode)"
           }
@@ -85,7 +85,7 @@ jobs:
         run: |
           SMOKE_DIR="${RUNNER_TEMP}/clipboardx-smoke"
           rm -rf "$SMOKE_DIR"
-          ./target/debug/clipboardx-app --smoke-test --data-dir "$SMOKE_DIR"
+          ./target/debug/clipboardx --smoke-test --data-dir "$SMOKE_DIR"
           test -f "$SMOKE_DIR/history.db"
 
       - name: Native startup smoke test (Linux Xvfb + Lavapipe)
@@ -94,5 +94,5 @@ jobs:
         run: |
           SMOKE_DIR="${RUNNER_TEMP}/clipboardx-smoke"
           rm -rf "$SMOKE_DIR"
-          dbus-run-session -- xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 ./target/debug/clipboardx-app --smoke-test --data-dir "$SMOKE_DIR"
+          dbus-run-session -- xvfb-run -a env LIBGL_ALWAYS_SOFTWARE=1 ./target/debug/clipboardx --smoke-test --data-dir "$SMOKE_DIR"
           test -f "$SMOKE_DIR/history.db"

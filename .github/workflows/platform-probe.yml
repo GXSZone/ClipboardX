@@ -1,0 +1,48 @@
+name: Platform Probe
+
+on:
+  workflow_dispatch:
+  pull_request:
+    paths:
+      - "crates/platform/**"
+      - "crates/cbx-shell-fsm/**"
+      - "crates/cbx-app/**"
+      - "tools/linux-sandbox/**"
+      - ".github/workflows/platform-probe.yml"
+
+permissions:
+  contents: read
+
+concurrency:
+  group: platform-probe-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  CARGO_TERM_COLOR: always
+  CARGO_INCREMENTAL: 0
+
+jobs:
+  linux-sessions:
+    name: Linux X11 + Headless Wayland Smoke
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install Linux X11 & Wayland sandbox packages
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y \
+            pkg-config libfontconfig1-dev libfreetype-dev \
+            libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
+            libwayland-dev libxtst-dev \
+            xvfb weston mesa-vulkan-drivers dbus-x11
+
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+
+      - name: Build clipboardx binary
+        run: cargo build -p cbx-app --bin clipboardx
+
+      - name: Verify X11 and Wayland startup smoke sessions
+        timeout-minutes: 5
+        run: bash tools/linux-sandbox/verify-linux-sessions.sh ./target/debug/clipboardx
