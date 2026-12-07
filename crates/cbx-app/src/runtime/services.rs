@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use cbx_engine::{CbxExportStats, CbxImportStats, DittoImportStats};
+use cbx_engine::{CbxExportStats, CbxImportStats, DittoImportStats, merge_imported_config_for_os};
 use cbx_model::{
     ClipItemId, ClipboardXError, PlatformCapabilities, SelfUpdateStrategy, UpdateReleaseInfo,
 };
@@ -65,20 +65,11 @@ impl AppRuntime {
     ) -> Result<CbxImportStats, ClipboardXError> {
         let (stats, restored_cfg_opt) = self.engine.import_cbx(path, passphrase)?;
         if let Some(restored) = restored_cfg_opt {
+            let local_os = self.platform.capabilities().os_kind();
+            let archive_source_os = stats.source_os;
             self.update_config(|current| {
-                let local_origin = current.remembered_window_origin;
-                let local_height = current.remembered_window_height;
-                let local_slim_w = current.remembered_slim_width;
-                let local_dual_w = current.remembered_dual_width;
-                let local_hover_h = current.hover_preview_height;
-                let local_ignored_ver = current.ignored_update_version.clone();
-                *current = restored;
-                current.remembered_window_origin = local_origin;
-                current.remembered_window_height = local_height;
-                current.remembered_slim_width = local_slim_w;
-                current.remembered_dual_width = local_dual_w;
-                current.hover_preview_height = local_hover_h;
-                current.ignored_update_version = local_ignored_ver;
+                *current =
+                    merge_imported_config_for_os(current, restored, archive_source_os, local_os);
             });
         }
         self.notify_ui(UiEvent::HistoryUpdated);

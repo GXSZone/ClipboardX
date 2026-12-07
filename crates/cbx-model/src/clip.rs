@@ -449,6 +449,67 @@ pub struct VaultEntryDraft {
     pub auto_submit: bool,
 }
 
+/// Returns `true` when `raw` points to a Windows/SMB UNC network share (`\\server\share...`,
+/// `//server/share...`, `\\?\UNC\server\share...`, or remote `file://server/share...`) whose
+/// synchronous `metadata()` / `exists()` / `is_file()` probes can stall threads for 20-60 seconds
+/// when the remote host or NAS is unreachable.
+///
+/// Local drive extended paths (`\\?\C:\...`), local device paths (`\\.\...`), and local `file:///`
+/// or `file://localhost/` URIs return `false`.
+pub fn is_network_unc_path(raw: &str) -> bool {
+    let trimmed = raw.trim().trim_matches('"').trim();
+    if trimmed.len() < 3 || trimmed.contains('\n') || trimmed.contains('\r') {
+        return false;
+    }
+
+    if let Some(rest) = strip_ascii_prefix_ci(trimmed, "file://") {
+        if rest.starts_with('/') {
+            return false;
+        }
+        let host = rest.split(['/', '\\']).next().unwrap_or("");
+        return !host.is_empty() && !host.eq_ignore_ascii_case("localhost") && !host.contains(':');
+    }
+
+    if let Some(rest) = trimmed
+        .strip_prefix(r"\\?\")
+        .or_else(|| trimmed.strip_prefix("//?/"))
+    {
+        if let Some(unc_tail) =
+            strip_ascii_prefix_ci(rest, r"UNC\").or_else(|| strip_ascii_prefix_ci(rest, "UNC/"))
+        {
+            return !unc_tail.trim_matches(['\\', '/']).is_empty();
+        }
+        return false;
+    }
+
+    if trimmed.starts_with(r"\\.\") || trimmed.starts_with("//./") {
+        return false;
+    }
+
+    if let Some(rest) = trimmed.strip_prefix(r"\\") {
+        return !rest.is_empty() && !rest.starts_with('\\');
+    }
+
+    if let Some(rest) = trimmed.strip_prefix("//") {
+        if rest.starts_with('/') {
+            return false;
+        }
+        if let Some((host, share_rest)) = rest.split_once('/') {
+            return !host.is_empty()
+                && !host.contains(':')
+                && !share_rest.trim_matches('/').is_empty();
+        }
+    }
+
+    false
+}
+
+fn strip_ascii_prefix_ci<'a>(input: &'a str, prefix: &str) -> Option<&'a str> {
+    let head = input.get(..prefix.len())?;
+    head.eq_ignore_ascii_case(prefix)
+        .then_some(&input[prefix.len()..])
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -492,5 +553,34 @@ mod tests {
         assert_eq!(meta.username, "dev@example.com");
         let secret = entry.to_secret_detail();
         assert_eq!(secret.password, "super-secret-password");
+    }
+
+    #[test]
+    fn unc_network_path_detector_distinguishes_remote_shares_from_local_paths() {
+        assert!(is_network_unc_path(r"\\nas-offline\design\hero.png"));
+        assert!(is_network_unc_path(
+            r#"  "\\192.168.10.5\share\archive.zip"  "#
+        ));
+        assert!(is_network_unc_path(r"\\?\UNC\nas-offline\share\photo.webp"));
+        assert!(is_network_unc_path(r"\\?\unc\corp-files\team\spec.pdf"));
+        assert!(is_network_unc_path("//nas-offline/design/hero.png"));
+        assert!(is_network_unc_path("file://nas-offline/design/hero.png"));
+
+        assert!(!is_network_unc_path(r"C:\Users\Demo\Pictures\hero.png"));
+        assert!(!is_network_unc_path(r"\\?\C:\Users\Demo\Pictures\hero.png"));
+        assert!(!is_network_unc_path(r"\\.\PhysicalDrive0"));
+        assert!(!is_network_unc_path("/Users/demo/Pictures/hero.png"));
+        assert!(!is_network_unc_path("///Users/demo/Pictures/hero.png"));
+        assert!(!is_network_unc_path(
+            "file:///C:/Users/Demo/Pictures/hero.png"
+        ));
+        assert!(!is_network_unc_path("file:///Users/demo/Pictures/hero.png"));
+        assert!(!is_network_unc_path(
+            "file://localhost/Users/demo/Pictures/hero.png"
+        ));
+        assert!(!is_network_unc_path(
+            "file://C:/Users/Demo/Pictures/hero.png"
+        ));
+        assert!(!is_network_unc_path("https://cdn.example.com/hero.png"));
     }
 }

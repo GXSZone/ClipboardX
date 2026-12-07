@@ -135,7 +135,6 @@ crossbeam-channel = "0.5"
 
 # Lean UI & Rendering (zero syntect, zero gpui-kit-assets)
 gpui-kit = { version = "0.10.0", default-features = false, features = ["component"] }
-raw-window-handle = "0.6"
 
 # Storage, Allocator & Crypto
 mimalloc = { version = "0.1", default-features = false }
@@ -257,4 +256,19 @@ opt-level = 3
 opt-level = 3
 
 [profile.release.package.nucleo-matcher]
+opt-level = 3
+
+[profile.release.package.png]
+opt-level = 3
+
+[profile.release.package.fdeflate]
+opt-level = 3
+
+[profile.release.package.miniz_oxide]
+opt-level = 3
+
+[profile.release.package.crc32fast]
+opt-level = 3
+
+[profile.release.package.simd-adler32]
 opt-level = 3

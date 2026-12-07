@@ -11,7 +11,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use cbx_model::{
-    AppConfig, ArchiveError, ClipItem, ClipboardXError, Group, GroupId, VaultEntry, VaultEntryDraft,
+    AppConfig, ArchiveError, ClipItem, ClipboardXError, Group, GroupId, OsKind, VaultEntry,
+    VaultEntryDraft,
 };
 use cbx_storage_sqlite::{HistoryStore, ImportClipOptions, NewClipRecord};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -57,6 +58,7 @@ pub struct CbxImportStats {
     pub vault_imported: usize,
     pub encrypted: bool,
     pub config_imported: bool,
+    pub source_os: Option<OsKind>,
 }
 
 /// Strips machine-specific transient window geometry, coordinates, and ignored update version
@@ -73,6 +75,80 @@ pub fn sanitize_config_for_archive(config: &AppConfig) -> AppConfig {
     portable
 }
 
+/// Merges portable [`AppConfig`] preferences restored from a `.cbx` archive into `local`
+/// while preserving machine-specific window geometry, `ignored_update_version`, and
+/// incompatible cross-OS global hotkeys (`toggle_hotkey`, `compact_hotkey`, `pause_hotkey`).
+pub fn merge_imported_config_for_os(
+    local: &AppConfig,
+    imported: AppConfig,
+    archive_source_os: Option<OsKind>,
+    local_os: OsKind,
+) -> AppConfig {
+    let mut merged = sanitize_config_for_archive(&imported);
+    merged.remembered_window_origin = local.remembered_window_origin;
+    merged.remembered_window_height = local.remembered_window_height;
+    merged.remembered_slim_width = local.remembered_slim_width;
+    merged.remembered_dual_width = local.remembered_dual_width;
+    merged.hover_preview_height = local.hover_preview_height;
+    merged.ignored_update_version = local.ignored_update_version.clone();
+
+    let is_cross_os = matches!(archive_source_os, Some(src) if src != local_os);
+    if is_cross_os {
+        merged.toggle_hotkey = local.toggle_hotkey.clone();
+        merged.compact_hotkey = local.compact_hotkey.clone();
+        merged.pause_hotkey = local.pause_hotkey.clone();
+        return merged;
+    }
+
+    if !is_hotkey_compatible_with_os(&merged.toggle_hotkey, local_os, true) {
+        merged.toggle_hotkey = local.toggle_hotkey.clone();
+    }
+    if !is_hotkey_compatible_with_os(&merged.compact_hotkey, local_os, false) {
+        merged.compact_hotkey = local.compact_hotkey.clone();
+    }
+    if !is_hotkey_compatible_with_os(&merged.pause_hotkey, local_os, false) {
+        merged.pause_hotkey = local.pause_hotkey.clone();
+    }
+
+    merged
+}
+
+fn is_hotkey_compatible_with_os(hotkey: &str, local_os: OsKind, is_toggle_slot: bool) -> bool {
+    let trimmed = hotkey.trim();
+    if trimmed.is_empty() {
+        return false;
+    }
+
+    let tokens: Vec<String> = trimmed
+        .split('+')
+        .map(|part| part.trim().to_ascii_lowercase())
+        .filter(|part| !part.is_empty())
+        .collect();
+    if tokens.is_empty() {
+        return false;
+    }
+
+    match local_os {
+        OsKind::MacOs => {
+            if tokens
+                .iter()
+                .any(|t| matches!(t.as_str(), "win" | "windows" | "super" | "meta"))
+            {
+                return false;
+            }
+            // Legacy archives without `source_os` exported from Windows/Linux carry default `Alt+V`,
+            // which produces a dead/special character (`√`) on macOS instead of invoking the panel.
+            if is_toggle_slot && tokens.as_slice() == ["alt", "v"] {
+                return false;
+            }
+            true
+        }
+        OsKind::Windows | OsKind::Linux => !tokens
+            .iter()
+            .any(|t| matches!(t.as_str(), "cmd" | "command" | "opt" | "option")),
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct CbxManifest {
     format_version: u8,
@@ -83,6 +159,8 @@ struct CbxManifest {
     vault_count: usize,
     #[serde(default)]
     includes_config: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    source_os: Option<String>,
     salt_hex: Option<String>,
     nonce_hex: Option<String>,
 }
@@ -121,6 +199,25 @@ impl CbxArchive {
         vault: Option<&VaultService>,
         config: Option<&AppConfig>,
         passphrase: Option<&[u8]>,
+    ) -> Result<CbxExportStats, ClipboardXError> {
+        Self::export_to_path_with_config_for_os(
+            output_path,
+            history,
+            vault,
+            config,
+            passphrase,
+            OsKind::from_std_env(),
+        )
+    }
+
+    /// Exports an archive tagged with an explicit `source_os` identifier in `manifest.json`.
+    pub fn export_to_path_with_config_for_os(
+        output_path: &Path,
+        history: &HistoryStore,
+        vault: Option<&VaultService>,
+        config: Option<&AppConfig>,
+        passphrase: Option<&[u8]>,
+        source_os: OsKind,
     ) -> Result<CbxExportStats, ClipboardXError> {
         if let Some(parent) = output_path.parent() {
             fs::create_dir_all(parent)
@@ -221,6 +318,7 @@ impl CbxArchive {
                 group_count: stats.groups_exported,
                 vault_count: stats.vault_exported,
                 includes_config: config_exported,
+                source_os: Some(source_os.as_code().to_owned()),
                 salt_hex: Some(hex::encode(salt)),
                 nonce_hex: Some(hex::encode(nonce_bytes)),
             };
@@ -234,6 +332,7 @@ impl CbxArchive {
                 group_count: stats.groups_exported,
                 vault_count: stats.vault_exported,
                 includes_config: config_exported,
+                source_os: Some(source_os.as_code().to_owned()),
                 salt_hex: None,
                 nonce_hex: None,
             };
@@ -516,6 +615,7 @@ impl CbxArchive {
         // 5. Fault-tolerantly parse optional bundled `AppConfig` preferences without failing import.
         let restored_config = bundle.app_config.and_then(parse_archived_config_tolerant);
         let config_imported = restored_config.is_some();
+        let source_os = manifest.source_os.as_deref().and_then(OsKind::parse_code);
 
         Ok((
             CbxImportStats {
@@ -525,6 +625,7 @@ impl CbxArchive {
                 vault_imported,
                 encrypted: manifest.encrypted,
                 config_imported,
+                source_os,
             },
             restored_config,
         ))
@@ -725,6 +826,7 @@ mod tests {
             group_count: 0,
             vault_count: 0,
             includes_config: false,
+            source_os: None,
             salt_hex: None,
             nonce_hex: None,
         })?;
@@ -760,6 +862,7 @@ mod tests {
             group_count: 0,
             vault_count: 0,
             includes_config: false,
+            source_os: None,
             salt_hex: Some(hex::encode([0xAAu8; SALT_LEN])),
             nonce_hex: Some(hex::encode([0xBBu8; NONCE_LEN])),
         })?;
@@ -972,6 +1075,87 @@ mod tests {
             CbxArchive::import_from_path_with_config(&non_obj_path, &dst_history, None, None)?;
         assert!(!non_obj_stats.config_imported);
         assert!(non_obj_cfg.is_none());
+
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn cross_os_archive_config_merge_preserves_local_hotkeys_and_allows_same_os_custom_hotkeys()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let dir = temp_archive_dir("cross_os_hotkeys")?;
+        let src_history = open_test_history(&dir.join("src"))?;
+        let dst_history = open_test_history(&dir.join("dst"))?;
+
+        // 1. Archive exported on macOS (`Cmd+Shift+V`) imported onto Windows preserves Windows hotkeys.
+        let mut mac_cfg = AppConfig::default_for_os(OsKind::MacOs);
+        mac_cfg.locale = cbx_model::Locale::EnUs;
+        mac_cfg.ui_scale_percent = 120;
+        mac_cfg.compact_hotkey = "Cmd+\\".to_owned();
+        mac_cfg.pause_hotkey = "Cmd+Opt+P".to_owned();
+
+        let mac_cbx = dir.join("from_macos.cbx");
+        CbxArchive::export_to_path_with_config_for_os(
+            &mac_cbx,
+            &src_history,
+            None,
+            Some(&mac_cfg),
+            None,
+            OsKind::MacOs,
+        )?;
+        let (mac_stats, mac_imported_opt) =
+            CbxArchive::import_from_path_with_config(&mac_cbx, &dst_history, None, None)?;
+        assert_eq!(mac_stats.source_os, Some(OsKind::MacOs));
+        let mac_imported = mac_imported_opt.ok_or("expected imported config")?;
+
+        let mut win_local = AppConfig::default_for_os(OsKind::Windows);
+        win_local.remembered_window_origin = Some((300, 180));
+        win_local.ignored_update_version = Some("0.7.4".to_owned());
+
+        let merged_on_win = merge_imported_config_for_os(
+            &win_local,
+            mac_imported.clone(),
+            mac_stats.source_os,
+            OsKind::Windows,
+        );
+        assert_eq!(merged_on_win.locale, cbx_model::Locale::EnUs);
+        assert_eq!(merged_on_win.ui_scale_percent, 120);
+        assert_eq!(merged_on_win.toggle_hotkey, "Alt+V");
+        assert_eq!(merged_on_win.compact_hotkey, "Ctrl+\\");
+        assert_eq!(merged_on_win.pause_hotkey, "Ctrl+Alt+P");
+        assert_eq!(merged_on_win.remembered_window_origin, Some((300, 180)));
+        assert_eq!(
+            merged_on_win.ignored_update_version.as_deref(),
+            Some("0.7.4")
+        );
+
+        // 2. Same-OS import (macOS -> macOS) applies customized macOS hotkeys cleanly.
+        let mac_local = AppConfig::default_for_os(OsKind::MacOs);
+        let merged_same_mac = merge_imported_config_for_os(
+            &mac_local,
+            mac_imported,
+            mac_stats.source_os,
+            OsKind::MacOs,
+        );
+        assert_eq!(merged_same_mac.toggle_hotkey, "Cmd+Shift+V");
+        assert_eq!(merged_same_mac.compact_hotkey, "Cmd+\\");
+        assert_eq!(merged_same_mac.pause_hotkey, "Cmd+Opt+P");
+
+        // 3. Legacy archive without `source_os` carrying Windows `Alt+V` or `Win+V` imported onto macOS
+        //    preserves local macOS `Cmd+Shift+V`; legacy `Cmd+Shift+V` imported onto Linux preserves `Alt+V`.
+        let mut legacy_win_cfg = AppConfig::default_for_os(OsKind::Windows);
+        legacy_win_cfg.pause_hotkey = "Win+Alt+P".to_owned();
+        let merged_legacy_on_mac =
+            merge_imported_config_for_os(&mac_local, legacy_win_cfg, None, OsKind::MacOs);
+        assert_eq!(merged_legacy_on_mac.toggle_hotkey, "Cmd+Shift+V");
+        assert_eq!(merged_legacy_on_mac.pause_hotkey, "Ctrl+Alt+P");
+
+        let linux_local = AppConfig::default_for_os(OsKind::Linux);
+        let merged_legacy_mac_on_linux =
+            merge_imported_config_for_os(&linux_local, mac_cfg, None, OsKind::Linux);
+        assert_eq!(merged_legacy_mac_on_linux.toggle_hotkey, "Alt+V");
+        assert_eq!(merged_legacy_mac_on_linux.compact_hotkey, "Ctrl+\\");
+        assert_eq!(merged_legacy_mac_on_linux.pause_hotkey, "Ctrl+Alt+P");
 
         let _ = fs::remove_dir_all(dir);
         Ok(())

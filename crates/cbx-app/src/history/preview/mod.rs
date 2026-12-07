@@ -203,7 +203,7 @@ impl PreparedPreview {
                     .into_iter()
                     .enumerate()
                     .map(|(idx, p)| {
-                        let exists = idx < 128 && Path::new(&p).exists();
+                        let exists = probe_preview_file_entry_exists(idx, &p);
                         (p, exists)
                     })
                     .collect();
@@ -552,6 +552,12 @@ pub(crate) fn truncate_preview_block(input: &str, max_lines: usize, max_chars: u
     clamp_textarea_preview_text(&out)
 }
 
+/// Checks local file existence for the first 128 preview entries while bypassing synchronous
+/// SMB/UNC network probes so selecting an offline NAS history entry never stalls the UI thread.
+fn probe_preview_file_entry_exists(idx: usize, raw_path: &str) -> bool {
+    idx < 128 && (cbx_model::is_network_unc_path(raw_path) || Path::new(raw_path).exists())
+}
+
 #[cfg(test)]
 mod tests {
     use cbx_model::ClipSummary;
@@ -703,5 +709,25 @@ mod tests {
             SmartSubtype::Plain,
         ));
         assert!(secret_prep.semantic.sensitive.is_some());
+    }
+
+    #[test]
+    fn preview_file_entry_probe_skips_blocking_exists_on_unc_shares() {
+        assert!(probe_preview_file_entry_exists(
+            0,
+            r"\\nas-offline\design\banner.png"
+        ));
+        assert!(probe_preview_file_entry_exists(
+            0,
+            r"\\?\UNC\nas-offline\design\banner.png"
+        ));
+        assert!(!probe_preview_file_entry_exists(
+            128,
+            r"\\nas-offline\design\banner.png"
+        ));
+        assert!(!probe_preview_file_entry_exists(
+            0,
+            r"C:\nonexistent_cbx_unit_test_dir_998877\missing.txt"
+        ));
     }
 }

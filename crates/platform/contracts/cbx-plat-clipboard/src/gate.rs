@@ -324,6 +324,15 @@ impl CaptureGate {
         }
     }
 
+    /// Returns `true` when OS confidential clipboard markers should be honored before capture.
+    ///
+    /// When users explicitly turn this off (for example to capture launcher utilities that attach
+    /// `ExcludeClipboardContentFromMonitorProcessing`), OS marker probing can be short-circuited
+    /// while `app_blacklist` password-manager protection remains active.
+    pub fn ignores_confidential(&self) -> bool {
+        self.ignore_confidential.lock().map(|g| *g).unwrap_or(true)
+    }
+
     /// Evaluates whether capture should be skipped due to pause, OS confidentiality,
     /// private/incognito browser windows, ignored window titles, or application blacklist rules.
     pub fn should_skip_capture_with_os_marker(
@@ -338,7 +347,7 @@ impl CaptureGate {
             return true;
         }
 
-        let check_confidential = self.ignore_confidential.lock().map(|g| *g).unwrap_or(true);
+        let check_confidential = self.ignores_confidential();
 
         if check_confidential {
             if os_confidential {
@@ -542,5 +551,44 @@ mod tests {
         assert!(!gate.is_paused());
         assert!(gate.resume_baseline_epoch() > epoch_before);
         assert!(suppressor.should_ignore_sequence(Some(505)));
+    }
+
+    #[test]
+    fn disabling_ignore_confidential_allows_exclude_markers_while_preserving_app_blacklist() {
+        let cfg = AppConfig {
+            ignore_confidential_clipboard: false,
+            ..Default::default()
+        };
+        let gate = CaptureGate::from_config(&cfg);
+        assert!(!gate.ignores_confidential());
+
+        // Non-blacklisted tools emitting ExcludeClipboardContentFromMonitorProcessing (e.g. uTools)
+        // are captured when `ignore_confidential_clipboard` is disabled.
+        assert!(!gate.should_skip_capture_with_os_marker(
+            Some("uTools"),
+            Some("uTools.exe"),
+            Some("uTools"),
+            &[
+                "CF_UNICODETEXT".to_owned(),
+                "ExcludeClipboardContentFromMonitorProcessing".to_owned()
+            ],
+            true
+        ));
+
+        // Password managers in `app_blacklist` stay blocked unconditionally.
+        assert!(gate.should_skip_capture_with_os_marker(
+            Some("1Password"),
+            Some("1Password.exe"),
+            None,
+            &["CF_UNICODETEXT".to_owned()],
+            false
+        ));
+        assert!(gate.should_skip_capture_with_os_marker(
+            Some("KeePassXC"),
+            None,
+            None,
+            &["CF_UNICODETEXT".to_owned()],
+            false
+        ));
     }
 }

@@ -141,6 +141,22 @@ impl MultiSelection {
     }
 }
 
+/// Filters file paths for native drag-out, retaining remote UNC paths without synchronous
+/// SMB `exists()` probes so dragging a network share entry never stalls the UI thread.
+fn filter_draggable_file_paths(raw_paths: Vec<String>) -> Vec<PathBuf> {
+    raw_paths
+        .into_iter()
+        .filter_map(|raw| {
+            if cbx_model::is_network_unc_path(&raw) {
+                Some(PathBuf::from(raw))
+            } else {
+                let p = PathBuf::from(raw);
+                p.exists().then_some(p)
+            }
+        })
+        .collect()
+}
+
 impl HistoryPanel {
     pub(super) fn pinned_clip_count(&self) -> usize {
         self.rows
@@ -153,11 +169,7 @@ impl HistoryPanel {
         let item = self.runtime.engine.load_cold_clip(id).ok()?;
         match item.summary.kind {
             ClipKind::Files => {
-                let paths: Vec<PathBuf> = extract_file_paths_from_item(&item)
-                    .into_iter()
-                    .map(PathBuf::from)
-                    .collect();
-                let existing: Vec<PathBuf> = paths.into_iter().filter(|p| p.exists()).collect();
+                let existing = filter_draggable_file_paths(extract_file_paths_from_item(&item));
                 if existing.is_empty() {
                     Some(NativeDragData::Text(item.full_text))
                 } else {
@@ -381,5 +393,17 @@ mod tests {
         let parts = vec!["alpha".to_owned(), String::new(), "beta".to_owned()];
         assert_eq!(merge_clip_texts(&parts, "\n"), "alpha\nbeta");
         assert_eq!(merge_clip_texts(&parts, " "), "alpha beta");
+    }
+
+    #[test]
+    fn draggable_file_path_filter_retains_unc_paths_without_blocking_disk_probe() {
+        let filtered = filter_draggable_file_paths(vec![
+            r"\\nas-offline\share\spec.pdf".to_owned(),
+            r"C:\nonexistent_cbx_drag_test_998877\missing.pdf".to_owned(),
+        ]);
+        assert_eq!(
+            filtered,
+            vec![PathBuf::from(r"\\nas-offline\share\spec.pdf")]
+        );
     }
 }

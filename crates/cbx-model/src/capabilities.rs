@@ -37,6 +37,25 @@ impl OsKind {
         }
     }
 
+    /// Canonical lowercase OS identifier persisted in portable archive manifests.
+    pub const fn as_code(self) -> &'static str {
+        match self {
+            Self::Windows => "windows",
+            Self::MacOs => "macos",
+            Self::Linux => "linux",
+        }
+    }
+
+    /// Parses a portable OS identifier (`"windows"`, `"macos"`, `"darwin"`, `"linux"`).
+    pub fn parse_code(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "windows" | "win32" | "win" => Some(Self::Windows),
+            "macos" | "darwin" | "mac" => Some(Self::MacOs),
+            "linux" => Some(Self::Linux),
+            _ => None,
+        }
+    }
+
     /// Resolves [`OsKind`] from `std::env::consts::OS` without `cfg(target_os)` conditionals.
     pub fn from_std_env() -> Self {
         match std::env::consts::OS {

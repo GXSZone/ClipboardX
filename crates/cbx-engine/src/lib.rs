@@ -27,7 +27,10 @@ pub mod text_hygiene;
 pub mod vault_service;
 
 pub use actor::{CoreEngineActor, EngineCommand};
-pub use archive::{CbxArchive, CbxExportStats, CbxImportStats, sanitize_config_for_archive};
+pub use archive::{
+    CbxArchive, CbxExportStats, CbxImportStats, merge_imported_config_for_os,
+    sanitize_config_for_archive,
+};
 pub use cbx_storage_sqlite::detect_default_ditto_db_path;
 pub use coalescer::{ClipboardCoalescer, CoalesceDecision};
 pub use config::ConfigStore;

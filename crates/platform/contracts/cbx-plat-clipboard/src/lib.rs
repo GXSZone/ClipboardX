@@ -616,12 +616,14 @@ impl SharedWatcherHandler {
                 }
                 return Err("delay-saving clipboard format backoff".to_owned());
             }
+            let os_confidential =
+                self.gate.ignores_confidential() && self.backend.has_confidential_marker();
             if self.gate.should_skip_capture_with_os_marker(
                 win_info.app_name.as_deref(),
                 win_info.app_id.as_deref(),
                 win_info.window_title.as_deref(),
                 &formats,
-                self.backend.has_confidential_marker(),
+                os_confidential,
             ) {
                 return Ok(None);
             }

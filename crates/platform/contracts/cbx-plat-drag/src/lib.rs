@@ -9,6 +9,8 @@ use std::path::{Path, PathBuf};
 use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
+use cbx_model as _;
+
 /// Payload transferred from ClipboardX to an external desktop application via native drag-and-drop.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum NativeDragData {

@@ -7,7 +7,7 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use cbx_model::{
     AppConfig, CapturedClipboardEvent, ClipItem, ClipItemId, ClipKind, ClipSummary,
     ClipboardPayload, ClipboardXError, FilterTab, Group, GroupId, PinMoveDirection,
-    RetentionPolicy, SemanticInsights, SmartSubtype,
+    RetentionPolicy, SemanticInsights, SmartSubtype, extract_visible_text_from_html,
 };
 use cbx_storage_blob::sha256_hex;
 use cbx_storage_sqlite::{HistoryStore, ImportClipOptions, NewClipRecord, SearchCandidate};
@@ -111,6 +111,13 @@ impl ClipboardService {
                 }
             }
             ClipboardPayload::RichText { plain, html, rtf } => {
+                let plain = if plain.trim().is_empty() {
+                    html.as_deref()
+                        .and_then(extract_visible_text_from_html)
+                        .unwrap_or(plain)
+                } else {
+                    plain
+                };
                 if plain.trim().is_empty() && html.is_none() && rtf.is_none() {
                     return Ok(None);
                 }
@@ -780,7 +787,16 @@ impl ClipboardService {
                     };
                     raw_json_opt
                         .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-                        .and_then(|val| val["plain"].as_str().map(str::to_owned))
+                        .and_then(|val| {
+                            let stored_plain = val["plain"].as_str().unwrap_or("");
+                            if !stored_plain.trim().is_empty() {
+                                Some(stored_plain.to_owned())
+                            } else {
+                                val["html"]
+                                    .as_str()
+                                    .and_then(extract_visible_text_from_html)
+                            }
+                        })
                         .unwrap_or(item.full_text)
                 }
                 ClipKind::Image | ClipKind::Files => item.full_text,
@@ -816,9 +832,18 @@ impl ClipboardService {
 
                 let val: serde_json::Value = serde_json::from_str(&raw_json)
                     .map_err(|err| ClipboardXError::Validation(err.to_string()))?;
+                let html = val["html"].as_str().map(str::to_owned);
+                let stored_plain = val["plain"].as_str().unwrap_or(&item.full_text);
+                let plain = if !stored_plain.trim().is_empty() {
+                    stored_plain.to_owned()
+                } else {
+                    html.as_deref()
+                        .and_then(extract_visible_text_from_html)
+                        .unwrap_or_else(|| stored_plain.to_owned())
+                };
                 Ok(ClipboardPayload::RichText {
-                    plain: val["plain"].as_str().unwrap_or(&item.full_text).to_owned(),
-                    html: val["html"].as_str().map(str::to_owned),
+                    plain,
+                    html,
                     rtf: val["rtf"].as_str().map(str::to_owned),
                 })
             }
@@ -1226,6 +1251,44 @@ mod tests {
         assert_eq!(decoded.height(), 16);
 
         assert!(svc.load_blob_png_bytes("nonexistent-blob-ref").is_err());
+
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn html_only_rich_text_event_backfills_preview_search_and_plain_paste() -> TestResult {
+        let (dir, svc) = make_test_service("html_only_backfill")?;
+        let cfg = AppConfig::default();
+
+        let id = svc
+            .ingest_event(
+                CapturedClipboardEvent {
+                    payload: ClipboardPayload::RichText {
+                        plain: String::new(),
+                        html: Some("<p>飞书文档 <b>纯 HTML 片段</b></p>".to_owned()),
+                        rtf: None,
+                    },
+                    source_app_name: Some("Feishu".to_owned()),
+                    source_app_id: None,
+                    captured_at_ms: 88_000,
+                },
+                &cfg,
+            )?
+            .ok_or("expected ingested RichText item")?;
+
+        let item = svc.get_item(id)?;
+        assert_eq!(item.summary.preview_text, "飞书文档 纯 HTML 片段");
+        let hits = svc.query_summaries(FilterTab::All, None, "feishuwen", false, 10)?;
+        assert_eq!(hits.len(), 1);
+        assert_eq!(hits[0].id, id);
+
+        assert_eq!(
+            svc.load_payload_for_paste(id, true)?,
+            ClipboardPayload::Text {
+                plain: "飞书文档 纯 HTML 片段".to_owned()
+            }
+        );
 
         let _ = fs::remove_dir_all(dir);
         Ok(())

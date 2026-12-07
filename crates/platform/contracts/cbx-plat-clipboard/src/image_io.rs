@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-use cbx_model::ClipboardPayload;
+use cbx_model::{ClipboardPayload, extract_visible_text_from_html, is_network_unc_path};
 use image::ImageFormat;
 use sha2::{Digest, Sha256};
 
@@ -161,6 +161,14 @@ where
 {
     let had_any_input = plain.is_some() || html.is_some() || rtf.is_some() || has_image;
     let (plain, html, rtf) = apply_text_budget(plain, html, rtf, max_text_bytes);
+    // Backfill visible plain text when the source app populates HTML Format without CF_UNICODETEXT.
+    let plain = match plain {
+        Some(p) if !p.trim().is_empty() => Some(p),
+        other => html
+            .as_deref()
+            .and_then(extract_visible_text_from_html)
+            .or(other),
+    };
     let allow_image_read = has_image && !deferred_word_link_object;
 
     if prefer_rich_text_over_image(
@@ -338,7 +346,11 @@ fn percent_decode_uri_path(input: &str) -> String {
 
 pub(crate) fn normalize_local_file_path(raw: &str) -> Option<PathBuf> {
     let trimmed = raw.trim().trim_matches('"');
-    if trimmed.is_empty() || trimmed.contains('\n') || trimmed.contains('\r') {
+    if trimmed.is_empty()
+        || trimmed.contains('\n')
+        || trimmed.contains('\r')
+        || is_network_unc_path(trimmed)
+    {
         return None;
     }
     let decoded;
@@ -356,6 +368,9 @@ pub(crate) fn normalize_local_file_path(raw: &str) -> Option<PathBuf> {
     } else {
         trimmed
     };
+    if is_network_unc_path(cleaned) {
+        return None;
+    }
     let path = PathBuf::from(cleaned);
     is_supported_image_file_path(&path).then_some(path)
 }
@@ -375,6 +390,9 @@ pub fn single_image_file_path_from_payload(payload: &ClipboardPayload) -> Option
 }
 
 fn read_bounded_image_file_bytes(path: &Path) -> Option<Vec<u8>> {
+    if is_network_unc_path(&path.to_string_lossy()) {
+        return None;
+    }
     for attempt in 0..IMAGE_FILE_READ_ATTEMPTS {
         if let Ok(meta) = std::fs::metadata(path) {
             if !meta.is_file() || meta.len() > MAX_IMAGE_FILE_OCR_BYTES {
@@ -692,5 +710,87 @@ mod tests {
         throttle.reset();
         assert_eq!(throttle.current_stride(), 1);
         assert!(should_resync_wayland_baseline(false, 2, 3));
+    }
+
+    #[test]
+    fn html_only_clipboard_backfills_visible_plain_text_without_breaking_image_shells() {
+        let cf_html = concat!(
+            "Version:0.9\r\n",
+            "StartHTML:0000000105\r\n",
+            "EndHTML:0000000280\r\n",
+            "StartFragment:0000000141\r\n",
+            "EndFragment:0000000250\r\n",
+            "<html><body><!--StartFragment--><p>Hello <b>HTML</b></p><div>Row &amp; 2</div><!--EndFragment--></body></html>"
+        );
+        let outcome = resolve_clipboard_text_or_image_payload(
+            None,
+            Some(cf_html.to_owned()),
+            None,
+            false,
+            false,
+            MAX_CLIP_TEXT_BYTES,
+            || None,
+        );
+        let expected_payload = ClipboardPayload::RichText {
+            plain: "Hello HTML\nRow & 2".to_owned(),
+            html: Some(cf_html.to_owned()),
+            rtf: None,
+        };
+        let expected_hash = payload_hash(&expected_payload);
+        assert_eq!(
+            outcome,
+            ClipboardReadOutcome::Captured(expected_payload, expected_hash)
+        );
+
+        // Browser "Copy Image" carries a single <img> HTML shell without plain text; must still read image.
+        let img_bytes = make_synthetic_png_with_ihdr(64, 64, b"img");
+        let expected_img = ClipboardPayload::Image {
+            png_bytes: img_bytes.clone(),
+            width: 64,
+            height: 64,
+        };
+        let expected_img_hash = payload_hash(&expected_img);
+        let img_outcome = resolve_clipboard_text_or_image_payload(
+            None,
+            Some("<html><body><img src=\"https://cdn.example.com/a.png\" alt=\"pic\"/></body></html>".to_owned()),
+            None,
+            true,
+            false,
+            MAX_CLIP_TEXT_BYTES,
+            || Some((expected_img.clone(), expected_img_hash.clone())),
+        );
+        assert_eq!(
+            img_outcome,
+            ClipboardReadOutcome::Captured(expected_img, expected_img_hash)
+        );
+    }
+
+    #[test]
+    fn unc_network_paths_skip_synchronous_disk_metadata_and_file_promotion() {
+        for raw_unc in [
+            r"\\nas-offline\design\banner.png",
+            r"\\?\UNC\nas-offline\design\banner.png",
+            "//nas-offline/design/banner.png",
+            "file://nas-offline/design/banner.png",
+        ] {
+            let files_payload = ClipboardPayload::Files {
+                paths: vec![raw_unc.to_owned()],
+            };
+            assert!(
+                single_image_file_path_from_payload(&files_payload).is_none(),
+                "expected UNC Files payload to skip synchronous local path promotion: {raw_unc}"
+            );
+            let text_payload = ClipboardPayload::Text {
+                plain: raw_unc.to_owned(),
+            };
+            assert!(
+                single_image_file_path_from_payload(&text_payload).is_none(),
+                "expected UNC Text payload to skip synchronous is_file probe: {raw_unc}"
+            );
+            assert!(
+                load_image_file_as_png_with_dims(Path::new(raw_unc)).is_none(),
+                "expected UNC Path to skip synchronous fs::metadata probe: {raw_unc}"
+            );
+        }
     }
 }
