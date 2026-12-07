@@ -4,6 +4,24 @@
 
 发版时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会优先提取本文件中对应版本标签（如 `## [v0.3.2]`）下的内容作为 GitHub Release 正文与应用内更新说明；若未手动编写，则自动基于两次标签之间的提交历史按类别生成变更列表。
 
+## [v0.7.3] - 2026-12-07
+
+### 🐛 问题修复
+- **Linux 托盘切换纯 Rust D-Bus（KSNI）并彻底消除 GTK 未初始化启动崩溃（#15 / PR #16）**：将 Linux 托盘后端从依赖 GTK3 初始化与主循环的 `libappindicator` 切换为 `tray-icon` 原生纯 Rust D-Bus `ksni` 后端，彻底根治默认启用托盘时在 Wayland（Niri/Hyprland 等）与 X11/XWayland 环境下因 `GTK has not been initialized` 触发 `SIGABRT`（退出码 `134`）的问题，同时令 Linux AppImage / 二进制包实现零 GTK3 / 零 `libayatana-appindicator3` 运行时依赖（感谢 `@DabengBa` 的精准定位、实测与 PR #16 贡献）。
+- **Linux 原生托盘菜单体验与三端功能拉齐**：为系统托盘设置稳定身份标识（`id = "clipboardx"`、SNI `title = "ClipboardX"`）便于 KDE/Waybar/GNOME 托盘宿主记忆显示偏好；Linux 原生菜单补齐「忽略下一次复制」动作（5 项完整对齐 Windows/macOS），并支持暂停态、隐私单次跳过态及设置页切换中/英文语言时的菜单文案热刷新。
+
+### 🧪 质量与架构门禁加固
+- **Linux 启动烟雾测试与零 GTK 防回退公理**：在 `--smoke-test` 中强制覆盖 Linux 托盘创建、实时菜单文案更新与退出销毁路径，并在 `architecture_axioms` 中新增防回退门禁，禁止重新引入 GTK / `libappindicator` 托盘依赖；同步清理 CI 与发版流水线中不再需要的 `libgtk-3-dev`、`libayatana-appindicator3-dev` 与历史残留 `libxdo-dev`。
+
+---
+
+### 🐛 Bug Fixes (English)
+- **Linux Pure-Rust D-Bus (KSNI) Tray & Startup Crash Fix (#15 / PR #16)**: Switched the Linux tray backend from `libappindicator` (which requires GTK3 initialization and a GTK main loop) to `tray-icon`'s pure-Rust D-Bus `ksni` backend, eliminating the `GTK has not been initialized` `SIGABRT` (exit code `134`) crash on Wayland and X11/XWayland when the tray icon is enabled, and removing all GTK3 / `libayatana-appindicator3` compile and runtime dependencies from Linux builds and AppImages (thanks to `@DabengBa` for the detailed bug report, testing, and PR #16).
+- **Linux Native Tray Identity, Parity & Live i18n Refresh**: Assigned a stable tray ID (`clipboardx`) and explicit SNI title (`ClipboardX`) for Linux StatusNotifier hosts, added **Ignore Next Copy** to the native Linux menu for full 5-item parity with Windows/macOS, and enabled live in-place menu label updates across pause toggles, one-shot ignore state transitions, and runtime locale switches.
+
+### 🧪 Verification & Regression Guardrails
+- **Native Tray Smoke Gate & Anti-Regression Axiom**: Extended Linux `--smoke-test` to exercise native tray creation, live D-Bus label refresh, and graceful shutdown/drop, added an architecture axiom preventing GTK/`libappindicator` tray regressions, and dropped unused `libgtk-3-dev`, `libayatana-appindicator3-dev`, and `libxdo-dev` packages from CI and release workflows.
+
 ## [v0.7.2] - 2026-12-05
 
 ### 🐛 问题修复
