@@ -1,0 +1,853 @@
+//! Synchronous single-writer engine state machine ([`CoreEngine`]) coordinating [`HotIndex`],
+//! SQLite FTS5 cold-storage fallback, and password-free [`RenderSnapshot`] publication.
+
+use std::collections::HashMap;
+use std::sync::Arc;
+use std::time::{SystemTime, UNIX_EPOCH};
+
+use arc_swap::ArcSwap;
+use cbx_model::{
+    AppConfig, CapturedClipboardEvent, ClipItemId, ClipSummary, ClipboardPayload, ClipboardXError,
+    ColdClipDetail, FilterTab, Group, GroupId, PinMoveDirection, StorageError, VaultEntryDraft,
+    VaultEntryId, VaultRowMeta, VaultSecretDetail, VaultUnlockPolicy,
+};
+use cbx_storage_sqlite::SearchCandidate;
+
+use crate::hot_index::{DEFAULT_HOT_INDEX_SOFT_CAP, HotIndex};
+use crate::pinyin_index::build_pinyin_index;
+use crate::search::{SearchContext, parse_query};
+use crate::service::{ClipboardService, DeletedClipSnapshot};
+use crate::snapshot::{RenderSnapshot, SnapshotReadHandle};
+use crate::vault_service::VaultService;
+
+/// Default maximum number of clip rows materialized per [`RenderSnapshot`].
+pub const DEFAULT_SNAPSHOT_QUERY_LIMIT: usize = 500;
+
+/// Optional callback invoked with the newly published snapshot `revision` after each state update.
+pub type EngineWakeup = Arc<dyn Fn(u64) + Send + Sync>;
+
+/// Active UI filter criteria driving [`CoreEngine`] snapshot materialization.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ViewFilterState {
+    pub active_tab: FilterTab,
+    pub active_group_id: Option<GroupId>,
+    pub search_query: String,
+    pub active_app: Option<String>,
+    pub limit: usize,
+}
+
+impl Default for ViewFilterState {
+    fn default() -> Self {
+        Self {
+            active_tab: FilterTab::All,
+            active_group_id: None,
+            search_query: String::new(),
+            active_app: None,
+            limit: DEFAULT_SNAPSHOT_QUERY_LIMIT,
+        }
+    }
+}
+
+/// Synchronous single-writer engine combining SoA [`HotIndex`] speed with seamless SQLite FTS5
+/// cold-storage fallback and atomic [`RenderSnapshot`] publication.
+pub struct CoreEngine {
+    service: ClipboardService,
+    vault: VaultService,
+    hot_index: HotIndex,
+    hot_soft_cap: usize,
+    view_filter: ViewFilterState,
+    config: AppConfig,
+    groups_cache: Arc<[Group]>,
+    snapshot_cell: Arc<ArcSwap<RenderSnapshot>>,
+    revision: u64,
+    wakeup: Option<EngineWakeup>,
+}
+
+impl CoreEngine {
+    /// Bootstraps a [`CoreEngine`] with [`DEFAULT_HOT_INDEX_SOFT_CAP`] and publishes the initial snapshot.
+    pub fn new(
+        service: ClipboardService,
+        vault: VaultService,
+        config: AppConfig,
+    ) -> Result<Self, ClipboardXError> {
+        Self::with_options(service, vault, config, DEFAULT_HOT_INDEX_SOFT_CAP, None)
+    }
+
+    /// Bootstraps a [`CoreEngine`] with an explicit `hot_soft_cap` and optional `wakeup` callback.
+    pub fn with_options(
+        service: ClipboardService,
+        vault: VaultService,
+        config: AppConfig,
+        hot_soft_cap: usize,
+        wakeup: Option<EngineWakeup>,
+    ) -> Result<Self, ClipboardXError> {
+        if config.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt {
+            let _ = vault.try_unlock_trusted(config.vault_unlock_policy);
+        }
+
+        let groups_cache: Arc<[Group]> = Arc::from(service.list_groups()?);
+        let hot_index = hydrate_hot_index_from_service(&service, &groups_cache, hot_soft_cap)?;
+        let snapshot_cell = Arc::new(ArcSwap::from_pointee(RenderSnapshot::empty()));
+
+        let mut engine = Self {
+            service,
+            vault,
+            hot_index,
+            hot_soft_cap,
+            view_filter: ViewFilterState::default(),
+            config,
+            groups_cache,
+            snapshot_cell,
+            revision: 0,
+            wakeup,
+        };
+        engine.publish_snapshot()?;
+        Ok(engine)
+    }
+
+    /// Returns a lock-free [`SnapshotReadHandle`] for UI consumers.
+    pub fn snapshot_handle(&self) -> SnapshotReadHandle {
+        SnapshotReadHandle::new(Arc::clone(&self.snapshot_cell))
+    }
+
+    /// Returns the most recently published [`RenderSnapshot`].
+    pub fn current_snapshot(&self) -> Arc<RenderSnapshot> {
+        self.snapshot_cell.load_full()
+    }
+
+    pub fn hot_index(&self) -> &HotIndex {
+        &self.hot_index
+    }
+
+    pub fn view_filter(&self) -> &ViewFilterState {
+        &self.view_filter
+    }
+
+    pub fn config(&self) -> &AppConfig {
+        &self.config
+    }
+
+    pub fn service(&self) -> &ClipboardService {
+        &self.service
+    }
+
+    pub fn vault(&self) -> &VaultService {
+        &self.vault
+    }
+
+    pub fn set_wakeup(&mut self, wakeup: Option<EngineWakeup>) {
+        self.wakeup = wakeup;
+    }
+
+    /// Executes a hybrid hot/cold clip summary query without mutating engine state.
+    ///
+    /// - When [`HotIndex::is_complete_mirror`] is `true`, serves 100% from [`HotIndex`] with zero SQLite I/O.
+    /// - When cold records exist (`is_complete_mirror() == false`), automatically falls back to
+    ///   SQLite FTS5 whenever a keyword/regex/app filter is active, `Favorites` tab is selected,
+    ///   a custom `group_id` is selected, or the hot index yields fewer than `limit` rows.
+    pub fn query_summaries_hybrid(
+        &self,
+        tab: FilterTab,
+        group_id: Option<GroupId>,
+        query: &str,
+        active_app: Option<&str>,
+        limit: usize,
+    ) -> Result<Vec<ClipSummary>, ClipboardXError> {
+        if limit == 0 || tab == FilterTab::Accounts {
+            return Ok(Vec::new());
+        }
+
+        let parsed = parse_query(query);
+        let effective_tab = if tab == FilterTab::All {
+            parsed.type_filter.unwrap_or(FilterTab::All)
+        } else {
+            tab
+        };
+        if effective_tab == FilterTab::Accounts {
+            return Ok(Vec::new());
+        }
+
+        let ctx = SearchContext {
+            active_app,
+            now_ms: current_unix_ms(),
+        };
+        let hot_hits = self.hot_index.query(
+            tab,
+            group_id,
+            query,
+            self.config.hide_favorites_in_all,
+            ctx,
+            limit,
+        );
+
+        if self.hot_index.is_complete_mirror() {
+            return Ok(hot_hits);
+        }
+
+        let has_search_or_regex_or_app = !parsed.free_text.is_empty()
+            || parsed.regex_pattern.is_some()
+            || parsed.app_filter.is_some();
+        let needs_cold_fallback = has_search_or_regex_or_app
+            || effective_tab == FilterTab::Favorites
+            || group_id.is_some()
+            || hot_hits.len() < limit;
+
+        if needs_cold_fallback {
+            self.service.query_summaries_with_context(
+                tab,
+                group_id,
+                query,
+                self.config.hide_favorites_in_all,
+                active_app,
+                limit,
+            )
+        } else {
+            Ok(hot_hits)
+        }
+    }
+
+    pub fn set_filter(&mut self, next: ViewFilterState) -> Result<(), ClipboardXError> {
+        if self.view_filter == next {
+            return Ok(());
+        }
+        self.view_filter = next;
+        self.publish_snapshot()
+    }
+
+    pub fn set_active_tab(&mut self, tab: FilterTab) -> Result<(), ClipboardXError> {
+        if self.view_filter.active_tab == tab {
+            return Ok(());
+        }
+        self.view_filter.active_tab = tab;
+        self.publish_snapshot()
+    }
+
+    pub fn set_active_group(&mut self, group_id: Option<GroupId>) -> Result<(), ClipboardXError> {
+        if self.view_filter.active_group_id == group_id {
+            return Ok(());
+        }
+        self.view_filter.active_group_id = group_id;
+        self.publish_snapshot()
+    }
+
+    pub fn set_search_query(&mut self, query: impl Into<String>) -> Result<(), ClipboardXError> {
+        let query = query.into();
+        if self.view_filter.search_query == query {
+            return Ok(());
+        }
+        self.view_filter.search_query = query;
+        self.publish_snapshot()
+    }
+
+    pub fn set_active_app(&mut self, app: Option<String>) -> Result<(), ClipboardXError> {
+        if self.view_filter.active_app == app {
+            return Ok(());
+        }
+        self.view_filter.active_app = app;
+        self.publish_snapshot()
+    }
+
+    pub fn ingest_event(
+        &mut self,
+        event: CapturedClipboardEvent,
+    ) -> Result<Option<ClipItemId>, ClipboardXError> {
+        let maybe_id = self.service.ingest_event(event, &self.config)?;
+        if let Some(id) = maybe_id {
+            self.upsert_hot_item_from_storage(id)?;
+            self.hot_index
+                .set_total_db_count(self.service.total_count()?);
+            self.publish_snapshot()?;
+        }
+        Ok(maybe_id)
+    }
+
+    pub fn create_text_item(
+        &mut self,
+        text: &str,
+        alias: &str,
+        group_id: Option<GroupId>,
+    ) -> Result<ClipItemId, ClipboardXError> {
+        let id = self.service.create_text_item_with_options(
+            text,
+            alias,
+            group_id,
+            self.config.mask_sensitive_preview,
+        )?;
+        self.upsert_hot_item_from_storage(id)?;
+        self.hot_index
+            .set_total_db_count(self.service.total_count()?);
+        self.publish_snapshot()?;
+        Ok(id)
+    }
+
+    pub fn update_item_text(
+        &mut self,
+        id: ClipItemId,
+        new_text: &str,
+    ) -> Result<ClipItemId, ClipboardXError> {
+        let was_top_pinned = self
+            .hot_index
+            .get_summary(id)
+            .is_some_and(|s| s.is_top_pinned());
+        let final_id = self.service.update_item_text_with_options(
+            id,
+            new_text,
+            self.config.mask_sensitive_preview,
+        )?;
+        if final_id != id {
+            let _ = self.hot_index.remove(id);
+            if was_top_pinned {
+                self.refresh_pin_orders_in_hot_index()?;
+            }
+        }
+        self.upsert_hot_item_from_storage(final_id)?;
+        self.hot_index
+            .set_total_db_count(self.service.total_count()?);
+        self.publish_snapshot()?;
+        Ok(final_id)
+    }
+
+    pub fn toggle_favorite(&mut self, id: ClipItemId) -> Result<bool, ClipboardXError> {
+        let pinned = self.service.toggle_pin(id)?;
+        if !self.hot_index.update_favorite(id, pinned) && pinned {
+            self.upsert_hot_item_from_storage(id)?;
+        }
+        self.publish_snapshot()?;
+        Ok(pinned)
+    }
+
+    pub fn pin_item(&mut self, id: ClipItemId) -> Result<i64, ClipboardXError> {
+        let order = self.service.pin_item(id)?;
+        self.refresh_pin_orders_in_hot_index()?;
+        self.publish_snapshot()?;
+        Ok(order)
+    }
+
+    pub fn unpin_item(&mut self, id: ClipItemId) -> Result<bool, ClipboardXError> {
+        let changed = self.service.unpin_item(id)?;
+        if changed {
+            self.refresh_pin_orders_in_hot_index()?;
+            self.publish_snapshot()?;
+        }
+        Ok(changed)
+    }
+
+    pub fn move_pinned_item(
+        &mut self,
+        id: ClipItemId,
+        direction: PinMoveDirection,
+    ) -> Result<Option<i64>, ClipboardXError> {
+        let next = self.service.move_pinned_item(id, direction)?;
+        if next.is_some() {
+            self.refresh_pin_orders_in_hot_index()?;
+            self.publish_snapshot()?;
+        }
+        Ok(next)
+    }
+
+    pub fn move_pinned_to(
+        &mut self,
+        id: ClipItemId,
+        target_index: usize,
+    ) -> Result<Option<i64>, ClipboardXError> {
+        let next = self.service.move_pinned_to(id, target_index)?;
+        if next.is_some() {
+            self.refresh_pin_orders_in_hot_index()?;
+            self.publish_snapshot()?;
+        }
+        Ok(next)
+    }
+
+    pub fn record_paste_usage(
+        &mut self,
+        id: ClipItemId,
+        target_app_name: Option<&str>,
+        move_to_top: bool,
+    ) -> Result<bool, ClipboardXError> {
+        let promoted = self
+            .service
+            .record_paste_usage(id, target_app_name, move_to_top)?;
+        if self.hot_index.contains(id) || promoted {
+            self.upsert_hot_item_with_paste_usage(id, target_app_name)?;
+        }
+        self.publish_snapshot()?;
+        Ok(promoted)
+    }
+
+    pub fn update_alias(&mut self, id: ClipItemId, alias: &str) -> Result<(), ClipboardXError> {
+        self.service.update_alias(id, alias)?;
+        let _ = self.hot_index.update_alias(id, alias);
+        self.publish_snapshot()
+    }
+
+    pub fn update_ocr_text(
+        &mut self,
+        id: ClipItemId,
+        ocr_text: &str,
+    ) -> Result<(), ClipboardXError> {
+        self.service.update_ocr_text(id, ocr_text)?;
+        let _ = self.hot_index.update_ocr_text(id, ocr_text);
+        self.publish_snapshot()
+    }
+
+    pub fn create_group(&mut self, name: &str) -> Result<GroupId, ClipboardXError> {
+        let gid = self.service.create_group(name)?;
+        self.groups_cache = Arc::from(self.service.list_groups()?);
+        self.publish_snapshot()?;
+        Ok(gid)
+    }
+
+    pub fn delete_group(&mut self, id: GroupId) -> Result<(), ClipboardXError> {
+        self.service.delete_group(id)?;
+        if self.view_filter.active_group_id == Some(id) {
+            self.view_filter.active_group_id = None;
+        }
+        self.hot_index.clear_deleted_group(id);
+        self.groups_cache = Arc::from(self.service.list_groups()?);
+        self.publish_snapshot()
+    }
+
+    pub fn assign_group(
+        &mut self,
+        item_id: ClipItemId,
+        group_id: Option<GroupId>,
+    ) -> Result<(), ClipboardXError> {
+        self.service.assign_group(item_id, group_id)?;
+        if !self.hot_index.update_group(item_id, group_id) && group_id.is_some() {
+            self.upsert_hot_item_from_storage(item_id)?;
+        }
+        self.publish_snapshot()
+    }
+
+    pub fn delete_item(&mut self, id: ClipItemId) -> Result<(), ClipboardXError> {
+        let was_top_pinned = self
+            .hot_index
+            .get_summary(id)
+            .map(|s| s.is_top_pinned())
+            .or_else(|| {
+                self.service
+                    .get_item(id)
+                    .ok()
+                    .map(|it| it.summary.is_top_pinned())
+            })
+            .unwrap_or(false);
+        self.service.delete_item(id)?;
+        let _ = self.hot_index.remove(id);
+        if was_top_pinned {
+            self.refresh_pin_orders_in_hot_index()?;
+        }
+        self.hot_index
+            .set_total_db_count(self.service.total_count()?);
+        self.publish_snapshot()
+    }
+
+    pub fn restore_deleted_item(
+        &mut self,
+        snapshot: &DeletedClipSnapshot,
+    ) -> Result<Option<ClipItemId>, ClipboardXError> {
+        let restored = self.service.restore_deleted_item(snapshot)?;
+        if let Some(id) = restored {
+            self.upsert_hot_item_from_storage(id)?;
+            if snapshot.item.summary.pin_order.is_some() {
+                self.refresh_pin_orders_in_hot_index()?;
+            }
+            self.hot_index
+                .set_total_db_count(self.service.total_count()?);
+            self.publish_snapshot()?;
+        }
+        Ok(restored)
+    }
+
+    pub fn clear_unpinned(&mut self) -> Result<usize, ClipboardXError> {
+        let was_complete = self.hot_index.is_complete_mirror();
+        let deleted = self.service.clear_unpinned()?;
+        if was_complete {
+            self.hot_index.clear_unpinned();
+            self.hot_index
+                .set_total_db_count(self.hot_index.len() as u64);
+        } else {
+            self.reload_hot_index()?;
+        }
+        self.publish_snapshot()?;
+        Ok(deleted)
+    }
+
+    pub fn update_config(&mut self, config: AppConfig) -> Result<(), ClipboardXError> {
+        let prev_policy = self.config.vault_unlock_policy;
+        self.config = config;
+        if self.config.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt
+            && prev_policy != VaultUnlockPolicy::TrustedDeviceNoPrompt
+        {
+            let _ = self
+                .vault
+                .try_unlock_trusted(self.config.vault_unlock_policy);
+        }
+        self.publish_snapshot()
+    }
+
+    pub fn purge_expired_otp(&mut self) -> Result<usize, ClipboardXError> {
+        let deleted = self
+            .service
+            .purge_expired_otp(self.config.auto_expire_otp_seconds)?;
+        if deleted > 0 {
+            self.reload_hot_index()?;
+            self.publish_snapshot()?;
+        }
+        Ok(deleted)
+    }
+
+    pub fn prune_retention(&mut self) -> Result<usize, ClipboardXError> {
+        let deleted = self.service.prune_retention(&self.config.retention)?;
+        if deleted > 0 {
+            self.reload_hot_index()?;
+            self.publish_snapshot()?;
+        }
+        Ok(deleted)
+    }
+
+    pub fn shrink_memory(&mut self) {
+        self.hot_index.shrink_to_fit();
+        self.service.shrink_memory();
+        self.vault.shrink_memory();
+    }
+
+    pub fn reload_from_storage(&mut self) -> Result<(), ClipboardXError> {
+        self.groups_cache = Arc::from(self.service.list_groups()?);
+        self.reload_hot_index()?;
+        self.publish_snapshot()
+    }
+
+    pub fn try_unlock_vault_trusted(&mut self) -> Result<bool, ClipboardXError> {
+        let unlocked = self
+            .vault
+            .try_unlock_trusted(self.config.vault_unlock_policy)?;
+        self.publish_snapshot()?;
+        Ok(unlocked)
+    }
+
+    pub fn init_vault_with_passphrase(
+        &mut self,
+        passphrase: &[u8],
+        cache_trusted: bool,
+    ) -> Result<(), ClipboardXError> {
+        self.vault.init_with_passphrase(passphrase, cache_trusted)?;
+        self.publish_snapshot()
+    }
+
+    pub fn unlock_vault_with_passphrase(
+        &mut self,
+        passphrase: &[u8],
+        cache_trusted: bool,
+    ) -> Result<(), ClipboardXError> {
+        self.vault
+            .unlock_with_passphrase(passphrase, cache_trusted)?;
+        self.publish_snapshot()
+    }
+
+    pub fn lock_vault(&mut self) -> Result<(), ClipboardXError> {
+        self.vault.lock();
+        self.publish_snapshot()
+    }
+
+    pub fn reset_vault(&mut self) -> Result<(), ClipboardXError> {
+        self.vault.reset_vault()?;
+        self.publish_snapshot()
+    }
+
+    pub fn change_vault_passphrase(
+        &mut self,
+        current: &[u8],
+        next: &[u8],
+    ) -> Result<(), ClipboardXError> {
+        self.vault.change_passphrase(current, next)?;
+        self.publish_snapshot()
+    }
+
+    pub fn attach_vault_passphrase_while_unlocked(
+        &mut self,
+        next: &[u8],
+    ) -> Result<(), ClipboardXError> {
+        self.vault.attach_passphrase_while_unlocked(next)?;
+        self.publish_snapshot()
+    }
+
+    pub fn enable_vault_trusted_while_unlocked(&mut self) -> Result<(), ClipboardXError> {
+        self.vault.enable_trusted_while_unlocked()
+    }
+
+    pub fn clear_vault_trusted_cache(&mut self) -> Result<(), ClipboardXError> {
+        self.vault.clear_trusted_cache()
+    }
+
+    pub fn create_vault_entry(
+        &mut self,
+        draft: &VaultEntryDraft,
+    ) -> Result<VaultEntryId, ClipboardXError> {
+        let id = self.vault.create_entry(draft)?;
+        self.publish_snapshot()?;
+        Ok(id)
+    }
+
+    pub fn update_vault_entry(
+        &mut self,
+        id: VaultEntryId,
+        draft: &VaultEntryDraft,
+    ) -> Result<(), ClipboardXError> {
+        self.vault.update_entry(id, draft)?;
+        self.publish_snapshot()
+    }
+
+    pub fn toggle_vault_auto_submit(&mut self, id: VaultEntryId) -> Result<bool, ClipboardXError> {
+        let next = self.vault.toggle_auto_submit(id)?;
+        self.publish_snapshot()?;
+        Ok(next)
+    }
+
+    pub fn delete_vault_entry(&mut self, id: VaultEntryId) -> Result<(), ClipboardXError> {
+        self.vault.delete_entry(id)?;
+        self.publish_snapshot()
+    }
+
+    pub fn load_cold_clip(&self, id: ClipItemId) -> Result<ColdClipDetail, ClipboardXError> {
+        self.service.get_item(id)
+    }
+
+    pub fn load_paste_payload(
+        &self,
+        id: ClipItemId,
+        plain_text_only: bool,
+    ) -> Result<ClipboardPayload, ClipboardXError> {
+        self.service.load_payload_for_paste(id, plain_text_only)
+    }
+
+    pub fn capture_undo_snapshot(
+        &self,
+        id: ClipItemId,
+        max_blob_bytes: usize,
+    ) -> Result<DeletedClipSnapshot, ClipboardXError> {
+        self.service.capture_item_for_undo(id, max_blob_bytes)
+    }
+
+    pub fn load_vault_secret(
+        &mut self,
+        id: VaultEntryId,
+    ) -> Result<VaultSecretDetail, ClipboardXError> {
+        let res = self.vault.get_secret_detail(
+            id,
+            self.config.vault_unlock_policy,
+            self.config.vault_timeout_minutes,
+        );
+        if matches!(
+            res,
+            Err(ClipboardXError::Storage(StorageError::VaultLocked))
+        ) && self.snapshot_cell.load().vault_unlocked
+        {
+            let _ = self.publish_snapshot();
+        }
+        res
+    }
+
+    pub fn checkpoint_wal_passive(&self) {
+        self.service.checkpoint_wal_passive();
+        self.vault.checkpoint_wal_passive();
+    }
+
+    fn reload_hot_index(&mut self) -> Result<(), ClipboardXError> {
+        self.hot_index =
+            hydrate_hot_index_from_service(&self.service, &self.groups_cache, self.hot_soft_cap)?;
+        Ok(())
+    }
+
+    fn refresh_pin_orders_in_hot_index(&mut self) -> Result<(), ClipboardXError> {
+        let pinned_ids = self.service.list_pinned_ids()?;
+        let missing = self.hot_index.sync_pin_orders(&pinned_ids);
+        for pid in missing {
+            self.upsert_hot_item_from_storage(pid)?;
+        }
+        Ok(())
+    }
+
+    fn upsert_hot_item_from_storage(&mut self, id: ClipItemId) -> Result<(), ClipboardXError> {
+        let existing_meta = self.hot_index.get_candidate(id).map(|cand| {
+            (
+                cand.paste_count,
+                cand.last_pasted_at_ms,
+                cand.paste_apps_json.clone(),
+            )
+        });
+        let item = self.service.get_item(id)?;
+        let pinyin_index = build_pinyin_index(&item.full_text);
+        let (paste_count, last_pasted_at_ms, paste_apps_json) =
+            existing_meta.unwrap_or_else(|| (0, None, "{}".to_owned()));
+        self.hot_index.upsert(SearchCandidate {
+            summary: item.summary,
+            search_text: item.full_text,
+            pinyin_index,
+            paste_count,
+            last_pasted_at_ms,
+            paste_apps_json,
+        });
+        Ok(())
+    }
+
+    fn upsert_hot_item_with_paste_usage(
+        &mut self,
+        id: ClipItemId,
+        target_app_name: Option<&str>,
+    ) -> Result<(), ClipboardXError> {
+        let now_ms = current_unix_ms();
+        let (prev_count, prev_json) = self
+            .hot_index
+            .get_candidate(id)
+            .map(|c| (c.paste_count, c.paste_apps_json.clone()))
+            .unwrap_or_else(|| (0, "{}".to_owned()));
+        let next_json = bump_paste_apps_map(&prev_json, target_app_name);
+        let item = self.service.get_item(id)?;
+        let pinyin_index = build_pinyin_index(&item.full_text);
+        self.hot_index.upsert(SearchCandidate {
+            summary: item.summary,
+            search_text: item.full_text,
+            pinyin_index,
+            paste_count: prev_count.saturating_add(1),
+            last_pasted_at_ms: Some(now_ms),
+            paste_apps_json: next_json,
+        });
+        Ok(())
+    }
+
+    fn publish_snapshot(&mut self) -> Result<(), ClipboardXError> {
+        let clips = self.query_summaries_hybrid(
+            self.view_filter.active_tab,
+            self.view_filter.active_group_id,
+            &self.view_filter.search_query,
+            self.view_filter.active_app.as_deref(),
+            self.view_filter.limit,
+        )?;
+
+        let vault_exists = self.vault.exists();
+        let vault_has_passphrase = self.vault.has_passphrase_envelope();
+        let mut vault_unlocked = self.vault.is_unlocked(
+            self.config.vault_unlock_policy,
+            self.config.vault_timeout_minutes,
+        );
+
+        let vault_rows: Vec<VaultRowMeta> = if vault_unlocked {
+            let parsed = parse_query(&self.view_filter.search_query);
+            let vault_query = if self.view_filter.active_tab == FilterTab::Accounts
+                || parsed.type_filter == Some(FilterTab::Accounts)
+            {
+                if parsed.type_filter == Some(FilterTab::Accounts) {
+                    parsed.free_text.as_str()
+                } else {
+                    self.view_filter.search_query.as_str()
+                }
+            } else {
+                ""
+            };
+            match self.vault.list_row_metas(
+                vault_query,
+                self.config.vault_unlock_policy,
+                self.config.vault_timeout_minutes,
+            ) {
+                Ok(rows) => rows,
+                Err(ClipboardXError::Storage(StorageError::VaultLocked)) => {
+                    vault_unlocked = false;
+                    Vec::new()
+                }
+                Err(err) => return Err(err),
+            }
+        } else {
+            Vec::new()
+        };
+
+        self.revision = self.revision.saturating_add(1);
+        let next_revision = self.revision;
+        let snap = RenderSnapshot {
+            revision: next_revision,
+            active_tab: self.view_filter.active_tab,
+            active_group_id: self.view_filter.active_group_id,
+            search_query: Arc::from(self.view_filter.search_query.as_str()),
+            active_app: self.view_filter.active_app.as_deref().map(Arc::from),
+            clips: Arc::from(clips),
+            groups: Arc::clone(&self.groups_cache),
+            vault_rows: Arc::from(vault_rows),
+            vault_exists,
+            vault_has_passphrase,
+            vault_unlocked,
+            total_clip_count: self.hot_index.total_db_count(),
+            hot_resident_count: self.hot_index.len(),
+        };
+        self.snapshot_cell.store(Arc::new(snap));
+
+        if let Some(cb) = &self.wakeup {
+            cb(next_revision);
+        }
+        Ok(())
+    }
+}
+
+fn hydrate_hot_index_from_service(
+    service: &ClipboardService,
+    groups: &[Group],
+    soft_cap: usize,
+) -> Result<HotIndex, ClipboardXError> {
+    let total_count = service.total_count()?;
+    let candidates = service.load_hot_candidates(soft_cap)?;
+    let mut hot = HotIndex::from_candidates(candidates, total_count, soft_cap);
+
+    if total_count > soft_cap as u64 {
+        let bound = usize::try_from(total_count).unwrap_or(usize::MAX / 2);
+        let favs = service.store().query_search_candidates(
+            FilterTab::Favorites,
+            None,
+            "",
+            false,
+            bound,
+        )?;
+        for cand in favs {
+            if !hot.contains(cand.summary.id) {
+                hot.upsert(cand);
+            }
+        }
+        for grp in groups {
+            let grouped = service.store().query_search_candidates(
+                FilterTab::All,
+                Some(grp.id),
+                "",
+                false,
+                bound,
+            )?;
+            for cand in grouped {
+                if !hot.contains(cand.summary.id) {
+                    hot.upsert(cand);
+                }
+            }
+        }
+    }
+
+    Ok(hot)
+}
+
+fn bump_paste_apps_map(existing_json: &str, target_app_name: Option<&str>) -> String {
+    const MAX_TRACKED_PASTE_APPS: usize = 32;
+    let mut counts: HashMap<String, u32> = serde_json::from_str(existing_json).unwrap_or_default();
+    if let Some(app) = target_app_name.map(str::trim).filter(|s| !s.is_empty()) {
+        let key = app.to_ascii_lowercase();
+        let entry = counts.entry(key).or_insert(0);
+        *entry = entry.saturating_add(1);
+    }
+    if counts.len() > MAX_TRACKED_PASTE_APPS {
+        let mut pairs: Vec<(String, u32)> = counts.into_iter().collect();
+        pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
+        pairs.truncate(MAX_TRACKED_PASTE_APPS);
+        counts = pairs.into_iter().collect();
+    }
+    serde_json::to_string(&counts).unwrap_or_else(|_| "{}".to_owned())
+}
+
+fn current_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
