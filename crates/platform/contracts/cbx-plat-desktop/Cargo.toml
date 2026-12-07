@@ -9,4 +9,5 @@ license.workspace = true
 workspace = true
 
 [dependencies]
+auto-launch.workspace = true
 cbx-model.workspace = true

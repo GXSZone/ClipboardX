@@ -11,3 +11,7 @@ workspace = true
 [dependencies]
 cbx-model.workspace = true
 cbx-plat-drag.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+tracing.workspace = true
+windows.workspace = true

@@ -10,5 +10,5 @@ workspace = true
 
 [dependencies]
 cbx-model.workspace = true
-cbx-plat-window-frame.workspace = true
 cbx-plat-window-focus.workspace = true
+cbx-plat-window-frame.workspace = true

@@ -11,3 +11,7 @@ workspace = true
 [dependencies]
 cbx-model.workspace = true
 cbx-plat-desktop.workspace = true
+image.workspace = true
+
+[target.'cfg(target_os = "linux")'.dependencies]
+ksni.workspace = true

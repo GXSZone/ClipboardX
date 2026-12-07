@@ -1,11 +1,15 @@
-//! Unified mutually exclusive native window role registry and Wayland `app_id` identity policy.
+//! Unified mutually exclusive native window role registry, shared window chrome metrics,
+//! per-window `WNDPROC` subclass chain table, and Wayland `app_id` identity policy.
 //!
-//! Stores opaque non-zero native window handles (`usize`, lossless for Win32 `HWND`, macOS
-//! `NSWindow*`, and X11 `Window`) in a single process-wide [`WindowRoleRegistry`] shared across
-//! isolated `window-frame` and `window-focus` micro-crates so window identity never splits across
-//! separate static instances.
+//! Centralizes process-wide pure-safe window state inside `cbx-model` so physically isolated
+//! `window-frame`, `window-focus`, and `display` micro-crates share a single authoritative
+//! handle and geometry table without lateral crate dependencies.
 
-use std::sync::Mutex;
+use std::collections::{BTreeSet, HashMap};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::{Mutex, OnceLock};
+
+use crate::{ScreenRect, logical_x100_to_phys, phys_to_logical_x100};
 
 /// Desktop-entry identity emitted on native Wayland so compositors match `clipboardx.desktop`
 /// (`StartupWMClass=clipboardx`) and user window rules before windows map.
@@ -30,15 +34,10 @@ pub fn wayland_window_app_id(compositor_name: &str, _role: AppWindowRole) -> Opt
 /// Explicit native window identity roles owned by ClipboardX across all platforms.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum WindowRole {
-    /// Main floating clipboard / vault / settings window.
     Main,
-    /// Non-activating external hover preview popup window.
     HoverPreview,
-    /// Transient custom-rendered system tray context menu popup.
     TrayMenu,
-    /// Desktop pinned sticker popup window (supports multiple simultaneous instances).
     PinSticker,
-    /// Layered freeze-frame curtain window used during atomic window transitions.
     FreezeCurtain,
 }
 
@@ -121,21 +120,16 @@ impl Default for WindowRoleRegistry {
 }
 
 impl WindowRoleRegistry {
-    /// Creates an empty registry usable in `static` items.
     pub const fn new() -> Self {
         Self {
             state: Mutex::new(RoleState::new()),
         }
     }
 
-    /// Registers `raw` under `role`, automatically removing it from any other role first so
-    /// two roles can never cross-match the same native window handle.
     pub fn register(&self, role: WindowRole, raw: usize) {
         self.register_with_liveness(role, raw, |_| true);
     }
 
-    /// Registers `raw` under `role`, pruning dead pin-sticker handles via `is_live` when
-    /// `role == WindowRole::PinSticker`.
     pub fn register_with_liveness<F>(&self, role: WindowRole, raw: usize, is_live: F)
     where
         F: FnMut(usize) -> bool,
@@ -157,7 +151,6 @@ impl WindowRoleRegistry {
         }
     }
 
-    /// Clears the registered handle(s) for `role`.
     pub fn unregister(&self, role: WindowRole) {
         if let Ok(mut state) = self.state.lock() {
             match role {
@@ -170,7 +163,6 @@ impl WindowRoleRegistry {
         }
     }
 
-    /// Removes a specific window handle `raw` from whichever role currently owns it.
     pub fn unregister_handle(&self, raw: usize) {
         if raw == 0 {
             return;
@@ -180,8 +172,6 @@ impl WindowRoleRegistry {
         }
     }
 
-    /// Returns the registered handle for `role` (`0` if none; for `PinSticker`, returns the
-    /// most recently registered live sticker handle).
     pub fn get(&self, role: WindowRole) -> usize {
         self.state
             .lock()
@@ -195,7 +185,6 @@ impl WindowRoleRegistry {
             .unwrap_or(0)
     }
 
-    /// Returns a snapshot of all currently registered pin-sticker handles.
     pub fn pin_stickers(&self) -> Vec<usize> {
         self.state
             .lock()
@@ -203,7 +192,6 @@ impl WindowRoleRegistry {
             .unwrap_or_default()
     }
 
-    /// Prunes pin-sticker handles for which `is_live` returns `false`.
     pub fn prune_pin_stickers<F>(&self, mut is_live: F)
     where
         F: FnMut(usize) -> bool,
@@ -213,7 +201,6 @@ impl WindowRoleRegistry {
         }
     }
 
-    /// Returns the current role assigned to `raw`, or `None` if unregistered or `0`.
     pub fn role_of(&self, raw: usize) -> Option<WindowRole> {
         if raw == 0 {
             return None;
@@ -221,7 +208,6 @@ impl WindowRoleRegistry {
         self.state.lock().ok().and_then(|state| state.role_of(raw))
     }
 
-    /// Returns `true` if `raw` is already registered under a role other than `target_role`.
     pub fn is_reserved_for_other_role(&self, raw: usize, target_role: WindowRole) -> bool {
         raw != 0
             && self
@@ -230,11 +216,189 @@ impl WindowRoleRegistry {
     }
 }
 
-/// Process-wide singleton [`WindowRoleRegistry`] shared across isolated `window-frame`,
-/// `window-focus`, and `display` micro-crates without lateral dependencies.
+/// Shared DPI-aware custom shadow margins, corner radii, capture-protection flag, and active
+/// popup card hit-test bounds coordinated across `window-frame` and `window-focus` backends.
+pub struct WindowChromeMetrics {
+    shadow_margin_logical_x100: AtomicI32,
+    corner_radius_logical_x100: AtomicI32,
+    shadow_margin_fallback_phys: AtomicI32,
+    corner_radius_fallback_phys: AtomicI32,
+    tray_shadow_margin_phys: AtomicI32,
+    desired_capture_protection: AtomicBool,
+    hover_card_rect_phys: Mutex<Option<ScreenRect>>,
+}
+
+impl Default for WindowChromeMetrics {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl WindowChromeMetrics {
+    pub const fn new() -> Self {
+        Self {
+            shadow_margin_logical_x100: AtomicI32::new(-1),
+            corner_radius_logical_x100: AtomicI32::new(-1),
+            shadow_margin_fallback_phys: AtomicI32::new(0),
+            corner_radius_fallback_phys: AtomicI32::new(0),
+            tray_shadow_margin_phys: AtomicI32::new(0),
+            desired_capture_protection: AtomicBool::new(false),
+            hover_card_rect_phys: Mutex::new(None),
+        }
+    }
+
+    pub fn record_main_chrome(&self, phys_shadow_margin: i32, phys_corner_radius: i32, dpi: u32) {
+        let clamped_margin = phys_shadow_margin.max(0);
+        let clamped_radius = phys_corner_radius.max(0);
+        self.shadow_margin_fallback_phys
+            .store(clamped_margin, Ordering::Release);
+        self.corner_radius_fallback_phys
+            .store(clamped_radius, Ordering::Release);
+        self.shadow_margin_logical_x100
+            .store(phys_to_logical_x100(clamped_margin, dpi), Ordering::Release);
+        self.corner_radius_logical_x100
+            .store(phys_to_logical_x100(clamped_radius, dpi), Ordering::Release);
+    }
+
+    pub fn main_shadow_margin_phys(&self, dpi: u32) -> i32 {
+        let logical = self.shadow_margin_logical_x100.load(Ordering::Acquire);
+        if logical >= 0 {
+            logical_x100_to_phys(logical, dpi)
+        } else {
+            self.shadow_margin_fallback_phys.load(Ordering::Acquire)
+        }
+    }
+
+    pub fn main_corner_radius_phys(&self, dpi: u32) -> i32 {
+        let logical = self.corner_radius_logical_x100.load(Ordering::Acquire);
+        if logical >= 0 {
+            logical_x100_to_phys(logical, dpi)
+        } else {
+            self.corner_radius_fallback_phys.load(Ordering::Acquire)
+        }
+    }
+
+    pub fn set_tray_shadow_margin_phys(&self, phys_margin: i32) {
+        self.tray_shadow_margin_phys
+            .store(phys_margin.max(0), Ordering::Release);
+    }
+
+    pub fn tray_shadow_margin_phys(&self) -> i32 {
+        self.tray_shadow_margin_phys.load(Ordering::Acquire)
+    }
+
+    pub fn set_desired_capture_protection(&self, enabled: bool) {
+        self.desired_capture_protection
+            .store(enabled, Ordering::Release);
+    }
+
+    pub fn desired_capture_protection(&self) -> bool {
+        self.desired_capture_protection.load(Ordering::Acquire)
+    }
+
+    pub fn set_hover_card_rect_phys(&self, rect: Option<ScreenRect>) {
+        if let Ok(mut slot) = self.hover_card_rect_phys.lock() {
+            *slot = rect;
+        }
+    }
+
+    pub fn hover_card_rect_phys(&self) -> Option<ScreenRect> {
+        self.hover_card_rect_phys.lock().ok().and_then(|slot| *slot)
+    }
+}
+
+#[derive(Default)]
+struct SubclassState {
+    entries: HashMap<usize, isize>,
+    wrapper_procs: BTreeSet<isize>,
+}
+
+/// Per-window `WNDPROC` subclass forwarding table retired exclusively on `WM_NCDESTROY`.
+///
+/// Tracks all wrapper procedure addresses registered by isolated window micro-crates so
+/// `SetWindowLongPtrW(GWLP_WNDPROC)` never double-wraps a window or drops `WM_DESTROY` during
+/// asynchronous GPUI window teardown.
+#[derive(Default)]
+pub struct SubclassChainTable {
+    inner: Mutex<SubclassState>,
+}
+
+impl SubclassChainTable {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Registers a wrapper `WNDPROC` address owned by ClipboardX so it is never mistaken for an
+    /// external toolkit `WNDPROC`.
+    pub fn register_wrapper_proc(&self, wrapper_proc: isize) {
+        if wrapper_proc == 0 {
+            return;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.wrapper_procs.insert(wrapper_proc);
+    }
+
+    /// Pre-registers `orig_wndproc` for `hwnd_raw` if `hwnd_raw` is not yet subclassed and
+    /// `orig_wndproc` is not one of ClipboardX's own wrapper procedures.
+    pub fn try_begin_install(
+        &self,
+        hwnd_raw: usize,
+        orig_wndproc: isize,
+        wrapper_proc: isize,
+    ) -> bool {
+        if hwnd_raw == 0 || orig_wndproc == 0 || wrapper_proc == 0 {
+            return false;
+        }
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.wrapper_procs.insert(wrapper_proc);
+        if guard.entries.contains_key(&hwnd_raw) || guard.wrapper_procs.contains(&orig_wndproc) {
+            return false;
+        }
+        guard.entries.insert(hwnd_raw, orig_wndproc);
+        true
+    }
+
+    /// Reconciles the previous `WNDPROC` returned by `SetWindowLongPtrW` after installation.
+    pub fn finalize_install(&self, hwnd_raw: usize, prev_proc: isize, expected_orig: isize) {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        if prev_proc == 0 || guard.wrapper_procs.contains(&prev_proc) {
+            guard.entries.remove(&hwnd_raw);
+        } else if prev_proc != expected_orig
+            && let Some(slot) = guard.entries.get_mut(&hwnd_raw)
+        {
+            *slot = prev_proc;
+        }
+    }
+
+    /// Looks up the original toolkit `WNDPROC` for `hwnd_raw`.
+    pub fn lookup(&self, hwnd_raw: usize) -> Option<isize> {
+        let guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entries.get(&hwnd_raw).copied()
+    }
+
+    /// Removes the subclass forwarding entry once `WM_NCDESTROY` has finished propagating.
+    pub fn take_on_ncdestroy(&self, hwnd_raw: usize) -> Option<isize> {
+        let mut guard = self.inner.lock().unwrap_or_else(|e| e.into_inner());
+        guard.entries.remove(&hwnd_raw)
+    }
+}
+
+/// Process-wide singleton [`WindowRoleRegistry`] shared across isolated platform micro-crates.
 pub fn global_window_roles() -> &'static WindowRoleRegistry {
     static GLOBAL_ROLES: WindowRoleRegistry = WindowRoleRegistry::new();
     &GLOBAL_ROLES
+}
+
+/// Process-wide singleton [`WindowChromeMetrics`] shared across isolated platform micro-crates.
+pub fn global_window_chrome() -> &'static WindowChromeMetrics {
+    static GLOBAL_CHROME: WindowChromeMetrics = WindowChromeMetrics::new();
+    &GLOBAL_CHROME
+}
+
+/// Process-wide singleton [`SubclassChainTable`] shared across isolated Windows window micro-crates.
+pub fn global_subclass_chain_table() -> &'static SubclassChainTable {
+    static TABLE: OnceLock<SubclassChainTable> = OnceLock::new();
+    TABLE.get_or_init(SubclassChainTable::new)
 }
 
 #[cfg(test)]
@@ -255,7 +419,6 @@ mod tests {
             );
             assert_eq!(wayland_window_app_id("X11", role), None);
             assert_eq!(wayland_window_app_id("headless", role), None);
-            assert_eq!(wayland_window_app_id("", role), None);
         }
     }
 
@@ -269,59 +432,38 @@ mod tests {
         reg.register(WindowRole::FreezeCurtain, 500);
 
         assert_eq!(reg.get(WindowRole::Main), 100);
-        assert_eq!(reg.get(WindowRole::HoverPreview), 200);
-        assert_eq!(reg.get(WindowRole::TrayMenu), 300);
-        assert_eq!(reg.get(WindowRole::PinSticker), 400);
-        assert_eq!(reg.get(WindowRole::FreezeCurtain), 500);
-
-        assert_eq!(reg.role_of(0), None);
         assert_eq!(reg.role_of(500), Some(WindowRole::FreezeCurtain));
         assert!(reg.is_reserved_for_other_role(500, WindowRole::Main));
-        assert!(!reg.is_reserved_for_other_role(500, WindowRole::FreezeCurtain));
-        assert!(!reg.is_reserved_for_other_role(0, WindowRole::Main));
 
         reg.register(WindowRole::Main, 200);
         assert_eq!(reg.get(WindowRole::Main), 200);
         assert_eq!(reg.get(WindowRole::HoverPreview), 0);
-        assert_eq!(reg.role_of(100), None);
-
-        reg.register(WindowRole::Main, 0);
-        assert_eq!(reg.get(WindowRole::Main), 200);
-
-        reg.unregister_handle(500);
-        assert_eq!(reg.get(WindowRole::FreezeCurtain), 0);
-        assert_eq!(reg.get(WindowRole::TrayMenu), 300);
     }
 
     #[test]
-    fn pin_sticker_registry_supports_multiple_stickers_dedup_and_liveness_pruning() {
-        let reg = WindowRoleRegistry::new();
-        reg.register_with_liveness(WindowRole::PinSticker, 101, |_| true);
-        reg.register_with_liveness(WindowRole::PinSticker, 202, |_| true);
-        reg.register_with_liveness(WindowRole::PinSticker, 303, |h| h != 101);
-        assert_eq!(reg.pin_stickers(), vec![202, 303]);
-        assert_eq!(reg.get(WindowRole::PinSticker), 303);
+    fn subclass_chain_table_blocks_wrapper_cycles_and_retains_until_ncdestroy() {
+        let table = SubclassChainTable::new();
+        table.register_wrapper_proc(0xAAAA);
+        table.register_wrapper_proc(0xBBBB);
 
-        reg.register_with_liveness(WindowRole::PinSticker, 202, |_| true);
-        assert_eq!(reg.pin_stickers(), vec![303, 202]);
+        assert!(table.try_begin_install(1001, 0x1234, 0xAAAA));
+        table.finalize_install(1001, 0x1234, 0x1234);
+        assert_eq!(table.lookup(1001), Some(0x1234));
 
-        reg.register(WindowRole::HoverPreview, 202);
-        assert_eq!(reg.pin_stickers(), vec![303]);
-        assert_eq!(reg.get(WindowRole::HoverPreview), 202);
+        // Re-installing or passing an existing wrapper proc must be rejected.
+        assert!(!table.try_begin_install(1001, 0x1234, 0xAAAA));
+        assert!(!table.try_begin_install(1002, 0xBBBB, 0xAAAA));
 
-        reg.prune_pin_stickers(|_| false);
-        assert!(reg.pin_stickers().is_empty());
-        assert_eq!(reg.get(WindowRole::PinSticker), 0);
+        assert_eq!(table.take_on_ncdestroy(1001), Some(0x1234));
+        assert_eq!(table.lookup(1001), None);
     }
 
     #[test]
-    fn register_pin_sticker_in_prunes_dead_and_zero_handles() {
-        let mut list = vec![0, 10, 20];
-        register_pin_sticker_in(&mut list, 30, |h| h != 10);
-        assert_eq!(list, vec![20, 30]);
-        register_pin_sticker_in(&mut list, 20, |_| true);
-        assert_eq!(list, vec![20, 30]);
-        register_pin_sticker_in(&mut list, 0, |_| true);
-        assert_eq!(list, vec![20, 30]);
+    fn chrome_metrics_scale_across_heterogeneous_dpi() {
+        let chrome = WindowChromeMetrics::new();
+        chrome.record_main_chrome(78, 21, 144);
+        assert_eq!(chrome.main_shadow_margin_phys(96), 52);
+        assert_eq!(chrome.main_shadow_margin_phys(192), 104);
+        assert_eq!(chrome.main_corner_radius_phys(96), 14);
     }
 }

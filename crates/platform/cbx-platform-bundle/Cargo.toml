@@ -18,6 +18,7 @@ cbx-plat-input.workspace = true
 cbx-plat-system.workspace = true
 cbx-plat-window-focus.workspace = true
 cbx-plat-window-frame.workspace = true
+tracing.workspace = true
 
 [target.'cfg(target_os = "windows")'.dependencies]
 cbx-win-clipboard.workspace = true

@@ -11,3 +11,6 @@ workspace = true
 [dependencies]
 cbx-model.workspace = true
 cbx-plat-system.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+windows.workspace = true

@@ -10,5 +10,7 @@ workspace = true
 
 [dependencies]
 cbx-model.workspace = true
-cbx-plat-input.workspace = true
 cbx-plat-drag.workspace = true
+cbx-plat-input.workspace = true
+global-hotkey.workspace = true
+tracing.workspace = true

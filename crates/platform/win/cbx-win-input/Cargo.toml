@@ -11,3 +11,8 @@ workspace = true
 [dependencies]
 cbx-model.workspace = true
 cbx-plat-input.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+global-hotkey.workspace = true
+tracing.workspace = true
+windows.workspace = true

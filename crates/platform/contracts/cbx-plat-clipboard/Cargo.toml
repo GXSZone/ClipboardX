@@ -10,3 +10,8 @@ workspace = true
 
 [dependencies]
 cbx-model.workspace = true
+clipboard-rs.workspace = true
+hex.workspace = true
+image.workspace = true
+sha2.workspace = true
+tracing.workspace = true

@@ -539,6 +539,14 @@ fn lean_dependencies_and_app_zero_rusqlite() {
         "cbx-app must never depend directly on rusqlite"
     );
 
+    let linux_desktop = parse_crate_manifest(&root.join("crates/platform/linux/cbx-linux-desktop"));
+    for forbidden in ["tray-icon", "gtk", "libappindicator"] {
+        assert!(
+            !linux_desktop.all_deps.contains(forbidden),
+            "cbx-linux-desktop must use pure D-Bus ksni and never depend on `{forbidden}`"
+        );
+    }
+
     let mut files = Vec::new();
     collect_rs_files(&root.join("crates"), &mut files);
     for file in files {
@@ -685,6 +693,95 @@ fn bilingual_locale_files_maintain_strict_key_and_placeholder_symmetry() {
             assert_eq!(
                 zh_ph, en_ph,
                 "interpolation placeholder mismatch for locale key `{key}`"
+            );
+        }
+    }
+}
+
+#[test]
+fn platform_micro_crates_enforce_safety_comments_xinitthreads_and_clean_comments() {
+    let root = workspace_root();
+    let mut os_files = Vec::new();
+    for dir in [
+        "crates/platform/win",
+        "crates/platform/macos",
+        "crates/platform/linux",
+    ] {
+        collect_rs_files(&root.join(dir), &mut os_files);
+    }
+
+    for file in &os_files {
+        let content = fs::read_to_string(file).unwrap_or_default();
+        if content.contains("XOpenDisplay") {
+            assert!(
+                content.contains("XInitThreads"),
+                "X11 source file {:?} calls XOpenDisplay without ensuring XInitThreads",
+                file
+            );
+        }
+
+        let lines: Vec<&str> = content.lines().collect();
+        for (idx, raw_line) in lines.iter().enumerate() {
+            let code = raw_line.split("//").next().unwrap_or("").trim();
+            if code.is_empty()
+                || code.starts_with("#![allow(unsafe_code)]")
+                || code.starts_with("unsafe extern")
+            {
+                continue;
+            }
+            let is_unsafe_fn_sig = code.starts_with("unsafe fn ")
+                || code.starts_with("pub unsafe fn ")
+                || code.contains(") unsafe fn ")
+                || code.contains("extern ");
+            let is_unsafe_block_or_impl = !is_unsafe_fn_sig
+                && (code.starts_with("unsafe {")
+                    || code.starts_with("unsafe{")
+                    || code == "unsafe"
+                    || code.contains(" unsafe {")
+                    || code.contains("(unsafe {")
+                    || code.contains("= unsafe {")
+                    || code.starts_with("unsafe impl ")
+                    || code.contains(" unsafe impl "));
+            if is_unsafe_block_or_impl {
+                let start = idx.saturating_sub(8);
+                let has_safety_doc = lines[start..=idx]
+                    .iter()
+                    .any(|prev| prev.contains("// SAFETY:"));
+                assert!(
+                    has_safety_doc,
+                    "missing `// SAFETY:` justification before unsafe block/impl at {:?}:{}",
+                    file,
+                    idx + 1
+                );
+            }
+        }
+    }
+
+    let mut all_files = Vec::new();
+    collect_rs_files(&root.join("crates"), &mut all_files);
+    let banned_markers = [
+        concat!("Wave", " 0"),
+        concat!("Wave", " 1"),
+        concat!("Wave", " 2"),
+        concat!("Phase", " 1"),
+        concat!("Phase", " 2"),
+        concat!("v2-", "next"),
+        concat!("Plan", " A"),
+    ];
+    for file in all_files {
+        if file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "architecture_axioms.rs")
+        {
+            continue;
+        }
+        let content = fs::read_to_string(&file).unwrap_or_default();
+        for marker in banned_markers {
+            assert!(
+                !content.contains(marker),
+                "internal planning codename `{marker}` must not appear in {:?}",
+                file
             );
         }
     }
