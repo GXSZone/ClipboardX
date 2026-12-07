@@ -366,8 +366,7 @@ impl ShellController {
         });
         let options = WindowOptions {
             window_bounds: Some(bounds),
-            // Match the AppImage's clipboardx.desktop entry before the compositor maps the panel.
-            app_id: (cx.compositor_name() == "Wayland").then(|| "clipboardx".to_owned()),
+            app_id: policy::resolve_main_panel_app_id(cx.compositor_name()),
             titlebar: None,
             focus: true,
             show: true,

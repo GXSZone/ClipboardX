@@ -226,6 +226,16 @@ pub fn uses_strict_os_foreground_focus() -> bool {
     static_capabilities().strict_os_foreground_focus
 }
 
+/// Desktop-entry identity emitted on native Wayland so compositors match `clipboardx.desktop`
+/// and user window rules before the main panel maps.
+pub const MAIN_PANEL_WAYLAND_APP_ID: &str = "clipboardx";
+
+/// Resolves the `WindowOptions::app_id` for the main ClipboardX panel based on the active GPUI
+/// compositor backend, leaving X11 (`WM_CLASS`), Windows, and macOS untouched.
+pub fn resolve_main_panel_app_id(compositor_name: &str) -> Option<String> {
+    (compositor_name == "Wayland").then(|| MAIN_PANEL_WAYLAND_APP_ID.to_owned())
+}
+
 /// Configures a short-lived background helper child process (such as `--native-ocr-worker`)
 /// so it never flashes a visible console window on Windows.
 pub fn configure_background_child_command(cmd: &mut Command) {
@@ -356,5 +366,16 @@ mod tests {
             primary_modifier_is_command(),
             caps.primary_modifier_is_command
         );
+    }
+
+    #[test]
+    fn main_panel_app_id_only_targets_native_wayland_compositor() {
+        assert_eq!(
+            resolve_main_panel_app_id("Wayland"),
+            Some("clipboardx".to_owned())
+        );
+        assert_eq!(resolve_main_panel_app_id("X11"), None);
+        assert_eq!(resolve_main_panel_app_id("headless"), None);
+        assert_eq!(resolve_main_panel_app_id(""), None);
     }
 }
