@@ -63,6 +63,21 @@ pub trait SecretStore: Send + Sync {
     fn clear_vault_trusted_dek(&self) -> Result<(), StorageError>;
 }
 
+/// Content-addressed encrypted blob storage port consumed by history repositories and engines.
+pub trait BlobStorePort: Send + Sync {
+    fn put_bytes(&self, plaintext: &[u8]) -> Result<String, StorageError>;
+    fn put_uncompressed_bytes(&self, plaintext: &[u8]) -> Result<String, StorageError>;
+    fn get_bytes(&self, hash: &str) -> Result<Vec<u8>, StorageError>;
+    fn put_optimized_image(
+        &self,
+        png_bytes: &[u8],
+    ) -> Result<(String, u64, &'static str), StorageError>;
+    fn get_image_png_bytes(&self, hash: &str) -> Result<Vec<u8>, StorageError>;
+    fn put_image_thumbnail(&self, png_bytes: &[u8]) -> Result<String, StorageError>;
+    fn remove_if_exists(&self, hash: &str) -> Result<(), StorageError>;
+    fn blob_file_len(&self, hash: &str) -> u64;
+}
+
 /// Recognized text payload returned by an OCR provider.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct OcrOutput {

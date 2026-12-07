@@ -36,6 +36,33 @@ impl OsKind {
             Self::Linux => "Linux",
         }
     }
+
+    /// Resolves [`OsKind`] from `std::env::consts::OS` without `cfg(target_os)` conditionals.
+    pub fn from_std_env() -> Self {
+        match std::env::consts::OS {
+            "macos" => Self::MacOs,
+            "linux" => Self::Linux,
+            _ => Self::Windows,
+        }
+    }
+}
+
+/// Resolves the canonical signed release manifest asset key (e.g. `"windows-x86_64"`) for `(os, arch)`.
+pub fn release_platform_key_for(os: &str, arch: &str) -> Option<&'static str> {
+    match (os, arch) {
+        ("windows", "x86_64") => Some("windows-x86_64"),
+        ("windows", "aarch64") => Some("windows-aarch64"),
+        ("macos", "aarch64") => Some("macos-aarch64"),
+        ("macos", "x86_64") => Some("macos-x86_64"),
+        ("linux", "x86_64") => Some("linux-x86_64"),
+        ("linux", "aarch64") => Some("linux-aarch64"),
+        _ => None,
+    }
+}
+
+/// Resolves the canonical signed release manifest asset key for the active runtime environment.
+pub fn current_release_platform_key() -> Option<&'static str> {
+    release_platform_key_for(std::env::consts::OS, std::env::consts::ARCH)
 }
 
 /// Standardized desktop display session protocol classification (SSOT).
