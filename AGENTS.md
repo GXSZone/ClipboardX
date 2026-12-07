@@ -55,13 +55,13 @@ crates/
 1. **SSOT 唯一定义**：`FilterTab`、`SmartSubtype`、`SettingsTab`、`ShortcutAction`、`ThemeTokens`、`AppConfig`、`PlatformCapabilities`、多屏几何与窗口角色唯一定义在 `cbx-model`。
 2. **高内聚优先**：代码文件与模块划分以单一职责与高内聚为第一原则；注释统一使用简洁英文描述功能与设计意图，严禁出现过程性阶段或方案代号。
 3. **一步到位重构**：破坏式替换旧类型与旧字段，严禁保留过渡 shim、废弃别名或死代码。
-4. **务实瘦身依赖**：瘦身使用 `gpui-kit = { default-features = false, features = ["component"] }`，保留 `regex`（正则检索与忽略规则）与 `mimalloc`，严禁引入 `enigo` / `syntect` / `gpui-kit-assets` / `tracing-appender` / `reqwest` / `tokio`。
+4. **务实瘦身依赖**：瘦身使用 `gpui-kit = { version = "0.13.0", default-features = false, features = ["gpui-pre", "component", "x11"] }`，D-Bus 栈（`ksni` / `zbus`）强制 `default-features = false` + `async-io`（零 `tokio`），保留 `regex`（正则检索与忽略规则）与 `mimalloc`，严禁引入 `enigo` / `syntect` / `gpui-kit-assets` / `tracing-appender` / `reqwest` / `tokio` / `clipboard-rs` / `clipboard-win` / `arboard`。
 
 ---
 
 ## 4. 代码质量门禁（Rust 2024）
 
-- **工具链与 Lint**：`edition = "2024"`、`rust-version = "1.89"`；生产代码严禁 `unwrap` / `expect` / `panic` / `todo` / `unimplemented` 与任何 `#[allow(clippy::*)]`。
+- **工具链与 Lint**：`edition = "2024"`、`rust-version = "1.94"`；生产代码严禁 `unwrap` / `expect` / `panic` / `todo` / `unimplemented` 与任何 `#[allow(clippy::*)]`。
 - **内存与隐私安全**：全仓仅 `crates/platform/{win,macos,linux}/*` 允许 `unsafe` 且每块必附 `// SAFETY:`，其余 18 个 Crate 强制 `#![forbid(unsafe_code)]`；密钥字节统一用 `zeroize::Zeroizing<...>`，剪贴板写回/还原用 RAII Guard；`tracing` 日志严禁输出剪贴板明文、账号、密码或窗口标题。
 - **提交前强门禁**：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；由 `crates/cbx-model/tests/architecture_axioms.rs` 自动强制校验 44-Crate DAG、26 平台微 Crate 零横向依赖、`unsafe` 隔离、非平台零 `target_os`、全仓零 `#[allow(clippy::*)]`、禁用常量 `chunks_exact(N)`、瘦身依赖、UI 零 `rusqlite`、单文件 `<= 1,500` 行高内聚上限、中英文 100% 键对称及治理文档完整性。
 - **测试组织**：单元测试内联于源码底部 `#[cfg(test)] mod tests`；集成/属性/契约测试置于各 crate 的 `tests/` 目录。
