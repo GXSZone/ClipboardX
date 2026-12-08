@@ -365,6 +365,7 @@ impl HistoryPanel {
         self.group_editing_id = None;
         self.confirm_clear_open = false;
         self.color_picker = None;
+        let _ = self.stop_lan_drop_server();
         self.context_menu = None;
         self.active_index = None;
         self.pointer_hovered_index = None;
@@ -414,6 +415,7 @@ impl HistoryPanel {
     /// Releases the currently displayed full-resolution preview image handle, clears multi-selection,
     /// and zeroizes any revealed vault password when hiding the panel or collapsing to the mini-capsule.
     pub fn release_full_preview_image(&mut self) -> Option<Arc<Image>> {
+        let _ = self.stop_lan_drop_server();
         self.multi_selection.clear();
         self.revealed_vault_secret = None;
         self.vault_ui.reveal_password = false;
@@ -438,6 +440,7 @@ impl HistoryPanel {
         self.row_icon_drag = None;
         self.revealed_sensitive_id = None;
         self.color_picker = None;
+        let _ = self.stop_lan_drop_server();
         self.word_explode = WordExplodeState::new();
         self.multi_selection.clear();
         self.undo_stack.prune_expired_at(Instant::now());
@@ -703,6 +706,7 @@ impl HistoryPanel {
                 self.cached_image = None;
             }
         }
+        self.sync_lan_drop_shared_clip();
     }
 
     pub(super) fn select_index(&mut self, index: usize, cx: &mut Context<'_, Self>) {
@@ -722,6 +726,7 @@ impl HistoryPanel {
                 self.vault_ui.reveal_password = false;
                 let req = self.hover_preview_request_for_index(clamped, true);
                 (self.on_request)(PanelRequest::HoverPreview(req));
+                self.sync_lan_drop_shared_clip();
             } else {
                 self.load_preview_entry();
             }

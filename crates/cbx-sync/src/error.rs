@@ -1,0 +1,71 @@
+//! Standardized error types for QR encoding, client-side E2EE envelopes, WebDAV transport,
+//! causal synchronization coordination, and on-demand LAN quick-drop sessions.
+
+use std::fmt;
+
+use cbx_model::{ClipboardXError, StorageError};
+
+/// Error hierarchy produced by `cbx-sync` components.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum SyncError {
+    /// Local SQLite history or CAS blob persistence failure.
+    Storage(StorageError),
+    /// Cryptographic KDF, AEAD sealing, or integrity check failure.
+    Crypto(String),
+    /// AEAD authentication tag mismatch (wrong passphrase, tampered ciphertext, or swapped AAD path).
+    AuthenticationFailed(String),
+    /// Passphrase validation or remote `key_check.cxs` verification failure.
+    InvalidPassphrase(String),
+    /// HTTP/WebDAV network, status code, or timeout error.
+    Transport(String),
+    /// HTTP 401/403 authentication or authorization rejection from WebDAV endpoint.
+    Unauthorized(String),
+    /// QR Code capacity, encoding, or PNG rasterization error.
+    QrEncode(String),
+    /// LAN quick-drop socket binding or payload validation failure.
+    LanDrop(String),
+    /// Malformed configuration or remote repository metadata.
+    InvalidConfig(String),
+}
+
+impl fmt::Display for SyncError {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        match self {
+            Self::Storage(err) => write!(f, "sync storage error: {err}"),
+            Self::Crypto(msg) => write!(f, "sync crypto error: {msg}"),
+            Self::AuthenticationFailed(msg) => {
+                write!(f, "sync E2EE authentication failed: {msg}")
+            }
+            Self::InvalidPassphrase(msg) => write!(f, "invalid sync E2EE passphrase: {msg}"),
+            Self::Transport(msg) => write!(f, "sync transport error: {msg}"),
+            Self::Unauthorized(msg) => write!(f, "sync endpoint unauthorized: {msg}"),
+            Self::QrEncode(msg) => write!(f, "QR encoding error: {msg}"),
+            Self::LanDrop(msg) => write!(f, "LAN quick-drop error: {msg}"),
+            Self::InvalidConfig(msg) => write!(f, "invalid sync configuration: {msg}"),
+        }
+    }
+}
+
+impl std::error::Error for SyncError {}
+
+impl From<StorageError> for SyncError {
+    fn from(err: StorageError) -> Self {
+        Self::Storage(err)
+    }
+}
+
+impl From<SyncError> for ClipboardXError {
+    fn from(err: SyncError) -> Self {
+        match err {
+            SyncError::Storage(s) => Self::Storage(s),
+            SyncError::Crypto(msg) => Self::Storage(StorageError::Crypto(msg)),
+            SyncError::AuthenticationFailed(msg) => Self::Storage(StorageError::Crypto(msg)),
+            SyncError::InvalidPassphrase(msg) => Self::Storage(StorageError::Crypto(msg)),
+            SyncError::Transport(msg) => Self::Storage(StorageError::BlobIo(msg)),
+            SyncError::Unauthorized(msg) => Self::Config(format!("WebDAV unauthorized: {msg}")),
+            SyncError::QrEncode(msg) => Self::Validation(msg),
+            SyncError::LanDrop(msg) => Self::Validation(msg),
+            SyncError::InvalidConfig(msg) => Self::Config(msg),
+        }
+    }
+}

@@ -53,7 +53,9 @@ use self::config_persister::{
     ConfigPersister, PENDING_TOAST_TTL, push_toast_to_slot, take_fresh_toast_from_slot,
 };
 use self::paste_executor::PasteExecutor;
+pub use self::services::RuntimeEventSink;
 use self::storage_worker::spawn_isolated_engine_actor;
+pub use self::storage_worker::{LoadedSyncCredentials, SyncCredentialsStore};
 
 /// Events sent from background listeners, engine snapshots, or settings to the GPUI UI loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -191,6 +193,7 @@ pub struct AppRuntime {
     config_persister: ConfigPersister,
     pub config: Arc<Mutex<AppConfig>>,
     pub engine: CoreEngineActor,
+    pub(super) sync_credentials: SyncCredentialsStore,
     snapshot: SnapshotReadHandle,
     pub ocr_plugins: OcrPluginManager,
     ocr_tx: Sender<ClipItemId>,
@@ -282,7 +285,7 @@ impl AppRuntime {
             trigger_ui_wakeup(&engine_wakeup_slot);
         });
 
-        let engine = spawn_isolated_engine_actor(
+        let (engine, sync_credentials) = spawn_isolated_engine_actor(
             &paths,
             config.clone(),
             &caps,
@@ -394,6 +397,7 @@ impl AppRuntime {
             config_persister,
             config: shared_config,
             engine,
+            sync_credentials,
             snapshot,
             ocr_plugins,
             ocr_tx,

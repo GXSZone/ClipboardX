@@ -269,6 +269,7 @@ impl HistoryPanel {
             || self.content_editing_id.is_some()
             || self.confirm_clear_open
             || self.is_color_picker_open()
+            || self.is_lan_drop_open()
         {
             return true;
         }
@@ -320,6 +321,11 @@ impl HistoryPanel {
         }
 
         if key == "escape" {
+            if self.is_lan_drop_open() {
+                self.close_lan_drop_modal(window, cx);
+                cx.stop_propagation();
+                return;
+            }
             if self.is_color_picker_open() {
                 self.close_color_picker(window, cx);
                 cx.stop_propagation();

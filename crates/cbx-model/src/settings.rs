@@ -329,6 +329,10 @@ impl UiFontScale {
     }
 }
 
+fn default_webdav_remote_dir() -> String {
+    "ClipboardX-Sync".to_owned()
+}
+
 /// Persistent application configuration schema (100% backward-compatible with `v0.7.4` `config.toml`).
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[serde(default)]
@@ -436,6 +440,16 @@ pub struct AppConfig {
     pub update_channel: UpdateChannel,
     #[serde(default)]
     pub ignored_update_version: Option<String>,
+    #[serde(default)]
+    pub webdav_sync_enabled: bool,
+    #[serde(default)]
+    pub webdav_endpoint_url: String,
+    #[serde(default)]
+    pub webdav_username: String,
+    #[serde(default = "default_webdav_remote_dir")]
+    pub webdav_remote_dir: String,
+    #[serde(default)]
+    pub sync_device_name: String,
 }
 
 impl Default for AppConfig {
@@ -539,6 +553,11 @@ impl AppConfig {
             background_auto_update: true,
             update_channel: UpdateChannel::Stable,
             ignored_update_version: None,
+            webdav_sync_enabled: false,
+            webdav_endpoint_url: String::new(),
+            webdav_username: String::new(),
+            webdav_remote_dir: default_webdav_remote_dir(),
+            sync_device_name: String::new(),
         }
     }
 

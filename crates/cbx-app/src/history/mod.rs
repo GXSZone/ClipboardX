@@ -8,6 +8,7 @@ mod clean_transform_strip;
 mod color_picker;
 mod dialogs;
 mod drag_paste;
+mod lan_drop_modal;
 mod list_view;
 mod overlays;
 pub mod preview;
@@ -44,6 +45,7 @@ use crate::focus_driver::{focus_raw_handle, focus_text_input};
 use crate::history::chrome::PanelChromeCtx;
 use crate::history::color_picker::ColorPickerOverlayState;
 use crate::history::drag_paste::MultiSelection;
+use crate::history::lan_drop_modal::LanDropModalState;
 use crate::history::preview::{PreparedPreview, WordExplodeState, clamp_textarea_preview_text};
 use crate::history::undo::DeletedClipUndoStack;
 use crate::platform_bridge::window_shadow_margin;
@@ -240,6 +242,7 @@ pub struct HistoryPanel {
     pub(super) preview_textarea: Entity<TextareaState>,
     pub(super) word_explode: WordExplodeState,
     pub(super) color_picker: Option<ColorPickerOverlayState>,
+    pub(super) lan_drop: Option<LanDropModalState>,
     pub(super) group_popover_open: bool,
     pub(super) confirm_clear_open: bool,
     pub(super) image_actual_size: bool,
@@ -399,6 +402,7 @@ impl HistoryPanel {
             preview_textarea,
             word_explode: WordExplodeState::new(),
             color_picker: None,
+            lan_drop: None,
             group_popover_open: false,
             confirm_clear_open: false,
             image_actual_size: false,
@@ -478,6 +482,7 @@ impl HistoryPanel {
             || self.group_popover_open
             || self.confirm_clear_open
             || self.is_color_picker_open()
+            || self.is_lan_drop_open()
             || self.context_menu.is_some()
     }
 
@@ -502,7 +507,9 @@ impl HistoryPanel {
     /// Closes transient overlay popovers, clears multi-selection, and zeroizes any revealed vault secret
     /// when the panel loses focus or hides.
     pub fn dismiss_transient_popovers(&mut self, cx: &mut Context<'_, Self>) -> bool {
-        let had = self.group_popover_open
+        let stopped_lan_drop = self.stop_lan_drop_server();
+        let had = stopped_lan_drop
+            || self.group_popover_open
             || self.confirm_clear_open
             || self.color_picker.is_some()
             || self.context_menu.is_some()
@@ -870,6 +877,9 @@ impl Render for HistoryPanel {
             }
         }
 
+        if self.lan_drop.is_some() {
+            let _ = self.sync_lan_drop_received(cx);
+        }
         self.sync_pending_toast(cx);
         let copied_badge = self.current_copied_label();
         let is_paused = self.runtime.is_paused();
@@ -1029,6 +1039,7 @@ impl Render for HistoryPanel {
         let note_group_modal = self.render_note_and_group_modal(ui_scale, &palette, cx);
         let confirm_clear_modal = self.render_confirm_clear_modal(ui_scale, &palette, cx);
         let color_picker_modal = self.render_color_picker_modal(ui_scale, &palette, cx);
+        let lan_drop_modal = self.render_lan_drop_modal(ui_scale, &palette, cx);
         let context_overlay = self.render_context_menu_overlay(slim_visual, ui_scale, &palette, cx);
         let group_popover_overlay =
             self.render_group_popover_overlay(slim_visual, ui_scale, &palette, cx);
@@ -1150,6 +1161,7 @@ impl Render for HistoryPanel {
             .when_some(note_group_modal, |el, modal| el.child(modal))
             .when_some(confirm_clear_modal, |el, modal| el.child(modal))
             .when_some(color_picker_modal, |el, modal| el.child(modal))
+            .when_some(lan_drop_modal, |el, modal| el.child(modal))
             .when_some(group_popover_overlay, |el, overlay| el.child(overlay))
             .when_some(context_overlay, |el, overlay| el.child(overlay))
     }

@@ -11,6 +11,7 @@ mod privacy;
 mod release_notes;
 mod shared;
 mod storage;
+mod sync_card;
 mod vault;
 mod window_sticker;
 
@@ -44,6 +45,7 @@ use crate::runtime::{AppRuntime, HotkeySlot, StorageBreakdown};
 
 use self::privacy::push_unique_blacklist_app;
 use self::shared::{CloseCallback, bi, spx};
+use self::sync_card::build_sync_input_entities;
 
 /// Borderless nine-page settings center with a three-group navigation rail and `L1` content island.
 pub struct SettingsView {
@@ -68,6 +70,13 @@ pub struct SettingsView {
     pub(super) vault_pass_changing: bool,
     pub(super) vault_pass_status: Option<(String, bool)>,
     pub(super) cbx_pass_input: Entity<InputState>,
+    pub(super) sync_endpoint_input: Entity<InputState>,
+    pub(super) sync_username_input: Entity<InputState>,
+    pub(super) sync_remote_dir_input: Entity<InputState>,
+    pub(super) sync_webdav_pass_input: Entity<InputState>,
+    pub(super) sync_e2ee_pass_input: Entity<InputState>,
+    pub(super) sync_in_progress: bool,
+    pub(super) sync_status: Option<(String, bool)>,
     pub(super) storage_status: Option<(String, bool)>,
     pub(super) ocr_status: Option<String>,
     pub(super) cached_total_count: u64,
@@ -168,6 +177,7 @@ impl SettingsView {
             InputState::new(window, cx)
                 .placeholder(crate::t!("settings.app_rules.input_placeholder").into_owned())
         });
+        let sync_inputs = build_sync_input_entities(&runtime, &cfg, window, cx);
 
         let sub = cx.subscribe_in(&blacklist_input, window, |this, state, ev, win, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) && !state.read(cx).is_composing() {
@@ -258,6 +268,13 @@ impl SettingsView {
             vault_pass_changing: false,
             vault_pass_status: None,
             cbx_pass_input,
+            sync_endpoint_input: sync_inputs.endpoint,
+            sync_username_input: sync_inputs.username,
+            sync_remote_dir_input: sync_inputs.remote_dir,
+            sync_webdav_pass_input: sync_inputs.webdav_pass,
+            sync_e2ee_pass_input: sync_inputs.e2ee_pass,
+            sync_in_progress: false,
+            sync_status: None,
             storage_status: None,
             ocr_status: None,
             cached_total_count: 0,
@@ -300,6 +317,9 @@ impl SettingsView {
         self.active_tab = tab;
         self.release_notes_expanded = false;
         self.storage_status = None;
+        if !self.sync_in_progress {
+            self.sync_status = None;
+        }
         self.ocr_status = None;
         self.blacklist_adding = false;
         self.ignore_regex_adding = false;
@@ -413,6 +433,7 @@ impl SettingsView {
                 cx,
             );
         });
+        self.refresh_sync_locale_placeholders(window, cx);
         cx.notify();
     }
 
@@ -451,6 +472,7 @@ impl SettingsView {
         ]
         .into_iter()
         .any(|input| input.read(cx).is_composing())
+            || self.has_sync_ime_composition(cx)
     }
 
     pub(super) fn stop_hotkey_recording(&mut self) {

@@ -330,6 +330,13 @@ impl HistoryPanel {
                             ),
                             |row, cp_btn| row.child(cp_btn),
                         )
+                        .child(self.render_topbar_lan_drop_btn(
+                            ctrl_box_sz,
+                            slim_visual,
+                            ui_scale,
+                            palette,
+                            cx,
+                        ))
                     })
                     .when(!slim_visual && !is_accounts, |el| {
                         let (g_bg, g_fg) = if group_active {

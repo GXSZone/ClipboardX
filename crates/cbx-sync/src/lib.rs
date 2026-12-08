@@ -1,0 +1,32 @@
+#![forbid(unsafe_code)]
+
+//! Pure-safe cross-device collaboration and client-side end-to-end encrypted synchronization:
+//! - Pure-Rust offline ISO/IEC 18004 QR Code matrix generator ([`qr`])
+//! - On-demand zero-standby-port LAN QR pairing & quick-drop HTTP endpoint ([`lan_drop::LanDropServer`])
+//! - Client-side `Argon2id` + `HKDF-SHA256` + `XChaCha20-Poly1305` AEAD envelope encryption ([`e2ee`])
+//! - Incremental `sync_oplog` WebDAV push/pull coordinator with `UUIDv7` + `HLC` causality merge ([`engine`], [`webdav`])
+
+pub mod e2ee;
+pub mod engine;
+pub mod error;
+pub mod lan_drop;
+pub mod qr;
+pub mod webdav;
+
+pub use e2ee::{
+    E2EE_ENVELOPE_MAGIC, E2EE_REPO_SALT_LEN, E2eeMasterKey, generate_repo_salt, open_e2ee_payload,
+    seal_e2ee_payload,
+};
+pub use engine::{E2eeSyncCoordinator, SyncRunReport};
+pub use error::SyncError;
+pub use lan_drop::{
+    DEFAULT_LAN_DROP_TTL_SECS, LanDropConfig, LanDropServer, LanReceivedItem, LanSharedClip,
+    MAX_LAN_DROP_BODY_BYTES, constant_time_token_eq, detect_lan_ipv4,
+};
+pub use qr::{
+    DEFAULT_QR_QUIET_ZONE, QrEcLevel, QrMatrix, encode_bch_format_bits, encode_bch_version_bits,
+    encode_qr_code, encode_qr_code_with_level,
+};
+pub use webdav::{
+    InMemorySyncTransport, SyncTransport, WebDavTransport, extract_webdav_propfind_filenames,
+};

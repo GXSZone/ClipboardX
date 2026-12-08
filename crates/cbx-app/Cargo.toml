@@ -21,6 +21,7 @@ cbx-platform-shared.workspace = true
 cbx-storage.workspace = true
 cbx-ocr.workspace = true
 cbx-updater.workspace = true
+cbx-sync.workspace = true
 cbx-engine.workspace = true
 cbx-shell-fsm.workspace = true
 cbx-ui-primitives.workspace = true

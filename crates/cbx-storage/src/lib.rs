@@ -18,6 +18,7 @@ pub mod history_maintenance;
 pub mod history_merge;
 pub mod history_queries;
 pub mod history_repo;
+pub mod history_sync;
 pub mod keyring;
 pub mod legacy_decrypt;
 pub mod migrations;
@@ -41,6 +42,10 @@ pub use history_formats::{NewFormatRecord, SyncOplogRecord};
 pub use history_merge::{IngestWriteOutcome, SAME_PLAIN_MERGE_WINDOW_MS, source_apps_compatible};
 pub use history_queries::{ColdSearchQuery, SearchCandidate};
 pub use history_repo::{HistoryStore, ImportClipOptions, NewClipRecord};
+pub use history_sync::{
+    SYNC_INLINE_FORMAT_MAX_BYTES, SyncBatchEvent, SyncClipEnvelope, SyncFormatPayload,
+    collect_sync_batch_blob_hashes, sanitize_meta_json_for_sync,
+};
 pub use keyring::OsSecretStore;
 pub use legacy_decrypt::{
     SQLITE3_PLAINTEXT_HEADER, create_legacy_encrypted_history_fixture,

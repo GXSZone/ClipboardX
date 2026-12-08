@@ -8,6 +8,7 @@ use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Mutex, MutexGuard, PoisonError};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_engine::apply_text_transform;
@@ -28,6 +29,18 @@ use crate::shell::tray_menu::{TRAY_MENU_HEIGHT, TRAY_MENU_WIDTH, TrayMenuCommand
 use crate::shell::{AppWorkspaceView, window_shadow_margin};
 
 static HEADLESS_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+static HEADLESS_UI_SERIAL_LOCK: Mutex<()> = Mutex::new(());
+
+/// Serializes headless GPUI tests that share process-wide `WindowInputArbiter`, global locale,
+/// and OS clipboard state, resetting transient input guards before each test begins.
+pub(crate) fn acquire_headless_ui_test_lock() -> MutexGuard<'static, ()> {
+    let guard = HEADLESS_UI_SERIAL_LOCK
+        .lock()
+        .unwrap_or_else(PoisonError::into_inner);
+    cbx_ui_primitives::reset_window_input_arbiter();
+    crate::i18n::set_locale("zh-CN");
+    guard
+}
 
 struct IsolatedTestDir(PathBuf);
 
@@ -119,6 +132,7 @@ fn open_tray_menu_for_test(
 
 #[gpui_kit::test]
 fn tray_menu_headless_layout_click_actions_shadow_outside_and_escape(cx: &mut TestAppContext) {
+    let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("tray");
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
@@ -228,6 +242,7 @@ fn tray_menu_headless_layout_click_actions_shadow_outside_and_escape(cx: &mut Te
 
 #[gpui_kit::test]
 fn workspace_headless_renders_history_filters_search_and_settings(cx: &mut TestAppContext) {
+    let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("workspace");
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
@@ -340,6 +355,7 @@ fn workspace_headless_renders_history_filters_search_and_settings(cx: &mut TestA
 
 #[gpui_kit::test]
 fn workspace_headless_vault_lock_screen_enforces_lock_and_unlocks(cx: &mut TestAppContext) {
+    let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("vault");
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
@@ -436,6 +452,7 @@ fn workspace_headless_vault_lock_screen_enforces_lock_and_unlocks(cx: &mut TestA
 
 #[gpui_kit::test]
 fn workspace_headless_delete_and_undo_restores_history_item(cx: &mut TestAppContext) {
+    let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("undo");
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
@@ -498,6 +515,7 @@ fn workspace_headless_delete_and_undo_restores_history_item(cx: &mut TestAppCont
 fn workspace_headless_general_settings_and_lossless_derived_edit_restore_cycle(
     cx: &mut TestAppContext,
 ) {
+    let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("derived_and_general");
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
@@ -699,6 +717,7 @@ fn workspace_headless_general_settings_and_lossless_derived_edit_restore_cycle(
 
 #[gpui_kit::test]
 fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut TestAppContext) {
+    let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("sequential_queue_and_rules");
     let Some(runtime) = build_test_runtime(&dir) else {
         return;
@@ -1002,6 +1021,7 @@ fn redraw_headless(vcx: &mut VisualTestContext) {
 
 #[gpui_kit::test]
 fn workspace_headless_word_explode_color_picker_tags_and_eviction_pool(cx: &mut TestAppContext) {
+    let _serial_guard = acquire_headless_ui_test_lock();
     let dir = IsolatedTestDir::new("word_explode_color_tags_eviction");
     let Some(runtime) = build_test_runtime(&dir) else {
         return;

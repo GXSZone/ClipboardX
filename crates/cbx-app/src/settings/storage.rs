@@ -209,6 +209,7 @@ impl SettingsView {
         let retention_card = self.render_retention_card(cfg, s, bold, palette, cx);
         let eviction_pool_card = self.render_pending_eviction_pool_card(s, bold, palette, cx);
         let data_dir_card = self.render_data_dir_card(s, bold, palette, cx);
+        let sync_section = self.render_e2ee_webdav_sync_section(cfg, s, bold, palette, cx);
         let cbx_card = self.render_cbx_archive_card(s, bold, palette, cx);
         let ditto_card = self.render_ditto_migration_card(cfg, s, bold, palette, cx);
 
@@ -242,6 +243,7 @@ impl SettingsView {
                 palette,
             ))
             .child(data_dir_card)
+            .child(sync_section)
             .child(sec_head(
                 bi(
                     cfg.locale,

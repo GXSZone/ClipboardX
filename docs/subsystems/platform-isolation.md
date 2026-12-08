@@ -1,6 +1,6 @@
-# 13-Crate 三层同异分离与单点排障契约 (`docs/subsystems/platform-isolation.md`)
+# 14-Crate 三层同异分离与单点排障契约 (`docs/subsystems/platform-isolation.md`)
 
-> 本文档是 ClipboardX 13-Crate 三层同异分离架构的运行时契约与单点排障地图。
+> 本文档是 ClipboardX 14-Crate 三层同异分离架构的运行时契约与单点排障地图。
 > 变更本页描述的 Trait 边界、DAG 规则或门面接口时，须在同一提交同步更新本文档与 `crates/cbx-model/tests/architecture_axioms.rs`。
 
 ---
@@ -33,7 +33,7 @@
 4. **纯安全平台装配门面（`crates/platform/cbx-platform`）**
    - `#![forbid(unsafe_code)]`，全仓唯一通过 `[target.'cfg(target_os = "...")'.dependencies]` 条件链接并装配当前宿主机后端实现、编排跨能力粘贴/自动填充流程并输出 `PlatformBundle` 的模块。
 5. **纯安全持久化、业务与桌面端层**
-   - 存储与外围：`cbx-storage`（合并 SQLite + CAS Blob 持久化与 Ditto 流式迁移）、`cbx-ocr`、`cbx-updater`；
+   - 存储与外围：`cbx-storage`（合并 SQLite + CAS Blob 持久化与 Ditto 流式迁移）、`cbx-ocr`、`cbx-updater`、`cbx-sync`（按需零常驻端口局域网扫码秒传 + 客户端 E2EE WebDAV 增量 `sync_oplog` 合并同步）；
    - 引擎与状态机：`cbx-engine`（SoA `HotIndex` + 完整正则/拼音/FTS 混合检索 + 单写者 `CoreEngineActor` 发布 `ArcSwap<RenderSnapshot>`）、`cbx-shell-fsm`（纯函数 `ShellFsm` + `FocusStack`）；
    - UI 与宿主：`cbx-ui-primitives`（瘦身 `gpui-kit 0.13.0`、精选本地 SVG、色阶缓存、统一 `UiScale`）、`cbx-app`（单 `FocusDriver`、单 `EffectExecutor`、常驻隐藏主窗口复用与前置焦点归还、设置页全量三态 `CapabilityState` 门控、输入法 `is_composing()` 防误触、单 `storage_worker` 写者、分层 `GpuImageRegistry`、零 `rusqlite`、零 `target_os`）。
 
@@ -59,6 +59,7 @@
 | Linux Wayland 剪贴板受控探针读写、`data-control` 能力探测与隐私探测 | `crates/platform/cbx-platform-linux/src/wayland/clipboard.rs` |
 | Linux Wayland XDG Portal `GlobalShortcuts` 会话绑定、`EIS` 直贴与 `restore_token` | `crates/platform/cbx-platform-linux/src/wayland/input_drag.rs` |
 | 剪贴板持久化、两阶段待清理缓冲池、密码保险箱与 Ditto 迁移 | `crates/cbx-storage/src/` |
+| 局域网扫码秒传（按需随机端口 + 一次性 Token）与客户端 E2EE WebDAV 增量同步 | `crates/cbx-sync/src/` |
 | 全局界面等比缩放与无描边色阶 | `crates/cbx-ui-primitives` + `crates/cbx-model/src/settings.rs` |
 
 ---

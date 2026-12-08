@@ -8,13 +8,14 @@ pub(super) use cbx_ui_primitives::{
 
 use cbx_model::{LayoutSpec, Locale};
 use cbx_ui_primitives::{
-    ThemePalette, input_shield, inter_font_family, mono_font_family, was_blind_drag_consumed,
+    ThemePalette, input_shield, inter_font_family, mono_font_family, reset_blind_drag_click_guard,
+    was_blind_drag_consumed,
 };
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Div, ElementId, Entity, FontWeight, Hsla, SharedString, Window,
-    div, px,
+    AnyElement, App, ClickEvent, Div, ElementId, Entity, FontWeight, Hsla, MouseButton,
+    SharedString, Window, div, px,
 };
 
 /// Selects a concise localized string literal matching `locale` when a micro-label does not
@@ -69,6 +70,9 @@ pub(super) fn sec_pill_btn(
         .line_height(px(spx(ui_scale, 12.0)))
         .font_weight(bold_weight.unwrap_or(FontWeight::MEDIUM))
         .text_color(fg)
+        .on_mouse_down(MouseButton::Left, |_, _, _| {
+            reset_blind_drag_click_guard();
+        })
         .on_click(move |ev, win, cx| {
             if !was_blind_drag_consumed() {
                 on_click(ev, win, cx);
@@ -116,6 +120,9 @@ pub(super) fn card_action_btn(
         .line_height(px(spx(ui_scale, font_px + 3.5)))
         .font_weight(weight)
         .text_color(fg)
+        .on_mouse_down(MouseButton::Left, |_, _, _| {
+            reset_blind_drag_click_guard();
+        })
         .on_click(move |ev, win, cx| {
             if !disabled && !was_blind_drag_consumed() {
                 on_click(ev, win, cx);
@@ -154,6 +161,9 @@ pub(super) fn colored_removable_chip(
         .line_height(px(spx(ui_scale, font_px + 3.2)))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
+        .on_mouse_down(MouseButton::Left, |_, _, _| {
+            reset_blind_drag_click_guard();
+        })
         .on_click(move |ev, win, cx| {
             if !was_blind_drag_consumed() {
                 on_click(ev, win, cx);

@@ -1,4 +1,4 @@
-//! Workspace-wide architecture axiom gates enforcing the consolidated 13-crate strict DAG,
+//! Workspace-wide architecture axiom gates enforcing the consolidated 14-crate strict DAG,
 //! three-layer OS platform isolation, zero lateral sibling capability references,
 //! unsafe-code quarantine, zero-clippy-allow discipline, lean dependencies, high-cohesion
 //! file line budget, and bilingual locale symmetry.
@@ -156,7 +156,7 @@ fn parse_crate_manifest(crate_dir: &Path) -> CrateManifest {
 }
 
 #[test]
-fn workspace_converges_to_exact_13_crates_with_zero_legacy_crates() {
+fn workspace_converges_to_exact_14_crates_with_zero_legacy_crates() {
     let root = workspace_root();
     let members = parse_workspace_members(&root);
     let expected: BTreeSet<&str> = BTreeSet::from([
@@ -169,6 +169,7 @@ fn workspace_converges_to_exact_13_crates_with_zero_legacy_crates() {
         "crates/cbx-storage",
         "crates/cbx-ocr",
         "crates/cbx-updater",
+        "crates/cbx-sync",
         "crates/cbx-engine",
         "crates/cbx-shell-fsm",
         "crates/cbx-ui-primitives",
@@ -177,8 +178,8 @@ fn workspace_converges_to_exact_13_crates_with_zero_legacy_crates() {
     let actual: BTreeSet<&str> = members.iter().map(String::as_str).collect();
     assert_eq!(
         members.len(),
-        13,
-        "workspace must contain exactly 13 crates, found {}: {:?}",
+        14,
+        "workspace must contain exactly 14 crates, found {}: {:?}",
         members.len(),
         members
     );
@@ -219,7 +220,7 @@ fn workspace_converges_to_exact_13_crates_with_zero_legacy_crates() {
 }
 
 #[test]
-fn strict_13_crate_dag_and_zero_cross_os_platform_dependencies() {
+fn strict_14_crate_dag_and_zero_cross_os_platform_dependencies() {
     let root = workspace_root();
     let members = parse_workspace_members(&root);
     let mut manifests: BTreeMap<String, (String, CrateManifest)> = BTreeMap::new();
@@ -239,7 +240,7 @@ fn strict_13_crate_dag_and_zero_cross_os_platform_dependencies() {
     }
 
     let internal_names: BTreeSet<String> = manifests.keys().cloned().collect();
-    assert_eq!(internal_names.len(), 13);
+    assert_eq!(internal_names.len(), 14);
 
     let os_impl_names = BTreeSet::from([
         "cbx-platform-win".to_owned(),
@@ -301,7 +302,8 @@ fn strict_13_crate_dag_and_zero_cross_os_platform_dependencies() {
                     BTreeSet::from(["cbx-model"])
                 }
                 "cbx-updater" => BTreeSet::from(["cbx-model", "cbx-platform-shared"]),
-                "cbx-engine" => BTreeSet::from(["cbx-model", "cbx-storage"]),
+                "cbx-sync" => BTreeSet::from(["cbx-model", "cbx-storage"]),
+                "cbx-engine" => BTreeSet::from(["cbx-model", "cbx-storage", "cbx-sync"]),
                 "cbx-app" => BTreeSet::from([
                     "cbx-model",
                     "cbx-platform",
@@ -309,6 +311,7 @@ fn strict_13_crate_dag_and_zero_cross_os_platform_dependencies() {
                     "cbx-storage",
                     "cbx-ocr",
                     "cbx-updater",
+                    "cbx-sync",
                     "cbx-engine",
                     "cbx-shell-fsm",
                     "cbx-ui-primitives",

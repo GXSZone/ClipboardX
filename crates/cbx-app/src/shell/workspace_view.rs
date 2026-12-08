@@ -206,6 +206,7 @@ impl AppWorkspaceView {
 
     #[cfg(test)]
     pub(crate) fn test_enter_capsule_stage_immediate(&mut self, cx: &mut Context<'_, Self>) {
+        let _ = self.dismiss_transient_popovers(cx);
         self.stage = FloatingStage::MiniCapsuleIdle;
         cx.notify();
     }

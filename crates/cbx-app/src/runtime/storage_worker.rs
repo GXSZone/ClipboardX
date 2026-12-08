@@ -14,12 +14,41 @@ use cbx_engine::{
     AppPaths, ClipboardService, CoreEngine, CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP,
     EngineWakeup, VaultService,
 };
-use cbx_model::{AppConfig, ClipboardXError, PlatformCapabilities, SecretStorePolicy};
+use cbx_model::{
+    AppConfig, ClipboardXError, PlatformCapabilities, SecretStorePolicy, StorageError,
+};
 use cbx_storage::{BlobStore, CryptoKeys, HistoryStore, OsSecretStore, VaultStore};
+use zeroize::Zeroizing;
 
 use crate::logging::redact_home_paths;
 
 const STORAGE_INIT_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Decrypted `(webdav_password, e2ee_master_passphrase)` pair loaded from the active secret store.
+pub type LoadedSyncCredentials = (Zeroizing<String>, Zeroizing<Vec<u8>>);
+
+/// Thread-safe handle for persisting and loading encrypted WebDAV and E2EE sync credentials
+/// without exposing the underlying secret store constructor outside this storage boundary module.
+#[derive(Clone, Debug)]
+pub struct SyncCredentialsStore(Arc<OsSecretStore>);
+
+impl SyncCredentialsStore {
+    /// Persists the WebDAV application password and E2EE master passphrase into the active secret store.
+    pub fn save(&self, webdav_password: &str, e2ee_passphrase: &[u8]) -> Result<(), StorageError> {
+        self.0
+            .save_sync_credentials(webdav_password, e2ee_passphrase)
+    }
+
+    /// Loads previously saved `(webdav_password, e2ee_passphrase)` from the active secret store.
+    pub fn load(&self) -> Result<Option<LoadedSyncCredentials>, StorageError> {
+        self.0.load_sync_credentials()
+    }
+
+    /// Removes stored WebDAV and E2EE sync credentials from the active secret store.
+    pub fn clear(&self) -> Result<(), StorageError> {
+        self.0.clear_sync_credentials()
+    }
+}
 
 /// Scoped watchdog that logs a home-path-redacted `WARN` diagnostic if storage or keyring
 /// initialization stalls longer than `timeout`, and exits immediately with zero resident thread
@@ -69,7 +98,7 @@ pub(super) fn spawn_isolated_engine_actor(
     isolated_local_secret: bool,
     wakeup: Option<EngineWakeup>,
     before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
-) -> Result<CoreEngineActor, ClipboardXError> {
+) -> Result<(CoreEngineActor, SyncCredentialsStore), ClipboardXError> {
     let redacted_dir = redact_home_paths(&paths.data_dir.display().to_string());
     let _watchdog = StorageInitWatchdog::spawn(
         STORAGE_INIT_WATCHDOG_TIMEOUT,
@@ -105,6 +134,7 @@ pub(super) fn spawn_isolated_engine_actor(
     }
     let service = ClipboardService::new(history_store);
 
+    let sync_credentials = SyncCredentialsStore(Arc::clone(&secret_store));
     let vault_store = VaultStore::new(paths.vault_db_path.clone());
     let vault = VaultService::new(vault_store, secret_store);
     if !isolated_local_secret
@@ -117,7 +147,8 @@ pub(super) fn spawn_isolated_engine_actor(
 
     let engine =
         CoreEngine::with_options(service, vault, config, DEFAULT_HOT_INDEX_SOFT_CAP, wakeup)?;
-    CoreEngineActor::spawn(engine)
+    let actor = CoreEngineActor::spawn(engine)?;
+    Ok((actor, sync_credentials))
 }
 
 #[cfg(test)]

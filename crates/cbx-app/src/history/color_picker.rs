@@ -96,6 +96,7 @@ impl HistoryPanel {
             return;
         };
 
+        let _ = self.stop_lan_drop_server();
         self.group_popover_open = false;
         self.confirm_clear_open = false;
         self.context_menu = None;

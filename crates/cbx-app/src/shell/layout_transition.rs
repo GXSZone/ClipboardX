@@ -716,6 +716,9 @@ impl AppWorkspaceView {
     }
 
     pub(super) fn start_page_transition(&mut self, to_settings: bool, cx: &mut Context<'_, Self>) {
+        if to_settings {
+            let _ = self.dismiss_transient_popovers(cx);
+        }
         let duration_ms = if to_settings {
             MotionSpec::SETTINGS_ENTER_MS
         } else {

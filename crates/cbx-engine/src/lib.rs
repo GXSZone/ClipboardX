@@ -27,6 +27,7 @@ pub mod pinyin_index;
 pub mod search;
 pub mod semantic;
 pub mod service;
+pub mod service_sync;
 pub mod service_tags;
 pub mod snapshot;
 pub mod text_hygiene;
@@ -40,6 +41,11 @@ pub use archive::{
     sanitize_config_for_archive,
 };
 pub use cbx_storage::detect_default_ditto_db_path;
+pub use cbx_sync::{
+    E2eeSyncCoordinator, InMemorySyncTransport, LanDropConfig, LanDropServer, LanReceivedItem,
+    LanSharedClip, QrEcLevel, QrMatrix, SyncError, SyncRunReport, SyncTransport, WebDavTransport,
+    encode_qr_code,
+};
 pub use coalescer::{ClipboardCoalescer, CoalesceDecision};
 pub use config::ConfigStore;
 pub use ditto::{DittoImportStats, convert_dib_to_png_isolated, import_ditto_database};
@@ -78,6 +84,7 @@ pub use semantic::{
     mask_sensitive_text, parse_cron_expression, shannon_entropy,
 };
 pub use service::{ClipboardService, DeletedClipSnapshot};
+pub use service_sync::LAN_QUICK_DROP_SOURCE_APP;
 pub use snapshot::{RenderSnapshot, SnapshotReadHandle};
 pub use text_hygiene::{
     format_bytes, is_high_confidence_secret_text, matches_any_ignore_regex,

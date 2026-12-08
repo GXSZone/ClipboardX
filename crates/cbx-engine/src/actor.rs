@@ -11,6 +11,7 @@ use cbx_model::{
     ClipboardXError, ColdClipDetail, FilterTab, GroupId, OsKind, PinMoveDirection, StorageError,
     VaultEntryDraft, VaultEntryId, VaultSecretDetail,
 };
+use cbx_sync::{LanReceivedItem, SyncRunReport};
 use crossbeam_channel::{Receiver, Sender};
 use zeroize::Zeroizing;
 
@@ -248,6 +249,25 @@ pub enum EngineCommand {
     ImportDitto {
         path: PathBuf,
         reply: Sender<Result<DittoImportStats, ClipboardXError>>,
+    },
+    TestWebDavConnection {
+        endpoint_url: String,
+        username: String,
+        password: Zeroizing<String>,
+        remote_dir: String,
+        reply: Sender<Result<(), ClipboardXError>>,
+    },
+    SyncWebDavNow {
+        endpoint_url: String,
+        username: String,
+        password: Zeroizing<String>,
+        remote_dir: String,
+        e2ee_passphrase: Zeroizing<Vec<u8>>,
+        reply: Sender<Result<SyncRunReport, ClipboardXError>>,
+    },
+    IngestLanDropItem {
+        item: LanReceivedItem,
+        reply: Sender<Result<Option<ClipItemId>, ClipboardXError>>,
     },
     Shutdown,
 }
@@ -813,7 +833,7 @@ impl CoreEngineActor {
         }
     }
 
-    fn request<T>(
+    pub(crate) fn request<T>(
         &self,
         build: impl FnOnce(Sender<Result<T, ClipboardXError>>) -> EngineCommand,
     ) -> Result<T, ClipboardXError> {
@@ -1143,6 +1163,39 @@ fn run_actor_loop(mut engine: CoreEngine, rx: Receiver<EngineCommand>) {
             }
             EngineCommand::ImportDitto { path, reply } => {
                 let _ = reply.send(engine.import_ditto(&path));
+            }
+            EngineCommand::TestWebDavConnection {
+                endpoint_url,
+                username,
+                password,
+                remote_dir,
+                reply,
+            } => {
+                let _ = reply.send(engine.test_webdav_connection(
+                    &endpoint_url,
+                    &username,
+                    password,
+                    &remote_dir,
+                ));
+            }
+            EngineCommand::SyncWebDavNow {
+                endpoint_url,
+                username,
+                password,
+                remote_dir,
+                e2ee_passphrase,
+                reply,
+            } => {
+                let _ = reply.send(engine.sync_webdav_now(
+                    &endpoint_url,
+                    &username,
+                    password,
+                    &remote_dir,
+                    &e2ee_passphrase,
+                ));
+            }
+            EngineCommand::IngestLanDropItem { item, reply } => {
+                let _ = reply.send(engine.ingest_lan_drop_item(item));
             }
             EngineCommand::Shutdown => break,
         }

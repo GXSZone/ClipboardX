@@ -6,7 +6,7 @@
 
 - **改动代码前必须先读**：[LESSONS.md](LESSONS.md)（按日期计次演进的实战踩坑库；同一问题出现 ≥3 次即晋升为机器门禁）。
 - **代码规范与强验收门禁**：[docs/code-standards.md](docs/code-standards.md)（一提交一目标、故意打坏红绿验收、多 Agent worktree 防撞、Commit Body 审计留痕、Tag ≠ Release）。
-- **子系统契约文档**：[docs/subsystems/README.md](docs/subsystems/README.md)（含 [13-Crate 三层同异分离与单点排障契约](docs/subsystems/platform-isolation.md)；改子系统边界须同提交同步更新）。
+- **子系统契约文档**：[docs/subsystems/README.md](docs/subsystems/README.md)（含 [14-Crate 三层同异分离与单点排障契约](docs/subsystems/platform-isolation.md)；改子系统边界须同提交同步更新）。
 - **社区 PR 安全熔断与致谢**：[docs/contributors.md](docs/contributors.md)（Harm-First 安全预检、分级署名与人工裁决边界）。
 
 ---
@@ -18,7 +18,7 @@
 
 ---
 
-## 2. 13-Crate 三层同异分离架构与严格 DAG
+## 2. 14-Crate 三层同异分离架构与严格 DAG
 
 ```text
 crates/
@@ -32,6 +32,7 @@ crates/
 ├── cbx-storage/                  # [forbid(unsafe)] 合并 SQLite + CAS Blob 持久化、密钥派生与 Ditto 流式迁移
 ├── cbx-ocr/                      # [forbid(unsafe)] 纯安全异步 OCR 调度（零 target_os、插件验签、有界解压与子进程池）
 ├── cbx-updater/                  # [forbid(unsafe)] Ed25519 验签 + 流式 SHA-256 校验更新器（零 target_os）
+├── cbx-sync/                     # [forbid(unsafe)] 按需零常驻端口局域网扫码秒传 + 客户端 E2EE WebDAV 增量 sync_oplog 同步（零 target_os）
 ├── cbx-engine/                   # [forbid(unsafe)] SoA 热索引 + 多维检索与语义解析 + 单写者 CoreEngineActor 发布 ArcSwap 快照
 ├── cbx-shell-fsm/                # [forbid(unsafe)] 纯函数窗口外壳状态机与确定性键盘焦点栈（零 UI 依赖）
 ├── cbx-ui-primitives/            # [forbid(unsafe)] 瘦身 gpui-kit 视觉原语、色阶缓存、精选本地 SVG、物理弹簧与统一 UiScale
@@ -44,7 +45,8 @@ crates/
 - `cbx-platform-{win,macos,linux}`：仅依赖 `cbx-model` + `cbx-platform-shared`，**三端互不依赖**；包内各故障域能力单文件仅允许依赖本包 `ffi/` 与 `cbx-platform-shared`，**严禁兄弟能力文件横向互相 `use`**。
 - `cbx-platform`：全仓唯一按 `[target.'cfg(target_os = "...")'.dependencies]` 条件链接对应 OS 包的纯安全门面。
 - `cbx-updater`：仅依赖 `cbx-model` + `cbx-platform-shared`。
-- `cbx-engine`：仅依赖 `cbx-model` + `cbx-storage`。
+- `cbx-sync`：仅依赖 `cbx-model` + `cbx-storage`。
+- `cbx-engine`：仅依赖 `cbx-model` + `cbx-storage`（及可选 `cbx-sync`）。
 - `cbx-app`：仅依赖纯安全门面与业务层，严禁直接依赖 `rusqlite` 或任何 OS 实现包 `cbx-platform-{win,macos,linux}`。
 
 **单点排障铁律**：Windows / macOS / Linux 任一平台故障只在对应 `cbx-platform-{win,macos,linux}` 唯一的故障域单文件内修复，绝不波及同包兄弟能力文件、核心业务与其他两端（详表见 [docs/subsystems/platform-isolation.md](docs/subsystems/platform-isolation.md)）。
@@ -63,6 +65,6 @@ crates/
 ## 4. 代码质量门禁（Rust 2024）
 
 - **工具链与 Lint**：`edition = "2024"`、`rust-version = "1.94"`；生产代码严禁 `unwrap` / `expect` / `panic` / `todo` / `unimplemented` 与任何 `#[allow(clippy::*)]`。
-- **内存与隐私安全**：全仓仅 `crates/platform/cbx-platform-{win,macos,linux}` 允许 `unsafe` 且每块必附 `// SAFETY:`，其余 10 个 Crate 强制 `#![forbid(unsafe_code)]`；密钥字节统一用 `zeroize::Zeroizing<...>`，剪贴板写回/还原用 RAII Guard；`tracing` 日志严禁输出剪贴板明文、账号、密码或窗口标题。
-- **提交前强门禁**：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；由 `crates/cbx-model/tests/architecture_axioms.rs` 自动强制校验 13-Crate DAG、同包兄弟能力文件零横向引用、`unsafe` 隔离、非平台零 `target_os`、Linux 零 `dbus-send`、全仓零 `#[allow(clippy::*)]`、禁用常量 `chunks_exact(N)`、瘦身依赖、UI 零 `rusqlite`、单文件 `<= 1,500` 行高内聚上限、中英文 100% 键对称及治理文档完整性。
+- **内存与隐私安全**：全仓仅 `crates/platform/cbx-platform-{win,macos,linux}` 允许 `unsafe` 且每块必附 `// SAFETY:`，其余 11 个 Crate 强制 `#![forbid(unsafe_code)]`；密钥字节统一用 `zeroize::Zeroizing<...>`，剪贴板写回/还原用 RAII Guard；`tracing` 日志严禁输出剪贴板明文、账号、密码或窗口标题。
+- **提交前强门禁**：`cargo fmt --all -- --check`、`cargo check --workspace --all-targets`、`cargo clippy --workspace --all-targets -- -D warnings`、`cargo test --workspace` 全绿；由 `crates/cbx-model/tests/architecture_axioms.rs` 自动强制校验 14-Crate DAG、同包兄弟能力文件零横向引用、`unsafe` 隔离、非平台零 `target_os`、Linux 零 `dbus-send`、全仓零 `#[allow(clippy::*)]`、禁用常量 `chunks_exact(N)`、瘦身依赖、UI 零 `rusqlite`、单文件 `<= 1,500` 行高内聚上限、中英文 100% 键对称及治理文档完整性。
 - **测试组织**：单元测试内联于源码底部 `#[cfg(test)] mod tests`；集成/属性/契约测试置于各 crate 的 `tests/` 目录。

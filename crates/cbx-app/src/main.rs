@@ -11,6 +11,8 @@ static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 pub mod diagnose;
 pub mod focus_driver;
 #[cfg(test)]
+mod headless_sync_tests;
+#[cfg(test)]
 mod headless_ui_tests;
 pub mod history;
 pub mod i18n;

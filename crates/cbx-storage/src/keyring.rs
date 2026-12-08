@@ -1,16 +1,34 @@
 //! Policy-driven secret storage backed by native OS credential stores or `0o600` local key files.
 
+use std::fs;
 use std::path::{Path, PathBuf};
 
 use cbx_model::{SecretStore, SecretStorePolicy, StorageError};
+use chacha20poly1305::XChaCha20Poly1305;
+use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use keyring::Entry;
 use rand::Rng;
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
+
+use crate::crypto::CryptoKeys;
 
 const KEYRING_SERVICE: &str = "io.clipboardx.app";
 const MASTER_KEY_ACCOUNT: &str = "master_key_v1";
 const VAULT_DEK_ACCOUNT: &str = "vault_trusted_dek_v1";
+const SYNC_CREDENTIALS_ACCOUNT: &str = "webdav_e2ee_sync_v1";
+const LOCAL_SYNC_CREDENTIALS_FILE: &str = ".sync_credentials.enc";
+const SYNC_CREDENTIALS_AAD: &[u8] = b"clipboardx.sync.credentials.v1";
 const MASTER_KEY_LEN: usize = 32;
+
+/// Zeroizing `(webdav_password, e2ee_passphrase)` credential pair loaded from [`OsSecretStore`].
+pub type StoredSyncCredentialPair = (Zeroizing<String>, Zeroizing<Vec<u8>>);
+
+#[derive(Serialize, Deserialize)]
+struct StoredSyncCredentials {
+    webdav_password: String,
+    e2ee_passphrase_hex: String,
+}
 
 /// Production `SecretStore` driven entirely by the platform-detected [`SecretStorePolicy`].
 ///
@@ -73,6 +91,151 @@ impl OsSecretStore {
     /// Returns the configured local data directory, if any.
     pub fn data_dir(&self) -> Option<&Path> {
         self.data_dir.as_deref()
+    }
+
+    /// Persists the WebDAV application password and client-side E2EE master passphrase in the
+    /// active secret store (native OS credential manager under [`SecretStorePolicy::OsKeyring`],
+    /// or `XChaCha20-Poly1305` sealed under `.master.key` inside `<data_dir>/.sync_credentials.enc`
+    /// under [`SecretStorePolicy::LocalProtectedFileWithKeyringMigration`]), never writing
+    /// plaintext secrets to `config.toml`.
+    pub fn save_sync_credentials(
+        &self,
+        webdav_password: &str,
+        e2ee_passphrase: &[u8],
+    ) -> Result<(), StorageError> {
+        let record = StoredSyncCredentials {
+            webdav_password: webdav_password.to_owned(),
+            e2ee_passphrase_hex: hex::encode(e2ee_passphrase),
+        };
+        let serialized = Zeroizing::new(
+            serde_json::to_vec(&record)
+                .map_err(|err| StorageError::Crypto(format!("encode sync credentials: {err}")))?,
+        );
+        match self.policy {
+            SecretStorePolicy::OsKeyring => {
+                let entry = Self::entry(SYNC_CREDENTIALS_ACCOUNT)?;
+                entry.set_secret(&serialized).map_err(|err| {
+                    StorageError::Keyring(format!("save sync credentials failed: {err}"))
+                })
+            }
+            SecretStorePolicy::LocalProtectedFileWithKeyringMigration => {
+                let data_dir = self.data_dir.as_deref().ok_or_else(|| {
+                    StorageError::Keyring(
+                        "local protected key policy requires a configured data_dir".to_owned(),
+                    )
+                })?;
+                let master_key = self.get_or_create_master_key()?;
+                let subkeys = CryptoKeys::derive_from_master(&master_key)?;
+                let cipher = XChaCha20Poly1305::new((&*subkeys.blob_key).into());
+                let mut nonce = [0u8; 24];
+                rand::rng().fill_bytes(&mut nonce);
+                let ct = cipher
+                    .encrypt(
+                        (&nonce).into(),
+                        Payload {
+                            msg: &serialized,
+                            aad: SYNC_CREDENTIALS_AAD,
+                        },
+                    )
+                    .map_err(|_| {
+                        StorageError::Crypto("encrypt local sync credentials failed".to_owned())
+                    })?;
+                let mut sealed = Vec::with_capacity(24 + ct.len());
+                sealed.extend_from_slice(&nonce);
+                sealed.extend_from_slice(&ct);
+                fs::create_dir_all(data_dir).map_err(|err| {
+                    StorageError::Keyring(format!("create data_dir for sync credentials: {err}"))
+                })?;
+                fs::write(data_dir.join(LOCAL_SYNC_CREDENTIALS_FILE), sealed).map_err(|err| {
+                    StorageError::Keyring(format!("write sealed sync credentials: {err}"))
+                })
+            }
+        }
+    }
+
+    /// Loads previously saved `(webdav_password, e2ee_passphrase)` from the active secret store.
+    pub fn load_sync_credentials(&self) -> Result<Option<StoredSyncCredentialPair>, StorageError> {
+        let raw_json: Zeroizing<Vec<u8>> = match self.policy {
+            SecretStorePolicy::OsKeyring => {
+                let entry = Self::entry(SYNC_CREDENTIALS_ACCOUNT)?;
+                match entry.get_secret() {
+                    Ok(bytes) if !bytes.is_empty() => Zeroizing::new(bytes),
+                    Ok(_) | Err(keyring::Error::NoEntry) => return Ok(None),
+                    Err(err) => {
+                        return Err(StorageError::Keyring(format!(
+                            "load sync credentials failed: {err}"
+                        )));
+                    }
+                }
+            }
+            SecretStorePolicy::LocalProtectedFileWithKeyringMigration => {
+                let Some(data_dir) = self.data_dir.as_deref() else {
+                    return Ok(None);
+                };
+                let path = data_dir.join(LOCAL_SYNC_CREDENTIALS_FILE);
+                if !path.is_file() {
+                    return Ok(None);
+                }
+                let sealed = fs::read(&path).map_err(|err| {
+                    StorageError::Keyring(format!("read sealed sync credentials: {err}"))
+                })?;
+                if sealed.len() <= 24 {
+                    return Ok(None);
+                }
+                let (nonce_slice, ct) = sealed.split_at(24);
+                let Ok(nonce_arr) = <[u8; 24]>::try_from(nonce_slice) else {
+                    return Ok(None);
+                };
+                let master_key = self.get_or_create_master_key()?;
+                let subkeys = CryptoKeys::derive_from_master(&master_key)?;
+                let cipher = XChaCha20Poly1305::new((&*subkeys.blob_key).into());
+                let pt = cipher
+                    .decrypt(
+                        (&nonce_arr).into(),
+                        Payload {
+                            msg: ct,
+                            aad: SYNC_CREDENTIALS_AAD,
+                        },
+                    )
+                    .map_err(|_| {
+                        StorageError::Crypto("decrypt local sync credentials failed".to_owned())
+                    })?;
+                Zeroizing::new(pt)
+            }
+        };
+
+        let parsed: StoredSyncCredentials = serde_json::from_slice(&raw_json)
+            .map_err(|err| StorageError::Crypto(format!("parse sync credentials: {err}")))?;
+        let e2ee_bytes = hex::decode(parsed.e2ee_passphrase_hex)
+            .map_err(|err| StorageError::Crypto(format!("decode sync passphrase hex: {err}")))?;
+        Ok(Some((
+            Zeroizing::new(parsed.webdav_password),
+            Zeroizing::new(e2ee_bytes),
+        )))
+    }
+
+    /// Removes stored WebDAV and E2EE sync credentials from the active secret store.
+    pub fn clear_sync_credentials(&self) -> Result<(), StorageError> {
+        match self.policy {
+            SecretStorePolicy::OsKeyring => {
+                let entry = Self::entry(SYNC_CREDENTIALS_ACCOUNT)?;
+                match entry.delete_credential() {
+                    Ok(()) | Err(keyring::Error::NoEntry) => Ok(()),
+                    Err(err) => Err(StorageError::Keyring(format!(
+                        "clear sync credentials failed: {err}"
+                    ))),
+                }
+            }
+            SecretStorePolicy::LocalProtectedFileWithKeyringMigration => {
+                if let Some(data_dir) = self.data_dir.as_deref() {
+                    let path = data_dir.join(LOCAL_SYNC_CREDENTIALS_FILE);
+                    if path.exists() {
+                        let _ = fs::remove_file(path);
+                    }
+                }
+                Ok(())
+            }
+        }
     }
 
     /// Reads an already-existing legacy `v0.7.x` master key for one-time `history.db` decryption
@@ -785,6 +948,21 @@ mod tests {
         let second = store.get_or_create_master_key()?;
         assert_eq!(*first, *second);
         assert!(store.load_vault_trusted_dek()?.is_none());
+        assert!(store.load_sync_credentials()?.is_none());
+        store.save_sync_credentials("dav-secret-pw-99", b"e2ee-master-pass-2026")?;
+        let raw_file = fs::read(dir.path().join(LOCAL_SYNC_CREDENTIALS_FILE))?;
+        assert!(
+            !raw_file
+                .windows(b"dav-secret-pw-99".len())
+                .any(|w| w == b"dav-secret-pw-99")
+        );
+        let Some((loaded_pw, loaded_e2ee)) = store.load_sync_credentials()? else {
+            return Err("expected saved sync credentials".into());
+        };
+        assert_eq!(loaded_pw.as_str(), "dav-secret-pw-99");
+        assert_eq!(loaded_e2ee.as_slice(), b"e2ee-master-pass-2026");
+        store.clear_sync_credentials()?;
+        assert!(store.load_sync_credentials()?.is_none());
         Ok(())
     }
 }

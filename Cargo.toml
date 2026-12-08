@@ -11,10 +11,11 @@ members = [
     "crates/platform/cbx-platform-linux",
     "crates/platform/cbx-platform",
 
-    # Storage persistence, OCR, self-updater, search engine, and pure shell state machine
+    # Storage persistence, OCR, self-updater, E2EE sync/LAN-drop, search engine, and pure shell state machine
     "crates/cbx-storage",
     "crates/cbx-ocr",
     "crates/cbx-updater",
+    "crates/cbx-sync",
     "crates/cbx-engine",
     "crates/cbx-shell-fsm",
 
@@ -55,6 +56,7 @@ cbx-platform = { path = "crates/platform/cbx-platform" }
 cbx-storage = { path = "crates/cbx-storage" }
 cbx-ocr = { path = "crates/cbx-ocr" }
 cbx-updater = { path = "crates/cbx-updater" }
+cbx-sync = { path = "crates/cbx-sync" }
 cbx-engine = { path = "crates/cbx-engine" }
 cbx-shell-fsm = { path = "crates/cbx-shell-fsm" }
 cbx-ui-primitives = { path = "crates/cbx-ui-primitives" }

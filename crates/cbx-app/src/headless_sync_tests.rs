@@ -1,0 +1,807 @@
+//! Headless GPUI end-to-end UI regression tests for the on-demand LAN QR quick-drop modal
+//! (zero standby ports, mobile HTTP ingestion, desktop clip sharing, token rotation, and
+//! deterministic TCP port release) and the Settings E2EE WebDAV synchronization card
+//! (sealed secret store persistence, zero plaintext in `config.toml` or remote WebDAV objects,
+//! and cross-device encrypted event pull/merge).
+
+use std::cell::RefCell;
+use std::collections::BTreeMap;
+use std::fs;
+use std::io::{Read, Write};
+use std::net::{SocketAddr, TcpListener, TcpStream};
+use std::path::PathBuf;
+use std::rc::Rc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+use std::thread::{self, JoinHandle};
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use cbx_engine::{LAN_QUICK_DROP_SOURCE_APP, LanDropConfig};
+use cbx_model::{CapturedClipboardEvent, ClipboardPayload, Locale, PasteActionMode, SettingsTab};
+use gpui_kit::{
+    AppContext, Modifiers, MouseButton, Styled, TestAppContext, VisualTestContext, px, size,
+};
+
+use crate::runtime::AppRuntime;
+use crate::shell::AppWorkspaceView;
+
+static SYNC_TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
+
+struct IsolatedSyncTestDir(PathBuf);
+
+impl IsolatedSyncTestDir {
+    fn new(prefix: &str) -> Self {
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = SYNC_TEST_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
+        let path = std::env::temp_dir().join(format!(
+            "cbx_headless_sync_{prefix}_{}_{nanos}_{seq}",
+            std::process::id()
+        ));
+        let _ = fs::create_dir_all(&path);
+        Self(path)
+    }
+
+    fn path(&self) -> PathBuf {
+        self.0.clone()
+    }
+}
+
+impl Drop for IsolatedSyncTestDir {
+    fn drop(&mut self) {
+        let _ = fs::remove_dir_all(&self.0);
+    }
+}
+
+fn build_isolated_runtime(dir: &IsolatedSyncTestDir) -> Option<Rc<AppRuntime>> {
+    let res = AppRuntime::new_for_headless_ui_test(dir.path());
+    assert!(
+        res.is_ok(),
+        "isolated headless runtime bootstrap failed: {:?}",
+        res.err()
+    );
+    res.ok()
+}
+
+fn seed_text_clip(rt: &AppRuntime, text: &str, app_name: &str, ts_ms: i64) {
+    let event = CapturedClipboardEvent {
+        payload: ClipboardPayload::Text {
+            plain: text.to_owned(),
+        },
+        native_formats: Vec::new(),
+        source_app_name: Some(app_name.to_owned()),
+        source_app_id: None,
+        captured_at_ms: ts_ms,
+    };
+    let res = rt.engine.ingest_event(event);
+    assert!(res.is_ok(), "seed_text_clip failed: {res:?}");
+}
+
+fn click_selector(vcx: &mut VisualTestContext, selector: &'static str) {
+    let bounds = vcx.debug_bounds(selector);
+    assert!(bounds.is_some(), "missing rendered bounds for `{selector}`");
+    if let Some(b) = bounds {
+        let center = b.center();
+        vcx.simulate_mouse_down(center, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(center, MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+    }
+}
+
+fn redraw(vcx: &mut VisualTestContext) {
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+}
+
+fn send_raw_loopback_http(
+    port: u16,
+    method: &str,
+    path: &str,
+    content_type: &str,
+    body: &[u8],
+) -> Option<(u16, String)> {
+    let addr = SocketAddr::from(([127, 0, 0, 1], port));
+    let mut stream = TcpStream::connect_timeout(&addr, Duration::from_secs(2)).ok()?;
+    let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+    let _ = stream.set_write_timeout(Some(Duration::from_secs(2)));
+    let req_head = format!(
+        "{method} {path} HTTP/1.1\r\nHost: 127.0.0.1:{port}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+        body.len()
+    );
+    stream.write_all(req_head.as_bytes()).ok()?;
+    if !body.is_empty() {
+        stream.write_all(body).ok()?;
+    }
+    stream.flush().ok()?;
+
+    let mut raw_resp = Vec::new();
+    stream.read_to_end(&mut raw_resp).ok()?;
+    let text = String::from_utf8_lossy(&raw_resp).into_owned();
+    let (head, resp_body) = text.split_once("\r\n\r\n")?;
+    let status_line = head.lines().next()?;
+    let code = status_line
+        .split_whitespace()
+        .nth(1)
+        .and_then(|s| s.parse::<u16>().ok())?;
+    Some((code, resp_body.to_owned()))
+}
+
+struct LoopbackWebDavStub {
+    endpoint_url: String,
+    files: Arc<Mutex<BTreeMap<String, Vec<u8>>>>,
+    stop: Arc<AtomicBool>,
+    handle: Option<JoinHandle<()>>,
+}
+
+impl LoopbackWebDavStub {
+    fn spawn() -> Option<Self> {
+        let listener = TcpListener::bind("127.0.0.1:0").ok()?;
+        let addr = listener.local_addr().ok()?;
+        listener.set_nonblocking(true).ok()?;
+
+        let files: Arc<Mutex<BTreeMap<String, Vec<u8>>>> = Arc::new(Mutex::new(BTreeMap::new()));
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let files_ref = Arc::clone(&files);
+
+        let handle = thread::spawn(move || {
+            while !stop_flag.load(Ordering::Acquire) {
+                match listener.accept() {
+                    Ok((mut stream, _)) => {
+                        let _ = stream.set_nonblocking(false);
+                        let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                        handle_stub_webdav_conn(&mut stream, &files_ref);
+                    }
+                    Err(ref err) if err.kind() == std::io::ErrorKind::WouldBlock => {
+                        thread::park_timeout(Duration::from_millis(15));
+                    }
+                    Err(_) => break,
+                }
+            }
+        });
+
+        Some(Self {
+            endpoint_url: format!("http://{addr}/dav"),
+            files,
+            stop,
+            handle: Some(handle),
+        })
+    }
+
+    fn snapshot_files(&self) -> BTreeMap<String, Vec<u8>> {
+        self.files
+            .lock()
+            .map(|guard| guard.clone())
+            .unwrap_or_default()
+    }
+}
+
+impl Drop for LoopbackWebDavStub {
+    fn drop(&mut self) {
+        self.stop.store(true, Ordering::SeqCst);
+        if let Some(handle) = self.handle.take() {
+            handle.thread().unpark();
+            let _ = handle.join();
+        }
+    }
+}
+
+fn handle_stub_webdav_conn(stream: &mut TcpStream, files: &Arc<Mutex<BTreeMap<String, Vec<u8>>>>) {
+    let mut buf = Vec::new();
+    let mut chunk = [0u8; 2048];
+    let header_end = loop {
+        if let Some(pos) = buf.windows(4).position(|w| w == b"\r\n\r\n") {
+            break pos;
+        }
+        let Ok(n) = stream.read(&mut chunk) else {
+            return;
+        };
+        if n == 0 {
+            return;
+        }
+        buf.extend_from_slice(&chunk[..n]);
+    };
+
+    let Ok(head_str) = std::str::from_utf8(&buf[..header_end]) else {
+        return;
+    };
+    let mut lines = head_str.split("\r\n");
+    let Some(req_line) = lines.next() else {
+        return;
+    };
+    let mut parts = req_line.split_whitespace();
+    let method = parts.next().unwrap_or("");
+    let path = parts.next().unwrap_or("").trim_matches('/');
+
+    let mut content_len = 0usize;
+    let mut has_basic_auth = false;
+    for line in lines {
+        if let Some((k, v)) = line.split_once(':') {
+            if k.trim().eq_ignore_ascii_case("content-length") {
+                content_len = v.trim().parse().unwrap_or(0);
+            } else if k.trim().eq_ignore_ascii_case("authorization")
+                && v.trim().starts_with("Basic ")
+            {
+                has_basic_auth = true;
+            }
+        }
+    }
+
+    let mut body = buf[header_end + 4..].to_vec();
+    if content_len > body.len() {
+        let rem = content_len - body.len();
+        let _ = stream.take(rem as u64).read_to_end(&mut body);
+    }
+
+    if !has_basic_auth {
+        let _ = stream.write_all(
+            b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        );
+        return;
+    }
+
+    let Ok(mut store) = files.lock() else {
+        return;
+    };
+
+    match method {
+        "MKCOL" => {
+            let _ = stream.write_all(
+                b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+        "PUT" => {
+            store.insert(path.to_owned(), body);
+            let _ = stream.write_all(
+                b"HTTP/1.1 201 Created\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+        "GET" => match store.get(path) {
+            Some(bytes) => {
+                let hdr = format!(
+                    "HTTP/1.1 200 OK\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                    bytes.len()
+                );
+                let _ = stream.write_all(hdr.as_bytes());
+                let _ = stream.write_all(bytes);
+            }
+            None => {
+                let _ = stream.write_all(
+                    b"HTTP/1.1 404 Not Found\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                );
+            }
+        },
+        "PROPFIND" => {
+            let prefix = format!("{path}/");
+            let mut xml = String::from(
+                r#"<?xml version="1.0" encoding="utf-8"?><D:multistatus xmlns:D="DAV:">"#,
+            );
+            for key in store.keys() {
+                if let Some(child) = key.strip_prefix(&prefix)
+                    && !child.is_empty()
+                    && !child.contains('/')
+                {
+                    xml.push_str(&format!("<D:response><D:href>/{key}</D:href></D:response>"));
+                }
+            }
+            xml.push_str("</D:multistatus>");
+            let hdr = format!(
+                "HTTP/1.1 207 Multi-Status\r\nContent-Type: application/xml\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                xml.len()
+            );
+            let _ = stream.write_all(hdr.as_bytes());
+            let _ = stream.write_all(xml.as_bytes());
+        }
+        _ => {
+            let _ = stream.write_all(
+                b"HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+            );
+        }
+    }
+}
+
+#[gpui_kit::test]
+fn headless_lan_drop_modal_lifecycle_http_ingest_and_immediate_port_release(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = crate::headless_ui_tests::acquire_headless_ui_test_lock();
+    let dir = IsolatedSyncTestDir::new("lan_drop_ui");
+    let Some(runtime) = build_isolated_runtime(&dir) else {
+        return;
+    };
+    runtime.update_config(|c| c.paste_mode = PasteActionMode::CopyOnly);
+    seed_text_clip(
+        &runtime,
+        "desktop-selected-shared-text-7788",
+        "Notes",
+        1_700_000_500_000,
+    );
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(860.0), px(640.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw(&mut vcx);
+    let history = vcx.read(|cx| workspace.read(cx).test_history());
+
+    // 1. Default standby invariant: zero active LanDropServer before user opens the modal.
+    assert!(!vcx.read(|cx| history.read(cx).test_is_lan_drop_running()));
+    assert!(vcx.read(|cx| history.read(cx).test_lan_drop_session_info().is_none()));
+    assert!(vcx.debug_bounds("lan-drop-modal").is_none());
+    assert!(vcx.debug_bounds("topbar-lan-drop-btn").is_some());
+
+    // 2. Click topbar button to open LAN QR quick-drop modal on demand.
+    click_selector(&mut vcx, "topbar-lan-drop-btn");
+    redraw(&mut vcx);
+
+    assert!(vcx.read(|cx| history.read(cx).test_is_lan_drop_running()));
+    for sel in [
+        "lan-drop-modal",
+        "lan-drop-qr-card",
+        "lan-drop-ttl-pill",
+        "lan-drop-url-slot",
+        "lan-drop-copy-url-btn",
+        "lan-drop-rotate-btn",
+        "lan-drop-close-btn",
+    ] {
+        assert!(
+            vcx.debug_bounds(sel).is_some(),
+            "expected LAN drop modal element `{sel}` to render"
+        );
+    }
+
+    let session = vcx.read(|cx| history.read(cx).test_lan_drop_session_info());
+    assert!(session.is_some());
+    let Some((pairing_url, port, token, qr_png_len)) = session else {
+        return;
+    };
+    assert!(pairing_url.starts_with("http://"));
+    assert!(pairing_url.contains(&format!(":{port}/d/{token}")));
+    assert_eq!(token.len(), 32);
+    assert!(qr_png_len > 128, "expected non-empty PNG QR code image");
+
+    // 3. Verify invalid token returns 403 and valid token exposes currently selected desktop clip.
+    let bad_resp = send_raw_loopback_http(
+        port,
+        "GET",
+        "/d/00000000000000000000000000000000/current",
+        "application/json",
+        b"",
+    );
+    assert_eq!(bad_resp.map(|(code, _)| code), Some(403));
+
+    let cur_path = format!("/d/{token}/current");
+    let cur_resp = send_raw_loopback_http(port, "GET", &cur_path, "application/json", b"");
+    assert!(cur_resp.is_some());
+    if let Some((code, body)) = cur_resp {
+        assert_eq!(code, 200);
+        assert!(body.contains("desktop-selected-shared-text-7788"));
+    }
+
+    // 4. Simulate mobile browser HTTP POST to `/d/<token>/text` and verify automatic ingestion into top row.
+    let post_path = format!("/d/{token}/text");
+    let post_body = br#"{"text":"mobile-lan-dropped-code-618429"}"#;
+    let post_resp = send_raw_loopback_http(
+        port,
+        "POST",
+        &post_path,
+        "application/json; charset=utf-8",
+        post_body,
+    );
+    assert_eq!(post_resp.map(|(code, _)| code), Some(200));
+
+    redraw(&mut vcx);
+    assert_eq!(vcx.read(|cx| history.read(cx).test_visible_row_count()), 2);
+    let snap = runtime.render_snapshot();
+    assert_eq!(snap.total_clip_count, 2);
+    assert_eq!(snap.clips[0].preview_text, "mobile-lan-dropped-code-618429");
+    assert_eq!(
+        snap.clips[0].source_app_name.as_deref(),
+        Some(LAN_QUICK_DROP_SOURCE_APP)
+    );
+
+    // 5. Rotate pairing code -> old token/port stops serving, new token becomes active.
+    click_selector(&mut vcx, "lan-drop-rotate-btn");
+    redraw(&mut vcx);
+    let rotated = vcx.read(|cx| history.read(cx).test_lan_drop_session_info());
+    assert!(rotated.is_some());
+    let Some((_, rotated_port, rotated_token, _)) = rotated else {
+        return;
+    };
+    assert_ne!(rotated_token, token);
+    if rotated_port != port {
+        let old_addr = SocketAddr::from(([127, 0, 0, 1], port));
+        assert!(
+            TcpStream::connect_timeout(&old_addr, Duration::from_millis(200)).is_err(),
+            "previous TCP listener port {port} must be released after token rotation"
+        );
+    }
+
+    // 6. Close modal via button -> port must immediately reject new TCP connections.
+    click_selector(&mut vcx, "lan-drop-close-btn");
+    redraw(&mut vcx);
+    assert!(!vcx.read(|cx| history.read(cx).test_is_lan_drop_running()));
+    assert!(vcx.debug_bounds("lan-drop-modal").is_none());
+
+    let closed_addr = SocketAddr::from(([127, 0, 0, 1], rotated_port));
+    assert!(
+        TcpStream::connect_timeout(&closed_addr, Duration::from_millis(200)).is_err(),
+        "TCP listener port {rotated_port} must be closed immediately when modal closes"
+    );
+
+    // 7. Re-open and dismiss with `Escape` key -> also immediately releases bound TCP port.
+    click_selector(&mut vcx, "topbar-lan-drop-btn");
+    redraw(&mut vcx);
+    let esc_port = vcx
+        .read(|cx| history.read(cx).test_lan_drop_session_info())
+        .map(|(_, p, _, _)| p);
+    assert!(esc_port.is_some());
+
+    vcx.simulate_keystrokes("escape");
+    redraw(&mut vcx);
+    assert!(!vcx.read(|cx| history.read(cx).test_is_lan_drop_running()));
+    if let Some(p) = esc_port {
+        let addr = SocketAddr::from(([127, 0, 0, 1], p));
+        assert!(
+            TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err(),
+            "TCP listener port {p} must be closed immediately on Escape dismissal"
+        );
+    }
+
+    // 8. Verify short-TTL session auto-closes modal and releases TCP port when countdown expires.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.test_open_lan_drop_with_config(
+                LanDropConfig {
+                    bind_ip: "127.0.0.1".to_owned(),
+                    port: 0,
+                    advertise_host: None,
+                    ttl: Duration::from_millis(80),
+                    qr_module_px: 8,
+                },
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    let ttl_port = vcx
+        .read(|cx| history.read(cx).test_lan_drop_session_info())
+        .map(|(_, p, _, _)| p);
+    assert!(ttl_port.is_some());
+
+    thread::sleep(Duration::from_millis(120));
+    cx.executor().advance_clock(Duration::from_millis(300));
+    redraw(&mut vcx);
+    assert!(!vcx.read(|cx| history.read(cx).test_is_lan_drop_running()));
+    assert!(vcx.debug_bounds("lan-drop-modal").is_none());
+    if let Some(p) = ttl_port {
+        let addr = SocketAddr::from(([127, 0, 0, 1], p));
+        assert!(
+            TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err(),
+            "TCP listener port {p} must be released automatically upon TTL expiry"
+        );
+    }
+
+    // 9. Verify hiding / collapsing workspace panel immediately stops any open LAN drop listener.
+    click_selector(&mut vcx, "topbar-lan-drop-btn");
+    redraw(&mut vcx);
+    let hide_port = vcx
+        .read(|cx| history.read(cx).test_lan_drop_session_info())
+        .map(|(_, p, _, _)| p);
+    assert!(hide_port.is_some());
+
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| ws.test_enter_capsule_stage_immediate(cx));
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(!vcx.read(|cx| history.read(cx).test_is_lan_drop_running()));
+    if let Some(p) = hide_port {
+        let addr = SocketAddr::from(([127, 0, 0, 1], p));
+        assert!(
+            TcpStream::connect_timeout(&addr, Duration::from_millis(200)).is_err(),
+            "TCP listener port {p} must be released immediately when panel collapses or hides"
+        );
+    }
+
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}
+
+#[gpui_kit::test]
+fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plaintext(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = crate::headless_ui_tests::acquire_headless_ui_test_lock();
+    let Some(dav) = LoopbackWebDavStub::spawn() else {
+        return;
+    };
+    let dir_a = IsolatedSyncTestDir::new("webdav_device_a");
+    let dir_b = IsolatedSyncTestDir::new("webdav_device_b");
+    let Some(runtime_a) = build_isolated_runtime(&dir_a) else {
+        return;
+    };
+    let Some(runtime_b) = build_isolated_runtime(&dir_b) else {
+        return;
+    };
+
+    let secret_clip_plain = "Confidential-CrossDevice-Clip-Payload-2026";
+    let webdav_app_pw = "WebDavAppSecret!84920";
+    let e2ee_master_pw = "ClientSideE2eeMaster!9931";
+
+    seed_text_clip(&runtime_a, secret_clip_plain, "VSCode", 1_700_000_600_000);
+    if let Some(first_clip) = runtime_a.render_snapshot().clips.first() {
+        let _ = runtime_a.engine.add_item_tag(first_clip.id, "#synced");
+    }
+
+    cx.update(gpui_kit::init);
+    let ws_a_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_a_cap = Rc::clone(&ws_a_slot);
+    let rt_a = Rc::clone(&runtime_a);
+    let handle_a = cx.open_window(size(px(860.0), px(980.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt_a, window, cx));
+        *ws_a_cap.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace_a) = ws_a_slot.borrow_mut().take() else {
+        return;
+    };
+
+    let mut vcx_a = VisualTestContext::from_window(handle_a.into(), cx);
+    vcx_a.update(|window, cx| {
+        workspace_a.update(cx, |ws, cx| {
+            ws.open_settings(Some(SettingsTab::StorageBackup), window, cx)
+        });
+        let _ = window.draw(cx);
+    });
+    vcx_a.run_until_parked();
+
+    for sel in [
+        "settings-e2ee-webdav-sync-card",
+        "sync-enable-toggle",
+        "sync-save-creds-btn",
+        "sync-test-conn-btn",
+        "sync-run-now-btn",
+    ] {
+        assert!(
+            vcx_a.debug_bounds(sel).is_some(),
+            "expected E2EE WebDAV sync UI control `{sel}` in Storage & Backup settings"
+        );
+    }
+
+    // 1. Toggle sync switch on, verify validation guards on empty endpoint / short passphrase,
+    //    then populate valid endpoint, credentials, and E2EE master passphrase.
+    click_selector(&mut vcx_a, "sync-enable-toggle");
+    assert!(runtime_a.snapshot_config().webdav_sync_enabled);
+
+    let Some(settings_a) = vcx_a.read(|cx| workspace_a.read(cx).test_settings()) else {
+        return;
+    };
+
+    // Counterexample guard 1: empty endpoint rejected immediately before spawning network work.
+    click_selector(&mut vcx_a, "sync-run-now-btn");
+    assert!(
+        vcx_a
+            .read(|cx| settings_a.read(cx).test_sync_status())
+            .as_ref()
+            .is_some_and(|(_, is_err)| *is_err)
+    );
+
+    // Counterexample guard 2: E2EE passphrase shorter than 6 characters rejected immediately.
+    vcx_a.update(|window, cx| {
+        settings_a.update(cx, |s, cx| {
+            s.test_set_sync_form_inputs(
+                (
+                    &dav.endpoint_url,
+                    "alice",
+                    "ClipboardX-E2EE-Test",
+                    webdav_app_pw,
+                    "short",
+                ),
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+    });
+    vcx_a.run_until_parked();
+    click_selector(&mut vcx_a, "sync-run-now-btn");
+    assert!(
+        vcx_a
+            .read(|cx| settings_a.read(cx).test_sync_status())
+            .as_ref()
+            .is_some_and(|(_, is_err)| *is_err)
+    );
+    vcx_a.update(|window, cx| {
+        settings_a.update(cx, |s, cx| {
+            s.test_set_sync_form_inputs(
+                (
+                    &dav.endpoint_url,
+                    "alice",
+                    "ClipboardX-E2EE-Test",
+                    webdav_app_pw,
+                    e2ee_master_pw,
+                ),
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+    });
+    vcx_a.run_until_parked();
+
+    // Verify locale switching refreshes sync input placeholders cleanly without losing values.
+    runtime_a.update_config(|c| c.locale = Locale::EnUs);
+    vcx_a.update(|window, cx| {
+        settings_a.update(cx, |s, cx| s.refresh_locale_placeholders(window, cx));
+        let _ = window.draw(cx);
+    });
+    vcx_a.run_until_parked();
+    runtime_a.update_config(|c| c.locale = Locale::ZhCn);
+    vcx_a.update(|window, cx| {
+        settings_a.update(cx, |s, cx| s.refresh_locale_placeholders(window, cx));
+        let _ = window.draw(cx);
+    });
+    vcx_a.run_until_parked();
+
+    // 2. Click `[Save Sync Credentials]` -> config.toml must NEVER contain passwords or E2EE passphrases!
+    click_selector(&mut vcx_a, "sync-save-creds-btn");
+    redraw(&mut vcx_a);
+    runtime_a.flush_pending_config();
+
+    assert!(!vcx_a.read(|cx| settings_a.read(cx).test_is_sync_in_progress()));
+    let save_status = vcx_a.read(|cx| settings_a.read(cx).test_sync_status());
+    assert!(
+        save_status.as_ref().is_some_and(|(_, is_err)| !*is_err),
+        "expected credential save to succeed, got {save_status:?}"
+    );
+
+    let config_toml_path = dir_a.path().join("config.toml");
+    let config_toml_raw = fs::read_to_string(&config_toml_path).unwrap_or_default();
+    assert!(config_toml_raw.contains("alice"));
+    assert!(config_toml_raw.contains("ClipboardX-E2EE-Test"));
+    assert!(
+        !config_toml_raw.contains(webdav_app_pw),
+        "config.toml must NEVER contain plaintext WebDAV password"
+    );
+    assert!(
+        !config_toml_raw.contains(e2ee_master_pw),
+        "config.toml must NEVER contain plaintext E2EE master passphrase"
+    );
+
+    let sealed_creds_bytes =
+        fs::read(dir_a.path().join(".sync_credentials.enc")).unwrap_or_default();
+    assert!(
+        !sealed_creds_bytes.is_empty(),
+        "expected encrypted `.sync_credentials.enc` file in isolated test runtime"
+    );
+    let sealed_lossy = String::from_utf8_lossy(&sealed_creds_bytes);
+    assert!(!sealed_lossy.contains(webdav_app_pw));
+    assert!(!sealed_lossy.contains(e2ee_master_pw));
+
+    let loaded_back = runtime_a.load_sync_credentials().ok().flatten();
+    assert!(loaded_back.is_some());
+    if let Some((loaded_dav_pw, loaded_e2ee_pw)) = loaded_back {
+        assert_eq!(loaded_dav_pw.as_str(), webdav_app_pw);
+        assert_eq!(loaded_e2ee_pw.as_slice(), e2ee_master_pw.as_bytes());
+    }
+
+    // 3. Click `[Test Connection]` -> verifies WebDAV Basic Auth + directory access asynchronously.
+    click_selector(&mut vcx_a, "sync-test-conn-btn");
+    redraw(&mut vcx_a);
+    let test_status = vcx_a.read(|cx| settings_a.read(cx).test_sync_status());
+    assert!(
+        test_status.as_ref().is_some_and(|(_, is_err)| !*is_err),
+        "expected WebDAV connection test to succeed, got {test_status:?}"
+    );
+
+    // 4. Click `[Sync Now]` on Device A -> encrypts and pushes event batch; remote server holds ZERO plaintext.
+    click_selector(&mut vcx_a, "sync-run-now-btn");
+    redraw(&mut vcx_a);
+    let sync_a_status = vcx_a.read(|cx| settings_a.read(cx).test_sync_status());
+    assert!(
+        sync_a_status.as_ref().is_some_and(|(_, is_err)| !*is_err),
+        "expected E2EE WebDAV push sync on Device A to succeed, got {sync_a_status:?}"
+    );
+
+    let remote_files = dav.snapshot_files();
+    assert!(
+        remote_files
+            .keys()
+            .any(|k| k.contains("/batches/") && k.ends_with(".cxs")),
+        "expected encrypted `batches/*.cxs` oplog batch on WebDAV server, found keys: {:?}",
+        remote_files.keys().collect::<Vec<_>>()
+    );
+    for (remote_path, raw_bytes) in &remote_files {
+        let as_lossy = String::from_utf8_lossy(raw_bytes);
+        assert!(
+            !as_lossy.contains(secret_clip_plain) && !as_lossy.contains("synced"),
+            "remote WebDAV object `{remote_path}` leaked plaintext clip content or tag"
+        );
+    }
+
+    // 5. Pre-save credentials on Device B, open Settings -> verify masked inputs prefill from secret store,
+    //    and run `[Sync Now]` to pull and decrypt Device A's history item.
+    assert!(
+        runtime_b
+            .save_sync_credentials(webdav_app_pw, e2ee_master_pw.as_bytes())
+            .is_ok()
+    );
+    runtime_b.update_config(|c| {
+        c.webdav_sync_enabled = true;
+        c.webdav_endpoint_url = dav.endpoint_url.clone();
+        c.webdav_username = "alice".to_owned();
+        c.webdav_remote_dir = "ClipboardX-E2EE-Test".to_owned();
+    });
+
+    let ws_b_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_b_cap = Rc::clone(&ws_b_slot);
+    let rt_b = Rc::clone(&runtime_b);
+    let handle_b = cx.open_window(size(px(860.0), px(980.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt_b, window, cx));
+        *ws_b_cap.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace_b) = ws_b_slot.borrow_mut().take() else {
+        return;
+    };
+
+    let mut vcx_b = VisualTestContext::from_window(handle_b.into(), cx);
+    vcx_b.update(|window, cx| {
+        workspace_b.update(cx, |ws, cx| {
+            ws.open_settings(Some(SettingsTab::StorageBackup), window, cx)
+        });
+        let _ = window.draw(cx);
+    });
+    vcx_b.run_until_parked();
+
+    let Some(settings_b) = vcx_b.read(|cx| workspace_b.read(cx).test_settings()) else {
+        return;
+    };
+    let (prefilled_dav, prefilled_e2ee) =
+        vcx_b.read(|cx| settings_b.read(cx).test_sync_prefilled_secrets(cx));
+    assert_eq!(prefilled_dav, webdav_app_pw);
+    assert_eq!(prefilled_e2ee, e2ee_master_pw);
+
+    click_selector(&mut vcx_b, "sync-run-now-btn");
+    redraw(&mut vcx_b);
+
+    let sync_b_status = vcx_b.read(|cx| settings_b.read(cx).test_sync_status());
+    assert!(
+        sync_b_status.as_ref().is_some_and(|(_, is_err)| !*is_err),
+        "expected E2EE WebDAV pull sync on Device B to succeed, got {sync_b_status:?}"
+    );
+
+    let snap_b = runtime_b.render_snapshot();
+    assert_eq!(snap_b.total_clip_count, 1);
+    let pulled_clip = runtime_b.engine.load_cold_clip(snap_b.clips[0].id);
+    assert!(pulled_clip.is_ok());
+    if let Ok(item) = pulled_clip {
+        assert_eq!(item.full_text, secret_clip_plain);
+    }
+    assert_eq!(snap_b.all_tags.len(), 1);
+    assert_eq!(snap_b.all_tags[0].name, "synced");
+
+    runtime_a.shutdown_gracefully();
+    runtime_a.engine.shutdown();
+    runtime_b.shutdown_gracefully();
+    runtime_b.engine.shutdown();
+}

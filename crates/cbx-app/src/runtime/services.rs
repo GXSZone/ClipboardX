@@ -2,12 +2,15 @@
 //! and background/manual self-update orchestration.
 
 use std::path::{Path, PathBuf};
-use std::sync::Arc;
 use std::sync::atomic::Ordering;
+use std::sync::mpsc::Sender;
+use std::sync::{Arc, Mutex};
+use std::time::Instant;
 
 use cbx_engine::{CbxExportStats, CbxImportStats, DittoImportStats, merge_imported_config_for_os};
 use cbx_model::{
-    ClipItemId, ClipboardXError, PlatformCapabilities, SelfUpdateStrategy, UpdateReleaseInfo,
+    ClipItemId, ClipboardXError, PlatformCapabilities, SelfUpdateStrategy, StorageError,
+    UpdateReleaseInfo,
 };
 use cbx_ocr::{
     ChildCommandConfigurator, InstalledOcrPlugin, resolve_active_provider_with_configurator,
@@ -15,12 +18,41 @@ use cbx_ocr::{
 };
 use cbx_updater::{UpdateApplyOutcome, detect_self_update_strategy};
 
+use super::storage_worker::{LoadedSyncCredentials, SyncCredentialsStore};
 use super::updater_worker::{
     spawn_manual_update_check, spawn_rapidocr_download, spawn_update_download,
 };
 use super::{
-    AppRuntime, OcrDownloadStatus, StorageBreakdown, UiEvent, UpdateStatus, dir_size, file_len,
+    AppRuntime, OcrDownloadStatus, PendingToastSlot, StorageBreakdown, UiEvent, UiWakeupSlot,
+    UpdateStatus, dir_size, file_len, trigger_ui_wakeup,
 };
+
+/// `Send + Sync` event sink allowing background HTTP or sync workers to enqueue Toast banners
+/// and `UiEvent` wakeups without holding the UI-thread `Rc<AppRuntime>`.
+#[derive(Clone)]
+pub struct RuntimeEventSink {
+    pending_toast: PendingToastSlot,
+    ui_tx: Arc<Mutex<Sender<UiEvent>>>,
+    ui_wakeup: UiWakeupSlot,
+}
+
+impl RuntimeEventSink {
+    /// Enqueues a localized Toast message and wakes the GPUI shell pump.
+    pub fn push_toast(&self, message: impl Into<String>) {
+        if let Ok(mut guard) = self.pending_toast.lock() {
+            *guard = Some((message.into(), Instant::now()));
+        }
+        self.notify_ui(UiEvent::ToastUpdated);
+    }
+
+    /// Sends `ev` to the UI channel and invokes any registered wakeup callback.
+    pub fn notify_ui(&self, ev: UiEvent) {
+        if let Ok(tx) = self.ui_tx.lock() {
+            let _ = tx.send(ev);
+        }
+        trigger_ui_wakeup(&self.ui_wakeup);
+    }
+}
 
 impl AppRuntime {
     /// Default directory under user data directory for `.cbx` offline backup dialogs.
@@ -56,6 +88,39 @@ impl AppRuntime {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    /// Returns a cloneable `Send + Sync` sink for background worker threads to emit toasts and UI events.
+    pub fn event_sink(&self) -> RuntimeEventSink {
+        RuntimeEventSink {
+            pending_toast: Arc::clone(&self.pending_toast),
+            ui_tx: Arc::new(Mutex::new(self.ui_tx.clone())),
+            ui_wakeup: Arc::clone(&self.ui_wakeup),
+        }
+    }
+
+    /// Returns a cloneable handle to the encrypted sync credential store for background persistence tasks.
+    pub fn sync_credentials_store(&self) -> SyncCredentialsStore {
+        self.sync_credentials.clone()
+    }
+
+    /// Persists the WebDAV application password and E2EE master passphrase in the active secret store.
+    pub fn save_sync_credentials(
+        &self,
+        webdav_password: &str,
+        e2ee_passphrase: &[u8],
+    ) -> Result<(), StorageError> {
+        self.sync_credentials.save(webdav_password, e2ee_passphrase)
+    }
+
+    /// Loads previously saved `(webdav_password, e2ee_passphrase)` from the active secret store.
+    pub fn load_sync_credentials(&self) -> Result<Option<LoadedSyncCredentials>, StorageError> {
+        self.sync_credentials.load()
+    }
+
+    /// Clears stored WebDAV and E2EE sync credentials from the active secret store.
+    pub fn clear_sync_credentials(&self) -> Result<(), StorageError> {
+        self.sync_credentials.clear()
     }
 
     pub fn import_cbx(
