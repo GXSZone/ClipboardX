@@ -395,12 +395,18 @@ impl HistoryPanel {
                         Ok(false) => {
                             let snap = p.runtime.render_snapshot();
                             p.vault_has_passphrase = snap.vault_has_passphrase;
-                            p.vault_ui.unlock_key_mismatch = !p.vault_has_passphrase;
-                            p.vault_ui.unlock_error = Some(if p.vault_ui.unlock_key_mismatch {
-                                crate::t!("vault.key_mismatch").to_string()
+                            if !snap.vault_exists {
+                                p.vault_ui.unlock_key_mismatch = false;
+                                p.vault_ui.unlock_error =
+                                    Some(crate::t!("vault.init_hint").to_string());
                             } else {
-                                crate::t!("vault.unlock_hint").to_string()
-                            });
+                                p.vault_ui.unlock_key_mismatch = !p.vault_has_passphrase;
+                                p.vault_ui.unlock_error = Some(if p.vault_ui.unlock_key_mismatch {
+                                    crate::t!("vault.key_mismatch").to_string()
+                                } else {
+                                    crate::t!("vault.unlock_hint").to_string()
+                                });
+                            }
                             cx.notify();
                         }
                         Err(err) => {

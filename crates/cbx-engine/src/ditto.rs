@@ -313,7 +313,6 @@ mod tests {
     use cbx_model::{AppConfig, CapturedClipboardEvent, ClipboardPayload};
     use cbx_storage::BlobStore;
     use rusqlite::{Connection, params};
-    use zeroize::Zeroizing;
 
     use super::*;
     use crate::service::ClipboardService;
@@ -333,9 +332,8 @@ mod tests {
     #[test]
     fn ditto_richtext_hash_aligns_with_service_ingest_for_dedup() -> TestResult {
         let dir = temp_ditto_dir("richtext_hash_align")?;
-        let key_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
-        let blobs = BlobStore::new(dir.join("blobs"), Zeroizing::new([0x55; 32]))?;
-        let store = HistoryStore::open(&dir.join("history.db"), key_hex, Arc::new(blobs))?;
+        let blobs = BlobStore::new(dir.join("blobs"))?;
+        let store = HistoryStore::open(&dir.join("history.db"), Arc::new(blobs))?;
         let svc = ClipboardService::new(store.clone());
 
         let plain = "RichText Dedup Sample";

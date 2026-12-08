@@ -1,5 +1,5 @@
-//! Encrypted SQLite (`sqlite3mc` ChaCha20-Poly1305) clipboard history write repository,
-//! connection initialization, deduplication, in-place record updates, and archive imports.
+//! Standard plaintext SQLite 3 clipboard history write repository, one-time legacy encrypted
+//! database migration hook, deduplication, in-place record updates, and archive imports.
 
 use std::collections::HashMap;
 use std::path::Path;
@@ -10,10 +10,13 @@ use cbx_model::{
     BlobStorePort, ClipItemId, ClipKind, ClipSummary, GroupId, SmartSubtype, StorageError,
 };
 use rusqlite::{Connection, OptionalExtension, params};
-use zeroize::Zeroizing;
 
+use crate::crypto::{BlobStore, CryptoKeys};
 use crate::history_maintenance::{load_pinned_ids_tx, rewrite_pin_orders_tx};
 use crate::history_queries::map_summary_row;
+use crate::legacy_decrypt::{
+    is_plaintext_or_new_sqlite_file, migrate_legacy_history_db_to_plaintext,
+};
 use crate::migrations::migrate_history_db;
 
 const MAX_TRACKED_PASTE_APPS: usize = 32;
@@ -50,7 +53,7 @@ pub struct ImportClipOptions<'a> {
     pub created_at_ms: i64,
 }
 
-/// Encrypted SQLite (`sqlite3mc` ChaCha20-Poly1305) history repository.
+/// Standard plaintext SQLite 3 history repository (`history.db`).
 #[derive(Clone)]
 pub struct HistoryStore {
     conn: Arc<Mutex<Connection>>,
@@ -58,17 +61,23 @@ pub struct HistoryStore {
 }
 
 impl HistoryStore {
-    /// Opens (or creates) an encrypted `history.db` using `ChaCha20-Poly1305` page encryption
-    /// and strict in-memory temporary tables (`PRAGMA temp_store = MEMORY`).
-    pub fn open(
-        db_path: &Path,
-        db_key_hex: &str,
-        blobs: Arc<dyn BlobStorePort>,
-    ) -> Result<Self, StorageError> {
+    /// Opens (or creates) a standard plaintext SQLite 3 `history.db` directly with zero OS keyring
+    /// involvement and strict in-memory temporary tables (`PRAGMA temp_store = MEMORY`).
+    ///
+    /// Rejects non-plaintext legacy encrypted files; production startup should call
+    /// [`Self::open_with_legacy_migration`] to perform automatic one-time shadow decryption.
+    pub fn open(db_path: &Path, blobs: Arc<dyn BlobStorePort>) -> Result<Self, StorageError> {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).map_err(|err| {
                 StorageError::Database(format!("create db directory failed: {err}"))
             })?;
+        }
+
+        if !is_plaintext_or_new_sqlite_file(db_path)? {
+            return Err(StorageError::Crypto(
+                "history.db is a legacy encrypted database; open via open_with_legacy_migration"
+                    .to_owned(),
+            ));
         }
 
         let conn = Connection::open(db_path)
@@ -78,17 +87,20 @@ impl HistoryStore {
                 StorageError::Database(format!("set history.db busy_timeout failed: {err}"))
             })?;
 
-        let pragma_sql = Zeroizing::new(format!(
-            "PRAGMA cipher = 'chacha20'; PRAGMA key = \"x'{db_key_hex}'\"; PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}; PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -1024; PRAGMA temp_store = MEMORY;"
-        ));
+        let pragma_sql = format!(
+            "PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}; PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -1024; PRAGMA temp_store = MEMORY;"
+        );
         conn.execute_batch(&pragma_sql).map_err(|err| {
-            StorageError::Crypto(format!("unlock encrypted history.db failed: {err}"))
+            StorageError::Database(format!(
+                "configure plaintext history.db pragmas failed: {err}"
+            ))
         })?;
 
-        // Probe sqlite_master immediately to fail fast on wrong key or corrupted header.
         let _: i64 = conn
             .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
-            .map_err(|err| StorageError::Crypto(format!("verify history.db key failed: {err}")))?;
+            .map_err(|err| {
+                StorageError::Database(format!("verify plaintext history.db header failed: {err}"))
+            })?;
 
         migrate_history_db(&conn)?;
 
@@ -96,6 +108,35 @@ impl HistoryStore {
             conn: Arc::new(Mutex::new(conn)),
             blobs,
         })
+    }
+
+    /// Opens a standard plaintext `history.db` directly in 0ms without invoking `load_legacy_keys`,
+    /// or performs a one-time crash-safe shadow decryption migration when `db_path` lacks the
+    /// 16-byte `"SQLite format 3\0"` plaintext header.
+    ///
+    /// Returns `(store, migrated_from_legacy_encrypted)`.
+    pub fn open_with_legacy_migration(
+        db_path: &Path,
+        blobs: Arc<BlobStore>,
+        load_legacy_keys: impl FnOnce() -> Result<CryptoKeys, StorageError>,
+    ) -> Result<(Self, bool), StorageError> {
+        if let Some(parent) = db_path.parent() {
+            std::fs::create_dir_all(parent).map_err(|err| {
+                StorageError::Database(format!("create db directory failed: {err}"))
+            })?;
+        }
+
+        let migrated = if is_plaintext_or_new_sqlite_file(db_path)? {
+            false
+        } else {
+            let legacy_keys = load_legacy_keys()?;
+            migrate_legacy_history_db_to_plaintext(db_path, &blobs, &legacy_keys)?;
+            true
+        };
+
+        let blobs_port: Arc<dyn BlobStorePort> = blobs;
+        let store = Self::open(db_path, blobs_port)?;
+        Ok((store, migrated))
     }
 
     /// Returns the attached content-addressed encrypted blob store port.
@@ -630,12 +671,8 @@ mod tests {
     -> TestResult {
         let dir = TempDirGuard::new("busy_timeout")?;
         let db_path = dir.path().join("history.db");
-        let key_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
-        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(
-            dir.path().join("blobs"),
-            Zeroizing::new([0x11; 32]),
-        )?);
-        let store = HistoryStore::open(&db_path, key_hex, blobs)?;
+        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+        let store = HistoryStore::open(&db_path, blobs)?;
 
         assert_eq!(store.pragma_temp_store()?, 2);
         {
@@ -648,10 +685,6 @@ mod tests {
         let lock_path = db_path.clone();
         let locker = std::thread::spawn(move || -> Result<(), String> {
             let conn = Connection::open(&lock_path).map_err(|e| e.to_string())?;
-            conn.execute_batch(&format!(
-                "PRAGMA cipher = 'chacha20'; PRAGMA key = \"x'{key_hex}'\";"
-            ))
-            .map_err(|e| e.to_string())?;
             conn.execute_batch("BEGIN IMMEDIATE;")
                 .map_err(|e| e.to_string())?;
             tx.send(()).map_err(|e| e.to_string())?;
@@ -676,12 +709,8 @@ mod tests {
     #[test]
     fn touch_if_content_hash_exists_and_query_summary_rows_only_and_checkpoint_wal() -> TestResult {
         let dir = TempDirGuard::new("touch_and_summary_fastpath")?;
-        let key_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
-        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(
-            dir.path().join("blobs"),
-            Zeroizing::new([0x31; 32]),
-        )?);
-        let store = HistoryStore::open(&dir.path().join("history.db"), key_hex, blobs)?;
+        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+        let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
 
         assert!(
             store
@@ -716,11 +745,8 @@ mod tests {
         store.checkpoint_wal_passive();
         drop(store);
 
-        let blobs2: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(
-            dir.path().join("blobs"),
-            Zeroizing::new([0x31; 32]),
-        )?);
-        let reopened = HistoryStore::open(&dir.path().join("history.db"), key_hex, blobs2)?;
+        let blobs2: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+        let reopened = HistoryStore::open(&dir.path().join("history.db"), blobs2)?;
         assert_eq!(reopened.total_count()?, 2);
 
         Ok(())

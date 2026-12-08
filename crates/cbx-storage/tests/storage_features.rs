@@ -63,10 +63,8 @@ fn make_text_record(text: &str, ts: i64) -> NewClipRecord {
 #[test]
 fn pin_ordering_compaction_moves_hot_candidates_and_eviction_exemption() -> TestResult {
     let dir = TempDirGuard::new("pin_order")?;
-    let keys = CryptoKeys::derive_from_master(&[0x31u8; 32])?;
-    let blobs: Arc<dyn BlobStorePort> =
-        Arc::new(BlobStore::new(dir.path().join("blobs"), keys.blob_key)?);
-    let store = HistoryStore::open(&dir.path().join("history.db"), &keys.db_key_hex, blobs)?;
+    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+    let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
     assert_eq!(store.pragma_temp_store()?, 2);
 
     let id_a = store.upsert_item(&make_text_record("alpha item", 1_000))?;
@@ -208,10 +206,10 @@ fn lossless_v1_to_v2_migration_paste_usage_and_disk_reclaim() -> TestResult {
         )?;
     }
 
-    // Reopen through HistoryStore -> lossless v2 migration runs automatically.
-    let blobs: Arc<dyn BlobStorePort> =
-        Arc::new(BlobStore::new(dir.path().join("blobs"), keys.blob_key)?);
-    let store = HistoryStore::open(&db_path, &keys.db_key_hex, blobs)?;
+    // Reopen through HistoryStore::open_with_legacy_migration -> upgrades v1->v2 and decrypts to plaintext.
+    let blobs = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+    let (store, migrated) = HistoryStore::open_with_legacy_migration(&db_path, blobs, || Ok(keys))?;
+    assert!(migrated);
     assert_eq!(store.pragma_temp_store()?, 2);
 
     let candidates = store.query_search_candidates(FilterTab::All, None, "", false, 10)?;
@@ -241,41 +239,40 @@ fn lossless_v1_to_v2_migration_paste_usage_and_disk_reclaim() -> TestResult {
 }
 
 #[test]
-fn blob_transparent_compression_legacy_cxb1_compat_and_image_slimming() -> TestResult {
+fn blob_transparent_keyless_compression_raw_passthrough_and_image_slimming() -> TestResult {
     let dir = TempDirGuard::new("blob_compress")?;
-    let keys = CryptoKeys::derive_from_master(&[0x77u8; 32])?;
-    let blobs = BlobStore::new(dir.path().join("blobs"), keys.blob_key)?;
+    let blobs = BlobStore::new(dir.path().join("blobs"))?;
 
-    // 1. Large repetitive text (> 512 bytes) uses CXB2 compressed format and shrinks on disk.
+    // 1. Large repetitive text (> 512 bytes) uses CXPZ keyless compressed format and shrinks on disk.
     let large_text =
-        "ClipboardX encrypted history payload line with repetitive json fields.\n".repeat(40);
+        "ClipboardX plaintext history payload line with repetitive json fields.\n".repeat(40);
     let comp_hash = blobs.put_bytes(large_text.as_bytes())?;
     let comp_disk_len = blobs.blob_file_len(&comp_hash);
     assert!(
         comp_disk_len < (large_text.len() as u64) / 2,
-        "expected CXB2 blob to shrink >50%, got {comp_disk_len} vs {}",
+        "expected CXPZ blob to shrink >50%, got {comp_disk_len} vs {}",
         large_text.len()
     );
     let comp_raw = fs::read(
         dir.path()
             .join("blobs")
             .join(&comp_hash[..2])
-            .join(format!("{comp_hash}.enc")),
+            .join(format!("{comp_hash}.blob")),
     )?;
-    assert_eq!(&comp_raw[..4], b"CXB2");
+    assert_eq!(&comp_raw[..4], b"CXPZ");
     assert_eq!(blobs.get_bytes(&comp_hash)?, large_text.as_bytes());
 
-    // 2. Legacy uncompressed CXB1 blob remains 100% readable.
-    let legacy_payload = "legacy uncompressed blob payload ".repeat(30);
-    let legacy_hash = blobs.put_uncompressed_bytes(legacy_payload.as_bytes())?;
-    let legacy_raw = fs::read(
+    // 2. Uncompressed blob is stored directly as raw plaintext bytes on disk.
+    let raw_payload = "raw uncompressed blob payload ".repeat(30);
+    let raw_hash = blobs.put_uncompressed_bytes(raw_payload.as_bytes())?;
+    let on_disk_raw = fs::read(
         dir.path()
             .join("blobs")
-            .join(&legacy_hash[..2])
-            .join(format!("{legacy_hash}.enc")),
+            .join(&raw_hash[..2])
+            .join(format!("{raw_hash}.blob")),
     )?;
-    assert_eq!(&legacy_raw[..4], b"CXB1");
-    assert_eq!(blobs.get_bytes(&legacy_hash)?, legacy_payload.as_bytes());
+    assert_eq!(on_disk_raw, raw_payload.as_bytes());
+    assert_eq!(blobs.get_bytes(&raw_hash)?, raw_payload.as_bytes());
 
     // 3. Oversized PNG (> 256 KB) slims cleanly via lossless WebP when savings >= 10% and decodes identically.
     let mut img = image::RgbaImage::new(512, 512);
@@ -306,10 +303,8 @@ fn blob_transparent_compression_legacy_cxb1_compat_and_image_slimming() -> TestR
 #[test]
 fn move_to_top_on_use_promotes_unpinned_and_preserves_pinned_order() -> TestResult {
     let dir = TempDirGuard::new("move_to_top")?;
-    let keys = CryptoKeys::derive_from_master(&[0x55u8; 32])?;
-    let blobs: Arc<dyn BlobStorePort> =
-        Arc::new(BlobStore::new(dir.path().join("blobs"), keys.blob_key)?);
-    let store = HistoryStore::open(&dir.path().join("history.db"), &keys.db_key_hex, blobs)?;
+    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+    let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
 
     let pin_first = store.upsert_item(&make_text_record("pinned first", 1_000))?;
     let pin_second = store.upsert_item(&make_text_record("pinned second", 2_000))?;

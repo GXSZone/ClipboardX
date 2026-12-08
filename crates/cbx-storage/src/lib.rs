@@ -1,12 +1,13 @@
 #![forbid(unsafe_code)]
 
-//! Unified encrypted storage persistence layer for ClipboardX:
-//! - Content-addressed `XChaCha20-Poly1305` encrypted blob persistence, HKDF subkey derivation,
-//!   transparent LZ77 block compression, and lossless image optimization
-//! - SQLite3 Multiple Ciphers (`ChaCha20-Poly1305`) repositories for `history.db` and `vault.db`
-//!   with strict in-memory temporary tables (`PRAGMA temp_store = MEMORY`)
-//! - Password-free vault row projections and on-demand zeroizing secret detail queries
-//! - Policy-driven OS keyring / local protected master-key management and Ditto streaming migration
+//! Unified persistence layer for ClipboardX:
+//! - Standard plaintext SQLite 3 history repository (`history.db`) with 0ms keyless startup
+//!   and one-time crash-safe shadow decryption migration from legacy `v0.7.x` encrypted databases
+//! - Keyless content-addressed plaintext/LZ77-compressed CAS blob store (`blobs/*.blob`)
+//!   with lossless WebP image optimization and legacy `.enc` migration
+//! - Mandatory master-passphrase encrypted isolated credential vault (`vault.db`) sealed with
+//!   `Argon2id` + `XChaCha20-Poly1305` envelope encryption and `ChaCha20` database pages
+//! - Policy-driven OS keyring / local protected key management and Ditto streaming migration
 
 pub mod compress;
 pub mod crypto;
@@ -15,11 +16,15 @@ pub mod history_maintenance;
 pub mod history_queries;
 pub mod history_repo;
 pub mod keyring;
+pub mod legacy_decrypt;
 pub mod migrations;
 pub mod vault;
 
 pub use compress::{compress_lz77, decompress_lz77, is_likely_precompressed};
-pub use crypto::{BlobStore, CryptoKeys, generate_strong_password, sha256_hex};
+pub use crypto::{
+    BlobStore, CryptoKeys, decrypt_legacy_cxb_bytes, generate_strong_password, sha256_hex,
+    write_legacy_encrypted_blob_fixture,
+};
 pub use ditto::{
     DittoClip, DittoDatabaseExport, DittoGroup, DittoStreamItem, convert_dib_to_png,
     detect_default_ditto_db_path, export_ditto_database, read_ditto_database,
@@ -28,5 +33,9 @@ pub use ditto::{
 pub use history_queries::SearchCandidate;
 pub use history_repo::{HistoryStore, ImportClipOptions, NewClipRecord};
 pub use keyring::OsSecretStore;
+pub use legacy_decrypt::{
+    SQLITE3_PLAINTEXT_HEADER, create_legacy_encrypted_history_fixture,
+    is_plaintext_or_new_sqlite_file, migrate_legacy_history_db_to_plaintext,
+};
 pub use migrations::{migrate_history_db, migrate_vault_db};
 pub use vault::VaultStore;

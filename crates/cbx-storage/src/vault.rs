@@ -132,11 +132,15 @@ impl VaultStore {
         }
     }
 
-    /// Initializes or unlocks `vault.db` silently using the OS keyring trusted DEK cache.
-    pub fn init_or_unlock_trusted(
-        &self,
-        secret_store: &dyn SecretStore,
-    ) -> Result<(), StorageError> {
+    /// Unlocks an already-initialized `vault.db` silently using the OS keyring trusted DEK cache.
+    ///
+    /// Never initializes a bare passphrase-free `vault.db`: brand-new vaults must always be
+    /// created with a master passphrase via [`Self::init_with_passphrase`] before optionally
+    /// caching a trusted DEK copy in the OS keyring.
+    pub fn unlock_trusted(&self, secret_store: &dyn SecretStore) -> Result<(), StorageError> {
+        if !self.db_path.exists() {
+            return Err(StorageError::VaultLocked);
+        }
         let dek = match secret_store.load_vault_trusted_dek()? {
             Some(bytes) if bytes.len() == DEK_LEN => {
                 let mut arr = Zeroizing::new([0u8; DEK_LEN]);
@@ -148,15 +152,7 @@ impl VaultStore {
                     "stored trusted vault DEK has unexpected length".to_owned(),
                 ));
             }
-            None => {
-                if self.db_path.exists() {
-                    return Err(StorageError::VaultLocked);
-                }
-                let mut arr = Zeroizing::new([0u8; DEK_LEN]);
-                rand::rng().fill_bytes(&mut *arr);
-                secret_store.save_vault_trusted_dek(&*arr)?;
-                arr
-            }
+            None => return Err(StorageError::VaultLocked),
         };
 
         self.open_with_dek(dek)
@@ -1023,13 +1019,39 @@ mod tests {
         }
     }
 
+    fn seed_legacy_envelopeless_vault(
+        store: &VaultStore,
+        secret_store: &dyn SecretStore,
+    ) -> Result<(), StorageError> {
+        let mut arr = Zeroizing::new([0u8; DEK_LEN]);
+        rand::rng().fill_bytes(&mut *arr);
+        secret_store.save_vault_trusted_dek(&*arr)?;
+        store.open_with_dek(arr)
+    }
+
+    #[test]
+    fn unlock_trusted_refuses_to_create_passphrase_free_bare_vault() -> TestResult {
+        let dir = TempDirGuard::new("no_bare_vault")?;
+        let store = VaultStore::new(dir.path().join("vault.db"));
+        let secrets = MemorySecretStore::default();
+
+        assert!(matches!(
+            store.unlock_trusted(&secrets),
+            Err(StorageError::VaultLocked)
+        ));
+        assert!(!store.exists());
+        assert!(!store.has_passphrase_envelope());
+        assert!(secrets.load_vault_trusted_dek()?.is_none());
+        Ok(())
+    }
+
     #[test]
     fn trusted_vault_upgrades_to_passphrase_without_clobbering_existing_entries() -> TestResult {
         let dir = TempDirGuard::new("upgrade")?;
         let store = VaultStore::new(dir.path().join("vault.db"));
         let secrets = MemorySecretStore::default();
 
-        store.init_or_unlock_trusted(&secrets)?;
+        seed_legacy_envelopeless_vault(&store, &secrets)?;
         assert_eq!(store.pragma_temp_store()?, 2);
         let draft = VaultEntryDraft {
             title: "GitHub".to_owned(),
@@ -1066,7 +1088,7 @@ mod tests {
         let store = VaultStore::new(dir.path().join("vault.db"));
         let secrets = MemorySecretStore::default();
 
-        store.init_or_unlock_trusted(&secrets)?;
+        seed_legacy_envelopeless_vault(&store, &secrets)?;
         store.lock();
         secrets.clear_vault_trusted_dek()?;
 
@@ -1115,10 +1137,10 @@ mod tests {
         let store = VaultStore::new(dir.path().join("vault.db"));
         let denied = DeniedTrustedDekStore;
 
-        // Fresh vault directory: Keychain denial must not create a new DB or silently downgrade.
+        // Fresh vault directory: unlock_trusted refuses bare creation without touching Keychain.
         assert!(matches!(
-            store.init_or_unlock_trusted(&denied),
-            Err(StorageError::Keyring(_))
+            store.unlock_trusted(&denied),
+            Err(StorageError::VaultLocked)
         ));
         assert!(!store.is_unlocked(VaultUnlockPolicy::TrustedDeviceNoPrompt, 15));
         assert!(!store.exists());
@@ -1127,7 +1149,7 @@ mod tests {
         store.init_with_passphrase(b"1234", None)?;
         store.lock();
         assert!(matches!(
-            store.init_or_unlock_trusted(&denied),
+            store.unlock_trusted(&denied),
             Err(StorageError::Keyring(_))
         ));
         assert!(!store.is_unlocked(VaultUnlockPolicy::TrustedDeviceNoPrompt, 15));
@@ -1143,7 +1165,7 @@ mod tests {
         let db_path = dir.path().join("vault.db");
         let store = VaultStore::new(db_path.clone());
         let secrets = MemorySecretStore::default();
-        store.init_or_unlock_trusted(&secrets)?;
+        store.init_with_passphrase(b"busy-master-pass", Some(&secrets))?;
 
         {
             let guard = store
@@ -1203,7 +1225,7 @@ mod tests {
         let dir = TempDirGuard::new("export_all_over_2000")?;
         let store = VaultStore::new(dir.path().join("vault.db"));
         let secrets = MemorySecretStore::default();
-        store.init_or_unlock_trusted(&secrets)?;
+        store.init_with_passphrase(b"export-master-pass", Some(&secrets))?;
 
         const TOTAL: usize = 2_005;
         {

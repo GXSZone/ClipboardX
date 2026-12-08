@@ -1,4 +1,5 @@
-//! HKDF-SHA256 subkey derivation, content-addressed `XChaCha20-Poly1305` encrypted blob store,
+//! HKDF-SHA256 subkey derivation (retained for legacy `v0.7.x` history decryption migration),
+//! keyless content-addressed plaintext/LZ77-compressed `BlobStore` (`blobs/<2-hex>/<sha256>.blob`),
 //! lossless WebP image slimming, thumbnail generation, and strong password generation.
 
 use std::fs::{self, File};
@@ -17,8 +18,9 @@ use zeroize::Zeroizing;
 
 use crate::compress::{compress_lz77, decompress_lz77, is_likely_precompressed};
 
-const BLOB_MAGIC_V1: &[u8; 4] = b"CXB1";
-const BLOB_MAGIC_V2_COMPRESSED: &[u8; 4] = b"CXB2";
+const LEGACY_BLOB_MAGIC_V1: &[u8; 4] = b"CXB1";
+const LEGACY_BLOB_MAGIC_V2_COMPRESSED: &[u8; 4] = b"CXB2";
+const PLAIN_COMPRESSED_MAGIC: &[u8; 4] = b"CXPZ";
 const NONCE_LEN: usize = 24;
 const THUMB_MAX_EDGE: u32 = 320;
 const COMPRESS_MIN_BYTES: usize = 512;
@@ -27,7 +29,8 @@ const IMAGE_SLIM_MIN_BYTES: usize = 256 * 1024;
 
 static BLOB_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
-/// Derived subkeys expanded from the 32-byte master key via HKDF-SHA256.
+/// Derived subkeys expanded from a legacy 32-byte master key via HKDF-SHA256
+/// for one-time decryption migration of `v0.7.x` encrypted history databases and `.enc` blobs.
 pub struct CryptoKeys {
     pub db_key_hex: Zeroizing<String>,
     pub blob_key: Zeroizing<[u8; 32]>,
@@ -61,50 +64,56 @@ pub fn sha256_hex(bytes: &[u8]) -> String {
     hex::encode(hasher.finalize())
 }
 
-/// Content-addressed encrypted blob store (`blobs/<2-hex-prefix>/<sha256>.enc`).
-#[derive(Clone)]
+/// Keyless content-addressed plaintext/LZ77-compressed blob store (`blobs/<2-hex>/<sha256>.blob`).
+///
+/// Uncompressed payloads (such as PNG/WebP images or short texts) are stored directly as raw bytes
+/// on disk; larger compressible payloads use the `CXPZ` keyless LZ77 header. Every read verifies
+/// the restored plaintext against its SHA-256 content-address hash.
+#[derive(Clone, Debug)]
 pub struct BlobStore {
     root_dir: PathBuf,
-    key: Zeroizing<[u8; 32]>,
 }
 
 impl BlobStore {
-    pub fn new(root_dir: PathBuf, blob_key: Zeroizing<[u8; 32]>) -> Result<Self, StorageError> {
+    pub fn new(root_dir: PathBuf) -> Result<Self, StorageError> {
         fs::create_dir_all(&root_dir)
             .map_err(|err| StorageError::BlobIo(format!("create blob root failed: {err}")))?;
-        Ok(Self {
-            root_dir,
-            key: blob_key,
-        })
+        Ok(Self { root_dir })
     }
 
-    /// Encrypts and writes content by its SHA-256 hash, returning the content hash.
+    /// Writes content by its SHA-256 hash, returning the lowercase hex digest.
     ///
     /// Payloads larger than 512 bytes that are not already in a compressed binary format
-    /// (such as PNG/JPEG/WebP/ZIP) are transparently compressed before AEAD encryption
-    /// using the `CXB2` versioned header whenever compression saves space.
+    /// (such as PNG/JPEG/WebP/ZIP) are transparently compressed with keyless LZ77 under
+    /// the `CXPZ` header whenever compression saves at least 16 bytes.
     pub fn put_bytes(&self, plaintext: &[u8]) -> Result<String, StorageError> {
         let should_try_compress =
             plaintext.len() > COMPRESS_MIN_BYTES && !is_likely_precompressed(plaintext);
         if should_try_compress
             && let Some(compressed) = compress_lz77(plaintext)
-            && compressed.len().saturating_add(COMPRESS_MIN_SAVINGS_BYTES) < plaintext.len()
+            && PLAIN_COMPRESSED_MAGIC
+                .len()
+                .saturating_add(compressed.len())
+                .saturating_add(COMPRESS_MIN_SAVINGS_BYTES)
+                < plaintext.len()
         {
-            return self.write_blob_inner(plaintext, &compressed, BLOB_MAGIC_V2_COMPRESSED);
+            let mut framed = Vec::with_capacity(PLAIN_COMPRESSED_MAGIC.len() + compressed.len());
+            framed.extend_from_slice(PLAIN_COMPRESSED_MAGIC);
+            framed.extend_from_slice(&compressed);
+            return self.write_blob_atomic(plaintext, &framed);
         }
-        self.write_blob_inner(plaintext, plaintext, BLOB_MAGIC_V1)
+        self.write_blob_atomic(plaintext, plaintext)
     }
 
-    /// Encrypts and stores raw bytes using the legacy uncompressed `CXB1` container format.
+    /// Stores raw plaintext bytes without LZ77 compression.
     pub fn put_uncompressed_bytes(&self, plaintext: &[u8]) -> Result<String, StorageError> {
-        self.write_blob_inner(plaintext, plaintext, BLOB_MAGIC_V1)
+        self.write_blob_atomic(plaintext, plaintext)
     }
 
-    fn write_blob_inner(
+    fn write_blob_atomic(
         &self,
         plaintext_for_hash: &[u8],
-        encoded_payload: &[u8],
-        magic: &[u8; 4],
+        on_disk_bytes: &[u8],
     ) -> Result<String, StorageError> {
         let hash = sha256_hex(plaintext_for_hash);
         let path = self.blob_path(&hash)?;
@@ -117,33 +126,13 @@ impl BlobStore {
                 .map_err(|err| StorageError::BlobIo(format!("create shard dir failed: {err}")))?;
         }
 
-        let mut nonce_bytes = [0u8; NONCE_LEN];
-        rand::rng().fill_bytes(&mut nonce_bytes);
-
-        let cipher = XChaCha20Poly1305::new((&*self.key).into());
-        let nonce = XNonce::from(nonce_bytes);
-        let ciphertext = cipher
-            .encrypt(
-                &nonce,
-                Payload {
-                    msg: encoded_payload,
-                    aad: hash.as_bytes(),
-                },
-            )
-            .map_err(|err| StorageError::Crypto(format!("blob encrypt failed: {err}")))?;
-
-        let mut file_buf = Vec::with_capacity(magic.len() + NONCE_LEN + ciphertext.len());
-        file_buf.extend_from_slice(magic);
-        file_buf.extend_from_slice(&nonce_bytes);
-        file_buf.extend_from_slice(&ciphertext);
-
         // Write atomically via a unique temp file in the same directory to prevent torn blobs
         // and cross-thread sharing violations when two callers store the same content hash.
         let seq = BLOB_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
         let tmp_path = path.with_file_name(format!("{hash}.{}.{seq}.tmp", std::process::id()));
         let write_res = (|| -> std::io::Result<()> {
             let mut file = File::create(&tmp_path)?;
-            file.write_all(&file_buf)?;
+            file.write_all(on_disk_bytes)?;
             file.sync_all()?;
             Ok(())
         })();
@@ -170,56 +159,111 @@ impl BlobStore {
         Ok(hash)
     }
 
-    /// Reads, authenticates, and decrypts a blob referenced by its SHA-256 hash.
-    /// Transparently supports both legacy `CXB1` (raw) and `CXB2` (LZ77-compressed) blobs.
+    /// Reads and SHA-256-verifies a plaintext or `CXPZ` keyless-compressed blob by hash.
     pub fn get_bytes(&self, hash: &str) -> Result<Vec<u8>, StorageError> {
         let path = self.blob_path(hash)?;
         let raw = fs::read(&path)
             .map_err(|err| StorageError::BlobIo(format!("read blob {hash} failed: {err}")))?;
 
-        let header_len = BLOB_MAGIC_V1.len() + NONCE_LEN;
-        if raw.len() <= header_len {
-            return Err(StorageError::Crypto("invalid blob header".to_owned()));
-        }
-        let magic = &raw[..BLOB_MAGIC_V1.len()];
-        let is_compressed = if magic == BLOB_MAGIC_V1 {
-            false
-        } else if magic == BLOB_MAGIC_V2_COMPRESSED {
-            true
-        } else {
-            return Err(StorageError::Crypto("invalid blob header".to_owned()));
-        };
-
-        let nonce = XNonce::try_from(&raw[BLOB_MAGIC_V1.len()..header_len])
-            .map_err(|_| StorageError::Crypto("invalid blob nonce length".to_owned()))?;
-        let ciphertext = &raw[header_len..];
-
-        let cipher = XChaCha20Poly1305::new((&*self.key).into());
-        let decrypted = cipher
-            .decrypt(
-                &nonce,
-                Payload {
-                    msg: ciphertext,
-                    aad: hash.as_bytes(),
-                },
-            )
-            .map_err(|err| StorageError::Crypto(format!("blob decrypt failed: {err}")))?;
-
-        let plaintext = if is_compressed {
-            decompress_lz77(&decrypted).map_err(|err| {
-                StorageError::Crypto(format!("compressed blob integrity check failed: {err}"))
-            })?
-        } else {
-            decrypted
-        };
-
-        if sha256_hex(&plaintext) != hash {
-            return Err(StorageError::Crypto(
-                "blob content digest mismatch".to_owned(),
-            ));
+        // Fast collision-free check: any raw uncompressed payload (even one starting with `CXPZ`)
+        // matches its exact SHA-256 content address directly.
+        if sha256_hex(&raw) == hash {
+            return Ok(raw);
         }
 
-        Ok(plaintext)
+        if let Some(compressed_body) = raw.strip_prefix(PLAIN_COMPRESSED_MAGIC) {
+            let plaintext = decompress_lz77(compressed_body).map_err(|err| {
+                StorageError::BlobIo(format!("compressed blob decompression failed: {err}"))
+            })?;
+            if sha256_hex(&plaintext) == hash {
+                return Ok(plaintext);
+            }
+        }
+
+        Err(StorageError::BlobIo(format!(
+            "blob {hash} content digest mismatch"
+        )))
+    }
+
+    /// Decrypts all legacy `v0.7.x` `<2-hex>/<sha256>.enc` (`CXB1`/`CXB2`) blobs under `root_dir`
+    /// into verified `.blob` files without deleting `.enc` originals yet, keeping migration crash-safe.
+    pub fn stage_legacy_encrypted_blobs_to_plaintext(
+        &self,
+        legacy_key: &[u8; 32],
+    ) -> Result<usize, StorageError> {
+        let mut converted = 0usize;
+        let Ok(shards) = fs::read_dir(&self.root_dir) else {
+            return Ok(0);
+        };
+        for shard_entry in shards {
+            let shard_entry = shard_entry.map_err(|err| {
+                StorageError::BlobIo(format!("read blob shard dir failed: {err}"))
+            })?;
+            let shard_path = shard_entry.path();
+            if !shard_path.is_dir() {
+                continue;
+            }
+            for file_entry in fs::read_dir(&shard_path).map_err(|err| {
+                StorageError::BlobIo(format!("list blob shard entries failed: {err}"))
+            })? {
+                let file_entry = file_entry.map_err(|err| {
+                    StorageError::BlobIo(format!("read blob shard file entry failed: {err}"))
+                })?;
+                let file_path = file_entry.path();
+                if file_path.extension().and_then(|e| e.to_str()) != Some("enc") {
+                    continue;
+                }
+                let Some(hash) = file_path.file_stem().and_then(|s| s.to_str()) else {
+                    continue;
+                };
+                if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+                    continue;
+                }
+                if self.blob_path(hash)?.exists() && self.get_bytes(hash).is_ok() {
+                    continue;
+                }
+                let enc_raw = fs::read(&file_path).map_err(|err| {
+                    StorageError::BlobIo(format!("read legacy encrypted blob {hash} failed: {err}"))
+                })?;
+                let plaintext = decrypt_legacy_cxb_bytes(&enc_raw, hash, legacy_key)?;
+                let written_hash = self.put_bytes(&plaintext)?;
+                if written_hash != hash {
+                    return Err(StorageError::Crypto(format!(
+                        "legacy blob {hash} re-hash mismatch ({written_hash})"
+                    )));
+                }
+                converted += 1;
+            }
+        }
+        Ok(converted)
+    }
+
+    /// Removes legacy `.enc` blob files whose corresponding `.blob` plaintext counterpart
+    /// has already been staged and verified on disk.
+    pub fn cleanup_migrated_legacy_enc_files(&self) {
+        let Ok(shards) = fs::read_dir(&self.root_dir) else {
+            return;
+        };
+        for shard_entry in shards.flatten() {
+            let shard_path = shard_entry.path();
+            if !shard_path.is_dir() {
+                continue;
+            }
+            let Ok(files) = fs::read_dir(&shard_path) else {
+                continue;
+            };
+            for file_entry in files.flatten() {
+                let file_path = file_entry.path();
+                if file_path.extension().and_then(|e| e.to_str()) != Some("enc") {
+                    continue;
+                }
+                if let Some(hash) = file_path.file_stem().and_then(|s| s.to_str())
+                    && self.blob_path(hash).is_ok_and(|p| p.is_file())
+                {
+                    let _ = fs::remove_file(&file_path);
+                }
+            }
+        }
     }
 
     /// Slims oversized PNG images (> 256 KB) into lossless WebP when doing so reduces size
@@ -274,7 +318,7 @@ impl BlobStore {
         Ok(out.into_inner())
     }
 
-    /// Generates and stores an encrypted PNG thumbnail (max edge 320px) for image payloads.
+    /// Generates and stores a PNG thumbnail (max edge 320px) for image payloads.
     pub fn put_image_thumbnail(&self, png_bytes: &[u8]) -> Result<String, StorageError> {
         let decoded = image::load_from_memory(png_bytes)
             .map_err(|err| StorageError::BlobIo(format!("decode image for thumb failed: {err}")))?;
@@ -286,12 +330,16 @@ impl BlobStore {
         self.put_bytes(out.get_ref())
     }
 
-    /// Deletes a blob file if it exists on disk.
+    /// Deletes a blob file (and any leftover legacy `.enc` file) if present on disk.
     pub fn remove_if_exists(&self, hash: &str) -> Result<(), StorageError> {
         let path = self.blob_path(hash)?;
         if path.exists() {
             fs::remove_file(&path)
                 .map_err(|err| StorageError::BlobIo(format!("remove blob failed: {err}")))?;
+        }
+        let legacy_path = self.legacy_enc_blob_path(hash)?;
+        if legacy_path.exists() {
+            let _ = fs::remove_file(&legacy_path);
         }
         Ok(())
     }
@@ -300,7 +348,7 @@ impl BlobStore {
         &self.root_dir
     }
 
-    /// Returns the encrypted on-disk byte size of a specific CAS blob if present.
+    /// Returns the on-disk byte size of a specific CAS blob if present.
     pub fn blob_file_len(&self, hash: &str) -> u64 {
         self.blob_path(hash)
             .ok()
@@ -312,8 +360,122 @@ impl BlobStore {
         if hash.len() < 4 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(StorageError::BlobIo("malformed content hash".to_owned()));
         }
+        Ok(self.root_dir.join(&hash[..2]).join(format!("{hash}.blob")))
+    }
+
+    fn legacy_enc_blob_path(&self, hash: &str) -> Result<PathBuf, StorageError> {
+        if hash.len() < 4 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
+            return Err(StorageError::BlobIo("malformed content hash".to_owned()));
+        }
         Ok(self.root_dir.join(&hash[..2]).join(format!("{hash}.enc")))
     }
+}
+
+/// Authenticates and decrypts a legacy `v0.7.x` `CXB1`/`CXB2` XChaCha20-Poly1305 encrypted blob.
+pub fn decrypt_legacy_cxb_bytes(
+    raw: &[u8],
+    expected_hash: &str,
+    legacy_key: &[u8; 32],
+) -> Result<Vec<u8>, StorageError> {
+    let header_len = LEGACY_BLOB_MAGIC_V1.len() + NONCE_LEN;
+    if raw.len() <= header_len {
+        return Err(StorageError::Crypto(
+            "invalid legacy encrypted blob header".to_owned(),
+        ));
+    }
+    let magic = &raw[..LEGACY_BLOB_MAGIC_V1.len()];
+    let is_compressed = if magic == LEGACY_BLOB_MAGIC_V1 {
+        false
+    } else if magic == LEGACY_BLOB_MAGIC_V2_COMPRESSED {
+        true
+    } else {
+        return Err(StorageError::Crypto(
+            "invalid legacy encrypted blob magic".to_owned(),
+        ));
+    };
+
+    let nonce = XNonce::try_from(&raw[LEGACY_BLOB_MAGIC_V1.len()..header_len])
+        .map_err(|_| StorageError::Crypto("invalid legacy blob nonce length".to_owned()))?;
+    let ciphertext = &raw[header_len..];
+
+    let cipher = XChaCha20Poly1305::new(legacy_key.into());
+    let decrypted = cipher
+        .decrypt(
+            &nonce,
+            Payload {
+                msg: ciphertext,
+                aad: expected_hash.as_bytes(),
+            },
+        )
+        .map_err(|err| StorageError::Crypto(format!("legacy blob decrypt failed: {err}")))?;
+
+    let plaintext = if is_compressed {
+        decompress_lz77(&decrypted).map_err(|err| {
+            StorageError::Crypto(format!(
+                "compressed legacy blob integrity check failed: {err}"
+            ))
+        })?
+    } else {
+        decrypted
+    };
+
+    if sha256_hex(&plaintext) != expected_hash {
+        return Err(StorageError::Crypto(
+            "legacy blob content digest mismatch".to_owned(),
+        ));
+    }
+
+    Ok(plaintext)
+}
+
+/// Writes a byte-authentic legacy `v0.7.x` `CXB1`/`CXB2` XChaCha20-Poly1305 `.enc` blob
+/// for migration fixtures and cross-version decryption tests.
+pub fn write_legacy_encrypted_blob_fixture(
+    root_dir: &Path,
+    legacy_key: &[u8; 32],
+    plaintext: &[u8],
+    allow_compress: bool,
+) -> Result<String, StorageError> {
+    let hash = sha256_hex(plaintext);
+    let shard_dir = root_dir.join(&hash[..2]);
+    fs::create_dir_all(&shard_dir)
+        .map_err(|err| StorageError::BlobIo(format!("create fixture shard dir failed: {err}")))?;
+    let enc_path = shard_dir.join(format!("{hash}.enc"));
+
+    let (encoded, magic): (Vec<u8>, &[u8; 4]) = if allow_compress
+        && plaintext.len() > COMPRESS_MIN_BYTES
+        && !is_likely_precompressed(plaintext)
+        && let Some(compressed) = compress_lz77(plaintext)
+        && compressed.len().saturating_add(COMPRESS_MIN_SAVINGS_BYTES) < plaintext.len()
+    {
+        (compressed, LEGACY_BLOB_MAGIC_V2_COMPRESSED)
+    } else {
+        (plaintext.to_vec(), LEGACY_BLOB_MAGIC_V1)
+    };
+
+    let mut nonce_bytes = [0u8; NONCE_LEN];
+    rand::rng().fill_bytes(&mut nonce_bytes);
+    let cipher = XChaCha20Poly1305::new(legacy_key.into());
+    let nonce = XNonce::from(nonce_bytes);
+    let ciphertext = cipher
+        .encrypt(
+            &nonce,
+            Payload {
+                msg: &encoded,
+                aad: hash.as_bytes(),
+            },
+        )
+        .map_err(|err| {
+            StorageError::Crypto(format!("encrypt legacy blob fixture failed: {err}"))
+        })?;
+
+    let mut out = Vec::with_capacity(magic.len() + NONCE_LEN + ciphertext.len());
+    out.extend_from_slice(magic);
+    out.extend_from_slice(&nonce_bytes);
+    out.extend_from_slice(&ciphertext);
+    fs::write(&enc_path, out)
+        .map_err(|err| StorageError::BlobIo(format!("write legacy blob fixture failed: {err}")))?;
+    Ok(hash)
 }
 
 impl BlobStorePort for BlobStore {
@@ -417,27 +579,39 @@ mod tests {
     }
 
     #[test]
-    fn blob_roundtrip_and_aad_tamper_detection() -> TestResult {
-        let dir = TempDirGuard::new("blob")?;
-        let master = [0x42u8; 32];
-        let keys = CryptoKeys::derive_from_master(&master)?;
-        let store = BlobStore::new(dir.path().to_path_buf(), keys.blob_key)?;
+    fn plaintext_blob_roundtrip_compression_magic_collision_safety_and_tamper_detection()
+    -> TestResult {
+        let dir = TempDirGuard::new("blob_plain")?;
+        let store = BlobStore::new(dir.path().to_path_buf())?;
 
-        let secret = b"super-secret-clipboard-payload-12345";
-        let hash = store.put_bytes(secret)?;
-        let loaded = store.get_bytes(&hash)?;
-        assert_eq!(loaded, secret);
+        // 1. Short raw payload stays readable directly on disk as `.blob`.
+        let plain = b"open-plaintext-clipboard-payload-12345";
+        let hash = store.put_bytes(plain)?;
+        assert_eq!(store.get_bytes(&hash)?, plain);
+        let blob_path = dir.path().join(&hash[..2]).join(format!("{hash}.blob"));
+        assert_eq!(fs::read(&blob_path)?, plain);
 
-        // Disk file must not contain plaintext bytes.
-        let enc_path = dir.path().join(&hash[..2]).join(format!("{hash}.enc"));
-        let on_disk = fs::read(&enc_path)?;
-        assert!(!on_disk.windows(secret.len()).any(|w| w == secret));
+        // 2. Payload beginning literally with `CXPZ` never collides with compressed magic.
+        let literal_magic_payload = b"CXPZ-user-copied-literal-prefix-bytes";
+        let magic_hash = store.put_uncompressed_bytes(literal_magic_payload)?;
+        assert_eq!(store.get_bytes(&magic_hash)?, literal_magic_payload);
 
-        // Corrupting ciphertext must fail AEAD verification.
-        let mut corrupted = on_disk;
-        let last = corrupted.len() - 1;
-        corrupted[last] ^= 0xFF;
-        fs::write(&enc_path, corrupted)?;
+        // 3. Large repetitive payload compresses losslessly under `CXPZ`.
+        let large_text = "repetitive-markdown-line-for-keyless-lz77\n".repeat(64);
+        let large_hash = store.put_bytes(large_text.as_bytes())?;
+        let large_path = dir
+            .path()
+            .join(&large_hash[..2])
+            .join(format!("{large_hash}.blob"));
+        let on_disk = fs::read(&large_path)?;
+        assert!(on_disk.starts_with(PLAIN_COMPRESSED_MAGIC));
+        assert!(on_disk.len() < large_text.len());
+        assert_eq!(store.get_bytes(&large_hash)?, large_text.as_bytes());
+
+        // 4. Corrupting on-disk bytes fails SHA-256 verification.
+        let mut corrupted = fs::read(&blob_path)?;
+        corrupted[0] ^= 0xFF;
+        fs::write(&blob_path, corrupted)?;
         assert!(store.get_bytes(&hash).is_err());
 
         Ok(())
@@ -446,9 +620,7 @@ mod tests {
     #[test]
     fn concurrent_put_same_payload_is_idempotent_without_sharing_violation() -> TestResult {
         let dir = TempDirGuard::new("concurrent_put")?;
-        let master = [0x55u8; 32];
-        let keys = CryptoKeys::derive_from_master(&master)?;
-        let store = Arc::new(BlobStore::new(dir.path().to_path_buf(), keys.blob_key)?);
+        let store = Arc::new(BlobStore::new(dir.path().to_path_buf())?);
 
         const THREADS: usize = 16;
         for round in 0..12usize {
@@ -502,9 +674,7 @@ mod tests {
     #[test]
     fn blob_port_image_slimming_thumbnail_and_strong_password_generation() -> TestResult {
         let dir = TempDirGuard::new("image_and_port")?;
-        let keys = CryptoKeys::derive_from_master(&[0x77u8; 32])?;
-        let port: Arc<dyn BlobStorePort> =
-            Arc::new(BlobStore::new(dir.path().to_path_buf(), keys.blob_key)?);
+        let port: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().to_path_buf())?);
 
         // Oversized PNG (> 256 KB) slims via lossless WebP when savings >= 10% and re-encodes to PNG.
         let mut img = image::RgbaImage::new(512, 512);
@@ -549,60 +719,59 @@ mod tests {
     }
 
     #[test]
-    fn proptest_blob_encryption_hides_plaintext_fragments_and_detects_any_byte_tamper() -> TestResult
-    {
-        let dir = TempDirGuard::new("proptest_aead")?;
+    fn proptest_legacy_cxb_blob_decryption_migrates_losslessly_and_rejects_tamper() -> TestResult {
+        let dir = TempDirGuard::new("proptest_legacy_cxb")?;
         let keys = CryptoKeys::derive_from_master(&[0xA5u8; 32])?;
-        let store = BlobStore::new(dir.path().to_path_buf(), keys.blob_key)?;
+        let store = BlobStore::new(dir.path().to_path_buf())?;
 
-        let mut config = Config::with_cases(64);
+        let mut config = Config::with_cases(48);
         config.failure_persistence = None;
         let mut runner = TestRunner::new(config);
 
         let strategy = (prop_vec(any::<u8>(), 0..2048), any::<usize>(), 1u8..=255u8);
         runner
             .run(&strategy, |(plaintext, tamper_seed, bit_mask)| {
-                let hash = store
-                    .put_bytes(&plaintext)
-                    .map_err(|err| TestCaseError::fail(format!("put_bytes failed: {err}")))?;
+                let hash = write_legacy_encrypted_blob_fixture(
+                    dir.path(),
+                    &keys.blob_key,
+                    &plaintext,
+                    true,
+                )
+                .map_err(|err| TestCaseError::fail(format!("write legacy fixture: {err}")))?;
                 let enc_path = dir.path().join(&hash[..2]).join(format!("{hash}.enc"));
                 let on_disk = fs::read(&enc_path)
                     .map_err(|err| TestCaseError::fail(format!("read encrypted blob: {err}")))?;
 
-                // Verify roundtrip decryption before tampering.
+                // Tampered legacy ciphertext must be rejected before staging any `.blob` file.
+                let tamper_idx = tamper_seed % on_disk.len();
+                let mut tampered = on_disk.clone();
+                tampered[tamper_idx] ^= bit_mask;
+                if decrypt_legacy_cxb_bytes(&tampered, &hash, &keys.blob_key).is_ok() {
+                    let _ = fs::remove_file(&enc_path);
+                    return Err(TestCaseError::fail(
+                        "expected tampered legacy blob to fail AEAD authentication",
+                    ));
+                }
+
+                // Authentic legacy `.enc` stages cleanly into verified `.blob` and cleans up `.enc`.
+                store
+                    .stage_legacy_encrypted_blobs_to_plaintext(&keys.blob_key)
+                    .map_err(|err| TestCaseError::fail(format!("stage legacy blobs: {err}")))?;
                 let restored = store
                     .get_bytes(&hash)
-                    .map_err(|err| TestCaseError::fail(format!("get_bytes failed: {err}")))?;
-                if restored != plaintext {
-                    let _ = store.remove_if_exists(&hash);
-                    return Err(TestCaseError::fail("decrypted bytes do not match plaintext"));
-                }
+                    .map_err(|err| TestCaseError::fail(format!("get migrated blob: {err}")))?;
+                store.cleanup_migrated_legacy_enc_files();
 
-                // Encrypted file on disk must never contain any plaintext slice of length >= 8.
-                if plaintext.len() >= 8 {
-                    for fragment in plaintext.windows(8) {
-                        if on_disk.windows(8).any(|w| w == fragment) {
-                            let _ = store.remove_if_exists(&hash);
-                            return Err(TestCaseError::fail(
-                                "encrypted blob leaked an 8-byte plaintext fragment on disk",
-                            ));
-                        }
-                    }
-                }
-
-                // Tampering with any byte across header, nonce, ciphertext, or tag must fail authentication.
-                let tamper_idx = tamper_seed % on_disk.len();
-                let mut tampered = on_disk;
-                tampered[tamper_idx] ^= bit_mask;
-                fs::write(&enc_path, &tampered)
-                    .map_err(|err| TestCaseError::fail(format!("write tampered blob: {err}")))?;
-
-                let verify_res = store.get_bytes(&hash);
+                let enc_still_exists = enc_path.exists();
                 let _ = store.remove_if_exists(&hash);
-                if !matches!(verify_res, Err(StorageError::Crypto(_))) {
-                    return Err(TestCaseError::fail(format!(
-                        "expected StorageError::Crypto after tampering byte {tamper_idx}, got {verify_res:?}"
-                    )));
+
+                if restored != plaintext {
+                    return Err(TestCaseError::fail("migrated plaintext mismatch"));
+                }
+                if enc_still_exists {
+                    return Err(TestCaseError::fail(
+                        "legacy .enc file should be removed after cleanup",
+                    ));
                 }
 
                 Ok(())

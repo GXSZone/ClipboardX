@@ -472,9 +472,27 @@ mod tests {
     }
 
     #[test]
+    fn default_capture_gate_performs_zero_content_filtering() {
+        let gate = CaptureGate::from_config(&AppConfig::default());
+        assert!(!gate.ignores_confidential());
+        assert!(!gate.should_skip_capture_with_os_marker(
+            Some("1Password"),
+            Some("1Password.exe"),
+            Some("Sign in - [InPrivate] - Microsoft Edge"),
+            &[
+                "CF_UNICODETEXT".to_owned(),
+                "org.nspasteboard.ConcealedType".to_owned(),
+                "ExcludeClipboardContentFromMonitorProcessing".to_owned(),
+            ],
+            true,
+        ));
+    }
+
+    #[test]
     fn capture_gate_skips_blacklisted_confidential_private_browsers_and_custom_titles() {
         let cfg = AppConfig {
             app_blacklist: vec!["SecretVaultApp".to_owned()],
+            ignore_confidential_clipboard: true,
             ignore_private_browsing: true,
             ignored_window_titles: vec!["Corp Admin Console".to_owned(), "银行网银".to_owned()],
             ..Default::default()
@@ -557,6 +575,7 @@ mod tests {
     fn disabling_ignore_confidential_allows_exclude_markers_while_preserving_app_blacklist() {
         let cfg = AppConfig {
             ignore_confidential_clipboard: false,
+            app_blacklist: AppConfig::preset_password_manager_blacklist(),
             ..Default::default()
         };
         let gate = CaptureGate::from_config(&cfg);

@@ -690,7 +690,20 @@ mod tests {
             "text/plain;charset=utf-8".to_owned(),
             LINUX_CONFIDENTIAL_TARGET_NAMES[0].to_owned(),
         ];
-        assert!(gate.should_skip_capture_with_os_marker(
+        // Out-of-the-box default configuration performs zero content filtering.
+        assert!(!gate.should_skip_capture_with_os_marker(
+            None,
+            None,
+            None,
+            &secret_formats,
+            backend.has_confidential_marker(),
+        ));
+
+        let opted_in_gate = CaptureGate::from_config(&AppConfig {
+            ignore_confidential_clipboard: true,
+            ..AppConfig::default()
+        });
+        assert!(opted_in_gate.should_skip_capture_with_os_marker(
             None,
             None,
             None,

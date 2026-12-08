@@ -642,9 +642,26 @@ impl SettingsView {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        section_header(
-            "忽略应用黑名单",
-            Some(header_action_link(
+        let rt_preset = Rc::clone(&self.runtime);
+        let actions = div()
+            .flex()
+            .items_center()
+            .gap(px(10.0))
+            .child(header_action_link(
+                "bl-fill-presets-btn",
+                crate::t!("settings.vault_privacy.blacklist_fill_presets").into_owned(),
+                palette.text_secondary,
+                Some(palette.accent_blue),
+                cx.listener(move |_, _, _, cx| {
+                    rt_preset.update_config(|cfg| {
+                        for app in AppConfig::preset_password_manager_blacklist() {
+                            push_unique_blacklist_app(&mut cfg.app_blacklist, app);
+                        }
+                    });
+                    cx.notify();
+                }),
+            ))
+            .child(header_action_link(
                 "bl-toggle-add-btn",
                 "+ 选择应用".to_owned(),
                 palette.accent_blue,
@@ -661,9 +678,10 @@ impl SettingsView {
                     }
                     cx.notify();
                 }),
-            )),
-            palette,
-        )
+            ))
+            .into_any_element();
+
+        section_header("忽略应用黑名单", Some(actions), palette)
     }
 
     fn render_blacklist_group(

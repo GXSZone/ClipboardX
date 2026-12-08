@@ -11,7 +11,6 @@ use cbx_storage::BlobStore;
 use cbx_storage::HistoryStore;
 use image::{ImageFormat, Rgba, RgbaImage};
 use rusqlite::{Connection, params};
-use zeroize::Zeroizing;
 
 fn encode_utf16le_nul(s: &str) -> Vec<u8> {
     let mut out = Vec::with_capacity((s.len() + 1) * 2);
@@ -148,10 +147,9 @@ fn imports_ditto_groups_text_richtext_images_favorites_and_deduplicates_idempote
         )?;
     }
 
-    // 2. Import into a fresh encrypted HistoryStore.
-    let key_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
-    let blobs = BlobStore::new(dir.join("blobs"), Zeroizing::new([0x33; 32]))?;
-    let store = HistoryStore::open(&dir.join("history.db"), key_hex, Arc::new(blobs))?;
+    // 2. Import into a fresh plaintext HistoryStore.
+    let blobs = BlobStore::new(dir.join("blobs"))?;
+    let store = HistoryStore::open(&dir.join("history.db"), Arc::new(blobs))?;
 
     let stats1 = import_ditto_database(&store, &ditto_path)?;
     assert_eq!(stats1.groups_created, 1);

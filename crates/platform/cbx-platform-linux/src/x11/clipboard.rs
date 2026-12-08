@@ -145,7 +145,22 @@ mod tests {
         assert!(!backend.check_native_png_format_before_read());
         assert!(!backend.prefer_windows_multi_format_png_write());
 
-        let gate = CaptureGate::from_config(&AppConfig::default());
+        let default_gate = CaptureGate::from_config(&AppConfig::default());
+        assert!(!default_gate.should_skip_capture_with_os_marker(
+            Some("KeePassXC"),
+            Some("keepassxc"),
+            None,
+            &[
+                "UTF8_STRING".to_owned(),
+                LINUX_CONFIDENTIAL_TARGET_NAMES[0].to_owned(),
+            ],
+            backend.has_confidential_marker(),
+        ));
+
+        let gate = CaptureGate::from_config(&AppConfig {
+            ignore_confidential_clipboard: true,
+            ..AppConfig::default()
+        });
         for &mime in LINUX_CONFIDENTIAL_TARGET_NAMES {
             let formats = vec!["UTF8_STRING".to_owned(), mime.to_owned()];
             assert!(

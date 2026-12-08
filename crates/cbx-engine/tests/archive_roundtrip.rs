@@ -56,10 +56,8 @@ fn encrypted_cbx_archive_roundtrip_preserves_history_groups_and_vault_without_pl
     let dst_dir = dir.join("dst");
     let cbx_path = dir.join("backup.cbx");
 
-    let key_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
-    let src_blobs = BlobStore::new(src_dir.join("blobs"), Zeroizing::new([0x22; 32]))?;
-    let src_history =
-        HistoryStore::open(&src_dir.join("history.db"), key_hex, Arc::new(src_blobs))?;
+    let src_blobs = BlobStore::new(src_dir.join("blobs"))?;
+    let src_history = HistoryStore::open(&src_dir.join("history.db"), Arc::new(src_blobs))?;
     let src_svc = ClipboardService::new(src_history.clone());
 
     let gid = src_svc.create_group("DesignTokens")?;
@@ -121,9 +119,8 @@ fn encrypted_cbx_archive_roundtrip_preserves_history_groups_and_vault_without_pl
     );
 
     // Target store setup.
-    let dst_blobs = BlobStore::new(dst_dir.join("blobs"), Zeroizing::new([0x33; 32]))?;
-    let dst_history =
-        HistoryStore::open(&dst_dir.join("history.db"), key_hex, Arc::new(dst_blobs))?;
+    let dst_blobs = BlobStore::new(dst_dir.join("blobs"))?;
+    let dst_history = HistoryStore::open(&dst_dir.join("history.db"), Arc::new(dst_blobs))?;
     let dst_vault = VaultService::new(
         VaultStore::new(dst_dir.join("vault.db")),
         Arc::new(StubSecretStore),

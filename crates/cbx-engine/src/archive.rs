@@ -761,11 +761,9 @@ mod tests {
     }
 
     fn open_test_history(dir: &Path) -> Result<HistoryStore, Box<dyn std::error::Error>> {
-        let key_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
-        let blobs = BlobStore::new(dir.join("blobs"), Zeroizing::new([0x22; 32]))?;
+        let blobs = BlobStore::new(dir.join("blobs"))?;
         Ok(HistoryStore::open(
             &dir.join("history.db"),
-            key_hex,
             Arc::new(blobs),
         )?)
     }

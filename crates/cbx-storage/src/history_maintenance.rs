@@ -528,7 +528,6 @@ mod tests {
     use std::sync::Arc;
 
     use cbx_model::{BlobStorePort, ClipKind, SmartSubtype};
-    use zeroize::Zeroizing;
 
     use super::*;
     use crate::crypto::BlobStore;
@@ -591,12 +590,8 @@ mod tests {
     #[test]
     fn clear_unpinned_update_text_record_and_otp_purge_preserve_protected_items() -> TestResult {
         let dir = TempDirGuard::new("tx_atomicity")?;
-        let key_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
-        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(
-            dir.path().join("blobs"),
-            Zeroizing::new([0x21; 32]),
-        )?);
-        let store = HistoryStore::open(&dir.path().join("history.db"), key_hex, blobs)?;
+        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+        let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
 
         let b_unpinned = store.blobs().put_bytes(b"unpinned blob payload")?;
         let b_pinned = store.blobs().put_bytes(b"pinned blob payload")?;

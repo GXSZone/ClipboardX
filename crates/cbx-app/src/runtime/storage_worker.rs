@@ -11,12 +11,12 @@ use cbx_engine::{
     AppPaths, ClipboardService, CoreEngine, CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP,
     EngineWakeup, VaultService,
 };
-use cbx_model::{AppConfig, ClipboardXError, PlatformCapabilities, SecretStore};
-use cbx_storage::{BlobStore, CryptoKeys};
-use cbx_storage::{HistoryStore, OsSecretStore, VaultStore};
+use cbx_model::{AppConfig, CapabilityState, ClipboardXError, PlatformCapabilities};
+use cbx_storage::{BlobStore, CryptoKeys, HistoryStore, OsSecretStore, VaultStore};
 
-/// Opens encrypted CAS blobs, `history.db`, and `vault.db`, then spawns the dedicated
-/// single-writer [`CoreEngineActor`] thread without exposing raw store handles to the UI layer.
+/// Opens keyless CAS blobs, standard plaintext `history.db` (performing one-time automatic shadow
+/// decryption only when a legacy `v0.7.x` encrypted header is detected), and mandatory-encrypted
+/// `vault.db`, then spawns the dedicated single-writer [`CoreEngineActor`] thread.
 pub(super) fn spawn_isolated_engine_actor(
     paths: &AppPaths,
     config: AppConfig,
@@ -30,19 +30,26 @@ pub(super) fn spawn_isolated_engine_actor(
     } else {
         OsSecretStore::with_policy(caps.secret_store_policy, paths.data_dir.as_path())
     });
-    let master_key = secret_store.get_or_create_master_key()?;
-    let keys = CryptoKeys::derive_from_master(&master_key)?;
 
     before_opening_data()?;
 
-    let blobs = Arc::new(BlobStore::new(paths.blobs_dir.clone(), keys.blob_key)?);
-    let history_store = HistoryStore::open(&paths.history_db_path, &keys.db_key_hex, blobs)?;
+    let blobs = Arc::new(BlobStore::new(paths.blobs_dir.clone())?);
+    let legacy_secret_ref = Arc::clone(&secret_store);
+    let (history_store, migrated_legacy) =
+        HistoryStore::open_with_legacy_migration(&paths.history_db_path, blobs, move || {
+            let master_key = legacy_secret_ref.load_existing_legacy_master_key()?;
+            CryptoKeys::derive_from_master(&master_key)
+        })?;
+    if migrated_legacy {
+        tracing::info!("completed one-time shadow decryption migration for history.db");
+    }
     let service = ClipboardService::new(history_store);
 
     let vault_store = VaultStore::new(paths.vault_db_path.clone());
     let vault = VaultService::new(vault_store, secret_store);
     if !isolated_local_secret
-        && caps.supports_trusted_vault_keyring()
+        && caps.secret_store_state() == CapabilityState::Supported
+        && vault.exists()
         && let Err(err) = vault.try_unlock_trusted(config.vault_unlock_policy)
     {
         tracing::warn!(error = %err, "trusted vault unlock skipped during bootstrap");

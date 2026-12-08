@@ -911,7 +911,6 @@ mod tests {
 
     use cbx_storage::BlobStore;
     use image::{ImageFormat, Rgba, RgbaImage};
-    use zeroize::Zeroizing;
 
     use super::*;
 
@@ -931,9 +930,8 @@ mod tests {
         label: &str,
     ) -> Result<(PathBuf, ClipboardService), Box<dyn std::error::Error>> {
         let dir = temp_service_dir(label)?;
-        let key_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
-        let blobs = BlobStore::new(dir.join("blobs"), Zeroizing::new([0x44; 32]))?;
-        let store = HistoryStore::open(&dir.join("history.db"), key_hex, Arc::new(blobs))?;
+        let blobs = BlobStore::new(dir.join("blobs"))?;
+        let store = HistoryStore::open(&dir.join("history.db"), Arc::new(blobs))?;
         Ok((dir, ClipboardService::new(store)))
     }
 
@@ -1055,7 +1053,7 @@ mod tests {
         let thumb_path = dir
             .join("blobs")
             .join(&thumb_hash[..2])
-            .join(format!("{thumb_hash}.enc"));
+            .join(format!("{thumb_hash}.blob"));
         assert!(thumb_path.exists());
 
         // Remove thumbnail file as a probe: if the second ingest takes the hash fast path,

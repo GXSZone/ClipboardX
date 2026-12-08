@@ -291,12 +291,13 @@ pub struct AppConfig {
     pub window_vibrancy: bool,
     pub vault_unlock_policy: VaultUnlockPolicy,
     pub vault_timeout_minutes: u32,
+    #[serde(default)]
     pub ignore_confidential_clipboard: bool,
     #[serde(default)]
     pub hide_from_screen_capture: bool,
     #[serde(default)]
     pub filter_sensitive_secrets: bool,
-    #[serde(default = "default_true")]
+    #[serde(default)]
     pub ignore_private_browsing: bool,
     #[serde(default)]
     pub ignored_window_titles: Vec<String>,
@@ -307,6 +308,7 @@ pub struct AppConfig {
     pub auto_expire_otp_seconds: u32,
     #[serde(default = "default_true")]
     pub mask_sensitive_preview: bool,
+    #[serde(default)]
     pub app_blacklist: Vec<String>,
     pub retention: RetentionPolicy,
     pub auto_ocr_native: bool,
@@ -384,28 +386,16 @@ impl AppConfig {
             window_vibrancy: false,
             vault_unlock_policy: VaultUnlockPolicy::PromptWithTimeout,
             vault_timeout_minutes: 10,
-            ignore_confidential_clipboard: true,
+            ignore_confidential_clipboard: false,
             hide_from_screen_capture: false,
             filter_sensitive_secrets: false,
-            ignore_private_browsing: true,
+            ignore_private_browsing: false,
             ignored_window_titles: Vec::new(),
             ignore_regex_rules: Vec::new(),
             restore_clipboard_after_autofill: true,
             auto_expire_otp_seconds: 0,
             mask_sensitive_preview: true,
-            app_blacklist: vec![
-                "1Password".to_owned(),
-                "Bitwarden".to_owned(),
-                "KeePassXC".to_owned(),
-                "KeePass".to_owned(),
-                "Enpass".to_owned(),
-                "Keychain Access".to_owned(),
-                "Passwords".to_owned(),
-                "LastPass".to_owned(),
-                "Proton Pass".to_owned(),
-                "Dashlane".to_owned(),
-                "NordPass".to_owned(),
-            ],
+            app_blacklist: Vec::new(),
             retention: RetentionPolicy::default(),
             auto_ocr_native: true,
             active_ocr_plugin: None,
@@ -413,6 +403,26 @@ impl AppConfig {
             update_channel: UpdateChannel::Stable,
             ignored_update_version: None,
         }
+    }
+
+    /// Curated password-manager preset names available via the manual preset button in Settings.
+    pub fn preset_password_manager_blacklist() -> Vec<String> {
+        [
+            "1Password",
+            "Bitwarden",
+            "KeePassXC",
+            "KeePass",
+            "Enpass",
+            "Keychain Access",
+            "Passwords",
+            "LastPass",
+            "Proton Pass",
+            "Dashlane",
+            "NordPass",
+        ]
+        .into_iter()
+        .map(str::to_owned)
+        .collect()
     }
 
     /// Returns the default configuration matching the detected [`PlatformCapabilities`].
@@ -557,15 +567,37 @@ mod tests {
         );
         assert_eq!(cfg.retention.max_days, 30);
         assert_eq!(cfg.retention.max_items, 2000);
-        assert!(cfg.ignore_confidential_clipboard);
+        assert!(!cfg.ignore_confidential_clipboard);
         assert!(!cfg.hide_from_screen_capture);
         assert!(!cfg.filter_sensitive_secrets);
-        assert!(cfg.ignore_private_browsing);
+        assert!(!cfg.ignore_private_browsing);
         assert!(cfg.ignored_window_titles.is_empty());
         assert!(cfg.ignore_regex_rules.is_empty());
-        assert_eq!(cfg.app_blacklist.len(), 11);
+        assert!(cfg.app_blacklist.is_empty());
+        assert_eq!(cfg.auto_expire_otp_seconds, 0);
+        assert_eq!(AppConfig::preset_password_manager_blacklist().len(), 11);
         assert_eq!(cfg.ui_scale_percent, 100);
         assert_eq!(cfg.effective_window_height(), LayoutSpec::WINDOW_HEIGHT);
+    }
+
+    #[test]
+    fn empty_toml_deserializes_with_zero_content_filtering_enabled() {
+        let parsed: AppConfig = toml::from_str("").unwrap_or_default();
+        assert!(!parsed.ignore_confidential_clipboard);
+        assert!(!parsed.filter_sensitive_secrets);
+        assert!(!parsed.ignore_private_browsing);
+        assert!(parsed.ignored_window_titles.is_empty());
+        assert!(parsed.ignore_regex_rules.is_empty());
+        assert!(parsed.app_blacklist.is_empty());
+        assert_eq!(parsed.auto_expire_otp_seconds, 0);
+
+        let partial = r#"locale = "en-US""#;
+        let parsed_partial: AppConfig = toml::from_str(partial).unwrap_or_default();
+        assert_eq!(parsed_partial.locale, Locale::EnUs);
+        assert!(!parsed_partial.ignore_confidential_clipboard);
+        assert!(!parsed_partial.ignore_private_browsing);
+        assert!(!parsed_partial.filter_sensitive_secrets);
+        assert!(parsed_partial.app_blacklist.is_empty());
     }
 
     #[test]

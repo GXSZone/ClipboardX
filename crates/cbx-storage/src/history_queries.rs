@@ -526,7 +526,6 @@ mod tests {
     use std::sync::Arc;
 
     use cbx_model::BlobStorePort;
-    use zeroize::Zeroizing;
 
     use super::*;
     use crate::crypto::BlobStore;
@@ -583,12 +582,8 @@ mod tests {
     #[test]
     fn unicode_case_folding_search_recalls_cyrillic_greek_and_diacritics() -> TestResult {
         let dir = TempDirGuard::new("unicode_case_fold")?;
-        let key_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
-        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(
-            dir.path().join("blobs"),
-            Zeroizing::new([0x41; 32]),
-        )?);
-        let store = HistoryStore::open(&dir.path().join("history.db"), key_hex, blobs)?;
+        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+        let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
 
         let id_ru = store.upsert_item(&sample_text_rec("h_ru", "Привет Мир", 100))?;
         let id_de = store.upsert_item(&sample_text_rec("h_de", "Äpfel und Öl", 200))?;
@@ -631,12 +626,8 @@ mod tests {
     fn load_hot_candidates_orders_top_pinned_first_then_updated_desc_and_includes_favorites()
     -> TestResult {
         let dir = TempDirGuard::new("hot_candidates")?;
-        let key_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
-        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(
-            dir.path().join("blobs"),
-            Zeroizing::new([0x51; 32]),
-        )?);
-        let store = HistoryStore::open(&dir.path().join("history.db"), key_hex, blobs)?;
+        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+        let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
 
         assert!(store.load_hot_candidates(0)?.is_empty());
 

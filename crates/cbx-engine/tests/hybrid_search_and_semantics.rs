@@ -13,7 +13,6 @@ use cbx_model::{
 };
 use cbx_storage::BlobStore;
 use cbx_storage::{HistoryStore, SearchCandidate};
-use zeroize::Zeroizing;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -27,9 +26,8 @@ fn make_service(name: &str) -> Result<(PathBuf, ClipboardService), Box<dyn std::
         fs::remove_dir_all(&dir)?;
     }
     fs::create_dir_all(&dir)?;
-    let key_hex = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
-    let blobs = BlobStore::new(dir.join("blobs"), Zeroizing::new([0x29; 32]))?;
-    let store = HistoryStore::open(&dir.join("history.db"), key_hex, Arc::new(blobs))?;
+    let blobs = BlobStore::new(dir.join("blobs"))?;
+    let store = HistoryStore::open(&dir.join("history.db"), Arc::new(blobs))?;
     Ok((dir, ClipboardService::new(store)))
 }
 

@@ -1,13 +1,20 @@
-//! Integration tests verifying `ChaCha20-Poly1305` page encryption at rest, in-memory temporary
-//! table enforcement (`PRAGMA temp_store = 2`), deduplication, and retention pruning exemptions.
+//! Integration tests verifying open standard plaintext SQLite 3 `history.db` storage,
+//! zero-keyring 0ms startup, one-time crash-safe shadow decryption migration from legacy `v0.7.x`
+//! encrypted databases and `CXB1`/`CXB2` `.enc` blobs, deduplication, and retention pruning.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
+use std::sync::atomic::{AtomicUsize, Ordering};
 
-use cbx_model::{BlobStorePort, ClipKind, RetentionPolicy, SecretStore, SmartSubtype};
-use cbx_storage::{BlobStore, CryptoKeys, HistoryStore, NewClipRecord, OsSecretStore, sha256_hex};
-use rusqlite::Connection;
+use cbx_model::{
+    BlobStorePort, ClipItemId, ClipKind, FilterTab, RetentionPolicy, SmartSubtype, StorageError,
+};
+use cbx_storage::{
+    BlobStore, CryptoKeys, HistoryStore, NewClipRecord, SQLITE3_PLAINTEXT_HEADER,
+    create_legacy_encrypted_history_fixture, sha256_hex, write_legacy_encrypted_blob_fixture,
+};
+use rusqlite::{Connection, params};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -18,7 +25,7 @@ struct TempDirGuard {
 impl TempDirGuard {
     fn new(label: &str) -> std::io::Result<Self> {
         let path = std::env::temp_dir().join(format!(
-            "cbx_it_enc_{label}_{}_{}",
+            "cbx_it_plain_hist_{label}_{}_{}",
             std::process::id(),
             rand::random::<u64>()
         ));
@@ -38,66 +45,210 @@ impl Drop for TempDirGuard {
 }
 
 #[test]
-fn encryption_at_rest_hides_plaintext_fts_index_and_enforces_memory_temp_store() -> TestResult {
-    let dir = TempDirGuard::new("enc_rest")?;
+fn fresh_and_existing_plaintext_history_open_directly_with_zero_secret_store_calls() -> TestResult {
+    let dir = TempDirGuard::new("plain_zero_keyring")?;
     let db_path = dir.path().join("history.db");
     let blob_dir = dir.path().join("blobs");
 
-    let secret_store = OsSecretStore::local_file_only(dir.path());
-    let master = secret_store.get_or_create_master_key()?;
-    let keys = CryptoKeys::derive_from_master(&master)?;
-    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(blob_dir, keys.blob_key.clone())?);
-    let store = HistoryStore::open(&db_path, &keys.db_key_hex, blobs)?;
-
-    // Verify PRAGMA temp_store resolves to 2 (MEMORY) on the live history connection.
+    let keyring_calls = AtomicUsize::new(0);
+    let blobs = Arc::new(BlobStore::new(blob_dir)?);
+    let (store, migrated) = HistoryStore::open_with_legacy_migration(&db_path, blobs, || {
+        keyring_calls.fetch_add(1, Ordering::SeqCst);
+        Err(StorageError::Keyring(
+            "fresh plaintext history must never touch OS keyring".to_owned(),
+        ))
+    })?;
+    assert!(!migrated);
+    assert_eq!(keyring_calls.load(Ordering::SeqCst), 0);
     assert_eq!(store.pragma_temp_store()?, 2);
 
-    let sensitive_marker = "TOP_SECRET_CLIPBOARD_TOKEN_XYZ_987654";
+    let marker = "OPEN_SQLITE3_CLIPBOARD_RECORD_ALPHA";
     store.upsert_item(&NewClipRecord {
-        content_hash: sha256_hex(sensitive_marker.as_bytes()),
+        content_hash: sha256_hex(marker.as_bytes()),
         kind: ClipKind::Text,
         subtype: SmartSubtype::Plain,
         detected_lang: None,
-        preview_text: sensitive_marker.to_owned(),
-        search_text: sensitive_marker.to_owned(),
+        preview_text: marker.to_owned(),
+        search_text: marker.to_owned(),
         pinyin_index: String::new(),
-        payload_inline: Some(sensitive_marker.to_owned()),
+        payload_inline: Some(marker.to_owned()),
         blob_ref: None,
         thumb_ref: None,
         meta_json: "{}".to_owned(),
         source_app_name: Some("IntegrationTest".to_owned()),
         source_app_id: Some("test.app".to_owned()),
-        byte_size: sensitive_marker.len() as u64,
+        byte_size: marker.len() as u64,
         timestamp_ms: 1_763_800_000_000,
     })?;
 
     store.checkpoint_wal_passive();
     drop(store);
 
-    // 1. Raw database bytes on disk must never contain plaintext or FTS tokens.
+    // 1. On-disk database starts with the standard 16-byte `"SQLite format 3\0"` magic header.
     let raw_db = fs::read(&db_path)?;
+    assert!(raw_db.starts_with(SQLITE3_PLAINTEXT_HEADER));
+
+    // 2. External standard SQLite 3 clients can inspect `history.db` directly without any cipher key.
+    let external_sqlite = Connection::open(&db_path)?;
+    let count: i64 =
+        external_sqlite.query_row("SELECT count(*) FROM clip_items", [], |r| r.get(0))?;
+    assert_eq!(count, 1);
+
+    // 3. Subsequent startup on the existing plaintext database also makes zero keyring calls.
+    let blobs_reopen = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+    let (reopened, migrated_again) =
+        HistoryStore::open_with_legacy_migration(&db_path, blobs_reopen, || {
+            keyring_calls.fetch_add(1, Ordering::SeqCst);
+            Err(StorageError::Keyring(
+                "existing plaintext history must never touch OS keyring".to_owned(),
+            ))
+        })?;
+    assert!(!migrated_again);
+    assert_eq!(keyring_calls.load(Ordering::SeqCst), 0);
+    assert_eq!(reopened.total_count()?, 1);
+
+    Ok(())
+}
+
+#[test]
+fn legacy_v07_encrypted_history_and_enc_blobs_migrate_losslessly_via_shadow_db() -> TestResult {
+    let dir = TempDirGuard::new("legacy_shadow_migrate")?;
+    let db_path = dir.path().join("history.db");
+    let blob_dir = dir.path().join("blobs");
+    let legacy_keys = CryptoKeys::derive_from_master(&[0x7Au8; 32])?;
+
+    // 1. Write both legacy CXB1 (raw) and CXB2 (LZ77-compressed) encrypted `.enc` blobs.
+    let raw_blob_payload = b"short-legacy-encrypted-blob-payload";
+    let raw_blob_hash = write_legacy_encrypted_blob_fixture(
+        &blob_dir,
+        &legacy_keys.blob_key,
+        raw_blob_payload,
+        false,
+    )?;
+    let compressed_blob_payload = "legacy-compressed-markdown-section-line\n".repeat(48);
+    let comp_blob_hash = write_legacy_encrypted_blob_fixture(
+        &blob_dir,
+        &legacy_keys.blob_key,
+        compressed_blob_payload.as_bytes(),
+        true,
+    )?;
+
+    // 2. Build a byte-authentic legacy `sqlite3mc` ChaCha20 encrypted `history.db` fixture
+    // containing groups, favorites, top-pin ordering, aliases, OCR text, frecency, and blob refs.
+    {
+        let legacy_conn =
+            create_legacy_encrypted_history_fixture(&db_path, &legacy_keys.db_key_hex)?;
+        legacy_conn.execute(
+            "INSERT INTO groups (id, name, color, sort_order, created_at)
+             VALUES (1, 'Backend Secrets', '#2563EB', 1, 1000)",
+            [],
+        )?;
+        legacy_conn.execute(
+            "INSERT INTO clip_items (
+                id, content_hash, kind, detected_subtype, detected_lang,
+                preview_text, search_text, pinyin_index, ocr_text, alias,
+                payload_inline, blob_ref, thumb_ref, meta_json,
+                source_app_name, source_app_id, is_pinned, group_id,
+                use_count, byte_size, created_at, updated_at,
+                pin_order, paste_count, last_pasted_at, paste_apps_json
+             ) VALUES (
+                10, ?1, 'text', 'code', 'rust',
+                'fn legacy_migrated()', 'fn legacy_migrated() 迁移成功', 'qianyi', 'OCR_HEADER', 'important-note',
+                NULL, ?2, ?3, '{\"lines\":48}',
+                'RustRover', 'com.jetbrains.rustrover', 1, 1,
+                7, ?4, 1500, 2500,
+                1, 4, 2400, '{\"vscode\":3,\"terminal\":1}'
+             )",
+            params![
+                comp_blob_hash,
+                comp_blob_hash,
+                raw_blob_hash,
+                compressed_blob_payload.len() as i64,
+            ],
+        )?;
+        let _ = legacy_conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+    }
+
+    // Confirm on-disk file is genuinely encrypted (does NOT start with `"SQLite format 3\0"`).
+    let encrypted_bytes = fs::read(&db_path)?;
+    assert!(!encrypted_bytes.starts_with(SQLITE3_PLAINTEXT_HEADER));
+    assert!(HistoryStore::open(&db_path, Arc::new(BlobStore::new(blob_dir.clone())?)).is_err());
+
+    // 3. Wrong legacy key aborts cleanly without clobbering the original encrypted database or `.enc` blobs.
+    let wrong_keys = CryptoKeys::derive_from_master(&[0x19u8; 32])?;
     assert!(
-        !raw_db
-            .windows(sensitive_marker.len())
-            .any(|w| w == sensitive_marker.as_bytes())
+        HistoryStore::open_with_legacy_migration(
+            &db_path,
+            Arc::new(BlobStore::new(blob_dir.clone())?),
+            || Ok(wrong_keys),
+        )
+        .is_err()
+    );
+    assert_eq!(fs::read(&db_path)?, encrypted_bytes);
+
+    // 4. Correct legacy key performs one-time shadow decryption migration with zero data loss.
+    let key_load_calls = AtomicUsize::new(0);
+    let blobs = Arc::new(BlobStore::new(blob_dir.clone())?);
+    let (store, migrated) =
+        HistoryStore::open_with_legacy_migration(&db_path, Arc::clone(&blobs), || {
+            key_load_calls.fetch_add(1, Ordering::SeqCst);
+            Ok(legacy_keys)
+        })?;
+    assert!(migrated);
+    assert_eq!(key_load_calls.load(Ordering::SeqCst), 1);
+
+    // Verify all metadata, pin_order, group, alias, OCR, FTS search, and decrypted blobs survived.
+    let groups = store.list_groups()?;
+    assert_eq!(groups.len(), 1);
+    assert_eq!(groups[0].name, "Backend Secrets");
+
+    let item = store.get_item(ClipItemId(10))?;
+    assert!(item.summary.is_pinned);
+    assert_eq!(item.summary.pin_order, Some(1));
+    assert_eq!(item.summary.alias, "important-note");
+    assert_eq!(item.summary.ocr_text, "OCR_HEADER");
+    assert_eq!(item.summary.use_count, 7);
+    assert_eq!(
+        blobs.get_bytes(&comp_blob_hash)?,
+        compressed_blob_payload.as_bytes()
+    );
+    assert_eq!(blobs.get_bytes(&raw_blob_hash)?, raw_blob_payload);
+
+    // Legacy `.enc` files were cleaned up after `.blob` promotion.
+    assert!(
+        !blob_dir
+            .join(&comp_blob_hash[..2])
+            .join(format!("{comp_blob_hash}.enc"))
+            .exists()
+    );
+    assert!(
+        blob_dir
+            .join(&comp_blob_hash[..2])
+            .join(format!("{comp_blob_hash}.blob"))
+            .is_file()
     );
 
-    // 2. Opening without key must fail.
-    let unkeyed = Connection::open(&db_path)?;
-    assert!(
-        unkeyed
-            .query_row("SELECT count(*) FROM sqlite_master", [], |r| r
-                .get::<_, i64>(0))
-            .is_err()
-    );
+    // Verify FTS5 index works on the newly migrated plaintext database.
+    let fts_hits = store.query_search_candidates(FilterTab::All, None, "迁移成功", false, 10)?;
+    assert_eq!(fts_hits.len(), 1);
+    assert_eq!(fts_hits[0].summary.id, ClipItemId(10));
+    assert_eq!(fts_hits[0].paste_count, 4);
 
-    // 3. Opening with wrong key must fail.
-    let wrong_keys = CryptoKeys::derive_from_master(&[0x11u8; 32])?;
-    let wrong_blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(
-        dir.path().join("blobs"),
-        wrong_keys.blob_key,
-    )?);
-    assert!(HistoryStore::open(&db_path, &wrong_keys.db_key_hex, wrong_blobs).is_err());
+    store.checkpoint_wal_passive();
+    drop(store);
+
+    // 5. File on disk is now standard plaintext SQLite 3, and reopening makes 0 keyring calls.
+    assert!(fs::read(&db_path)?.starts_with(SQLITE3_PLAINTEXT_HEADER));
+    let (reopened, migrated_second_time) =
+        HistoryStore::open_with_legacy_migration(&db_path, blobs, || {
+            key_load_calls.fetch_add(1, Ordering::SeqCst);
+            Err(StorageError::Keyring(
+                "already-decrypted database must never invoke legacy key loader".to_owned(),
+            ))
+        })?;
+    assert!(!migrated_second_time);
+    assert_eq!(key_load_calls.load(Ordering::SeqCst), 1);
+    assert_eq!(reopened.total_count()?, 1);
 
     Ok(())
 }
@@ -106,12 +257,8 @@ fn encryption_at_rest_hides_plaintext_fts_index_and_enforces_memory_temp_store()
 fn deduplication_and_retention_exempt_pinned_items() -> TestResult {
     let dir = TempDirGuard::new("retention")?;
     let db_path = dir.path().join("history.db");
-    let keys = CryptoKeys::derive_from_master(&[0x55u8; 32])?;
-    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(
-        dir.path().join("blobs"),
-        keys.blob_key.clone(),
-    )?);
-    let store = HistoryStore::open(&db_path, &keys.db_key_hex, blobs)?;
+    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+    let store = HistoryStore::open(&db_path, blobs)?;
 
     let id1 = store.upsert_item(&NewClipRecord {
         content_hash: sha256_hex(b"pinned-item"),
@@ -193,12 +340,8 @@ fn deduplication_and_retention_exempt_pinned_items() -> TestResult {
 fn retention_zero_disables_day_and_item_pruning() -> TestResult {
     let dir = TempDirGuard::new("retention_zero")?;
     let db_path = dir.path().join("history.db");
-    let keys = CryptoKeys::derive_from_master(&[0x66u8; 32])?;
-    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(
-        dir.path().join("blobs"),
-        keys.blob_key.clone(),
-    )?);
-    let store = HistoryStore::open(&db_path, &keys.db_key_hex, blobs)?;
+    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+    let store = HistoryStore::open(&db_path, blobs)?;
 
     for idx in 0..3u64 {
         let text = format!("item-{idx}");

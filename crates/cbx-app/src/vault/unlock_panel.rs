@@ -41,9 +41,8 @@ pub(super) fn render_locked_card(
     };
 
     let show_trusted_btn = supports_trusted_keyring
-        && (!vault_initialized
-            || !has_passphrase
-            || policy == VaultUnlockPolicy::TrustedDeviceNoPrompt);
+        && vault_initialized
+        && (!has_passphrase || policy == VaultUnlockPolicy::TrustedDeviceNoPrompt);
     let on_unlock = Rc::clone(&callbacks.on_unlock_passphrase);
     let on_trusted = Rc::clone(&callbacks.on_unlock_trusted);
     let on_reset = Rc::clone(&callbacks.on_reset_vault);

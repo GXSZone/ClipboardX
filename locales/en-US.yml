@@ -378,6 +378,7 @@ settings:
     otp_expire_180s: "3 min"
     otp_expire_300s: "5 min"
     blacklist_title: "Ignored App Blacklist"
+    blacklist_fill_presets: "Fill Password-App Presets"
     blacklist_placeholder: "Type an app name & press Enter, or pick a running app below..."
     blacklist_pick_running: "Running apps (click to add):"
     blacklist_browse_app: "Browse App..."

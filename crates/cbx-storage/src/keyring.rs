@@ -75,6 +75,47 @@ impl OsSecretStore {
         self.data_dir.as_deref()
     }
 
+    /// Reads an already-existing legacy `v0.7.x` master key for one-time `history.db` decryption
+    /// migration without ever generating or persisting a random replacement key when absent.
+    pub fn load_existing_legacy_master_key(&self) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+        match self.policy {
+            SecretStorePolicy::OsKeyring => {
+                let entry = Self::entry(MASTER_KEY_ACCOUNT)?;
+                match entry.get_secret() {
+                    Ok(secret) if !secret.is_empty() => decode_master_key_bytes(Zeroizing::new(
+                        secret,
+                    ))
+                    .ok_or_else(|| {
+                        StorageError::Keyring(
+                            "stored legacy master key has unexpected length".to_owned(),
+                        )
+                    }),
+                    Ok(_) | Err(keyring::Error::NoEntry) => Err(StorageError::Keyring(
+                        "legacy master key not found in OS credential store for encrypted history.db"
+                            .to_owned(),
+                    )),
+                    Err(err) => Err(StorageError::Keyring(format!(
+                        "read legacy master key from OS credential store failed: {err}"
+                    ))),
+                }
+            }
+            SecretStorePolicy::LocalProtectedFileWithKeyringMigration => {
+                let data_dir = self.data_dir.as_deref().ok_or_else(|| {
+                    StorageError::Keyring(
+                        "local protected key file policy requires a configured data_dir".to_owned(),
+                    )
+                })?;
+                if self.allow_legacy_keyring_migration {
+                    file_migration::FileMasterKeyMigration::new(data_dir)
+                        .resolve_existing_only(read_legacy_keychain_master_key)
+                } else {
+                    file_migration::FileMasterKeyMigration::new(data_dir)
+                        .resolve_existing_only(|| file_migration::LegacyKeyLookup::NotFound)
+                }
+            }
+        }
+    }
+
     fn entry(account: &str) -> Result<Entry, StorageError> {
         Entry::new(KEYRING_SERVICE, account)
             .map_err(|err| StorageError::Keyring(format!("create keyring entry failed: {err}")))
@@ -321,6 +362,40 @@ mod file_migration {
 
             write_master_key_file_atomic(&key_path, &key)?;
             Ok(key)
+        }
+
+        pub(super) fn resolve_existing_only<F>(
+            &self,
+            read_legacy_keychain: F,
+        ) -> Result<Zeroizing<Vec<u8>>, StorageError>
+        where
+            F: FnOnce() -> LegacyKeyLookup,
+        {
+            let key_path = self.key_path();
+            if let Some(existing) = read_master_key_file(&key_path)? {
+                return Ok(existing);
+            }
+
+            match read_legacy_keychain() {
+                LegacyKeyLookup::Found(raw) => {
+                    let decoded = decode_master_key_bytes(raw).ok_or_else(|| {
+                        StorageError::Keyring(
+                            "legacy OS keyring master key has unexpected length or encoding"
+                                .to_owned(),
+                        )
+                    })?;
+                    let _ = write_master_key_file_atomic(&key_path, &decoded);
+                    Ok(decoded)
+                }
+                LegacyKeyLookup::NotFound => Err(StorageError::Keyring(format!(
+                    "legacy master key file ({MASTER_KEY_FILE_NAME}) not found for encrypted history.db"
+                ))),
+                LegacyKeyLookup::StoreUnavailable(err) | LegacyKeyLookup::Error(err) => {
+                    Err(StorageError::Keyring(format!(
+                        "read legacy OS keyring master key failed ({err})"
+                    )))
+                }
+            }
         }
     }
 

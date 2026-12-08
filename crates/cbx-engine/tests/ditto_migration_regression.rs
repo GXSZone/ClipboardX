@@ -15,13 +15,10 @@ use cbx_storage::HistoryStore;
 use cbx_storage::{BlobStore, sha256_hex};
 use image::{ImageFormat, Rgba, RgbaImage};
 use rusqlite::{Connection, params};
-use zeroize::Zeroizing;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 static TEST_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
-
-const TEST_DB_KEY_HEX: &str = "102030405060708090a0b0c0d0e0f001112131415161718191a1b1c1d1e1f202";
 
 struct TempTestDir {
     path: PathBuf,
@@ -54,8 +51,8 @@ impl Drop for TempTestDir {
 }
 
 fn open_fresh_history_store(dir: &Path) -> Result<HistoryStore, Box<dyn std::error::Error>> {
-    let blobs = BlobStore::new(dir.join("blobs"), Zeroizing::new([0x5Au8; 32]))?;
-    let store = HistoryStore::open(&dir.join("history.db"), TEST_DB_KEY_HEX, Arc::new(blobs))?;
+    let blobs = BlobStore::new(dir.join("blobs"))?;
+    let store = HistoryStore::open(&dir.join("history.db"), Arc::new(blobs))?;
     Ok(store)
 }
 

@@ -31,8 +31,6 @@ type TestResult = Result<(), Box<dyn std::error::Error>>;
 
 static PROP_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 
-const TEST_DB_KEY_HEX: &str = "0102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f20";
-
 struct TempDirGuard {
     path: PathBuf,
 }
@@ -84,8 +82,8 @@ impl SecretStore for MemorySecretStore {
 fn open_services(
     dir: &Path,
 ) -> Result<(ClipboardService, VaultService), Box<dyn std::error::Error>> {
-    let blobs = BlobStore::new(dir.join("blobs"), Zeroizing::new([0x3C; 32]))?;
-    let history = HistoryStore::open(&dir.join("history.db"), TEST_DB_KEY_HEX, Arc::new(blobs))?;
+    let blobs = BlobStore::new(dir.join("blobs"))?;
+    let history = HistoryStore::open(&dir.join("history.db"), Arc::new(blobs))?;
     let vault = VaultService::new(
         VaultStore::new(dir.join("vault.db")),
         Arc::new(MemorySecretStore),

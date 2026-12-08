@@ -378,6 +378,7 @@ settings:
     otp_expire_180s: "3 分钟"
     otp_expire_300s: "5 分钟"
     blacklist_title: "忽略应用黑名单（不记录以下应用复制的内容）"
+    blacklist_fill_presets: "填入常见密码软件预设"
     blacklist_placeholder: "手动输入应用名回车，或从下方正在运行的应用直接点选..."
     blacklist_pick_running: "运行中的应用（点击加入）："
     blacklist_browse_app: "浏览程序..."

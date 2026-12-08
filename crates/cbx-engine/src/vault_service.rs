@@ -52,13 +52,13 @@ impl VaultService {
         self.store.checkpoint_wal_passive();
     }
 
-    /// Attempts silent unlock when policy is `TrustedDeviceNoPrompt`.
-    /// Returns `Ok(true)` if unlocked or newly initialized silently, `Ok(false)` if a passphrase is required.
+    /// Attempts silent unlock of an already-initialized vault when policy is `TrustedDeviceNoPrompt`.
+    /// Returns `Ok(true)` if unlocked silently, `Ok(false)` if uninitialized or a passphrase is required.
     pub fn try_unlock_trusted(&self, policy: VaultUnlockPolicy) -> Result<bool, ClipboardXError> {
         if policy != VaultUnlockPolicy::TrustedDeviceNoPrompt {
             return Ok(false);
         }
-        match self.store.init_or_unlock_trusted(&*self.secret_store) {
+        match self.store.unlock_trusted(&*self.secret_store) {
             Ok(()) => Ok(true),
             Err(StorageError::VaultLocked) => Ok(false),
             Err(err) => Err(err.into()),

@@ -188,13 +188,22 @@ fn vault_encrypts_at_rest_enforces_memory_temp_store_and_projects_password_free_
 }
 
 #[test]
-fn trusted_device_unlock_persists_across_reopen() -> TestResult {
+fn trusted_device_unlock_requires_initial_passphrase_and_persists_across_reopen() -> TestResult {
     let dir = TempDirGuard::new("trusted")?;
     let db_path = dir.path().join("vault.db");
     let keyring = MemorySecretStore::new();
     let store = VaultStore::new(db_path.clone());
 
-    store.init_or_unlock_trusted(&keyring)?;
+    // Brand-new vault must never initialize without a master passphrase.
+    assert!(matches!(
+        store.unlock_trusted(&keyring),
+        Err(StorageError::VaultLocked)
+    ));
+    assert!(!store.exists());
+
+    // Initialize with mandatory master passphrase + trusted keyring DEK escrow.
+    store.init_with_passphrase(b"mandatory-master-passphrase", Some(&keyring))?;
+    assert!(store.has_passphrase_envelope());
     assert_eq!(store.pragma_temp_store()?, 2);
     let id = store.create_entry(
         &VaultEntryDraft {
@@ -209,7 +218,7 @@ fn trusted_device_unlock_persists_across_reopen() -> TestResult {
     )?;
 
     let reopened = VaultStore::new(db_path);
-    reopened.init_or_unlock_trusted(&keyring)?;
+    reopened.unlock_trusted(&keyring)?;
     let metas = reopened.list_row_metas("dev", VaultUnlockPolicy::TrustedDeviceNoPrompt, 15)?;
     assert_eq!(metas.len(), 1);
     assert_eq!(metas[0].id, id);
@@ -218,6 +227,21 @@ fn trusted_device_unlock_persists_across_reopen() -> TestResult {
 
     let detail = reopened.get_secret_detail(id, VaultUnlockPolicy::TrustedDeviceNoPrompt, 15)?;
     assert_eq!(detail.password, "ghp_secret_value");
+
+    // Even if the OS keyring cache is cleared, the master passphrase fallback always recovers the vault.
+    reopened.lock();
+    keyring.clear_vault_trusted_dek()?;
+    assert!(matches!(
+        reopened.unlock_trusted(&keyring),
+        Err(StorageError::VaultLocked)
+    ));
+    reopened.unlock_with_passphrase(b"mandatory-master-passphrase")?;
+    assert_eq!(
+        reopened
+            .get_secret_detail(id, VaultUnlockPolicy::OncePerSession, 15)?
+            .password,
+        "ghp_secret_value"
+    );
 
     Ok(())
 }
