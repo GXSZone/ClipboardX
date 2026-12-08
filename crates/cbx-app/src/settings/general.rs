@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use cbx_model::{AppConfig, CapabilityState, PasteActionMode};
+use cbx_model::{AppConfig, CapabilityState, LayoutSpec, PasteActionMode};
 use cbx_ui_primitives::ThemePalette;
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, div, px};
@@ -12,8 +12,8 @@ use crate::platform_bridge::ui_weight_bold;
 
 use super::SettingsView;
 use super::shared::{
-    SegmentClickHandler, SegmentedTrackSpec, bento_horizontal_card, bento_switch_card, bi,
-    sec_head, segmented_track_bar, spx, two_col_row,
+    SegmentClickHandler, SegmentedTrackSpec, bento_horizontal_card, bento_subcard,
+    bento_switch_card, bi, recessed_input_slot, sec_head, segmented_track_bar, spx, two_col_row,
 };
 
 impl SettingsView {
@@ -130,6 +130,28 @@ impl SettingsView {
             s,
         );
 
+        let rt_dual_img = Rc::clone(&self.runtime);
+        let dual_image_card = div()
+            .w_full()
+            .debug_selector(|| "toggle-dual-image-paste".to_owned())
+            .child(bento_switch_card(
+                "toggle-dual-image-paste",
+                &crate::t!("settings.general.dual_image_paste"),
+                &crate::t!("settings.general.dual_image_paste_sub"),
+                cfg.dual_channel_image_paste,
+                false,
+                s,
+                bold,
+                palette,
+                cx.listener(move |_, _, _, cx| {
+                    rt_dual_img.update_config(|c| {
+                        c.dual_channel_image_paste = !c.dual_channel_image_paste;
+                    });
+                    cx.notify();
+                }),
+            ))
+            .into_any_element();
+
         let rt_hide_fav = Rc::clone(&self.runtime);
         let hide_fav_card = bento_switch_card(
             "toggle-hide-fav-all",
@@ -147,6 +169,47 @@ impl SettingsView {
                 cx.notify();
             }),
         );
+
+        let external_editor_card =
+            bento_subcard(9.5, 13.0, 6.0, LayoutSpec::SETTINGS_CARD_RADIUS, s, palette)
+                .id("external-editor-card")
+                .debug_selector(|| "external-editor-card".to_owned())
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .flex_col()
+                        .gap(px(spx(s, 1.5)))
+                        .child(
+                            div()
+                                .text_size(px(spx(s, 10.2)))
+                                .line_height(px(spx(s, 13.5)))
+                                .font_weight(bold)
+                                .text_color(palette.text_primary)
+                                .truncate()
+                                .child(crate::t!("settings.general.external_editor").into_owned()),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(spx(s, 8.8)))
+                                .line_height(px(spx(s, 12.0)))
+                                .text_color(palette.text_muted)
+                                .child(
+                                    crate::t!("settings.general.external_editor_sub").into_owned(),
+                                ),
+                        ),
+                )
+                .child(recessed_input_slot(
+                    "external-editor-input-shield",
+                    &self.external_editor_input,
+                    25.0,
+                    9.5,
+                    true,
+                    None,
+                    s,
+                    palette,
+                ))
+                .into_any_element();
 
         let rt_startup = Rc::clone(&self.runtime);
         let rt_tray = Rc::clone(&self.runtime);
@@ -209,7 +272,9 @@ impl SettingsView {
             ))
             .child(paste_mode_card)
             .child(row_a)
+            .child(dual_image_card)
             .child(hide_fav_card)
+            .child(external_editor_card)
             .child(sec_head(
                 &crate::t!("settings.general.tray_startup_section_title"),
                 None,

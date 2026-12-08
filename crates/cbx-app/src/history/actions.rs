@@ -384,7 +384,7 @@ impl HistoryPanel {
         }
 
         if key == "enter" && secondary && self.content_editing_id.is_some() {
-            self.save_content_edit(false, true, window, cx);
+            self.save_content_edit(false, mods.shift, window, cx);
             cx.stop_propagation();
             return;
         }

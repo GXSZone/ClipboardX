@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_model::{
-    CapturedClipboardEvent, ClipboardPayload, FilterTab, ListItemStyle, SettingsTab, TrayAction,
-    VaultCategory, VaultEntryDraft,
+    CapturedClipboardEvent, CapturedNativeFormat, ClipboardPayload, FilterTab, ListItemStyle,
+    OsKind, SettingsTab, TrayAction, VaultCategory, VaultEntryDraft,
 };
 use gpui_kit::{
     AppContext, Modifiers, MouseButton, Styled, TestAppContext, VisualTestContext, point, px, size,
@@ -485,6 +485,209 @@ fn workspace_headless_delete_and_undo_restores_history_item(cx: &mut TestAppCont
     });
     vcx.run_until_parked();
     assert_eq!(vcx.read(|cx| history.read(cx).test_visible_row_count()), 2);
+
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}
+
+#[gpui_kit::test]
+fn workspace_headless_general_settings_and_lossless_derived_edit_restore_cycle(
+    cx: &mut TestAppContext,
+) {
+    let dir = IsolatedTestDir::new("derived_and_general");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+
+    // Ingest a >8 KiB rich-text + native-format clip to verify full-payload loading and lossless restore.
+    let long_plain = format!("HEADER-{}-TAIL", "x".repeat(12_000));
+    let native_os = OsKind::from_std_env();
+    let ingest_res = runtime.engine.ingest_event(CapturedClipboardEvent {
+        payload: ClipboardPayload::RichText {
+            plain: long_plain.clone(),
+            html: Some("<b>rich-table-cell</b>".to_owned()),
+            rtf: Some("{\\rtf1\\ansi rich-table-cell}".to_owned()),
+        },
+        native_formats: vec![CapturedNativeFormat {
+            os_kind: native_os,
+            format_name: "XML Spreadsheet".to_owned(),
+            bytes: b"<Workbook/>".to_vec(),
+        }],
+        source_app_name: Some("Excel".to_owned()),
+        source_app_id: None,
+        captured_at_ms: 1_700_000_050_000,
+    });
+    assert!(
+        matches!(ingest_res, Ok(Some(_))),
+        "expected rich multi-format clip ingestion to succeed: {ingest_res:?}"
+    );
+    let Ok(Some(clip_id)) = ingest_res else {
+        return;
+    };
+
+    // Ensure dual-pane mode so the right-hand preview/editor surface is rendered.
+    runtime.set_compact_mode(false);
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(820.0), px(560.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+
+    // 1. Preview header exposes external editor chip without derived badge before editing.
+    assert!(vcx.debug_bounds("top-open-external-editor-chip").is_some());
+    assert!(vcx.debug_bounds("meta-derived-badge").is_none());
+    assert!(vcx.debug_bounds("top-restore-original-chip").is_none());
+
+    // 2. Open inline content editor -> loads 100% untruncated >8 KiB payload.
+    let history = vcx.read(|cx| workspace.read(cx).test_history());
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| h.test_begin_content_edit(window, cx));
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+
+    let loaded_editor_text = vcx.read(|cx| history.read(cx).test_content_editor_value(cx));
+    assert_eq!(loaded_editor_text.len(), long_plain.len());
+    assert_eq!(loaded_editor_text, long_plain);
+    assert!(vcx.debug_bounds("content-edit-external-btn").is_some());
+    assert!(vcx.debug_bounds("content-edit-save-in-place").is_some());
+    assert!(vcx.debug_bounds("content-edit-restore-btn").is_none());
+
+    // 3. Save edited text in place -> writes lossless `derived_text` while keeping rich/native formats.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.test_set_content_editor_value("derived-clean-override", window, cx);
+            h.test_save_content_edit_in_place(window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+
+    let after_edit = runtime.engine.load_cold_clip(clip_id);
+    assert!(after_edit.is_ok());
+    if let Ok(item) = after_edit {
+        assert!(item.summary.has_derived_text());
+        assert_eq!(
+            item.summary.derived_text.as_deref(),
+            Some("derived-clean-override")
+        );
+        assert!(item.summary.has_native_formats);
+    }
+    assert_eq!(
+        runtime.engine.load_paste_payload(clip_id, false).ok(),
+        Some(ClipboardPayload::Text {
+            plain: "derived-clean-override".to_owned(),
+        })
+    );
+    assert!(vcx.debug_bounds("meta-derived-badge").is_some());
+    assert!(vcx.debug_bounds("top-restore-original-chip").is_some());
+
+    // Verify 31px compact single-line row rendering with derived badge also draws cleanly.
+    runtime.update_config(|cfg| cfg.list_item_style = ListItemStyle::CompactSingleLine);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    runtime.update_config(|cfg| cfg.list_item_style = ListItemStyle::DefaultTwoLine);
+
+    // Re-open editor while derived_text is active -> restore button appears in editor header.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| h.test_begin_content_edit(window, cx));
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("content-edit-restore-btn").is_some());
+
+    // 4. Restore original content -> clears `derived_text` and recovers 100% original rich + native payload.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.test_restore_original_content(clip_id, window, cx)
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+
+    assert!(vcx.debug_bounds("meta-derived-badge").is_none());
+    assert!(vcx.debug_bounds("top-restore-original-chip").is_none());
+    assert_eq!(
+        runtime.engine.load_paste_payload(clip_id, false).ok(),
+        Some(ClipboardPayload::RichText {
+            plain: long_plain,
+            html: Some("<b>rich-table-cell</b>".to_owned()),
+            rtf: Some("{\\rtf1\\ansi rich-table-cell}".to_owned()),
+        })
+    );
+    let restored_batch = runtime
+        .engine
+        .load_write_batch(clip_id, false, Some(native_os));
+    assert!(restored_batch.is_ok());
+    if let Ok(batch) = restored_batch {
+        assert_eq!(batch.native_formats.len(), 1);
+        assert_eq!(batch.native_formats[0].format_name, "XML Spreadsheet");
+    }
+
+    // 5. Open Settings -> General & Paste and verify dual-channel image paste switch + external editor input.
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.open_settings(Some(SettingsTab::GeneralPaste), window, cx)
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+
+    let dual_bounds = vcx.debug_bounds("toggle-dual-image-paste");
+    let editor_card_bounds = vcx.debug_bounds("external-editor-card");
+    assert!(
+        dual_bounds.is_some(),
+        "expected `toggle-dual-image-paste` switch card in General & Paste settings"
+    );
+    assert!(
+        editor_card_bounds.is_some(),
+        "expected `external-editor-card` input card in General & Paste settings"
+    );
+    assert!(runtime.snapshot_config().dual_channel_image_paste);
+
+    if let Some(b) = dual_bounds {
+        let pt = b.center();
+        vcx.simulate_mouse_down(pt, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(pt, MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+    }
+    assert!(!runtime.snapshot_config().dual_channel_image_paste);
+
+    let settings_entity = vcx.read(|cx| workspace.read(cx).test_settings());
+    assert!(settings_entity.is_some());
+    if let Some(settings) = settings_entity {
+        vcx.update(|window, cx| {
+            settings.update(cx, |s, cx| {
+                s.test_focus_external_editor_input(window, cx);
+            });
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        vcx.simulate_input("code --reuse-window");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+    }
+    assert_eq!(
+        runtime.snapshot_config().external_editor_command,
+        "code --reuse-window"
+    );
 
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();

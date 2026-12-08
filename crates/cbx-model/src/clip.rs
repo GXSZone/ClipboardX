@@ -399,12 +399,15 @@ pub struct ClipFormatDescriptor {
 }
 
 /// Atomic single-lock OS clipboard write batch combining canonical formats with optional
-/// same-OS native raw formats so paste triggers only one clipboard sequence increment.
+/// same-OS native raw formats and optional staged file paths (for dual-channel image paste)
+/// so paste triggers only one clipboard sequence increment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardWriteBatch {
     pub primary: ClipboardPayload,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub native_formats: Vec<CapturedNativeFormat>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub staged_file_paths: Vec<String>,
 }
 
 impl ClipboardWriteBatch {
@@ -412,7 +415,24 @@ impl ClipboardWriteBatch {
         Self {
             primary,
             native_formats: Vec::new(),
+            staged_file_paths: Vec::new(),
         }
+    }
+
+    pub const fn with_native_formats(
+        primary: ClipboardPayload,
+        native_formats: Vec<CapturedNativeFormat>,
+    ) -> Self {
+        Self {
+            primary,
+            native_formats,
+            staged_file_paths: Vec::new(),
+        }
+    }
+
+    pub fn with_staged_file_paths(mut self, staged_file_paths: Vec<String>) -> Self {
+        self.staged_file_paths = staged_file_paths;
+        self
     }
 }
 
@@ -512,6 +532,10 @@ pub struct ClipSummary {
 impl ClipSummary {
     pub const fn is_top_pinned(&self) -> bool {
         self.pin_order.is_some()
+    }
+
+    pub fn has_derived_text(&self) -> bool {
+        self.derived_text.as_deref().is_some_and(|s| !s.is_empty())
     }
 
     pub fn type_badge(&self) -> (&'static str, BadgeTone) {

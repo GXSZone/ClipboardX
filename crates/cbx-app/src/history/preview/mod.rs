@@ -82,6 +82,7 @@ pub fn clamp_textarea_preview_text(input: &str) -> String {
 
 /// Shared callback aliases for preview card interactive actions.
 pub type WindowAction = Rc<dyn Fn(&mut Window, &mut App)>;
+pub type ClipWindowAction = Rc<dyn Fn(ClipItemId, &mut Window, &mut App)>;
 pub type AppAction = Rc<dyn Fn(&mut App)>;
 pub type StringAction = Rc<dyn Fn(String)>;
 pub type SnippetCopyAction = Rc<dyn Fn(SharedString, String, &mut App)>;
@@ -102,6 +103,8 @@ pub struct PreviewCallbacks {
     pub on_edit_alias: WindowAction,
     pub on_edit_group: WindowAction,
     pub on_edit_content: WindowAction,
+    pub on_restore_original: ClipWindowAction,
+    pub on_open_external_editor: Rc<dyn Fn(ClipItemId)>,
     pub on_delete: SaveImageAction,
     pub on_toggle_reveal_sensitive: AppAction,
 }

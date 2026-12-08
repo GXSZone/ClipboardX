@@ -193,7 +193,12 @@ impl HistoryPanel {
         self.alias_editing_id = None;
         self.group_editing_id = None;
         self.content_editing_id = Some(item.summary.id);
-        let initial = item.full_text;
+        let initial = match self.runtime.engine.load_paste_payload(target_id, true) {
+            Ok(ClipboardPayload::Text { plain }) | Ok(ClipboardPayload::RichText { plain, .. }) => {
+                plain
+            }
+            _ => item.full_text,
+        };
         self.content_input
             .update(cx, |s, cx| s.set_value(initial, window, cx));
         focus_textarea(&self.content_input, None, window, cx);
@@ -221,7 +226,8 @@ impl HistoryPanel {
         cx.notify();
     }
 
-    /// Saves the edited text content either in place or as a new entry, optionally pasting immediately.
+    /// Saves the edited text content either in place via lossless `derived_text` or as a new entry,
+    /// optionally pasting immediately.
     pub(super) fn save_content_edit(
         &mut self,
         as_new: bool,
@@ -246,7 +252,10 @@ impl HistoryPanel {
                 .unwrap_or_default();
             self.runtime.engine.create_text_item(next_text, alias, gid)
         } else {
-            self.runtime.engine.update_item_text(source_id, next_text)
+            self.runtime
+                .engine
+                .set_derived_text(source_id, Some(next_text))
+                .map(|()| source_id)
         };
 
         self.focus_search(window, cx);
@@ -259,6 +268,40 @@ impl HistoryPanel {
             let _ = self.runtime.execute_paste(saved_id, false, false);
             (self.on_request)(PanelRequest::AfterPaste);
         }
+    }
+
+    /// Clears any lossless `derived_text` override on `id`, restoring the initial canonical
+    /// and platform-native multi-format streams intact.
+    pub(super) fn restore_original_content(
+        &mut self,
+        id: ClipItemId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Err(err) = self.runtime.engine.set_derived_text(id, None) {
+            tracing::warn!(error = %err, item_id = id.0, "restore original content failed");
+            return;
+        }
+        if self.content_editing_id == Some(id) {
+            self.content_editing_id = None;
+            self.focus_search(window, cx);
+        }
+        self.item_cache.remove(&id);
+        self.refresh_items(cx);
+        self.show_toast(crate::t!("editor.restored_original_toast").to_string(), cx);
+    }
+
+    /// Closes the inline content editor if currently editing `id` and opens the external editor.
+    pub(super) fn open_clip_in_external_editor(
+        &mut self,
+        id: ClipItemId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.content_editing_id == Some(id) {
+            self.close_content_editor(window, cx);
+        }
+        self.runtime.open_in_external_editor(id);
     }
 
     pub(super) fn close_content_editor(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
@@ -815,6 +858,17 @@ impl HistoryPanel {
         let current_val = self.content_input.read(cx).value();
         let line_count = current_val.lines().count().max(1);
         let char_count = current_val.chars().count();
+        let editing_id = self.content_editing_id;
+        let has_derived = editing_id.is_some_and(|eid| {
+            self.selected_item
+                .as_ref()
+                .filter(|it| it.summary.id == eid)
+                .is_some_and(|it| it.summary.has_derived_text())
+                || self
+                    .rows
+                    .iter()
+                    .any(|r| matches!(r, RowEntry::Clip(s) if s.id == eid && s.has_derived_text()))
+        });
         let (kind_badge, badge_bg, badge_fg) = self
             .selected_item
             .as_ref()
@@ -875,13 +929,73 @@ impl HistoryPanel {
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(badge_fg)
                                     .child(kind_badge),
-                            ),
+                            )
+                            .when(has_derived, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(spx(ui_scale, 6.0)))
+                                        .py(px(spx(ui_scale, 2.0)))
+                                        .rounded(px(spx(ui_scale, 5.0)))
+                                        .bg(palette.accent_amber_soft)
+                                        .text_size(px(spx(ui_scale, 9.0)))
+                                        .line_height(px(spx(ui_scale, 12.0)))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.accent_amber_ink)
+                                        .child(crate::t!("editor.derived_badge").to_string()),
+                                )
+                            }),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(spx(ui_scale, 5.0)))
+                            .when_some(editing_id.filter(|_| has_derived), |el, eid| {
+                                el.child(
+                                    div()
+                                        .id("content-edit-restore-btn")
+                                        .debug_selector(|| "content-edit-restore-btn".to_owned())
+                                        .cursor_pointer()
+                                        .px(px(spx(ui_scale, 8.0)))
+                                        .py(px(spx(ui_scale, 3.0)))
+                                        .rounded(px(spx(ui_scale, 6.0)))
+                                        .bg(palette.accent_amber_soft)
+                                        .hover(|s| s.opacity(0.86))
+                                        .text_size(px(spx(ui_scale, 9.5)))
+                                        .line_height(px(spx(ui_scale, 13.0)))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.accent_amber_ink)
+                                        .on_click(cx.listener(move |this, _, win, cx| {
+                                            if !was_blind_drag_consumed() {
+                                                this.restore_original_content(eid, win, cx);
+                                            }
+                                        }))
+                                        .child(crate::t!("editor.restore_original").to_string()),
+                                )
+                            })
+                            .when_some(editing_id, |el, eid| {
+                                el.child(
+                                    div()
+                                        .id("content-edit-external-btn")
+                                        .debug_selector(|| "content-edit-external-btn".to_owned())
+                                        .cursor_pointer()
+                                        .px(px(spx(ui_scale, 8.0)))
+                                        .py(px(spx(ui_scale, 3.0)))
+                                        .rounded(px(spx(ui_scale, 6.0)))
+                                        .bg(palette.bg_control_secondary)
+                                        .hover(|s| s.opacity(0.86))
+                                        .text_size(px(spx(ui_scale, 9.5)))
+                                        .line_height(px(spx(ui_scale, 13.0)))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.text_secondary)
+                                        .on_click(cx.listener(move |this, _, win, cx| {
+                                            if !was_blind_drag_consumed() {
+                                                this.open_clip_in_external_editor(eid, win, cx);
+                                            }
+                                        }))
+                                        .child(crate::t!("editor.open_external").to_string()),
+                                )
+                            })
                             .child(
                                 div()
                                     .id("content-edit-format-btn")
@@ -1030,26 +1144,56 @@ impl HistoryPanel {
                     )
                     .child(
                         div()
-                            .id("content-edit-save-paste")
-                            .cursor_pointer()
-                            .h(px(spx(ui_scale, 30.0)))
-                            .px(px(spx(ui_scale, 13.0)))
-                            .rounded(px(spx(ui_scale, 8.0)))
-                            .bg(palette.accent_blue)
-                            .hover(|s| s.opacity(0.92))
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .text_size(px(spx(ui_scale, 11.0)))
-                            .line_height(px(spx(ui_scale, 15.0)))
-                            .font_weight(ui_weight_bold())
-                            .text_color(palette.accent_on_primary)
-                            .on_click(cx.listener(|this, _, win, cx| {
-                                if !was_blind_drag_consumed() {
-                                    this.save_content_edit(false, true, win, cx);
-                                }
-                            }))
-                            .child(crate::t!("preview.save_and_paste").to_string()),
+                            .gap(px(spx(ui_scale, 6.0)))
+                            .child(
+                                div()
+                                    .id("content-edit-save-in-place")
+                                    .debug_selector(|| "content-edit-save-in-place".to_owned())
+                                    .cursor_pointer()
+                                    .h(px(spx(ui_scale, 30.0)))
+                                    .px(px(spx(ui_scale, 12.0)))
+                                    .rounded(px(spx(ui_scale, 8.0)))
+                                    .bg(palette.accent_blue_soft)
+                                    .hover(|s| s.opacity(0.88))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(spx(ui_scale, 10.5)))
+                                    .line_height(px(spx(ui_scale, 14.0)))
+                                    .font_weight(ui_weight_bold())
+                                    .text_color(palette.accent_blue)
+                                    .on_click(cx.listener(|this, _, win, cx| {
+                                        if !was_blind_drag_consumed() {
+                                            this.save_content_edit(false, false, win, cx);
+                                        }
+                                    }))
+                                    .child(crate::t!("editor.save_in_place").to_string()),
+                            )
+                            .child(
+                                div()
+                                    .id("content-edit-save-paste")
+                                    .cursor_pointer()
+                                    .h(px(spx(ui_scale, 30.0)))
+                                    .px(px(spx(ui_scale, 13.0)))
+                                    .rounded(px(spx(ui_scale, 8.0)))
+                                    .bg(palette.accent_blue)
+                                    .hover(|s| s.opacity(0.92))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(spx(ui_scale, 11.0)))
+                                    .line_height(px(spx(ui_scale, 15.0)))
+                                    .font_weight(ui_weight_bold())
+                                    .text_color(palette.accent_on_primary)
+                                    .on_click(cx.listener(|this, _, win, cx| {
+                                        if !was_blind_drag_consumed() {
+                                            this.save_content_edit(false, true, win, cx);
+                                        }
+                                    }))
+                                    .child(crate::t!("preview.save_and_paste").to_string()),
+                            ),
                     ),
             )
             .into_any_element()

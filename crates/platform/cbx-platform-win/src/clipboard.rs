@@ -4,8 +4,8 @@
 //! `AddClipboardFormatListener` (`WM_CLIPBOARDUPDATE`) event-driven watching with burst coalescing,
 //! password-manager privacy marker evaluation (`PresenceOnly` vs `DWORD == 0`), stale `CF_HDROP`
 //! filtering (while bypassing blocking SMB/UNC network probes), single-lock atomic text/HTML/RTF/LCID
-//! snapshots, dual `"PNG"` + `CF_DIB` image writes, and single-lock budget-bounded custom registered
-//! format (`>= 0xC000`) capture and batch write-back.
+//! snapshots, single-lock dual-channel `"PNG"` + `CF_DIB` + staged `CF_HDROP` image writes, and
+//! single-lock budget-bounded custom registered format (`>= 0xC000`) capture and batch write-back.
 
 use std::path::Path;
 #[cfg(target_os = "windows")]
@@ -447,10 +447,10 @@ mod win_native {
                 native_formats,
                 outcome: ClipboardReadOutcome::Captured(payload, _),
                 ..
-            } => Ok(Some(ClipboardWriteBatch {
-                primary: payload,
+            } => Ok(Some(ClipboardWriteBatch::with_native_formats(
+                payload,
                 native_formats,
-            })),
+            ))),
             NativeClipboardProbe::Ready { .. } | NativeClipboardProbe::ConfidentialBlocked => {
                 Ok(None)
             }
@@ -483,10 +483,19 @@ mod win_native {
     fn write_clipboard_transaction(
         payload: &ClipboardPayload,
         native_formats: &[CapturedNativeFormat],
+        staged_file_paths: &[String],
     ) -> Result<(), PlatformError> {
         let precomputed_dib = match payload {
             ClipboardPayload::Image { png_bytes, .. } => encode_png_to_win32_dib(png_bytes).ok(),
             _ => None,
+        };
+        let precomputed_staged_hdrop = if matches!(payload, ClipboardPayload::Image { .. })
+            && staged_file_paths.iter().any(|p| !p.trim().is_empty())
+        {
+            let drop_bytes = encode_win32_dropfiles_wide(staged_file_paths);
+            (!drop_bytes.is_empty()).then_some(drop_bytes)
+        } else {
+            None
         };
 
         let _guard = ClipboardOpenGuard::open().ok_or_else(|| {
@@ -500,8 +509,9 @@ mod win_native {
 
         let custom = cached_custom_formats();
 
-        // SAFETY: `_guard` holds the emptied clipboard open on this thread for all canonical and
-        // same-OS custom registered format writes inside a single atomic clipboard transaction.
+        // SAFETY: `_guard` holds the emptied clipboard open on this thread for all canonical,
+        // staged `CF_HDROP`, and same-OS custom registered format writes inside a single atomic
+        // clipboard transaction.
         unsafe {
             match payload {
                 ClipboardPayload::Text { plain } => {
@@ -545,6 +555,9 @@ mod win_native {
                             "failed to write both PNG and CF_DIB image formats".to_owned(),
                         ));
                     }
+                    if let Some(ref drop_bytes) = precomputed_staged_hdrop {
+                        set_clipboard_bytes_unlocked(CF_HDROP_ID, drop_bytes)?;
+                    }
                 }
                 ClipboardPayload::Files { paths } => {
                     let drop_bytes = encode_win32_dropfiles_wide(paths);
@@ -560,11 +573,15 @@ mod win_native {
     }
 
     pub(super) fn write_payload(payload: &ClipboardPayload) -> Result<(), PlatformError> {
-        write_clipboard_transaction(payload, &[])
+        write_clipboard_transaction(payload, &[], &[])
     }
 
     pub(super) fn write_batch(batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
-        write_clipboard_transaction(&batch.primary, &batch.native_formats)
+        write_clipboard_transaction(
+            &batch.primary,
+            &batch.native_formats,
+            &batch.staged_file_paths,
+        )
     }
 
     struct WinNativeWatcherSubscription {

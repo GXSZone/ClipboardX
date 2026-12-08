@@ -723,6 +723,50 @@ impl HistoryPanel {
     pub(crate) fn test_selected_vault_is_some(&self) -> bool {
         self.selected_vault.is_some()
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_begin_content_edit(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.begin_content_edit(window, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_content_editor_value(&self, cx: &App) -> String {
+        self.content_input.read(cx).value().to_string()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_content_editor_value(
+        &mut self,
+        text: &str,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.content_input
+            .update(cx, |s, cx| s.set_value(text.to_owned(), window, cx));
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_save_content_edit_in_place(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.save_content_edit(false, false, window, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_restore_original_content(
+        &mut self,
+        id: ClipItemId,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.restore_original_content(id, window, cx);
+    }
 }
 
 impl Render for HistoryPanel {

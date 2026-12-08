@@ -18,6 +18,8 @@ pub struct AppPaths {
     pub plugins_dir: PathBuf,
     pub updates_dir: PathBuf,
     pub logs_dir: PathBuf,
+    pub paste_staging_dir: PathBuf,
+    pub editor_scratch_dir: PathBuf,
 }
 
 impl AppPaths {
@@ -46,6 +48,8 @@ impl AppPaths {
             plugins_dir: root.join("plugins"),
             updates_dir: root.join("updates"),
             logs_dir: root.join("logs"),
+            paste_staging_dir: root.join("paste_staging"),
+            editor_scratch_dir: root.join("editor_scratch"),
             data_dir: root,
         }
     }
@@ -116,6 +120,8 @@ mod tests {
         assert_eq!(paths.plugins_dir, root.join("plugins"));
         assert_eq!(paths.updates_dir, root.join("updates"));
         assert_eq!(paths.logs_dir, root.join("logs"));
+        assert_eq!(paths.paste_staging_dir, root.join("paste_staging"));
+        assert_eq!(paths.editor_scratch_dir, root.join("editor_scratch"));
     }
 
     #[test]

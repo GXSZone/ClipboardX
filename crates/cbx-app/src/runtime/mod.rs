@@ -2,7 +2,9 @@
 //! wait-free [`RenderSnapshot`] read handle, OS capability bundle, global hotkeys, system tray,
 //! OCR plugins, background self-updater, and dual-layer GPU image LRU caches.
 
+mod background_workers;
 pub mod config_persister;
+pub(crate) mod external_editor;
 mod paste_executor;
 mod services;
 mod storage_worker;
@@ -18,12 +20,11 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cbx_engine::{
-    AppPaths, ClipboardCoalescer, CoalesceDecision, ConfigStore, CoreEngineActor, EngineWakeup,
-    RenderSnapshot, SnapshotReadHandle,
+    AppPaths, ConfigStore, CoreEngineActor, EngineWakeup, RenderSnapshot, SnapshotReadHandle,
 };
 use cbx_model::{
-    AppConfig, ClipItemId, ClipKind, ClipboardPayload, ClipboardXError, ForegroundWindowToken,
-    HotkeyEventKind, Locale, NativeTrayLabels, PlatformCapabilities, TrayAction, UpdateReleaseInfo,
+    AppConfig, ClipItemId, ClipboardXError, ForegroundWindowToken, HotkeyEventKind, Locale,
+    NativeTrayLabels, PlatformCapabilities, TrayAction, UpdateReleaseInfo,
 };
 use cbx_ocr::OcrPluginManager;
 use cbx_platform::{
@@ -41,16 +42,16 @@ use crate::image_registry::{
     MAX_SHARED_IMAGE_CACHE,
 };
 
+use self::background_workers::{
+    ClipboardWatcherDeps, OcrWorkerDeps, WorkerOwnedHotkeySubscription, prune_paste_staging_dir,
+    spawn_background_maintenance, spawn_background_ocr_worker, spawn_periodic_update_check,
+    start_background_clipboard_watcher,
+};
 use self::config_persister::{
-    ConfigPersister, PENDING_TOAST_TTL, push_toast_to_slot, should_skip_captured_payload,
-    take_fresh_toast_from_slot,
+    ConfigPersister, PENDING_TOAST_TTL, push_toast_to_slot, take_fresh_toast_from_slot,
 };
 use self::paste_executor::PasteExecutor;
 use self::storage_worker::spawn_isolated_engine_actor;
-use self::updater_worker::{
-    OcrWorkerDeps, spawn_background_maintenance, spawn_background_ocr_worker,
-    spawn_periodic_update_check,
-};
 
 /// Events sent from background listeners, engine snapshots, or settings to the GPUI UI loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -175,110 +176,10 @@ impl Drop for ModalDialogGuard {
     }
 }
 
-enum WorkerHotkeyCommand {
-    Poll(mpsc::SyncSender<Option<HotkeyEventKind>>),
-    Shutdown,
-}
-
-/// Pure-safe [`HotkeySubscription`] proxy keeping a potentially `!Send` OS subscription handle
-/// on the background worker thread that performed blocking XDG Desktop Portal D-Bus shortcut
-/// registration, preventing cold-start UI freezes on Wayland sessions.
-struct WorkerOwnedHotkeySubscription {
-    ready: Arc<AtomicBool>,
-    hook_active: Arc<AtomicBool>,
-    cmd_tx: Mutex<Sender<WorkerHotkeyCommand>>,
-}
-
-impl WorkerOwnedHotkeySubscription {
-    fn spawn<F>(register_fn: F, on_ready: impl FnOnce() + Send + 'static) -> Self
-    where
-        F: FnOnce() -> Result<Box<dyn HotkeySubscription>, cbx_model::PlatformError>
-            + Send
-            + 'static,
-    {
-        let ready = Arc::new(AtomicBool::new(false));
-        let hook_active = Arc::new(AtomicBool::new(false));
-        let ready_worker = Arc::clone(&ready);
-        let hook_worker = Arc::clone(&hook_active);
-        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerHotkeyCommand>();
-
-        let _ = std::thread::Builder::new()
-            .name("clipboardx-portal-hotkey-init".to_owned())
-            .spawn(move || {
-                let sub = match register_fn() {
-                    Ok(sub) => sub,
-                    Err(err) => {
-                        tracing::warn!(
-                            error = %err,
-                            "asynchronous global hotkey registration partially unavailable"
-                        );
-                        return;
-                    }
-                };
-                if matches!(cmd_rx.try_recv(), Ok(WorkerHotkeyCommand::Shutdown)) {
-                    drop(sub);
-                    return;
-                }
-                hook_worker.store(sub.is_system_hook_active(), Ordering::Release);
-                ready_worker.store(true, Ordering::Release);
-                on_ready();
-
-                while let Ok(cmd) = cmd_rx.recv() {
-                    match cmd {
-                        WorkerHotkeyCommand::Poll(reply_tx) => {
-                            let _ = reply_tx.send(sub.poll_event());
-                        }
-                        WorkerHotkeyCommand::Shutdown => break,
-                    }
-                }
-                drop(sub);
-            });
-
-        Self {
-            ready,
-            hook_active,
-            cmd_tx: Mutex::new(cmd_tx),
-        }
-    }
-}
-
-impl HotkeySubscription for WorkerOwnedHotkeySubscription {
-    fn poll_event(&self) -> Option<HotkeyEventKind> {
-        if !self.ready.load(Ordering::Acquire) {
-            return None;
-        }
-        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
-        let sent = self
-            .cmd_tx
-            .lock()
-            .ok()
-            .is_some_and(|tx| tx.send(WorkerHotkeyCommand::Poll(reply_tx)).is_ok());
-        if !sent {
-            return None;
-        }
-        reply_rx
-            .recv_timeout(Duration::from_millis(20))
-            .ok()
-            .flatten()
-    }
-
-    fn is_system_hook_active(&self) -> bool {
-        self.hook_active.load(Ordering::Acquire)
-    }
-}
-
-impl Drop for WorkerOwnedHotkeySubscription {
-    fn drop(&mut self) {
-        if let Ok(tx) = self.cmd_tx.lock() {
-            let _ = tx.send(WorkerHotkeyCommand::Shutdown);
-        }
-    }
-}
-
 /// Shared application runtime coordinating [`CoreEngineActor`], wait-free [`RenderSnapshot`]
 /// reads, cross-platform [`PlatformBundle`] services, and UI-thread GPU image caches.
 pub struct AppRuntime {
-    data_dir: PathBuf,
+    pub(super) data_dir: PathBuf,
     history_db_path: PathBuf,
     vault_db_path: PathBuf,
     blobs_dir: PathBuf,
@@ -354,6 +255,7 @@ impl AppRuntime {
 
         if start_background_workers {
             let _ = cleanup_stale_temp_drag_pngs(Duration::from_secs(300));
+            let _ = prune_paste_staging_dir(&paths.data_dir);
         }
 
         let config_store = ConfigStore::new(paths.config_path.clone());
@@ -437,65 +339,15 @@ impl AppRuntime {
         }
 
         let watcher = if start_background_workers {
-            let engine_for_watch = engine.clone();
-            let platform_for_watch = Arc::clone(&platform);
-            let config_arc = Arc::clone(&shared_config);
-            let paused_flag = Arc::clone(&paused);
-            let ocr_queue = ocr_tx.clone();
-            let in_flight = Arc::clone(&ocr_in_flight);
-            let coalescer = Arc::new(Mutex::new(ClipboardCoalescer::default()));
-            match platform.start_clipboard_watcher(
-                gate.clone(),
-                Box::new(move |event| {
-                    if paused_flag.load(Ordering::Acquire) {
-                        return;
-                    }
-                    let fingerprint = payload_coalesce_fingerprint(&event.payload);
-                    if let Ok(mut guard) = coalescer.lock()
-                        && matches!(
-                            guard.evaluate(
-                                &fingerprint,
-                                event.source_app_name.as_deref(),
-                                event.captured_at_ms
-                            ),
-                            CoalesceDecision::DropDuplicate
-                        )
-                    {
-                        return;
-                    }
-                    let cfg_snap = config_arc
-                        .lock()
-                        .map(|c| c.clone())
-                        .unwrap_or_else(|_| AppConfig::default());
-                    if should_skip_captured_payload(&event.payload, &cfg_snap) {
-                        return;
-                    }
-                    let is_image_event = event.payload.kind() == ClipKind::Image;
-                    match engine_for_watch.ingest_event(event) {
-                        Ok(Some(id)) => {
-                            if is_image_event && cfg_snap.auto_ocr_native {
-                                if let Ok(mut set) = in_flight.lock() {
-                                    set.insert(id);
-                                }
-                                let _ = ocr_queue.send(id);
-                            }
-                            if is_image_event {
-                                platform_for_watch.system.trim_process_working_set();
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(err) => {
-                            tracing::warn!(error = %err, "clipboard event ingestion failed");
-                        }
-                    }
-                }),
-            ) {
-                Ok(handle) => Some(handle),
-                Err(err) => {
-                    tracing::warn!(error = %err, "clipboard watcher initialization failed");
-                    None
-                }
-            }
+            start_background_clipboard_watcher(ClipboardWatcherDeps {
+                platform: Arc::clone(&platform),
+                gate: gate.clone(),
+                engine: engine.clone(),
+                config: Arc::clone(&shared_config),
+                paused: Arc::clone(&paused),
+                ocr_tx: ocr_tx.clone(),
+                ocr_in_flight: Arc::clone(&ocr_in_flight),
+            })
         } else {
             None
         };
@@ -1203,54 +1055,6 @@ impl AppRuntime {
     }
 }
 
-/// Fast, zero-dependency 64-bit FNV-1a payload fingerprint for `ClipboardCoalescer` debouncing.
-fn payload_coalesce_fingerprint(payload: &ClipboardPayload) -> String {
-    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
-    let mut mix = |bytes: &[u8]| {
-        for &b in bytes {
-            hash ^= u64::from(b);
-            hash = hash.wrapping_mul(0x0100_0000_01b3);
-        }
-    };
-    match payload {
-        ClipboardPayload::Text { plain } => {
-            mix(b"T:");
-            mix(plain.as_bytes());
-            format!("t:{}:{hash:016x}", plain.len())
-        }
-        ClipboardPayload::RichText { plain, html, rtf } => {
-            mix(b"R:");
-            mix(plain.as_bytes());
-            if let Some(h) = html {
-                mix(h.as_bytes());
-            }
-            if let Some(r) = rtf {
-                mix(r.as_bytes());
-            }
-            format!("r:{}:{hash:016x}", plain.len())
-        }
-        ClipboardPayload::Image {
-            png_bytes,
-            width,
-            height,
-        } => {
-            mix(b"I:");
-            mix(&width.to_le_bytes());
-            mix(&height.to_le_bytes());
-            mix(png_bytes);
-            format!("i:{width}x{height}:{}:{hash:016x}", png_bytes.len())
-        }
-        ClipboardPayload::Files { paths } => {
-            mix(b"F:");
-            for p in paths {
-                mix(p.as_bytes());
-                mix(b"\0");
-            }
-            format!("f:{}:{hash:016x}", paths.len())
-        }
-    }
-}
-
 /// Reconciles `HotkeyTriggerStateMachine::visible` against actual window visibility.
 pub fn sync_trigger_visibility(sm: &mut HotkeyTriggerStateMachine, panel_actually_visible: bool) {
     if sm.is_visible() != panel_actually_visible {
@@ -1397,74 +1201,5 @@ mod tests {
             rt.engine.shutdown();
         }
         let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn worker_owned_hotkey_subscription_bridges_non_send_handle_without_blocking_caller() {
-        struct NonSendStubSub {
-            _not_send: Rc<()>,
-            fired: AtomicBool,
-            dropped: Arc<AtomicBool>,
-        }
-
-        impl HotkeySubscription for NonSendStubSub {
-            fn poll_event(&self) -> Option<HotkeyEventKind> {
-                if !self.fired.swap(true, Ordering::AcqRel) {
-                    Some(HotkeyEventKind::TogglePanelPressed)
-                } else {
-                    None
-                }
-            }
-
-            fn is_system_hook_active(&self) -> bool {
-                true
-            }
-        }
-
-        impl Drop for NonSendStubSub {
-            fn drop(&mut self) {
-                self.dropped.store(true, Ordering::Release);
-            }
-        }
-
-        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
-        let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
-        let dropped = Arc::new(AtomicBool::new(false));
-        let dropped_in_worker = Arc::clone(&dropped);
-
-        let proxy = WorkerOwnedHotkeySubscription::spawn(
-            move || {
-                let _ = release_rx.recv_timeout(Duration::from_secs(2));
-                Ok(Box::new(NonSendStubSub {
-                    _not_send: Rc::new(()),
-                    fired: AtomicBool::new(false),
-                    dropped: dropped_in_worker,
-                }))
-            },
-            move || {
-                let _ = ready_tx.send(());
-            },
-        );
-
-        // Before portal callback finishes, polling returns immediately without blocking.
-        assert_eq!(proxy.poll_event(), None);
-        assert!(!proxy.is_system_hook_active());
-
-        let _ = release_tx.send(());
-        assert!(ready_rx.recv_timeout(Duration::from_secs(2)).is_ok());
-
-        assert!(proxy.is_system_hook_active());
-        assert_eq!(
-            proxy.poll_event(),
-            Some(HotkeyEventKind::TogglePanelPressed)
-        );
-        assert_eq!(proxy.poll_event(), None);
-
-        drop(proxy);
-        let deadline = Instant::now() + Duration::from_secs(2);
-        while !dropped.load(Ordering::Acquire) && Instant::now() < deadline {
-            std::thread::sleep(Duration::from_millis(5));
-        }
-        assert!(dropped.load(Ordering::Acquire));
     }
 }

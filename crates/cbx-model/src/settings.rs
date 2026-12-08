@@ -333,6 +333,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub paste_plain_text_by_default: bool,
     #[serde(default = "default_true")]
+    pub dual_channel_image_paste: bool,
+    #[serde(default)]
+    pub external_editor_command: String,
+    #[serde(default = "default_true")]
     pub show_tray_icon: bool,
     #[serde(default = "default_true")]
     pub hide_capsule_in_fullscreen: bool,
@@ -457,6 +461,8 @@ impl AppConfig {
             hold_threshold_ms: 260,
             paste_mode: PasteActionMode::AutoPaste,
             paste_plain_text_by_default: false,
+            dual_channel_image_paste: true,
+            external_editor_command: String::new(),
             show_tray_icon: true,
             hide_capsule_in_fullscreen: true,
             move_to_top_on_use: true,

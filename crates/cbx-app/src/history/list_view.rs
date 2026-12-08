@@ -25,7 +25,9 @@ use gpui_kit::{
 
 use crate::history::chrome::PanelChromeCtx;
 use crate::history::drag_paste::should_activate_pressed_clip;
-use crate::history::preview::{build_query_highlights, format_bytes, format_relative_time};
+use crate::history::preview::{
+    build_query_highlights, format_bytes, format_relative_time, slice_utf8_preview_window,
+};
 use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
 use crate::vault::{
     VaultRowActions, VaultRowRenderSpec, render_vault_category_tabs, render_vault_list_row_v2,
@@ -584,6 +586,18 @@ pub(super) fn display_preview_for_summary(summary: &ClipRowMeta, mask_sensitive:
     if !alias_trimmed.is_empty() {
         return alias_trimmed.to_owned();
     }
+    if let Some(dt) = summary.derived_text.as_deref().filter(|s| !s.is_empty()) {
+        let (window, _) = slice_utf8_preview_window(dt, 1024);
+        let sanitized = cbx_engine::sanitize_preview_text(window);
+        if !sanitized.is_empty() {
+            if sanitized.chars().count() > 180 {
+                let mut truncated: String = sanitized.chars().take(180).collect();
+                truncated.push('…');
+                return truncated;
+            }
+            return sanitized;
+        }
+    }
     if mask_sensitive && !summary.meta_json.is_empty() {
         let meta: serde_json::Value = serde_json::from_str(&summary.meta_json).unwrap_or_default();
         if meta["is_sensitive"].as_bool() == Some(true)
@@ -771,7 +785,6 @@ fn render_clip_row(
         });
 
     let subtitle_div = div()
-        .w_full()
         .text_size(px(spx(ui_scale, font_scale.px(9.5))))
         .line_height(px(spx(ui_scale, font_scale.px(13.0))))
         .text_color(palette.text_muted)
@@ -783,6 +796,31 @@ fn render_clip_row(
                 .with_highlights(subtitle_highlights)
                 .into_any_element()
         });
+    let subtitle_row: AnyElement = if summary.has_derived_text() {
+        div()
+            .w_full()
+            .flex()
+            .items_center()
+            .gap(px(spx(ui_scale, 4.0)))
+            .child(
+                div()
+                    .flex_shrink_0()
+                    .rounded(px(spx(ui_scale, 4.0)))
+                    .bg(palette.accent_amber_soft)
+                    .px(px(spx(ui_scale, 4.5)))
+                    .py(px(spx(ui_scale, 0.5)))
+                    .font_family(inter_font_family())
+                    .text_size(px(spx(ui_scale, 8.2)))
+                    .line_height(px(spx(ui_scale, 11.0)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.accent_amber_ink)
+                    .child(crate::t!("editor.derived_badge").to_string()),
+            )
+            .child(subtitle_div.flex_1().min_w_0())
+            .into_any_element()
+    } else {
+        subtitle_div.w_full().into_any_element()
+    };
 
     let show_micro_actions = (is_active || is_pointer_hovered) && !is_multi_selected;
     let btn_sz = spx(ui_scale, geom.micro_btn_size);
@@ -984,7 +1022,7 @@ fn render_clip_row(
                         .justify_center()
                         .gap(px(spx(ui_scale, if slim_visual { 1.5 } else { 2.0 })))
                         .child(title_div)
-                        .child(subtitle_div),
+                        .child(subtitle_row),
                 )
                 .child(right_slot),
         )
@@ -1192,6 +1230,22 @@ fn render_clip_row_compact_single(
                                 .into_any_element()
                         }),
                 )
+                .when(summary.has_derived_text(), |el| {
+                    el.child(
+                        div()
+                            .flex_shrink_0()
+                            .rounded(px(spx(ui_scale, 4.0)))
+                            .bg(palette.accent_amber_soft)
+                            .px(px(spx(ui_scale, 4.5)))
+                            .py(px(spx(ui_scale, 1.5)))
+                            .font_family(inter_font_family())
+                            .text_size(px(spx(ui_scale, 8.2)))
+                            .line_height(px(spx(ui_scale, 11.0)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.accent_amber_ink)
+                            .child(crate::t!("editor.derived_badge").to_string()),
+                    )
+                })
                 .child(
                     div()
                         .flex_shrink_0()

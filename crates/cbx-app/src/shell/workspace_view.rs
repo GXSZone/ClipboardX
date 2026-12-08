@@ -199,6 +199,11 @@ impl AppWorkspaceView {
         self.history.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_settings(&self) -> Option<Entity<SettingsView>> {
+        self.settings.clone()
+    }
+
     pub fn is_on_settings(&self) -> bool {
         self.page == ActivePage::Settings
     }

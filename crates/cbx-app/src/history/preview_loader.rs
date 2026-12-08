@@ -542,6 +542,7 @@ impl HistoryPanel {
                                 && it.summary.group_id == s.group_id
                                 && it.summary.alias == s.alias
                                 && it.summary.ocr_text == s.ocr_text
+                                && it.summary.derived_text == s.derived_text
                         })
                     }) {
                     cached.clone()
@@ -605,14 +606,14 @@ impl HistoryPanel {
                         .cached_image
                         .as_ref()
                         .is_some_and(|(cached_id, _)| *cached_id == id);
-                if self
-                    .selected_item
+                if self.selected_item.as_ref().is_some_and(|it| {
+                    it.summary.id == id
+                        && it.summary.updated_at_ms == summary.updated_at_ms
+                        && it.summary.derived_text == summary.derived_text
+                }) && self
+                    .prepared_preview
                     .as_ref()
-                    .is_some_and(|it| it.summary.id == id)
-                    && self
-                        .prepared_preview
-                        .as_ref()
-                        .is_some_and(|p| p.item_id == id)
+                    .is_some_and(|p| p.item_id == id)
                     && image_ready
                 {
                     return;
@@ -624,6 +625,7 @@ impl HistoryPanel {
                         && it.summary.group_id == summary.group_id
                         && it.summary.alias == summary.alias
                         && it.summary.ocr_text == summary.ocr_text
+                        && it.summary.derived_text == summary.derived_text
                 }) {
                     Some(cached.clone())
                 } else {

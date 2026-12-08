@@ -711,16 +711,16 @@ mod tests {
 
         let backend = Arc::new(MockClip::default());
         let sup = SelfWriteSuppressor::new();
-        let batch = ClipboardWriteBatch {
-            primary: ClipboardPayload::Text {
+        let batch = ClipboardWriteBatch::with_native_formats(
+            ClipboardPayload::Text {
                 plain: "A1\tB1".to_owned(),
             },
-            native_formats: vec![CapturedNativeFormat {
+            vec![CapturedNativeFormat {
                 os_kind: OsKind::Windows,
                 format_name: "Biff12".to_owned(),
                 bytes: vec![0xB1, 0xFF],
             }],
-        };
+        );
         assert_eq!(backend.write_batch(&batch, &sup), Ok(()));
         assert_eq!(
             backend.read_batch_snapshot(),

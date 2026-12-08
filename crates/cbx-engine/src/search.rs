@@ -182,6 +182,13 @@ pub fn filter_and_rank_candidates_with_context(
                     ));
                     return Some(cand);
                 }
+                if let Some(derived) = cand.summary.derived_text.as_deref()
+                    && let Some(mat) = re.find(derived)
+                {
+                    cand.summary.match_snippet =
+                        Some(extract_byte_window_snippet(derived, mat.start(), mat.end()));
+                    return Some(cand);
+                }
                 return None;
             }
             Some(cand)
@@ -226,6 +233,12 @@ pub fn filter_and_rank_candidates_with_context(
                 extract_title_line(&cand.search_text, &cand.summary.preview_text).to_lowercase();
             let preview_l = cand.summary.preview_text.to_lowercase();
             let full_l = cand.search_text.to_lowercase();
+            let derived_l = cand
+                .summary
+                .derived_text
+                .as_deref()
+                .unwrap_or("")
+                .to_lowercase();
             let pinyin_l = cand.pinyin_index.to_lowercase();
             let ocr_l = cand.summary.ocr_text.to_lowercase();
             let app_l = cand
@@ -240,16 +253,19 @@ pub fn filter_and_rank_candidates_with_context(
             let mut any_title = false;
             let mut any_preview = false;
             let mut any_deep = false;
+            let mut any_derived = false;
             let mut any_pinyin = false;
             let mut any_ocr = false;
             let mut any_app = false;
             let mut deep_token: Option<&str> = None;
+            let mut derived_token: Option<&str> = None;
 
             for tok in &tokens_lower {
                 let hit_alias = !alias_l.is_empty() && alias_l.contains(tok);
                 let hit_title = !title_l.is_empty() && title_l.contains(tok);
                 let hit_preview = preview_l.contains(tok);
                 let hit_full = full_l.contains(tok);
+                let hit_derived = !derived_l.is_empty() && derived_l.contains(tok);
                 let hit_pinyin = !pinyin_l.is_empty() && pinyin_l.contains(tok);
                 let hit_ocr = !ocr_l.is_empty() && ocr_l.contains(tok);
                 let hit_app = !app_l.is_empty() && app_l.contains(tok);
@@ -258,6 +274,7 @@ pub fn filter_and_rank_candidates_with_context(
                     || hit_title
                     || hit_preview
                     || hit_full
+                    || hit_derived
                     || hit_pinyin
                     || hit_ocr
                     || hit_app)
@@ -274,15 +291,22 @@ pub fn filter_and_rank_candidates_with_context(
                         deep_token = Some(tok.as_str());
                     }
                 }
+                if hit_derived {
+                    any_derived = true;
+                    if !hit_preview && !hit_full && derived_token.is_none() {
+                        derived_token = Some(tok.as_str());
+                    }
+                }
                 any_pinyin |= hit_pinyin;
                 any_ocr |= hit_ocr;
                 any_app |= hit_app;
             }
 
             let haystack = format!(
-                "{} {} {} {} {}",
+                "{} {} {} {} {} {}",
                 cand.summary.alias,
                 cand.summary.preview_text,
+                cand.summary.derived_text.as_deref().unwrap_or(""),
                 cand.pinyin_index,
                 cand.summary.ocr_text,
                 cand.summary.source_app_name.as_deref().unwrap_or("")
@@ -293,7 +317,7 @@ pub fn filter_and_rank_candidates_with_context(
 
             let base_score = if all_tokens_direct {
                 let mut s = fuzzy_score.unwrap_or(80);
-                // Field priority: alias > title > body > pinyin > OCR.
+                // Field priority: alias > title > body / derived_text > pinyin > OCR.
                 if any_alias {
                     s += 2_800;
                     s += exact_or_prefix_bonus(&alias_l, &query_lower, 900, 500);
@@ -310,6 +334,22 @@ pub fn filter_and_rank_candidates_with_context(
                     if let Some(tok) = deep_token {
                         cand.summary.match_snippet =
                             find_case_insensitive_snippet(&cand.search_text, tok);
+                    }
+                }
+                if any_derived {
+                    s += 760;
+                    s += exact_or_prefix_bonus(&derived_l, &query_lower, 220, 150);
+                    if !any_preview
+                        && cand.summary.match_snippet.is_none()
+                        && let Some(derived_raw) = cand.summary.derived_text.as_deref()
+                    {
+                        let snippet_tok = derived_token
+                            .or_else(|| tokens_lower.first().map(String::as_str))
+                            .unwrap_or("");
+                        if !snippet_tok.is_empty() {
+                            cand.summary.match_snippet =
+                                find_case_insensitive_snippet(derived_raw, snippet_tok);
+                        }
                     }
                 }
                 if any_pinyin {
@@ -829,5 +869,138 @@ mod tests {
         let deep_unicode = format!("{}Привет Мир trailing text", "x".repeat(400));
         let snippet = find_case_insensitive_snippet(&deep_unicode, "привет");
         assert!(snippet.as_deref().is_some_and(|s| s.contains("Привет")));
+    }
+
+    #[test]
+    fn counterexample_derived_text_matches_keyword_regex_fuzzy_and_hot_index_with_snippet() {
+        let mut c_derived = sample_candidate(
+            10,
+            "raw_obfuscated_payload_001",
+            "raw_obfuscated_payload_001",
+            "",
+        );
+        c_derived.summary.derived_text =
+            Some("Normalized OrderId=ORD-98421 Customer=AliceSmith".to_owned());
+
+        let c_other = sample_candidate(11, "ordinary_clip_row", "ordinary_clip_row", "");
+
+        // 1. Keyword search hits `derived_text` and extracts `match_snippet` from `derived_text`.
+        let kw_hits = filter_and_rank_candidates(
+            vec![c_derived.clone(), c_other.clone()],
+            &parse_query("ord-98421"),
+        );
+        assert_eq!(kw_hits.len(), 1);
+        assert_eq!(kw_hits[0].id, ClipItemId(10));
+        assert!(
+            kw_hits[0]
+                .match_snippet
+                .as_deref()
+                .is_some_and(|s| s.contains("ORD-98421"))
+        );
+
+        // 2. Regex search falls through `search_text` to `derived_text` and populates `match_snippet`.
+        let re_hits = filter_and_rank_candidates(
+            vec![c_derived.clone(), c_other.clone()],
+            &parse_query("/ORD-\\d{5}/"),
+        );
+        assert_eq!(re_hits.len(), 1);
+        assert_eq!(re_hits[0].id, ClipItemId(10));
+        assert!(
+            re_hits[0]
+                .match_snippet
+                .as_deref()
+                .is_some_and(|s| s.contains("ORD-98421"))
+        );
+
+        // 3. Fuzzy subsequence search over `haystack` hits `derived_text` (`"alicesmith"` -> `"alcsmth"`).
+        let fuzzy_hits = filter_and_rank_candidates(
+            vec![c_derived.clone(), c_other.clone()],
+            &parse_query("alcsmth"),
+        );
+        assert_eq!(fuzzy_hits.len(), 1);
+        assert_eq!(fuzzy_hits[0].id, ClipItemId(10));
+
+        // 4. End-to-end `HotIndex::query` (with `char_masks` prefilter active) recalls `derived_text`.
+        let hot = crate::HotIndex::from_candidates(vec![c_derived, c_other], 2, 16);
+        let hot_kw = hot.query(
+            FilterTab::All,
+            None,
+            "alicesmith",
+            false,
+            SearchContext::default(),
+            10,
+        );
+        assert_eq!(hot_kw.len(), 1);
+        assert_eq!(hot_kw[0].id, ClipItemId(10));
+
+        let hot_re = hot.query(
+            FilterTab::All,
+            None,
+            "/Customer=[A-Za-z]+/",
+            false,
+            SearchContext::default(),
+            10,
+        );
+        assert_eq!(hot_re.len(), 1);
+        assert_eq!(hot_re[0].id, ClipItemId(10));
+    }
+
+    #[test]
+    fn proptest_hot_index_derived_text_recalls_every_alphanumeric_token_and_regex()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use proptest::test_runner::{Config, TestCaseError, TestRunner};
+
+        let mut cfg = Config::with_cases(48);
+        cfg.failure_persistence = None;
+        let mut runner = TestRunner::new(cfg);
+
+        runner
+            .run(
+                &(
+                    "[a-zA-Z0-9]{4,18}",
+                    "[a-zA-Z0-9 ]{0,20}",
+                    "[a-zA-Z0-9 ]{0,20}",
+                ),
+                |(needle, prefix, suffix)| {
+                    let mut target = sample_candidate(1, "unrelated_raw", "unrelated_raw", "");
+                    let derived = format!("{prefix} {needle} {suffix}");
+                    target.summary.derived_text = Some(derived);
+                    let noise = sample_candidate(2, "zzz_empty", "zzz_empty", "");
+
+                    let hot = crate::HotIndex::from_candidates(vec![target, noise], 2, 16);
+                    let kw_res = hot.query(
+                        FilterTab::All,
+                        None,
+                        &needle.to_lowercase(),
+                        false,
+                        SearchContext::default(),
+                        10,
+                    );
+                    if !kw_res.iter().any(|s| s.id == ClipItemId(1)) {
+                        return Err(TestCaseError::fail(format!(
+                            "HotIndex keyword search missed derived_text token `{needle}`"
+                        )));
+                    }
+
+                    let re_query = format!("/{needle}/");
+                    let re_res = hot.query(
+                        FilterTab::All,
+                        None,
+                        &re_query,
+                        false,
+                        SearchContext::default(),
+                        10,
+                    );
+                    if !re_res.iter().any(|s| s.id == ClipItemId(1)) {
+                        return Err(TestCaseError::fail(format!(
+                            "HotIndex regex search missed derived_text pattern `{re_query}`"
+                        )));
+                    }
+                    Ok(())
+                },
+            )
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+        Ok(())
     }
 }

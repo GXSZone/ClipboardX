@@ -65,12 +65,15 @@ impl ClipboardCoalescer {
         let retain_horizon = self.duplicate_window_ms.max(self.burst_window_ms);
         self.evict_expired(now_ms, retain_horizon);
 
-        // 1. Suppress identical content hashes arriving inside the duplicate sliding window.
+        // 1. Suppress duplicate OS notifications only when identical to the immediately
+        //    preceding event (`recent.back()`) within `duplicate_window_ms`. When an intermediate
+        //    payload `B` intervened (`A -> B -> A`), let the `A` restoration pass through so
+        //    `CoreEngine` can detect and retract transient clipboard borrows.
         if self.duplicate_window_ms > 0
-            && self.recent.iter().rev().any(|ev| {
-                ev.content_hash == content_hash
-                    && now_ms.saturating_sub(ev.timestamp_ms) <= self.duplicate_window_ms
-            })
+            && let Some(last) = self.recent.back()
+            && last.content_hash == content_hash
+            && now_ms >= last.timestamp_ms
+            && now_ms.saturating_sub(last.timestamp_ms) <= self.duplicate_window_ms
         {
             return CoalesceDecision::DropDuplicate;
         }
@@ -131,7 +134,12 @@ impl ClipboardCoalescer {
 
 #[cfg(test)]
 mod tests {
+    use proptest::collection::vec as prop_vec;
+    use proptest::test_runner::{Config, TestCaseError, TestRunner};
+
     use super::*;
+
+    type TestResult = Result<(), Box<dyn std::error::Error>>;
 
     #[test]
     fn suppresses_duplicate_hashes_within_window_and_accepts_after_expiry() {
@@ -178,5 +186,76 @@ mod tests {
             coalescer.evaluate("h4", Some("Browser"), 5_300),
             CoalesceDecision::Accept
         );
+    }
+
+    #[test]
+    fn counterexample_interleaved_a_b_a_flash_borrow_is_never_swallowed_by_duplicate_window() {
+        let mut coalescer = ClipboardCoalescer::default(); // duplicate_window_ms = 350, burst = 180
+        assert_eq!(
+            coalescer.evaluate("hash-a", Some("Editor"), 1_000),
+            CoalesceDecision::Accept
+        );
+        assert_eq!(
+            coalescer.evaluate("hash-b", Some("Translator"), 1_050),
+            CoalesceDecision::Accept
+        );
+        // Second `hash-a` arrives only 180ms after the first `hash-a` (< 350ms duplicate window),
+        // but after an intervening `hash-b`: it MUST NOT be dropped as `DropDuplicate`!
+        let revert_decision = coalescer.evaluate("hash-a", Some("Translator"), 1_180);
+        assert_ne!(revert_decision, CoalesceDecision::DropDuplicate);
+
+        // An immediate duplicate OS notification for the restored `hash-a` is still suppressed.
+        assert_eq!(
+            coalescer.evaluate("hash-a", Some("Translator"), 1_210),
+            CoalesceDecision::DropDuplicate
+        );
+    }
+
+    #[test]
+    fn proptest_drop_duplicate_triggers_iff_identical_to_immediately_preceding_accepted_event()
+    -> TestResult {
+        let mut cfg = Config::with_cases(64);
+        cfg.failure_persistence = None;
+        let mut runner = TestRunner::new(cfg);
+
+        let strategy = prop_vec((0u8..5, 0u8..3, 0u16..500), 20..80);
+        runner
+            .run(&strategy, |events| {
+                let dup_win = 350i64;
+                let mut coalescer = ClipboardCoalescer::with_windows(dup_win, 180);
+                let mut now_ms = 10_000i64;
+                let mut last_accepted: Option<(String, i64)> = None;
+
+                for (hash_slot, app_slot, delta) in events {
+                    now_ms += i64::from(delta);
+                    let hash = format!("h_{hash_slot}");
+                    let app = match app_slot {
+                        0 => Some("AppOne"),
+                        1 => Some("AppTwo"),
+                        _ => None,
+                    };
+
+                    let expected_drop = last_accepted
+                        .as_ref()
+                        .is_some_and(|(prev_h, prev_ts)| {
+                            *prev_h == hash && now_ms - *prev_ts <= dup_win
+                        });
+
+                    let decision = coalescer.evaluate(&hash, app, now_ms);
+                    let actual_drop = decision == CoalesceDecision::DropDuplicate;
+                    if actual_drop != expected_drop {
+                        return Err(TestCaseError::fail(format!(
+                            "mismatch for hash={hash} at now={now_ms} (last_accepted={last_accepted:?}): expected_drop={expected_drop}, got {decision:?}"
+                        )));
+                    }
+                    if !actual_drop {
+                        last_accepted = Some((hash, now_ms));
+                    }
+                }
+                Ok(())
+            })
+            .map_err(|e| std::io::Error::other(e.to_string()))?;
+
+        Ok(())
     }
 }

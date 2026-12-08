@@ -20,7 +20,7 @@ mod win_isolated_winsta {
     use std::thread;
 
     use cbx_model::{CapturedNativeFormat, ClipboardPayload, ClipboardWriteBatch, OsKind};
-    use cbx_platform_shared::{ClipboardBackend, SelfWriteSuppressor};
+    use cbx_platform_shared::{ClipboardBackend, SelfWriteSuppressor, encode_rgba8_to_png};
     use cbx_platform_win::WinClipboardBackend;
 
     const CHILD_ENV_KEY: &str = "CBX_ISOLATED_WINSTA_CHILD";
@@ -30,7 +30,9 @@ mod win_isolated_winsta {
     const ERROR_ACCESS_DENIED: u32 = 5;
     const WINSTA_ALL_ACCESS: u32 = 0x037F;
     const DESKTOP_ALL_ACCESS: u32 = 0x01FF;
+    const CF_DIB_ID: u32 = 8;
     const CF_UNICODETEXT_ID: u32 = 13;
+    const CF_HDROP_ID: u32 = 15;
     const GMEM_MOVEABLE_FLAG: u32 = 0x0002;
 
     #[link(name = "kernel32")]
@@ -38,8 +40,14 @@ mod win_isolated_winsta {
         fn GetLastError() -> u32;
         fn GlobalAlloc(u_flags: u32, dw_bytes: usize) -> *mut c_void;
         fn GlobalLock(h_mem: *mut c_void) -> *mut c_void;
+        fn GlobalSize(h_mem: *mut c_void) -> usize;
         fn GlobalUnlock(h_mem: *mut c_void) -> i32;
         fn GlobalFree(h_mem: *mut c_void) -> *mut c_void;
+    }
+
+    #[link(name = "shell32")]
+    unsafe extern "system" {
+        fn DragQueryFileW(hdrop: *mut c_void, i_file: u32, lpsz_file: *mut u16, cch: u32) -> u32;
     }
 
     #[link(name = "user32")]
@@ -68,6 +76,7 @@ mod win_isolated_winsta {
         fn IsClipboardFormatAvailable(format: u32) -> i32;
         fn OpenClipboard(hwnd_new_owner: *mut c_void) -> i32;
         fn EmptyClipboard() -> i32;
+        fn GetClipboardData(u_format: u32) -> *mut c_void;
         fn SetClipboardData(u_format: u32, h_mem: *mut c_void) -> *mut c_void;
         fn CloseClipboard() -> i32;
     }
@@ -184,13 +193,13 @@ mod win_isolated_winsta {
         let expected_plain = "Revenue\tQ4\r\n1024\t2048";
         let expected_html_fragment = "<table><tr><td>Revenue</td><td>Q4</td></tr><tr><td>1024</td><td>2048</td></tr></table>";
 
-        let batch = ClipboardWriteBatch {
-            primary: ClipboardPayload::RichText {
+        let batch = ClipboardWriteBatch::with_native_formats(
+            ClipboardPayload::RichText {
                 plain: expected_plain.to_owned(),
                 html: Some(expected_html_fragment.to_owned()),
                 rtf: Some("{\\rtf1\\ansi Revenue Q4}".to_owned()),
             },
-            native_formats: vec![
+            vec![
                 CapturedNativeFormat {
                     os_kind: OsKind::Windows,
                     format_name: custom_biff_name.to_owned(),
@@ -207,7 +216,7 @@ mod win_isolated_winsta {
                     bytes: vec![0xCA, 0xFE],
                 },
             ],
-        };
+        );
 
         backend
             .write_batch(&batch, &suppressor)
@@ -360,6 +369,158 @@ mod win_isolated_winsta {
             .ok_or_else(|| "missing Biff12 from external read_batch_snapshot".to_owned())?;
         if ext_biff.bytes != ext_biff_bytes {
             return Err("external Biff12 bytes mismatch".to_owned());
+        }
+
+        verify_dual_channel_image_staged_hdrop_write(&backend)?;
+
+        Ok(())
+    }
+
+    struct TempImageDirGuard(std::path::PathBuf);
+
+    impl Drop for TempImageDirGuard {
+        fn drop(&mut self) {
+            let _ = std::fs::remove_dir_all(&self.0);
+        }
+    }
+
+    fn read_isolated_hdrop_and_png(png_fmt_id: u32) -> Result<(Vec<String>, Vec<u8>), String> {
+        // SAFETY: Opens the isolated Window Station clipboard on the bound worker thread.
+        if unsafe { OpenClipboard(null_mut()) } == 0 {
+            return Err(
+                "OpenClipboard failed while verifying dual-channel image formats".to_owned(),
+            );
+        }
+        let read_res = (|| -> Result<(Vec<String>, Vec<u8>), String> {
+            // SAFETY: Clipboard is open on this thread; handle belongs to the system clipboard.
+            let hdrop = unsafe { GetClipboardData(CF_HDROP_ID) };
+            if hdrop.is_null() {
+                return Err("GetClipboardData(CF_HDROP) returned null".to_owned());
+            }
+            // SAFETY: `u32::MAX` queries the dropped file count inside `hdrop`.
+            let count = unsafe { DragQueryFileW(hdrop, u32::MAX, null_mut(), 0) };
+            let mut paths = Vec::with_capacity(count as usize);
+            for idx in 0..count {
+                // SAFETY: Passing null buffer queries the required character count (excluding NUL).
+                let chars = unsafe { DragQueryFileW(hdrop, idx, null_mut(), 0) };
+                let mut wide = vec![0u16; (chars as usize) + 1];
+                // SAFETY: `wide` holds `chars + 1` UTF-16 code units for `DragQueryFileW`.
+                let copied =
+                    unsafe { DragQueryFileW(hdrop, idx, wide.as_mut_ptr(), wide.len() as u32) };
+                if copied > 0 && (copied as usize) < wide.len() {
+                    paths.push(String::from_utf16_lossy(&wide[..copied as usize]));
+                }
+            }
+
+            // SAFETY: Clipboard is open on this thread; queries the registered `"PNG"` stream.
+            let hpng = unsafe { GetClipboardData(png_fmt_id) };
+            if hpng.is_null() {
+                return Err("GetClipboardData(PNG) returned null".to_owned());
+            }
+            // SAFETY: Queries byte capacity and locks `hpng` while clipboard remains open.
+            let raw_png = unsafe {
+                let sz = GlobalSize(hpng);
+                let ptr = GlobalLock(hpng);
+                if ptr.is_null() || sz == 0 {
+                    return Err("GlobalLock(PNG) failed".to_owned());
+                }
+                let slice = std::slice::from_raw_parts(ptr.cast::<u8>(), sz);
+                let vec = slice.to_vec();
+                let _ = GlobalUnlock(hpng);
+                vec
+            };
+
+            Ok((paths, raw_png))
+        })();
+        // SAFETY: Paired unconditionally with the successful `OpenClipboard` above.
+        unsafe {
+            let _ = CloseClipboard();
+        }
+        read_res
+    }
+
+    fn verify_dual_channel_image_staged_hdrop_write(
+        backend: &WinClipboardBackend,
+    ) -> Result<(), String> {
+        let dir =
+            std::env::temp_dir().join(format!("cbx_iso_winsta_dual_img_{}", std::process::id()));
+        std::fs::create_dir_all(&dir)
+            .map_err(|e| format!("create temp staging dir failed: {e}"))?;
+        let _guard = TempImageDirGuard(dir.clone());
+
+        let width = 4u32;
+        let height = 3u32;
+        let mut rgba = Vec::with_capacity((width * height * 4) as usize);
+        for idx in 0..(width * height) {
+            rgba.extend_from_slice(&[(idx * 17) as u8, (idx * 31) as u8, 0x9A, 0xFF]);
+        }
+        let (png_bytes, _, _) = encode_rgba8_to_png(width, height, rgba)
+            .ok_or_else(|| "encode test PNG failed".to_owned())?;
+        let png_path = dir.join("ClipboardX_staged_dual_paste.png");
+        std::fs::write(&png_path, &png_bytes)
+            .map_err(|e| format!("write staged PNG file failed: {e}"))?;
+        let png_path_str = png_path.to_string_lossy().into_owned();
+
+        let Some(seq_before) = backend.sequence_number() else {
+            return Err(
+                "expected non-zero sequence number before dual-channel image write".to_owned(),
+            );
+        };
+
+        let img_suppressor = SelfWriteSuppressor::new();
+        let img_batch = ClipboardWriteBatch::primary_only(ClipboardPayload::Image {
+            png_bytes: png_bytes.clone(),
+            width,
+            height,
+        })
+        .with_staged_file_paths(vec![png_path_str.clone()]);
+
+        backend
+            .write_batch(&img_batch, &img_suppressor)
+            .map_err(|e| format!("dual-channel image write_batch failed: {e}"))?;
+
+        let Some(seq_after) = backend.sequence_number() else {
+            return Err("expected sequence number after dual-channel image write".to_owned());
+        };
+        if seq_after <= seq_before || (seq_after - seq_before) > 5 {
+            return Err(format!(
+                "expected bounded single-transaction sequence advance on dual-channel image write: before={seq_before}, after={seq_after}"
+            ));
+        }
+        for transitioned_seq in (seq_before + 1)..=seq_after {
+            if !img_suppressor.should_ignore_sequence(Some(transitioned_seq)) {
+                return Err(format!(
+                    "expected SelfWriteSuppressor to suppress atomic write sequence {transitioned_seq}"
+                ));
+            }
+        }
+        if img_suppressor.should_ignore_sequence(Some(seq_after + 1)) {
+            return Err(
+                "SelfWriteSuppressor must not suppress the next external sequence after dual-channel write"
+                    .to_owned(),
+            );
+        }
+
+        let png_fmt_id = register_format("PNG");
+        if !is_format_present(png_fmt_id) {
+            return Err("expected registered `PNG` format on isolated clipboard".to_owned());
+        }
+        if !is_format_present(CF_DIB_ID) {
+            return Err("expected `CF_DIB` format on isolated clipboard".to_owned());
+        }
+        if !is_format_present(CF_HDROP_ID) {
+            return Err("expected staged `CF_HDROP` format on isolated clipboard".to_owned());
+        }
+
+        let (hdrop_paths, clip_png) = read_isolated_hdrop_and_png(png_fmt_id)?;
+        if hdrop_paths != vec![png_path_str] {
+            return Err(format!(
+                "staged CF_HDROP paths mismatch: got {hdrop_paths:?}"
+            ));
+        }
+        if clip_png.len() < png_bytes.len() || &clip_png[..png_bytes.len()] != png_bytes.as_slice()
+        {
+            return Err("clipboard PNG payload mismatch in dual-channel write".to_owned());
         }
 
         Ok(())

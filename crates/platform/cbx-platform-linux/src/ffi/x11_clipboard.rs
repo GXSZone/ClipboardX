@@ -566,10 +566,11 @@ fn run_selection_owner_loop(rx: mpsc::Receiver<OwnerCommand>) {
     }
 }
 
-fn write_x11_claim_transaction(
+fn build_x11_claim_target_map(
     payload: &ClipboardPayload,
     native_formats: &[CapturedNativeFormat],
-) -> Result<(), PlatformError> {
+    staged_file_paths: &[String],
+) -> BTreeMap<String, Vec<u8>> {
     let mut map = BTreeMap::new();
     match payload {
         ClipboardPayload::Text { plain } => {
@@ -600,6 +601,14 @@ fn write_x11_claim_transaction(
         }
         ClipboardPayload::Image { png_bytes, .. } => {
             map.insert("image/png".to_owned(), png_bytes.clone());
+            if !staged_file_paths.is_empty() {
+                let uri_list = encode_uri_list_paths(staged_file_paths);
+                if !uri_list.is_empty() {
+                    let gnome_copied = format!("copy\n{}", uri_list.trim_end()).into_bytes();
+                    map.insert("text/uri-list".to_owned(), uri_list.into_bytes());
+                    map.insert("x-special/gnome-copied-files".to_owned(), gnome_copied);
+                }
+            }
         }
         ClipboardPayload::Files { paths } => {
             let uri_list = encode_uri_list_paths(paths);
@@ -638,6 +647,16 @@ fn write_x11_claim_transaction(
         total_written = next_total;
     }
 
+    map
+}
+
+fn write_x11_claim_transaction(
+    payload: &ClipboardPayload,
+    native_formats: &[CapturedNativeFormat],
+    staged_file_paths: &[String],
+) -> Result<(), PlatformError> {
+    let map = build_x11_claim_target_map(payload, native_formats, staged_file_paths);
+
     let sender_lock = selection_owner_sender()?;
     let tx = sender_lock
         .lock()
@@ -653,11 +672,15 @@ fn write_x11_claim_transaction(
 }
 
 pub(crate) fn write_payload(payload: &ClipboardPayload) -> Result<(), PlatformError> {
-    write_x11_claim_transaction(payload, &[])
+    write_x11_claim_transaction(payload, &[], &[])
 }
 
 pub(crate) fn write_batch(batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
-    write_x11_claim_transaction(&batch.primary, &batch.native_formats)
+    write_x11_claim_transaction(
+        &batch.primary,
+        &batch.native_formats,
+        &batch.staged_file_paths,
+    )
 }
 
 pub(crate) fn clear_clipboard() -> Result<(), PlatformError> {
@@ -811,4 +834,61 @@ pub(crate) fn start_native_watcher(
         stop_flag,
         worker: Mutex::new(Some(handle)),
     }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn x11_claim_target_map_populates_dual_channel_image_and_staged_file_uris() {
+        let png_bytes = vec![0x89, b'P', b'N', b'G', 0x0D, 0x0A, 0x1A, 0x0A, 0x01, 0x02];
+        let payload = ClipboardPayload::Image {
+            png_bytes: png_bytes.clone(),
+            width: 16,
+            height: 16,
+        };
+
+        // Without staged paths, only `image/png` is advertised.
+        let image_only = build_x11_claim_target_map(&payload, &[], &[]);
+        assert_eq!(image_only.len(), 1);
+        assert_eq!(image_only.get("image/png"), Some(&png_bytes));
+        assert!(!image_only.contains_key("text/uri-list"));
+        assert!(!image_only.contains_key("x-special/gnome-copied-files"));
+
+        // Blank staged paths must not emit empty URI targets.
+        let blank_staged = build_x11_claim_target_map(&payload, &[], &["   ".to_owned()]);
+        assert_eq!(blank_staged.len(), 1);
+        assert_eq!(blank_staged.get("image/png"), Some(&png_bytes));
+
+        // With staged file path and a Linux native raw format, all targets coexist in one claim map.
+        let staged = vec!["/tmp/cbx_staging/clip image 01.png".to_owned()];
+        let custom_native = vec![
+            CapturedNativeFormat {
+                os_kind: OsKind::Linux,
+                format_name: "application/x-cbx-meta".to_owned(),
+                bytes: vec![0xAA, 0xBB],
+            },
+            CapturedNativeFormat {
+                os_kind: OsKind::Windows,
+                format_name: "Biff12".to_owned(),
+                bytes: vec![0xCC],
+            },
+        ];
+        let dual_map = build_x11_claim_target_map(&payload, &custom_native, &staged);
+        assert_eq!(dual_map.get("image/png"), Some(&png_bytes));
+        assert_eq!(
+            dual_map.get("text/uri-list"),
+            Some(&b"file:///tmp/cbx_staging/clip%20image%2001.png\r\n".to_vec())
+        );
+        assert_eq!(
+            dual_map.get("x-special/gnome-copied-files"),
+            Some(&b"copy\nfile:///tmp/cbx_staging/clip%20image%2001.png".to_vec())
+        );
+        assert_eq!(
+            dual_map.get("application/x-cbx-meta"),
+            Some(&vec![0xAA, 0xBB])
+        );
+        assert!(!dual_map.contains_key("Biff12"));
+    }
 }

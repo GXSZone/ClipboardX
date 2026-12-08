@@ -1,14 +1,15 @@
 //! Serial single-consumer paste and credential autofill executor preventing focus and keystroke
 //! interleaving races across rapid consecutive paste triggers.
 
+use std::path::Path;
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Mutex};
 use std::thread;
 
-use cbx_engine::CoreEngineActor;
+use cbx_engine::{CoreEngineActor, ImagePasteStaging};
 use cbx_model::{
-    ClipItemId, ClipboardPayload, ClipboardXError, ForegroundWindowToken, PasteActionMode,
-    VaultEntryId,
+    ClipItemId, ClipboardPayload, ClipboardWriteBatch, ClipboardXError, ForegroundWindowToken,
+    PasteActionMode, VaultEntryId,
 };
 use cbx_platform::{AutofillAction, PlatformBundle};
 
@@ -207,11 +208,17 @@ impl AppRuntime {
         copy_only: bool,
     ) -> Result<(), ClipboardXError> {
         let cfg = self.snapshot_config();
-        let batch = self.engine.load_write_batch(
+        let mut batch = self.engine.load_write_batch(
             id,
             effective_plain,
             Some(self.cached_capabilities.os_kind()),
         )?;
+        attach_dual_channel_staged_image(
+            &mut batch,
+            cfg.dual_channel_image_paste,
+            effective_plain,
+            &self.data_dir.join("paste_staging"),
+        );
         self.platform.write_clipboard_batch(&batch)?;
 
         let active_app = self.last_foreground_app_name();
@@ -278,6 +285,33 @@ impl AppRuntime {
     }
 }
 
+fn attach_dual_channel_staged_image(
+    batch: &mut ClipboardWriteBatch,
+    dual_channel_enabled: bool,
+    effective_plain: bool,
+    staging_dir: &Path,
+) {
+    if !dual_channel_enabled || effective_plain {
+        return;
+    }
+    let ClipboardPayload::Image { ref png_bytes, .. } = batch.primary else {
+        return;
+    };
+    match ImagePasteStaging::stage_png(staging_dir, png_bytes) {
+        Ok(staged_path) => {
+            batch
+                .staged_file_paths
+                .push(staged_path.to_string_lossy().into_owned());
+        }
+        Err(err) => {
+            tracing::warn!(
+                error = %err,
+                "dual-channel image paste staging failed; continuing with image-only clipboard write"
+            );
+        }
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
@@ -320,5 +354,61 @@ mod tests {
             .map(|g| g.clone())
             .unwrap_or_default();
         assert_eq!(observed, (0..12).collect::<Vec<_>>());
+    }
+
+    #[test]
+    fn dual_channel_image_paste_stages_png_when_enabled_and_degrades_cleanly_on_io_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "cbx_paste_dual_img_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let staging_dir = dir.join("paste_staging");
+        let sample_png = b"\x89PNG\r\n\x1a\n\x00\x00\x00\rIHDR".to_vec();
+
+        // Disabled toggle leaves `staged_file_paths` empty.
+        let mut disabled_batch = ClipboardWriteBatch::primary_only(ClipboardPayload::Image {
+            png_bytes: sample_png.clone(),
+            width: 16,
+            height: 16,
+        });
+        attach_dual_channel_staged_image(&mut disabled_batch, false, false, &staging_dir);
+        assert!(disabled_batch.staged_file_paths.is_empty());
+
+        // Plain-text mode leaves `staged_file_paths` empty.
+        let mut plain_batch = ClipboardWriteBatch::primary_only(ClipboardPayload::Image {
+            png_bytes: sample_png.clone(),
+            width: 16,
+            height: 16,
+        });
+        attach_dual_channel_staged_image(&mut plain_batch, true, true, &staging_dir);
+        assert!(plain_batch.staged_file_paths.is_empty());
+
+        // Enabled image paste populates `staged_file_paths` with a live on-disk PNG.
+        let mut active_batch = ClipboardWriteBatch::primary_only(ClipboardPayload::Image {
+            png_bytes: sample_png.clone(),
+            width: 16,
+            height: 16,
+        });
+        attach_dual_channel_staged_image(&mut active_batch, true, false, &staging_dir);
+        assert_eq!(active_batch.staged_file_paths.len(), 1);
+        assert!(Path::new(&active_batch.staged_file_paths[0]).is_file());
+
+        // Blocking staging directory with a regular file degrades gracefully without panicking.
+        let blocked_parent = dir.join("not_a_dir");
+        let _ = std::fs::create_dir_all(&dir);
+        let _ = std::fs::write(&blocked_parent, b"file");
+        let mut fallback_batch = ClipboardWriteBatch::primary_only(ClipboardPayload::Image {
+            png_bytes: sample_png,
+            width: 16,
+            height: 16,
+        });
+        attach_dual_channel_staged_image(&mut fallback_batch, true, false, &blocked_parent);
+        assert!(fallback_batch.staged_file_paths.is_empty());
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

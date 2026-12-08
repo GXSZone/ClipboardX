@@ -1,7 +1,6 @@
 //! Synchronous single-writer engine state machine ([`CoreEngine`]) coordinating [`HotIndex`],
 //! SQLite FTS5 cold-storage fallback, and password-free [`RenderSnapshot`] publication.
 
-use std::collections::HashMap;
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
@@ -12,10 +11,9 @@ use cbx_model::{
     PinMoveDirection, StorageError, VaultEntryDraft, VaultEntryId, VaultRowMeta, VaultSecretDetail,
     VaultUnlockPolicy,
 };
-use cbx_storage::SearchCandidate;
 
 use crate::hot_index::{DEFAULT_HOT_INDEX_SOFT_CAP, HotIndex};
-use crate::pinyin_index::build_pinyin_index;
+use crate::ingest_coalesce::{TransientBorrowTracker, is_safe_to_retract_transient};
 use crate::search::{SearchContext, parse_query};
 use crate::service::{ClipboardService, DeletedClipSnapshot};
 use crate::snapshot::{RenderSnapshot, SnapshotReadHandle};
@@ -56,6 +54,7 @@ pub struct CoreEngine {
     vault: VaultService,
     hot_index: HotIndex,
     hot_soft_cap: usize,
+    borrow_tracker: TransientBorrowTracker,
     view_filter: ViewFilterState,
     config: AppConfig,
     groups_cache: Arc<[Group]>,
@@ -88,6 +87,8 @@ impl CoreEngine {
 
         let groups_cache: Arc<[Group]> = Arc::from(service.list_groups()?);
         let hot_index = hydrate_hot_index_from_service(&service, &groups_cache, hot_soft_cap)?;
+        let mut borrow_tracker = TransientBorrowTracker::new();
+        seed_borrow_tracker_from_hot_index(&mut borrow_tracker, &hot_index);
         let snapshot_cell = Arc::new(ArcSwap::from_pointee(RenderSnapshot::empty()));
 
         let mut engine = Self {
@@ -95,6 +96,7 @@ impl CoreEngine {
             vault,
             hot_index,
             hot_soft_cap,
+            borrow_tracker,
             view_filter: ViewFilterState::default(),
             config,
             groups_cache,
@@ -252,14 +254,35 @@ impl CoreEngine {
         &mut self,
         event: CapturedClipboardEvent,
     ) -> Result<Option<ClipItemId>, ClipboardXError> {
-        let maybe_id = self.service.ingest_event(event, &self.config)?;
-        if let Some(id) = maybe_id {
-            self.upsert_hot_item_from_storage(id)?;
-            self.hot_index
-                .set_total_db_count(self.service.total_count()?);
-            self.publish_snapshot()?;
+        let captured_at_ms = event.captured_at_ms;
+        let revert_hint: Option<(ClipItemId, String)> = self
+            .borrow_tracker
+            .revert_plain_target(captured_at_ms)
+            .map(|(id, hash)| (id, hash.to_owned()));
+        let revert_ref = revert_hint.as_ref().map(|(id, h)| (*id, h.as_str()));
+
+        let maybe_outcome = self
+            .service
+            .ingest_event_detailed(event, &self.config, revert_ref)?;
+        let Some(outcome) = maybe_outcome else {
+            return Ok(None);
+        };
+
+        let id = outcome.id;
+        if let Some(transient_id) = self.borrow_tracker.observe_ingest(&outcome)
+            && transient_id != id
+            && let Ok(transient_item) = self.service.get_item(transient_id)
+            && is_safe_to_retract_transient(&transient_item.summary)
+        {
+            self.service.delete_item(transient_id)?;
+            let _ = self.hot_index.remove(transient_id);
         }
-        Ok(maybe_id)
+
+        self.upsert_hot_item_from_storage(id)?;
+        self.hot_index
+            .set_total_db_count(self.service.total_count()?);
+        self.publish_snapshot()?;
+        Ok(Some(id))
     }
 
     pub fn create_text_item(
@@ -274,6 +297,8 @@ impl CoreEngine {
             group_id,
             self.config.mask_sensitive_preview,
         )?;
+        self.borrow_tracker
+            .record_direct_active_mutation(id, Some(text), current_unix_ms());
         self.upsert_hot_item_from_storage(id)?;
         self.hot_index
             .set_total_db_count(self.service.total_count()?);
@@ -297,10 +322,16 @@ impl CoreEngine {
         )?;
         if final_id != id {
             let _ = self.hot_index.remove(id);
+            self.borrow_tracker.forget_item(id);
             if was_top_pinned {
                 self.refresh_pin_orders_in_hot_index()?;
             }
         }
+        self.borrow_tracker.record_direct_active_mutation(
+            final_id,
+            Some(new_text),
+            current_unix_ms(),
+        );
         self.upsert_hot_item_from_storage(final_id)?;
         self.hot_index
             .set_total_db_count(self.service.total_count()?);
@@ -369,7 +400,7 @@ impl CoreEngine {
             .service
             .record_paste_usage(id, target_app_name, move_to_top)?;
         if self.hot_index.contains(id) || promoted {
-            self.upsert_hot_item_with_paste_usage(id, target_app_name)?;
+            self.upsert_hot_item_from_storage(id)?;
         }
         self.publish_snapshot()?;
         Ok(promoted)
@@ -446,6 +477,7 @@ impl CoreEngine {
             .unwrap_or(false);
         self.service.delete_item(id)?;
         let _ = self.hot_index.remove(id);
+        self.borrow_tracker.forget_item(id);
         if was_top_pinned {
             self.refresh_pin_orders_in_hot_index()?;
         }
@@ -474,10 +506,12 @@ impl CoreEngine {
     pub fn clear_unpinned(&mut self) -> Result<usize, ClipboardXError> {
         let was_complete = self.hot_index.is_complete_mirror();
         let deleted = self.service.clear_unpinned()?;
+        self.borrow_tracker.reset();
         if was_complete {
             self.hot_index.clear_unpinned();
             self.hot_index
                 .set_total_db_count(self.service.total_count()?);
+            seed_borrow_tracker_from_hot_index(&mut self.borrow_tracker, &self.hot_index);
         } else {
             self.reload_hot_index()?;
         }
@@ -814,6 +848,8 @@ impl CoreEngine {
     fn reload_hot_index(&mut self) -> Result<(), ClipboardXError> {
         self.hot_index =
             hydrate_hot_index_from_service(&self.service, &self.groups_cache, self.hot_soft_cap)?;
+        self.borrow_tracker.reset();
+        seed_borrow_tracker_from_hot_index(&mut self.borrow_tracker, &self.hot_index);
         Ok(())
     }
 
@@ -827,50 +863,8 @@ impl CoreEngine {
     }
 
     fn upsert_hot_item_from_storage(&mut self, id: ClipItemId) -> Result<(), ClipboardXError> {
-        let existing_meta = self.hot_index.get_candidate(id).map(|cand| {
-            (
-                cand.paste_count,
-                cand.last_pasted_at_ms,
-                cand.paste_apps_json.clone(),
-            )
-        });
-        let item = self.service.get_item(id)?;
-        let pinyin_index = build_pinyin_index(&item.full_text);
-        let (paste_count, last_pasted_at_ms, paste_apps_json) =
-            existing_meta.unwrap_or_else(|| (0, None, "{}".to_owned()));
-        self.hot_index.upsert(SearchCandidate {
-            summary: item.summary,
-            search_text: item.full_text,
-            pinyin_index,
-            paste_count,
-            last_pasted_at_ms,
-            paste_apps_json,
-        });
-        Ok(())
-    }
-
-    fn upsert_hot_item_with_paste_usage(
-        &mut self,
-        id: ClipItemId,
-        target_app_name: Option<&str>,
-    ) -> Result<(), ClipboardXError> {
-        let now_ms = current_unix_ms();
-        let (prev_count, prev_json) = self
-            .hot_index
-            .get_candidate(id)
-            .map(|c| (c.paste_count, c.paste_apps_json.clone()))
-            .unwrap_or_else(|| (0, "{}".to_owned()));
-        let next_json = bump_paste_apps_map(&prev_json, target_app_name);
-        let item = self.service.get_item(id)?;
-        let pinyin_index = build_pinyin_index(&item.full_text);
-        self.hot_index.upsert(SearchCandidate {
-            summary: item.summary,
-            search_text: item.full_text,
-            pinyin_index,
-            paste_count: prev_count.saturating_add(1),
-            last_pasted_at_ms: Some(now_ms),
-            paste_apps_json: next_json,
-        });
+        let candidate = self.service.load_hot_candidate_by_id(id)?;
+        self.hot_index.upsert(candidate);
         Ok(())
     }
 
@@ -987,21 +981,15 @@ fn hydrate_hot_index_from_service(
     Ok(hot)
 }
 
-fn bump_paste_apps_map(existing_json: &str, target_app_name: Option<&str>) -> String {
-    const MAX_TRACKED_PASTE_APPS: usize = 32;
-    let mut counts: HashMap<String, u32> = serde_json::from_str(existing_json).unwrap_or_default();
-    if let Some(app) = target_app_name.map(str::trim).filter(|s| !s.is_empty()) {
-        let key = app.to_ascii_lowercase();
-        let entry = counts.entry(key).or_insert(0);
-        *entry = entry.saturating_add(1);
+fn seed_borrow_tracker_from_hot_index(tracker: &mut TransientBorrowTracker, hot: &HotIndex) {
+    if let Some(latest) = hot
+        .resident_summaries()
+        .max_by_key(|s| (s.updated_at_ms, s.id.0))
+    {
+        let plain_hash =
+            (latest.kind == cbx_model::ClipKind::Text).then(|| latest.content_hash.clone());
+        tracker.seed_initial_active(latest.id, plain_hash, latest.updated_at_ms);
     }
-    if counts.len() > MAX_TRACKED_PASTE_APPS {
-        let mut pairs: Vec<(String, u32)> = counts.into_iter().collect();
-        pairs.sort_by(|a, b| b.1.cmp(&a.1).then_with(|| a.0.cmp(&b.0)));
-        pairs.truncate(MAX_TRACKED_PASTE_APPS);
-        counts = pairs.into_iter().collect();
-    }
-    serde_json::to_string(&counts).unwrap_or_else(|_| "{}".to_owned())
 }
 
 fn current_unix_ms() -> i64 {

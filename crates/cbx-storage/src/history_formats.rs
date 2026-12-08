@@ -758,10 +758,10 @@ impl HistoryStore {
             }
         }
 
-        Ok(ClipboardWriteBatch {
+        Ok(ClipboardWriteBatch::with_native_formats(
             primary,
             native_formats,
-        })
+        ))
     }
 
     fn read_stored_format_bytes(&self, row: &StoredFormatRow) -> Result<Vec<u8>, StorageError> {

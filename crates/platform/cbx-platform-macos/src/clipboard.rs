@@ -241,10 +241,10 @@ impl ClipboardBackend for MacosClipboardBackend {
                     native_formats,
                     outcome: ClipboardReadOutcome::Captured(payload, _),
                     ..
-                } => Ok(Some(ClipboardWriteBatch {
-                    primary: payload,
+                } => Ok(Some(ClipboardWriteBatch::with_native_formats(
+                    payload,
                     native_formats,
-                })),
+                ))),
                 NativeClipboardProbe::Ready { .. } | NativeClipboardProbe::ConfidentialBlocked => {
                     Ok(None)
                 }

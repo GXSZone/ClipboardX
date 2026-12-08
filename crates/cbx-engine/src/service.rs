@@ -14,10 +14,12 @@ use cbx_model::{
     SmartSubtype, extract_visible_text_from_html,
 };
 use cbx_storage::{
-    HistoryStore, ImportClipOptions, NewClipRecord, NewFormatRecord, SearchCandidate, sha256_hex,
+    HistoryStore, ImportClipOptions, NewClipRecord, NewFormatRecord, SAME_PLAIN_MERGE_WINDOW_MS,
+    SearchCandidate, sha256_hex,
 };
 use serde_json::{Map, Value, json};
 
+use crate::ingest_coalesce::IngestEventOutcome;
 use crate::inspector::inspect_text;
 use crate::isolation_bulkhead::run_isolated_parser;
 use crate::pinyin_index::build_pinyin_index;
@@ -117,13 +119,27 @@ impl ClipboardService {
     }
 
     /// Ingests a captured clipboard event, enforcing size guards, bulkhead-isolated smart
-    /// inspection, pinyin indexing, CAS blob staging for large canonical/native formats, and
-    /// SHA-256 deduplication.
+    /// inspection, pinyin indexing, CAS blob staging for large canonical/native formats,
+    /// short-window progressive same-plain rich-format merging, and SHA-256 deduplication.
     pub fn ingest_event(
         &self,
         event: CapturedClipboardEvent,
         config: &AppConfig,
     ) -> Result<Option<ClipItemId>, ClipboardXError> {
+        Ok(self
+            .ingest_event_detailed(event, config, None)?
+            .map(|out| out.id))
+    }
+
+    /// Detailed variant of [`Self::ingest_event`] returning whether the resulting item was newly
+    /// created (`was_newly_created`) alongside its untrimmed plain-text SHA-256 digest so
+    /// [`crate::CoreEngine`] can detect and retract `<= 300ms` transient clipboard borrows.
+    pub fn ingest_event_detailed(
+        &self,
+        event: CapturedClipboardEvent,
+        config: &AppConfig,
+        revert_plain_target: Option<(ClipItemId, &str)>,
+    ) -> Result<Option<IngestEventOutcome>, ClipboardXError> {
         let CapturedClipboardEvent {
             payload,
             native_formats,
@@ -131,6 +147,9 @@ impl ClipboardService {
             source_app_id,
             captured_at_ms,
         } = event;
+
+        let mut exact_plain_for_merge: Option<String> = None;
+        let mut plain_sha256: Option<String> = None;
 
         let mut record = match payload {
             ClipboardPayload::Text { plain } => {
@@ -143,6 +162,7 @@ impl ClipboardService {
                 }
 
                 let hash = sha256_hex(plain.as_bytes());
+                plain_sha256 = Some(hash.clone());
                 let inspected =
                     run_isolated_parser("ingest_text_inspector", || inspect_text(&plain))?;
                 let preview = if config.mask_sensitive_preview
@@ -173,6 +193,7 @@ impl ClipboardService {
                         );
                         (None, Some(href), fmt)
                     };
+                exact_plain_for_merge = Some(plain.clone());
 
                 let mut formats = vec![canonical_fmt];
                 formats.extend(self.stage_native_formats(native_formats)?);
@@ -222,6 +243,11 @@ impl ClipboardService {
                 let byte_size = serialized.len() as u64;
                 if byte_size > config.retention.max_item_bytes {
                     return Ok(None);
+                }
+
+                if !plain.is_empty() {
+                    plain_sha256 = Some(sha256_hex(plain.as_bytes()));
+                    exact_plain_for_merge = Some(plain.clone());
                 }
 
                 let hash = sha256_hex(serialized.as_bytes());
@@ -304,7 +330,12 @@ impl ClipboardService {
                         self.store
                             .touch_if_content_hash_exists(&hash, captured_at_ms, true)?
                 {
-                    return Ok(Some(existing.id));
+                    return Ok(Some(IngestEventOutcome {
+                        id: existing.id,
+                        was_newly_created: false,
+                        plain_sha256: None,
+                        captured_at_ms,
+                    }));
                 }
                 let (blob_ref, stored_size, format_tag) =
                     run_isolated_parser("ingest_image_optimize", || {
@@ -398,8 +429,37 @@ impl ClipboardService {
 
         // Sanitize preview text while keeping `payload_inline`, `blob_ref`, and `formats` lossless.
         record.preview_text = sanitize_preview_text(&record.preview_text);
-        let id = self.store.upsert_item(&record)?;
-        Ok(Some(id))
+
+        if let (Some((revert_id, expected_plain_hash)), Some(actual_plain), Some(actual_hash)) = (
+            revert_plain_target,
+            exact_plain_for_merge.as_deref(),
+            plain_sha256.as_deref(),
+        ) && actual_hash == expected_plain_hash
+            && self.store.try_merge_into_active_item_by_exact_plain(
+                revert_id,
+                actual_plain,
+                &record,
+            )?
+        {
+            return Ok(Some(IngestEventOutcome {
+                id: revert_id,
+                was_newly_created: false,
+                plain_sha256,
+                captured_at_ms,
+            }));
+        }
+
+        let write_out = self.store.ingest_record(
+            &record,
+            exact_plain_for_merge.as_deref(),
+            SAME_PLAIN_MERGE_WINDOW_MS,
+        )?;
+        Ok(Some(IngestEventOutcome {
+            id: write_out.id,
+            was_newly_created: write_out.was_newly_created,
+            plain_sha256,
+            captured_at_ms,
+        }))
     }
 
     pub fn query_summaries(
@@ -493,6 +553,13 @@ impl ClipboardService {
         limit: usize,
     ) -> Result<Vec<SearchCandidate>, ClipboardXError> {
         Ok(self.store.load_hot_candidates(limit)?)
+    }
+
+    pub fn load_hot_candidate_by_id(
+        &self,
+        id: ClipItemId,
+    ) -> Result<SearchCandidate, ClipboardXError> {
+        Ok(self.store.load_hot_candidate_by_id(id)?)
     }
 
     pub fn total_count(&self) -> Result<u64, ClipboardXError> {

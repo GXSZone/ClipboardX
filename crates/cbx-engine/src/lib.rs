@@ -17,6 +17,8 @@ pub mod config;
 pub mod ditto;
 pub mod engine;
 pub mod hot_index;
+pub mod image_staging;
+pub mod ingest_coalesce;
 pub mod inspector;
 pub mod isolation_bulkhead;
 pub mod parsers;
@@ -41,6 +43,14 @@ pub use ditto::{DittoImportStats, convert_dib_to_png_isolated, import_ditto_data
 pub use engine::{CoreEngine, DEFAULT_SNAPSHOT_QUERY_LIMIT, EngineWakeup, ViewFilterState};
 pub use hot_index::{
     DEFAULT_HOT_INDEX_SOFT_CAP, HotIndex, compute_haystack_char_mask, compute_query_required_mask,
+};
+pub use image_staging::{
+    DEFAULT_IMAGE_STAGING_MAX_BYTES, DEFAULT_IMAGE_STAGING_MAX_FILES,
+    DEFAULT_IMAGE_STAGING_MIN_AGE_SECS, ImagePasteStaging,
+};
+pub use ingest_coalesce::{
+    IngestEventOutcome, TRANSIENT_BORROW_MAX_MS, TransientBorrowTracker,
+    is_safe_to_retract_transient,
 };
 pub use inspector::{
     INSPECT_PREFIX_WINDOW_BYTES, InspectionResult, inspect_text, parse_data_image_uri,

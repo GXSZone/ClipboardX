@@ -372,6 +372,26 @@ impl HistoryPanel {
                     });
                 }
             }),
+            on_restore_original: Rc::new({
+                let weak_restore = cx.weak_entity();
+                move |id, window, cx| {
+                    if was_blind_drag_consumed() {
+                        return;
+                    }
+                    let _ = weak_restore.update(cx, |panel, cx| {
+                        panel.restore_original_content(id, window, cx);
+                    });
+                }
+            }),
+            on_open_external_editor: Rc::new({
+                let runtime_ext = Rc::clone(&self.runtime);
+                move |id| {
+                    if was_blind_drag_consumed() {
+                        return;
+                    }
+                    runtime_ext.open_in_external_editor(id);
+                }
+            }),
             on_delete: Rc::new(move |id, cx| {
                 if was_blind_drag_consumed() {
                     return;

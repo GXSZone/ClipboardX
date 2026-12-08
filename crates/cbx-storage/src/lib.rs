@@ -14,6 +14,7 @@ pub mod crypto;
 pub mod ditto;
 pub mod history_formats;
 pub mod history_maintenance;
+pub mod history_merge;
 pub mod history_queries;
 pub mod history_repo;
 pub mod keyring;
@@ -33,6 +34,7 @@ pub use ditto::{
     stream_ditto_database,
 };
 pub use history_formats::{NewFormatRecord, SyncOplogRecord};
+pub use history_merge::{IngestWriteOutcome, SAME_PLAIN_MERGE_WINDOW_MS, source_apps_compatible};
 pub use history_queries::SearchCandidate;
 pub use history_repo::{HistoryStore, ImportClipOptions, NewClipRecord};
 pub use keyring::OsSecretStore;

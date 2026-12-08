@@ -78,6 +78,7 @@ pub struct SettingsView {
     pub(super) cached_update_strategy: SelfUpdateStrategy,
     pub(super) surface_hex_input: Entity<InputState>,
     pub(super) accent_hex_input: Entity<InputState>,
+    pub(super) external_editor_input: Entity<InputState>,
     pub(super) custom_color_error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -151,6 +152,16 @@ impl SettingsView {
             }
             st
         });
+        let init_external_editor = cfg.external_editor_command.clone();
+        let external_editor_input = cx.new(|cx| {
+            let mut st = InputState::new(window, cx).placeholder(
+                crate::t!("settings.general.external_editor_placeholder").into_owned(),
+            );
+            if !init_external_editor.is_empty() {
+                st.set_value(init_external_editor, window, cx);
+            }
+            st
+        });
 
         let sub = cx.subscribe_in(&blacklist_input, window, |this, state, ev, win, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) && !state.read(cx).is_composing() {
@@ -190,6 +201,24 @@ impl SettingsView {
                     this.apply_accent_hex_input(win, cx);
                 }
             });
+        let sub_external_editor = cx.subscribe_in(
+            &external_editor_input,
+            window,
+            |this, state, ev, _win, cx| {
+                if matches!(
+                    ev,
+                    InputEvent::Change | InputEvent::Blur | InputEvent::PressEnter { .. }
+                ) && !state.read(cx).is_composing()
+                {
+                    let val = state.read(cx).value().trim().to_owned();
+                    if this.runtime.snapshot_config().external_editor_command != val {
+                        this.runtime
+                            .update_config(|c| c.external_editor_command = val);
+                        cx.notify();
+                    }
+                }
+            },
+        );
 
         let cached_capabilities = runtime.capabilities();
         let cached_update_strategy = runtime.self_update_strategy();
@@ -227,6 +256,7 @@ impl SettingsView {
             cached_update_strategy,
             surface_hex_input,
             accent_hex_input,
+            external_editor_input,
             custom_color_error: None,
             _subscriptions: vec![
                 sub,
@@ -234,6 +264,7 @@ impl SettingsView {
                 sub_vault_pw,
                 sub_surface_hex,
                 sub_accent_hex,
+                sub_external_editor,
             ],
         }
     }
@@ -250,6 +281,7 @@ impl SettingsView {
 
     /// Switches the settings center to `tab`, clearing transient inline forms and full-island reader mode.
     pub fn select_tab(&mut self, tab: SettingsTab, cx: &mut Context<'_, Self>) {
+        self.sync_external_editor_input(cx);
         self.active_tab = tab;
         self.release_notes_expanded = false;
         self.storage_status = None;
@@ -347,7 +379,35 @@ impl SettingsView {
                 cx,
             );
         });
+        self.external_editor_input.update(cx, |state, cx| {
+            state.set_placeholder(
+                crate::t!("settings.general.external_editor_placeholder").into_owned(),
+                window,
+                cx,
+            );
+        });
         cx.notify();
+    }
+
+    pub(super) fn sync_external_editor_input(&self, cx: &App) {
+        if self.external_editor_input.read(cx).is_composing() {
+            return;
+        }
+        let val = self
+            .external_editor_input
+            .read(cx)
+            .value()
+            .trim()
+            .to_owned();
+        if self.runtime.snapshot_config().external_editor_command != val {
+            self.runtime
+                .update_config(|c| c.external_editor_command = val);
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_focus_external_editor_input(&self, window: &mut Window, cx: &mut App) {
+        crate::focus_driver::focus_text_input(&self.external_editor_input, None, window, cx);
     }
 
     fn has_active_ime_composition(&self, cx: &App) -> bool {
@@ -359,6 +419,7 @@ impl SettingsView {
             &self.vault_new_pass_input,
             &self.surface_hex_input,
             &self.accent_hex_input,
+            &self.external_editor_input,
         ]
         .into_iter()
         .any(|input| input.read(cx).is_composing())

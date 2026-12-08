@@ -700,10 +700,12 @@ pub(crate) fn clear_general_pasteboard() -> Result<(), PlatformError> {
 fn write_pasteboard_transaction(
     payload: &ClipboardPayload,
     native_formats: &[CapturedNativeFormat],
+    staged_file_paths: &[String],
 ) -> Result<(), PlatformError> {
     let _pool = AutoreleasePool::new();
     // SAFETY: Clears `NSPasteboard.generalPasteboard` once and populates canonical UTI
-    // representations alongside validated macOS-native custom pasteboard types.
+    // representations, optional staged file URLs for dual-channel image paste, and validated
+    // macOS-native custom pasteboard types.
     unsafe {
         let pb = msg_ptr0(cls(c"NSPasteboard"), sel(c"generalPasteboard"));
         if pb.is_null() {
@@ -766,6 +768,26 @@ fn write_pasteboard_transaction(
                     return Err(PlatformError::Clipboard(
                         "NSPasteboard setData:forType: public.png failed".to_owned(),
                     ));
+                }
+                if let Some(first_path) = staged_file_paths
+                    .iter()
+                    .map(|p| p.trim())
+                    .find(|p| !p.is_empty())
+                    && let Some(ns_path) = rust_to_nsstring(first_path)
+                {
+                    let ns_url = msg_ptr1_ptr(
+                        cls(c"NSURL"),
+                        sel(c"fileURLWithPath:"),
+                        ns_path.cast_const(),
+                    );
+                    if !ns_url.is_null() {
+                        let abs_url_str = msg_ptr0(ns_url, sel(c"absoluteString"));
+                        if !abs_url_str.is_null()
+                            && let Some(file_uti) = rust_to_nsstring("public.file-url")
+                        {
+                            let _ = msg_bool2_ptr_ptr(pb, set_str, abs_url_str, file_uti);
+                        }
+                    }
                 }
             }
             ClipboardPayload::Files { paths } => {
@@ -831,9 +853,13 @@ fn write_pasteboard_transaction(
 }
 
 pub(crate) fn write_pasteboard_payload(payload: &ClipboardPayload) -> Result<(), PlatformError> {
-    write_pasteboard_transaction(payload, &[])
+    write_pasteboard_transaction(payload, &[], &[])
 }
 
 pub(crate) fn write_pasteboard_batch(batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
-    write_pasteboard_transaction(&batch.primary, &batch.native_formats)
+    write_pasteboard_transaction(
+        &batch.primary,
+        &batch.native_formats,
+        &batch.staged_file_paths,
+    )
 }
