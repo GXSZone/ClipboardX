@@ -1,10 +1,9 @@
 //! Pure-safe Linux native Wayland [`InputBackend`] and [`DragBackend`] implementations.
 //!
 //! Integrates cancellable D-Bus XDG Desktop Portal `org.freedesktop.portal.GlobalShortcuts`
-//! sessions for Wayland global hotkeys (with `Activated`/`Deactivated` hold-state tracking and
-//! partial-slot or user-cancellation diagnostics via [`HotkeyRegistrationIssueCallback`]), while
-//! degrading cleanly with structured [`PlatformError::Unsupported`] diagnostics when the compositor
-//! lacks `GlobalShortcuts` Portal support.
+//! sessions for Wayland global hotkeys and `org.freedesktop.portal.RemoteDesktop` (`ConnectToEIS` +
+//! `0o600` `restore_token`) pure-safe `EIS` keyboard injection for Wayland auto-paste, degrading
+//! cleanly with structured [`PlatformError::Unsupported`] diagnostics when unavailable.
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -12,21 +11,29 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use cbx_model::{HotkeyEventKind, PlatformError, SimulatedKey};
 use cbx_platform_shared::{
     DragBackend, HotkeyRegistrationIssue, HotkeyRegistrationIssueCallback, HotkeySubscription,
-    InputBackend, NativeDragData, NativeDragOutcome, PasteShortcut,
+    InputBackend, NativeDragBadgeVisual, NativeDragData, NativeDragOutcome, PasteShortcut,
 };
 
+pub use crate::ffi::eis::{
+    EIS_HEADER_BYTES, EVDEV_KEY_ENTER, EVDEV_KEY_LEFTCTRL, EVDEV_KEY_LEFTSHIFT, EVDEV_KEY_TAB,
+    EVDEV_KEY_V, EisFrame, EisKeyStep, EisKeyboardSession, eis_key_tap_steps, eis_paste_steps,
+    encode_eis_frame, read_eis_frame,
+};
 pub use crate::ffi::portal::{
     PORTAL_SHORTCUT_ID_COMPACT, PORTAL_SHORTCUT_ID_PAUSE, PORTAL_SHORTCUT_ID_TOGGLE,
-    evaluate_portal_bound_shortcuts, map_portal_shortcut_signal, sanitize_dbus_sender_token,
-    to_xdg_portal_preferred_trigger,
+    default_portal_restore_token_path, evaluate_portal_bound_shortcuts,
+    is_private_portal_token_mode, map_portal_shortcut_signal, read_portal_restore_token_at,
+    resolve_portal_restore_token_path_from_env, sanitize_dbus_sender_token,
+    to_xdg_portal_preferred_trigger, write_portal_restore_token_at,
 };
 
 const WAYLAND_HOTKEY_LIMITATION_REASON: &str = "Wayland compositor lacks GlobalShortcuts portal support; bind `clipboardx --toggle` in your desktop shortcut settings";
 
-/// Isolated pure-safe Linux native Wayland input and XDG Portal hotkey backend.
+/// Isolated pure-safe Linux native Wayland input and XDG Portal hotkey/EIS backend.
 #[derive(Debug, Clone)]
 pub struct LinuxWaylandInputBackend {
     toggle_held: Arc<AtomicBool>,
+    portal_enabled: bool,
 }
 
 impl Default for LinuxWaylandInputBackend {
@@ -39,7 +46,22 @@ impl LinuxWaylandInputBackend {
     pub fn new() -> Self {
         Self {
             toggle_held: Arc::new(AtomicBool::new(false)),
+            portal_enabled: true,
         }
+    }
+
+    /// Constructs a Wayland input backend with live D-Bus Portal calls disabled (used in
+    /// deterministic headless unit tests so host desktop authorization dialogs never pop up).
+    pub fn without_portal() -> Self {
+        Self {
+            toggle_held: Arc::new(AtomicBool::new(false)),
+            portal_enabled: false,
+        }
+    }
+
+    /// Returns whether live XDG Desktop Portal D-Bus integration is enabled for this instance.
+    pub const fn is_portal_enabled(&self) -> bool {
+        self.portal_enabled
     }
 }
 
@@ -95,14 +117,26 @@ impl InputBackend for LinuxWaylandInputBackend {
 
     fn send_native_paste_with_shortcut(
         &self,
-        _shortcut: PasteShortcut,
+        shortcut: PasteShortcut,
     ) -> Option<Result<(), PlatformError>> {
+        #[cfg(target_os = "linux")]
+        if self.portal_enabled {
+            let steps = crate::ffi::eis::eis_paste_steps(shortcut);
+            return Some(crate::ffi::portal::send_wayland_portal_eis_steps(&steps));
+        }
+        let _ = shortcut;
         Some(Err(PlatformError::Unsupported(
             "Wayland compositor blocks unauthorized global synthetic paste".to_owned(),
         )))
     }
 
-    fn send_native_key_tap(&self, _key: SimulatedKey) -> Option<Result<(), PlatformError>> {
+    fn send_native_key_tap(&self, key: SimulatedKey) -> Option<Result<(), PlatformError>> {
+        #[cfg(target_os = "linux")]
+        if self.portal_enabled {
+            let steps = crate::ffi::eis::eis_key_tap_steps(key);
+            return Some(crate::ffi::portal::send_wayland_portal_eis_steps(&steps));
+        }
+        let _ = key;
         Some(Err(PlatformError::Unsupported(
             "Wayland compositor blocks unauthorized global synthetic key taps".to_owned(),
         )))
@@ -126,7 +160,7 @@ impl InputBackend for LinuxWaylandInputBackend {
         }
 
         #[cfg(target_os = "linux")]
-        {
+        if self.portal_enabled {
             match crate::ffi::portal::try_register_portal_hotkeys(
                 toggle_spec,
                 compact_spec,
@@ -156,6 +190,14 @@ impl InputBackend for LinuxWaylandInputBackend {
 
 impl DragBackend for LinuxWaylandDragBackend {
     fn start_native_drag(&self, _data: &NativeDragData) -> NativeDragOutcome {
+        NativeDragOutcome::Unsupported
+    }
+
+    fn start_native_drag_with_badge(
+        &self,
+        _data: &NativeDragData,
+        _badge: Option<&NativeDragBadgeVisual>,
+    ) -> NativeDragOutcome {
         NativeDragOutcome::Unsupported
     }
 }
@@ -228,7 +270,7 @@ mod tests {
 
     #[test]
     fn wayland_input_and_drag_degrade_cleanly_when_portal_is_absent() {
-        let input = LinuxWaylandInputBackend::new();
+        let input = LinuxWaylandInputBackend::without_portal();
         assert!(!input.is_hotkey_modifier_held("Alt+V"));
         assert!(!input.is_hotkey_main_key_held("Alt+V"));
         assert!(!input.are_any_modifiers_held());
@@ -281,5 +323,64 @@ mod tests {
             drag.start_native_drag(&NativeDragData::Files(vec![PathBuf::from("/tmp/a.png")])),
             NativeDragOutcome::Unsupported
         );
+    }
+
+    #[test]
+    fn portal_restore_token_storage_enforces_xdg_paths_and_strict_0600_mode() -> std::io::Result<()>
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        assert_eq!(
+            resolve_portal_restore_token_path_from_env(Some("/var/xdg-data"), Some("/home/alice")),
+            Some(
+                PathBuf::from("/var/xdg-data")
+                    .join("clipboardx")
+                    .join("portal_remote_desktop.token")
+            )
+        );
+        assert_eq!(
+            resolve_portal_restore_token_path_from_env(Some("  "), Some("/home/alice")),
+            Some(
+                PathBuf::from("/home/alice")
+                    .join(".local")
+                    .join("share")
+                    .join("clipboardx")
+                    .join("portal_remote_desktop.token")
+            )
+        );
+        assert_eq!(resolve_portal_restore_token_path_from_env(None, None), None);
+
+        assert!(is_private_portal_token_mode(0o600));
+        assert!(is_private_portal_token_mode(0o400));
+        assert!(!is_private_portal_token_mode(0o644));
+        assert!(!is_private_portal_token_mode(0o660));
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cbx-portal-token-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let token_path = dir.join("clipboardx").join("portal_remote_desktop.token");
+
+        write_portal_restore_token_at(&token_path, "  tok-uuid-9876  ")?;
+        assert_eq!(
+            read_portal_restore_token_at(&token_path),
+            Some("tok-uuid-9876".to_owned())
+        );
+
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&token_path, std::fs::Permissions::from_mode(0o644))?;
+            assert_eq!(read_portal_restore_token_at(&token_path), None);
+        }
+
+        write_portal_restore_token_at(&token_path, "")?;
+        assert!(!token_path.exists());
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

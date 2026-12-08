@@ -12,75 +12,14 @@ pub enum PasteShortcut {
     CtrlShiftV,
 }
 
-const CTRL_SHIFT_V_TERMINAL_APPS: &[&str] = &[
-    "alacritty",
-    "kitty",
-    "wezterm",
-    "wezterm-gui",
-    "konsole",
-    "gnome-terminal",
-    "gnome-terminal-server",
-    "foot",
-    "footclient",
-    "ghostty",
-    "tilix",
-    "terminator",
-    "xfce4-terminal",
-    "urxvt",
-    "rxvt",
-    "rxvt-unicode",
-    "xterm",
-    "st",
-    "mintty",
-    "sakura",
-    "guake",
-    "tilda",
-    "yakuake",
-    "lxterminal",
-    "mate-terminal",
-    "qterminal",
-    "roxterm",
-    "hyper",
-    "tabby",
-    "rio",
-    "contour",
-];
-
-fn normalize_app_identifier(raw: &str) -> String {
-    let trimmed = raw.trim().trim_matches('"');
-    let leaf = trimmed
-        .rsplit(['/', '\\'])
-        .next()
-        .unwrap_or(trimmed)
-        .trim()
-        .to_ascii_lowercase();
-    for suffix in [".exe", ".bin", ".appimage"] {
-        if let Some(stem) = leaf.strip_suffix(suffix) {
-            return stem.to_owned();
-        }
-    }
-    leaf
-}
-
 /// Selects the native paste shortcut for `app_name` on the given operating system.
+///
+/// Delegates to [`crate::QuirkEngine::builtin`] so terminal paste chord selection has a single SSOT.
 pub fn preferred_paste_shortcut_for_app(os: OsKind, app_name: &str) -> PasteShortcut {
-    if os.is_macos() {
-        return PasteShortcut::PrimaryV;
-    }
-    let normalized = normalize_app_identifier(app_name);
-    if normalized.is_empty() {
-        return PasteShortcut::PrimaryV;
-    }
-    let matches_direct = CTRL_SHIFT_V_TERMINAL_APPS.contains(&normalized.as_str());
-    let matches_rdns_tail = normalized
-        .rsplit('.')
-        .next()
-        .is_some_and(|tail| CTRL_SHIFT_V_TERMINAL_APPS.contains(&tail));
-    if matches_direct || matches_rdns_tail {
-        PasteShortcut::CtrlShiftV
-    } else {
-        PasteShortcut::PrimaryV
-    }
+    crate::QuirkEngine::builtin()
+        .evaluate(os, app_name)
+        .paste_shortcut
+        .unwrap_or(PasteShortcut::PrimaryV)
 }
 
 /// Common macOS Carbon virtual keycode constants (`kVK_*`).

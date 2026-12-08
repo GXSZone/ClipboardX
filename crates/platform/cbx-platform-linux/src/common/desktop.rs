@@ -8,9 +8,17 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cbx_model::{NativeTrayLabels, OsKind, PlatformError, TrayAction};
 use cbx_platform_shared::{
-    BRAND_TRAY_ICON_PNG, DesktopBackend, FileSingleInstanceLock, TrayCallbackDispatchSlot,
-    TrayController, sync_launch_at_startup_for_os,
+    BRAND_TRAY_ICON_PNG, DesktopBackend, FileSingleInstanceLock, ShutdownFlushHook,
+    ShutdownFlushSlot, ShutdownHookGuard, TrayCallbackDispatchSlot, TrayController,
+    sync_launch_at_startup_for_os,
 };
+
+static LINUX_SHUTDOWN_SLOT: ShutdownFlushSlot = ShutdownFlushSlot::new();
+
+#[cfg(target_os = "linux")]
+fn run_registered_linux_shutdown_flush() {
+    LINUX_SHUTDOWN_SLOT.invoke_lock_free();
+}
 
 /// Isolated Linux desktop lifecycle, autostart, and KSNI D-Bus system tray backend.
 #[derive(Debug, Default, Clone, Copy)]
@@ -267,6 +275,33 @@ impl DesktopBackend for LinuxDesktopBackend {
         sync_launch_at_startup_for_os(OsKind::Linux, enabled)
     }
 
+    fn has_tray_session_bus(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            crate::ffi::dbus::has_live_dbus_session_bus()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let dbus_addr = std::env::var("DBUS_SESSION_BUS_ADDRESS").ok();
+            let xdg_runtime_dir = std::env::var("XDG_RUNTIME_DIR").ok();
+            crate::ffi::dbus::has_dbus_session_bus_with(
+                dbus_addr.as_deref(),
+                xdg_runtime_dir.as_deref(),
+                |path| path.exists(),
+            )
+        }
+    }
+
+    fn register_shutdown_flush(&self, hook: ShutdownFlushHook) -> ShutdownHookGuard {
+        #[cfg(target_os = "linux")]
+        {
+            crate::ffi::libc_ext::install_sigterm_flush_watcher(
+                run_registered_linux_shutdown_flush,
+            );
+        }
+        LINUX_SHUTDOWN_SLOT.register(hook)
+    }
+
     fn create_tray(
         &self,
         initial_labels: &NativeTrayLabels,
@@ -396,5 +431,24 @@ mod tests {
         drop(new_guard);
         assert!(slot.ensure_single_dispatcher());
         slot.release_dispatcher();
+    }
+
+    #[test]
+    fn shutdown_flush_slot_executes_lock_free_and_unregisters_cleanly() {
+        use std::sync::Arc;
+        use std::sync::atomic::AtomicUsize;
+
+        static TEST_SLOT: ShutdownFlushSlot = ShutdownFlushSlot::new();
+        let hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&hits);
+        let guard = TEST_SLOT.register(Arc::new(move || {
+            hits_clone.fetch_add(1, Ordering::AcqRel);
+            let _nested = TEST_SLOT.register(Arc::new(|| {}));
+        }));
+        TEST_SLOT.invoke_lock_free();
+        assert_eq!(hits.load(Ordering::Acquire), 1);
+        drop(guard);
+        TEST_SLOT.invoke_lock_free();
+        assert_eq!(hits.load(Ordering::Acquire), 1);
     }
 }

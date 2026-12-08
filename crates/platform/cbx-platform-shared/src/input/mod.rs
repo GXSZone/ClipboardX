@@ -2,6 +2,7 @@
 //! state queries, global hotkey registration, and `Toggle`/`HoldToPeek`/`SmartHybrid` trigger FSM.
 
 pub mod keymap;
+pub mod quirks;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -10,6 +11,7 @@ use std::time::Instant;
 use cbx_model::{HotkeyEventKind, HotkeyTriggerMode, PlatformError, SimulatedKey};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 pub use keymap::*;
+pub use quirks::*;
 
 const VK_DELETE: u32 = 0x2E;
 const VK_L: u32 = 0x4C;

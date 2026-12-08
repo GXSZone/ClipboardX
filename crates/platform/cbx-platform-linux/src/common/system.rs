@@ -18,8 +18,8 @@ use cbx_platform_shared::{
 
 pub use crate::ffi::dbus::{
     encode_dbus_file_uri, has_dbus_session_bus_with, is_portal_global_shortcuts_supported,
-    is_secret_collection_unlocked, parse_portal_global_shortcuts_version_reply,
-    parse_secret_collection_unlocked_reply,
+    is_portal_remote_desktop_supported, is_secret_collection_unlocked,
+    parse_portal_global_shortcuts_version_reply, parse_secret_collection_unlocked_reply,
 };
 
 /// Isolated Linux system capability probe, shell integration, and working-set backend.
@@ -78,16 +78,39 @@ pub const fn classify_linux_capabilities_with_portal(
     secret_service_unlocked: bool,
     portal_global_shortcuts: bool,
 ) -> PlatformCapabilities {
+    classify_linux_capabilities_with_portals(
+        is_wayland,
+        has_wayland_display,
+        has_x11_bridge,
+        has_xtest,
+        secret_service_unlocked,
+        portal_global_shortcuts,
+        false,
+    )
+}
+
+/// Full Linux capability classifier incorporating XDG Desktop Portal `GlobalShortcuts` and
+/// `RemoteDesktop` (`ConnectToEIS`) auto-paste support.
+pub const fn classify_linux_capabilities_with_portals(
+    is_wayland: bool,
+    has_wayland_display: bool,
+    has_x11_bridge: bool,
+    has_xtest: bool,
+    secret_service_unlocked: bool,
+    portal_global_shortcuts: bool,
+    portal_remote_desktop: bool,
+) -> PlatformCapabilities {
     let secret_policy = linux_secret_store_policy(secret_service_unlocked);
     if is_wayland {
         let watch_mode = if has_wayland_display {
-            ClipboardWatchMode::WaylandDataControlPolling
+            ClipboardWatchMode::WaylandDataControlEventStream
         } else {
             ClipboardWatchMode::Unavailable
         };
         PlatformCapabilities::linux_wayland(has_x11_bridge, watch_mode)
             .with_secret_store_policy(secret_policy)
             .with_portal_global_shortcuts(portal_global_shortcuts)
+            .with_wayland_portal_auto_paste(portal_remote_desktop)
     } else {
         let mut caps = PlatformCapabilities::linux_x11().with_secret_store_policy(secret_policy);
         caps.auto_paste = has_x11_bridge && has_xtest;
@@ -204,31 +227,36 @@ impl SystemBackend for LinuxSystemBackend {
         let is_wayland = is_linux_wayland_env(has_wayland_display, xdg_session_type.as_deref());
 
         #[cfg(target_os = "linux")]
-        let (has_x11_bridge, has_xtest, secret_ready, portal_shortcuts) = {
+        let (has_x11_bridge, has_xtest, secret_ready, portal_shortcuts, portal_remote_desktop) = {
             let (has_bridge, xtest) = crate::ffi::x11::probe_x11_and_xtest(!is_wayland);
             let secret = crate::ffi::dbus::probe_secret_service_unlocked();
-            let portal = if is_wayland {
-                crate::ffi::dbus::probe_portal_global_shortcuts()
+            let (shortcuts, remote_desktop) = if is_wayland {
+                (
+                    crate::ffi::dbus::probe_portal_global_shortcuts(),
+                    crate::ffi::dbus::probe_portal_remote_desktop(),
+                )
             } else {
-                false
+                (false, false)
             };
-            (has_bridge, xtest, secret, portal)
+            (has_bridge, xtest, secret, shortcuts, remote_desktop)
         };
         #[cfg(not(target_os = "linux"))]
-        let (has_x11_bridge, has_xtest, secret_ready, portal_shortcuts) = (
+        let (has_x11_bridge, has_xtest, secret_ready, portal_shortcuts, portal_remote_desktop) = (
             std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()),
+            false,
             false,
             false,
             false,
         );
 
-        classify_linux_capabilities_with_portal(
+        classify_linux_capabilities_with_portals(
             is_wayland,
             has_wayland_display,
             has_x11_bridge,
             has_xtest,
             secret_ready,
             portal_shortcuts,
+            portal_remote_desktop,
         )
     }
 
@@ -316,7 +344,9 @@ impl SystemBackend for LinuxSystemBackend {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::{CapabilityState, DisplaySession};
+    use cbx_model::{
+        CapabilityBlockReason, CapabilityDegradeReason, CapabilityState, DisplaySession,
+    };
 
     use super::*;
 
@@ -341,7 +371,7 @@ mod tests {
         assert_eq!(xwayland.session, DisplaySession::LinuxWaylandWithXWayland);
         assert_eq!(
             xwayland.clipboard_watch_mode,
-            ClipboardWatchMode::WaylandDataControlPolling
+            ClipboardWatchMode::WaylandDataControlEventStream
         );
         assert!(!xwayland.auto_paste);
         assert!(xwayland.native_drag_out);
@@ -356,7 +386,9 @@ mod tests {
         );
         assert_eq!(
             pure_wayland.global_hotkey_state(),
-            CapabilityState::Unsupported
+            CapabilityState::Unsupported {
+                reason: CapabilityBlockReason::WaylandGlobalHotkeyRestricted,
+            }
         );
         assert!(pure_wayland.requires_wayland_toggle_binding());
 
@@ -365,9 +397,25 @@ mod tests {
         assert!(wayland_with_portal.portal_global_shortcuts);
         assert_eq!(
             wayland_with_portal.global_hotkey_state(),
-            CapabilityState::Degraded
+            CapabilityState::Degraded {
+                reason: CapabilityDegradeReason::RequiresPortalPermission,
+            }
         );
         assert!(!wayland_with_portal.requires_wayland_toggle_binding());
+
+        let wayland_with_eis =
+            classify_linux_capabilities_with_portals(true, true, false, false, true, true, true);
+        assert!(wayland_with_eis.auto_paste);
+        assert!(wayland_with_eis.auto_paste_requires_portal);
+        assert_eq!(
+            wayland_with_eis.auto_paste_state(),
+            CapabilityState::Degraded {
+                reason: CapabilityDegradeReason::RequiresPortalPermission,
+            }
+        );
+        assert!(!is_portal_remote_desktop_supported(None));
+        assert!(!is_portal_remote_desktop_supported(Some(1)));
+        assert!(is_portal_remote_desktop_supported(Some(2)));
     }
 
     #[test]

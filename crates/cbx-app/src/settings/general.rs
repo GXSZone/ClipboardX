@@ -308,22 +308,13 @@ impl SettingsView {
                         ),
                 )
             })
-            .when(hotkey_state == CapabilityState::Degraded, |el| {
+            .when_some(hotkey_state.reason_locale_key(), |el, reason_key| {
                 el.child(
                     div()
                         .text_size(px(10.0))
                         .line_height(px(13.5))
                         .text_color(palette.accent_amber)
-                        .child(crate::t!("settings.general.wayland_portal_hint").into_owned()),
-                )
-            })
-            .when(hotkey_state == CapabilityState::Unsupported, |el| {
-                el.child(
-                    div()
-                        .text_size(px(10.0))
-                        .line_height(px(13.5))
-                        .text_color(palette.accent_amber)
-                        .child(crate::t!("settings.general.wayland_toggle_hint").into_owned()),
+                        .child(crate::i18n::translate(reason_key).into_owned()),
                 )
             })
             .into_any_element()
@@ -406,21 +397,23 @@ impl SettingsView {
                                     } else {
                                         palette.text_muted
                                     })
-                                    .child(
-                                        if pos == WindowPopupPosition::FollowCaret
-                                            && !self
-                                                .cached_capabilities
-                                                .foreground_caret_state()
-                                                .is_supported()
-                                        {
-                                            crate::t!(
+                                    .child(if pos == WindowPopupPosition::FollowCaret {
+                                        match self.cached_capabilities.foreground_caret_state() {
+                                            CapabilityState::Supported => {
+                                                crate::t!(pos.desc_i18n_key()).into_owned()
+                                            }
+                                            CapabilityState::Degraded { reason } => {
+                                                crate::i18n::translate(reason.locale_key())
+                                                    .into_owned()
+                                            }
+                                            CapabilityState::Unsupported { .. } => crate::t!(
                                                 "settings.general.popup_pos_caret_fallback_sub"
                                             )
-                                            .into_owned()
-                                        } else {
-                                            crate::t!(pos.desc_i18n_key()).into_owned()
-                                        },
-                                    ),
+                                            .into_owned(),
+                                        }
+                                    } else {
+                                        crate::t!(pos.desc_i18n_key()).into_owned()
+                                    }),
                             )
                     }),
                 )
@@ -570,13 +563,11 @@ impl SettingsView {
         let rt_hide_fav = Rc::clone(&self.runtime);
 
         let auto_paste_state = self.cached_capabilities.auto_paste_state();
-        let auto_paste_supported = auto_paste_state.is_supported();
+        let auto_paste_usable = self.cached_capabilities.auto_paste;
         let auto_paste_sub = match auto_paste_state {
             CapabilityState::Supported => crate::t!("settings.general.paste_auto_sub"),
-            CapabilityState::Degraded => crate::t!("settings.general.paste_auto_degraded_sub"),
-            CapabilityState::Unsupported => {
-                crate::t!("settings.general.paste_auto_unsupported_sub")
-            }
+            CapabilityState::Degraded { reason } => crate::i18n::translate(reason.locale_key()),
+            CapabilityState::Unsupported { reason } => crate::i18n::translate(reason.locale_key()),
         };
 
         soft_group(10.0, 14.0, 10.0, palette)
@@ -595,11 +586,11 @@ impl SettingsView {
                 "toggle-paste-auto",
                 &crate::t!("settings.general.paste_auto"),
                 &auto_paste_sub,
-                auto_paste_supported && cfg.paste_mode == PasteActionMode::AutoPaste,
-                !auto_paste_supported,
+                auto_paste_usable && cfg.paste_mode == PasteActionMode::AutoPaste,
+                !auto_paste_usable,
                 palette,
                 cx.listener(move |_, _, _, cx| {
-                    if !auto_paste_supported {
+                    if !auto_paste_usable {
                         return;
                     }
                     rt_paste.update_config(|c| {

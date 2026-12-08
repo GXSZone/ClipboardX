@@ -8,6 +8,7 @@
 #[global_allocator]
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+pub mod diagnose;
 pub mod focus_driver;
 #[cfg(test)]
 mod headless_ui_tests;
@@ -495,10 +496,15 @@ fn should_preinit_logging_for_cli(args: &[String]) -> bool {
         arg != "--minimized"
             && arg != "--silent"
             && arg != "--toggle"
+            && arg != "--diagnose"
             && arg != "--smoke-test"
             && arg != "--data-dir"
             && !arg.starts_with("--data-dir=")
     })
+}
+
+fn is_diagnose_cli_requested(args: &[String]) -> bool {
+    args.iter().skip(1).any(|arg| arg == "--diagnose")
 }
 
 const fn wakeup_signal_kind(toggle_requested: bool) -> SingleInstanceWakeup {
@@ -515,6 +521,15 @@ fn main() -> ExitCode {
     }
 
     let cli_args: Vec<String> = std::env::args().collect();
+    if is_diagnose_cli_requested(&cli_args) {
+        let paths = AppPaths::resolve_default().ok();
+        let report = diagnose::collect_diagnostic_report(global_platform_bundle(), paths.as_ref());
+        let markdown = diagnose::format_diagnostic_markdown(&report);
+        let _ = writeln!(std::io::stdout(), "{markdown}");
+        let _ = std::io::stdout().flush();
+        return ExitCode::SUCCESS;
+    }
+
     let smoke_cfg = parse_smoke_launch_config(
         &cli_args,
         std::env::var("CLIPBOARDX_SMOKE_TEST").ok().as_deref(),
@@ -636,6 +651,18 @@ mod tests {
         assert!(!super::should_preinit_logging_for_cli(&[
             "clipboardx".to_owned(),
             "--minimized".to_owned(),
+        ]));
+        assert!(!super::should_preinit_logging_for_cli(&[
+            "clipboardx".to_owned(),
+            "--diagnose".to_owned(),
+        ]));
+        assert!(super::is_diagnose_cli_requested(&[
+            "clipboardx".to_owned(),
+            "--diagnose".to_owned(),
+        ]));
+        assert!(!super::is_diagnose_cli_requested(&[
+            "clipboardx".to_owned(),
+            "--toggle".to_owned(),
         ]));
         assert!(super::should_preinit_logging_for_cli(&[
             "clipboardx".to_owned(),

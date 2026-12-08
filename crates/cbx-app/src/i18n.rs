@@ -210,6 +210,8 @@ macro_rules! t {
 
 #[cfg(test)]
 mod tests {
+    use cbx_model::{CapabilityBlockReason, CapabilityDegradeReason};
+
     use super::*;
 
     #[test]
@@ -236,5 +238,62 @@ mod tests {
         assert!(msg_zh.contains("/tmp/cbx"));
 
         set_locale("zh-CN");
+    }
+
+    #[test]
+    fn all_structured_capability_reasons_resolve_in_both_locales() {
+        let degrade_reasons = [
+            CapabilityDegradeReason::RequiresCompositorSupport,
+            CapabilityDegradeReason::RequiresPortalPermission,
+            CapabilityDegradeReason::RequiresAccessibilityPermission,
+            CapabilityDegradeReason::RequiresClipboardAccessPermission,
+            CapabilityDegradeReason::AdaptivePollingFallback,
+            CapabilityDegradeReason::WaylandXWaylandBridge,
+            CapabilityDegradeReason::VolatileAppSigningIdentity,
+            CapabilityDegradeReason::UnprotectedLocalFallback,
+            CapabilityDegradeReason::RdpOrVirtualSession,
+        ];
+        let block_reasons = [
+            CapabilityBlockReason::MissingAccessibilityPermission,
+            CapabilityBlockReason::ClipboardAccessDenied,
+            CapabilityBlockReason::CompositorProtocolMissing,
+            CapabilityBlockReason::WaylandFocusIsolation,
+            CapabilityBlockReason::WaylandGlobalHotkeyRestricted,
+            CapabilityBlockReason::WaylandDragProtocolUnavailable,
+            CapabilityBlockReason::SecureEventInputActive,
+            CapabilityBlockReason::UnsupportedByDisplayServer,
+            CapabilityBlockReason::ClipboardWatchUnavailable,
+        ];
+
+        for key in degrade_reasons
+            .iter()
+            .map(|r| r.locale_key())
+            .chain(block_reasons.iter().map(|r| r.locale_key()))
+        {
+            let zh = translate_in_locale("zh-CN", key);
+            let en = translate_in_locale("en-US", key);
+            assert!(
+                !zh.trim().is_empty() && &*zh != key,
+                "missing zh-CN for {key}"
+            );
+            assert!(
+                !en.trim().is_empty() && &*en != key,
+                "missing en-US for {key}"
+            );
+        }
+
+        let tahoe_zh = translate_in_locale(
+            "zh-CN",
+            CapabilityDegradeReason::RequiresClipboardAccessPermission.locale_key(),
+        );
+        let tahoe_en = translate_in_locale(
+            "en-US",
+            CapabilityDegradeReason::RequiresClipboardAccessPermission.locale_key(),
+        );
+        assert!(tahoe_zh.contains("系统设置 → 隐私与安全性 → 从其他 App 粘贴 → 允许"));
+        assert!(
+            tahoe_en
+                .contains("System Settings → Privacy & Security → Paste from Other Apps → Allow")
+        );
     }
 }

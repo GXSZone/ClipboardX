@@ -949,10 +949,67 @@ mod win_hotkey {
 
     use super::hook_engine::{CaptureDecisionEngine, HookDecisionEngine};
     use crate::ffi::kbd_hook::{
-        LowLevelHookAction, LowLevelKeyHandler, LowLevelKeyboardHook, RawKeyInput,
+        LowLevelHookAction, LowLevelKeyHandler, LowLevelKeyboardHook, PowerAwareMessagePump,
+        PowerResumePumpState, RawKeyInput,
     };
 
     static DISPATCH_SLOT: GlobalHotkeyDispatchSlot = GlobalHotkeyDispatchSlot::new();
+
+    struct HotkeyPumpThreadState {
+        manager: GlobalHotKeyManager,
+        registered: Vec<HotKey>,
+    }
+
+    pub(super) fn rebind_hotkeys_after_power_resume<U, R>(
+        registered: &[HotKey],
+        mut unregister_fn: U,
+        mut register_fn: R,
+    ) -> usize
+    where
+        U: FnMut(HotKey),
+        R: FnMut(HotKey) -> Result<(), String>,
+    {
+        let mut rebound = 0usize;
+        for &hk in registered {
+            unregister_fn(hk);
+            match register_fn(hk) {
+                Ok(()) => rebound += 1,
+                Err(err) => {
+                    tracing::warn!(
+                        hotkey_id = hk.id(),
+                        error = %err,
+                        "failed to rebind Windows RegisterHotKey slot after power resume"
+                    );
+                }
+            }
+        }
+        rebound
+    }
+
+    impl PowerResumePumpState for HotkeyPumpThreadState {
+        fn on_power_resume(&mut self) {
+            if self.registered.is_empty() {
+                return;
+            }
+            let manager = &self.manager;
+            let rebound = rebind_hotkeys_after_power_resume(
+                &self.registered,
+                |hk| {
+                    let _ = manager.unregister(hk);
+                },
+                |hk| manager.register(hk).map_err(|err| err.to_string()),
+            );
+            tracing::debug!(
+                rebound,
+                total = self.registered.len(),
+                "rebound Windows RegisterHotKey slots after power resume"
+            );
+        }
+
+        fn teardown(&mut self) {
+            let _ = self.manager.unregister_all(&self.registered);
+        }
+    }
 
     struct RuntimeHookHandler {
         engine: HookDecisionEngine,
@@ -1039,11 +1096,10 @@ mod win_hotkey {
     }
 
     struct WinHotkeySubscription {
-        manager: GlobalHotKeyManager,
+        _pump: PowerAwareMessagePump,
         toggle_id: u32,
         compact_id: u32,
         pause_id: u32,
-        registered: Vec<HotKey>,
         hook: Option<WinHotkeyHook>,
         owns_dispatch: AtomicBool,
     }
@@ -1091,11 +1147,17 @@ mod win_hotkey {
     impl Drop for WinHotkeySubscription {
         fn drop(&mut self) {
             self.hook = None;
-            let _ = self.manager.unregister_all(&self.registered);
             if self.owns_dispatch.swap(false, Ordering::AcqRel) {
                 DISPATCH_SLOT.release_dispatcher();
             }
         }
+    }
+
+    struct HotkeyPumpMeta {
+        toggle_id: u32,
+        compact_id: u32,
+        pause_id: u32,
+        hook_bindings: Vec<PlannedHookBinding>,
     }
 
     pub(super) fn register_hotkeys(
@@ -1105,52 +1167,99 @@ mod win_hotkey {
         required_slot: Option<HotkeyEventKind>,
         on_issue: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
-        let manager = GlobalHotKeyManager::new()
-            .map_err(|err| PlatformError::Hotkey(format!("init hotkey manager failed: {err}")))?;
+        let toggle_owned = toggle_spec.to_owned();
+        let compact_owned = compact_spec.to_owned();
+        let pause_owned = pause_spec.to_owned();
 
-        let plan = plan_and_register_hotkey_slots(
-            HotkeySlotSpecs {
-                toggle: toggle_spec,
-                compact: compact_spec,
-                pause: pause_spec,
-            },
-            required_slot,
-            true,
-            &on_issue,
-            |hk| manager.register(hk).map_err(|err| err.to_string()),
-            |regs| {
-                let _ = manager.unregister_all(regs);
-            },
-        )?;
+        let (pump, meta) = PowerAwareMessagePump::start("clipboardx-hotkey-pump", move || {
+            let manager = GlobalHotKeyManager::new().map_err(|err| {
+                PlatformError::Hotkey(format!("init hotkey manager failed: {err}"))
+            })?;
+            let plan = plan_and_register_hotkey_slots(
+                HotkeySlotSpecs {
+                    toggle: &toggle_owned,
+                    compact: &compact_owned,
+                    pause: &pause_owned,
+                },
+                required_slot,
+                true,
+                &on_issue,
+                |hk| manager.register(hk).map_err(|err| err.to_string()),
+                |regs| {
+                    let _ = manager.unregister_all(regs);
+                },
+            )?;
+            let state: Box<dyn PowerResumePumpState> = Box::new(HotkeyPumpThreadState {
+                manager,
+                registered: plan.registered,
+            });
+            let meta = HotkeyPumpMeta {
+                toggle_id: plan.toggle_id,
+                compact_id: plan.compact_id,
+                pause_id: plan.pause_id,
+                hook_bindings: plan.hook_bindings,
+            };
+            Ok((state, meta))
+        })?;
 
-        let hook = if plan.hook_bindings.is_empty() {
-            None
-        } else {
-            match WinHotkeyHook::start(plan.hook_bindings) {
-                Ok(active_hook) => Some(active_hook),
-                Err(err) => {
-                    let _ = manager.unregister_all(&plan.registered);
-                    return Err(err);
-                }
-            }
+        let mut sub = WinHotkeySubscription {
+            _pump: pump,
+            toggle_id: meta.toggle_id,
+            compact_id: meta.compact_id,
+            pause_id: meta.pause_id,
+            hook: None,
+            owns_dispatch: AtomicBool::new(false),
         };
-
-        let owns_dispatch = AtomicBool::new(DISPATCH_SLOT.ensure_single_dispatcher());
-        Ok(Box::new(WinHotkeySubscription {
-            manager,
-            toggle_id: plan.toggle_id,
-            compact_id: plan.compact_id,
-            pause_id: plan.pause_id,
-            registered: plan.registered,
-            hook,
-            owns_dispatch,
-        }))
+        if !meta.hook_bindings.is_empty() {
+            sub.hook = Some(WinHotkeyHook::start(meta.hook_bindings)?);
+        }
+        sub.owns_dispatch
+            .store(DISPATCH_SLOT.ensure_single_dispatcher(), Ordering::Release);
+        Ok(Box::new(sub))
     }
 
     pub(super) fn start_hotkey_capture()
     -> Result<Option<Box<dyn HotkeyCaptureSubscription>>, PlatformError> {
         let maybe_capture = WinHotkeyCapture::start()?;
         Ok(maybe_capture.map(|cap| Box::new(cap) as Box<dyn HotkeyCaptureSubscription>))
+    }
+
+    #[cfg(test)]
+    mod tests {
+        use cbx_platform_shared::parse_hotkey;
+
+        use super::*;
+
+        #[test]
+        fn power_resume_rebinds_every_registered_hotkey_slot_in_order() -> Result<(), PlatformError>
+        {
+            let hk1 = parse_hotkey("Alt+V")?;
+            let hk2 = parse_hotkey("Ctrl+\\")?;
+            let log = std::cell::RefCell::new(Vec::<(&'static str, u32)>::new());
+            let count = rebind_hotkeys_after_power_resume(
+                &[hk1, hk2],
+                |hk| log.borrow_mut().push(("unregister", hk.id())),
+                |hk| {
+                    log.borrow_mut().push(("register", hk.id()));
+                    if hk.id() == hk2.id() {
+                        Err("occupied".to_owned())
+                    } else {
+                        Ok(())
+                    }
+                },
+            );
+            assert_eq!(count, 1);
+            assert_eq!(
+                log.into_inner(),
+                vec![
+                    ("unregister", hk1.id()),
+                    ("register", hk1.id()),
+                    ("unregister", hk2.id()),
+                    ("register", hk2.id()),
+                ]
+            );
+            Ok(())
+        }
     }
 }
 

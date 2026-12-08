@@ -1,9 +1,10 @@
 //! Single Source of Truth (SSOT) platform capability, credential policy, and self-update contracts.
 //!
 //! Centralizes operating system classification, desktop display session protocols,
-//! clipboard monitoring modes, self-update installation strategies, three-state capability
-//! projections, and the unified [`PlatformCapabilities`] table consumed across crates
-//! without scattered `target_os` conditionals.
+//! clipboard monitoring modes, background pasteboard privacy access behavior, self-update
+//! installation strategies, structured three-state capability projections with explicit reasons,
+//! and the unified [`PlatformCapabilities`] table consumed across crates without scattered
+//! `target_os` conditionals.
 
 use serde::{Deserialize, Serialize};
 
@@ -88,7 +89,7 @@ pub fn current_release_platform_key() -> Option<&'static str> {
 }
 
 /// Standardized desktop display session protocol classification (SSOT).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum DisplaySession {
     WindowsWin32,
     MacOsCocoa,
@@ -135,13 +136,15 @@ impl DisplaySession {
 }
 
 /// Background clipboard monitoring mode.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ClipboardWatchMode {
-    /// OS native event listener or low-overhead change-count watcher (Win32 / macOS / X11 / Wayland data-control stream).
+    /// OS native event listener or low-overhead change-count watcher (Win32 / macOS / X11).
     EventDriven,
+    /// Native Wayland `ext-data-control-v1` / `zwlr-data-control-v1` streaming event watch.
+    WaylandDataControlEventStream,
     /// Wayland controlled polling fallback (`wl-paste` / `data-control` probe).
     WaylandDataControlPolling,
-    /// Wayland compositor restricts background clipboard observation (e.g. GNOME without extension).
+    /// Wayland compositor restricts background clipboard observation (e.g. GNOME without data-control).
     WaylandCompositorRestricted,
     /// Background clipboard access is unavailable in the current session.
     Unavailable,
@@ -149,16 +152,107 @@ pub enum ClipboardWatchMode {
 
 impl ClipboardWatchMode {
     pub const fn is_available(self) -> bool {
-        matches!(self, Self::EventDriven | Self::WaylandDataControlPolling)
+        matches!(
+            self,
+            Self::EventDriven
+                | Self::WaylandDataControlEventStream
+                | Self::WaylandDataControlPolling
+        )
     }
 }
 
-/// Three-state UI capability projection preventing false-ready UI controls on restricted sessions.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// OS pasteboard background read authorization state (such as macOS 15.4+ / Tahoe `NSPasteboard.accessBehavior`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum ClipboardAccessPermission {
+    /// Background pasteboard reads proceed silently without user prompts.
+    #[default]
+    Granted,
+    /// OS prompts the user on background pasteboard reads (`NSPasteboardAccessBehaviorAsk`).
+    PromptOnBackgroundRead,
+    /// OS blocks programmatic pasteboard reads (`NSPasteboardAccessBehaviorAlwaysDeny`).
+    Denied,
+}
+
+/// Structured reason explaining why a platform capability operates in degraded or conditional mode.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CapabilityDegradeReason {
+    RequiresCompositorSupport,
+    RequiresPortalPermission,
+    RequiresAccessibilityPermission,
+    RequiresClipboardAccessPermission,
+    AdaptivePollingFallback,
+    WaylandXWaylandBridge,
+    VolatileAppSigningIdentity,
+    UnprotectedLocalFallback,
+    RdpOrVirtualSession,
+}
+
+impl CapabilityDegradeReason {
+    /// Canonical bilingual locale catalog key describing this degradation reason.
+    pub const fn locale_key(self) -> &'static str {
+        match self {
+            Self::RequiresCompositorSupport => "capabilities.degrade.requires_compositor_support",
+            Self::RequiresPortalPermission => "capabilities.degrade.requires_portal_permission",
+            Self::RequiresAccessibilityPermission => {
+                "capabilities.degrade.requires_accessibility_permission"
+            }
+            Self::RequiresClipboardAccessPermission => {
+                "capabilities.degrade.requires_clipboard_access_permission"
+            }
+            Self::AdaptivePollingFallback => "capabilities.degrade.adaptive_polling_fallback",
+            Self::WaylandXWaylandBridge => "capabilities.degrade.wayland_xwayland_bridge",
+            Self::VolatileAppSigningIdentity => {
+                "capabilities.degrade.volatile_app_signing_identity"
+            }
+            Self::UnprotectedLocalFallback => "capabilities.degrade.unprotected_local_fallback",
+            Self::RdpOrVirtualSession => "capabilities.degrade.rdp_or_virtual_session",
+        }
+    }
+}
+
+/// Structured reason explaining why a platform capability is unavailable in the current desktop session.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum CapabilityBlockReason {
+    MissingAccessibilityPermission,
+    ClipboardAccessDenied,
+    CompositorProtocolMissing,
+    WaylandFocusIsolation,
+    WaylandGlobalHotkeyRestricted,
+    WaylandDragProtocolUnavailable,
+    SecureEventInputActive,
+    UnsupportedByDisplayServer,
+    ClipboardWatchUnavailable,
+}
+
+impl CapabilityBlockReason {
+    /// Canonical bilingual locale catalog key describing this block reason.
+    pub const fn locale_key(self) -> &'static str {
+        match self {
+            Self::MissingAccessibilityPermission => {
+                "capabilities.block.missing_accessibility_permission"
+            }
+            Self::ClipboardAccessDenied => "capabilities.block.clipboard_access_denied",
+            Self::CompositorProtocolMissing => "capabilities.block.compositor_protocol_missing",
+            Self::WaylandFocusIsolation => "capabilities.block.wayland_focus_isolation",
+            Self::WaylandGlobalHotkeyRestricted => {
+                "capabilities.block.wayland_global_hotkey_restricted"
+            }
+            Self::WaylandDragProtocolUnavailable => {
+                "capabilities.block.wayland_drag_protocol_unavailable"
+            }
+            Self::SecureEventInputActive => "capabilities.block.secure_event_input_active",
+            Self::UnsupportedByDisplayServer => "capabilities.block.unsupported_by_display_server",
+            Self::ClipboardWatchUnavailable => "capabilities.block.clipboard_watch_unavailable",
+        }
+    }
+}
+
+/// Three-state UI capability projection carrying explicit structured degradation or block reasons.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum CapabilityState {
     Supported,
-    Degraded,
-    Unsupported,
+    Degraded { reason: CapabilityDegradeReason },
+    Unsupported { reason: CapabilityBlockReason },
 }
 
 impl CapabilityState {
@@ -166,13 +260,44 @@ impl CapabilityState {
         matches!(self, Self::Supported)
     }
 
+    pub const fn is_degraded(self) -> bool {
+        matches!(self, Self::Degraded { .. })
+    }
+
+    pub const fn is_unsupported(self) -> bool {
+        matches!(self, Self::Unsupported { .. })
+    }
+
     pub const fn is_usable(self) -> bool {
-        matches!(self, Self::Supported | Self::Degraded)
+        matches!(self, Self::Supported | Self::Degraded { .. })
+    }
+
+    pub const fn degrade_reason(self) -> Option<CapabilityDegradeReason> {
+        match self {
+            Self::Degraded { reason } => Some(reason),
+            _ => None,
+        }
+    }
+
+    pub const fn block_reason(self) -> Option<CapabilityBlockReason> {
+        match self {
+            Self::Unsupported { reason } => Some(reason),
+            _ => None,
+        }
+    }
+
+    /// Returns the bilingual locale key explaining a degraded or unsupported state, or `None` when supported.
+    pub const fn reason_locale_key(self) -> Option<&'static str> {
+        match self {
+            Self::Supported => None,
+            Self::Degraded { reason } => Some(reason.locale_key()),
+            Self::Unsupported { reason } => Some(reason.locale_key()),
+        }
     }
 }
 
 /// Cross-platform self-update installation strategy.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SelfUpdateStrategy {
     AtomicBinarySwap,
     MacOsAppBundleTransaction,
@@ -186,8 +311,8 @@ impl SelfUpdateStrategy {
     }
 }
 
-/// Credential storage strategy governing master-key persistence and trusted vault caching.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+/// Credential storage strategy governing legacy key migration and trusted vault DEK caching.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum SecretStorePolicy {
     OsKeyring,
     LocalProtectedFileWithKeyringMigration,
@@ -197,10 +322,15 @@ impl SecretStorePolicy {
     pub const fn supports_trusted_vault_keyring(self) -> bool {
         matches!(self, Self::OsKeyring)
     }
+
+    /// Returns `true` when persistent portal or vault tokens may be safely cached in the OS keyring.
+    pub const fn allows_persistent_tokens(self) -> bool {
+        matches!(self, Self::OsKeyring)
+    }
 }
 
 /// Host window sizing and shadow strategy for the hover preview popup.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum HoverPopupSurfaceStrategy {
     FixedCanvasWithHitTestPassthrough,
     FitToCardNativeShadow,
@@ -211,8 +341,10 @@ pub enum HoverPopupSurfaceStrategy {
 pub struct PlatformCapabilities {
     pub session: DisplaySession,
     pub clipboard_watch_mode: ClipboardWatchMode,
+    pub clipboard_access_permission: ClipboardAccessPermission,
     pub accessibility_granted: bool,
     pub auto_paste: bool,
+    pub auto_paste_requires_portal: bool,
     pub foreground_window_capture: bool,
     pub confidential_marker_probe: bool,
     pub global_hotkey_supported: bool,
@@ -240,8 +372,10 @@ impl PlatformCapabilities {
         Self {
             session: DisplaySession::WindowsWin32,
             clipboard_watch_mode: ClipboardWatchMode::EventDriven,
+            clipboard_access_permission: ClipboardAccessPermission::Granted,
             accessibility_granted: true,
             auto_paste: true,
+            auto_paste_requires_portal: false,
             foreground_window_capture: true,
             confidential_marker_probe: true,
             global_hotkey_supported: true,
@@ -269,8 +403,10 @@ impl PlatformCapabilities {
         Self {
             session: DisplaySession::MacOsCocoa,
             clipboard_watch_mode: ClipboardWatchMode::EventDriven,
+            clipboard_access_permission: ClipboardAccessPermission::Granted,
             accessibility_granted,
             auto_paste: accessibility_granted,
+            auto_paste_requires_portal: false,
             foreground_window_capture: true,
             confidential_marker_probe: true,
             global_hotkey_supported: true,
@@ -298,8 +434,10 @@ impl PlatformCapabilities {
         Self {
             session: DisplaySession::LinuxX11,
             clipboard_watch_mode: ClipboardWatchMode::EventDriven,
+            clipboard_access_permission: ClipboardAccessPermission::Granted,
             accessibility_granted: true,
             auto_paste: true,
+            auto_paste_requires_portal: false,
             foreground_window_capture: true,
             confidential_marker_probe: true,
             global_hotkey_supported: true,
@@ -334,8 +472,10 @@ impl PlatformCapabilities {
                 DisplaySession::LinuxWaylandPure
             },
             clipboard_watch_mode,
+            clipboard_access_permission: ClipboardAccessPermission::Granted,
             accessibility_granted: true,
             auto_paste: false,
+            auto_paste_requires_portal: false,
             foreground_window_capture: false,
             confidential_marker_probe: has_xwayland,
             global_hotkey_supported: false,
@@ -367,6 +507,29 @@ impl PlatformCapabilities {
     pub const fn with_portal_global_shortcuts(mut self, supported: bool) -> Self {
         self.portal_global_shortcuts = supported;
         self
+    }
+
+    pub const fn with_clipboard_access_permission(
+        mut self,
+        permission: ClipboardAccessPermission,
+    ) -> Self {
+        self.clipboard_access_permission = permission;
+        self
+    }
+
+    pub const fn with_wayland_portal_auto_paste(mut self, supported: bool) -> Self {
+        if supported {
+            self.auto_paste = true;
+            self.auto_paste_requires_portal = true;
+        }
+        self
+    }
+
+    pub const fn requires_clipboard_access_permission(&self) -> bool {
+        !matches!(
+            self.clipboard_access_permission,
+            ClipboardAccessPermission::Granted
+        )
     }
 
     pub const fn supports_trusted_vault_keyring(&self) -> bool {
@@ -407,32 +570,74 @@ impl PlatformCapabilities {
     pub const fn native_drag_state(&self) -> CapabilityState {
         if self.native_drag_out {
             if self.session.is_wayland() {
-                CapabilityState::Degraded
+                CapabilityState::Degraded {
+                    reason: CapabilityDegradeReason::WaylandXWaylandBridge,
+                }
             } else {
                 CapabilityState::Supported
             }
+        } else if self.session.is_wayland() {
+            CapabilityState::Unsupported {
+                reason: CapabilityBlockReason::WaylandDragProtocolUnavailable,
+            }
         } else {
-            CapabilityState::Unsupported
+            CapabilityState::Unsupported {
+                reason: CapabilityBlockReason::UnsupportedByDisplayServer,
+            }
         }
     }
 
     pub const fn clipboard_watch_state(&self) -> CapabilityState {
-        match self.clipboard_watch_mode {
-            ClipboardWatchMode::EventDriven => CapabilityState::Supported,
-            ClipboardWatchMode::WaylandDataControlPolling => CapabilityState::Degraded,
-            ClipboardWatchMode::WaylandCompositorRestricted | ClipboardWatchMode::Unavailable => {
-                CapabilityState::Unsupported
+        match self.clipboard_access_permission {
+            ClipboardAccessPermission::Denied => {
+                return CapabilityState::Unsupported {
+                    reason: CapabilityBlockReason::ClipboardAccessDenied,
+                };
             }
+            ClipboardAccessPermission::PromptOnBackgroundRead => {
+                return CapabilityState::Degraded {
+                    reason: CapabilityDegradeReason::RequiresClipboardAccessPermission,
+                };
+            }
+            ClipboardAccessPermission::Granted => {}
+        }
+        match self.clipboard_watch_mode {
+            ClipboardWatchMode::EventDriven | ClipboardWatchMode::WaylandDataControlEventStream => {
+                CapabilityState::Supported
+            }
+            ClipboardWatchMode::WaylandDataControlPolling => CapabilityState::Degraded {
+                reason: CapabilityDegradeReason::AdaptivePollingFallback,
+            },
+            ClipboardWatchMode::WaylandCompositorRestricted => CapabilityState::Unsupported {
+                reason: CapabilityBlockReason::CompositorProtocolMissing,
+            },
+            ClipboardWatchMode::Unavailable => CapabilityState::Unsupported {
+                reason: CapabilityBlockReason::ClipboardWatchUnavailable,
+            },
         }
     }
 
     pub const fn auto_paste_state(&self) -> CapabilityState {
         if self.auto_paste {
-            CapabilityState::Supported
+            if self.auto_paste_requires_portal {
+                CapabilityState::Degraded {
+                    reason: CapabilityDegradeReason::RequiresPortalPermission,
+                }
+            } else {
+                CapabilityState::Supported
+            }
         } else if self.requires_accessibility_permission() {
-            CapabilityState::Degraded
+            CapabilityState::Degraded {
+                reason: CapabilityDegradeReason::RequiresAccessibilityPermission,
+            }
+        } else if self.session.is_wayland() {
+            CapabilityState::Unsupported {
+                reason: CapabilityBlockReason::WaylandFocusIsolation,
+            }
         } else {
-            CapabilityState::Unsupported
+            CapabilityState::Unsupported {
+                reason: CapabilityBlockReason::UnsupportedByDisplayServer,
+            }
         }
     }
 
@@ -440,9 +645,17 @@ impl PlatformCapabilities {
         if self.global_hotkey_supported {
             CapabilityState::Supported
         } else if self.portal_global_shortcuts {
-            CapabilityState::Degraded
+            CapabilityState::Degraded {
+                reason: CapabilityDegradeReason::RequiresPortalPermission,
+            }
+        } else if self.session.is_wayland() {
+            CapabilityState::Unsupported {
+                reason: CapabilityBlockReason::WaylandGlobalHotkeyRestricted,
+            }
         } else {
-            CapabilityState::Unsupported
+            CapabilityState::Unsupported {
+                reason: CapabilityBlockReason::UnsupportedByDisplayServer,
+            }
         }
     }
 
@@ -450,24 +663,44 @@ impl PlatformCapabilities {
         if self.foreground_caret_tracking {
             CapabilityState::Supported
         } else if self.requires_accessibility_permission() {
-            CapabilityState::Degraded
+            CapabilityState::Degraded {
+                reason: CapabilityDegradeReason::RequiresAccessibilityPermission,
+            }
         } else {
-            CapabilityState::Unsupported
+            CapabilityState::Unsupported {
+                reason: CapabilityBlockReason::UnsupportedByDisplayServer,
+            }
         }
     }
 
     pub const fn capture_protection_state(&self) -> CapabilityState {
         if self.capture_protection_supported {
             CapabilityState::Supported
+        } else if self.session.is_x11() {
+            CapabilityState::Degraded {
+                reason: CapabilityDegradeReason::RequiresCompositorSupport,
+            }
         } else {
-            CapabilityState::Unsupported
+            CapabilityState::Unsupported {
+                reason: CapabilityBlockReason::UnsupportedByDisplayServer,
+            }
         }
     }
 
     pub const fn secret_store_state(&self) -> CapabilityState {
         match self.secret_store_policy {
             SecretStorePolicy::OsKeyring => CapabilityState::Supported,
-            SecretStorePolicy::LocalProtectedFileWithKeyringMigration => CapabilityState::Degraded,
+            SecretStorePolicy::LocalProtectedFileWithKeyringMigration => {
+                if matches!(self.session, DisplaySession::MacOsCocoa) {
+                    CapabilityState::Degraded {
+                        reason: CapabilityDegradeReason::VolatileAppSigningIdentity,
+                    }
+                } else {
+                    CapabilityState::Degraded {
+                        reason: CapabilityDegradeReason::UnprotectedLocalFallback,
+                    }
+                }
+            }
         }
     }
 }
@@ -529,6 +762,7 @@ mod tests {
         assert_eq!(OsKind::Linux.display_name(), "Linux");
 
         assert!(ClipboardWatchMode::EventDriven.is_available());
+        assert!(ClipboardWatchMode::WaylandDataControlEventStream.is_available());
         assert!(ClipboardWatchMode::WaylandDataControlPolling.is_available());
         assert!(!ClipboardWatchMode::WaylandCompositorRestricted.is_available());
         assert!(!ClipboardWatchMode::Unavailable.is_available());
@@ -539,9 +773,13 @@ mod tests {
         assert!(!SelfUpdateStrategy::ExternalManual.supports_in_app_update());
 
         assert!(SecretStorePolicy::OsKeyring.supports_trusted_vault_keyring());
+        assert!(SecretStorePolicy::OsKeyring.allows_persistent_tokens());
         assert!(
             !SecretStorePolicy::LocalProtectedFileWithKeyringMigration
                 .supports_trusted_vault_keyring()
+        );
+        assert!(
+            !SecretStorePolicy::LocalProtectedFileWithKeyringMigration.allows_persistent_tokens()
         );
     }
 
@@ -557,46 +795,119 @@ mod tests {
         assert_eq!(caps.global_hotkey_state(), CapabilityState::Supported);
         assert_eq!(caps.capture_protection_state(), CapabilityState::Supported);
         assert_eq!(caps.secret_store_state(), CapabilityState::Supported);
+        assert_eq!(caps.auto_paste_state().reason_locale_key(), None);
         assert!(caps.has_custom_shadow_margin());
         assert!(caps.uses_fixed_hover_popup_canvas());
     }
 
     #[test]
-    fn macos_and_linux_presets_reflect_capability_states() {
+    fn macos_and_linux_presets_emit_structured_degrade_and_block_reasons() {
         let untrusted = PlatformCapabilities::macos_cocoa(false);
-        assert_eq!(untrusted.auto_paste_state(), CapabilityState::Degraded);
-        assert_eq!(untrusted.secret_store_state(), CapabilityState::Degraded);
+        assert_eq!(
+            untrusted.auto_paste_state(),
+            CapabilityState::Degraded {
+                reason: CapabilityDegradeReason::RequiresAccessibilityPermission
+            }
+        );
+        assert_eq!(
+            untrusted.secret_store_state(),
+            CapabilityState::Degraded {
+                reason: CapabilityDegradeReason::VolatileAppSigningIdentity
+            }
+        );
         assert!(untrusted.requires_accessibility_permission());
 
+        let tahoe_ask = PlatformCapabilities::macos_cocoa(true)
+            .with_clipboard_access_permission(ClipboardAccessPermission::PromptOnBackgroundRead);
+        assert!(tahoe_ask.requires_clipboard_access_permission());
+        assert_eq!(
+            tahoe_ask.clipboard_watch_state(),
+            CapabilityState::Degraded {
+                reason: CapabilityDegradeReason::RequiresClipboardAccessPermission
+            }
+        );
+
+        let tahoe_deny = PlatformCapabilities::macos_cocoa(true)
+            .with_clipboard_access_permission(ClipboardAccessPermission::Denied);
+        assert_eq!(
+            tahoe_deny.clipboard_watch_state(),
+            CapabilityState::Unsupported {
+                reason: CapabilityBlockReason::ClipboardAccessDenied
+            }
+        );
+
         let x11 = PlatformCapabilities::linux_x11();
-        assert_eq!(x11.capture_protection_state(), CapabilityState::Unsupported);
+        assert_eq!(
+            x11.capture_protection_state(),
+            CapabilityState::Degraded {
+                reason: CapabilityDegradeReason::RequiresCompositorSupport
+            }
+        );
         assert!(x11.uses_native_tray_menu);
 
         let xwayland = PlatformCapabilities::linux_wayland(
             true,
             ClipboardWatchMode::WaylandDataControlPolling,
         );
-        assert_eq!(xwayland.native_drag_state(), CapabilityState::Degraded);
-        assert_eq!(xwayland.clipboard_watch_state(), CapabilityState::Degraded);
-        assert_eq!(xwayland.global_hotkey_state(), CapabilityState::Unsupported);
+        assert_eq!(
+            xwayland.native_drag_state(),
+            CapabilityState::Degraded {
+                reason: CapabilityDegradeReason::WaylandXWaylandBridge
+            }
+        );
+        assert_eq!(
+            xwayland.clipboard_watch_state(),
+            CapabilityState::Degraded {
+                reason: CapabilityDegradeReason::AdaptivePollingFallback
+            }
+        );
+        assert_eq!(
+            xwayland.global_hotkey_state(),
+            CapabilityState::Unsupported {
+                reason: CapabilityBlockReason::WaylandGlobalHotkeyRestricted
+            }
+        );
         assert!(xwayland.requires_wayland_toggle_binding());
 
-        let wayland_portal = xwayland.clone().with_portal_global_shortcuts(true);
+        let wayland_portal = xwayland
+            .clone()
+            .with_portal_global_shortcuts(true)
+            .with_wayland_portal_auto_paste(true);
         assert_eq!(
             wayland_portal.global_hotkey_state(),
-            CapabilityState::Degraded
+            CapabilityState::Degraded {
+                reason: CapabilityDegradeReason::RequiresPortalPermission
+            }
+        );
+        assert_eq!(
+            wayland_portal.auto_paste_state(),
+            CapabilityState::Degraded {
+                reason: CapabilityDegradeReason::RequiresPortalPermission
+            }
         );
         assert!(!wayland_portal.requires_wayland_toggle_binding());
 
-        let pure_wayland =
-            PlatformCapabilities::linux_wayland(false, ClipboardWatchMode::Unavailable);
-        assert_eq!(
-            pure_wayland.native_drag_state(),
-            CapabilityState::Unsupported
+        let gnome_wayland = PlatformCapabilities::linux_wayland(
+            false,
+            ClipboardWatchMode::WaylandCompositorRestricted,
         );
         assert_eq!(
-            pure_wayland.clipboard_watch_state(),
-            CapabilityState::Unsupported
+            gnome_wayland.native_drag_state(),
+            CapabilityState::Unsupported {
+                reason: CapabilityBlockReason::WaylandDragProtocolUnavailable
+            }
+        );
+        assert_eq!(
+            gnome_wayland.clipboard_watch_state(),
+            CapabilityState::Unsupported {
+                reason: CapabilityBlockReason::CompositorProtocolMissing
+            }
+        );
+        assert!(
+            gnome_wayland
+                .clipboard_watch_state()
+                .reason_locale_key()
+                .is_some()
         );
     }
 }

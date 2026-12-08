@@ -7,7 +7,7 @@
 
 use cbx_platform_shared::NativeDragData;
 #[cfg(not(target_os = "macos"))]
-use cbx_platform_shared::{DragBackend, NativeDragOutcome};
+use cbx_platform_shared::{DragBackend, NativeDragBadgeVisual, NativeDragOutcome};
 
 /// `NSDragOperationCopy` (`1`).
 pub const NS_DRAG_OPERATION_COPY: usize = 1;
@@ -34,19 +34,26 @@ pub fn is_drag_payload_empty(data: &NativeDragData) -> bool {
     }
 }
 
-/// Computes the clamped `32x32` dragging icon origin inside `contentView` around `(view_x, view_y)`.
-pub fn compute_local_drag_frame_origin(view_x: f64, view_y: f64) -> (f64, f64) {
+/// Computes the clamped `dim × dim` dragging icon origin inside `contentView` centered on
+/// `(view_x, view_y)`.
+pub fn compute_local_drag_frame_origin_for_dim(view_x: f64, view_y: f64, dim: f64) -> (f64, f64) {
+    let half = (dim * 0.5).max(0.0);
     let x = if view_x.is_finite() {
-        (view_x - 16.0).max(0.0)
+        (view_x - half).max(0.0)
     } else {
         0.0
     };
     let y = if view_y.is_finite() {
-        (view_y - 16.0).max(0.0)
+        (view_y - half).max(0.0)
     } else {
         0.0
     };
     (x, y)
+}
+
+/// Computes the clamped `32x32` dragging icon origin inside `contentView` around `(view_x, view_y)`.
+pub fn compute_local_drag_frame_origin(view_x: f64, view_y: f64) -> (f64, f64) {
+    compute_local_drag_frame_origin_for_dim(view_x, view_y, 32.0)
 }
 
 /// macOS AppKit `NSDraggingSession` backend implementing [`DragBackend`].
@@ -67,15 +74,18 @@ mod macos_impl {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use cbx_platform_shared::{
-        DragBackend, NativeDragData, NativeDragOutcome, is_http_url, mark_native_drag_finished,
-        mark_native_drag_started,
+        DRAG_BADGE_BITMAP_DIM, DragBackend, NativeDragBadgeVisual, NativeDragData,
+        NativeDragOutcome, is_http_url, mark_native_drag_finished, mark_native_drag_started,
+        rasterize_drag_badge_rgba,
     };
 
     use super::{
-        MacosDragBackend, compute_local_drag_frame_origin, is_drag_payload_empty,
-        source_operation_mask_for_payload,
+        MacosDragBackend, compute_local_drag_frame_origin, compute_local_drag_frame_origin_for_dim,
+        is_drag_payload_empty, source_operation_mask_for_payload,
     };
-    use crate::ffi::appkit::{shared_application, shared_workspace};
+    use crate::ffi::appkit::{
+        build_nsimage_from_premultiplied_rgba, shared_application, shared_workspace,
+    };
     use crate::ffi::ax_cg::is_left_mouse_button_down;
     use crate::ffi::objc::{
         AutoreleasePool, CgPoint, CgRect, CgSize, class_addMethod, cls, msg_bool0,
@@ -200,6 +210,14 @@ mod macos_impl {
 
     impl DragBackend for MacosDragBackend {
         fn start_native_drag(&self, data: &NativeDragData) -> NativeDragOutcome {
+            self.start_native_drag_with_badge(data, None)
+        }
+
+        fn start_native_drag_with_badge(
+            &self,
+            data: &NativeDragData,
+            badge: Option<&NativeDragBadgeVisual>,
+        ) -> NativeDragOutcome {
             if is_drag_payload_empty(data) || !is_left_mouse_button_down() {
                 return NativeDragOutcome::Cancelled;
             }
@@ -243,16 +261,38 @@ mod macos_impl {
                     win_mouse_pt,
                     null_mut(),
                 );
-                let (origin_x, origin_y) = compute_local_drag_frame_origin(view_pt.x, view_pt.y);
-                let drag_frame = CgRect {
-                    origin: CgPoint {
-                        x: origin_x,
-                        y: origin_y,
-                    },
-                    size: CgSize {
-                        width: 32.0,
-                        height: 32.0,
-                    },
+                let badge_nsimage = badge.and_then(|b| {
+                    let rgba = rasterize_drag_badge_rgba(b);
+                    build_nsimage_from_premultiplied_rgba(
+                        DRAG_BADGE_BITMAP_DIM,
+                        DRAG_BADGE_BITMAP_DIM,
+                        &rgba,
+                    )
+                });
+                let drag_frame = if badge_nsimage.is_some() {
+                    let dim_f = DRAG_BADGE_BITMAP_DIM as f64;
+                    let (bx, by) =
+                        compute_local_drag_frame_origin_for_dim(view_pt.x, view_pt.y, dim_f);
+                    CgRect {
+                        origin: CgPoint { x: bx, y: by },
+                        size: CgSize {
+                            width: dim_f,
+                            height: dim_f,
+                        },
+                    }
+                } else {
+                    let (origin_x, origin_y) =
+                        compute_local_drag_frame_origin(view_pt.x, view_pt.y);
+                    CgRect {
+                        origin: CgPoint {
+                            x: origin_x,
+                            y: origin_y,
+                        },
+                        size: CgSize {
+                            width: 32.0,
+                            height: 32.0,
+                        },
+                    }
                 };
 
                 let items = msg_ptr0(cls(c"NSMutableArray"), sel(c"array"));
@@ -305,12 +345,8 @@ mod macos_impl {
                             autorelease_sel,
                         );
                         if !drag_item.is_null() {
-                            msg_set_dragging_frame(
-                                drag_item,
-                                set_frame_sel,
-                                drag_frame,
-                                null_mut(),
-                            );
+                            let contents = badge_nsimage.unwrap_or(null_mut());
+                            msg_set_dragging_frame(drag_item, set_frame_sel, drag_frame, contents);
                             msg_void1_ptr(items, add_obj_sel, drag_item);
                         }
                     }
@@ -329,7 +365,9 @@ mod macos_impl {
                             if ns_url.is_null() {
                                 continue;
                             }
-                            let icon = msg_ptr1_ptr(ws, icon_for_file_sel, ns_path.cast_const());
+                            let contents = badge_nsimage.unwrap_or_else(|| {
+                                msg_ptr1_ptr(ws, icon_for_file_sel, ns_path.cast_const())
+                            });
                             let drag_item = msg_ptr0(
                                 msg_ptr1_ptr(
                                     msg_ptr0(drag_item_cls, alloc_sel),
@@ -339,7 +377,12 @@ mod macos_impl {
                                 autorelease_sel,
                             );
                             if !drag_item.is_null() {
-                                msg_set_dragging_frame(drag_item, set_frame_sel, drag_frame, icon);
+                                msg_set_dragging_frame(
+                                    drag_item,
+                                    set_frame_sel,
+                                    drag_frame,
+                                    contents,
+                                );
                                 msg_void1_ptr(items, add_obj_sel, drag_item);
                             }
                         }
@@ -379,6 +422,14 @@ mod macos_impl {
 #[cfg(not(target_os = "macos"))]
 impl DragBackend for MacosDragBackend {
     fn start_native_drag(&self, data: &NativeDragData) -> NativeDragOutcome {
+        self.start_native_drag_with_badge(data, None)
+    }
+
+    fn start_native_drag_with_badge(
+        &self,
+        data: &NativeDragData,
+        _badge: Option<&NativeDragBadgeVisual>,
+    ) -> NativeDragOutcome {
         if is_drag_payload_empty(data) {
             tracing::debug!("skipping empty macOS drag payload on non-macOS host");
             NativeDragOutcome::Cancelled
@@ -417,6 +468,10 @@ mod tests {
         ])));
 
         assert_eq!(compute_local_drag_frame_origin(40.0, 50.0), (24.0, 34.0));
+        assert_eq!(
+            compute_local_drag_frame_origin_for_dim(40.0, 50.0, 28.0),
+            (26.0, 36.0)
+        );
         assert_eq!(compute_local_drag_frame_origin(4.0, -5.0), (0.0, 0.0));
         assert_eq!(compute_local_drag_frame_origin(f64::NAN, 20.0), (0.0, 4.0));
     }

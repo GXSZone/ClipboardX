@@ -12,6 +12,7 @@ use cbx_model::{AppConfig, ClipboardPayload, PlatformError};
 use super::{PendingToastSlot, UiEvent, UiWakeupSlot, trigger_ui_wakeup};
 
 const CONFIG_FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
+const SHUTDOWN_CONFIG_FLUSH_TIMEOUT: Duration = Duration::from_millis(1500);
 
 enum ConfigPersistMsg {
     Save { sync_startup: Option<bool> },
@@ -85,6 +86,15 @@ impl ConfigPersister {
         let (ack_tx, ack_rx) = mpsc::sync_channel(1);
         if self.tx.send(ConfigPersistMsg::Flush(ack_tx)).is_ok() {
             let _ = ack_rx.recv_timeout(CONFIG_FLUSH_TIMEOUT);
+        }
+    }
+
+    /// Synchronously flushes any queued dirty `config.toml` snapshot within a bounded `1500ms`
+    /// shutdown budget.
+    pub(crate) fn flush_now(&self) {
+        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+        if self.tx.send(ConfigPersistMsg::Flush(ack_tx)).is_ok() {
+            let _ = ack_rx.recv_timeout(SHUTDOWN_CONFIG_FLUSH_TIMEOUT);
         }
     }
 }
@@ -183,7 +193,7 @@ mod tests {
             }
             persister.schedule_save(None);
         }
-        persister.flush();
+        persister.flush_now();
 
         let loaded = store.load_or_default().ok();
         assert!(loaded.is_some());

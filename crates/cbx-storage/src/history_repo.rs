@@ -174,6 +174,14 @@ impl HistoryStore {
             .map_err(|err| StorageError::Database(format!("query temp_store failed: {err}")))
     }
 
+    /// Checkpoints committed WAL frames into `history.db` and truncates the WAL journal file
+    /// to zero bytes during synchronous OS shutdown/termination flush hooks.
+    pub fn checkpoint_wal_truncate(&self) {
+        if let Ok(conn) = self.lock_conn() {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(TRUNCATE);");
+        }
+    }
+
     /// Fast-path deduplication check by `content_hash` over active items: when an existing active
     /// item matches, increments `use_count` (and bumps `updated_at` if `move_to_top` is `true`),
     /// advances `hlc_clock`, appends an `Upsert` synchronization oplog entry in the same
@@ -1375,8 +1383,9 @@ mod tests {
         assert_eq!(rows[0].id, id1);
         assert_eq!(rows[1].id, id2);
 
-        // Passive WAL checkpoint flushes cleanly without error and persists across reopen.
+        // Passive and truncating WAL checkpoints flush cleanly without error and persist across reopen.
         store.checkpoint_wal_passive();
+        store.checkpoint_wal_truncate();
         drop(store);
 
         let blobs2: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);

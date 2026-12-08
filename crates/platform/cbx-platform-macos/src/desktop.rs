@@ -4,11 +4,18 @@
 
 use cbx_model::{NativeTrayLabels, OsKind, PlatformError, TrayAction};
 use cbx_platform_shared::{
-    BRAND_TRAY_ICON_PNG, DesktopBackend, FileSingleInstanceLock, TrayCallbackDispatchSlot,
-    TrayController, sync_launch_at_startup_for_os,
+    BRAND_TRAY_ICON_PNG, DesktopBackend, FileSingleInstanceLock, ShutdownFlushHook,
+    ShutdownFlushSlot, ShutdownHookGuard, TrayCallbackDispatchSlot, TrayController,
+    sync_launch_at_startup_for_os,
 };
 
 static TRAY_DISPATCH_SLOT: TrayCallbackDispatchSlot = TrayCallbackDispatchSlot::new();
+static MACOS_SHUTDOWN_SLOT: ShutdownFlushSlot = ShutdownFlushSlot::new();
+
+#[cfg(target_os = "macos")]
+fn run_registered_macos_shutdown_flush() {
+    MACOS_SHUTDOWN_SLOT.invoke_lock_free();
+}
 
 /// Decodes the embedded 64x64 brand tray icon PNG into `(rgba_pixels, width, height)`.
 pub fn decode_brand_tray_icon_rgba() -> Result<(Vec<u8>, u32, u32), PlatformError> {
@@ -145,6 +152,16 @@ impl DesktopBackend for MacosDesktopBackend {
         sync_launch_at_startup_for_os(OsKind::MacOs, enabled)
     }
 
+    fn register_shutdown_flush(&self, hook: ShutdownFlushHook) -> ShutdownHookGuard {
+        #[cfg(target_os = "macos")]
+        {
+            crate::ffi::vision_sec::install_sigterm_flush_watcher(
+                run_registered_macos_shutdown_flush,
+            );
+        }
+        MACOS_SHUTDOWN_SLOT.register(hook)
+    }
+
     #[cfg(target_os = "macos")]
     fn create_tray(
         &self,
@@ -215,5 +232,24 @@ mod tests {
         assert!(TraySlotGuard::acquire(&local_slot).is_err());
         drop(g1);
         assert!(TraySlotGuard::acquire(&local_slot).is_ok());
+    }
+
+    #[test]
+    fn shutdown_flush_slot_executes_lock_free_and_unregisters_on_guard_drop() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+
+        static TEST_SLOT: ShutdownFlushSlot = ShutdownFlushSlot::new();
+        let count = Arc::new(AtomicUsize::new(0));
+        let count_clone = Arc::clone(&count);
+        let guard = TEST_SLOT.register(Arc::new(move || {
+            count_clone.fetch_add(1, Ordering::AcqRel);
+            let _nested = TEST_SLOT.register(Arc::new(|| {}));
+        }));
+        TEST_SLOT.invoke_lock_free();
+        assert_eq!(count.load(Ordering::Acquire), 1);
+        drop(guard);
+        TEST_SLOT.invoke_lock_free();
+        assert_eq!(count.load(Ordering::Acquire), 1);
     }
 }

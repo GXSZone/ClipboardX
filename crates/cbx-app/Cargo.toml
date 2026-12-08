@@ -17,6 +17,7 @@ workspace = true
 [dependencies]
 cbx-model.workspace = true
 cbx-platform.workspace = true
+cbx-platform-shared.workspace = true
 cbx-storage.workspace = true
 cbx-ocr.workspace = true
 cbx-updater.workspace = true
@@ -29,6 +30,7 @@ gpui-kit.workspace = true
 mimalloc.workspace = true
 tracing.workspace = true
 tracing-subscriber.workspace = true
+serde.workspace = true
 serde_json.workspace = true
 zeroize.workspace = true
 

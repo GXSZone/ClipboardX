@@ -5,7 +5,8 @@
 use std::fs::{self, File, OpenOptions};
 use std::io;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
 
 use auto_launch::AutoLaunchBuilder;
 use cbx_model::{NativeTrayLabels, OsKind, PlatformError, SingleInstanceWakeup, TrayAction};
@@ -53,7 +54,95 @@ impl TrayCallbackDispatchSlot {
     }
 }
 
-/// Platform backend contract for single-instance locking, launch-at-startup, and system tray.
+/// Synchronous bounded callback invoked on OS session logoff/shutdown (`WM_ENDSESSION`,
+/// `NSApplicationWillTerminateNotification`, POSIX `SIGTERM`) to flush `config.toml` and SQLite WAL.
+pub type ShutdownFlushHook = Arc<dyn Fn() + Send + Sync + 'static>;
+
+/// RAII registration guard that unregisters a [`ShutdownFlushHook`] when dropped.
+pub struct ShutdownHookGuard {
+    cleanup: Option<Box<dyn FnOnce() + Send>>,
+}
+
+impl ShutdownHookGuard {
+    pub fn new(cleanup: impl FnOnce() + Send + 'static) -> Self {
+        Self {
+            cleanup: Some(Box::new(cleanup)),
+        }
+    }
+
+    pub const fn noop() -> Self {
+        Self { cleanup: None }
+    }
+}
+
+impl Drop for ShutdownHookGuard {
+    fn drop(&mut self) {
+        if let Some(cleanup) = self.cleanup.take() {
+            cleanup();
+        }
+    }
+}
+
+/// Generation-keyed registry storing at most one active [`ShutdownFlushHook`] and executing it
+/// outside the internal mutex so callbacks can never deadlock on re-entrant registration or drop.
+pub struct ShutdownFlushSlot {
+    next_id: AtomicU64,
+    active: Mutex<Option<(u64, ShutdownFlushHook)>>,
+}
+
+impl Default for ShutdownFlushSlot {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
+impl ShutdownFlushSlot {
+    pub const fn new() -> Self {
+        Self {
+            next_id: AtomicU64::new(1),
+            active: Mutex::new(None),
+        }
+    }
+
+    pub fn register(&'static self, hook: ShutdownFlushHook) -> ShutdownHookGuard {
+        let id = self.next_id.fetch_add(1, Ordering::Relaxed);
+        if let Ok(mut guard) = self.active.lock() {
+            *guard = Some((id, hook));
+        }
+        ShutdownHookGuard::new(move || {
+            if let Ok(mut guard) = self.active.lock()
+                && guard.as_ref().is_some_and(|(cur_id, _)| *cur_id == id)
+            {
+                *guard = None;
+            }
+        })
+    }
+
+    pub fn invoke_lock_free(&self) {
+        let cloned = self
+            .active
+            .lock()
+            .ok()
+            .and_then(|guard| guard.as_ref().map(|(_, hook)| Arc::clone(hook)));
+        if let Some(hook) = cloned {
+            hook();
+        }
+    }
+}
+
+/// Evaluates a raw Windows `HKCU\...\Explorer\StartupApproved\Run` binary value:
+/// - Empty or missing data indicates Task Manager has not overridden the `Run` key (`true`).
+/// - Even leading status bytes (e.g. `0x02`, `0x06`) indicate approved/enabled (`true`).
+/// - Odd leading status bytes (e.g. `0x01`, `0x03`) indicate disabled in Task Manager (`false`).
+pub const fn is_windows_startup_approved_bytes(raw: &[u8]) -> bool {
+    match raw.first() {
+        None => true,
+        Some(&status) => (status & 1) == 0,
+    }
+}
+
+/// Platform backend contract for single-instance locking, launch-at-startup, system tray,
+/// and OS shutdown/logoff flush hooks.
 pub trait DesktopBackend: Send + Sync {
     /// Claims the per-user single-instance lock, returning an opaque RAII handle held for the
     /// process lifetime, or `None` if another ClipboardX instance is already running.
@@ -61,6 +150,22 @@ pub trait DesktopBackend: Send + Sync {
 
     /// Synchronizes OS launch-at-startup registration for the current executable.
     fn sync_launch_at_startup(&self, enabled: bool) -> Result<(), PlatformError>;
+
+    /// Queries whether the OS startup manager currently permits the registered autostart entry
+    /// (for example, Windows Task Manager `StartupApproved\Run`), returning `None` if unprobed.
+    fn is_launch_at_startup_approved(&self) -> Option<bool> {
+        None
+    }
+
+    /// Returns `true` when the desktop session exposes an active tray / StatusNotifier bus.
+    fn has_tray_session_bus(&self) -> bool {
+        true
+    }
+
+    /// Registers a synchronous flush hook executed when the OS signals session shutdown/termination.
+    fn register_shutdown_flush(&self, _hook: ShutdownFlushHook) -> ShutdownHookGuard {
+        ShutdownHookGuard::noop()
+    }
 
     /// Creates the OS system tray / status-bar item with initial localized menu labels.
     fn create_tray(
@@ -340,5 +445,11 @@ mod tests {
             ),
             "/Applications/My Apps/ClipboardX.app"
         );
+
+        assert!(is_windows_startup_approved_bytes(&[]));
+        assert!(is_windows_startup_approved_bytes(&[0x02, 0, 0, 0]));
+        assert!(is_windows_startup_approved_bytes(&[0x06, 0, 0, 0]));
+        assert!(!is_windows_startup_approved_bytes(&[0x03, 0, 0, 0]));
+        assert!(!is_windows_startup_approved_bytes(&[0x01, 0, 0, 0]));
     }
 }

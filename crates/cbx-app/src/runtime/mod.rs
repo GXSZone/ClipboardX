@@ -32,6 +32,7 @@ use cbx_platform::{
     SelfWriteSuppressor, TrayController, TriggerOutcome, cleanup_stale_temp_drag_pngs,
     is_reserved_system_hotkey, parse_hotkey,
 };
+use cbx_platform_shared::{ShutdownFlushHook, ShutdownHookGuard};
 use cbx_updater::StagedUpdate;
 use gpui_kit::Image;
 
@@ -44,6 +45,7 @@ use self::config_persister::{
     ConfigPersister, PENDING_TOAST_TTL, push_toast_to_slot, should_skip_captured_payload,
     take_fresh_toast_from_slot,
 };
+use self::paste_executor::PasteExecutor;
 use self::storage_worker::spawn_isolated_engine_actor;
 use self::updater_worker::{
     OcrWorkerDeps, spawn_background_maintenance, spawn_background_ocr_worker,
@@ -173,6 +175,106 @@ impl Drop for ModalDialogGuard {
     }
 }
 
+enum WorkerHotkeyCommand {
+    Poll(mpsc::SyncSender<Option<HotkeyEventKind>>),
+    Shutdown,
+}
+
+/// Pure-safe [`HotkeySubscription`] proxy keeping a potentially `!Send` OS subscription handle
+/// on the background worker thread that performed blocking XDG Desktop Portal D-Bus shortcut
+/// registration, preventing cold-start UI freezes on Wayland sessions.
+struct WorkerOwnedHotkeySubscription {
+    ready: Arc<AtomicBool>,
+    hook_active: Arc<AtomicBool>,
+    cmd_tx: Mutex<Sender<WorkerHotkeyCommand>>,
+}
+
+impl WorkerOwnedHotkeySubscription {
+    fn spawn<F>(register_fn: F, on_ready: impl FnOnce() + Send + 'static) -> Self
+    where
+        F: FnOnce() -> Result<Box<dyn HotkeySubscription>, cbx_model::PlatformError>
+            + Send
+            + 'static,
+    {
+        let ready = Arc::new(AtomicBool::new(false));
+        let hook_active = Arc::new(AtomicBool::new(false));
+        let ready_worker = Arc::clone(&ready);
+        let hook_worker = Arc::clone(&hook_active);
+        let (cmd_tx, cmd_rx) = mpsc::channel::<WorkerHotkeyCommand>();
+
+        let _ = std::thread::Builder::new()
+            .name("clipboardx-portal-hotkey-init".to_owned())
+            .spawn(move || {
+                let sub = match register_fn() {
+                    Ok(sub) => sub,
+                    Err(err) => {
+                        tracing::warn!(
+                            error = %err,
+                            "asynchronous global hotkey registration partially unavailable"
+                        );
+                        return;
+                    }
+                };
+                if matches!(cmd_rx.try_recv(), Ok(WorkerHotkeyCommand::Shutdown)) {
+                    drop(sub);
+                    return;
+                }
+                hook_worker.store(sub.is_system_hook_active(), Ordering::Release);
+                ready_worker.store(true, Ordering::Release);
+                on_ready();
+
+                while let Ok(cmd) = cmd_rx.recv() {
+                    match cmd {
+                        WorkerHotkeyCommand::Poll(reply_tx) => {
+                            let _ = reply_tx.send(sub.poll_event());
+                        }
+                        WorkerHotkeyCommand::Shutdown => break,
+                    }
+                }
+                drop(sub);
+            });
+
+        Self {
+            ready,
+            hook_active,
+            cmd_tx: Mutex::new(cmd_tx),
+        }
+    }
+}
+
+impl HotkeySubscription for WorkerOwnedHotkeySubscription {
+    fn poll_event(&self) -> Option<HotkeyEventKind> {
+        if !self.ready.load(Ordering::Acquire) {
+            return None;
+        }
+        let (reply_tx, reply_rx) = mpsc::sync_channel(1);
+        let sent = self
+            .cmd_tx
+            .lock()
+            .ok()
+            .is_some_and(|tx| tx.send(WorkerHotkeyCommand::Poll(reply_tx)).is_ok());
+        if !sent {
+            return None;
+        }
+        reply_rx
+            .recv_timeout(Duration::from_millis(20))
+            .ok()
+            .flatten()
+    }
+
+    fn is_system_hook_active(&self) -> bool {
+        self.hook_active.load(Ordering::Acquire)
+    }
+}
+
+impl Drop for WorkerOwnedHotkeySubscription {
+    fn drop(&mut self) {
+        if let Ok(tx) = self.cmd_tx.lock() {
+            let _ = tx.send(WorkerHotkeyCommand::Shutdown);
+        }
+    }
+}
+
 /// Shared application runtime coordinating [`CoreEngineActor`], wait-free [`RenderSnapshot`]
 /// reads, cross-platform [`PlatformBundle`] services, and UI-thread GPU image caches.
 pub struct AppRuntime {
@@ -195,6 +297,7 @@ pub struct AppRuntime {
     modal_dialog_depth: Arc<AtomicUsize>,
     pub platform: Arc<PlatformBundle>,
     pub cached_capabilities: PlatformCapabilities,
+    async_portal_hotkey_init: bool,
     capture_gate: CaptureGate,
     pub suppressor: SelfWriteSuppressor,
     pub paused: Arc<AtomicBool>,
@@ -208,6 +311,8 @@ pub struct AppRuntime {
     pub(crate) full_image_cache: RefCell<BoundedImageLruCache>,
     pub(crate) evicted_gpu_images: RefCell<Vec<Arc<Image>>>,
     _watcher: Mutex<Option<Box<dyn ClipboardWatchSubscription>>>,
+    _shutdown_hook_guard: ShutdownHookGuard,
+    pub(super) paste_executor: PasteExecutor,
     ui_rx: Mutex<Receiver<UiEvent>>,
     pub(super) ui_tx: Sender<UiEvent>,
     pub(super) ui_wakeup: UiWakeupSlot,
@@ -257,7 +362,9 @@ impl AppRuntime {
 
         let suppressor = SelfWriteSuppressor::new();
         let platform = Arc::new(PlatformBundle::detect_with_suppressor(suppressor.clone()));
+        platform.reload_quirks_from_dir(&paths.data_dir);
         let caps = platform.capabilities();
+        let async_portal_hotkey_init = start_background_workers && caps.portal_global_shortcuts;
 
         let (ui_tx, ui_rx) = mpsc::channel();
         let ui_wakeup: UiWakeupSlot = Arc::new(Mutex::new(None));
@@ -294,6 +401,16 @@ impl AppRuntime {
                 }
             }),
         );
+
+        let shutdown_persister = config_persister.clone();
+        let shutdown_engine = engine.clone();
+        let shutdown_flush_hook: ShutdownFlushHook = Arc::new(move || {
+            shutdown_persister.flush_now();
+            shutdown_engine.checkpoint_wal_truncate();
+        });
+        let shutdown_hook_guard = platform
+            .desktop
+            .register_shutdown_flush(shutdown_flush_hook);
 
         let plugins_dir = paths.plugins_dir.clone();
         let system_for_plugins = Arc::clone(&platform.system);
@@ -427,6 +544,7 @@ impl AppRuntime {
             modal_dialog_depth: Arc::new(AtomicUsize::new(0)),
             platform,
             cached_capabilities: caps,
+            async_portal_hotkey_init,
             capture_gate: gate,
             suppressor,
             paused,
@@ -445,6 +563,8 @@ impl AppRuntime {
             )),
             evicted_gpu_images: RefCell::new(Vec::new()),
             _watcher: Mutex::new(watcher),
+            _shutdown_hook_guard: shutdown_hook_guard,
+            paste_executor: PasteExecutor::new(),
             ui_rx: Mutex::new(ui_rx),
             ui_tx,
             ui_wakeup,
@@ -518,18 +638,46 @@ impl AppRuntime {
 
     /// Initializes the OS tray icon and global hotkeys **after** GPUI has started its native
     /// application loop (`Application::run`).
+    ///
+    /// On Wayland sessions backed by `xdg-desktop-portal` (`portal_global_shortcuts == true`),
+    /// initial registration runs asynchronously on a background worker thread so interactive
+    /// portal permission prompts never block cold-start window rendering.
     pub fn init_desktop_integrations(&self) {
         let cfg = self.snapshot_config();
-        let sub = match self.register_hotkeys_with_slot(
-            &cfg.toggle_hotkey,
-            &cfg.compact_hotkey,
-            &cfg.pause_hotkey,
-            None,
-        ) {
-            Ok(sub) => Some(sub),
-            Err(err) => {
-                tracing::warn!(error = %err, "global hotkey registration partially unavailable");
-                None
+        let sub: Option<Box<dyn HotkeySubscription>> = if self.async_portal_hotkey_init {
+            if let Ok(mut guard) = self.last_hotkey_issue.lock() {
+                *guard = None;
+            }
+            let input = Arc::clone(&self.platform.input);
+            let toggle = cfg.toggle_hotkey.clone();
+            let compact = cfg.compact_hotkey.clone();
+            let pause = cfg.pause_hotkey.clone();
+            let issue_cb = self.build_hotkey_issue_callback();
+            let ui_tx = self.ui_tx.clone();
+            let wakeup = Arc::clone(&self.ui_wakeup);
+            let proxy = WorkerOwnedHotkeySubscription::spawn(
+                move || input.register_hotkeys(&toggle, &compact, &pause, None, issue_cb),
+                move || {
+                    let _ = ui_tx.send(UiEvent::ConfigUpdated);
+                    trigger_ui_wakeup(&wakeup);
+                },
+            );
+            Some(Box::new(proxy))
+        } else {
+            match self.register_hotkeys_with_slot(
+                &cfg.toggle_hotkey,
+                &cfg.compact_hotkey,
+                &cfg.pause_hotkey,
+                None,
+            ) {
+                Ok(sub) => Some(sub),
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "global hotkey registration partially unavailable"
+                    );
+                    None
+                }
             }
         };
         if let Ok(mut guard) = self.hotkey_sub.lock() {
@@ -617,11 +765,11 @@ impl AppRuntime {
         self.config_persister.flush();
     }
 
-    /// Flushes pending config writes, checkpoints both SQLite WAL files passively via the single-writer
-    /// actor, and drops global OS hotkey and tray registrations cleanly before process exit.
+    /// Flushes pending config writes, checkpoints and truncates SQLite WAL files via the
+    /// single-writer actor, and drops global OS hotkey and tray registrations before process exit.
     pub fn shutdown_gracefully(&self) {
-        self.flush_pending_config();
-        self.engine.checkpoint_wal_passive();
+        self.config_persister.flush_now();
+        self.engine.checkpoint_wal_truncate();
         if let Ok(mut guard) = self.hotkey_sub.lock() {
             *guard = None;
         }
@@ -1249,5 +1397,74 @@ mod tests {
             rt.engine.shutdown();
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn worker_owned_hotkey_subscription_bridges_non_send_handle_without_blocking_caller() {
+        struct NonSendStubSub {
+            _not_send: Rc<()>,
+            fired: AtomicBool,
+            dropped: Arc<AtomicBool>,
+        }
+
+        impl HotkeySubscription for NonSendStubSub {
+            fn poll_event(&self) -> Option<HotkeyEventKind> {
+                if !self.fired.swap(true, Ordering::AcqRel) {
+                    Some(HotkeyEventKind::TogglePanelPressed)
+                } else {
+                    None
+                }
+            }
+
+            fn is_system_hook_active(&self) -> bool {
+                true
+            }
+        }
+
+        impl Drop for NonSendStubSub {
+            fn drop(&mut self) {
+                self.dropped.store(true, Ordering::Release);
+            }
+        }
+
+        let (release_tx, release_rx) = mpsc::sync_channel::<()>(1);
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<()>(1);
+        let dropped = Arc::new(AtomicBool::new(false));
+        let dropped_in_worker = Arc::clone(&dropped);
+
+        let proxy = WorkerOwnedHotkeySubscription::spawn(
+            move || {
+                let _ = release_rx.recv_timeout(Duration::from_secs(2));
+                Ok(Box::new(NonSendStubSub {
+                    _not_send: Rc::new(()),
+                    fired: AtomicBool::new(false),
+                    dropped: dropped_in_worker,
+                }))
+            },
+            move || {
+                let _ = ready_tx.send(());
+            },
+        );
+
+        // Before portal callback finishes, polling returns immediately without blocking.
+        assert_eq!(proxy.poll_event(), None);
+        assert!(!proxy.is_system_hook_active());
+
+        let _ = release_tx.send(());
+        assert!(ready_rx.recv_timeout(Duration::from_secs(2)).is_ok());
+
+        assert!(proxy.is_system_hook_active());
+        assert_eq!(
+            proxy.poll_event(),
+            Some(HotkeyEventKind::TogglePanelPressed)
+        );
+        assert_eq!(proxy.poll_event(), None);
+
+        drop(proxy);
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while !dropped.load(Ordering::Acquire) && Instant::now() < deadline {
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        assert!(dropped.load(Ordering::Acquire));
     }
 }

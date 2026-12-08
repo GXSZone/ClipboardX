@@ -4,6 +4,7 @@
 use std::path::{Path, PathBuf};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
+use std::time::Duration;
 
 use cbx_model::{
     AppConfig, CapturedClipboardEvent, ClipItemId, ClipboardPayload, ClipboardWriteBatch,
@@ -208,6 +209,9 @@ pub enum EngineCommand {
         reply: Sender<u64>,
     },
     CheckpointWalPassive {
+        reply: Option<Sender<()>>,
+    },
+    CheckpointWalTruncate {
         reply: Option<Sender<()>>,
     },
     ExportCbx {
@@ -682,6 +686,22 @@ impl CoreEngineActor {
         }
     }
 
+    /// Requests a synchronous `WAL TRUNCATE` checkpoint on the single-writer actor thread with
+    /// a bounded `1500ms` timeout so OS shutdown hooks never block indefinitely.
+    pub fn checkpoint_wal_truncate(&self) {
+        const SHUTDOWN_WAL_TIMEOUT: Duration = Duration::from_millis(1500);
+        let (reply_tx, reply_rx) = crossbeam_channel::bounded(1);
+        if self
+            .tx
+            .send(EngineCommand::CheckpointWalTruncate {
+                reply: Some(reply_tx),
+            })
+            .is_ok()
+        {
+            let _ = reply_rx.recv_timeout(SHUTDOWN_WAL_TIMEOUT);
+        }
+    }
+
     pub fn export_cbx(
         &self,
         path: &Path,
@@ -1010,6 +1030,12 @@ fn run_actor_loop(mut engine: CoreEngine, rx: Receiver<EngineCommand>) {
             }
             EngineCommand::CheckpointWalPassive { reply } => {
                 engine.checkpoint_wal_passive();
+                if let Some(tx) = reply {
+                    let _ = tx.send(());
+                }
+            }
+            EngineCommand::CheckpointWalTruncate { reply } => {
+                engine.checkpoint_wal_truncate();
                 if let Some(tx) = reply {
                     let _ = tx.send(());
                 }

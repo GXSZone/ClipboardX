@@ -13,7 +13,8 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cbx_model::{
-    OcrError, OcrOutput, OcrProvider, PlatformCapabilities, PlatformError, SecretStorePolicy,
+    ClipboardAccessPermission, OcrError, OcrOutput, OcrProvider, PlatformCapabilities,
+    PlatformError, SecretStorePolicy,
 };
 use cbx_platform_shared::{
     SystemBackend, query_unix_utc_offset_seconds, swap_directories_with_rollback,
@@ -21,7 +22,16 @@ use cbx_platform_shared::{
 };
 
 #[cfg(target_os = "macos")]
-use crate::ffi::{ax_cg, vision_sec};
+use crate::ffi::{appkit, ax_cg, vision_sec};
+
+/// Apple AppKit `NSPasteboardAccessBehaviorDefault` (`0`).
+pub const NS_PASTEBOARD_ACCESS_BEHAVIOR_DEFAULT: isize = 0;
+/// Apple AppKit `NSPasteboardAccessBehaviorAsk` (`1`).
+pub const NS_PASTEBOARD_ACCESS_BEHAVIOR_ASK: isize = 1;
+/// Apple AppKit `NSPasteboardAccessBehaviorAlwaysAllow` (`2`).
+pub const NS_PASTEBOARD_ACCESS_BEHAVIOR_ALWAYS_ALLOW: isize = 2;
+/// Apple AppKit `NSPasteboardAccessBehaviorAlwaysDeny` (`3`).
+pub const NS_PASTEBOARD_ACCESS_BEHAVIOR_ALWAYS_DENY: isize = 3;
 
 /// Darwin `renamex_np` flag (`RENAME_SWAP`) performing an atomic kernel-level directory swap.
 pub const DARWIN_RENAME_SWAP: u32 = 0x0000_0002;
@@ -70,6 +80,28 @@ pub fn classify_macos_secret_store_policy(team_identifier: Option<&str>) -> Secr
     match team_identifier.map(str::trim) {
         Some(id) if !id.is_empty() => SecretStorePolicy::OsKeyring,
         _ => SecretStorePolicy::LocalProtectedFileWithKeyringMigration,
+    }
+}
+
+/// Maps an optional macOS 15.4+ / Tahoe `NSPasteboardAccessBehavior` raw integer into
+/// [`ClipboardAccessPermission`].
+///
+/// Only explicit `Ask` (`1`) maps to [`ClipboardAccessPermission::PromptOnBackgroundRead`] and
+/// `AlwaysDeny` (`3`) maps to [`ClipboardAccessPermission::Denied`]; `Default` (`0`),
+/// `AlwaysAllow` (`2`), and pre-15.4 runtimes lacking the selector (`None`) map to
+/// [`ClipboardAccessPermission::Granted`] to avoid false degradation warnings.
+pub const fn classify_macos_pasteboard_access_behavior(
+    raw: Option<isize>,
+) -> ClipboardAccessPermission {
+    match raw {
+        Some(NS_PASTEBOARD_ACCESS_BEHAVIOR_ASK) => {
+            ClipboardAccessPermission::PromptOnBackgroundRead
+        }
+        Some(NS_PASTEBOARD_ACCESS_BEHAVIOR_ALWAYS_DENY) => ClipboardAccessPermission::Denied,
+        None
+        | Some(NS_PASTEBOARD_ACCESS_BEHAVIOR_DEFAULT)
+        | Some(NS_PASTEBOARD_ACCESS_BEHAVIOR_ALWAYS_ALLOW)
+        | Some(_) => ClipboardAccessPermission::Granted,
     }
 }
 
@@ -327,8 +359,12 @@ impl SystemBackend for MacosSystemBackend {
     fn detect_capabilities(&self) -> PlatformCapabilities {
         #[cfg(target_os = "macos")]
         {
+            let access_perm = classify_macos_pasteboard_access_behavior(
+                appkit::query_general_pasteboard_access_behavior(),
+            );
             PlatformCapabilities::macos_cocoa(ax_cg::is_accessibility_trusted())
                 .with_secret_store_policy(detect_macos_secret_store_policy())
+                .with_clipboard_access_permission(access_perm)
         }
         #[cfg(not(target_os = "macos"))]
         {
@@ -487,6 +523,65 @@ mod tests {
         let signed_caps = PlatformCapabilities::macos_cocoa(true)
             .with_secret_store_policy(classify_macos_secret_store_policy(Some("TEAM42")));
         assert!(signed_caps.supports_trusted_vault_keyring());
+    }
+
+    #[test]
+    fn pasteboard_access_behavior_classifier_maps_all_apple_enum_variants_and_none() {
+        use cbx_model::{CapabilityBlockReason, CapabilityDegradeReason, CapabilityState};
+
+        assert_eq!(
+            classify_macos_pasteboard_access_behavior(None),
+            ClipboardAccessPermission::Granted
+        );
+        assert_eq!(
+            classify_macos_pasteboard_access_behavior(Some(NS_PASTEBOARD_ACCESS_BEHAVIOR_DEFAULT)),
+            ClipboardAccessPermission::Granted
+        );
+        assert_eq!(
+            classify_macos_pasteboard_access_behavior(Some(NS_PASTEBOARD_ACCESS_BEHAVIOR_ASK)),
+            ClipboardAccessPermission::PromptOnBackgroundRead
+        );
+        assert_eq!(
+            classify_macos_pasteboard_access_behavior(Some(
+                NS_PASTEBOARD_ACCESS_BEHAVIOR_ALWAYS_ALLOW
+            )),
+            ClipboardAccessPermission::Granted
+        );
+        assert_eq!(
+            classify_macos_pasteboard_access_behavior(Some(
+                NS_PASTEBOARD_ACCESS_BEHAVIOR_ALWAYS_DENY
+            )),
+            ClipboardAccessPermission::Denied
+        );
+        assert_eq!(
+            classify_macos_pasteboard_access_behavior(Some(99)),
+            ClipboardAccessPermission::Granted
+        );
+
+        let default_caps = PlatformCapabilities::macos_cocoa(true)
+            .with_clipboard_access_permission(classify_macos_pasteboard_access_behavior(Some(0)));
+        assert_eq!(
+            default_caps.clipboard_watch_state(),
+            CapabilityState::Supported
+        );
+
+        let ask_caps = PlatformCapabilities::macos_cocoa(true)
+            .with_clipboard_access_permission(classify_macos_pasteboard_access_behavior(Some(1)));
+        assert_eq!(
+            ask_caps.clipboard_watch_state(),
+            CapabilityState::Degraded {
+                reason: CapabilityDegradeReason::RequiresClipboardAccessPermission,
+            }
+        );
+
+        let deny_caps = PlatformCapabilities::macos_cocoa(true)
+            .with_clipboard_access_permission(classify_macos_pasteboard_access_behavior(Some(3)));
+        assert_eq!(
+            deny_caps.clipboard_watch_state(),
+            CapabilityState::Unsupported {
+                reason: CapabilityBlockReason::ClipboardAccessDenied,
+            }
+        );
     }
 
     #[test]

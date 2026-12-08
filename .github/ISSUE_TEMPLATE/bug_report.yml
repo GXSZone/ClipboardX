@@ -1,0 +1,61 @@
+name: "Bug Report / 故障反馈"
+description: "Report a bug, crash, or desktop session compatibility issue with zero-privacy diagnostics"
+title: "[Bug]: "
+labels: ["bug"]
+body:
+  - type: markdown
+    attributes:
+      value: |
+        Thanks for helping improve **ClipboardX**!
+        ClipboardX runs 100% offline with zero telemetry — pasting the privacy-safe output of `clipboardx --diagnose` below lets us pinpoint OS/Wayland/macOS/Win32 session issues immediately without exposing any clipboard records, vault data, window titles, or OS usernames.
+
+  - type: textarea
+    id: summary
+    attributes:
+      label: "What happened? / 问题描述"
+      description: "Briefly describe the unexpected behavior, crash, or platform compatibility issue."
+      placeholder: "e.g. Auto-paste falls back to copy-only when pasting into WezTerm under KDE Wayland..."
+    validations:
+      required: true
+
+  - type: textarea
+    id: steps
+    attributes:
+      label: "Steps to Reproduce / 复现步骤"
+      description: "Minimal steps to trigger the issue."
+      value: |
+        1.
+        2.
+        3.
+    validations:
+      required: true
+
+  - type: textarea
+    id: expected
+    attributes:
+      label: "Expected Behavior / 预期行为"
+      placeholder: "What did you expect ClipboardX to do instead?"
+    validations:
+      required: false
+
+  - type: textarea
+    id: diagnose
+    attributes:
+      label: "Environment Diagnostics (`clipboardx --diagnose`) / 零隐私环境诊断输出"
+      description: |
+        Run one of the commands below in your terminal and paste the fenced JSON output directly:
+        - **Windows**: `clipboardx.exe --diagnose`
+        - **macOS**: `/Applications/ClipboardX.app/Contents/MacOS/clipboardx --diagnose`
+        - **Linux**: `clipboardx --diagnose` (or `./ClipboardX.AppImage --diagnose`)
+
+        *(Privacy guarantee: `--diagnose` never opens SQLite connections, never reads clipboard history, group names, or vault credentials, omits monitor serial numbers, and automatically redacts user home directories to `<HOME>`.)*
+      placeholder: |
+        ```json
+        {
+          "version": "...",
+          "os": "...",
+          ...
+        }
+        ```
+    validations:
+      required: true

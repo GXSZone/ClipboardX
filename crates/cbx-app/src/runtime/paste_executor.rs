@@ -1,9 +1,11 @@
-//! Two-stage focus-verified paste orchestration and on-demand zeroizing vault autofill.
+//! Serial single-consumer paste and credential autofill executor preventing focus and keystroke
+//! interleaving races across rapid consecutive paste triggers.
 
-use std::sync::Arc;
-use std::sync::mpsc::Sender;
+use std::sync::mpsc::{self, Sender};
+use std::sync::{Arc, Mutex};
 use std::thread;
 
+use cbx_engine::CoreEngineActor;
 use cbx_model::{
     ClipItemId, ClipboardPayload, ClipboardXError, ForegroundWindowToken, PasteActionMode,
     VaultEntryId,
@@ -13,36 +15,134 @@ use cbx_platform::{AutofillAction, PlatformBundle};
 use super::config_persister::{push_toast_to_slot, toast_message_for_platform_error};
 use super::{AppRuntime, PendingToastSlot, UiEvent, UiWakeupSlot};
 
-/// Verifies that the previously restored external foreground window is active and safe before
-/// emitting the native paste shortcut; degrades safely to clipboard-only copy on refusal and
-/// surfaces actionable platform restriction notices via short-lived Toast.
-pub(super) fn spawn_verify_and_paste(
-    platform: Arc<PlatformBundle>,
-    token: Option<ForegroundWindowToken>,
-    label: &'static str,
-    toast_slot: PendingToastSlot,
-    ui_tx: Sender<UiEvent>,
-    ui_wakeup: UiWakeupSlot,
-) {
-    let Some(target) = token else {
-        tracing::debug!(
-            action = label,
-            "skipping simulated paste: no prior foreground window"
-        );
-        return;
-    };
-    thread::spawn(move || {
-        if let Err(err) = platform.verify_and_paste(target) {
-            tracing::warn!(
-                action = label,
-                error = %err,
-                "auto-paste verify/inject failed; degrading to clipboard-only copy"
-            );
-            if let Some(msg) = toast_message_for_platform_error(&err) {
-                push_toast_to_slot(&toast_slot, &ui_tx, &ui_wakeup, msg);
+type BoxedPasteTask = Box<dyn FnOnce() + Send + 'static>;
+
+/// On-demand single-queue serial worker executing OS focus verification, synthetic paste
+/// chords, and vault autofill sequences strictly one after another in FIFO order.
+#[derive(Clone, Default)]
+pub(crate) struct PasteExecutor {
+    tx: Arc<Mutex<Option<Sender<BoxedPasteTask>>>>,
+}
+
+pub(super) struct VaultAutofillRequest {
+    pub(super) engine: CoreEngineActor,
+    pub(super) platform: Arc<PlatformBundle>,
+    pub(super) id: VaultEntryId,
+    pub(super) token: Option<ForegroundWindowToken>,
+    pub(super) action: AutofillAction,
+    pub(super) restore: bool,
+    pub(super) toast_slot: PendingToastSlot,
+    pub(super) ui_tx: Sender<UiEvent>,
+    pub(super) ui_wakeup: UiWakeupSlot,
+}
+
+impl PasteExecutor {
+    pub(crate) fn new() -> Self {
+        Self::default()
+    }
+
+    /// Enqueues a focus-sensitive paste or autofill closure onto the single-consumer worker thread,
+    /// lazily spawning the worker on first use and respawning if the channel ever disconnected.
+    pub(crate) fn enqueue(&self, task: impl FnOnce() + Send + 'static) {
+        let mut boxed: Option<BoxedPasteTask> = Some(Box::new(task));
+        let Ok(mut slot) = self.tx.lock() else {
+            return;
+        };
+
+        if let Some(existing_tx) = slot.as_ref()
+            && let Some(job) = boxed.take()
+        {
+            match existing_tx.send(job) {
+                Ok(()) => return,
+                Err(rejected) => {
+                    boxed = Some(rejected.0);
+                    *slot = None;
+                }
             }
         }
-    });
+
+        let Some(job) = boxed.take() else {
+            return;
+        };
+        let (tx, rx) = mpsc::channel::<BoxedPasteTask>();
+        let spawned = thread::Builder::new()
+            .name("clipboardx-paste-executor".to_owned())
+            .spawn(move || {
+                while let Ok(next_task) = rx.recv() {
+                    next_task();
+                }
+            });
+        if spawned.is_ok() {
+            let _ = tx.send(job);
+            *slot = Some(tx);
+        }
+    }
+
+    /// Enqueues a Stage-2 foreground focus verification and native paste shortcut emission.
+    pub(super) fn enqueue_verify_and_paste(
+        &self,
+        platform: Arc<PlatformBundle>,
+        token: Option<ForegroundWindowToken>,
+        label: &'static str,
+        toast_slot: PendingToastSlot,
+        ui_tx: Sender<UiEvent>,
+        ui_wakeup: UiWakeupSlot,
+    ) {
+        let Some(target) = token else {
+            tracing::debug!(
+                action = label,
+                "skipping simulated paste: no prior foreground window"
+            );
+            return;
+        };
+        self.enqueue(move || {
+            if let Err(err) = platform.verify_and_paste(target) {
+                tracing::warn!(
+                    action = label,
+                    error = %err,
+                    "auto-paste verify/inject failed; degrading to clipboard-only copy"
+                );
+                if let Some(msg) = toast_message_for_platform_error(&err) {
+                    push_toast_to_slot(&toast_slot, &ui_tx, &ui_wakeup, msg);
+                }
+            }
+        });
+    }
+
+    /// Enqueues an on-demand zeroizing vault credential lookup and autofill sequence on the same
+    /// serial queue so autofill keystrokes never overlap with pending auto-paste jobs.
+    pub(super) fn enqueue_vault_autofill(&self, req: VaultAutofillRequest) {
+        let VaultAutofillRequest {
+            engine,
+            platform,
+            id,
+            token,
+            action,
+            restore,
+            toast_slot,
+            ui_tx,
+            ui_wakeup,
+        } = req;
+        self.enqueue(move || {
+            let secret = match engine.load_vault_secret(id) {
+                Ok(secret) => secret,
+                Err(err) => {
+                    tracing::warn!(error = %err, "vault secret on-demand lookup failed");
+                    let _ = ui_tx.send(UiEvent::HistoryUpdated);
+                    super::trigger_ui_wakeup(&ui_wakeup);
+                    return;
+                }
+            };
+            if let Err(err) = platform.autofill_secret(token, &secret, action, restore) {
+                tracing::warn!(error = %err, "vault autofill failed");
+                if let ClipboardXError::Platform(ref perr) = err
+                    && let Some(msg) = toast_message_for_platform_error(perr)
+                {
+                    push_toast_to_slot(&toast_slot, &ui_tx, &ui_wakeup, msg);
+                }
+            }
+        });
+    }
 }
 
 impl AppRuntime {
@@ -54,8 +154,8 @@ impl AppRuntime {
         }
     }
 
-    /// Launches Stage-2 background foreground verification and native paste injection for any
-    /// queued paste action after the UI thread has hidden the panel and restored focus.
+    /// Enqueues Stage-2 background foreground verification and native paste injection onto the
+    /// serial [`PasteExecutor`] after the UI thread has hidden the panel and restored focus.
     pub fn dispatch_pending_auto_paste(&self) {
         let pending = self
             .pending_auto_paste
@@ -63,7 +163,7 @@ impl AppRuntime {
             .ok()
             .and_then(|mut guard| guard.take());
         if let Some((token, label)) = pending {
-            spawn_verify_and_paste(
+            self.paste_executor.enqueue_verify_and_paste(
                 Arc::clone(&self.platform),
                 token,
                 label,
@@ -157,36 +257,68 @@ impl AppRuntime {
     }
 
     /// Loads `id`'s zeroizing [`cbx_model::VaultSecretDetail`] on demand off the GPUI render
-    /// thread and runs credential autofill (or single-field paste) with RAII prior-clipboard
-    /// snapshot restoration so plaintext passwords never reside in list state.
+    /// thread and runs credential autofill (or single-field paste) on the serial [`PasteExecutor`]
+    /// with RAII prior-clipboard snapshot restoration so plaintext passwords never reside in list state.
     pub fn execute_vault_autofill(&self, id: VaultEntryId, action: AutofillAction) {
         let cfg = self.snapshot_config();
         let restore = cfg.restore_clipboard_after_autofill;
         let token = self.current_foreground_target();
-        let platform = Arc::clone(&self.platform);
-        let engine = self.engine.clone();
-        let toast_slot = Arc::clone(&self.pending_toast);
-        let ui_tx = self.ui_tx.clone();
-        let ui_wakeup = Arc::clone(&self.ui_wakeup);
+        self.paste_executor
+            .enqueue_vault_autofill(VaultAutofillRequest {
+                engine: self.engine.clone(),
+                platform: Arc::clone(&self.platform),
+                id,
+                token,
+                action,
+                restore,
+                toast_slot: Arc::clone(&self.pending_toast),
+                ui_tx: self.ui_tx.clone(),
+                ui_wakeup: Arc::clone(&self.ui_wakeup),
+            });
+    }
+}
 
-        thread::spawn(move || {
-            let secret = match engine.load_vault_secret(id) {
-                Ok(secret) => secret,
-                Err(err) => {
-                    tracing::warn!(error = %err, "vault secret on-demand lookup failed");
-                    let _ = ui_tx.send(UiEvent::HistoryUpdated);
-                    super::trigger_ui_wakeup(&ui_wakeup);
-                    return;
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::time::Duration;
+
+    use super::*;
+
+    #[test]
+    fn paste_executor_serializes_rapid_back_to_back_jobs_without_interleaving() {
+        let executor = PasteExecutor::new();
+        let in_flight = Arc::new(AtomicUsize::new(0));
+        let max_concurrent = Arc::new(AtomicUsize::new(0));
+        let completed_order = Arc::new(Mutex::new(Vec::<usize>::new()));
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+
+        for seq in 0..12usize {
+            let in_flight_ref = Arc::clone(&in_flight);
+            let max_ref = Arc::clone(&max_concurrent);
+            let order_ref = Arc::clone(&completed_order);
+            let done_ref = (seq == 11).then(|| done_tx.clone());
+
+            executor.enqueue(move || {
+                let active = in_flight_ref.fetch_add(1, Ordering::AcqRel) + 1;
+                max_ref.fetch_max(active, Ordering::AcqRel);
+                thread::sleep(Duration::from_millis(3));
+                if let Ok(mut list) = order_ref.lock() {
+                    list.push(seq);
                 }
-            };
-            if let Err(err) = platform.autofill_secret(token, &secret, action, restore) {
-                tracing::warn!(error = %err, "vault autofill failed");
-                if let ClipboardXError::Platform(ref perr) = err
-                    && let Some(msg) = toast_message_for_platform_error(perr)
-                {
-                    push_toast_to_slot(&toast_slot, &ui_tx, &ui_wakeup, msg);
+                in_flight_ref.fetch_sub(1, Ordering::AcqRel);
+                if let Some(tx) = done_ref {
+                    let _ = tx.send(());
                 }
-            }
-        });
+            });
+        }
+
+        assert!(done_rx.recv_timeout(Duration::from_secs(3)).is_ok());
+        assert_eq!(max_concurrent.load(Ordering::Acquire), 1);
+        let observed = completed_order
+            .lock()
+            .map(|g| g.clone())
+            .unwrap_or_default();
+        assert_eq!(observed, (0..12).collect::<Vec<_>>());
     }
 }

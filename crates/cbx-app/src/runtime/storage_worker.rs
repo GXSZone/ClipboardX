@@ -6,13 +6,58 @@
 //! isolated from SQLite connections and lock contention.
 
 use std::sync::Arc;
+use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+use std::thread;
+use std::time::Duration;
 
 use cbx_engine::{
     AppPaths, ClipboardService, CoreEngine, CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP,
     EngineWakeup, VaultService,
 };
-use cbx_model::{AppConfig, CapabilityState, ClipboardXError, PlatformCapabilities};
+use cbx_model::{AppConfig, ClipboardXError, PlatformCapabilities, SecretStorePolicy};
 use cbx_storage::{BlobStore, CryptoKeys, HistoryStore, OsSecretStore, VaultStore};
+
+use crate::logging::redact_home_paths;
+
+const STORAGE_INIT_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(8);
+
+/// Scoped watchdog that logs a home-path-redacted `WARN` diagnostic if storage or keyring
+/// initialization stalls longer than `timeout`, and exits immediately with zero resident thread
+/// overhead as soon as initialization completes.
+struct StorageInitWatchdog {
+    done_tx: Option<SyncSender<()>>,
+}
+
+impl StorageInitWatchdog {
+    fn spawn(
+        timeout: Duration,
+        redacted_data_dir: String,
+        secret_policy: SecretStorePolicy,
+        on_timeout: impl FnOnce(&str, SecretStorePolicy, u64) + Send + 'static,
+    ) -> Self {
+        let (done_tx, done_rx) = mpsc::sync_channel::<()>(1);
+        let _ = thread::Builder::new()
+            .name("clipboardx-storage-init-watchdog".to_owned())
+            .spawn(move || {
+                if matches!(
+                    done_rx.recv_timeout(timeout),
+                    Err(RecvTimeoutError::Timeout)
+                ) {
+                    let timeout_ms = u64::try_from(timeout.as_millis()).unwrap_or(u64::MAX);
+                    on_timeout(&redacted_data_dir, secret_policy, timeout_ms);
+                }
+            });
+        Self {
+            done_tx: Some(done_tx),
+        }
+    }
+}
+
+impl Drop for StorageInitWatchdog {
+    fn drop(&mut self) {
+        drop(self.done_tx.take());
+    }
+}
 
 /// Opens keyless CAS blobs, standard plaintext `history.db` (performing one-time automatic shadow
 /// decryption only when a legacy `v0.7.x` encrypted header is detected), and mandatory-encrypted
@@ -25,6 +70,21 @@ pub(super) fn spawn_isolated_engine_actor(
     wakeup: Option<EngineWakeup>,
     before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
 ) -> Result<CoreEngineActor, ClipboardXError> {
+    let redacted_dir = redact_home_paths(&paths.data_dir.display().to_string());
+    let _watchdog = StorageInitWatchdog::spawn(
+        STORAGE_INIT_WATCHDOG_TIMEOUT,
+        redacted_dir,
+        caps.secret_store_policy,
+        |dir, policy, timeout_ms| {
+            tracing::warn!(
+                data_dir = dir,
+                secret_store_policy = ?policy,
+                elapsed_ms = timeout_ms,
+                "storage initialization exceeded watchdog threshold; OS keyring or filesystem lock may be blocking"
+            );
+        },
+    );
+
     let secret_store = Arc::new(if isolated_local_secret {
         OsSecretStore::local_file_only(paths.data_dir.as_path())
     } else {
@@ -48,7 +108,7 @@ pub(super) fn spawn_isolated_engine_actor(
     let vault_store = VaultStore::new(paths.vault_db_path.clone());
     let vault = VaultService::new(vault_store, secret_store);
     if !isolated_local_secret
-        && caps.secret_store_state() == CapabilityState::Supported
+        && caps.secret_store_state().is_supported()
         && vault.exists()
         && let Err(err) = vault.try_unlock_trusted(config.vault_unlock_policy)
     {
@@ -58,4 +118,40 @@ pub(super) fn spawn_isolated_engine_actor(
     let engine =
         CoreEngine::with_options(service, vault, config, DEFAULT_HOT_INDEX_SOFT_CAP, wakeup)?;
     CoreEngineActor::spawn(engine)
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+
+    use super::*;
+
+    #[test]
+    fn watchdog_stays_silent_when_dropped_early_and_fires_when_stalled() {
+        let fired_fast = Arc::new(AtomicBool::new(false));
+        let fast_flag = Arc::clone(&fired_fast);
+        let guard = StorageInitWatchdog::spawn(
+            Duration::from_millis(80),
+            "<HOME>/ClipboardX".to_owned(),
+            SecretStorePolicy::OsKeyring,
+            move |_, _, _| {
+                fast_flag.store(true, Ordering::Release);
+            },
+        );
+        drop(guard);
+        thread::sleep(Duration::from_millis(110));
+        assert!(!fired_fast.load(Ordering::Acquire));
+
+        let (alert_tx, alert_rx) = mpsc::sync_channel::<String>(1);
+        let _slow_guard = StorageInitWatchdog::spawn(
+            Duration::from_millis(20),
+            "<HOME>/ClipboardX".to_owned(),
+            SecretStorePolicy::OsKeyring,
+            move |dir, _, _| {
+                let _ = alert_tx.send(dir.to_owned());
+            },
+        );
+        let alerted_dir = alert_rx.recv_timeout(Duration::from_secs(2)).ok();
+        assert_eq!(alerted_dir.as_deref(), Some("<HOME>/ClipboardX"));
+    }
 }

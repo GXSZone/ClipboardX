@@ -1,18 +1,19 @@
 //! Pure-safe Linux Wayland [`ClipboardBackend`] implementation with zero third-party clipboard crate.
 //!
 //! Uses bounded, timeout-guarded `wl-paste` / `wl-copy` data-control I/O (`wlr-data-control` /
-//! `ext-data-control-v1`), real-time compositor capability probing (`WaylandDataControlPolling`,
-//! `WaylandCompositorRestricted`, or `Unavailable`), adaptive stationary-image polling throttle,
-//! and `resume_baseline_epoch` post-pause resynchronization.
+//! `ext-data-control-v1`), real-time compositor capability probing
+//! (`WaylandDataControlEventStream`, `WaylandDataControlPolling`, `WaylandCompositorRestricted`,
+//! or `Unavailable`), managed `wl-paste --watch` zero-idle-CPU event streaming with seamless
+//! adaptive-polling fallback, and `resume_baseline_epoch` post-pause resynchronization.
 
 #[cfg(target_os = "linux")]
-use std::io::{Read, Write};
+use std::io::{BufRead, BufReader, Read, Write};
 #[cfg(target_os = "linux")]
-use std::process::{Command, Stdio};
+use std::process::{Child, Command, Stdio};
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "linux")]
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 #[cfg(target_os = "linux")]
 use std::thread::{self, JoinHandle};
 #[cfg(target_os = "linux")]
@@ -42,23 +43,31 @@ const WAYLAND_POLL_INTERVAL_MS: u64 = 350;
 
 /// Pure classifier mapping a `wl-paste --list-types` probe result into [`ClipboardWatchMode`].
 ///
-/// Distinguishes an empty clipboard (`"Nothing is copied"`) from a compositor that denies
-/// background `data-control` observation (e.g. stock GNOME without data-control support).
-pub fn classify_wayland_watch_probe(
+/// When `wl-paste` supports `--watch` and the compositor exposes `ext-data-control-v1` or
+/// `zwlr-data-control-v1` (either returning current types or reporting `"Nothing is copied"`),
+/// resolves to [`ClipboardWatchMode::WaylandDataControlEventStream`]; compositors denying
+/// background `data-control` access resolve to [`ClipboardWatchMode::WaylandCompositorRestricted`].
+pub fn classify_wayland_watch_probe_with_stream(
     has_wayland_display: bool,
     wl_paste_found: bool,
+    wl_paste_supports_watch: bool,
     exit_success: bool,
     stderr_text: &str,
 ) -> ClipboardWatchMode {
     if !has_wayland_display || !wl_paste_found {
         return ClipboardWatchMode::Unavailable;
     }
+    let active_mode = if wl_paste_supports_watch {
+        ClipboardWatchMode::WaylandDataControlEventStream
+    } else {
+        ClipboardWatchMode::WaylandDataControlPolling
+    };
     if exit_success {
-        return ClipboardWatchMode::WaylandDataControlPolling;
+        return active_mode;
     }
     let low = stderr_text.to_ascii_lowercase();
     if low.contains("nothing is copied") || low.contains("no selection") {
-        return ClipboardWatchMode::WaylandDataControlPolling;
+        return active_mode;
     }
     if low.contains("does not support")
         || low.contains("not supported")
@@ -70,6 +79,23 @@ pub fn classify_wayland_watch_probe(
         return ClipboardWatchMode::WaylandCompositorRestricted;
     }
     ClipboardWatchMode::Unavailable
+}
+
+/// Pure classifier mapping a `wl-paste --list-types` probe result into [`ClipboardWatchMode`]
+/// assuming modern `wl-clipboard` (`wl-paste --watch` supported).
+pub fn classify_wayland_watch_probe(
+    has_wayland_display: bool,
+    wl_paste_found: bool,
+    exit_success: bool,
+    stderr_text: &str,
+) -> ClipboardWatchMode {
+    classify_wayland_watch_probe_with_stream(
+        has_wayland_display,
+        wl_paste_found,
+        true,
+        exit_success,
+        stderr_text,
+    )
 }
 
 /// Isolated Linux Wayland data-control clipboard backend.
@@ -190,6 +216,17 @@ fn run_wl_copy_input(args: &[&str], payload_bytes: &[u8]) -> Result<(), Platform
 }
 
 #[cfg(target_os = "linux")]
+fn wl_paste_supports_watch_flag() -> bool {
+    static SUPPORTS_WATCH: OnceLock<bool> = OnceLock::new();
+    *SUPPORTS_WATCH.get_or_init(|| {
+        run_wl_paste_bounded(&["--help"], 16 * 1024).is_some_and(|out| {
+            let combined = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), out.stderr);
+            combined.contains("--watch")
+        })
+    })
+}
+
+#[cfg(target_os = "linux")]
 fn list_wayland_formats() -> Result<Vec<String>, ClipboardWatchMode> {
     let has_display = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
     if !has_display {
@@ -207,8 +244,10 @@ fn list_wayland_formats() -> Result<Vec<String>, ClipboardWatchMode> {
             .collect();
         return Ok(formats);
     }
-    let mode = classify_wayland_watch_probe(true, true, false, &out.stderr);
-    if mode == ClipboardWatchMode::WaylandDataControlPolling {
+    let supports_watch = wl_paste_supports_watch_flag();
+    let mode =
+        classify_wayland_watch_probe_with_stream(true, true, supports_watch, false, &out.stderr);
+    if mode.is_available() {
         Ok(Vec::new())
     } else {
         Err(mode)
@@ -389,15 +428,22 @@ fn probe_wayland_snapshot(
 }
 
 #[cfg(target_os = "linux")]
-struct WaylandPollingSubscription {
+struct WaylandWatchSubscription {
     stop_flag: Arc<AtomicBool>,
+    watch_child: Arc<Mutex<Option<Child>>>,
     worker: Mutex<Option<JoinHandle<()>>>,
 }
 
 #[cfg(target_os = "linux")]
-impl ClipboardWatchSubscription for WaylandPollingSubscription {
+impl ClipboardWatchSubscription for WaylandWatchSubscription {
     fn stop(&mut self) {
         self.stop_flag.store(true, Ordering::Release);
+        if let Ok(mut child_slot) = self.watch_child.lock()
+            && let Some(mut child) = child_slot.take()
+        {
+            let _ = child.kill();
+            let _ = child.wait();
+        }
         if let Ok(mut slot) = self.worker.lock()
             && let Some(handle) = slot.take()
             && handle.thread().id() != thread::current().id()
@@ -408,9 +454,76 @@ impl ClipboardWatchSubscription for WaylandPollingSubscription {
 }
 
 #[cfg(target_os = "linux")]
-impl Drop for WaylandPollingSubscription {
+impl Drop for WaylandWatchSubscription {
     fn drop(&mut self) {
         self.stop();
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn run_polling_wayland_watcher(processor: &NativeChangeProcessor, stop_worker: &AtomicBool) {
+    let mut throttle = WaylandImagePollThrottle::default();
+    let mut was_paused = processor.gate.is_paused();
+    let mut seen_resume_epoch = processor.gate.resume_baseline_epoch();
+    let mut last_snapshot = if was_paused {
+        None
+    } else {
+        probe_wayland_snapshot(None, &mut throttle)
+    };
+
+    while !stop_worker.load(Ordering::Acquire) {
+        if !sleep_interruptible(stop_worker, WAYLAND_POLL_INTERVAL_MS) {
+            return;
+        }
+        if processor.gate.is_paused() {
+            was_paused = true;
+            continue;
+        }
+        let current_epoch = processor.gate.resume_baseline_epoch();
+        if should_resync_wayland_baseline(was_paused, seen_resume_epoch, current_epoch) {
+            throttle.reset();
+            last_snapshot = probe_wayland_snapshot(None, &mut throttle);
+            was_paused = false;
+            seen_resume_epoch = current_epoch;
+            continue;
+        }
+
+        let next_snapshot = probe_wayland_snapshot(last_snapshot.as_ref(), &mut throttle);
+        if next_snapshot != last_snapshot {
+            let has_content = next_snapshot.is_some();
+            last_snapshot = next_snapshot;
+            throttle.reset();
+            if has_content {
+                processor.process_change(0, probe_wayland_transaction);
+            }
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+fn try_spawn_wl_paste_watch_child() -> Option<(Child, std::process::ChildStdout)> {
+    if !wl_paste_supports_watch_flag() {
+        return None;
+    }
+    let mut child = Command::new("wl-paste")
+        .args(["--watch", "echo", "cbx"])
+        .stdin(Stdio::null())
+        .stdout(Stdio::piped())
+        .stderr(Stdio::null())
+        .spawn()
+        .ok()?;
+    // Verify the child did not immediately fail (e.g. unsupported flag or compositor rejection).
+    thread::sleep(Duration::from_millis(35));
+    match child.try_wait() {
+        Ok(None) => {
+            let stdout = child.stdout.take()?;
+            Some((child, stdout))
+        }
+        Ok(Some(_)) | Err(_) => {
+            let _ = child.kill();
+            let _ = child.wait();
+            None
+        }
     }
 }
 
@@ -419,7 +532,13 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
         #[cfg(target_os = "linux")]
         {
             match list_wayland_formats() {
-                Ok(_) => ClipboardWatchMode::WaylandDataControlPolling,
+                Ok(_) => {
+                    if wl_paste_supports_watch_flag() {
+                        ClipboardWatchMode::WaylandDataControlEventStream
+                    } else {
+                        ClipboardWatchMode::WaylandDataControlPolling
+                    }
+                }
                 Err(mode) => mode,
             }
         }
@@ -546,8 +665,9 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
                             .to_owned(),
                     ));
                 }
-                ClipboardWatchMode::EventDriven | ClipboardWatchMode::WaylandDataControlPolling => {
-                }
+                ClipboardWatchMode::EventDriven
+                | ClipboardWatchMode::WaylandDataControlEventStream
+                | ClipboardWatchMode::WaylandDataControlPolling => {}
             }
 
             let processor = NativeChangeProcessor::new(
@@ -559,58 +679,109 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
             );
             let stop_flag = Arc::new(AtomicBool::new(false));
             let stop_worker = Arc::clone(&stop_flag);
+            let watch_child: Arc<Mutex<Option<Child>>> = Arc::new(Mutex::new(None));
+            let watch_child_worker = Arc::clone(&watch_child);
+
+            let initial_stream = try_spawn_wl_paste_watch_child();
+            let stdout_stream = if let Some((child, stdout)) = initial_stream {
+                if let Ok(mut slot) = watch_child.lock() {
+                    *slot = Some(child);
+                }
+                Some(stdout)
+            } else {
+                None
+            };
 
             let handle = thread::Builder::new()
                 .name("cbx-wayland-clipboard-watcher".to_owned())
                 .spawn(move || {
-                    let mut throttle = WaylandImagePollThrottle::default();
-                    let mut was_paused = processor.gate.is_paused();
-                    let mut seen_resume_epoch = processor.gate.resume_baseline_epoch();
-                    let mut last_snapshot = if was_paused {
-                        None
-                    } else {
-                        probe_wayland_snapshot(None, &mut throttle)
-                    };
+                    if let Some(stdout) = stdout_stream {
+                        let mut reader = BufReader::new(stdout);
+                        let mut line = String::new();
+                        let mut throttle = WaylandImagePollThrottle::default();
+                        let mut was_paused = processor.gate.is_paused();
+                        let mut seen_resume_epoch = processor.gate.resume_baseline_epoch();
+                        let mut last_snapshot = if was_paused {
+                            None
+                        } else {
+                            probe_wayland_snapshot(None, &mut throttle)
+                        };
+                        let mut first_banner_seen = false;
 
-                    while !stop_worker.load(Ordering::Acquire) {
-                        if !sleep_interruptible(&stop_worker, WAYLAND_POLL_INTERVAL_MS) {
-                            return;
-                        }
-                        if processor.gate.is_paused() {
-                            was_paused = true;
-                            continue;
-                        }
-                        let current_epoch = processor.gate.resume_baseline_epoch();
-                        if should_resync_wayland_baseline(
-                            was_paused,
-                            seen_resume_epoch,
-                            current_epoch,
-                        ) {
-                            throttle.reset();
-                            last_snapshot = probe_wayland_snapshot(None, &mut throttle);
-                            was_paused = false;
-                            seen_resume_epoch = current_epoch;
-                            continue;
-                        }
-
-                        let next_snapshot =
-                            probe_wayland_snapshot(last_snapshot.as_ref(), &mut throttle);
-                        if next_snapshot != last_snapshot {
-                            let has_content = next_snapshot.is_some();
-                            last_snapshot = next_snapshot;
-                            throttle.reset();
-                            if has_content {
-                                processor.process_change(0, probe_wayland_transaction);
+                        loop {
+                            line.clear();
+                            match reader.read_line(&mut line) {
+                                Ok(0) | Err(_) => break,
+                                Ok(_) => {
+                                    if stop_worker.load(Ordering::Acquire) {
+                                        return;
+                                    }
+                                    if processor.gate.is_paused() {
+                                        was_paused = true;
+                                        first_banner_seen = true;
+                                        continue;
+                                    }
+                                    let current_epoch = processor.gate.resume_baseline_epoch();
+                                    if should_resync_wayland_baseline(
+                                        was_paused,
+                                        seen_resume_epoch,
+                                        current_epoch,
+                                    ) {
+                                        throttle.reset();
+                                        last_snapshot = probe_wayland_snapshot(None, &mut throttle);
+                                        was_paused = false;
+                                        seen_resume_epoch = current_epoch;
+                                        first_banner_seen = true;
+                                        continue;
+                                    }
+                                    let next_snapshot =
+                                        probe_wayland_snapshot(None, &mut throttle);
+                                    let changed = next_snapshot != last_snapshot;
+                                    if !first_banner_seen && !changed {
+                                        first_banner_seen = true;
+                                        continue;
+                                    }
+                                    first_banner_seen = true;
+                                    if changed {
+                                        let has_content = next_snapshot.is_some();
+                                        last_snapshot = next_snapshot;
+                                        if has_content {
+                                            processor.process_change(0, probe_wayland_transaction);
+                                        }
+                                    }
+                                }
                             }
                         }
+
+                        if let Ok(mut slot) = watch_child_worker.lock()
+                            && let Some(mut exited_child) = slot.take()
+                        {
+                            let _ = exited_child.kill();
+                            let _ = exited_child.wait();
+                        }
+                        if stop_worker.load(Ordering::Acquire) {
+                            return;
+                        }
+                        tracing::debug!(
+                            "wl-paste --watch stream exited unexpectedly; falling back to Wayland polling watcher"
+                        );
                     }
+
+                    run_polling_wayland_watcher(&processor, &stop_worker);
                 })
                 .map_err(|err| {
+                    if let Ok(mut slot) = watch_child.lock()
+                        && let Some(mut child) = slot.take()
+                    {
+                        let _ = child.kill();
+                        let _ = child.wait();
+                    }
                     PlatformError::Clipboard(format!("spawn Wayland watcher thread failed: {err}"))
                 })?;
 
-            Ok(Box::new(WaylandPollingSubscription {
+            Ok(Box::new(WaylandWatchSubscription {
                 stop_flag,
+                watch_child,
                 worker: Mutex::new(Some(handle)),
             }))
         }
@@ -645,10 +816,14 @@ mod tests {
         );
         assert_eq!(
             classify_wayland_watch_probe(true, true, true, ""),
-            ClipboardWatchMode::WaylandDataControlPolling
+            ClipboardWatchMode::WaylandDataControlEventStream
         );
         assert_eq!(
             classify_wayland_watch_probe(true, true, false, "Nothing is copied\n"),
+            ClipboardWatchMode::WaylandDataControlEventStream
+        );
+        assert_eq!(
+            classify_wayland_watch_probe_with_stream(true, true, false, true, ""),
             ClipboardWatchMode::WaylandDataControlPolling
         );
         assert_eq!(
@@ -657,6 +832,15 @@ mod tests {
                 true,
                 false,
                 "Compositor does not support wlr-data-control-unstable-v1\n"
+            ),
+            ClipboardWatchMode::WaylandCompositorRestricted
+        );
+        assert_eq!(
+            classify_wayland_watch_probe(
+                true,
+                true,
+                false,
+                "Compositor does not support ext_data_control_manager_v1\n"
             ),
             ClipboardWatchMode::WaylandCompositorRestricted
         );

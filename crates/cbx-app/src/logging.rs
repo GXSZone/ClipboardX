@@ -19,6 +19,187 @@ const LOG_FILENAME_PREFIX: &str = "clipboardx.log";
 const LOG_TRUNCATED_NOTICE: &[u8] =
     b"\n[ClipboardX] log size limit reached for this session; further log entries suppressed\n";
 
+/// Line-buffered `Write` adapter that strips OS user home directory prefixes (`/home/<user>`,
+/// `/Users/<user>`, `<Drive>:\Users\<user>`) into `<HOME>` before forwarding to the inner sink.
+pub struct RedactingLogWriter<W: Write> {
+    pub(crate) inner: W,
+    pending: Vec<u8>,
+}
+
+const MAX_REDACT_LINE_BUFFER_BYTES: usize = 16 * 1024;
+
+impl<W: Write> RedactingLogWriter<W> {
+    pub fn new(inner: W) -> Self {
+        Self {
+            inner,
+            pending: Vec::new(),
+        }
+    }
+
+    fn flush_chunk(&mut self, end_inclusive: usize) -> std::io::Result<()> {
+        if end_inclusive == 0 || end_inclusive > self.pending.len() {
+            return Ok(());
+        }
+        let raw = String::from_utf8_lossy(&self.pending[..end_inclusive]);
+        let sanitized = redact_home_paths(&raw);
+        self.inner.write_all(sanitized.as_bytes())?;
+        self.pending.drain(..end_inclusive);
+        Ok(())
+    }
+}
+
+impl<W: Write> Write for RedactingLogWriter<W> {
+    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
+        self.pending.extend_from_slice(buf);
+        while let Some(nl_pos) = self.pending.iter().position(|&b| b == b'\n') {
+            self.flush_chunk(nl_pos + 1)?;
+        }
+        if self.pending.len() >= MAX_REDACT_LINE_BUFFER_BYTES {
+            let len = self.pending.len();
+            self.flush_chunk(len)?;
+        }
+        Ok(buf.len())
+    }
+
+    fn flush(&mut self) -> std::io::Result<()> {
+        if !self.pending.is_empty() {
+            let len = self.pending.len();
+            self.flush_chunk(len)?;
+        }
+        self.inner.flush()
+    }
+}
+
+fn is_unix_home_prefix_boundary(prev: Option<char>, before: &str) -> bool {
+    match prev {
+        None => true,
+        Some('/') => before.ends_with("://"),
+        Some(c) => {
+            c.is_whitespace()
+                || matches!(
+                    c,
+                    '"' | '\'' | '=' | '(' | '[' | '{' | ',' | ';' | '<' | '|'
+                )
+        }
+    }
+}
+
+fn is_windows_drive_prefix_boundary(prev: Option<char>) -> bool {
+    match prev {
+        None => true,
+        Some(c) => !c.is_ascii_alphanumeric() && c != '_' && c != '-',
+    }
+}
+
+fn is_user_segment_terminator(ch: char) -> bool {
+    ch == '/'
+        || ch == '\\'
+        || ch.is_whitespace()
+        || matches!(
+            ch,
+            '"' | '\'' | ')' | ']' | '}' | ',' | ';' | '>' | '|' | ':'
+        )
+}
+
+fn match_home_prefix_len(raw: &str, idx: usize) -> Option<usize> {
+    let rest = raw.get(idx..)?;
+    let before = raw.get(..idx).unwrap_or("");
+    let prev = before.chars().next_back();
+
+    for unix_prefix in ["/home/", "/Users/"] {
+        if rest.starts_with(unix_prefix) && is_unix_home_prefix_boundary(prev, before) {
+            let after_prefix = rest.get(unix_prefix.len()..)?;
+            let user_len = after_prefix
+                .char_indices()
+                .find(|&(_, c)| is_user_segment_terminator(c))
+                .map_or(after_prefix.len(), |(pos, _)| pos);
+            let user = after_prefix.get(..user_len)?;
+            if !user.is_empty() && user != "." && user != ".." {
+                return Some(unix_prefix.len() + user_len);
+            }
+        }
+    }
+
+    let mut chars = rest.chars();
+    let drive = chars.next()?;
+    if drive.is_ascii_alphabetic()
+        && chars.next() == Some(':')
+        && is_windows_drive_prefix_boundary(prev)
+    {
+        let after_colon = rest.get(2..)?;
+        let sep1_len = if after_colon.starts_with("\\\\") {
+            2
+        } else if after_colon.starts_with('\\') || after_colon.starts_with('/') {
+            1
+        } else {
+            0
+        };
+        if sep1_len > 0 {
+            let after_sep1 = after_colon.get(sep1_len..)?;
+            if after_sep1
+                .get(..5)
+                .is_some_and(|seg| seg.eq_ignore_ascii_case("users"))
+            {
+                let after_users = after_sep1.get(5..)?;
+                let sep2_len = if after_users.starts_with("\\\\") {
+                    2
+                } else if after_users.starts_with('\\') || after_users.starts_with('/') {
+                    1
+                } else {
+                    0
+                };
+                if sep2_len > 0 {
+                    let after_prefix = after_users.get(sep2_len..)?;
+                    let user_len = after_prefix
+                        .char_indices()
+                        .find(|&(_, c)| is_user_segment_terminator(c))
+                        .map_or(after_prefix.len(), |(pos, _)| pos);
+                    let user = after_prefix.get(..user_len)?;
+                    if !user.is_empty() && user != "." && user != ".." {
+                        return Some(2 + sep1_len + 5 + sep2_len + user_len);
+                    }
+                }
+            }
+        }
+    }
+
+    None
+}
+
+/// Replaces user home directory prefixes (`/home/<user>`, `/Users/<user>`, `C:\Users\<user>`,
+/// `D:/Users/<user>`, and escaped `C:\\Users\\<user>`) with `<HOME>` while preserving subpaths.
+pub fn redact_home_paths(raw: &str) -> String {
+    if raw.is_empty() {
+        return String::new();
+    }
+    let mut out = String::with_capacity(raw.len());
+    let mut cursor = 0usize;
+
+    while cursor < raw.len() {
+        if let Some(matched_len) = match_home_prefix_len(raw, cursor) {
+            out.push_str("<HOME>");
+            cursor = cursor.saturating_add(matched_len);
+            continue;
+        }
+        let Some(ch) = raw.get(cursor..).and_then(|s| s.chars().next()) else {
+            break;
+        };
+        out.push(ch);
+        cursor = cursor.saturating_add(ch.len_utf8());
+    }
+
+    for env_key in ["HOME", "USERPROFILE"] {
+        if let Ok(home_val) = std::env::var(env_key) {
+            let trimmed = home_val.trim().trim_end_matches(['/', '\\']).to_owned();
+            if trimmed.len() > 3 && out.contains(&trimmed) {
+                out = out.replace(&trimmed, "<HOME>");
+            }
+        }
+    }
+
+    out
+}
+
 /// Session-bounded `Write` wrapper that stops emitting after `max_bytes` and writes a single
 /// truncation notice so runaway loops never exhaust user disk space.
 pub struct BoundedLogWriter<W: Write> {
@@ -219,7 +400,8 @@ fn prune_old_daily_logs(logs_dir: &Path, keep: usize) {
     }
 }
 
-type SharedSink = Arc<Mutex<DeduplicatingLogWriter<BoundedLogWriter<DailyRollingFile>>>>;
+type SharedSink =
+    Arc<Mutex<RedactingLogWriter<DeduplicatingLogWriter<BoundedLogWriter<DailyRollingFile>>>>>;
 
 #[derive(Clone)]
 struct SharedMakeWriter(SharedSink);
@@ -261,12 +443,13 @@ impl Drop for LogFlushGuard {
     }
 }
 
-/// Builds a daily rolling, rate-limited, 16MiB-bounded log sink under `logs_dir`.
+/// Builds a daily rolling, home-path-redacted, rate-limited, 16MiB-bounded log sink under `logs_dir`.
 pub fn build_rolling_log_sink(logs_dir: &Path) -> Option<LogFlushGuard> {
     let daily = DailyRollingFile::open(logs_dir)?;
     let bounded = BoundedLogWriter::new(daily, MAX_LOG_BYTES_PER_SESSION);
     let dedup = DeduplicatingLogWriter::new(bounded);
-    Some(LogFlushGuard(Arc::new(Mutex::new(dedup))))
+    let redacting = RedactingLogWriter::new(dedup);
+    Some(LogFlushGuard(Arc::new(Mutex::new(redacting))))
 }
 
 /// Initializes process-wide `tracing` file logging and installs the privacy-sanitized panic hook.
@@ -312,7 +495,9 @@ pub fn format_sanitized_panic_record(
     } else {
         "<non-string panic payload>".to_owned()
     };
-    format!("ts={epoch_secs} thread={thread_name} location={loc} reason={summary}\n")
+    let raw_record =
+        format!("ts={epoch_secs} thread={thread_name} location={loc} reason={summary}\n");
+    redact_home_paths(&raw_record)
 }
 
 /// Installs a panic hook appending sanitized crash records to `logs/clipboardx-crash.log`.
@@ -336,12 +521,12 @@ pub fn install_sanitized_panic_hook(logs_dir: PathBuf) {
             is_dynamic_string,
         );
 
+        let redacted_loc = location
+            .map(|(f, l, c)| redact_home_paths(&format!("{f}:{l}:{c}")))
+            .unwrap_or_else(|| "unknown:0:0".to_owned());
         tracing::error!(
             thread = thread_name,
-            location = location
-                .map(|(f, l, c)| format!("{f}:{l}:{c}"))
-                .as_deref()
-                .unwrap_or("unknown:0:0"),
+            location = %redacted_loc,
             "ClipboardX encountered an unrecoverable panic"
         );
 
@@ -451,5 +636,54 @@ mod tests {
         assert!(sink.is_some());
         drop(sink);
         let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn redact_home_paths_sanitizes_linux_macos_and_windows_user_directories() {
+        assert_eq!(
+            redact_home_paths("opening /home/alice/.local/share/clipboardx/history.db"),
+            "opening <HOME>/.local/share/clipboardx/history.db"
+        );
+        assert_eq!(
+            redact_home_paths("dir=\"/Users/bob_dev/Library/Application Support/ClipboardX\""),
+            "dir=\"<HOME>/Library/Application Support/ClipboardX\""
+        );
+        assert_eq!(
+            redact_home_paths(r"path=C:\Users\Carol\AppData\Local\ClipboardX\logs"),
+            r"path=<HOME>\AppData\Local\ClipboardX\logs"
+        );
+        assert_eq!(
+            redact_home_paths("backup=D:/Users/张三/Documents/export.cbx"),
+            "backup=<HOME>/Documents/export.cbx"
+        );
+        assert_eq!(
+            redact_home_paths(r#"escaped="C:\\Users\\Eve\\AppData\\Local\\ClipboardX""#),
+            r#"escaped="<HOME>\\AppData\\Local\\ClipboardX""#
+        );
+        // Non-user paths must remain intact.
+        assert_eq!(
+            redact_home_paths("/opt/home/service/config.toml"),
+            "/opt/home/service/config.toml"
+        );
+
+        // Writer pipeline redacts across chunked writes and crash panic locations.
+        let mut writer = RedactingLogWriter::new(Vec::<u8>::new());
+        assert!(writer.write_all(b"WARN path=/Users/").is_ok());
+        assert!(writer.write_all(b"alice/Library/Logs\n").is_ok());
+        assert!(writer.flush().is_ok());
+        assert_eq!(
+            String::from_utf8_lossy(&writer.inner),
+            "WARN path=<HOME>/Library/Logs\n"
+        );
+
+        let crash = format_sanitized_panic_record(
+            1_700_000_009,
+            "main",
+            Some((r"C:\Users\Alice\.cargo\registry\src\lib.rs", 12, 5)),
+            Some("static literal panic"),
+            false,
+        );
+        assert!(crash.contains(r"location=<HOME>\.cargo\registry\src\lib.rs:12:5"));
+        assert!(!crash.contains("Alice"));
     }
 }

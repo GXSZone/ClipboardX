@@ -450,6 +450,70 @@ pub(crate) unsafe fn msg_set_dragging_frame(
     unsafe { f(item, s, rect, contents) };
 }
 
+pub(crate) unsafe fn msg_init_with_size(
+    obj: *mut c_void,
+    s: *mut c_void,
+    size: CgSize,
+) -> *mut c_void {
+    if obj.is_null() {
+        return null_mut();
+    }
+    // SAFETY: Exact non-variadic Objective-C message send for `initWithSize:` (`NSSize` = 2x f64).
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, CgSize) -> *mut c_void =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` is an allocated `NSImage` instance.
+    unsafe { f(obj, s, size) }
+}
+
+pub(crate) unsafe fn msg_init_rgba_bitmap_rep(
+    obj: *mut c_void,
+    width: isize,
+    height: isize,
+    bytes_per_row: isize,
+    color_space_name: *mut c_void,
+) -> *mut c_void {
+    if obj.is_null() || color_space_name.is_null() {
+        return null_mut();
+    }
+    type InitBitmapRepFn = unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut *mut u8,
+        isize,
+        isize,
+        isize,
+        isize,
+        bool,
+        bool,
+        *mut c_void,
+        isize,
+        isize,
+    ) -> *mut c_void;
+    // SAFETY: Exact non-variadic signature for `NSBitmapImageRep` 10-argument initializer.
+    let f: InitBitmapRepFn = unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Passing `NULL` for `planes` instructs AppKit to allocate and own the backing pixel
+    // buffer inside the `NSBitmapImageRep` instance.
+    unsafe {
+        let init_sel = sel(
+            c"initWithBitmapDataPlanes:pixelsWide:pixelsHigh:bitsPerSample:samplesPerPixel:hasAlpha:isPlanar:colorSpaceName:bytesPerRow:bitsPerPixel:",
+        );
+        f(
+            obj,
+            init_sel,
+            null_mut(),
+            width,
+            height,
+            8,
+            4,
+            true,
+            false,
+            color_space_name,
+            bytes_per_row,
+            32,
+        )
+    }
+}
+
 pub(crate) unsafe fn msg_make_mouse_event(
     nsevent_cls: *mut c_void,
     event_type: usize,

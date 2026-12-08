@@ -1,0 +1,5 @@
+blank_issues_enabled: true
+contact_links:
+  - name: "Feature Requests & Ideas / 功能建议与讨论"
+    url: "https://github.com/GXSZone/ClipboardX/discussions"
+    about: "Propose new offline clipboard workflows, theme refinements, or desktop integrations."

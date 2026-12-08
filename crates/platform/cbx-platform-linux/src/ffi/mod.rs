@@ -5,6 +5,7 @@
 //! XDG Desktop Portal `GlobalShortcuts` session workers, and glibc/kernel syscall helpers.
 
 pub(crate) mod dbus;
+pub(crate) mod eis;
 #[cfg(target_os = "linux")]
 pub(crate) mod libc_ext;
 pub(crate) mod portal;

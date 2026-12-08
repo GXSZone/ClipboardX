@@ -19,15 +19,24 @@ pub use common::desktop::{
 pub use common::display::{LinuxDisplayBackend, resolve_linux_monitor_work_areas};
 pub use common::system::{
     LinuxSystemBackend, classify_linux_capabilities, classify_linux_capabilities_with_portal,
-    encode_dbus_file_uri, has_dbus_session_bus_with, is_linux_wayland_env,
-    is_portal_global_shortcuts_supported, is_secret_collection_unlocked, linux_secret_store_policy,
+    classify_linux_capabilities_with_portals, encode_dbus_file_uri, has_dbus_session_bus_with,
+    is_linux_wayland_env, is_portal_global_shortcuts_supported, is_portal_remote_desktop_supported,
+    is_secret_collection_unlocked, linux_secret_store_policy,
     parse_portal_global_shortcuts_version_reply, parse_secret_collection_unlocked_reply,
 };
-pub use wayland::clipboard::{LinuxWaylandClipboardBackend, classify_wayland_watch_probe};
+pub use wayland::clipboard::{
+    LinuxWaylandClipboardBackend, classify_wayland_watch_probe,
+    classify_wayland_watch_probe_with_stream,
+};
 pub use wayland::input_drag::{
-    LinuxWaylandDragBackend, LinuxWaylandInputBackend, PORTAL_SHORTCUT_ID_COMPACT,
-    PORTAL_SHORTCUT_ID_PAUSE, PORTAL_SHORTCUT_ID_TOGGLE, evaluate_portal_bound_shortcuts,
-    map_portal_shortcut_signal, sanitize_dbus_sender_token, to_xdg_portal_preferred_trigger,
+    EIS_HEADER_BYTES, EVDEV_KEY_ENTER, EVDEV_KEY_LEFTCTRL, EVDEV_KEY_LEFTSHIFT, EVDEV_KEY_TAB,
+    EVDEV_KEY_V, EisFrame, EisKeyStep, EisKeyboardSession, LinuxWaylandDragBackend,
+    LinuxWaylandInputBackend, PORTAL_SHORTCUT_ID_COMPACT, PORTAL_SHORTCUT_ID_PAUSE,
+    PORTAL_SHORTCUT_ID_TOGGLE, default_portal_restore_token_path, eis_key_tap_steps,
+    eis_paste_steps, encode_eis_frame, evaluate_portal_bound_shortcuts,
+    is_private_portal_token_mode, map_portal_shortcut_signal, read_eis_frame,
+    read_portal_restore_token_at, resolve_portal_restore_token_path_from_env,
+    sanitize_dbus_sender_token, to_xdg_portal_preferred_trigger, write_portal_restore_token_at,
 };
 pub use wayland::window::{LinuxWaylandWindowFocusBackend, LinuxWaylandWindowFrameBackend};
 pub use x11::clipboard::LinuxX11ClipboardBackend;

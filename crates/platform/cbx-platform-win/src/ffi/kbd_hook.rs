@@ -18,8 +18,9 @@ use windows::Win32::UI::Input::KeyboardAndMouse::{
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
     HC_ACTION, HHOOK, KBDLLHOOKSTRUCT, MSG, PM_NOREMOVE, PeekMessageW, PostThreadMessageW,
-    RegisterClassW, SetWindowsHookExW, UnhookWindowsHookEx, WH_KEYBOARD_LL, WINDOW_EX_STYLE,
-    WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW, WS_POPUP,
+    RegisterClassW, SetWindowsHookExW, TranslateMessage, UnhookWindowsHookEx, WH_KEYBOARD_LL,
+    WINDOW_EX_STYLE, WM_KEYDOWN, WM_KEYUP, WM_QUIT, WM_SYSKEYDOWN, WM_SYSKEYUP, WNDCLASSW,
+    WS_EX_TOOLWINDOW, WS_POPUP,
 };
 use windows::core::PCWSTR;
 
@@ -397,4 +398,192 @@ unsafe extern "system" fn ll_keyboard_hook_proc(
     }
     // SAFETY: Forwarding unhandled hook events to `CallNextHookEx` is required by Win32.
     unsafe { CallNextHookEx(None, code, wparam, lparam) }
+}
+
+const HOTKEY_PUMP_CLASS_UTF16: &[u16] = &[
+    b'C' as u16,
+    b'l' as u16,
+    b'i' as u16,
+    b'p' as u16,
+    b'b' as u16,
+    b'o' as u16,
+    b'a' as u16,
+    b'r' as u16,
+    b'd' as u16,
+    b'X' as u16,
+    b'H' as u16,
+    b'k' as u16,
+    b'P' as u16,
+    b'u' as u16,
+    b'm' as u16,
+    b'p' as u16,
+    0,
+];
+
+/// Thread-affine state hosted inside [`PowerAwareMessagePump`] across `WM_HOTKEY` and
+/// `WM_POWERBROADCAST` wake notifications.
+pub(crate) trait PowerResumePumpState {
+    fn on_power_resume(&mut self);
+    fn teardown(&mut self);
+}
+
+thread_local! {
+    static THREAD_PUMP_STATE: RefCell<Option<Box<dyn PowerResumePumpState>>> =
+        const { RefCell::new(None) };
+}
+
+unsafe extern "system" fn hotkey_pump_power_wndproc(
+    hwnd: HWND,
+    msg: u32,
+    wparam: WPARAM,
+    lparam: LPARAM,
+) -> LRESULT {
+    if is_power_resume_event(msg, wparam.0) {
+        THREAD_PUMP_STATE.with(|cell| {
+            if let Ok(mut borrow) = cell.try_borrow_mut()
+                && let Some(state) = borrow.as_mut()
+            {
+                state.on_power_resume();
+            }
+        });
+    }
+    // SAFETY: Delegates default message processing to `DefWindowProcW`.
+    unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+}
+
+fn create_hotkey_pump_power_window() -> Option<HWND> {
+    // SAFETY: Registers a hidden top-level window class (idempotent across calls) and creates
+    // a 0x0 top-level `WS_EX_TOOLWINDOW | WS_POPUP` window (`hWndParent = None`) on the pump
+    // thread so `WM_POWERBROADCAST` wake broadcasts reach `hotkey_pump_power_wndproc`.
+    unsafe {
+        let hmodule = GetModuleHandleW(None).ok()?;
+        let hinstance = HINSTANCE(hmodule.0);
+        let wc = WNDCLASSW {
+            lpfnWndProc: Some(hotkey_pump_power_wndproc),
+            hInstance: hinstance,
+            lpszClassName: PCWSTR(HOTKEY_PUMP_CLASS_UTF16.as_ptr()),
+            ..Default::default()
+        };
+        let _ = RegisterClassW(&wc);
+        CreateWindowExW(
+            WS_EX_TOOLWINDOW,
+            PCWSTR(HOTKEY_PUMP_CLASS_UTF16.as_ptr()),
+            PCWSTR(HOTKEY_PUMP_CLASS_UTF16.as_ptr()),
+            WS_POPUP,
+            0,
+            0,
+            0,
+            0,
+            None,
+            None,
+            Some(hinstance),
+            None,
+        )
+        .ok()
+    }
+}
+
+/// Dedicated Win32 message-pump worker hosting thread-affine `RegisterHotKey` registrations
+/// alongside a top-level `WM_POWERBROADCAST` listener that rebinds slots after sleep/hibernate.
+pub(crate) struct PowerAwareMessagePump {
+    thread_id: u32,
+    join_handle: Option<JoinHandle<()>>,
+}
+
+impl PowerAwareMessagePump {
+    pub(crate) fn start<T, F>(
+        thread_name: &str,
+        init_on_thread: F,
+    ) -> Result<(Self, T), PlatformError>
+    where
+        T: Send + 'static,
+        F: FnOnce() -> Result<(Box<dyn PowerResumePumpState>, T), PlatformError> + Send + 'static,
+    {
+        let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<(u32, T), PlatformError>>(1);
+        let label = thread_name.to_owned();
+
+        let handle = thread::Builder::new()
+            .name(label.clone())
+            .spawn(move || {
+                ensure_message_queue();
+                let (state, meta) = match init_on_thread() {
+                    Ok(pair) => pair,
+                    Err(err) => {
+                        let _ = ready_tx.send(Err(err));
+                        return;
+                    }
+                };
+                let power_hwnd = create_hotkey_pump_power_window();
+                THREAD_PUMP_STATE.with(|cell| {
+                    *cell.borrow_mut() = Some(state);
+                });
+
+                // SAFETY: `GetCurrentThreadId` has no preconditions.
+                let tid = unsafe { GetCurrentThreadId() };
+                let _ = ready_tx.send(Ok((tid, meta)));
+
+                let mut msg = MSG::default();
+                loop {
+                    // SAFETY: `None` pumps all thread messages (`WM_HOTKEY` and `WM_POWERBROADCAST`).
+                    let res = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+                    if res.0 <= 0 {
+                        break;
+                    }
+                    // SAFETY: Translates and dispatches window messages to their target `WndProc`.
+                    unsafe {
+                        let _ = TranslateMessage(&msg);
+                        DispatchMessageW(&msg);
+                    }
+                }
+
+                if let Some(hwnd) = power_hwnd {
+                    // SAFETY: `hwnd` was created on this pump thread.
+                    unsafe {
+                        let _ = DestroyWindow(hwnd);
+                    }
+                }
+                if let Some(mut state) = THREAD_PUMP_STATE.with(|cell| cell.borrow_mut().take()) {
+                    state.teardown();
+                }
+            })
+            .map_err(|err| PlatformError::Hotkey(format!("spawn {label} thread failed: {err}")))?;
+
+        match ready_rx.recv() {
+            Ok(Ok((thread_id, meta))) => Ok((
+                Self {
+                    thread_id,
+                    join_handle: Some(handle),
+                },
+                meta,
+            )),
+            Ok(Err(err)) => {
+                let _ = handle.join();
+                Err(err)
+            }
+            Err(_) => {
+                let _ = handle.join();
+                Err(PlatformError::Hotkey(format!(
+                    "{thread_name} thread exited before init"
+                )))
+            }
+        }
+    }
+}
+
+impl Drop for PowerAwareMessagePump {
+    fn drop(&mut self) {
+        if self.thread_id != 0 {
+            // SAFETY: `self.thread_id` belongs to our live message-pump worker thread whose
+            // queue was materialized via `PeekMessageW` before publishing `thread_id`.
+            unsafe {
+                let _ = PostThreadMessageW(self.thread_id, WM_QUIT, WPARAM(0), LPARAM(0));
+            }
+            self.thread_id = 0;
+        }
+        if let Some(handle) = self.join_handle.take()
+            && handle.thread().id() != thread::current().id()
+        {
+            let _ = handle.join();
+        }
+    }
 }

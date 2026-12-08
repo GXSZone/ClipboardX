@@ -5,16 +5,19 @@
 //! with conditional target OS platform crate wiring, verified two-stage auto-paste orchestration,
 //! and account vault autofill execution.
 
-use std::sync::Arc;
+use std::path::Path;
+use std::sync::{Arc, RwLock};
 use std::thread;
 use std::time::{Duration, Instant};
 
 use cbx_model::{
     ClipboardEventHandler, ClipboardPayload, ClipboardWriteBatch, ClipboardXError,
-    ForegroundWindowToken, PlatformCapabilities, PlatformError, SimulatedKey, VaultEntry,
+    ForegroundWindowToken, OsKind, PlatformCapabilities, PlatformError, SimulatedKey, VaultEntry,
     VaultSecretDetail,
 };
 pub use cbx_platform_shared::*;
+
+const QUIRKS_OVERRIDE_FILE_NAME: &str = "quirks.override.toml";
 
 const FOCUS_VERIFY_MAX_WAIT: Duration = Duration::from_millis(180);
 const FOCUS_VERIFY_POLL_INTERVAL: Duration = Duration::from_millis(15);
@@ -63,6 +66,43 @@ fn wait_for_modifiers_release(
     }
 }
 
+fn wait_until_own_focus_released(
+    focus: &dyn WindowFocusBackend,
+    caps: &PlatformCapabilities,
+    max_wait: Duration,
+    poll_interval: Duration,
+) -> Result<(), PlatformError> {
+    if !caps.foreground_window_capture {
+        return Ok(());
+    }
+    let deadline = Instant::now() + max_wait;
+    while focus.is_own_process_foreground() {
+        if Instant::now() >= deadline {
+            return Err(PlatformError::Window(
+                "ClipboardX panel still holds foreground focus; aborting paste".to_owned(),
+            ));
+        }
+        if !poll_interval.is_zero() {
+            thread::sleep(poll_interval);
+        }
+    }
+    Ok(())
+}
+
+fn merge_quirk_plans(primary: QuirkPlan, secondary: QuirkPlan) -> QuirkPlan {
+    QuirkPlan {
+        paste_shortcut: primary.paste_shortcut.or(secondary.paste_shortcut),
+        extra_modifier_wait_ms: primary
+            .extra_modifier_wait_ms
+            .max(secondary.extra_modifier_wait_ms),
+        focus_bounce_before_paste: primary.focus_bounce_before_paste
+            || secondary.focus_bounce_before_paste,
+        clipboard_read_backoff_ms: primary
+            .clipboard_read_backoff_ms
+            .max(secondary.clipboard_read_backoff_ms),
+    }
+}
+
 fn wait_for_secure_input_clear(
     system: &dyn SystemBackend,
     max_wait: Duration,
@@ -105,6 +145,7 @@ pub struct PlatformBundle {
     pub desktop: Arc<dyn DesktopBackend>,
     pub system: Arc<dyn SystemBackend>,
     pub suppressor: SelfWriteSuppressor,
+    quirks: Arc<RwLock<QuirkEngine>>,
 }
 
 impl PlatformBundle {
@@ -115,6 +156,7 @@ impl PlatformBundle {
 
     /// Detects the active desktop session using an externally shared [`SelfWriteSuppressor`].
     pub fn detect_with_suppressor(suppressor: SelfWriteSuppressor) -> Self {
+        let quirks = Arc::new(RwLock::new(QuirkEngine::builtin()));
         #[cfg(target_os = "windows")]
         {
             Self {
@@ -127,6 +169,7 @@ impl PlatformBundle {
                 desktop: Arc::new(cbx_platform_win::WinDesktopBackend::new()),
                 system: Arc::new(cbx_platform_win::WinSystemBackend::new()),
                 suppressor,
+                quirks,
             }
         }
         #[cfg(target_os = "macos")]
@@ -141,6 +184,7 @@ impl PlatformBundle {
                 desktop: Arc::new(cbx_platform_macos::MacosDesktopBackend::new()),
                 system: Arc::new(cbx_platform_macos::MacosSystemBackend::new()),
                 suppressor,
+                quirks,
             }
         }
         #[cfg(target_os = "linux")]
@@ -163,6 +207,7 @@ impl PlatformBundle {
                     desktop,
                     system,
                     suppressor,
+                    quirks,
                 }
             } else {
                 Self {
@@ -175,6 +220,7 @@ impl PlatformBundle {
                     desktop,
                     system,
                     suppressor,
+                    quirks,
                 }
             }
         }
@@ -260,6 +306,81 @@ impl PlatformBundle {
     pub fn foreground_app_name(&self) -> Option<String> {
         let info = self.window_focus.query_active_window_info();
         info.app_name.or(info.app_id)
+    }
+
+    /// Reloads `<data_dir>/quirks.override.toml` in Fail-Closed mode into the active [`QuirkEngine`].
+    pub fn reload_quirks_from_dir(&self, data_dir: &Path) {
+        let override_path = data_dir.join(QUIRKS_OVERRIDE_FILE_NAME);
+        let refreshed = QuirkEngine::builtin().with_override_file(&override_path);
+        match self.quirks.write() {
+            Ok(mut guard) => *guard = refreshed,
+            Err(mut poisoned) => **poisoned.get_mut() = refreshed,
+        }
+    }
+
+    /// Alias of [`Self::reload_quirks_from_dir`] loading `<data_dir>/quirks.override.toml`.
+    pub fn load_quirk_overrides_from_dir(&self, data_dir: &Path) {
+        self.reload_quirks_from_dir(data_dir);
+    }
+
+    fn evaluate_quirks_with_os(&self, os: OsKind, app_name: &str) -> QuirkPlan {
+        match self.quirks.read() {
+            Ok(guard) => guard.evaluate(os, app_name),
+            Err(poisoned) => poisoned.into_inner().evaluate(os, app_name),
+        }
+    }
+
+    /// Evaluates external-application compatibility rules for `app_name` on the active OS.
+    pub fn evaluate_quirks_for_app(&self, app_name: &str) -> QuirkPlan {
+        let os = self.system.detect_capabilities().os_kind();
+        self.evaluate_quirks_with_os(os, app_name)
+    }
+
+    fn evaluate_quirks_for_foreground(&self, os: OsKind) -> QuirkPlan {
+        let info = self.window_focus.query_active_window_info();
+        let by_name = info
+            .app_name
+            .as_deref()
+            .map(|name| self.evaluate_quirks_with_os(os, name))
+            .unwrap_or_default();
+        let by_id = info
+            .app_id
+            .as_deref()
+            .map(|id| self.evaluate_quirks_with_os(os, id))
+            .unwrap_or_default();
+        merge_quirk_plans(by_name, by_id)
+    }
+
+    /// Returns the configured clipboard-read backoff duration for the current foreground app
+    /// (preventing deferred-rendering stalls in Office, WPS, and large design suites).
+    pub fn clipboard_read_backoff_for_foreground(&self) -> Duration {
+        let os = self.system.detect_capabilities().os_kind();
+        let plan = self.evaluate_quirks_for_foreground(os);
+        Duration::from_millis(plan.clipboard_read_backoff_ms)
+    }
+
+    /// Initiates cross-application OS-native drag-out with an optional `28×28` rounded cursor badge.
+    pub fn start_native_drag_with_badge(
+        &self,
+        data: &NativeDragData,
+        badge: Option<&NativeDragBadgeVisual>,
+    ) -> NativeDragOutcome {
+        self.drag.start_native_drag_with_badge(data, badge)
+    }
+
+    /// Registers a synchronous persistence flush hook invoked on OS logoff/shutdown/termination.
+    pub fn register_shutdown_flush(&self, hook: ShutdownFlushHook) -> ShutdownHookGuard {
+        self.desktop.register_shutdown_flush(hook)
+    }
+
+    /// Queries whether the OS startup manager currently permits the registered autostart entry.
+    pub fn is_launch_at_startup_approved(&self) -> Option<bool> {
+        self.desktop.is_launch_at_startup_approved()
+    }
+
+    /// Returns `true` when the desktop session exposes an active system tray / StatusNotifier bus.
+    pub fn has_tray_session_bus(&self) -> bool {
+        self.desktop.has_tray_session_bus()
     }
 
     /// Simulates a paste chord with Secure Event Input, Accessibility, and modifier-release guards.
@@ -350,6 +471,13 @@ impl PlatformBundle {
             return Err(auto_paste_unavailable_error(&caps));
         }
 
+        wait_until_own_focus_released(
+            self.window_focus.as_ref(),
+            &caps,
+            timing.focus_max_wait,
+            timing.focus_poll_interval,
+        )?;
+
         verify_foreground_active(
             self.window_focus.as_ref(),
             &caps,
@@ -360,6 +488,14 @@ impl PlatformBundle {
                 settle_delay: timing.focus_settle_delay,
             },
         )?;
+
+        let plan = self.evaluate_quirks_for_foreground(caps.os_kind());
+        if plan.focus_bounce_before_paste {
+            self.window_focus.restore_foreground_window(target)?;
+            if !timing.focus_settle_delay.is_zero() {
+                thread::sleep(timing.focus_settle_delay);
+            }
+        }
 
         if !wait_for_secure_input_clear(
             self.system.as_ref(),
@@ -379,6 +515,14 @@ impl PlatformBundle {
             timing.modifier_poll_interval,
         );
 
+        if plan.extra_modifier_wait_ms > 0 {
+            let extra_wait =
+                Duration::from_millis(plan.extra_modifier_wait_ms).min(timing.modifier_max_wait);
+            if !extra_wait.is_zero() {
+                thread::sleep(extra_wait);
+            }
+        }
+
         if caps.foreground_window_capture && !self.window_focus.is_foreground_window(target) {
             tracing::warn!(
                 target_token = target.0,
@@ -397,10 +541,7 @@ impl PlatformBundle {
             return Err(PlatformError::SecureInputBlocked);
         }
 
-        let shortcut = self
-            .foreground_app_name()
-            .map(|app| preferred_paste_shortcut_for_app(caps.os_kind(), &app))
-            .unwrap_or(PasteShortcut::PrimaryV);
+        let shortcut = plan.paste_shortcut.unwrap_or(PasteShortcut::PrimaryV);
         match self.input.send_native_paste_with_shortcut(shortcut) {
             Some(res) => res,
             None => Err(PlatformError::Unsupported(
@@ -487,8 +628,8 @@ impl AutofillTargetDriver for PlatformBundle {
     fn simulate_paste_for_foreground(&self) -> Result<(), PlatformError> {
         let caps = self.capabilities();
         let shortcut = self
-            .foreground_app_name()
-            .map(|app| preferred_paste_shortcut_for_app(caps.os_kind(), &app))
+            .evaluate_quirks_for_foreground(caps.os_kind())
+            .paste_shortcut
             .unwrap_or(PasteShortcut::PrimaryV);
         self.simulate_paste_with_shortcut(shortcut)
     }
@@ -530,10 +671,15 @@ mod tests {
     struct SharedMockState {
         caps: PlatformCapabilities,
         foreground_checks: Mutex<VecDeque<bool>>,
+        own_focus_checks: Mutex<VecDeque<bool>>,
         target_elevated: bool,
         secure_input_enabled: bool,
         secure_input_checks: Mutex<VecDeque<bool>>,
         foreground_app: Option<String>,
+        startup_approved: Option<bool>,
+        tray_bus_available: bool,
+        last_drag_badge_label: Mutex<Option<String>>,
+        shutdown_hook_registrations: AtomicUsize,
         restore_calls: AtomicUsize,
         paste_calls: AtomicUsize,
         ctrl_shift_paste_calls: AtomicUsize,
@@ -545,10 +691,15 @@ mod tests {
             Arc::new(Self {
                 caps,
                 foreground_checks: Mutex::new(checks.into_iter().collect()),
+                own_focus_checks: Mutex::new(VecDeque::new()),
                 target_elevated: false,
                 secure_input_enabled: false,
                 secure_input_checks: Mutex::new(VecDeque::new()),
                 foreground_app: None,
+                startup_approved: Some(true),
+                tray_bus_available: true,
+                last_drag_badge_label: Mutex::new(None),
+                shutdown_hook_registrations: AtomicUsize::new(0),
                 restore_calls: AtomicUsize::new(0),
                 paste_calls: AtomicUsize::new(0),
                 ctrl_shift_paste_calls: AtomicUsize::new(0),
@@ -642,7 +793,12 @@ mod tests {
             self.0.target_elevated
         }
         fn is_own_process_foreground(&self) -> bool {
-            false
+            self.0
+                .own_focus_checks
+                .lock()
+                .ok()
+                .and_then(|mut q| q.pop_front())
+                .unwrap_or(false)
         }
         fn list_running_desktop_apps(&self) -> Vec<String> {
             Vec::new()
@@ -776,6 +932,21 @@ mod tests {
         fn start_native_drag(&self, _: &NativeDragData) -> NativeDragOutcome {
             NativeDragOutcome::Unsupported
         }
+
+        fn start_native_drag_with_badge(
+            &self,
+            _: &NativeDragData,
+            badge: Option<&NativeDragBadgeVisual>,
+        ) -> NativeDragOutcome {
+            if let Ok(mut slot) = self.0.last_drag_badge_label.lock() {
+                *slot = badge.map(|b| b.label.clone());
+            }
+            if badge.is_some() {
+                NativeDragOutcome::Dropped
+            } else {
+                NativeDragOutcome::Cancelled
+            }
+        }
     }
 
     impl DesktopBackend for MockAll {
@@ -784,6 +955,19 @@ mod tests {
         }
         fn sync_launch_at_startup(&self, _: bool) -> Result<(), PlatformError> {
             Ok(())
+        }
+        fn is_launch_at_startup_approved(&self) -> Option<bool> {
+            self.0.startup_approved
+        }
+        fn has_tray_session_bus(&self) -> bool {
+            self.0.tray_bus_available
+        }
+        fn register_shutdown_flush(&self, hook: ShutdownFlushHook) -> ShutdownHookGuard {
+            self.0
+                .shutdown_hook_registrations
+                .fetch_add(1, Ordering::AcqRel);
+            hook();
+            ShutdownHookGuard::noop()
         }
         fn create_tray(
             &self,
@@ -835,6 +1019,7 @@ mod tests {
             desktop: m.clone(),
             system: m,
             suppressor: SelfWriteSuppressor::new(),
+            quirks: Arc::new(RwLock::new(QuirkEngine::builtin())),
         }
     }
 
@@ -951,5 +1136,151 @@ mod tests {
             plain: "ok".to_owned(),
         });
         assert_eq!(wayland_bundle.write_clipboard_batch(&batch), Ok(()));
+    }
+
+    #[test]
+    fn own_focus_release_quirk_reload_focus_bounce_and_facade_delegates_work() -> std::io::Result<()>
+    {
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        // 1. Abort paste cleanly if ClipboardX panel never releases foreground focus.
+        let mut stuck_own_state =
+            SharedMockState::new(PlatformCapabilities::windows_desktop(), [true, true, true]);
+        if let Some(mut_ref) = Arc::get_mut(&mut stuck_own_state) {
+            mut_ref.own_focus_checks = Mutex::new(VecDeque::from([true; 64]));
+        }
+        let stuck_bundle = make_bundle(Arc::clone(&stuck_own_state));
+        assert_eq!(
+            stuck_bundle.verify_and_paste_with_timing(
+                ForegroundWindowToken(51),
+                fast_timing(),
+                || false,
+            ),
+            Err(PlatformError::Window(
+                "ClipboardX panel still holds foreground focus; aborting paste".to_owned()
+            ))
+        );
+        assert_eq!(stuck_own_state.paste_calls.load(Ordering::Acquire), 0);
+
+        // 2. Focus bounce + extra modifier wait + clipboard read backoff via QuirkEngine.
+        let mut bounce_state =
+            SharedMockState::new(PlatformCapabilities::macos_cocoa(true), [true, true, true]);
+        if let Some(mut_ref) = Arc::get_mut(&mut bounce_state) {
+            mut_ref.own_focus_checks = Mutex::new(VecDeque::from([true, false]));
+            mut_ref.foreground_app = Some("chrome-remote-desktop".to_owned());
+        }
+        let bounce_bundle = make_bundle(Arc::clone(&bounce_state));
+        assert!(
+            bounce_bundle
+                .restore_and_paste_with_timing(ForegroundWindowToken(52), fast_timing(), || false)
+                .is_ok()
+        );
+        assert_eq!(bounce_state.restore_calls.load(Ordering::Acquire), 2);
+        assert_eq!(bounce_state.paste_calls.load(Ordering::Acquire), 1);
+
+        let mut office_state =
+            SharedMockState::new(PlatformCapabilities::windows_desktop(), [true, true, true]);
+        if let Some(mut_ref) = Arc::get_mut(&mut office_state) {
+            mut_ref.foreground_app = Some("WINWORD.EXE".to_owned());
+            mut_ref.startup_approved = Some(false);
+            mut_ref.tray_bus_available = false;
+        }
+        let office_bundle = make_bundle(Arc::clone(&office_state));
+        assert!(
+            office_bundle.clipboard_read_backoff_for_foreground() >= Duration::from_millis(100)
+        );
+        assert_eq!(office_bundle.is_launch_at_startup_approved(), Some(false));
+        assert!(!office_bundle.has_tray_session_bus());
+
+        let badge = NativeDragBadgeVisual::new("PNG", 0xDCFCE7, 0x166534);
+        assert_eq!(
+            office_bundle.start_native_drag_with_badge(
+                &NativeDragData::Text("payload".to_owned()),
+                Some(&badge),
+            ),
+            NativeDragOutcome::Dropped
+        );
+        assert_eq!(
+            office_state
+                .last_drag_badge_label
+                .lock()
+                .ok()
+                .and_then(|g| g.clone()),
+            Some("PNG".to_owned())
+        );
+
+        let flushed = Arc::new(AtomicUsize::new(0));
+        let flushed_clone = Arc::clone(&flushed);
+        let _guard = office_bundle.register_shutdown_flush(Arc::new(move || {
+            flushed_clone.fetch_add(1, Ordering::AcqRel);
+        }));
+        assert_eq!(flushed.load(Ordering::Acquire), 1);
+        assert_eq!(
+            office_state
+                .shutdown_hook_registrations
+                .load(Ordering::Acquire),
+            1
+        );
+
+        // 3. Hot-reload `quirks.override.toml` (valid override + Fail-Closed malformed fallback).
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let dir = std::env::temp_dir().join(format!(
+            "cbx-platform-quirks-test-{}-{nanos}",
+            std::process::id()
+        ));
+        std::fs::create_dir_all(&dir)?;
+        let override_file = dir.join("quirks.override.toml");
+        std::fs::write(
+            &override_file,
+            r#"
+[[rules]]
+id = "custom.term"
+apps = ["my-weird-shell"]
+os = "windows_or_linux"
+action = { kind = "paste_shortcut", ctrl_shift_v = true }
+"#,
+        )?;
+        #[cfg(unix)]
+        {
+            use std::os::unix::fs::PermissionsExt;
+            std::fs::set_permissions(&override_file, std::fs::Permissions::from_mode(0o600))?;
+        }
+
+        let mut custom_state =
+            SharedMockState::new(PlatformCapabilities::windows_desktop(), [true, true, true]);
+        if let Some(mut_ref) = Arc::get_mut(&mut custom_state) {
+            mut_ref.foreground_app = Some("my-weird-shell.exe".to_owned());
+        }
+        let custom_bundle = make_bundle(Arc::clone(&custom_state));
+        custom_bundle.reload_quirks_from_dir(&dir);
+        assert_eq!(
+            custom_bundle
+                .evaluate_quirks_for_app("my-weird-shell.exe")
+                .paste_shortcut,
+            Some(PasteShortcut::CtrlShiftV)
+        );
+        assert!(
+            custom_bundle
+                .verify_and_paste_with_timing(ForegroundWindowToken(53), fast_timing(), || false)
+                .is_ok()
+        );
+        assert_eq!(
+            custom_state.ctrl_shift_paste_calls.load(Ordering::Acquire),
+            1
+        );
+
+        std::fs::write(&override_file, "[[rules]\nbroken =")?;
+        custom_bundle.load_quirk_overrides_from_dir(&dir);
+        assert_eq!(
+            custom_bundle
+                .evaluate_quirks_for_app("alacritty.exe")
+                .paste_shortcut,
+            Some(PasteShortcut::CtrlShiftV)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+        Ok(())
     }
 }

@@ -61,8 +61,7 @@ impl SettingsView {
                 .change_vault_passphrase(old_pass.as_bytes(), new_pass.as_bytes())
         } else {
             let cfg = self.runtime.snapshot_config();
-            let cache_trusted = self.cached_capabilities.secret_store_state()
-                == CapabilityState::Supported
+            let cache_trusted = self.cached_capabilities.secret_store_state().is_supported()
                 && cfg.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt;
             if snap.vault_unlocked {
                 self.runtime
@@ -164,7 +163,17 @@ impl SettingsView {
         let rt_timeout = Rc::clone(&self.runtime);
         let rt_lock = Rc::clone(&self.runtime);
         let rt_otp = Rc::clone(&self.runtime);
-        let supports_trusted = self.cached_capabilities.secret_store_state().is_supported();
+        let secret_store_state = self.cached_capabilities.secret_store_state();
+        let supports_trusted = secret_store_state.is_supported();
+        let trusted_unavailable_hint = match secret_store_state {
+            CapabilityState::Supported => None,
+            CapabilityState::Degraded { reason } => {
+                Some(crate::i18n::translate(reason.locale_key()).into_owned())
+            }
+            CapabilityState::Unsupported { reason } => {
+                Some(crate::i18n::translate(reason.locale_key()).into_owned())
+            }
+        };
         let snap = self.runtime.render_snapshot();
         let _ = snap.vault_exists;
         let has_envelope = snap.vault_has_passphrase;
@@ -285,16 +294,13 @@ impl SettingsView {
                         }),
                     )),
             )
-            .when(!supports_trusted, |el| {
+            .when_some(trusted_unavailable_hint, |el, hint| {
                 el.child(
                     div()
                         .text_size(px(9.5))
                         .line_height(px(13.5))
                         .text_color(palette.text_muted)
-                        .child(
-                            crate::t!("settings.vault_privacy.policy_trusted_unavailable_hint")
-                                .into_owned(),
-                        ),
+                        .child(hint),
                 )
             })
             .when(
@@ -385,14 +391,14 @@ impl SettingsView {
         let rt_private = Rc::clone(&self.runtime);
         let rt_rest = Rc::clone(&self.runtime);
         let rt_mask = Rc::clone(&self.runtime);
-        let supports_capture_protection = self
-            .cached_capabilities
-            .capture_protection_state()
-            .is_supported();
-        let capture_sub = if supports_capture_protection {
-            crate::t!("settings.vault_privacy.hide_screen_capture_sub")
-        } else {
-            crate::t!("settings.vault_privacy.hide_screen_capture_unsupported")
+        let capture_state = self.cached_capabilities.capture_protection_state();
+        let supports_capture_protection = capture_state.is_supported();
+        let capture_sub = match capture_state {
+            CapabilityState::Supported => {
+                crate::t!("settings.vault_privacy.hide_screen_capture_sub")
+            }
+            CapabilityState::Degraded { reason } => crate::i18n::translate(reason.locale_key()),
+            CapabilityState::Unsupported { reason } => crate::i18n::translate(reason.locale_key()),
         };
 
         soft_group(10.0, 14.0, 10.0, palette)

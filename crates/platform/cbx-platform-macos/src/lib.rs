@@ -28,7 +28,8 @@ pub use display::{
 };
 pub use drag::{
     MacosDragBackend, NS_DRAG_OPERATION_COPY, NS_DRAG_OPERATION_GENERIC,
-    compute_local_drag_frame_origin, is_drag_payload_empty, source_operation_mask_for_payload,
+    compute_local_drag_frame_origin, compute_local_drag_frame_origin_for_dim,
+    is_drag_payload_empty, source_operation_mask_for_payload,
 };
 pub use focus::{
     MacosWindowFocusBackend, POPUP_HIDDEN_COLLECTION_BEHAVIOR, POPUP_VISIBLE_COLLECTION_BEHAVIOR,
@@ -46,7 +47,10 @@ pub use input::{
 };
 pub use system::{
     DARWIN_RENAME_SWAP, MacosNativeOcrProvider, MacosSystemBackend,
-    classify_macos_secret_store_policy, should_fallback_from_renamex_np,
+    NS_PASTEBOARD_ACCESS_BEHAVIOR_ALWAYS_ALLOW, NS_PASTEBOARD_ACCESS_BEHAVIOR_ALWAYS_DENY,
+    NS_PASTEBOARD_ACCESS_BEHAVIOR_ASK, NS_PASTEBOARD_ACCESS_BEHAVIOR_DEFAULT,
+    classify_macos_pasteboard_access_behavior, classify_macos_secret_store_policy,
+    should_fallback_from_renamex_np,
 };
 pub use window::{
     MAIN_WINDOW_HIDDEN_COLLECTION_BEHAVIOR, MAIN_WINDOW_VISIBLE_COLLECTION_BEHAVIOR,

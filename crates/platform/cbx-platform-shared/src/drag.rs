@@ -14,6 +14,29 @@ pub enum NativeDragData {
     Files(Vec<PathBuf>),
 }
 
+/// Visual specification for the floating `28×28` rounded type badge that follows the cursor
+/// during cross-window native drag-out.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct NativeDragBadgeVisual {
+    pub label: String,
+    pub bg_rgb: u32,
+    pub fg_rgb: u32,
+}
+
+impl NativeDragBadgeVisual {
+    pub fn new(label: impl Into<String>, bg_rgb: u32, fg_rgb: u32) -> Self {
+        Self {
+            label: label.into(),
+            bg_rgb,
+            fg_rgb,
+        }
+    }
+}
+
+/// Pixel width and height of the floating native drag badge bitmap (`28 × 28`).
+pub const DRAG_BADGE_BITMAP_DIM: usize = 28;
+const DRAG_BADGE_CORNER_RADIUS: f32 = 7.0;
+
 /// Terminal outcome of a native OS drag-and-drop operation.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum NativeDragOutcome {
@@ -25,6 +48,16 @@ pub enum NativeDragOutcome {
 /// Cross-application OS-native drag-out backend contract.
 pub trait DragBackend: Send + Sync {
     fn start_native_drag(&self, data: &NativeDragData) -> NativeDragOutcome;
+
+    /// Initiates native OS drag-out with an optional floating `28×28` rounded type badge attached
+    /// to the cursor (`IDragSourceHelper` on Windows, `NSDraggingItem` on macOS, X11 drag icon).
+    fn start_native_drag_with_badge(
+        &self,
+        data: &NativeDragData,
+        _badge: Option<&NativeDragBadgeVisual>,
+    ) -> NativeDragOutcome {
+        self.start_native_drag(data)
+    }
 }
 
 /// Byte size of the Win32 `DROPFILES` header (`pFiles: u32`, `pt: POINT`, `fNC: BOOL`, `fWide: BOOL`).
@@ -258,6 +291,225 @@ pub fn encode_uri_list(paths: &[PathBuf]) -> Vec<u8> {
     out.into_bytes()
 }
 
+const fn drag_badge_glyph_5x7(ch: char) -> [u8; 7] {
+    match ch {
+        'A' => [
+            0b01110, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'B' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10001, 0b10001, 0b11110,
+        ],
+        'C' => [
+            0b01110, 0b10001, 0b10000, 0b10000, 0b10000, 0b10001, 0b01110,
+        ],
+        'D' => [
+            0b11110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b11110,
+        ],
+        'E' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b11111,
+        ],
+        'F' => [
+            0b11111, 0b10000, 0b10000, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'G' => [
+            0b01110, 0b10001, 0b10000, 0b10111, 0b10001, 0b10001, 0b01110,
+        ],
+        'H' => [
+            0b10001, 0b10001, 0b10001, 0b11111, 0b10001, 0b10001, 0b10001,
+        ],
+        'I' => [
+            0b01110, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        'J' => [
+            0b00111, 0b00010, 0b00010, 0b00010, 0b10010, 0b10010, 0b01100,
+        ],
+        'K' => [
+            0b10001, 0b10010, 0b10100, 0b11000, 0b10100, 0b10010, 0b10001,
+        ],
+        'L' => [
+            0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b10000, 0b11111,
+        ],
+        'M' => [
+            0b10001, 0b11011, 0b10101, 0b10101, 0b10001, 0b10001, 0b10001,
+        ],
+        'N' => [
+            0b10001, 0b11001, 0b10101, 0b10011, 0b10001, 0b10001, 0b10001,
+        ],
+        'O' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'P' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10000, 0b10000, 0b10000,
+        ],
+        'Q' => [
+            0b01110, 0b10001, 0b10001, 0b10001, 0b10101, 0b10010, 0b01101,
+        ],
+        'R' => [
+            0b11110, 0b10001, 0b10001, 0b11110, 0b10100, 0b10010, 0b10001,
+        ],
+        'S' => [
+            0b01111, 0b10000, 0b10000, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        'T' => [
+            0b11111, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'U' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        'V' => [
+            0b10001, 0b10001, 0b10001, 0b10001, 0b10001, 0b01010, 0b00100,
+        ],
+        'W' => [
+            0b10001, 0b10001, 0b10001, 0b10101, 0b10101, 0b11011, 0b10001,
+        ],
+        'X' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b01010, 0b10001, 0b10001,
+        ],
+        'Y' => [
+            0b10001, 0b10001, 0b01010, 0b00100, 0b00100, 0b00100, 0b00100,
+        ],
+        'Z' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b10000, 0b11111,
+        ],
+        '0' => [
+            0b01110, 0b10011, 0b10101, 0b10101, 0b11001, 0b10001, 0b01110,
+        ],
+        '1' => [
+            0b00100, 0b01100, 0b00100, 0b00100, 0b00100, 0b00100, 0b01110,
+        ],
+        '2' => [
+            0b01110, 0b10001, 0b00001, 0b00110, 0b01000, 0b10000, 0b11111,
+        ],
+        '3' => [
+            0b11110, 0b00001, 0b00001, 0b01110, 0b00001, 0b00001, 0b11110,
+        ],
+        '4' => [
+            0b00010, 0b00110, 0b01010, 0b10010, 0b11111, 0b00010, 0b00010,
+        ],
+        '5' => [
+            0b11111, 0b10000, 0b11110, 0b00001, 0b00001, 0b10001, 0b01110,
+        ],
+        '6' => [
+            0b01110, 0b10000, 0b11110, 0b10001, 0b10001, 0b10001, 0b01110,
+        ],
+        '7' => [
+            0b11111, 0b00001, 0b00010, 0b00100, 0b01000, 0b01000, 0b01000,
+        ],
+        '8' => [
+            0b01110, 0b10001, 0b10001, 0b01110, 0b10001, 0b10001, 0b01110,
+        ],
+        '9' => [
+            0b01110, 0b10001, 0b10001, 0b01111, 0b00001, 0b00001, 0b01110,
+        ],
+        '#' => [
+            0b01010, 0b11111, 0b01010, 0b01010, 0b11111, 0b01010, 0b00000,
+        ],
+        _ => [
+            0b00000, 0b00100, 0b01110, 0b00100, 0b00000, 0b00100, 0b00000,
+        ],
+    }
+}
+
+fn rasterize_drag_badge_pixels(badge: &NativeDragBadgeVisual, bgra_order: bool) -> Vec<u8> {
+    let dim = DRAG_BADGE_BITMAP_DIM;
+    let mut buf = vec![0u8; dim * dim * 4];
+    let bg_r = ((badge.bg_rgb >> 16) & 0xFF) as u8;
+    let bg_g = ((badge.bg_rgb >> 8) & 0xFF) as u8;
+    let bg_b = (badge.bg_rgb & 0xFF) as u8;
+
+    let fg_r = ((badge.fg_rgb >> 16) & 0xFF) as u8;
+    let fg_g = ((badge.fg_rgb >> 8) & 0xFF) as u8;
+    let fg_b = (badge.fg_rgb & 0xFF) as u8;
+
+    let half_ext = (dim as f32) * 0.5 - 1.0;
+    let center = (dim as f32) * 0.5;
+    let inner = (half_ext - DRAG_BADGE_CORNER_RADIUS).max(0.0);
+
+    for py in 0..dim {
+        for px in 0..dim {
+            let dx = ((px as f32 + 0.5) - center).abs() - inner;
+            let dy = ((py as f32 + 0.5) - center).abs() - inner;
+            let ox = dx.max(0.0);
+            let oy = dy.max(0.0);
+            let dist = (ox * ox + oy * oy).sqrt() + dx.max(dy).min(0.0) - DRAG_BADGE_CORNER_RADIUS;
+            let cov = (0.5 - dist).clamp(0.0, 1.0);
+            if cov > 0.0 {
+                let a = (cov * 246.0).round() as u8;
+                let af = f32::from(a) / 255.0;
+                let pr = (f32::from(bg_r) * af).round() as u8;
+                let pg = (f32::from(bg_g) * af).round() as u8;
+                let pb = (f32::from(bg_b) * af).round() as u8;
+                let off = (py * dim + px) * 4;
+                if bgra_order {
+                    buf[off] = pb;
+                    buf[off + 1] = pg;
+                    buf[off + 2] = pr;
+                } else {
+                    buf[off] = pr;
+                    buf[off + 1] = pg;
+                    buf[off + 2] = pb;
+                }
+                buf[off + 3] = a;
+            }
+        }
+    }
+
+    let chars: Vec<char> = badge
+        .label
+        .trim()
+        .chars()
+        .filter(|c| c.is_ascii_graphic())
+        .map(|c| c.to_ascii_uppercase())
+        .take(3)
+        .collect();
+    if !chars.is_empty() {
+        let glyph_w = 5usize;
+        let glyph_h = 7usize;
+        let gap = 1usize;
+        let total_w = chars.len() * glyph_w + chars.len().saturating_sub(1) * gap;
+        let start_x = dim.saturating_sub(total_w) / 2;
+        let start_y = dim.saturating_sub(glyph_h) / 2;
+
+        for (ci, ch) in chars.into_iter().enumerate() {
+            let rows = drag_badge_glyph_5x7(ch);
+            let gx0 = start_x + ci * (glyph_w + gap);
+            for (gy, row_bits) in rows.into_iter().enumerate() {
+                for gx in 0..glyph_w {
+                    if (row_bits >> (4 - gx)) & 1 != 0 {
+                        let x = gx0 + gx;
+                        let y = start_y + gy;
+                        if x < dim && y < dim {
+                            let off = (y * dim + x) * 4;
+                            if bgra_order {
+                                buf[off] = fg_b;
+                                buf[off + 1] = fg_g;
+                                buf[off + 2] = fg_r;
+                            } else {
+                                buf[off] = fg_r;
+                                buf[off + 1] = fg_g;
+                                buf[off + 2] = fg_b;
+                            }
+                            buf[off + 3] = 255;
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    buf
+}
+
+/// Renders a `28×28` top-down premultiplied 32-bit BGRA rounded badge bitmap (Windows DIB format).
+pub fn rasterize_drag_badge_bgra(badge: &NativeDragBadgeVisual) -> Vec<u8> {
+    rasterize_drag_badge_pixels(badge, true)
+}
+
+/// Renders a `28×28` top-down premultiplied 32-bit RGBA rounded badge bitmap (macOS / Linux format).
+pub fn rasterize_drag_badge_rgba(badge: &NativeDragBadgeVisual) -> Vec<u8> {
+    rasterize_drag_badge_pixels(badge, false)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -298,5 +550,20 @@ mod tests {
             assert!(is_native_drag_active());
         }
         assert!(!is_native_drag_active());
+
+        let badge = NativeDragBadgeVisual::new("RS", 0xF1EAFF, 0x6D28D9);
+        let bgra = rasterize_drag_badge_bgra(&badge);
+        let rgba = rasterize_drag_badge_rgba(&badge);
+        assert_eq!(
+            bgra.len(),
+            DRAG_BADGE_BITMAP_DIM * DRAG_BADGE_BITMAP_DIM * 4
+        );
+        assert_eq!(rgba.len(), bgra.len());
+        assert_eq!(bgra[3], 0);
+        assert_eq!(rgba[3], 0);
+        let center_off =
+            (DRAG_BADGE_BITMAP_DIM / 2 * DRAG_BADGE_BITMAP_DIM + DRAG_BADGE_BITMAP_DIM / 2) * 4;
+        assert!(bgra[center_off + 3] >= 240);
+        assert_eq!(bgra[center_off], rgba[center_off + 2]);
     }
 }

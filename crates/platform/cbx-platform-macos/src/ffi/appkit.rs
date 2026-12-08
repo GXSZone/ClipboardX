@@ -18,9 +18,10 @@ use cbx_platform_shared::{
 use super::ax_cg::{CGDisplayBounds, CGMainDisplayID};
 use super::objc::{
     AutoreleasePool, CgPoint, CgRect, CgSize, cls, msg_bool0, msg_bool1_isize, msg_bool1_ptr,
-    msg_bool2_ptr_ptr, msg_f64_0, msg_isize0, msg_point0, msg_ptr0, msg_ptr1_ptr, msg_ptr1_usize,
-    msg_ptr2_usize_ptr, msg_rect0, msg_usize0, msg_void_set_frame, msg_void1_ptr, msg_void1_usize,
-    nsdata_to_vec, nsstring_to_rust_lossless, rust_to_nsstring, sel, slice_to_nsdata,
+    msg_bool2_ptr_ptr, msg_f64_0, msg_init_rgba_bitmap_rep, msg_init_with_size, msg_isize0,
+    msg_point0, msg_ptr0, msg_ptr1_ptr, msg_ptr1_usize, msg_ptr2_usize_ptr, msg_rect0, msg_usize0,
+    msg_void_set_frame, msg_void1_ptr, msg_void1_usize, nsdata_to_vec, nsstring_to_rust_lossless,
+    rust_to_nsstring, sel, slice_to_nsdata,
 };
 
 pub(crate) const NS_NORMAL_WINDOW_LEVEL: isize = 0;
@@ -412,6 +413,85 @@ pub(crate) fn general_pasteboard_change_count() -> Option<u64> {
         msg_isize0(pb, sel(c"changeCount"))
     };
     u64::try_from(count).ok()
+}
+
+/// Queries macOS 15.4+ / Tahoe `[[NSPasteboard generalPasteboard] accessBehavior]`, returning
+/// `None` on earlier macOS releases where the selector is absent.
+pub(crate) fn query_general_pasteboard_access_behavior() -> Option<isize> {
+    let _pool = AutoreleasePool::new();
+    // SAFETY: Guards `accessBehavior` behind `respondsToSelector:` so older AppKit runtimes never
+    // raise an unrecognized-selector exception.
+    unsafe {
+        let pb = msg_ptr0(cls(c"NSPasteboard"), sel(c"generalPasteboard"));
+        if pb.is_null() {
+            return None;
+        }
+        let access_sel = sel(c"accessBehavior");
+        if !msg_bool1_ptr(pb, sel(c"respondsToSelector:"), access_sel) {
+            return None;
+        }
+        Some(msg_isize0(pb, access_sel))
+    }
+}
+
+/// Constructs an autoreleased `NSImage` backed by an AppKit-owned `NSBitmapImageRep` populated
+/// from top-down premultiplied 32-bit RGBA pixels.
+///
+/// # Safety
+/// Must be called within an active Objective-C [`AutoreleasePool`] on an AppKit-capable thread.
+pub(crate) unsafe fn build_nsimage_from_premultiplied_rgba(
+    width: usize,
+    height: usize,
+    rgba_pixels: &[u8],
+) -> Option<*mut c_void> {
+    let expected_len = width.checked_mul(height)?.checked_mul(4)?;
+    if width == 0 || height == 0 || rgba_pixels.len() != expected_len {
+        return None;
+    }
+    let w_isize = isize::try_from(width).ok()?;
+    let h_isize = isize::try_from(height).ok()?;
+    let row_bytes = isize::try_from(width.checked_mul(4)?).ok()?;
+
+    // SAFETY: Allocates an `NSBitmapImageRep` with AppKit-owned pixel planes (`planes = NULL`),
+    // copies `expected_len` premultiplied RGBA bytes into `[rep bitmapData]`, and attaches the
+    // representation to an autoreleased `NSImage` of matching point dimensions.
+    unsafe {
+        let color_space = rust_to_nsstring("NSCalibratedRGBColorSpace")?;
+        let alloc_sel = sel(c"alloc");
+        let autorelease_sel = sel(c"autorelease");
+        let raw_rep = msg_init_rgba_bitmap_rep(
+            msg_ptr0(cls(c"NSBitmapImageRep"), alloc_sel),
+            w_isize,
+            h_isize,
+            row_bytes,
+            color_space,
+        );
+        let rep = msg_ptr0(raw_rep, autorelease_sel);
+        if rep.is_null() {
+            return None;
+        }
+        let dst = msg_ptr0(rep, sel(c"bitmapData")).cast::<u8>();
+        if dst.is_null() {
+            return None;
+        }
+        std::ptr::copy_nonoverlapping(rgba_pixels.as_ptr(), dst, expected_len);
+
+        let size = CgSize {
+            width: width as f64,
+            height: height as f64,
+        };
+        let raw_img = msg_init_with_size(
+            msg_ptr0(cls(c"NSImage"), alloc_sel),
+            sel(c"initWithSize:"),
+            size,
+        );
+        let img = msg_ptr0(raw_img, autorelease_sel);
+        if img.is_null() {
+            return None;
+        }
+        msg_void1_ptr(img, sel(c"addRepresentation:"), rep);
+        Some(img)
+    }
 }
 
 pub(crate) fn read_general_pasteboard_types() -> Vec<String> {

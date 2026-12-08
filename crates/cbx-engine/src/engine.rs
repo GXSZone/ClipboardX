@@ -740,6 +740,11 @@ impl CoreEngine {
         self.vault.checkpoint_wal_passive();
     }
 
+    pub fn checkpoint_wal_truncate(&self) {
+        self.service.checkpoint_wal_truncate();
+        self.vault.checkpoint_wal_passive();
+    }
+
     pub fn reclaim_disk_space(&self) -> Result<(), ClipboardXError> {
         Ok(self.service.store().reclaim_disk_space()?)
     }

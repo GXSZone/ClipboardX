@@ -1,8 +1,9 @@
 //! Windows OLE `DoDragDrop` native drag-out backend supporting `CF_UNICODETEXT`, `CF_TEXT`,
 //! `CF_OEMTEXT`, `UniformResourceLocatorW`, `UniformResourceLocator`, `Preferred DropEffect`,
-//! and `CF_HDROP` via self-contained COM `IDataObject`, `IDropSource`, and `IEnumFORMATETC` vtables.
+//! `CF_HDROP`, and optional `28×28` rounded floating cursor badges (`IDragSourceHelper`) via
+//! self-contained COM `IDataObject`, `IDropSource`, and `IEnumFORMATETC` vtables.
 
-use cbx_platform_shared::{DragBackend, NativeDragData, NativeDragOutcome};
+use cbx_platform_shared::{DragBackend, NativeDragBadgeVisual, NativeDragData, NativeDragOutcome};
 
 /// Windows native implementation of [`DragBackend`].
 #[derive(Debug, Default, Clone, Copy)]
@@ -17,8 +18,9 @@ impl WinDragBackend {
 #[cfg(target_os = "windows")]
 mod win_drag {
     use cbx_platform_shared::{
-        ActiveNativeDragGuard, NativeDragData, NativeDragOutcome, encode_drop_files,
-        encode_unicode_text, is_http_url,
+        ActiveNativeDragGuard, DRAG_BADGE_BITMAP_DIM, NativeDragBadgeVisual, NativeDragData,
+        NativeDragOutcome, encode_drop_files, encode_unicode_text, is_http_url,
+        rasterize_drag_badge_bgra,
     };
     use windows::Win32::System::DataExchange::RegisterClipboardFormatW;
     use windows::Win32::UI::Input::KeyboardAndMouse::{ReleaseCapture, VK_LBUTTON};
@@ -27,8 +29,9 @@ mod win_drag {
     use crate::ffi::ole::{
         CF_HDROP, CF_OEMTEXT, CF_TEXT, CF_UNICODETEXT, ComHandle, DRAGDROP_S_CANCEL,
         DRAGDROP_S_DROP, DROPEFFECT_COPY, DROPEFFECT_LINK, DROPEFFECT_MOVE, DoDragDrop,
-        DragDataObject, OLE_ANSI_TEXT_MAX_BYTES, OleInitGuard, SimpleDropSource, data_obj_release,
-        drop_source_release, encode_cf_oemtext, encode_cf_text,
+        DragDataObject, OLE_ANSI_TEXT_MAX_BYTES, OleInitGuard, SimpleDropSource,
+        attach_drag_badge_to_data_object, data_obj_release, drop_source_release, encode_cf_oemtext,
+        encode_cf_text,
     };
     use crate::ffi::win32_hwnd::is_vk_down;
 
@@ -102,7 +105,10 @@ mod win_drag {
         }
     }
 
-    pub(super) fn start_ole_drag(data: &NativeDragData) -> NativeDragOutcome {
+    pub(super) fn start_ole_drag(
+        data: &NativeDragData,
+        badge: Option<&NativeDragBadgeVisual>,
+    ) -> NativeDragOutcome {
         let Some(OleDragPayload {
             primary_cf,
             entries,
@@ -130,6 +136,12 @@ mod win_drag {
             ptr: DragDataObject::new_raw(entries).cast(),
             release_fn: data_obj_release,
         };
+        if let Some(badge_visual) = badge {
+            let bgra = rasterize_drag_badge_bgra(badge_visual);
+            let dim = DRAG_BADGE_BITMAP_DIM as i32;
+            let attached = attach_drag_badge_to_data_object(data_obj.ptr, dim, dim, &bgra);
+            tracing::debug!(attached, label = %badge_visual.label, "attached OLE floating drag badge");
+        }
         let drop_source = ComHandle {
             ptr: SimpleDropSource::new_raw().cast(),
             release_fn: drop_source_release,
@@ -162,13 +174,29 @@ mod win_drag {
 #[cfg(target_os = "windows")]
 impl DragBackend for WinDragBackend {
     fn start_native_drag(&self, data: &NativeDragData) -> NativeDragOutcome {
-        win_drag::start_ole_drag(data)
+        win_drag::start_ole_drag(data, None)
+    }
+
+    fn start_native_drag_with_badge(
+        &self,
+        data: &NativeDragData,
+        badge: Option<&NativeDragBadgeVisual>,
+    ) -> NativeDragOutcome {
+        win_drag::start_ole_drag(data, badge)
     }
 }
 
 #[cfg(not(target_os = "windows"))]
 impl DragBackend for WinDragBackend {
     fn start_native_drag(&self, _data: &NativeDragData) -> NativeDragOutcome {
+        NativeDragOutcome::Unsupported
+    }
+
+    fn start_native_drag_with_badge(
+        &self,
+        _data: &NativeDragData,
+        _badge: Option<&NativeDragBadgeVisual>,
+    ) -> NativeDragOutcome {
         NativeDragOutcome::Unsupported
     }
 }
@@ -187,8 +215,14 @@ mod tests {
     #[test]
     fn start_native_drag_cancels_cleanly_for_empty_payloads() {
         let backend = WinDragBackend::new();
+        let badge = NativeDragBadgeVisual::new("URL", 0xDBEAFE, 0x1D4ED8);
         assert_eq!(
             backend.start_native_drag(&NativeDragData::Text(String::new())),
+            NativeDragOutcome::Cancelled
+        );
+        assert_eq!(
+            backend
+                .start_native_drag_with_badge(&NativeDragData::Text(String::new()), Some(&badge)),
             NativeDragOutcome::Cancelled
         );
         assert_eq!(

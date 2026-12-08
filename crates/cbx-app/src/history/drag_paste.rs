@@ -5,9 +5,11 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cbx_model::{ClipItemId, ClipKind};
+use cbx_model::{ClipItemId, ClipKind, RgbHex, SmartSubtype};
 use cbx_platform::{NativeDragData, write_temp_drag_png};
-use gpui_kit::{Context, MouseButton, MouseMoveEvent, MouseUpEvent, Window};
+use cbx_platform_shared::NativeDragBadgeVisual;
+use cbx_ui_primitives::{ThemePalette, extract_color_swatch_hsla};
+use gpui_kit::{Context, Hsla, MouseButton, MouseMoveEvent, MouseUpEvent, Rgba, Window};
 
 use crate::history::preview::extract_file_paths_from_item;
 use crate::runtime::AppRuntime;
@@ -141,6 +143,127 @@ impl MultiSelection {
     }
 }
 
+fn hsla_to_rgb24(color: Hsla) -> u32 {
+    let rgba = Rgba::from(color);
+    let r = (rgba.r.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let g = (rgba.g.clamp(0.0, 1.0) * 255.0).round() as u32;
+    let b = (rgba.b.clamp(0.0, 1.0) * 255.0).round() as u32;
+    (r << 16) | (g << 8) | b
+}
+
+fn code_language_badge_label(detected_lang: Option<&str>) -> &'static str {
+    let Some(raw) = detected_lang.map(str::trim).filter(|s| !s.is_empty()) else {
+        return "COD";
+    };
+    match raw.to_ascii_lowercase().as_str() {
+        "rust" | "rs" => "RS",
+        "sql" => "SQL",
+        "python" | "py" => "PY",
+        "typescript" | "ts" | "tsx" => "TS",
+        "javascript" | "js" | "jsx" => "JS",
+        "json" => "JSN",
+        "html" | "htm" => "HTM",
+        "css" | "scss" | "less" => "CSS",
+        "go" | "golang" => "GO",
+        "c" | "cpp" | "c++" | "cxx" | "cc" => "CPP",
+        "csharp" | "c#" | "cs" => "C#",
+        "java" => "JAV",
+        "kotlin" | "kt" => "KT",
+        "swift" => "SWF",
+        "shell" | "bash" | "sh" | "zsh" | "powershell" | "ps1" => "SH",
+        "toml" => "TML",
+        "yaml" | "yml" => "YML",
+        "xml" => "XML",
+        "markdown" | "md" => "MD",
+        _ => "COD",
+    }
+}
+
+/// Resolves the 2–3 character uppercase `28×28` floating drag badge visual matching the dragged
+/// item's content kind, smart subtype, detected language, and active theme palette.
+pub(crate) fn build_native_drag_badge(
+    kind: ClipKind,
+    subtype: SmartSubtype,
+    detected_lang: Option<&str>,
+    preview_text: &str,
+    meta_json: &str,
+    palette: &ThemePalette,
+) -> NativeDragBadgeVisual {
+    match kind {
+        ClipKind::Image => NativeDragBadgeVisual::new(
+            "IMG",
+            hsla_to_rgb24(palette.accent_green_soft),
+            hsla_to_rgb24(palette.accent_green),
+        ),
+        ClipKind::Files => NativeDragBadgeVisual::new(
+            "FIL",
+            hsla_to_rgb24(palette.accent_amber_soft),
+            hsla_to_rgb24(palette.accent_amber),
+        ),
+        ClipKind::Text | ClipKind::RichText => match subtype {
+            SmartSubtype::Url => NativeDragBadgeVisual::new(
+                "URL",
+                hsla_to_rgb24(palette.accent_blue_soft),
+                hsla_to_rgb24(palette.accent_blue),
+            ),
+            SmartSubtype::Color => {
+                if let Some(swatch) = extract_color_swatch_hsla(preview_text, meta_json) {
+                    let bg_rgb = hsla_to_rgb24(swatch);
+                    let fg_rgb = if RgbHex(bg_rgb).is_dark() {
+                        0xFFFFFF
+                    } else {
+                        0x0F172A
+                    };
+                    NativeDragBadgeVisual::new("HEX", bg_rgb, fg_rgb)
+                } else {
+                    NativeDragBadgeVisual::new(
+                        "HEX",
+                        hsla_to_rgb24(palette.accent_purple_soft),
+                        hsla_to_rgb24(palette.accent_purple),
+                    )
+                }
+            }
+            SmartSubtype::Json => NativeDragBadgeVisual::new(
+                "JSN",
+                hsla_to_rgb24(palette.accent_purple_soft),
+                hsla_to_rgb24(palette.accent_purple),
+            ),
+            SmartSubtype::Jwt => NativeDragBadgeVisual::new(
+                "JWT",
+                hsla_to_rgb24(palette.accent_purple_soft),
+                hsla_to_rgb24(palette.accent_purple),
+            ),
+            SmartSubtype::Code => NativeDragBadgeVisual::new(
+                code_language_badge_label(detected_lang),
+                hsla_to_rgb24(palette.accent_purple_soft),
+                hsla_to_rgb24(palette.accent_purple),
+            ),
+            SmartSubtype::Timestamp => NativeDragBadgeVisual::new(
+                "TS",
+                hsla_to_rgb24(palette.accent_amber_soft),
+                hsla_to_rgb24(palette.accent_amber),
+            ),
+            SmartSubtype::Base64 => NativeDragBadgeVisual::new(
+                "B64",
+                hsla_to_rgb24(palette.accent_amber_soft),
+                hsla_to_rgb24(palette.accent_amber),
+            ),
+            SmartSubtype::Plain => {
+                let label = if kind == ClipKind::RichText {
+                    "RTF"
+                } else {
+                    "TXT"
+                };
+                NativeDragBadgeVisual::new(
+                    label,
+                    hsla_to_rgb24(palette.accent_blue_soft),
+                    hsla_to_rgb24(palette.accent_blue),
+                )
+            }
+        },
+    }
+}
+
 /// Filters file paths for native drag-out, retaining remote UNC paths without synchronous
 /// SMB `exists()` probes so dragging a network share entry never stalls the UI thread.
 fn filter_draggable_file_paths(raw_paths: Vec<String>) -> Vec<PathBuf> {
@@ -165,15 +288,26 @@ impl HistoryPanel {
             .count()
     }
 
-    pub(super) fn build_native_drag_data(&self, id: ClipItemId) -> Option<NativeDragData> {
+    pub(super) fn build_native_drag_payload(
+        &self,
+        id: ClipItemId,
+    ) -> Option<(NativeDragData, NativeDragBadgeVisual)> {
         let item = self.runtime.engine.load_cold_clip(id).ok()?;
-        match item.summary.kind {
+        let badge = build_native_drag_badge(
+            item.summary.kind,
+            item.summary.subtype,
+            item.summary.detected_lang.as_deref(),
+            &item.summary.preview_text,
+            &item.summary.meta_json,
+            &self.palette,
+        );
+        let data = match item.summary.kind {
             ClipKind::Files => {
                 let existing = filter_draggable_file_paths(extract_file_paths_from_item(&item));
                 if existing.is_empty() {
-                    Some(NativeDragData::Text(item.full_text))
+                    NativeDragData::Text(item.full_text)
                 } else {
-                    Some(NativeDragData::Files(existing))
+                    NativeDragData::Files(existing)
                 }
             }
             ClipKind::Image => {
@@ -183,10 +317,11 @@ impl HistoryPanel {
                     .or(item.summary.thumb_ref.as_deref())?;
                 let png_bytes = self.runtime.engine.load_blob_png(hash).ok()?;
                 let temp_path = write_temp_drag_png(&png_bytes, &format!("clip-{}", id.0)).ok()?;
-                Some(NativeDragData::Files(vec![temp_path]))
+                NativeDragData::Files(vec![temp_path])
             }
-            ClipKind::Text | ClipKind::RichText => Some(NativeDragData::Text(item.full_text)),
-        }
+            ClipKind::Text | ClipKind::RichText => NativeDragData::Text(item.full_text),
+        };
+        Some((data, badge))
     }
 
     pub(super) fn launch_native_drag_for_clip(
@@ -201,7 +336,7 @@ impl HistoryPanel {
             cx.notify();
             return;
         };
-        let Some(drag_data) = self.build_native_drag_data(id) else {
+        let Some((drag_data, badge)) = self.build_native_drag_payload(id) else {
             drop(guard);
             cx.notify();
             return;
@@ -213,7 +348,7 @@ impl HistoryPanel {
         cx.foreground_executor()
             .spawn(async move {
                 let _guard = guard;
-                let _ = drag_backend.start_native_drag(&drag_data);
+                let _ = drag_backend.start_native_drag_with_badge(&drag_data, Some(&badge));
             })
             .detach();
     }
@@ -397,6 +532,64 @@ mod tests {
         let parts = vec!["alpha".to_owned(), String::new(), "beta".to_owned()];
         assert_eq!(merge_clip_texts(&parts, "\n"), "alpha\nbeta");
         assert_eq!(merge_clip_texts(&parts, " "), "alpha beta");
+    }
+
+    #[test]
+    fn native_drag_badge_maps_types_languages_and_active_theme_colors() {
+        let dark = ThemePalette::from_theme_id(cbx_model::ThemeId::ZedOneDark);
+        let light = ThemePalette::from_theme_id(cbx_model::ThemeId::MinimalLight);
+
+        let cases = [
+            (ClipKind::Image, SmartSubtype::Plain, None, "", "IMG"),
+            (ClipKind::Files, SmartSubtype::Plain, None, "", "FIL"),
+            (
+                ClipKind::Text,
+                SmartSubtype::Url,
+                None,
+                "https://example.com",
+                "URL",
+            ),
+            (ClipKind::Text, SmartSubtype::Color, None, "#1E293B", "HEX"),
+            (ClipKind::Text, SmartSubtype::Json, None, "{}", "JSN"),
+            (
+                ClipKind::Text,
+                SmartSubtype::Code,
+                Some("rust"),
+                "fn main() {}",
+                "RS",
+            ),
+            (
+                ClipKind::Text,
+                SmartSubtype::Code,
+                Some("SQL"),
+                "SELECT 1;",
+                "SQL",
+            ),
+            (ClipKind::Text, SmartSubtype::Plain, None, "hello", "TXT"),
+            (ClipKind::RichText, SmartSubtype::Plain, None, "rich", "RTF"),
+        ];
+
+        for (kind, subtype, lang, preview, expected_label) in cases {
+            let dark_badge = build_native_drag_badge(kind, subtype, lang, preview, "", &dark);
+            let light_badge = build_native_drag_badge(kind, subtype, lang, preview, "", &light);
+            assert_eq!(dark_badge.label, expected_label);
+            assert_eq!(light_badge.label, expected_label);
+            assert!((2..=3).contains(&dark_badge.label.len()));
+            assert!(
+                dark_badge
+                    .label
+                    .chars()
+                    .all(|c| c.is_ascii_uppercase() || c.is_ascii_digit() || c == '#')
+            );
+            assert_ne!(dark_badge.bg_rgb, dark_badge.fg_rgb);
+            assert_ne!(light_badge.bg_rgb, light_badge.fg_rgb);
+            if subtype != SmartSubtype::Color {
+                assert_ne!(dark_badge.bg_rgb, light_badge.bg_rgb);
+            } else {
+                assert_eq!(dark_badge.bg_rgb, 0x1E293B);
+                assert_eq!(dark_badge.fg_rgb, 0xFFFFFF);
+            }
+        }
     }
 
     #[test]

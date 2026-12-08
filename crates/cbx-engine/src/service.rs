@@ -558,6 +558,10 @@ impl ClipboardService {
         self.store.checkpoint_wal_passive();
     }
 
+    pub fn checkpoint_wal_truncate(&self) {
+        self.store.checkpoint_wal_truncate();
+    }
+
     /// Auto-burns detected OTP codes older than `ttl_seconds` (`0` = disabled).
     pub fn purge_expired_otp(&self, ttl_seconds: u32) -> Result<usize, ClipboardXError> {
         self.purge_expired_otp_at(ttl_seconds, current_unix_ms())

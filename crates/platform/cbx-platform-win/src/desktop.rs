@@ -1,12 +1,16 @@
 //! Windows desktop shell integration: SID/session-isolated Win32 named single-instance mutex
-//! (with file-lock fallback), registry launch-at-startup synchronization, and custom-menu tray icon.
+//! (with file-lock fallback), registry launch-at-startup synchronization and Task Manager
+//! `StartupApproved\Run` inspection, plus a dedicated hidden top-level lifecycle host thread
+//! handling `TaskbarCreated` tray self-healing and lock-free `WM_ENDSESSION` shutdown flushes.
 
 #[cfg(target_os = "windows")]
 use cbx_model::OsKind;
 use cbx_model::{NativeTrayLabels, PlatformError};
+use cbx_platform_shared::{
+    DesktopBackend, ShutdownFlushHook, ShutdownFlushSlot, ShutdownHookGuard, TrayController,
+};
 #[cfg(target_os = "windows")]
-use cbx_platform_shared::sync_launch_at_startup_for_os;
-use cbx_platform_shared::{DesktopBackend, TrayController};
+use cbx_platform_shared::{is_windows_startup_approved_bytes, sync_launch_at_startup_for_os};
 
 /// Windows native implementation of [`DesktopBackend`].
 #[derive(Debug, Default, Clone, Copy)]
@@ -17,6 +21,8 @@ impl WinDesktopBackend {
         Self
     }
 }
+
+static GLOBAL_SHUTDOWN_SLOT: ShutdownFlushSlot = ShutdownFlushSlot::new();
 
 /// Formats a sanitized user/SID tag into a session-local Win32 named mutex identifier.
 #[cfg(any(target_os = "windows", test))]
@@ -76,7 +82,10 @@ fn format_binary_sid(sid_bytes: &[u8]) -> Option<String> {
 
 #[cfg(target_os = "windows")]
 mod win_impl {
-    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::cell::RefCell;
+    use std::sync::atomic::{AtomicBool, AtomicU32, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread::{self, JoinHandle};
 
     use cbx_model::{NativeTrayLabels, PlatformError, TrayAction};
     use cbx_platform_shared::{
@@ -86,15 +95,75 @@ mod win_impl {
     use tray_icon::{
         Icon, MouseButton, MouseButtonState, TrayIcon, TrayIconBuilder, TrayIconEvent,
     };
-    use windows::Win32::Foundation::{CloseHandle, ERROR_ALREADY_EXISTS, GetLastError, HANDLE};
+    use windows::Win32::Foundation::{
+        CloseHandle, ERROR_ALREADY_EXISTS, ERROR_FILE_NOT_FOUND, ERROR_MORE_DATA,
+        ERROR_PATH_NOT_FOUND, ERROR_SUCCESS, GetLastError, HANDLE, HINSTANCE, HWND, LPARAM,
+        LRESULT, WPARAM,
+    };
     use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenUser};
+    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
+    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_ANY, RegGetValueW};
     use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
+    use windows::Win32::UI::WindowsAndMessaging::{
+        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, IsWindow,
+        MSG, PostMessageW, PostQuitMessage, RegisterClassW, RegisterWindowMessageW, SendMessageW,
+        TranslateMessage, WM_APP, WM_DESTROY, WM_ENDSESSION, WM_QUERYENDSESSION, WNDCLASSW,
+        WS_EX_TOOLWINDOW, WS_OVERLAPPED,
+    };
     use windows::core::PCWSTR;
 
-    use super::{build_single_instance_mutex_name, format_binary_sid};
+    use super::{
+        GLOBAL_SHUTDOWN_SLOT, build_single_instance_mutex_name, format_binary_sid,
+        is_windows_startup_approved_bytes,
+    };
     use crate::ffi::win32_hwnd::{OwnedHandle, encode_utf16_nul};
 
     static TRAY_DISPATCH_SLOT: TrayCallbackDispatchSlot = TrayCallbackDispatchSlot::new();
+    static TASKBAR_CREATED_MSG: AtomicU32 = AtomicU32::new(0);
+    static TRAY_OP_LOCK: Mutex<()> = Mutex::new(());
+    static LAST_TRAY_CREATE_ERROR: Mutex<Option<String>> = Mutex::new(None);
+    static GLOBAL_LIFECYCLE_HOST: Mutex<Option<Arc<WinLifecycleHost>>> = Mutex::new(None);
+
+    pub(super) const WM_APP_CREATE_TRAY: u32 = WM_APP + 1;
+    pub(super) const WM_APP_DESTROY_TRAY: u32 = WM_APP + 2;
+    const WM_APP_SHUTDOWN_HOST: u32 = WM_APP + 3;
+
+    const STARTUP_APPROVED_RUN_SUBKEY: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
+    const STARTUP_APPROVED_VALUE_NAME: &str = "ClipboardX";
+
+    const LIFECYCLE_HOST_CLASS_UTF16: &[u16] = &[
+        b'C' as u16,
+        b'l' as u16,
+        b'i' as u16,
+        b'p' as u16,
+        b'b' as u16,
+        b'o' as u16,
+        b'a' as u16,
+        b'r' as u16,
+        b'd' as u16,
+        b'X' as u16,
+        b'L' as u16,
+        b'i' as u16,
+        b'f' as u16,
+        b'e' as u16,
+        b'c' as u16,
+        b'y' as u16,
+        b'c' as u16,
+        b'l' as u16,
+        b'e' as u16,
+        0,
+    ];
+
+    #[derive(Default)]
+    struct HostedTraySlot {
+        active_tray: Option<TrayIcon>,
+        should_maintain: bool,
+    }
+
+    thread_local! {
+        static THREAD_TRAY_SLOT: RefCell<HostedTraySlot> = RefCell::new(HostedTraySlot::default());
+    }
 
     #[derive(Debug)]
     pub(super) struct WinNamedMutexGuard(isize);
@@ -222,8 +291,318 @@ mod win_impl {
             .map_err(|err| PlatformError::Tray(format!("build tray icon pixels failed: {err}")))
     }
 
+    fn build_native_tray_icon() -> Result<TrayIcon, PlatformError> {
+        let icon = build_brand_tray_icon()?;
+        TrayIconBuilder::new()
+            .with_id(TRAY_ICON_ID)
+            .with_tooltip(TRAY_APP_TITLE)
+            .with_icon(icon)
+            .build()
+            .map_err(|err| PlatformError::Tray(format!("create tray icon failed: {err}")))
+    }
+
+    fn recreate_hosted_tray_on_taskbar_created() {
+        THREAD_TRAY_SLOT.with(|cell| {
+            let Ok(mut slot) = cell.try_borrow_mut() else {
+                return;
+            };
+            if !slot.should_maintain {
+                return;
+            }
+            slot.active_tray = None;
+            match build_native_tray_icon() {
+                Ok(new_tray) => {
+                    slot.active_tray = Some(new_tray);
+                    tracing::info!(
+                        "recreated Windows system tray icon after TaskbarCreated broadcast"
+                    );
+                }
+                Err(err) => {
+                    tracing::warn!(
+                        error = %err,
+                        "failed to recreate Windows system tray icon after TaskbarCreated broadcast"
+                    );
+                }
+            }
+        });
+    }
+
+    unsafe extern "system" fn lifecycle_host_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        let taskbar_msg = TASKBAR_CREATED_MSG.load(Ordering::Acquire);
+        if taskbar_msg != 0 && msg == taskbar_msg {
+            recreate_hosted_tray_on_taskbar_created();
+            return LRESULT(0);
+        }
+
+        match msg {
+            WM_APP_CREATE_TRAY => {
+                let outcome = THREAD_TRAY_SLOT.with(|cell| {
+                    let Ok(mut slot) = cell.try_borrow_mut() else {
+                        return Err("tray host state already borrowed".to_owned());
+                    };
+                    slot.active_tray = None;
+                    match build_native_tray_icon() {
+                        Ok(tray) => {
+                            slot.active_tray = Some(tray);
+                            slot.should_maintain = true;
+                            Ok(())
+                        }
+                        Err(err) => {
+                            slot.should_maintain = false;
+                            Err(err.to_string())
+                        }
+                    }
+                });
+                match outcome {
+                    Ok(()) => LRESULT(1),
+                    Err(err_text) => {
+                        if let Ok(mut err_slot) = LAST_TRAY_CREATE_ERROR.lock() {
+                            *err_slot = Some(err_text);
+                        }
+                        LRESULT(0)
+                    }
+                }
+            }
+            WM_APP_DESTROY_TRAY => {
+                THREAD_TRAY_SLOT.with(|cell| {
+                    if let Ok(mut slot) = cell.try_borrow_mut() {
+                        slot.should_maintain = false;
+                        slot.active_tray = None;
+                    }
+                });
+                LRESULT(0)
+            }
+            WM_APP_SHUTDOWN_HOST => {
+                // SAFETY: `hwnd` was created on this lifecycle thread and is destroyed on-thread.
+                unsafe {
+                    let _ = DestroyWindow(hwnd);
+                }
+                LRESULT(0)
+            }
+            WM_QUERYENDSESSION => LRESULT(1),
+            WM_ENDSESSION => {
+                if wparam.0 != 0 {
+                    GLOBAL_SHUTDOWN_SLOT.invoke_lock_free();
+                }
+                LRESULT(0)
+            }
+            WM_DESTROY => {
+                // SAFETY: Terminates the `GetMessageW` loop running on this lifecycle thread.
+                unsafe {
+                    PostQuitMessage(0);
+                }
+                LRESULT(0)
+            }
+            _ => {
+                // SAFETY: Delegates unhandled window messages to the default Win32 procedure.
+                unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
+            }
+        }
+    }
+
+    pub(super) struct WinLifecycleHost {
+        hwnd_raw: usize,
+        worker: Mutex<Option<JoinHandle<()>>>,
+    }
+
+    impl WinLifecycleHost {
+        pub(super) fn spawn() -> Result<Self, PlatformError> {
+            let (ready_tx, ready_rx) = mpsc::sync_channel::<Result<usize, String>>(1);
+            let handle = thread::Builder::new()
+                .name("cbx-win-desktop-host".to_owned())
+                .spawn(move || {
+                    let taskbar_wide = encode_utf16_nul("TaskbarCreated");
+                    // SAFETY: `taskbar_wide` is a valid NUL-terminated UTF-16 message name.
+                    let taskbar_id =
+                        unsafe { RegisterWindowMessageW(PCWSTR(taskbar_wide.as_ptr())) };
+                    if taskbar_id != 0 {
+                        TASKBAR_CREATED_MSG.store(taskbar_id, Ordering::Release);
+                    }
+
+                    // SAFETY: Registers a top-level hidden window class (idempotent if already
+                    // registered) and creates a hidden top-level `WS_EX_TOOLWINDOW | WS_OVERLAPPED`
+                    // window with `hWndParent = None` (never `HWND_MESSAGE`) so shell broadcasts
+                    // (`TaskbarCreated`, `WM_QUERYENDSESSION`, `WM_ENDSESSION`) are delivered.
+                    let created_hwnd = unsafe {
+                        GetModuleHandleW(None)
+                            .map_err(|err| format!("GetModuleHandleW failed: {err}"))
+                            .and_then(|hmod| {
+                                let hinstance = HINSTANCE(hmod.0);
+                                let wc = WNDCLASSW {
+                                    lpfnWndProc: Some(lifecycle_host_wndproc),
+                                    hInstance: hinstance,
+                                    lpszClassName: PCWSTR(LIFECYCLE_HOST_CLASS_UTF16.as_ptr()),
+                                    ..Default::default()
+                                };
+                                let _ = RegisterClassW(&wc);
+                                CreateWindowExW(
+                                    WS_EX_TOOLWINDOW,
+                                    PCWSTR(LIFECYCLE_HOST_CLASS_UTF16.as_ptr()),
+                                    PCWSTR(LIFECYCLE_HOST_CLASS_UTF16.as_ptr()),
+                                    WS_OVERLAPPED,
+                                    0,
+                                    0,
+                                    0,
+                                    0,
+                                    None,
+                                    None,
+                                    Some(hinstance),
+                                    None,
+                                )
+                                .map_err(|err| {
+                                    format!("CreateWindowExW lifecycle host failed: {err}")
+                                })
+                            })
+                    };
+
+                    let hwnd = match created_hwnd {
+                        Ok(h) if !h.0.is_null() => h,
+                        Ok(_) => {
+                            let _ =
+                                ready_tx
+                                    .send(Err("CreateWindowExW returned null lifecycle host HWND"
+                                        .to_owned()));
+                            return;
+                        }
+                        Err(err) => {
+                            let _ = ready_tx.send(Err(err));
+                            return;
+                        }
+                    };
+
+                    let _ = ready_tx.send(Ok(hwnd.0 as usize));
+
+                    let mut msg = MSG::default();
+                    loop {
+                        // SAFETY: Passes `None` as the HWND filter to pump every message queued on
+                        // this thread, preserving `TrayIcon` internal hidden-window click events.
+                        let res = unsafe { GetMessageW(&mut msg, None, 0, 0) };
+                        if res.0 <= 0 {
+                            break;
+                        }
+                        // SAFETY: Translates and dispatches `msg` to its target window procedure.
+                        unsafe {
+                            let _ = TranslateMessage(&msg);
+                            DispatchMessageW(&msg);
+                        }
+                    }
+
+                    THREAD_TRAY_SLOT.with(|cell| {
+                        *cell.borrow_mut() = HostedTraySlot::default();
+                    });
+                })
+                .map_err(|err| {
+                    PlatformError::Tray(format!("spawn desktop lifecycle thread failed: {err}"))
+                })?;
+
+            let hwnd_raw = ready_rx
+                .recv()
+                .map_err(|_| {
+                    PlatformError::Tray("desktop lifecycle thread exited before init".to_owned())
+                })?
+                .map_err(PlatformError::Tray)?;
+
+            Ok(Self {
+                hwnd_raw,
+                worker: Mutex::new(Some(handle)),
+            })
+        }
+
+        pub(super) fn hwnd(&self) -> HWND {
+            HWND(self.hwnd_raw as *mut core::ffi::c_void)
+        }
+    }
+
+    impl Drop for WinLifecycleHost {
+        fn drop(&mut self) {
+            let hwnd = self.hwnd();
+            // SAFETY: Checks `IsWindow` before posting `WM_APP_SHUTDOWN_HOST` so the owning thread
+            // destroys `hwnd`, posts `WM_QUIT` via `WM_DESTROY`, and exits `GetMessageW`.
+            unsafe {
+                if !hwnd.0.is_null() && IsWindow(Some(hwnd)).as_bool() {
+                    let _ = PostMessageW(Some(hwnd), WM_APP_SHUTDOWN_HOST, WPARAM(0), LPARAM(0));
+                }
+            }
+            if let Ok(mut guard) = self.worker.lock()
+                && let Some(handle) = guard.take()
+                && handle.thread().id() != thread::current().id()
+            {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    pub(super) fn ensure_global_lifecycle_host() -> Result<Arc<WinLifecycleHost>, PlatformError> {
+        let mut guard = GLOBAL_LIFECYCLE_HOST
+            .lock()
+            .map_err(|_| PlatformError::Tray("lifecycle host mutex poisoned".to_owned()))?;
+        if let Some(existing) = guard.as_ref() {
+            // SAFETY: Read-only liveness check on the cached lifecycle host `HWND`.
+            let alive = unsafe { IsWindow(Some(existing.hwnd())).as_bool() };
+            if alive {
+                return Ok(Arc::clone(existing));
+            }
+        }
+        let fresh = Arc::new(WinLifecycleHost::spawn()?);
+        *guard = Some(Arc::clone(&fresh));
+        Ok(fresh)
+    }
+
+    pub(super) fn query_launch_at_startup_approved() -> Option<bool> {
+        let subkey = encode_utf16_nul(STARTUP_APPROVED_RUN_SUBKEY);
+        let value_name = encode_utf16_nul(STARTUP_APPROVED_VALUE_NAME);
+        let mut stack_buf = [0u8; 64];
+        let mut byte_len = stack_buf.len() as u32;
+        // SAFETY: Read-only `RegGetValueW` query against `HKEY_CURRENT_USER` writing at most
+        // `byte_len` bytes into `stack_buf`.
+        let status = unsafe {
+            RegGetValueW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey.as_ptr()),
+                PCWSTR(value_name.as_ptr()),
+                RRF_RT_ANY,
+                None,
+                Some(stack_buf.as_mut_ptr().cast()),
+                Some(&mut byte_len),
+            )
+        };
+        if status == ERROR_SUCCESS {
+            let used = (byte_len as usize).min(stack_buf.len());
+            return Some(is_windows_startup_approved_bytes(&stack_buf[..used]));
+        }
+        if status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
+            return Some(true);
+        }
+        if status == ERROR_MORE_DATA && byte_len > 0 && byte_len <= 4096 {
+            let mut heap_buf = vec![0u8; byte_len as usize];
+            let mut retry_len = byte_len;
+            // SAFETY: `heap_buf` has capacity `retry_len` bytes for the second read-only query.
+            let retry_status = unsafe {
+                RegGetValueW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(subkey.as_ptr()),
+                    PCWSTR(value_name.as_ptr()),
+                    RRF_RT_ANY,
+                    None,
+                    Some(heap_buf.as_mut_ptr().cast()),
+                    Some(&mut retry_len),
+                )
+            };
+            if retry_status == ERROR_SUCCESS {
+                let used = (retry_len as usize).min(heap_buf.len());
+                return Some(is_windows_startup_approved_bytes(&heap_buf[..used]));
+            }
+        }
+        None
+    }
+
     struct WinTrayController {
-        _tray: TrayIcon,
+        host: Arc<WinLifecycleHost>,
         owns_dispatch: AtomicBool,
     }
 
@@ -267,6 +646,15 @@ mod win_impl {
 
     impl Drop for WinTrayController {
         fn drop(&mut self) {
+            let hwnd = self.host.hwnd();
+            // SAFETY: Synchronously instructs the owning lifecycle thread to drop its hosted
+            // `TrayIcon` instance before releasing the single-consumer dispatch slot.
+            unsafe {
+                if !hwnd.0.is_null() && IsWindow(Some(hwnd)).as_bool() {
+                    let _ =
+                        SendMessageW(hwnd, WM_APP_DESTROY_TRAY, Some(WPARAM(0)), Some(LPARAM(0)));
+                }
+            }
             if self.owns_dispatch.swap(false, Ordering::AcqRel) {
                 TRAY_DISPATCH_SLOT.release_dispatcher();
             }
@@ -276,16 +664,34 @@ mod win_impl {
     pub(super) fn create_tray(
         _initial_labels: &NativeTrayLabels,
     ) -> Result<Box<dyn TrayController>, PlatformError> {
-        let icon = build_brand_tray_icon()?;
-        let tray = TrayIconBuilder::new()
-            .with_id(TRAY_ICON_ID)
-            .with_tooltip(TRAY_APP_TITLE)
-            .with_icon(icon)
-            .build()
-            .map_err(|err| PlatformError::Tray(format!("create tray icon failed: {err}")))?;
+        let host = ensure_global_lifecycle_host()?;
+        let _op_guard = TRAY_OP_LOCK
+            .lock()
+            .map_err(|_| PlatformError::Tray("tray operation mutex poisoned".to_owned()))?;
+        if let Ok(mut err_slot) = LAST_TRAY_CREATE_ERROR.lock() {
+            *err_slot = None;
+        }
+        // SAFETY: Synchronously dispatches `WM_APP_CREATE_TRAY` to the live lifecycle host window
+        // so `TrayIcon` is constructed and pumped on the dedicated lifecycle message thread.
+        let created = unsafe {
+            SendMessageW(
+                host.hwnd(),
+                WM_APP_CREATE_TRAY,
+                Some(WPARAM(0)),
+                Some(LPARAM(0)),
+            )
+        };
+        if created.0 == 0 {
+            let detail = LAST_TRAY_CREATE_ERROR
+                .lock()
+                .ok()
+                .and_then(|mut g| g.take())
+                .unwrap_or_else(|| "create tray icon on lifecycle host failed".to_owned());
+            return Err(PlatformError::Tray(detail));
+        }
         let owns_dispatch = AtomicBool::new(TRAY_DISPATCH_SLOT.ensure_single_dispatcher());
         Ok(Box::new(WinTrayController {
-            _tray: tray,
+            host,
             owns_dispatch,
         }))
     }
@@ -299,6 +705,15 @@ impl DesktopBackend for WinDesktopBackend {
 
     fn sync_launch_at_startup(&self, enabled: bool) -> Result<(), PlatformError> {
         sync_launch_at_startup_for_os(OsKind::Windows, enabled)
+    }
+
+    fn is_launch_at_startup_approved(&self) -> Option<bool> {
+        win_impl::query_launch_at_startup_approved()
+    }
+
+    fn register_shutdown_flush(&self, hook: ShutdownFlushHook) -> ShutdownHookGuard {
+        let _ = win_impl::ensure_global_lifecycle_host();
+        GLOBAL_SHUTDOWN_SLOT.register(hook)
     }
 
     fn create_tray(
@@ -319,6 +734,10 @@ impl DesktopBackend for WinDesktopBackend {
         Err(PlatformError::Unsupported(
             "Windows desktop backend is unavailable on non-Windows targets".to_owned(),
         ))
+    }
+
+    fn register_shutdown_flush(&self, hook: ShutdownFlushHook) -> ShutdownHookGuard {
+        GLOBAL_SHUTDOWN_SLOT.register(hook)
     }
 
     fn create_tray(
@@ -408,5 +827,61 @@ mod tests {
             reacquired,
             win_impl::NamedMutexOutcome::Acquired(_)
         ));
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn lifecycle_host_handles_endsession_lock_free_and_probes_startup_approval() {
+        use std::sync::Arc;
+        use std::sync::atomic::{AtomicUsize, Ordering};
+        use windows::Win32::Foundation::{LPARAM, WPARAM};
+        use windows::Win32::UI::WindowsAndMessaging::{
+            SendMessageW, WM_ENDSESSION, WM_QUERYENDSESSION,
+        };
+
+        let backend = WinDesktopBackend::new();
+        assert!(backend.is_launch_at_startup_approved().is_some());
+
+        static TEST_SLOT: ShutdownFlushSlot = ShutdownFlushSlot::new();
+        let reentrant_hits = Arc::new(AtomicUsize::new(0));
+        let hits_clone = Arc::clone(&reentrant_hits);
+        let guard = TEST_SLOT.register(Arc::new(move || {
+            hits_clone.fetch_add(1, Ordering::AcqRel);
+            // Re-entrant registration inside callback verifies the slot lock is already released.
+            let _nested = TEST_SLOT.register(Arc::new(|| {}));
+        }));
+        TEST_SLOT.invoke_lock_free();
+        assert_eq!(reentrant_hits.load(Ordering::Acquire), 1);
+        drop(guard);
+
+        if let Ok(host) = win_impl::WinLifecycleHost::spawn() {
+            let wm_hits = Arc::new(AtomicUsize::new(0));
+            let wm_hits_clone = Arc::clone(&wm_hits);
+            let hook_guard = backend.register_shutdown_flush(Arc::new(move || {
+                wm_hits_clone.fetch_add(1, Ordering::AcqRel);
+            }));
+
+            // SAFETY: Sends `WM_QUERYENDSESSION` and `WM_ENDSESSION` synchronously to our own
+            // hidden top-level lifecycle window and verifies clean teardown on `host` drop.
+            unsafe {
+                let query = SendMessageW(
+                    host.hwnd(),
+                    WM_QUERYENDSESSION,
+                    Some(WPARAM(0)),
+                    Some(LPARAM(0)),
+                );
+                assert_eq!(query.0, 1);
+
+                let _ = SendMessageW(host.hwnd(), WM_ENDSESSION, Some(WPARAM(0)), Some(LPARAM(0)));
+                assert_eq!(wm_hits.load(Ordering::Acquire), 0);
+
+                let _ = SendMessageW(host.hwnd(), WM_ENDSESSION, Some(WPARAM(1)), Some(LPARAM(0)));
+                assert_eq!(wm_hits.load(Ordering::Acquire), 1);
+
+                drop(hook_guard);
+                let _ = SendMessageW(host.hwnd(), WM_ENDSESSION, Some(WPARAM(1)), Some(LPARAM(0)));
+                assert_eq!(wm_hits.load(Ordering::Acquire), 1);
+            }
+        }
     }
 }
