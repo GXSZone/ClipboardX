@@ -207,6 +207,7 @@ impl SettingsView {
             .into_any_element();
 
         let retention_card = self.render_retention_card(cfg, s, bold, palette, cx);
+        let eviction_pool_card = self.render_pending_eviction_pool_card(s, bold, palette, cx);
         let data_dir_card = self.render_data_dir_card(s, bold, palette, cx);
         let cbx_card = self.render_cbx_archive_card(s, bold, palette, cx);
         let ditto_card = self.render_ditto_migration_card(cfg, s, bold, palette, cx);
@@ -232,6 +233,7 @@ impl SettingsView {
                 palette,
             ))
             .child(retention_card)
+            .child(eviction_pool_card)
             .child(sec_head(
                 &crate::t!("settings.storage.data_dir_title"),
                 None,
@@ -467,6 +469,158 @@ impl SettingsView {
                         ));
                         this.refresh_tab_metrics(SettingsTab::StorageBackup);
                         rt_clear.notify_ui(UiEvent::HistoryUpdated);
+                        cx.notify();
+                    }),
+                )),
+        )
+        .into_any_element()
+    }
+
+    fn render_pending_eviction_pool_card(
+        &self,
+        ui_scale: f32,
+        bold_weight: FontWeight,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let s = ui_scale;
+        let pending = self.runtime.render_snapshot().pending_eviction;
+        let has_staged = pending.item_count > 0;
+
+        let (badge_text, badge_bg, badge_fg) = if has_staged {
+            (
+                crate::t!(
+                    "settings.storage.eviction_pool_stats",
+                    count = format_thousands_u64(pending.item_count),
+                    size = format_storage_bytes(pending.total_bytes)
+                )
+                .into_owned(),
+                palette.accent_amber_soft,
+                palette.accent_amber_ink,
+            )
+        } else {
+            (
+                crate::t!("settings.storage.eviction_pool_empty").into_owned(),
+                palette.bg_surface,
+                palette.text_muted,
+            )
+        };
+
+        let rt_restore = Rc::clone(&self.runtime);
+        let rt_purge = Rc::clone(&self.runtime);
+
+        bento_subcard(
+            10.0,
+            12.0,
+            8.0,
+            LayoutSpec::SETTINGS_CARD_RADIUS,
+            s,
+            palette,
+        )
+        .id("pending-eviction-pool-card")
+        .debug_selector(|| "pending-eviction-pool-card".to_owned())
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_start()
+                .justify_between()
+                .gap(px(spx(s, 8.0)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .flex_col()
+                        .gap(px(spx(s, 2.0)))
+                        .child(
+                            div()
+                                .text_size(px(spx(s, 10.5)))
+                                .line_height(px(spx(s, 14.0)))
+                                .font_weight(bold_weight)
+                                .text_color(palette.text_primary)
+                                .truncate()
+                                .child(
+                                    crate::t!("settings.storage.eviction_pool_title").into_owned(),
+                                ),
+                        )
+                        .child(
+                            div()
+                                .text_size(px(spx(s, 9.0)))
+                                .line_height(px(spx(s, 12.5)))
+                                .text_color(palette.text_muted)
+                                .child(
+                                    crate::t!("settings.storage.eviction_pool_sub").into_owned(),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("storage-eviction-pool-badge")
+                        .debug_selector(|| "storage-eviction-pool-badge".to_owned())
+                        .flex_shrink_0()
+                        .rounded(px(spx(s, 6.0)))
+                        .bg(badge_bg)
+                        .px(px(spx(s, 8.0)))
+                        .py(px(spx(s, 2.5)))
+                        .font_family(mono_font_family())
+                        .text_size(px(spx(s, 9.0)))
+                        .line_height(px(spx(s, 12.5)))
+                        .font_weight(if has_staged {
+                            bold_weight
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(badge_fg)
+                        .child(badge_text),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(spx(s, 6.0)))
+                .child(eviction_pool_action_btn(
+                    "storage-eviction-restore-all-btn",
+                    &crate::t!("settings.storage.eviction_restore_all_btn"),
+                    (palette.accent_blue_soft, palette.accent_blue),
+                    bold_weight,
+                    !has_staged,
+                    s,
+                    cx.listener(move |this, _, _, cx| {
+                        let restored = rt_restore
+                            .engine
+                            .restore_all_pending_eviction()
+                            .unwrap_or(0);
+                        let _ = rt_restore.engine.cas_thumb_bytes();
+                        this.storage_status = Some((
+                            crate::t!("settings.storage.eviction_restored_msg", count = restored)
+                                .into_owned(),
+                            false,
+                        ));
+                        this.refresh_tab_metrics(SettingsTab::StorageBackup);
+                        rt_restore.notify_ui(UiEvent::HistoryUpdated);
+                        cx.notify();
+                    }),
+                ))
+                .child(eviction_pool_action_btn(
+                    "storage-eviction-purge-now-btn",
+                    &crate::t!("settings.storage.eviction_purge_now_btn"),
+                    (palette.accent_red_soft, palette.accent_red),
+                    FontWeight::MEDIUM,
+                    !has_staged,
+                    s,
+                    cx.listener(move |this, _, _, cx| {
+                        let purged = rt_purge.engine.purge_pending_eviction_now().unwrap_or(0);
+                        let _ = rt_purge.engine.reclaim_disk_space();
+                        this.storage_status = Some((
+                            crate::t!("settings.storage.eviction_purged_msg", count = purged)
+                                .into_owned(),
+                            false,
+                        ));
+                        this.refresh_tab_metrics(SettingsTab::StorageBackup);
+                        rt_purge.notify_ui(UiEvent::HistoryUpdated);
                         cx.notify();
                     }),
                 )),
@@ -952,6 +1106,44 @@ fn retention_selector_cell(
                 .truncate()
                 .child(value.to_owned()),
         )
+        .into_any_element()
+}
+
+fn eviction_pool_action_btn(
+    id: &'static str,
+    label: &str,
+    colors: (Hsla, Hsla),
+    weight: FontWeight,
+    disabled: bool,
+    ui_scale: f32,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let (bg, fg) = colors;
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .when(!disabled, |el| {
+            el.cursor_pointer().hover(|s| s.opacity(0.88))
+        })
+        .when(disabled, |el| el.opacity(0.45))
+        .flex_shrink_0()
+        .h(px(spx(ui_scale, 26.0)))
+        .px(px(spx(ui_scale, 10.0)))
+        .rounded(px(spx(ui_scale, 7.0)))
+        .bg(bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(spx(ui_scale, 9.5)))
+        .line_height(px(spx(ui_scale, 13.0)))
+        .font_weight(weight)
+        .text_color(fg)
+        .on_click(move |ev, win, cx| {
+            if !disabled && !was_blind_drag_consumed() {
+                on_click(ev, win, cx);
+            }
+        })
+        .child(label.to_owned())
         .into_any_element()
 }
 

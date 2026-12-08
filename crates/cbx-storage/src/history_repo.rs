@@ -505,6 +505,8 @@ impl HistoryStore {
                     tx.execute(
                         "UPDATE clip_items
                          SET sync_uuid = ?1,
+                             lifecycle_state = 'active',
+                             deleted_at = NULL,
                              updated_at = ?2,
                              use_count = use_count + 1,
                              hlc_clock = ?3
@@ -768,6 +770,8 @@ impl HistoryStore {
                 return Ok(true);
             }
 
+            let was_pending =
+                ClipLifecycleState::parse(&lifecycle_raw) == ClipLifecycleState::PendingEviction;
             let next_alias = if cur_alias.is_empty() {
                 opts.alias
             } else {
@@ -780,10 +784,19 @@ impl HistoryStore {
             };
             let next_pin_order = cur_pin_order.or(opts.pin_order);
             merge_missing_item_formats_tx(&tx, id, &effective_formats)?;
-            if next_alias != cur_alias || next_ocr != cur_ocr || next_pin_order != cur_pin_order {
+            if was_pending
+                || next_alias != cur_alias
+                || next_ocr != cur_ocr
+                || next_pin_order != cur_pin_order
+            {
                 tx.execute(
                     "UPDATE clip_items
-                     SET alias = ?1, ocr_text = ?2, pin_order = ?3, hlc_clock = ?4
+                     SET lifecycle_state = 'active',
+                         deleted_at = NULL,
+                         alias = ?1,
+                         ocr_text = ?2,
+                         pin_order = ?3,
+                         hlc_clock = ?4
                      WHERE id = ?5",
                     params![next_alias, next_ocr, next_pin_order, hlc, id],
                 )
@@ -800,7 +813,7 @@ impl HistoryStore {
             }
             tx.commit()
                 .map_err(|err| StorageError::Database(format!("import merge commit: {err}")))?;
-            return Ok(false);
+            return Ok(was_pending);
         }
 
         let sync_uuid = UuidV7::generate(opts.created_at_ms).to_string();

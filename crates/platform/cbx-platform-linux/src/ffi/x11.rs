@@ -7,7 +7,10 @@
 
 use std::ffi::{c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_ushort, c_void};
 use std::ptr::{null, null_mut};
-use std::sync::{Once, OnceLock};
+use std::sync::{Mutex, Once, OnceLock};
+
+use cbx_model::{RgbColor, ScreenPixelGrid};
+use cbx_platform_shared::{compute_root_clipped_grid_region, extract_masked_pixel_rgb};
 
 pub(crate) use super::x11_conn::with_x11;
 
@@ -47,6 +50,8 @@ pub(crate) const BUTTON3_MASK: c_uint = 1 << 10;
 
 pub(crate) const NET_WM_MOVERESIZE_MOVE: c_long = 8;
 pub(crate) const XFIXES_SET_SELECTION_OWNER_NOTIFY_MASK: c_ulong = 1;
+const ALL_PLANES: c_ulong = !0;
+const Z_PIXMAP: c_int = 2;
 
 type XErrorHandler = unsafe extern "C" fn(*mut c_void, *mut c_void) -> c_int;
 
@@ -380,6 +385,50 @@ type XTestQueryExtensionFn =
     unsafe extern "C" fn(*mut c_void, *mut c_int, *mut c_int, *mut c_int, *mut c_int) -> c_int;
 type XTestFakeKeyEventFn = unsafe extern "C" fn(*mut c_void, c_uint, c_int, c_ulong) -> c_int;
 
+#[repr(C)]
+struct XImageFuncs {
+    _create_image: *const c_void,
+    destroy_image: Option<unsafe extern "C" fn(*mut XImage) -> c_int>,
+    get_pixel: Option<unsafe extern "C" fn(*mut XImage, c_int, c_int) -> c_ulong>,
+    _put_pixel: *const c_void,
+    _sub_image: *const c_void,
+    _add_pixel: *const c_void,
+}
+
+#[repr(C)]
+pub(crate) struct XImage {
+    pub(crate) width: c_int,
+    pub(crate) height: c_int,
+    _xoffset: c_int,
+    _format: c_int,
+    _data: *mut c_char,
+    _byte_order: c_int,
+    _bitmap_unit: c_int,
+    _bitmap_bit_order: c_int,
+    _bitmap_pad: c_int,
+    _depth: c_int,
+    _bytes_per_line: c_int,
+    _bits_per_pixel: c_int,
+    pub(crate) red_mask: c_ulong,
+    pub(crate) green_mask: c_ulong,
+    pub(crate) blue_mask: c_ulong,
+    _obdata: *mut c_char,
+    f: XImageFuncs,
+}
+
+type XGetImageFn = unsafe extern "C" fn(
+    *mut c_void,
+    c_ulong,
+    c_int,
+    c_int,
+    c_uint,
+    c_uint,
+    c_ulong,
+    c_int,
+) -> *mut XImage;
+type XGetPixelFn = unsafe extern "C" fn(*mut XImage, c_int, c_int) -> c_ulong;
+type XDestroyImageFn = unsafe extern "C" fn(*mut XImage) -> c_int;
+
 pub(crate) struct X11Api {
     init_threads: unsafe extern "C" fn() -> c_int,
     open_display: unsafe extern "C" fn(*const c_char) -> *mut c_void,
@@ -507,6 +556,9 @@ pub(crate) struct X11Api {
     pub(crate) xfixes_select_selection_input: Option<XFixesSelectSelectionInputFn>,
     pub(super) xtest_query_extension: Option<XTestQueryExtensionFn>,
     pub(super) xtest_fake_key_event: Option<XTestFakeKeyEventFn>,
+    get_image: Option<XGetImageFn>,
+    get_pixel: Option<XGetPixelFn>,
+    destroy_image: Option<XDestroyImageFn>,
 }
 
 // SAFETY: Resolved dynamic library function pointers remain immutable for the process lifetime.
@@ -660,6 +712,31 @@ pub(crate) fn load_x11_api() -> Option<&'static X11Api> {
                     }
                 } else {
                     (None, None)
+                };
+
+                let get_image_ptr = dlsym(lib, c"XGetImage".as_ptr());
+                let get_image = if !get_image_ptr.is_null() {
+                    Some(std::mem::transmute::<*mut c_void, XGetImageFn>(
+                        get_image_ptr,
+                    ))
+                } else {
+                    None
+                };
+                let get_pixel_ptr = dlsym(lib, c"XGetPixel".as_ptr());
+                let get_pixel = if !get_pixel_ptr.is_null() {
+                    Some(std::mem::transmute::<*mut c_void, XGetPixelFn>(
+                        get_pixel_ptr,
+                    ))
+                } else {
+                    None
+                };
+                let destroy_image_ptr = dlsym(lib, c"XDestroyImage".as_ptr());
+                let destroy_image = if !destroy_image_ptr.is_null() {
+                    Some(std::mem::transmute::<*mut c_void, XDestroyImageFn>(
+                        destroy_image_ptr,
+                    ))
+                } else {
+                    None
                 };
 
                 let api = X11Api {
@@ -909,6 +986,9 @@ pub(crate) fn load_x11_api() -> Option<&'static X11Api> {
                     xfixes_select_selection_input,
                     xtest_query_extension,
                     xtest_fake_key_event,
+                    get_image,
+                    get_pixel,
+                    destroy_image,
                 };
 
                 ensure_x11_threads_initialized(&api);
@@ -999,4 +1079,192 @@ pub(crate) fn read_single_long_prop_raw(
         let _ = (api.free)(data.cast());
     }
     val
+}
+
+struct XImageGuard {
+    api: &'static X11Api,
+    img: *mut XImage,
+}
+
+impl Drop for XImageGuard {
+    fn drop(&mut self) {
+        if !self.img.is_null() {
+            // SAFETY: `self.img` is an owned `XImage*` returned by `XGetImage`; frees both the
+            // pixel plane and header structure via `XDestroyImage` (or its vtable fallback).
+            unsafe {
+                if let Some(destroy_fn) = self.api.destroy_image {
+                    let _ = destroy_fn(self.img);
+                } else if let Some(vtable_destroy) = (*self.img).f.destroy_image {
+                    let _ = vtable_destroy(self.img);
+                }
+            }
+            self.img = null_mut();
+        }
+    }
+}
+
+struct X11PixelSampler {
+    api: &'static X11Api,
+    dpy: *mut c_void,
+}
+
+// SAFETY: `X11PixelSampler` is accessed exclusively under `X11_PIXEL_SAMPLER`'s `Mutex`.
+unsafe impl Send for X11PixelSampler {}
+
+impl Drop for X11PixelSampler {
+    fn drop(&mut self) {
+        if !self.dpy.is_null() {
+            // SAFETY: Closes the dedicated X11 `Display*` connection opened by `open_x11_display`.
+            unsafe {
+                let _ = (self.api.close_display)(self.dpy);
+            }
+            self.dpy = null_mut();
+        }
+    }
+}
+
+static X11_PIXEL_SAMPLER: Mutex<Option<X11PixelSampler>> = Mutex::new(None);
+
+fn with_pixel_sampler<R>(f: impl FnOnce(&mut X11PixelSampler) -> R) -> Option<R> {
+    if !has_display_env() {
+        return None;
+    }
+    let api = load_x11_api()?;
+    let mut guard = X11_PIXEL_SAMPLER.lock().ok()?;
+    if guard.is_none() {
+        let dpy = open_x11_display(api);
+        if dpy.is_null() {
+            return None;
+        }
+        *guard = Some(X11PixelSampler { api, dpy });
+    }
+    guard.as_mut().map(f)
+}
+
+impl X11PixelSampler {
+    fn root_dimensions(&self, root: c_ulong) -> Option<(i32, i32)> {
+        let mut geom_root: c_ulong = 0;
+        let mut x: c_int = 0;
+        let mut y: c_int = 0;
+        let mut w: c_uint = 0;
+        let mut h: c_uint = 0;
+        let mut border: c_uint = 0;
+        let mut depth: c_uint = 0;
+        // SAFETY: Queries current geometry of `root` on `self.dpy`.
+        let ok = unsafe {
+            (self.api.get_geometry)(
+                self.dpy,
+                root,
+                &mut geom_root,
+                &mut x,
+                &mut y,
+                &mut w,
+                &mut h,
+                &mut border,
+                &mut depth,
+            )
+        };
+        if ok != 0
+            && let (Ok(rw), Ok(rh)) = (i32::try_from(w), i32::try_from(h))
+            && rw > 0
+            && rh > 0
+        {
+            return Some((rw, rh));
+        }
+        // SAFETY: Falls back to default X11 screen dimensions when `XGetGeometry` fails.
+        let (dw, dh) = unsafe {
+            let scr = (self.api.default_screen)(self.dpy);
+            (
+                (self.api.display_width)(self.dpy, scr),
+                (self.api.display_height)(self.dpy, scr),
+            )
+        };
+        if dw > 0 && dh > 0 {
+            Some((dw, dh))
+        } else {
+            None
+        }
+    }
+}
+
+/// Returns `true` when an X11 display connection and `XGetImage` are genuinely available
+/// (returning `false` in pure-Wayland sessions without an X11 display connection).
+pub(crate) fn supports_x11_screen_color_picker() -> bool {
+    with_pixel_sampler(|sampler| sampler.api.get_image.is_some()).unwrap_or(false)
+}
+
+/// Samples a `(2 * radius + 1)^2` pixel grid around `(center_x, center_y)` from the X11 root
+/// window, clipping against `(0, 0, root_w, root_h)` first to prevent `BadMatch` XErrors and
+/// filling out-of-bounds edge pixels with black (`#000000`).
+pub(crate) fn sample_x11_root_pixel_grid(
+    center_x: i32,
+    center_y: i32,
+    radius: u32,
+) -> Option<ScreenPixelGrid> {
+    with_pixel_sampler(|sampler| {
+        let get_image = sampler.api.get_image?;
+        // SAFETY: Queries the default root window XID on `sampler.dpy`.
+        let root = unsafe { (sampler.api.default_root_window)(sampler.dpy) };
+        let (root_w, root_h) = sampler.root_dimensions(root)?;
+        let region = compute_root_clipped_grid_region(center_x, center_y, radius, root_w, root_h)?;
+
+        let side = region.side_len as usize;
+        let mut pixels = vec![RgbColor::new(0, 0, 0); side.checked_mul(side)?];
+
+        if let Some((src_x, src_y, sub_w, sub_h)) = region.root_subrect {
+            // SAFETY: `(src_x, src_y, sub_w, sub_h)` has been clipped strictly within
+            // `[0, root_w) x [0, root_h)`; `XImageGuard` frees the returned `XImage*` on exit.
+            let raw_img = unsafe {
+                get_image(
+                    sampler.dpy,
+                    root,
+                    src_x,
+                    src_y,
+                    sub_w,
+                    sub_h,
+                    ALL_PLANES,
+                    Z_PIXMAP,
+                )
+            };
+            if raw_img.is_null() {
+                return None;
+            }
+            let guard = XImageGuard {
+                api: sampler.api,
+                img: raw_img,
+            };
+
+            // SAFETY: `guard.img` is non-null and remains valid until `guard` drops at block end.
+            let (actual_w, actual_h, rm, gm, bm, vtable_get_pixel) = unsafe {
+                let img_ref = &*guard.img;
+                let w = u32::try_from(img_ref.width).ok()?.min(sub_w);
+                let h = u32::try_from(img_ref.height).ok()?.min(sub_h);
+                (
+                    w,
+                    h,
+                    ulong_to_u64(img_ref.red_mask),
+                    ulong_to_u64(img_ref.green_mask),
+                    ulong_to_u64(img_ref.blue_mask),
+                    img_ref.f.get_pixel,
+                )
+            };
+            let pixel_fn = sampler.api.get_pixel.or(vtable_get_pixel)?;
+
+            for row in 0..actual_h {
+                for col in 0..actual_w {
+                    // SAFETY: `col < actual_w` and `row < actual_h` stay within `guard.img` dimensions.
+                    let raw_px = unsafe { pixel_fn(guard.img, col as c_int, row as c_int) };
+                    let color = extract_masked_pixel_rgb(ulong_to_u64(raw_px), rm, gm, bm);
+                    let dst_row = (region.dst_offset.1 + row) as usize;
+                    let dst_col = (region.dst_offset.0 + col) as usize;
+                    if let Some(slot) = pixels.get_mut(dst_row * side + dst_col) {
+                        *slot = color;
+                    }
+                }
+            }
+        }
+
+        ScreenPixelGrid::new(center_x, center_y, region.radius, pixels)
+    })
+    .flatten()
 }

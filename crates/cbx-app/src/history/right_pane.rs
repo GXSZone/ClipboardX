@@ -13,7 +13,10 @@ use cbx_ui_primitives::{ThemePalette, selected_textarea_snippet, was_blind_drag_
 use gpui_kit::{AnyElement, Context, Image, Window};
 use zeroize::Zeroizing;
 
-use crate::history::preview::{PreviewCallbacks, PreviewRenderProps, render_preview_card};
+use crate::history::preview::{
+    PreviewCallbacks, PreviewRenderProps, WordExplodeCallbacks, WordExplodeRenderData,
+    render_preview_card,
+};
 use crate::platform_bridge::supports_trusted_vault_keyring;
 use crate::runtime::UiEvent;
 use crate::vault::{VaultCallbacks, VaultPaneProps, render_vault_right_pane};
@@ -418,6 +421,75 @@ impl HistoryPanel {
                     });
                 }
             }),
+            word_explode: WordExplodeCallbacks {
+                on_toggle: Rc::new({
+                    let weak_we = cx.weak_entity();
+                    move |cx| {
+                        let _ = weak_we.update(cx, |panel, cx| {
+                            if let Some(item) = panel.selected_item.clone() {
+                                panel.word_explode.toggle_for_item(&item);
+                                cx.notify();
+                            }
+                        });
+                    }
+                }),
+                on_set_mode: Rc::new({
+                    let weak_we = cx.weak_entity();
+                    move |mode, cx| {
+                        let _ = weak_we.update(cx, |panel, cx| {
+                            let item = panel.selected_item.clone();
+                            panel.word_explode.set_mode(mode, item.as_ref());
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_set_join_mode: Rc::new({
+                    let weak_we = cx.weak_entity();
+                    move |jm, cx| {
+                        let _ = weak_we.update(cx, |panel, cx| {
+                            panel.word_explode.set_join_mode(jm);
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_click_token: Rc::new({
+                    let weak_we = cx.weak_entity();
+                    move |tok_idx, shift_held, cx| {
+                        let _ = weak_we.update(cx, |panel, cx| {
+                            panel.word_explode.handle_token_click(tok_idx, shift_held);
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_select_all: Rc::new({
+                    let weak_we = cx.weak_entity();
+                    move |cx| {
+                        let _ = weak_we.update(cx, |panel, cx| {
+                            panel.word_explode.select_all();
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_clear_selection: Rc::new({
+                    let weak_we = cx.weak_entity();
+                    move |cx| {
+                        let _ = weak_we.update(cx, |panel, cx| {
+                            panel.word_explode.clear_selection();
+                            cx.notify();
+                        });
+                    }
+                }),
+                on_paste_joined: Rc::new({
+                    let rt_we = Rc::clone(&self.runtime);
+                    let req_we = Rc::clone(&self.on_request);
+                    move |joined| {
+                        if !joined.is_empty() {
+                            rt_we.execute_raw_text_paste(joined);
+                            (req_we)(PanelRequest::AfterPaste);
+                        }
+                    }
+                }),
+            },
         };
 
         let active_ocr_tag = self.runtime.active_ocr_short_name();
@@ -431,6 +503,19 @@ impl HistoryPanel {
             .selected_item
             .as_ref()
             .is_some_and(|it| self.revealed_sensitive_id == Some(it.summary.id));
+        let cached_exploded = self
+            .selected_item
+            .as_ref()
+            .filter(|it| self.word_explode.is_active_for(it))
+            .and_then(|it| self.word_explode.cached_result_for(it));
+        let word_explode_view = cached_exploded
+            .as_ref()
+            .map(|exploded| WordExplodeRenderData {
+                mode: self.word_explode.mode,
+                join_mode: self.word_explode.join_mode,
+                exploded: exploded.as_ref(),
+                selected_indices: &self.word_explode.selected_indices,
+            });
         render_preview_card(
             PreviewRenderProps {
                 item: self.selected_item.as_ref(),
@@ -450,6 +535,7 @@ impl HistoryPanel {
                 selected_snippet,
                 mask_sensitive: cfg.mask_sensitive_preview,
                 reveal_sensitive,
+                word_explode: word_explode_view,
             },
             palette,
             &callbacks,

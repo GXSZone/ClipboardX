@@ -33,6 +33,7 @@ use crate::vault::{
     VaultRowActions, VaultRowRenderSpec, render_vault_category_tabs, render_vault_list_row_v2,
 };
 
+use super::tag_editor::{RowTagClickCb, render_list_row_tag_pills};
 use super::{
     ContextMenuState, HistoryPanel, MAX_FETCH_LIMIT, PanelRequest, RowEntry, RowIconDragState,
     next_hover_state,
@@ -55,6 +56,7 @@ pub(super) struct ClipRowActions {
     on_icon_drag_start: RowIconDragStartCb,
     on_toggle_pin: ClipPinToggleCb,
     on_toggle_fav: ClipFavToggleCb,
+    on_click_tag: RowTagClickCb,
 }
 
 pub(super) struct ClipRowProps<'a> {
@@ -377,6 +379,15 @@ impl HistoryPanel {
                         });
                     });
 
+                    let weak_tag = list_weak.clone();
+                    let on_click_tag: RowTagClickCb =
+                        Rc::new(move |tag_name, win, cx: &mut App| {
+                            let _ = weak_tag.update(cx, |panel, cx| {
+                                panel.pressed_clip_id = None;
+                                panel.toggle_tag_search_filter(&tag_name, Some(win), cx);
+                            });
+                        });
+
                     let is_drag_source = active_row_drag.is_some_and(|d| d.item_id == summary.id);
                     let is_pin_drop_target = active_row_drag.is_some_and(|d| {
                         d.active
@@ -401,6 +412,7 @@ impl HistoryPanel {
                         on_icon_drag_start,
                         on_toggle_pin,
                         on_toggle_fav,
+                        on_click_tag,
                     };
                     render_clip_row(
                         ClipRowProps {
@@ -796,26 +808,37 @@ fn render_clip_row(
                 .with_highlights(subtitle_highlights)
                 .into_any_element()
         });
-    let subtitle_row: AnyElement = if summary.has_derived_text() {
+    let tag_pills = render_list_row_tag_pills(
+        id,
+        &summary.tags,
+        false,
+        ui_scale,
+        palette,
+        &actions.on_click_tag,
+    );
+    let subtitle_row: AnyElement = if summary.has_derived_text() || !tag_pills.is_empty() {
         div()
             .w_full()
             .flex()
             .items_center()
             .gap(px(spx(ui_scale, 4.0)))
-            .child(
-                div()
-                    .flex_shrink_0()
-                    .rounded(px(spx(ui_scale, 4.0)))
-                    .bg(palette.accent_amber_soft)
-                    .px(px(spx(ui_scale, 4.5)))
-                    .py(px(spx(ui_scale, 0.5)))
-                    .font_family(inter_font_family())
-                    .text_size(px(spx(ui_scale, 8.2)))
-                    .line_height(px(spx(ui_scale, 11.0)))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.accent_amber_ink)
-                    .child(crate::t!("editor.derived_badge").to_string()),
-            )
+            .when(summary.has_derived_text(), |el| {
+                el.child(
+                    div()
+                        .flex_shrink_0()
+                        .rounded(px(spx(ui_scale, 4.0)))
+                        .bg(palette.accent_amber_soft)
+                        .px(px(spx(ui_scale, 4.5)))
+                        .py(px(spx(ui_scale, 0.5)))
+                        .font_family(inter_font_family())
+                        .text_size(px(spx(ui_scale, 8.2)))
+                        .line_height(px(spx(ui_scale, 11.0)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.accent_amber_ink)
+                        .child(crate::t!("editor.derived_badge").to_string()),
+                )
+            })
+            .children(tag_pills)
             .child(subtitle_div.flex_1().min_w_0())
             .into_any_element()
     } else {
@@ -1246,6 +1269,14 @@ fn render_clip_row_compact_single(
                             .child(crate::t!("editor.derived_badge").to_string()),
                     )
                 })
+                .children(render_list_row_tag_pills(
+                    id,
+                    &summary.tags,
+                    true,
+                    ui_scale,
+                    palette,
+                    &actions.on_click_tag,
+                ))
                 .child(
                     div()
                         .flex_shrink_0()

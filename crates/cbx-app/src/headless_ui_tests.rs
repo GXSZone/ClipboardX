@@ -13,8 +13,9 @@ use std::time::{SystemTime, UNIX_EPOCH};
 use cbx_engine::apply_text_transform;
 use cbx_model::{
     AppPasteFormatMode, AppPasteShortcutMode, CapturedClipboardEvent, CapturedNativeFormat,
-    ClipboardPayload, FilterTab, ListItemStyle, MouseTriggerButton, OsKind, PasteActionMode,
-    SettingsTab, TextTransformKind, TrayAction, VaultCategory, VaultEntryDraft,
+    ClipboardPayload, DEFAULT_COLOR_PICKER_GRID_RADIUS, FilterTab, ListItemStyle,
+    MouseTriggerButton, OsKind, PasteActionMode, RgbColor, ScreenPixelGrid, SettingsTab,
+    SmartSubtype, TextTransformKind, TrayAction, VaultCategory, VaultEntryDraft,
 };
 use cbx_shell_fsm::QueueAdvanceOutcome;
 use gpui_kit::{
@@ -974,6 +975,231 @@ fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut
         c.mouse_trigger_button = MouseTriggerButton::MiddleClickHold;
     });
     assert!(runtime.snapshot_config().mouse_trigger_button.is_enabled());
+
+    if let Some(prev) = prior_clip {
+        let _ = runtime.platform.write_clipboard(&prev);
+    }
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}
+
+fn click_debug_selector(vcx: &mut VisualTestContext, selector: &'static str, mods: Modifiers) {
+    let bounds = vcx.debug_bounds(selector);
+    assert!(bounds.is_some(), "missing rendered bounds for `{selector}`");
+    if let Some(b) = bounds {
+        vcx.simulate_mouse_down(b.center(), MouseButton::Left, mods);
+        vcx.simulate_mouse_up(b.center(), MouseButton::Left, mods);
+        vcx.run_until_parked();
+    }
+}
+
+fn redraw_headless(vcx: &mut VisualTestContext) {
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+}
+
+#[gpui_kit::test]
+fn workspace_headless_word_explode_color_picker_tags_and_eviction_pool(cx: &mut TestAppContext) {
+    let dir = IsolatedTestDir::new("word_explode_color_tags_eviction");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
+    runtime.update_config(|c| c.paste_mode = PasteActionMode::CopyOnly);
+
+    // Seed three distinct history items with ascending timestamps (`id_old` -> `id_mid` -> `id_top`).
+    ingest_text(
+        &runtime,
+        "legacy evicted payload",
+        "Notes",
+        1_700_000_201_000,
+    );
+    ingest_text(
+        &runtime,
+        "frontend ui token list",
+        "Figma",
+        1_700_000_202_000,
+    );
+    ingest_text(
+        &runtime,
+        "parseHTTPResponseURL 离线分词 2026",
+        "VSCode",
+        1_700_000_203_000,
+    );
+
+    let initial_clips: Vec<_> = runtime
+        .render_snapshot()
+        .clips
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(initial_clips.len(), 3);
+    let (id_top, id_mid) = (initial_clips[0], initial_clips[1]);
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(860.0), px(760.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+    let history = vcx.read(|cx| workspace.read(cx).test_history());
+
+    // 1. Offline Word Explode: toggle chip, switch to SplitIdentifiers, click + Shift-range select, copy & paste.
+    click_debug_selector(&mut vcx, "top-word-explode-chip", Modifiers::none());
+    redraw_headless(&mut vcx);
+    assert!(vcx.debug_bounds("word-explode-main").is_some());
+
+    click_debug_selector(&mut vcx, "word-explode-mode-split", Modifiers::none());
+    redraw_headless(&mut vcx);
+
+    click_debug_selector(&mut vcx, "word-explode-tok-0", Modifiers::none());
+    let mut shift_mod = Modifiers::none();
+    shift_mod.shift = true;
+    click_debug_selector(&mut vcx, "word-explode-tok-3", shift_mod);
+    redraw_headless(&mut vcx);
+
+    let (sel_indices, joined_smart) = vcx.read(|cx| history.read(cx).test_word_explode_selection());
+    assert_eq!(sel_indices, vec![0, 1, 2, 3]);
+    assert_eq!(joined_smart, "parse HTTP Response URL");
+    assert!(vcx.debug_bounds("word-explode-selection-bar").is_some());
+
+    click_debug_selector(&mut vcx, "word-explode-copy-btn", Modifiers::none());
+    let badge = vcx.update(|_, cx| history.update(cx, |h, _| h.test_copied_badge_label()));
+    assert_eq!(badge.as_deref(), Some("word-explode-copy-btn"));
+
+    click_debug_selector(&mut vcx, "word-explode-paste-btn", Modifiers::none());
+    click_debug_selector(&mut vcx, "top-word-explode-chip", Modifiers::none());
+
+    // 2. Native Screen Magnifier Color Picker: capability gate, 9x9 grid injection, 1px arrow nudge & `#RRGGBB` ingestion.
+    assert_eq!(
+        vcx.debug_bounds("topbar-color-picker-btn").is_some(),
+        runtime.platform.supports_screen_color_picker()
+    );
+    let mut pixels = vec![RgbColor::new(0x1E, 0x29, 0x3B); 81];
+    pixels[50] = RgbColor::new(0x10, 0xB9, 0x81);
+    if let Some(grid) = ScreenPixelGrid::new(-1280, -360, DEFAULT_COLOR_PICKER_GRID_RADIUS, pixels)
+    {
+        vcx.update(|window, cx| {
+            history.update(cx, |h, cx| h.test_inject_color_picker_grid(grid, cx));
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        assert!(vcx.debug_bounds("screen-color-picker-modal").is_some());
+        assert!(vcx.debug_bounds("color-grid-cell-4_4").is_some());
+
+        vcx.simulate_keystrokes("right down");
+        vcx.run_until_parked();
+        assert_eq!(
+            vcx.read(|cx| history.read(cx).test_color_picker_center()),
+            Some((-1279, -359, RgbColor::new(0x10, 0xB9, 0x81)))
+        );
+
+        click_debug_selector(&mut vcx, "color-picker-commit-btn", Modifiers::none());
+        redraw_headless(&mut vcx);
+
+        assert!(vcx.debug_bounds("screen-color-picker-modal").is_none());
+        let snap_after_pick = runtime.render_snapshot();
+        assert_eq!(snap_after_pick.clips[0].preview_text, "#10B981");
+        assert_eq!(snap_after_pick.clips[0].subtype, SmartSubtype::Color);
+    }
+
+    // 3. Multi-Tag `#tag` Editor, Quick Chip Strip & Boolean `tag:a tag:b|c` Filtering.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.test_open_tag_modal_for_clip(id_top, window, cx)
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("modal-tag-editor-section").is_some());
+
+    vcx.simulate_input("#work, backend");
+    click_debug_selector(&mut vcx, "tag-add-btn", Modifiers::none());
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.test_open_tag_modal_for_clip(id_mid, window, cx)
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    click_debug_selector(&mut vcx, "existing-tag-toggle-work", Modifiers::none());
+    vcx.simulate_input("frontend");
+    vcx.simulate_keystrokes("enter");
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+
+    redraw_headless(&mut vcx);
+    assert!(vcx.debug_bounds("quick-tag-filter-strip").is_some());
+
+    click_debug_selector(&mut vcx, "quick-tag-chip-work", Modifiers::none());
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_search_query_str().to_owned()),
+        "tag:work"
+    );
+    assert_eq!(vcx.read(|cx| history.read(cx).test_visible_row_count()), 2);
+
+    vcx.update(|_, cx| {
+        history.update(cx, |h, cx| {
+            h.test_set_search_query("tag:work tag:backend|frontend", cx);
+            assert_eq!(h.test_visible_row_count(), 2);
+            h.test_set_search_query("tag:work tag:backend", cx);
+            assert_eq!(h.test_visible_row_count(), 1);
+            h.test_set_search_query("", cx);
+        });
+    });
+    assert_eq!(vcx.read(|cx| history.read(cx).test_visible_row_count()), 4);
+
+    // 4. Settings -> Storage & Backup: 72h Pending Eviction Buffer (over-limit stage -> restore all -> purge now).
+    runtime.update_config(|c| c.retention.max_items = 1);
+    assert_eq!(runtime.engine.prune_retention().unwrap_or(0), 1);
+    let _ = runtime.engine.cas_thumb_bytes();
+    assert_eq!(runtime.render_snapshot().pending_eviction.item_count, 1);
+    assert_eq!(runtime.render_snapshot().total_clip_count, 3);
+
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.open_settings(Some(SettingsTab::StorageBackup), window, cx)
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("pending-eviction-pool-card").is_some());
+
+    click_debug_selector(
+        &mut vcx,
+        "storage-eviction-restore-all-btn",
+        Modifiers::none(),
+    );
+    assert_eq!(runtime.render_snapshot().pending_eviction.item_count, 0);
+    assert_eq!(runtime.render_snapshot().total_clip_count, 4);
+
+    assert_eq!(runtime.engine.prune_retention().unwrap_or(0), 1);
+    let _ = runtime.engine.cas_thumb_bytes();
+    redraw_headless(&mut vcx);
+
+    click_debug_selector(
+        &mut vcx,
+        "storage-eviction-purge-now-btn",
+        Modifiers::none(),
+    );
+    assert_eq!(runtime.render_snapshot().pending_eviction.item_count, 0);
+    assert_eq!(runtime.render_snapshot().total_clip_count, 3);
 
     if let Some(prev) = prior_clip {
         let _ = runtime.platform.write_clipboard(&prev);

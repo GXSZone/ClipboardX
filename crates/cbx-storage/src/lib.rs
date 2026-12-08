@@ -12,6 +12,7 @@
 pub mod compress;
 pub mod crypto;
 pub mod ditto;
+pub mod history_eviction_pool;
 pub mod history_formats;
 pub mod history_maintenance;
 pub mod history_merge;
@@ -33,9 +34,12 @@ pub use ditto::{
     detect_default_ditto_db_path, export_ditto_database, read_ditto_database,
     stream_ditto_database,
 };
+pub use history_eviction_pool::{
+    MAX_PENDING_EVICTION_POOL_ITEMS, PENDING_EVICTION_GRACE_MS, normalize_tag_input,
+};
 pub use history_formats::{NewFormatRecord, SyncOplogRecord};
 pub use history_merge::{IngestWriteOutcome, SAME_PLAIN_MERGE_WINDOW_MS, source_apps_compatible};
-pub use history_queries::SearchCandidate;
+pub use history_queries::{ColdSearchQuery, SearchCandidate};
 pub use history_repo::{HistoryStore, ImportClipOptions, NewClipRecord};
 pub use keyring::OsSecretStore;
 pub use legacy_decrypt::{

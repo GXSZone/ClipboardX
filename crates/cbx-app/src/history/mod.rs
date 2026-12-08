@@ -5,6 +5,7 @@ mod actions;
 mod batch_actions;
 mod chrome;
 mod clean_transform_strip;
+mod color_picker;
 mod dialogs;
 mod drag_paste;
 mod list_view;
@@ -12,6 +13,7 @@ mod overlays;
 pub mod preview;
 mod preview_loader;
 mod right_pane;
+mod tag_editor;
 mod undo;
 
 use std::collections::HashMap;
@@ -40,8 +42,9 @@ use zeroize::Zeroizing;
 
 use crate::focus_driver::{focus_raw_handle, focus_text_input};
 use crate::history::chrome::PanelChromeCtx;
+use crate::history::color_picker::ColorPickerOverlayState;
 use crate::history::drag_paste::MultiSelection;
-use crate::history::preview::{PreparedPreview, clamp_textarea_preview_text};
+use crate::history::preview::{PreparedPreview, WordExplodeState, clamp_textarea_preview_text};
 use crate::history::undo::DeletedClipUndoStack;
 use crate::platform_bridge::window_shadow_margin;
 use crate::runtime::AppRuntime;
@@ -231,9 +234,12 @@ pub struct HistoryPanel {
     pub(super) alias_editing_id: Option<ClipItemId>,
     pub(super) group_input: Entity<InputState>,
     pub(super) group_editing_id: Option<ClipItemId>,
+    pub(super) tag_input: Entity<InputState>,
     pub(super) content_input: Entity<TextareaState>,
     pub(super) content_editing_id: Option<ClipItemId>,
     pub(super) preview_textarea: Entity<TextareaState>,
+    pub(super) word_explode: WordExplodeState,
+    pub(super) color_picker: Option<ColorPickerOverlayState>,
     pub(super) group_popover_open: bool,
     pub(super) confirm_clear_open: bool,
     pub(super) image_actual_size: bool,
@@ -319,6 +325,9 @@ impl HistoryPanel {
             InputState::new(window, cx)
                 .placeholder(crate::t!("groups.create_placeholder").to_string())
         });
+        let tag_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::t!("tags.input_placeholder").to_string())
+        });
         let content_input = cx.new(|cx| {
             TextareaState::new(window, cx).placeholder(crate::t!("editor.placeholder").to_string())
         });
@@ -354,6 +363,12 @@ impl HistoryPanel {
             }
         });
 
+        let tag_sub = cx.subscribe_in(&tag_input, window, |this, state, ev, window, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) && !state.read(cx).is_composing() {
+                this.commit_tag_input_add(window, cx);
+            }
+        });
+
         if allows_search_focus() {
             focus_text_input(&search_input, None, window, cx);
         } else {
@@ -378,14 +393,17 @@ impl HistoryPanel {
             alias_editing_id: None,
             group_input,
             group_editing_id: None,
+            tag_input,
             content_input,
             content_editing_id: None,
             preview_textarea,
+            word_explode: WordExplodeState::new(),
+            color_picker: None,
             group_popover_open: false,
             confirm_clear_open: false,
             image_actual_size: false,
             vault_ui,
-            _subscriptions: vec![search_sub, alias_sub, group_sub],
+            _subscriptions: vec![search_sub, alias_sub, group_sub, tag_sub],
             list_state: ListState::new(0, ListAlignment::Top, px(240.0))
                 .with_uniform_item_height(px(initial_stride)),
             palette,
@@ -459,6 +477,7 @@ impl HistoryPanel {
         self.is_editing_inline_form()
             || self.group_popover_open
             || self.confirm_clear_open
+            || self.is_color_picker_open()
             || self.context_menu.is_some()
     }
 
@@ -474,6 +493,7 @@ impl HistoryPanel {
     pub fn is_blur_exempt(&self, cx: &App) -> bool {
         self.is_editing_inline_form()
             || self.confirm_clear_open
+            || self.is_color_picker_open()
             || self.has_active_ime_composition(cx)
             || self.is_dragging_clip()
             || self.runtime.has_active_modal_dialog()
@@ -484,11 +504,13 @@ impl HistoryPanel {
     pub fn dismiss_transient_popovers(&mut self, cx: &mut Context<'_, Self>) -> bool {
         let had = self.group_popover_open
             || self.confirm_clear_open
+            || self.color_picker.is_some()
             || self.context_menu.is_some()
             || !self.multi_selection.is_empty()
             || self.revealed_vault_secret.is_some();
         self.group_popover_open = false;
         self.confirm_clear_open = false;
+        self.color_picker = None;
         self.context_menu = None;
         self.multi_selection.clear();
         self.revealed_vault_secret = None;
@@ -559,6 +581,9 @@ impl HistoryPanel {
                 window,
                 cx,
             )
+        });
+        self.tag_input.update(cx, |s, cx| {
+            s.set_placeholder(crate::t!("tags.input_placeholder").to_string(), window, cx)
         });
         self.content_input.update(cx, |s, cx| {
             s.set_placeholder(crate::t!("editor.placeholder").to_string(), window, cx)
@@ -940,6 +965,9 @@ impl Render for HistoryPanel {
         {
             self.load_preview_entry();
         }
+        if show_right {
+            self.word_explode.sync_for_item(self.selected_item.as_ref());
+        }
         self.runtime.flush_evicted_gpu_images(Some(window), cx);
 
         let cached_image = self.selected_item.as_ref().and_then(|item| {
@@ -982,6 +1010,8 @@ impl Render for HistoryPanel {
 
         let top_bar = self.render_top_bar(&chrome, cx);
         let filter_strip = self.render_filter_strip(&chrome, cx);
+        let quick_tag_strip =
+            self.render_quick_tag_filter_strip(slim_visual, is_accounts, ui_scale, &palette, cx);
         let paste_queue_banner =
             self.render_paste_queue_banner(slim_visual, ui_scale, &palette, cx);
         let update_banner = self.render_update_banner(slim_visual, ui_scale, &palette);
@@ -998,6 +1028,7 @@ impl Render for HistoryPanel {
             self.render_multi_select_floating_overlay(slim_visual, ui_scale, &palette, cx);
         let note_group_modal = self.render_note_and_group_modal(ui_scale, &palette, cx);
         let confirm_clear_modal = self.render_confirm_clear_modal(ui_scale, &palette, cx);
+        let color_picker_modal = self.render_color_picker_modal(ui_scale, &palette, cx);
         let context_overlay = self.render_context_menu_overlay(slim_visual, ui_scale, &palette, cx);
         let group_popover_overlay =
             self.render_group_popover_overlay(slim_visual, ui_scale, &palette, cx);
@@ -1055,6 +1086,7 @@ impl Render for HistoryPanel {
             .child(row_drag_listener)
             .child(top_bar)
             .child(filter_strip)
+            .when_some(quick_tag_strip, |el, strip| el.child(strip))
             .when_some(paste_queue_banner, |el, banner| el.child(banner))
             .when_some(update_banner, |el, banner| el.child(banner))
             .child(
@@ -1117,6 +1149,7 @@ impl Render for HistoryPanel {
             .when_some(toast_banner, |el, banner| el.child(banner))
             .when_some(note_group_modal, |el, modal| el.child(modal))
             .when_some(confirm_clear_modal, |el, modal| el.child(modal))
+            .when_some(color_picker_modal, |el, modal| el.child(modal))
             .when_some(group_popover_overlay, |el, overlay| el.child(overlay))
             .when_some(context_overlay, |el, overlay| el.child(overlay))
     }

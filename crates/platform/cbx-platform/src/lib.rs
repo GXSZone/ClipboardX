@@ -13,7 +13,7 @@ use std::time::{Duration, Instant};
 use cbx_model::{
     AppPasteFormatMode, AppPasteRule, ClipboardEventHandler, ClipboardPayload, ClipboardWriteBatch,
     ClipboardXError, ForegroundWindowToken, OsKind, PlatformCapabilities, PlatformError,
-    SimulatedKey, VaultEntry, VaultSecretDetail,
+    ScreenPixelGrid, SimulatedKey, VaultEntry, VaultSecretDetail,
 };
 pub use cbx_platform_shared::*;
 
@@ -421,6 +421,29 @@ impl PlatformBundle {
         self.desktop.has_tray_session_bus()
     }
 
+    /// Returns `true` when the active desktop session supports reading screen pixels for the
+    /// screen color picker magnifier.
+    pub fn supports_screen_color_picker(&self) -> bool {
+        self.display.supports_screen_color_picker()
+    }
+
+    /// Samples a `(2 * radius + 1) x (2 * radius + 1)` square pixel grid centered at
+    /// `(center_x, center_y)` in global physical virtual-desktop coordinates.
+    pub fn sample_screen_pixel_grid(
+        &self,
+        center_x: i32,
+        center_y: i32,
+        radius: u32,
+    ) -> Option<ScreenPixelGrid> {
+        self.display
+            .sample_screen_pixel_grid(center_x, center_y, radius)
+    }
+
+    /// Samples a square pixel grid centered at the current OS cursor position.
+    pub fn sample_cursor_pixel_grid(&self, radius: u32) -> Option<ScreenPixelGrid> {
+        self.display.sample_cursor_pixel_grid(radius)
+    }
+
     /// Simulates a paste chord with Secure Event Input, Accessibility, and modifier-release guards.
     pub fn simulate_paste_with_shortcut(
         &self,
@@ -700,8 +723,8 @@ mod tests {
     use std::sync::atomic::{AtomicUsize, Ordering};
 
     use cbx_model::{
-        ActiveWindowInfo, ClipboardWatchMode, HotkeyEventKind, HoverPopupPlacement,
-        NativeTrayLabels, ScreenPoint, ScreenRect, WindowResizeEdge,
+        ActiveWindowInfo, ClipboardWatchMode, DEFAULT_COLOR_PICKER_GRID_RADIUS, HotkeyEventKind,
+        HoverPopupPlacement, NativeTrayLabels, RgbColor, ScreenPoint, ScreenRect, WindowResizeEdge,
     };
 
     use super::*;
@@ -716,6 +739,8 @@ mod tests {
         foreground_app: Option<String>,
         startup_approved: Option<bool>,
         tray_bus_available: bool,
+        color_picker_supported: bool,
+        cursor_pos: Option<ScreenPoint>,
         last_drag_badge_label: Mutex<Option<String>>,
         shutdown_hook_registrations: AtomicUsize,
         restore_calls: AtomicUsize,
@@ -736,6 +761,8 @@ mod tests {
                 foreground_app: None,
                 startup_approved: Some(true),
                 tray_bus_available: true,
+                color_picker_supported: false,
+                cursor_pos: None,
                 last_drag_badge_label: Mutex::new(None),
                 shutdown_hook_registrations: AtomicUsize::new(0),
                 restore_calls: AtomicUsize::new(0),
@@ -865,7 +892,7 @@ mod tests {
 
     impl DisplayBackend for MockAll {
         fn cursor_screen_pos(&self) -> Option<ScreenPoint> {
-            None
+            self.0.cursor_pos
         }
         fn main_window_monitor_work_area(&self) -> Option<ScreenRect> {
             None
@@ -875,6 +902,27 @@ mod tests {
         }
         fn all_monitor_work_areas(&self) -> Vec<ScreenRect> {
             Vec::new()
+        }
+        fn supports_screen_color_picker(&self) -> bool {
+            self.0.color_picker_supported
+        }
+        fn sample_screen_pixel_grid(
+            &self,
+            center_x: i32,
+            center_y: i32,
+            radius: u32,
+        ) -> Option<ScreenPixelGrid> {
+            if !self.0.color_picker_supported {
+                return None;
+            }
+            let r = clamp_color_picker_grid_radius(radius);
+            let side = (r * 2 + 1) as usize;
+            ScreenPixelGrid::new(
+                center_x,
+                center_y,
+                r,
+                vec![RgbColor::new(0x3B, 0x82, 0xF6); side * side],
+            )
         }
     }
 
@@ -1222,6 +1270,8 @@ mod tests {
             mut_ref.foreground_app = Some("WINWORD.EXE".to_owned());
             mut_ref.startup_approved = Some(false);
             mut_ref.tray_bus_available = false;
+            mut_ref.color_picker_supported = true;
+            mut_ref.cursor_pos = Some((-1440, -240));
         }
         let office_bundle = make_bundle(Arc::clone(&office_state));
         assert!(
@@ -1229,6 +1279,19 @@ mod tests {
         );
         assert_eq!(office_bundle.is_launch_at_startup_approved(), Some(false));
         assert!(!office_bundle.has_tray_session_bus());
+        assert!(office_bundle.supports_screen_color_picker());
+        let cursor_grid = office_bundle.sample_cursor_pixel_grid(DEFAULT_COLOR_PICKER_GRID_RADIUS);
+        assert!(cursor_grid.is_some());
+        if let Some(grid) = cursor_grid {
+            assert_eq!((grid.center_x, grid.center_y), (-1440, -240));
+            assert_eq!(grid.center_color(), Some(RgbColor::new(0x3B, 0x82, 0xF6)));
+        }
+        assert_eq!(
+            office_bundle
+                .sample_screen_pixel_grid(12, 34, 1)
+                .and_then(|g| g.center_color()),
+            Some(RgbColor::new(0x3B, 0x82, 0xF6))
+        );
 
         let badge = NativeDragBadgeVisual::new("PNG", 0xDCFCE7, 0x166534);
         assert_eq!(

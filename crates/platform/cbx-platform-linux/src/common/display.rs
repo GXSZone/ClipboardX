@@ -1,10 +1,11 @@
 //! Linux X11 / XRandR [`DisplayBackend`] implementation with graceful pure-Wayland fallback.
 //!
 //! Combines `libXrandr` CRTC and monitor enumeration (`XRRGetScreenResourcesCurrent` /
-//! `XRRGetCrtcInfo` and `XRRGetMonitors`) with EWMH `_NET_WORKAREA` intersections, and queries
-//! global root pointer coordinates via `XQueryPointer`.
+//! `XRRGetCrtcInfo` and `XRRGetMonitors`) with EWMH `_NET_WORKAREA` intersections, queries
+//! global root pointer coordinates via `XQueryPointer`, and samples clipped root-window pixel
+//! grids via `XGetImage` when an X11 connection is available.
 
-use cbx_model::{ScreenPoint, ScreenRect};
+use cbx_model::{ScreenPixelGrid, ScreenPoint, ScreenRect};
 use cbx_platform_shared::DisplayBackend;
 
 pub use crate::ffi::resolve_linux_monitor_work_areas;
@@ -21,9 +22,9 @@ impl LinuxDisplayBackend {
 
 #[cfg(target_os = "linux")]
 mod imp {
-    use cbx_model::{ScreenPoint, ScreenRect, select_work_area_for_point};
+    use cbx_model::{ScreenPixelGrid, ScreenPoint, ScreenRect, select_work_area_for_point};
 
-    use crate::ffi::x11::with_x11;
+    use crate::ffi::x11::{sample_x11_root_pixel_grid, supports_x11_screen_color_picker, with_x11};
 
     pub(super) fn cursor_screen_pos() -> Option<ScreenPoint> {
         with_x11(|conn| conn.query_pointer_root()).flatten()
@@ -46,6 +47,18 @@ mod imp {
             select_work_area_for_point(&areas, l + (r - l) / 2, t + (b - t) / 2)
         })
         .flatten()
+    }
+
+    pub(super) fn supports_screen_color_picker() -> bool {
+        supports_x11_screen_color_picker()
+    }
+
+    pub(super) fn sample_screen_pixel_grid(
+        center_x: i32,
+        center_y: i32,
+        radius: u32,
+    ) -> Option<ScreenPixelGrid> {
+        sample_x11_root_pixel_grid(center_x, center_y, radius)
     }
 }
 
@@ -94,11 +107,39 @@ impl DisplayBackend for LinuxDisplayBackend {
             Vec::new()
         }
     }
+
+    fn supports_screen_color_picker(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            imp::supports_screen_color_picker()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
+    }
+
+    fn sample_screen_pixel_grid(
+        &self,
+        center_x: i32,
+        center_y: i32,
+        radius: u32,
+    ) -> Option<ScreenPixelGrid> {
+        #[cfg(target_os = "linux")]
+        {
+            imp::sample_screen_pixel_grid(center_x, center_y, radius)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (center_x, center_y, radius);
+            None
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::select_work_area_for_point;
+    use cbx_model::{DEFAULT_COLOR_PICKER_GRID_RADIUS, select_work_area_for_point};
 
     use super::*;
 
@@ -133,5 +174,14 @@ mod tests {
         assert_eq!(backend.cursor_monitor_work_area(), None);
         assert_eq!(backend.monitor_work_area_at(100, 200), None);
         assert!(backend.all_monitor_work_areas().is_empty());
+        assert!(!backend.supports_screen_color_picker());
+        assert_eq!(
+            backend.sample_screen_pixel_grid(0, 0, DEFAULT_COLOR_PICKER_GRID_RADIUS),
+            None
+        );
+        assert_eq!(
+            backend.sample_cursor_pixel_grid(DEFAULT_COLOR_PICKER_GRID_RADIUS),
+            None
+        );
     }
 }

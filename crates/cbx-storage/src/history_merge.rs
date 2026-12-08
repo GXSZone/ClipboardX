@@ -21,7 +21,7 @@ use crate::history_formats::{
     merge_missing_item_formats_tx, replace_item_formats_tx, resolve_effective_formats,
 };
 use crate::history_queries::{SUMMARY_SELECT_COLUMNS, SearchCandidate, map_summary_row};
-use crate::history_repo::{HistoryStore, NewClipRecord};
+use crate::history_repo::{HistoryStore, NewClipRecord, tombstone_item_tx};
 
 /// Default time window (`650ms`) within which consecutive compatible text/rich-text captures
 /// carrying byte-identical untrimmed plain text are progressively merged into one logical item.
@@ -150,31 +150,83 @@ impl HistoryStore {
                     was_newly_created: false,
                 }
             } else {
-                // 3. Check for a tombstoned row with the same `content_hash` to resurrect, or insert fresh.
-                let tomb_row: Option<(i64, String, Option<String>, Option<String>)> = tx
+                // 3. Check for a pending-eviction row to restore losslessly, a tombstoned row to
+                //    resurrect, or insert fresh.
+                let pending_row: Option<(i64, String)> = tx
                     .query_row(
-                        "SELECT id, COALESCE(sync_uuid, ''), blob_ref, thumb_ref
+                        "SELECT id, COALESCE(sync_uuid, '')
                          FROM clip_items
-                         WHERE content_hash = ?1 AND lifecycle_state = 'tombstone'",
+                         WHERE content_hash = ?1 AND lifecycle_state = 'pending_eviction'",
                         params![rec.content_hash],
-                        |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                        |row| Ok((row.get(0)?, row.get(1)?)),
                     )
                     .optional()
                     .map_err(|err| {
-                        StorageError::Database(format!("tombstone dedup lookup failed: {err}"))
+                        StorageError::Database(format!(
+                            "pending_eviction dedup lookup failed: {err}"
+                        ))
                     })?;
 
-                if let Some((id, cur_uuid, old_blob, old_thumb)) = tomb_row {
+                if let Some((id, cur_uuid)) = pending_row {
                     let sync_uuid = ensure_sync_uuid(cur_uuid, rec.timestamp_ms);
-                    for h in old_blob.into_iter().chain(old_thumb) {
-                        stale.insert(h);
-                    }
-                    for h in collect_item_format_blob_hashes_tx(&tx, id)? {
-                        stale.insert(h);
-                    }
-
                     tx.execute(
                         "UPDATE clip_items
+                         SET sync_uuid = ?1,
+                             lifecycle_state = 'active',
+                             deleted_at = NULL,
+                             updated_at = ?2,
+                             use_count = use_count + 1,
+                             source_app_name = COALESCE(?3, source_app_name),
+                             source_app_id = COALESCE(?4, source_app_id),
+                             hlc_clock = ?5
+                         WHERE id = ?6",
+                        params![
+                            sync_uuid,
+                            rec.timestamp_ms,
+                            rec.source_app_name,
+                            rec.source_app_id,
+                            hlc,
+                            id,
+                        ],
+                    )
+                    .map_err(|err| {
+                        StorageError::Database(format!("restore pending_eviction hit: {err}"))
+                    })?;
+
+                    merge_missing_item_formats_tx(&tx, id, &effective_formats)?;
+                    if let Some(ref unused_blob) = rec.blob_ref {
+                        stale.insert(unused_blob.clone());
+                    }
+                    append_upsert_oplog_tx(&tx, &sync_uuid, &hlc, rec)?;
+                    IngestWriteOutcome {
+                        id: ClipItemId(id),
+                        was_newly_created: true,
+                    }
+                } else {
+                    let tomb_row: Option<(i64, String, Option<String>, Option<String>)> = tx
+                        .query_row(
+                            "SELECT id, COALESCE(sync_uuid, ''), blob_ref, thumb_ref
+                         FROM clip_items
+                         WHERE content_hash = ?1 AND lifecycle_state = 'tombstone'",
+                            params![rec.content_hash],
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                        )
+                        .optional()
+                        .map_err(|err| {
+                            StorageError::Database(format!("tombstone dedup lookup failed: {err}"))
+                        })?;
+
+                    if let Some((id, cur_uuid, old_blob, old_thumb)) = tomb_row {
+                        let sync_uuid = ensure_sync_uuid(cur_uuid, rec.timestamp_ms);
+                        for h in old_blob.into_iter().chain(old_thumb) {
+                            stale.insert(h);
+                        }
+                        for h in collect_item_format_blob_hashes_tx(&tx, id)? {
+                            stale.insert(h);
+                        }
+
+                        tx.execute(
+                            "UPDATE clip_items
                          SET sync_uuid = ?1,
                              lifecycle_state = 'active',
                              deleted_at = NULL,
@@ -198,40 +250,40 @@ impl HistoryStore {
                              updated_at = ?15,
                              hlc_clock = ?16
                          WHERE id = ?17",
-                        params![
-                            sync_uuid,
-                            rec.kind.as_str(),
-                            rec.subtype.as_str(),
-                            rec.detected_lang,
-                            rec.preview_text,
-                            rec.search_text,
-                            rec.pinyin_index,
-                            rec.payload_inline,
-                            rec.blob_ref,
-                            rec.thumb_ref,
-                            rec.meta_json,
-                            rec.source_app_name,
-                            rec.source_app_id,
-                            rec.byte_size as i64,
-                            rec.timestamp_ms,
-                            hlc,
-                            id,
-                        ],
-                    )
-                    .map_err(|err| {
-                        StorageError::Database(format!("resurrect tombstone failed: {err}"))
-                    })?;
+                            params![
+                                sync_uuid,
+                                rec.kind.as_str(),
+                                rec.subtype.as_str(),
+                                rec.detected_lang,
+                                rec.preview_text,
+                                rec.search_text,
+                                rec.pinyin_index,
+                                rec.payload_inline,
+                                rec.blob_ref,
+                                rec.thumb_ref,
+                                rec.meta_json,
+                                rec.source_app_name,
+                                rec.source_app_id,
+                                rec.byte_size as i64,
+                                rec.timestamp_ms,
+                                hlc,
+                                id,
+                            ],
+                        )
+                        .map_err(|err| {
+                            StorageError::Database(format!("resurrect tombstone failed: {err}"))
+                        })?;
 
-                    replace_item_formats_tx(&tx, id, &effective_formats)?;
-                    append_upsert_oplog_tx(&tx, &sync_uuid, &hlc, rec)?;
-                    IngestWriteOutcome {
-                        id: ClipItemId(id),
-                        was_newly_created: true,
-                    }
-                } else {
-                    let sync_uuid = UuidV7::generate(rec.timestamp_ms).to_string();
-                    tx.execute(
-                        "INSERT INTO clip_items (
+                        replace_item_formats_tx(&tx, id, &effective_formats)?;
+                        append_upsert_oplog_tx(&tx, &sync_uuid, &hlc, rec)?;
+                        IngestWriteOutcome {
+                            id: ClipItemId(id),
+                            was_newly_created: true,
+                        }
+                    } else {
+                        let sync_uuid = UuidV7::generate(rec.timestamp_ms).to_string();
+                        tx.execute(
+                            "INSERT INTO clip_items (
                             content_hash, kind, detected_subtype, detected_lang,
                             preview_text, search_text, pinyin_index,
                             payload_inline, blob_ref, thumb_ref, meta_json,
@@ -244,36 +296,37 @@ impl HistoryStore {
                             ?12, ?13, ?14, ?15, ?15,
                             ?16, 'active', ?17
                         )",
-                        params![
-                            rec.content_hash,
-                            rec.kind.as_str(),
-                            rec.subtype.as_str(),
-                            rec.detected_lang,
-                            rec.preview_text,
-                            rec.search_text,
-                            rec.pinyin_index,
-                            rec.payload_inline,
-                            rec.blob_ref,
-                            rec.thumb_ref,
-                            rec.meta_json,
-                            rec.source_app_name,
-                            rec.source_app_id,
-                            rec.byte_size as i64,
-                            rec.timestamp_ms,
-                            sync_uuid,
-                            hlc,
-                        ],
-                    )
-                    .map_err(|err| {
-                        StorageError::Database(format!("insert clip item failed: {err}"))
-                    })?;
+                            params![
+                                rec.content_hash,
+                                rec.kind.as_str(),
+                                rec.subtype.as_str(),
+                                rec.detected_lang,
+                                rec.preview_text,
+                                rec.search_text,
+                                rec.pinyin_index,
+                                rec.payload_inline,
+                                rec.blob_ref,
+                                rec.thumb_ref,
+                                rec.meta_json,
+                                rec.source_app_name,
+                                rec.source_app_id,
+                                rec.byte_size as i64,
+                                rec.timestamp_ms,
+                                sync_uuid,
+                                hlc,
+                            ],
+                        )
+                        .map_err(|err| {
+                            StorageError::Database(format!("insert clip item failed: {err}"))
+                        })?;
 
-                    let id = tx.last_insert_rowid();
-                    replace_item_formats_tx(&tx, id, &effective_formats)?;
-                    append_upsert_oplog_tx(&tx, &sync_uuid, &hlc, rec)?;
-                    IngestWriteOutcome {
-                        id: ClipItemId(id),
-                        was_newly_created: true,
+                        let id = tx.last_insert_rowid();
+                        replace_item_formats_tx(&tx, id, &effective_formats)?;
+                        append_upsert_oplog_tx(&tx, &sync_uuid, &hlc, rec)?;
+                        IngestWriteOutcome {
+                            id: ClipItemId(id),
+                            was_newly_created: true,
+                        }
                     }
                 }
             };
@@ -588,24 +641,32 @@ fn apply_progressive_plain_merge_tx(
     let sync_uuid = ensure_sync_uuid(prev.cur_uuid.clone(), rec.timestamp_ms);
 
     if prev.kind == ClipKind::Text && rec.kind == ClipKind::RichText {
-        // Release any tombstoned row holding `rec.content_hash` so the UNIQUE constraint on
+        // Release any non-active row holding `rec.content_hash` so the UNIQUE constraint on
         // `clip_items.content_hash` never collides when upgrading `prev.id` to `RichText`.
-        let tomb_conflict: Option<i64> = tx
+        let non_active_conflict: Option<(i64, String, String)> = tx
             .query_row(
-                "SELECT id FROM clip_items
-                 WHERE content_hash = ?1 AND id != ?2 AND lifecycle_state = 'tombstone'",
+                "SELECT id, COALESCE(sync_uuid, ''), lifecycle_state
+                 FROM clip_items
+                 WHERE content_hash = ?1 AND id != ?2 AND lifecycle_state != 'active'",
                 params![rec.content_hash, prev.id],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(|err| {
-                StorageError::Database(format!("check tombstone hash conflict: {err}"))
+                StorageError::Database(format!("check non-active hash conflict: {err}"))
             })?;
-        if let Some(tomb_id) = tomb_conflict {
-            let retired_hash = format!("superseded:{tomb_id}:{}", rec.content_hash);
+        if let Some((conflict_id, conflict_uuid, conflict_state)) = non_active_conflict {
+            if conflict_state == "pending_eviction" {
+                let resolved_uuid = ensure_sync_uuid(conflict_uuid, rec.timestamp_ms);
+                for h in tombstone_item_tx(tx, conflict_id, &resolved_uuid, hlc, rec.timestamp_ms)?
+                {
+                    stale.insert(h);
+                }
+            }
+            let retired_hash = format!("superseded:{conflict_id}:{}", rec.content_hash);
             tx.execute(
                 "UPDATE clip_items SET content_hash = ?1 WHERE id = ?2 AND lifecycle_state = 'tombstone'",
-                params![retired_hash, tomb_id],
+                params![retired_hash, conflict_id],
             )
             .map_err(|err| {
                 StorageError::Database(format!("retire tombstone hash conflict: {err}"))

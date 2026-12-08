@@ -394,6 +394,12 @@ impl HistoryPanel {
             card = card.child(scroll_list);
         }
 
+        if let Some(tag_sec) =
+            self.render_popover_tags_section(&snap.all_tags, ui_scale, palette, cx)
+        {
+            card = card.child(tag_sec);
+        }
+
         card = card.child(
             div()
                 .id("group-pop-new")
@@ -838,12 +844,16 @@ pub(super) fn build_context_menu(row: &RowEntry) -> BuiltContextMenu {
                 ContextMenuIcon::Kit(KitIcon::Folder),
                 if is_text {
                     if zh {
-                        "编辑备注 / 分配分组…".to_owned()
+                        "备注 / 分组 / #标签…".to_owned()
                     } else {
-                        "Edit Note & Group…".to_owned()
+                        "Note, Group & #Tags…".to_owned()
                     }
                 } else {
-                    format!("{}…", crate::t!("context_menu.assign_group"))
+                    format!(
+                        "{} / {}…",
+                        crate::t!("context_menu.assign_group"),
+                        crate::t!("tags.context_manage")
+                    )
                 },
                 Some(mod_key("G")),
                 ContextMenuAction::ClipAssignGroup,

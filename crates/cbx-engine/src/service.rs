@@ -23,7 +23,7 @@ use crate::ingest_coalesce::IngestEventOutcome;
 use crate::inspector::inspect_text;
 use crate::isolation_bulkhead::run_isolated_parser;
 use crate::pinyin_index::build_pinyin_index;
-use crate::search::{SearchContext, filter_and_rank_candidates_with_context, parse_query};
+use crate::search::SearchContext;
 use crate::text_hygiene::{SEARCH_TEXT_INDEX_LIMIT_BYTES, truncate_preview, truncate_utf8_bytes};
 
 pub use crate::text_hygiene::{
@@ -484,68 +484,17 @@ impl ClipboardService {
         active_app: Option<&str>,
         limit: usize,
     ) -> Result<Vec<ClipSummary>, ClipboardXError> {
-        let parsed = parse_query(query);
-        let effective_tab = if tab == FilterTab::All {
-            parsed.type_filter.unwrap_or(FilterTab::All)
-        } else {
-            tab
-        };
-
-        let sql_query = if parsed.regex_pattern.is_some() || parsed.app_filter.is_some() {
-            ""
-        } else {
-            &parsed.free_text
-        };
-
-        let candidate_limit = if parsed.regex_pattern.is_some() || parsed.app_filter.is_some() {
-            (limit.saturating_mul(4)).clamp(160, 400)
-        } else {
-            (limit.saturating_mul(2)).max(limit)
-        };
-
-        let exclude_favorites = hide_favorites_in_all
-            && effective_tab == FilterTab::All
-            && group_id.is_none()
-            && !parsed.has_filters();
-
-        if parsed.free_text.is_empty()
-            && parsed.regex_pattern.is_none()
-            && parsed.app_filter.is_none()
-        {
-            return Ok(self.store.query_summary_rows_only(
-                effective_tab,
-                group_id,
-                exclude_favorites,
-                limit,
-            )?);
-        }
-
-        let candidates = self.store.query_search_candidates(
-            effective_tab,
+        self.query_summaries_with_search_context(
+            tab,
             group_id,
-            sql_query,
-            exclude_favorites,
-            candidate_limit,
-        )?;
-        let sys_now_ms = current_unix_ms();
-        let max_cand_ts = candidates
-            .iter()
-            .map(|c| {
-                c.last_pasted_at_ms
-                    .unwrap_or(c.summary.updated_at_ms)
-                    .max(c.summary.updated_at_ms)
-            })
-            .max()
-            .unwrap_or(sys_now_ms);
-        let ranked = filter_and_rank_candidates_with_context(
-            candidates,
-            &parsed,
+            query,
+            hide_favorites_in_all,
             SearchContext {
                 active_app,
-                now_ms: sys_now_ms.max(max_cand_ts),
+                now_ms: current_unix_ms(),
             },
-        );
-        Ok(ranked.into_iter().take(limit).collect())
+            limit,
+        )
     }
 
     pub fn load_hot_candidates(

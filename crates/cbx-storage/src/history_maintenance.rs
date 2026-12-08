@@ -4,16 +4,14 @@
 
 use std::collections::BTreeSet;
 
-use cbx_model::{
-    ClipItemId, Group, GroupId, PinMoveDirection, RetentionPolicy, StorageError, SyncOpKind, UuidV7,
-};
+use cbx_model::{ClipItemId, Group, GroupId, PinMoveDirection, StorageError, SyncOpKind, UuidV7};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
 use crate::history_formats::append_sync_oplog_tx;
 use crate::history_repo::{HistoryStore, current_unix_ms, tombstone_item_tx};
 
-const UNPROTECTED_ACTIVE_CLAUSE: &str = "
+pub(crate) const UNPROTECTED_ACTIVE_CLAUSE: &str = "
     lifecycle_state = 'active'
     AND is_pinned = 0
     AND pin_order IS NULL
@@ -452,97 +450,6 @@ impl HistoryStore {
         if deleted > 0 {
             let _ = self.reclaim_disk_space();
         }
-        Ok(deleted)
-    }
-
-    /// Enforces retention limits (`max_days`, `max_items`) over unprotected active entries while
-    /// keeping favorited, top-pinned, grouped, and tagged items permanently exempt. A value of `0`
-    /// disables the corresponding limit (`0` for both means never auto-prune).
-    pub fn prune_retention(
-        &self,
-        policy: &RetentionPolicy,
-        now_ms: i64,
-    ) -> Result<usize, StorageError> {
-        let prune_by_days = policy.max_days > 0;
-        let prune_by_items = policy.max_items > 0;
-        if !prune_by_days && !prune_by_items {
-            return Ok(0);
-        }
-
-        let cutoff_ms = now_ms - (policy.max_days as i64) * 86_400_000;
-        let mut conditions = Vec::new();
-        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
-        if prune_by_days {
-            bind_vals.push(rusqlite::types::Value::Integer(cutoff_ms));
-            conditions.push(format!("updated_at < ?{}", bind_vals.len()));
-        }
-        if prune_by_items {
-            bind_vals.push(rusqlite::types::Value::Integer(policy.max_items as i64));
-            conditions.push(format!(
-                "id NOT IN (
-                   SELECT id FROM clip_items
-                   WHERE {UNPROTECTED_ACTIVE_CLAUSE}
-                   ORDER BY updated_at DESC
-                   LIMIT ?{}
-                 )",
-                bind_vals.len()
-            ));
-        }
-        let sql = format!(
-            "SELECT id, COALESCE(sync_uuid, '')
-             FROM clip_items
-             WHERE {UNPROTECTED_ACTIVE_CLAUSE}
-               AND ({})",
-            conditions.join(" OR ")
-        );
-
-        let candidates: Vec<(i64, String)> = {
-            let conn = self.lock_conn()?;
-            let mut stmt = conn
-                .prepare(&sql)
-                .map_err(|err| StorageError::Database(format!("prune prepare failed: {err}")))?;
-
-            let rows = stmt
-                .query_map(rusqlite::params_from_iter(bind_vals), |r| {
-                    Ok((r.get(0)?, r.get(1)?))
-                })
-                .map_err(|err| StorageError::Database(format!("prune query failed: {err}")))?;
-
-            let mut list = Vec::new();
-            for row in rows {
-                list.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
-            }
-            list
-        };
-
-        if candidates.is_empty() {
-            return Ok(0);
-        }
-
-        let deleted = candidates.len();
-        let orphaned = {
-            let mut conn = self.lock_conn()?;
-            let tx = conn
-                .transaction_with_behavior(TransactionBehavior::Immediate)
-                .map_err(|err| StorageError::Database(format!("prune tx failed: {err}")))?;
-            let mut blobs = BTreeSet::new();
-            for (id, cur_uuid) in &candidates {
-                let sync_uuid = ensure_uuid(cur_uuid.clone(), now_ms);
-                let hlc = self.next_hlc_sortable(now_ms);
-                for h in tombstone_item_tx(&tx, *id, &sync_uuid, &hlc, now_ms)? {
-                    blobs.insert(h);
-                }
-            }
-            tx.commit()
-                .map_err(|err| StorageError::Database(format!("prune commit failed: {err}")))?;
-            blobs
-        };
-
-        for hash in orphaned {
-            self.gc_blob_if_unreferenced(&hash)?;
-        }
-
-        let _ = self.reclaim_disk_space();
         Ok(deleted)
     }
 

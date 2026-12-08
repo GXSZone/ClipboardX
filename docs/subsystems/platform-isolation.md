@@ -46,20 +46,34 @@
 | Windows 圆角/白边/拖拽限宽/录屏保护/常驻显隐 | `crates/platform/cbx-platform-win/src/window.rs` |
 | Windows `Win+V` 钩子或 `SendInput` 粘贴 | `crates/platform/cbx-platform-win/src/input.rs` |
 | Windows 剪贴板非空 `HWND_MESSAGE` 监听、90ms 突发合并、失效 `CF_HDROP` 过滤与双格式图片写入 | `crates/platform/cbx-platform-win/src/clipboard.rs` |
-| Windows 拖出文本/图片/文件到外部应用 | `crates/platform/cbx-platform-win/src/drag.rs` |
-| Windows 托盘/自启/单实例唤醒 | `crates/platform/cbx-platform-win/src/desktop.rs` |
+| Windows 屏幕放大镜 `9×9` 像素网格 GDI 采样（含负坐标副屏与 RAII 句柄保护） | `crates/platform/cbx-platform-win/src/display.rs` |
+| Windows 拖出文本/图片/文件及 `28×28` 浮动圆角徽章到外部应用 | `crates/platform/cbx-platform-win/src/drag.rs` |
+| Windows 托盘/自启/`TaskbarCreated` 自愈/`Explorer\Advanced\DisabledHotkeys` `Win+V` 原生接管 | `crates/platform/cbx-platform-win/src/desktop.rs` |
 | macOS 无边框/Space 切换/Accessory 策略 | `crates/platform/cbx-platform-macos/src/window.rs` |
+| macOS 屏幕放大镜像素网格 CoreGraphics 采样与多屏工作区 | `crates/platform/cbx-platform-macos/src/display.rs` |
 | macOS 悬停预览/托盘弹窗尺寸贴合、圆角裁剪与原生阴影 | `crates/platform/cbx-platform-macos/src/focus.rs` |
 | macOS Vision OCR / Keychain 签名探针 / `.app` 原子交换 | `crates/platform/cbx-platform-macos/src/system.rs` |
 | Linux 托盘（纯 Rust KSNI D-Bus）/ 自启 / 单实例唤醒 | `crates/platform/cbx-platform-linux/src/common/desktop.rs` |
+| Linux X11 `XGetImage` 屏幕放大镜像素采样与纯 Wayland 诚实能力门控 | `crates/platform/cbx-platform-linux/src/common/display.rs` |
 | Linux X11 粘贴注入或 XDND 拖拽 | `crates/platform/cbx-platform-linux/src/x11/{input,drag}.rs` |
 | Linux Wayland 剪贴板受控探针读写、`data-control` 能力探测与隐私探测 | `crates/platform/cbx-platform-linux/src/wayland/clipboard.rs` |
-| Linux Wayland XDG Portal `GlobalShortcuts` 会话绑定与输入降级 | `crates/platform/cbx-platform-linux/src/wayland/input_drag.rs` |
-| 剪贴板持久化、密码保险箱与 Ditto 迁移 | `crates/cbx-storage/src/` |
+| Linux Wayland XDG Portal `GlobalShortcuts` 会话绑定、`EIS` 直贴与 `restore_token` | `crates/platform/cbx-platform-linux/src/wayland/input_drag.rs` |
+| 剪贴板持久化、两阶段待清理缓冲池、密码保险箱与 Ditto 迁移 | `crates/cbx-storage/src/` |
 | 全局界面等比缩放与无描边色阶 | `crates/cbx-ui-primitives` + `crates/cbx-model/src/settings.rs` |
 
 ---
 
-## 3. 自动化架构公理门禁
+## 3. 三端各模块实机验收证据分级表
+
+| 验证等级 | 证据形态与环境边界 | 覆盖子系统与自动化测试锚点 |
+| :--- | :--- | :--- |
+| **L1 · 真机隔离系统内核测试** | 在真实 OS 内核上创建进程私有的系统资源（不污染宿主机剪贴板或用户注册表）执行端到端读写 | • Windows 隔离窗口站 (`CreateWindowStationW` + `CreateDesktopW`) 多格式与图片双通单锁剪贴板读写：`crates/platform/cbx-platform-win/tests/isolated_winsta_clipboard.rs`<br>• Windows 隔离临时注册表子键 `DisabledHotkeys` 非破坏性往返：`cbx-platform-win/src/desktop.rs`<br>• Windows 离屏/桌面 GDI `BitBlt` 连续采样零句柄泄漏：`cbx-platform-win/src/display.rs` |
+| **L2 · 真实合成器 / 会话沙箱 CI** | 在 Linux X11 (`Xvfb` + 窗口管理器 + D-Bus 会话总线) 与 Wayland (`weston`/`sway` 沙箱)、macOS 15 Runner、Windows Runner 上执行真实进程启动与托盘生命周期 | • 三端启动与托盘完整生命周期冒烟：`clipboardx --smoke-test`<br>• 零隐私脱敏环境与能力三态探针：`clipboardx --diagnose`<br>• Linux 纯 Rust `ksni` D-Bus 托盘与 `zbus` Portal 协议编解码单测 |
+| **L3 · GPUI 无头视图与规模基准门禁** | 在 GPUI 测试调度器中实例化完整 `AppWorkspaceView` / `HistoryPanel` / `SettingsView`，以及在真实 SQLite + `HotIndex` 上压测 50,000 条多格式数据集 | • 桌面应用全功能交互回归：`crates/cbx-app/src/headless_ui_tests.rs`<br>• 50,000 条多格式水合、五维 + `tag:` 检索延迟预算与一致性基准：`crates/cbx-engine/tests/scale_50k_benchmark.rs` |
+| **L4 · 纯函数状态机属性测试与反例守护** | `proptest` 随机操作序列模型检验 + `counterexample_*` 历史竞品故障显式反例回归测试 | • `cbx-shell-fsm`（面板显隐、焦点栈、顺序粘贴队列、鼠标长按呼出、斜向悬停走廊）<br>• `cbx-platform-shared`（热键四槽规划、`QuirkEngine` 应用规则、剪贴板防回环、像素网格步幅解码） |
+
+---
+
+## 4. 自动化架构公理门禁
 
 由 `cargo test -p cbx-model --test architecture_axioms` 自动校验全部架构不变量。

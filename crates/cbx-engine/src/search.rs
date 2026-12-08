@@ -17,7 +17,7 @@ const MAX_REGEX_SIZE_LIMIT: usize = 256 * 1024;
 /// Maximum number of highlight ranges emitted for a single text entry to prevent UI layout stalls.
 pub const MAX_HIGHLIGHT_RANGES: usize = 256;
 
-fn compile_safe_regex(pattern: &str) -> Option<Regex> {
+pub(crate) fn compile_safe_regex(pattern: &str) -> Option<Regex> {
     if pattern.len() > MAX_REGEX_PATTERN_BYTES {
         return None;
     }
@@ -40,6 +40,9 @@ pub struct SearchContext<'a> {
 pub struct ParsedQuery {
     pub type_filter: Option<FilterTab>,
     pub app_filter: Option<String>,
+    /// Multi-tag `AND` of `OR` groups: every inner `Vec<String>` contains lowercase `#`-stripped
+    /// tag alternatives separated by `|` (`tag:work tag:rust|go`).
+    pub tag_filters: Vec<Vec<String>>,
     pub regex_pattern: Option<String>,
     pub free_text: String,
 }
@@ -49,18 +52,46 @@ impl ParsedQuery {
     pub fn has_filters(&self) -> bool {
         self.type_filter.is_some()
             || self.app_filter.is_some()
+            || !self.tag_filters.is_empty()
             || self.regex_pattern.is_some()
             || !self.free_text.is_empty()
     }
 }
 
-/// Parses optional search prefixes (`type:image`, `app:editor`, `/regex/`) out of `raw`.
+/// Evaluates whether `item_tags` satisfies every `AND` clause in `tag_filters`, where each clause
+/// is a non-empty `OR` group of lowercase `#`-stripped tag names matched case-insensitively.
+pub fn tags_match_filter_groups(item_tags: &[String], tag_filters: &[Vec<String>]) -> bool {
+    if tag_filters.is_empty() {
+        return true;
+    }
+    if item_tags.is_empty() {
+        return false;
+    }
+
+    tag_filters.iter().all(|or_group| {
+        if or_group.is_empty() {
+            return true;
+        }
+        item_tags.iter().any(|item_tag| {
+            let clean = item_tag.trim().trim_start_matches('#').trim();
+            if clean.is_ascii() {
+                or_group.iter().any(|want| clean.eq_ignore_ascii_case(want))
+            } else {
+                let lower = clean.to_lowercase();
+                or_group.iter().any(|want| want == &lower)
+            }
+        })
+    })
+}
+
+/// Parses optional search prefixes (`type:image`, `app:editor`, `tag:work|rust`, `/regex/`) out of `raw`.
 pub fn parse_query(raw: &str) -> ParsedQuery {
     let trimmed = raw.trim();
     if trimmed.len() >= 2 && trimmed.starts_with('/') && trimmed.ends_with('/') {
         return ParsedQuery {
             type_filter: None,
             app_filter: None,
+            tag_filters: Vec::new(),
             regex_pattern: Some(trimmed[1..trimmed.len() - 1].to_owned()),
             free_text: String::new(),
         };
@@ -68,6 +99,7 @@ pub fn parse_query(raw: &str) -> ParsedQuery {
 
     let mut type_filter = None;
     let mut app_filter = None;
+    let mut tag_filters = Vec::new();
     let mut free_tokens = Vec::new();
 
     for token in trimmed.split_whitespace() {
@@ -88,6 +120,22 @@ pub fn parse_query(raw: &str) -> ParsedQuery {
             && !val.is_empty()
         {
             app_filter = Some(val.to_lowercase());
+        } else if let Some(val) = token
+            .strip_prefix("tag:")
+            .or_else(|| token.strip_prefix("TAG:"))
+        {
+            let mut group: Vec<String> = Vec::new();
+            for alt in val.split('|') {
+                let norm = alt.trim().trim_start_matches('#').trim().to_lowercase();
+                if !norm.is_empty() && !group.contains(&norm) {
+                    group.push(norm);
+                }
+            }
+            if !group.is_empty() {
+                tag_filters.push(group);
+            } else {
+                free_tokens.push(token);
+            }
         } else {
             free_tokens.push(token);
         }
@@ -96,6 +144,7 @@ pub fn parse_query(raw: &str) -> ParsedQuery {
     ParsedQuery {
         type_filter,
         app_filter,
+        tag_filters,
         regex_pattern: None,
         free_text: free_tokens.join(" "),
     }
@@ -167,6 +216,11 @@ pub fn filter_and_rank_candidates_with_context(
                     return None;
                 }
             }
+            if !parsed.tag_filters.is_empty()
+                && !tags_match_filter_groups(&cand.summary.tags, &parsed.tag_filters)
+            {
+                return None;
+            }
             if let Some(re) = &regex {
                 let in_alias = re.is_match(&cand.summary.alias);
                 let in_preview = re.is_match(&cand.summary.preview_text);
@@ -199,6 +253,7 @@ pub fn filter_and_rank_candidates_with_context(
         filtered.sort_by(|a, b| {
             compare_pin_order(&a.summary, &b.summary)
                 .then_with(|| b.summary.updated_at_ms.cmp(&a.summary.updated_at_ms))
+                .then_with(|| b.summary.id.0.cmp(&a.summary.id.0))
         });
         return filtered.into_iter().map(|c| c.summary).collect();
     }
@@ -247,9 +302,11 @@ pub fn filter_and_rank_candidates_with_context(
                 .as_deref()
                 .unwrap_or("")
                 .to_lowercase();
+            let tags_l: Vec<String> = cand.summary.tags.iter().map(|t| t.to_lowercase()).collect();
 
             let mut all_tokens_direct = true;
             let mut any_alias = false;
+            let mut any_tag = false;
             let mut any_title = false;
             let mut any_preview = false;
             let mut any_deep = false;
@@ -261,7 +318,9 @@ pub fn filter_and_rank_candidates_with_context(
             let mut derived_token: Option<&str> = None;
 
             for tok in &tokens_lower {
+                let tag_tok = tok.trim_start_matches('#');
                 let hit_alias = !alias_l.is_empty() && alias_l.contains(tok);
+                let hit_tag = !tag_tok.is_empty() && tags_l.iter().any(|t| t.contains(tag_tok));
                 let hit_title = !title_l.is_empty() && title_l.contains(tok);
                 let hit_preview = preview_l.contains(tok);
                 let hit_full = full_l.contains(tok);
@@ -271,6 +330,7 @@ pub fn filter_and_rank_candidates_with_context(
                 let hit_app = !app_l.is_empty() && app_l.contains(tok);
 
                 if !(hit_alias
+                    || hit_tag
                     || hit_title
                     || hit_preview
                     || hit_full
@@ -283,6 +343,7 @@ pub fn filter_and_rank_candidates_with_context(
                     break;
                 }
                 any_alias |= hit_alias;
+                any_tag |= hit_tag;
                 any_title |= hit_title;
                 any_preview |= hit_preview;
                 if hit_full && !hit_preview {
@@ -302,22 +363,14 @@ pub fn filter_and_rank_candidates_with_context(
                 any_app |= hit_app;
             }
 
-            let haystack = format!(
-                "{} {} {} {} {} {}",
-                cand.summary.alias,
-                cand.summary.preview_text,
-                cand.summary.derived_text.as_deref().unwrap_or(""),
-                cand.pinyin_index,
-                cand.summary.ocr_text,
-                cand.summary.source_app_name.as_deref().unwrap_or("")
-            );
+            let haystack = build_fuzzy_haystack(&cand);
             let fuzzy_score = pattern
                 .score(Utf32Str::new(&haystack, &mut buf), &mut matcher)
                 .map(i64::from);
 
             let base_score = if all_tokens_direct {
                 let mut s = fuzzy_score.unwrap_or(80);
-                // Field priority: alias > title > body / derived_text > pinyin > OCR.
+                // Field priority: alias > title > tags > body / derived_text > pinyin > OCR.
                 if any_alias {
                     s += 2_800;
                     s += exact_or_prefix_bonus(&alias_l, &query_lower, 900, 500);
@@ -325,6 +378,13 @@ pub fn filter_and_rank_candidates_with_context(
                 if any_title {
                     s += 1_500;
                     s += exact_or_prefix_bonus(&title_l, &query_lower, 500, 320);
+                }
+                if any_tag {
+                    s += 1_250;
+                    let q_tag = query_lower.trim_start_matches('#');
+                    if !q_tag.is_empty() && tags_l.iter().any(|t| t == q_tag) {
+                        s += 400;
+                    }
                 }
                 if any_preview {
                     s += 900;
@@ -399,8 +459,46 @@ pub fn filter_and_rank_candidates_with_context(
         compare_pin_order(&a.1, &b.1)
             .then_with(|| b.0.cmp(&a.0))
             .then_with(|| b.1.updated_at_ms.cmp(&a.1.updated_at_ms))
+            .then_with(|| b.1.id.0.cmp(&a.1.id.0))
     });
     scored.into_iter().map(|(_, item)| item).collect()
+}
+
+pub(crate) fn build_fuzzy_haystack(cand: &SearchCandidate) -> String {
+    if cand.summary.tags.is_empty() {
+        format!(
+            "{} {} {} {} {} {}",
+            cand.summary.alias,
+            cand.summary.preview_text,
+            cand.summary.derived_text.as_deref().unwrap_or(""),
+            cand.pinyin_index,
+            cand.summary.ocr_text,
+            cand.summary.source_app_name.as_deref().unwrap_or("")
+        )
+    } else {
+        format!(
+            "{} {} {} {} {} {} {}",
+            cand.summary.alias,
+            cand.summary.preview_text,
+            cand.summary.derived_text.as_deref().unwrap_or(""),
+            cand.pinyin_index,
+            cand.summary.ocr_text,
+            cand.summary.source_app_name.as_deref().unwrap_or(""),
+            cand.summary.tags.join(" ")
+        )
+    }
+}
+
+pub(crate) fn regex_matches_candidate(re: &Regex, cand: &SearchCandidate) -> bool {
+    re.is_match(&cand.summary.alias)
+        || re.is_match(&cand.summary.preview_text)
+        || re.is_match(&cand.summary.ocr_text)
+        || re.is_match(&cand.search_text)
+        || cand
+            .summary
+            .derived_text
+            .as_deref()
+            .is_some_and(|d| re.is_match(d))
 }
 
 fn compare_pin_order(a: &ClipSummary, b: &ClipSummary) -> std::cmp::Ordering {
@@ -757,7 +855,51 @@ mod tests {
             assert_eq!(q_fav.type_filter, Some(FilterTab::Favorites));
             assert!(q_fav.has_filters());
         }
+        let q_tags = parse_query("tag:work tag:#Rust|go api");
+        assert_eq!(
+            q_tags.tag_filters,
+            vec![
+                vec!["work".to_owned()],
+                vec!["rust".to_owned(), "go".to_owned()],
+            ]
+        );
+        assert_eq!(q_tags.free_text, "api");
+        assert!(q_tags.has_filters());
+
         assert!(!parse_query("   ").has_filters());
+    }
+
+    #[test]
+    fn multi_tag_and_or_filtering_and_free_text_tag_recall_work_case_insensitively() {
+        let mut c1 = sample_candidate(1, "deploy service", "deploy service", "");
+        c1.summary.tags = vec!["Backend".to_owned(), "Rust".to_owned(), "work".to_owned()];
+
+        let mut c2 = sample_candidate(2, "deploy gateway", "deploy gateway", "");
+        c2.summary.tags = vec!["go".to_owned(), "work".to_owned()];
+
+        let mut c3 = sample_candidate(3, "personal script", "personal script", "");
+        c3.summary.tags = vec!["python".to_owned(), "work".to_owned()];
+
+        let all = vec![c1.clone(), c2.clone(), c3];
+
+        // `tag:work tag:rust|go` -> matches c1 (work & Rust) and c2 (work & go), excludes c3.
+        let and_or = filter_and_rank_candidates(all.clone(), &parse_query("tag:work tag:rust|go"));
+        let ids: Vec<i64> = and_or.iter().map(|s| s.id.0).collect();
+        assert_eq!(ids, vec![2, 1]);
+
+        // `tag:#Backend` strips `#` and matches `"Backend"` case-insensitively.
+        let hash_prefix = filter_and_rank_candidates(all.clone(), &parse_query("tag:#backend"));
+        assert_eq!(hash_prefix.len(), 1);
+        assert_eq!(hash_prefix[0].id, ClipItemId(1));
+
+        // Free-text keyword `"backend"` or `"#backend"` also recalls tagged items directly.
+        let free_tag = filter_and_rank_candidates(all.clone(), &parse_query("backend"));
+        assert_eq!(free_tag.len(), 1);
+        assert_eq!(free_tag[0].id, ClipItemId(1));
+
+        let free_hash_tag = filter_and_rank_candidates(all, &parse_query("#backend"));
+        assert_eq!(free_hash_tag.len(), 1);
+        assert_eq!(free_hash_tag[0].id, ClipItemId(1));
     }
 
     #[test]

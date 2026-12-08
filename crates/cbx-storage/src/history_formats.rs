@@ -13,6 +13,7 @@ use cbx_model::{
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
+use crate::history_eviction_pool::{normalize_tag_input, resolve_or_insert_tag_tx};
 use crate::history_repo::{HistoryStore, NewClipRecord};
 
 /// Input representation row persisted inside `item_formats` (`1:N` per logical clip item).
@@ -451,12 +452,11 @@ impl HistoryStore {
         tag_name: &str,
         now_ms: i64,
     ) -> Result<(), StorageError> {
-        let normalized = tag_name.trim().trim_start_matches('#').trim();
-        if normalized.is_empty() {
+        let Some(normalized) = normalize_tag_input(tag_name) else {
             return Err(StorageError::Database(
                 "tag name cannot be empty".to_owned(),
             ));
-        }
+        };
 
         let mut conn = self.lock_conn()?;
         let tx = conn
@@ -476,19 +476,7 @@ impl HistoryStore {
             return Err(StorageError::NotFound(item_id.to_string()));
         };
 
-        tx.execute(
-            "INSERT OR IGNORE INTO tags (name, created_at) VALUES (?1, ?2)",
-            params![normalized, now_ms],
-        )
-        .map_err(|err| StorageError::Database(format!("create tag failed: {err}")))?;
-
-        let tag_id: i64 = tx
-            .query_row(
-                "SELECT id FROM tags WHERE name = ?1",
-                params![normalized],
-                |r| r.get(0),
-            )
-            .map_err(|err| StorageError::Database(format!("lookup tag failed: {err}")))?;
+        let (tag_id, canonical_name) = resolve_or_insert_tag_tx(&tx, &normalized, now_ms)?;
 
         let inserted = tx
             .execute(
@@ -504,7 +492,7 @@ impl HistoryStore {
                 params![hlc, item_id.0],
             )
             .map_err(|err| StorageError::Database(format!("update item hlc failed: {err}")))?;
-            let payload = json!({ "field": "tags", "added": normalized }).to_string();
+            let payload = json!({ "field": "tags", "added": canonical_name }).to_string();
             append_sync_oplog_tx(
                 &tx,
                 &sync_uuid,
@@ -527,10 +515,9 @@ impl HistoryStore {
         tag_name: &str,
         now_ms: i64,
     ) -> Result<bool, StorageError> {
-        let normalized = tag_name.trim().trim_start_matches('#').trim();
-        if normalized.is_empty() {
+        let Some(normalized) = normalize_tag_input(tag_name) else {
             return Ok(false);
-        }
+        };
 
         let mut conn = self.lock_conn()?;
         let tx = conn
@@ -550,23 +537,57 @@ impl HistoryStore {
             return Err(StorageError::NotFound(item_id.to_string()));
         };
 
-        let removed = tx
-            .execute(
-                "DELETE FROM item_tags
-                 WHERE item_id = ?1
-                   AND tag_id IN (SELECT id FROM tags WHERE name = ?2)",
-                params![item_id.0, normalized],
-            )
-            .map_err(|err| StorageError::Database(format!("delete item_tag failed: {err}")))?;
+        let normalized_lower = normalized.to_lowercase();
+        let matching_tag_ids: Vec<(i64, String)> = {
+            let mut stmt = tx
+                .prepare(
+                    "SELECT t.id, t.name
+                     FROM item_tags it
+                     JOIN tags t ON t.id = it.tag_id
+                     WHERE it.item_id = ?1",
+                )
+                .map_err(|err| {
+                    StorageError::Database(format!("remove_item_tag scan prepare: {err}"))
+                })?;
+            let rows = stmt
+                .query_map(params![item_id.0], |r| {
+                    Ok((r.get::<_, i64>(0)?, r.get::<_, String>(1)?))
+                })
+                .map_err(|err| {
+                    StorageError::Database(format!("remove_item_tag scan query: {err}"))
+                })?;
+            let mut matches = Vec::new();
+            for row in rows {
+                let (tid, tname) = row.map_err(|err| StorageError::Database(err.to_string()))?;
+                if tname == normalized || tname.to_lowercase() == normalized_lower {
+                    matches.push((tid, tname));
+                }
+            }
+            matches
+        };
+
+        let mut removed = 0usize;
+        for (tid, _) in &matching_tag_ids {
+            removed += tx
+                .execute(
+                    "DELETE FROM item_tags WHERE item_id = ?1 AND tag_id = ?2",
+                    params![item_id.0, tid],
+                )
+                .map_err(|err| StorageError::Database(format!("delete item_tag failed: {err}")))?;
+        }
 
         if removed > 0 {
+            let removed_label = matching_tag_ids
+                .first()
+                .map(|(_, n)| n.as_str())
+                .unwrap_or(normalized.as_str());
             let hlc = self.next_hlc_sortable(now_ms);
             tx.execute(
                 "UPDATE clip_items SET hlc_clock = ?1 WHERE id = ?2",
                 params![hlc, item_id.0],
             )
             .map_err(|err| StorageError::Database(format!("update item hlc failed: {err}")))?;
-            let payload = json!({ "field": "tags", "removed": normalized }).to_string();
+            let payload = json!({ "field": "tags", "removed": removed_label }).to_string();
             append_sync_oplog_tx(
                 &tx,
                 &sync_uuid,

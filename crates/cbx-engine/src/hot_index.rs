@@ -11,6 +11,7 @@ use cbx_storage::SearchCandidate;
 
 use crate::search::{
     SearchContext, columns_match_filter_tab, filter_and_rank_candidates_with_context, parse_query,
+    tags_match_filter_groups,
 };
 
 /// Default soft capacity of [`HotIndex`] before evicting oldest unprotected ordinary entries.
@@ -60,6 +61,9 @@ pub fn compute_haystack_char_mask(cand: &SearchCandidate) -> u64 {
     }
     if let Some(ref app) = cand.summary.source_app_name {
         mask = accumulate_str_char_mask(app, mask);
+    }
+    for tag in &cand.summary.tags {
+        mask = accumulate_str_char_mask(tag, mask);
     }
     mask
 }
@@ -288,6 +292,22 @@ impl HotIndex {
         true
     }
 
+    /// Updates the sorted `#tag` set of a resident item in place, refreshes its `char_mask`,
+    /// and enforces the soft-cap eviction invariant when the item loses its last protecting tag.
+    pub fn update_tags(&mut self, id: ClipItemId, mut tags: Vec<String>) -> bool {
+        let Some(&slot) = self.id_to_slot.get(&id) else {
+            return false;
+        };
+        tags.sort();
+        tags.dedup();
+        self.candidates[slot].summary.tags = tags;
+        self.char_masks[slot] = compute_haystack_char_mask(&self.candidates[slot]);
+        if self.candidates[slot].summary.tags.is_empty() {
+            self.evict_to_soft_cap();
+        }
+        true
+    }
+
     /// Synchronizes all `pin_order` slots (`1..=N`) with the authoritative ordered list of
     /// top-pinned IDs from storage, returning any pinned IDs not yet resident in [`HotIndex`].
     pub fn sync_pin_orders(&mut self, ordered_pinned_ids: &[ClipItemId]) -> Vec<ClipItemId> {
@@ -407,6 +427,25 @@ impl HotIndex {
                 ) {
                     continue;
                 }
+                if let Some(type_tab) = parsed.type_filter
+                    && type_tab != effective_tab
+                    && !columns_match_filter_tab(
+                        self.kinds[slot],
+                        self.subtypes[slot],
+                        self.is_pinned[slot],
+                        type_tab,
+                    )
+                {
+                    continue;
+                }
+                if !parsed.tag_filters.is_empty()
+                    && !tags_match_filter_groups(
+                        &self.candidates[slot].summary.tags,
+                        &parsed.tag_filters,
+                    )
+                {
+                    continue;
+                }
                 matched_slots.push(slot);
             }
 
@@ -465,6 +504,14 @@ impl HotIndex {
                     self.subtypes[slot],
                     self.is_pinned[slot],
                     type_tab,
+                )
+            {
+                continue;
+            }
+            if !parsed.tag_filters.is_empty()
+                && !tags_match_filter_groups(
+                    &self.candidates[slot].summary.tags,
+                    &parsed.tag_filters,
                 )
             {
                 continue;
@@ -727,6 +774,26 @@ mod tests {
         assert_eq!(hot.len(), 3);
         assert!(!hot.contains(ClipItemId(1)));
         assert!(hot.contains(ClipItemId(6)));
+        hot.validate_invariants()?;
+
+        // Tagging item 6 protects it from soft-cap eviction; clearing tags evicts it once overflowed.
+        assert!(hot.update_tags(ClipItemId(6), vec!["Backend".to_owned()]));
+        hot.upsert(make_candidate(7, "newer-plain-7", 70));
+        hot.upsert(make_candidate(8, "newer-plain-8", 80));
+        assert!(hot.contains(ClipItemId(6)));
+        let tag_hits = hot.query(
+            FilterTab::All,
+            None,
+            "tag:#backend",
+            false,
+            SearchContext::default(),
+            10,
+        );
+        assert_eq!(tag_hits.len(), 1);
+        assert_eq!(tag_hits[0].id, ClipItemId(6));
+        assert!(hot.update_tags(ClipItemId(6), Vec::new()));
+        hot.upsert(make_candidate(9, "newest-plain-9", 90));
+        assert!(!hot.contains(ClipItemId(6)));
         hot.validate_invariants()?;
 
         Ok(())

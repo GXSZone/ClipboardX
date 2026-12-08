@@ -98,6 +98,21 @@ pub enum EngineCommand {
         group_id: Option<GroupId>,
         reply: Option<Sender<Result<(), ClipboardXError>>>,
     },
+    AddItemTag {
+        id: ClipItemId,
+        tag: String,
+        reply: Option<Sender<Result<Vec<String>, ClipboardXError>>>,
+    },
+    RemoveItemTag {
+        id: ClipItemId,
+        tag: String,
+        reply: Option<Sender<Result<Vec<String>, ClipboardXError>>>,
+    },
+    SetItemTags {
+        id: ClipItemId,
+        tags: Vec<String>,
+        reply: Option<Sender<Result<Vec<String>, ClipboardXError>>>,
+    },
     DeleteItem {
         id: ClipItemId,
         reply: Option<Sender<Result<(), ClipboardXError>>>,
@@ -114,6 +129,12 @@ pub enum EngineCommand {
         reply: Option<Sender<Result<usize, ClipboardXError>>>,
     },
     PruneRetention {
+        reply: Option<Sender<Result<usize, ClipboardXError>>>,
+    },
+    RestoreAllPendingEviction {
+        reply: Option<Sender<Result<usize, ClipboardXError>>>,
+    },
+    PurgePendingEvictionNow {
         reply: Option<Sender<Result<usize, ClipboardXError>>>,
     },
     ShrinkMemory,
@@ -445,6 +466,42 @@ impl CoreEngineActor {
         })
     }
 
+    pub fn add_item_tag(
+        &self,
+        id: ClipItemId,
+        tag: impl Into<String>,
+    ) -> Result<Vec<String>, ClipboardXError> {
+        self.request(|reply| EngineCommand::AddItemTag {
+            id,
+            tag: tag.into(),
+            reply: Some(reply),
+        })
+    }
+
+    pub fn remove_item_tag(
+        &self,
+        id: ClipItemId,
+        tag: impl Into<String>,
+    ) -> Result<Vec<String>, ClipboardXError> {
+        self.request(|reply| EngineCommand::RemoveItemTag {
+            id,
+            tag: tag.into(),
+            reply: Some(reply),
+        })
+    }
+
+    pub fn set_item_tags(
+        &self,
+        id: ClipItemId,
+        tags: Vec<String>,
+    ) -> Result<Vec<String>, ClipboardXError> {
+        self.request(|reply| EngineCommand::SetItemTags {
+            id,
+            tags,
+            reply: Some(reply),
+        })
+    }
+
     pub fn delete_item(&self, id: ClipItemId) -> Result<(), ClipboardXError> {
         self.request(|reply| EngineCommand::DeleteItem {
             id,
@@ -476,6 +533,14 @@ impl CoreEngineActor {
 
     pub fn prune_retention(&self) -> Result<usize, ClipboardXError> {
         self.request(|reply| EngineCommand::PruneRetention { reply: Some(reply) })
+    }
+
+    pub fn restore_all_pending_eviction(&self) -> Result<usize, ClipboardXError> {
+        self.request(|reply| EngineCommand::RestoreAllPendingEviction { reply: Some(reply) })
+    }
+
+    pub fn purge_pending_eviction_now(&self) -> Result<usize, ClipboardXError> {
+        self.request(|reply| EngineCommand::PurgePendingEvictionNow { reply: Some(reply) })
     }
 
     pub fn shrink_memory(&self) -> Result<(), ClipboardXError> {
@@ -899,6 +964,18 @@ fn run_actor_loop(mut engine: CoreEngine, rx: Receiver<EngineCommand>) {
                 let res = engine.assign_group(item_id, group_id);
                 send_opt_reply(reply, res);
             }
+            EngineCommand::AddItemTag { id, tag, reply } => {
+                let res = engine.add_item_tag(id, &tag);
+                send_opt_reply(reply, res);
+            }
+            EngineCommand::RemoveItemTag { id, tag, reply } => {
+                let res = engine.remove_item_tag(id, &tag);
+                send_opt_reply(reply, res);
+            }
+            EngineCommand::SetItemTags { id, tags, reply } => {
+                let res = engine.set_item_tags(id, tags);
+                send_opt_reply(reply, res);
+            }
             EngineCommand::DeleteItem { id, reply } => {
                 let res = engine.delete_item(id);
                 send_opt_reply(reply, res);
@@ -922,6 +999,14 @@ fn run_actor_loop(mut engine: CoreEngine, rx: Receiver<EngineCommand>) {
             }
             EngineCommand::PruneRetention { reply } => {
                 let res = engine.prune_retention();
+                send_opt_reply(reply, res);
+            }
+            EngineCommand::RestoreAllPendingEviction { reply } => {
+                let res = engine.restore_all_pending_eviction();
+                send_opt_reply(reply, res);
+            }
+            EngineCommand::PurgePendingEvictionNow { reply } => {
+                let res = engine.purge_pending_eviction_now();
                 send_opt_reply(reply, res);
             }
             EngineCommand::ShrinkMemory => {

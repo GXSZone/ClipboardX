@@ -133,55 +133,6 @@ impl HistoryPanel {
                     .items_center()
                     .gap(px(spx(ui_scale, lerp_f32(4.0, 5.0, drawer_open))))
                     .flex_shrink_0()
-                    .when(!is_accounts, |el| {
-                        let q_snap = self.runtime.paste_queue_snapshot();
-                        let recording = q_snap.capture_recording;
-                        let (q_bg, q_fg) = if recording {
-                            (palette.accent_amber_soft, palette.accent_amber_ink)
-                        } else if q_snap.has_pending_items() {
-                            (palette.accent_blue_soft, palette.accent_blue)
-                        } else {
-                            (palette.bg_recessed, palette.text_secondary)
-                        };
-                        let icon_node = div()
-                            .relative()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(app_icon(
-                                AppIcon::Paste,
-                                spx(ui_scale, if slim_visual { 12.5 } else { 13.5 }),
-                                q_fg,
-                            ))
-                            .child(
-                                div()
-                                    .absolute()
-                                    .top(px(spx(ui_scale, -2.0)))
-                                    .right(px(spx(ui_scale, -2.5)))
-                                    .size(px(spx(ui_scale, 5.0)))
-                                    .rounded(px(999.0))
-                                    .bg(if recording {
-                                        palette.accent_amber
-                                    } else if q_snap.has_pending_items() {
-                                        palette.accent_blue
-                                    } else {
-                                        palette.text_placeholder
-                                    }),
-                            )
-                            .into_any_element();
-                        el.child(recessed_topbar_btn(
-                            "topbar-queue-record-btn",
-                            ctrl_box_sz,
-                            spx(ui_scale, 8.0),
-                            q_bg,
-                            palette,
-                            icon_node,
-                            cx.listener(|this, _, _, cx| {
-                                let _ = this.runtime.toggle_sequential_queue_recording();
-                                cx.notify();
-                            }),
-                        ))
-                    })
                     .when(!slim_visual && !is_accounts, |el| {
                         let (pill_bg, pill_fg, status_text) = if is_paused {
                             (
@@ -369,6 +320,16 @@ impl HistoryPanel {
                                 cx.notify();
                             }),
                         ))
+                        .when_some(
+                            self.render_topbar_color_picker_btn(
+                                ctrl_box_sz,
+                                slim_visual,
+                                ui_scale,
+                                palette,
+                                cx,
+                            ),
+                            |row, cp_btn| row.child(cp_btn),
+                        )
                     })
                     .when(!slim_visual && !is_accounts, |el| {
                         let (g_bg, g_fg) = if group_active {

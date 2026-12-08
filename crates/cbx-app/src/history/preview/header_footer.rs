@@ -226,6 +226,48 @@ pub(super) fn render_clean_top_meta(
                         .into_any_element(),
                 );
             }
+            let explode_active = props.word_explode.is_some();
+            let explode_cb = Rc::clone(&callbacks.word_explode.on_toggle);
+            let explode_label = if explode_active {
+                crate::t!("word_explode.active_btn").to_string()
+            } else {
+                crate::t!("word_explode.toggle_btn").to_string()
+            };
+            text_chips.push(
+                div()
+                    .id("top-word-explode-chip")
+                    .debug_selector(|| "top-word-explode-chip".to_owned())
+                    .cursor_pointer()
+                    .px(px(spx(ui_scale, 8.0)))
+                    .py(px(spx(ui_scale, 3.0)))
+                    .rounded(px(spx(ui_scale, 6.0)))
+                    .bg(if explode_active {
+                        palette.accent_blue_soft
+                    } else {
+                        palette.bg_control_secondary
+                    })
+                    .hover(|s| s.opacity(0.86))
+                    .text_size(px(spx(ui_scale, 10.0)))
+                    .line_height(px(spx(ui_scale, 14.0)))
+                    .font_weight(if explode_active {
+                        ui_weight_bold()
+                    } else {
+                        FontWeight::MEDIUM
+                    })
+                    .text_color(if explode_active {
+                        palette.accent_blue
+                    } else {
+                        palette.text_secondary
+                    })
+                    .on_click(move |_, _, cx| {
+                        if !was_blind_drag_consumed() {
+                            explode_cb(cx);
+                        }
+                    })
+                    .child(explode_label)
+                    .into_any_element(),
+            );
+
             let ext_cb = Rc::clone(&callbacks.on_open_external_editor);
             let ext_id = summary.id;
             text_chips.push(render_top_utility_chip(
@@ -433,8 +475,9 @@ pub(super) fn render_clean_action_bar(
 
     let id = item.summary.id;
     let is_pinned = item.summary.is_pinned;
-    let has_alias_or_group =
-        !item.summary.alias.trim().is_empty() || item.summary.group_id.is_some();
+    let has_alias_or_group = !item.summary.alias.trim().is_empty()
+        || item.summary.group_id.is_some()
+        || !item.summary.tags.is_empty();
     let is_image = item.summary.kind == ClipKind::Image;
     let is_files = item.summary.kind == ClipKind::Files;
     let is_editable_text = matches!(item.summary.kind, ClipKind::Text | ClipKind::RichText);

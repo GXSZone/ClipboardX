@@ -1,11 +1,14 @@
-//! macOS heterogeneous multi-display geometry and global pointer queries (`DisplayBackend`).
+//! macOS heterogeneous multi-display geometry, global pointer queries, and RAII-guarded
+//! CoreGraphics RGBA8 screen pixel-grid sampling (`DisplayBackend`).
 //!
 //! Reads each `NSScreen`'s independent `backingScaleFactor`, `frame`, and `visibleFrame`,
 //! stitching them via [`cbx_model::CocoaMultiDisplaySpace`] alongside `NSEvent::mouseLocation`
 //! so mixed Retina (2x) and external (1x) monitors map without overlap or coordinate drift.
 
-use cbx_model::{CocoaMultiDisplaySpace, ScreenPoint, ScreenRect, select_work_area_for_point};
-use cbx_platform_shared::DisplayBackend;
+use cbx_model::{
+    CocoaMultiDisplaySpace, ScreenPixelGrid, ScreenPoint, ScreenRect, select_work_area_for_point,
+};
+use cbx_platform_shared::{DisplayBackend, clamp_color_picker_grid_radius};
 
 #[cfg(target_os = "macos")]
 use crate::ffi::{appkit, objc};
@@ -30,6 +33,238 @@ pub fn resolve_work_area_in_space(
         let areas = space.all_work_areas_phys();
         select_work_area_for_point(&areas, phys_x, phys_y)
     })
+}
+
+/// Maps a `(2 * radius + 1)^2` stitched physical pixel sampling square centered at
+/// `(center_x, center_y)` into CoreGraphics global top-left logical point bounds.
+pub fn phys_grid_capture_rect_pts(
+    space: &CocoaMultiDisplaySpace,
+    center_x: i32,
+    center_y: i32,
+    radius: u32,
+) -> (u32, (f64, f64, f64, f64)) {
+    let clamped_radius = clamp_color_picker_grid_radius(radius);
+    let side_phys = (clamped_radius * 2 + 1) as i32;
+    let phys_left = center_x.saturating_sub(clamped_radius as i32);
+    let phys_top = center_y.saturating_sub(clamped_radius as i32);
+    let rect_pts = space
+        .rect_phys_to_pts(phys_left, phys_top, side_phys, side_phys)
+        .unwrap_or((
+            f64::from(phys_left),
+            f64::from(phys_top),
+            f64::from(side_phys),
+            f64::from(side_phys),
+        ));
+    (clamped_radius, rect_pts)
+}
+
+#[cfg(target_os = "macos")]
+mod cg_capture {
+    use std::ffi::c_void;
+    use std::ptr::null_mut;
+
+    use cbx_model::ScreenPixelGrid;
+    use cbx_platform_shared::decode_rgba32_grid_to_rgb;
+
+    use crate::ffi::appkit;
+    use crate::ffi::ax_cg::K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY;
+    use crate::ffi::objc::{CgPoint, CgRect, CgSize};
+
+    const K_CG_NULL_WINDOW_ID: u32 = 0;
+    const K_CG_WINDOW_IMAGE_DEFAULT: u32 = 0;
+    const K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST: u32 = 1;
+    const K_CG_BITMAP_BYTE_ORDER_32_BIG: u32 = 4 << 12;
+    const K_CG_INTERPOLATION_NONE: i32 = 1;
+
+    #[cfg_attr(
+        target_vendor = "apple",
+        link(name = "CoreGraphics", kind = "framework")
+    )]
+    unsafe extern "C" {
+        fn CGWindowListCreateImage(
+            screen_bounds: CgRect,
+            list_option: u32,
+            window_id: u32,
+            image_option: u32,
+        ) -> *mut c_void;
+        fn CGImageGetWidth(image: *const c_void) -> usize;
+        fn CGImageGetHeight(image: *const c_void) -> usize;
+        fn CGImageRelease(image: *mut c_void);
+        fn CGColorSpaceCreateDeviceRGB() -> *mut c_void;
+        fn CGColorSpaceRelease(space: *mut c_void);
+        fn CGBitmapContextCreate(
+            data: *mut c_void,
+            width: usize,
+            height: usize,
+            bits_per_component: usize,
+            bytes_per_row: usize,
+            space: *const c_void,
+            bitmap_info: u32,
+        ) -> *mut c_void;
+        fn CGContextSetInterpolationQuality(context: *mut c_void, quality: i32);
+        fn CGContextDrawImage(context: *mut c_void, rect: CgRect, image: *const c_void);
+        fn CGContextRelease(context: *mut c_void);
+    }
+
+    struct CgImageGuard(*mut c_void);
+
+    impl CgImageGuard {
+        fn from_owned(ptr: *mut c_void) -> Option<Self> {
+            if ptr.is_null() { None } else { Some(Self(ptr)) }
+        }
+
+        const fn as_ptr(&self) -> *const c_void {
+            self.0.cast_const()
+        }
+    }
+
+    impl Drop for CgImageGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Releases the `CGImageRef` created by `CGWindowListCreateImage`.
+                unsafe {
+                    CGImageRelease(self.0);
+                }
+                self.0 = null_mut();
+            }
+        }
+    }
+
+    struct CgColorSpaceGuard(*mut c_void);
+
+    impl CgColorSpaceGuard {
+        fn from_owned(ptr: *mut c_void) -> Option<Self> {
+            if ptr.is_null() { None } else { Some(Self(ptr)) }
+        }
+
+        const fn as_ptr(&self) -> *const c_void {
+            self.0.cast_const()
+        }
+    }
+
+    impl Drop for CgColorSpaceGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Releases the `CGColorSpaceRef` created by `CGColorSpaceCreateDeviceRGB`.
+                unsafe {
+                    CGColorSpaceRelease(self.0);
+                }
+                self.0 = null_mut();
+            }
+        }
+    }
+
+    struct CgContextGuard(*mut c_void);
+
+    impl CgContextGuard {
+        fn from_owned(ptr: *mut c_void) -> Option<Self> {
+            if ptr.is_null() { None } else { Some(Self(ptr)) }
+        }
+
+        const fn as_mut_ptr(&self) -> *mut c_void {
+            self.0
+        }
+    }
+
+    impl Drop for CgContextGuard {
+        fn drop(&mut self) {
+            if !self.0.is_null() {
+                // SAFETY: Releases the `CGContextRef` created by `CGBitmapContextCreate`.
+                unsafe {
+                    CGContextRelease(self.0);
+                }
+                self.0 = null_mut();
+            }
+        }
+    }
+
+    pub(super) fn sample_screen_pixel_grid(
+        center_x: i32,
+        center_y: i32,
+        radius: u32,
+    ) -> Option<ScreenPixelGrid> {
+        let (_, space) = appkit::snapshot_display_space();
+        let (clamped_radius, (rx, ry, rw, rh)) =
+            super::phys_grid_capture_rect_pts(&space, center_x, center_y, radius);
+        if !rx.is_finite()
+            || !ry.is_finite()
+            || !rw.is_finite()
+            || !rh.is_finite()
+            || rw <= 0.0
+            || rh <= 0.0
+        {
+            return None;
+        }
+
+        let capture_bounds = CgRect {
+            origin: CgPoint { x: rx, y: ry },
+            size: CgSize {
+                width: rw,
+                height: rh,
+            },
+        };
+
+        // SAFETY: Captures an owned `CGImageRef` for the requested global display bounds;
+        // `CgImageGuard` unconditionally calls `CGImageRelease` on all return paths.
+        let image = CgImageGuard::from_owned(unsafe {
+            CGWindowListCreateImage(
+                capture_bounds,
+                K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY,
+                K_CG_NULL_WINDOW_ID,
+                K_CG_WINDOW_IMAGE_DEFAULT,
+            )
+        })?;
+
+        // SAFETY: Queries pixel dimensions on a live `CGImageRef`.
+        let (img_w, img_h) = unsafe {
+            (
+                CGImageGetWidth(image.as_ptr()),
+                CGImageGetHeight(image.as_ptr()),
+            )
+        };
+        if img_w == 0 || img_h == 0 {
+            return None;
+        }
+
+        let side = (clamped_radius * 2 + 1) as usize;
+        let row_bytes = side.checked_mul(4)?;
+        let mut rgba_buf = vec![0u8; row_bytes.checked_mul(side)?];
+
+        // SAFETY: Allocates an owned DeviceRGB `CGColorSpaceRef` released by `CgColorSpaceGuard`.
+        let color_space = CgColorSpaceGuard::from_owned(unsafe { CGColorSpaceCreateDeviceRGB() })?;
+        let bitmap_info = K_CG_IMAGE_ALPHA_PREMULTIPLIED_LAST | K_CG_BITMAP_BYTE_ORDER_32_BIG;
+
+        // SAFETY: `rgba_buf` has `row_bytes * side` writable bytes and outlives `ctx`, which is
+        // explicitly dropped below before `rgba_buf` is read back as an immutable slice.
+        let ctx = CgContextGuard::from_owned(unsafe {
+            CGBitmapContextCreate(
+                rgba_buf.as_mut_ptr().cast::<c_void>(),
+                side,
+                side,
+                8,
+                row_bytes,
+                color_space.as_ptr(),
+                bitmap_info,
+            )
+        })?;
+
+        let dst_rect = CgRect {
+            origin: CgPoint { x: 0.0, y: 0.0 },
+            size: CgSize {
+                width: side as f64,
+                height: side as f64,
+            },
+        };
+        // SAFETY: Draws `image` into the known `RGBA8` (`ByteOrder32Big | PremultipliedLast`)
+        // context using nearest-neighbor sampling so individual physical pixels are never blurred.
+        unsafe {
+            CGContextSetInterpolationQuality(ctx.as_mut_ptr(), K_CG_INTERPOLATION_NONE);
+            CGContextDrawImage(ctx.as_mut_ptr(), dst_rect, image.as_ptr());
+        }
+        drop(ctx);
+
+        decode_rgba32_grid_to_rgb(center_x, center_y, clamped_radius, &rgba_buf, row_bytes)
+    }
 }
 
 /// macOS AppKit / CoreGraphics backend implementing [`DisplayBackend`].
@@ -71,6 +306,19 @@ impl DisplayBackend for MacosDisplayBackend {
     fn all_monitor_work_areas(&self) -> Vec<ScreenRect> {
         appkit::snapshot_display_space().1.all_work_areas_phys()
     }
+
+    fn supports_screen_color_picker(&self) -> bool {
+        true
+    }
+
+    fn sample_screen_pixel_grid(
+        &self,
+        center_x: i32,
+        center_y: i32,
+        radius: u32,
+    ) -> Option<ScreenPixelGrid> {
+        cg_capture::sample_screen_pixel_grid(center_x, center_y, radius)
+    }
 }
 
 #[cfg(not(target_os = "macos"))]
@@ -90,11 +338,24 @@ impl DisplayBackend for MacosDisplayBackend {
     fn all_monitor_work_areas(&self) -> Vec<ScreenRect> {
         Vec::new()
     }
+
+    fn supports_screen_color_picker(&self) -> bool {
+        false
+    }
+
+    fn sample_screen_pixel_grid(
+        &self,
+        _center_x: i32,
+        _center_y: i32,
+        _radius: u32,
+    ) -> Option<ScreenPixelGrid> {
+        None
+    }
 }
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::CocoaScreenMetrics;
+    use cbx_model::{CocoaScreenMetrics, DEFAULT_COLOR_PICKER_GRID_RADIUS};
 
     use super::*;
 
@@ -120,6 +381,12 @@ mod tests {
         assert_eq!((pt_x, pt_y), (100.0, 50.0));
         assert_eq!(space.point_pts_to_phys(pt_x, pt_y), Some((200, 100)));
 
+        // 9x9 physical grid on 2x Retina display spans 4.5 x 4.5 logical points centered at (100.0, 50.0).
+        let (r_retina, rect_retina) =
+            phys_grid_capture_rect_pts(&space, 200, 100, DEFAULT_COLOR_PICKER_GRID_RADIUS);
+        assert_eq!(r_retina, 4);
+        assert_eq!(rect_retina, (98.0, 48.0, 4.5, 4.5));
+
         // Cursor on the 1x external monitor (bottom-aligned in Cocoa: top_pts = -180 -> phys_y = -360).
         let (ext_x, ext_y) = cocoa_mouse_location_to_top_left_pts(primary_h, 1640.0, 700.0);
         assert_eq!((ext_x, ext_y), (1640.0, 200.0));
@@ -128,6 +395,22 @@ mod tests {
         assert_eq!(
             resolve_work_area_in_space(&space, 3080, 20),
             Some((2880, -335, 4800, 720))
+        );
+
+        // Negative-Y physical coordinates on the taller external display preserve negative CG logical Y.
+        let (r_ext, rect_ext) = phys_grid_capture_rect_pts(&space, 3080, -300, 99);
+        assert_eq!(r_ext, 8);
+        assert_eq!(rect_ext, (1632.0, -128.0, 17.0, 17.0));
+    }
+
+    #[cfg(not(target_os = "macos"))]
+    #[test]
+    fn non_macos_host_reports_color_picker_unsupported() {
+        let backend = MacosDisplayBackend::new();
+        assert!(!backend.supports_screen_color_picker());
+        assert_eq!(
+            backend.sample_screen_pixel_grid(0, 0, DEFAULT_COLOR_PICKER_GRID_RADIUS),
+            None
         );
     }
 }

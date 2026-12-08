@@ -54,6 +54,7 @@ impl HistoryPanel {
 
         self.group_popover_open = false;
         self.confirm_clear_open = false;
+        self.color_picker = None;
         self.context_menu = None;
         self.content_editing_id = None;
         self.alias_editing_id = Some(target_id);
@@ -61,6 +62,8 @@ impl HistoryPanel {
         self.alias_input
             .update(cx, |s, cx| s.set_value(initial_alias, window, cx));
         self.group_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.tag_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         if focus_alias {
             focus_text_input(&self.alias_input, None, window, cx);
@@ -94,6 +97,17 @@ impl HistoryPanel {
             && let Ok(gid) = self.runtime.engine.create_group(pending_group)
         {
             let _ = self.runtime.engine.assign_group(id, Some(gid));
+        }
+        let pending_tags = self.tag_input.read(cx).value().trim().to_owned();
+        if !pending_tags.is_empty() {
+            self.tag_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            for part in pending_tags.split([',', '，', ' ', '\t']) {
+                let clean = part.trim().trim_start_matches('#').trim();
+                if !clean.is_empty() {
+                    let _ = self.runtime.engine.add_item_tag(id, clean);
+                }
+            }
         }
         self.alias_editing_id = None;
         self.group_editing_id = None;
@@ -360,9 +374,9 @@ impl HistoryPanel {
             });
 
         let modal_title = if zh {
-            "编辑备注与所属分组"
+            "备注 · 分组 · #标签"
         } else {
-            "Edit Note & Group"
+            "Note, Group & #Tags"
         };
         let alias_label = if zh {
             "备注别名（支持搜索与拼音匹配）"
@@ -616,6 +630,7 @@ impl HistoryPanel {
                             ),
                     ),
             )
+            .child(self.render_modal_tag_editor_section(target_item_id, ui_scale, palette, cx))
             .child(
                 div()
                     .w_full()

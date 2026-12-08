@@ -6,6 +6,7 @@ pub mod media_file;
 pub mod semantic_cards;
 pub mod smart_cards;
 pub mod text_code;
+pub mod word_explode;
 
 use std::ops::Range;
 use std::path::Path;
@@ -37,6 +38,8 @@ use self::semantic_cards::{
 use self::smart_cards::{render_color_main, render_jwt_card, render_url_card};
 pub use self::text_code::{build_query_highlights, tokens_to_highlights};
 use self::text_code::{line_number_gutter_width, render_code_main, render_plain_text_main};
+use self::word_explode::render_word_explode_main;
+pub use self::word_explode::{WordExplodeCallbacks, WordExplodeRenderData, WordExplodeState};
 
 /// Maximum UTF-8 byte window loaded into UI preview widgets and `TextareaState` (`64 KiB`),
 /// preventing multi-megabyte log or JSON clips from spiking UI memory while full lossless payloads
@@ -107,6 +110,7 @@ pub struct PreviewCallbacks {
     pub on_open_external_editor: Rc<dyn Fn(ClipItemId)>,
     pub on_delete: SaveImageAction,
     pub on_toggle_reveal_sensitive: AppAction,
+    pub word_explode: WordExplodeCallbacks,
 }
 
 /// Precomputed heavy preview artifacts (JSON formatting/minification, JWT decoding, URL parsing,
@@ -333,6 +337,7 @@ pub struct PreviewRenderProps<'a> {
     pub selected_snippet: Option<String>,
     pub mask_sensitive: bool,
     pub reveal_sensitive: bool,
+    pub word_explode: Option<WordExplodeRenderData<'a>>,
 }
 
 /// Renders the right-side preview island (`bg_surface`, radius `12px`, `p=[12,14,12,14]`, `gap=10`).
@@ -410,27 +415,44 @@ pub fn render_preview_card(
         && prep.semantic.otp_code.is_some()
         && prep.char_count <= 160;
 
-    let top_meta = render_clean_top_meta(item, prep, &props, palette, callbacks);
-    let semantic_strip = render_semantic_insights_strip(
-        item.summary.subtype,
-        is_dedicated_cron_card,
-        is_dedicated_otp_card,
-        prep,
-        props.copied_badge,
-        props.mask_sensitive,
-        props.reveal_sensitive,
-        ui_scale,
-        palette,
-        callbacks,
-    );
     let is_masked_sensitive = props.mask_sensitive
         && !props.reveal_sensitive
         && prep.semantic.sensitive.is_some()
         && item.summary.subtype != SmartSubtype::Jwt;
+    let word_explode_active = !is_masked_sensitive
+        && matches!(item.summary.kind, ClipKind::Text | ClipKind::RichText)
+        && props.word_explode.is_some();
+
+    let top_meta = render_clean_top_meta(item, prep, &props, palette, callbacks);
+    let semantic_strip = if word_explode_active {
+        None
+    } else {
+        render_semantic_insights_strip(
+            item.summary.subtype,
+            is_dedicated_cron_card,
+            is_dedicated_otp_card,
+            prep,
+            props.copied_badge,
+            props.mask_sensitive,
+            props.reveal_sensitive,
+            ui_scale,
+            palette,
+            callbacks,
+        )
+    };
 
     let main_body = if is_masked_sensitive && let Some(sensitive) = prep.semantic.sensitive.as_ref()
     {
         render_masked_sensitive_body(sensitive, ui_scale, palette, callbacks)
+    } else if word_explode_active && let Some(we_data) = props.word_explode.as_ref() {
+        render_word_explode_main(
+            we_data,
+            props.copied_badge,
+            ui_scale,
+            palette,
+            &callbacks.word_explode,
+            &callbacks.on_copy_snippet,
+        )
     } else if is_dedicated_cron_card && let Some(cron) = prep.semantic.cron.as_ref() {
         render_cron_card(
             cron,

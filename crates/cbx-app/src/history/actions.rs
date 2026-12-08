@@ -268,6 +268,7 @@ impl HistoryPanel {
             || self.group_editing_id.is_some()
             || self.content_editing_id.is_some()
             || self.confirm_clear_open
+            || self.is_color_picker_open()
         {
             return true;
         }
@@ -276,9 +277,14 @@ impl HistoryPanel {
     }
 
     pub(super) fn has_active_ime_composition(&self, cx: &App) -> bool {
-        if [&self.search_input, &self.alias_input, &self.group_input]
-            .into_iter()
-            .any(|input| input.read(cx).is_composing())
+        if [
+            &self.search_input,
+            &self.alias_input,
+            &self.group_input,
+            &self.tag_input,
+        ]
+        .into_iter()
+        .any(|input| input.read(cx).is_composing())
         {
             return true;
         }
@@ -314,6 +320,11 @@ impl HistoryPanel {
         }
 
         if key == "escape" {
+            if self.is_color_picker_open() {
+                self.close_color_picker(window, cx);
+                cx.stop_propagation();
+                return;
+            }
             if self.confirm_clear_open {
                 self.confirm_clear_open = false;
                 self.focus_search(window, cx);
@@ -401,6 +412,33 @@ impl HistoryPanel {
                 cx.stop_propagation();
                 return;
             }
+        }
+
+        if self.is_color_picker_open() {
+            match key {
+                "enter" => {
+                    self.commit_active_color_picker(window, cx);
+                    cx.stop_propagation();
+                }
+                "up" => {
+                    self.nudge_color_picker(0, -1, cx);
+                    cx.stop_propagation();
+                }
+                "down" => {
+                    self.nudge_color_picker(0, 1, cx);
+                    cx.stop_propagation();
+                }
+                "left" => {
+                    self.nudge_color_picker(-1, 0, cx);
+                    cx.stop_propagation();
+                }
+                "right" => {
+                    self.nudge_color_picker(1, 0, cx);
+                    cx.stop_propagation();
+                }
+                _ => {}
+            }
+            return;
         }
 
         if in_subform {

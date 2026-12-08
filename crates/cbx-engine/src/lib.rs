@@ -27,10 +27,12 @@ pub mod pinyin_index;
 pub mod search;
 pub mod semantic;
 pub mod service;
+pub mod service_tags;
 pub mod snapshot;
 pub mod text_hygiene;
 pub mod text_transforms;
 pub mod vault_service;
+pub mod word_segmenter;
 
 pub use actor::{CoreEngineActor, EngineCommand};
 pub use archive::{
@@ -68,7 +70,7 @@ pub use pinyin_index::build_pinyin_index;
 pub use search::{
     MAX_HIGHLIGHT_RANGES, MAX_REGEX_PATTERN_BYTES, ParsedQuery, SearchContext,
     columns_match_filter_tab, filter_and_rank_candidates, filter_and_rank_candidates_with_context,
-    highlight_match_ranges, matches_filter_tab, parse_query,
+    highlight_match_ranges, matches_filter_tab, parse_query, tags_match_filter_groups,
 };
 pub use semantic::{
     analyze_semantics, clean_url_tracking, detect_otp_code, detect_sensitive_credential, is_cidr,
@@ -86,3 +88,7 @@ pub use text_transforms::{
     merge_pdf_hard_wrapped_lines, split_identifier_words, unescape_string_quotes,
 };
 pub use vault_service::VaultService;
+pub use word_segmenter::{
+    MAX_WORD_EXPLODE_BYTES, MAX_WORD_EXPLODE_TOKENS, explode_text_tokens, join_exploded_tokens,
+    join_selected_token_indices,
+};

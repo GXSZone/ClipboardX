@@ -8,8 +8,8 @@ use arc_swap::ArcSwap;
 use cbx_model::{
     AppConfig, CapturedClipboardEvent, ClipItemId, ClipSummary, ClipboardPayload,
     ClipboardWriteBatch, ClipboardXError, ColdClipDetail, FilterTab, Group, GroupId, OsKind,
-    PinMoveDirection, StorageError, VaultEntryDraft, VaultEntryId, VaultRowMeta, VaultSecretDetail,
-    VaultUnlockPolicy,
+    PendingEvictionStats, PinMoveDirection, StorageError, TagSummary, VaultEntryDraft,
+    VaultEntryId, VaultRowMeta, VaultSecretDetail, VaultUnlockPolicy,
 };
 
 use crate::hot_index::{DEFAULT_HOT_INDEX_SOFT_CAP, HotIndex};
@@ -58,6 +58,8 @@ pub struct CoreEngine {
     view_filter: ViewFilterState,
     config: AppConfig,
     groups_cache: Arc<[Group]>,
+    tags_cache: Arc<[TagSummary]>,
+    pending_eviction_cache: PendingEvictionStats,
     snapshot_cell: Arc<ArcSwap<RenderSnapshot>>,
     revision: u64,
     wakeup: Option<EngineWakeup>,
@@ -86,7 +88,9 @@ impl CoreEngine {
         }
 
         let groups_cache: Arc<[Group]> = Arc::from(service.list_groups()?);
-        let hot_index = hydrate_hot_index_from_service(&service, &groups_cache, hot_soft_cap)?;
+        let tags_cache: Arc<[TagSummary]> = Arc::from(service.list_all_tags()?);
+        let pending_eviction_cache = service.pending_eviction_stats()?;
+        let hot_index = hydrate_hot_index_from_service(&service, hot_soft_cap)?;
         let mut borrow_tracker = TransientBorrowTracker::new();
         seed_borrow_tracker_from_hot_index(&mut borrow_tracker, &hot_index);
         let snapshot_cell = Arc::new(ArcSwap::from_pointee(RenderSnapshot::empty()));
@@ -100,6 +104,8 @@ impl CoreEngine {
             view_filter: ViewFilterState::default(),
             config,
             groups_cache,
+            tags_cache,
+            pending_eviction_cache,
             snapshot_cell,
             revision: 0,
             wakeup,
@@ -187,21 +193,22 @@ impl CoreEngine {
             return Ok(hot_hits);
         }
 
-        let has_search_or_regex_or_app = !parsed.free_text.is_empty()
+        let has_search_or_regex_or_app_or_tag = !parsed.free_text.is_empty()
             || parsed.regex_pattern.is_some()
-            || parsed.app_filter.is_some();
-        let needs_cold_fallback = has_search_or_regex_or_app
+            || parsed.app_filter.is_some()
+            || !parsed.tag_filters.is_empty();
+        let needs_cold_fallback = has_search_or_regex_or_app_or_tag
             || effective_tab == FilterTab::Favorites
             || group_id.is_some()
             || hot_hits.len() < limit;
 
         if needs_cold_fallback {
-            self.service.query_summaries_with_context(
+            self.service.query_summaries_with_search_context(
                 tab,
                 group_id,
                 query,
                 self.config.hide_favorites_in_all,
-                active_app,
+                ctx,
                 limit,
             )
         } else {
@@ -281,6 +288,7 @@ impl CoreEngine {
         self.upsert_hot_item_from_storage(id)?;
         self.hot_index
             .set_total_db_count(self.service.total_count()?);
+        self.refresh_tags_and_eviction_cache()?;
         self.publish_snapshot()?;
         Ok(Some(id))
     }
@@ -335,6 +343,7 @@ impl CoreEngine {
         self.upsert_hot_item_from_storage(final_id)?;
         self.hot_index
             .set_total_db_count(self.service.total_count()?);
+        self.refresh_tags_and_eviction_cache()?;
         self.publish_snapshot()?;
         Ok(final_id)
     }
@@ -463,6 +472,46 @@ impl CoreEngine {
         self.publish_snapshot()
     }
 
+    pub fn add_item_tag(
+        &mut self,
+        id: ClipItemId,
+        tag: impl AsRef<str>,
+    ) -> Result<Vec<String>, ClipboardXError> {
+        let tags = self.service.add_item_tag(id, tag.as_ref())?;
+        if !self.hot_index.update_tags(id, tags.clone()) && !tags.is_empty() {
+            self.upsert_hot_item_from_storage(id)?;
+        }
+        self.refresh_tags_and_eviction_cache()?;
+        self.publish_snapshot()?;
+        Ok(tags)
+    }
+
+    pub fn remove_item_tag(
+        &mut self,
+        id: ClipItemId,
+        tag: impl AsRef<str>,
+    ) -> Result<Vec<String>, ClipboardXError> {
+        let tags = self.service.remove_item_tag(id, tag.as_ref())?;
+        let _ = self.hot_index.update_tags(id, tags.clone());
+        self.refresh_tags_and_eviction_cache()?;
+        self.publish_snapshot()?;
+        Ok(tags)
+    }
+
+    pub fn set_item_tags(
+        &mut self,
+        id: ClipItemId,
+        tags: Vec<String>,
+    ) -> Result<Vec<String>, ClipboardXError> {
+        let final_tags = self.service.set_item_tags(id, &tags)?;
+        if !self.hot_index.update_tags(id, final_tags.clone()) && !final_tags.is_empty() {
+            self.upsert_hot_item_from_storage(id)?;
+        }
+        self.refresh_tags_and_eviction_cache()?;
+        self.publish_snapshot()?;
+        Ok(final_tags)
+    }
+
     pub fn delete_item(&mut self, id: ClipItemId) -> Result<(), ClipboardXError> {
         let was_top_pinned = self
             .hot_index
@@ -483,6 +532,7 @@ impl CoreEngine {
         }
         self.hot_index
             .set_total_db_count(self.service.total_count()?);
+        self.refresh_tags_and_eviction_cache()?;
         self.publish_snapshot()
     }
 
@@ -498,6 +548,7 @@ impl CoreEngine {
             }
             self.hot_index
                 .set_total_db_count(self.service.total_count()?);
+            self.refresh_tags_and_eviction_cache()?;
             self.publish_snapshot()?;
         }
         Ok(restored)
@@ -515,6 +566,7 @@ impl CoreEngine {
         } else {
             self.reload_hot_index()?;
         }
+        self.refresh_tags_and_eviction_cache()?;
         self.publish_snapshot()?;
         Ok(deleted)
     }
@@ -538,6 +590,7 @@ impl CoreEngine {
             .purge_expired_otp(self.config.auto_expire_otp_seconds)?;
         if deleted > 0 {
             self.reload_hot_index()?;
+            self.refresh_tags_and_eviction_cache()?;
             self.publish_snapshot()?;
         }
         Ok(deleted)
@@ -547,9 +600,28 @@ impl CoreEngine {
         let deleted = self.service.prune_retention(&self.config.retention)?;
         if deleted > 0 {
             self.reload_hot_index()?;
+            self.refresh_tags_and_eviction_cache()?;
             self.publish_snapshot()?;
         }
         Ok(deleted)
+    }
+
+    pub fn restore_all_pending_eviction(&mut self) -> Result<usize, ClipboardXError> {
+        let restored = self.service.restore_all_pending_eviction()?;
+        if restored > 0 {
+            self.reload_from_storage()?;
+        } else {
+            self.refresh_tags_and_eviction_cache()?;
+            self.publish_snapshot()?;
+        }
+        Ok(restored)
+    }
+
+    pub fn purge_pending_eviction_now(&mut self) -> Result<usize, ClipboardXError> {
+        let purged = self.service.purge_pending_eviction_now()?;
+        self.refresh_tags_and_eviction_cache()?;
+        self.publish_snapshot()?;
+        Ok(purged)
     }
 
     pub fn shrink_memory(&mut self) {
@@ -560,6 +632,7 @@ impl CoreEngine {
 
     pub fn reload_from_storage(&mut self) -> Result<(), ClipboardXError> {
         self.groups_cache = Arc::from(self.service.list_groups()?);
+        self.refresh_tags_and_eviction_cache()?;
         self.reload_hot_index()?;
         self.publish_snapshot()
     }
@@ -706,20 +779,23 @@ impl CoreEngine {
                 || hot_sum.group_id != db_sum.group_id
                 || hot_sum.alias != db_sum.alias
                 || hot_sum.derived_text != db_sum.derived_text
+                || hot_sum.tags != db_sum.tags
             {
                 return Err(ClipboardXError::Validation(format!(
-                    "HotIndex resident {:?} metadata drift vs SQLite: hot=(pinned={}, pin_order={:?}, group={:?}, alias={:?}, derived={:?}) vs db=(pinned={}, pin_order={:?}, group={:?}, alias={:?}, derived={:?})",
+                    "HotIndex resident {:?} metadata drift vs SQLite: hot=(pinned={}, pin_order={:?}, group={:?}, alias={:?}, derived={:?}, tags={:?}) vs db=(pinned={}, pin_order={:?}, group={:?}, alias={:?}, derived={:?}, tags={:?})",
                     hot_sum.id,
                     hot_sum.is_pinned,
                     hot_sum.pin_order,
                     hot_sum.group_id,
                     hot_sum.alias,
                     hot_sum.derived_text,
+                    hot_sum.tags,
                     db_sum.is_pinned,
                     db_sum.pin_order,
                     db_sum.group_id,
                     db_sum.alias,
                     db_sum.derived_text,
+                    db_sum.tags,
                 )));
             }
         }
@@ -846,10 +922,15 @@ impl CoreEngine {
     }
 
     fn reload_hot_index(&mut self) -> Result<(), ClipboardXError> {
-        self.hot_index =
-            hydrate_hot_index_from_service(&self.service, &self.groups_cache, self.hot_soft_cap)?;
+        self.hot_index = hydrate_hot_index_from_service(&self.service, self.hot_soft_cap)?;
         self.borrow_tracker.reset();
         seed_borrow_tracker_from_hot_index(&mut self.borrow_tracker, &self.hot_index);
+        Ok(())
+    }
+
+    fn refresh_tags_and_eviction_cache(&mut self) -> Result<(), ClipboardXError> {
+        self.tags_cache = Arc::from(self.service.list_all_tags()?);
+        self.pending_eviction_cache = self.service.pending_eviction_stats()?;
         Ok(())
     }
 
@@ -923,6 +1004,8 @@ impl CoreEngine {
             active_app: self.view_filter.active_app.as_deref().map(Arc::from),
             clips: Arc::from(clips),
             groups: Arc::clone(&self.groups_cache),
+            all_tags: Arc::clone(&self.tags_cache),
+            pending_eviction: self.pending_eviction_cache,
             vault_rows: Arc::from(vault_rows),
             vault_exists,
             vault_has_passphrase,
@@ -941,7 +1024,6 @@ impl CoreEngine {
 
 fn hydrate_hot_index_from_service(
     service: &ClipboardService,
-    groups: &[Group],
     soft_cap: usize,
 ) -> Result<HotIndex, ClipboardXError> {
     let total_count = service.total_count()?;
@@ -949,31 +1031,9 @@ fn hydrate_hot_index_from_service(
     let mut hot = HotIndex::from_candidates(candidates, total_count, soft_cap);
 
     if total_count > soft_cap as u64 {
-        let bound = usize::try_from(total_count).unwrap_or(usize::MAX / 2);
-        let favs = service.store().query_search_candidates(
-            FilterTab::Favorites,
-            None,
-            "",
-            false,
-            bound,
-        )?;
-        for cand in favs {
+        for cand in service.store().load_protected_hot_candidates()? {
             if !hot.contains(cand.summary.id) {
                 hot.upsert(cand);
-            }
-        }
-        for grp in groups {
-            let grouped = service.store().query_search_candidates(
-                FilterTab::All,
-                Some(grp.id),
-                "",
-                false,
-                bound,
-            )?;
-            for cand in grouped {
-                if !hot.contains(cand.summary.id) {
-                    hot.upsert(cand);
-                }
             }
         }
     }

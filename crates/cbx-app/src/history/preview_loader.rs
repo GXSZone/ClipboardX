@@ -14,7 +14,7 @@ use cbx_model::{
 use cbx_ui_primitives::sync_readonly_textarea;
 use gpui_kit::{Context, Image, ImageFormat, Window, px};
 
-use crate::history::preview::{PreparedPreview, decode_base64_bytes};
+use crate::history::preview::{PreparedPreview, WordExplodeState, decode_base64_bytes};
 use crate::history::undo::UNDO_TTL;
 use crate::platform_bridge::supports_trusted_vault_keyring;
 
@@ -364,6 +364,7 @@ impl HistoryPanel {
         self.alias_editing_id = None;
         self.group_editing_id = None;
         self.confirm_clear_open = false;
+        self.color_picker = None;
         self.context_menu = None;
         self.active_index = None;
         self.pointer_hovered_index = None;
@@ -397,6 +398,7 @@ impl HistoryPanel {
                         && it.summary.group_id == summary.group_id
                         && it.summary.alias == summary.alias
                         && it.summary.ocr_text == summary.ocr_text
+                        && it.summary.tags == summary.tags
                 });
                 if !valid_cached && let Ok(item) = self.runtime.engine.load_cold_clip(summary.id) {
                     let prep = PreparedPreview::from_item(&item);
@@ -435,6 +437,8 @@ impl HistoryPanel {
         self.vault_ui.reveal_password = false;
         self.row_icon_drag = None;
         self.revealed_sensitive_id = None;
+        self.color_picker = None;
+        self.word_explode = WordExplodeState::new();
         self.multi_selection.clear();
         self.undo_stack.prune_expired_at(Instant::now());
         sync_readonly_textarea(&self.preview_textarea, "", window, cx);
@@ -543,6 +547,7 @@ impl HistoryPanel {
                                 && it.summary.alias == s.alias
                                 && it.summary.ocr_text == s.ocr_text
                                 && it.summary.derived_text == s.derived_text
+                                && it.summary.tags == s.tags
                         })
                     }) {
                     cached.clone()
@@ -610,6 +615,7 @@ impl HistoryPanel {
                     it.summary.id == id
                         && it.summary.updated_at_ms == summary.updated_at_ms
                         && it.summary.derived_text == summary.derived_text
+                        && it.summary.tags == summary.tags
                 }) && self
                     .prepared_preview
                     .as_ref()
@@ -626,6 +632,7 @@ impl HistoryPanel {
                         && it.summary.alias == summary.alias
                         && it.summary.ocr_text == summary.ocr_text
                         && it.summary.derived_text == summary.derived_text
+                        && it.summary.tags == summary.tags
                 }) {
                     Some(cached.clone())
                 } else {
@@ -665,11 +672,13 @@ impl HistoryPanel {
                         }
                         self.selected_item = Some(item);
                         self.prepared_preview = Some(prep);
+                        self.word_explode.sync_for_item(self.selected_item.as_ref());
                     }
                     None => {
                         self.selected_item = None;
                         self.prepared_preview = None;
                         self.cached_image = None;
+                        self.word_explode.sync_for_item(None);
                     }
                 }
             }
