@@ -1,0 +1,137 @@
+//! Linux X11 / XRandR [`DisplayBackend`] implementation with graceful pure-Wayland fallback.
+//!
+//! Combines `libXrandr` CRTC and monitor enumeration (`XRRGetScreenResourcesCurrent` /
+//! `XRRGetCrtcInfo` and `XRRGetMonitors`) with EWMH `_NET_WORKAREA` intersections, and queries
+//! global root pointer coordinates via `XQueryPointer`.
+
+use cbx_model::{ScreenPoint, ScreenRect};
+use cbx_platform_shared::DisplayBackend;
+
+pub use crate::ffi::resolve_linux_monitor_work_areas;
+
+/// Isolated Linux display geometry and pointer coordinate backend.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LinuxDisplayBackend;
+
+impl LinuxDisplayBackend {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod imp {
+    use cbx_model::{ScreenPoint, ScreenRect, select_work_area_for_point};
+
+    use crate::ffi::x11::with_x11;
+
+    pub(super) fn cursor_screen_pos() -> Option<ScreenPoint> {
+        with_x11(|conn| conn.query_pointer_root()).flatten()
+    }
+
+    pub(super) fn all_monitor_work_areas() -> Vec<ScreenRect> {
+        with_x11(|conn| conn.query_all_monitor_work_areas()).unwrap_or_default()
+    }
+
+    pub(super) fn monitor_work_area_at(phys_x: i32, phys_y: i32) -> Option<ScreenRect> {
+        let areas = all_monitor_work_areas();
+        select_work_area_for_point(&areas, phys_x, phys_y)
+    }
+
+    pub(super) fn main_window_monitor_work_area() -> Option<ScreenRect> {
+        with_x11(|conn| {
+            let win = conn.resolve_main_window()?;
+            let (l, t, r, b) = conn.window_rect(win)?;
+            let areas = conn.query_all_monitor_work_areas();
+            select_work_area_for_point(&areas, l + (r - l) / 2, t + (b - t) / 2)
+        })
+        .flatten()
+    }
+}
+
+impl DisplayBackend for LinuxDisplayBackend {
+    fn cursor_screen_pos(&self) -> Option<ScreenPoint> {
+        #[cfg(target_os = "linux")]
+        {
+            imp::cursor_screen_pos()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    fn main_window_monitor_work_area(&self) -> Option<ScreenRect> {
+        #[cfg(target_os = "linux")]
+        {
+            imp::main_window_monitor_work_area()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            None
+        }
+    }
+
+    fn monitor_work_area_at(&self, phys_x: i32, phys_y: i32) -> Option<ScreenRect> {
+        #[cfg(target_os = "linux")]
+        {
+            imp::monitor_work_area_at(phys_x, phys_y)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (phys_x, phys_y);
+            None
+        }
+    }
+
+    fn all_monitor_work_areas(&self) -> Vec<ScreenRect> {
+        #[cfg(target_os = "linux")]
+        {
+            imp::all_monitor_work_areas()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Vec::new()
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cbx_model::select_work_area_for_point;
+
+    use super::*;
+
+    #[test]
+    fn resolves_multi_monitor_work_areas_with_ewmh_panel_insets_and_fallbacks() {
+        let monitors = [(0, 0, 1920, 1080), (1920, 0, 3840, 1080)];
+        let net_workarea = [0, 32, 3840, 1048];
+        let areas = resolve_linux_monitor_work_areas(Some(&monitors), &net_workarea, None);
+        assert_eq!(areas, vec![(0, 32, 1920, 1080), (1920, 32, 3840, 1080)]);
+        assert_eq!(
+            select_work_area_for_point(&areas, 2500, 400),
+            Some((1920, 32, 3840, 1080))
+        );
+
+        let fallback_wa = resolve_linux_monitor_work_areas(None, &[0, 28, 2560, 1412], None);
+        assert_eq!(fallback_wa, vec![(0, 28, 2560, 1440)]);
+
+        let fallback_screen = resolve_linux_monitor_work_areas(None, &[], Some((1920, 1080)));
+        assert_eq!(fallback_screen, vec![(0, 0, 1920, 1080)]);
+
+        let pure_wayland_empty = resolve_linux_monitor_work_areas(None, &[], None);
+        assert!(pure_wayland_empty.is_empty());
+    }
+
+    #[cfg(not(target_os = "linux"))]
+    #[test]
+    fn non_linux_host_degrades_cleanly_without_panicking() {
+        let backend = LinuxDisplayBackend::new();
+        assert_eq!(backend.cursor_screen_pos(), None);
+        assert_eq!(backend.cursor_screen_y(), None);
+        assert_eq!(backend.main_window_monitor_work_area(), None);
+        assert_eq!(backend.cursor_monitor_work_area(), None);
+        assert_eq!(backend.monitor_work_area_at(100, 200), None);
+        assert!(backend.all_monitor_work_areas().is_empty());
+    }
+}

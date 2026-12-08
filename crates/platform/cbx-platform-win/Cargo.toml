@@ -1,0 +1,20 @@
+[package]
+name = "cbx-platform-win"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cbx-model.workspace = true
+cbx-platform-shared.workspace = true
+
+[target.'cfg(target_os = "windows")'.dependencies]
+global-hotkey.workspace = true
+image.workspace = true
+tracing.workspace = true
+tray-icon.workspace = true
+windows.workspace = true

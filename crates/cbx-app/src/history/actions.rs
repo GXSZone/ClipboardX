@@ -5,7 +5,7 @@ use std::time::{Duration, Instant};
 use cbx_model::{
     ClipItemId, ClipKind, ClipboardPayload, FilterTab, HotkeyKeyDecision, PinMoveDirection,
 };
-use cbx_platform_bundle::AutofillAction;
+use cbx_platform::AutofillAction;
 use cbx_ui_primitives::handle_hotkey_key_down;
 use gpui_kit::{App, Context, Focusable, KeyDownEvent, Window};
 

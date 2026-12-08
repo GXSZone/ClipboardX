@@ -9,8 +9,8 @@ use cbx_model::{
     AppConfig, CapturedClipboardEvent, ClipboardPayload, FilterTab, SecretStore, StorageError,
     VaultEntryDraft,
 };
-use cbx_storage_blob::BlobStore;
-use cbx_storage_sqlite::{HistoryStore, VaultStore};
+use cbx_storage::BlobStore;
+use cbx_storage::{HistoryStore, VaultStore};
 use zeroize::Zeroizing;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;

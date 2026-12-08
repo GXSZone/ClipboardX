@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use cbx_model::{ClipItemId, ClipKind};
-use cbx_platform_bundle::{NativeDragData, write_temp_drag_png};
+use cbx_platform::{NativeDragData, write_temp_drag_png};
 use gpui_kit::{Context, MouseButton, MouseMoveEvent, MouseUpEvent, Window};
 
 use crate::history::preview::extract_file_paths_from_item;

@@ -11,7 +11,7 @@ use std::process::{Command, ExitCode};
 use std::time::{Duration, Instant};
 
 use cbx_model::{OsKind, SelfUpdateStrategy, UpdaterError};
-use cbx_plat_system::SystemBackend;
+use cbx_platform_shared::SystemBackend;
 use serde::{Deserialize, Serialize};
 
 use crate::installer::{

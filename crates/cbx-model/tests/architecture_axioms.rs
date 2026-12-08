@@ -1,6 +1,7 @@
-//! Workspace-wide architecture axiom gates enforcing the 44-crate strict DAG,
-//! physical OS platform isolation, unsafe-code quarantine, zero-clippy-allow discipline,
-//! lean UI dependencies, high-cohesion file line budget, and bilingual locale symmetry.
+//! Workspace-wide architecture axiom gates enforcing the consolidated 13-crate strict DAG,
+//! three-layer OS platform isolation, zero lateral sibling capability references,
+//! unsafe-code quarantine, zero-clippy-allow discipline, lean dependencies, high-cohesion
+//! file line budget, and bilingual locale symmetry.
 
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
@@ -154,62 +155,38 @@ fn parse_crate_manifest(crate_dir: &Path) -> CrateManifest {
     out
 }
 
-fn expected_platform_contracts(crate_name: &str) -> Option<BTreeSet<String>> {
-    let contracts = if let Some(cap) = crate_name
-        .strip_prefix("cbx-win-")
-        .or_else(|| crate_name.strip_prefix("cbx-macos-"))
-    {
-        vec![cap]
-    } else if let Some(cap) = crate_name.strip_prefix("cbx-linux-x11-") {
-        match cap {
-            "input-drag" => vec!["input", "drag"],
-            "window-frame" => vec!["window-frame"],
-            "window-focus" => vec!["window-focus"],
-            "clipboard" => vec!["clipboard"],
-            _ => return None,
-        }
-    } else if let Some(cap) = crate_name.strip_prefix("cbx-linux-wayland-") {
-        match cap {
-            "input-drag" => vec!["input", "drag"],
-            "window" => vec!["window-frame", "window-focus"],
-            "clipboard" => vec!["clipboard"],
-            _ => return None,
-        }
-    } else {
-        let cap = crate_name.strip_prefix("cbx-linux-")?;
-        match cap {
-            "display" => vec!["display"],
-            "desktop" => vec!["desktop"],
-            "system" => vec!["system"],
-            _ => return None,
-        }
-    };
-
-    Some(
-        contracts
-            .into_iter()
-            .map(|c| format!("cbx-plat-{c}"))
-            .collect(),
-    )
-}
-
 #[test]
-fn workspace_converges_to_exact_44_crates_with_zero_legacy_crates() {
+fn workspace_converges_to_exact_13_crates_with_zero_legacy_crates() {
     let root = workspace_root();
     let members = parse_workspace_members(&root);
+    let expected: BTreeSet<&str> = BTreeSet::from([
+        "crates/cbx-model",
+        "crates/platform/cbx-platform-shared",
+        "crates/platform/cbx-platform-win",
+        "crates/platform/cbx-platform-macos",
+        "crates/platform/cbx-platform-linux",
+        "crates/platform/cbx-platform",
+        "crates/cbx-storage",
+        "crates/cbx-ocr",
+        "crates/cbx-updater",
+        "crates/cbx-engine",
+        "crates/cbx-shell-fsm",
+        "crates/cbx-ui-primitives",
+        "crates/cbx-app",
+    ]);
+    let actual: BTreeSet<&str> = members.iter().map(String::as_str).collect();
     assert_eq!(
         members.len(),
-        44,
-        "workspace must contain exactly 44 crates, found {}: {:?}",
+        13,
+        "workspace must contain exactly 13 crates, found {}: {:?}",
         members.len(),
         members
     );
-    for member in &members {
-        assert!(
-            !member.contains("clipboardx-"),
-            "legacy monolithic crate still present in workspace: {member}"
-        );
-    }
+    assert_eq!(
+        actual, expected,
+        "workspace member set mismatch: actual={actual:?}, expected={expected:?}"
+    );
+
     assert!(
         !root
             .join("crates")
@@ -224,10 +201,25 @@ fn workspace_converges_to_exact_44_crates_with_zero_legacy_crates() {
             }),
         "legacy `crates/clipboardx-*` directory still exists on disk"
     );
+
+    for retired in [
+        "crates/platform/contracts",
+        "crates/platform/win",
+        "crates/platform/macos",
+        "crates/platform/linux",
+        "crates/platform/cbx-platform-bundle",
+        "crates/cbx-storage-blob",
+        "crates/cbx-storage-sqlite",
+    ] {
+        assert!(
+            !root.join(retired).exists(),
+            "retired fragmented micro-crate directory `{retired}` must be deleted"
+        );
+    }
 }
 
 #[test]
-fn strict_44_crate_dag_and_zero_lateral_platform_dependencies() {
+fn strict_13_crate_dag_and_zero_cross_os_platform_dependencies() {
     let root = workspace_root();
     let members = parse_workspace_members(&root);
     let mut manifests: BTreeMap<String, (String, CrateManifest)> = BTreeMap::new();
@@ -247,33 +239,13 @@ fn strict_44_crate_dag_and_zero_lateral_platform_dependencies() {
     }
 
     let internal_names: BTreeSet<String> = manifests.keys().cloned().collect();
-    assert_eq!(internal_names.len(), 44);
+    assert_eq!(internal_names.len(), 13);
 
-    let os_impl_names: BTreeSet<String> = manifests
-        .iter()
-        .filter(|(_, (path, _))| {
-            path.starts_with("crates/platform/win/")
-                || path.starts_with("crates/platform/macos/")
-                || path.starts_with("crates/platform/linux/")
-        })
-        .map(|(name, _)| name.clone())
-        .collect();
-    assert_eq!(
-        os_impl_names.len(),
-        26,
-        "expected 26 OS platform micro-crates (8 Win + 8 macOS + 10 Linux)"
-    );
-
-    let contract_names: BTreeSet<String> = manifests
-        .iter()
-        .filter(|(_, (path, _))| path.starts_with("crates/platform/contracts/"))
-        .map(|(name, _)| name.clone())
-        .collect();
-    assert_eq!(
-        contract_names.len(),
-        8,
-        "expected 8 platform contract crates"
-    );
+    let os_impl_names = BTreeSet::from([
+        "cbx-platform-win".to_owned(),
+        "cbx-platform-macos".to_owned(),
+        "cbx-platform-linux".to_owned(),
+    ]);
 
     for (name, (_, manifest)) in &manifests {
         let internal_deps: BTreeSet<String> = manifest
@@ -287,65 +259,60 @@ fn strict_44_crate_dag_and_zero_lateral_platform_dependencies() {
                 internal_deps.is_empty(),
                 "cbx-model must have zero internal dependencies, found {internal_deps:?}"
             );
-        } else if contract_names.contains(name) {
+        } else if name == "cbx-platform-shared" {
             assert_eq!(
                 internal_deps,
                 BTreeSet::from(["cbx-model".to_owned()]),
-                "contract crate `{name}` must depend internally only on `cbx-model`"
+                "cbx-platform-shared must depend internally only on `cbx-model`"
             );
         } else if os_impl_names.contains(name) {
-            let Some(expected_contracts) = expected_platform_contracts(name) else {
-                panic!("missing platform contract mapping for `{name}`");
-            };
-            let mut expected = expected_contracts;
-            expected.insert("cbx-model".to_owned());
             assert_eq!(
-                internal_deps, expected,
-                "platform micro-crate `{name}` must depend internally only on `cbx-model` and its own contracts"
+                internal_deps,
+                BTreeSet::from(["cbx-model".to_owned(), "cbx-platform-shared".to_owned()]),
+                "OS platform crate `{name}` must depend internally only on `cbx-model` + `cbx-platform-shared` and never on sibling OS crates"
             );
-        } else if name == "cbx-platform-bundle" {
+        } else if name == "cbx-platform" {
             let unconditional_internal: BTreeSet<String> = manifest
                 .unconditional_deps
                 .intersection(&internal_names)
                 .cloned()
                 .collect();
-            let mut expected_uncond = contract_names.clone();
-            expected_uncond.insert("cbx-model".to_owned());
             assert_eq!(
-                unconditional_internal, expected_uncond,
-                "cbx-platform-bundle unconditional internal deps must be `cbx-model` + 8 contract crates (OS micro-crates must stay cfg-gated)"
+                unconditional_internal,
+                BTreeSet::from(["cbx-model".to_owned(), "cbx-platform-shared".to_owned()]),
+                "cbx-platform unconditional internal deps must be `cbx-model` + `cbx-platform-shared` (OS crates must stay target_os cfg-gated)"
+            );
+            let mut expected_all = os_impl_names.clone();
+            expected_all.insert("cbx-model".to_owned());
+            expected_all.insert("cbx-platform-shared".to_owned());
+            assert_eq!(
+                internal_deps, expected_all,
+                "cbx-platform total internal deps must be `cbx-model` + `cbx-platform-shared` + 3 OS platform crates"
             );
         } else {
             for dep in &internal_deps {
                 assert!(
                     !os_impl_names.contains(dep),
-                    "non-bundle crate `{name}` must never depend directly on OS micro-crate `{dep}`"
+                    "non-facade crate `{name}` must never depend directly on OS platform crate `{dep}`"
                 );
             }
             let allowed: BTreeSet<&str> = match name.as_str() {
-                "cbx-storage-blob" | "cbx-storage-sqlite" | "cbx-ocr" | "cbx-shell-fsm"
-                | "cbx-ui-primitives" => BTreeSet::from(["cbx-model"]),
-                "cbx-updater" => BTreeSet::from(["cbx-model", "cbx-plat-system"]),
-                "cbx-engine" => {
-                    BTreeSet::from(["cbx-model", "cbx-storage-blob", "cbx-storage-sqlite"])
+                "cbx-storage" | "cbx-ocr" | "cbx-shell-fsm" | "cbx-ui-primitives" => {
+                    BTreeSet::from(["cbx-model"])
                 }
-                "cbx-app" => {
-                    let mut set = BTreeSet::from([
-                        "cbx-model",
-                        "cbx-platform-bundle",
-                        "cbx-storage-blob",
-                        "cbx-storage-sqlite",
-                        "cbx-ocr",
-                        "cbx-updater",
-                        "cbx-engine",
-                        "cbx-shell-fsm",
-                        "cbx-ui-primitives",
-                    ]);
-                    for c in &contract_names {
-                        set.insert(c.as_str());
-                    }
-                    set
-                }
+                "cbx-updater" => BTreeSet::from(["cbx-model", "cbx-platform-shared"]),
+                "cbx-engine" => BTreeSet::from(["cbx-model", "cbx-storage"]),
+                "cbx-app" => BTreeSet::from([
+                    "cbx-model",
+                    "cbx-platform",
+                    "cbx-platform-shared",
+                    "cbx-storage",
+                    "cbx-ocr",
+                    "cbx-updater",
+                    "cbx-engine",
+                    "cbx-shell-fsm",
+                    "cbx-ui-primitives",
+                ]),
                 other => panic!("unexpected workspace crate `{other}`"),
             };
             for dep in &internal_deps {
@@ -358,15 +325,225 @@ fn strict_44_crate_dag_and_zero_lateral_platform_dependencies() {
     }
 }
 
+fn strip_rust_comments_for_scan(raw: &str) -> String {
+    let mut out = String::with_capacity(raw.len());
+    for line in raw.lines() {
+        let code = line.split("//").next().unwrap_or("");
+        out.push_str(code);
+        out.push('\n');
+    }
+    out
+}
+
+fn is_ident_char(ch: char) -> bool {
+    ch.is_ascii_alphanumeric() || ch == '_'
+}
+
+/// Extracts the immediate root module segment(s) referenced right after `prefix` (e.g. `"crate::"`
+/// or `"super::"`), expanding braced group imports such as `use crate::{ffi, window::foo};`.
+fn extract_referenced_segments_after_prefix(code: &str, prefix: &str) -> BTreeSet<String> {
+    let mut segments = BTreeSet::new();
+    let bytes = code.as_bytes();
+    let mut search_from = 0;
+
+    while let Some(rel_idx) = code[search_from..].find(prefix) {
+        let abs_idx = search_from + rel_idx;
+        let prev_is_ident = abs_idx > 0
+            && code[..abs_idx]
+                .chars()
+                .next_back()
+                .is_some_and(is_ident_char);
+        let after_idx = abs_idx + prefix.len();
+        search_from = after_idx;
+        if prev_is_ident || after_idx >= bytes.len() {
+            continue;
+        }
+
+        let rest = code[after_idx..].trim_start();
+        if let Some(inside_braces) = rest.strip_prefix('{') {
+            let mut depth = 1usize;
+            let mut group = String::new();
+            for ch in inside_braces.chars() {
+                if ch == '{' {
+                    depth += 1;
+                    group.push(ch);
+                } else if ch == '}' {
+                    depth -= 1;
+                    if depth == 0 {
+                        break;
+                    }
+                    group.push(ch);
+                } else if depth == 1 {
+                    group.push(ch);
+                }
+            }
+            for item in group.split(',') {
+                let first_seg: String = item
+                    .trim_start()
+                    .chars()
+                    .take_while(|c| is_ident_char(*c))
+                    .collect();
+                if !first_seg.is_empty() {
+                    segments.insert(first_seg);
+                }
+            }
+        } else {
+            let first_seg: String = rest.chars().take_while(|c| is_ident_char(*c)).collect();
+            if !first_seg.is_empty() {
+                segments.insert(first_seg);
+            }
+        }
+    }
+
+    segments
+}
+
 #[test]
-fn unsafe_code_strictly_quarantined_to_os_micro_crates() {
+fn platform_fault_domain_files_have_zero_lateral_sibling_references() {
+    let root = workspace_root();
+    let eight_domains = [
+        "clipboard",
+        "desktop",
+        "display",
+        "drag",
+        "focus",
+        "input",
+        "system",
+        "window",
+    ];
+    let domain_set: BTreeSet<&str> = eight_domains.into_iter().collect();
+
+    // 1. Windows and macOS: 8 top-level fault-domain files + `src/ffi/` with zero lateral or upward refs.
+    for os_crate in [
+        "crates/platform/cbx-platform-win",
+        "crates/platform/cbx-platform-macos",
+    ] {
+        let src_dir = root.join(os_crate).join("src");
+        for domain in eight_domains {
+            let file = src_dir.join(format!("{domain}.rs"));
+            assert!(
+                file.is_file(),
+                "expected fault-domain file missing: {:?}",
+                file
+            );
+            let code = strip_rust_comments_for_scan(&fs::read_to_string(&file).unwrap_or_default());
+            for prefix in ["crate::", "super::"] {
+                for seg in extract_referenced_segments_after_prefix(&code, prefix) {
+                    if seg.as_str() != domain && domain_set.contains(seg.as_str()) {
+                        panic!(
+                            "lateral sibling reference forbidden: {:?} references sibling capability `{seg}` via `{prefix}`",
+                            file
+                        );
+                    }
+                }
+            }
+        }
+
+        let mut ffi_files = Vec::new();
+        collect_rs_files(&src_dir.join("ffi"), &mut ffi_files);
+        assert!(
+            !ffi_files.is_empty(),
+            "`{os_crate}/src/ffi` must contain shared low-level FFI modules"
+        );
+        for ffi_file in ffi_files {
+            let code =
+                strip_rust_comments_for_scan(&fs::read_to_string(&ffi_file).unwrap_or_default());
+            for seg in extract_referenced_segments_after_prefix(&code, "crate::") {
+                assert!(
+                    !domain_set.contains(seg.as_str()),
+                    "upward dependency forbidden: FFI file {:?} must not reference capability module `{seg}`",
+                    ffi_file
+                );
+            }
+        }
+    }
+
+    // 2. Linux: `common/`, `x11/`, `wayland/` fault-domain files + `src/ffi/` with zero lateral or cross-display-server refs.
+    let linux_src = root.join("crates/platform/cbx-platform-linux/src");
+    let linux_groups: &[(&str, &[&str], &[&str])] = &[
+        (
+            "common",
+            &["desktop", "display", "system"],
+            &["x11", "wayland"],
+        ),
+        (
+            "x11",
+            &["clipboard", "drag", "focus", "input", "window"],
+            &["common", "wayland"],
+        ),
+        (
+            "wayland",
+            &["clipboard", "input_drag", "window"],
+            &["common", "x11"],
+        ),
+    ];
+
+    for &(group_name, members, forbidden_top_groups) in linux_groups {
+        let member_set: BTreeSet<&str> = members.iter().copied().collect();
+        for &module_name in members {
+            let file = linux_src.join(group_name).join(format!("{module_name}.rs"));
+            assert!(
+                file.is_file(),
+                "expected Linux fault-domain file missing: {:?}",
+                file
+            );
+            let code = strip_rust_comments_for_scan(&fs::read_to_string(&file).unwrap_or_default());
+
+            for forbidden_group in forbidden_top_groups {
+                for seg in extract_referenced_segments_after_prefix(&code, "crate::") {
+                    assert_ne!(
+                        seg.as_str(),
+                        *forbidden_group,
+                        "cross-layer Linux reference forbidden: {:?} must not reference `crate::{forbidden_group}`",
+                        file
+                    );
+                }
+            }
+
+            let group_prefix = format!("crate::{group_name}::");
+            for prefix in [group_prefix.as_str(), "super::"] {
+                for seg in extract_referenced_segments_after_prefix(&code, prefix) {
+                    if seg.as_str() != module_name && member_set.contains(seg.as_str()) {
+                        panic!(
+                            "lateral Linux sibling reference forbidden: {:?} references sibling `{seg}` via `{prefix}`",
+                            file
+                        );
+                    }
+                }
+            }
+        }
+    }
+
+    let mut linux_ffi_files = Vec::new();
+    collect_rs_files(&linux_src.join("ffi"), &mut linux_ffi_files);
+    assert!(
+        !linux_ffi_files.is_empty(),
+        "`cbx-platform-linux/src/ffi` must contain shared X11/D-Bus FFI modules"
+    );
+    for ffi_file in linux_ffi_files {
+        let code = strip_rust_comments_for_scan(&fs::read_to_string(&ffi_file).unwrap_or_default());
+        for seg in extract_referenced_segments_after_prefix(&code, "crate::") {
+            assert!(
+                !matches!(seg.as_str(), "common" | "x11" | "wayland"),
+                "upward dependency forbidden: Linux FFI file {:?} must not reference `crate::{seg}`",
+                ffi_file
+            );
+        }
+    }
+}
+
+#[test]
+fn unsafe_code_strictly_quarantined_to_three_os_platform_crates() {
     let root = workspace_root();
     let members = parse_workspace_members(&root);
 
     for member in members {
-        let is_os_impl = member.starts_with("crates/platform/win/")
-            || member.starts_with("crates/platform/macos/")
-            || member.starts_with("crates/platform/linux/");
+        let is_os_impl = matches!(
+            member.as_str(),
+            "crates/platform/cbx-platform-win"
+                | "crates/platform/cbx-platform-macos"
+                | "crates/platform/cbx-platform-linux"
+        );
         if is_os_impl {
             continue;
         }
@@ -595,11 +772,11 @@ fn lean_dependencies_and_app_zero_rusqlite() {
         "cbx-app must never depend directly on rusqlite"
     );
 
-    let linux_desktop = parse_crate_manifest(&root.join("crates/platform/linux/cbx-linux-desktop"));
+    let linux_platform = parse_crate_manifest(&root.join("crates/platform/cbx-platform-linux"));
     for forbidden in ["tray-icon", "gtk", "libappindicator"] {
         assert!(
-            !linux_desktop.all_deps.contains(forbidden),
-            "cbx-linux-desktop must use pure D-Bus ksni and never depend on `{forbidden}`"
+            !linux_platform.all_deps.contains(forbidden),
+            "cbx-platform-linux must use pure D-Bus ksni and never depend on `{forbidden}`"
         );
     }
 
@@ -755,16 +932,18 @@ fn bilingual_locale_files_maintain_strict_key_and_placeholder_symmetry() {
 }
 
 #[test]
-fn platform_micro_crates_enforce_safety_comments_xinitthreads_and_clean_comments() {
+fn platform_crates_enforce_safety_comments_xinitthreads_zero_dbus_send_and_clean_comments() {
     let root = workspace_root();
     let mut os_files = Vec::new();
     for dir in [
-        "crates/platform/win",
-        "crates/platform/macos",
-        "crates/platform/linux",
+        "crates/platform/cbx-platform-win",
+        "crates/platform/cbx-platform-macos",
+        "crates/platform/cbx-platform-linux",
     ] {
         collect_rs_files(&root.join(dir), &mut os_files);
     }
+
+    let forbidden_dbus_cli = concat!("dbus-", "send");
 
     for file in &os_files {
         let content = fs::read_to_string(file).unwrap_or_default();
@@ -775,6 +954,11 @@ fn platform_micro_crates_enforce_safety_comments_xinitthreads_and_clean_comments
                 file
             );
         }
+        assert!(
+            !content.contains(forbidden_dbus_cli),
+            "external `dbus-send` subprocess invocation is forbidden in {:?}; use pure-Rust `zbus` instead",
+            file
+        );
 
         let lines: Vec<&str> = content.lines().collect();
         for (idx, raw_line) in lines.iter().enumerate() {
@@ -798,6 +982,7 @@ fn platform_micro_crates_enforce_safety_comments_xinitthreads_and_clean_comments
                     || code.contains("= unsafe {")
                     || code.starts_with("unsafe impl ")
                     || code.contains(" unsafe impl "));
+
             if is_unsafe_block_or_impl {
                 let start = idx.saturating_sub(8);
                 let has_safety_doc = lines[start..=idx]
@@ -823,6 +1008,8 @@ fn platform_micro_crates_enforce_safety_comments_xinitthreads_and_clean_comments
         concat!("Phase", " 2"),
         concat!("v2-", "next"),
         concat!("Plan", " A"),
+        concat!("289:", "183"),
+        concat!("Figma", " Page"),
     ];
     for file in all_files {
         if file

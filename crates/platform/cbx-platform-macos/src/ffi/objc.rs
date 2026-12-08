@@ -1,0 +1,577 @@
+//! Objective-C runtime FFI bindings, autorelease pool RAII guard, ABI-accurate `objc_msgSend`
+//! wrappers, dynamic class registration, and Foundation `NSString`/`NSData` conversions.
+
+use std::ffi::{CStr, CString, c_char, c_void};
+use std::ptr::null_mut;
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct CgPoint {
+    pub(crate) x: f64,
+    pub(crate) y: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct CgSize {
+    pub(crate) width: f64,
+    pub(crate) height: f64,
+}
+
+#[repr(C)]
+#[derive(Debug, Clone, Copy, Default)]
+pub(crate) struct CgRect {
+    pub(crate) origin: CgPoint,
+    pub(crate) size: CgSize,
+}
+
+#[cfg_attr(target_vendor = "apple", link(name = "AppKit", kind = "framework"))]
+unsafe extern "C" {}
+
+#[cfg_attr(target_vendor = "apple", link(name = "Foundation", kind = "framework"))]
+unsafe extern "C" {}
+
+#[cfg_attr(target_vendor = "apple", link(name = "objc"))]
+unsafe extern "C" {
+    fn objc_getClass(name: *const c_char) -> *mut c_void;
+    fn sel_registerName(name: *const c_char) -> *mut c_void;
+    pub(crate) fn objc_allocateClassPair(
+        superclass: *mut c_void,
+        name: *const c_char,
+        extra_bytes: usize,
+    ) -> *mut c_void;
+    pub(crate) fn objc_registerClassPair(cls: *mut c_void);
+    pub(crate) fn class_addMethod(
+        cls: *mut c_void,
+        name: *mut c_void,
+        imp: *const c_void,
+        types: *const c_char,
+    ) -> bool;
+    fn objc_autoreleasePoolPush() -> *mut c_void;
+    fn objc_autoreleasePoolPop(pool: *mut c_void);
+    fn objc_msgSend();
+    #[cfg(all(target_arch = "x86_64", not(target_arch = "aarch64")))]
+    fn objc_msgSend_stret();
+}
+
+/// RAII Objective-C autorelease pool guard pairing push and pop on the current thread.
+pub(crate) struct AutoreleasePool(*mut c_void);
+
+impl AutoreleasePool {
+    pub(crate) fn new() -> Self {
+        // SAFETY: Pairs `objc_autoreleasePoolPush` with `objc_autoreleasePoolPop` on drop.
+        Self(unsafe { objc_autoreleasePoolPush() })
+    }
+}
+
+impl Drop for AutoreleasePool {
+    fn drop(&mut self) {
+        if !self.0.is_null() {
+            // SAFETY: Releases the pool pushed on this thread in `AutoreleasePool::new`.
+            unsafe {
+                objc_autoreleasePoolPop(self.0);
+            }
+            self.0 = null_mut();
+        }
+    }
+}
+
+pub(crate) unsafe fn cls(name: &CStr) -> *mut c_void {
+    // SAFETY: `name` is a valid NUL-terminated CStr.
+    unsafe { objc_getClass(name.as_ptr()) }
+}
+
+pub(crate) unsafe fn sel(name: &CStr) -> *mut c_void {
+    // SAFETY: `name` is a valid NUL-terminated CStr.
+    unsafe { sel_registerName(name.as_ptr()) }
+}
+
+pub(crate) unsafe fn msg_ptr0(obj: *mut c_void, s: *mut c_void) -> *mut c_void {
+    if obj.is_null() {
+        return null_mut();
+    }
+    // SAFETY: Casts `objc_msgSend` to exact non-variadic `(id, SEL) -> id` ABI signature.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *mut c_void =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` match `(id, SEL) -> id`.
+    unsafe { f(obj, s) }
+}
+
+pub(crate) unsafe fn msg_ptr1_ptr(
+    obj: *mut c_void,
+    s: *mut c_void,
+    a1: *const c_void,
+) -> *mut c_void {
+    if obj.is_null() {
+        return null_mut();
+    }
+    // SAFETY: Exact non-variadic `(id, SEL, const void*) -> id` signature.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void) -> *mut c_void =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` accept one pointer argument and return `id`.
+    unsafe { f(obj, s, a1) }
+}
+
+pub(crate) unsafe fn msg_ptr1_usize(obj: *mut c_void, s: *mut c_void, a1: usize) -> *mut c_void {
+    if obj.is_null() {
+        return null_mut();
+    }
+    // SAFETY: Exact non-variadic Objective-C message send taking one `NSUInteger`.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> *mut c_void =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` accept one `NSUInteger` and return `id`.
+    unsafe { f(obj, s, a1) }
+}
+
+pub(crate) unsafe fn msg_ptr1_i32(obj: *mut c_void, s: *mut c_void, a1: i32) -> *mut c_void {
+    if obj.is_null() {
+        return null_mut();
+    }
+    // SAFETY: Exact non-variadic Objective-C message send taking one `pid_t` (`i32`).
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, i32) -> *mut c_void =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` accept one `i32` and return `id`.
+    unsafe { f(obj, s, a1) }
+}
+
+pub(crate) unsafe fn msg_ptr2_bytes_len(
+    obj: *mut c_void,
+    s: *mut c_void,
+    bytes: *const c_void,
+    len: usize,
+) -> *mut c_void {
+    if obj.is_null() {
+        return null_mut();
+    }
+    // SAFETY: Exact non-variadic `(id, SEL, const void*, NSUInteger) -> id` signature.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *const c_void, usize) -> *mut c_void =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `bytes` is valid for `len` bytes during the call.
+    unsafe { f(obj, s, bytes, len) }
+}
+
+pub(crate) unsafe fn msg_ptr2_usize_ptr(
+    obj: *mut c_void,
+    s: *mut c_void,
+    a1: usize,
+    a2: *mut c_void,
+) -> *mut c_void {
+    if obj.is_null() {
+        return null_mut();
+    }
+    // SAFETY: Exact non-variadic `(id, SEL, NSUInteger, id) -> id` signature.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, usize, *mut c_void) -> *mut c_void =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees arguments match `(NSUInteger, id) -> id`.
+    unsafe { f(obj, s, a1, a2) }
+}
+
+pub(crate) unsafe fn msg_ptr3_ptr(
+    obj: *mut c_void,
+    s: *mut c_void,
+    a1: *mut c_void,
+    a2: *mut c_void,
+    a3: *mut c_void,
+) -> *mut c_void {
+    if obj.is_null() {
+        return null_mut();
+    }
+    type MsgPtr3Fn = unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+        *mut c_void,
+    ) -> *mut c_void;
+    // SAFETY: Exact non-variadic Objective-C message send taking three pointer arguments.
+    let f: MsgPtr3Fn = unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` accept three pointer arguments and return `id`.
+    unsafe { f(obj, s, a1, a2, a3) }
+}
+
+pub(crate) unsafe fn msg_usize0(obj: *mut c_void, s: *mut c_void) -> usize {
+    if obj.is_null() {
+        return 0;
+    }
+    // SAFETY: Exact non-variadic Objective-C message send returning `NSUInteger`.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> usize =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` return `NSUInteger`.
+    unsafe { f(obj, s) }
+}
+
+pub(crate) unsafe fn msg_isize0(obj: *mut c_void, s: *mut c_void) -> isize {
+    if obj.is_null() {
+        return 0;
+    }
+    // SAFETY: Exact non-variadic Objective-C message send returning `NSInteger`.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> isize =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` return `NSInteger`.
+    unsafe { f(obj, s) }
+}
+
+pub(crate) unsafe fn msg_i32_0(obj: *mut c_void, s: *mut c_void) -> i32 {
+    if obj.is_null() {
+        return 0;
+    }
+    // SAFETY: Exact non-variadic Objective-C message send returning `pid_t` (`i32`).
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32 =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` return `i32`.
+    unsafe { f(obj, s) }
+}
+
+pub(crate) unsafe fn msg_f64_0(obj: *mut c_void, s: *mut c_void) -> f64 {
+    if obj.is_null() {
+        return 0.0;
+    }
+    // SAFETY: Exact non-variadic Objective-C message send returning `CGFloat` / `NSTimeInterval`.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> f64 =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` return `f64`.
+    unsafe { f(obj, s) }
+}
+
+pub(crate) unsafe fn msg_bool0(obj: *mut c_void, s: *mut c_void) -> bool {
+    if obj.is_null() {
+        return false;
+    }
+    // SAFETY: On both arm64 (`bool`) and x86_64 (`signed char`), `u8 != 0` safely reads ObjC `BOOL`.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u8 =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` return `BOOL`.
+    unsafe { f(obj, s) != 0 }
+}
+
+pub(crate) unsafe fn msg_bool1_ptr(obj: *mut c_void, s: *mut c_void, a1: *mut c_void) -> bool {
+    if obj.is_null() {
+        return false;
+    }
+    // SAFETY: On both arm64 (`bool`) and x86_64 (`signed char`), `u8 != 0` safely reads ObjC `BOOL`.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> u8 =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` match `(id, SEL, id) -> BOOL`.
+    unsafe { f(obj, s, a1) != 0 }
+}
+
+pub(crate) unsafe fn msg_bool1_usize(obj: *mut c_void, s: *mut c_void, a1: usize) -> bool {
+    if obj.is_null() {
+        return false;
+    }
+    // SAFETY: On both arm64 (`bool`) and x86_64 (`signed char`), `u8 != 0` safely reads ObjC `BOOL`.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> u8 =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` match `(NSUInteger) -> BOOL`.
+    unsafe { f(obj, s, a1) != 0 }
+}
+
+pub(crate) unsafe fn msg_bool1_isize(obj: *mut c_void, s: *mut c_void, a1: isize) -> bool {
+    if obj.is_null() {
+        return false;
+    }
+    // SAFETY: On both arm64 (`bool`) and x86_64 (`signed char`), `u8 != 0` safely reads ObjC `BOOL`.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) -> u8 =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` match `(NSInteger) -> BOOL`.
+    unsafe { f(obj, s, a1) != 0 }
+}
+
+pub(crate) unsafe fn msg_bool2_ptr_ptr(
+    obj: *mut c_void,
+    s: *mut c_void,
+    a1: *mut c_void,
+    a2: *mut c_void,
+) -> bool {
+    if obj.is_null() {
+        return false;
+    }
+    // SAFETY: On both arm64 (`bool`) and x86_64 (`signed char`), `u8 != 0` safely reads ObjC `BOOL`.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> u8 =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj`, `s`, `a1`, `a2` match `(id, id) -> BOOL`.
+    unsafe { f(obj, s, a1, a2) != 0 }
+}
+
+pub(crate) unsafe fn msg_void0(obj: *mut c_void, s: *mut c_void) {
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: Exact non-variadic Objective-C message send `() -> void`.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void) =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` match `() -> void`.
+    unsafe { f(obj, s) };
+}
+
+pub(crate) unsafe fn msg_void1_ptr(obj: *mut c_void, s: *mut c_void, a1: *mut c_void) {
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: Exact non-variadic Objective-C message send `(id) -> void`.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` match `(id) -> void`.
+    unsafe { f(obj, s, a1) };
+}
+
+pub(crate) unsafe fn msg_void1_f64(obj: *mut c_void, s: *mut c_void, a1: f64) {
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: Exact non-variadic Objective-C message send `(CGFloat) -> void`.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, f64) =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` match `(CGFloat) -> void`.
+    unsafe { f(obj, s, a1) };
+}
+
+pub(crate) unsafe fn msg_void1_isize(obj: *mut c_void, s: *mut c_void, a1: isize) {
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: Exact non-variadic Objective-C message send `(NSInteger) -> void`.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` match `(NSInteger) -> void`.
+    unsafe { f(obj, s, a1) };
+}
+
+pub(crate) unsafe fn msg_void1_usize(obj: *mut c_void, s: *mut c_void, a1: usize) {
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: Exact non-variadic Objective-C message send `(NSUInteger) -> void`.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` match `(NSUInteger) -> void`.
+    unsafe { f(obj, s, a1) };
+}
+
+pub(crate) unsafe fn msg_void1_bool(obj: *mut c_void, s: *mut c_void, a1: bool) {
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: Exact non-variadic Objective-C message send `(BOOL) -> void`.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, bool) =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` match `(BOOL) -> void`.
+    unsafe { f(obj, s, a1) };
+}
+
+pub(crate) unsafe fn msg_point0(obj: *mut c_void, s: *mut c_void) -> CgPoint {
+    if obj.is_null() {
+        return CgPoint::default();
+    }
+    // SAFETY: 16-byte `NSPoint` is returned in registers on both x86_64 and aarch64 macOS.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> CgPoint =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` return `NSPoint`.
+    unsafe { f(obj, s) }
+}
+
+pub(crate) unsafe fn msg_rect0(obj: *mut c_void, s: *mut c_void) -> CgRect {
+    if obj.is_null() {
+        return CgRect::default();
+    }
+    #[cfg(all(target_arch = "x86_64", not(target_arch = "aarch64")))]
+    {
+        let mut out = CgRect::default();
+        // SAFETY: On x86_64 macOS, 32-byte `NSRect` struct returns require `objc_msgSend_stret`.
+        let f: unsafe extern "C" fn(*mut CgRect, *mut c_void, *mut c_void) =
+            unsafe { std::mem::transmute(objc_msgSend_stret as *const c_void) };
+        // SAFETY: `out` is valid writable storage matching `NSRect` layout.
+        unsafe { f(&mut out, obj, s) };
+        out
+    }
+    #[cfg(any(target_arch = "aarch64", not(target_arch = "x86_64")))]
+    {
+        // SAFETY: On aarch64 macOS, all struct returns use `objc_msgSend` directly.
+        let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> CgRect =
+            unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+        // SAFETY: Caller guarantees `obj` and `s` return `NSRect`.
+        unsafe { f(obj, s) }
+    }
+}
+
+pub(crate) unsafe fn msg_void_set_frame(
+    obj: *mut c_void,
+    frame: CgRect,
+    display: bool,
+    animate: bool,
+) {
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: Exact non-variadic Objective-C message send for `setFrame:display:animate:`.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, CgRect, bool, bool) =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` is a live `NSWindow` instance.
+    unsafe {
+        f(
+            obj,
+            sel(c"setFrame:display:animate:"),
+            frame,
+            display,
+            animate,
+        );
+    }
+}
+
+pub(crate) unsafe fn msg_convert_point(
+    view: *mut c_void,
+    s: *mut c_void,
+    pt: CgPoint,
+    from_view: *mut c_void,
+) -> CgPoint {
+    if view.is_null() {
+        return pt;
+    }
+    // SAFETY: Exact non-variadic Objective-C message send for `convertPoint:fromView:`.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, CgPoint, *mut c_void) -> CgPoint =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `view` is a live `NSView` and `s` is `convertPoint:fromView:`.
+    unsafe { f(view, s, pt, from_view) }
+}
+
+pub(crate) unsafe fn msg_set_dragging_frame(
+    item: *mut c_void,
+    s: *mut c_void,
+    rect: CgRect,
+    contents: *mut c_void,
+) {
+    if item.is_null() {
+        return;
+    }
+    // SAFETY: Exact non-variadic Objective-C message send for `setDraggingFrame:contents:`.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, CgRect, *mut c_void) =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `item` is a live `NSDraggingItem`.
+    unsafe { f(item, s, rect, contents) };
+}
+
+pub(crate) unsafe fn msg_make_mouse_event(
+    nsevent_cls: *mut c_void,
+    event_type: usize,
+    location: CgPoint,
+    timestamp: f64,
+    window_number: isize,
+) -> *mut c_void {
+    if nsevent_cls.is_null() {
+        return null_mut();
+    }
+    type MakeMouseEventFn = unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        usize,
+        CgPoint,
+        usize,
+        f64,
+        isize,
+        *mut c_void,
+        isize,
+        isize,
+        f32,
+    ) -> *mut c_void;
+    // SAFETY: Exact non-variadic signature for `NSEvent +mouseEventWithType:location:...`.
+    let make_fn: MakeMouseEventFn = unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Invokes `NSEvent` factory class method within an active autorelease pool.
+    unsafe {
+        let make_sel = sel(
+            c"mouseEventWithType:location:modifierFlags:timestamp:windowNumber:context:eventNumber:clickCount:pressure:",
+        );
+        make_fn(
+            nsevent_cls,
+            make_sel,
+            event_type,
+            location,
+            0,
+            timestamp,
+            window_number,
+            null_mut(),
+            0,
+            1,
+            1.0,
+        )
+    }
+}
+
+pub(crate) unsafe fn rust_to_nsstring(text: &str) -> Option<*mut c_void> {
+    let cleaned: String = if text.contains('\0') {
+        text.chars().filter(|&c| c != '\0').collect()
+    } else {
+        text.to_owned()
+    };
+    let cstr = CString::new(cleaned).ok()?;
+    // SAFETY: Creates an autoreleased `NSString*` from a valid NUL-terminated UTF-8 CString.
+    let obj = unsafe {
+        msg_ptr1_ptr(
+            cls(c"NSString"),
+            sel(c"stringWithUTF8String:"),
+            cstr.as_ptr().cast::<c_void>(),
+        )
+    };
+    (!obj.is_null()).then_some(obj)
+}
+
+pub(crate) unsafe fn nsstring_to_rust_lossless(ns_str: *mut c_void) -> Option<String> {
+    if ns_str.is_null() {
+        return None;
+    }
+    // SAFETY: `UTF8String` returns a NUL-terminated UTF-8 C string owned by the autorelease pool.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> *const c_char =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `ns_str` is a valid `NSString*`.
+    let ptr = unsafe { f(ns_str, sel(c"UTF8String")) };
+    if ptr.is_null() {
+        return None;
+    }
+    // SAFETY: `ptr` is a valid NUL-terminated UTF-8 pointer returned by `NSString::UTF8String`.
+    Some(
+        unsafe { CStr::from_ptr(ptr) }
+            .to_string_lossy()
+            .into_owned(),
+    )
+}
+
+pub(crate) unsafe fn nsstring_to_rust_trimmed(ns_str: *mut c_void) -> Option<String> {
+    // SAFETY: Delegates to `nsstring_to_rust_lossless` under the same `NSString*` invariant.
+    let raw = unsafe { nsstring_to_rust_lossless(ns_str) }?;
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        None
+    } else {
+        Some(trimmed.to_owned())
+    }
+}
+
+pub(crate) unsafe fn nsdata_to_vec(ns_data: *mut c_void, max_bytes: usize) -> Option<Vec<u8>> {
+    if ns_data.is_null() {
+        return None;
+    }
+    // SAFETY: Queries `[data length]` and `[data bytes]` on a valid `NSData*` instance.
+    unsafe {
+        let len = msg_usize0(ns_data, sel(c"length"));
+        if len == 0 || len > max_bytes {
+            return None;
+        }
+        let ptr = msg_ptr0(ns_data, sel(c"bytes"));
+        if ptr.is_null() {
+            return None;
+        }
+        Some(std::slice::from_raw_parts(ptr.cast::<u8>(), len).to_vec())
+    }
+}
+
+pub(crate) unsafe fn slice_to_nsdata(bytes: &[u8]) -> Option<*mut c_void> {
+    // SAFETY: Creates an autoreleased `NSData*` by copying `bytes`.
+    let obj = unsafe {
+        msg_ptr2_bytes_len(
+            cls(c"NSData"),
+            sel(c"dataWithBytes:length:"),
+            bytes.as_ptr().cast::<c_void>(),
+            bytes.len(),
+        )
+    };
+    (!obj.is_null()).then_some(obj)
+}

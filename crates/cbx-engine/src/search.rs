@@ -6,7 +6,7 @@ use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_model::{ClipKind, ClipSummary, FilterTab, SmartSubtype};
-use cbx_storage_sqlite::SearchCandidate;
+use cbx_storage::SearchCandidate;
 use nucleo_matcher::pattern::{AtomKind, CaseMatching, Normalization, Pattern};
 use nucleo_matcher::{Config, Matcher, Utf32Str};
 use regex::{Regex, RegexBuilder};

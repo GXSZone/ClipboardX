@@ -1,0 +1,671 @@
+//! Shared mutex-serialized X11 control connection (`X11Conn`) for synchronous display geometry,
+//! EWMH window framing, foreground focus queries, physical keymap polling, and XTest key injection.
+
+use std::collections::HashMap;
+use std::ffi::{CString, c_char, c_int, c_long, c_uchar, c_uint, c_ulong, c_void};
+use std::ptr::null_mut;
+use std::sync::Mutex;
+
+use cbx_model::{ScreenRect, WindowRole, global_window_roles};
+use cbx_platform_shared::x11_keymap_has_keycode;
+
+use super::resolve_linux_monitor_work_areas;
+use super::x11::{
+    ANY_PROPERTY_TYPE, CLIENT_MESSAGE, CURRENT_TIME, NONE, X11Api, XA_ATOM, XA_CARDINAL, XA_WINDOW,
+    XClientMessageData, XClientMessageEvent, XEvent, has_display_env, load_x11_api,
+    open_x11_display, u64_to_ulong, ulong_to_clong, ulong_to_u64, ulong_to_usize, usize_to_ulong,
+};
+
+const REVERT_TO_POINTER_ROOT: c_int = 1;
+const SUBSTRUCTURE_NOTIFY_MASK: c_long = 1 << 19;
+const SUBSTRUCTURE_REDIRECT_MASK: c_long = 1 << 20;
+
+static SHARED_X11_CONN: Mutex<Option<X11Conn>> = Mutex::new(None);
+
+pub(crate) struct X11Conn {
+    api: &'static X11Api,
+    dpy: *mut c_void,
+    atoms: HashMap<&'static str, c_ulong>,
+    xtest_supported: Option<bool>,
+}
+
+// SAFETY: `X11Conn` is exclusively accessed while holding `SHARED_X11_CONN`'s `Mutex`.
+unsafe impl Send for X11Conn {}
+
+impl Drop for X11Conn {
+    fn drop(&mut self) {
+        if !self.dpy.is_null() {
+            // SAFETY: Closes the X11 Display connection opened in `open_x11_display`.
+            unsafe {
+                let _ = (self.api.close_display)(self.dpy);
+            }
+            self.dpy = null_mut();
+        }
+    }
+}
+
+pub(crate) fn with_x11<R>(f: impl FnOnce(&mut X11Conn) -> R) -> Option<R> {
+    if !has_display_env() {
+        return None;
+    }
+    let api = load_x11_api()?;
+    let mut guard = SHARED_X11_CONN.lock().ok()?;
+    if guard.is_none() {
+        let dpy = open_x11_display(api);
+        if dpy.is_null() {
+            return None;
+        }
+        *guard = Some(X11Conn {
+            api,
+            dpy,
+            atoms: HashMap::with_capacity(24),
+            xtest_supported: None,
+        });
+    }
+    guard.as_mut().map(f)
+}
+
+impl X11Conn {
+    pub(crate) fn root(&self) -> c_ulong {
+        // SAFETY: `self.dpy` is an active X11 Display connection.
+        unsafe { (self.api.default_root_window)(self.dpy) }
+    }
+
+    pub(crate) fn atom(&mut self, name: &'static str) -> c_ulong {
+        if let Some(&cached) = self.atoms.get(name) {
+            return cached;
+        }
+        let Ok(cstr) = CString::new(name) else {
+            return NONE;
+        };
+        // SAFETY: `self.dpy` is valid and `cstr` is NUL-terminated.
+        let id = unsafe { (self.api.intern_atom)(self.dpy, cstr.as_ptr(), 0) };
+        if id != NONE {
+            self.atoms.insert(name, id);
+        }
+        id
+    }
+
+    pub(crate) fn read_u64_prop(&self, win: c_ulong, prop: c_ulong, req_type: c_ulong) -> Vec<u64> {
+        let mut actual_type: c_ulong = 0;
+        let mut actual_format: c_int = 0;
+        let mut nitems: c_ulong = 0;
+        let mut bytes_after: c_ulong = 0;
+        let mut data: *mut c_uchar = null_mut();
+        // SAFETY: Queries format-32 X11 property items and frees the Xlib buffer immediately.
+        let status = unsafe {
+            (self.api.get_window_property)(
+                self.dpy,
+                win,
+                prop,
+                0,
+                4096,
+                0,
+                req_type,
+                &mut actual_type,
+                &mut actual_format,
+                &mut nitems,
+                &mut bytes_after,
+                &mut data,
+            )
+        };
+        if status != 0 || data.is_null() {
+            return Vec::new();
+        }
+        let mut out = Vec::new();
+        if actual_format == 32 && nitems > 0 {
+            let count = ulong_to_usize(nitems);
+            out.reserve(count);
+            let step = std::mem::size_of::<c_ulong>();
+            for i in 0..count {
+                // SAFETY: Format-32 values are stored as packed `c_ulong` words by Xlib.
+                let val = unsafe { std::ptr::read_unaligned(data.add(i * step).cast::<c_ulong>()) };
+                out.push(ulong_to_u64(val));
+            }
+        }
+        // SAFETY: Releases the property buffer allocated by `XGetWindowProperty`.
+        unsafe {
+            let _ = (self.api.free)(data.cast());
+        }
+        out
+    }
+
+    pub(crate) fn read_bytes_prop(&self, win: c_ulong, prop: c_ulong) -> Vec<u8> {
+        let mut actual_type: c_ulong = 0;
+        let mut actual_format: c_int = 0;
+        let mut nitems: c_ulong = 0;
+        let mut bytes_after: c_ulong = 0;
+        let mut data: *mut c_uchar = null_mut();
+        // SAFETY: Queries format-8 X11 property bytes and frees the Xlib buffer immediately.
+        let status = unsafe {
+            (self.api.get_window_property)(
+                self.dpy,
+                win,
+                prop,
+                0,
+                1024,
+                0,
+                ANY_PROPERTY_TYPE,
+                &mut actual_type,
+                &mut actual_format,
+                &mut nitems,
+                &mut bytes_after,
+                &mut data,
+            )
+        };
+        if status != 0 || data.is_null() {
+            return Vec::new();
+        }
+        let out = if actual_format == 8 && nitems > 0 {
+            // SAFETY: `actual_format == 8` guarantees `nitems` readable bytes.
+            unsafe { std::slice::from_raw_parts(data, ulong_to_usize(nitems)) }.to_vec()
+        } else {
+            Vec::new()
+        };
+        // SAFETY: Releases the property buffer allocated by `XGetWindowProperty`.
+        unsafe {
+            let _ = (self.api.free)(data.cast());
+        }
+        out
+    }
+
+    pub(crate) fn active_window(&mut self) -> Option<c_ulong> {
+        let atom = self.atom("_NET_ACTIVE_WINDOW");
+        let vals = self.read_u64_prop(self.root(), atom, XA_WINDOW);
+        if let Some(&w) = vals.first()
+            && w != 0
+        {
+            return Some(u64_to_ulong(w));
+        }
+        let mut focus_win: c_ulong = 0;
+        let mut revert: c_int = 0;
+        // SAFETY: Queries X11 input focus window when `_NET_ACTIVE_WINDOW` is absent.
+        unsafe {
+            let _ = (self.api.get_input_focus)(self.dpy, &mut focus_win, &mut revert);
+        }
+        if focus_win > 1 { Some(focus_win) } else { None }
+    }
+
+    pub(crate) fn window_pid(&mut self, win: c_ulong) -> Option<u32> {
+        let atom = self.atom("_NET_WM_PID");
+        self.read_u64_prop(win, atom, XA_CARDINAL)
+            .first()
+            .and_then(|&v| u32::try_from(v).ok())
+            .filter(|&pid| pid > 0)
+    }
+
+    pub(crate) fn read_window_title(&mut self, win: c_ulong) -> Option<String> {
+        let net_wm_name = self.atom("_NET_WM_NAME");
+        let bytes = self.read_bytes_prop(win, net_wm_name);
+        if !bytes.is_empty() {
+            let text = String::from_utf8_lossy(&bytes);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        let wm_name = self.atom("WM_NAME");
+        let fallback = self.read_bytes_prop(win, wm_name);
+        if !fallback.is_empty() {
+            let text = String::from_utf8_lossy(&fallback);
+            let trimmed = text.trim();
+            if !trimmed.is_empty() {
+                return Some(trimmed.to_owned());
+            }
+        }
+        None
+    }
+
+    pub(crate) fn window_has_net_wm_state(
+        &mut self,
+        win: c_ulong,
+        state_name: &'static str,
+    ) -> bool {
+        let wm_state = self.atom("_NET_WM_STATE");
+        let target_atom = self.atom(state_name);
+        if wm_state == NONE || target_atom == NONE {
+            return false;
+        }
+        let target_u64 = ulong_to_u64(target_atom);
+        self.read_u64_prop(win, wm_state, XA_ATOM)
+            .into_iter()
+            .any(|atom| atom == target_u64)
+    }
+
+    pub(crate) fn window_rect(&self, win: c_ulong) -> Option<ScreenRect> {
+        let mut geom_root: c_ulong = 0;
+        let mut x: c_int = 0;
+        let mut y: c_int = 0;
+        let mut w: c_uint = 0;
+        let mut h: c_uint = 0;
+        let mut border: c_uint = 0;
+        let mut depth: c_uint = 0;
+        // SAFETY: Queries window width and height on `self.dpy`.
+        let ok = unsafe {
+            (self.api.get_geometry)(
+                self.dpy,
+                win,
+                &mut geom_root,
+                &mut x,
+                &mut y,
+                &mut w,
+                &mut h,
+                &mut border,
+                &mut depth,
+            )
+        };
+        if ok == 0 || w == 0 || h == 0 {
+            return None;
+        }
+        let mut root_x: c_int = 0;
+        let mut root_y: c_int = 0;
+        let mut child: c_ulong = 0;
+        // SAFETY: Translates `(0, 0)` of `win` into root-window screen coordinates.
+        let tr = unsafe {
+            (self.api.translate_coordinates)(
+                self.dpy,
+                win,
+                self.root(),
+                0,
+                0,
+                &mut root_x,
+                &mut root_y,
+                &mut child,
+            )
+        };
+        if tr == 0 {
+            return None;
+        }
+        Some((
+            root_x,
+            root_y,
+            root_x.saturating_add(w as i32),
+            root_y.saturating_add(h as i32),
+        ))
+    }
+
+    fn query_pointer_state(&self) -> Option<(i32, i32, c_uint)> {
+        let mut qr_root: c_ulong = 0;
+        let mut qr_child: c_ulong = 0;
+        let mut rx: c_int = 0;
+        let mut ry: c_int = 0;
+        let mut wx: c_int = 0;
+        let mut wy: c_int = 0;
+        let mut mask: c_uint = 0;
+        // SAFETY: Queries global pointer coordinates and button/modifier bitmask on the root window.
+        let ok = unsafe {
+            (self.api.query_pointer)(
+                self.dpy,
+                self.root(),
+                &mut qr_root,
+                &mut qr_child,
+                &mut rx,
+                &mut ry,
+                &mut wx,
+                &mut wy,
+                &mut mask,
+            )
+        };
+        if ok != 0 { Some((rx, ry, mask)) } else { None }
+    }
+
+    pub(crate) fn query_pointer_root(&self) -> Option<(i32, i32)> {
+        self.query_pointer_state().map(|(rx, ry, _)| (rx, ry))
+    }
+
+    pub(crate) fn query_pointer_mask(&self) -> Option<c_uint> {
+        self.query_pointer_state().map(|(_, _, mask)| mask)
+    }
+
+    pub(crate) fn ungrab_pointer(&self) {
+        // SAFETY: Releases any active toolkit button grab before requesting `_NET_WM_MOVERESIZE`.
+        unsafe {
+            let _ = (self.api.ungrab_pointer)(self.dpy, CURRENT_TIME);
+        }
+    }
+
+    pub(crate) fn send_root_client_msg(
+        &self,
+        target_win: c_ulong,
+        msg_type: c_ulong,
+        data: [c_long; 5],
+    ) {
+        let mut ev = XEvent {
+            client: XClientMessageEvent {
+                event_type: CLIENT_MESSAGE,
+                _serial: 0,
+                _send_event: 1,
+                _display: self.dpy,
+                _window: target_win,
+                message_type: msg_type,
+                _format: 32,
+                data: XClientMessageData { l: data },
+            },
+        };
+        // SAFETY: Dispatches a 32-bit EWMH `ClientMessage` to the root window.
+        unsafe {
+            let _ = (self.api.send_event)(
+                self.dpy,
+                self.root(),
+                0,
+                SUBSTRUCTURE_REDIRECT_MASK | SUBSTRUCTURE_NOTIFY_MASK,
+                &mut ev,
+            );
+            let _ = (self.api.flush)(self.dpy);
+        }
+    }
+
+    pub(crate) fn set_window_above(&mut self, win: c_ulong, above: bool) {
+        let wm_state = self.atom("_NET_WM_STATE");
+        let state_above = self.atom("_NET_WM_STATE_ABOVE");
+        let action: c_long = if above { 1 } else { 0 };
+        self.send_root_client_msg(
+            win,
+            wm_state,
+            [action, ulong_to_clong(state_above), 0, 1, 0],
+        );
+    }
+
+    pub(crate) fn set_window_skip_taskbar_and_pager(&mut self, win: c_ulong) {
+        let wm_state = self.atom("_NET_WM_STATE");
+        let skip_taskbar = self.atom("_NET_WM_STATE_SKIP_TASKBAR");
+        let skip_pager = self.atom("_NET_WM_STATE_SKIP_PAGER");
+        self.send_root_client_msg(
+            win,
+            wm_state,
+            [
+                1,
+                ulong_to_clong(skip_taskbar),
+                ulong_to_clong(skip_pager),
+                1,
+                0,
+            ],
+        );
+    }
+
+    pub(crate) fn activate_window(&mut self, win: c_ulong) {
+        // SAFETY: Maps `win` back to NormalState before dispatching `_NET_ACTIVE_WINDOW` so
+        // EWMH window managers do not ignore activation on a resident unmapped window.
+        unsafe {
+            let _ = (self.api.map_raised)(self.dpy, win);
+        }
+        let active_atom = self.atom("_NET_ACTIVE_WINDOW");
+        self.send_root_client_msg(win, active_atom, [1, ulong_to_clong(CURRENT_TIME), 0, 0, 0]);
+        // SAFETY: Raises and requests X11 keyboard input focus for `win`.
+        unsafe {
+            let _ = (self.api.raise_window)(self.dpy, win);
+            let _ = (self.api.set_input_focus)(self.dpy, win, REVERT_TO_POINTER_ROOT, CURRENT_TIME);
+            let _ = (self.api.flush)(self.dpy);
+        }
+    }
+
+    pub(crate) fn move_window(&self, win: c_ulong, x: i32, y: i32) {
+        // SAFETY: Moves `win` without changing its dimensions or focus state.
+        unsafe {
+            let _ = (self.api.move_window)(self.dpy, win, x, y);
+            let _ = (self.api.flush)(self.dpy);
+        }
+    }
+
+    pub(crate) fn move_resize_window(&self, win: c_ulong, x: i32, y: i32, w: i32, h: i32) {
+        // SAFETY: Atomically updates `win` position and non-zero size on `self.dpy`.
+        unsafe {
+            let _ = (self.api.move_resize_window)(
+                self.dpy,
+                win,
+                x,
+                y,
+                w.max(24) as c_uint,
+                h.max(24) as c_uint,
+            );
+            let _ = (self.api.flush)(self.dpy);
+        }
+    }
+
+    pub(crate) fn map_raised(&self, win: c_ulong) {
+        // SAFETY: Maps and raises `win` on `self.dpy`.
+        unsafe {
+            let _ = (self.api.map_raised)(self.dpy, win);
+            let _ = (self.api.flush)(self.dpy);
+        }
+    }
+
+    pub(crate) fn unmap_window(&self, win: c_ulong) {
+        // SAFETY: Unmaps `win` while preserving its backing surface.
+        unsafe {
+            let _ = (self.api.unmap_window)(self.dpy, win);
+            let _ = (self.api.flush)(self.dpy);
+        }
+    }
+
+    pub(crate) fn flush(&self) {
+        // SAFETY: Flushes pending Xlib output buffer on `self.dpy`.
+        unsafe {
+            let _ = (self.api.flush)(self.dpy);
+        }
+    }
+
+    pub(crate) fn sync(&self) {
+        // SAFETY: Flushes and synchronizes all pending X11 requests on `self.dpy`.
+        unsafe {
+            let _ = (self.api.sync)(self.dpy, 0);
+        }
+    }
+
+    fn query_xrandr_crtc_rects(&self) -> Option<Vec<ScreenRect>> {
+        let get_res = self.api.xrr_get_screen_resources_current?;
+        let free_res = self.api.xrr_free_screen_resources?;
+        let get_crtc = self.api.xrr_get_crtc_info?;
+        let free_crtc = self.api.xrr_free_crtc_info?;
+
+        // SAFETY: Queries current XRandR screen resources without forcing hardware reprobe.
+        let res_ptr = unsafe { get_res(self.dpy, self.root()) };
+        if res_ptr.is_null() {
+            return None;
+        }
+        // SAFETY: `res_ptr` is non-null and points to a valid `XrrScreenResources` struct.
+        let (ncrtc, crtcs_ptr) = unsafe { ((*res_ptr).ncrtc, (*res_ptr).crtcs) };
+        let mut rects = Vec::new();
+        if ncrtc > 0 && !crtcs_ptr.is_null() {
+            // SAFETY: `crtcs_ptr` holds `ncrtc` XIDs owned by `res_ptr`.
+            let crtc_ids = unsafe { std::slice::from_raw_parts(crtcs_ptr, ncrtc as usize) };
+            for &crtc_id in crtc_ids {
+                // SAFETY: Queries CRTC geometry for `crtc_id` against `res_ptr`.
+                let info_ptr = unsafe { get_crtc(self.dpy, res_ptr, crtc_id) };
+                if info_ptr.is_null() {
+                    continue;
+                }
+                // SAFETY: `info_ptr` is non-null until `free_crtc` is called below.
+                let info = unsafe { &*info_ptr };
+                if info.mode != NONE && info.noutput > 0 && info.width > 0 && info.height > 0 {
+                    let w = i32::try_from(info.width).unwrap_or(i32::MAX);
+                    let h = i32::try_from(info.height).unwrap_or(i32::MAX);
+                    rects.push((
+                        info.x,
+                        info.y,
+                        info.x.saturating_add(w),
+                        info.y.saturating_add(h),
+                    ));
+                }
+                // SAFETY: Balances `XRRGetCrtcInfo` with `XRRFreeCrtcInfo`.
+                unsafe {
+                    free_crtc(info_ptr);
+                }
+            }
+        }
+        // SAFETY: Balances `XRRGetScreenResourcesCurrent` with `XRRFreeScreenResources`.
+        unsafe {
+            free_res(res_ptr);
+        }
+        if rects.is_empty() { None } else { Some(rects) }
+    }
+
+    fn query_xrandr_monitor_rects(&self) -> Option<Vec<ScreenRect>> {
+        let (get_mons, free_mons) = (self.api.xrr_get_monitors?, self.api.xrr_free_monitors?);
+        let mut nmon: c_int = 0;
+        // SAFETY: Enumerates active XRandR monitors and frees the buffer immediately.
+        let ptr = unsafe { get_mons(self.dpy, self.root(), 1, &mut nmon) };
+        if ptr.is_null() || nmon <= 0 {
+            if !ptr.is_null() {
+                // SAFETY: Frees non-null buffer returned by `XRRGetMonitors`.
+                unsafe {
+                    free_mons(ptr);
+                }
+            }
+            return None;
+        }
+        // SAFETY: `ptr` holds `nmon` initialized `XrrMonitorInfo` items.
+        let slice = unsafe { std::slice::from_raw_parts(ptr, nmon as usize) };
+        let mut rects = Vec::with_capacity(slice.len());
+        for mon in slice {
+            if mon.width > 0 && mon.height > 0 {
+                rects.push((
+                    mon.x,
+                    mon.y,
+                    mon.x.saturating_add(mon.width),
+                    mon.y.saturating_add(mon.height),
+                ));
+            }
+        }
+        // SAFETY: Balances `XRRGetMonitors` with `XRRFreeMonitors`.
+        unsafe {
+            free_mons(ptr);
+        }
+        if rects.is_empty() { None } else { Some(rects) }
+    }
+
+    pub(crate) fn query_xrandr_displays(&self) -> Option<Vec<ScreenRect>> {
+        self.query_xrandr_crtc_rects()
+            .or_else(|| self.query_xrandr_monitor_rects())
+    }
+
+    pub(crate) fn default_screen_dimensions(&self) -> Option<(i32, i32)> {
+        // SAFETY: Queries default X11 screen dimensions in pixels.
+        let (w, h) = unsafe {
+            let scr = (self.api.default_screen)(self.dpy);
+            (
+                (self.api.display_width)(self.dpy, scr),
+                (self.api.display_height)(self.dpy, scr),
+            )
+        };
+        if w > 0 && h > 0 { Some((w, h)) } else { None }
+    }
+
+    pub(crate) fn query_all_monitor_work_areas(&mut self) -> Vec<ScreenRect> {
+        let net_workarea_atom = self.atom("_NET_WORKAREA");
+        let workarea_raw = self.read_u64_prop(self.root(), net_workarea_atom, XA_CARDINAL);
+        let monitors = self.query_xrandr_displays();
+        resolve_linux_monitor_work_areas(
+            monitors.as_deref(),
+            &workarea_raw,
+            self.default_screen_dimensions(),
+        )
+    }
+
+    pub(crate) fn find_own_window_for_role(&mut self, role: WindowRole) -> Option<c_ulong> {
+        let self_pid = std::process::id();
+        let roles = global_window_roles();
+        if let Some(active) = self.active_window()
+            && self.window_pid(active) == Some(self_pid)
+            && !roles.is_reserved_for_other_role(ulong_to_usize(active), role)
+        {
+            return Some(active);
+        }
+        let client_list_atom = self.atom("_NET_CLIENT_LIST");
+        let clients = self.read_u64_prop(self.root(), client_list_atom, XA_WINDOW);
+        for &raw in clients.iter().rev() {
+            let win = u64_to_ulong(raw);
+            if win != 0
+                && self.window_pid(win) == Some(self_pid)
+                && !roles.is_reserved_for_other_role(ulong_to_usize(win), role)
+            {
+                return Some(win);
+            }
+        }
+        None
+    }
+
+    pub(crate) fn resolve_main_window(&mut self) -> Option<c_ulong> {
+        let roles = global_window_roles();
+        let cached = usize_to_ulong(roles.get(WindowRole::Main));
+        if cached != 0 && self.window_rect(cached).is_some() {
+            return Some(cached);
+        }
+        let found = self.find_own_window_for_role(WindowRole::Main)?;
+        roles.register(WindowRole::Main, ulong_to_usize(found));
+        Some(found)
+    }
+
+    pub(crate) fn resolve_role_window(&mut self, role: WindowRole) -> Option<c_ulong> {
+        if role == WindowRole::Main {
+            return self.resolve_main_window();
+        }
+        let cached = usize_to_ulong(global_window_roles().get(role));
+        (cached != 0 && self.window_rect(cached).is_some()).then_some(cached)
+    }
+
+    pub(crate) fn read_keymap(&self) -> [u8; 32] {
+        let mut out = [0u8; 32];
+        // SAFETY: `XQueryKeymap` populates 32 bytes representing active physical keycodes.
+        unsafe {
+            let _ = (self.api.query_keymap)(self.dpy, out.as_mut_ptr().cast::<c_char>());
+        }
+        out
+    }
+
+    pub(crate) fn keysym_to_keycode(&self, keysym: c_ulong) -> u8 {
+        // SAFETY: Translates an X11 KeySym into a hardware keycode (`0` if unmapped).
+        unsafe { (self.api.keysym_to_keycode)(self.dpy, keysym) }
+    }
+
+    pub(crate) fn keymap_is_any_sym_down(&self, keymap: &[u8; 32], syms: &[u64]) -> bool {
+        syms.iter().any(|&sym| {
+            let kc = self.keysym_to_keycode(u64_to_ulong(sym));
+            x11_keymap_has_keycode(keymap, kc)
+        })
+    }
+
+    pub(crate) fn xtest_supported(&mut self) -> bool {
+        if let Some(cached) = self.xtest_supported {
+            return cached;
+        }
+        let supported = match (
+            self.api.xtest_query_extension,
+            self.api.xtest_fake_key_event,
+        ) {
+            (Some(query_ext), Some(_)) => {
+                let mut event_base: c_int = 0;
+                let mut error_base: c_int = 0;
+                let mut major: c_int = 0;
+                let mut minor: c_int = 0;
+                // SAFETY: Probes server-side XTEST extension availability on `self.dpy`.
+                let ok = unsafe {
+                    query_ext(
+                        self.dpy,
+                        &mut event_base,
+                        &mut error_base,
+                        &mut major,
+                        &mut minor,
+                    )
+                };
+                ok != 0
+            }
+            _ => false,
+        };
+        self.xtest_supported = Some(supported);
+        supported
+    }
+
+    pub(crate) fn xtest_fake_key(&self, keycode: u8, is_press: bool) -> bool {
+        let Some(fake_key) = self.api.xtest_fake_key_event else {
+            return false;
+        };
+        if keycode == 0 {
+            return false;
+        }
+        let press_flag: c_int = if is_press { 1 } else { 0 };
+        // SAFETY: Dispatches a synthetic hardware key event on `self.dpy`.
+        let status = unsafe { fake_key(self.dpy, c_uint::from(keycode), press_flag, CURRENT_TIME) };
+        status != 0
+    }
+}

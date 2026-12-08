@@ -12,8 +12,8 @@ use cbx_engine::{
     EngineWakeup, VaultService,
 };
 use cbx_model::{AppConfig, ClipboardXError, PlatformCapabilities, SecretStore};
-use cbx_storage_blob::{BlobStore, CryptoKeys};
-use cbx_storage_sqlite::{HistoryStore, OsSecretStore, VaultStore};
+use cbx_storage::{BlobStore, CryptoKeys};
+use cbx_storage::{HistoryStore, OsSecretStore, VaultStore};
 
 /// Opens encrypted CAS blobs, `history.db`, and `vault.db`, then spawns the dedicated
 /// single-writer [`CoreEngineActor`] thread without exposing raw store handles to the UI layer.

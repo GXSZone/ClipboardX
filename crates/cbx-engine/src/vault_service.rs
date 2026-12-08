@@ -8,7 +8,7 @@ use cbx_model::{
     ClipboardXError, SecretStore, StorageError, VaultEntry, VaultEntryDraft, VaultEntryId,
     VaultRowMeta, VaultSecretDetail, VaultUnlockPolicy,
 };
-use cbx_storage_sqlite::VaultStore;
+use cbx_storage::VaultStore;
 
 use crate::pinyin_index::build_pinyin_index;
 

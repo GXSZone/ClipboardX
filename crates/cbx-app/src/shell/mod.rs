@@ -24,7 +24,7 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use cbx_model::{AppWindowRole, HotkeyEventKind, LayoutSpec, SettingsTab, WindowBlurBehavior};
-use cbx_platform_bundle::TriggerOutcome;
+use cbx_platform::TriggerOutcome;
 use cbx_shell_fsm::{
     DOCK_MARGIN_LOGICAL, HoverAimTracker, IdleReclaimTier, PopupPositionInput, TrayRetryState,
     clamp_height_to_work_area, compute_popup_visual_origin, estimate_display_scale_factor,

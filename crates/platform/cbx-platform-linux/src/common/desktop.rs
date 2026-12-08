@@ -1,0 +1,400 @@
+//! Pure-Rust Linux [`DesktopBackend`] implementation.
+//!
+//! Provides kernel-backed per-user single-instance file locking, AppImage-aware XDG autostart
+//! synchronization, and a pure-Rust D-Bus StatusNotifierItem system tray powered by `ksni`
+//! (`assume_sni_available(true)`) with zero GTK, `libappindicator`, or `tray-icon` dependency.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+
+use cbx_model::{NativeTrayLabels, OsKind, PlatformError, TrayAction};
+use cbx_platform_shared::{
+    BRAND_TRAY_ICON_PNG, DesktopBackend, FileSingleInstanceLock, TrayCallbackDispatchSlot,
+    TrayController, sync_launch_at_startup_for_os,
+};
+
+/// Isolated Linux desktop lifecycle, autostart, and KSNI D-Bus system tray backend.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LinuxDesktopBackend;
+
+impl LinuxDesktopBackend {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+/// Platform-neutral representation of a native Linux tray context-menu entry.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum TrayMenuEntrySpec {
+    Action { label: String, action: TrayAction },
+    Separator,
+}
+
+/// Builds the ordered 5-action + separator context-menu specification for `labels`.
+pub fn build_tray_menu_specs(labels: &NativeTrayLabels) -> Vec<TrayMenuEntrySpec> {
+    vec![
+        TrayMenuEntrySpec::Action {
+            label: labels.show_hide.clone(),
+            action: TrayAction::ShowOrHide,
+        },
+        TrayMenuEntrySpec::Action {
+            label: labels.pause_toggle.clone(),
+            action: TrayAction::TogglePause,
+        },
+        TrayMenuEntrySpec::Action {
+            label: labels.ignore_next_copy.clone(),
+            action: TrayAction::IgnoreNextCopy,
+        },
+        TrayMenuEntrySpec::Action {
+            label: labels.settings.clone(),
+            action: TrayAction::OpenSettings,
+        },
+        TrayMenuEntrySpec::Separator,
+        TrayMenuEntrySpec::Action {
+            label: labels.quit.clone(),
+            action: TrayAction::Quit,
+        },
+    ]
+}
+
+/// Converts raw RGBA8 pixel bytes (`[R, G, B, A]`) into KSNI ARGB32 network-byte-order pixels
+/// (`[A, R, G, B]`).
+pub fn rgba_to_argb32_network_order(rgba: &[u8]) -> Vec<u8> {
+    let pixels = rgba.as_chunks::<4>().0;
+    let mut out = Vec::with_capacity(pixels.len() * 4);
+    for &[r, g, b, a] in pixels {
+        out.extend_from_slice(&[a, r, g, b]);
+    }
+    out
+}
+
+/// Decodes [`BRAND_TRAY_ICON_PNG`] into `(width, height, argb32_network_bytes)`.
+pub fn decode_brand_tray_icon_argb32() -> Result<(i32, i32, Vec<u8>), PlatformError> {
+    let rgba = image::load_from_memory(BRAND_TRAY_ICON_PNG)
+        .map_err(|err| PlatformError::Tray(format!("decode brand tray icon failed: {err}")))?
+        .to_rgba8();
+    let (raw_w, raw_h) = rgba.dimensions();
+    let width = i32::try_from(raw_w)
+        .map_err(|_| PlatformError::Tray("invalid tray icon width".to_owned()))?;
+    let height = i32::try_from(raw_h)
+        .map_err(|_| PlatformError::Tray("invalid tray icon height".to_owned()))?;
+    let argb = rgba_to_argb32_network_order(rgba.as_raw());
+    Ok((width, height, argb))
+}
+
+/// Generation-tracked RAII guard over a [`TrayCallbackDispatchSlot`] ensuring that dropping a
+/// superseded tray instance never releases the dispatcher slot or suppresses a newer instance.
+pub struct TrayDispatchGenerationGuard<'a> {
+    slot: &'a TrayCallbackDispatchSlot,
+    active_gen: &'a AtomicU64,
+    generation: u64,
+}
+
+impl<'a> TrayDispatchGenerationGuard<'a> {
+    pub fn claim(
+        slot: &'a TrayCallbackDispatchSlot,
+        active_gen: &'a AtomicU64,
+        next_gen: &AtomicU64,
+    ) -> Self {
+        let generation = next_gen.fetch_add(1, Ordering::AcqRel);
+        active_gen.store(generation, Ordering::Release);
+        let _ = slot.ensure_single_dispatcher();
+        Self {
+            slot,
+            active_gen,
+            generation,
+        }
+    }
+
+    pub fn is_current(&self) -> bool {
+        self.active_gen.load(Ordering::Acquire) == self.generation
+    }
+}
+
+impl Drop for TrayDispatchGenerationGuard<'_> {
+    fn drop(&mut self) {
+        if self
+            .active_gen
+            .compare_exchange(self.generation, 0, Ordering::AcqRel, Ordering::Acquire)
+            .is_ok()
+        {
+            self.slot.release_dispatcher();
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod ksni_imp {
+    use std::sync::atomic::AtomicU64;
+    use std::sync::mpsc::{self, Receiver, Sender};
+
+    use cbx_model::{NativeTrayLabels, PlatformError, TrayAction};
+    use cbx_platform_shared::{
+        TRAY_APP_TITLE, TRAY_ICON_ID, TrayCallbackDispatchSlot, TrayController,
+    };
+    use ksni::blocking::{Handle, TrayMethods};
+
+    use super::{
+        TrayDispatchGenerationGuard, TrayMenuEntrySpec, build_tray_menu_specs,
+        decode_brand_tray_icon_argb32,
+    };
+
+    static TRAY_DISPATCH_SLOT: TrayCallbackDispatchSlot = TrayCallbackDispatchSlot::new();
+    static ACTIVE_TRAY_GEN: AtomicU64 = AtomicU64::new(0);
+    static NEXT_TRAY_GEN: AtomicU64 = AtomicU64::new(1);
+
+    struct KsniClipboardTray {
+        labels: NativeTrayLabels,
+        icon: ksni::Icon,
+        tx: Sender<TrayAction>,
+    }
+
+    impl ksni::Tray for KsniClipboardTray {
+        fn id(&self) -> String {
+            TRAY_ICON_ID.to_owned()
+        }
+
+        fn title(&self) -> String {
+            TRAY_APP_TITLE.to_owned()
+        }
+
+        fn category(&self) -> ksni::Category {
+            ksni::Category::ApplicationStatus
+        }
+
+        fn icon_pixmap(&self) -> Vec<ksni::Icon> {
+            vec![self.icon.clone()]
+        }
+
+        fn tool_tip(&self) -> ksni::ToolTip {
+            ksni::ToolTip {
+                icon_name: String::new(),
+                icon_pixmap: vec![self.icon.clone()],
+                title: TRAY_APP_TITLE.to_owned(),
+                description: String::new(),
+            }
+        }
+
+        fn activate(&mut self, _x: i32, _y: i32) {
+            let _ = self.tx.send(TrayAction::ShowOrHide);
+        }
+
+        fn menu(&self) -> Vec<ksni::MenuItem<Self>> {
+            build_tray_menu_specs(&self.labels)
+                .into_iter()
+                .map(|entry| match entry {
+                    TrayMenuEntrySpec::Action { label, action } => {
+                        ksni::MenuItem::Standard(ksni::menu::StandardItem {
+                            label,
+                            activate: Box::new(move |tray: &mut Self| {
+                                let _ = tray.tx.send(action);
+                            }),
+                            ..Default::default()
+                        })
+                    }
+                    TrayMenuEntrySpec::Separator => ksni::MenuItem::Separator,
+                })
+                .collect()
+        }
+    }
+
+    struct KsniTrayController {
+        handle: Handle<KsniClipboardTray>,
+        rx: Receiver<TrayAction>,
+        guard: TrayDispatchGenerationGuard<'static>,
+    }
+
+    impl TrayController for KsniTrayController {
+        fn poll_action(&self) -> Option<TrayAction> {
+            if !self.guard.is_current() {
+                return None;
+            }
+            self.rx.try_recv().ok()
+        }
+
+        fn sync_labels(&self, labels: &NativeTrayLabels) {
+            if !self.guard.is_current() {
+                return;
+            }
+            let updated = labels.clone();
+            let _ = self.handle.update(move |tray| {
+                if tray.labels != updated {
+                    tray.labels = updated;
+                }
+            });
+        }
+    }
+
+    impl Drop for KsniTrayController {
+        fn drop(&mut self) {
+            let _ = self.handle.shutdown();
+        }
+    }
+
+    pub(super) fn create_ksni_tray(
+        initial_labels: &NativeTrayLabels,
+    ) -> Result<Box<dyn TrayController>, PlatformError> {
+        let (width, height, data) = decode_brand_tray_icon_argb32()?;
+        let icon = ksni::Icon {
+            width,
+            height,
+            data,
+        };
+        let (tx, rx) = mpsc::channel();
+        let tray = KsniClipboardTray {
+            labels: initial_labels.clone(),
+            icon,
+            tx,
+        };
+        let handle = tray
+            .assume_sni_available(true)
+            .spawn()
+            .map_err(|err| PlatformError::Tray(format!("spawn ksni tray failed: {err}")))?;
+        let guard = TrayDispatchGenerationGuard::claim(
+            &TRAY_DISPATCH_SLOT,
+            &ACTIVE_TRAY_GEN,
+            &NEXT_TRAY_GEN,
+        );
+        Ok(Box::new(KsniTrayController { handle, rx, guard }))
+    }
+}
+
+impl DesktopBackend for LinuxDesktopBackend {
+    fn try_acquire_single_instance(&self) -> Option<Box<dyn Send>> {
+        FileSingleInstanceLock::try_acquire_default().map(|lock| Box::new(lock) as Box<dyn Send>)
+    }
+
+    fn sync_launch_at_startup(&self, enabled: bool) -> Result<(), PlatformError> {
+        sync_launch_at_startup_for_os(OsKind::Linux, enabled)
+    }
+
+    fn create_tray(
+        &self,
+        initial_labels: &NativeTrayLabels,
+    ) -> Result<Box<dyn TrayController>, PlatformError> {
+        #[cfg(target_os = "linux")]
+        {
+            ksni_imp::create_ksni_tray(initial_labels)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = initial_labels;
+            let _ = decode_brand_tray_icon_argb32()?;
+            Err(PlatformError::Unsupported(
+                "Linux KSNI D-Bus system tray is only available on Linux".to_owned(),
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn sample_en_labels() -> NativeTrayLabels {
+        NativeTrayLabels {
+            show_hide: "Show / Hide".to_owned(),
+            pause_toggle: "Pause Monitoring".to_owned(),
+            ignore_next_copy: "Ignore Next Copy".to_owned(),
+            settings: "Settings".to_owned(),
+            quit: "Quit".to_owned(),
+        }
+    }
+
+    #[test]
+    fn rgba_to_argb32_converts_pixels_into_network_byte_order() {
+        let rgba = [
+            0x12, 0x34, 0x56, 0xFF, // Opaque pixel
+            0xAA, 0xBB, 0xCC, 0x80, // Translucent pixel
+            0x99, // Trailing incomplete byte ignored cleanly
+        ];
+        let argb = rgba_to_argb32_network_order(&rgba);
+        assert_eq!(argb, vec![0xFF, 0x12, 0x34, 0x56, 0x80, 0xAA, 0xBB, 0xCC]);
+    }
+
+    #[test]
+    fn brand_tray_icon_decodes_to_64x64_argb32_buffer() -> Result<(), PlatformError> {
+        let (w, h, data) = decode_brand_tray_icon_argb32()?;
+        assert_eq!((w, h), (64, 64));
+        assert_eq!(data.len(), 64 * 64 * 4);
+        Ok(())
+    }
+
+    #[test]
+    fn menu_specs_preserve_five_actions_separator_and_dynamic_label_updates() {
+        let mut labels = sample_en_labels();
+        let initial_specs = build_tray_menu_specs(&labels);
+        assert_eq!(
+            initial_specs,
+            vec![
+                TrayMenuEntrySpec::Action {
+                    label: "Show / Hide".to_owned(),
+                    action: TrayAction::ShowOrHide,
+                },
+                TrayMenuEntrySpec::Action {
+                    label: "Pause Monitoring".to_owned(),
+                    action: TrayAction::TogglePause,
+                },
+                TrayMenuEntrySpec::Action {
+                    label: "Ignore Next Copy".to_owned(),
+                    action: TrayAction::IgnoreNextCopy,
+                },
+                TrayMenuEntrySpec::Action {
+                    label: "Settings".to_owned(),
+                    action: TrayAction::OpenSettings,
+                },
+                TrayMenuEntrySpec::Separator,
+                TrayMenuEntrySpec::Action {
+                    label: "Quit".to_owned(),
+                    action: TrayAction::Quit,
+                },
+            ]
+        );
+
+        labels = NativeTrayLabels {
+            show_hide: "显示 / 隐藏 ClipboardX".to_owned(),
+            pause_toggle: "恢复剪贴板监听".to_owned(),
+            ignore_next_copy: "将跳过下一次复制".to_owned(),
+            settings: "打开设置".to_owned(),
+            quit: "退出 ClipboardX".to_owned(),
+        };
+        let updated_specs = build_tray_menu_specs(&labels);
+        assert_eq!(
+            updated_specs[1],
+            TrayMenuEntrySpec::Action {
+                label: "恢复剪贴板监听".to_owned(),
+                action: TrayAction::TogglePause,
+            }
+        );
+        assert_eq!(updated_specs[4], TrayMenuEntrySpec::Separator);
+        assert_eq!(
+            updated_specs[5],
+            TrayMenuEntrySpec::Action {
+                label: "退出 ClipboardX".to_owned(),
+                action: TrayAction::Quit,
+            }
+        );
+    }
+
+    #[test]
+    fn tray_generation_guard_prevents_old_instance_drop_from_evicting_new_instance() {
+        let slot = TrayCallbackDispatchSlot::new();
+        let active_gen = AtomicU64::new(0);
+        let next_gen = AtomicU64::new(1);
+
+        let old_guard = TrayDispatchGenerationGuard::claim(&slot, &active_gen, &next_gen);
+        assert!(old_guard.is_current());
+        assert!(!slot.ensure_single_dispatcher());
+
+        let new_guard = TrayDispatchGenerationGuard::claim(&slot, &active_gen, &next_gen);
+        assert!(!old_guard.is_current());
+        assert!(new_guard.is_current());
+
+        drop(old_guard);
+        assert!(new_guard.is_current());
+        assert!(!slot.ensure_single_dispatcher());
+
+        drop(new_guard);
+        assert!(slot.ensure_single_dispatcher());
+        slot.release_dispatcher();
+    }
+}

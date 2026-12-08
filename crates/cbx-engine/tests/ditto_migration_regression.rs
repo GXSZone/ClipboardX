@@ -11,8 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 
 use cbx_engine::{ClipboardService, import_ditto_database};
 use cbx_model::{ClipKind, ClipboardPayload, ClipboardXError, FilterTab, StorageError};
-use cbx_storage_blob::{BlobStore, sha256_hex};
-use cbx_storage_sqlite::HistoryStore;
+use cbx_storage::HistoryStore;
+use cbx_storage::{BlobStore, sha256_hex};
 use image::{ImageFormat, Rgba, RgbaImage};
 use rusqlite::{Connection, params};
 use zeroize::Zeroizing;

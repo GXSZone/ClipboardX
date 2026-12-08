@@ -1,7 +1,7 @@
 //! Right-click context menu layout/overlay and floating group-filter popover for [`HistoryPanel`].
 
 use cbx_model::{ClipItemId, ClipKind, FilterTab, PinMoveDirection, VaultEntryId, VaultRowMeta};
-use cbx_platform_bundle::AutofillAction;
+use cbx_platform::AutofillAction;
 use cbx_ui_primitives::{KitIcon, ThemePalette, kit_icon};
 use gpui_kit::prelude::*;
 use gpui_kit::{

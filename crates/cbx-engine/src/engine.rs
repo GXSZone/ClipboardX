@@ -11,7 +11,7 @@ use cbx_model::{
     ColdClipDetail, FilterTab, Group, GroupId, PinMoveDirection, StorageError, VaultEntryDraft,
     VaultEntryId, VaultRowMeta, VaultSecretDetail, VaultUnlockPolicy,
 };
-use cbx_storage_sqlite::SearchCandidate;
+use cbx_storage::SearchCandidate;
 
 use crate::hot_index::{DEFAULT_HOT_INDEX_SOFT_CAP, HotIndex};
 use crate::pinyin_index::build_pinyin_index;

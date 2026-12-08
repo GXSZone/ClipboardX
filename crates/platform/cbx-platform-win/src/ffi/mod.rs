@@ -1,0 +1,7 @@
+//! Shared low-level Win32, DWM, GDI, OLE, and keyboard-hook FFI primitives deduplicated across
+//! orthogonal Windows capability modules.
+
+pub(crate) mod kbd_hook;
+pub(crate) mod layered_curtain;
+pub(crate) mod ole;
+pub(crate) mod win32_hwnd;

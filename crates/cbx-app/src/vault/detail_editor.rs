@@ -5,7 +5,7 @@
 use std::rc::Rc;
 
 use cbx_model::{VaultEntryId, VaultRowMeta, VaultUnlockPolicy};
-use cbx_platform_bundle::AutofillAction;
+use cbx_platform::AutofillAction;
 use cbx_ui_primitives::{ThemePalette, mono_font_family, was_blind_drag_consumed};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Div, FontWeight, Hsla, div, px};

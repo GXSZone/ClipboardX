@@ -8,7 +8,7 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cbx_model::UpdaterError;
-use cbx_plat_system::SystemBackend;
+use cbx_platform_shared::SystemBackend;
 
 pub(crate) use crate::macos_stage::stage_bundle;
 pub use crate::macos_stage::{

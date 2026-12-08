@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use cbx_engine::{ClipboardService, import_ditto_database};
 use cbx_model::{ClipKind, FilterTab};
-use cbx_storage_blob::BlobStore;
-use cbx_storage_sqlite::HistoryStore;
+use cbx_storage::BlobStore;
+use cbx_storage::HistoryStore;
 use image::{ImageFormat, Rgba, RgbaImage};
 use rusqlite::{Connection, params};
 use zeroize::Zeroizing;

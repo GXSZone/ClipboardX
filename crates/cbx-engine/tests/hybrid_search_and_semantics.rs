@@ -11,8 +11,8 @@ use cbx_model::{
     AppConfig, CapturedClipboardEvent, ClipItemId, ClipKind, ClipSummary, ClipboardPayload,
     FilterTab, SmartSubtype,
 };
-use cbx_storage_blob::BlobStore;
-use cbx_storage_sqlite::{HistoryStore, SearchCandidate};
+use cbx_storage::BlobStore;
+use cbx_storage::{HistoryStore, SearchCandidate};
 use zeroize::Zeroizing;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;

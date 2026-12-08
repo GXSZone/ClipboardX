@@ -4,7 +4,7 @@
 use std::time::{Duration, Instant};
 
 use cbx_model::{ScreenRect, WindowBlurBehavior, WindowPopupPosition};
-use cbx_platform_bundle::{PlatformBundle, cleanup_stale_temp_drag_pngs};
+use cbx_platform::{PlatformBundle, cleanup_stale_temp_drag_pngs};
 use cbx_shell_fsm::{
     IdleReclaimTier, compute_standby_poll_interval, should_close_tray_menu, should_dismiss_on_blur,
 };

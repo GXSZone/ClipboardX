@@ -1,0 +1,43 @@
+#![allow(unsafe_code)]
+
+//! Unified Linux platform crate (`cbx-platform-linux`) organizing common, X11, and Wayland
+//! desktop backends over a single deduplicated `dlopen` X11 FFI and pure-Rust `zbus` D-Bus layer.
+
+pub(crate) mod ffi;
+
+pub mod common;
+pub mod wayland;
+pub mod x11;
+
+pub use cbx_platform_shared::{
+    parse_net_workarea_quads, parse_wm_class_bytes, x11_moveresize_direction,
+};
+pub use common::desktop::{
+    LinuxDesktopBackend, TrayDispatchGenerationGuard, TrayMenuEntrySpec, build_tray_menu_specs,
+    decode_brand_tray_icon_argb32, rgba_to_argb32_network_order,
+};
+pub use common::display::{LinuxDisplayBackend, resolve_linux_monitor_work_areas};
+pub use common::system::{
+    LinuxSystemBackend, classify_linux_capabilities, classify_linux_capabilities_with_portal,
+    encode_dbus_file_uri, has_dbus_session_bus_with, is_linux_wayland_env,
+    is_portal_global_shortcuts_supported, is_secret_collection_unlocked, linux_secret_store_policy,
+    parse_portal_global_shortcuts_version_reply, parse_secret_collection_unlocked_reply,
+};
+pub use wayland::clipboard::{LinuxWaylandClipboardBackend, classify_wayland_watch_probe};
+pub use wayland::input_drag::{
+    LinuxWaylandDragBackend, LinuxWaylandInputBackend, PORTAL_SHORTCUT_ID_COMPACT,
+    PORTAL_SHORTCUT_ID_PAUSE, PORTAL_SHORTCUT_ID_TOGGLE, evaluate_portal_bound_shortcuts,
+    map_portal_shortcut_signal, sanitize_dbus_sender_token, to_xdg_portal_preferred_trigger,
+};
+pub use wayland::window::{LinuxWaylandWindowFocusBackend, LinuxWaylandWindowFrameBackend};
+pub use x11::clipboard::LinuxX11ClipboardBackend;
+pub use x11::drag::{
+    LinuxX11DragBackend, XDND_DROP_FINISH_TIMEOUT, encode_xdnd_enter_flags, pack_xdnd_position_xy,
+    parse_xdnd_status_accepts, resolve_xdnd_finished_dropped,
+};
+pub use x11::focus::{LinuxX11WindowFocusBackend, resolve_x11_app_identity};
+pub use x11::input::{
+    EVDEV_FALLBACK_V_KEYCODE, HotkeyDispatchGenerationGuard, LinuxX11InputBackend,
+    execute_x11_paste_sequence_with, plan_x11_paste_sequence, resolve_v_keycode,
+};
+pub use x11::window::{LinuxX11WindowFrameBackend, outer_to_visual_rect, visual_to_outer_frame};

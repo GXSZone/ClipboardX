@@ -34,7 +34,7 @@ use cbx_engine::AppPaths;
 use cbx_model::{
     AppWindowRole, CapturedClipboardEvent, ClipboardPayload, LayoutSpec, SingleInstanceWakeup,
 };
-use cbx_platform_bundle::send_single_instance_wakeup;
+use cbx_platform::send_single_instance_wakeup;
 use cbx_ui_primitives::{AppAssets, register_embedded_fonts};
 use cbx_updater::{UpdateRecoveryNotice, begin_startup_session, handle_updater_cli_args};
 use gpui_kit::{

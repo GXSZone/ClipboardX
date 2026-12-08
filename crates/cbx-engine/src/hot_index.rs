@@ -6,7 +6,7 @@ use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_model::{ClipItemId, ClipKind, ClipSummary, FilterTab, GroupId, SmartSubtype};
-use cbx_storage_sqlite::SearchCandidate;
+use cbx_storage::SearchCandidate;
 
 use crate::search::{
     SearchContext, columns_match_filter_tab, filter_and_rank_candidates_with_context, parse_query,

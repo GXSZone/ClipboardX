@@ -1,0 +1,446 @@
+//! Linux X11 / Wayland [`SystemBackend`] implementation.
+//!
+//! Performs live session protocol classification (`LinuxX11`, `LinuxWaylandWithXWayland`,
+//! `LinuxWaylandPure`), pure-Rust `zbus` fail-closed D-Bus Secret Service
+//! (`org.freedesktop.secrets`) availability and unlock probing, Portal `GlobalShortcuts` version
+//! probing, glibc `malloc_trim(0)` working-set reclamation, atomic directory exchange, native
+//! `zenity`/`kdialog` confirmation alerts, `xdg-open` URL launching, and pure-Rust `zbus`
+//! `org.freedesktop.FileManager1.ShowItems` file reveal with `xdg-open` parent-directory fallback.
+
+use std::io;
+use std::path::Path;
+
+use cbx_model::{ClipboardWatchMode, PlatformCapabilities, PlatformError, SecretStorePolicy};
+use cbx_platform_shared::{
+    SystemBackend, query_unix_utc_offset_seconds, swap_directories_with_rollback,
+    validate_external_http_url, validate_reveal_path,
+};
+
+pub use crate::ffi::dbus::{
+    encode_dbus_file_uri, has_dbus_session_bus_with, is_portal_global_shortcuts_supported,
+    is_secret_collection_unlocked, parse_portal_global_shortcuts_version_reply,
+    parse_secret_collection_unlocked_reply,
+};
+
+/// Isolated Linux system capability probe, shell integration, and working-set backend.
+#[derive(Debug, Default, Clone, Copy)]
+pub struct LinuxSystemBackend;
+
+impl LinuxSystemBackend {
+    pub const fn new() -> Self {
+        Self
+    }
+}
+
+/// Detects whether environment variables indicate a Wayland desktop session.
+pub fn is_linux_wayland_env(has_wayland_display: bool, xdg_session_type: Option<&str>) -> bool {
+    has_wayland_display
+        || xdg_session_type
+            .map(|s| s.eq_ignore_ascii_case("wayland"))
+            .unwrap_or(false)
+}
+
+/// Maps verified Linux Secret Service availability to [`SecretStorePolicy`] (fail-closed).
+pub const fn linux_secret_store_policy(secret_service_unlocked: bool) -> SecretStorePolicy {
+    if secret_service_unlocked {
+        SecretStorePolicy::OsKeyring
+    } else {
+        SecretStorePolicy::LocalProtectedFileWithKeyringMigration
+    }
+}
+
+/// Pure capability classifier distinguishing native X11, Wayland+XWayland, and pure Wayland
+/// sessions while applying fail-closed Secret Service policy, Portal GlobalShortcuts availability,
+/// and XTest paste availability.
+pub const fn classify_linux_capabilities(
+    is_wayland: bool,
+    has_wayland_display: bool,
+    has_x11_bridge: bool,
+    has_xtest: bool,
+    secret_service_unlocked: bool,
+) -> PlatformCapabilities {
+    classify_linux_capabilities_with_portal(
+        is_wayland,
+        has_wayland_display,
+        has_x11_bridge,
+        has_xtest,
+        secret_service_unlocked,
+        false,
+    )
+}
+
+/// Extended Linux capability classifier incorporating XDG Desktop Portal `GlobalShortcuts` state.
+pub const fn classify_linux_capabilities_with_portal(
+    is_wayland: bool,
+    has_wayland_display: bool,
+    has_x11_bridge: bool,
+    has_xtest: bool,
+    secret_service_unlocked: bool,
+    portal_global_shortcuts: bool,
+) -> PlatformCapabilities {
+    let secret_policy = linux_secret_store_policy(secret_service_unlocked);
+    if is_wayland {
+        let watch_mode = if has_wayland_display {
+            ClipboardWatchMode::WaylandDataControlPolling
+        } else {
+            ClipboardWatchMode::Unavailable
+        };
+        PlatformCapabilities::linux_wayland(has_x11_bridge, watch_mode)
+            .with_secret_store_policy(secret_policy)
+            .with_portal_global_shortcuts(portal_global_shortcuts)
+    } else {
+        let mut caps = PlatformCapabilities::linux_x11().with_secret_store_policy(secret_policy);
+        caps.auto_paste = has_x11_bridge && has_xtest;
+        caps.foreground_window_capture = has_x11_bridge;
+        caps.confidential_marker_probe = has_x11_bridge;
+        caps.global_hotkey_supported = has_x11_bridge;
+        caps.native_drag_out = has_x11_bridge;
+        caps.absolute_screen_coords = has_x11_bridge;
+        caps
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod linux_imp {
+    use std::io;
+    use std::path::Path;
+    use std::process::Command;
+
+    use cbx_model::PlatformError;
+
+    use crate::ffi::dbus::try_file_manager_show_item;
+
+    pub(super) fn show_confirm_via_desktop_tools(
+        title: &str,
+        message: &str,
+        confirm_label: &str,
+    ) -> io::Result<bool> {
+        let mut zenity = Command::new("zenity");
+        zenity
+            .arg("--question")
+            .arg(format!("--title={title}"))
+            .arg(format!("--text={message}"))
+            .arg(format!("--ok-label={confirm_label}"));
+        match zenity.status() {
+            Ok(status) => return Ok(status.success()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::debug!(error = %err, "zenity confirm dialog failed; trying kdialog");
+            }
+        }
+
+        let mut kdialog = Command::new("kdialog");
+        kdialog
+            .arg("--title")
+            .arg(title)
+            .arg("--yes-label")
+            .arg(confirm_label)
+            .arg("--yesno")
+            .arg(message);
+        match kdialog.status() {
+            Ok(status) => return Ok(status.success()),
+            Err(err) if err.kind() == io::ErrorKind::NotFound => {}
+            Err(err) => {
+                tracing::debug!(error = %err, "kdialog confirm dialog failed; degrading gracefully");
+            }
+        }
+
+        tracing::warn!(
+            title,
+            "neither zenity nor kdialog is available for native Linux confirm dialog; returning false"
+        );
+        Ok(false)
+    }
+
+    fn open_directory_with_xdg(dir: &Path) -> Result<(), PlatformError> {
+        let target = if dir.as_os_str().is_empty() {
+            Path::new(".")
+        } else {
+            dir
+        };
+        Command::new("xdg-open")
+            .arg(target)
+            .spawn()
+            .map_err(|err| PlatformError::Unsupported(format!("open directory failed: {err}")))?;
+        Ok(())
+    }
+
+    pub(super) fn reveal_path_on_linux(validated_path: &str) -> Result<(), PlatformError> {
+        let target = Path::new(validated_path);
+        if !target.exists() {
+            if let Some(parent) = target.parent().filter(|p| p.exists()) {
+                return open_directory_with_xdg(parent);
+            }
+            return Err(PlatformError::Unsupported(
+                "target file or directory does not exist".to_owned(),
+            ));
+        }
+
+        if try_file_manager_show_item(target) {
+            return Ok(());
+        }
+
+        if target.is_dir() {
+            open_directory_with_xdg(target)
+        } else {
+            open_directory_with_xdg(target.parent().unwrap_or(target))
+        }
+    }
+
+    pub(super) fn open_url_on_linux(validated_url: &str) -> Result<(), PlatformError> {
+        Command::new("xdg-open")
+            .arg(validated_url)
+            .spawn()
+            .map_err(|err| PlatformError::Unsupported(format!("open browser failed: {err}")))?;
+        Ok(())
+    }
+}
+
+impl SystemBackend for LinuxSystemBackend {
+    fn detect_capabilities(&self) -> PlatformCapabilities {
+        let has_wayland_display =
+            std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+        let xdg_session_type = std::env::var("XDG_SESSION_TYPE").ok();
+        let is_wayland = is_linux_wayland_env(has_wayland_display, xdg_session_type.as_deref());
+
+        #[cfg(target_os = "linux")]
+        let (has_x11_bridge, has_xtest, secret_ready, portal_shortcuts) = {
+            let (has_bridge, xtest) = crate::ffi::x11::probe_x11_and_xtest(!is_wayland);
+            let secret = crate::ffi::dbus::probe_secret_service_unlocked();
+            let portal = if is_wayland {
+                crate::ffi::dbus::probe_portal_global_shortcuts()
+            } else {
+                false
+            };
+            (has_bridge, xtest, secret, portal)
+        };
+        #[cfg(not(target_os = "linux"))]
+        let (has_x11_bridge, has_xtest, secret_ready, portal_shortcuts) = (
+            std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty()),
+            false,
+            false,
+            false,
+        );
+
+        classify_linux_capabilities_with_portal(
+            is_wayland,
+            has_wayland_display,
+            has_x11_bridge,
+            has_xtest,
+            secret_ready,
+            portal_shortcuts,
+        )
+    }
+
+    fn local_utc_offset_seconds(&self) -> i32 {
+        query_unix_utc_offset_seconds()
+    }
+
+    fn trim_process_working_set(&self) {
+        #[cfg(target_os = "linux")]
+        crate::ffi::libc_ext::trim_glibc_working_set();
+    }
+
+    fn atomic_swap_directories(&self, a: &Path, b: &Path) -> io::Result<()> {
+        if !a.exists() || !b.exists() {
+            return Err(io::Error::new(
+                io::ErrorKind::NotFound,
+                "both directories must exist before atomic swap",
+            ));
+        }
+        if !a.is_dir() || !b.is_dir() {
+            return Err(io::Error::new(
+                io::ErrorKind::InvalidInput,
+                "atomic_swap_directories requires both paths to be directories",
+            ));
+        }
+        if a == b {
+            return Ok(());
+        }
+
+        #[cfg(target_os = "linux")]
+        if crate::ffi::libc_ext::try_renameat2_exchange(a, b)? {
+            return Ok(());
+        }
+
+        swap_directories_with_rollback(a, b)
+    }
+
+    fn show_native_confirm_dialog(
+        &self,
+        title: &str,
+        message: &str,
+        confirm_label: &str,
+    ) -> io::Result<bool> {
+        #[cfg(target_os = "linux")]
+        {
+            linux_imp::show_confirm_via_desktop_tools(title, message, confirm_label)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (title, message, confirm_label);
+            Ok(false)
+        }
+    }
+
+    fn open_external_url(&self, url: &str) -> Result<(), PlatformError> {
+        let valid = validate_external_http_url(url)?;
+        #[cfg(target_os = "linux")]
+        {
+            linux_imp::open_url_on_linux(valid)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = valid;
+            Err(PlatformError::Unsupported(
+                "Linux xdg-open browser launcher is unavailable on non-Linux target".to_owned(),
+            ))
+        }
+    }
+
+    fn reveal_file_in_os(&self, raw_path: &str) -> Result<(), PlatformError> {
+        let valid = validate_reveal_path(raw_path)?;
+        #[cfg(target_os = "linux")]
+        {
+            linux_imp::reveal_path_on_linux(valid)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = valid;
+            Err(PlatformError::Unsupported(
+                "Linux file manager reveal is unavailable on non-Linux target".to_owned(),
+            ))
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cbx_model::{CapabilityState, DisplaySession};
+
+    use super::*;
+
+    #[test]
+    fn capability_classifier_covers_x11_xwayland_pure_wayland_and_fail_closed_secrets() {
+        let x11_ready = classify_linux_capabilities(false, false, true, true, true);
+        assert_eq!(x11_ready.session, DisplaySession::LinuxX11);
+        assert!(x11_ready.auto_paste);
+        assert!(x11_ready.global_hotkey_supported);
+        assert!(x11_ready.native_drag_out);
+        assert_eq!(x11_ready.secret_store_policy, SecretStorePolicy::OsKeyring);
+
+        let x11_no_xtest_or_keyring = classify_linux_capabilities(false, false, true, false, false);
+        assert_eq!(x11_no_xtest_or_keyring.session, DisplaySession::LinuxX11);
+        assert!(!x11_no_xtest_or_keyring.auto_paste);
+        assert_eq!(
+            x11_no_xtest_or_keyring.secret_store_policy,
+            SecretStorePolicy::LocalProtectedFileWithKeyringMigration
+        );
+
+        let xwayland = classify_linux_capabilities(true, true, true, true, true);
+        assert_eq!(xwayland.session, DisplaySession::LinuxWaylandWithXWayland);
+        assert_eq!(
+            xwayland.clipboard_watch_mode,
+            ClipboardWatchMode::WaylandDataControlPolling
+        );
+        assert!(!xwayland.auto_paste);
+        assert!(xwayland.native_drag_out);
+
+        let pure_wayland = classify_linux_capabilities(true, true, false, false, false);
+        assert_eq!(pure_wayland.session, DisplaySession::LinuxWaylandPure);
+        assert!(!pure_wayland.native_drag_out);
+        assert!(!pure_wayland.absolute_screen_coords);
+        assert_eq!(
+            pure_wayland.secret_store_policy,
+            SecretStorePolicy::LocalProtectedFileWithKeyringMigration
+        );
+        assert_eq!(
+            pure_wayland.global_hotkey_state(),
+            CapabilityState::Unsupported
+        );
+        assert!(pure_wayland.requires_wayland_toggle_binding());
+
+        let wayland_with_portal =
+            classify_linux_capabilities_with_portal(true, true, false, false, true, true);
+        assert!(wayland_with_portal.portal_global_shortcuts);
+        assert_eq!(
+            wayland_with_portal.global_hotkey_state(),
+            CapabilityState::Degraded
+        );
+        assert!(!wayland_with_portal.requires_wayland_toggle_binding());
+    }
+
+    #[test]
+    fn dbus_session_and_secret_service_unlock_probes_are_fail_closed() {
+        let valid_bus = Path::new("/run/user/1000/bus");
+        assert!(has_dbus_session_bus_with(
+            Some("unix:path=/run/user/1000/bus,guid=1234"),
+            None,
+            |p| p == valid_bus
+        ));
+        assert!(!has_dbus_session_bus_with(
+            Some("unix:path=/run/user/1000/missing"),
+            Some("/run/user/1000"),
+            |p| p == valid_bus
+        ));
+        assert!(has_dbus_session_bus_with(
+            Some("unix:abstract=/tmp/dbus-abc"),
+            None,
+            |_| false
+        ));
+        assert!(has_dbus_session_bus_with(
+            Some("unix:runtime=yes"),
+            Some("/run/user/1000"),
+            |p| p == valid_bus
+        ));
+
+        assert!(is_secret_collection_unlocked(Some(false)));
+        assert!(!is_secret_collection_unlocked(Some(true)));
+        assert!(!is_secret_collection_unlocked(None));
+
+        assert!(is_portal_global_shortcuts_supported(Some(1)));
+        assert!(is_portal_global_shortcuts_supported(Some(2)));
+        assert!(!is_portal_global_shortcuts_supported(Some(0)));
+        assert!(!is_portal_global_shortcuts_supported(None));
+
+        assert!(parse_secret_collection_unlocked_reply(
+            true,
+            "method return time=1.0 sender=:1.12 -> dest=:1.99 reply_serial=2\n   variant       boolean false\n"
+        ));
+        assert!(!parse_secret_collection_unlocked_reply(
+            true,
+            "   variant       boolean true\n"
+        ));
+        assert!(!parse_secret_collection_unlocked_reply(
+            false,
+            "   variant       boolean false\n"
+        ));
+        assert!(!parse_secret_collection_unlocked_reply(true, ""));
+        assert!(parse_portal_global_shortcuts_version_reply(
+            true,
+            "   variant       uint32 1\n"
+        ));
+        assert!(!parse_portal_global_shortcuts_version_reply(
+            true,
+            "   variant       uint32 0\n"
+        ));
+        assert!(!parse_portal_global_shortcuts_version_reply(
+            false,
+            "   variant       uint32 2\n"
+        ));
+    }
+
+    #[test]
+    fn url_reveal_validation_and_dbus_file_uri_encoding_reject_unsafe_inputs() {
+        let backend = LinuxSystemBackend::new();
+        assert!(backend.open_external_url("javascript:alert(1)").is_err());
+        assert!(backend.open_external_url("file:///etc/passwd").is_err());
+        assert!(backend.reveal_file_in_os("   ").is_err());
+        assert!(!backend.native_ocr_provider().is_available());
+
+        assert_eq!(
+            encode_dbus_file_uri(Path::new("/home/alice/My Photos/a,b 1.png")),
+            Some("file:///home/alice/My%20Photos/a%2Cb%201.png".to_owned())
+        );
+    }
+}

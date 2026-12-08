@@ -23,7 +23,7 @@ use cbx_model::{
     ClipItem, ClipItemId, ClipKind, ClipRowMeta, FilterTab, Group, GroupId, SmartSubtype,
     VaultEntryId, VaultRowMeta,
 };
-use cbx_platform_bundle::is_native_drag_active;
+use cbx_platform::is_native_drag_active;
 use cbx_ui_primitives::{
     ThemePalette, allows_search_focus, lerp_f32, sync_component_theme, sync_readonly_textarea,
     ui_font_family,

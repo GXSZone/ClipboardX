@@ -1,0 +1,18 @@
+[package]
+name = "cbx-platform-shared"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+auto-launch.workspace = true
+cbx-model.workspace = true
+global-hotkey.workspace = true
+hex.workspace = true
+image.workspace = true
+sha2.workspace = true
+tracing.workspace = true

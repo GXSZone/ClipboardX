@@ -5,8 +5,8 @@ use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_model::{ClipKind, ClipboardPayload, ClipboardXError, GroupId, SmartSubtype};
-use cbx_storage_blob::sha256_hex;
-use cbx_storage_sqlite::{
+use cbx_storage::sha256_hex;
+use cbx_storage::{
     DittoStreamItem, HistoryStore, ImportClipOptions, NewClipRecord, stream_ditto_database,
 };
 use serde_json::json;
@@ -311,7 +311,7 @@ mod tests {
     use std::sync::Arc;
 
     use cbx_model::{AppConfig, CapturedClipboardEvent, ClipboardPayload};
-    use cbx_storage_blob::BlobStore;
+    use cbx_storage::BlobStore;
     use rusqlite::{Connection, params};
     use zeroize::Zeroizing;
 

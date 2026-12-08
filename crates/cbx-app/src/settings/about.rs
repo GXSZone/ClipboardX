@@ -5,7 +5,7 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use cbx_model::{AppConfig, CapabilityState, UpdateChannel, UpdateReleaseInfo};
-use cbx_platform_bundle::SystemBackend;
+use cbx_platform::SystemBackend;
 use cbx_ui_primitives::{
     AppIcon, ThemePalette, app_icon, brand_app_icon, mono_font_family, was_blind_drag_consumed,
 };

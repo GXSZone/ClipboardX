@@ -31,7 +31,7 @@ pub use archive::{
     CbxArchive, CbxExportStats, CbxImportStats, merge_imported_config_for_os,
     sanitize_config_for_archive,
 };
-pub use cbx_storage_sqlite::detect_default_ditto_db_path;
+pub use cbx_storage::detect_default_ditto_db_path;
 pub use coalescer::{ClipboardCoalescer, CoalesceDecision};
 pub use config::ConfigStore;
 pub use ditto::{DittoImportStats, import_ditto_database};

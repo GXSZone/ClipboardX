@@ -4,54 +4,15 @@ members = [
     # Domain models, configuration, themes, geometry space, and error contracts
     "crates/cbx-model",
 
-    # Pure-safe OS capability contracts
-    "crates/platform/contracts/cbx-plat-window-frame",
-    "crates/platform/contracts/cbx-plat-window-focus",
-    "crates/platform/contracts/cbx-plat-display",
-    "crates/platform/contracts/cbx-plat-clipboard",
-    "crates/platform/contracts/cbx-plat-input",
-    "crates/platform/contracts/cbx-plat-drag",
-    "crates/platform/contracts/cbx-plat-desktop",
-    "crates/platform/contracts/cbx-plat-system",
+    # Three-layer OS platform subsystem: shared contracts/algorithms, per-OS isolated crates, and safe facade
+    "crates/platform/cbx-platform-shared",
+    "crates/platform/cbx-platform-win",
+    "crates/platform/cbx-platform-macos",
+    "crates/platform/cbx-platform-linux",
+    "crates/platform/cbx-platform",
 
-    # Windows isolated platform micro-crates
-    "crates/platform/win/cbx-win-window-frame",
-    "crates/platform/win/cbx-win-window-focus",
-    "crates/platform/win/cbx-win-display",
-    "crates/platform/win/cbx-win-clipboard",
-    "crates/platform/win/cbx-win-input",
-    "crates/platform/win/cbx-win-drag",
-    "crates/platform/win/cbx-win-desktop",
-    "crates/platform/win/cbx-win-system",
-
-    # macOS isolated platform micro-crates
-    "crates/platform/macos/cbx-macos-window-frame",
-    "crates/platform/macos/cbx-macos-window-focus",
-    "crates/platform/macos/cbx-macos-display",
-    "crates/platform/macos/cbx-macos-clipboard",
-    "crates/platform/macos/cbx-macos-input",
-    "crates/platform/macos/cbx-macos-drag",
-    "crates/platform/macos/cbx-macos-desktop",
-    "crates/platform/macos/cbx-macos-system",
-
-    # Linux isolated platform micro-crates (common, X11, and Wayland)
-    "crates/platform/linux/cbx-linux-display",
-    "crates/platform/linux/cbx-linux-desktop",
-    "crates/platform/linux/cbx-linux-system",
-    "crates/platform/linux/cbx-linux-x11-window-frame",
-    "crates/platform/linux/cbx-linux-x11-window-focus",
-    "crates/platform/linux/cbx-linux-x11-clipboard",
-    "crates/platform/linux/cbx-linux-x11-input-drag",
-    "crates/platform/linux/cbx-linux-wayland-window",
-    "crates/platform/linux/cbx-linux-wayland-clipboard",
-    "crates/platform/linux/cbx-linux-wayland-input-drag",
-
-    # Pure-safe OS bundle assembly facade
-    "crates/platform/cbx-platform-bundle",
-
-    # Encrypted storage, OCR, self-updater, search engine, and pure shell state machine
-    "crates/cbx-storage-blob",
-    "crates/cbx-storage-sqlite",
+    # Storage persistence, OCR, self-updater, search engine, and pure shell state machine
+    "crates/cbx-storage",
     "crates/cbx-ocr",
     "crates/cbx-updater",
     "crates/cbx-engine",
@@ -86,43 +47,12 @@ dbg_macro = "deny"
 
 [workspace.dependencies]
 cbx-model = { path = "crates/cbx-model" }
-cbx-plat-window-frame = { path = "crates/platform/contracts/cbx-plat-window-frame" }
-cbx-plat-window-focus = { path = "crates/platform/contracts/cbx-plat-window-focus" }
-cbx-plat-display = { path = "crates/platform/contracts/cbx-plat-display" }
-cbx-plat-clipboard = { path = "crates/platform/contracts/cbx-plat-clipboard" }
-cbx-plat-input = { path = "crates/platform/contracts/cbx-plat-input" }
-cbx-plat-drag = { path = "crates/platform/contracts/cbx-plat-drag" }
-cbx-plat-desktop = { path = "crates/platform/contracts/cbx-plat-desktop" }
-cbx-plat-system = { path = "crates/platform/contracts/cbx-plat-system" }
-cbx-win-window-frame = { path = "crates/platform/win/cbx-win-window-frame" }
-cbx-win-window-focus = { path = "crates/platform/win/cbx-win-window-focus" }
-cbx-win-display = { path = "crates/platform/win/cbx-win-display" }
-cbx-win-clipboard = { path = "crates/platform/win/cbx-win-clipboard" }
-cbx-win-input = { path = "crates/platform/win/cbx-win-input" }
-cbx-win-drag = { path = "crates/platform/win/cbx-win-drag" }
-cbx-win-desktop = { path = "crates/platform/win/cbx-win-desktop" }
-cbx-win-system = { path = "crates/platform/win/cbx-win-system" }
-cbx-macos-window-frame = { path = "crates/platform/macos/cbx-macos-window-frame" }
-cbx-macos-window-focus = { path = "crates/platform/macos/cbx-macos-window-focus" }
-cbx-macos-display = { path = "crates/platform/macos/cbx-macos-display" }
-cbx-macos-clipboard = { path = "crates/platform/macos/cbx-macos-clipboard" }
-cbx-macos-input = { path = "crates/platform/macos/cbx-macos-input" }
-cbx-macos-drag = { path = "crates/platform/macos/cbx-macos-drag" }
-cbx-macos-desktop = { path = "crates/platform/macos/cbx-macos-desktop" }
-cbx-macos-system = { path = "crates/platform/macos/cbx-macos-system" }
-cbx-linux-display = { path = "crates/platform/linux/cbx-linux-display" }
-cbx-linux-desktop = { path = "crates/platform/linux/cbx-linux-desktop" }
-cbx-linux-system = { path = "crates/platform/linux/cbx-linux-system" }
-cbx-linux-x11-window-frame = { path = "crates/platform/linux/cbx-linux-x11-window-frame" }
-cbx-linux-x11-window-focus = { path = "crates/platform/linux/cbx-linux-x11-window-focus" }
-cbx-linux-x11-clipboard = { path = "crates/platform/linux/cbx-linux-x11-clipboard" }
-cbx-linux-x11-input-drag = { path = "crates/platform/linux/cbx-linux-x11-input-drag" }
-cbx-linux-wayland-window = { path = "crates/platform/linux/cbx-linux-wayland-window" }
-cbx-linux-wayland-clipboard = { path = "crates/platform/linux/cbx-linux-wayland-clipboard" }
-cbx-linux-wayland-input-drag = { path = "crates/platform/linux/cbx-linux-wayland-input-drag" }
-cbx-platform-bundle = { path = "crates/platform/cbx-platform-bundle" }
-cbx-storage-blob = { path = "crates/cbx-storage-blob" }
-cbx-storage-sqlite = { path = "crates/cbx-storage-sqlite" }
+cbx-platform-shared = { path = "crates/platform/cbx-platform-shared" }
+cbx-platform-win = { path = "crates/platform/cbx-platform-win" }
+cbx-platform-macos = { path = "crates/platform/cbx-platform-macos" }
+cbx-platform-linux = { path = "crates/platform/cbx-platform-linux" }
+cbx-platform = { path = "crates/platform/cbx-platform" }
+cbx-storage = { path = "crates/cbx-storage" }
 cbx-ocr = { path = "crates/cbx-ocr" }
 cbx-updater = { path = "crates/cbx-updater" }
 cbx-engine = { path = "crates/cbx-engine" }

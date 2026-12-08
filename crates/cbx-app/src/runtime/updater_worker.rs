@@ -17,7 +17,7 @@ use cbx_ocr::{
     ChildCommandConfigurator, InstalledOcrPlugin, OcrPluginManager,
     resolve_active_provider_with_configurator,
 };
-use cbx_platform_bundle::{
+use cbx_platform::{
     PlatformBundle, clear_stale_single_instance_wakeup, load_image_file_as_png_bytes,
     poll_single_instance_wakeup, single_image_file_path_from_payload,
 };

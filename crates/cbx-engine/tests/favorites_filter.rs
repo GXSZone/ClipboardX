@@ -5,8 +5,8 @@ use std::sync::Arc;
 
 use cbx_engine::ClipboardService;
 use cbx_model::{AppConfig, CapturedClipboardEvent, ClipboardPayload, FilterTab};
-use cbx_storage_blob::BlobStore;
-use cbx_storage_sqlite::HistoryStore;
+use cbx_storage::BlobStore;
+use cbx_storage::HistoryStore;
 use zeroize::Zeroizing;
 
 fn make_service(

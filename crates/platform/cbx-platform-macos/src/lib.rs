@@ -1,0 +1,58 @@
+#![allow(unsafe_code)]
+
+//! macOS consolidated platform crate uniting the 8 orthogonal capability fault domains
+//! (`clipboard`, `desktop`, `display`, `drag`, `focus`, `input`, `system`, `window`) over a
+//! deduplicated Objective-C, AppKit, CoreFoundation, CoreGraphics, Accessibility, Carbon, and
+//! Security FFI layer.
+
+#[cfg(target_os = "macos")]
+pub(crate) mod ffi;
+
+pub mod clipboard;
+pub mod desktop;
+pub mod display;
+pub mod drag;
+pub mod focus;
+pub mod input;
+pub mod system;
+pub mod window;
+
+pub use clipboard::{
+    MACOS_NATIVE_PNG_UTI, MICROSOFT_WORD_LINK_SOURCE_TYPE, MICROSOFT_WORD_OBJECT_LINK_TYPE,
+    MacosClipboardBackend, has_any_confidential_pasteboard_type,
+    has_deferred_word_link_object_types,
+};
+pub use desktop::{MacosDesktopBackend, decode_brand_tray_icon_rgba, map_macos_tray_click};
+pub use display::{
+    MacosDisplayBackend, cocoa_mouse_location_to_top_left_pts, resolve_work_area_in_space,
+};
+pub use drag::{
+    MacosDragBackend, NS_DRAG_OPERATION_COPY, NS_DRAG_OPERATION_GENERIC,
+    compute_local_drag_frame_origin, is_drag_payload_empty, source_operation_mask_for_payload,
+};
+pub use focus::{
+    MacosWindowFocusBackend, POPUP_HIDDEN_COLLECTION_BEHAVIOR, POPUP_VISIBLE_COLLECTION_BEHAVIOR,
+    is_valid_ax_caret_size, popup_collection_behavior, popup_logical_corner_radius,
+};
+pub use input::{
+    K_CG_EVENT_FILTER_MASK_PERMIT_LOCAL_KEYBOARD_EVENTS,
+    K_CG_EVENT_FILTER_MASK_PERMIT_LOCAL_MOUSE_EVENTS,
+    K_CG_EVENT_FILTER_MASK_PERMIT_SYSTEM_DEFINED_EVENTS, K_CG_EVENT_FLAG_DEVICE_LEFT_COMMAND,
+    K_CG_EVENT_FLAG_MASK_ALTERNATE, K_CG_EVENT_FLAG_MASK_COMMAND, K_CG_EVENT_FLAG_MASK_CONTROL,
+    K_CG_EVENT_FLAG_MASK_SHIFT, K_CG_EVENT_SUPPRESSION_STATE_REMOTE_MOUSE_DRAG,
+    K_CG_EVENT_SUPPRESSION_STATE_SUPPRESSION_INTERVAL, MacosInputBackend, modifiers_match_cg_flags,
+    paste_command_event_flags, paste_event_flags_for_shortcut, paste_local_events_filter_mask,
+    simulated_key_to_macos_keycode,
+};
+pub use system::{
+    DARWIN_RENAME_SWAP, MacosNativeOcrProvider, MacosSystemBackend,
+    classify_macos_secret_store_policy, should_fallback_from_renamex_np,
+};
+pub use window::{
+    MAIN_WINDOW_HIDDEN_COLLECTION_BEHAVIOR, MAIN_WINDOW_VISIBLE_COLLECTION_BEHAVIOR,
+    MacosWindowFrameBackend, NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES,
+    NS_WINDOW_COLLECTION_BEHAVIOR_FULL_SCREEN_AUXILIARY,
+    NS_WINDOW_COLLECTION_BEHAVIOR_MOVE_TO_ACTIVE_SPACE, NS_WINDOW_COLLECTION_BEHAVIOR_STATIONARY,
+    NS_WINDOW_SHARING_NONE, NS_WINDOW_SHARING_READ_ONLY, logical_corner_radius,
+    main_window_collection_behavior, sharing_type_for_capture_protection,
+};

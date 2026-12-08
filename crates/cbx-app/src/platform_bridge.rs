@@ -1,11 +1,11 @@
-//! Zero-`target_os` desktop capability facade bridging [`cbx_platform_bundle::PlatformBundle`],
+//! Zero-`target_os` desktop capability facade bridging [`cbx_platform::PlatformBundle`],
 //! [`cbx_shell_fsm::policy`], and GPUI window shell interactions.
 
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use cbx_model::{AppWindowRole, PlatformCapabilities, WindowResizeEdge, wayland_window_app_id};
-pub use cbx_platform_bundle::PlatformBundle;
+pub use cbx_platform::PlatformBundle;
 use cbx_shell_fsm::{
     hover_popup_canvas_size_for, is_panel_initially_focused_for, needs_window_active_poll_for,
     platform_meta_key_label_for, primary_shortcut_modifier_label_for, resolve_main_panel_app_id,

@@ -10,8 +10,7 @@ workspace = true
 
 [dependencies]
 cbx-model.workspace = true
-cbx-storage-blob.workspace = true
-cbx-storage-sqlite.workspace = true
+cbx-storage.workspace = true
 arc-swap.workspace = true
 crossbeam-channel.workspace = true
 nucleo-matcher.workspace = true

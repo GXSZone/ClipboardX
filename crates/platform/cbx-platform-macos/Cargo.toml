@@ -1,0 +1,19 @@
+[package]
+name = "cbx-platform-macos"
+version.workspace = true
+edition.workspace = true
+rust-version.workspace = true
+license.workspace = true
+
+[lints]
+workspace = true
+
+[dependencies]
+cbx-model.workspace = true
+cbx-platform-shared.workspace = true
+image.workspace = true
+tracing.workspace = true
+
+[target.'cfg(target_os = "macos")'.dependencies]
+global-hotkey.workspace = true
+tray-icon.workspace = true

@@ -14,7 +14,7 @@ use cbx_model::{
     AppConfig, ArchiveError, ClipItem, ClipboardXError, Group, GroupId, OsKind, VaultEntry,
     VaultEntryDraft,
 };
-use cbx_storage_sqlite::{HistoryStore, ImportClipOptions, NewClipRecord};
+use cbx_storage::{HistoryStore, ImportClipOptions, NewClipRecord};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rand::Rng;
@@ -725,8 +725,8 @@ mod tests {
     use std::sync::Arc;
 
     use cbx_model::{SecretStore, StorageError};
-    use cbx_storage_blob::BlobStore;
-    use cbx_storage_sqlite::VaultStore;
+    use cbx_storage::BlobStore;
+    use cbx_storage::VaultStore;
 
     use super::*;
 

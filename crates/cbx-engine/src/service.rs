@@ -9,8 +9,8 @@ use cbx_model::{
     ClipboardPayload, ClipboardXError, FilterTab, Group, GroupId, PinMoveDirection,
     RetentionPolicy, SemanticInsights, SmartSubtype, extract_visible_text_from_html,
 };
-use cbx_storage_blob::sha256_hex;
-use cbx_storage_sqlite::{HistoryStore, ImportClipOptions, NewClipRecord, SearchCandidate};
+use cbx_storage::sha256_hex;
+use cbx_storage::{HistoryStore, ImportClipOptions, NewClipRecord, SearchCandidate};
 use serde_json::{Map, Value, json};
 
 use crate::inspector::inspect_text;
@@ -909,7 +909,7 @@ mod tests {
     use std::path::PathBuf;
     use std::sync::Arc;
 
-    use cbx_storage_blob::BlobStore;
+    use cbx_storage::BlobStore;
     use image::{ImageFormat, Rgba, RgbaImage};
     use zeroize::Zeroizing;
 

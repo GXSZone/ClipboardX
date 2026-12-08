@@ -1,0 +1,683 @@
+//! AppKit `NSApplication`, `NSWorkspace`, `NSWindow` role management, heterogeneous multi-display
+//! `NSScreen` coordinate mapping, and `NSPasteboard` / `NSBitmapImageRep` FFI helpers.
+
+use std::ffi::c_void;
+
+use cbx_model::{
+    ClipboardPayload, CocoaMultiDisplaySpace, CocoaScreenMetrics, PlatformError, ScreenPoint,
+    ScreenRect, WindowRole, cocoa_rect_to_top_left, global_window_chrome, global_window_roles,
+    sanitize_backing_scale, select_work_area_for_point, top_left_to_cocoa_origin,
+};
+use cbx_platform_shared::{normalize_html_for_clipboard_write, read_png_ihdr_dimensions};
+
+use super::ax_cg::{CGDisplayBounds, CGMainDisplayID};
+use super::objc::{
+    AutoreleasePool, CgPoint, CgRect, CgSize, cls, msg_bool0, msg_bool1_isize, msg_bool1_ptr,
+    msg_bool2_ptr_ptr, msg_f64_0, msg_isize0, msg_point0, msg_ptr0, msg_ptr1_ptr, msg_ptr1_usize,
+    msg_ptr2_usize_ptr, msg_rect0, msg_usize0, msg_void_set_frame, msg_void1_ptr, msg_void1_usize,
+    nsdata_to_vec, nsstring_to_rust_lossless, rust_to_nsstring, sel, slice_to_nsdata,
+};
+
+pub(crate) const NS_NORMAL_WINDOW_LEVEL: isize = 0;
+pub(crate) const NS_FLOATING_WINDOW_LEVEL: isize = 3;
+pub(crate) const NS_APPLICATION_ACTIVATION_POLICY_REGULAR: isize = 0;
+pub(crate) const NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS: usize = 1 << 1;
+
+const NS_APPLICATION_ACTIVATION_POLICY_ACCESSORY: isize = 1;
+const NS_WINDOW_SHARING_NONE: usize = 0;
+const NS_BITMAP_IMAGE_FILE_TYPE_PNG: usize = 4;
+
+pub(crate) struct MacosRawPasteboard {
+    pub(crate) formats: Vec<String>,
+    pub(crate) files: Vec<String>,
+    pub(crate) plain_text: Option<String>,
+    pub(crate) html: Option<String>,
+    pub(crate) rtf: Option<String>,
+    pub(crate) native_png: Option<Vec<u8>>,
+    pub(crate) raw_tiff: Option<Vec<u8>>,
+}
+
+pub(crate) unsafe fn shared_application() -> *mut c_void {
+    // SAFETY: Queries `[NSApplication sharedApplication]`.
+    unsafe { msg_ptr0(cls(c"NSApplication"), sel(c"sharedApplication")) }
+}
+
+pub(crate) unsafe fn shared_workspace() -> *mut c_void {
+    // SAFETY: Queries `[NSWorkspace sharedWorkspace]`.
+    unsafe { msg_ptr0(cls(c"NSWorkspace"), sel(c"sharedWorkspace")) }
+}
+
+/// Keeps ClipboardX in `NSApplicationActivationPolicyAccessory` (`1`) so it lives cleanly
+/// in the macOS menu bar without leaving an unresponsive Dock icon when windows hide.
+pub(crate) unsafe fn ensure_accessory_activation_policy() {
+    // SAFETY: Queries and updates `NSApplication.activationPolicy` on the running app instance.
+    unsafe {
+        let app = shared_application();
+        if !app.is_null()
+            && msg_isize0(app, sel(c"activationPolicy"))
+                != NS_APPLICATION_ACTIVATION_POLICY_ACCESSORY
+        {
+            let _ = msg_bool1_isize(
+                app,
+                sel(c"setActivationPolicy:"),
+                NS_APPLICATION_ACTIVATION_POLICY_ACCESSORY,
+            );
+        }
+    }
+}
+
+pub(crate) unsafe fn is_nswindow_live(ptr: *mut c_void) -> bool {
+    if ptr.is_null() {
+        return false;
+    }
+    // SAFETY: Verifies `ptr` is still present in `[NSApp windows]` before messaging it.
+    unsafe {
+        let app = shared_application();
+        let windows = msg_ptr0(app, sel(c"windows"));
+        let count = msg_usize0(windows, sel(c"count"));
+        let obj_at = sel(c"objectAtIndex:");
+        for i in 0..count {
+            if msg_ptr1_usize(windows, obj_at, i) == ptr {
+                return true;
+            }
+        }
+        false
+    }
+}
+
+pub(crate) unsafe fn apply_window_sharing_type(win: *mut c_void, sharing_type: usize) {
+    if win.is_null() {
+        return;
+    }
+    // SAFETY: Caller verified `win` is a live `NSWindow*`; `setSharingType:` accepts `NSWindowSharingType`.
+    unsafe {
+        msg_void1_usize(win, sel(c"setSharingType:"), sharing_type);
+    }
+}
+
+pub(crate) unsafe fn preserve_capture_protection_if_enabled(win: *mut c_void) {
+    if global_window_chrome().desired_capture_protection() {
+        // SAFETY: Caller verified `win` is a live main `NSWindow*`.
+        unsafe {
+            apply_window_sharing_type(win, NS_WINDOW_SHARING_NONE);
+        }
+    }
+}
+
+unsafe fn register_role_window(role: WindowRole, win: *mut c_void) {
+    if win.is_null() {
+        return;
+    }
+    let roles = global_window_roles();
+    if role == WindowRole::PinSticker {
+        roles.register_with_liveness(role, win as usize, |h| {
+            // SAFETY: Validates cached sticker `NSWindow*` against `[NSApp windows]`.
+            unsafe { is_nswindow_live(h as *mut c_void) }
+        });
+    } else {
+        roles.register(role, win as usize);
+        if role == WindowRole::Main {
+            // SAFETY: `win` is a newly registered live main `NSWindow*`.
+            unsafe {
+                preserve_capture_protection_if_enabled(win);
+            }
+        }
+    }
+}
+
+pub(crate) unsafe fn resolve_role_window(role: WindowRole) -> Option<*mut c_void> {
+    let roles = global_window_roles();
+    let cached = roles.get(role) as *mut c_void;
+    // SAFETY: Checks whether the cached `NSWindow*` is still live inside `[NSApp windows]`.
+    if !cached.is_null() && unsafe { is_nswindow_live(cached) } {
+        return Some(cached);
+    }
+    if role != WindowRole::Main {
+        return None;
+    }
+    // SAFETY: Falls back to key or first visible `NSWindow` not reserved for another role.
+    unsafe {
+        let app = shared_application();
+        let key = msg_ptr0(app, sel(c"keyWindow"));
+        if !key.is_null() && !roles.is_reserved_for_other_role(key as usize, role) {
+            register_role_window(role, key);
+            return Some(key);
+        }
+        let windows = msg_ptr0(app, sel(c"windows"));
+        let count = msg_usize0(windows, sel(c"count"));
+        let obj_at = sel(c"objectAtIndex:");
+        let is_visible = sel(c"isVisible");
+        for i in 0..count {
+            let win = msg_ptr1_usize(windows, obj_at, i);
+            if !win.is_null()
+                && !roles.is_reserved_for_other_role(win as usize, role)
+                && msg_bool0(win, is_visible)
+            {
+                register_role_window(role, win);
+                return Some(win);
+            }
+        }
+        None
+    }
+}
+
+pub(crate) fn capture_active_window_for_role(role: WindowRole) {
+    let _pool = AutoreleasePool::new();
+    let roles = global_window_roles();
+    // SAFETY: Captures the currently key or most recently added visible unreserved `NSWindow`.
+    unsafe {
+        let app = shared_application();
+        let key = msg_ptr0(app, sel(c"keyWindow"));
+        if !key.is_null() && !roles.is_reserved_for_other_role(key as usize, role) {
+            register_role_window(role, key);
+            return;
+        }
+        let windows = msg_ptr0(app, sel(c"windows"));
+        let count = msg_usize0(windows, sel(c"count"));
+        let obj_at = sel(c"objectAtIndex:");
+        let is_visible = sel(c"isVisible");
+        for i in (0..count).rev() {
+            let win = msg_ptr1_usize(windows, obj_at, i);
+            if !win.is_null()
+                && !roles.is_reserved_for_other_role(win as usize, role)
+                && msg_bool0(win, is_visible)
+            {
+                register_role_window(role, win);
+                return;
+            }
+        }
+    }
+}
+
+fn primary_display_height_pts() -> f64 {
+    // SAFETY: `CGMainDisplayID` and `CGDisplayBounds` are read-only CoreGraphics queries.
+    let bounds = unsafe { CGDisplayBounds(CGMainDisplayID()) };
+    if bounds.size.height > 1.0 {
+        bounds.size.height
+    } else {
+        1080.0
+    }
+}
+
+/// Snapshots `(primary_height_pts, CocoaMultiDisplaySpace)` across all active `NSScreen` displays.
+pub(crate) fn snapshot_display_space() -> (f64, CocoaMultiDisplaySpace) {
+    let _pool = AutoreleasePool::new();
+    let mut primary_h = primary_display_height_pts();
+    let mut raw_screens = Vec::new();
+
+    // SAFETY: Enumerates `[NSScreen screens]` and reads `frame`, `visibleFrame`, and
+    // `backingScaleFactor` for each screen within an active autorelease pool.
+    unsafe {
+        let screens = msg_ptr0(cls(c"NSScreen"), sel(c"screens"));
+        let count = msg_usize0(screens, sel(c"count"));
+        let obj_at = sel(c"objectAtIndex:");
+        let frame_sel = sel(c"frame");
+        let vis_sel = sel(c"visibleFrame");
+        let scale_sel = sel(c"backingScaleFactor");
+
+        if count > 0 {
+            let first = msg_ptr1_usize(screens, obj_at, 0);
+            if !first.is_null() {
+                let first_frame = msg_rect0(first, frame_sel);
+                if first_frame.size.height > 1.0 {
+                    primary_h = first_frame.size.height;
+                }
+            }
+        }
+
+        for i in 0..count {
+            let scr = msg_ptr1_usize(screens, obj_at, i);
+            if scr.is_null() {
+                continue;
+            }
+            let frame = msg_rect0(scr, frame_sel);
+            if frame.size.width <= 1.0 || frame.size.height <= 1.0 {
+                continue;
+            }
+            let vf = msg_rect0(scr, vis_sel);
+            let visible = if vf.size.width > 1.0 && vf.size.height > 1.0 {
+                vf
+            } else {
+                frame
+            };
+            let backing_scale = sanitize_backing_scale(msg_f64_0(scr, scale_sel));
+            raw_screens.push(CocoaScreenMetrics::from_cocoa_frames(
+                primary_h,
+                (
+                    frame.origin.x,
+                    frame.origin.y,
+                    frame.size.width,
+                    frame.size.height,
+                ),
+                (
+                    visible.origin.x,
+                    visible.origin.y,
+                    visible.size.width,
+                    visible.size.height,
+                ),
+                backing_scale,
+            ));
+        }
+    }
+
+    (primary_h, CocoaMultiDisplaySpace::new(&raw_screens))
+}
+
+fn cocoa_frame_to_phys_rect(frame: CgRect) -> ScreenRect {
+    let (primary_h, space) = snapshot_display_space();
+    let rect_pts = cocoa_rect_to_top_left(
+        primary_h,
+        frame.origin.x,
+        frame.origin.y,
+        frame.size.width,
+        frame.size.height,
+    );
+    space.rect_pts_to_phys(rect_pts).unwrap_or(rect_pts)
+}
+
+fn phys_rect_to_cocoa(phys_x: i32, phys_y: i32, phys_w: i32, phys_h: i32) -> CgRect {
+    let (primary_h, space) = snapshot_display_space();
+    let safe_w = phys_w.max(24);
+    let safe_h = phys_h.max(24);
+    if let Some((cx, cy, cw, ch)) =
+        space.rect_phys_to_cocoa_frame(primary_h, phys_x, phys_y, safe_w, safe_h)
+    {
+        return CgRect {
+            origin: CgPoint { x: cx, y: cy },
+            size: CgSize {
+                width: cw.max(24.0),
+                height: ch.max(24.0),
+            },
+        };
+    }
+
+    let (cx, cy) = top_left_to_cocoa_origin(primary_h, phys_x, phys_y, safe_h);
+    CgRect {
+        origin: CgPoint { x: cx, y: cy },
+        size: CgSize {
+            width: f64::from(safe_w),
+            height: f64::from(safe_h),
+        },
+    }
+}
+
+pub(crate) unsafe fn window_visual_rect_phys(win: *mut c_void) -> ScreenRect {
+    // SAFETY: Caller verified `win` is a live `NSWindow*`.
+    let frame = unsafe { msg_rect0(win, sel(c"frame")) };
+    cocoa_frame_to_phys_rect(frame)
+}
+
+pub(crate) unsafe fn set_window_bounds_phys(win: *mut c_void, x: i32, y: i32, w: i32, h: i32) {
+    let rect = phys_rect_to_cocoa(x, y, w, h);
+    // SAFETY: Caller verified `win` is a live `NSWindow*`.
+    unsafe {
+        msg_void_set_frame(win, rect, true, false);
+    }
+}
+
+pub(crate) fn cursor_screen_pos_phys() -> Option<ScreenPoint> {
+    let _pool = AutoreleasePool::new();
+    let (primary_h, space) = snapshot_display_space();
+    // SAFETY: `[NSEvent mouseLocation]` is a read-only class property returning global Cocoa coordinates.
+    let loc = unsafe { msg_point0(cls(c"NSEvent"), sel(c"mouseLocation")) };
+    let top_left_y = primary_h - loc.y;
+    Some(
+        space
+            .point_pts_to_phys(loc.x, top_left_y)
+            .unwrap_or((loc.x.round() as i32, top_left_y.round() as i32)),
+    )
+}
+
+pub(crate) fn monitor_work_area_at_phys(phys_x: i32, phys_y: i32) -> Option<ScreenRect> {
+    let (_, space) = snapshot_display_space();
+    space.work_area_at_phys(phys_x, phys_y).or_else(|| {
+        let areas = space.all_work_areas_phys();
+        select_work_area_for_point(&areas, phys_x, phys_y)
+    })
+}
+
+unsafe fn resolve_live_main_nswindow_readonly() -> Option<*mut c_void> {
+    let roles = global_window_roles();
+    let cached = roles.get(WindowRole::Main) as *mut c_void;
+    // SAFETY: Verifies cached main `NSWindow*` against `[NSApp windows]`, falling back to
+    // unreserved `keyWindow` or first visible window without mutating the role table.
+    unsafe {
+        let app = shared_application();
+        if app.is_null() {
+            return None;
+        }
+        let windows = msg_ptr0(app, sel(c"windows"));
+        let count = msg_usize0(windows, sel(c"count"));
+        let obj_at = sel(c"objectAtIndex:");
+        if !cached.is_null() {
+            for i in 0..count {
+                if msg_ptr1_usize(windows, obj_at, i) == cached {
+                    return Some(cached);
+                }
+            }
+        }
+        let key = msg_ptr0(app, sel(c"keyWindow"));
+        if !key.is_null() && !roles.is_reserved_for_other_role(key as usize, WindowRole::Main) {
+            return Some(key);
+        }
+        let is_vis = sel(c"isVisible");
+        for i in 0..count {
+            let win = msg_ptr1_usize(windows, obj_at, i);
+            if !win.is_null()
+                && !roles.is_reserved_for_other_role(win as usize, WindowRole::Main)
+                && msg_bool0(win, is_vis)
+            {
+                return Some(win);
+            }
+        }
+        None
+    }
+}
+
+pub(crate) fn main_window_center_phys(
+    primary_h: f64,
+    space: &CocoaMultiDisplaySpace,
+) -> Option<ScreenPoint> {
+    let _pool = AutoreleasePool::new();
+    // SAFETY: Reads `frame` on a validated live main `NSWindow*`.
+    let frame = unsafe {
+        let win = resolve_live_main_nswindow_readonly()?;
+        msg_rect0(win, sel(c"frame"))
+    };
+    let rect_pts = cocoa_rect_to_top_left(
+        primary_h,
+        frame.origin.x,
+        frame.origin.y,
+        frame.size.width,
+        frame.size.height,
+    );
+    let (l, t, r, b) = space.rect_pts_to_phys(rect_pts).unwrap_or(rect_pts);
+    Some((l + (r - l) / 2, t + (b - t) / 2))
+}
+
+pub(crate) fn general_pasteboard_change_count() -> Option<u64> {
+    let _pool = AutoreleasePool::new();
+    // SAFETY: Queries `[[NSPasteboard generalPasteboard] changeCount]` (`NSInteger`).
+    let count = unsafe {
+        let pb = msg_ptr0(cls(c"NSPasteboard"), sel(c"generalPasteboard"));
+        if pb.is_null() {
+            return None;
+        }
+        msg_isize0(pb, sel(c"changeCount"))
+    };
+    u64::try_from(count).ok()
+}
+
+pub(crate) fn read_general_pasteboard_types() -> Vec<String> {
+    let _pool = AutoreleasePool::new();
+    // SAFETY: Reads `[NSPasteboard generalPasteboard].types` inside an active autorelease pool.
+    unsafe {
+        let pb = msg_ptr0(cls(c"NSPasteboard"), sel(c"generalPasteboard"));
+        if pb.is_null() {
+            return Vec::new();
+        }
+        read_types_from_pasteboard_ptr(pb)
+    }
+}
+
+unsafe fn read_types_from_pasteboard_ptr(pb: *mut c_void) -> Vec<String> {
+    // SAFETY: Caller guarantees `pb` is a live `NSPasteboard*` within an autorelease pool.
+    unsafe {
+        let types = msg_ptr0(pb, sel(c"types"));
+        let count = msg_usize0(types, sel(c"count"));
+        let obj_at = sel(c"objectAtIndex:");
+        let mut out = Vec::with_capacity(count);
+        for i in 0..count {
+            let item = msg_ptr1_usize(types, obj_at, i);
+            if let Some(name) = nsstring_to_rust_lossless(item) {
+                let trimmed = name.trim();
+                if !trimmed.is_empty() {
+                    out.push(trimmed.to_owned());
+                }
+            }
+        }
+        out
+    }
+}
+
+pub(crate) fn read_pasteboard_raw(
+    max_text_bytes: usize,
+    max_image_bytes: usize,
+) -> Option<MacosRawPasteboard> {
+    let _pool = AutoreleasePool::new();
+    // SAFETY: Reads `NSPasteboard.generalPasteboard` types, items, strings, and data buffers
+    // within a single autorelease pool scope on this thread.
+    unsafe {
+        let pb = msg_ptr0(cls(c"NSPasteboard"), sel(c"generalPasteboard"));
+        if pb.is_null() {
+            return None;
+        }
+        let formats = read_types_from_pasteboard_ptr(pb);
+
+        let mut files = Vec::new();
+        if let Some(file_uti) = rust_to_nsstring("public.file-url") {
+            let items = msg_ptr0(pb, sel(c"pasteboardItems"));
+            let item_count = msg_usize0(items, sel(c"count")).min(4_096);
+            let obj_at = sel(c"objectAtIndex:");
+            let str_for_type = sel(c"stringForType:");
+            let url_cls = cls(c"NSURL");
+            let url_with_str = sel(c"URLWithString:");
+            let file_path_url_sel = sel(c"filePathURL");
+            let path_sel = sel(c"path");
+
+            for i in 0..item_count {
+                let pb_item = msg_ptr1_usize(items, obj_at, i);
+                let url_ns_str = msg_ptr1_ptr(pb_item, str_for_type, file_uti.cast_const());
+                if url_ns_str.is_null() {
+                    continue;
+                }
+                let ns_url = msg_ptr1_ptr(url_cls, url_with_str, url_ns_str.cast_const());
+                if ns_url.is_null() {
+                    continue;
+                }
+                let resolved_url = {
+                    let fp = msg_ptr0(ns_url, file_path_url_sel);
+                    if fp.is_null() { ns_url } else { fp }
+                };
+                let path_ns = msg_ptr0(resolved_url, path_sel);
+                if let Some(p) = nsstring_to_rust_lossless(path_ns)
+                    && !p.trim().is_empty()
+                {
+                    files.push(p);
+                }
+            }
+        }
+
+        let str_for_type = sel(c"stringForType:");
+        let data_for_type = sel(c"dataForType:");
+
+        let plain_text = rust_to_nsstring("public.utf8-plain-text").and_then(|uti| {
+            nsstring_to_rust_lossless(msg_ptr1_ptr(pb, str_for_type, uti.cast_const()))
+        });
+
+        let html = rust_to_nsstring("public.html")
+            .and_then(|uti| {
+                nsstring_to_rust_lossless(msg_ptr1_ptr(pb, str_for_type, uti.cast_const()))
+            })
+            .filter(|s| s.len() <= max_text_bytes && !s.is_empty());
+
+        let rtf = rust_to_nsstring("public.rtf")
+            .and_then(|uti| {
+                nsdata_to_vec(
+                    msg_ptr1_ptr(pb, data_for_type, uti.cast_const()),
+                    max_text_bytes,
+                )
+            })
+            .map(|bytes| String::from_utf8_lossy(&bytes).into_owned())
+            .filter(|s| !s.is_empty());
+
+        let native_png = rust_to_nsstring("public.png").and_then(|uti| {
+            nsdata_to_vec(
+                msg_ptr1_ptr(pb, data_for_type, uti.cast_const()),
+                max_image_bytes,
+            )
+        });
+
+        let raw_tiff = if native_png.is_none() {
+            rust_to_nsstring("public.tiff").and_then(|uti| {
+                nsdata_to_vec(
+                    msg_ptr1_ptr(pb, data_for_type, uti.cast_const()),
+                    max_image_bytes,
+                )
+            })
+        } else {
+            None
+        };
+
+        Some(MacosRawPasteboard {
+            formats,
+            files,
+            plain_text,
+            html,
+            rtf,
+            native_png,
+            raw_tiff,
+        })
+    }
+}
+
+pub(crate) fn convert_tiff_to_png_with_dims(
+    tiff_bytes: &[u8],
+    max_image_bytes: usize,
+) -> Option<(Vec<u8>, u32, u32)> {
+    let _pool = AutoreleasePool::new();
+    // SAFETY: Converts `NSData` TIFF bytes via AppKit `NSBitmapImageRep` into PNG bytes.
+    let png_bytes = unsafe {
+        let tiff_data = slice_to_nsdata(tiff_bytes)?;
+        let rep = msg_ptr1_ptr(
+            cls(c"NSBitmapImageRep"),
+            sel(c"imageRepWithData:"),
+            tiff_data.cast_const(),
+        );
+        if rep.is_null() {
+            return None;
+        }
+        let empty_dict = msg_ptr0(cls(c"NSDictionary"), sel(c"dictionary"));
+        let png_data = msg_ptr2_usize_ptr(
+            rep,
+            sel(c"representationUsingType:properties:"),
+            NS_BITMAP_IMAGE_FILE_TYPE_PNG,
+            empty_dict,
+        );
+        nsdata_to_vec(png_data, max_image_bytes)?
+    };
+    let (w, h) = read_png_ihdr_dimensions(&png_bytes)?;
+    Some((png_bytes, w, h))
+}
+
+pub(crate) fn clear_general_pasteboard() -> Result<(), PlatformError> {
+    let _pool = AutoreleasePool::new();
+    // SAFETY: Invokes `[[NSPasteboard generalPasteboard] clearContents]`.
+    unsafe {
+        let pb = msg_ptr0(cls(c"NSPasteboard"), sel(c"generalPasteboard"));
+        if pb.is_null() {
+            return Err(PlatformError::Clipboard(
+                "NSPasteboard.generalPasteboard unavailable".to_owned(),
+            ));
+        }
+        let _ = msg_isize0(pb, sel(c"clearContents"));
+    }
+    Ok(())
+}
+
+pub(crate) fn write_pasteboard_payload(payload: &ClipboardPayload) -> Result<(), PlatformError> {
+    let _pool = AutoreleasePool::new();
+    // SAFETY: Clears `NSPasteboard.generalPasteboard` and populates matching UTI representations.
+    unsafe {
+        let pb = msg_ptr0(cls(c"NSPasteboard"), sel(c"generalPasteboard"));
+        if pb.is_null() {
+            return Err(PlatformError::Clipboard(
+                "NSPasteboard.generalPasteboard unavailable".to_owned(),
+            ));
+        }
+        let _ = msg_isize0(pb, sel(c"clearContents"));
+
+        let set_str = sel(c"setString:forType:");
+        let set_data = sel(c"setData:forType:");
+
+        match payload {
+            ClipboardPayload::Text { plain } => {
+                let ns_str = rust_to_nsstring(plain).ok_or_else(|| {
+                    PlatformError::Clipboard("encode UTF-8 text failed".to_owned())
+                })?;
+                let uti = rust_to_nsstring("public.utf8-plain-text")
+                    .ok_or_else(|| PlatformError::Clipboard("encode UTI failed".to_owned()))?;
+                if !msg_bool2_ptr_ptr(pb, set_str, ns_str, uti) {
+                    return Err(PlatformError::Clipboard(
+                        "NSPasteboard setString:forType: failed".to_owned(),
+                    ));
+                }
+            }
+            ClipboardPayload::RichText { plain, html, rtf } => {
+                if let (Some(ns_str), Some(uti)) = (
+                    rust_to_nsstring(plain),
+                    rust_to_nsstring("public.utf8-plain-text"),
+                ) {
+                    let _ = msg_bool2_ptr_ptr(pb, set_str, ns_str, uti);
+                }
+                if let Some(h) = html {
+                    let clean_html = normalize_html_for_clipboard_write(h);
+                    if !clean_html.is_empty()
+                        && let (Some(ns_html), Some(uti)) = (
+                            rust_to_nsstring(&clean_html),
+                            rust_to_nsstring("public.html"),
+                        )
+                    {
+                        let _ = msg_bool2_ptr_ptr(pb, set_str, ns_html, uti);
+                    }
+                }
+                if let Some(r) = rtf
+                    && !r.is_empty()
+                    && let (Some(ns_rtf), Some(uti)) = (
+                        slice_to_nsdata(r.as_bytes()),
+                        rust_to_nsstring("public.rtf"),
+                    )
+                {
+                    let _ = msg_bool2_ptr_ptr(pb, set_data, ns_rtf, uti);
+                }
+            }
+            ClipboardPayload::Image { png_bytes, .. } => {
+                let ns_png = slice_to_nsdata(png_bytes)
+                    .ok_or_else(|| PlatformError::Clipboard("encode NSData failed".to_owned()))?;
+                let uti = rust_to_nsstring("public.png")
+                    .ok_or_else(|| PlatformError::Clipboard("encode PNG UTI failed".to_owned()))?;
+                if !msg_bool2_ptr_ptr(pb, set_data, ns_png, uti) {
+                    return Err(PlatformError::Clipboard(
+                        "NSPasteboard setData:forType: public.png failed".to_owned(),
+                    ));
+                }
+            }
+            ClipboardPayload::Files { paths } => {
+                let arr = msg_ptr0(cls(c"NSMutableArray"), sel(c"array"));
+                let add_obj = sel(c"addObject:");
+                let url_cls = cls(c"NSURL");
+                let file_url_sel = sel(c"fileURLWithPath:");
+                for p in paths {
+                    let trimmed = p.trim();
+                    if trimmed.is_empty() {
+                        continue;
+                    }
+                    if let Some(ns_path) = rust_to_nsstring(trimmed) {
+                        let ns_url = msg_ptr1_ptr(url_cls, file_url_sel, ns_path.cast_const());
+                        if !ns_url.is_null() {
+                            msg_void1_ptr(arr, add_obj, ns_url);
+                        }
+                    }
+                }
+                if msg_usize0(arr, sel(c"count")) == 0
+                    || !msg_bool1_ptr(pb, sel(c"writeObjects:"), arr)
+                {
+                    return Err(PlatformError::Clipboard(
+                        "NSPasteboard writeObjects: file URLs failed".to_owned(),
+                    ));
+                }
+            }
+        }
+    }
+    Ok(())
+}

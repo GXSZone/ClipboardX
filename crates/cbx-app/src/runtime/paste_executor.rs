@@ -8,7 +8,7 @@ use cbx_model::{
     ClipItemId, ClipboardPayload, ClipboardXError, ForegroundWindowToken, PasteActionMode,
     VaultEntryId,
 };
-use cbx_platform_bundle::{AutofillAction, PlatformBundle};
+use cbx_platform::{AutofillAction, PlatformBundle};
 
 use super::config_persister::{push_toast_to_slot, toast_message_for_platform_error};
 use super::{AppRuntime, PendingToastSlot, UiEvent, UiWakeupSlot};

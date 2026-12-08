@@ -10,7 +10,7 @@ workspace = true
 
 [dependencies]
 cbx-model.workspace = true
-cbx-plat-system.workspace = true
+cbx-platform-shared.workspace = true
 ed25519-dalek.workspace = true
 hex.workspace = true
 serde.workspace = true

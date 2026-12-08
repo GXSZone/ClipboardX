@@ -10,8 +10,8 @@ use std::rc::Rc;
 use cbx_model::{
     VaultEntryDraft, VaultEntryId, VaultRowMeta, VaultSecretDetail, VaultUnlockPolicy,
 };
-use cbx_platform_bundle::AutofillAction;
-use cbx_storage_blob::generate_strong_password;
+use cbx_platform::AutofillAction;
+use cbx_storage::generate_strong_password;
 use cbx_ui_primitives::{ThemePalette, mono_font_family};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;

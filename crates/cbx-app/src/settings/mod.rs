@@ -16,7 +16,7 @@ use std::time::Duration;
 use cbx_engine::detect_default_ditto_db_path;
 use cbx_model::{LayoutSpec, Locale, PlatformCapabilities, SelfUpdateStrategy, SettingsTab};
 use cbx_ocr::InstalledOcrPlugin;
-use cbx_platform_bundle::{
+use cbx_platform::{
     CapturedHotkeyEvent, HotkeyCaptureSubscription, is_reserved_system_hotkey, parse_hotkey,
 };
 use cbx_ui_primitives::{

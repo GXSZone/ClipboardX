@@ -26,7 +26,7 @@ use cbx_model::{
     HotkeyEventKind, Locale, NativeTrayLabels, TrayAction, UpdateReleaseInfo,
 };
 use cbx_ocr::OcrPluginManager;
-use cbx_platform_bundle::{
+use cbx_platform::{
     CaptureGate, ClipboardWatchSubscription, HotkeyCaptureSubscription,
     HotkeyRegistrationIssueCallback, HotkeySubscription, HotkeyTriggerStateMachine, PlatformBundle,
     SelfWriteSuppressor, TrayController, TriggerOutcome, cleanup_stale_temp_drag_pngs,

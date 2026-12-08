@@ -20,8 +20,8 @@ use cbx_model::{
     AppConfig, CapturedClipboardEvent, ClipItemId, ClipKind, ClipSummary, ClipboardPayload,
     ClipboardXError, FilterTab, GroupId, SecretStore, SmartSubtype, StorageError, VaultEntryDraft,
 };
-use cbx_storage_blob::BlobStore;
-use cbx_storage_sqlite::{HistoryStore, SearchCandidate, VaultStore};
+use cbx_storage::BlobStore;
+use cbx_storage::{HistoryStore, SearchCandidate, VaultStore};
 use proptest::collection::vec as prop_vec;
 use proptest::prelude::any;
 use proptest::test_runner::{Config, TestCaseError, TestRunner};
