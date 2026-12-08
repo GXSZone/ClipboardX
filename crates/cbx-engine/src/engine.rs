@@ -7,9 +7,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use cbx_model::{
-    AppConfig, CapturedClipboardEvent, ClipItemId, ClipSummary, ClipboardPayload, ClipboardXError,
-    ColdClipDetail, FilterTab, Group, GroupId, PinMoveDirection, StorageError, VaultEntryDraft,
-    VaultEntryId, VaultRowMeta, VaultSecretDetail, VaultUnlockPolicy,
+    AppConfig, CapturedClipboardEvent, ClipItemId, ClipSummary, ClipboardPayload,
+    ClipboardWriteBatch, ClipboardXError, ColdClipDetail, FilterTab, Group, GroupId, OsKind,
+    PinMoveDirection, StorageError, VaultEntryDraft, VaultEntryId, VaultRowMeta, VaultSecretDetail,
+    VaultUnlockPolicy,
 };
 use cbx_storage::SearchCandidate;
 
@@ -380,6 +381,18 @@ impl CoreEngine {
         self.publish_snapshot()
     }
 
+    pub fn set_derived_text(
+        &mut self,
+        id: ClipItemId,
+        derived_text: Option<&str>,
+    ) -> Result<(), ClipboardXError> {
+        self.service.set_derived_text(id, derived_text)?;
+        if self.hot_index.contains(id) {
+            self.upsert_hot_item_from_storage(id)?;
+        }
+        self.publish_snapshot()
+    }
+
     pub fn update_ocr_text(
         &mut self,
         id: ClipItemId,
@@ -464,7 +477,7 @@ impl CoreEngine {
         if was_complete {
             self.hot_index.clear_unpinned();
             self.hot_index
-                .set_total_db_count(self.hot_index.len() as u64);
+                .set_total_db_count(self.service.total_count()?);
         } else {
             self.reload_hot_index()?;
         }
@@ -618,6 +631,81 @@ impl CoreEngine {
         plain_text_only: bool,
     ) -> Result<ClipboardPayload, ClipboardXError> {
         self.service.load_payload_for_paste(id, plain_text_only)
+    }
+
+    pub fn load_write_batch(
+        &self,
+        id: ClipItemId,
+        force_plain: bool,
+        target_os: Option<OsKind>,
+    ) -> Result<ClipboardWriteBatch, ClipboardXError> {
+        self.service.load_write_batch(id, force_plain, target_os)
+    }
+
+    /// Audits that every resident entry inside [`HotIndex`] matches the authoritative SQLite
+    /// `clip_items` record across active existence (`lifecycle_state == Active`), `is_pinned`,
+    /// `pin_order`, `group_id`, `alias`, and `derived_text`, and that SoA invariants and total
+    /// active item counts agree 100%.
+    pub fn verify_hot_index_matches_sqlite(&self) -> Result<(), ClipboardXError> {
+        self.hot_index
+            .validate_invariants()
+            .map_err(ClipboardXError::Validation)?;
+
+        let db_total = self.service.total_count()?;
+        if self.hot_index.total_db_count() != db_total {
+            return Err(ClipboardXError::Validation(format!(
+                "HotIndex total_db_count ({}) diverges from SQLite active count ({db_total})",
+                self.hot_index.total_db_count()
+            )));
+        }
+
+        for hot_sum in self.hot_index.resident_summaries() {
+            let db_item = self.service.get_item(hot_sum.id).map_err(|_| {
+                ClipboardXError::Validation(format!(
+                    "HotIndex resident {:?} missing or non-active in SQLite",
+                    hot_sum.id
+                ))
+            })?;
+            let db_sum = &db_item.summary;
+            if hot_sum.is_pinned != db_sum.is_pinned
+                || hot_sum.pin_order != db_sum.pin_order
+                || hot_sum.group_id != db_sum.group_id
+                || hot_sum.alias != db_sum.alias
+                || hot_sum.derived_text != db_sum.derived_text
+            {
+                return Err(ClipboardXError::Validation(format!(
+                    "HotIndex resident {:?} metadata drift vs SQLite: hot=(pinned={}, pin_order={:?}, group={:?}, alias={:?}, derived={:?}) vs db=(pinned={}, pin_order={:?}, group={:?}, alias={:?}, derived={:?})",
+                    hot_sum.id,
+                    hot_sum.is_pinned,
+                    hot_sum.pin_order,
+                    hot_sum.group_id,
+                    hot_sum.alias,
+                    hot_sum.derived_text,
+                    db_sum.is_pinned,
+                    db_sum.pin_order,
+                    db_sum.group_id,
+                    db_sum.alias,
+                    db_sum.derived_text,
+                )));
+            }
+        }
+
+        for (idx, pinned_id) in self.service.list_pinned_ids()?.into_iter().enumerate() {
+            let expected_order = Some((idx + 1) as i64);
+            let Some(hot_sum) = self.hot_index.get_summary(pinned_id) else {
+                return Err(ClipboardXError::Validation(format!(
+                    "SQLite top-pinned item {pinned_id:?} missing from HotIndex"
+                )));
+            };
+            if hot_sum.pin_order != expected_order {
+                return Err(ClipboardXError::Validation(format!(
+                    "SQLite top-pinned item {pinned_id:?} has order {:?} in HotIndex, expected {expected_order:?}",
+                    hot_sum.pin_order
+                )));
+            }
+        }
+
+        Ok(())
     }
 
     pub fn capture_undo_snapshot(

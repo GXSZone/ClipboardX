@@ -18,7 +18,8 @@ use cbx_engine::{
 };
 use cbx_model::{
     AppConfig, CapturedClipboardEvent, ClipItemId, ClipKind, ClipSummary, ClipboardPayload,
-    ClipboardXError, FilterTab, GroupId, SecretStore, SmartSubtype, StorageError, VaultEntryDraft,
+    ClipboardXError, FilterTab, GroupId, PinMoveDirection, SecretStore, SmartSubtype, StorageError,
+    VaultEntryDraft,
 };
 use cbx_storage::BlobStore;
 use cbx_storage::{HistoryStore, SearchCandidate, VaultStore};
@@ -129,6 +130,10 @@ impl ModelEntry {
                 meta_json: "{}".to_owned(),
                 created_at_ms: self.updated_at_ms,
                 updated_at_ms: self.updated_at_ms,
+                sync_uuid: String::new(),
+                derived_text: None,
+                has_native_formats: false,
+                tags: Vec::new(),
                 match_snippet: None,
             },
             search_text: text,
@@ -368,6 +373,7 @@ fn cold_storage_fts5_fallback_recalls_evicted_entries_with_zero_misses() -> Test
         let id = engine
             .ingest_event(CapturedClipboardEvent {
                 payload: ClipboardPayload::Text { plain: text },
+                native_formats: Vec::new(),
                 source_app_name: Some(app_name.to_owned()),
                 source_app_id: None,
                 captured_at_ms: 10_000 + (idx as i64) * 100,
@@ -526,6 +532,7 @@ fn actor_concurrent_commands_publish_password_free_snapshots_and_load_vault_secr
                     payload: ClipboardPayload::Text {
                         plain: format!("concurrent-worker-{tid}-step-{step}"),
                     },
+                    native_formats: Vec::new(),
                     source_app_name: Some(format!("WorkerApp{tid}")),
                     source_app_id: None,
                     captured_at_ms: 50_000 + (tid * 100 + step) as i64,
@@ -622,5 +629,126 @@ fn actor_concurrent_commands_publish_password_free_snapshots_and_load_vault_secr
     }
 
     actor.shutdown();
+    Ok(())
+}
+
+#[test]
+fn proptest_core_engine_hot_index_stays_100_percent_consistent_with_sqlite_ssot() -> TestResult {
+    let mut runner_cfg = Config::with_cases(24);
+    runner_cfg.failure_persistence = None;
+    let mut runner = TestRunner::new(runner_cfg);
+
+    let strategy = prop_vec((any::<u8>(), any::<u8>(), any::<u8>()), 36..60);
+
+    runner
+        .run(&strategy, |steps| {
+            let dir =
+                TempDirGuard::new("sqlite_ssot").map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let (service, vault) =
+                open_services(dir.path()).map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let mut engine =
+                CoreEngine::with_options(service, vault, AppConfig::default(), 8, None)
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+
+            let grp_a = engine
+                .create_group("GroupA")
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let grp_b = engine
+                .create_group("GroupB")
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+
+            let mut known_ids: Vec<ClipItemId> = Vec::new();
+            let mut ts = 1_000i64;
+
+            for (op_raw, target_seed, arg_seed) in steps {
+                ts += 25;
+                let op = if known_ids.is_empty() { 0 } else { op_raw % 10 };
+
+                match op {
+                    0..=3 => {
+                        // Ingest from a bounded pool of 20 contents to exercise dedup & tombstone resurrection.
+                        let slot = arg_seed % 20;
+                        let maybe_id = engine
+                            .ingest_event(CapturedClipboardEvent {
+                                payload: ClipboardPayload::Text {
+                                    plain: format!("ssot-payload-slot-{slot}"),
+                                },
+                                native_formats: Vec::new(),
+                                source_app_name: Some("PropSuite".to_owned()),
+                                source_app_id: None,
+                                captured_at_ms: ts,
+                            })
+                            .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                        if let Some(id) = maybe_id
+                            && !known_ids.contains(&id)
+                        {
+                            known_ids.push(id);
+                        }
+                    }
+                    4 => {
+                        let id = known_ids[usize::from(target_seed) % known_ids.len()];
+                        let _ = engine.toggle_favorite(id);
+                    }
+                    5 => {
+                        let id = known_ids[usize::from(target_seed) % known_ids.len()];
+                        if arg_seed.is_multiple_of(2) {
+                            let _ = engine.pin_item(id);
+                        } else {
+                            let _ = engine.unpin_item(id);
+                        }
+                    }
+                    6 => {
+                        let id = known_ids[usize::from(target_seed) % known_ids.len()];
+                        let dir_move = match arg_seed % 3 {
+                            0 => PinMoveDirection::Up,
+                            1 => PinMoveDirection::Down,
+                            _ => PinMoveDirection::Top,
+                        };
+                        let _ = engine.move_pinned_item(id, dir_move);
+                    }
+                    7 => {
+                        let id = known_ids[usize::from(target_seed) % known_ids.len()];
+                        let _ = engine.update_alias(id, &format!("alias-{}", arg_seed % 7));
+                        let derived = if arg_seed.is_multiple_of(2) {
+                            Some(format!("derived-{}", arg_seed % 5))
+                        } else {
+                            None
+                        };
+                        let _ = engine.set_derived_text(id, derived.as_deref());
+                    }
+                    8 => {
+                        let id = known_ids[usize::from(target_seed) % known_ids.len()];
+                        let gid = match arg_seed % 3 {
+                            0 => None,
+                            1 => Some(grp_a),
+                            _ => Some(grp_b),
+                        };
+                        let _ = engine.assign_group(id, gid);
+                    }
+                    _ => {
+                        if arg_seed % 8 == 0 {
+                            let _ = engine
+                                .clear_unpinned()
+                                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                            known_ids.retain(|id| engine.service().get_item(*id).is_ok());
+                        } else {
+                            let idx = usize::from(target_seed) % known_ids.len();
+                            let id = known_ids.swap_remove(idx);
+                            engine
+                                .delete_item(id)
+                                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+                        }
+                    }
+                }
+
+                engine
+                    .verify_hot_index_matches_sqlite()
+                    .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            }
+
+            Ok(())
+        })
+        .map_err(|err| std::io::Error::other(err.to_string()))?;
+
     Ok(())
 }

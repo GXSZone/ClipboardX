@@ -1,11 +1,15 @@
-//! Deterministic offline content subtype classification, CSS color normalization,
-//! programming language detection, Base64 verification, and data-image URI extraction.
+//! Deterministic offline `O(1)` streaming content subtype classification (`4 KiB` prefix window),
+//! CSS color normalization, programming language detection, Base64 verification, and data-image
+//! URI extraction.
 
-use cbx_model::{SemanticInsights, SmartSubtype};
+use cbx_model::{SemanticInsights, SemanticKind, SmartSubtype};
 
 use crate::semantic::{analyze_semantics, clean_url_tracking};
 
-const MAX_INSPECT_BYTES: usize = 512 * 1024;
+/// Maximum UTF-8 prefix byte window inspected for `O(1)` constant-time classification on
+/// arbitrarily large (e.g. `20 MB+`) clipboard text payloads.
+pub const INSPECT_PREFIX_WINDOW_BYTES: usize = 4 * 1024;
+const INSPECT_JSON_TAIL_WINDOW_BYTES: usize = 256;
 
 /// Output of lightweight deterministic content inspection.
 #[derive(Debug, Clone, PartialEq)]
@@ -16,66 +20,149 @@ pub struct InspectionResult {
     pub insights: SemanticInsights,
 }
 
-/// Inspects plain text offline without heavy parser dependencies.
+/// Inspects plain text offline in bounded `O(1)` time (`<= 4 KiB` prefix + `<= 256 B` suffix)
+/// without heavy parser dependencies or full-buffer scans on multi-megabyte payloads.
 pub fn inspect_text(raw: &str) -> InspectionResult {
-    if raw.len() > MAX_INSPECT_BYTES {
-        return InspectionResult {
-            subtype: SmartSubtype::Plain,
-            detected_lang: None,
-            color_hex: None,
-            insights: SemanticInsights::default(),
-        };
+    if raw.len() <= INSPECT_PREFIX_WINDOW_BYTES {
+        let trimmed = raw.trim();
+        if trimmed.is_empty() {
+            return plain_default();
+        }
+        return classify_window(trimmed, trimmed, false);
     }
 
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
-        return InspectionResult {
-            subtype: SmartSubtype::Plain,
-            detected_lang: None,
-            color_hex: None,
-            insights: SemanticInsights::default(),
-        };
+    // Stream past leading whitespace within a bounded window so even a 20 MB whitespace-only
+    // payload finishes in O(1) microseconds.
+    let leading_scan_cap = align_char_boundary_down(raw, INSPECT_PREFIX_WINDOW_BYTES);
+    let leading_slice = &raw[..leading_scan_cap];
+    let Some((rel_non_ws, _)) = leading_slice
+        .char_indices()
+        .find(|&(_, ch)| !ch.is_whitespace())
+    else {
+        return plain_default();
+    };
+
+    let start = rel_non_ws;
+    let raw_end = (start + INSPECT_PREFIX_WINDOW_BYTES).min(raw.len());
+    let end = align_char_boundary_down(raw, raw_end);
+    let prefix = &raw[start..end];
+
+    if end >= raw.len() {
+        let trimmed = prefix.trim_end();
+        if trimmed.is_empty() {
+            return plain_default();
+        }
+        return classify_window(trimmed, trimmed, false);
     }
 
-    let insights = analyze_semantics(trimmed);
+    let tail_slice = bounded_non_ws_tail(raw);
+    classify_window(prefix, tail_slice, true)
+}
 
-    if let Some(hex) = parse_hex_color_normalized(trimmed) {
-        return InspectionResult {
-            subtype: SmartSubtype::Color,
-            detected_lang: None,
-            color_hex: Some(hex),
-            insights,
-        };
+const fn plain_default() -> InspectionResult {
+    InspectionResult {
+        subtype: SmartSubtype::Plain,
+        detected_lang: None,
+        color_hex: None,
+        insights: SemanticInsights {
+            tags: Vec::new(),
+            cron: None,
+            cleaned_url: None,
+            stripped_tracking_params: Vec::new(),
+            otp_code: None,
+            sensitive: None,
+        },
+    }
+}
+
+fn align_char_boundary_down(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx > 0 && !s.is_char_boundary(idx) {
+        idx -= 1;
+    }
+    idx
+}
+
+fn align_char_boundary_up(s: &str, mut idx: usize) -> usize {
+    idx = idx.min(s.len());
+    while idx < s.len() && !s.is_char_boundary(idx) {
+        idx += 1;
+    }
+    idx
+}
+
+/// Extracts a bounded trailing slice (up to `256` non-whitespace suffix bytes, allowing up to
+/// `4 KiB` of trailing whitespace) in strict `O(1)` time.
+fn bounded_non_ws_tail(raw: &str) -> &str {
+    let fast_start = align_char_boundary_up(
+        raw,
+        raw.len().saturating_sub(INSPECT_JSON_TAIL_WINDOW_BYTES),
+    );
+    let fast_trimmed = raw[fast_start..].trim_end();
+    if !fast_trimmed.is_empty() {
+        return fast_trimmed;
+    }
+    let wide_start =
+        align_char_boundary_up(raw, raw.len().saturating_sub(INSPECT_PREFIX_WINDOW_BYTES));
+    raw[wide_start..].trim_end()
+}
+
+fn classify_window(window: &str, tail_trimmed: &str, is_truncated: bool) -> InspectionResult {
+    let mut insights = analyze_semantics(window);
+    if is_truncated {
+        // Retain prefix-valid semantic signals (SQL, curl, high-entropy credentials) while
+        // discarding whole-string-only tags that could false-trigger on a truncated boundary.
+        insights.tags.retain(|tag| {
+            matches!(
+                tag,
+                SemanticKind::Sql | SemanticKind::Curl | SemanticKind::SensitiveCredential
+            )
+        });
+        insights.cron = None;
+        insights.cleaned_url = None;
+        insights.stripped_tracking_params.clear();
+        insights.otp_code = None;
     }
 
-    if is_jwt(trimmed) {
-        return InspectionResult {
-            subtype: SmartSubtype::Jwt,
-            detected_lang: Some("json".to_owned()),
-            color_hex: None,
-            insights,
-        };
+    if !is_truncated {
+        if let Some(hex) = parse_hex_color_normalized(window) {
+            return InspectionResult {
+                subtype: SmartSubtype::Color,
+                detected_lang: None,
+                color_hex: Some(hex),
+                insights,
+            };
+        }
+
+        if is_jwt(window) {
+            return InspectionResult {
+                subtype: SmartSubtype::Jwt,
+                detected_lang: Some("json".to_owned()),
+                color_hex: None,
+                insights,
+            };
+        }
+
+        if is_unix_timestamp(window) {
+            return InspectionResult {
+                subtype: SmartSubtype::Timestamp,
+                detected_lang: None,
+                color_hex: None,
+                insights,
+            };
+        }
+
+        if is_url(window) {
+            return InspectionResult {
+                subtype: SmartSubtype::Url,
+                detected_lang: None,
+                color_hex: None,
+                insights,
+            };
+        }
     }
 
-    if is_unix_timestamp(trimmed) {
-        return InspectionResult {
-            subtype: SmartSubtype::Timestamp,
-            detected_lang: None,
-            color_hex: None,
-            insights,
-        };
-    }
-
-    if is_url(trimmed) {
-        return InspectionResult {
-            subtype: SmartSubtype::Url,
-            detected_lang: None,
-            color_hex: None,
-            insights,
-        };
-    }
-
-    if is_json(trimmed) {
+    if is_json_window(window, tail_trimmed, is_truncated) {
         return InspectionResult {
             subtype: SmartSubtype::Json,
             detected_lang: Some("json".to_owned()),
@@ -84,7 +171,7 @@ pub fn inspect_text(raw: &str) -> InspectionResult {
         };
     }
 
-    if let Some(lang) = detect_code_language(trimmed) {
+    if let Some(lang) = detect_code_language(window, tail_trimmed, is_truncated) {
         return InspectionResult {
             subtype: SmartSubtype::Code,
             detected_lang: Some(lang.to_owned()),
@@ -93,7 +180,7 @@ pub fn inspect_text(raw: &str) -> InspectionResult {
         };
     }
 
-    if is_base64_candidate(trimmed) {
+    if is_base64_window(window, tail_trimmed, is_truncated) {
         return InspectionResult {
             subtype: SmartSubtype::Base64,
             detected_lang: None,
@@ -327,12 +414,286 @@ fn is_url(s: &str) -> bool {
     (lower.starts_with("https://") || lower.starts_with("http://")) && s.len() > 10
 }
 
-fn is_json(s: &str) -> bool {
-    ((s.starts_with('{') && s.ends_with('}')) || (s.starts_with('[') && s.ends_with(']')))
-        && serde_json::from_str::<serde_json::Value>(s).is_ok()
+fn is_json_window(window: &str, tail_trimmed: &str, is_truncated: bool) -> bool {
+    if !is_truncated {
+        return ((window.starts_with('{') && window.ends_with('}'))
+            || (window.starts_with('[') && window.ends_with(']')))
+            && serde_json::from_str::<serde_json::Value>(window).is_ok();
+    }
+
+    let matches_closing = (window.starts_with('{') && tail_trimmed.ends_with('}'))
+        || (window.starts_with('[') && tail_trimmed.ends_with(']'));
+    matches_closing && is_valid_json_prefix(window)
 }
 
-fn detect_code_language(s: &str) -> Option<&'static str> {
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum JsonPrefixExpect {
+    Value,
+    KeyOrObjectEnd,
+    ObjectKey,
+    Colon,
+    CommaOrEnd,
+}
+
+/// Validates in `O(1)` over at most `4 KiB` that `prefix` strictly follows RFC 8259 JSON token
+/// grammar up to the truncation boundary without allocating AST nodes or scanning the full payload.
+fn is_valid_json_prefix(prefix: &str) -> bool {
+    let bytes = prefix.as_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+    let mut stack: Vec<u8> = Vec::with_capacity(32);
+    let mut state = JsonPrefixExpect::Value;
+
+    while i < len {
+        while i < len && matches!(bytes[i], b' ' | b'\t' | b'\r' | b'\n') {
+            i += 1;
+        }
+        if i >= len {
+            return !stack.is_empty();
+        }
+
+        let b = bytes[i];
+        match state {
+            JsonPrefixExpect::KeyOrObjectEnd => {
+                if b == b'}' {
+                    if stack.pop() != Some(b'{') {
+                        return false;
+                    }
+                    i += 1;
+                    state = JsonPrefixExpect::CommaOrEnd;
+                } else if b == b'"' {
+                    match consume_json_string_prefix(bytes, i) {
+                        JsonTokenStep::Complete(next_i) => {
+                            i = next_i;
+                            state = JsonPrefixExpect::Colon;
+                        }
+                        JsonTokenStep::TruncatedAtEnd => return true,
+                        JsonTokenStep::Invalid => return false,
+                    }
+                } else {
+                    return false;
+                }
+            }
+            JsonPrefixExpect::ObjectKey => {
+                if b != b'"' {
+                    return false;
+                }
+                match consume_json_string_prefix(bytes, i) {
+                    JsonTokenStep::Complete(next_i) => {
+                        i = next_i;
+                        state = JsonPrefixExpect::Colon;
+                    }
+                    JsonTokenStep::TruncatedAtEnd => return true,
+                    JsonTokenStep::Invalid => return false,
+                }
+            }
+            JsonPrefixExpect::Colon => {
+                if b != b':' {
+                    return false;
+                }
+                i += 1;
+                state = JsonPrefixExpect::Value;
+            }
+            JsonPrefixExpect::Value => match b {
+                b'{' => {
+                    stack.push(b'{');
+                    i += 1;
+                    state = JsonPrefixExpect::KeyOrObjectEnd;
+                }
+                b'[' => {
+                    stack.push(b'[');
+                    i += 1;
+                    state = JsonPrefixExpect::Value;
+                }
+                b']' if stack.last() == Some(&b'[') => {
+                    let _ = stack.pop();
+                    i += 1;
+                    state = JsonPrefixExpect::CommaOrEnd;
+                }
+                b'"' => match consume_json_string_prefix(bytes, i) {
+                    JsonTokenStep::Complete(next_i) => {
+                        i = next_i;
+                        state = JsonPrefixExpect::CommaOrEnd;
+                    }
+                    JsonTokenStep::TruncatedAtEnd => return true,
+                    JsonTokenStep::Invalid => return false,
+                },
+                b'-' | b'0'..=b'9' => match consume_json_number_prefix(bytes, i) {
+                    JsonTokenStep::Complete(next_i) => {
+                        i = next_i;
+                        state = JsonPrefixExpect::CommaOrEnd;
+                    }
+                    JsonTokenStep::TruncatedAtEnd => return true,
+                    JsonTokenStep::Invalid => return false,
+                },
+                b't' => match consume_json_keyword_prefix(bytes, i, b"true") {
+                    JsonTokenStep::Complete(next_i) => {
+                        i = next_i;
+                        state = JsonPrefixExpect::CommaOrEnd;
+                    }
+                    JsonTokenStep::TruncatedAtEnd => return true,
+                    JsonTokenStep::Invalid => return false,
+                },
+                b'f' => match consume_json_keyword_prefix(bytes, i, b"false") {
+                    JsonTokenStep::Complete(next_i) => {
+                        i = next_i;
+                        state = JsonPrefixExpect::CommaOrEnd;
+                    }
+                    JsonTokenStep::TruncatedAtEnd => return true,
+                    JsonTokenStep::Invalid => return false,
+                },
+                b'n' => match consume_json_keyword_prefix(bytes, i, b"null") {
+                    JsonTokenStep::Complete(next_i) => {
+                        i = next_i;
+                        state = JsonPrefixExpect::CommaOrEnd;
+                    }
+                    JsonTokenStep::TruncatedAtEnd => return true,
+                    JsonTokenStep::Invalid => return false,
+                },
+                _ => return false,
+            },
+            JsonPrefixExpect::CommaOrEnd => {
+                let Some(&top) = stack.last() else {
+                    // Root container already closed before the 4 KiB window ended on a truncated
+                    // payload, which means trailing non-whitespace data exists outside root JSON.
+                    return false;
+                };
+                if b == b',' {
+                    i += 1;
+                    state = if top == b'{' {
+                        JsonPrefixExpect::ObjectKey
+                    } else {
+                        JsonPrefixExpect::Value
+                    };
+                } else if (top == b'{' && b == b'}') || (top == b'[' && b == b']') {
+                    let _ = stack.pop();
+                    i += 1;
+                    state = JsonPrefixExpect::CommaOrEnd;
+                } else {
+                    return false;
+                }
+            }
+        }
+    }
+
+    !stack.is_empty()
+}
+
+enum JsonTokenStep {
+    Complete(usize),
+    TruncatedAtEnd,
+    Invalid,
+}
+
+fn consume_json_string_prefix(bytes: &[u8], start: usize) -> JsonTokenStep {
+    let mut i = start + 1;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if b == b'"' {
+            return JsonTokenStep::Complete(i + 1);
+        }
+        if b < 0x20 {
+            return JsonTokenStep::Invalid;
+        }
+        if b == b'\\' {
+            i += 1;
+            if i >= bytes.len() {
+                return JsonTokenStep::TruncatedAtEnd;
+            }
+            match bytes[i] {
+                b'"' | b'\\' | b'/' | b'b' | b'f' | b'n' | b'r' | b't' => i += 1,
+                b'u' => {
+                    i += 1;
+                    for _ in 0..4 {
+                        if i >= bytes.len() {
+                            return JsonTokenStep::TruncatedAtEnd;
+                        }
+                        if !bytes[i].is_ascii_hexdigit() {
+                            return JsonTokenStep::Invalid;
+                        }
+                        i += 1;
+                    }
+                }
+                _ => return JsonTokenStep::Invalid,
+            }
+        } else {
+            i += 1;
+        }
+    }
+    JsonTokenStep::TruncatedAtEnd
+}
+
+fn consume_json_keyword_prefix(bytes: &[u8], start: usize, kw: &[u8]) -> JsonTokenStep {
+    let rem = &bytes[start..];
+    if rem.len() < kw.len() {
+        if kw.starts_with(rem) {
+            JsonTokenStep::TruncatedAtEnd
+        } else {
+            JsonTokenStep::Invalid
+        }
+    } else if rem.starts_with(kw) {
+        JsonTokenStep::Complete(start + kw.len())
+    } else {
+        JsonTokenStep::Invalid
+    }
+}
+
+fn consume_json_number_prefix(bytes: &[u8], start: usize) -> JsonTokenStep {
+    let mut i = start;
+    if bytes[i] == b'-' {
+        i += 1;
+        if i >= bytes.len() {
+            return JsonTokenStep::TruncatedAtEnd;
+        }
+    }
+    if i >= bytes.len() || !bytes[i].is_ascii_digit() {
+        return JsonTokenStep::Invalid;
+    }
+    if bytes[i] == b'0' {
+        i += 1;
+    } else {
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i < bytes.len() && bytes[i] == b'.' {
+        i += 1;
+        if i >= bytes.len() {
+            return JsonTokenStep::TruncatedAtEnd;
+        }
+        if !bytes[i].is_ascii_digit() {
+            return JsonTokenStep::Invalid;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i < bytes.len() && matches!(bytes[i], b'e' | b'E') {
+        i += 1;
+        if i >= bytes.len() {
+            return JsonTokenStep::TruncatedAtEnd;
+        }
+        if matches!(bytes[i], b'+' | b'-') {
+            i += 1;
+            if i >= bytes.len() {
+                return JsonTokenStep::TruncatedAtEnd;
+            }
+        }
+        if !bytes[i].is_ascii_digit() {
+            return JsonTokenStep::Invalid;
+        }
+        while i < bytes.len() && bytes[i].is_ascii_digit() {
+            i += 1;
+        }
+    }
+    if i >= bytes.len() {
+        JsonTokenStep::TruncatedAtEnd
+    } else {
+        JsonTokenStep::Complete(i)
+    }
+}
+
+fn detect_code_language(s: &str, tail_trimmed: &str, is_truncated: bool) -> Option<&'static str> {
     let lines = s.lines().count();
     let lower = s.to_ascii_lowercase();
 
@@ -361,10 +722,15 @@ fn detect_code_language(s: &str) -> Option<&'static str> {
     }
 
     // HTML and XML.
+    let closes_angle = if is_truncated {
+        tail_trimmed.ends_with('>')
+    } else {
+        s.ends_with('>')
+    };
     if lower.starts_with("<!doctype html")
         || lower.starts_with("<html")
         || lower.starts_with("<?xml")
-        || (s.starts_with('<') && s.ends_with('>') && s.contains("</"))
+        || (s.starts_with('<') && closes_angle && s.contains("</"))
     {
         return Some("html");
     }
@@ -425,7 +791,7 @@ fn detect_code_language(s: &str) -> Option<&'static str> {
     // CSS.
     if lines >= 2
         && s.contains('{')
-        && s.contains('}')
+        && (s.contains('}') || is_truncated)
         && (lower.contains("display:")
             || lower.contains("background:")
             || lower.contains("color:")
@@ -448,6 +814,25 @@ fn detect_code_language(s: &str) -> Option<&'static str> {
     }
 
     None
+}
+
+fn is_base64_window(window: &str, tail_trimmed: &str, is_truncated: bool) -> bool {
+    if let Some((_, payload)) = parse_data_image_uri(window) {
+        return !payload.is_empty();
+    }
+    if !is_truncated {
+        return is_base64_candidate(window);
+    }
+    if window.contains(char::is_whitespace) || tail_trimmed.contains(char::is_whitespace) {
+        return false;
+    }
+    if !window
+        .bytes()
+        .all(|b| b.is_ascii_alphanumeric() || b == b'+' || b == b'/')
+    {
+        return false;
+    }
+    is_base64_sample_valid(&window[..(window.len().min(512) & !3)], false)
 }
 
 fn is_base64_candidate(s: &str) -> bool {
@@ -485,9 +870,15 @@ fn is_base64_candidate(s: &str) -> bool {
         }
     }
 
-    // Decode up to the first 512 bytes to verify plausible UTF-8 text or known binary headers.
     let sample_len = s.len().min(512) & !3;
-    let Some(decoded) = decode_standard_b64(&s[..sample_len]) else {
+    is_base64_sample_valid(&s[..sample_len], pad_len > 0)
+}
+
+fn is_base64_sample_valid(sample: &str, has_padding: bool) -> bool {
+    if !has_padding && sample.bytes().all(|b| b.is_ascii_hexdigit()) {
+        return false;
+    }
+    let Some(decoded) = decode_standard_b64(sample) else {
         return false;
     };
     if decoded.len() < 8 {
@@ -618,7 +1009,6 @@ mod tests {
 
     #[test]
     fn rejects_hex_hashes_and_identifiers_while_accepting_real_base64() {
-        // 32-char MD5, 40-char Git SHA-1, 64-char SHA-256, and CamelCase identifiers must not be Base64.
         assert_eq!(
             inspect_text("d41d8cd98f00b204e9800998ecf8427e").subtype,
             SmartSubtype::Plain
@@ -637,10 +1027,45 @@ mod tests {
             SmartSubtype::Plain
         );
 
-        // Real UTF-8 Base64 ("ClipboardX offline encrypted history").
         assert_eq!(
             inspect_text("Q2xpcGJvYXJkWCBvZmZsaW5lIGVuY3J5cHRlZCBoaXN0b3J5").subtype,
             SmartSubtype::Base64
         );
+    }
+
+    #[test]
+    fn streaming_4kib_prefix_classifier_detects_20mb_json_and_20mb_rust_in_constant_time() {
+        // 1. Construct a >20 MB JSON array payload with leading/trailing whitespace and multibyte UTF-8.
+        let entry = "{\"id\":1024,\"title\":\"剪贴板流式分析\",\"active\":true,\"score\":99.5},\n";
+        let repeat_count = (20 * 1024 * 1024) / entry.len() + 16;
+        let mut huge_json = String::with_capacity(21 * 1024 * 1024);
+        huge_json.push_str("  \n\t[\n");
+        for _ in 0..repeat_count {
+            huge_json.push_str(entry);
+        }
+        huge_json.push_str("{\"id\":9999,\"done\":true}]\n  ");
+        assert!(huge_json.len() > 20 * 1024 * 1024);
+
+        let json_res = inspect_text(&huge_json);
+        assert_eq!(json_res.subtype, SmartSubtype::Json);
+        assert_eq!(json_res.detected_lang.as_deref(), Some("json"));
+
+        // An unclosed 20 MB JSON stream (missing trailing `]`) must NOT be misclassified as valid JSON.
+        let unclosed_json = &huge_json[..huge_json.len() - 10];
+        assert_ne!(inspect_text(unclosed_json).subtype, SmartSubtype::Json);
+
+        // 2. Construct a >20 MB Rust source file payload.
+        let rust_chunk = "pub fn process_record(input: &str) -> usize {\n    let count = input.len();\n    count + 1\n}\n\n";
+        let rust_repeats = (20 * 1024 * 1024) / rust_chunk.len() + 16;
+        let huge_rust = rust_chunk.repeat(rust_repeats);
+        assert!(huge_rust.len() > 20 * 1024 * 1024);
+
+        let rust_res = inspect_text(&huge_rust);
+        assert_eq!(rust_res.subtype, SmartSubtype::Code);
+        assert_eq!(rust_res.detected_lang.as_deref(), Some("rust"));
+
+        // 3. Brace-wrapped C/Rust block >4 KiB must NOT false-trigger the JSON prefix validator.
+        let fake_brace_code = format!("{{\n{huge_rust}\n}}");
+        assert_ne!(inspect_text(&fake_brace_code).subtype, SmartSubtype::Json);
     }
 }

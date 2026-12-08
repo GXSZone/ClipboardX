@@ -16,6 +16,7 @@ pub mod html_text;
 pub mod interaction;
 pub mod settings;
 pub mod shortcuts;
+pub mod sync_primitives;
 pub mod theme;
 pub mod window_roles;
 
@@ -28,5 +29,6 @@ pub use html_text::*;
 pub use interaction::*;
 pub use settings::*;
 pub use shortcuts::*;
+pub use sync_primitives::*;
 pub use theme::*;
 pub use window_roles::*;

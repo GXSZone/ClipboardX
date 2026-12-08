@@ -67,6 +67,7 @@ fn ingest_text(rt: &AppRuntime, text: &str, app_name: &str, ts_ms: i64) {
         payload: ClipboardPayload::Text {
             plain: text.to_owned(),
         },
+        native_formats: Vec::new(),
         source_app_name: Some(app_name.to_owned()),
         source_app_id: None,
         captured_at_ms: ts_ms,

@@ -683,11 +683,16 @@ mod tests {
                 meta_json: "{}".to_owned(),
                 created_at_ms: 0,
                 updated_at_ms: 0,
+                sync_uuid: String::new(),
+                derived_text: None,
+                has_native_formats: false,
+                tags: Vec::new(),
                 match_snippet: None,
             },
             full_text: text.to_owned(),
             payload_inline: None,
             blob_ref: None,
+            formats: Vec::new(),
         }
     }
 

@@ -12,6 +12,7 @@ use cbx_storage::{
 use serde_json::json;
 
 use crate::inspector::inspect_text;
+use crate::isolation_bulkhead::run_isolated_parser;
 use crate::pinyin_index::build_pinyin_index;
 use crate::text_hygiene::{
     SEARCH_TEXT_INDEX_LIMIT_BYTES, format_bytes, sanitize_preview_text, truncate_preview,
@@ -128,6 +129,14 @@ pub fn import_ditto_database(
     })
 }
 
+/// Decodes a raw Win32 `CF_DIB` byte stream into `(png_bytes, width, height)` inside the
+/// panic-catching parser isolation bulkhead.
+pub fn convert_dib_to_png_isolated(
+    dib: &[u8],
+) -> Result<Option<(Vec<u8>, u32, u32)>, ClipboardXError> {
+    run_isolated_parser("ditto_dib_to_png", || cbx_storage::convert_dib_to_png(dib))
+}
+
 fn build_ditto_clip_record(
     history: &HistoryStore,
     payload: ClipboardPayload,
@@ -142,7 +151,7 @@ fn build_ditto_clip_record(
             }
             let byte_size = plain.len() as u64;
             let hash = sha256_hex(plain.as_bytes());
-            let inspected = inspect_text(&plain);
+            let inspected = run_isolated_parser("ditto_text_inspector", || inspect_text(&plain))?;
             let preview = truncate_preview(&plain);
             let indexed_text = truncate_utf8_bytes(&plain, SEARCH_TEXT_INDEX_LIMIT_BYTES);
             let pinyin_idx = build_pinyin_index(indexed_text);
@@ -176,6 +185,7 @@ fn build_ditto_clip_record(
                 source_app_id: None,
                 byte_size,
                 timestamp_ms,
+                formats: Vec::new(),
             }))
         }
         ClipboardPayload::RichText { plain, html, rtf } => {
@@ -191,7 +201,8 @@ fn build_ditto_clip_record(
 
             let byte_size = serialized.len() as u64;
             let hash = sha256_hex(serialized.as_bytes());
-            let inspected = inspect_text(&plain);
+            let inspected =
+                run_isolated_parser("ditto_richtext_inspector", || inspect_text(&plain))?;
             let preview = truncate_preview(&plain);
             let indexed_text = truncate_utf8_bytes(&plain, SEARCH_TEXT_INDEX_LIMIT_BYTES);
             let pinyin_idx = build_pinyin_index(indexed_text);
@@ -226,6 +237,7 @@ fn build_ditto_clip_record(
                 source_app_id: None,
                 byte_size,
                 timestamp_ms,
+                formats: Vec::new(),
             }))
         }
         ClipboardPayload::Image {
@@ -239,7 +251,11 @@ fn build_ditto_clip_record(
             }
             let hash = sha256_hex(&png_bytes);
             let blob_ref = history.blobs().put_bytes(&png_bytes)?;
-            let thumb_ref = history.blobs().put_image_thumbnail(&png_bytes).ok();
+            let thumb_ref = run_isolated_parser("ditto_image_thumbnail", || {
+                history.blobs().put_image_thumbnail(&png_bytes)
+            })
+            .ok()
+            .and_then(Result::ok);
 
             let preview = format!("截图 {width}×{height} · {}", format_bytes(byte_size));
             let meta = json!({ "width": width, "height": height, "format": "PNG" });
@@ -260,6 +276,7 @@ fn build_ditto_clip_record(
                 source_app_id: None,
                 byte_size,
                 timestamp_ms,
+                formats: Vec::new(),
             }))
         }
         ClipboardPayload::Files { paths } => {
@@ -299,6 +316,7 @@ fn build_ditto_clip_record(
                 source_app_id: None,
                 byte_size: 0,
                 timestamp_ms,
+                formats: Vec::new(),
             }))
         }
     }
@@ -345,6 +363,7 @@ mod tests {
                     html: Some(html.to_owned()),
                     rtf: None,
                 },
+                native_formats: Vec::new(),
                 source_app_name: Some("Browser".to_owned()),
                 source_app_id: None,
                 captured_at_ms: 1_000,

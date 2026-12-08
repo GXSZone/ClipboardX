@@ -1,19 +1,25 @@
-//! Central clipboard history ingestion, deduplication, query orchestration,
-//! undo snapshot capture/restore, and payload reconstruction for paste write-back.
+//! Central clipboard history ingestion, multi-format `1:N` representation staging,
+//! panic-isolated untrusted payload parsing, deduplication, query orchestration, undo snapshot
+//! capture/restore, and `ClipboardWriteBatch` reconstruction for paste write-back.
 
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_model::{
-    AppConfig, CapturedClipboardEvent, ClipItem, ClipItemId, ClipKind, ClipSummary,
-    ClipboardPayload, ClipboardXError, FilterTab, Group, GroupId, PinMoveDirection,
-    RetentionPolicy, SemanticInsights, SmartSubtype, extract_visible_text_from_html,
+    AppConfig, CANONICAL_MIME_IMAGE_PNG, CANONICAL_MIME_TEXT_HTML, CANONICAL_MIME_TEXT_PLAIN,
+    CANONICAL_MIME_TEXT_RTF, CANONICAL_MIME_URI_LIST, CapturedClipboardEvent, CapturedNativeFormat,
+    ClipItem, ClipItemId, ClipKind, ClipSummary, ClipboardPayload, ClipboardWriteBatch,
+    ClipboardXError, FilterTab, Group, GroupId, MAX_SINGLE_NATIVE_FORMAT_BYTES,
+    MAX_TOTAL_NATIVE_BATCH_BYTES, OsKind, PinMoveDirection, RetentionPolicy, SemanticInsights,
+    SmartSubtype, extract_visible_text_from_html,
 };
-use cbx_storage::sha256_hex;
-use cbx_storage::{HistoryStore, ImportClipOptions, NewClipRecord, SearchCandidate};
+use cbx_storage::{
+    HistoryStore, ImportClipOptions, NewClipRecord, NewFormatRecord, SearchCandidate, sha256_hex,
+};
 use serde_json::{Map, Value, json};
 
 use crate::inspector::inspect_text;
+use crate::isolation_bulkhead::run_isolated_parser;
 use crate::pinyin_index::build_pinyin_index;
 use crate::search::{SearchContext, filter_and_rank_candidates_with_context, parse_query};
 use crate::text_hygiene::{SEARCH_TEXT_INDEX_LIMIT_BYTES, truncate_preview, truncate_utf8_bytes};
@@ -26,8 +32,7 @@ pub use crate::text_hygiene::{
 const INLINE_TEXT_LIMIT_BYTES: usize = 64 * 1024;
 
 /// Lossless in-memory snapshot captured immediately before deleting a clip item so
-/// short-lived undo can restore metadata, pin and group state, and small encrypted CAS
-/// payloads without schema changes.
+/// short-lived undo can restore metadata, pin and group state, and small CAS payloads.
 #[derive(Debug, Clone)]
 pub struct DeletedClipSnapshot {
     pub item: ClipItem,
@@ -36,7 +41,7 @@ pub struct DeletedClipSnapshot {
 }
 
 /// Central application service orchestrating clipboard ingestion, deduplication,
-/// query filtering, and payload reconstruction for paste write-back.
+/// query filtering, and multi-format payload reconstruction for paste write-back.
 #[derive(Clone)]
 pub struct ClipboardService {
     store: HistoryStore,
@@ -51,14 +56,83 @@ impl ClipboardService {
         &self.store
     }
 
-    /// Ingests a captured clipboard event, enforcing size guards, smart inspection,
-    /// pinyin indexing, encryption of large blobs, and SHA-256 deduplication.
+    fn stage_canonical_bytes(
+        &self,
+        mime: &str,
+        bytes: &[u8],
+    ) -> Result<NewFormatRecord, ClipboardXError> {
+        if bytes.len() <= INLINE_TEXT_LIMIT_BYTES {
+            Ok(NewFormatRecord::canonical_inline(mime, bytes.to_vec()))
+        } else {
+            let hash = self.store.blobs().put_bytes(bytes)?;
+            Ok(NewFormatRecord::canonical_blob(
+                mime,
+                hash,
+                bytes.len() as u64,
+            ))
+        }
+    }
+
+    fn stage_native_formats(
+        &self,
+        native_formats: Vec<CapturedNativeFormat>,
+    ) -> Result<Vec<NewFormatRecord>, ClipboardXError> {
+        if native_formats.is_empty() {
+            return Ok(Vec::new());
+        }
+        let mut staged = Vec::with_capacity(native_formats.len());
+        let mut cumulative_bytes = 0usize;
+
+        for nf in native_formats {
+            let name = nf.format_name.trim();
+            let len = nf.bytes.len();
+            if name.is_empty() || len == 0 || len > MAX_SINGLE_NATIVE_FORMAT_BYTES {
+                continue;
+            }
+            let Some(next_total) = cumulative_bytes.checked_add(len) else {
+                break;
+            };
+            if next_total > MAX_TOTAL_NATIVE_BATCH_BYTES {
+                break;
+            }
+            cumulative_bytes = next_total;
+
+            if len <= INLINE_TEXT_LIMIT_BYTES {
+                staged.push(NewFormatRecord::native_inline(
+                    nf.os_kind,
+                    name.to_owned(),
+                    nf.bytes,
+                ));
+            } else {
+                let hash = self.store.blobs().put_bytes(&nf.bytes)?;
+                staged.push(NewFormatRecord::native_blob(
+                    nf.os_kind,
+                    name.to_owned(),
+                    hash,
+                    len as u64,
+                ));
+            }
+        }
+        Ok(staged)
+    }
+
+    /// Ingests a captured clipboard event, enforcing size guards, bulkhead-isolated smart
+    /// inspection, pinyin indexing, CAS blob staging for large canonical/native formats, and
+    /// SHA-256 deduplication.
     pub fn ingest_event(
         &self,
         event: CapturedClipboardEvent,
         config: &AppConfig,
     ) -> Result<Option<ClipItemId>, ClipboardXError> {
-        let mut record = match event.payload {
+        let CapturedClipboardEvent {
+            payload,
+            native_formats,
+            source_app_name,
+            source_app_id,
+            captured_at_ms,
+        } = event;
+
+        let mut record = match payload {
             ClipboardPayload::Text { plain } => {
                 if plain.trim().is_empty() {
                     return Ok(None);
@@ -69,7 +143,8 @@ impl ClipboardService {
                 }
 
                 let hash = sha256_hex(plain.as_bytes());
-                let inspected = inspect_text(&plain);
+                let inspected =
+                    run_isolated_parser("ingest_text_inspector", || inspect_text(&plain))?;
                 let preview = if config.mask_sensitive_preview
                     && let Some(sensitive) = &inspected.insights.sensitive
                 {
@@ -79,12 +154,28 @@ impl ClipboardService {
                 };
                 let indexed_text = truncate_utf8_bytes(&plain, SEARCH_TEXT_INDEX_LIMIT_BYTES);
                 let pinyin_idx = build_pinyin_index(indexed_text);
-                let (payload_inline, blob_ref) = if plain.len() <= INLINE_TEXT_LIMIT_BYTES {
-                    (Some(plain.clone()), None)
-                } else {
-                    let href = self.store.blobs().put_bytes(plain.as_bytes())?;
-                    (None, Some(href))
-                };
+                let (payload_inline, blob_ref, canonical_fmt) =
+                    if plain.len() <= INLINE_TEXT_LIMIT_BYTES {
+                        (
+                            Some(plain.clone()),
+                            None,
+                            NewFormatRecord::canonical_inline(
+                                CANONICAL_MIME_TEXT_PLAIN,
+                                plain.as_bytes().to_vec(),
+                            ),
+                        )
+                    } else {
+                        let href = self.store.blobs().put_bytes(plain.as_bytes())?;
+                        let fmt = NewFormatRecord::canonical_blob(
+                            CANONICAL_MIME_TEXT_PLAIN,
+                            href.clone(),
+                            byte_size,
+                        );
+                        (None, Some(href), fmt)
+                    };
+
+                let mut formats = vec![canonical_fmt];
+                formats.extend(self.stage_native_formats(native_formats)?);
 
                 let mut meta = Map::new();
                 meta.insert("chars".to_owned(), json!(plain.chars().count()));
@@ -104,17 +195,23 @@ impl ClipboardService {
                     blob_ref,
                     thumb_ref: None,
                     meta_json: Value::Object(meta).to_string(),
-                    source_app_name: event.source_app_name,
-                    source_app_id: event.source_app_id,
+                    source_app_name,
+                    source_app_id,
                     byte_size,
-                    timestamp_ms: event.captured_at_ms,
+                    timestamp_ms: captured_at_ms,
+                    formats,
                 }
             }
             ClipboardPayload::RichText { plain, html, rtf } => {
                 let plain = if plain.trim().is_empty() {
-                    html.as_deref()
-                        .and_then(extract_visible_text_from_html)
+                    if let Some(ref raw_html) = html {
+                        run_isolated_parser("ingest_html_visible_text", || {
+                            extract_visible_text_from_html(raw_html)
+                        })?
                         .unwrap_or(plain)
+                    } else {
+                        plain
+                    }
                 } else {
                     plain
                 };
@@ -128,7 +225,8 @@ impl ClipboardService {
                 }
 
                 let hash = sha256_hex(serialized.as_bytes());
-                let inspected = inspect_text(&plain);
+                let inspected =
+                    run_isolated_parser("ingest_richtext_inspector", || inspect_text(&plain))?;
                 let preview = if config.mask_sensitive_preview
                     && let Some(sensitive) = &inspected.insights.sensitive
                 {
@@ -145,6 +243,23 @@ impl ClipboardService {
                     let href = self.store.blobs().put_bytes(serialized.as_bytes())?;
                     (None, Some(href))
                 };
+
+                let mut formats = Vec::with_capacity(3 + native_formats.len());
+                formats
+                    .push(self.stage_canonical_bytes(CANONICAL_MIME_TEXT_PLAIN, plain.as_bytes())?);
+                if let Some(ref h) = html
+                    && !h.is_empty()
+                {
+                    formats
+                        .push(self.stage_canonical_bytes(CANONICAL_MIME_TEXT_HTML, h.as_bytes())?);
+                }
+                if let Some(ref r) = rtf
+                    && !r.is_empty()
+                {
+                    formats
+                        .push(self.stage_canonical_bytes(CANONICAL_MIME_TEXT_RTF, r.as_bytes())?);
+                }
+                formats.extend(self.stage_native_formats(native_formats)?);
 
                 let mut meta = Map::new();
                 meta.insert("chars".to_owned(), json!(plain.chars().count()));
@@ -165,10 +280,11 @@ impl ClipboardService {
                     blob_ref,
                     thumb_ref: None,
                     meta_json: Value::Object(meta).to_string(),
-                    source_app_name: event.source_app_name,
-                    source_app_id: event.source_app_id,
+                    source_app_name,
+                    source_app_id,
                     byte_size,
-                    timestamp_ms: event.captured_at_ms,
+                    timestamp_ms: captured_at_ms,
+                    formats,
                 }
             }
             ClipboardPayload::Image {
@@ -181,17 +297,31 @@ impl ClipboardService {
                     return Ok(None);
                 }
                 let hash = sha256_hex(&png_bytes);
-                // Fast path: duplicate screenshot or image hits existing hash directly,
-                // skipping PNG decoding, WebP/PNG transcoding, and thumbnail generation.
-                if let Some(existing) =
-                    self.store
-                        .touch_if_content_hash_exists(&hash, event.captured_at_ms, true)?
+                // Fast path: duplicate screenshot without extra native streams hits existing hash
+                // directly, skipping PNG decoding, WebP/PNG transcoding, and thumbnail generation.
+                if native_formats.is_empty()
+                    && let Some(existing) =
+                        self.store
+                            .touch_if_content_hash_exists(&hash, captured_at_ms, true)?
                 {
                     return Ok(Some(existing.id));
                 }
                 let (blob_ref, stored_size, format_tag) =
-                    self.store.blobs().put_optimized_image(&png_bytes)?;
-                let thumb_ref = self.store.blobs().put_image_thumbnail(&png_bytes).ok();
+                    run_isolated_parser("ingest_image_optimize", || {
+                        self.store.blobs().put_optimized_image(&png_bytes)
+                    })??;
+                let thumb_ref = run_isolated_parser("ingest_image_thumbnail", || {
+                    self.store.blobs().put_image_thumbnail(&png_bytes)
+                })
+                .ok()
+                .and_then(Result::ok);
+
+                let mut formats = vec![NewFormatRecord::canonical_blob(
+                    CANONICAL_MIME_IMAGE_PNG,
+                    blob_ref.clone(),
+                    stored_size,
+                )];
+                formats.extend(self.stage_native_formats(native_formats)?);
 
                 let preview = format!("截图 {width}×{height} · {}", format_bytes(stored_size));
                 let meta = json!({
@@ -213,10 +343,11 @@ impl ClipboardService {
                     blob_ref: Some(blob_ref),
                     thumb_ref,
                     meta_json: meta.to_string(),
-                    source_app_name: event.source_app_name,
-                    source_app_id: event.source_app_id,
+                    source_app_name,
+                    source_app_id,
                     byte_size: stored_size,
-                    timestamp_ms: event.captured_at_ms,
+                    timestamp_ms: captured_at_ms,
+                    formats,
                 }
             }
             ClipboardPayload::Files { paths } => {
@@ -240,6 +371,10 @@ impl ClipboardService {
                 let pinyin_idx = build_pinyin_index(indexed_text);
                 let meta = json!({ "file_count": paths.len(), "paths": paths });
 
+                let mut formats =
+                    vec![self.stage_canonical_bytes(CANONICAL_MIME_URI_LIST, joined.as_bytes())?];
+                formats.extend(self.stage_native_formats(native_formats)?);
+
                 NewClipRecord {
                     content_hash: hash,
                     kind: ClipKind::Files,
@@ -252,16 +387,16 @@ impl ClipboardService {
                     blob_ref: None,
                     thumb_ref: None,
                     meta_json: meta.to_string(),
-                    source_app_name: event.source_app_name,
-                    source_app_id: event.source_app_id,
+                    source_app_name,
+                    source_app_id,
                     byte_size: 0,
-                    timestamp_ms: event.captured_at_ms,
+                    timestamp_ms: captured_at_ms,
+                    formats,
                 }
             }
         };
 
-        // Sanitize preview text (removes U+FFFC, BiDi overrides, invisible controls; folds whitespace)
-        // while keeping `payload_inline` and `blob_ref` completely lossless.
+        // Sanitize preview text while keeping `payload_inline`, `blob_ref`, and `formats` lossless.
         record.preview_text = sanitize_preview_text(&record.preview_text);
         let id = self.store.upsert_item(&record)?;
         Ok(Some(id))
@@ -296,7 +431,6 @@ impl ClipboardService {
             tab
         };
 
-        // When regex or app filters are present, pull a broader candidate slice for local evaluation.
         let sql_query = if parsed.regex_pattern.is_some() || parsed.app_filter.is_some() {
             ""
         } else {
@@ -314,7 +448,6 @@ impl ClipboardService {
             && group_id.is_none()
             && !parsed.has_filters();
 
-        // Empty-search fast path: skip decrypting and allocating `search_text` and `pinyin_index`.
         if parsed.free_text.is_empty()
             && parsed.regex_pattern.is_none()
             && parsed.app_filter.is_none()
@@ -334,10 +467,7 @@ impl ClipboardService {
             exclude_favorites,
             candidate_limit,
         )?;
-        let sys_now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
+        let sys_now_ms = current_unix_ms();
         let max_cand_ts = candidates
             .iter()
             .map(|c| {
@@ -411,13 +541,9 @@ impl ClipboardService {
         target_app_name: Option<&str>,
         move_to_top: bool,
     ) -> Result<bool, ClipboardXError> {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
         Ok(self
             .store
-            .record_paste_usage(id, target_app_name, now_ms, move_to_top)?)
+            .record_paste_usage(id, target_app_name, current_unix_ms(), move_to_top)?)
     }
 
     pub fn shrink_memory(&self) {
@@ -434,11 +560,7 @@ impl ClipboardService {
 
     /// Auto-burns detected OTP codes older than `ttl_seconds` (`0` = disabled).
     pub fn purge_expired_otp(&self, ttl_seconds: u32) -> Result<usize, ClipboardXError> {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        self.purge_expired_otp_at(ttl_seconds, now_ms)
+        self.purge_expired_otp_at(ttl_seconds, current_unix_ms())
     }
 
     /// Deterministic timestamp variant of [`Self::purge_expired_otp`] for unit and integration testing.
@@ -458,6 +580,18 @@ impl ClipboardService {
         Ok(self.store.update_alias(id, alias.trim())?)
     }
 
+    /// Sets or clears (`None`) a lossless derived-text override for `id`, leaving its underlying
+    /// `1:N` canonical and OS-native formats untouched.
+    pub fn set_derived_text(
+        &self,
+        id: ClipItemId,
+        derived_text: Option<&str>,
+    ) -> Result<(), ClipboardXError> {
+        Ok(self
+            .store
+            .set_derived_text(id, derived_text, current_unix_ms())?)
+    }
+
     /// Updates an existing text item's content in place, recomputing subtype, preview
     /// (with sensitive credential masking enabled by default), pinyin index, and FTS5 content.
     pub fn update_item_text(
@@ -475,14 +609,10 @@ impl ClipboardService {
         new_text: &str,
         mask_sensitive_preview: bool,
     ) -> Result<ClipItemId, ClipboardXError> {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
         let rec = self.build_text_record(
             new_text,
             Some("ClipboardX".to_owned()),
-            now_ms,
+            current_unix_ms(),
             mask_sensitive_preview,
         )?;
         Ok(self.store.update_text_record(id, &rec)?)
@@ -507,14 +637,10 @@ impl ClipboardService {
         group_id: Option<GroupId>,
         mask_sensitive_preview: bool,
     ) -> Result<ClipItemId, ClipboardXError> {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
         let rec = self.build_text_record(
             text,
             Some("ClipboardX".to_owned()),
-            now_ms,
+            current_unix_ms(),
             mask_sensitive_preview,
         )?;
         let id = self.store.upsert_item(&rec)?;
@@ -535,7 +661,7 @@ impl ClipboardService {
         mask_sensitive_preview: bool,
     ) -> Result<NewClipRecord, ClipboardXError> {
         let hash = sha256_hex(plain.as_bytes());
-        let inspected = inspect_text(plain);
+        let inspected = run_isolated_parser("build_text_inspector", || inspect_text(plain))?;
         let preview =
             if mask_sensitive_preview && let Some(sensitive) = &inspected.insights.sensitive {
                 sanitize_preview_text(&sensitive.masked_preview)
@@ -544,11 +670,21 @@ impl ClipboardService {
             };
         let indexed_text = truncate_utf8_bytes(plain, SEARCH_TEXT_INDEX_LIMIT_BYTES);
         let pinyin_idx = build_pinyin_index(indexed_text);
-        let (payload_inline, blob_ref) = if plain.len() <= INLINE_TEXT_LIMIT_BYTES {
-            (Some(plain.to_owned()), None)
+        let byte_size = plain.len() as u64;
+        let (payload_inline, blob_ref, canonical_fmt) = if plain.len() <= INLINE_TEXT_LIMIT_BYTES {
+            (
+                Some(plain.to_owned()),
+                None,
+                NewFormatRecord::canonical_inline(
+                    CANONICAL_MIME_TEXT_PLAIN,
+                    plain.as_bytes().to_vec(),
+                ),
+            )
         } else {
             let href = self.store.blobs().put_bytes(plain.as_bytes())?;
-            (None, Some(href))
+            let fmt =
+                NewFormatRecord::canonical_blob(CANONICAL_MIME_TEXT_PLAIN, href.clone(), byte_size);
+            (None, Some(href), fmt)
         };
         let mut meta = Map::new();
         meta.insert("chars".to_owned(), json!(plain.chars().count()));
@@ -569,8 +705,9 @@ impl ClipboardService {
             meta_json: Value::Object(meta).to_string(),
             source_app_name,
             source_app_id: None,
-            byte_size: plain.len() as u64,
+            byte_size,
             timestamp_ms,
+            formats: vec![canonical_fmt],
         })
     }
 
@@ -582,9 +719,8 @@ impl ClipboardService {
         Ok(self.store.delete_item(id)?)
     }
 
-    /// Captures a full [`ClipItem`] plus its encrypted CAS blob and thumbnail payloads (when
-    /// within `max_blob_bytes`) immediately prior to deletion so an in-memory undo stack can
-    /// restore it cleanly.
+    /// Captures a full [`ClipItem`] plus its CAS blob and thumbnail payloads (when within
+    /// `max_blob_bytes`) immediately prior to deletion so an in-memory undo stack can restore it.
     pub fn capture_item_for_undo(
         &self,
         id: ClipItemId,
@@ -616,7 +752,7 @@ impl ClipboardService {
     }
 
     /// Restores a previously deleted clip item (including alias, group, favorite and top-pin state,
-    /// OCR text, timestamps, and captured CAS blob/thumbnail bytes) without modifying DB schema.
+    /// OCR text, timestamps, and captured CAS blob/thumbnail bytes).
     pub fn restore_deleted_item(
         &self,
         snapshot: &DeletedClipSnapshot,
@@ -659,6 +795,7 @@ impl ClipboardService {
             source_app_id: None,
             byte_size: item.summary.byte_size,
             timestamp_ms: item.summary.updated_at_ms,
+            formats: Vec::new(),
         };
         let opts = ImportClipOptions {
             is_pinned: item.summary.is_pinned,
@@ -686,11 +823,7 @@ impl ClipboardService {
     }
 
     pub fn create_group(&self, name: &str) -> Result<GroupId, ClipboardXError> {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        Ok(self.store.create_group(name, now_ms)?)
+        Ok(self.store.create_group(name, current_unix_ms())?)
     }
 
     pub fn delete_group(&self, id: GroupId) -> Result<(), ClipboardXError> {
@@ -706,18 +839,14 @@ impl ClipboardService {
     }
 
     pub fn prune_retention(&self, policy: &RetentionPolicy) -> Result<usize, ClipboardXError> {
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-        Ok(self.store.prune_retention(policy, now_ms)?)
+        Ok(self.store.prune_retention(policy, current_unix_ms())?)
     }
 
     pub fn clear_unpinned(&self) -> Result<usize, ClipboardXError> {
         Ok(self.store.clear_unpinned()?)
     }
 
-    /// Loads and decrypts an image CAS blob (WebP or PNG), normalizing it to PNG bytes.
+    /// Loads an image CAS blob (WebP or PNG), normalizing it to PNG bytes.
     pub fn load_blob_png_bytes(&self, blob_ref: &str) -> Result<Vec<u8>, ClipboardXError> {
         Ok(self.store.blobs().get_image_png_bytes(blob_ref)?)
     }
@@ -758,120 +887,35 @@ impl ClipboardService {
         Ok(merge_plain_texts_in_order(&segments, separator))
     }
 
-    /// Reconstructs a [`ClipboardPayload`] ready for OS clipboard write-back.
+    /// Reconstructs an atomic [`ClipboardWriteBatch`] combining canonical payload representations
+    /// with optional platform-matching `NativeRaw` streams.
+    pub fn load_write_batch(
+        &self,
+        id: ClipItemId,
+        force_plain: bool,
+        target_os: Option<OsKind>,
+    ) -> Result<ClipboardWriteBatch, ClipboardXError> {
+        Ok(self.store.load_write_batch(id, force_plain, target_os)?)
+    }
+
+    /// Reconstructs a canonical [`ClipboardPayload`] ready for OS clipboard write-back.
     pub fn load_payload_for_paste(
         &self,
         id: ClipItemId,
         plain_text_only: bool,
     ) -> Result<ClipboardPayload, ClipboardXError> {
-        let item = self.store.get_item(id)?;
-
-        if plain_text_only {
-            let plain = match item.summary.kind {
-                ClipKind::Text => match (item.payload_inline, item.blob_ref) {
-                    (Some(inline), _) => inline,
-                    (None, Some(blob)) => {
-                        let bytes = self.store.blobs().get_bytes(&blob)?;
-                        String::from_utf8_lossy(&bytes).into_owned()
-                    }
-                    (None, None) => item.full_text,
-                },
-                ClipKind::RichText => {
-                    let raw_json_opt = match (item.payload_inline, item.blob_ref) {
-                        (Some(inline), _) => Some(inline),
-                        (None, Some(blob)) => {
-                            let bytes = self.store.blobs().get_bytes(&blob)?;
-                            Some(String::from_utf8_lossy(&bytes).into_owned())
-                        }
-                        (None, None) => None,
-                    };
-                    raw_json_opt
-                        .and_then(|raw| serde_json::from_str::<serde_json::Value>(&raw).ok())
-                        .and_then(|val| {
-                            let stored_plain = val["plain"].as_str().unwrap_or("");
-                            if !stored_plain.trim().is_empty() {
-                                Some(stored_plain.to_owned())
-                            } else {
-                                val["html"]
-                                    .as_str()
-                                    .and_then(extract_visible_text_from_html)
-                            }
-                        })
-                        .unwrap_or(item.full_text)
-                }
-                ClipKind::Image | ClipKind::Files => item.full_text,
-            };
-            return Ok(ClipboardPayload::Text { plain });
-        }
-
-        match item.summary.kind {
-            ClipKind::Text => {
-                let text = match (item.payload_inline, item.blob_ref) {
-                    (Some(inline), _) => inline,
-                    (None, Some(blob)) => {
-                        let bytes = self.store.blobs().get_bytes(&blob)?;
-                        String::from_utf8_lossy(&bytes).into_owned()
-                    }
-                    (None, None) => item.full_text,
-                };
-                Ok(ClipboardPayload::Text { plain: text })
-            }
-            ClipKind::RichText => {
-                let raw_json = match (item.payload_inline, item.blob_ref) {
-                    (Some(inline), _) => inline,
-                    (None, Some(blob)) => {
-                        let bytes = self.store.blobs().get_bytes(&blob)?;
-                        String::from_utf8_lossy(&bytes).into_owned()
-                    }
-                    (None, None) => {
-                        return Ok(ClipboardPayload::Text {
-                            plain: item.full_text,
-                        });
-                    }
-                };
-
-                let val: serde_json::Value = serde_json::from_str(&raw_json)
-                    .map_err(|err| ClipboardXError::Validation(err.to_string()))?;
-                let html = val["html"].as_str().map(str::to_owned);
-                let stored_plain = val["plain"].as_str().unwrap_or(&item.full_text);
-                let plain = if !stored_plain.trim().is_empty() {
-                    stored_plain.to_owned()
-                } else {
-                    html.as_deref()
-                        .and_then(extract_visible_text_from_html)
-                        .unwrap_or_else(|| stored_plain.to_owned())
-                };
-                Ok(ClipboardPayload::RichText {
-                    plain,
-                    html,
-                    rtf: val["rtf"].as_str().map(str::to_owned),
-                })
-            }
-            ClipKind::Image => {
-                let blob = item.blob_ref.ok_or_else(|| {
-                    ClipboardXError::Validation("missing image blob_ref".to_owned())
-                })?;
-                let png_bytes = self.load_blob_png_bytes(&blob)?;
-                let meta: serde_json::Value =
-                    serde_json::from_str(&item.summary.meta_json).unwrap_or_default();
-                let width = meta["width"].as_u64().unwrap_or(0) as u32;
-                let height = meta["height"].as_u64().unwrap_or(0) as u32;
-                Ok(ClipboardPayload::Image {
-                    png_bytes,
-                    width,
-                    height,
-                })
-            }
-            ClipKind::Files => {
-                let raw = item
-                    .payload_inline
-                    .ok_or_else(|| ClipboardXError::Validation("missing file paths".to_owned()))?;
-                let paths: Vec<String> = serde_json::from_str(&raw)
-                    .map_err(|err| ClipboardXError::Validation(err.to_string()))?;
-                Ok(ClipboardPayload::Files { paths })
-            }
-        }
+        Ok(self
+            .store
+            .load_write_batch(id, plain_text_only, None)?
+            .primary)
     }
+}
+
+fn current_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
 }
 
 fn attach_semantic_meta(meta: &mut Map<String, Value>, insights: &SemanticInsights) {
@@ -966,6 +1010,7 @@ mod tests {
                     payload: ClipboardPayload::Text {
                         plain: dirty.to_owned(),
                     },
+                    native_formats: Vec::new(),
                     source_app_name: Some("Editor".to_owned()),
                     source_app_id: None,
                     captured_at_ms: 1000,
@@ -1005,7 +1050,6 @@ mod tests {
         assert!(updated.summary.preview_text.contains("••••"));
         assert!(!updated.summary.preview_text.contains("1234567890"));
 
-        // Explicit mask_sensitive_preview = false preserves raw preview when opted out.
         let unmasked_id = svc.create_text_item_with_options(
             "gho_ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210",
             "",
@@ -1036,6 +1080,7 @@ mod tests {
                         width: 32,
                         height: 24,
                     },
+                    native_formats: Vec::new(),
                     source_app_name: Some("SnippingTool".to_owned()),
                     source_app_id: None,
                     captured_at_ms: 10_000,
@@ -1056,8 +1101,6 @@ mod tests {
             .join(format!("{thumb_hash}.blob"));
         assert!(thumb_path.exists());
 
-        // Remove thumbnail file as a probe: if the second ingest takes the hash fast path,
-        // it never re-decodes the PNG or recreates the thumbnail blob.
         fs::remove_file(&thumb_path)?;
         assert!(!thumb_path.exists());
 
@@ -1069,6 +1112,7 @@ mod tests {
                         width: 32,
                         height: 24,
                     },
+                    native_formats: Vec::new(),
                     source_app_name: Some("SnippingTool".to_owned()),
                     source_app_id: None,
                     captured_at_ms: 20_000,
@@ -1091,15 +1135,18 @@ mod tests {
     }
 
     #[test]
-    fn large_text_and_richtext_cap_search_index_at_64kib_but_paste_plain_losslessly() -> TestResult
+    fn large_text_richtext_and_native_formats_stage_to_blobs_and_roundtrip_losslessly() -> TestResult
     {
         let (dir, svc) = make_test_service("large_64k_lossless")?;
         let cfg = AppConfig::default();
 
-        // Build > 64 KiB multibyte UTF-8 text so byte 65536 lands inside a 3-byte Han character.
+        // 1. > 64 KiB multibyte UTF-8 text with both inline (<=64 KiB) and blob-backed (>64 KiB) native formats.
         let mut huge_text = "剪".repeat(25_000);
         huge_text.push_str("::TAIL_SENTINEL_TEXT_END");
         assert!(huge_text.len() > SEARCH_TEXT_INDEX_LIMIT_BYTES);
+
+        let small_native = vec![0x42u8; 512];
+        let large_native = vec![0x7Eu8; 90 * 1024];
 
         let text_id = svc
             .ingest_event(
@@ -1107,6 +1154,18 @@ mod tests {
                     payload: ClipboardPayload::Text {
                         plain: huge_text.clone(),
                     },
+                    native_formats: vec![
+                        CapturedNativeFormat {
+                            os_kind: OsKind::Windows,
+                            format_name: "Inline.Small".to_owned(),
+                            bytes: small_native.clone(),
+                        },
+                        CapturedNativeFormat {
+                            os_kind: OsKind::Windows,
+                            format_name: "Blob.Large".to_owned(),
+                            bytes: large_native.clone(),
+                        },
+                    ],
                     source_app_name: Some("Editor".to_owned()),
                     source_app_id: None,
                     captured_at_ms: 1_000,
@@ -1119,8 +1178,20 @@ mod tests {
         assert!(stored_text.full_text.len() <= SEARCH_TEXT_INDEX_LIMIT_BYTES);
         assert!(stored_text.blob_ref.is_some());
         assert!(stored_text.payload_inline.is_none());
+        assert!(stored_text.summary.has_native_formats);
+        assert_eq!(stored_text.formats.len(), 3);
 
-        // Plain-text paste must reconstruct the lossless full text from encrypted CAS blob.
+        let batch = svc.load_write_batch(text_id, false, Some(OsKind::Windows))?;
+        assert_eq!(
+            batch.primary,
+            ClipboardPayload::Text {
+                plain: huge_text.clone()
+            }
+        );
+        assert_eq!(batch.native_formats.len(), 2);
+        assert_eq!(batch.native_formats[0].bytes, small_native);
+        assert_eq!(batch.native_formats[1].bytes, large_native);
+
         let pasted_plain = svc.load_payload_for_paste(text_id, true)?;
         assert_eq!(
             pasted_plain,
@@ -1129,7 +1200,7 @@ mod tests {
             }
         );
 
-        // Large RichText (> 64 KiB) must also paste lossless plain text via `plain_text_only`.
+        // 2. Large RichText (> 64 KiB) pastes lossless plain text and lossless rich formats.
         let mut huge_rich_plain = "富".repeat(25_000);
         huge_rich_plain.push_str("::TAIL_SENTINEL_RICH_END");
         let rich_id = svc
@@ -1140,6 +1211,7 @@ mod tests {
                         html: Some("<p>rich</p>".to_owned()),
                         rtf: None,
                     },
+                    native_formats: Vec::new(),
                     source_app_name: Some("Browser".to_owned()),
                     source_app_id: None,
                     captured_at_ms: 2_000,
@@ -1158,7 +1230,6 @@ mod tests {
             }
         );
 
-        // Empty-search fast path returns both summaries cleanly in updated_at DESC order.
         let summaries = svc.query_summaries(FilterTab::All, None, "", true, 10)?;
         assert_eq!(summaries.len(), 2);
         assert_eq!(summaries[0].id, rich_id);
@@ -1183,6 +1254,7 @@ mod tests {
                     payload: ClipboardPayload::Text {
                         plain: huge_text.clone(),
                     },
+                    native_formats: Vec::new(),
                     source_app_name: Some("Notes".to_owned()),
                     source_app_id: None,
                     captured_at_ms: 5_000,
@@ -1231,6 +1303,7 @@ mod tests {
                         width: 24,
                         height: 16,
                     },
+                    native_formats: Vec::new(),
                     source_app_name: Some("SnippingTool".to_owned()),
                     source_app_id: None,
                     captured_at_ms: 42_000,
@@ -1267,6 +1340,7 @@ mod tests {
                         html: Some("<p>飞书文档 <b>纯 HTML 片段</b></p>".to_owned()),
                         rtf: None,
                     },
+                    native_formats: Vec::new(),
                     source_app_name: Some("Feishu".to_owned()),
                     source_app_id: None,
                     captured_at_ms: 88_000,

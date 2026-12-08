@@ -426,6 +426,11 @@ fn build_verified_plaintext_shadow_db(
         .execute_batch("PRAGMA foreign_keys = ON;")
         .map_err(|err| StorageError::Database(format!("enable shadow foreign_keys: {err}")))?;
 
+    // Run idempotent schema migration again after copying legacy rows so deterministic `sync_uuid`,
+    // `hlc_clock`, canonical `item_formats`, and `favorite_locks` are populated immediately inside
+    // the verified shadow database prior to file promotion.
+    migrate_history_db(&shadow_conn)?;
+
     let shadow_groups: i64 = shadow_conn
         .query_row("SELECT count(*) FROM groups", [], |r| r.get(0))
         .map_err(|err| StorageError::Database(format!("count shadow groups failed: {err}")))?;

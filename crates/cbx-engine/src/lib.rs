@@ -3,9 +3,11 @@
 //! Pure-safe core search, content inspection, SoA hot-index, and single-writer actor engine
 //! for ClipboardX:
 //! - Capability-driven OS directory resolution ([`AppPaths`]) and atomic TOML [`ConfigStore`]
-//! - Offline subtype inspection, color/URL/timestamp/JWT/Base64/syntax parsers, and semantic detectors
+//! - Offline `O(1)` streaming subtype inspection, color/URL/timestamp/JWT/Base64/syntax parsers,
+//!   semantic detectors, and panic-isolated untrusted payload bulkheads
 //! - Hybrid frecency + foreground-app search fusion, pinyin indexing, and bounded regex evaluation
-//! - Structure-of-Arrays [`HotIndex`], wait-free [`RenderSnapshot`] publishing, and [`CoreEngineActor`]
+//! - Structure-of-Arrays [`HotIndex`] with `u64` character-bitmask pre-filtering, wait-free
+//!   [`RenderSnapshot`] publishing, and [`CoreEngineActor`]
 //! - Password-free vault row projections, Ditto streaming migration, and encrypted `.cbx` archives
 
 pub mod actor;
@@ -16,6 +18,7 @@ pub mod ditto;
 pub mod engine;
 pub mod hot_index;
 pub mod inspector;
+pub mod isolation_bulkhead;
 pub mod parsers;
 pub mod paths;
 pub mod pinyin_index;
@@ -34,13 +37,16 @@ pub use archive::{
 pub use cbx_storage::detect_default_ditto_db_path;
 pub use coalescer::{ClipboardCoalescer, CoalesceDecision};
 pub use config::ConfigStore;
-pub use ditto::{DittoImportStats, import_ditto_database};
+pub use ditto::{DittoImportStats, convert_dib_to_png_isolated, import_ditto_database};
 pub use engine::{CoreEngine, DEFAULT_SNAPSHOT_QUERY_LIMIT, EngineWakeup, ViewFilterState};
-pub use hot_index::{DEFAULT_HOT_INDEX_SOFT_CAP, HotIndex};
-pub use inspector::{
-    InspectionResult, inspect_text, parse_data_image_uri, parse_hex_color_normalized,
-    strip_tracking_params,
+pub use hot_index::{
+    DEFAULT_HOT_INDEX_SOFT_CAP, HotIndex, compute_haystack_char_mask, compute_query_required_mask,
 };
+pub use inspector::{
+    INSPECT_PREFIX_WINDOW_BYTES, InspectionResult, inspect_text, parse_data_image_uri,
+    parse_hex_color_normalized, strip_tracking_params,
+};
+pub use isolation_bulkhead::run_isolated_parser;
 pub use parsers::{
     ColorFormats, JwtParts, SyntaxTokenKind, TimestampFormats, UrlParts, compute_color_formats,
     decode_base64_bytes, decode_base64_utf8, decode_jwt, format_unix_timestamp,

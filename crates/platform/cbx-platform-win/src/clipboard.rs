@@ -4,13 +4,17 @@
 //! `AddClipboardFormatListener` (`WM_CLIPBOARDUPDATE`) event-driven watching with burst coalescing,
 //! password-manager privacy marker evaluation (`PresenceOnly` vs `DWORD == 0`), stale `CF_HDROP`
 //! filtering (while bypassing blocking SMB/UNC network probes), single-lock atomic text/HTML/RTF/LCID
-//! snapshots, and dual `"PNG"` + `CF_DIB` image writes.
+//! snapshots, dual `"PNG"` + `CF_DIB` image writes, and single-lock budget-bounded custom registered
+//! format (`>= 0xC000`) capture and batch write-back.
 
 use std::path::Path;
 #[cfg(target_os = "windows")]
 use std::sync::Arc;
 
-use cbx_model::{ClipboardEventHandler, ClipboardPayload, PlatformError, is_network_unc_path};
+use cbx_model::{
+    ClipboardEventHandler, ClipboardPayload, ClipboardWriteBatch, PlatformError,
+    is_network_unc_path,
+};
 #[cfg(target_os = "windows")]
 use cbx_platform_shared::{
     AtomicTextSnapshotResult, execute_suppressed_clear, execute_suppressed_write,
@@ -31,8 +35,8 @@ impl WinClipboardBackend {
 }
 
 /// Decodes a 4-byte little-endian `DWORD` prefix from a clipboard memory buffer.
-#[cfg(any(target_os = "windows", test))]
-pub(crate) fn decode_le_dword(raw: &[u8]) -> Option<u32> {
+#[cfg(test)]
+fn decode_le_dword(raw: &[u8]) -> Option<u32> {
     let &[b0, b1, b2, b3, ..] = raw else {
         return None;
     };
@@ -112,76 +116,48 @@ pub fn encode_win32_dropfiles_wide(paths: &[String]) -> Vec<u8> {
 
 #[cfg(target_os = "windows")]
 mod win_native {
-    use std::cell::RefCell;
     use std::ffi::c_void;
     use std::sync::atomic::{AtomicBool, Ordering};
-    use std::sync::{Arc, Mutex, OnceLock, mpsc};
+    use std::sync::{Arc, Mutex, mpsc};
     use std::thread::{self, JoinHandle};
-    use std::time::Duration;
 
-    use cbx_model::{ClipboardEventHandler, ClipboardPayload, PlatformError};
+    use cbx_model::{
+        CapturedNativeFormat, ClipboardEventHandler, ClipboardPayload, ClipboardWriteBatch,
+        PlatformError,
+    };
     use cbx_platform_shared::{
         AtomicClipboardTextSnapshot, AtomicTextSnapshotResult, CaptureGate, ClipboardBackend,
         ClipboardReadOutcome, ClipboardWatchSubscription, ForegroundWindowProbe,
         MAX_CLIP_TEXT_BYTES, NativeChangeProcessor, NativeClipboardProbe, RawClipboardData,
-        SelfWriteSuppressor, WINDOWS_DWORD_FLAG_CONFIDENTIAL_FORMATS,
-        WINDOWS_PRESENCE_CONFIDENTIAL_FORMATS, classify_raw_clipboard_data,
-        decode_win32_dib_to_png, encode_png_to_win32_dib, is_windows_confidential_format_value,
-        sleep_interruptible, wrap_windows_cf_html,
+        SelfWriteSuppressor, classify_raw_clipboard_data, decode_win32_dib_to_png,
+        encode_png_to_win32_dib, is_windows_confidential_format_value, sleep_interruptible,
+        wrap_windows_cf_html,
     };
-    use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
+    use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::System::DataExchange::{
-        AddClipboardFormatListener, CloseClipboard, EmptyClipboard, EnumClipboardFormats,
-        GetClipboardData, GetClipboardFormatNameW, GetClipboardSequenceNumber,
-        IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
-        RemoveClipboardFormatListener, SetClipboardData,
-    };
-    use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::System::Memory::{
-        GMEM_MOVEABLE, GlobalAlloc, GlobalLock, GlobalSize, GlobalUnlock,
+        AddClipboardFormatListener, EmptyClipboard, GetClipboardData, GetClipboardSequenceNumber,
+        IsClipboardFormatAvailable, RemoveClipboardFormatListener,
     };
     use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
     use windows::Win32::UI::WindowsAndMessaging::{
-        CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
-        HWND_MESSAGE, MSG, PM_REMOVE, PeekMessageW, PostMessageW, RegisterClassW, TranslateMessage,
-        WINDOW_EX_STYLE, WINDOW_STYLE, WM_CLIPBOARDUPDATE, WM_QUIT, WNDCLASSW,
+        DispatchMessageW, GetMessageW, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
+        TranslateMessage, WM_CLIPBOARDUPDATE, WM_QUIT,
     };
-    use windows::core::PCWSTR;
 
     use super::{
-        decode_le_dword, decode_win32_nul_terminated_utf8, decode_win32_utf16le_nul_terminated,
+        decode_win32_nul_terminated_utf8, decode_win32_utf16le_nul_terminated,
         encode_win32_dropfiles_wide, filter_valid_hdrop_paths,
     };
-    use crate::ffi::win32_hwnd::encode_utf16_nul;
+    use crate::ffi::win32_clip::{
+        CF_DIB_ID, CF_DIBV5_ID, CF_HDROP_ID, CF_LOCALE_ID, CF_UNICODETEXT_ID, ClipboardOpenGuard,
+        OwnedMessageWindow, cached_custom_formats, cached_privacy_formats,
+        check_confidential_unlocked, enumerate_formats_and_native_raw_unlocked,
+        read_clipboard_bytes_unlocked, read_clipboard_dword_unlocked, set_clipboard_bytes_unlocked,
+        write_registered_native_formats_unlocked,
+    };
 
-    const CF_DIB_ID: u32 = 8;
-    const CF_UNICODETEXT_ID: u32 = 13;
-    const CF_HDROP_ID: u32 = 15;
-    const CF_LOCALE_ID: u32 = 16;
-    const CF_DIBV5_ID: u32 = 17;
-
-    const OPEN_CLIPBOARD_ATTEMPTS: usize = 6;
-    const OPEN_CLIPBOARD_RETRY_MS: u64 = 12;
     const WIN32_COALESCE_DELAY_MS: u64 = 90;
     const MAX_CLIP_IMAGE_RAW_BYTES: usize = 64 * 1024 * 1024;
-
-    struct CachedPrivacyFormats {
-        presence_only: Vec<(&'static str, u32)>,
-        dword_flags: Vec<(&'static str, u32)>,
-    }
-
-    struct CachedCustomFormats {
-        html_id: u32,
-        rtf_id: u32,
-        png_id: u32,
-        mime_png_id: u32,
-    }
-
-    fn register_format_id(name: &str) -> u32 {
-        let wide = encode_utf16_nul(name);
-        // SAFETY: `wide` is a valid NUL-terminated UTF-16 buffer alive across `RegisterClipboardFormatW`.
-        unsafe { RegisterClipboardFormatW(PCWSTR::from_raw(wide.as_ptr())) }
-    }
 
     #[cfg(test)]
     pub(super) fn cached_privacy_formats_counts() -> (usize, usize, bool) {
@@ -196,296 +172,6 @@ mod win_native {
             formats.dword_flags.len(),
             all_non_zero,
         )
-    }
-
-    fn cached_privacy_formats() -> &'static CachedPrivacyFormats {
-        static FORMATS: OnceLock<CachedPrivacyFormats> = OnceLock::new();
-        FORMATS.get_or_init(|| {
-            let presence_only = WINDOWS_PRESENCE_CONFIDENTIAL_FORMATS
-                .iter()
-                .filter_map(|&name| {
-                    let id = register_format_id(name);
-                    (id != 0).then_some((name, id))
-                })
-                .collect();
-            let dword_flags = WINDOWS_DWORD_FLAG_CONFIDENTIAL_FORMATS
-                .iter()
-                .filter_map(|&name| {
-                    let id = register_format_id(name);
-                    (id != 0).then_some((name, id))
-                })
-                .collect();
-            CachedPrivacyFormats {
-                presence_only,
-                dword_flags,
-            }
-        })
-    }
-
-    fn cached_custom_formats() -> &'static CachedCustomFormats {
-        static FORMATS: OnceLock<CachedCustomFormats> = OnceLock::new();
-        FORMATS.get_or_init(|| CachedCustomFormats {
-            html_id: register_format_id("HTML Format"),
-            rtf_id: register_format_id("Rich Text Format"),
-            png_id: register_format_id("PNG"),
-            mime_png_id: register_format_id("image/png"),
-        })
-    }
-
-    unsafe extern "system" fn clipboard_msg_wndproc(
-        hwnd: HWND,
-        msg: u32,
-        wparam: WPARAM,
-        lparam: LPARAM,
-    ) -> LRESULT {
-        // SAFETY: Forwards message-only clipboard window messages to Win32 default window procedure.
-        unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) }
-    }
-
-    fn ensure_message_window_class() -> &'static [u16] {
-        static CLASS_NAME: OnceLock<Vec<u16>> = OnceLock::new();
-        CLASS_NAME.get_or_init(|| {
-            let name = encode_utf16_nul("ClipboardXNativeMsgWindow");
-            // SAFETY: Registers a lightweight message-only window class once per process.
-            unsafe {
-                let hinstance = GetModuleHandleW(None).unwrap_or_default();
-                let wc = WNDCLASSW {
-                    lpfnWndProc: Some(clipboard_msg_wndproc),
-                    hInstance: hinstance.into(),
-                    lpszClassName: PCWSTR::from_raw(name.as_ptr()),
-                    ..Default::default()
-                };
-                let _ = RegisterClassW(&wc);
-            }
-            name
-        })
-    }
-
-    struct OwnedMessageWindow(HWND);
-
-    impl OwnedMessageWindow {
-        fn create() -> Option<Self> {
-            let class_name = ensure_message_window_class();
-            // SAFETY: Creates a hidden `HWND_MESSAGE` window owned by the calling thread so every
-            // `OpenClipboard(Some(hwnd))` call passes a valid non-null process HWND.
-            let hwnd = unsafe {
-                let hinstance = GetModuleHandleW(None).unwrap_or_default();
-                CreateWindowExW(
-                    WINDOW_EX_STYLE::default(),
-                    PCWSTR::from_raw(class_name.as_ptr()),
-                    PCWSTR::null(),
-                    WINDOW_STYLE::default(),
-                    0,
-                    0,
-                    0,
-                    0,
-                    Some(HWND_MESSAGE),
-                    None,
-                    Some(hinstance.into()),
-                    None,
-                )
-                .ok()?
-            };
-            if hwnd.0.is_null() {
-                None
-            } else {
-                Some(Self(hwnd))
-            }
-        }
-    }
-
-    impl Drop for OwnedMessageWindow {
-        fn drop(&mut self) {
-            if !self.0.0.is_null() {
-                // SAFETY: Destroys the thread-owned message-only window created in `create`.
-                unsafe {
-                    let _ = DestroyWindow(self.0);
-                }
-            }
-        }
-    }
-
-    thread_local! {
-        static THREAD_CLIPBOARD_HWND: RefCell<Option<OwnedMessageWindow>> = const { RefCell::new(None) };
-    }
-
-    fn current_thread_owner_hwnd() -> Option<HWND> {
-        THREAD_CLIPBOARD_HWND.with(|slot| {
-            let mut borrow = slot.borrow_mut();
-            if borrow.is_none() {
-                *borrow = OwnedMessageWindow::create();
-            }
-            borrow.as_ref().map(|w| w.0)
-        })
-    }
-
-    struct ClipboardOpenGuard;
-
-    impl ClipboardOpenGuard {
-        fn open() -> Option<Self> {
-            let owner_hwnd = current_thread_owner_hwnd()?;
-            Self::open_with_hwnd(owner_hwnd)
-        }
-
-        fn open_with_hwnd(owner_hwnd: HWND) -> Option<Self> {
-            for attempt in 0..OPEN_CLIPBOARD_ATTEMPTS {
-                // SAFETY: Passes a valid non-null `HWND_MESSAGE` owned by the current thread;
-                // `Drop` unconditionally pairs `CloseClipboard`.
-                if unsafe { OpenClipboard(Some(owner_hwnd)).is_ok() } {
-                    return Some(Self);
-                }
-                if attempt + 1 < OPEN_CLIPBOARD_ATTEMPTS {
-                    thread::sleep(Duration::from_millis(OPEN_CLIPBOARD_RETRY_MS));
-                }
-            }
-            None
-        }
-    }
-
-    impl Drop for ClipboardOpenGuard {
-        fn drop(&mut self) {
-            // SAFETY: Paired strictly with a successful `OpenClipboard` call on this thread.
-            unsafe {
-                let _ = CloseClipboard();
-            }
-        }
-    }
-
-    struct GlobalLockGuard {
-        handle: HGLOBAL,
-    }
-
-    impl Drop for GlobalLockGuard {
-        fn drop(&mut self) {
-            // SAFETY: Paired strictly with a successful `GlobalLock` on the same live `HGLOBAL`.
-            unsafe {
-                let _ = GlobalUnlock(self.handle);
-            }
-        }
-    }
-
-    /// Reads a little-endian `DWORD` payload from an already-opened Win32 clipboard format.
-    ///
-    /// # Safety
-    /// The calling thread must currently hold the Win32 clipboard open via `OpenClipboard`.
-    unsafe fn read_clipboard_dword_unlocked(format_id: u32) -> Option<u32> {
-        // SAFETY: Caller guarantees clipboard is open; handle is owned by the system clipboard.
-        let handle = unsafe { GetClipboardData(format_id).ok()? };
-        if handle.0.is_null() {
-            return None;
-        }
-        let hglobal = HGLOBAL(handle.0);
-        // SAFETY: `hglobal` is a live clipboard global memory handle while the clipboard is open.
-        let size = unsafe { GlobalSize(hglobal) };
-        if size < std::mem::size_of::<u32>() {
-            return None;
-        }
-        // SAFETY: Locks `hglobal` to read 4 bytes (`DWORD`) without mutating memory.
-        let locked = unsafe { GlobalLock(hglobal) };
-        if locked.is_null() {
-            return None;
-        }
-        let _unlock_guard = GlobalLockGuard { handle: hglobal };
-        // SAFETY: `size >= 4` and `locked` remains pinned until `_unlock_guard` drops.
-        let bytes = unsafe { std::slice::from_raw_parts(locked.cast::<u8>(), 4) };
-        decode_le_dword(bytes)
-    }
-
-    /// Copies up to `max_copy_bytes` from an already-opened Win32 clipboard format handle.
-    ///
-    /// # Safety
-    /// The calling thread must currently hold the Win32 clipboard open via `OpenClipboard`.
-    unsafe fn read_clipboard_bytes_unlocked(
-        format_id: u32,
-        max_copy_bytes: usize,
-        reject_oversized: bool,
-    ) -> Option<Vec<u8>> {
-        // SAFETY: Caller guarantees clipboard is open; handle is owned by the system clipboard.
-        let handle = unsafe { GetClipboardData(format_id).ok()? };
-        if handle.0.is_null() {
-            return None;
-        }
-        let hglobal = HGLOBAL(handle.0);
-        // SAFETY: `hglobal` is a live clipboard memory handle while the clipboard lock is held.
-        let total_size = unsafe { GlobalSize(hglobal) };
-        if total_size == 0 || (reject_oversized && total_size > max_copy_bytes) {
-            return None;
-        }
-        let copy_len = total_size.min(max_copy_bytes);
-        // SAFETY: Locks `hglobal` for read-only access; `GlobalLockGuard` guarantees `GlobalUnlock`.
-        let locked = unsafe { GlobalLock(hglobal) };
-        if locked.is_null() {
-            return None;
-        }
-        let _unlock_guard = GlobalLockGuard { handle: hglobal };
-        // SAFETY: `copy_len <= total_size` and `locked` remains pinned until `_unlock_guard` drops.
-        let slice = unsafe { std::slice::from_raw_parts(locked.cast::<u8>(), copy_len) };
-        Some(slice.to_vec())
-    }
-
-    /// Enumerates all advertised Win32 clipboard format names while the clipboard lock is open.
-    ///
-    /// # Safety
-    /// The calling thread must currently hold the Win32 clipboard open via `OpenClipboard`.
-    unsafe fn enumerate_format_names_unlocked() -> Vec<String> {
-        let mut names = Vec::new();
-        let mut fmt = 0u32;
-        let mut name_buf = [0u16; 256];
-        for _ in 0..128 {
-            // SAFETY: `EnumClipboardFormats` iterates registered formats while clipboard is open.
-            fmt = unsafe { EnumClipboardFormats(fmt) };
-            if fmt == 0 {
-                break;
-            }
-            let standard_label = match fmt {
-                1 => Some("CF_TEXT"),
-                2 => Some("CF_BITMAP"),
-                7 => Some("CF_OEMTEXT"),
-                CF_DIB_ID => Some("CF_DIB"),
-                CF_UNICODETEXT_ID => Some("CF_UNICODETEXT"),
-                CF_HDROP_ID => Some("CF_HDROP"),
-                CF_LOCALE_ID => Some("CF_LOCALE"),
-                CF_DIBV5_ID => Some("CF_DIBV5"),
-                _ => None,
-            };
-            if let Some(std_name) = standard_label {
-                names.push(std_name.to_owned());
-                continue;
-            }
-            // SAFETY: `GetClipboardFormatNameW` writes at most `name_buf.len()` UTF-16 code units.
-            let len = unsafe { GetClipboardFormatNameW(fmt, &mut name_buf) };
-            if len > 0 && (len as usize) <= name_buf.len() {
-                names.push(String::from_utf16_lossy(&name_buf[..len as usize]));
-            }
-        }
-        names
-    }
-
-    /// Checks OS confidential markers inside an already-opened Win32 clipboard session.
-    ///
-    /// # Safety
-    /// The calling thread must currently hold the Win32 clipboard open via `OpenClipboard`.
-    unsafe fn check_confidential_unlocked() -> bool {
-        let formats = cached_privacy_formats();
-        for &(name, fmt_id) in &formats.presence_only {
-            // SAFETY: `IsClipboardFormatAvailable` is safe while holding the clipboard lock.
-            if unsafe { IsClipboardFormatAvailable(fmt_id).is_ok() }
-                && is_windows_confidential_format_value(name, None)
-            {
-                return true;
-            }
-        }
-        for &(name, fmt_id) in &formats.dword_flags {
-            // SAFETY: Safe query while clipboard is open.
-            if unsafe { IsClipboardFormatAvailable(fmt_id).is_ok() } {
-                // SAFETY: Clipboard is open on the current thread.
-                let dword_val = unsafe { read_clipboard_dword_unlocked(fmt_id) };
-                if is_windows_confidential_format_value(name, dword_val) {
-                    return true;
-                }
-            }
-        }
-        false
     }
 
     /// Reads `CF_HDROP` file paths inside an already-opened Win32 clipboard session.
@@ -627,6 +313,7 @@ mod win_native {
     fn probe_transaction_with_optional_hwnd(
         explicit_hwnd: Option<HWND>,
         check_confidential: bool,
+        collect_native_raw: bool,
         source_app_name: Option<&str>,
         source_app_id: Option<&str>,
     ) -> NativeClipboardProbe {
@@ -645,9 +332,11 @@ mod win_native {
             return NativeClipboardProbe::ConfidentialBlocked;
         }
 
-        // SAFETY: `clip_guard` holds the clipboard open for atomic multi-format extraction.
-        let (formats, files, atomic_text, native_png, raw_dib) = unsafe {
-            let formats = enumerate_format_names_unlocked();
+        // SAFETY: `clip_guard` holds the clipboard open for single-lock multi-format extraction,
+        // including custom registered formats (`>= 0xC000`) when `collect_native_raw` is enabled.
+        let (formats, native_formats, files, atomic_text, native_png, raw_dib) = unsafe {
+            let (formats, native_formats) =
+                enumerate_formats_and_native_raw_unlocked(collect_native_raw);
             let files = if IsClipboardFormatAvailable(CF_HDROP_ID).is_ok() {
                 read_hdrop_paths_unlocked()
             } else {
@@ -684,7 +373,14 @@ mod win_native {
                 None
             };
 
-            (formats, files, atomic_text, native_png, raw_dib)
+            (
+                formats,
+                native_formats,
+                files,
+                atomic_text,
+                native_png,
+                raw_dib,
+            )
         };
 
         // SAFETY: Verifies the clipboard did not mutate mid-lock before releasing `clip_guard`.
@@ -695,14 +391,16 @@ mod win_native {
         }
 
         let has_image = native_png.is_some() || raw_dib.is_some();
-        let raw = RawClipboardData {
+        let mut raw = RawClipboardData {
             formats: formats.clone(),
             files,
             atomic_text: Some(atomic_text),
             has_image,
             native_png,
+            native_formats,
             ..RawClipboardData::default()
         };
+        let captured_native_formats = std::mem::take(&mut raw.native_formats);
 
         let outcome = classify_raw_clipboard_data(
             raw,
@@ -716,15 +414,22 @@ mod win_native {
             move || raw_dib.as_deref().and_then(decode_win32_dib_to_png),
         );
 
+        let ready_native_formats = if matches!(outcome, ClipboardReadOutcome::Captured(..)) {
+            captured_native_formats
+        } else {
+            Vec::new()
+        };
+
         NativeClipboardProbe::Ready {
             formats,
+            native_formats: ready_native_formats,
             os_confidential: false,
             outcome,
         }
     }
 
     pub(super) fn read_snapshot() -> Result<Option<ClipboardPayload>, PlatformError> {
-        match probe_transaction_with_optional_hwnd(None, false, None, None) {
+        match probe_transaction_with_optional_hwnd(None, false, false, None, None) {
             NativeClipboardProbe::Ready {
                 outcome: ClipboardReadOutcome::Captured(payload, _),
                 ..
@@ -736,58 +441,21 @@ mod win_native {
         }
     }
 
-    /// Allocates moveable global memory and places `bytes` onto an already-opened Win32 clipboard.
-    ///
-    /// # Safety
-    /// The calling thread must hold the Win32 clipboard open and own it via `EmptyClipboard`.
-    unsafe fn set_clipboard_bytes_unlocked(
-        format_id: u32,
-        bytes: &[u8],
-    ) -> Result<(), PlatformError> {
-        if format_id == 0 {
-            return Err(PlatformError::Clipboard(
-                "invalid zero Win32 clipboard format ID".to_owned(),
-            ));
-        }
-        // SAFETY: Allocates moveable global heap block sized to `bytes.len().max(1)`.
-        let hglobal = unsafe {
-            GlobalAlloc(GMEM_MOVEABLE, bytes.len().max(1))
-                .map_err(|err| PlatformError::Clipboard(format!("GlobalAlloc failed: {err}")))?
-        };
-        // SAFETY: Locks newly allocated `hglobal` to copy `bytes`.
-        let locked = unsafe { GlobalLock(hglobal) };
-        if locked.is_null() {
-            // SAFETY: `SetClipboardData` was not called yet; we still own `hglobal` and must free it.
-            unsafe {
-                let _ = GlobalFree(Some(hglobal));
+    pub(super) fn read_batch_snapshot() -> Result<Option<ClipboardWriteBatch>, PlatformError> {
+        match probe_transaction_with_optional_hwnd(None, false, true, None, None) {
+            NativeClipboardProbe::Ready {
+                native_formats,
+                outcome: ClipboardReadOutcome::Captured(payload, _),
+                ..
+            } => Ok(Some(ClipboardWriteBatch {
+                primary: payload,
+                native_formats,
+            })),
+            NativeClipboardProbe::Ready { .. } | NativeClipboardProbe::ConfidentialBlocked => {
+                Ok(None)
             }
-            return Err(PlatformError::Clipboard(
-                "GlobalLock returned null".to_owned(),
-            ));
+            NativeClipboardProbe::Busy(err) => Err(PlatformError::Clipboard(err)),
         }
-        if !bytes.is_empty() {
-            // SAFETY: `locked` has at least `bytes.len()` writable bytes and does not overlap `bytes`.
-            unsafe {
-                std::ptr::copy_nonoverlapping(bytes.as_ptr(), locked.cast::<u8>(), bytes.len());
-            }
-        }
-        // SAFETY: Unlocks `hglobal` prior to transferring ownership to `SetClipboardData`.
-        unsafe {
-            let _ = GlobalUnlock(hglobal);
-        }
-
-        // SAFETY: Transfers ownership of `hglobal` to the OS clipboard on `Ok`; on `Err`, we free it.
-        let set_res = unsafe { SetClipboardData(format_id, Some(HANDLE(hglobal.0))) };
-        if let Err(err) = set_res {
-            // SAFETY: `SetClipboardData` failed, so ownership remained with the caller.
-            unsafe {
-                let _ = GlobalFree(Some(hglobal));
-            }
-            return Err(PlatformError::Clipboard(format!(
-                "SetClipboardData({format_id}) failed: {err}"
-            )));
-        }
-        Ok(())
     }
 
     fn encode_utf16le_nul_bytes(text: &str) -> Vec<u8> {
@@ -812,7 +480,10 @@ mod win_native {
         }
     }
 
-    pub(super) fn write_payload(payload: &ClipboardPayload) -> Result<(), PlatformError> {
+    fn write_clipboard_transaction(
+        payload: &ClipboardPayload,
+        native_formats: &[CapturedNativeFormat],
+    ) -> Result<(), PlatformError> {
         let precomputed_dib = match payload {
             ClipboardPayload::Image { png_bytes, .. } => encode_png_to_win32_dib(png_bytes).ok(),
             _ => None,
@@ -829,7 +500,8 @@ mod win_native {
 
         let custom = cached_custom_formats();
 
-        // SAFETY: `_guard` holds the emptied clipboard open on this thread for every format write.
+        // SAFETY: `_guard` holds the emptied clipboard open on this thread for all canonical and
+        // same-OS custom registered format writes inside a single atomic clipboard transaction.
         unsafe {
             match payload {
                 ClipboardPayload::Text { plain } => {
@@ -879,8 +551,20 @@ mod win_native {
                     set_clipboard_bytes_unlocked(CF_HDROP_ID, &drop_bytes)?;
                 }
             }
+
+            if !native_formats.is_empty() {
+                write_registered_native_formats_unlocked(native_formats)?;
+            }
         }
         Ok(())
+    }
+
+    pub(super) fn write_payload(payload: &ClipboardPayload) -> Result<(), PlatformError> {
+        write_clipboard_transaction(payload, &[])
+    }
+
+    pub(super) fn write_batch(batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
+        write_clipboard_transaction(&batch.primary, &batch.native_formats)
     }
 
     struct WinNativeWatcherSubscription {
@@ -977,6 +661,7 @@ mod win_native {
                                 probe_transaction_with_optional_hwnd(
                                     Some(hwnd),
                                     check_conf,
+                                    true,
                                     app_name,
                                     app_id,
                                 )
@@ -1047,6 +732,10 @@ impl ClipboardBackend for WinClipboardBackend {
         win_native::read_snapshot()
     }
 
+    fn read_batch_snapshot(&self) -> Result<Option<ClipboardWriteBatch>, PlatformError> {
+        win_native::read_batch_snapshot()
+    }
+
     fn write_payload(
         &self,
         payload: &ClipboardPayload,
@@ -1054,6 +743,16 @@ impl ClipboardBackend for WinClipboardBackend {
     ) -> Result<(), PlatformError> {
         execute_suppressed_write(self, payload, suppressor, || {
             win_native::write_payload(payload)
+        })
+    }
+
+    fn write_batch(
+        &self,
+        batch: &ClipboardWriteBatch,
+        suppressor: &SelfWriteSuppressor,
+    ) -> Result<(), PlatformError> {
+        execute_suppressed_write(self, &batch.primary, suppressor, || {
+            win_native::write_batch(batch)
         })
     }
 
@@ -1102,9 +801,25 @@ impl ClipboardBackend for WinClipboardBackend {
         ))
     }
 
+    fn read_batch_snapshot(&self) -> Result<Option<ClipboardWriteBatch>, PlatformError> {
+        Err(PlatformError::Unsupported(
+            "Windows clipboard backend is unavailable on non-Windows targets".to_owned(),
+        ))
+    }
+
     fn write_payload(
         &self,
         _payload: &ClipboardPayload,
+        _suppressor: &SelfWriteSuppressor,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported(
+            "Windows clipboard backend is unavailable on non-Windows targets".to_owned(),
+        ))
+    }
+
+    fn write_batch(
+        &self,
+        _batch: &ClipboardWriteBatch,
         _suppressor: &SelfWriteSuppressor,
     ) -> Result<(), PlatformError> {
         Err(PlatformError::Unsupported(

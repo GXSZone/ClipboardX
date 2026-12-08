@@ -1,5 +1,6 @@
-//! Preview text sanitization, secret pattern detection, bounded ignore-regex validation,
-//! byte-size formatting, and ordered plain-text multi-selection concatenation.
+//! Preview text sanitization (BiDi overrides, zero-width invisibles, and Emoji ZWJ hygiene),
+//! grapheme-cluster-safe preview truncation, secret pattern detection, bounded ignore-regex
+//! validation, byte-size formatting, and ordered plain-text multi-selection concatenation.
 
 use std::sync::OnceLock;
 
@@ -11,32 +12,114 @@ pub(crate) const SEARCH_TEXT_INDEX_LIMIT_BYTES: usize = 64 * 1024;
 pub(crate) const PREVIEW_TRUNCATE_CHARS: usize = 240;
 const MAX_REGEX_SIZE_LIMIT: usize = 256 * 1024;
 const MAX_SECRET_SCAN_BYTES: usize = 256 * 1024;
+const STREAMING_PREVIEW_SCAN_CAP_BYTES: usize = 16 * 1024;
+const MAX_SINGLE_GRAPHEME_CODEPOINTS: usize = 32;
 
-/// Sanitizes display-only `preview_text` by removing `U+FFFC` (object replacement character),
-/// BiDi override, isolate, and directional marks (`U+202A..=U+202E`, `U+2066..=U+2069`,
-/// `U+200E`, `U+200F`, `U+061C`), BOM (`U+FEFF`), and invisible control characters while folding
-/// line breaks and tabs into single spaces. Raw `payload_inline` and `blob_ref` bytes stay untouched.
+/// Returns `true` for invisible formatting, BiDi override/isolate, and zero-width characters
+/// stripped unconditionally from display-only previews (`U+FFFC`, BiDi controls, `U+FEFF` BOM,
+/// `U+200B` ZWSP, `U+200C` ZWNJ, `U+2060` Word Joiner, and `U+00AD` Soft Hyphen).
+const fn is_stripped_invisible_char(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{FFFC}'
+            | '\u{202A}'..='\u{202E}'
+            | '\u{2066}'..='\u{2069}'
+            | '\u{200E}'
+            | '\u{200F}'
+            | '\u{061C}'
+            | '\u{FEFF}'
+            | '\u{200B}'
+            | '\u{200C}'
+            | '\u{2060}'
+            | '\u{00AD}'
+    )
+}
+
+const fn is_line_or_tab_break(ch: char) -> bool {
+    matches!(
+        ch,
+        '\r' | '\n' | '\t' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
+    )
+}
+
+/// Returns `true` when `ch` is an Emoji or pictographic symbol capable of participating in a
+/// valid Unicode Emoji `U+200D` (ZWJ) ligature sequence.
+const fn is_emoji_pictographic(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{1F000}'..='\u{1FAFF}'
+            | '\u{2600}'..='\u{27BF}'
+            | '\u{2300}'..='\u{23FF}'
+            | '\u{2B50}'
+            | '\u{2B55}'
+            | '\u{203C}'
+            | '\u{2049}'
+            | '\u{2122}'
+            | '\u{2139}'
+            | '\u{2194}'..='\u{21AA}'
+            | '\u{25AA}'..='\u{25FE}'
+            | '\u{2934}'..='\u{2935}'
+            | '\u{3030}'
+            | '\u{303D}'
+            | '\u{3297}'
+            | '\u{3299}'
+            | '\u{00A9}'
+            | '\u{00AE}'
+    )
+}
+
+const fn is_emoji_zwj_trailing_modifier(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{FE0E}' | '\u{FE0F}' | '\u{1F3FB}'..='\u{1F3FF}' | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
+fn ends_with_emoji_cluster(out: &str) -> bool {
+    for ch in out.chars().rev() {
+        if is_emoji_zwj_trailing_modifier(ch) {
+            continue;
+        }
+        return is_emoji_pictographic(ch);
+    }
+    false
+}
+
+fn next_significant_is_emoji(mut iter: std::str::Chars<'_>) -> bool {
+    for ch in &mut iter {
+        if is_stripped_invisible_char(ch) {
+            continue;
+        }
+        return is_emoji_pictographic(ch);
+    }
+    false
+}
+
+/// Sanitizes display-only `preview_text` by stripping `U+FFFC`, BiDi overrides/isolates, BOM,
+/// isolated zero-width invisibles (`U+200B`, `U+200C`, `U+2060`, `U+00AD`), and dangling `U+200D`
+/// joiners (at string edges, adjacent to whitespace, or outside Emoji sequences), while
+/// preserving valid `U+200D` (ZWJ) links between two non-empty Emoji and folding whitespace.
+///
+/// Raw `payload_inline` and `blob_ref` bytes always remain untouched.
 pub fn sanitize_preview_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut pending_space = false;
+    let mut chars = raw.chars();
 
-    for ch in raw.chars() {
-        if matches!(
-            ch,
-            '\u{FFFC}'
-                | '\u{202A}'..='\u{202E}'
-                | '\u{2066}'..='\u{2069}'
-                | '\u{200E}'
-                | '\u{200F}'
-                | '\u{061C}'
-                | '\u{FEFF}'
-        ) {
+    while let Some(ch) = chars.next() {
+        if is_stripped_invisible_char(ch) {
             continue;
         }
-        if matches!(
-            ch,
-            '\r' | '\n' | '\t' | '\u{000B}' | '\u{000C}' | '\u{0085}' | '\u{2028}' | '\u{2029}'
-        ) {
+        if ch == '\u{200D}' {
+            if !pending_space
+                && ends_with_emoji_cluster(&out)
+                && next_significant_is_emoji(chars.clone())
+            {
+                out.push('\u{200D}');
+            }
+            continue;
+        }
+        if is_line_or_tab_break(ch) {
             if !out.is_empty() {
                 pending_space = true;
             }
@@ -59,6 +142,105 @@ pub fn sanitize_preview_text(raw: &str) -> String {
     }
 
     out
+}
+
+const fn is_regional_indicator(ch: char) -> bool {
+    matches!(ch, '\u{1F1E6}'..='\u{1F1FF}')
+}
+
+const fn is_grapheme_extending_mark(ch: char) -> bool {
+    matches!(
+        ch,
+        '\u{FE00}'..='\u{FE0F}'
+            | '\u{E0100}'..='\u{E01EF}'
+            | '\u{1F3FB}'..='\u{1F3FF}'
+            | '\u{0300}'..='\u{036F}'
+            | '\u{1AB0}'..='\u{1AFF}'
+            | '\u{1DC0}'..='\u{1DFF}'
+            | '\u{20D0}'..='\u{20FF}'
+            | '\u{FE20}'..='\u{FE2F}'
+            | '\u{E0020}'..='\u{E007F}'
+    )
+}
+
+/// Returns `true` if splitting right before `next` (given `prev` and `regional_indicator_run`
+/// immediately preceding `next`) preserves Unicode extended grapheme clusters (Emoji ZWJ
+/// sequences, skin tones, variation selectors, combining diacritics, keycaps, tag flags, and
+/// paired regional indicator flags).
+const fn is_safe_grapheme_boundary(prev: char, next: char, regional_indicator_run: usize) -> bool {
+    if prev == '\u{200D}' || next == '\u{200D}' {
+        return false;
+    }
+    if prev == '\r' && next == '\n' {
+        return false;
+    }
+    if is_grapheme_extending_mark(next) {
+        return false;
+    }
+    if is_regional_indicator(next) && !regional_indicator_run.is_multiple_of(2) {
+        return false;
+    }
+    true
+}
+
+/// Truncates an already-sanitized string to at most `max_chars` Unicode scalar values along a
+/// grapheme-cluster-safe boundary, appending `'…'` when truncated.
+pub(crate) fn truncate_sanitized_grapheme_safe(sanitized: &str, max_chars: usize) -> String {
+    if max_chars == 0 {
+        return if sanitized.is_empty() {
+            String::new()
+        } else {
+            "…".to_owned()
+        };
+    }
+
+    let mut iter = sanitized.char_indices();
+    let Some((_, mut prev_ch)) = iter.next() else {
+        return String::new();
+    };
+
+    let mut char_count = 1usize;
+    let mut ri_run = usize::from(is_regional_indicator(prev_ch));
+    let mut last_safe_byte: Option<usize> = None;
+    let mut hard_cap_byte: usize = prev_ch.len_utf8();
+
+    for (byte_idx, ch) in iter {
+        let safe_here = is_safe_grapheme_boundary(prev_ch, ch, ri_run);
+        if char_count <= max_chars && safe_here {
+            last_safe_byte = Some(byte_idx);
+        }
+
+        if char_count >= max_chars {
+            if let Some(safe_end) = last_safe_byte {
+                let mut out = sanitized[..safe_end].to_owned();
+                out.push('…');
+                return out;
+            }
+            if safe_here {
+                let mut out = sanitized[..byte_idx].to_owned();
+                out.push('…');
+                return out;
+            }
+            if char_count >= max_chars.saturating_add(MAX_SINGLE_GRAPHEME_CODEPOINTS) {
+                let mut out = sanitized[..hard_cap_byte].to_owned();
+                out.push('…');
+                return out;
+            }
+        }
+
+        char_count += 1;
+        if char_count == max_chars {
+            hard_cap_byte = byte_idx + ch.len_utf8();
+        }
+        if is_regional_indicator(ch) {
+            ri_run += 1;
+        } else {
+            ri_run = 0;
+        }
+        prev_ch = ch;
+    }
+
+    sanitized.to_owned()
 }
 
 /// Returns `true` when `text` contains a high-confidence secret credential pattern such as
@@ -194,14 +376,22 @@ pub(crate) fn truncate_utf8_bytes(s: &str, max_bytes: usize) -> &str {
     &s[..end]
 }
 
+/// Sanitizes and truncates `s` to [`PREVIEW_TRUNCATE_CHARS`] along a grapheme-cluster-safe
+/// boundary in bounded `O(1)` time even on multi-megabyte inputs.
 pub(crate) fn truncate_preview(s: &str) -> String {
-    let sanitized = sanitize_preview_text(s);
-    if sanitized.chars().count() <= PREVIEW_TRUNCATE_CHARS {
-        return sanitized;
+    if s.len() <= STREAMING_PREVIEW_SCAN_CAP_BYTES {
+        let sanitized = sanitize_preview_text(s);
+        return truncate_sanitized_grapheme_safe(&sanitized, PREVIEW_TRUNCATE_CHARS);
     }
-    let mut out: String = sanitized.chars().take(PREVIEW_TRUNCATE_CHARS).collect();
-    out.push('…');
-    out
+
+    let head = truncate_utf8_bytes(s, STREAMING_PREVIEW_SCAN_CAP_BYTES);
+    let sanitized_head = sanitize_preview_text(head);
+    if sanitized_head.chars().count() > PREVIEW_TRUNCATE_CHARS {
+        return truncate_sanitized_grapheme_safe(&sanitized_head, PREVIEW_TRUNCATE_CHARS);
+    }
+
+    let sanitized_full = sanitize_preview_text(s);
+    truncate_sanitized_grapheme_safe(&sanitized_full, PREVIEW_TRUNCATE_CHARS)
 }
 
 #[cfg(test)]
@@ -235,7 +425,6 @@ mod tests {
             "aws_access_key_id = AKIAIOSFODNN7EXAMPLE"
         ));
 
-        // Ordinary code and prose must not trigger false positives.
         assert!(!is_high_confidence_secret_text(
             "fn detect(s: &str) -> bool { s.starts_with(\"ghp_\") || s.starts_with(\"sk-\") }"
         ));
@@ -287,5 +476,53 @@ mod tests {
             "alpha beta gamma"
         );
         assert_eq!(merge_plain_texts_in_order(&[String::new()], "\n"), "");
+    }
+
+    #[test]
+    fn sanitize_preview_strips_zero_width_invisibles_and_dangling_zwj_while_preserving_emoji_zwj() {
+        // Isolated zero-width invisibles (ZWSP, ZWNJ, Word Joiner, Soft Hyphen) and text-injected ZWJ.
+        let dirty = "\u{200D}He\u{200B}ll\u{200C}o\u{2060}Wo\u{00AD}rld\u{200D}!";
+        assert_eq!(sanitize_preview_text(dirty), "HelloWorld!");
+
+        // Valid Emoji ZWJ sequences (family, rainbow flag with FE0F, skin-tone technologist) stay intact.
+        let emoji_line = "\u{200D}Team 👨‍👩‍👧‍👦 🏳️‍🌈 👩🏽‍💻 \u{200D}👨\u{200D} 👩\u{200D}";
+        assert_eq!(sanitize_preview_text(emoji_line), "Team 👨‍👩‍👧‍👦 🏳️‍🌈 👩🏽‍💻 👨 👩");
+    }
+
+    #[test]
+    fn truncate_preview_never_splits_zwj_skin_tones_flags_or_combining_diacritics() {
+        // 1. Family Emoji ZWJ cluster ("👨‍👩‍👧‍👦" = 7 code points) straddling PREVIEW_TRUNCATE_CHARS (240).
+        let prefix_237 = "a".repeat(237);
+        let family_input = format!("{prefix_237}👨‍👩‍👧‍👦tail");
+        let family_trunc = truncate_preview(&family_input);
+        assert_eq!(family_trunc, format!("{prefix_237}…"));
+        assert!(!family_trunc.ends_with("\u{200D}…"));
+
+        // 2. Skin-tone modifier ("👋🏽" = 2 code points) right at boundary 240 (char 240 is 👋, 241 is 🏽).
+        let prefix_239 = "b".repeat(239);
+        let wave_input = format!("{prefix_239}👋🏽tail");
+        let wave_trunc = truncate_preview(&wave_input);
+        assert_eq!(wave_trunc, format!("{prefix_239}…"));
+
+        // 3. Regional Indicator flag ("🇨🇳" = 2 code points) right at boundary 240 (char 240 is 🇨, 241 is 🇳).
+        let flag_input = format!("{prefix_239}🇨🇳🇺🇸");
+        let flag_trunc = truncate_preview(&flag_input);
+        assert_eq!(flag_trunc, format!("{prefix_239}…"));
+
+        // Two consecutive flags where the first flag ("🇨🇳") finishes right at 240: safe to break between 🇨🇳 and 🇺🇸!
+        let prefix_238 = "c".repeat(238);
+        let two_flags = format!("{prefix_238}🇨🇳🇺🇸");
+        assert_eq!(truncate_preview(&two_flags), format!("{prefix_238}🇨🇳…"));
+
+        // 4. Combining acute accent ("e\u{0301}" = 2 code points) right at boundary 240.
+        let accent_input = format!("{prefix_239}e\u{0301}clair");
+        let accent_trunc = truncate_preview(&accent_input);
+        assert_eq!(accent_trunc, format!("{prefix_239}…"));
+
+        // Direct small-limit unit verification across all 4 clusters.
+        assert_eq!(truncate_sanitized_grapheme_safe("x👨‍👩‍👧‍👦y", 3), "x…");
+        assert_eq!(truncate_sanitized_grapheme_safe("x👋🏽y", 2), "x…");
+        assert_eq!(truncate_sanitized_grapheme_safe("x🇨🇳y", 2), "x…");
+        assert_eq!(truncate_sanitized_grapheme_safe("xe\u{0301}y", 2), "x…");
     }
 }

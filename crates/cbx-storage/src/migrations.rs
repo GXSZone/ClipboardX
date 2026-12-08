@@ -1,7 +1,11 @@
 //! Idempotent SQLite schema definitions and lossless migrations for `history.db` and `vault.db`.
 
-use cbx_model::StorageError;
-use rusqlite::Connection;
+use std::collections::BTreeSet;
+
+use cbx_model::{ClipKind, HlcTimestamp, OsKind, StorageError, UuidV7};
+use rusqlite::{Connection, params};
+
+use crate::history_formats::derive_canonical_formats_from_columns;
 
 const HISTORY_SCHEMA_V1: &str = r#"
 CREATE TABLE IF NOT EXISTS schema_meta (
@@ -101,27 +105,31 @@ CREATE INDEX IF NOT EXISTS idx_vault_updated ON vault_entries(updated_at DESC);
 INSERT OR REPLACE INTO vault_meta(key, value) VALUES ('version', '1');
 "#;
 
-/// Applies idempotent schema migrations for `history.db` (v1 -> v2).
+/// Applies idempotent schema migrations for `history.db` (v1 -> v2 -> v3).
 pub fn migrate_history_db(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(HISTORY_SCHEMA_V1)
         .map_err(|err| StorageError::Database(format!("history migration v1 failed: {err}")))?;
-    migrate_history_v2(conn)
+    migrate_history_v2(conn)?;
+    migrate_history_v3(conn)
+}
+
+fn read_clip_items_columns(conn: &Connection) -> Result<BTreeSet<String>, StorageError> {
+    let mut existing_cols = BTreeSet::new();
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(clip_items)")
+        .map_err(|err| StorageError::Database(format!("inspect clip_items schema: {err}")))?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|err| StorageError::Database(format!("read clip_items columns: {err}")))?;
+    for col in rows {
+        existing_cols.insert(col.map_err(|err| StorageError::Database(err.to_string()))?);
+    }
+    Ok(existing_cols)
 }
 
 /// Lossless v2 migration adding independent top-pin ordering and paste frecency telemetry columns.
 fn migrate_history_v2(conn: &Connection) -> Result<(), StorageError> {
-    let mut existing_cols = std::collections::BTreeSet::new();
-    {
-        let mut stmt = conn
-            .prepare("PRAGMA table_info(clip_items)")
-            .map_err(|err| StorageError::Database(format!("inspect clip_items schema: {err}")))?;
-        let rows = stmt
-            .query_map([], |row| row.get::<_, String>(1))
-            .map_err(|err| StorageError::Database(format!("read clip_items columns: {err}")))?;
-        for col in rows {
-            existing_cols.insert(col.map_err(|err| StorageError::Database(err.to_string()))?);
-        }
-    }
+    let existing_cols = read_clip_items_columns(conn)?;
 
     let additions = [
         (
@@ -169,6 +177,308 @@ fn migrate_history_v2(conn: &Connection) -> Result<(), StorageError> {
         "#,
     )
     .map_err(|err| StorageError::Database(format!("history migration v2 indexes failed: {err}")))?;
+
+    Ok(())
+}
+
+/// Lossless v3 migration adding `UUIDv7` sync identity, HLC causality timestamps, tombstone
+/// lifecycle columns, `1:N` `item_formats` multi-format table, `ON DELETE RESTRICT` lock guards
+/// (`tags`, `item_tags`, `favorite_locks`), and the `sync_oplog` table.
+fn migrate_history_v3(conn: &Connection) -> Result<(), StorageError> {
+    let existing_cols = read_clip_items_columns(conn)?;
+
+    let additions = [
+        (
+            "sync_uuid",
+            "ALTER TABLE clip_items ADD COLUMN sync_uuid TEXT",
+        ),
+        (
+            "derived_text",
+            "ALTER TABLE clip_items ADD COLUMN derived_text TEXT",
+        ),
+        (
+            "lifecycle_state",
+            "ALTER TABLE clip_items ADD COLUMN lifecycle_state TEXT NOT NULL DEFAULT 'active'",
+        ),
+        (
+            "deleted_at",
+            "ALTER TABLE clip_items ADD COLUMN deleted_at INTEGER",
+        ),
+        (
+            "hlc_clock",
+            "ALTER TABLE clip_items ADD COLUMN hlc_clock TEXT NOT NULL DEFAULT ''",
+        ),
+    ];
+
+    for (col_name, ddl) in additions {
+        if !existing_cols.contains(col_name) {
+            conn.execute_batch(ddl).map_err(|err| {
+                StorageError::Database(format!("history migration v3 add {col_name} failed: {err}"))
+            })?;
+        }
+    }
+
+    conn.execute_batch(
+        r#"
+        CREATE TABLE IF NOT EXISTS item_formats (
+            id          INTEGER PRIMARY KEY AUTOINCREMENT,
+            item_id     INTEGER NOT NULL REFERENCES clip_items(id) ON DELETE CASCADE,
+            tier        TEXT NOT NULL,
+            os_kind     TEXT,
+            format_name TEXT NOT NULL,
+            inline_data BLOB,
+            blob_hash   TEXT,
+            byte_size   INTEGER NOT NULL DEFAULT 0,
+            sort_order  INTEGER NOT NULL DEFAULT 0,
+            UNIQUE(item_id, tier, format_name)
+        );
+        CREATE INDEX IF NOT EXISTS idx_item_formats_item ON item_formats(item_id, sort_order ASC);
+        CREATE INDEX IF NOT EXISTS idx_item_formats_blob ON item_formats(blob_hash) WHERE blob_hash IS NOT NULL;
+
+        CREATE TABLE IF NOT EXISTS tags (
+            id         INTEGER PRIMARY KEY AUTOINCREMENT,
+            name       TEXT NOT NULL UNIQUE,
+            color      TEXT,
+            created_at INTEGER NOT NULL
+        );
+        CREATE TABLE IF NOT EXISTS item_tags (
+            item_id INTEGER NOT NULL REFERENCES clip_items(id) ON DELETE RESTRICT,
+            tag_id  INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+            PRIMARY KEY (item_id, tag_id)
+        );
+        CREATE INDEX IF NOT EXISTS idx_item_tags_tag ON item_tags(tag_id);
+
+        CREATE TABLE IF NOT EXISTS favorite_locks (
+            item_id   INTEGER PRIMARY KEY REFERENCES clip_items(id) ON DELETE RESTRICT,
+            locked_at INTEGER NOT NULL
+        );
+
+        DROP TRIGGER IF EXISTS clip_items_fav_lock_ai;
+        CREATE TRIGGER clip_items_fav_lock_ai
+        AFTER INSERT ON clip_items
+        WHEN NEW.is_pinned != 0 OR NEW.pin_order IS NOT NULL
+        BEGIN
+            INSERT OR IGNORE INTO favorite_locks(item_id, locked_at)
+            VALUES (NEW.id, NEW.updated_at);
+        END;
+
+        DROP TRIGGER IF EXISTS clip_items_fav_lock_au_lock;
+        CREATE TRIGGER clip_items_fav_lock_au_lock
+        AFTER UPDATE OF is_pinned, pin_order ON clip_items
+        WHEN NEW.is_pinned != 0 OR NEW.pin_order IS NOT NULL
+        BEGIN
+            INSERT OR IGNORE INTO favorite_locks(item_id, locked_at)
+            VALUES (NEW.id, NEW.updated_at);
+        END;
+
+        DROP TRIGGER IF EXISTS clip_items_fav_lock_au_unlock;
+        CREATE TRIGGER clip_items_fav_lock_au_unlock
+        AFTER UPDATE OF is_pinned, pin_order ON clip_items
+        WHEN NEW.is_pinned = 0 AND NEW.pin_order IS NULL
+        BEGIN
+            DELETE FROM favorite_locks WHERE item_id = NEW.id;
+        END;
+
+        CREATE TABLE IF NOT EXISTS sync_oplog (
+            seq          INTEGER PRIMARY KEY AUTOINCREMENT,
+            sync_uuid    TEXT NOT NULL,
+            op_kind      TEXT NOT NULL,
+            hlc_clock    TEXT NOT NULL,
+            payload_json TEXT NOT NULL DEFAULT '{}',
+            created_at   INTEGER NOT NULL
+        );
+        CREATE INDEX IF NOT EXISTS idx_sync_oplog_hlc ON sync_oplog(hlc_clock ASC);
+        "#,
+    )
+    .map_err(|err| StorageError::Database(format!("history migration v3 tables failed: {err}")))?;
+
+    conn.execute_batch("SAVEPOINT cbx_migrate_v3_backfill;")
+        .map_err(|err| {
+            StorageError::Database(format!("begin migrate_v3 backfill savepoint: {err}"))
+        })?;
+
+    let backfill_res = (|| -> Result<(), StorageError> {
+        // 1. Idempotently backfill deterministic UUIDv7 and HLC timestamps for legacy rows.
+        let legacy_rows: Vec<(i64, String, i64, i64, Option<String>, String)> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT id, content_hash, created_at, updated_at, sync_uuid, hlc_clock
+                     FROM clip_items
+                     WHERE sync_uuid IS NULL OR sync_uuid = '' OR hlc_clock = ''",
+                )
+                .map_err(|err| {
+                    StorageError::Database(format!("prepare legacy sync_uuid scan: {err}"))
+                })?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok((
+                        r.get::<_, i64>(0)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, i64>(2)?,
+                        r.get::<_, i64>(3)?,
+                        r.get::<_, Option<String>>(4)?,
+                        r.get::<_, String>(5)?,
+                    ))
+                })
+                .map_err(|err| {
+                    StorageError::Database(format!("query legacy sync_uuid scan: {err}"))
+                })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+            }
+            out
+        };
+
+        if !legacy_rows.is_empty() {
+            let mut upd = conn
+                .prepare("UPDATE clip_items SET sync_uuid = ?1, hlc_clock = ?2 WHERE id = ?3")
+                .map_err(|err| {
+                    StorageError::Database(format!("prepare legacy sync_uuid backfill: {err}"))
+                })?;
+            for (id, content_hash, created_at, updated_at, cur_uuid, cur_hlc) in legacy_rows {
+                let next_uuid = match cur_uuid.filter(|s| !s.is_empty()) {
+                    Some(existing) => existing,
+                    None => UuidV7::deterministic_from_legacy_row(created_at, id, &content_hash)
+                        .to_string(),
+                };
+                let next_hlc = if cur_hlc.is_empty() {
+                    HlcTimestamp::initial_for_wall_ms(updated_at).encode_sortable()
+                } else {
+                    cur_hlc
+                };
+                upd.execute(params![next_uuid, next_hlc, id])
+                    .map_err(|err| {
+                        StorageError::Database(format!("backfill sync_uuid for {id}: {err}"))
+                    })?;
+            }
+        }
+
+        // 2. Idempotently backfill canonical 1:N item_formats rows for existing active items.
+        struct BackfillFormatItemRow {
+            id: i64,
+            kind_raw: String,
+            payload_inline: Option<String>,
+            blob_ref: Option<String>,
+            byte_size: i64,
+            search_text: String,
+        }
+
+        let missing_format_items: Vec<BackfillFormatItemRow> = {
+            let mut stmt = conn
+                .prepare(
+                    "SELECT c.id, c.kind, c.payload_inline, c.blob_ref, c.byte_size, c.search_text
+                     FROM clip_items c
+                     WHERE c.lifecycle_state = 'active'
+                       AND NOT EXISTS (SELECT 1 FROM item_formats f WHERE f.item_id = c.id)",
+                )
+                .map_err(|err| {
+                    StorageError::Database(format!("prepare item_formats backfill scan: {err}"))
+                })?;
+            let rows = stmt
+                .query_map([], |r| {
+                    Ok(BackfillFormatItemRow {
+                        id: r.get(0)?,
+                        kind_raw: r.get(1)?,
+                        payload_inline: r.get(2)?,
+                        blob_ref: r.get(3)?,
+                        byte_size: r.get(4)?,
+                        search_text: r.get(5)?,
+                    })
+                })
+                .map_err(|err| {
+                    StorageError::Database(format!("query item_formats backfill scan: {err}"))
+                })?;
+            let mut out = Vec::new();
+            for row in rows {
+                out.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+            }
+            out
+        };
+
+        if !missing_format_items.is_empty() {
+            let mut ins_fmt = conn
+                .prepare(
+                    "INSERT OR IGNORE INTO item_formats (
+                        item_id, tier, os_kind, format_name, inline_data, blob_hash, byte_size, sort_order
+                     ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8)",
+                )
+                .map_err(|err| {
+                    StorageError::Database(format!("prepare item_formats backfill insert: {err}"))
+                })?;
+
+            for BackfillFormatItemRow {
+                id,
+                kind_raw,
+                payload_inline,
+                blob_ref,
+                byte_size,
+                search_text,
+            } in missing_format_items
+            {
+                let kind = ClipKind::parse(&kind_raw).unwrap_or(ClipKind::Text);
+                let derived = derive_canonical_formats_from_columns(
+                    kind,
+                    payload_inline.as_deref(),
+                    blob_ref.as_deref(),
+                    byte_size.max(0) as u64,
+                    &search_text,
+                );
+                for (order, fmt) in derived.into_iter().enumerate() {
+                    ins_fmt
+                        .execute(params![
+                            id,
+                            fmt.tier.as_str(),
+                            fmt.os_kind.map(OsKind::as_code),
+                            fmt.format_name,
+                            fmt.inline_data,
+                            fmt.blob_hash,
+                            fmt.byte_size as i64,
+                            order as i64,
+                        ])
+                        .map_err(|err| {
+                            StorageError::Database(format!(
+                                "backfill item_format for clip {id}: {err}"
+                            ))
+                        })?;
+                }
+            }
+        }
+
+        // 3. Backfill favorite_locks for all existing favorited or top-pinned items.
+        conn.execute(
+            "INSERT OR IGNORE INTO favorite_locks(item_id, locked_at)
+             SELECT id, updated_at
+             FROM clip_items
+             WHERE is_pinned != 0 OR pin_order IS NOT NULL",
+            [],
+        )
+        .map_err(|err| StorageError::Database(format!("backfill favorite_locks failed: {err}")))?;
+
+        Ok(())
+    })();
+
+    if let Err(err) = backfill_res {
+        let _ = conn.execute_batch(
+            "ROLLBACK TO SAVEPOINT cbx_migrate_v3_backfill; RELEASE SAVEPOINT cbx_migrate_v3_backfill;",
+        );
+        return Err(err);
+    }
+
+    conn.execute_batch(
+        r#"
+        RELEASE SAVEPOINT cbx_migrate_v3_backfill;
+        CREATE UNIQUE INDEX IF NOT EXISTS idx_items_sync_uuid ON clip_items(sync_uuid);
+        CREATE INDEX IF NOT EXISTS idx_items_lifecycle_updated
+            ON clip_items(lifecycle_state, is_pinned DESC, updated_at DESC);
+        INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', '3');
+        "#,
+    )
+    .map_err(|err| {
+        StorageError::Database(format!(
+            "history migration v3 finalize indexes failed: {err}"
+        ))
+    })?;
 
     Ok(())
 }

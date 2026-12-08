@@ -37,6 +37,7 @@ fn all_tab_hides_favorites_by_default_while_search_types_and_groups_include_them
             payload: ClipboardPayload::Text {
                 plain: "favorite-snippet-alpha".to_owned(),
             },
+            native_formats: Vec::new(),
             source_app_name: Some("Notes".to_owned()),
             source_app_id: None,
             captured_at_ms: 1_000,
@@ -53,6 +54,7 @@ fn all_tab_hides_favorites_by_default_while_search_types_and_groups_include_them
             payload: ClipboardPayload::Text {
                 plain: "regular-entry-beta".to_owned(),
             },
+            native_formats: Vec::new(),
             source_app_name: Some("Editor".to_owned()),
             source_app_id: None,
             captured_at_ms: 2_000,
@@ -68,6 +70,7 @@ fn all_tab_hides_favorites_by_default_while_search_types_and_groups_include_them
             payload: ClipboardPayload::Text {
                 plain: "regular-snippet-gamma".to_owned(),
             },
+            native_formats: Vec::new(),
             source_app_name: Some("Terminal".to_owned()),
             source_app_id: None,
             captured_at_ms: 3_000,

@@ -9,7 +9,9 @@
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 
-use cbx_model::{ClipboardEventHandler, ClipboardPayload, ClipboardWatchMode, PlatformError};
+use cbx_model::{
+    ClipboardEventHandler, ClipboardPayload, ClipboardWatchMode, ClipboardWriteBatch, PlatformError,
+};
 use cbx_platform_shared::{
     CaptureGate, ClipboardBackend, ClipboardWatchSubscription, ForegroundWindowProbe,
     SelfWriteSuppressor,
@@ -82,6 +84,26 @@ impl ClipboardBackend for LinuxX11ClipboardBackend {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = (payload, suppressor);
+            Err(PlatformError::Unsupported(
+                "Linux X11 clipboard backend is unavailable on non-Linux targets".to_owned(),
+            ))
+        }
+    }
+
+    fn write_batch(
+        &self,
+        batch: &ClipboardWriteBatch,
+        suppressor: &SelfWriteSuppressor,
+    ) -> Result<(), PlatformError> {
+        #[cfg(target_os = "linux")]
+        {
+            execute_suppressed_write(self, &batch.primary, suppressor, || {
+                crate::ffi::x11_clipboard::write_batch(batch)
+            })
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = (batch, suppressor);
             Err(PlatformError::Unsupported(
                 "Linux X11 clipboard backend is unavailable on non-Linux targets".to_owned(),
             ))

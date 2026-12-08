@@ -6,7 +6,32 @@ use cbx_model::{
 };
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
+use crate::history_formats::load_format_descriptors_conn;
 use crate::history_repo::HistoryStore;
+
+/// Shared 22-column SQL projection (`0..=21`) mapping `clip_items c` onto [`ClipSummary`].
+pub(crate) const SUMMARY_SELECT_COLUMNS: &str = "
+    c.id, c.content_hash, c.kind, c.detected_subtype, c.detected_lang,
+    c.preview_text, c.alias, c.ocr_text, c.thumb_ref, c.source_app_name,
+    c.is_pinned, c.group_id, c.use_count, c.byte_size, c.meta_json,
+    c.created_at, c.updated_at, c.pin_order,
+    COALESCE(c.sync_uuid, ''),
+    c.derived_text,
+    EXISTS(
+        SELECT 1 FROM item_formats f
+        WHERE f.item_id = c.id AND f.tier = 'native_raw'
+    ),
+    (
+        SELECT GROUP_CONCAT(tag_name, char(31))
+        FROM (
+            SELECT t.name AS tag_name
+            FROM item_tags it
+            JOIN tags t ON t.id = it.tag_id
+            WHERE it.item_id = c.id
+            ORDER BY t.name ASC
+        )
+    )
+";
 
 /// Candidate row returned for full-text, pinyin, regex, frecency, and fuzzy search ranking.
 #[derive(Debug, Clone)]
@@ -20,30 +45,27 @@ pub struct SearchCandidate {
 }
 
 impl HistoryStore {
-    /// Efficiently loads up to `limit` hot-index candidates ordered by independent top-pin order
-    /// first and then `updated_at DESC`, omitting cold `payload_inline` columns for fast startup
-    /// hydration.
+    /// Efficiently loads up to `limit` active hot-index candidates ordered by independent top-pin
+    /// order first and then `updated_at DESC`, omitting cold `payload_inline` columns for fast
+    /// startup hydration.
     pub fn load_hot_candidates(&self, limit: usize) -> Result<Vec<SearchCandidate>, StorageError> {
         if limit == 0 {
             return Ok(Vec::new());
         }
 
         let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT c.id, c.content_hash, c.kind, c.detected_subtype, c.detected_lang,
-                        c.preview_text, c.alias, c.ocr_text, c.thumb_ref, c.source_app_name,
-                        c.is_pinned, c.group_id, c.use_count, c.byte_size, c.meta_json,
-                        c.created_at, c.updated_at, c.pin_order,
-                        c.search_text, c.pinyin_index,
-                        c.paste_count, c.last_pasted_at, c.paste_apps_json
-                 FROM clip_items c
-                 ORDER BY (c.pin_order IS NULL) ASC, c.pin_order ASC, c.updated_at DESC
-                 LIMIT ?1",
-            )
-            .map_err(|err| {
-                StorageError::Database(format!("prepare load_hot_candidates failed: {err}"))
-            })?;
+        let sql = format!(
+            "SELECT {SUMMARY_SELECT_COLUMNS},
+                    c.search_text, c.pinyin_index,
+                    c.paste_count, c.last_pasted_at, c.paste_apps_json
+             FROM clip_items c
+             WHERE c.lifecycle_state = 'active'
+             ORDER BY (c.pin_order IS NULL) ASC, c.pin_order ASC, c.updated_at DESC
+             LIMIT ?1"
+        );
+        let mut stmt = conn.prepare(&sql).map_err(|err| {
+            StorageError::Database(format!("prepare load_hot_candidates failed: {err}"))
+        })?;
 
         let rows = stmt
             .query_map(params![limit as i64], map_search_candidate_row)
@@ -77,8 +99,8 @@ impl HistoryStore {
     }
 
     /// Lightweight summary-only query path for empty searches that omits `search_text`,
-    /// `pinyin_index`, and `paste_apps_json` columns to avoid decrypting/allocating large
-    /// full-text payloads when rendering the main list.
+    /// `pinyin_index`, and `paste_apps_json` columns to avoid allocating large full-text payloads
+    /// when rendering the main list.
     pub fn query_summary_rows_only(
         &self,
         tab: FilterTab,
@@ -101,20 +123,13 @@ impl HistoryStore {
             &mut bind_vals,
         );
 
-        let where_sql = if clauses.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", clauses.join(" AND "))
-        };
+        let where_sql = format!("WHERE {}", clauses.join(" AND "));
 
         bind_vals.push(rusqlite::types::Value::Integer(limit as i64));
         let limit_idx = bind_vals.len();
 
         let sql = format!(
-            "SELECT c.id, c.content_hash, c.kind, c.detected_subtype, c.detected_lang,
-                    c.preview_text, c.alias, c.ocr_text, c.thumb_ref, c.source_app_name,
-                    c.is_pinned, c.group_id, c.use_count, c.byte_size, c.meta_json,
-                    c.created_at, c.updated_at, c.pin_order
+            "SELECT {SUMMARY_SELECT_COLUMNS}
              FROM clip_items c
              {where_sql}
              ORDER BY (c.pin_order IS NULL) ASC, c.pin_order ASC, c.updated_at DESC
@@ -137,8 +152,8 @@ impl HistoryStore {
         Ok(out)
     }
 
-    /// Queries full search candidates (including full `search_text` and `pinyin_index`) using
-    /// FTS5 prefix matching + escaped multi-token `LIKE` recall, with automatic recent-item
+    /// Queries full active search candidates (including full `search_text` and `pinyin_index`)
+    /// using FTS5 prefix matching + escaped multi-token `LIKE` recall, with automatic recent-item
     /// fallback for short subsequence fuzzy queries.
     pub fn query_search_candidates(
         &self,
@@ -207,7 +222,7 @@ impl HistoryStore {
                         bind_vals.push(rusqlite::types::Value::Text(like_pattern));
                         let idx = bind_vals.len();
                         ascii_like_clauses.push(format!(
-                            "(c.search_text LIKE ?{idx} ESCAPE '\\' OR c.alias LIKE ?{idx} ESCAPE '\\' OR c.pinyin_index LIKE ?{idx} ESCAPE '\\' OR c.ocr_text LIKE ?{idx} ESCAPE '\\' OR COALESCE(c.source_app_name, '') LIKE ?{idx} ESCAPE '\\')"
+                            "(c.search_text LIKE ?{idx} ESCAPE '\\' OR COALESCE(c.derived_text, '') LIKE ?{idx} ESCAPE '\\' OR c.alias LIKE ?{idx} ESCAPE '\\' OR c.pinyin_index LIKE ?{idx} ESCAPE '\\' OR c.ocr_text LIKE ?{idx} ESCAPE '\\' OR COALESCE(c.source_app_name, '') LIKE ?{idx} ESCAPE '\\')"
                         ));
                     }
                 }
@@ -222,7 +237,7 @@ impl HistoryStore {
                     bind_vals.push(rusqlite::types::Value::Text(like_pattern));
                     let idx = bind_vals.len();
                     token_like_clauses.push(format!(
-                        "(c.search_text LIKE ?{idx} ESCAPE '\\' OR c.alias LIKE ?{idx} ESCAPE '\\' OR c.pinyin_index LIKE ?{idx} ESCAPE '\\' OR c.ocr_text LIKE ?{idx} ESCAPE '\\' OR COALESCE(c.source_app_name, '') LIKE ?{idx} ESCAPE '\\')"
+                        "(c.search_text LIKE ?{idx} ESCAPE '\\' OR COALESCE(c.derived_text, '') LIKE ?{idx} ESCAPE '\\' OR c.alias LIKE ?{idx} ESCAPE '\\' OR c.pinyin_index LIKE ?{idx} ESCAPE '\\' OR c.ocr_text LIKE ?{idx} ESCAPE '\\' OR COALESCE(c.source_app_name, '') LIKE ?{idx} ESCAPE '\\')"
                     ));
                 }
                 let combined_like = token_like_clauses.join(" AND ");
@@ -239,11 +254,7 @@ impl HistoryStore {
             }
         }
 
-        let where_sql = if clauses.is_empty() {
-            String::new()
-        } else {
-            format!("WHERE {}", clauses.join(" AND "))
-        };
+        let where_sql = format!("WHERE {}", clauses.join(" AND "));
 
         let limit_sql = if unicode_tokens_lower.is_empty() {
             bind_vals.push(rusqlite::types::Value::Integer(limit as i64));
@@ -253,10 +264,7 @@ impl HistoryStore {
         };
 
         let sql = format!(
-            "SELECT c.id, c.content_hash, c.kind, c.detected_subtype, c.detected_lang,
-                    c.preview_text, c.alias, c.ocr_text, c.thumb_ref, c.source_app_name,
-                    c.is_pinned, c.group_id, c.use_count, c.byte_size, c.meta_json,
-                    c.created_at, c.updated_at, c.pin_order,
+            "SELECT {SUMMARY_SELECT_COLUMNS},
                     c.search_text, c.pinyin_index,
                     c.paste_count, c.last_pasted_at, c.paste_apps_json
              FROM clip_items c
@@ -291,43 +299,51 @@ impl HistoryStore {
         Ok(out)
     }
 
-    /// Loads total stored history item count for the filter strip counter.
+    /// Loads total active history item count for the filter strip counter.
     pub fn total_count(&self) -> Result<u64, StorageError> {
         let conn = self.lock_conn()?;
         let count: i64 = conn
-            .query_row("SELECT count(*) FROM clip_items", [], |r| r.get(0))
+            .query_row(
+                "SELECT count(*) FROM clip_items WHERE lifecycle_state = 'active'",
+                [],
+                |r| r.get(0),
+            )
             .map_err(|err| StorageError::Database(format!("count query failed: {err}")))?;
         Ok(count.max(0) as u64)
     }
 
-    /// Loads a full item by ID, reading encrypted inline/blob metadata on demand.
+    /// Loads a full active item by ID, reading inline/blob metadata and `1:N` format descriptors.
     pub fn get_item(&self, id: ClipItemId) -> Result<ClipItem, StorageError> {
         let conn = self.lock_conn()?;
+        let sql = format!(
+            "SELECT {SUMMARY_SELECT_COLUMNS},
+                    c.search_text, c.payload_inline, c.blob_ref
+             FROM clip_items c
+             WHERE c.id = ?1 AND c.lifecycle_state = 'active'"
+        );
         let mut stmt = conn
-            .prepare(
-                "SELECT id, content_hash, kind, detected_subtype, detected_lang,
-                        preview_text, alias, ocr_text, thumb_ref, source_app_name,
-                        is_pinned, group_id, use_count, byte_size, meta_json,
-                        created_at, updated_at, pin_order,
-                        search_text, payload_inline, blob_ref
-                 FROM clip_items
-                 WHERE id = ?1",
-            )
+            .prepare(&sql)
             .map_err(|err| StorageError::Database(format!("prepare get_item failed: {err}")))?;
 
-        let item = stmt
+        let item_opt = stmt
             .query_row(params![id.0], map_clip_item_row)
             .optional()
             .map_err(|err| StorageError::Database(format!("get_item failed: {err}")))?;
 
-        item.ok_or_else(|| StorageError::NotFound(id.to_string()))
+        let mut item = item_opt.ok_or_else(|| StorageError::NotFound(id.to_string()))?;
+        item.formats = load_format_descriptors_conn(&conn, id.0)?;
+        Ok(item)
     }
 
-    /// Returns distinct encrypted thumbnail blob hashes currently referenced in `clip_items`.
+    /// Returns distinct thumbnail blob hashes currently referenced by active `clip_items`.
     pub fn distinct_thumb_refs(&self) -> Result<Vec<String>, StorageError> {
         let conn = self.lock_conn()?;
         let mut stmt = conn
-            .prepare("SELECT DISTINCT thumb_ref FROM clip_items WHERE thumb_ref IS NOT NULL")
+            .prepare(
+                "SELECT DISTINCT thumb_ref
+                 FROM clip_items
+                 WHERE lifecycle_state = 'active' AND thumb_ref IS NOT NULL",
+            )
             .map_err(|err| StorageError::Database(format!("distinct_thumb_refs prepare: {err}")))?;
         let rows = stmt
             .query_map([], |r| r.get::<_, String>(0))
@@ -339,19 +355,18 @@ impl HistoryStore {
         Ok(out)
     }
 
-    /// Exports all stored history items with complete inline payloads and blob references.
+    /// Exports all active stored history items with inline payloads, blob references, and format descriptors.
     pub fn export_all_items(&self) -> Result<Vec<ClipItem>, StorageError> {
         let conn = self.lock_conn()?;
+        let sql = format!(
+            "SELECT {SUMMARY_SELECT_COLUMNS},
+                    c.search_text, c.payload_inline, c.blob_ref
+             FROM clip_items c
+             WHERE c.lifecycle_state = 'active'
+             ORDER BY (c.pin_order IS NULL) ASC, c.pin_order ASC, c.updated_at ASC"
+        );
         let mut stmt = conn
-            .prepare(
-                "SELECT id, content_hash, kind, detected_subtype, detected_lang,
-                        preview_text, alias, ocr_text, thumb_ref, source_app_name,
-                        is_pinned, group_id, use_count, byte_size, meta_json,
-                        created_at, updated_at, pin_order,
-                        search_text, payload_inline, blob_ref
-                 FROM clip_items
-                 ORDER BY (pin_order IS NULL) ASC, pin_order ASC, updated_at ASC",
-            )
+            .prepare(&sql)
             .map_err(|err| StorageError::Database(format!("export prepare failed: {err}")))?;
 
         let rows = stmt
@@ -360,7 +375,9 @@ impl HistoryStore {
 
         let mut out = Vec::new();
         for row in rows {
-            out.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+            let mut item = row.map_err(|err| StorageError::Database(err.to_string()))?;
+            item.formats = load_format_descriptors_conn(&conn, item.summary.id.0)?;
+            out.push(item);
         }
         Ok(out)
     }
@@ -374,6 +391,18 @@ pub(crate) fn map_summary_row(row: &Row<'_>) -> rusqlite::Result<ClipSummary> {
     let use_count: i64 = row.get(12)?;
     let byte_size: i64 = row.get(13)?;
     let pin_order: Option<i64> = row.get(17)?;
+    let sync_uuid: String = row.get(18)?;
+    let derived_text: Option<String> = row.get(19)?;
+    let has_native_int: i64 = row.get(20)?;
+    let joined_tags: Option<String> = row.get(21)?;
+    let tags = joined_tags
+        .map(|s| {
+            s.split('\x1F')
+                .filter(|t| !t.is_empty())
+                .map(str::to_owned)
+                .collect()
+        })
+        .unwrap_or_default();
 
     Ok(ClipSummary {
         id: ClipItemId(row.get(0)?),
@@ -394,17 +423,21 @@ pub(crate) fn map_summary_row(row: &Row<'_>) -> rusqlite::Result<ClipSummary> {
         meta_json: row.get(14)?,
         created_at_ms: row.get(15)?,
         updated_at_ms: row.get(16)?,
+        sync_uuid,
+        derived_text,
+        has_native_formats: has_native_int != 0,
+        tags,
         match_snippet: None,
     })
 }
 
 fn map_search_candidate_row(row: &Row<'_>) -> rusqlite::Result<SearchCandidate> {
     let summary = map_summary_row(row)?;
-    let search_text: String = row.get(18)?;
-    let pinyin_index: String = row.get(19)?;
-    let paste_count: i64 = row.get(20)?;
-    let last_pasted_at_ms: Option<i64> = row.get(21)?;
-    let paste_apps_json: String = row.get(22)?;
+    let search_text: String = row.get(22)?;
+    let pinyin_index: String = row.get(23)?;
+    let paste_count: i64 = row.get(24)?;
+    let last_pasted_at_ms: Option<i64> = row.get(25)?;
+    let paste_apps_json: String = row.get(26)?;
     Ok(SearchCandidate {
         summary,
         search_text,
@@ -417,14 +450,16 @@ fn map_search_candidate_row(row: &Row<'_>) -> rusqlite::Result<SearchCandidate> 
 
 fn map_clip_item_row(row: &Row<'_>) -> rusqlite::Result<ClipItem> {
     let summary = map_summary_row(row)?;
-    let full_text: String = row.get(18)?;
-    let payload_inline: Option<String> = row.get(19)?;
-    let blob_ref: Option<String> = row.get(20)?;
+    let search_text: String = row.get(22)?;
+    let full_text = summary.derived_text.clone().unwrap_or(search_text);
+    let payload_inline: Option<String> = row.get(23)?;
+    let blob_ref: Option<String> = row.get(24)?;
     Ok(ClipItem {
         summary,
         full_text,
         payload_inline,
         blob_ref,
+        formats: Vec::new(),
     })
 }
 
@@ -435,6 +470,8 @@ fn append_base_filter_clauses(
     clauses: &mut Vec<String>,
     bind_vals: &mut Vec<rusqlite::types::Value>,
 ) {
+    clauses.push("c.lifecycle_state = 'active'".to_owned());
+
     match tab {
         FilterTab::All | FilterTab::Accounts => {}
         FilterTab::Text => clauses.push("(c.kind = 'text' OR c.kind = 'rich_text')".to_owned()),
@@ -467,6 +504,12 @@ pub(crate) fn has_non_ascii_cased_char(s: &str) -> bool {
 
 fn candidate_matches_unicode_tokens(cand: &SearchCandidate, tokens_lower: &[String]) -> bool {
     let search_l = cand.search_text.to_lowercase();
+    let derived_l = cand
+        .summary
+        .derived_text
+        .as_deref()
+        .unwrap_or("")
+        .to_lowercase();
     let preview_l = cand.summary.preview_text.to_lowercase();
     let alias_l = cand.summary.alias.to_lowercase();
     let pinyin_l = cand.pinyin_index.to_lowercase();
@@ -480,6 +523,7 @@ fn candidate_matches_unicode_tokens(cand: &SearchCandidate, tokens_lower: &[Stri
 
     tokens_lower.iter().all(|tok| {
         search_l.contains(tok)
+            || derived_l.contains(tok)
             || preview_l.contains(tok)
             || alias_l.contains(tok)
             || pinyin_l.contains(tok)
@@ -576,6 +620,7 @@ mod tests {
             source_app_id: None,
             byte_size: text.len() as u64,
             timestamp_ms: ts,
+            formats: Vec::new(),
         }
     }
 

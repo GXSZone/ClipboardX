@@ -12,7 +12,7 @@ use std::sync::{Arc, Mutex};
 #[cfg(target_os = "macos")]
 use std::thread::{self, JoinHandle};
 
-use cbx_model::{ClipboardEventHandler, ClipboardPayload, PlatformError};
+use cbx_model::{ClipboardEventHandler, ClipboardPayload, ClipboardWriteBatch, PlatformError};
 use cbx_platform_shared::{
     CaptureGate, ClipboardBackend, ClipboardWatchSubscription, ForegroundWindowProbe,
     SelfWriteSuppressor, is_macos_confidential_pasteboard_type,
@@ -85,11 +85,15 @@ impl MacosClipboardBackend {
 #[cfg(target_os = "macos")]
 fn probe_macos_pasteboard(
     check_confidential: bool,
+    collect_native_raw: bool,
     source_app_name: Option<&str>,
     source_app_id: Option<&str>,
 ) -> NativeClipboardProbe {
-    let Some(raw_pb) = appkit::read_pasteboard_raw(MAX_CLIP_TEXT_BYTES, MAX_MACOS_IMAGE_BYTES)
-    else {
+    let Some(raw_pb) = appkit::read_pasteboard_raw(
+        MAX_CLIP_TEXT_BYTES,
+        MAX_MACOS_IMAGE_BYTES,
+        collect_native_raw,
+    ) else {
         return NativeClipboardProbe::Busy("NSPasteboard unavailable".to_owned());
     };
     let type_refs: Vec<&str> = raw_pb.formats.iter().map(String::as_str).collect();
@@ -101,7 +105,7 @@ fn probe_macos_pasteboard(
     let raw_tiff = raw_pb.raw_tiff;
     let has_image = raw_pb.native_png.is_some() || raw_tiff.is_some();
 
-    let raw = RawClipboardData {
+    let mut raw = RawClipboardData {
         formats: raw_pb.formats.clone(),
         files: raw_pb.files,
         atomic_text: None,
@@ -111,7 +115,9 @@ fn probe_macos_pasteboard(
         has_image,
         native_png: raw_pb.native_png,
         deferred_word_link_object: deferred_word,
+        native_formats: raw_pb.native_formats,
     };
+    let captured_native_formats = std::mem::take(&mut raw.native_formats);
     let outcome = classify_raw_clipboard_data(
         raw,
         source_app_name,
@@ -123,9 +129,15 @@ fn probe_macos_pasteboard(
                 .and_then(|tiff| appkit::convert_tiff_to_png_with_dims(tiff, MAX_MACOS_IMAGE_BYTES))
         },
     );
+    let ready_native_formats = if matches!(outcome, ClipboardReadOutcome::Captured(..)) {
+        captured_native_formats
+    } else {
+        Vec::new()
+    };
 
     NativeClipboardProbe::Ready {
         formats: raw_pb.formats,
+        native_formats: ready_native_formats,
         os_confidential,
         outcome,
     }
@@ -202,11 +214,37 @@ impl ClipboardBackend for MacosClipboardBackend {
     fn read_snapshot(&self) -> Result<Option<ClipboardPayload>, PlatformError> {
         #[cfg(target_os = "macos")]
         {
-            match probe_macos_pasteboard(false, None, None) {
+            match probe_macos_pasteboard(false, false, None, None) {
                 NativeClipboardProbe::Ready {
                     outcome: ClipboardReadOutcome::Captured(payload, _),
                     ..
                 } => Ok(Some(payload)),
+                NativeClipboardProbe::Ready { .. } | NativeClipboardProbe::ConfidentialBlocked => {
+                    Ok(None)
+                }
+                NativeClipboardProbe::Busy(err) => Err(PlatformError::Clipboard(err)),
+            }
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            Err(PlatformError::Unsupported(
+                "macOS pasteboard backend is unavailable on non-macOS targets".to_owned(),
+            ))
+        }
+    }
+
+    fn read_batch_snapshot(&self) -> Result<Option<ClipboardWriteBatch>, PlatformError> {
+        #[cfg(target_os = "macos")]
+        {
+            match probe_macos_pasteboard(false, true, None, None) {
+                NativeClipboardProbe::Ready {
+                    native_formats,
+                    outcome: ClipboardReadOutcome::Captured(payload, _),
+                    ..
+                } => Ok(Some(ClipboardWriteBatch {
+                    primary: payload,
+                    native_formats,
+                })),
                 NativeClipboardProbe::Ready { .. } | NativeClipboardProbe::ConfidentialBlocked => {
                     Ok(None)
                 }
@@ -235,6 +273,26 @@ impl ClipboardBackend for MacosClipboardBackend {
         #[cfg(not(target_os = "macos"))]
         {
             let _ = (payload, suppressor);
+            Err(PlatformError::Unsupported(
+                "macOS pasteboard backend is unavailable on non-macOS targets".to_owned(),
+            ))
+        }
+    }
+
+    fn write_batch(
+        &self,
+        batch: &ClipboardWriteBatch,
+        suppressor: &SelfWriteSuppressor,
+    ) -> Result<(), PlatformError> {
+        #[cfg(target_os = "macos")]
+        {
+            execute_suppressed_write(self, &batch.primary, suppressor, || {
+                appkit::write_pasteboard_batch(batch)
+            })
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = (batch, suppressor);
             Err(PlatformError::Unsupported(
                 "macOS pasteboard backend is unavailable on non-macOS targets".to_owned(),
             ))
@@ -290,7 +348,12 @@ impl ClipboardBackend for MacosClipboardBackend {
                             if worker_stop.load(Ordering::Acquire) {
                                 break;
                             }
-                            processor.process_change(MACOS_COALESCE_MS, probe_macos_pasteboard);
+                            processor.process_change(
+                                MACOS_COALESCE_MS,
+                                |check_conf, app_name, app_id| {
+                                    probe_macos_pasteboard(check_conf, true, app_name, app_id)
+                                },
+                            );
                         }
                     }
                 })

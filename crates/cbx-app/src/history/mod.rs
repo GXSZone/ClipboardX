@@ -69,7 +69,7 @@ pub enum HoverPreviewContent {
 
 #[derive(Debug, Clone)]
 pub(super) enum RowEntry {
-    Clip(ClipRowMeta),
+    Clip(Box<ClipRowMeta>),
     Vault(VaultRowMeta),
 }
 

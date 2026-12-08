@@ -1,19 +1,27 @@
 //! Standard plaintext SQLite 3 clipboard history write repository, one-time legacy encrypted
-//! database migration hook, deduplication, in-place record updates, and archive imports.
+//! database migration hook, deduplication, tombstone soft-deletion, in-place record updates,
+//! synchronization oplog recording, and archive imports.
 
-use std::collections::HashMap;
+use std::collections::{BTreeSet, HashMap};
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cbx_model::{
-    BlobStorePort, ClipItemId, ClipKind, ClipSummary, GroupId, SmartSubtype, StorageError,
+    BlobStorePort, ClipItemId, ClipKind, ClipLifecycleState, ClipSummary, GroupId, HlcClock,
+    HlcTimestamp, SmartSubtype, StorageError, SyncOpKind, UuidV7,
 };
-use rusqlite::{Connection, OptionalExtension, params};
+use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
+use serde_json::json;
 
 use crate::crypto::{BlobStore, CryptoKeys};
+pub use crate::history_formats::NewFormatRecord;
+use crate::history_formats::{
+    append_sync_oplog_tx, collect_item_format_blob_hashes_tx, merge_missing_item_formats_tx,
+    replace_item_formats_tx, resolve_effective_formats,
+};
 use crate::history_maintenance::{load_pinned_ids_tx, rewrite_pin_orders_tx};
-use crate::history_queries::map_summary_row;
+use crate::history_queries::{SUMMARY_SELECT_COLUMNS, map_summary_row};
 use crate::legacy_decrypt::{
     is_plaintext_or_new_sqlite_file, migrate_legacy_history_db_to_plaintext,
 };
@@ -40,6 +48,7 @@ pub struct NewClipRecord {
     pub source_app_id: Option<String>,
     pub byte_size: u64,
     pub timestamp_ms: i64,
+    pub formats: Vec<NewFormatRecord>,
 }
 
 /// Metadata options used when importing an archived record idempotently.
@@ -58,6 +67,7 @@ pub struct ImportClipOptions<'a> {
 pub struct HistoryStore {
     conn: Arc<Mutex<Connection>>,
     blobs: Arc<dyn BlobStorePort>,
+    hlc: Arc<HlcClock>,
 }
 
 impl HistoryStore {
@@ -104,9 +114,13 @@ impl HistoryStore {
 
         migrate_history_db(&conn)?;
 
+        let hlc = Arc::new(HlcClock::default());
+        seed_hlc_from_existing_records(&conn, &hlc);
+
         Ok(Self {
             conn: Arc::new(Mutex::new(conn)),
             blobs,
+            hlc,
         })
     }
 
@@ -139,9 +153,18 @@ impl HistoryStore {
         Ok((store, migrated))
     }
 
-    /// Returns the attached content-addressed encrypted blob store port.
+    /// Returns the attached content-addressed blob store port.
     pub fn blobs(&self) -> &Arc<dyn BlobStorePort> {
         &self.blobs
+    }
+
+    /// Returns the monotonic Hybrid Logical Clock instance owned by this store.
+    pub fn hlc_clock(&self) -> &Arc<HlcClock> {
+        &self.hlc
+    }
+
+    pub(crate) fn next_hlc_sortable(&self, physical_now_ms: i64) -> String {
+        self.hlc.tick_local(physical_now_ms).encode_sortable()
     }
 
     /// Queries the active SQLite connection's `PRAGMA temp_store` mode (`2` = `MEMORY`).
@@ -151,10 +174,10 @@ impl HistoryStore {
             .map_err(|err| StorageError::Database(format!("query temp_store failed: {err}")))
     }
 
-    /// Fast-path deduplication check by `content_hash`: when an existing item matches,
-    /// increments `use_count` (and bumps `updated_at` if `move_to_top` is `true`) in a single
-    /// transaction and returns its updated [`ClipSummary`], allowing callers to skip expensive
-    /// image transcoding or thumbnail generation on duplicate copies.
+    /// Fast-path deduplication check by `content_hash` over active items: when an existing active
+    /// item matches, increments `use_count` (and bumps `updated_at` if `move_to_top` is `true`),
+    /// advances `hlc_clock`, appends an `Upsert` synchronization oplog entry in the same
+    /// transaction, and returns its updated [`ClipSummary`].
     pub fn touch_if_content_hash_exists(
         &self,
         content_hash: &str,
@@ -162,31 +185,44 @@ impl HistoryStore {
         move_to_top: bool,
     ) -> Result<Option<ClipSummary>, StorageError> {
         let mut conn = self.lock_conn()?;
-        let tx = conn.transaction().map_err(|err| {
-            StorageError::Database(format!("touch_if_content_hash_exists tx failed: {err}"))
-        })?;
-        let existing_id: Option<i64> = tx
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| {
+                StorageError::Database(format!("touch_if_content_hash_exists tx failed: {err}"))
+            })?;
+        let existing: Option<(i64, String)> = tx
             .query_row(
-                "SELECT id FROM clip_items WHERE content_hash = ?1",
+                "SELECT id, COALESCE(sync_uuid, '')
+                 FROM clip_items
+                 WHERE content_hash = ?1 AND lifecycle_state = 'active'",
                 params![content_hash],
-                |row| row.get(0),
+                |row| Ok((row.get(0)?, row.get(1)?)),
             )
             .optional()
             .map_err(|err| {
                 StorageError::Database(format!("touch_if_content_hash_exists lookup: {err}"))
             })?;
 
-        let Some(id) = existing_id else {
+        let Some((id, existing_uuid)) = existing else {
             return Ok(None);
         };
+
+        let sync_uuid = if existing_uuid.is_empty() {
+            UuidV7::generate(now_ms).to_string()
+        } else {
+            existing_uuid
+        };
+        let hlc = self.next_hlc_sortable(now_ms);
 
         if move_to_top {
             tx.execute(
                 "UPDATE clip_items
                  SET updated_at = ?1,
-                     use_count = use_count + 1
-                 WHERE id = ?2",
-                params![now_ms, id],
+                     use_count = use_count + 1,
+                     sync_uuid = ?2,
+                     hlc_clock = ?3
+                 WHERE id = ?4",
+                params![now_ms, sync_uuid, hlc, id],
             )
             .map_err(|err| {
                 StorageError::Database(format!("touch_if_content_hash_exists bump: {err}"))
@@ -194,26 +230,38 @@ impl HistoryStore {
         } else {
             tx.execute(
                 "UPDATE clip_items
-                 SET use_count = use_count + 1
-                 WHERE id = ?1",
-                params![id],
+                 SET use_count = use_count + 1,
+                     sync_uuid = ?1,
+                     hlc_clock = ?2
+                 WHERE id = ?3",
+                params![sync_uuid, hlc, id],
             )
             .map_err(|err| {
                 StorageError::Database(format!("touch_if_content_hash_exists bump: {err}"))
             })?;
         }
 
+        let oplog_json = json!({
+            "content_hash": content_hash,
+            "move_to_top": move_to_top,
+        })
+        .to_string();
+        append_sync_oplog_tx(
+            &tx,
+            &sync_uuid,
+            SyncOpKind::Upsert,
+            &hlc,
+            &oplog_json,
+            now_ms,
+        )?;
+
+        let summary_sql = format!(
+            "SELECT {SUMMARY_SELECT_COLUMNS}
+             FROM clip_items c
+             WHERE c.id = ?1 AND c.lifecycle_state = 'active'"
+        );
         let summary = tx
-            .query_row(
-                "SELECT id, content_hash, kind, detected_subtype, detected_lang,
-                        preview_text, alias, ocr_text, thumb_ref, source_app_name,
-                        is_pinned, group_id, use_count, byte_size, meta_json,
-                        created_at, updated_at, pin_order
-                 FROM clip_items
-                 WHERE id = ?1",
-                params![id],
-                map_summary_row,
-            )
+            .query_row(&summary_sql, params![id], map_summary_row)
             .map_err(|err| {
                 StorageError::Database(format!("touch_if_content_hash_exists summary: {err}"))
             })?;
@@ -224,66 +272,233 @@ impl HistoryStore {
         Ok(Some(summary))
     }
 
-    /// Inserts a new item or bumps an existing duplicate (`content_hash`) to the top,
-    /// preserving `is_pinned`, `group_id`, `alias`, and `ocr_text`.
+    /// Inserts a new item, resurrects a matching tombstoned item, or bumps an existing active
+    /// duplicate (`content_hash`) inside a single SQLite transaction:
+    /// - Preserves `is_pinned`, `pin_order`, `group_id`, `alias`, `ocr_text`, `derived_text`, and
+    ///   `item_tags` on active duplicates while non-destructively merging missing `item_formats`.
+    /// - Atomically records a `SyncOpKind::Upsert` entry inside `sync_oplog`.
     pub fn upsert_item(&self, rec: &NewClipRecord) -> Result<ClipItemId, StorageError> {
-        let conn = self.lock_conn()?;
-        let existing_id: Option<i64> = conn
-            .query_row(
-                "SELECT id FROM clip_items WHERE content_hash = ?1",
-                params![rec.content_hash],
-                |row| row.get(0),
-            )
-            .optional()
-            .map_err(|err| StorageError::Database(format!("dedup lookup failed: {err}")))?;
+        let effective_formats = resolve_effective_formats(rec);
+        let hlc = self.next_hlc_sortable(rec.timestamp_ms);
 
-        if let Some(id) = existing_id {
-            conn.execute(
-                "UPDATE clip_items
-                 SET updated_at = ?1,
-                     use_count = use_count + 1,
-                     source_app_name = COALESCE(?2, source_app_name),
-                     source_app_id = COALESCE(?3, source_app_id)
-                 WHERE id = ?4",
-                params![rec.timestamp_ms, rec.source_app_name, rec.source_app_id, id],
-            )
-            .map_err(|err| StorageError::Database(format!("dedup bump failed: {err}")))?;
-            return Ok(ClipItemId(id));
+        let (result_id, stale_blobs) = {
+            let mut conn = self.lock_conn()?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| StorageError::Database(format!("upsert_item tx failed: {err}")))?;
+
+            struct ExistingDedupRow {
+                id: i64,
+                cur_uuid: String,
+                lifecycle_raw: String,
+                old_blob: Option<String>,
+                old_thumb: Option<String>,
+            }
+
+            let existing: Option<ExistingDedupRow> = tx
+                .query_row(
+                    "SELECT id, COALESCE(sync_uuid, ''), lifecycle_state, blob_ref, thumb_ref
+                     FROM clip_items
+                     WHERE content_hash = ?1",
+                    params![rec.content_hash],
+                    |row| {
+                        Ok(ExistingDedupRow {
+                            id: row.get(0)?,
+                            cur_uuid: row.get(1)?,
+                            lifecycle_raw: row.get(2)?,
+                            old_blob: row.get(3)?,
+                            old_thumb: row.get(4)?,
+                        })
+                    },
+                )
+                .optional()
+                .map_err(|err| StorageError::Database(format!("dedup lookup failed: {err}")))?;
+
+            let mut stale = BTreeSet::new();
+            let item_id = if let Some(ExistingDedupRow {
+                id,
+                cur_uuid,
+                lifecycle_raw,
+                old_blob,
+                old_thumb,
+            }) = existing
+            {
+                let sync_uuid = if cur_uuid.is_empty() {
+                    UuidV7::generate(rec.timestamp_ms).to_string()
+                } else {
+                    cur_uuid
+                };
+
+                if ClipLifecycleState::parse(&lifecycle_raw) == ClipLifecycleState::Tombstone {
+                    for h in old_blob.into_iter().chain(old_thumb) {
+                        stale.insert(h);
+                    }
+                    for h in collect_item_format_blob_hashes_tx(&tx, id)? {
+                        stale.insert(h);
+                    }
+
+                    tx.execute(
+                        "UPDATE clip_items
+                         SET sync_uuid = ?1,
+                             lifecycle_state = 'active',
+                             deleted_at = NULL,
+                             kind = ?2,
+                             detected_subtype = ?3,
+                             detected_lang = ?4,
+                             preview_text = ?5,
+                             search_text = ?6,
+                             pinyin_index = ?7,
+                             ocr_text = '',
+                             alias = '',
+                             derived_text = NULL,
+                             payload_inline = ?8,
+                             blob_ref = ?9,
+                             thumb_ref = ?10,
+                             meta_json = ?11,
+                             source_app_name = ?12,
+                             source_app_id = ?13,
+                             use_count = 1,
+                             byte_size = ?14,
+                             updated_at = ?15,
+                             hlc_clock = ?16
+                         WHERE id = ?17",
+                        params![
+                            sync_uuid,
+                            rec.kind.as_str(),
+                            rec.subtype.as_str(),
+                            rec.detected_lang,
+                            rec.preview_text,
+                            rec.search_text,
+                            rec.pinyin_index,
+                            rec.payload_inline,
+                            rec.blob_ref,
+                            rec.thumb_ref,
+                            rec.meta_json,
+                            rec.source_app_name,
+                            rec.source_app_id,
+                            rec.byte_size as i64,
+                            rec.timestamp_ms,
+                            hlc,
+                            id,
+                        ],
+                    )
+                    .map_err(|err| {
+                        StorageError::Database(format!("resurrect tombstone failed: {err}"))
+                    })?;
+
+                    replace_item_formats_tx(&tx, id, &effective_formats)?;
+                } else {
+                    tx.execute(
+                        "UPDATE clip_items
+                         SET sync_uuid = ?1,
+                             lifecycle_state = 'active',
+                             deleted_at = NULL,
+                             updated_at = ?2,
+                             use_count = use_count + 1,
+                             source_app_name = COALESCE(?3, source_app_name),
+                             source_app_id = COALESCE(?4, source_app_id),
+                             hlc_clock = ?5
+                         WHERE id = ?6",
+                        params![
+                            sync_uuid,
+                            rec.timestamp_ms,
+                            rec.source_app_name,
+                            rec.source_app_id,
+                            hlc,
+                            id,
+                        ],
+                    )
+                    .map_err(|err| StorageError::Database(format!("dedup bump failed: {err}")))?;
+
+                    merge_missing_item_formats_tx(&tx, id, &effective_formats)?;
+                }
+
+                let oplog_payload = json!({
+                    "content_hash": rec.content_hash,
+                    "kind": rec.kind.as_str(),
+                })
+                .to_string();
+                append_sync_oplog_tx(
+                    &tx,
+                    &sync_uuid,
+                    SyncOpKind::Upsert,
+                    &hlc,
+                    &oplog_payload,
+                    rec.timestamp_ms,
+                )?;
+                id
+            } else {
+                let sync_uuid = UuidV7::generate(rec.timestamp_ms).to_string();
+                tx.execute(
+                    "INSERT INTO clip_items (
+                        content_hash, kind, detected_subtype, detected_lang,
+                        preview_text, search_text, pinyin_index,
+                        payload_inline, blob_ref, thumb_ref, meta_json,
+                        source_app_name, source_app_id, byte_size, created_at, updated_at,
+                        sync_uuid, lifecycle_state, hlc_clock
+                    ) VALUES (
+                        ?1, ?2, ?3, ?4,
+                        ?5, ?6, ?7,
+                        ?8, ?9, ?10, ?11,
+                        ?12, ?13, ?14, ?15, ?15,
+                        ?16, 'active', ?17
+                    )",
+                    params![
+                        rec.content_hash,
+                        rec.kind.as_str(),
+                        rec.subtype.as_str(),
+                        rec.detected_lang,
+                        rec.preview_text,
+                        rec.search_text,
+                        rec.pinyin_index,
+                        rec.payload_inline,
+                        rec.blob_ref,
+                        rec.thumb_ref,
+                        rec.meta_json,
+                        rec.source_app_name,
+                        rec.source_app_id,
+                        rec.byte_size as i64,
+                        rec.timestamp_ms,
+                        sync_uuid,
+                        hlc,
+                    ],
+                )
+                .map_err(|err| StorageError::Database(format!("insert clip item failed: {err}")))?;
+
+                let id = tx.last_insert_rowid();
+                replace_item_formats_tx(&tx, id, &effective_formats)?;
+
+                let oplog_payload = json!({
+                    "content_hash": rec.content_hash,
+                    "kind": rec.kind.as_str(),
+                })
+                .to_string();
+                append_sync_oplog_tx(
+                    &tx,
+                    &sync_uuid,
+                    SyncOpKind::Upsert,
+                    &hlc,
+                    &oplog_payload,
+                    rec.timestamp_ms,
+                )?;
+                id
+            };
+
+            tx.commit()
+                .map_err(|err| StorageError::Database(format!("upsert_item commit: {err}")))?;
+            (item_id, stale)
+        };
+
+        for candidate in stale_blobs {
+            self.gc_blob_if_unreferenced(&candidate)?;
         }
 
-        conn.execute(
-            "INSERT INTO clip_items (
-                content_hash, kind, detected_subtype, detected_lang,
-                preview_text, search_text, pinyin_index,
-                payload_inline, blob_ref, thumb_ref, meta_json,
-                source_app_name, source_app_id, byte_size, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?15)",
-            params![
-                rec.content_hash,
-                rec.kind.as_str(),
-                rec.subtype.as_str(),
-                rec.detected_lang,
-                rec.preview_text,
-                rec.search_text,
-                rec.pinyin_index,
-                rec.payload_inline,
-                rec.blob_ref,
-                rec.thumb_ref,
-                rec.meta_json,
-                rec.source_app_name,
-                rec.source_app_id,
-                rec.byte_size as i64,
-                rec.timestamp_ms,
-            ],
-        )
-        .map_err(|err| StorageError::Database(format!("insert clip item failed: {err}")))?;
-
-        Ok(ClipItemId(conn.last_insert_rowid()))
+        Ok(ClipItemId(result_id))
     }
 
     /// Records a paste or copy invocation for frecency and per-app contextual search ranking.
     /// When `move_to_top` is `true` and the item is not pinned (`pin_order IS NULL`), promotes its
-    /// `updated_at` timestamp above all other unpinned items while leaving pinned order untouched.
+    /// `updated_at` timestamp above all other unpinned active items while leaving pinned order untouched.
     /// Returns `true` if the item's `updated_at` was promoted to the top of the unpinned list.
     pub fn record_paste_usage(
         &self,
@@ -295,7 +510,9 @@ impl HistoryStore {
         let conn = self.lock_conn()?;
         let row: Option<(String, Option<i64>)> = conn
             .query_row(
-                "SELECT paste_apps_json, pin_order FROM clip_items WHERE id = ?1",
+                "SELECT paste_apps_json, pin_order
+                 FROM clip_items
+                 WHERE id = ?1 AND lifecycle_state = 'active'",
                 params![id.0],
                 |r| Ok((r.get(0)?, r.get(1)?)),
             )
@@ -311,7 +528,9 @@ impl HistoryStore {
         if should_promote {
             let max_other_unpinned: Option<i64> = conn
                 .query_row(
-                    "SELECT MAX(updated_at) FROM clip_items WHERE pin_order IS NULL AND id != ?1",
+                    "SELECT MAX(updated_at)
+                     FROM clip_items
+                     WHERE lifecycle_state = 'active' AND pin_order IS NULL AND id != ?1",
                     params![id.0],
                     |r| r.get(0),
                 )
@@ -326,7 +545,7 @@ impl HistoryStore {
                      last_pasted_at = ?1,
                      paste_apps_json = ?2,
                      updated_at = ?3
-                 WHERE id = ?4",
+                 WHERE id = ?4 AND lifecycle_state = 'active'",
                 params![now_ms, next_apps_json, promoted_at, id.0],
             )
             .map_err(|err| StorageError::Database(format!("record_paste_usage promote: {err}")))?;
@@ -336,7 +555,7 @@ impl HistoryStore {
                  SET paste_count = paste_count + 1,
                      last_pasted_at = ?1,
                      paste_apps_json = ?2
-                 WHERE id = ?3",
+                 WHERE id = ?3 AND lifecycle_state = 'active'",
                 params![now_ms, next_apps_json, id.0],
             )
             .map_err(|err| StorageError::Database(format!("record_paste_usage update: {err}")))?;
@@ -344,65 +563,191 @@ impl HistoryStore {
         Ok(should_promote)
     }
 
-    /// Updates an item's searchable alias/note.
+    /// Updates an active item's searchable alias/note and appends a `Metadata` sync oplog entry.
     pub fn update_alias(&self, id: ClipItemId, alias: &str) -> Result<(), StorageError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "UPDATE clip_items SET alias = ?1 WHERE id = ?2",
-            params![alias, id.0],
+        let now_ms = current_unix_ms();
+        let hlc = self.next_hlc_sortable(now_ms);
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| StorageError::Database(format!("update_alias tx failed: {err}")))?;
+
+        let sync_uuid: Option<String> = tx
+            .query_row(
+                "SELECT COALESCE(sync_uuid, '')
+                 FROM clip_items
+                 WHERE id = ?1 AND lifecycle_state = 'active'",
+                params![id.0],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|err| StorageError::Database(format!("update_alias lookup: {err}")))?;
+
+        let Some(sync_uuid) = sync_uuid else {
+            return Err(StorageError::NotFound(id.to_string()));
+        };
+
+        tx.execute(
+            "UPDATE clip_items SET alias = ?1, hlc_clock = ?2 WHERE id = ?3",
+            params![alias, hlc, id.0],
         )
         .map_err(|err| StorageError::Database(format!("update_alias failed: {err}")))?;
+
+        let payload = json!({ "field": "alias" }).to_string();
+        append_sync_oplog_tx(
+            &tx,
+            &sync_uuid,
+            SyncOpKind::Metadata,
+            &hlc,
+            &payload,
+            now_ms,
+        )?;
+        tx.commit()
+            .map_err(|err| StorageError::Database(format!("update_alias commit: {err}")))?;
         Ok(())
     }
 
     /// Updates an existing text/rich-text item's content in place, refreshing its subtype,
-    /// preview, searchable text, pinyin index, and inline/blob payload. If another record
-    /// already owns the resulting `content_hash`, merges cleanly inside a single transaction
-    /// and returns that record's ID.
+    /// preview, searchable text, pinyin index, inline/blob payload, and `1:N` `item_formats`.
+    /// If another record already owns the resulting `content_hash`, merges cleanly inside a
+    /// single transaction (tombstoning the merged source item) and returns the surviving ID.
     pub fn update_text_record(
         &self,
         id: ClipItemId,
         rec: &NewClipRecord,
     ) -> Result<ClipItemId, StorageError> {
-        let (old_blob, duplicate_id): (Option<String>, Option<i64>) = {
+        let effective_formats = resolve_effective_formats(rec);
+        let (stale_blobs, duplicate_id): (BTreeSet<String>, Option<i64>) = {
             let mut conn = self.lock_conn()?;
-            let tx = conn.transaction().map_err(|err| {
-                StorageError::Database(format!("update_text_record tx failed: {err}"))
-            })?;
-            let existing_meta: Option<(Option<String>, Option<i64>)> = tx
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| {
+                    StorageError::Database(format!("update_text_record tx failed: {err}"))
+                })?;
+            let existing_meta: Option<(String, Option<String>, Option<i64>)> = tx
                 .query_row(
-                    "SELECT blob_ref, pin_order FROM clip_items WHERE id = ?1",
+                    "SELECT COALESCE(sync_uuid, ''), blob_ref, pin_order
+                     FROM clip_items
+                     WHERE id = ?1 AND lifecycle_state = 'active'",
                     params![id.0],
-                    |r| Ok((r.get(0)?, r.get(1)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
                 .map_err(|err| StorageError::Database(format!("load old blob failed: {err}")))?;
-            let (old_blob, old_pin_order) = existing_meta.unwrap_or((None, None));
 
-            let duplicate_id: Option<i64> = tx
+            let Some((src_uuid, old_blob, old_pin_order)) = existing_meta else {
+                return Err(StorageError::NotFound(id.to_string()));
+            };
+
+            let mut stale = BTreeSet::new();
+            if let Some(b) = old_blob {
+                stale.insert(b);
+            }
+            for h in collect_item_format_blob_hashes_tx(&tx, id.0)? {
+                stale.insert(h);
+            }
+
+            let duplicate: Option<(i64, String, String)> = tx
                 .query_row(
-                    "SELECT id FROM clip_items WHERE content_hash = ?1 AND id != ?2",
+                    "SELECT id, COALESCE(sync_uuid, ''), lifecycle_state
+                     FROM clip_items
+                     WHERE content_hash = ?1 AND id != ?2",
                     params![rec.content_hash, id.0],
-                    |r| r.get(0),
+                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
                 .map_err(|err| StorageError::Database(format!("check dup hash failed: {err}")))?;
 
-            if let Some(dup_id) = duplicate_id {
-                tx.execute(
-                    "UPDATE clip_items SET updated_at = ?1, use_count = use_count + 1 WHERE id = ?2",
-                    params![rec.timestamp_ms, dup_id],
-                )
-                .map_err(|err| StorageError::Database(format!("bump dup item failed: {err}")))?;
-                tx.execute("DELETE FROM clip_items WHERE id = ?1", params![id.0])
+            if let Some((dup_id, dup_uuid_raw, dup_lifecycle)) = duplicate {
+                let dup_uuid = if dup_uuid_raw.is_empty() {
+                    UuidV7::generate(rec.timestamp_ms).to_string()
+                } else {
+                    dup_uuid_raw
+                };
+                let hlc_dup = self.next_hlc_sortable(rec.timestamp_ms);
+
+                if ClipLifecycleState::parse(&dup_lifecycle) == ClipLifecycleState::Tombstone {
+                    tx.execute(
+                        "UPDATE clip_items
+                         SET sync_uuid = ?1,
+                             lifecycle_state = 'active',
+                             deleted_at = NULL,
+                             kind = ?2,
+                             detected_subtype = ?3,
+                             detected_lang = ?4,
+                             preview_text = ?5,
+                             search_text = ?6,
+                             pinyin_index = ?7,
+                             derived_text = NULL,
+                             payload_inline = ?8,
+                             blob_ref = ?9,
+                             meta_json = ?10,
+                             byte_size = ?11,
+                             use_count = 1,
+                             updated_at = ?12,
+                             hlc_clock = ?13
+                         WHERE id = ?14",
+                        params![
+                            dup_uuid,
+                            rec.kind.as_str(),
+                            rec.subtype.as_str(),
+                            rec.detected_lang,
+                            rec.preview_text,
+                            rec.search_text,
+                            rec.pinyin_index,
+                            rec.payload_inline,
+                            rec.blob_ref,
+                            rec.meta_json,
+                            rec.byte_size as i64,
+                            rec.timestamp_ms,
+                            hlc_dup,
+                            dup_id,
+                        ],
+                    )
                     .map_err(|err| {
-                        StorageError::Database(format!("remove merged source item failed: {err}"))
+                        StorageError::Database(format!("resurrect dup item failed: {err}"))
                     })?;
+                    replace_item_formats_tx(&tx, dup_id, &effective_formats)?;
+                } else {
+                    tx.execute(
+                        "UPDATE clip_items
+                         SET sync_uuid = ?1,
+                             updated_at = ?2,
+                             use_count = use_count + 1,
+                             hlc_clock = ?3
+                         WHERE id = ?4",
+                        params![dup_uuid, rec.timestamp_ms, hlc_dup, dup_id],
+                    )
+                    .map_err(|err| {
+                        StorageError::Database(format!("bump dup item failed: {err}"))
+                    })?;
+                    merge_missing_item_formats_tx(&tx, dup_id, &effective_formats)?;
+                }
+
+                let dup_payload = json!({ "content_hash": rec.content_hash }).to_string();
+                append_sync_oplog_tx(
+                    &tx,
+                    &dup_uuid,
+                    SyncOpKind::Upsert,
+                    &hlc_dup,
+                    &dup_payload,
+                    rec.timestamp_ms,
+                )?;
+
+                let hlc_src = self.next_hlc_sortable(rec.timestamp_ms);
+                for h in tombstone_item_tx(&tx, id.0, &src_uuid, &hlc_src, rec.timestamp_ms)? {
+                    stale.insert(h);
+                }
                 if old_pin_order.is_some() {
                     let remaining = load_pinned_ids_tx(&tx)?;
                     rewrite_pin_orders_tx(&tx, &remaining)?;
                 }
+                tx.commit().map_err(|err| {
+                    StorageError::Database(format!("update_text_record commit failed: {err}"))
+                })?;
+                (stale, Some(dup_id))
             } else {
+                let hlc = self.next_hlc_sortable(rec.timestamp_ms);
                 tx.execute(
                     "UPDATE clip_items
                      SET content_hash = ?1,
@@ -412,12 +757,14 @@ impl HistoryStore {
                          preview_text = ?5,
                          search_text = ?6,
                          pinyin_index = ?7,
+                         derived_text = NULL,
                          payload_inline = ?8,
                          blob_ref = ?9,
                          meta_json = ?10,
                          byte_size = ?11,
-                         updated_at = ?12
-                     WHERE id = ?13",
+                         updated_at = ?12,
+                         hlc_clock = ?13
+                     WHERE id = ?14",
                     params![
                         rec.content_hash,
                         rec.kind.as_str(),
@@ -431,59 +778,203 @@ impl HistoryStore {
                         rec.meta_json,
                         rec.byte_size as i64,
                         rec.timestamp_ms,
+                        hlc,
                         id.0,
                     ],
                 )
                 .map_err(|err| {
                     StorageError::Database(format!("update_text_record failed: {err}"))
                 })?;
+
+                replace_item_formats_tx(&tx, id.0, &effective_formats)?;
+                let oplog_payload = json!({ "content_hash": rec.content_hash }).to_string();
+                append_sync_oplog_tx(
+                    &tx,
+                    &src_uuid,
+                    SyncOpKind::Upsert,
+                    &hlc,
+                    &oplog_payload,
+                    rec.timestamp_ms,
+                )?;
+                tx.commit().map_err(|err| {
+                    StorageError::Database(format!("update_text_record commit failed: {err}"))
+                })?;
+                (stale, None)
             }
-            tx.commit().map_err(|err| {
-                StorageError::Database(format!("update_text_record commit failed: {err}"))
-            })?;
-            (old_blob, duplicate_id)
         };
 
-        if let Some(old_ref) = old_blob
-            && rec.blob_ref.as_deref() != Some(old_ref.as_str())
-        {
+        for old_ref in stale_blobs {
             self.gc_blob_if_unreferenced(&old_ref)?;
         }
 
         Ok(ClipItemId(duplicate_id.unwrap_or(id.0)))
     }
 
-    /// Persists recognized OCR text for an image item, keeping the FTS5 index synchronized.
+    /// Persists recognized OCR text for an active image item, keeping the FTS5 index synchronized
+    /// and appending a `Metadata` oplog entry in the same transaction.
     pub fn update_ocr_text(&self, id: ClipItemId, ocr_text: &str) -> Result<(), StorageError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "UPDATE clip_items SET ocr_text = ?1 WHERE id = ?2",
-            params![ocr_text.trim(), id.0],
+        let now_ms = current_unix_ms();
+        let hlc = self.next_hlc_sortable(now_ms);
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| StorageError::Database(format!("update_ocr_text tx failed: {err}")))?;
+
+        let sync_uuid: Option<String> = tx
+            .query_row(
+                "SELECT COALESCE(sync_uuid, '')
+                 FROM clip_items
+                 WHERE id = ?1 AND lifecycle_state = 'active'",
+                params![id.0],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|err| StorageError::Database(format!("update_ocr_text lookup: {err}")))?;
+
+        let Some(sync_uuid) = sync_uuid else {
+            return Err(StorageError::NotFound(id.to_string()));
+        };
+
+        tx.execute(
+            "UPDATE clip_items SET ocr_text = ?1, hlc_clock = ?2 WHERE id = ?3",
+            params![ocr_text.trim(), hlc, id.0],
         )
         .map_err(|err| StorageError::Database(format!("update_ocr_text failed: {err}")))?;
+
+        let payload = json!({ "field": "ocr_text" }).to_string();
+        append_sync_oplog_tx(
+            &tx,
+            &sync_uuid,
+            SyncOpKind::Metadata,
+            &hlc,
+            &payload,
+            now_ms,
+        )?;
+        tx.commit()
+            .map_err(|err| StorageError::Database(format!("update_ocr_text commit: {err}")))?;
         Ok(())
     }
 
-    /// Inserts an archived record idempotently by `content_hash`, preserving `pin_order`
-    /// when present in newer `.cbx` archives while staying backwards-compatible with legacy exports.
-    /// Existing items keep their current alias, pin state, and group assignment while filling blanks.
-    /// Returns `Ok(true)` if inserted as a new row, or `Ok(false)` if merged/skipped.
+    /// Inserts an archived record idempotently by `content_hash`, resurrecting tombstoned rows or
+    /// preserving existing active metadata while filling blanks.
+    /// Returns `Ok(true)` if inserted or resurrected as an active row, or `Ok(false)` if merged/skipped.
     pub fn import_item_with_options(
         &self,
         rec: &NewClipRecord,
         opts: &ImportClipOptions<'_>,
     ) -> Result<bool, StorageError> {
-        let conn = self.lock_conn()?;
-        let existing: Option<(i64, String, String, Option<i64>)> = conn
+        let effective_formats = resolve_effective_formats(rec);
+        let hlc = self.next_hlc_sortable(rec.timestamp_ms);
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| StorageError::Database(format!("import tx failed: {err}")))?;
+
+        let existing: Option<(i64, String, String, String, String, Option<i64>)> = tx
             .query_row(
-                "SELECT id, alias, ocr_text, pin_order FROM clip_items WHERE content_hash = ?1",
+                "SELECT id, COALESCE(sync_uuid, ''), lifecycle_state, alias, ocr_text, pin_order
+                 FROM clip_items
+                 WHERE content_hash = ?1",
                 params![rec.content_hash],
-                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?, r.get(3)?)),
+                |r| {
+                    Ok((
+                        r.get(0)?,
+                        r.get(1)?,
+                        r.get(2)?,
+                        r.get(3)?,
+                        r.get(4)?,
+                        r.get(5)?,
+                    ))
+                },
             )
             .optional()
             .map_err(|err| StorageError::Database(format!("import lookup failed: {err}")))?;
 
-        if let Some((id, cur_alias, cur_ocr, cur_pin_order)) = existing {
+        if let Some((id, cur_uuid, lifecycle_raw, cur_alias, cur_ocr, cur_pin_order)) = existing {
+            let sync_uuid = if cur_uuid.is_empty() {
+                UuidV7::generate(opts.created_at_ms).to_string()
+            } else {
+                cur_uuid
+            };
+
+            if ClipLifecycleState::parse(&lifecycle_raw) == ClipLifecycleState::Tombstone {
+                tx.execute(
+                    "UPDATE clip_items
+                     SET sync_uuid = ?1,
+                         lifecycle_state = 'active',
+                         deleted_at = NULL,
+                         kind = ?2,
+                         detected_subtype = ?3,
+                         detected_lang = ?4,
+                         preview_text = ?5,
+                         search_text = ?6,
+                         pinyin_index = ?7,
+                         ocr_text = ?8,
+                         alias = ?9,
+                         derived_text = NULL,
+                         payload_inline = ?10,
+                         blob_ref = ?11,
+                         thumb_ref = ?12,
+                         meta_json = ?13,
+                         source_app_name = ?14,
+                         source_app_id = ?15,
+                         is_pinned = ?16,
+                         pin_order = ?17,
+                         group_id = ?18,
+                         byte_size = ?19,
+                         created_at = ?20,
+                         updated_at = ?21,
+                         hlc_clock = ?22
+                     WHERE id = ?23",
+                    params![
+                        sync_uuid,
+                        rec.kind.as_str(),
+                        rec.subtype.as_str(),
+                        rec.detected_lang,
+                        rec.preview_text,
+                        rec.search_text,
+                        rec.pinyin_index,
+                        opts.ocr_text,
+                        opts.alias,
+                        rec.payload_inline,
+                        rec.blob_ref,
+                        rec.thumb_ref,
+                        rec.meta_json,
+                        rec.source_app_name,
+                        rec.source_app_id,
+                        i64::from(opts.is_pinned),
+                        opts.pin_order,
+                        opts.group_id.map(|g| g.0),
+                        rec.byte_size as i64,
+                        opts.created_at_ms,
+                        rec.timestamp_ms,
+                        hlc,
+                        id,
+                    ],
+                )
+                .map_err(|err| {
+                    StorageError::Database(format!("import resurrect tombstone failed: {err}"))
+                })?;
+
+                replace_item_formats_tx(&tx, id, &effective_formats)?;
+                if opts.pin_order.is_some() {
+                    let ordered = load_pinned_ids_tx(&tx)?;
+                    rewrite_pin_orders_tx(&tx, &ordered)?;
+                }
+                let payload = json!({ "content_hash": rec.content_hash }).to_string();
+                append_sync_oplog_tx(
+                    &tx,
+                    &sync_uuid,
+                    SyncOpKind::Upsert,
+                    &hlc,
+                    &payload,
+                    rec.timestamp_ms,
+                )?;
+                tx.commit()
+                    .map_err(|err| StorageError::Database(format!("import commit: {err}")))?;
+                return Ok(true);
+            }
+
             let next_alias = if cur_alias.is_empty() {
                 opts.alias
             } else {
@@ -495,24 +986,47 @@ impl HistoryStore {
                 &cur_ocr
             };
             let next_pin_order = cur_pin_order.or(opts.pin_order);
+            merge_missing_item_formats_tx(&tx, id, &effective_formats)?;
             if next_alias != cur_alias || next_ocr != cur_ocr || next_pin_order != cur_pin_order {
-                conn.execute(
-                    "UPDATE clip_items SET alias = ?1, ocr_text = ?2, pin_order = ?3 WHERE id = ?4",
-                    params![next_alias, next_ocr, next_pin_order, id],
+                tx.execute(
+                    "UPDATE clip_items
+                     SET alias = ?1, ocr_text = ?2, pin_order = ?3, hlc_clock = ?4
+                     WHERE id = ?5",
+                    params![next_alias, next_ocr, next_pin_order, hlc, id],
                 )
                 .map_err(|err| StorageError::Database(format!("import merge failed: {err}")))?;
+                let payload = json!({ "field": "import_merge" }).to_string();
+                append_sync_oplog_tx(
+                    &tx,
+                    &sync_uuid,
+                    SyncOpKind::Metadata,
+                    &hlc,
+                    &payload,
+                    rec.timestamp_ms,
+                )?;
             }
+            tx.commit()
+                .map_err(|err| StorageError::Database(format!("import merge commit: {err}")))?;
             return Ok(false);
         }
 
-        conn.execute(
+        let sync_uuid = UuidV7::generate(opts.created_at_ms).to_string();
+        tx.execute(
             "INSERT INTO clip_items (
                 content_hash, kind, detected_subtype, detected_lang,
                 preview_text, search_text, pinyin_index, ocr_text, alias,
                 payload_inline, blob_ref, thumb_ref, meta_json,
                 source_app_name, source_app_id, is_pinned, pin_order, group_id,
-                byte_size, created_at, updated_at
-            ) VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10, ?11, ?12, ?13, ?14, ?15, ?16, ?17, ?18, ?19, ?20, ?21)",
+                byte_size, created_at, updated_at,
+                sync_uuid, lifecycle_state, hlc_clock
+            ) VALUES (
+                ?1, ?2, ?3, ?4,
+                ?5, ?6, ?7, ?8, ?9,
+                ?10, ?11, ?12, ?13,
+                ?14, ?15, ?16, ?17, ?18,
+                ?19, ?20, ?21,
+                ?22, 'active', ?23
+            )",
             params![
                 rec.content_hash,
                 rec.kind.as_str(),
@@ -535,37 +1049,69 @@ impl HistoryStore {
                 rec.byte_size as i64,
                 opts.created_at_ms,
                 rec.timestamp_ms,
+                sync_uuid,
+                hlc,
             ],
         )
         .map_err(|err| StorageError::Database(format!("import insert failed: {err}")))?;
 
+        let id = tx.last_insert_rowid();
+        replace_item_formats_tx(&tx, id, &effective_formats)?;
+        let payload = json!({ "content_hash": rec.content_hash }).to_string();
+        append_sync_oplog_tx(
+            &tx,
+            &sync_uuid,
+            SyncOpKind::Upsert,
+            &hlc,
+            &payload,
+            rec.timestamp_ms,
+        )?;
+        tx.commit()
+            .map_err(|err| StorageError::Database(format!("import insert commit: {err}")))?;
+
         Ok(true)
     }
 
-    /// Deletes a single item, compacts remaining top-pin slots if the deleted item was top-pinned,
-    /// and garbage-collects unreferenced encrypted blobs.
+    /// Soft-deletes a single item into a `'tombstone'` record inside one atomic transaction:
+    /// clears `item_tags`, resets `is_pinned = 0` and `pin_order = NULL` (releasing the
+    /// `favorite_locks` trigger guard and compacting remaining top-pin slots), deletes child
+    /// `item_formats`, zeroes cold/sensitive columns, records `SyncOpKind::Tombstone` in
+    /// `sync_oplog`, and garbage-collects unreferenced `.blob` files after commit.
     pub fn delete_item(&self, id: ClipItemId) -> Result<(), StorageError> {
+        let now_ms = current_unix_ms();
         let orphaned = {
             let mut conn = self.lock_conn()?;
             let tx = conn
-                .transaction()
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| StorageError::Database(format!("delete_item tx failed: {err}")))?;
-            let refs: Option<(Option<String>, Option<String>, Option<i64>)> = tx
+
+            let existing: Option<(String, Option<i64>, String)> = tx
                 .query_row(
-                    "SELECT blob_ref, thumb_ref, pin_order FROM clip_items WHERE id = ?1",
+                    "SELECT COALESCE(sync_uuid, ''), pin_order, lifecycle_state
+                     FROM clip_items
+                     WHERE id = ?1",
                     params![id.0],
                     |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
                 )
                 .optional()
-                .map_err(|err| StorageError::Database(format!("read blob refs failed: {err}")))?;
+                .map_err(|err| StorageError::Database(format!("read item before delete: {err}")))?;
 
-            tx.execute("DELETE FROM clip_items WHERE id = ?1", params![id.0])
-                .map_err(|err| StorageError::Database(format!("delete_item failed: {err}")))?;
+            let Some((cur_uuid, pin_order, lifecycle_raw)) = existing else {
+                return Ok(());
+            };
+            if ClipLifecycleState::parse(&lifecycle_raw) == ClipLifecycleState::Tombstone {
+                return Ok(());
+            }
 
-            if refs
-                .as_ref()
-                .is_some_and(|(_, _, pin_order)| pin_order.is_some())
-            {
+            let sync_uuid = if cur_uuid.is_empty() {
+                UuidV7::generate(now_ms).to_string()
+            } else {
+                cur_uuid
+            };
+            let hlc = self.next_hlc_sortable(now_ms);
+            let candidates = tombstone_item_tx(&tx, id.0, &sync_uuid, &hlc, now_ms)?;
+
+            if pin_order.is_some() {
                 let remaining = load_pinned_ids_tx(&tx)?;
                 rewrite_pin_orders_tx(&tx, &remaining)?;
             }
@@ -573,14 +1119,11 @@ impl HistoryStore {
             tx.commit().map_err(|err| {
                 StorageError::Database(format!("delete_item commit failed: {err}"))
             })?;
-
-            refs.map(|(blob_ref, thumb_ref, _)| (blob_ref, thumb_ref))
+            candidates
         };
 
-        if let Some((blob_ref, thumb_ref)) = orphaned {
-            for candidate in [blob_ref, thumb_ref].into_iter().flatten() {
-                self.gc_blob_if_unreferenced(&candidate)?;
-            }
+        for candidate in orphaned {
+            self.gc_blob_if_unreferenced(&candidate)?;
         }
         Ok(())
     }
@@ -590,6 +1133,95 @@ impl HistoryStore {
             .lock()
             .map_err(|_| StorageError::Database("history db mutex poisoned".to_owned()))
     }
+}
+
+pub(crate) fn current_unix_ms() -> i64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0)
+}
+
+fn seed_hlc_from_existing_records(conn: &Connection, hlc: &HlcClock) {
+    let now_ms = current_unix_ms();
+    for sql in [
+        "SELECT COALESCE(MAX(hlc_clock), '') FROM clip_items",
+        "SELECT COALESCE(MAX(hlc_clock), '') FROM sync_oplog",
+    ] {
+        if let Ok(max_str) = conn.query_row(sql, [], |r| r.get::<_, String>(0))
+            && let Some(ts) = HlcTimestamp::parse_sortable(&max_str)
+        {
+            let _ = hlc.observe_remote(ts, now_ms);
+        }
+    }
+}
+
+/// Converts an active `clip_items` row into a `'tombstone'` inside `tx`, releasing `item_tags`,
+/// `favorite_locks`, and `item_formats`, appending a `Tombstone` entry to `sync_oplog`, and
+/// returning deduplicated blob hashes eligible for post-commit reference-counted GC.
+pub(crate) fn tombstone_item_tx(
+    tx: &Transaction<'_>,
+    item_id: i64,
+    sync_uuid: &str,
+    hlc: &str,
+    now_ms: i64,
+) -> Result<Vec<String>, StorageError> {
+    let mut blobs = BTreeSet::new();
+    let item_refs: Option<(Option<String>, Option<String>)> = tx
+        .query_row(
+            "SELECT blob_ref, thumb_ref FROM clip_items WHERE id = ?1",
+            params![item_id],
+            |r| Ok((r.get(0)?, r.get(1)?)),
+        )
+        .optional()
+        .map_err(|err| StorageError::Database(format!("tombstone read refs failed: {err}")))?;
+
+    if let Some((b, t)) = item_refs {
+        for hash in b.into_iter().chain(t) {
+            blobs.insert(hash);
+        }
+    }
+    for hash in collect_item_format_blob_hashes_tx(tx, item_id)? {
+        blobs.insert(hash);
+    }
+
+    tx.execute("DELETE FROM item_tags WHERE item_id = ?1", params![item_id])
+        .map_err(|err| StorageError::Database(format!("tombstone clear item_tags: {err}")))?;
+    tx.execute(
+        "DELETE FROM item_formats WHERE item_id = ?1",
+        params![item_id],
+    )
+    .map_err(|err| StorageError::Database(format!("tombstone clear item_formats: {err}")))?;
+
+    tx.execute(
+        "UPDATE clip_items
+         SET sync_uuid = ?1,
+             is_pinned = 0,
+             pin_order = NULL,
+             group_id = NULL,
+             lifecycle_state = 'tombstone',
+             deleted_at = ?2,
+             payload_inline = NULL,
+             blob_ref = NULL,
+             thumb_ref = NULL,
+             derived_text = NULL,
+             preview_text = '',
+             alias = '',
+             search_text = '',
+             pinyin_index = '',
+             ocr_text = '',
+             meta_json = '{}',
+             byte_size = 0,
+             hlc_clock = ?3
+         WHERE id = ?4",
+        params![sync_uuid, now_ms, hlc, item_id],
+    )
+    .map_err(|err| StorageError::Database(format!("tombstone update clip_items: {err}")))?;
+
+    let payload = json!({ "deleted_at": now_ms }).to_string();
+    append_sync_oplog_tx(tx, sync_uuid, SyncOpKind::Tombstone, hlc, &payload, now_ms)?;
+
+    Ok(blobs.into_iter().collect())
 }
 
 fn update_paste_apps_json(existing_json: &str, target_app_name: Option<&str>) -> String {
@@ -663,6 +1295,7 @@ mod tests {
             source_app_id: None,
             byte_size: text.len() as u64,
             timestamp_ms: ts,
+            formats: Vec::new(),
         }
     }
 
@@ -728,6 +1361,7 @@ mod tests {
         assert_eq!(touched_stay.id, id1);
         assert_eq!(touched_stay.use_count, 2);
         assert_eq!(touched_stay.updated_at_ms, 1_000);
+        assert!(!touched_stay.sync_uuid.is_empty());
 
         // move_to_top = true bumps updated_at and promotes item above id2.
         let touched_top = store

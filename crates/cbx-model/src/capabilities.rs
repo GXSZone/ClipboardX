@@ -5,11 +5,14 @@
 //! projections, and the unified [`PlatformCapabilities`] table consumed across crates
 //! without scattered `target_os` conditionals.
 
+use serde::{Deserialize, Serialize};
+
 /// Logical shadow expansion margin required by transparent custom-shadow windows on Windows.
 pub const WINDOWS_CUSTOM_SHADOW_MARGIN_LOGICAL: f32 = 52.0;
 
 /// Target operating system family (SSOT).
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
 pub enum OsKind {
     Windows,
     MacOs,

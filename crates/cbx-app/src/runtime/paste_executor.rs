@@ -98,7 +98,8 @@ impl AppRuntime {
         self.execute_paste_with_mode(id, effective_plain, copy_only)
     }
 
-    /// Writes `id`'s payload to the OS clipboard with an explicit plain-text override.
+    /// Writes `id`'s canonical and same-OS native raw formats to the OS clipboard in a single
+    /// lock acquisition with an explicit plain-text override.
     pub fn execute_paste_with_mode(
         &self,
         id: ClipItemId,
@@ -106,8 +107,12 @@ impl AppRuntime {
         copy_only: bool,
     ) -> Result<(), ClipboardXError> {
         let cfg = self.snapshot_config();
-        let payload = self.engine.load_paste_payload(id, effective_plain)?;
-        self.platform.write_clipboard(&payload)?;
+        let batch = self.engine.load_write_batch(
+            id,
+            effective_plain,
+            Some(self.cached_capabilities.os_kind()),
+        )?;
+        self.platform.write_clipboard_batch(&batch)?;
 
         let active_app = self.last_foreground_app_name();
         if self

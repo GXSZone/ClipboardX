@@ -761,8 +761,8 @@ mod tests {
 
     use super::*;
 
-    fn sample_clip_summary(kind: ClipKind, ocr_text: &str) -> ClipRowMeta {
-        ClipRowMeta {
+    fn sample_clip_summary(kind: ClipKind, ocr_text: &str) -> Box<ClipRowMeta> {
+        Box::new(ClipRowMeta {
             id: ClipItemId(1),
             content_hash: "abc".to_owned(),
             kind,
@@ -781,8 +781,12 @@ mod tests {
             meta_json: String::new(),
             created_at_ms: 1_700_000_000_000,
             updated_at_ms: 1_700_000_000_000,
+            sync_uuid: String::new(),
+            derived_text: None,
+            has_native_formats: false,
+            tags: Vec::new(),
             match_snippet: None,
-        }
+        })
     }
 
     fn sample_vault_row() -> VaultRowMeta {

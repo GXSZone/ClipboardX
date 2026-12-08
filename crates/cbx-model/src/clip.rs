@@ -9,6 +9,8 @@ use std::fmt;
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
+use crate::OsKind;
+
 /// Strongly typed clipboard history item ID to prevent raw integer mix-ups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
 pub struct ClipItemId(pub i64);
@@ -182,6 +184,78 @@ impl FilterTab {
     }
 }
 
+/// Maximum byte size permitted for a single captured platform-native raw format (`16 MiB`).
+pub const MAX_SINGLE_NATIVE_FORMAT_BYTES: usize = 16 * 1024 * 1024;
+/// Maximum cumulative byte budget for platform-native raw formats in a single capture (`32 MiB`).
+pub const MAX_TOTAL_NATIVE_BATCH_BYTES: usize = 32 * 1024 * 1024;
+
+pub const CANONICAL_MIME_TEXT_PLAIN: &str = "text/plain";
+pub const CANONICAL_MIME_TEXT_HTML: &str = "text/html";
+pub const CANONICAL_MIME_TEXT_RTF: &str = "text/rtf";
+pub const CANONICAL_MIME_IMAGE_PNG: &str = "image/png";
+pub const CANONICAL_MIME_URI_LIST: &str = "text/uri-list";
+
+/// Tier separating cross-platform canonical representations from OS-specific raw formats.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum FormatTier {
+    Canonical,
+    NativeRaw,
+}
+
+impl FormatTier {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Canonical => "canonical",
+            Self::NativeRaw => "native_raw",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw {
+            "native_raw" => Self::NativeRaw,
+            _ => Self::Canonical,
+        }
+    }
+}
+
+/// Platform-native memory binary stream captured alongside canonical clipboard formats
+/// (e.g. Excel `Biff12`, `XML Spreadsheet`, Figma/CAD custom registered formats).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CapturedNativeFormat {
+    pub os_kind: OsKind,
+    pub format_name: String,
+    pub bytes: Vec<u8>,
+}
+
+/// Metadata summary of a stored representation in `item_formats` (`1:N` per logical item).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipFormatDescriptor {
+    pub tier: FormatTier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub os_kind: Option<OsKind>,
+    pub format_name: String,
+    pub byte_size: u64,
+}
+
+/// Atomic single-lock OS clipboard write batch combining canonical formats with optional
+/// same-OS native raw formats so paste triggers only one clipboard sequence increment.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct ClipboardWriteBatch {
+    pub primary: ClipboardPayload,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub native_formats: Vec<CapturedNativeFormat>,
+}
+
+impl ClipboardWriteBatch {
+    pub const fn primary_only(primary: ClipboardPayload) -> Self {
+        Self {
+            primary,
+            native_formats: Vec::new(),
+        }
+    }
+}
+
 /// Raw payload captured from or written to the OS clipboard.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub enum ClipboardPayload {
@@ -214,10 +288,12 @@ impl ClipboardPayload {
     }
 }
 
-/// Captured clipboard event with source application metadata and timestamp.
+/// Captured clipboard event with source application metadata, timestamp, and optional
+/// budget-bounded platform-native raw format streams.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct CapturedClipboardEvent {
     pub payload: ClipboardPayload,
+    pub native_formats: Vec<CapturedNativeFormat>,
     pub source_app_name: Option<String>,
     pub source_app_id: Option<String>,
     pub captured_at_ms: i64,
@@ -256,6 +332,18 @@ pub struct ClipSummary {
     pub meta_json: String,
     pub created_at_ms: i64,
     pub updated_at_ms: i64,
+    /// Globally unique RFC 9562 `UUIDv7` synchronization identifier.
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub sync_uuid: String,
+    /// Optional lossless derived-text override leaving original `1:N` formats intact.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub derived_text: Option<String>,
+    /// Whether this logical item preserves additional platform-native raw format streams.
+    #[serde(default)]
+    pub has_native_formats: bool,
+    /// User-assigned `#tags` sorted alphabetically.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub tags: Vec<String>,
     /// Optional context snippet around a deep full-text or regex match beyond `preview_text`.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub match_snippet: Option<String>,
@@ -368,6 +456,8 @@ pub struct ClipItem {
     pub full_text: String,
     pub payload_inline: Option<String>,
     pub blob_ref: Option<String>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub formats: Vec<ClipFormatDescriptor>,
 }
 
 /// Cold-storage clip detail alias resolved on demand for preview and paste execution.

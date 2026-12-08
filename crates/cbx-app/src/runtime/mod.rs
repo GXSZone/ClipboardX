@@ -23,7 +23,7 @@ use cbx_engine::{
 };
 use cbx_model::{
     AppConfig, ClipItemId, ClipKind, ClipboardPayload, ClipboardXError, ForegroundWindowToken,
-    HotkeyEventKind, Locale, NativeTrayLabels, TrayAction, UpdateReleaseInfo,
+    HotkeyEventKind, Locale, NativeTrayLabels, PlatformCapabilities, TrayAction, UpdateReleaseInfo,
 };
 use cbx_ocr::OcrPluginManager;
 use cbx_platform::{
@@ -194,6 +194,7 @@ pub struct AppRuntime {
     update_banner_dismissed: AtomicBool,
     modal_dialog_depth: Arc<AtomicUsize>,
     pub platform: Arc<PlatformBundle>,
+    pub cached_capabilities: PlatformCapabilities,
     capture_gate: CaptureGate,
     pub suppressor: SelfWriteSuppressor,
     pub paused: Arc<AtomicBool>,
@@ -425,6 +426,7 @@ impl AppRuntime {
             update_banner_dismissed: AtomicBool::new(false),
             modal_dialog_depth: Arc::new(AtomicUsize::new(0)),
             platform,
+            cached_capabilities: caps,
             capture_gate: gate,
             suppressor,
             paused,

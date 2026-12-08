@@ -79,6 +79,7 @@ fn fresh_and_existing_plaintext_history_open_directly_with_zero_secret_store_cal
         source_app_id: Some("test.app".to_owned()),
         byte_size: marker.len() as u64,
         timestamp_ms: 1_763_800_000_000,
+        formats: Vec::new(),
     })?;
 
     store.checkpoint_wal_passive();
@@ -276,6 +277,7 @@ fn deduplication_and_retention_exempt_pinned_items() -> TestResult {
         source_app_id: None,
         byte_size: 11,
         timestamp_ms: 1000,
+        formats: Vec::new(),
     })?;
 
     assert!(store.toggle_pin(id1)?);
@@ -298,6 +300,7 @@ fn deduplication_and_retention_exempt_pinned_items() -> TestResult {
         source_app_id: None,
         byte_size: 11,
         timestamp_ms: 2000,
+        formats: Vec::new(),
     })?;
     assert_eq!(id1, id1_dup);
 
@@ -318,6 +321,7 @@ fn deduplication_and_retention_exempt_pinned_items() -> TestResult {
         source_app_id: None,
         byte_size: 12,
         timestamp_ms: 500,
+        formats: Vec::new(),
     })?;
 
     let policy = RetentionPolicy {
@@ -361,6 +365,7 @@ fn retention_zero_disables_day_and_item_pruning() -> TestResult {
             source_app_id: None,
             byte_size: text.len() as u64,
             timestamp_ms: 1_000 + (idx as i64) * 1_000,
+            formats: Vec::new(),
         })?;
     }
 

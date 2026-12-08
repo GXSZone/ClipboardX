@@ -526,12 +526,28 @@ fn decode_cf_hdrop(bytes: &[u8]) -> Vec<String> {
 }
 
 fn decode_image_dimensions(bytes: &[u8], format: ImageFormat) -> Option<(u32, u32)> {
-    let img = image::load_from_memory_with_format(bytes, format).ok()?;
-    Some((img.width(), img.height()))
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        let img = image::load_from_memory_with_format(bytes, format).ok()?;
+        Some((img.width(), img.height()))
+    }))
+    .unwrap_or_else(|_| {
+        tracing::warn!("isolated image dimension probe caught panic on untrusted input");
+        None
+    })
 }
 
 /// Wraps a raw Win32 `CF_DIB` payload with a 14-byte `BITMAPFILEHEADER` and re-encodes to PNG.
 pub fn convert_dib_to_png(dib: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
+    std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
+        convert_dib_to_png_inner(dib)
+    }))
+    .unwrap_or_else(|_| {
+        tracing::warn!("isolated DIB-to-PNG decoder caught panic on untrusted input");
+        None
+    })
+}
+
+fn convert_dib_to_png_inner(dib: &[u8]) -> Option<(Vec<u8>, u32, u32)> {
     if dib.len() < 40 {
         return None;
     }

@@ -291,11 +291,16 @@ mod tests {
                 use_count: 1,
                 thumb_ref: None,
                 detected_lang: Some("rust".to_owned()),
+                sync_uuid: String::new(),
+                derived_text: None,
+                has_native_formats: false,
+                tags: Vec::new(),
                 match_snippet: None,
             },
             full_text: text.to_owned(),
             payload_inline: None,
             blob_ref: None,
+            formats: Vec::new(),
         }
     }
 

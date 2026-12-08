@@ -233,6 +233,7 @@ fn probe_wayland_transaction(
     if formats.is_empty() {
         return NativeClipboardProbe::Ready {
             formats,
+            native_formats: Vec::new(),
             os_confidential: false,
             outcome: ClipboardReadOutcome::Empty,
         };
@@ -293,12 +294,14 @@ fn probe_wayland_transaction(
         has_image,
         native_png,
         deferred_word_link_object: false,
+        native_formats: Vec::new(),
     };
     let outcome =
         classify_raw_clipboard_data(raw, source_app_name, source_app_id, || None, || None);
 
     NativeClipboardProbe::Ready {
         formats,
+        native_formats: Vec::new(),
         os_confidential: false,
         outcome,
     }

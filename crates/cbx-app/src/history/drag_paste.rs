@@ -311,7 +311,7 @@ mod tests {
     use super::*;
 
     fn row_clip(id: i64) -> RowEntry {
-        RowEntry::Clip(ClipRowMeta {
+        RowEntry::Clip(Box::new(ClipRowMeta {
             id: ClipItemId(id),
             content_hash: format!("h-{id}"),
             kind: ClipKind::Text,
@@ -330,8 +330,12 @@ mod tests {
             meta_json: String::new(),
             created_at_ms: 0,
             updated_at_ms: 0,
+            sync_uuid: String::new(),
+            derived_text: None,
+            has_native_formats: false,
+            tags: Vec::new(),
             match_snippet: None,
-        })
+        }))
     }
 
     #[test]

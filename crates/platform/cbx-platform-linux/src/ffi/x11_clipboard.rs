@@ -10,13 +10,17 @@ use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use cbx_model::{ClipboardEventHandler, ClipboardPayload, ClipboardWatchMode, PlatformError};
+use cbx_model::{
+    CapturedNativeFormat, ClipboardEventHandler, ClipboardPayload, ClipboardWatchMode,
+    ClipboardWriteBatch, MAX_SINGLE_NATIVE_FORMAT_BYTES, MAX_TOTAL_NATIVE_BATCH_BYTES, OsKind,
+    PlatformError,
+};
 use cbx_platform_shared::{
     CaptureGate, ClipboardBackend, ClipboardReadOutcome, ClipboardWatchSubscription,
     ForegroundWindowProbe, MAX_CLIP_TEXT_BYTES, NativeChangeProcessor, NativeClipboardProbe,
     RawClipboardData, SelfWriteSuppressor, classify_raw_clipboard_data, encode_uri_list_paths,
-    is_linux_confidential_target_name, normalize_html_for_clipboard_write, parse_uri_list_paths,
-    sleep_interruptible,
+    is_forbidden_native_raw_format, is_linux_confidential_target_name,
+    normalize_html_for_clipboard_write, parse_uri_list_paths, sleep_interruptible,
 };
 
 use super::x11::{
@@ -322,6 +326,7 @@ pub(crate) fn probe_x11_transaction(
     if owner == 0 {
         return NativeClipboardProbe::Ready {
             formats: Vec::new(),
+            native_formats: Vec::new(),
             os_confidential: false,
             outcome: ClipboardReadOutcome::Empty,
         };
@@ -397,12 +402,14 @@ pub(crate) fn probe_x11_transaction(
         has_image,
         native_png,
         deferred_word_link_object: false,
+        native_formats: Vec::new(),
     };
     let outcome =
         classify_raw_clipboard_data(raw, source_app_name, source_app_id, || None, || None);
 
     NativeClipboardProbe::Ready {
         formats,
+        native_formats: Vec::new(),
         os_confidential: false,
         outcome,
     }
@@ -559,7 +566,10 @@ fn run_selection_owner_loop(rx: mpsc::Receiver<OwnerCommand>) {
     }
 }
 
-pub(crate) fn write_payload(payload: &ClipboardPayload) -> Result<(), PlatformError> {
+fn write_x11_claim_transaction(
+    payload: &ClipboardPayload,
+    native_formats: &[CapturedNativeFormat],
+) -> Result<(), PlatformError> {
     let mut map = BTreeMap::new();
     match payload {
         ClipboardPayload::Text { plain } => {
@@ -600,6 +610,34 @@ pub(crate) fn write_payload(payload: &ClipboardPayload) -> Result<(), PlatformEr
         }
     }
 
+    let mut seen_targets: Vec<&str> = Vec::new();
+    let mut total_written: usize = 0;
+    for nf in native_formats {
+        if nf.os_kind != OsKind::Linux {
+            continue;
+        }
+        let trimmed = nf.format_name.trim();
+        if trimmed.is_empty()
+            || nf.bytes.is_empty()
+            || nf.bytes.len() > MAX_SINGLE_NATIVE_FORMAT_BYTES
+            || is_forbidden_native_raw_format(trimmed)
+            || seen_targets
+                .iter()
+                .any(|prev| prev.eq_ignore_ascii_case(trimmed))
+        {
+            continue;
+        }
+        let Some(next_total) = total_written.checked_add(nf.bytes.len()) else {
+            continue;
+        };
+        if next_total > MAX_TOTAL_NATIVE_BATCH_BYTES {
+            continue;
+        }
+        map.insert(trimmed.to_owned(), nf.bytes.clone());
+        seen_targets.push(trimmed);
+        total_written = next_total;
+    }
+
     let sender_lock = selection_owner_sender()?;
     let tx = sender_lock
         .lock()
@@ -612,6 +650,14 @@ pub(crate) fn write_payload(payload: &ClipboardPayload) -> Result<(), PlatformEr
         .recv_timeout(Duration::from_secs(2))
         .map_err(|err| PlatformError::Clipboard(format!("X11 claim timeout: {err}")))?
         .map_err(PlatformError::Clipboard)
+}
+
+pub(crate) fn write_payload(payload: &ClipboardPayload) -> Result<(), PlatformError> {
+    write_x11_claim_transaction(payload, &[])
+}
+
+pub(crate) fn write_batch(batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
+    write_x11_claim_transaction(&batch.primary, &batch.native_formats)
 }
 
 pub(crate) fn clear_clipboard() -> Result<(), PlatformError> {

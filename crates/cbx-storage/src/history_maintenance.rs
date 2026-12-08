@@ -1,10 +1,25 @@
 //! Top-pin slot compaction, favorite toggling, custom collection group CRUD,
-//! retention policy eviction, expired OTP cleanup, blob GC, and SQLite space reclamation.
+//! retention policy eviction, expired OTP cleanup, multi-table reference-counted blob GC,
+//! and SQLite space reclamation.
 
-use cbx_model::{ClipItemId, Group, GroupId, PinMoveDirection, RetentionPolicy, StorageError};
-use rusqlite::{OptionalExtension, Transaction, params};
+use std::collections::BTreeSet;
 
-use crate::history_repo::HistoryStore;
+use cbx_model::{
+    ClipItemId, Group, GroupId, PinMoveDirection, RetentionPolicy, StorageError, SyncOpKind, UuidV7,
+};
+use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
+use serde_json::json;
+
+use crate::history_formats::append_sync_oplog_tx;
+use crate::history_repo::{HistoryStore, current_unix_ms, tombstone_item_tx};
+
+const UNPROTECTED_ACTIVE_CLAUSE: &str = "
+    lifecycle_state = 'active'
+    AND is_pinned = 0
+    AND pin_order IS NULL
+    AND group_id IS NULL
+    AND NOT EXISTS (SELECT 1 FROM item_tags WHERE item_id = clip_items.id)
+";
 
 impl HistoryStore {
     /// Asks SQLite to release non-essential page cache memory during idle standby.
@@ -32,43 +47,76 @@ impl HistoryStore {
         Ok(())
     }
 
-    /// Toggles the favorite (`is_pinned`) status of an item and returns the updated state.
+    /// Toggles the favorite (`is_pinned`) status of an active item, updating `hlc_clock` and
+    /// appending a `Metadata` synchronization oplog entry in the same transaction.
     pub fn toggle_pin(&self, id: ClipItemId) -> Result<bool, StorageError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "UPDATE clip_items SET is_pinned = CASE WHEN is_pinned = 0 THEN 1 ELSE 0 END WHERE id = ?1",
-            params![id.0],
+        let now_ms = current_unix_ms();
+        let hlc = self.next_hlc_sortable(now_ms);
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| StorageError::Database(format!("toggle_pin tx failed: {err}")))?;
+
+        let row: Option<(String, i64)> = tx
+            .query_row(
+                "SELECT COALESCE(sync_uuid, ''), is_pinned
+                 FROM clip_items
+                 WHERE id = ?1 AND lifecycle_state = 'active'",
+                params![id.0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
+            )
+            .optional()
+            .map_err(|err| StorageError::Database(format!("toggle_pin lookup failed: {err}")))?;
+
+        let Some((cur_uuid, cur_pinned)) = row else {
+            return Err(StorageError::NotFound(id.to_string()));
+        };
+        let sync_uuid = ensure_uuid(cur_uuid, now_ms);
+        let next_pinned = i64::from(cur_pinned == 0);
+
+        tx.execute(
+            "UPDATE clip_items SET is_pinned = ?1, sync_uuid = ?2, hlc_clock = ?3 WHERE id = ?4",
+            params![next_pinned, sync_uuid, hlc, id.0],
         )
         .map_err(|err| StorageError::Database(format!("toggle_pin failed: {err}")))?;
 
-        let pinned: i64 = conn
-            .query_row(
-                "SELECT is_pinned FROM clip_items WHERE id = ?1",
-                params![id.0],
-                |r| r.get(0),
-            )
-            .map_err(|err| StorageError::Database(format!("read pin state failed: {err}")))?;
-        Ok(pinned != 0)
+        let payload = json!({ "field": "is_pinned", "value": next_pinned != 0 }).to_string();
+        append_sync_oplog_tx(
+            &tx,
+            &sync_uuid,
+            SyncOpKind::Metadata,
+            &hlc,
+            &payload,
+            now_ms,
+        )?;
+
+        tx.commit()
+            .map_err(|err| StorageError::Database(format!("toggle_pin commit failed: {err}")))?;
+        Ok(next_pinned != 0)
     }
 
-    /// Pins an item into the independent top-pin ordered slot list (`max(pin_order) + 1`).
+    /// Pins an active item into the independent top-pin ordered slot list (`max(pin_order) + 1`),
+    /// recording a `Metadata` oplog entry in the same transaction.
     /// If already pinned, returns its current `pin_order` unchanged.
     pub fn pin_item(&self, id: ClipItemId) -> Result<i64, StorageError> {
+        let now_ms = current_unix_ms();
         let mut conn = self.lock_conn()?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| StorageError::Database(format!("pin_item tx failed: {err}")))?;
 
-        let current: Option<Option<i64>> = tx
+        let current: Option<(String, Option<i64>)> = tx
             .query_row(
-                "SELECT pin_order FROM clip_items WHERE id = ?1",
+                "SELECT COALESCE(sync_uuid, ''), pin_order
+                 FROM clip_items
+                 WHERE id = ?1 AND lifecycle_state = 'active'",
                 params![id.0],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
             .optional()
             .map_err(|err| StorageError::Database(format!("pin_item lookup failed: {err}")))?;
 
-        let Some(existing_order) = current else {
+        let Some((cur_uuid, existing_order)) = current else {
             return Err(StorageError::NotFound(id.to_string()));
         };
         if let Some(order) = existing_order {
@@ -77,59 +125,100 @@ impl HistoryStore {
 
         let max_order: i64 = tx
             .query_row(
-                "SELECT COALESCE(MAX(pin_order), 0) FROM clip_items WHERE pin_order IS NOT NULL",
+                "SELECT COALESCE(MAX(pin_order), 0)
+                 FROM clip_items
+                 WHERE lifecycle_state = 'active' AND pin_order IS NOT NULL",
                 [],
                 |r| r.get(0),
             )
             .map_err(|err| StorageError::Database(format!("pin_item max query failed: {err}")))?;
         let next_order = max_order + 1;
+        let sync_uuid = ensure_uuid(cur_uuid, now_ms);
+        let hlc = self.next_hlc_sortable(now_ms);
 
         tx.execute(
-            "UPDATE clip_items SET pin_order = ?1 WHERE id = ?2",
-            params![next_order, id.0],
+            "UPDATE clip_items SET pin_order = ?1, sync_uuid = ?2, hlc_clock = ?3 WHERE id = ?4",
+            params![next_order, sync_uuid, hlc, id.0],
         )
         .map_err(|err| StorageError::Database(format!("pin_item update failed: {err}")))?;
+
+        let payload = json!({ "field": "pin_order", "value": next_order }).to_string();
+        append_sync_oplog_tx(
+            &tx,
+            &sync_uuid,
+            SyncOpKind::Metadata,
+            &hlc,
+            &payload,
+            now_ms,
+        )?;
 
         tx.commit()
             .map_err(|err| StorageError::Database(format!("pin_item commit failed: {err}")))?;
         Ok(next_order)
     }
 
-    /// Removes an item from the top-pin slot list and compacts remaining `pin_order` values
-    /// into contiguous `1..=N`. Returns `true` if the item was previously top-pinned.
+    /// Removes an active item from the top-pin slot list, compacts remaining `pin_order` values
+    /// into contiguous `1..=N`, and records a `Metadata` oplog entry.
+    /// Returns `true` if the item was previously top-pinned.
     pub fn unpin_item(&self, id: ClipItemId) -> Result<bool, StorageError> {
+        let now_ms = current_unix_ms();
         let mut conn = self.lock_conn()?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| StorageError::Database(format!("unpin_item tx failed: {err}")))?;
 
-        let updated = tx
-            .execute(
-                "UPDATE clip_items SET pin_order = NULL WHERE id = ?1 AND pin_order IS NOT NULL",
+        let existing: Option<(String, Option<i64>)> = tx
+            .query_row(
+                "SELECT COALESCE(sync_uuid, ''), pin_order
+                 FROM clip_items
+                 WHERE id = ?1 AND lifecycle_state = 'active'",
                 params![id.0],
+                |r| Ok((r.get(0)?, r.get(1)?)),
             )
-            .map_err(|err| StorageError::Database(format!("unpin_item update failed: {err}")))?;
+            .optional()
+            .map_err(|err| StorageError::Database(format!("unpin_item lookup failed: {err}")))?;
 
-        if updated > 0 {
-            let remaining = load_pinned_ids_tx(&tx)?;
-            rewrite_pin_orders_tx(&tx, &remaining)?;
-        }
+        let Some((cur_uuid, Some(_))) = existing else {
+            return Ok(false);
+        };
+
+        let sync_uuid = ensure_uuid(cur_uuid, now_ms);
+        let hlc = self.next_hlc_sortable(now_ms);
+        tx.execute(
+            "UPDATE clip_items SET pin_order = NULL, sync_uuid = ?1, hlc_clock = ?2 WHERE id = ?3",
+            params![sync_uuid, hlc, id.0],
+        )
+        .map_err(|err| StorageError::Database(format!("unpin_item update failed: {err}")))?;
+
+        let remaining = load_pinned_ids_tx(&tx)?;
+        rewrite_pin_orders_tx(&tx, &remaining)?;
+
+        let payload = json!({ "field": "pin_order", "value": serde_json::Value::Null }).to_string();
+        append_sync_oplog_tx(
+            &tx,
+            &sync_uuid,
+            SyncOpKind::Metadata,
+            &hlc,
+            &payload,
+            now_ms,
+        )?;
 
         tx.commit()
             .map_err(|err| StorageError::Database(format!("unpin_item commit failed: {err}")))?;
-        Ok(updated > 0)
+        Ok(true)
     }
 
-    /// Reorders a top-pinned item relatively (`Up` / `Down` / `Top`) and compacts slots `1..=N`.
-    /// Returns `Ok(None)` if the item is not currently top-pinned.
+    /// Reorders a top-pinned active item relatively (`Up` / `Down` / `Top`), compacts slots `1..=N`,
+    /// and records a `Metadata` oplog entry. Returns `Ok(None)` if not currently top-pinned.
     pub fn move_pinned_item(
         &self,
         id: ClipItemId,
         direction: PinMoveDirection,
     ) -> Result<Option<i64>, StorageError> {
+        let now_ms = current_unix_ms();
         let mut conn = self.lock_conn()?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| StorageError::Database(format!("move_pinned_item tx failed: {err}")))?;
 
         let mut pinned = load_pinned_ids_tx(&tx)?;
@@ -148,23 +237,28 @@ impl HistoryStore {
             pinned.insert(target_pos, item);
         }
         rewrite_pin_orders_tx(&tx, &pinned)?;
+
+        let next_slot = (target_pos + 1) as i64;
+        record_pin_move_oplog_tx(&tx, self, id.0, next_slot, now_ms)?;
+
         tx.commit().map_err(|err| {
             StorageError::Database(format!("move_pinned_item commit failed: {err}"))
         })?;
 
-        Ok(Some((target_pos + 1) as i64))
+        Ok(Some(next_slot))
     }
 
-    /// Moves a top-pinned item to a specific 0-based slot index and compacts slots `1..=N`.
-    /// Returns `Ok(None)` if the item is not currently top-pinned.
+    /// Moves a top-pinned active item to a specific 0-based slot index, compacts slots `1..=N`,
+    /// and records a `Metadata` oplog entry. Returns `Ok(None)` if not currently top-pinned.
     pub fn move_pinned_to(
         &self,
         id: ClipItemId,
         target_index: usize,
     ) -> Result<Option<i64>, StorageError> {
+        let now_ms = current_unix_ms();
         let mut conn = self.lock_conn()?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| StorageError::Database(format!("move_pinned_to tx failed: {err}")))?;
 
         let mut pinned = load_pinned_ids_tx(&tx)?;
@@ -178,18 +272,22 @@ impl HistoryStore {
             pinned.insert(clamped, item);
         }
         rewrite_pin_orders_tx(&tx, &pinned)?;
+
+        let next_slot = (clamped + 1) as i64;
+        record_pin_move_oplog_tx(&tx, self, id.0, next_slot, now_ms)?;
+
         tx.commit().map_err(|err| {
             StorageError::Database(format!("move_pinned_to commit failed: {err}"))
         })?;
 
-        Ok(Some((clamped + 1) as i64))
+        Ok(Some(next_slot))
     }
 
-    /// Returns all currently top-pinned item IDs ordered by `pin_order ASC`.
+    /// Returns all currently top-pinned active item IDs ordered by `pin_order ASC`.
     pub fn list_pinned_ids(&self) -> Result<Vec<ClipItemId>, StorageError> {
         let mut conn = self.lock_conn()?;
         let tx = conn
-            .transaction()
+            .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| StorageError::Database(format!("list_pinned_ids tx failed: {err}")))?;
         let ids = load_pinned_ids_tx(&tx)?;
         Ok(ids.into_iter().map(ClipItemId).collect())
@@ -245,18 +343,53 @@ impl HistoryStore {
         Ok(GroupId(id))
     }
 
-    /// Assigns (or clears when `None`) the custom group for a history item.
+    /// Assigns (or clears when `None`) the custom group for an active history item and appends
+    /// a `Metadata` synchronization oplog entry in the same transaction.
     pub fn assign_group(
         &self,
         item_id: ClipItemId,
         group_id: Option<GroupId>,
     ) -> Result<(), StorageError> {
-        let conn = self.lock_conn()?;
-        conn.execute(
-            "UPDATE clip_items SET group_id = ?1 WHERE id = ?2",
-            params![group_id.map(|g| g.0), item_id.0],
+        let now_ms = current_unix_ms();
+        let hlc = self.next_hlc_sortable(now_ms);
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| StorageError::Database(format!("assign_group tx failed: {err}")))?;
+
+        let cur_uuid: Option<String> = tx
+            .query_row(
+                "SELECT COALESCE(sync_uuid, '')
+                 FROM clip_items
+                 WHERE id = ?1 AND lifecycle_state = 'active'",
+                params![item_id.0],
+                |r| r.get(0),
+            )
+            .optional()
+            .map_err(|err| StorageError::Database(format!("assign_group lookup: {err}")))?;
+
+        let Some(cur_uuid) = cur_uuid else {
+            return Err(StorageError::NotFound(item_id.to_string()));
+        };
+        let sync_uuid = ensure_uuid(cur_uuid, now_ms);
+
+        tx.execute(
+            "UPDATE clip_items SET group_id = ?1, sync_uuid = ?2, hlc_clock = ?3 WHERE id = ?4",
+            params![group_id.map(|g| g.0), sync_uuid, hlc, item_id.0],
         )
         .map_err(|err| StorageError::Database(format!("assign_group failed: {err}")))?;
+
+        let payload = json!({ "field": "group_id", "value": group_id.map(|g| g.0) }).to_string();
+        append_sync_oplog_tx(
+            &tx,
+            &sync_uuid,
+            SyncOpKind::Metadata,
+            &hlc,
+            &payload,
+            now_ms,
+        )?;
+        tx.commit()
+            .map_err(|err| StorageError::Database(format!("assign_group commit: {err}")))?;
         Ok(())
     }
 
@@ -268,24 +401,25 @@ impl HistoryStore {
         Ok(())
     }
 
-    /// Clears all non-favorited, non-top-pinned, and ungrouped history items atomically
-    /// inside a single transaction, garbage-collects unreferenced blobs, and reclaims freed
-    /// SQLite disk space.
+    /// Tombstones all unprotected active history items (non-favorited, non-top-pinned, ungrouped,
+    /// and untagged) atomically inside a single transaction, records `Tombstone` oplog rows,
+    /// garbage-collects unreferenced `.blob` files, and reclaims freed SQLite disk space.
     pub fn clear_unpinned(&self) -> Result<usize, StorageError> {
+        let now_ms = current_unix_ms();
         let (orphaned, deleted) = {
             let mut conn = self.lock_conn()?;
             let tx = conn
-                .transaction()
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| StorageError::Database(format!("clear_unpinned tx: {err}")))?;
-            let orphaned: Vec<(Option<String>, Option<String>)> = {
-                let mut stmt = tx
-                    .prepare(
-                        "SELECT blob_ref, thumb_ref FROM clip_items
-                         WHERE is_pinned = 0 AND pin_order IS NULL AND group_id IS NULL",
-                    )
-                    .map_err(|err| {
-                        StorageError::Database(format!("clear_unpinned prepare: {err}"))
-                    })?;
+            let targets: Vec<(i64, String)> = {
+                let sql = format!(
+                    "SELECT id, COALESCE(sync_uuid, '')
+                     FROM clip_items
+                     WHERE {UNPROTECTED_ACTIVE_CLAUSE}"
+                );
+                let mut stmt = tx.prepare(&sql).map_err(|err| {
+                    StorageError::Database(format!("clear_unpinned prepare: {err}"))
+                })?;
                 let rows = stmt
                     .query_map([], |r| Ok((r.get(0)?, r.get(1)?)))
                     .map_err(|err| {
@@ -297,21 +431,23 @@ impl HistoryStore {
                 }
                 list
             };
-            let deleted = tx
-                .execute(
-                    "DELETE FROM clip_items WHERE is_pinned = 0 AND pin_order IS NULL AND group_id IS NULL",
-                    [],
-                )
-                .map_err(|err| StorageError::Database(format!("clear_unpinned delete: {err}")))?;
+
+            let mut blobs = BTreeSet::new();
+            for (id, cur_uuid) in &targets {
+                let sync_uuid = ensure_uuid(cur_uuid.clone(), now_ms);
+                let hlc = self.next_hlc_sortable(now_ms);
+                for h in tombstone_item_tx(&tx, *id, &sync_uuid, &hlc, now_ms)? {
+                    blobs.insert(h);
+                }
+            }
+            let count = targets.len();
             tx.commit()
                 .map_err(|err| StorageError::Database(format!("clear_unpinned commit: {err}")))?;
-            (orphaned, deleted)
+            (blobs, count)
         };
 
-        for (blob_ref, thumb_ref) in orphaned {
-            for hash in [blob_ref, thumb_ref].into_iter().flatten() {
-                self.gc_blob_if_unreferenced(&hash)?;
-            }
+        for hash in orphaned {
+            self.gc_blob_if_unreferenced(&hash)?;
         }
         if deleted > 0 {
             let _ = self.reclaim_disk_space();
@@ -319,9 +455,9 @@ impl HistoryStore {
         Ok(deleted)
     }
 
-    /// Enforces retention limits (`max_days`, `max_items`) while keeping favorited,
-    /// top-pinned, and grouped items permanently exempt. A value of `0` disables the
-    /// corresponding limit (`0` for both means never auto-prune).
+    /// Enforces retention limits (`max_days`, `max_items`) over unprotected active entries while
+    /// keeping favorited, top-pinned, grouped, and tagged items permanently exempt. A value of `0`
+    /// disables the corresponding limit (`0` for both means never auto-prune).
     pub fn prune_retention(
         &self,
         policy: &RetentionPolicy,
@@ -345,7 +481,7 @@ impl HistoryStore {
             conditions.push(format!(
                 "id NOT IN (
                    SELECT id FROM clip_items
-                   WHERE is_pinned = 0 AND pin_order IS NULL AND group_id IS NULL
+                   WHERE {UNPROTECTED_ACTIVE_CLAUSE}
                    ORDER BY updated_at DESC
                    LIMIT ?{}
                  )",
@@ -353,14 +489,14 @@ impl HistoryStore {
             ));
         }
         let sql = format!(
-            "SELECT id, blob_ref, thumb_ref
+            "SELECT id, COALESCE(sync_uuid, '')
              FROM clip_items
-             WHERE is_pinned = 0 AND pin_order IS NULL AND group_id IS NULL
+             WHERE {UNPROTECTED_ACTIVE_CLAUSE}
                AND ({})",
             conditions.join(" OR ")
         );
 
-        let candidates: Vec<(i64, Option<String>, Option<String>)> = {
+        let candidates: Vec<(i64, String)> = {
             let conn = self.lock_conn()?;
             let mut stmt = conn
                 .prepare(&sql)
@@ -368,7 +504,7 @@ impl HistoryStore {
 
             let rows = stmt
                 .query_map(rusqlite::params_from_iter(bind_vals), |r| {
-                    Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    Ok((r.get(0)?, r.get(1)?))
                 })
                 .map_err(|err| StorageError::Database(format!("prune query failed: {err}")))?;
 
@@ -384,62 +520,67 @@ impl HistoryStore {
         }
 
         let deleted = candidates.len();
-        {
+        let orphaned = {
             let mut conn = self.lock_conn()?;
             let tx = conn
-                .transaction()
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| StorageError::Database(format!("prune tx failed: {err}")))?;
-            for (id, _, _) in &candidates {
-                tx.execute("DELETE FROM clip_items WHERE id = ?1", params![id])
-                    .map_err(|err| StorageError::Database(format!("prune delete failed: {err}")))?;
+            let mut blobs = BTreeSet::new();
+            for (id, cur_uuid) in &candidates {
+                let sync_uuid = ensure_uuid(cur_uuid.clone(), now_ms);
+                let hlc = self.next_hlc_sortable(now_ms);
+                for h in tombstone_item_tx(&tx, *id, &sync_uuid, &hlc, now_ms)? {
+                    blobs.insert(h);
+                }
             }
             tx.commit()
                 .map_err(|err| StorageError::Database(format!("prune commit failed: {err}")))?;
-        }
+            blobs
+        };
 
-        for (_, blob_ref, thumb_ref) in candidates {
-            for hash in [blob_ref, thumb_ref].into_iter().flatten() {
-                self.gc_blob_if_unreferenced(&hash)?;
-            }
+        for hash in orphaned {
+            self.gc_blob_if_unreferenced(&hash)?;
         }
 
         let _ = self.reclaim_disk_space();
         Ok(deleted)
     }
 
-    /// Deletes expired OTP/verification code entries older than `cutoff_updated_ms`
-    /// while preserving favorited, top-pinned, and grouped entries.
+    /// Tombstones expired OTP/verification code entries older than `cutoff_updated_ms`
+    /// while preserving favorited, top-pinned, grouped, and tagged entries.
     pub fn purge_expired_otp(&self, cutoff_updated_ms: i64) -> Result<usize, StorageError> {
-        let candidates: Vec<(i64, Option<String>, Option<String>, String)> = {
+        let now_ms = current_unix_ms().max(cutoff_updated_ms);
+        let candidates: Vec<(i64, String)> = {
             let conn = self.lock_conn()?;
+            let sql = format!(
+                "SELECT id, COALESCE(sync_uuid, ''), meta_json
+                 FROM clip_items
+                 WHERE {UNPROTECTED_ACTIVE_CLAUSE}
+                   AND updated_at <= ?1
+                   AND meta_json LIKE '%\"is_otp\":true%'"
+            );
             let mut stmt = conn
-                .prepare(
-                    "SELECT id, blob_ref, thumb_ref, meta_json
-                     FROM clip_items
-                     WHERE is_pinned = 0 AND pin_order IS NULL AND group_id IS NULL
-                       AND updated_at <= ?1
-                       AND meta_json LIKE '%\"is_otp\":true%'",
-                )
+                .prepare(&sql)
                 .map_err(|err| StorageError::Database(format!("purge_otp prepare: {err}")))?;
             let rows = stmt
                 .query_map(params![cutoff_updated_ms], |r| {
                     Ok((
                         r.get::<_, i64>(0)?,
-                        r.get::<_, Option<String>>(1)?,
-                        r.get::<_, Option<String>>(2)?,
-                        r.get::<_, String>(3)?,
+                        r.get::<_, String>(1)?,
+                        r.get::<_, String>(2)?,
                     ))
                 })
                 .map_err(|err| StorageError::Database(format!("purge_otp query: {err}")))?;
-            let mut list: Vec<(i64, Option<String>, Option<String>, String)> = Vec::new();
+            let mut list = Vec::new();
             for row in rows {
-                let item = row.map_err(|err| StorageError::Database(err.to_string()))?;
-                let is_otp = serde_json::from_str::<serde_json::Value>(&item.3)
+                let (id, uuid, meta) =
+                    row.map_err(|err| StorageError::Database(err.to_string()))?;
+                let is_otp = serde_json::from_str::<serde_json::Value>(&meta)
                     .ok()
                     .and_then(|v| v["is_otp"].as_bool())
                     .unwrap_or(false);
                 if is_otp {
-                    list.push(item);
+                    list.push((id, uuid));
                 }
             }
             list
@@ -450,23 +591,26 @@ impl HistoryStore {
         }
 
         let deleted = candidates.len();
-        {
+        let orphaned = {
             let mut conn = self.lock_conn()?;
             let tx = conn
-                .transaction()
+                .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| StorageError::Database(format!("purge_otp tx: {err}")))?;
-            for (id, _, _, _) in &candidates {
-                tx.execute("DELETE FROM clip_items WHERE id = ?1", params![id])
-                    .map_err(|err| StorageError::Database(format!("purge_otp delete: {err}")))?;
+            let mut blobs = BTreeSet::new();
+            for (id, cur_uuid) in &candidates {
+                let sync_uuid = ensure_uuid(cur_uuid.clone(), now_ms);
+                let hlc = self.next_hlc_sortable(now_ms);
+                for h in tombstone_item_tx(&tx, *id, &sync_uuid, &hlc, now_ms)? {
+                    blobs.insert(h);
+                }
             }
             tx.commit()
                 .map_err(|err| StorageError::Database(format!("purge_otp commit: {err}")))?;
-        }
+            blobs
+        };
 
-        for (_, blob_ref, thumb_ref, _) in candidates {
-            for hash in [blob_ref, thumb_ref].into_iter().flatten() {
-                self.gc_blob_if_unreferenced(&hash)?;
-            }
+        for hash in orphaned {
+            self.gc_blob_if_unreferenced(&hash)?;
         }
         let _ = self.reclaim_disk_space();
         Ok(deleted)
@@ -476,7 +620,11 @@ impl HistoryStore {
         let count: i64 = {
             let conn = self.lock_conn()?;
             conn.query_row(
-                "SELECT count(*) FROM clip_items WHERE blob_ref = ?1 OR thumb_ref = ?1",
+                "SELECT (
+                    (SELECT count(*) FROM clip_items WHERE blob_ref = ?1 OR thumb_ref = ?1)
+                    +
+                    (SELECT count(*) FROM item_formats WHERE blob_hash = ?1)
+                 )",
                 params![hash],
                 |r| r.get(0),
             )
@@ -489,11 +637,44 @@ impl HistoryStore {
     }
 }
 
+fn ensure_uuid(cur: String, now_ms: i64) -> String {
+    if cur.is_empty() {
+        UuidV7::generate(now_ms).to_string()
+    } else {
+        cur
+    }
+}
+
+fn record_pin_move_oplog_tx(
+    tx: &Transaction<'_>,
+    store: &HistoryStore,
+    item_id: i64,
+    next_slot: i64,
+    now_ms: i64,
+) -> Result<(), StorageError> {
+    let cur_uuid: String = tx
+        .query_row(
+            "SELECT COALESCE(sync_uuid, '') FROM clip_items WHERE id = ?1",
+            params![item_id],
+            |r| r.get(0),
+        )
+        .map_err(|err| StorageError::Database(format!("read pin move uuid: {err}")))?;
+    let sync_uuid = ensure_uuid(cur_uuid, now_ms);
+    let hlc = store.next_hlc_sortable(now_ms);
+    tx.execute(
+        "UPDATE clip_items SET sync_uuid = ?1, hlc_clock = ?2 WHERE id = ?3",
+        params![sync_uuid, hlc, item_id],
+    )
+    .map_err(|err| StorageError::Database(format!("update pin move hlc: {err}")))?;
+    let payload = json!({ "field": "pin_order", "value": next_slot }).to_string();
+    append_sync_oplog_tx(tx, &sync_uuid, SyncOpKind::Metadata, &hlc, &payload, now_ms)
+}
+
 pub(crate) fn load_pinned_ids_tx(tx: &Transaction<'_>) -> Result<Vec<i64>, StorageError> {
     let mut stmt = tx
         .prepare(
             "SELECT id FROM clip_items
-             WHERE pin_order IS NOT NULL
+             WHERE lifecycle_state = 'active' AND pin_order IS NOT NULL
              ORDER BY pin_order ASC, id ASC",
         )
         .map_err(|err| StorageError::Database(format!("load pinned ids prepare: {err}")))?;
@@ -584,6 +765,7 @@ mod tests {
             source_app_id: None,
             byte_size: text.len() as u64,
             timestamp_ms: ts,
+            formats: Vec::new(),
         }
     }
 
@@ -615,7 +797,7 @@ mod tests {
         assert!(store.blobs().get_bytes(&b_unpinned).is_err());
         assert_eq!(store.blobs().get_bytes(&b_pinned)?, b"pinned blob payload");
 
-        // update_text_record duplicate merge commits UPDATE + DELETE in a single transaction,
+        // update_text_record duplicate merge commits UPDATE + tombstone in a single transaction,
         // compacts remaining pin_order, and GCs the replaced blob.
         let b_merge = store.blobs().put_bytes(b"merge source blob")?;
         let id_target =

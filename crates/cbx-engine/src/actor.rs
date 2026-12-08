@@ -6,9 +6,9 @@ use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 
 use cbx_model::{
-    AppConfig, CapturedClipboardEvent, ClipItemId, ClipboardPayload, ClipboardXError,
-    ColdClipDetail, FilterTab, GroupId, PinMoveDirection, StorageError, VaultEntryDraft,
-    VaultEntryId, VaultSecretDetail,
+    AppConfig, CapturedClipboardEvent, ClipItemId, ClipboardPayload, ClipboardWriteBatch,
+    ClipboardXError, ColdClipDetail, FilterTab, GroupId, OsKind, PinMoveDirection, StorageError,
+    VaultEntryDraft, VaultEntryId, VaultSecretDetail,
 };
 use crossbeam_channel::{Receiver, Sender};
 use zeroize::Zeroizing;
@@ -61,6 +61,11 @@ pub enum EngineCommand {
     UpdateAlias {
         id: ClipItemId,
         alias: String,
+        reply: Option<Sender<Result<(), ClipboardXError>>>,
+    },
+    SetDerivedText {
+        id: ClipItemId,
+        derived_text: Option<String>,
         reply: Option<Sender<Result<(), ClipboardXError>>>,
     },
     UpdateOcrText {
@@ -171,6 +176,12 @@ pub enum EngineCommand {
         id: ClipItemId,
         plain_text_only: bool,
         reply: Sender<Result<ClipboardPayload, ClipboardXError>>,
+    },
+    LoadWriteBatch {
+        id: ClipItemId,
+        force_plain: bool,
+        target_os: Option<OsKind>,
+        reply: Sender<Result<ClipboardWriteBatch, ClipboardXError>>,
     },
     CaptureUndoSnapshot {
         id: ClipItemId,
@@ -578,6 +589,32 @@ impl CoreEngineActor {
         })
     }
 
+    pub fn load_write_batch(
+        &self,
+        id: ClipItemId,
+        force_plain: bool,
+        target_os: Option<OsKind>,
+    ) -> Result<ClipboardWriteBatch, ClipboardXError> {
+        self.request(|reply| EngineCommand::LoadWriteBatch {
+            id,
+            force_plain,
+            target_os,
+            reply,
+        })
+    }
+
+    pub fn set_derived_text(
+        &self,
+        id: ClipItemId,
+        derived_text: Option<String>,
+    ) -> Result<(), ClipboardXError> {
+        self.request(|reply| EngineCommand::SetDerivedText {
+            id,
+            derived_text,
+            reply: Some(reply),
+        })
+    }
+
     pub fn capture_undo_snapshot(
         &self,
         id: ClipItemId,
@@ -793,6 +830,14 @@ fn run_actor_loop(mut engine: CoreEngine, rx: Receiver<EngineCommand>) {
                 let res = engine.update_alias(id, &alias);
                 send_opt_reply(reply, res);
             }
+            EngineCommand::SetDerivedText {
+                id,
+                derived_text,
+                reply,
+            } => {
+                let res = engine.set_derived_text(id, derived_text.as_deref());
+                send_opt_reply(reply, res);
+            }
             EngineCommand::UpdateOcrText {
                 id,
                 ocr_text,
@@ -928,6 +973,14 @@ fn run_actor_loop(mut engine: CoreEngine, rx: Receiver<EngineCommand>) {
                 reply,
             } => {
                 let _ = reply.send(engine.load_paste_payload(id, plain_text_only));
+            }
+            EngineCommand::LoadWriteBatch {
+                id,
+                force_plain,
+                target_os,
+                reply,
+            } => {
+                let _ = reply.send(engine.load_write_batch(id, force_plain, target_os));
             }
             EngineCommand::CaptureUndoSnapshot {
                 id,

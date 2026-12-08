@@ -69,6 +69,7 @@ fn encrypted_cbx_archive_roundtrip_preserves_history_groups_and_vault_without_pl
                 payload: ClipboardPayload::Text {
                     plain: clip_secret.to_owned(),
                 },
+                native_formats: Vec::new(),
                 source_app_name: Some("Editor".to_owned()),
                 source_app_id: None,
                 captured_at_ms: 123_456,

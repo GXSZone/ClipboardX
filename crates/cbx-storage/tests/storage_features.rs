@@ -57,6 +57,7 @@ fn make_text_record(text: &str, ts: i64) -> NewClipRecord {
         source_app_id: None,
         byte_size: text.len() as u64,
         timestamp_ms: ts,
+        formats: Vec::new(),
     }
 }
 

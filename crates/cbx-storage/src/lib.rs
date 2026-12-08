@@ -12,6 +12,7 @@
 pub mod compress;
 pub mod crypto;
 pub mod ditto;
+pub mod history_formats;
 pub mod history_maintenance;
 pub mod history_queries;
 pub mod history_repo;
@@ -30,6 +31,7 @@ pub use ditto::{
     detect_default_ditto_db_path, export_ditto_database, read_ditto_database,
     stream_ditto_database,
 };
+pub use history_formats::{NewFormatRecord, SyncOplogRecord};
 pub use history_queries::SearchCandidate;
 pub use history_repo::{HistoryStore, ImportClipOptions, NewClipRecord};
 pub use keyring::OsSecretStore;

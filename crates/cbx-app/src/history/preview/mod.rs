@@ -586,11 +586,16 @@ mod tests {
                 thumb_ref: None,
                 detected_lang: Some("json".to_owned()),
                 meta_json: "{}".to_owned(),
+                sync_uuid: String::new(),
+                derived_text: None,
+                has_native_formats: false,
+                tags: Vec::new(),
                 match_snippet: None,
             },
             full_text: "{ \"a\" : 1 , \"b\" : 2 }".to_owned(),
             payload_inline: None,
             blob_ref: None,
+            formats: Vec::new(),
         };
         let prep_json = PreparedPreview::from_item(&json_item);
         assert_eq!(prep_json.item_id, ClipItemId(7));
@@ -647,11 +652,16 @@ mod tests {
                 thumb_ref: None,
                 detected_lang: Some("log".to_owned()),
                 meta_json: "{}".to_owned(),
+                sync_uuid: String::new(),
+                derived_text: None,
+                has_native_formats: false,
+                tags: Vec::new(),
                 match_snippet: None,
             },
             full_text: huge_cjk,
             payload_inline: None,
             blob_ref: None,
+            formats: Vec::new(),
         };
         let prep = PreparedPreview::from_item(&big_code_item);
         assert!(prep.code_formatted.len() <= MAX_PREVIEW_TEXT_BYTES);
@@ -681,11 +691,16 @@ mod tests {
                 thumb_ref: None,
                 detected_lang: None,
                 meta_json: "{}".to_owned(),
+                sync_uuid: String::new(),
+                derived_text: None,
+                has_native_formats: false,
+                tags: Vec::new(),
                 match_snippet: None,
             },
             full_text: text.to_owned(),
             payload_inline: None,
             blob_ref: None,
+            formats: Vec::new(),
         };
 
         let cron_prep = PreparedPreview::from_item(&make_item("0 9 * * 1-5", SmartSubtype::Plain));

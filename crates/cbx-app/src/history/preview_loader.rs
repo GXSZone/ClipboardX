@@ -235,7 +235,7 @@ impl HistoryPanel {
                 }
             }
             for clip in snap.clips.iter() {
-                combined.push(RowEntry::Clip(clip.clone()));
+                combined.push(RowEntry::Clip(Box::new(clip.clone())));
             }
             self.total_count = snap.total_clip_count;
         }
@@ -679,7 +679,7 @@ mod tests {
     #[test]
     fn anchored_active_index_tracks_clip_id_across_move_to_top_reorder() {
         let make_row = |id: i64| {
-            RowEntry::Clip(ClipRowMeta {
+            RowEntry::Clip(Box::new(ClipRowMeta {
                 id: ClipItemId(id),
                 content_hash: format!("h-{id}"),
                 kind: ClipKind::Text,
@@ -698,8 +698,12 @@ mod tests {
                 meta_json: String::new(),
                 created_at_ms: 0,
                 updated_at_ms: 0,
+                sync_uuid: String::new(),
+                derived_text: None,
+                has_native_formats: false,
+                tags: Vec::new(),
                 match_snippet: None,
-            })
+            }))
         };
         let reordered = vec![make_row(42), make_row(10), make_row(11)];
         assert_eq!(

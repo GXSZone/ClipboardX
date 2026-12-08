@@ -612,11 +612,16 @@ mod tests {
                 thumb_ref: None,
                 detected_lang: None,
                 meta_json: r#"{"paths":["/tmp/one.txt","  /tmp/two.rs  ",""]}"#.to_owned(),
+                sync_uuid: String::new(),
+                derived_text: None,
+                has_native_formats: false,
+                tags: Vec::new(),
                 match_snippet: None,
             },
             full_text: "/fallback/ignored.txt".to_owned(),
             payload_inline: None,
             blob_ref: None,
+            formats: Vec::new(),
         };
         let paths = extract_file_paths_from_item(&item);
         assert_eq!(paths, vec!["/tmp/one.txt", "/tmp/two.rs"]);

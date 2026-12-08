@@ -564,6 +564,7 @@ impl CbxArchive {
                 source_app_id: None,
                 byte_size: item.summary.byte_size,
                 timestamp_ms: item.summary.updated_at_ms,
+                formats: Vec::new(),
             };
 
             let inserted = history.import_item_with_options(

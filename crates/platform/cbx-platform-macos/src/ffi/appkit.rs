@@ -4,11 +4,16 @@
 use std::ffi::c_void;
 
 use cbx_model::{
-    ClipboardPayload, CocoaMultiDisplaySpace, CocoaScreenMetrics, PlatformError, ScreenPoint,
-    ScreenRect, WindowRole, cocoa_rect_to_top_left, global_window_chrome, global_window_roles,
-    sanitize_backing_scale, select_work_area_for_point, top_left_to_cocoa_origin,
+    CapturedNativeFormat, ClipboardPayload, ClipboardWriteBatch, CocoaMultiDisplaySpace,
+    CocoaScreenMetrics, MAX_SINGLE_NATIVE_FORMAT_BYTES, MAX_TOTAL_NATIVE_BATCH_BYTES, OsKind,
+    PlatformError, ScreenPoint, ScreenRect, WindowRole, cocoa_rect_to_top_left,
+    global_window_chrome, global_window_roles, sanitize_backing_scale, select_work_area_for_point,
+    top_left_to_cocoa_origin,
 };
-use cbx_platform_shared::{normalize_html_for_clipboard_write, read_png_ihdr_dimensions};
+use cbx_platform_shared::{
+    NativeFormatBudgetCollector, is_forbidden_native_raw_format,
+    normalize_html_for_clipboard_write, read_png_ihdr_dimensions,
+};
 
 use super::ax_cg::{CGDisplayBounds, CGMainDisplayID};
 use super::objc::{
@@ -35,6 +40,7 @@ pub(crate) struct MacosRawPasteboard {
     pub(crate) rtf: Option<String>,
     pub(crate) native_png: Option<Vec<u8>>,
     pub(crate) raw_tiff: Option<Vec<u8>>,
+    pub(crate) native_formats: Vec<CapturedNativeFormat>,
 }
 
 pub(crate) unsafe fn shared_application() -> *mut c_void {
@@ -443,6 +449,7 @@ unsafe fn read_types_from_pasteboard_ptr(pb: *mut c_void) -> Vec<String> {
 pub(crate) fn read_pasteboard_raw(
     max_text_bytes: usize,
     max_image_bytes: usize,
+    collect_native_raw: bool,
 ) -> Option<MacosRawPasteboard> {
     let _pool = AutoreleasePool::new();
     // SAFETY: Reads `NSPasteboard.generalPasteboard` types, items, strings, and data buffers
@@ -529,6 +536,30 @@ pub(crate) fn read_pasteboard_raw(
             None
         };
 
+        let mut collector = NativeFormatBudgetCollector::new(OsKind::MacOs);
+        if collect_native_raw {
+            let length_sel = sel(c"length");
+            for fmt in &formats {
+                if collector.remaining_budget_bytes() == 0 || !collector.can_accept_name(fmt) {
+                    continue;
+                }
+                let Some(ns_uti) = rust_to_nsstring(fmt) else {
+                    continue;
+                };
+                let ns_data = msg_ptr1_ptr(pb, data_for_type, ns_uti.cast_const());
+                if ns_data.is_null() {
+                    continue;
+                }
+                let byte_len = msg_usize0(ns_data, length_sel);
+                if !collector.can_accept_len(byte_len) {
+                    continue;
+                }
+                if let Some(bytes) = nsdata_to_vec(ns_data, MAX_SINGLE_NATIVE_FORMAT_BYTES) {
+                    let _ = collector.try_push(fmt.clone(), bytes);
+                }
+            }
+        }
+
         Some(MacosRawPasteboard {
             formats,
             files,
@@ -537,6 +568,7 @@ pub(crate) fn read_pasteboard_raw(
             rtf,
             native_png,
             raw_tiff,
+            native_formats: collector.finish(),
         })
     }
 }
@@ -585,9 +617,13 @@ pub(crate) fn clear_general_pasteboard() -> Result<(), PlatformError> {
     Ok(())
 }
 
-pub(crate) fn write_pasteboard_payload(payload: &ClipboardPayload) -> Result<(), PlatformError> {
+fn write_pasteboard_transaction(
+    payload: &ClipboardPayload,
+    native_formats: &[CapturedNativeFormat],
+) -> Result<(), PlatformError> {
     let _pool = AutoreleasePool::new();
-    // SAFETY: Clears `NSPasteboard.generalPasteboard` and populates matching UTI representations.
+    // SAFETY: Clears `NSPasteboard.generalPasteboard` once and populates canonical UTI
+    // representations alongside validated macOS-native custom pasteboard types.
     unsafe {
         let pb = msg_ptr0(cls(c"NSPasteboard"), sel(c"generalPasteboard"));
         if pb.is_null() {
@@ -678,6 +714,46 @@ pub(crate) fn write_pasteboard_payload(payload: &ClipboardPayload) -> Result<(),
                 }
             }
         }
+
+        let mut seen_types: Vec<&str> = Vec::new();
+        let mut total_written: usize = 0;
+        for nf in native_formats {
+            if nf.os_kind != OsKind::MacOs {
+                continue;
+            }
+            let trimmed = nf.format_name.trim();
+            if trimmed.is_empty()
+                || nf.bytes.is_empty()
+                || nf.bytes.len() > MAX_SINGLE_NATIVE_FORMAT_BYTES
+                || is_forbidden_native_raw_format(trimmed)
+                || seen_types
+                    .iter()
+                    .any(|prev| prev.eq_ignore_ascii_case(trimmed))
+            {
+                continue;
+            }
+            let Some(next_total) = total_written.checked_add(nf.bytes.len()) else {
+                continue;
+            };
+            if next_total > MAX_TOTAL_NATIVE_BATCH_BYTES {
+                continue;
+            }
+            if let (Some(ns_raw), Some(ns_uti)) =
+                (slice_to_nsdata(&nf.bytes), rust_to_nsstring(trimmed))
+            {
+                let _ = msg_bool2_ptr_ptr(pb, set_data, ns_raw, ns_uti);
+                seen_types.push(trimmed);
+                total_written = next_total;
+            }
+        }
     }
     Ok(())
+}
+
+pub(crate) fn write_pasteboard_payload(payload: &ClipboardPayload) -> Result<(), PlatformError> {
+    write_pasteboard_transaction(payload, &[])
+}
+
+pub(crate) fn write_pasteboard_batch(batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
+    write_pasteboard_transaction(&batch.primary, &batch.native_formats)
 }

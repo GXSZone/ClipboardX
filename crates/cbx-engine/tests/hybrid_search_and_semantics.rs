@@ -59,6 +59,10 @@ fn candidate(
             meta_json: "{}".to_owned(),
             created_at_ms: 10_000,
             updated_at_ms: 10_000,
+            sync_uuid: String::new(),
+            derived_text: None,
+            has_native_formats: false,
+            tags: Vec::new(),
             match_snippet: None,
         },
         search_text: full.to_owned(),
@@ -184,6 +188,7 @@ fn ingestion_enriches_semantics_masks_secrets_and_auto_expires_otps() -> TestRes
             payload: ClipboardPayload::Text {
                 plain: secret_token.to_owned(),
             },
+            native_formats: Vec::new(),
             source_app_name: Some("Browser".to_owned()),
             source_app_id: None,
             captured_at_ms: 10_000,
@@ -206,6 +211,7 @@ fn ingestion_enriches_semantics_masks_secrets_and_auto_expires_otps() -> TestRes
             payload: ClipboardPayload::Text {
                 plain: "0 9 * * 1-5".to_owned(),
             },
+            native_formats: Vec::new(),
             source_app_name: Some("Terminal".to_owned()),
             source_app_id: None,
             captured_at_ms: 11_000,
@@ -228,6 +234,7 @@ fn ingestion_enriches_semantics_masks_secrets_and_auto_expires_otps() -> TestRes
             payload: ClipboardPayload::Text {
                 plain: "https://example.com/p?id=7&utm_source=x&igsh=abc".to_owned(),
             },
+            native_formats: Vec::new(),
             source_app_name: Some("Browser".to_owned()),
             source_app_id: None,
             captured_at_ms: 12_000,
@@ -250,6 +257,7 @@ fn ingestion_enriches_semantics_masks_secrets_and_auto_expires_otps() -> TestRes
             payload: ClipboardPayload::Text {
                 plain: "验证码 482910".to_owned(),
             },
+            native_formats: Vec::new(),
             source_app_name: Some("Messages".to_owned()),
             source_app_id: None,
             captured_at_ms: 100_000,
@@ -264,6 +272,7 @@ fn ingestion_enriches_semantics_masks_secrets_and_auto_expires_otps() -> TestRes
             payload: ClipboardPayload::Text {
                 plain: "739204".to_owned(),
             },
+            native_formats: Vec::new(),
             source_app_name: Some("Messages".to_owned()),
             source_app_id: None,
             captured_at_ms: 100_000,
@@ -280,6 +289,7 @@ fn ingestion_enriches_semantics_masks_secrets_and_auto_expires_otps() -> TestRes
             payload: ClipboardPayload::Text {
                 plain: "619042".to_owned(),
             },
+            native_formats: Vec::new(),
             source_app_name: Some("Messages".to_owned()),
             source_app_id: None,
             captured_at_ms: 500_000,
@@ -316,6 +326,7 @@ fn cbx_archive_preserves_pin_order_and_deserializes_legacy_summary_without_pin_o
             payload: ClipboardPayload::Text {
                 plain: "pinned-first".to_owned(),
             },
+            native_formats: Vec::new(),
             source_app_name: None,
             source_app_id: None,
             captured_at_ms: 1_000,
@@ -330,6 +341,7 @@ fn cbx_archive_preserves_pin_order_and_deserializes_legacy_summary_without_pin_o
             payload: ClipboardPayload::Text {
                 plain: "pinned-second".to_owned(),
             },
+            native_formats: Vec::new(),
             source_app_name: None,
             source_app_id: None,
             captured_at_ms: 2_000,
@@ -408,6 +420,7 @@ fn oversized_png_slims_to_webp_at_rest_but_load_payload_returns_lossless_png() -
                 width: 512,
                 height: 512,
             },
+            native_formats: Vec::new(),
             source_app_name: Some("SnippingTool".to_owned()),
             source_app_id: None,
             captured_at_ms: 42_000,

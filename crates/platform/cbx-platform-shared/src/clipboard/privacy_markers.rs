@@ -1,8 +1,14 @@
-//! Cross-platform password-manager and confidential clipboard format rule tables.
+//! Cross-platform password-manager and confidential clipboard format rule tables,
+//! hazardous/canonical native raw format filters, and byte-budgeted native format collection.
 //!
 //! Centralizes Windows, macOS (`NSPasteboard`), and Linux (X11/Wayland) privacy clipboard format
 //! identifiers and value semantics, private/incognito browser window detection, heavy deferred
-//! design format filters, and per-application cooperative clipboard read backoffs.
+//! design format filters, per-application cooperative clipboard read backoffs, and strict
+//! allow/deny invariants for capturing platform-native binary clipboard streams.
+
+use cbx_model::{
+    CapturedNativeFormat, MAX_SINGLE_NATIVE_FORMAT_BYTES, MAX_TOTAL_NATIVE_BATCH_BYTES, OsKind,
+};
 
 /// Windows format name whose mere presence instructs clipboard monitors to ignore the item.
 pub const WIN_FORMAT_EXCLUDE_MONITOR: &str = "ExcludeClipboardContentFromMonitorProcessing";
@@ -309,6 +315,242 @@ pub fn clipboard_read_backoff_ms_for_app(app_name: &str) -> u64 {
     0
 }
 
+/// Clipboard formats already normalized by the canonical text/HTML/RTF/PNG/file tier.
+pub const CANONICAL_HANDLED_CLIPBOARD_FORMATS: &[&str] = &[
+    "CF_TEXT",
+    "CF_OEMTEXT",
+    "CF_UNICODETEXT",
+    "HTML Format",
+    "text/html",
+    "public.html",
+    "Rich Text Format",
+    "Rich Text Format Without Objects",
+    "RTF As Text",
+    "text/rtf",
+    "application/rtf",
+    "public.rtf",
+    "PNG",
+    "image/png",
+    "public.png",
+    "public.tiff",
+    "JFIF",
+    "GIF",
+    "CF_DIB",
+    "CF_DIBV5",
+    "CF_HDROP",
+    "text/plain",
+    "text/uri-list",
+    "public.utf8-plain-text",
+    "public.utf16-plain-text",
+    "public.utf16-external-plain-text",
+    "public.file-url",
+    "NSFilenamesPboardType",
+    "NSStringPboardType",
+    "Apple HTML pasteboard type",
+    "NeXT Rich Text Format v1.0 pasteboard type",
+    "UTF8_STRING",
+    "STRING",
+    "TEXT",
+    "COMPOUND_TEXT",
+    "TARGETS",
+    "TIMESTAMP",
+    "MULTIPLE",
+    "SAVE_TARGETS",
+];
+
+/// Hazardous delayed-rendering, OLE/COM stream, GDI handle, and Shell drag-state clipboard formats
+/// that must never be materialized as raw byte buffers or re-injected during batch paste.
+pub const HAZARDOUS_NATIVE_CLIPBOARD_FORMATS: &[&str] = &[
+    "CF_BITMAP",
+    "CF_METAFILEPICT",
+    "CF_SYLK",
+    "CF_DIF",
+    "CF_TIFF",
+    "CF_PALETTE",
+    "CF_PENDATA",
+    "CF_ENHMETAFILE",
+    "CF_LOCALE",
+    "CF_OWNERDISPLAY",
+    "DataObject",
+    "Ole Private Data",
+    "ObjectLink",
+    "OwnerLink",
+    "Link Source",
+    "Link Source Descriptor",
+    "Embed Source",
+    "Embedded Object",
+    "Native",
+    "FileContents",
+    "FileGroupDescriptor",
+    "FileGroupDescriptorW",
+    "Shell IDList Array",
+    "Shell Object Offsets",
+    "Preferred DropEffect",
+    "Performed DropEffect",
+    "Logical Performed DropEffect",
+    "Paste Succeeded",
+    "TargetCLSID",
+    "InShellDragLoop",
+    "DragContext",
+    "DragImageBits",
+    "UsingDefaultDragImage",
+    "ComputedDragImage",
+    "AsyncFlag",
+    "EnterpriseDataProtectionId",
+    "DelaySavingData",
+    "com.microsoft.Link-Source",
+    "com.microsoft.ObjectLink",
+    "com.microsoft.DataObject",
+    "com.microsoft.Ole-Private-Data",
+];
+
+/// Returns `true` when `format_name` must be excluded from raw platform-native format capture and
+/// write-back (empty names, canonical-tier formats including `text/plain;*` and `text/html;*`,
+/// hazardous OLE/GDI/Shell/delayed-rendering formats, OS privacy exclusion markers, and heavy
+/// deferred CAD/design formats).
+pub fn is_forbidden_native_raw_format(format_name: &str) -> bool {
+    let trimmed = format_name.trim();
+    if trimmed.is_empty() {
+        return true;
+    }
+
+    if let Some((mime_head, _)) = trimmed.split_once(';') {
+        let base = mime_head.trim();
+        if base.eq_ignore_ascii_case("text/plain") || base.eq_ignore_ascii_case("text/html") {
+            return true;
+        }
+    }
+
+    if CANONICAL_HANDLED_CLIPBOARD_FORMATS
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(trimmed))
+    {
+        return true;
+    }
+
+    if HAZARDOUS_NATIVE_CLIPBOARD_FORMATS
+        .iter()
+        .any(|candidate| candidate.eq_ignore_ascii_case(trimmed))
+    {
+        return true;
+    }
+
+    is_windows_presence_confidential_format(trimmed)
+        || is_windows_dword_flag_confidential_format(trimmed)
+        || is_macos_confidential_pasteboard_type(trimmed)
+        || is_linux_confidential_target_name(trimmed)
+        || is_heavy_deferred_design_format(trimmed)
+}
+
+/// Byte-budgeted collector for safe platform-native raw clipboard formats.
+///
+/// Enforces:
+/// 1. Non-empty format names not rejected by [`is_forbidden_native_raw_format`];
+/// 2. Case-insensitive format name deduplication;
+/// 3. Per-format byte size within `1..=MAX_SINGLE_NATIVE_FORMAT_BYTES` (`16 MiB`);
+/// 4. Cumulative batch size within `MAX_TOTAL_NATIVE_BATCH_BYTES` (`32 MiB`).
+#[derive(Debug, Clone)]
+pub struct NativeFormatBudgetCollector {
+    os_kind: OsKind,
+    total_bytes: usize,
+    formats: Vec<CapturedNativeFormat>,
+}
+
+impl NativeFormatBudgetCollector {
+    /// Creates an empty collector tagged with the active platform's [`OsKind`].
+    pub const fn new(os_kind: OsKind) -> Self {
+        Self {
+            os_kind,
+            total_bytes: 0,
+            formats: Vec::new(),
+        }
+    }
+
+    /// Target OS family assigned to every collected [`CapturedNativeFormat`].
+    pub const fn os_kind(&self) -> OsKind {
+        self.os_kind
+    }
+
+    /// Cumulative byte count accepted into this batch so far.
+    pub const fn total_bytes(&self) -> usize {
+        self.total_bytes
+    }
+
+    /// Remaining byte budget available before reaching [`MAX_TOTAL_NATIVE_BATCH_BYTES`].
+    pub const fn remaining_budget_bytes(&self) -> usize {
+        MAX_TOTAL_NATIVE_BATCH_BYTES.saturating_sub(self.total_bytes)
+    }
+
+    /// Number of accepted native raw formats.
+    pub const fn len(&self) -> usize {
+        self.formats.len()
+    }
+
+    /// Returns `true` when no native raw formats have been accepted yet.
+    pub const fn is_empty(&self) -> bool {
+        self.formats.is_empty()
+    }
+
+    /// Borrowed view of the collected native raw formats in insertion order.
+    pub fn as_slice(&self) -> &[CapturedNativeFormat] {
+        &self.formats
+    }
+
+    /// Pre-validates a format name before locking or reading OS clipboard memory handles so
+    /// forbidden, empty, or duplicate formats never trigger `GetClipboardData` materialization.
+    pub fn can_accept_name(&self, format_name: &str) -> bool {
+        let trimmed = format_name.trim();
+        !trimmed.is_empty()
+            && !is_forbidden_native_raw_format(trimmed)
+            && !self
+                .formats
+                .iter()
+                .any(|existing| existing.format_name.eq_ignore_ascii_case(trimmed))
+    }
+
+    /// Pre-validates a format's byte size (`1..=16 MiB`) and cumulative batch budget (`<= 32 MiB`)
+    /// before locking or copying OS clipboard memory buffers.
+    pub const fn can_accept_len(&self, byte_len: usize) -> bool {
+        if byte_len == 0 || byte_len > MAX_SINGLE_NATIVE_FORMAT_BYTES {
+            return false;
+        }
+        match self.total_bytes.checked_add(byte_len) {
+            Some(next_total) => next_total <= MAX_TOTAL_NATIVE_BATCH_BYTES,
+            None => false,
+        }
+    }
+
+    /// Validates all name, deduplication, single-format size, and cumulative budget invariants,
+    /// appending the format and returning `true` when accepted, or safely skipping it otherwise.
+    pub fn try_push(&mut self, format_name: impl Into<String>, bytes: Vec<u8>) -> bool {
+        if !self.can_accept_len(bytes.len()) {
+            return false;
+        }
+        let raw_name = format_name.into();
+        let trimmed = raw_name.trim();
+        if !self.can_accept_name(trimmed) {
+            return false;
+        }
+        let clean_name = if trimmed.len() == raw_name.len() {
+            raw_name
+        } else {
+            trimmed.to_owned()
+        };
+        self.total_bytes += bytes.len();
+        self.formats.push(CapturedNativeFormat {
+            os_kind: self.os_kind,
+            format_name: clean_name,
+            bytes,
+        });
+        true
+    }
+
+    /// Consumes the collector and returns the accepted [`CapturedNativeFormat`] list.
+    pub fn finish(self) -> Vec<CapturedNativeFormat> {
+        self.formats
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -489,5 +731,132 @@ mod tests {
         assert_eq!(clipboard_read_backoff_ms_for_app("Code.exe"), 0);
         assert_eq!(clipboard_read_backoff_ms_for_app("Notepad"), 0);
         assert_eq!(clipboard_read_backoff_ms_for_app(""), 0);
+    }
+
+    #[test]
+    fn forbidden_native_raw_format_blacklist_blocks_canonical_ole_gdi_shell_and_privacy_types() {
+        assert!(is_forbidden_native_raw_format(""));
+        assert!(is_forbidden_native_raw_format("   "));
+
+        for canonical in CANONICAL_HANDLED_CLIPBOARD_FORMATS {
+            assert!(
+                is_forbidden_native_raw_format(canonical),
+                "canonical format `{canonical}` must be excluded"
+            );
+            assert!(
+                is_forbidden_native_raw_format(&canonical.to_ascii_lowercase()),
+                "lowercase canonical format `{canonical}` must be excluded"
+            );
+        }
+        assert!(is_forbidden_native_raw_format("text/plain;charset=utf-8"));
+        assert!(is_forbidden_native_raw_format("TEXT/HTML; charset=UTF-8"));
+
+        for hazardous in HAZARDOUS_NATIVE_CLIPBOARD_FORMATS {
+            assert!(
+                is_forbidden_native_raw_format(hazardous),
+                "hazardous format `{hazardous}` must be blocked"
+            );
+            assert!(
+                is_forbidden_native_raw_format(&hazardous.to_ascii_uppercase()),
+                "uppercase hazardous format `{hazardous}` must be blocked"
+            );
+        }
+
+        for fmt in WINDOWS_PRESENCE_CONFIDENTIAL_FORMATS
+            .iter()
+            .chain(WINDOWS_DWORD_FLAG_CONFIDENTIAL_FORMATS.iter())
+            .chain(MACOS_CONFIDENTIAL_PASTEBOARD_TYPES.iter())
+            .chain(LINUX_CONFIDENTIAL_TARGET_NAMES.iter())
+        {
+            assert!(
+                is_forbidden_native_raw_format(fmt),
+                "confidential marker `{fmt}` must be blocked"
+            );
+        }
+        assert!(is_forbidden_native_raw_format("Adobe Photoshop Image"));
+        assert!(is_forbidden_native_raw_format("com.autodesk.autocad.dwg"));
+
+        for safe_custom in [
+            "Biff12",
+            "Biff8",
+            "XML Spreadsheet",
+            "Csv",
+            "Art::GVML ClipFormat",
+            "ClipboardX.Spreadsheet.Biff12",
+            "com.apple.iWork.TSPNativeData",
+        ] {
+            assert!(
+                !is_forbidden_native_raw_format(safe_custom),
+                "safe productivity format `{safe_custom}` must be permitted"
+            );
+        }
+    }
+
+    #[test]
+    fn native_format_budget_collector_enforces_blacklist_dedup_16mib_single_and_32mib_total_caps() {
+        let mut collector = NativeFormatBudgetCollector::new(OsKind::Windows);
+        assert!(collector.is_empty());
+        assert_eq!(collector.os_kind(), OsKind::Windows);
+        assert_eq!(
+            collector.remaining_budget_bytes(),
+            MAX_TOTAL_NATIVE_BATCH_BYTES
+        );
+
+        // Reject empty names, empty byte slices, canonical formats, and hazardous OLE formats.
+        assert!(!collector.try_push("", vec![1, 2, 3]));
+        assert!(!collector.try_push("   ", vec![1, 2, 3]));
+        assert!(!collector.try_push("Biff12", Vec::new()));
+        assert!(!collector.try_push("ObjectLink", vec![1, 2, 3]));
+        assert!(!collector.try_push("objectlink", vec![1, 2, 3]));
+        assert!(!collector.try_push("DataObject", vec![4, 5, 6]));
+        assert!(!collector.try_push("HTML Format", b"<p>dup</p>".to_vec()));
+        assert!(!collector.try_push(WIN_FORMAT_EXCLUDE_MONITOR, vec![1]));
+        assert!(collector.is_empty());
+
+        // Accept safe spreadsheet formats and enforce case-insensitive deduplication.
+        assert!(collector.try_push("  Biff12  ", vec![0xB1, 0xFF, 0x12]));
+        assert!(!collector.try_push("biff12", vec![0x99]));
+        assert!(!collector.can_accept_name("BIFF12"));
+        assert!(collector.try_push("XML Spreadsheet", b"<Workbook/>".to_vec()));
+        assert_eq!(collector.len(), 2);
+        assert_eq!(collector.total_bytes(), 3 + b"<Workbook/>".len());
+
+        // Single-format > 16 MiB must be skipped without aborting subsequent valid formats.
+        let mut cap_collector = NativeFormatBudgetCollector::new(OsKind::Windows);
+        assert!(!cap_collector.can_accept_len(MAX_SINGLE_NATIVE_FORMAT_BYTES + 1));
+        assert!(!cap_collector.try_push(
+            "Oversized.CadBlob",
+            vec![0x11; MAX_SINGLE_NATIVE_FORMAT_BYTES + 1]
+        ));
+        assert!(cap_collector.is_empty());
+
+        // Exact 16 MiB single format succeeds.
+        assert!(cap_collector.try_push("Biff12", vec![0x22; MAX_SINGLE_NATIVE_FORMAT_BYTES]));
+        assert_eq!(cap_collector.total_bytes(), MAX_SINGLE_NATIVE_FORMAT_BYTES);
+        assert_eq!(
+            cap_collector.remaining_budget_bytes(),
+            MAX_TOTAL_NATIVE_BATCH_BYTES - MAX_SINGLE_NATIVE_FORMAT_BYTES
+        );
+
+        // Add 12 MiB (cumulative 28 MiB), then verify an 8 MiB format is skipped due to total
+        // 32 MiB cap while a trailing 4 MiB format still fits to reach exact 32 MiB.
+        let twelve_mib = 12 * 1024 * 1024;
+        let eight_mib = 8 * 1024 * 1024;
+        let four_mib = 4 * 1024 * 1024;
+        assert!(cap_collector.try_push("XML Spreadsheet", vec![0x33; twelve_mib]));
+        assert!(!cap_collector.can_accept_len(eight_mib));
+        assert!(!cap_collector.try_push("TooLargeForRemainder", vec![0x44; eight_mib]));
+        assert!(cap_collector.can_accept_len(four_mib));
+        assert!(cap_collector.try_push("Csv", vec![0x55; four_mib]));
+        assert_eq!(cap_collector.total_bytes(), MAX_TOTAL_NATIVE_BATCH_BYTES);
+        assert_eq!(cap_collector.remaining_budget_bytes(), 0);
+        assert!(!cap_collector.can_accept_len(1));
+        assert!(!cap_collector.try_push("ExtraOneByte", vec![0x66]));
+
+        let out = cap_collector.finish();
+        assert_eq!(out.len(), 3);
+        assert_eq!(out[0].format_name, "Biff12");
+        assert_eq!(out[1].format_name, "XML Spreadsheet");
+        assert_eq!(out[2].format_name, "Csv");
     }
 }

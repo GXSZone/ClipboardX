@@ -10,8 +10,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cbx_model::{
-    ClipboardEventHandler, ClipboardPayload, ClipboardXError, ForegroundWindowToken,
-    PlatformCapabilities, PlatformError, SimulatedKey, VaultEntry, VaultSecretDetail,
+    ClipboardEventHandler, ClipboardPayload, ClipboardWriteBatch, ClipboardXError,
+    ForegroundWindowToken, PlatformCapabilities, PlatformError, SimulatedKey, VaultEntry,
+    VaultSecretDetail,
 };
 pub use cbx_platform_shared::*;
 
@@ -232,9 +233,22 @@ impl PlatformBundle {
         self.clipboard.read_snapshot()
     }
 
+    /// Reads a point-in-time multi-format snapshot (canonical payload + safe native raw formats).
+    pub fn read_clipboard_batch_snapshot(
+        &self,
+    ) -> Result<Option<ClipboardWriteBatch>, PlatformError> {
+        self.clipboard.read_batch_snapshot()
+    }
+
     /// Writes `payload` to the OS clipboard under self-write suppression.
     pub fn write_clipboard(&self, payload: &ClipboardPayload) -> Result<(), PlatformError> {
         self.clipboard.write_payload(payload, &self.suppressor)
+    }
+
+    /// Atomically writes a multi-format batch (canonical payload + same-OS native raw formats)
+    /// under self-write suppression.
+    pub fn write_clipboard_batch(&self, batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
+        self.clipboard.write_batch(batch, &self.suppressor)
     }
 
     /// Clears the OS clipboard under self-write suppression.
@@ -932,5 +946,10 @@ mod tests {
                 .verify_and_paste_with_timing(ForegroundWindowToken(91), fast_timing(), || false)
                 .is_ok()
         );
+        assert_eq!(wayland_bundle.read_clipboard_batch_snapshot(), Ok(None));
+        let batch = ClipboardWriteBatch::primary_only(ClipboardPayload::Text {
+            plain: "ok".to_owned(),
+        });
+        assert_eq!(wayland_bundle.write_clipboard_batch(&batch), Ok(()));
     }
 }

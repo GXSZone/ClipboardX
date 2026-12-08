@@ -15,8 +15,8 @@ use std::thread;
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cbx_model::{
-    ActiveWindowInfo, CapturedClipboardEvent, ClipboardEventHandler, ClipboardPayload,
-    ClipboardWatchMode, PlatformError,
+    ActiveWindowInfo, CapturedClipboardEvent, CapturedNativeFormat, ClipboardEventHandler,
+    ClipboardPayload, ClipboardWatchMode, ClipboardWriteBatch, PlatformError,
 };
 
 pub use autofill::{
@@ -45,15 +45,17 @@ pub use image_io::{
     single_image_file_path_from_payload,
 };
 pub use privacy_markers::{
+    CANONICAL_HANDLED_CLIPBOARD_FORMATS, HAZARDOUS_NATIVE_CLIPBOARD_FORMATS,
     LINUX_CONFIDENTIAL_TARGET_NAMES, MACOS_CONFIDENTIAL_PASTEBOARD_TYPES,
-    WIN_FORMAT_CAN_INCLUDE_IN_HISTORY, WIN_FORMAT_CAN_UPLOAD_TO_CLOUD,
+    NativeFormatBudgetCollector, WIN_FORMAT_CAN_INCLUDE_IN_HISTORY, WIN_FORMAT_CAN_UPLOAD_TO_CLOUD,
     WIN_FORMAT_CLIPBOARD_VIEWER_IGNORE, WIN_FORMAT_EXCLUDE_MONITOR,
     WINDOWS_DWORD_FLAG_CONFIDENTIAL_FORMATS, WINDOWS_PRESENCE_CONFIDENTIAL_FORMATS,
     WindowsPrivacyRuleKind, clipboard_read_backoff_ms_for_app, has_delay_saving_format,
-    is_heavy_deferred_design_format, is_linux_confidential_target_name,
-    is_macos_confidential_pasteboard_type, is_private_browser_window_title,
-    is_windows_confidential_format_value, is_windows_dword_flag_confidential_format,
-    is_windows_presence_confidential_format, windows_privacy_rule_kind,
+    is_forbidden_native_raw_format, is_heavy_deferred_design_format,
+    is_linux_confidential_target_name, is_macos_confidential_pasteboard_type,
+    is_private_browser_window_title, is_windows_confidential_format_value,
+    is_windows_dword_flag_confidential_format, is_windows_presence_confidential_format,
+    windows_privacy_rule_kind,
 };
 
 pub const CLIPBOARD_LOCK_MAX_ATTEMPTS: usize = 6;
@@ -83,6 +85,7 @@ pub struct RawClipboardData {
     pub has_image: bool,
     pub native_png: Option<Vec<u8>>,
     pub deferred_word_link_object: bool,
+    pub native_formats: Vec<CapturedNativeFormat>,
 }
 
 /// Single native clipboard probe result evaluated by [`NativeChangeProcessor`].
@@ -90,6 +93,7 @@ pub struct RawClipboardData {
 pub enum NativeClipboardProbe {
     Ready {
         formats: Vec<String>,
+        native_formats: Vec<CapturedNativeFormat>,
         os_confidential: bool,
         outcome: ClipboardReadOutcome,
     },
@@ -137,12 +141,27 @@ pub trait ClipboardBackend: Send + Sync {
     /// Reads a point-in-time snapshot of the current OS clipboard contents.
     fn read_snapshot(&self) -> Result<Option<ClipboardPayload>, PlatformError>;
 
+    /// Reads a point-in-time multi-format snapshot combining canonical payload and safe native raw formats.
+    fn read_batch_snapshot(&self) -> Result<Option<ClipboardWriteBatch>, PlatformError> {
+        Ok(self.read_snapshot()?.map(ClipboardWriteBatch::primary_only))
+    }
+
     /// Writes `payload` to the OS clipboard while recording exact self-write suppression tokens.
     fn write_payload(
         &self,
         payload: &ClipboardPayload,
         suppressor: &SelfWriteSuppressor,
     ) -> Result<(), PlatformError>;
+
+    /// Atomically writes a multi-format batch (canonical payload + same-OS native raw formats)
+    /// while recording exact self-write suppression tokens.
+    fn write_batch(
+        &self,
+        batch: &ClipboardWriteBatch,
+        suppressor: &SelfWriteSuppressor,
+    ) -> Result<(), PlatformError> {
+        self.write_payload(&batch.primary, suppressor)
+    }
 
     /// Clears the OS clipboard while recording exact self-write suppression tokens.
     fn clear(&self, suppressor: &SelfWriteSuppressor) -> Result<(), PlatformError>;
@@ -503,6 +522,7 @@ impl NativeChangeProcessor {
                 NativeClipboardProbe::Busy(reason) => Err(reason),
                 NativeClipboardProbe::Ready {
                     formats,
+                    native_formats,
                     os_confidential,
                     outcome,
                 } => {
@@ -527,7 +547,9 @@ impl NativeChangeProcessor {
                         return Ok(None);
                     }
                     match outcome {
-                        ClipboardReadOutcome::Captured(payload, hash) => Ok(Some((payload, hash))),
+                        ClipboardReadOutcome::Captured(payload, hash) => {
+                            Ok(Some((payload, hash, native_formats)))
+                        }
                         ClipboardReadOutcome::Skipped => Ok(None),
                         ClipboardReadOutcome::TransientFailure => {
                             Err("transient atomic clipboard snapshot drift".to_owned())
@@ -545,7 +567,7 @@ impl NativeChangeProcessor {
             }
         });
 
-        let Ok(Some((payload, hash))) = captured else {
+        let Ok(Some((payload, hash, native_formats))) = captured else {
             return;
         };
 
@@ -572,6 +594,7 @@ impl NativeChangeProcessor {
 
         (self.on_event)(CapturedClipboardEvent {
             payload,
+            native_formats,
             source_app_name: win_info.app_name,
             source_app_id: win_info.app_id,
             captured_at_ms: now_ms,
@@ -635,5 +658,116 @@ mod tests {
             ClipboardReadOutcome::Captured(ClipboardPayload::RichText { ref plain, .. }, _)
                 if plain == "Pure HTML Copy"
         ));
+    }
+
+    #[test]
+    fn default_batch_methods_and_change_processor_propagate_native_formats() {
+        use std::sync::Mutex;
+
+        use cbx_model::{AppConfig, OsKind};
+
+        #[derive(Default)]
+        struct MockClip(Mutex<Option<ClipboardPayload>>);
+
+        impl ClipboardBackend for MockClip {
+            fn sequence_number(&self) -> Option<u64> {
+                Some(42)
+            }
+            fn has_confidential_marker(&self) -> bool {
+                false
+            }
+            fn native_png_format_name(&self) -> &'static str {
+                "PNG"
+            }
+            fn read_snapshot(&self) -> Result<Option<ClipboardPayload>, PlatformError> {
+                Ok(self.0.lock().ok().and_then(|g| g.clone()))
+            }
+            fn write_payload(
+                &self,
+                payload: &ClipboardPayload,
+                _suppressor: &SelfWriteSuppressor,
+            ) -> Result<(), PlatformError> {
+                if let Ok(mut g) = self.0.lock() {
+                    *g = Some(payload.clone());
+                }
+                Ok(())
+            }
+            fn clear(&self, _suppressor: &SelfWriteSuppressor) -> Result<(), PlatformError> {
+                if let Ok(mut g) = self.0.lock() {
+                    *g = None;
+                }
+                Ok(())
+            }
+            fn start_watcher(
+                &self,
+                _gate: CaptureGate,
+                _suppressor: SelfWriteSuppressor,
+                _foreground_probe: ForegroundWindowProbe,
+                _on_event: ClipboardEventHandler,
+            ) -> Result<Box<dyn ClipboardWatchSubscription>, PlatformError> {
+                Err(PlatformError::Unsupported("mock".to_owned()))
+            }
+        }
+
+        let backend = Arc::new(MockClip::default());
+        let sup = SelfWriteSuppressor::new();
+        let batch = ClipboardWriteBatch {
+            primary: ClipboardPayload::Text {
+                plain: "A1\tB1".to_owned(),
+            },
+            native_formats: vec![CapturedNativeFormat {
+                os_kind: OsKind::Windows,
+                format_name: "Biff12".to_owned(),
+                bytes: vec![0xB1, 0xFF],
+            }],
+        };
+        assert_eq!(backend.write_batch(&batch, &sup), Ok(()));
+        assert_eq!(
+            backend.read_batch_snapshot(),
+            Ok(Some(ClipboardWriteBatch::primary_only(
+                batch.primary.clone()
+            )))
+        );
+
+        let events: Arc<Mutex<Vec<CapturedClipboardEvent>>> = Arc::new(Mutex::new(Vec::new()));
+        let events_sink = Arc::clone(&events);
+        let processor = NativeChangeProcessor::new(
+            backend,
+            CaptureGate::from_config(&AppConfig::default()),
+            SelfWriteSuppressor::new(),
+            Arc::new(|| ActiveWindowInfo {
+                app_name: Some("EXCEL.EXE".to_owned()),
+                app_id: None,
+                window_title: None,
+            }),
+            Box::new(move |ev| {
+                if let Ok(mut guard) = events_sink.lock() {
+                    guard.push(ev);
+                }
+            }),
+        );
+
+        processor.process_change(0, |_, _, _| {
+            let payload = ClipboardPayload::Text {
+                plain: "A1\tB1".to_owned(),
+            };
+            let hash = payload_hash(&payload);
+            NativeClipboardProbe::Ready {
+                formats: vec!["CF_UNICODETEXT".to_owned(), "Biff12".to_owned()],
+                native_formats: vec![CapturedNativeFormat {
+                    os_kind: OsKind::Windows,
+                    format_name: "Biff12".to_owned(),
+                    bytes: vec![0x01, 0x02, 0x03],
+                }],
+                os_confidential: false,
+                outcome: ClipboardReadOutcome::Captured(payload, hash),
+            }
+        });
+
+        let captured = events.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(captured.len(), 1);
+        assert_eq!(captured[0].native_formats.len(), 1);
+        assert_eq!(captured[0].native_formats[0].format_name, "Biff12");
+        assert_eq!(captured[0].native_formats[0].bytes, vec![0x01, 0x02, 0x03]);
     }
 }
