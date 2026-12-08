@@ -251,11 +251,14 @@ impl SettingsView {
                 view.sync_in_progress = false;
                 match result {
                     Ok(()) => {
-                        view.sync_status =
-                            Some((crate::t!("sync.creds_saved_ok").into_owned(), false));
+                        let msg = crate::t!("sync.creds_saved_ok").into_owned();
+                        view.sync_status = Some((msg.clone(), false));
+                        view.show_feedback_toast(msg, false, cx);
                     }
                     Err(err) => {
-                        view.sync_status = Some((err.to_string(), true));
+                        let msg = err.to_string();
+                        view.sync_status = Some((msg.clone(), true));
+                        view.show_feedback_toast(msg, true, cx);
                     }
                 }
                 cx.notify();
@@ -297,10 +300,14 @@ impl SettingsView {
                 view.sync_in_progress = false;
                 match result {
                     Ok(()) => {
-                        view.sync_status = Some((crate::t!("sync.test_ok").into_owned(), false));
+                        let msg = crate::t!("sync.test_ok").into_owned();
+                        view.sync_status = Some((msg.clone(), false));
+                        view.show_feedback_toast(msg, false, cx);
                     }
                     Err(err) => {
-                        view.sync_status = Some((err.to_string(), true));
+                        let msg = err.to_string();
+                        view.sync_status = Some((msg.clone(), true));
+                        view.show_feedback_toast(msg, true, cx);
                     }
                 }
                 cx.notify();

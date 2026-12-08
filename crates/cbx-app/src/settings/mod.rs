@@ -54,6 +54,7 @@ pub struct SettingsView {
     focus_handle: FocusHandle,
     pub active_tab: SettingsTab,
     pub(super) release_notes_expanded: bool,
+    pub(super) credits_expanded: bool,
     palette: ThemePalette,
     pub(super) blacklist_input: Entity<InputState>,
     pub(super) blacklist_adding: bool,
@@ -77,8 +78,11 @@ pub struct SettingsView {
     pub(super) sync_e2ee_pass_input: Entity<InputState>,
     pub(super) sync_in_progress: bool,
     pub(super) sync_status: Option<(String, bool)>,
+    pub(super) retention_action_status: Option<(String, bool)>,
     pub(super) storage_status: Option<(String, bool)>,
     pub(super) ocr_status: Option<String>,
+    pub(super) feedback_toast: Option<(String, bool)>,
+    pub(super) feedback_toast_epoch: u64,
     pub(super) cached_total_count: u64,
     pub(super) cached_storage_usage: StorageBreakdown,
     pub(super) cached_ditto_path: Option<PathBuf>,
@@ -252,6 +256,7 @@ impl SettingsView {
             focus_handle,
             active_tab: SettingsTab::GeneralPaste,
             release_notes_expanded: false,
+            credits_expanded: false,
             palette,
             blacklist_input,
             blacklist_adding: false,
@@ -275,8 +280,11 @@ impl SettingsView {
             sync_e2ee_pass_input: sync_inputs.e2ee_pass,
             sync_in_progress: false,
             sync_status: None,
+            retention_action_status: None,
             storage_status: None,
             ocr_status: None,
+            feedback_toast: None,
+            feedback_toast_epoch: 0,
             cached_total_count: 0,
             cached_storage_usage: StorageBreakdown::default(),
             cached_ditto_path: detect_default_ditto_db_path(),
@@ -311,12 +319,41 @@ impl SettingsView {
         self.refresh_tab_metrics(self.active_tab);
     }
 
+    /// Displays a transient floating notification pill anchored at the bottom of the Settings
+    /// content viewport so action confirmations remain immediately visible regardless of scroll position.
+    pub(super) fn show_feedback_toast(
+        &mut self,
+        message: impl Into<String>,
+        is_error: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.feedback_toast = Some((message.into(), is_error));
+        self.feedback_toast_epoch = self.feedback_toast_epoch.wrapping_add(1);
+        let epoch = self.feedback_toast_epoch;
+        cx.spawn(async move |this, cx| {
+            cx.background_executor()
+                .timer(Duration::from_millis(3600))
+                .await;
+            let _ = this.update(cx, |view, cx| {
+                if view.feedback_toast_epoch == epoch {
+                    view.feedback_toast = None;
+                    cx.notify();
+                }
+            });
+        })
+        .detach();
+        cx.notify();
+    }
+
     /// Switches the settings center to `tab`, clearing transient inline forms and full-island reader mode.
     pub fn select_tab(&mut self, tab: SettingsTab, cx: &mut Context<'_, Self>) {
         self.sync_external_editor_input(cx);
         self.active_tab = tab;
         self.release_notes_expanded = false;
+        self.credits_expanded = false;
+        self.retention_action_status = None;
         self.storage_status = None;
+        self.feedback_toast = None;
         if !self.sync_in_progress {
             self.sync_status = None;
         }
@@ -666,6 +703,13 @@ impl SettingsView {
                 cx.stop_propagation();
                 return;
             }
+            if self.active_tab == SettingsTab::AboutUpdates && self.credits_expanded {
+                self.credits_expanded = false;
+                self.focus_self(window, cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             if self.active_tab == SettingsTab::AboutUpdates && self.release_notes_expanded {
                 self.release_notes_expanded = false;
                 self.focus_self(window, cx);
@@ -938,6 +982,8 @@ impl Render for SettingsView {
         let right_island: AnyElement =
             if self.active_tab == SettingsTab::AboutUpdates && self.release_notes_expanded {
                 self.render_full_island_release_notes(&cfg, &palette, cx)
+            } else if self.active_tab == SettingsTab::AboutUpdates && self.credits_expanded {
+                self.render_full_island_credits(&cfg, &palette, cx)
             } else {
                 let title = crate::t!(self.active_tab.i18n_key()).into_owned();
                 let subtitle = crate::t!(self.active_tab.subtitle_i18n_key()).into_owned();
@@ -955,6 +1001,8 @@ impl Render for SettingsView {
 
                 div()
                     .id("settings-content-island")
+                    .debug_selector(|| "settings-content-island".to_owned())
+                    .relative()
                     .flex_1()
                     .min_w_0()
                     .h_full()
@@ -1019,6 +1067,62 @@ impl Render for SettingsView {
                             .overflow_y_scroll()
                             .child(div().w_full().child(content)),
                     )
+                    .when_some(self.feedback_toast.clone(), |el, (msg, is_err)| {
+                        let (pill_bg, pill_fg, icon_el) = if is_err {
+                            (
+                                palette.accent_red_soft,
+                                palette.accent_red,
+                                kit_icon(KitIcon::CircleAlert, spx(s, 12.5), palette.accent_red),
+                            )
+                        } else {
+                            (
+                                palette.accent_green_soft,
+                                palette.accent_green_ink,
+                                kit_icon(KitIcon::Check, spx(s, 12.5), palette.accent_green),
+                            )
+                        };
+                        el.child(
+                            div()
+                                .id("settings-feedback-toast")
+                                .debug_selector(|| "settings-feedback-toast".to_owned())
+                                .occlude()
+                                .cursor_pointer()
+                                .absolute()
+                                .bottom(px(spx(s, 12.0)))
+                                .left(px(spx(s, 16.0)))
+                                .right(px(spx(s, 16.0)))
+                                .rounded(px(spx(s, 9.0)))
+                                .bg(pill_bg)
+                                .shadow(palette.modal_menu_shadows())
+                                .py(px(spx(s, 7.0)))
+                                .px(px(spx(s, 11.0)))
+                                .flex()
+                                .items_center()
+                                .gap(px(spx(s, 7.0)))
+                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                    reset_blind_drag_click_guard();
+                                    cx.stop_propagation();
+                                })
+                                .on_click(cx.listener(|this, _, _, cx| {
+                                    if !was_blind_drag_consumed() {
+                                        this.feedback_toast = None;
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(div().flex_shrink_0().child(icon_el))
+                                .child(
+                                    div()
+                                        .flex_1()
+                                        .min_w_0()
+                                        .text_size(px(spx(s, 9.8)))
+                                        .line_height(px(spx(s, 13.5)))
+                                        .font_weight(bold)
+                                        .text_color(pill_fg)
+                                        .truncate()
+                                        .child(msg),
+                                ),
+                        )
+                    })
                     .into_any_element()
             };
 
@@ -1027,6 +1131,7 @@ impl Render for SettingsView {
             .track_focus(&self.focus_handle)
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
             .size_full()
+            .rounded(px(LayoutSpec::WINDOW_RADIUS))
             .bg(palette.bg_window)
             .font_family(ui_font_family())
             .text_color(palette.text_primary)

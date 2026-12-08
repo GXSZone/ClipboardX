@@ -131,13 +131,22 @@ pub(super) fn resize_visual_window(window: &mut Window, visual_w: f32, visual_h:
     window.resize(size(px(visual_w + pad), px(visual_h + pad)));
 }
 
-/// Defers OS main-window visual bounds, foreground activation, or topmost z-order changes
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum MainWindowShowAction {
+    /// Raises and activates the window (`SetForegroundWindow`).
+    Activate { keep_topmost: bool },
+    /// Shows and raises the window above transient external popups without stealing OS focus.
+    ShowNoActivate { keep_topmost: bool },
+    /// Updates topmost state without changing visibility or focus.
+    TopmostOnly(bool),
+}
+
+/// Defers OS main-window visual bounds, foreground activation, or non-activating topmost changes
 /// outside active GPUI `App` borrows, cancelling any superseded in-flight placement task.
 pub(super) fn schedule_main_window_placement(
     gen_cell: &Rc<Cell<u64>>,
     bounds: Option<(i32, i32, i32, i32, bool)>,
-    bring_to_front: Option<bool>,
-    topmost_only: Option<bool>,
+    action: Option<MainWindowShowAction>,
     cx: &mut App,
 ) {
     let (guard_cell, token) = bump_effect_gen(gen_cell);
@@ -155,12 +164,21 @@ pub(super) fn schedule_main_window_placement(
                 Some(keep_topmost),
             );
         }
-        if let Some(keep_topmost) = bring_to_front {
-            platform
-                .window_frame
-                .bring_main_window_to_front(keep_topmost);
-        } else if let Some(topmost) = topmost_only {
-            platform.window_frame.set_main_window_topmost(topmost);
+        match action {
+            Some(MainWindowShowAction::Activate { keep_topmost }) => {
+                platform
+                    .window_frame
+                    .bring_main_window_to_front(keep_topmost);
+            }
+            Some(MainWindowShowAction::ShowNoActivate { keep_topmost }) => {
+                platform
+                    .window_frame
+                    .show_main_window_no_activate(keep_topmost);
+            }
+            Some(MainWindowShowAction::TopmostOnly(topmost)) => {
+                platform.window_frame.set_main_window_topmost(topmost);
+            }
+            None => {}
         }
     })
     .detach();

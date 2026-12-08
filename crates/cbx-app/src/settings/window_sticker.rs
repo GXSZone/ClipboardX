@@ -106,7 +106,7 @@ impl SettingsView {
                 bold,
                 vec![
                     (
-                        bi(cfg.locale, "贴边胶囊", "Edge Capsule").to_owned(),
+                        bi(cfg.locale, "悬浮胶囊", "Floating Capsule").to_owned(),
                         cfg.blur_behavior == WindowBlurBehavior::DockRightCapsule,
                         Rc::new(cx.listener({
                             let rt = Rc::clone(&rt_blur);
@@ -215,11 +215,15 @@ impl SettingsView {
         let win_sw_row = two_col_row(
             bento_switch_card(
                 "toggle-edge-snap",
-                bi(cfg.locale, "靠近边缘磁吸半贴边", "Edge Snap Half-Capsule"),
                 bi(
                     cfg.locale,
-                    "拖离边缘自动变椭圆胶囊",
-                    "Detach to free oval capsule",
+                    "胶囊靠近屏幕边缘自动磁吸",
+                    "Auto-Snap Capsule Near Edges",
+                ),
+                bi(
+                    cfg.locale,
+                    "靠近边缘自动磁吸悬浮，拖至中间自由停驻",
+                    "Snap near edges or float freely anywhere",
                 ),
                 cfg.auto_edge_snap,
                 false,
@@ -418,12 +422,12 @@ mod tests {
     use super::*;
 
     #[test]
-    fn collapse_delay_presets_cover_five_configured_tiers() {
+    fn collapse_delay_presets_cover_four_configured_tiers_without_300ms() {
         let labels: Vec<String> = AppConfig::CAPSULE_COLLAPSE_DELAY_PRESETS_MS
             .iter()
             .copied()
             .map(format_collapse_delay_label)
             .collect();
-        assert_eq!(labels, vec!["0ms", "300ms", "650ms", "1000ms", "2000ms"]);
+        assert_eq!(labels, vec!["0ms", "650ms", "1000ms", "2000ms"]);
     }
 }

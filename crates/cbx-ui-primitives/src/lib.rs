@@ -15,8 +15,8 @@ pub use assets::{
 pub use bento::{
     ActionDockTier, KeycapTone, SeamlessRowGeometry, SegmentedTrackSpec, action_dock_icon_btn,
     action_dock_primary_btn, action_dock_secondary_btn, bento_subcard, bento_switch_card,
-    keycap_pill, seamless_list_row_shell, sec_head, segmented_track_bar, settings_close_button,
-    type_badge_tile,
+    enter_keycap_pill, keycap_pill, seamless_list_row_shell, sec_head, segmented_track_bar,
+    settings_close_button, type_badge_tile,
 };
 pub use controls::{
     CloseCallback, CopySelectedCallback, SegmentClickHandler, SelectableTextSpec, UiScale,
@@ -26,7 +26,8 @@ pub use controls::{
     is_hotkey_held, lang_pill, next_cycle, poll_hotkey_physical_release,
     render_selectable_text_box, reset_blind_drag_click_guard, reset_window_input_arbiter,
     scaled_toggle_track, section_header, selected_textarea_snippet, soft_group, spx,
-    sync_readonly_textarea, toggle_switch, was_blind_drag_consumed, with_input_arbiter,
+    sync_readonly_textarea, textarea_shield, toggle_switch, was_blind_drag_consumed,
+    with_input_arbiter,
 };
 pub use spring::{SpringConfig, SpringState};
 pub use theme::{

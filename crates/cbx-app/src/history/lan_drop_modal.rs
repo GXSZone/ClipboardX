@@ -207,10 +207,14 @@ impl HistoryPanel {
     }
 
     /// Closes the LAN QR quick-drop modal, immediately stopping and releasing the TCP port,
-    /// and restores keyboard focus to the search input.
+    /// and returns keyboard focus to the panel root handle.
     pub(super) fn close_lan_drop_modal(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.stop_lan_drop_server() {
-            self.focus_search(window, cx);
+            self.focus_for_trigger(
+                cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
+                window,
+                cx,
+            );
             cx.notify();
         }
     }
@@ -359,7 +363,7 @@ impl HistoryPanel {
     pub(super) fn render_topbar_lan_drop_btn(
         &self,
         box_sz: f32,
-        slim_visual: bool,
+        _slim_visual: bool,
         ui_scale: f32,
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
@@ -370,7 +374,7 @@ impl HistoryPanel {
         } else {
             (palette.bg_recessed, palette.text_secondary)
         };
-        let ic_sz = spx(ui_scale, if slim_visual { 12.5 } else { 13.5 });
+        let ic_sz = spx(ui_scale, 13.0);
 
         div()
             .id("topbar-lan-drop-btn")
@@ -378,7 +382,7 @@ impl HistoryPanel {
             .cursor_pointer()
             .size(px(box_sz))
             .flex_shrink_0()
-            .rounded(px(spx(ui_scale, 8.0)))
+            .rounded(px(spx(ui_scale, 7.0)))
             .bg(bg)
             .hover(|s| {
                 if active {

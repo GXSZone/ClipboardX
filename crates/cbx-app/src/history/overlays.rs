@@ -1,13 +1,16 @@
 //! Zero-border elevated context menus (clipboard history and account vault),
 //! floating multi-select batch action card, and group-filter popover for [`HistoryPanel`].
 
+use std::rc::Rc;
+
 use cbx_model::{
     ClipItemId, ClipKind, FilterTab, PinMoveDirection, TextTransformKind, VaultEntryId,
     VaultRowMeta,
 };
 use cbx_platform::AutofillAction;
 use cbx_ui_primitives::{
-    AppIcon, KitIcon, ThemePalette, app_icon, inter_font_family, kit_icon, spx,
+    AppIcon, KeycapTone, KitIcon, ThemePalette, app_icon, enter_keycap_pill, inter_font_family,
+    kit_icon, spx,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -18,18 +21,19 @@ use gpui_kit::{
 use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold, window_shadow_margin};
 
 use super::clean_transform_strip::{
-    compute_clean_transform_block_height, render_clean_paste_block,
+    ContextActionDispatch, compute_clean_transform_block_height, render_clean_paste_block,
 };
 use super::{HistoryPanel, RowEntry};
 
-pub(super) const HISTORY_CONTEXT_MENU_WIDTH: f32 = 262.0;
-pub(super) const VAULT_CONTEXT_MENU_WIDTH: f32 = 206.0;
+pub(super) const TEXT_HISTORY_CONTEXT_MENU_WIDTH: f32 = 224.0;
+pub(super) const COMPACT_HISTORY_CONTEXT_MENU_WIDTH: f32 = 206.0;
+pub(super) const VAULT_CONTEXT_MENU_WIDTH: f32 = 196.0;
 pub(super) const CONTEXT_MENU_MARGIN: f32 = 8.0;
-pub(super) const CONTEXT_MENU_OUTER_PAD: f32 = 8.0;
-pub(super) const CONTEXT_MENU_GROUP_PAD: f32 = 3.0;
-pub(super) const CONTEXT_MENU_ITEM_H: f32 = 25.0;
-pub(super) const CONTEXT_MENU_ITEM_GAP: f32 = 2.0;
-pub(super) const CONTEXT_MENU_SECTION_GAP: f32 = 5.0;
+pub(super) const CONTEXT_MENU_OUTER_PAD: f32 = 6.5;
+pub(super) const CONTEXT_MENU_GROUP_PAD: f32 = 2.5;
+pub(super) const CONTEXT_MENU_ITEM_H: f32 = 24.0;
+pub(super) const CONTEXT_MENU_ITEM_GAP: f32 = 1.5;
+pub(super) const CONTEXT_MENU_SECTION_GAP: f32 = 4.5;
 pub(super) const VAULT_MENU_SECTION_GAP: f32 = 4.0;
 pub(super) const VAULT_MENU_HEADER_H: f32 = 16.0;
 
@@ -146,9 +150,9 @@ pub(crate) enum ContextMenuSection {
 
 #[derive(Debug, Clone)]
 pub(crate) struct BuiltContextMenu {
-    pub(super) base_width: f32,
-    pub(super) section_gap: f32,
-    pub(super) sections: Vec<ContextMenuSection>,
+    pub(crate) base_width: f32,
+    pub(crate) section_gap: f32,
+    pub(crate) sections: Vec<ContextMenuSection>,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq)]
@@ -175,6 +179,21 @@ fn mod_key(suffix: &str) -> String {
 }
 
 impl HistoryPanel {
+    /// Builds the context-menu specification for row `row_index`, if valid.
+    pub(crate) fn build_context_menu_for_row(&self, row_index: usize) -> Option<BuiltContextMenu> {
+        self.rows.get(row_index).map(build_context_menu)
+    }
+
+    /// Executes an action chosen from the external side-docked context-menu popup window.
+    pub(crate) fn execute_external_context_action(
+        &mut self,
+        action: ContextMenuAction,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.execute_context_menu_action(action, window, cx);
+    }
+
     /// Renders the zero-border floating group filter popover (`w=176 r=12 p=8 gap=3`)
     /// anchored below the dual-pane top toolbar group icon button.
     pub(super) fn render_group_popover_overlay(
@@ -476,69 +495,19 @@ impl HistoryPanel {
         let raw_y: f32 = f32::from(menu_state.position.y) - shadow_margin;
         let layout = compute_context_menu_layout(&built, ui_scale, raw_x, raw_y, win_w, win_h);
 
-        let mut card = div()
-            .id("context-menu-card")
+        let weak = cx.weak_entity();
+        let dispatch: ContextActionDispatch = Rc::new(move |act, win, cx| {
+            let _ = weak.update(cx, |this, cx| {
+                this.execute_context_menu_action(act, win, cx);
+            });
+        });
+
+        let card = render_standalone_context_menu_card(&built, ui_scale, palette, &dispatch)
             .occlude()
             .absolute()
             .left(px(layout.left))
             .top(px(layout.top))
-            .w(px(layout.width))
-            .rounded(px(spx(ui_scale, 14.0)))
-            .bg(palette.bg_window)
-            .shadow(palette.modal_menu_shadows())
-            .p(px(spx(ui_scale, CONTEXT_MENU_OUTER_PAD)))
-            .flex()
-            .flex_col()
-            .gap(px(spx(ui_scale, built.section_gap)))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                cx.stop_propagation();
-            });
-
-        for section in built.sections {
-            match section {
-                ContextMenuSection::Header(title) => {
-                    card = card.child(
-                        div()
-                            .w_full()
-                            .h(px(spx(ui_scale, VAULT_MENU_HEADER_H)))
-                            .px(px(spx(ui_scale, 6.0)))
-                            .flex()
-                            .items_center()
-                            .text_size(px(spx(ui_scale, 9.5)))
-                            .line_height(px(spx(ui_scale, 13.0)))
-                            .font_weight(ui_weight_bold())
-                            .text_color(palette.text_muted)
-                            .child(title),
-                    );
-                }
-                ContextMenuSection::Group(items) => {
-                    let mut group_box = div()
-                        .w_full()
-                        .rounded(px(spx(ui_scale, 9.0)))
-                        .p(px(spx(ui_scale, CONTEXT_MENU_GROUP_PAD)))
-                        .flex()
-                        .flex_col()
-                        .gap(px(spx(ui_scale, CONTEXT_MENU_ITEM_GAP)));
-                    for item in items {
-                        group_box =
-                            group_box.child(render_ctx_menu_row(item, ui_scale, palette, cx));
-                    }
-                    card = card.child(group_box);
-                }
-                ContextMenuSection::CleanPasteBlock { id } => {
-                    card = card.child(render_clean_paste_block(
-                        id,
-                        is_zh_locale(),
-                        ui_scale,
-                        palette,
-                        cx,
-                    ));
-                }
-                ContextMenuSection::DangerItem(item) => {
-                    card = card.child(render_ctx_menu_row(*item, ui_scale, palette, cx));
-                }
-            }
-        }
+            .w(px(layout.width));
 
         Some(
             div()
@@ -566,6 +535,79 @@ impl HistoryPanel {
     }
 }
 
+/// Renders the shared borderless `r=14 bg_window` context-menu card consumed by both the
+/// external side-docked popup window and headless layout tests.
+pub(crate) fn render_standalone_context_menu_card(
+    built: &BuiltContextMenu,
+    ui_scale: f32,
+    palette: &ThemePalette,
+    on_action: &ContextActionDispatch,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let mut card = div()
+        .id("context-menu-card")
+        .debug_selector(|| "context-menu-card".to_owned())
+        .rounded(px(spx(ui_scale, 14.0)))
+        .bg(palette.bg_window)
+        .shadow(palette.modal_menu_shadows())
+        .p(px(spx(ui_scale, CONTEXT_MENU_OUTER_PAD)))
+        .flex()
+        .flex_col()
+        .gap(px(spx(ui_scale, built.section_gap)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            cx.stop_propagation();
+        })
+        .on_mouse_down(MouseButton::Right, |_, _, cx| {
+            cx.stop_propagation();
+        });
+
+    for section in built.sections.clone() {
+        match section {
+            ContextMenuSection::Header(title) => {
+                card = card.child(
+                    div()
+                        .w_full()
+                        .h(px(spx(ui_scale, VAULT_MENU_HEADER_H)))
+                        .px(px(spx(ui_scale, 6.0)))
+                        .flex()
+                        .items_center()
+                        .text_size(px(spx(ui_scale, 9.5)))
+                        .line_height(px(spx(ui_scale, 13.0)))
+                        .font_weight(ui_weight_bold())
+                        .text_color(palette.text_muted)
+                        .child(title),
+                );
+            }
+            ContextMenuSection::Group(items) => {
+                let mut group_box = div()
+                    .w_full()
+                    .rounded(px(spx(ui_scale, 9.0)))
+                    .p(px(spx(ui_scale, CONTEXT_MENU_GROUP_PAD)))
+                    .flex()
+                    .flex_col()
+                    .gap(px(spx(ui_scale, CONTEXT_MENU_ITEM_GAP)));
+                for item in items {
+                    group_box =
+                        group_box.child(render_ctx_menu_row(item, ui_scale, palette, on_action));
+                }
+                card = card.child(group_box);
+            }
+            ContextMenuSection::CleanPasteBlock { id } => {
+                card = card.child(render_clean_paste_block(
+                    id,
+                    is_zh_locale(),
+                    ui_scale,
+                    palette,
+                    on_action,
+                ));
+            }
+            ContextMenuSection::DangerItem(item) => {
+                card = card.child(render_ctx_menu_row(*item, ui_scale, palette, on_action));
+            }
+        }
+    }
+    card
+}
+
 fn render_menu_icon(icon: ContextMenuIcon, size_px: f32, color: gpui_kit::Hsla) -> AnyElement {
     match icon {
         ContextMenuIcon::App(ic) => app_icon(ic, size_px, color),
@@ -579,8 +621,9 @@ fn render_ctx_menu_row(
     item: ContextMenuItem,
     ui_scale: f32,
     palette: &ThemePalette,
-    cx: &mut Context<'_, HistoryPanel>,
+    on_action: &ContextActionDispatch,
 ) -> AnyElement {
+    let is_primary = item.style == ContextMenuItemStyle::PrimaryDefault;
     let (base_bg, hover_bg, icon_fg, text_fg, weight, keycap_bg) = match item.style {
         ContextMenuItemStyle::PrimaryDefault => (
             palette.accent_blue_soft,
@@ -609,66 +652,58 @@ fn render_ctx_menu_row(
     };
 
     let action = item.action;
-    let on_row_click: MenuRowClickHandler = Box::new(cx.listener(move |this, _, win, cx| {
-        this.execute_context_menu_action(action.clone(), win, cx);
-    }));
+    let cb_main = Rc::clone(on_action);
+    let on_row_click: MenuRowClickHandler = Box::new(move |_, win, cx| {
+        cb_main(action.clone(), win, cx);
+    });
 
     let right_accessory: Option<AnyElement> = if let Some(pin_id) = item.inline_pin_reorder_for {
-        let mk_reorder_chip = |chip_id: &'static str,
-                               symbol: &'static str,
-                               dir: PinMoveDirection,
-                               cx: &mut Context<'_, HistoryPanel>| {
-            div()
-                .id(chip_id)
-                .cursor_pointer()
-                .px(px(spx(ui_scale, 5.0)))
-                .py(px(spx(ui_scale, 2.0)))
-                .rounded(px(spx(ui_scale, 5.0)))
-                .bg(palette.bg_surface)
-                .hover(|s| {
-                    s.bg(palette.accent_blue_soft)
-                        .text_color(palette.accent_blue)
-                })
-                .font_family(inter_font_family())
-                .text_size(px(spx(ui_scale, 9.0)))
-                .line_height(px(spx(ui_scale, 11.0)))
-                .font_weight(FontWeight::BOLD)
-                .text_color(palette.text_secondary)
-                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-                .on_click(cx.listener(move |this, _, win, cx| {
-                    cx.stop_propagation();
-                    this.execute_context_menu_action(
-                        ContextMenuAction::ClipMovePinned {
-                            id: pin_id,
-                            direction: dir,
-                        },
-                        win,
-                        cx,
-                    );
-                }))
-                .child(symbol)
-        };
+        let mk_reorder_chip =
+            |chip_id: &'static str, symbol: &'static str, dir: PinMoveDirection| {
+                let cb_chip = Rc::clone(on_action);
+                div()
+                    .id(chip_id)
+                    .cursor_pointer()
+                    .px(px(spx(ui_scale, 5.0)))
+                    .py(px(spx(ui_scale, 2.0)))
+                    .rounded(px(spx(ui_scale, 5.0)))
+                    .bg(palette.bg_surface)
+                    .hover(|s| {
+                        s.bg(palette.accent_blue_soft)
+                            .text_color(palette.accent_blue)
+                    })
+                    .font_family(inter_font_family())
+                    .text_size(px(spx(ui_scale, 9.0)))
+                    .line_height(px(spx(ui_scale, 11.0)))
+                    .font_weight(FontWeight::BOLD)
+                    .text_color(palette.text_secondary)
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                    .on_click(move |_, win, cx| {
+                        cx.stop_propagation();
+                        cb_chip(
+                            ContextMenuAction::ClipMovePinned {
+                                id: pin_id,
+                                direction: dir,
+                            },
+                            win,
+                            cx,
+                        );
+                    })
+                    .child(symbol)
+            };
         Some(
             div()
                 .flex_shrink_0()
                 .flex()
                 .items_center()
                 .gap(px(spx(ui_scale, 3.0)))
-                .child(mk_reorder_chip("ctx-pin-up", "↑", PinMoveDirection::Up, cx))
-                .child(mk_reorder_chip(
-                    "ctx-pin-down",
-                    "↓",
-                    PinMoveDirection::Down,
-                    cx,
-                ))
-                .child(mk_reorder_chip(
-                    "ctx-pin-first",
-                    "⤒",
-                    PinMoveDirection::Top,
-                    cx,
-                ))
+                .child(mk_reorder_chip("ctx-pin-up", "↑", PinMoveDirection::Up))
+                .child(mk_reorder_chip("ctx-pin-down", "↓", PinMoveDirection::Down))
+                .child(mk_reorder_chip("ctx-pin-first", "⤒", PinMoveDirection::Top))
                 .into_any_element(),
         )
+    } else if is_primary && item.shortcut.as_deref() == Some("↵") {
+        Some(enter_keycap_pill(KeycapTone::Selected, ui_scale, palette))
     } else {
         item.shortcut.map(|sc| {
             div()
@@ -725,7 +760,7 @@ fn render_ctx_menu_row(
         .into_any_element()
 }
 
-pub(super) fn build_context_menu(row: &RowEntry) -> BuiltContextMenu {
+pub(crate) fn build_context_menu(row: &RowEntry) -> BuiltContextMenu {
     let zh = is_zh_locale();
     match row {
         RowEntry::Clip(summary) => {
@@ -877,7 +912,11 @@ pub(super) fn build_context_menu(row: &RowEntry) -> BuiltContextMenu {
             )));
 
             BuiltContextMenu {
-                base_width: HISTORY_CONTEXT_MENU_WIDTH,
+                base_width: if is_text {
+                    TEXT_HISTORY_CONTEXT_MENU_WIDTH
+                } else {
+                    COMPACT_HISTORY_CONTEXT_MENU_WIDTH
+                },
                 section_gap: CONTEXT_MENU_SECTION_GAP,
                 sections,
             }
@@ -954,7 +993,7 @@ pub(super) fn build_context_menu(row: &RowEntry) -> BuiltContextMenu {
     }
 }
 
-pub(super) fn compute_context_menu_height(menu: &BuiltContextMenu, ui_scale: f32) -> f32 {
+pub(crate) fn compute_context_menu_height(menu: &BuiltContextMenu, ui_scale: f32) -> f32 {
     let outer_pad = spx(ui_scale, CONTEXT_MENU_OUTER_PAD) * 2.0;
     if menu.sections.is_empty() {
         return outer_pad;
@@ -1084,7 +1123,7 @@ mod tests {
             "",
             false,
         )));
-        assert_eq!(img_menu.base_width, 262.0);
+        assert_eq!(img_menu.base_width, COMPACT_HISTORY_CONTEXT_MENU_WIDTH);
         // Image menu intelligently omits plain-text paste and text-clean strip.
         assert!(!has_item_id(&img_menu, "ctx-paste-plain"));
         assert!(
@@ -1099,6 +1138,7 @@ mod tests {
             "",
             false,
         )));
+        assert_eq!(file_menu.base_width, COMPACT_HISTORY_CONTEXT_MENU_WIDTH);
         assert!(has_item_id(&file_menu, "ctx-copy-paths"));
         assert!(!has_item_id(&file_menu, "ctx-paste-plain"));
 
@@ -1107,6 +1147,7 @@ mod tests {
             "ocr snippet",
             true,
         )));
+        assert_eq!(text_menu.base_width, TEXT_HISTORY_CONTEXT_MENU_WIDTH);
         assert!(
             text_menu
                 .sections
@@ -1125,7 +1166,7 @@ mod tests {
         assert!(top_pin_has_reorder);
 
         let vault_menu = build_context_menu(&RowEntry::Vault(sample_vault_row()));
-        assert_eq!(vault_menu.base_width, 206.0);
+        assert_eq!(vault_menu.base_width, VAULT_CONTEXT_MENU_WIDTH);
         assert!(has_item_id(&vault_menu, "ctx-v-autofill"));
         assert!(has_item_id(&vault_menu, "ctx-v-del"));
     }

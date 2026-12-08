@@ -23,8 +23,8 @@ use crate::platform_bridge::start_sticker_window_drag;
 use crate::runtime::AppRuntime;
 use crate::t;
 
-/// Logical outer transparent margin around pinned sticker windows reserved for ambient drop shadows.
-pub const PIN_WINDOW_MARGIN: f32 = 18.0;
+/// Logical outer transparent margin around pinned sticker windows reserved for subtle elevation.
+pub const PIN_WINDOW_MARGIN: f32 = 10.0;
 
 /// Outer corner radius of borderless desktop pin stickers (`13.0px`).
 pub const PIN_CARD_RADIUS: f32 = LayoutSpec::STICKER_RADIUS;
@@ -672,22 +672,22 @@ impl PinStickerView {
     }
 }
 
-/// Builds the two-layer soft ambient drop shadow surrounding pinned sticker cards.
+/// Builds the clean, compact two-layer drop shadow surrounding pinned sticker cards without muddy outer halos.
 pub(super) fn pin_sticker_shadows(is_dark: bool) -> Vec<BoxShadow> {
     let base_hex = if is_dark { 0x000000 } else { 0x0F172A };
-    let (a1, a2) = if is_dark { (0.44, 0.22) } else { (0.12, 0.05) };
+    let (a1, a2) = if is_dark { (0.34, 0.18) } else { (0.07, 0.035) };
     vec![
         BoxShadow {
             color: rgba_u32(base_hex, a1),
-            offset: point(px(0.0), px(10.0)),
-            blur_radius: px(24.0),
-            spread_radius: px(-4.0),
+            offset: point(px(0.0), px(4.0)),
+            blur_radius: px(11.0),
+            spread_radius: px(-2.0),
             inset: false,
         },
         BoxShadow {
             color: rgba_u32(base_hex, a2),
-            offset: point(px(0.0), px(2.0)),
-            blur_radius: px(5.0),
+            offset: point(px(0.0), px(1.0)),
+            blur_radius: px(3.0),
             spread_radius: px(0.0),
             inset: false,
         },

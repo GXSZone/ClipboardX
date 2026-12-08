@@ -6,7 +6,6 @@ pub mod media_file;
 pub mod semantic_cards;
 pub mod smart_cards;
 pub mod text_code;
-pub mod word_explode;
 
 use std::ops::Range;
 use std::path::Path;
@@ -24,7 +23,9 @@ use cbx_model::{ClipItem, ClipItemId, ClipKind, LayoutSpec, SemanticInsights, Sm
 use cbx_ui_primitives::{ThemePalette, mono_font_family, spx};
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Entity, FontWeight, Image, SharedString, Window, div, px};
+use gpui_kit::{
+    AnyElement, App, Entity, FontWeight, Image, Pixels, Point, SharedString, Window, div, px,
+};
 
 use crate::platform_bridge::ui_weight_bold;
 
@@ -38,8 +39,6 @@ use self::semantic_cards::{
 use self::smart_cards::{render_color_main, render_jwt_card, render_url_card};
 pub use self::text_code::{build_query_highlights, tokens_to_highlights};
 use self::text_code::{line_number_gutter_width, render_code_main, render_plain_text_main};
-use self::word_explode::render_word_explode_main;
-pub use self::word_explode::{WordExplodeCallbacks, WordExplodeRenderData, WordExplodeState};
 
 /// Maximum UTF-8 byte window loaded into UI preview widgets and `TextareaState` (`64 KiB`),
 /// preventing multi-megabyte log or JSON clips from spiking UI memory while full lossless payloads
@@ -87,6 +86,9 @@ pub fn clamp_textarea_preview_text(input: &str) -> String {
 pub type WindowAction = Rc<dyn Fn(&mut Window, &mut App)>;
 pub type ClipWindowAction = Rc<dyn Fn(ClipItemId, &mut Window, &mut App)>;
 pub type AppAction = Rc<dyn Fn(&mut App)>;
+pub type BoolAppAction = Rc<dyn Fn(bool, &mut App)>;
+pub type FloatAppAction = Rc<dyn Fn(f32, &mut App)>;
+pub type PointAppAction = Rc<dyn Fn(Point<Pixels>, &mut App)>;
 pub type StringAction = Rc<dyn Fn(String)>;
 pub type SnippetCopyAction = Rc<dyn Fn(SharedString, String, &mut App)>;
 pub type SaveImageAction = Rc<dyn Fn(ClipItemId, &mut App)>;
@@ -100,6 +102,11 @@ pub struct PreviewCallbacks {
     pub on_reveal_file: StringAction,
     pub on_save_image: SaveImageAction,
     pub on_toggle_image_scale: AppAction,
+    pub on_set_image_fit_mode: BoolAppAction,
+    pub on_wheel_image_zoom: FloatAppAction,
+    pub on_image_pan_start: PointAppAction,
+    pub on_image_pan_move: PointAppAction,
+    pub on_image_pan_end: AppAction,
     pub on_run_ocr: Rc<dyn Fn(ClipItemId)>,
     pub on_toggle_pin: Rc<dyn Fn(ClipItemId)>,
     pub on_pin_to_screen: Rc<dyn Fn(ClipItemId)>,
@@ -110,7 +117,6 @@ pub struct PreviewCallbacks {
     pub on_open_external_editor: Rc<dyn Fn(ClipItemId)>,
     pub on_delete: SaveImageAction,
     pub on_toggle_reveal_sensitive: AppAction,
-    pub word_explode: WordExplodeCallbacks,
 }
 
 /// Precomputed heavy preview artifacts (JSON formatting/minification, JWT decoding, URL parsing,
@@ -325,6 +331,9 @@ pub struct PreviewRenderProps<'a> {
     pub has_items: bool,
     pub image_preview: Option<Arc<Image>>,
     pub image_actual_size: bool,
+    pub image_zoom_factor: f32,
+    pub image_pan: (f32, f32),
+    pub image_panning: bool,
     pub group_name: Option<&'a str>,
     pub copied_badge: Option<&'a str>,
     pub native_ocr_tag: &'a str,
@@ -337,16 +346,17 @@ pub struct PreviewRenderProps<'a> {
     pub selected_snippet: Option<String>,
     pub mask_sensitive: bool,
     pub reveal_sensitive: bool,
-    pub word_explode: Option<WordExplodeRenderData<'a>>,
+    pub custom_bottom_dock: Option<AnyElement>,
 }
 
 /// Renders the right-side preview island (`bg_surface`, radius `12px`, `p=[12,14,12,14]`, `gap=10`).
 pub fn render_preview_card(
-    props: PreviewRenderProps<'_>,
+    mut props: PreviewRenderProps<'_>,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
     let ui_scale = props.ui_scale;
+    let custom_bottom_dock = props.custom_bottom_dock.take();
     let Some(item) = props.item else {
         let (title_text, hint_text) = if props.has_items {
             (
@@ -359,10 +369,9 @@ pub fn render_preview_card(
                 crate::t!("search.empty_hint").to_string(),
             )
         };
-        return div()
-            .size_full()
-            .rounded(px(spx(ui_scale, LayoutSpec::RIGHT_SURFACE_RADIUS)))
-            .bg(palette.bg_surface)
+        let empty_center = div()
+            .flex_1()
+            .w_full()
             .flex()
             .flex_col()
             .items_center()
@@ -396,8 +405,32 @@ pub fn render_preview_card(
                     .text_color(palette.text_muted)
                     .text_center()
                     .child(hint_text),
-            )
-            .into_any_element();
+            );
+        return if let Some(dock) = custom_bottom_dock {
+            div()
+                .size_full()
+                .rounded(px(spx(ui_scale, LayoutSpec::RIGHT_SURFACE_RADIUS)))
+                .bg(palette.bg_surface)
+                .overflow_hidden()
+                .pt(px(spx(ui_scale, 12.0)))
+                .px(px(spx(ui_scale, 14.0)))
+                .pb(px(spx(ui_scale, 12.0)))
+                .flex()
+                .flex_col()
+                .gap(px(spx(ui_scale, 10.0)))
+                .child(empty_center)
+                .child(dock)
+                .into_any_element()
+        } else {
+            div()
+                .size_full()
+                .rounded(px(spx(ui_scale, LayoutSpec::RIGHT_SURFACE_RADIUS)))
+                .bg(palette.bg_surface)
+                .flex()
+                .flex_col()
+                .child(empty_center)
+                .into_any_element()
+        };
     };
 
     let fallback_prep;
@@ -419,40 +452,24 @@ pub fn render_preview_card(
         && !props.reveal_sensitive
         && prep.semantic.sensitive.is_some()
         && item.summary.subtype != SmartSubtype::Jwt;
-    let word_explode_active = !is_masked_sensitive
-        && matches!(item.summary.kind, ClipKind::Text | ClipKind::RichText)
-        && props.word_explode.is_some();
 
     let top_meta = render_clean_top_meta(item, prep, &props, palette, callbacks);
-    let semantic_strip = if word_explode_active {
-        None
-    } else {
-        render_semantic_insights_strip(
-            item.summary.subtype,
-            is_dedicated_cron_card,
-            is_dedicated_otp_card,
-            prep,
-            props.copied_badge,
-            props.mask_sensitive,
-            props.reveal_sensitive,
-            ui_scale,
-            palette,
-            callbacks,
-        )
-    };
+    let semantic_strip = render_semantic_insights_strip(
+        item.summary.subtype,
+        is_dedicated_cron_card,
+        is_dedicated_otp_card,
+        prep,
+        props.copied_badge,
+        props.mask_sensitive,
+        props.reveal_sensitive,
+        ui_scale,
+        palette,
+        callbacks,
+    );
 
     let main_body = if is_masked_sensitive && let Some(sensitive) = prep.semantic.sensitive.as_ref()
     {
         render_masked_sensitive_body(sensitive, ui_scale, palette, callbacks)
-    } else if word_explode_active && let Some(we_data) = props.word_explode.as_ref() {
-        render_word_explode_main(
-            we_data,
-            props.copied_badge,
-            ui_scale,
-            palette,
-            &callbacks.word_explode,
-            &callbacks.on_copy_snippet,
-        )
     } else if is_dedicated_cron_card && let Some(cron) = prep.semantic.cron.as_ref() {
         render_cron_card(
             cron,
@@ -474,7 +491,8 @@ pub fn render_preview_card(
         render_main_section(item, prep, &props, palette, callbacks)
     };
 
-    let bottom_actions = render_clean_action_bar(item, &props, palette, callbacks);
+    let bottom_actions = custom_bottom_dock
+        .unwrap_or_else(|| render_clean_action_bar(item, &props, palette, callbacks));
     div()
         .size_full()
         .rounded(px(spx(ui_scale, LayoutSpec::RIGHT_SURFACE_RADIUS)))

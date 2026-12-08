@@ -2,14 +2,18 @@
 //! and developer identifier case conversion actions (`CORE_CLEANING`, `EXTENDED_CLEANING`,
 //! and `DEVELOPER_NAMING`).
 
+use std::rc::Rc;
+
 use cbx_model::{ClipItemId, TextTransformKind};
 use cbx_ui_primitives::{ThemePalette, mono_font_family, spx};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, FontWeight, div, px};
+use gpui_kit::{AnyElement, App, FontWeight, MouseButton, Window, div, px};
 
 use crate::platform_bridge::ui_weight_bold;
 
-use super::{ContextMenuAction, HistoryPanel};
+use super::ContextMenuAction;
+
+pub(crate) type ContextActionDispatch = Rc<dyn Fn(ContextMenuAction, &mut Window, &mut App)>;
 
 const CLEAN_BLOCK_PAD_Y: f32 = 5.0;
 const CLEAN_BLOCK_PAD_X: f32 = 6.5;
@@ -103,7 +107,7 @@ fn render_transform_chip_row(
     mono: bool,
     ui_scale: f32,
     palette: &ThemePalette,
-    cx: &mut Context<'_, HistoryPanel>,
+    on_action: &ContextActionDispatch,
 ) -> AnyElement {
     let mut row = div()
         .w_full()
@@ -115,6 +119,7 @@ fn render_transform_chip_row(
     for &kind in kinds {
         let btn_id = transform_chip_id(kind);
         let label = transform_chip_label(kind, zh);
+        let cb = Rc::clone(on_action);
         row = row.child(
             div()
                 .id(btn_id)
@@ -138,13 +143,10 @@ fn render_transform_chip_row(
                 .line_height(px(spx(ui_scale, 11.5)))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text_secondary)
-                .on_click(cx.listener(move |this, _, win, cx| {
-                    this.execute_context_menu_action(
-                        ContextMenuAction::ClipCleanPaste { id, kind },
-                        win,
-                        cx,
-                    );
-                }))
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(move |_, win, cx| {
+                    cb(ContextMenuAction::ClipCleanPaste { id, kind }, win, cx);
+                })
                 .child(div().truncate().child(label)),
         );
     }
@@ -154,12 +156,12 @@ fn render_transform_chip_row(
 
 /// Renders the three-row borderless text cleaning and developer identifier naming strip
 /// inside the right-click context menu of text/rich-text history entries.
-pub(super) fn render_clean_paste_block(
+pub(crate) fn render_clean_paste_block(
     id: ClipItemId,
     zh: bool,
     ui_scale: f32,
     palette: &ThemePalette,
-    cx: &mut Context<'_, HistoryPanel>,
+    on_action: &ContextActionDispatch,
 ) -> AnyElement {
     let bold = ui_weight_bold();
     let clean_primary_title = if zh {
@@ -226,7 +228,7 @@ pub(super) fn render_clean_paste_block(
                     false,
                     ui_scale,
                     palette,
-                    cx,
+                    on_action,
                 ))
                 .child(render_transform_chip_row(
                     id,
@@ -235,7 +237,7 @@ pub(super) fn render_clean_paste_block(
                     false,
                     ui_scale,
                     palette,
-                    cx,
+                    on_action,
                 ))
                 .child(render_transform_chip_row(
                     id,
@@ -244,7 +246,7 @@ pub(super) fn render_clean_paste_block(
                     true,
                     ui_scale,
                     palette,
-                    cx,
+                    on_action,
                 )),
         )
         .into_any_element()

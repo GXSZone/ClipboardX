@@ -13,10 +13,8 @@ use cbx_ui_primitives::{ThemePalette, selected_textarea_snippet, was_blind_drag_
 use gpui_kit::{AnyElement, Context, Image, Window};
 use zeroize::Zeroizing;
 
-use crate::history::preview::{
-    PreviewCallbacks, PreviewRenderProps, WordExplodeCallbacks, WordExplodeRenderData,
-    render_preview_card,
-};
+use crate::history::preview::media_file::{clamp_preview_image_pan, step_preview_image_zoom};
+use crate::history::preview::{PreviewCallbacks, PreviewRenderProps, render_preview_card};
 use crate::platform_bridge::supports_trusted_vault_keyring;
 use crate::runtime::UiEvent;
 use crate::vault::{VaultCallbacks, VaultPaneProps, render_vault_right_pane};
@@ -162,7 +160,11 @@ impl HistoryPanel {
                 self.vault_ui
                     .passphrase_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
-                self.focus_search(window, cx);
+                self.focus_for_trigger(
+                    cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
+                    window,
+                    cx,
+                );
                 self.refresh_items(cx);
             }
             Err(err) => {
@@ -209,7 +211,11 @@ impl HistoryPanel {
                 self.vault_ui.editor_error = None;
                 self.revealed_vault_secret = None;
                 self.vault_ui.reveal_password = false;
-                self.focus_search(window, cx);
+                self.focus_for_trigger(
+                    cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
+                    window,
+                    cx,
+                );
                 self.refresh_items(cx);
             }
             Err(err) => {
@@ -323,8 +329,108 @@ impl HistoryPanel {
                 }
                 let _ = weak_scale.update(cx, |p, cx| {
                     p.image_actual_size = !p.image_actual_size;
+                    p.image_zoom_factor = 1.0;
+                    p.image_pan = (0.0, 0.0);
+                    p.image_pan_drag = None;
                     cx.notify();
                 });
+            }),
+            on_set_image_fit_mode: Rc::new({
+                let weak_fit = cx.weak_entity();
+                move |actual, cx| {
+                    if was_blind_drag_consumed() {
+                        return;
+                    }
+                    let _ = weak_fit.update(cx, |p, cx| {
+                        p.image_actual_size = actual;
+                        p.image_zoom_factor = 1.0;
+                        p.image_pan = (0.0, 0.0);
+                        p.image_pan_drag = None;
+                        cx.notify();
+                    });
+                }
+            }),
+            on_wheel_image_zoom: Rc::new({
+                let weak_wheel = cx.weak_entity();
+                let approx_vp = ((right_pane_width - 44.0).max(120.0), 210.0);
+                move |wheel_steps, cx| {
+                    let _ = weak_wheel.update(cx, |p, cx| {
+                        let orig_dims = p
+                            .prepared_preview
+                            .as_ref()
+                            .map_or((0, 0), |prep| prep.image_dims);
+                        let (next_actual, next_zoom) = step_preview_image_zoom(
+                            p.image_actual_size,
+                            p.image_zoom_factor,
+                            wheel_steps,
+                            orig_dims,
+                            approx_vp,
+                        );
+                        p.image_actual_size = next_actual;
+                        p.image_zoom_factor = next_zoom;
+                        if !next_actual {
+                            p.image_pan = (0.0, 0.0);
+                            p.image_pan_drag = None;
+                        } else if orig_dims.0 > 0 && orig_dims.1 > 0 {
+                            let scaled = (
+                                orig_dims.0 as f32 * next_zoom,
+                                orig_dims.1 as f32 * next_zoom,
+                            );
+                            p.image_pan = clamp_preview_image_pan(p.image_pan, scaled, approx_vp);
+                        }
+                        cx.notify();
+                    });
+                }
+            }),
+            on_image_pan_start: Rc::new({
+                let weak_pan_s = cx.weak_entity();
+                move |pos, cx| {
+                    let _ = weak_pan_s.update(cx, |p, cx| {
+                        p.image_pan_drag = Some((pos, p.image_pan));
+                        cx.notify();
+                    });
+                }
+            }),
+            on_image_pan_move: Rc::new({
+                let weak_pan_m = cx.weak_entity();
+                let approx_vp = ((right_pane_width - 44.0).max(120.0), 210.0);
+                move |pos, cx| {
+                    let _ = weak_pan_m.update(cx, |p, cx| {
+                        let Some((start_pos, start_pan)) = p.image_pan_drag else {
+                            return;
+                        };
+                        let dx = f32::from(pos.x) - f32::from(start_pos.x);
+                        let dy = f32::from(pos.y) - f32::from(start_pos.y);
+                        let raw = (start_pan.0 + dx, start_pan.1 + dy);
+                        let orig_dims = p
+                            .prepared_preview
+                            .as_ref()
+                            .map_or((0, 0), |prep| prep.image_dims);
+                        p.image_pan = if orig_dims.0 > 0 && orig_dims.1 > 0 {
+                            clamp_preview_image_pan(
+                                raw,
+                                (
+                                    orig_dims.0 as f32 * p.image_zoom_factor,
+                                    orig_dims.1 as f32 * p.image_zoom_factor,
+                                ),
+                                approx_vp,
+                            )
+                        } else {
+                            raw
+                        };
+                        cx.notify();
+                    });
+                }
+            }),
+            on_image_pan_end: Rc::new({
+                let weak_pan_e = cx.weak_entity();
+                move |cx| {
+                    let _ = weak_pan_e.update(cx, |p, cx| {
+                        if p.image_pan_drag.take().is_some() {
+                            cx.notify();
+                        }
+                    });
+                }
             }),
             on_run_ocr: Rc::new(move |id| {
                 if was_blind_drag_consumed() {
@@ -421,75 +527,6 @@ impl HistoryPanel {
                     });
                 }
             }),
-            word_explode: WordExplodeCallbacks {
-                on_toggle: Rc::new({
-                    let weak_we = cx.weak_entity();
-                    move |cx| {
-                        let _ = weak_we.update(cx, |panel, cx| {
-                            if let Some(item) = panel.selected_item.clone() {
-                                panel.word_explode.toggle_for_item(&item);
-                                cx.notify();
-                            }
-                        });
-                    }
-                }),
-                on_set_mode: Rc::new({
-                    let weak_we = cx.weak_entity();
-                    move |mode, cx| {
-                        let _ = weak_we.update(cx, |panel, cx| {
-                            let item = panel.selected_item.clone();
-                            panel.word_explode.set_mode(mode, item.as_ref());
-                            cx.notify();
-                        });
-                    }
-                }),
-                on_set_join_mode: Rc::new({
-                    let weak_we = cx.weak_entity();
-                    move |jm, cx| {
-                        let _ = weak_we.update(cx, |panel, cx| {
-                            panel.word_explode.set_join_mode(jm);
-                            cx.notify();
-                        });
-                    }
-                }),
-                on_click_token: Rc::new({
-                    let weak_we = cx.weak_entity();
-                    move |tok_idx, shift_held, cx| {
-                        let _ = weak_we.update(cx, |panel, cx| {
-                            panel.word_explode.handle_token_click(tok_idx, shift_held);
-                            cx.notify();
-                        });
-                    }
-                }),
-                on_select_all: Rc::new({
-                    let weak_we = cx.weak_entity();
-                    move |cx| {
-                        let _ = weak_we.update(cx, |panel, cx| {
-                            panel.word_explode.select_all();
-                            cx.notify();
-                        });
-                    }
-                }),
-                on_clear_selection: Rc::new({
-                    let weak_we = cx.weak_entity();
-                    move |cx| {
-                        let _ = weak_we.update(cx, |panel, cx| {
-                            panel.word_explode.clear_selection();
-                            cx.notify();
-                        });
-                    }
-                }),
-                on_paste_joined: Rc::new({
-                    let rt_we = Rc::clone(&self.runtime);
-                    let req_we = Rc::clone(&self.on_request);
-                    move |joined| {
-                        if !joined.is_empty() {
-                            rt_we.execute_raw_text_paste(joined);
-                            (req_we)(PanelRequest::AfterPaste);
-                        }
-                    }
-                }),
-            },
         };
 
         let active_ocr_tag = self.runtime.active_ocr_short_name();
@@ -503,19 +540,8 @@ impl HistoryPanel {
             .selected_item
             .as_ref()
             .is_some_and(|it| self.revealed_sensitive_id == Some(it.summary.id));
-        let cached_exploded = self
-            .selected_item
-            .as_ref()
-            .filter(|it| self.word_explode.is_active_for(it))
-            .and_then(|it| self.word_explode.cached_result_for(it));
-        let word_explode_view = cached_exploded
-            .as_ref()
-            .map(|exploded| WordExplodeRenderData {
-                mode: self.word_explode.mode,
-                join_mode: self.word_explode.join_mode,
-                exploded: exploded.as_ref(),
-                selected_indices: &self.word_explode.selected_indices,
-            });
+        let custom_bottom_dock =
+            self.render_right_pane_batch_dock(cfg.ui_scale_factor(), right_pane_width, palette, cx);
         render_preview_card(
             PreviewRenderProps {
                 item: self.selected_item.as_ref(),
@@ -523,6 +549,9 @@ impl HistoryPanel {
                 has_items: !self.rows.is_empty(),
                 image_preview: cached_image,
                 image_actual_size: self.image_actual_size,
+                image_zoom_factor: self.image_zoom_factor,
+                image_pan: self.image_pan,
+                image_panning: self.image_pan_drag.is_some(),
                 group_name,
                 copied_badge,
                 native_ocr_tag: &active_ocr_tag,
@@ -535,7 +564,7 @@ impl HistoryPanel {
                 selected_snippet,
                 mask_sensitive: cfg.mask_sensitive_preview,
                 reveal_sensitive,
-                word_explode: word_explode_view,
+                custom_bottom_dock,
             },
             palette,
             &callbacks,
@@ -589,7 +618,11 @@ impl HistoryPanel {
                         Ok(true) => {
                             p.vault_ui.unlock_error = None;
                             p.vault_ui.unlock_key_mismatch = false;
-                            p.focus_search(window, cx);
+                            p.focus_for_trigger(
+                                cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
+                                window,
+                                cx,
+                            );
                             p.refresh_items(cx);
                         }
                         Ok(false) => {

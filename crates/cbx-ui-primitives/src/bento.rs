@@ -12,7 +12,7 @@ use gpui_kit::{
     Window, div, px,
 };
 
-use crate::assets::{AppIcon, app_icon};
+use crate::assets::{AppIcon, KitIcon, app_icon, kit_icon};
 use crate::controls::{SegmentClickHandler, scaled_toggle_track, spx, was_blind_drag_consumed};
 use crate::theme::{ThemePalette, inter_font_family};
 
@@ -100,6 +100,7 @@ pub fn bento_switch_card(
         .w_full()
         .rounded(px(spx(ui_scale, LayoutSpec::SETTINGS_CARD_RADIUS)))
         .bg(palette.bg_subcard)
+        .when(!disabled, |el| el.hover(|s| s.bg(palette.accent_blue_soft)))
         .pt(px(spx(ui_scale, 9.0)))
         .pb(px(spx(ui_scale, 9.0)))
         .pl(px(spx(ui_scale, 12.0)))
@@ -332,6 +333,28 @@ pub fn keycap_pill(
         .into_any_element()
 }
 
+/// Vector `Icon/Enter` keycap badge (`19.5x15.0, r=4`) matching the active list-row
+/// and primary context-menu return indicator.
+pub fn enter_keycap_pill(tone: KeycapTone, ui_scale: f32, palette: &ThemePalette) -> AnyElement {
+    let (bg, fg) = match tone {
+        KeycapTone::Default => (palette.bg_keycap, palette.text_muted),
+        KeycapTone::Muted => (palette.bg_keycap_muted, palette.text_muted),
+        KeycapTone::Selected => (palette.bg_selected_keycap, palette.accent_blue),
+        KeycapTone::SolidBlue => (palette.accent_blue, palette.accent_on_primary),
+    };
+    div()
+        .w(px(spx(ui_scale, 19.5)))
+        .h(px(spx(ui_scale, 15.0)))
+        .rounded(px(spx(ui_scale, 4.0)))
+        .bg(bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .child(kit_icon(KitIcon::CornerDownLeft, spx(ui_scale, 9.5), fg))
+        .into_any_element()
+}
+
 /// Semantic colored badge tile (`26x26 r=7` on list rows, `36x36 r=10` on vault detail header).
 pub fn type_badge_tile(
     label: &str,
@@ -515,34 +538,28 @@ pub struct SeamlessRowGeometry {
 }
 
 impl SeamlessRowGeometry {
-    /// Dual-pane main history list row (`w=244, h=46, r=8, p=[6,7,6,8], g=7, btn=18`).
+    /// Dual-pane main history list row (`w=316, h=46, r=8, p=[6,8,6,8], g=8, btn=18`).
     pub const DUAL_HISTORY: Self = Self {
         base_height: LayoutSpec::LIST_ROW_HEIGHT,
-        radius: LayoutSpec::LIST_ROW_RADIUS,
-        pad_top: 6.0,
-        pad_right: 7.0,
-        pad_bottom: 6.0,
-        pad_left: 8.0,
-        item_gap: 7.0,
-        micro_btn_size: 18.0,
-    };
-
-    /// Dual-pane account vault list row (`w=236, h=45, r=8, p=[6,7,6,8], g=7, btn=18`).
-    pub const DUAL_VAULT: Self = Self {
-        base_height: LayoutSpec::LIST_ROW_VAULT_HEIGHT,
-        ..Self::DUAL_HISTORY
-    };
-
-    /// Slim quick-paste list row (`w=316, h=44, r=8, p=[6,8,6,8], g=9, btn=20`).
-    pub const SLIM_QUICK_PASTE: Self = Self {
-        base_height: LayoutSpec::LIST_ROW_SLIM_HEIGHT,
         radius: LayoutSpec::LIST_ROW_RADIUS,
         pad_top: 6.0,
         pad_right: 8.0,
         pad_bottom: 6.0,
         pad_left: 8.0,
-        item_gap: 9.0,
-        micro_btn_size: 20.0,
+        item_gap: 8.0,
+        micro_btn_size: 18.0,
+    };
+
+    /// Dual-pane account vault list row (`w=316, h=45, r=8, p=[6,8,6,8], g=8, btn=18`).
+    pub const DUAL_VAULT: Self = Self {
+        base_height: LayoutSpec::LIST_ROW_VAULT_HEIGHT,
+        ..Self::DUAL_HISTORY
+    };
+
+    /// Slim quick-paste list row (`w=316, h=46, r=8, p=[6,8,6,8], g=8, btn=18`).
+    pub const SLIM_QUICK_PASTE: Self = Self {
+        base_height: LayoutSpec::LIST_ROW_SLIM_HEIGHT,
+        ..Self::DUAL_HISTORY
     };
 
     /// Slim account row (`w=316, h=46, r=8, p=[6,8,6,8], g=9, btn=20`).
@@ -588,6 +605,8 @@ pub fn seamless_list_row_shell(
         palette.bg_hover
     };
 
+    let v_pad_scale = ui_scale.min(1.0);
+
     div()
         .id(id)
         .w_full()
@@ -595,9 +614,9 @@ pub fn seamless_list_row_shell(
         .rounded(px(spx(ui_scale, geom.radius)))
         .bg(fill)
         .hover(move |s| s.bg(hover_bg))
-        .pt(px(spx(ui_scale, geom.pad_top)))
+        .pt(px(spx(v_pad_scale, geom.pad_top)))
         .pr(px(spx(ui_scale, geom.pad_right)))
-        .pb(px(spx(ui_scale, geom.pad_bottom)))
+        .pb(px(spx(v_pad_scale, geom.pad_bottom)))
         .pl(px(spx(ui_scale, geom.pad_left)))
         .flex()
         .items_center()
@@ -635,8 +654,12 @@ mod tests {
         assert_eq!(SeamlessRowGeometry::DUAL_HISTORY.base_height, 46.0);
         assert_eq!(SeamlessRowGeometry::DUAL_HISTORY.micro_btn_size, 18.0);
         assert_eq!(SeamlessRowGeometry::DUAL_VAULT.base_height, 45.0);
-        assert_eq!(SeamlessRowGeometry::SLIM_QUICK_PASTE.base_height, 44.0);
-        assert_eq!(SeamlessRowGeometry::SLIM_QUICK_PASTE.micro_btn_size, 20.0);
+        assert_eq!(SeamlessRowGeometry::SLIM_QUICK_PASTE.base_height, 46.0);
+        assert_eq!(SeamlessRowGeometry::SLIM_QUICK_PASTE.micro_btn_size, 18.0);
+        assert_eq!(
+            SeamlessRowGeometry::SLIM_QUICK_PASTE,
+            SeamlessRowGeometry::DUAL_HISTORY
+        );
         assert_eq!(SeamlessRowGeometry::SLIM_ACCOUNT.base_height, 46.0);
         assert_eq!(SeamlessRowGeometry::COMPACT_SINGLE_31.base_height, 31.0);
         assert_eq!(SeamlessRowGeometry::COMPACT_SINGLE_31.radius, 7.0);

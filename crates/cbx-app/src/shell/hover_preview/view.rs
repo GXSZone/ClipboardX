@@ -8,12 +8,12 @@ use cbx_engine::format_bytes;
 use cbx_model::{ClipItem, ClipKind, SmartSubtype};
 use cbx_ui_primitives::{
     SelectableTextSpec, ThemePalette, inter_font_family, mono_font_family,
-    render_selectable_text_box, selected_textarea_snippet, ui_font_family,
+    render_selectable_text_box, selected_textarea_snippet, spx, ui_font_family,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, Hsla, Image, ImageSource, MouseButton, ObjectFit,
-    SharedString, div, img, px,
+    AnyElement, Context, FontWeight, Hsla, Image, ImageSource, MouseButton, MouseDownEvent,
+    ObjectFit, SharedString, div, img, px,
 };
 
 use crate::history::HoverPreviewContent;
@@ -22,8 +22,7 @@ use crate::i18n::current_locale;
 use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
 use crate::shell::hover_preview::HoverPreviewPopupView;
 use crate::shell::hover_preview::spec::{
-    HOVER_CARD_RADIUS, HOVER_IMAGE_CARD_PADDING, HOVER_IMAGE_CARD_RADIUS, HOVER_IMAGE_INNER_RADIUS,
-    hover_content_supports_custom_height,
+    HOVER_IMAGE_CARD_PADDING, HOVER_IMAGE_INNER_RADIUS, hover_zoom_percent, hover_zoom_ui_scale,
 };
 use crate::t;
 
@@ -51,9 +50,9 @@ impl HoverPreviewPopupView {
                 image,
                 image_orig_dims,
             } => {
-                // Compact 80px borderless white image hover card with 6px frame and r=7 inner slot.
+                // Compact borderless white image hover card with 6px frame and r=7 inner slot,
+                // smoothly scaling via mouse wheel without bottom drag handles.
                 if item.summary.kind == ClipKind::Image && self.spec.geometry.compact_image {
-                    let is_resizing = self.resizing_height.is_some();
                     let fit = if self.spec.geometry.card_h <= 96.0 {
                         ObjectFit::Cover
                     } else {
@@ -84,12 +83,22 @@ impl HoverPreviewPopupView {
                             .child(label)
                             .into_any_element()
                     };
+                    let zoom_pill = self.render_zoom_reset_pill(1.0, palette, cx);
 
                     return div()
                         .relative()
                         .size_full()
-                        .rounded(px(HOVER_IMAGE_CARD_RADIUS))
+                        .rounded(px(self.spec.geometry.card_radius))
                         .p(px(HOVER_IMAGE_CARD_PADDING))
+                        .on_mouse_down(
+                            MouseButton::Left,
+                            cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                                if ev.click_count >= 2 {
+                                    cx.stop_propagation();
+                                    this.reset_zoom(window, cx);
+                                }
+                            }),
+                        )
                         .child(
                             div()
                                 .size_full()
@@ -98,33 +107,9 @@ impl HoverPreviewPopupView {
                                 .overflow_hidden()
                                 .child(slot_content),
                         )
-                        .child(
-                            div()
-                                .id("hover-preview-resize-handle")
-                                .occlude()
-                                .absolute()
-                                .bottom_0()
-                                .left_0()
-                                .right_0()
-                                .h(px(7.0))
-                                .cursor_ns_resize()
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .on_mouse_down(
-                                    MouseButton::Left,
-                                    cx.listener(Self::start_height_resize),
-                                )
-                                .when(is_resizing, |el| {
-                                    el.child(
-                                        div()
-                                            .w(px(24.0))
-                                            .h(px(2.5))
-                                            .rounded(px(999.0))
-                                            .bg(palette.accent_blue),
-                                    )
-                                }),
-                        )
+                        .when_some(zoom_pill, |el, pill| {
+                            el.child(div().absolute().top(px(8.0)).right(px(8.0)).child(pill))
+                        })
                         .into_any_element();
                 }
 
@@ -229,6 +214,8 @@ impl HoverPreviewPopupView {
             },
         };
 
+        let ui_s = hover_zoom_ui_scale(self.zoom_steps);
+        let zoom_pill = self.render_zoom_reset_pill(ui_s, palette, cx);
         let header_action = self.render_header_chip(item, prep, copied_key, palette, cx);
         let body = self.render_clip_body(
             HoverPreviewRenderParams {
@@ -241,8 +228,6 @@ impl HoverPreviewPopupView {
             },
             cx,
         );
-        let resizable = hover_content_supports_custom_height(&self.spec.content);
-        let is_resizing = self.resizing_height.is_some();
         let hover_semantic_badge: Option<(String, String, Hsla, Hsla)> =
             if let Some(cron) = prep.semantic.cron.as_ref() {
                 Some((
@@ -275,15 +260,15 @@ impl HoverPreviewPopupView {
 
         div()
             .size_full()
-            .rounded(px(HOVER_CARD_RADIUS))
+            .rounded(px(self.spec.geometry.card_radius))
             .font_family(ui_font_family())
             .text_color(palette.text_primary)
-            .pt(px(12.0))
-            .px(px(14.0))
-            .pb(px(if resizable { 3.0 } else { 12.0 }))
+            .pt(px(spx(ui_s, 12.0)))
+            .px(px(spx(ui_s, 14.0)))
+            .pb(px(spx(ui_s, 12.0)))
             .flex()
             .flex_col()
-            .gap(px(8.0))
+            .gap(px(spx(ui_s, 8.0)))
             .overflow_hidden()
             .child(
                 div()
@@ -292,25 +277,34 @@ impl HoverPreviewPopupView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(6.0))
+                    .gap(px(spx(ui_s, 6.0)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                            if ev.click_count >= 2 {
+                                cx.stop_propagation();
+                                this.reset_zoom(window, cx);
+                            }
+                        }),
+                    )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(5.0))
+                            .gap(px(spx(ui_s, 5.0)))
                             .min_w_0()
                             .flex_1()
                             .child(
                                 div()
-                                    .size(px(6.5))
+                                    .size(px(spx(ui_s, 6.5)))
                                     .rounded(px(999.0))
                                     .flex_shrink_0()
                                     .bg(dot_color),
                             )
                             .child(
                                 div()
-                                    .text_size(px(11.0))
-                                    .line_height(px(14.0))
+                                    .text_size(px(spx(ui_s, 11.0)))
+                                    .line_height(px(spx(ui_s, 14.0)))
                                     .font_weight(if has_alias {
                                         ui_weight_bold()
                                     } else {
@@ -326,8 +320,8 @@ impl HoverPreviewPopupView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(10.0))
-                                    .line_height(px(13.0))
+                                    .text_size(px(spx(ui_s, 10.0)))
+                                    .line_height(px(spx(ui_s, 13.0)))
                                     .text_color(palette.text_muted)
                                     .truncate()
                                     .child(if metric.is_empty() {
@@ -337,7 +331,17 @@ impl HoverPreviewPopupView {
                                     }),
                             ),
                     )
-                    .when_some(header_action, |el, chip| el.child(chip)),
+                    .when(zoom_pill.is_some() || header_action.is_some(), |el| {
+                        el.child(
+                            div()
+                                .flex_shrink_0()
+                                .flex()
+                                .items_center()
+                                .gap(px(spx(ui_s, 4.0)))
+                                .when_some(zoom_pill, |d, pill| d.child(pill))
+                                .when_some(header_action, |d, chip| d.child(chip)),
+                        )
+                    }),
             )
             .when_some(
                 hover_semantic_badge,
@@ -387,29 +391,43 @@ impl HoverPreviewPopupView {
                     .overflow_hidden()
                     .child(body),
             )
-            .when(resizable, |el| {
-                el.child(
-                    div()
-                        .id("hover-preview-resize-handle")
-                        .occlude()
-                        .w_full()
-                        .h(px(10.0))
-                        .flex_shrink_0()
-                        .cursor_ns_resize()
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .on_mouse_down(MouseButton::Left, cx.listener(Self::start_height_resize))
-                        .child(div().w(px(34.0)).h(px(3.0)).rounded(px(999.0)).bg(
-                            if is_resizing {
-                                palette.accent_blue
-                            } else {
-                                palette.bg_control_secondary
-                            },
-                        )),
-                )
-            })
             .into_any_element()
+    }
+
+    pub(super) fn render_zoom_reset_pill(
+        &self,
+        ui_s: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<AnyElement> {
+        if self.zoom_steps == 0 {
+            return None;
+        }
+        let pct = hover_zoom_percent(self.zoom_steps);
+        Some(
+            div()
+                .id("hov-zoom-reset-chip")
+                .debug_selector(|| "hov-zoom-reset-chip".to_owned())
+                .cursor_pointer()
+                .flex_shrink_0()
+                .px(px(spx(ui_s, 6.0)))
+                .py(px(spx(ui_s, 2.0)))
+                .rounded(px(spx(ui_s, 5.0)))
+                .bg(palette.accent_blue_soft)
+                .hover(|s| s.opacity(0.86))
+                .font_family(mono_font_family())
+                .text_size(px(spx(ui_s, 9.0)))
+                .line_height(px(spx(ui_s, 12.0)))
+                .font_weight(FontWeight::BOLD)
+                .text_color(palette.accent_blue)
+                .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+                .on_click(cx.listener(|this, _, window, cx| {
+                    cx.stop_propagation();
+                    this.reset_zoom(window, cx);
+                }))
+                .child(format!("{pct}%"))
+                .into_any_element(),
+        )
     }
 
     fn render_header_chip(

@@ -147,6 +147,91 @@ pub const fn should_dismiss_on_blur(blur_exempt: bool, on_settings: bool) -> boo
     !blur_exempt && !on_settings
 }
 
+/// Trigger source requesting keyboard focus transfer inside the history panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum SearchFocusTrigger {
+    /// User explicitly left-clicked inside the search input bar.
+    ExplicitPointerClick,
+    /// User explicitly pressed `Ctrl+F` (or `Cmd+F` on macOS).
+    ExplicitShortcut,
+    /// Panel initialized, summoned via global hotkey, expanded from capsule, or returned from Settings.
+    PanelSummonOrRestore,
+    /// Global summon hotkey was physically released.
+    HotkeyPhysicalRelease,
+    /// An inline dialog, modal overlay, or editor surface was closed.
+    SubmodalDismissed,
+}
+
+/// Decides whether the search text input is allowed to claim keyboard focus for `trigger`.
+///
+/// Search focus is strictly opt-in: only an explicit pointer click on the search slot or an
+/// explicit `Ctrl/Cmd+F` shortcut focuses the text input; every automatic summon, restore,
+/// hotkey release, or submodal exit keeps focus on the panel root handle so no unwanted caret
+/// blinks and hover-expanded panels never lock open unexpectedly.
+pub const fn should_focus_search_input(
+    trigger: SearchFocusTrigger,
+    arbiter_allows_focus: bool,
+) -> bool {
+    arbiter_allows_focus
+        && matches!(
+            trigger,
+            SearchFocusTrigger::ExplicitPointerClick | SearchFocusTrigger::ExplicitShortcut
+        )
+}
+
+/// Inputs deciding whether a capsule hover-expanded panel has been explicitly locked open by the
+/// user or remains eligible for pointer-leave auto-collapse.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoverExpandLockState {
+    pub hover_expanded: bool,
+    pub search_focused: bool,
+    pub editing_inline: bool,
+    pub on_settings: bool,
+    pub window_pinned: bool,
+}
+
+/// Returns `true` when a hover-expanded panel should exit temporary hover-expand mode and promote
+/// into a user-locked focused panel.
+///
+/// Passive OS foreground notifications (for example after dismissing an owned popup window) must
+/// never clear `hover_expanded`; promotion occurs strictly when the user focuses the search input,
+/// opens an inline form or modal, navigates to Settings, or pins the window.
+pub const fn should_promote_hover_expanded_to_focused(state: HoverExpandLockState) -> bool {
+    state.hover_expanded
+        && (state.search_focused
+            || state.editing_inline
+            || state.on_settings
+            || state.window_pinned)
+}
+
+/// Inputs deciding whether a hover-expanded panel should collapse back into the standby capsule.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HoverExpandedCollapseInput {
+    pub lock: HoverExpandLockState,
+    pub already_closing: bool,
+    pub pointer_over_any_surface: bool,
+    pub elapsed_since_leave: Option<Duration>,
+    pub collapse_delay: Duration,
+}
+
+/// Evaluates whether a hover-expanded full panel should collapse back to the mini-capsule now.
+///
+/// Even if the process passively holds OS foreground focus, leaving the main panel, hover preview,
+/// and external context menu surfaces for at least `collapse_delay` collapses the panel cleanly
+/// whenever the user has not explicitly locked focus via [`should_promote_hover_expanded_to_focused`].
+pub fn should_collapse_hover_expanded_panel(input: HoverExpandedCollapseInput) -> bool {
+    if !input.lock.hover_expanded
+        || should_promote_hover_expanded_to_focused(input.lock)
+        || input.already_closing
+        || input.pointer_over_any_surface
+    {
+        return false;
+    }
+    input
+        .elapsed_since_leave
+        .is_some_and(|elapsed| elapsed >= input.collapse_delay)
+}
+
 /// Progressive memory reclamation tiers while resting quietly in capsule or tray standby.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum IdleReclaimTier {
@@ -417,5 +502,159 @@ mod tests {
             false,
             None,
         ));
+    }
+
+    #[test]
+    fn counterexample_search_focus_rejects_panel_summon_hotkey_release_and_submodal_exit() {
+        for automatic_trigger in [
+            SearchFocusTrigger::PanelSummonOrRestore,
+            SearchFocusTrigger::HotkeyPhysicalRelease,
+            SearchFocusTrigger::SubmodalDismissed,
+        ] {
+            assert!(
+                !should_focus_search_input(automatic_trigger, true),
+                "automatic trigger {automatic_trigger:?} must never auto-focus search input"
+            );
+            assert!(!should_focus_search_input(automatic_trigger, false));
+        }
+
+        assert!(should_focus_search_input(
+            SearchFocusTrigger::ExplicitPointerClick,
+            true
+        ));
+        assert!(should_focus_search_input(
+            SearchFocusTrigger::ExplicitShortcut,
+            true
+        ));
+        assert!(!should_focus_search_input(
+            SearchFocusTrigger::ExplicitPointerClick,
+            false
+        ));
+        assert!(!should_focus_search_input(
+            SearchFocusTrigger::ExplicitShortcut,
+            false
+        ));
+    }
+
+    #[test]
+    fn counterexample_capsule_hover_expand_still_collapses_on_pointer_leave_after_passive_os_focus()
+    {
+        // Reproduces the exact user-reported deadlock:
+        // 1. Mini-capsule expands on hover (`hover_expanded = true`).
+        // 2. An owned popup closes or residual OS foreground lands on ClipboardX, without the user
+        //    clicking the search input, opening an inline form, entering Settings, or pinning.
+        let unlocked = HoverExpandLockState {
+            hover_expanded: true,
+            search_focused: false,
+            editing_inline: false,
+            on_settings: false,
+            window_pinned: false,
+        };
+        assert!(
+            !should_promote_hover_expanded_to_focused(unlocked),
+            "passive OS foreground without explicit search/editor/settings/pin must not lock hover-expanded panel"
+        );
+
+        let delay = Duration::from_millis(260);
+        assert!(!should_collapse_hover_expanded_panel(
+            HoverExpandedCollapseInput {
+                lock: unlocked,
+                already_closing: false,
+                pointer_over_any_surface: false,
+                elapsed_since_leave: Some(Duration::from_millis(259)),
+                collapse_delay: delay,
+            }
+        ));
+        assert!(should_collapse_hover_expanded_panel(
+            HoverExpandedCollapseInput {
+                lock: unlocked,
+                already_closing: false,
+                pointer_over_any_surface: false,
+                elapsed_since_leave: Some(delay),
+                collapse_delay: delay,
+            }
+        ));
+
+        // Once the user explicitly clicks the search box, pointer-leave auto-collapse pauses so
+        // typing is never interrupted mid-sentence.
+        let search_locked = HoverExpandLockState {
+            search_focused: true,
+            ..unlocked
+        };
+        assert!(should_promote_hover_expanded_to_focused(search_locked));
+        assert!(!should_collapse_hover_expanded_panel(
+            HoverExpandedCollapseInput {
+                lock: search_locked,
+                already_closing: false,
+                pointer_over_any_surface: false,
+                elapsed_since_leave: Some(Duration::from_millis(800)),
+                collapse_delay: delay,
+            }
+        ));
+    }
+
+    #[test]
+    fn property_hover_expanded_collapse_and_search_focus_gate_invariants() {
+        let triggers = [
+            SearchFocusTrigger::ExplicitPointerClick,
+            SearchFocusTrigger::ExplicitShortcut,
+            SearchFocusTrigger::PanelSummonOrRestore,
+            SearchFocusTrigger::HotkeyPhysicalRelease,
+            SearchFocusTrigger::SubmodalDismissed,
+        ];
+        for trigger in triggers {
+            for arbiter_ok in [false, true] {
+                let got = should_focus_search_input(trigger, arbiter_ok);
+                let is_explicit = matches!(
+                    trigger,
+                    SearchFocusTrigger::ExplicitPointerClick | SearchFocusTrigger::ExplicitShortcut
+                );
+                assert_eq!(got, arbiter_ok && is_explicit);
+            }
+        }
+
+        let collapse_delay = Duration::from_millis(240);
+        for mask in 0u32..128 {
+            let hover_expanded = (mask & 1) != 0;
+            let search_focused = (mask & 2) != 0;
+            let editing_inline = (mask & 4) != 0;
+            let on_settings = (mask & 8) != 0;
+            let window_pinned = (mask & 16) != 0;
+            let already_closing = (mask & 32) != 0;
+            let pointer_over = (mask & 64) != 0;
+
+            let lock = HoverExpandLockState {
+                hover_expanded,
+                search_focused,
+                editing_inline,
+                on_settings,
+                window_pinned,
+            };
+            let promoted = should_promote_hover_expanded_to_focused(lock);
+            let any_user_lock = search_focused || editing_inline || on_settings || window_pinned;
+            assert_eq!(promoted, hover_expanded && any_user_lock);
+
+            for elapsed_opt in [
+                None,
+                Some(Duration::from_millis(0)),
+                Some(Duration::from_millis(239)),
+                Some(Duration::from_millis(240)),
+                Some(Duration::from_millis(600)),
+            ] {
+                let collapse = should_collapse_hover_expanded_panel(HoverExpandedCollapseInput {
+                    lock,
+                    already_closing,
+                    pointer_over_any_surface: pointer_over,
+                    elapsed_since_leave: elapsed_opt,
+                    collapse_delay,
+                });
+                let expected = hover_expanded
+                    && !any_user_lock
+                    && !already_closing
+                    && !pointer_over
+                    && elapsed_opt.is_some_and(|d| d >= collapse_delay);
+                assert_eq!(collapse, expected);
+            }
+        }
     }
 }

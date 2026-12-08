@@ -158,16 +158,22 @@ pub(super) fn render_clean_top_meta(
 
     let utility_chip: Option<AnyElement> = match summary.kind {
         ClipKind::Image => {
+            let set_fit_cb = Rc::clone(&callbacks.on_set_image_fit_mode);
             let toggle_cb = Rc::clone(&callbacks.on_toggle_image_scale);
             let save_cb = Rc::clone(&callbacks.on_save_image);
             let img_id = summary.id;
             let img_saved = copied_badge == Some("top-img-save-chip");
-            let scale_label = if image_actual_size {
-                crate::t!("preview.actual_scale").to_string()
-            } else if zh {
+            let fit_active = !image_actual_size;
+            let zoom_pct = (props.image_zoom_factor * 100.0).round() as u32;
+            let fit_label = if zh {
                 "适应窗口".to_owned()
             } else {
                 crate::t!("preview.fit_scale").to_string()
+            };
+            let actual_label = if image_actual_size && zoom_pct != 100 {
+                format!("{zoom_pct}%")
+            } else {
+                crate::t!("preview.actual_scale").to_string()
             };
             let save_label = if img_saved {
                 format!("{} ✓", crate::t!("settings.saved"))
@@ -179,14 +185,79 @@ pub(super) fn render_clean_top_meta(
                     .flex()
                     .items_center()
                     .gap(px(spx(ui_scale, 4.0)))
-                    .child(render_top_utility_chip(
-                        "top-img-scale-chip",
-                        scale_label,
-                        false,
-                        ui_scale,
-                        palette,
-                        move |cx| toggle_cb(cx),
-                    ))
+                    .child(
+                        div()
+                            .id("top-img-fit-chip")
+                            .debug_selector(|| "top-img-fit-chip".to_owned())
+                            .cursor_pointer()
+                            .px(px(spx(ui_scale, 7.5)))
+                            .py(px(spx(ui_scale, 3.0)))
+                            .rounded(px(spx(ui_scale, 6.0)))
+                            .bg(if fit_active {
+                                palette.accent_blue_soft
+                            } else {
+                                palette.bg_control_secondary
+                            })
+                            .hover(|s| s.opacity(0.86))
+                            .text_size(px(spx(ui_scale, 10.0)))
+                            .line_height(px(spx(ui_scale, 14.0)))
+                            .font_weight(if fit_active {
+                                ui_weight_bold()
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if fit_active {
+                                palette.accent_blue
+                            } else {
+                                palette.text_secondary
+                            })
+                            .on_click(move |_, _, cx| {
+                                if !was_blind_drag_consumed() {
+                                    set_fit_cb(false, cx);
+                                }
+                            })
+                            .child(fit_label),
+                    )
+                    .child(
+                        div()
+                            .id("top-img-scale-chip")
+                            .debug_selector(|| "top-img-scale-chip".to_owned())
+                            .cursor_pointer()
+                            .px(px(spx(ui_scale, 7.5)))
+                            .py(px(spx(ui_scale, 3.0)))
+                            .rounded(px(spx(ui_scale, 6.0)))
+                            .bg(if image_actual_size {
+                                palette.accent_blue_soft
+                            } else {
+                                palette.bg_control_secondary
+                            })
+                            .hover(|s| s.opacity(0.86))
+                            .text_size(px(spx(ui_scale, 10.0)))
+                            .line_height(px(spx(ui_scale, 14.0)))
+                            .font_weight(if image_actual_size {
+                                ui_weight_bold()
+                            } else {
+                                FontWeight::MEDIUM
+                            })
+                            .text_color(if image_actual_size {
+                                palette.accent_blue
+                            } else {
+                                palette.text_secondary
+                            })
+                            .on_click({
+                                let set_actual_cb = Rc::clone(&callbacks.on_set_image_fit_mode);
+                                move |_, _, cx| {
+                                    if !was_blind_drag_consumed() {
+                                        if image_actual_size && zoom_pct != 100 {
+                                            set_actual_cb(true, cx);
+                                        } else {
+                                            toggle_cb(cx);
+                                        }
+                                    }
+                                }
+                            })
+                            .child(actual_label),
+                    )
                     .child(render_top_utility_chip(
                         "top-img-save-chip",
                         save_label,
@@ -226,48 +297,6 @@ pub(super) fn render_clean_top_meta(
                         .into_any_element(),
                 );
             }
-            let explode_active = props.word_explode.is_some();
-            let explode_cb = Rc::clone(&callbacks.word_explode.on_toggle);
-            let explode_label = if explode_active {
-                crate::t!("word_explode.active_btn").to_string()
-            } else {
-                crate::t!("word_explode.toggle_btn").to_string()
-            };
-            text_chips.push(
-                div()
-                    .id("top-word-explode-chip")
-                    .debug_selector(|| "top-word-explode-chip".to_owned())
-                    .cursor_pointer()
-                    .px(px(spx(ui_scale, 8.0)))
-                    .py(px(spx(ui_scale, 3.0)))
-                    .rounded(px(spx(ui_scale, 6.0)))
-                    .bg(if explode_active {
-                        palette.accent_blue_soft
-                    } else {
-                        palette.bg_control_secondary
-                    })
-                    .hover(|s| s.opacity(0.86))
-                    .text_size(px(spx(ui_scale, 10.0)))
-                    .line_height(px(spx(ui_scale, 14.0)))
-                    .font_weight(if explode_active {
-                        ui_weight_bold()
-                    } else {
-                        FontWeight::MEDIUM
-                    })
-                    .text_color(if explode_active {
-                        palette.accent_blue
-                    } else {
-                        palette.text_secondary
-                    })
-                    .on_click(move |_, _, cx| {
-                        if !was_blind_drag_consumed() {
-                            explode_cb(cx);
-                        }
-                    })
-                    .child(explode_label)
-                    .into_any_element(),
-            );
-
             let ext_cb = Rc::clone(&callbacks.on_open_external_editor);
             let ext_id = summary.id;
             text_chips.push(render_top_utility_chip(
@@ -470,7 +499,17 @@ pub(super) fn render_clean_action_bar(
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
     let ui_scale = props.ui_scale;
-    let tier = ActionDockTier::from_right_pane_width(props.right_pane_width, ui_scale);
+    // Account for the preview island's horizontal padding (`14px * 2 = 28px`) so secondary
+    // buttons collapse cleanly before the rightmost delete button can ever clip.
+    let dock_inner_norm = (props.right_pane_width / ui_scale.max(0.5)) - 28.0;
+    let ultra_tight = dock_inner_norm < 292.0;
+    let tier = if dock_inner_norm < 372.0 {
+        ActionDockTier::Compact
+    } else if dock_inner_norm >= 500.0 {
+        ActionDockTier::Wide
+    } else {
+        ActionDockTier::Standard
+    };
     let zh = is_zh_locale();
 
     let id = item.summary.id;
@@ -660,7 +699,7 @@ pub(super) fn render_clean_action_bar(
         .flex_shrink_0()
         .flex()
         .items_center()
-        .gap(px(spx(ui_scale, 5.0)));
+        .gap(px(spx(ui_scale, if ultra_tight { 4.0 } else { 5.0 })));
 
     if tier == ActionDockTier::Wide {
         if is_editable_text {
@@ -753,7 +792,7 @@ pub(super) fn render_clean_action_bar(
                 move |_, win, cx| on_alias(win, cx),
             ));
         }
-        if is_editable_text {
+        if is_editable_text && !ultra_tight {
             right_group = right_group.child(action_dock_icon_btn(
                 "preview-act-edit",
                 app_icon(AppIcon::Edit, spx(ui_scale, 14.0), palette.text_secondary),
@@ -764,8 +803,8 @@ pub(super) fn render_clean_action_bar(
                 move |_, win, cx| on_edit(win, cx),
             ));
         }
-        right_group = right_group
-            .child(action_dock_icon_btn(
+        if !ultra_tight {
+            right_group = right_group.child(action_dock_icon_btn(
                 "preview-act-pin-screen",
                 app_icon(
                     AppIcon::PinScreen,
@@ -777,7 +816,9 @@ pub(super) fn render_clean_action_bar(
                 ui_scale,
                 palette,
                 move |_, _, _| on_pin_screen(id),
-            ))
+            ));
+        }
+        right_group = right_group
             .child(action_dock_icon_btn(
                 "preview-act-favorite",
                 kit_icon(

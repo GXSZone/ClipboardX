@@ -1,16 +1,17 @@
 //! Left-pane 4-tab vault category segmented track and parameterized vault list row
-//! renderer supporting compact single-line rows, slim inline autofill expansion,
-//! slim resting masked rows, and dual-pane credential rows.
+//! renderer supporting compact single-line rows, uniform `46px` slim credential rows
+//! with right-side quick action pills, and dual-pane credential rows.
 
 use std::rc::Rc;
 
 use cbx_model::{
-    LayoutSpec, ListItemStyle, UiFontScale, VaultFilterTab, VaultRowMeta, resolve_vault_monogram,
+    AppConfig, LayoutSpec, ListItemStyle, UiFontScale, VaultFilterTab, VaultRowMeta,
+    resolve_vault_monogram,
 };
 use cbx_platform::AutofillAction;
 use cbx_ui_primitives::{
     AppIcon, KeycapTone, SeamlessRowGeometry, SegmentClickHandler, SegmentedTrackSpec,
-    ThemePalette, app_icon, inter_font_family, is_blind_dragging, keycap_pill, mono_font_family,
+    ThemePalette, app_icon, inter_font_family, is_blind_dragging, keycap_pill,
     reset_blind_drag_click_guard, seamless_list_row_shell, segmented_track_bar, spx,
     type_badge_tile, was_blind_drag_consumed,
 };
@@ -90,28 +91,29 @@ pub fn render_vault_category_tabs(
 pub(crate) fn resolve_vault_row_metrics(spec: VaultRowRenderSpec) -> (f32, f32) {
     let s = normalize_ui_scale(spec.ui_scale);
     let font_factor = spec.font_scale.factor();
-    let (base_h, base_gap) = if spec.list_item_style == ListItemStyle::CompactSingleLine {
+    let (base_h, core_h, base_gap) = if spec.list_item_style == ListItemStyle::CompactSingleLine {
         (
             LayoutSpec::LIST_ROW_COMPACT_SINGLE_HEIGHT,
+            17.0,
             LayoutSpec::LIST_ROW_COMPACT_GAP,
-        )
-    } else if spec.is_slim && spec.is_active && spec.vault_unlocked {
-        (
-            LayoutSpec::LIST_ROW_SLIM_ACCOUNT_EXPANDED_HEIGHT,
-            LayoutSpec::LIST_ROW_VAULT_GAP,
         )
     } else if spec.is_slim {
         (
             LayoutSpec::LIST_ROW_SLIM_ACCOUNT_HEIGHT,
+            30.0,
             LayoutSpec::LIST_ROW_VAULT_GAP,
         )
     } else {
         (
             LayoutSpec::LIST_ROW_VAULT_HEIGHT,
+            30.0,
             LayoutSpec::LIST_ROW_VAULT_GAP,
         )
     };
-    ((base_h * font_factor * s).round(), spx(s, base_gap))
+    (
+        AppConfig::compute_damped_row_height(base_h, core_h, font_factor, s),
+        AppConfig::compute_damped_row_gap(base_gap, s),
+    )
 }
 
 /// Renders a single vault credential row according to [`VaultRowRenderSpec`] from password-free metadata.
@@ -126,10 +128,8 @@ pub fn render_vault_list_row_v2(
 
     let inner_row = if spec.list_item_style == ListItemStyle::CompactSingleLine {
         render_compact_single_vault_row(spec, entry, scaled_height, s, palette)
-    } else if spec.is_slim && spec.is_active && spec.vault_unlocked {
-        render_slim_expanded_vault_row(spec, entry, scaled_height, s, palette, &actions)
     } else if spec.is_slim {
-        render_slim_resting_vault_row(spec, entry, scaled_height, s, palette)
+        render_slim_vault_row(spec, entry, scaled_height, s, palette, &actions)
     } else {
         render_dual_vault_row(spec, entry, scaled_height, s, palette)
     };
@@ -151,6 +151,8 @@ pub fn render_vault_list_row_v2(
             }
         })
         .on_mouse_down(MouseButton::Left, |_, _, _| {
+            // Allow left-press events to bubble up to the workspace blind-drag controller
+            // so the entire Accounts view supports smooth anywhere-dragging like all other tabs.
             reset_blind_drag_click_guard();
         })
         .on_mouse_up(MouseButton::Left, move |_, _, cx| {
@@ -258,9 +260,6 @@ fn render_compact_single_vault_row(
             .text_color(palette.text_muted)
             .child(crate::t!("footer.vault_encrypted").into_owned()),
     )
-    .when(spec.is_active, |el| {
-        el.child(keycap_pill("↵", KeycapTone::SolidBlue, 8.5, s, palette))
-    })
     .when(!spec.is_active && spec.ix < 9, |el| {
         let label = shortcut_keycap_label(spec.ix, spec.primary_modifier_is_command);
         let tone = if spec.is_pointer_hovered {
@@ -273,179 +272,53 @@ fn render_compact_single_vault_row(
     .into_any_element()
 }
 
-fn render_slim_expanded_vault_row(
-    spec: VaultRowRenderSpec,
-    entry: &VaultRowMeta,
-    scaled_height: f32,
-    s: f32,
-    palette: &ThemePalette,
-    actions: &VaultRowActions,
-) -> AnyElement {
-    let (monogram, tone) = resolve_vault_monogram(&entry.title);
-    let masked_sub = format!("{} · ••••••••", entry.username);
-    let entry_id = entry.id;
-    let ix = spec.ix;
-
-    let autofill_cb = actions.on_autofill_inline.clone();
-    let fallback_activate = Rc::clone(&actions.on_activate);
-    let copy_user_cb: Option<VaultEntryActionCb> = actions.on_copy_username_inline.clone();
-    let autofill_for_user = actions.on_autofill_inline.clone();
-    let copy_pass_cb: Option<VaultEntryActionCb> = actions.on_copy_password_inline.clone();
-    let autofill_for_pass = actions.on_autofill_inline.clone();
-
-    let autofill_btn = div()
-        .id(SharedString::from(format!(
-            "vault-inline-autofill-{}",
-            entry_id.0
-        )))
-        .cursor_pointer()
-        .flex_1()
-        .h(px(spx(s, 26.0)))
-        .px(px(spx(s, 10.0)))
-        .rounded(px(spx(s, 8.0)))
-        .bg(palette.accent_blue)
-        .hover(|st| st.opacity(0.92))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(spx(s, 10.0)))
-        .line_height(px(spx(s, 14.0)))
-        .font_weight(ui_weight_bold())
-        .text_color(palette.accent_on_primary)
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            reset_blind_drag_click_guard();
-            cx.stop_propagation();
-        })
-        .on_mouse_up(MouseButton::Left, move |_, _, cx| {
-            cx.stop_propagation();
-            if !is_blind_dragging() && !was_blind_drag_consumed() {
-                if let Some(cb) = &autofill_cb {
-                    cb(entry_id, AutofillAction::FullSequence);
-                } else {
-                    fallback_activate(ix, cx);
-                }
-            }
-        })
-        .child(crate::t!("vault.autofill_short").into_owned());
-
-    let copy_user_btn = render_slim_inline_secondary_btn(
-        SharedString::from(format!("vault-inline-copy-user-{}", entry_id.0)),
-        crate::t!("vault.copy_username_short").into_owned(),
-        s,
-        palette,
-        move |cx| {
-            if let Some(cb) = &copy_user_cb {
-                cb(entry_id, cx);
-            } else if let Some(af) = &autofill_for_user {
-                af(entry_id, AutofillAction::UsernameOnly);
-            }
-        },
-    );
-
-    let copy_pass_btn = render_slim_inline_secondary_btn(
-        SharedString::from(format!("vault-inline-copy-pass-{}", entry_id.0)),
-        crate::t!("vault.copy_password_short").into_owned(),
-        s,
-        palette,
-        move |cx| {
-            if let Some(cb) = &copy_pass_cb {
-                cb(entry_id, cx);
-            } else if let Some(af) = &autofill_for_pass {
-                af(entry_id, AutofillAction::PasswordOnly);
-            }
-        },
-    );
-
-    div()
-        .id(SharedString::from(format!(
-            "vault-row-expanded-{}",
-            entry_id.0
-        )))
-        .w_full()
-        .h(px(scaled_height))
-        .rounded(px(spx(s, LayoutSpec::SUBCARD_RADIUS)))
-        .bg(palette.bg_selected)
-        .py(px(spx(s, 9.0)))
-        .px(px(spx(s, 10.0)))
-        .cursor_pointer()
-        .flex()
-        .flex_col()
-        .justify_between()
-        .gap(px(spx(s, 8.0)))
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .gap(px(spx(s, 8.0)))
-                .child(type_badge_tile(&monogram, tone, 26.0, 7.0, 9.5, s, palette))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(spx(s, 1.0)))
-                        .child(
-                            div()
-                                .text_size(px(spx(s, spec.font_scale.px(11.5))))
-                                .line_height(px(spx(s, spec.font_scale.px(15.0))))
-                                .font_weight(ui_weight_bold())
-                                .text_color(palette.text_primary)
-                                .truncate()
-                                .child(entry.title.clone()),
-                        )
-                        .child(
-                            div()
-                                .font_family(mono_font_family())
-                                .text_size(px(spx(s, spec.font_scale.px(9.5))))
-                                .line_height(px(spx(s, spec.font_scale.px(13.0))))
-                                .text_color(palette.text_muted)
-                                .truncate()
-                                .child(masked_sub),
-                        ),
-                ),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .gap(px(spx(s, 5.0)))
-                .child(autofill_btn)
-                .child(copy_user_btn)
-                .child(copy_pass_btn),
-        )
-        .into_any_element()
-}
-
-fn render_slim_inline_secondary_btn(
+fn render_slim_quick_action_pill(
     id: SharedString,
     label: String,
+    primary: bool,
     s: f32,
     palette: &ThemePalette,
     on_press: impl Fn(&mut App) + 'static,
 ) -> AnyElement {
-    let hover_bg = palette.bg_keycap;
+    let (bg, fg, weight) = if primary {
+        (
+            palette.accent_blue,
+            palette.accent_on_primary,
+            ui_weight_bold(),
+        )
+    } else {
+        (
+            palette.bg_subcard,
+            palette.text_secondary,
+            FontWeight::MEDIUM,
+        )
+    };
+    let hover_bg = palette.accent_blue_soft;
+    let hover_fg = palette.accent_blue;
     div()
         .id(id)
         .cursor_pointer()
         .flex_shrink_0()
-        .h(px(spx(s, 26.0)))
-        .px(px(spx(s, 8.0)))
-        .rounded(px(spx(s, 8.0)))
-        .bg(palette.bg_control_secondary)
-        .hover(move |st| st.bg(hover_bg))
+        .h(px(spx(s, 20.0)))
+        .px(px(spx(s, if primary { 6.5 } else { 6.0 })))
+        .rounded(px(spx(s, 5.5)))
+        .bg(bg)
+        .hover(move |st| {
+            if primary {
+                st.opacity(0.92)
+            } else {
+                st.bg(hover_bg).text_color(hover_fg)
+            }
+        })
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(spx(s, 10.0)))
-        .line_height(px(spx(s, 14.0)))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(palette.text_secondary)
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+        .text_size(px(spx(s, 9.2)))
+        .line_height(px(spx(s, 12.0)))
+        .font_weight(weight)
+        .text_color(fg)
+        .on_mouse_down(MouseButton::Left, |_, _, _| {
             reset_blind_drag_click_guard();
-            cx.stop_propagation();
         })
         .on_mouse_up(MouseButton::Left, move |_, _, cx| {
             cx.stop_propagation();
@@ -457,32 +330,126 @@ fn render_slim_inline_secondary_btn(
         .into_any_element()
 }
 
-fn render_slim_resting_vault_row(
+fn render_slim_vault_row(
     spec: VaultRowRenderSpec,
     entry: &VaultRowMeta,
     scaled_height: f32,
     s: f32,
     palette: &ThemePalette,
+    actions: &VaultRowActions,
 ) -> AnyElement {
-    const SLIM_ACCOUNT_GEOMETRY: SeamlessRowGeometry = SeamlessRowGeometry {
-        pad_top: 7.0,
-        pad_right: 9.0,
-        pad_bottom: 7.0,
-        pad_left: 10.0,
-        item_gap: 8.0,
-        ..SeamlessRowGeometry::SLIM_ACCOUNT
-    };
-
     let (monogram, tone) = resolve_vault_monogram(&entry.title);
     let mask_pill_bg = if spec.is_pointer_hovered {
         palette.bg_keycap
     } else {
         palette.bg_keycap_muted
     };
+    let entry_id = entry.id;
+    let ix = spec.ix;
+    let show_quick_actions = (spec.is_active || spec.is_pointer_hovered) && spec.vault_unlocked;
+
+    let right_node: AnyElement = if show_quick_actions {
+        let autofill_cb = actions.on_autofill_inline.clone();
+        let fallback_activate = Rc::clone(&actions.on_activate);
+        let copy_user_cb: Option<VaultEntryActionCb> = actions.on_copy_username_inline.clone();
+        let autofill_for_user = actions.on_autofill_inline.clone();
+        let copy_pass_cb: Option<VaultEntryActionCb> = actions.on_copy_password_inline.clone();
+        let autofill_for_pass = actions.on_autofill_inline.clone();
+        let is_zh = crate::i18n::current_locale()
+            .to_ascii_lowercase()
+            .starts_with("zh");
+        let user_short = if is_zh {
+            "账号".to_owned()
+        } else {
+            "User".to_owned()
+        };
+        let pass_short = if is_zh {
+            "密码".to_owned()
+        } else {
+            "Pass".to_owned()
+        };
+
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(spx(s, 3.5)))
+            .child(render_slim_quick_action_pill(
+                SharedString::from(format!("vault-inline-autofill-{}", entry_id.0)),
+                crate::t!("vault.autofill_short").into_owned(),
+                true,
+                s,
+                palette,
+                move |cx| {
+                    if let Some(cb) = &autofill_cb {
+                        cb(entry_id, AutofillAction::FullSequence);
+                    } else {
+                        fallback_activate(ix, cx);
+                    }
+                },
+            ))
+            .child(render_slim_quick_action_pill(
+                SharedString::from(format!("vault-inline-copy-user-{}", entry_id.0)),
+                user_short,
+                false,
+                s,
+                palette,
+                move |cx| {
+                    if let Some(cb) = &copy_user_cb {
+                        cb(entry_id, cx);
+                    } else if let Some(af) = &autofill_for_user {
+                        af(entry_id, AutofillAction::UsernameOnly);
+                    }
+                },
+            ))
+            .child(render_slim_quick_action_pill(
+                SharedString::from(format!("vault-inline-copy-pass-{}", entry_id.0)),
+                pass_short,
+                false,
+                s,
+                palette,
+                move |cx| {
+                    if let Some(cb) = &copy_pass_cb {
+                        cb(entry_id, cx);
+                    } else if let Some(af) = &autofill_for_pass {
+                        af(entry_id, AutofillAction::PasswordOnly);
+                    }
+                },
+            ))
+            .into_any_element()
+    } else {
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(spx(s, 4.0)))
+            .child(
+                div()
+                    .rounded(px(spx(s, 5.0)))
+                    .py(px(spx(s, 2.0)))
+                    .px(px(spx(s, 6.0)))
+                    .bg(mask_pill_bg)
+                    .text_size(px(spx(s, 9.0)))
+                    .line_height(px(spx(s, 13.0)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.text_muted)
+                    .child(crate::t!("vault.masked_badge").into_owned()),
+            )
+            .when(!spec.is_active && spec.ix < 9, |el| {
+                let label = shortcut_keycap_label(spec.ix, spec.primary_modifier_is_command);
+                let keycap_tone = if spec.is_pointer_hovered {
+                    KeycapTone::Default
+                } else {
+                    KeycapTone::Muted
+                };
+                el.child(keycap_pill(&label, keycap_tone, 8.5, s, palette))
+            })
+            .into_any_element()
+    };
 
     seamless_list_row_shell(
         SharedString::from(format!("vault-row-slim-{}", entry.id.0)),
-        SLIM_ACCOUNT_GEOMETRY,
+        SeamlessRowGeometry::SLIM_ACCOUNT,
         scaled_height,
         spec.is_active,
         spec.is_pointer_hovered,
@@ -497,7 +464,7 @@ fn render_slim_resting_vault_row(
             .flex()
             .flex_col()
             .justify_center()
-            .gap(px(spx(s, 1.0)))
+            .gap(px(spx(s.min(1.0), 2.0)))
             .child(
                 div()
                     .text_size(px(spx(s, spec.font_scale.px(11.5))))
@@ -520,37 +487,7 @@ fn render_slim_resting_vault_row(
                     .child(entry.username.clone()),
             ),
     )
-    .child(
-        div()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .gap(px(spx(s, 4.0)))
-            .child(
-                div()
-                    .rounded(px(spx(s, 5.0)))
-                    .py(px(spx(s, 2.0)))
-                    .px(px(spx(s, 6.0)))
-                    .bg(mask_pill_bg)
-                    .text_size(px(spx(s, 9.0)))
-                    .line_height(px(spx(s, 13.0)))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.text_muted)
-                    .child(crate::t!("vault.masked_badge").into_owned()),
-            )
-            .when(spec.is_active, |el| {
-                el.child(keycap_pill("↵", KeycapTone::Selected, 8.5, s, palette))
-            })
-            .when(!spec.is_active && spec.ix < 9, |el| {
-                let label = shortcut_keycap_label(spec.ix, spec.primary_modifier_is_command);
-                let keycap_tone = if spec.is_pointer_hovered {
-                    KeycapTone::Default
-                } else {
-                    KeycapTone::Muted
-                };
-                el.child(keycap_pill(&label, keycap_tone, 8.5, s, palette))
-            }),
-    )
+    .child(right_node)
     .into_any_element()
 }
 
@@ -580,7 +517,7 @@ fn render_dual_vault_row(
             .flex()
             .flex_col()
             .justify_center()
-            .gap(px(spx(s, 2.0)))
+            .gap(px(spx(s.min(1.0), 2.0)))
             .child(
                 div()
                     .text_size(px(spx(s, spec.font_scale.px(11.5))))
@@ -603,9 +540,6 @@ fn render_dual_vault_row(
                     .child(entry.username.clone()),
             ),
     )
-    .when(spec.is_active, |el| {
-        el.child(keycap_pill("↵", KeycapTone::Selected, 8.5, s, palette))
-    })
     .when(!spec.is_active && spec.ix < 9, |el| {
         let label = shortcut_keycap_label(spec.ix, spec.primary_modifier_is_command);
         let keycap_tone = if spec.is_pointer_hovered {
@@ -631,7 +565,7 @@ mod tests {
     }
 
     #[test]
-    fn dual_vault_and_compact_row_geometries_match_layout_constants() {
+    fn counterexample_slim_active_unlocked_vault_row_stays_uniform_height_without_expansion() {
         let base_spec = VaultRowRenderSpec {
             ix: 0,
             is_active: false,
@@ -651,13 +585,17 @@ mod tests {
         };
         assert_eq!(resolve_vault_row_metrics(slim_resting), (46.0, 3.0));
 
-        let slim_expanded = VaultRowRenderSpec {
+        let slim_active_unlocked = VaultRowRenderSpec {
             is_slim: true,
             is_active: true,
             vault_unlocked: true,
             ..base_spec
         };
-        assert_eq!(resolve_vault_row_metrics(slim_expanded), (81.0, 3.0));
+        assert_eq!(
+            resolve_vault_row_metrics(slim_active_unlocked),
+            (46.0, 3.0),
+            "selected unlocked slim vault row must match resting row height instead of expanding"
+        );
 
         let slim_locked_selected = VaultRowRenderSpec {
             is_slim: true,
@@ -674,5 +612,51 @@ mod tests {
             ..base_spec
         };
         assert_eq!(resolve_vault_row_metrics(compact_single), (31.0, 2.5));
+    }
+
+    #[test]
+    fn property_vault_row_metrics_are_invariant_across_selection_hover_and_lock_states() {
+        let ui_scales = [0.85_f32, 1.0, 1.15, 1.25, 1.4];
+        let styles = [
+            ListItemStyle::DefaultTwoLine,
+            ListItemStyle::CompactSingleLine,
+        ];
+        for is_slim in [false, true] {
+            for style in styles {
+                for &font_scale in UiFontScale::ALL {
+                    for ui_scale in ui_scales {
+                        let anchor = resolve_vault_row_metrics(VaultRowRenderSpec {
+                            ix: 0,
+                            is_active: false,
+                            is_pointer_hovered: false,
+                            is_slim,
+                            vault_unlocked: false,
+                            list_item_style: style,
+                            font_scale,
+                            ui_scale,
+                            primary_modifier_is_command: false,
+                        });
+                        for is_active in [false, true] {
+                            for is_hovered in [false, true] {
+                                for unlocked in [false, true] {
+                                    let cur = resolve_vault_row_metrics(VaultRowRenderSpec {
+                                        ix: 3,
+                                        is_active,
+                                        is_pointer_hovered: is_hovered,
+                                        is_slim,
+                                        vault_unlocked: unlocked,
+                                        list_item_style: style,
+                                        font_scale,
+                                        ui_scale,
+                                        primary_modifier_is_command: true,
+                                    });
+                                    assert_eq!(cur, anchor);
+                                }
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

@@ -4,13 +4,13 @@
 mod actions;
 mod batch_actions;
 mod chrome;
-mod clean_transform_strip;
-mod color_picker;
+pub(crate) mod clean_transform_strip;
+pub(crate) mod color_picker;
 mod dialogs;
 mod drag_paste;
 mod lan_drop_modal;
 mod list_view;
-mod overlays;
+pub(crate) mod overlays;
 pub mod preview;
 mod preview_loader;
 mod right_pane;
@@ -28,6 +28,7 @@ use cbx_model::{
     SmartSubtype, VaultEntryId, VaultRowMeta,
 };
 use cbx_platform::is_native_drag_active;
+use cbx_shell_fsm::{SearchFocusTrigger, should_focus_search_input};
 use cbx_ui_primitives::{
     SpringConfig, SpringState, ThemePalette, allows_search_focus, lerp_f32, spx,
     sync_component_theme, sync_readonly_textarea, ui_font_family,
@@ -46,7 +47,7 @@ use crate::history::chrome::PanelChromeCtx;
 use crate::history::color_picker::ColorPickerOverlayState;
 use crate::history::drag_paste::MultiSelection;
 use crate::history::lan_drop_modal::LanDropModalState;
-use crate::history::preview::{PreparedPreview, WordExplodeState, clamp_textarea_preview_text};
+use crate::history::preview::{PreparedPreview, clamp_textarea_preview_text};
 use crate::history::undo::DeletedClipUndoStack;
 use crate::platform_bridge::window_shadow_margin;
 use crate::runtime::AppRuntime;
@@ -56,8 +57,7 @@ pub use crate::view_types::{HoverPreviewRequest, HoverPreviewTarget, PanelReques
 pub(crate) use self::overlays::{ContextMenuAction, ContextMenuState};
 
 pub(super) const WARM_THUMB_BATCH: usize = 2;
-pub(super) const TAB_HOVER_DWELL_MS: u64 = 55;
-pub(super) const SLIM_LIST_TOP_LOGICAL_Y: f32 = 80.0;
+pub(super) const SLIM_LIST_TOP_LOGICAL_Y: f32 = 76.0;
 pub(super) const INITIAL_FETCH_LIMIT: usize = 120;
 pub(super) const MAX_FETCH_LIMIT: usize = 2400;
 pub(super) const SEARCH_DEBOUNCE_MS: u64 = 60;
@@ -178,26 +178,23 @@ fn compute_drawer_layout(
     ui_scale: f32,
 ) -> DrawerLayoutMetrics {
     let open = dt.open.clamp(0.0, 1.0);
-    let slim_pad = spx(ui_scale, 10.0);
-    let dual_pad_x = spx(ui_scale, 12.0);
-    let dual_pad_top = spx(ui_scale, 12.0);
-    let dual_pad_bottom = spx(ui_scale, 10.0);
+    let pad = spx(ui_scale, 10.0);
     let dual_col_gap = spx(ui_scale, 10.0);
 
-    let pad_top = lerp_f32(slim_pad, dual_pad_top, open);
-    let pad_bottom = lerp_f32(slim_pad, dual_pad_bottom, open);
-    let body_px = lerp_f32(slim_pad, dual_pad_x, open);
-    let outer_gap = lerp_f32(spx(ui_scale, 7.0), spx(ui_scale, 8.0), open);
+    let pad_top = pad;
+    let pad_bottom = pad;
+    let body_px = pad;
+    let outer_gap = spx(ui_scale, 7.0);
     let body_gap = lerp_f32(0.0, dual_col_gap, open);
 
-    let slim_inner_w = (dt.slim_w - slim_pad * 2.0).max(120.0);
+    let slim_inner_w = (dt.slim_w - pad * 2.0).max(120.0);
     let avail_w = (dt.current_w - body_px * 2.0).max(120.0);
     let left_w = lerp_f32(slim_inner_w, left_list_width, open).min(avail_w);
     let right_viewport_w = (avail_w - left_w - body_gap).max(0.0);
-    let target_right_w = (dt.dual_w - dual_pad_x * 2.0 - left_list_width - dual_col_gap).max(160.0);
+    let target_right_w = (dt.dual_w - pad * 2.0 - left_list_width - dual_col_gap).max(160.0);
     let right_opacity = ((open - 0.10) / 0.72).clamp(0.0, 1.0);
-    let right_slide_x = (1.0 - open) * 14.0;
-    let extra_chrome_opacity = ((open - 0.35) / 0.55).clamp(0.0, 1.0);
+    let right_slide_x = 0.0;
+    let extra_chrome_opacity = ((open - 0.25) / 0.65).clamp(0.0, 1.0);
     let show_right_drawer = open > 0.005 && right_viewport_w > 1.0;
 
     DrawerLayoutMetrics {
@@ -240,12 +237,17 @@ pub struct HistoryPanel {
     pub(super) content_input: Entity<TextareaState>,
     pub(super) content_editing_id: Option<ClipItemId>,
     pub(super) preview_textarea: Entity<TextareaState>,
-    pub(super) word_explode: WordExplodeState,
     pub(super) color_picker: Option<ColorPickerOverlayState>,
     pub(super) lan_drop: Option<LanDropModalState>,
     pub(super) group_popover_open: bool,
     pub(super) confirm_clear_open: bool,
+    pub(super) batch_manage_mode: bool,
+    pub(super) batch_group_modal_open: bool,
+    pub(super) scoped_clear_ids: Option<Vec<ClipItemId>>,
     pub(super) image_actual_size: bool,
+    pub(super) image_zoom_factor: f32,
+    pub(super) image_pan: (f32, f32),
+    pub(super) image_pan_drag: Option<(Point<Pixels>, (f32, f32))>,
     pub(super) vault_ui: VaultUiState,
     _subscriptions: Vec<Subscription>,
     pub(super) list_state: ListState,
@@ -259,7 +261,6 @@ pub struct HistoryPanel {
     pub(super) tab_spring: SpringState,
     pub(super) tab_spring_last_tick: Option<Instant>,
     pub(super) tab_anim_scheduled: bool,
-    pub(super) hover_tab_task: Option<Task<()>>,
     pub(super) active_group: Option<GroupId>,
     pub(super) groups: Vec<Group>,
     pub(super) search_query: String,
@@ -277,6 +278,7 @@ pub struct HistoryPanel {
     pub(super) native_drag_in_flight: Arc<AtomicBool>,
     pub(super) revealed_sensitive_id: Option<ClipItemId>,
     pub(super) context_menu: Option<ContextMenuState>,
+    pub(super) external_context_anchor_row: Option<usize>,
     pub(super) selected_item: Option<ClipItem>,
     pub(super) prepared_preview: Option<PreparedPreview>,
     pub(super) item_cache: HashMap<ClipItemId, (ClipItem, PreparedPreview)>,
@@ -314,11 +316,8 @@ impl HistoryPanel {
 
         let focus_handle = cx.focus_handle();
         let search_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(if is_slim {
-                crate::t!("search.placeholder_slim").to_string()
-            } else {
-                crate::t!("search.placeholder").to_string()
-            })
+            InputState::new(window, cx)
+                .placeholder(crate::t!("search.placeholder_slim").to_string())
         });
         let alias_input = cx.new(|cx| {
             InputState::new(window, cx)
@@ -332,7 +331,9 @@ impl HistoryPanel {
             InputState::new(window, cx).placeholder(crate::t!("tags.input_placeholder").to_string())
         });
         let content_input = cx.new(|cx| {
-            TextareaState::new(window, cx).placeholder(crate::t!("editor.placeholder").to_string())
+            TextareaState::new(window, cx)
+                .soft_wrap(true)
+                .placeholder(crate::t!("editor.placeholder").to_string())
         });
         let preview_textarea = cx.new(|cx| TextareaState::new(window, cx).soft_wrap(true));
 
@@ -372,11 +373,7 @@ impl HistoryPanel {
             }
         });
 
-        if allows_search_focus() {
-            focus_text_input(&search_input, None, window, cx);
-        } else {
-            focus_raw_handle(&focus_handle, window, cx);
-        }
+        focus_raw_handle(&focus_handle, window, cx);
 
         let initial_stride = cfg.scaled_list_row_stride_for(
             if is_slim {
@@ -400,12 +397,17 @@ impl HistoryPanel {
             content_input,
             content_editing_id: None,
             preview_textarea,
-            word_explode: WordExplodeState::new(),
             color_picker: None,
             lan_drop: None,
             group_popover_open: false,
             confirm_clear_open: false,
+            batch_manage_mode: false,
+            batch_group_modal_open: false,
+            scoped_clear_ids: None,
             image_actual_size: false,
+            image_zoom_factor: 1.0,
+            image_pan: (0.0, 0.0),
+            image_pan_drag: None,
             vault_ui,
             _subscriptions: vec![search_sub, alias_sub, group_sub, tag_sub],
             list_state: ListState::new(0, ListAlignment::Top, px(240.0))
@@ -418,7 +420,6 @@ impl HistoryPanel {
             tab_spring: SpringState::new(0.0, 0.0, FILTER_TAB_SPRING_CONFIG),
             tab_spring_last_tick: None,
             tab_anim_scheduled: false,
-            hover_tab_task: None,
             active_group: None,
             groups: Vec::new(),
             search_query: String::new(),
@@ -436,6 +437,7 @@ impl HistoryPanel {
             native_drag_in_flight: Arc::new(AtomicBool::new(false)),
             revealed_sensitive_id: None,
             context_menu: None,
+            external_context_anchor_row: None,
             selected_item: None,
             prepared_preview: None,
             item_cache: HashMap::new(),
@@ -481,6 +483,7 @@ impl HistoryPanel {
         self.is_editing_inline_form()
             || self.group_popover_open
             || self.confirm_clear_open
+            || self.batch_group_modal_open
             || self.is_color_picker_open()
             || self.is_lan_drop_open()
             || self.context_menu.is_some()
@@ -498,6 +501,7 @@ impl HistoryPanel {
     pub fn is_blur_exempt(&self, cx: &App) -> bool {
         self.is_editing_inline_form()
             || self.confirm_clear_open
+            || self.batch_group_modal_open
             || self.is_color_picker_open()
             || self.has_active_ime_composition(cx)
             || self.is_dragging_clip()
@@ -511,14 +515,20 @@ impl HistoryPanel {
         let had = stopped_lan_drop
             || self.group_popover_open
             || self.confirm_clear_open
+            || self.batch_manage_mode
+            || self.batch_group_modal_open
             || self.color_picker.is_some()
             || self.context_menu.is_some()
             || !self.multi_selection.is_empty()
             || self.revealed_vault_secret.is_some();
         self.group_popover_open = false;
         self.confirm_clear_open = false;
+        self.scoped_clear_ids = None;
+        self.batch_manage_mode = false;
+        self.batch_group_modal_open = false;
         self.color_picker = None;
         self.context_menu = None;
+        self.external_context_anchor_row = None;
         self.multi_selection.clear();
         self.revealed_vault_secret = None;
         self.vault_ui.reveal_password = false;
@@ -536,26 +546,71 @@ impl HistoryPanel {
             || self.vault_ui.editor_open
     }
 
-    /// Focuses the top search bar so typing immediately filters history upon panel summon.
-    pub fn focus_search(&self, window: &mut Window, cx: &mut App) {
-        if !allows_search_focus() {
-            focus_raw_handle(&self.focus_handle, window, cx);
-            return;
-        }
-        focus_text_input(&self.search_input, None, window, cx);
+    /// Returns `true` when the top search text input currently owns keyboard focus.
+    pub fn is_search_focused(&self, window: &Window, cx: &App) -> bool {
+        self.search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window)
     }
 
-    /// Moves keyboard focus to the panel root while a summon hotkey is held down so key auto-repeat
-    /// cannot leak characters into the search input.
+    /// Transfers keyboard focus according to [`should_focus_search_input`]: focuses the search
+    /// input strictly on explicit pointer click or `Ctrl/Cmd+F`, and keeps focus on the panel
+    /// root handle for every automatic summon, restore, hotkey release, or submodal dismissal.
+    pub fn focus_for_trigger(
+        &self,
+        trigger: SearchFocusTrigger,
+        window: &mut Window,
+        cx: &mut App,
+    ) {
+        if should_focus_search_input(trigger, allows_search_focus()) {
+            focus_text_input(&self.search_input, None, window, cx);
+        } else {
+            focus_raw_handle(&self.focus_handle, window, cx);
+        }
+    }
+
+    /// Moves keyboard focus to the panel root handle, clearing any active text-input caret.
     pub fn focus_panel_host(&self, window: &mut Window, cx: &mut App) {
         focus_raw_handle(&self.focus_handle, window, cx);
     }
 
-    /// Restores focus to the search input once the summon hotkey is physically released.
-    pub fn focus_search_if_unlocked(&self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        if !self.is_subform_focused(window, cx) {
-            focus_text_input(&self.search_input, None, window, cx);
+    /// Ensures focus stays on the panel root once the summon hotkey is physically released
+    /// without disturbing an active inline subform or an explicitly focused search input.
+    pub fn restore_root_focus_if_unlocked(&self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if !self.is_subform_focused(window, cx) && !self.is_search_focused(window, cx) {
+            self.focus_for_trigger(SearchFocusTrigger::HotkeyPhysicalRelease, window, cx);
         }
+    }
+
+    /// Updates or clears the list row index locked by an open external slim-mode context menu.
+    pub fn set_external_context_anchor_row(
+        &mut self,
+        anchor: Option<usize>,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.external_context_anchor_row != anchor {
+            self.external_context_anchor_row = anchor;
+            cx.notify();
+        }
+    }
+
+    /// Switches list selection to `target_row` when an external context menu auto-dismisses after
+    /// dwelling on a neighboring row, returning the hover preview request for immediate display.
+    pub fn apply_external_context_hover_switch(
+        &mut self,
+        target_row: usize,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<HoverPreviewRequest> {
+        self.external_context_anchor_row = None;
+        if target_row >= self.rows.len() {
+            cx.notify();
+            return None;
+        }
+        self.active_index = Some(target_row);
+        self.pointer_hovered_index = Some(target_row);
+        cx.notify();
+        self.hover_preview_request_for_index(target_row, false)
     }
 
     /// Updates the rendered theme palette smoothly during the theme cross-fade.
@@ -566,12 +621,10 @@ impl HistoryPanel {
 
     /// Updates localized input placeholders after settings/locale changes without disrupting theme fades.
     pub fn refresh_locale_placeholders(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let placeholder = if self.active_tab == FilterTab::Accounts && !self.is_slim {
+        let placeholder = if self.active_tab == FilterTab::Accounts {
             crate::t!("vault.search_placeholder").to_string()
-        } else if self.is_slim {
-            crate::t!("search.placeholder_slim").to_string()
         } else {
-            crate::t!("search.placeholder").to_string()
+            crate::t!("search.placeholder_slim").to_string()
         };
         self.search_input
             .update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
@@ -607,6 +660,13 @@ impl HistoryPanel {
     ) {
         self.is_slim = target_slim;
         self.context_menu = None;
+        self.external_context_anchor_row = None;
+        if target_slim {
+            self.batch_manage_mode = false;
+            self.batch_group_modal_open = false;
+            self.scoped_clear_ids = None;
+            self.multi_selection.clear();
+        }
         self.runtime.set_compact_mode(target_slim);
 
         if target_slim && !FilterTab::ALL_SLIM.contains(&self.active_tab) {
@@ -621,12 +681,10 @@ impl HistoryPanel {
             self.load_preview_entry();
         }
 
-        let placeholder = if self.active_tab == FilterTab::Accounts && !target_slim {
+        let placeholder = if self.active_tab == FilterTab::Accounts {
             crate::t!("vault.search_placeholder").to_string()
-        } else if target_slim {
-            crate::t!("search.placeholder_slim").to_string()
         } else {
-            crate::t!("search.placeholder").to_string()
+            crate::t!("search.placeholder_slim").to_string()
         };
         self.search_input.update(cx, |state, cx| {
             state.set_placeholder(placeholder, window, cx);
@@ -815,6 +873,12 @@ impl HistoryPanel {
     #[cfg(test)]
     pub(crate) fn test_select_all_visible_clips(&mut self, cx: &mut Context<'_, Self>) -> usize {
         self.multi_selection.clear();
+        if self.is_slim || self.active_tab == FilterTab::Accounts {
+            self.batch_manage_mode = false;
+            cx.notify();
+            return 0;
+        }
+        self.batch_manage_mode = true;
         for (idx, row) in self.rows.iter().enumerate() {
             if let RowEntry::Clip(summary) = row {
                 self.multi_selection.toggle(summary.id, idx);
@@ -822,6 +886,34 @@ impl HistoryPanel {
         }
         cx.notify();
         self.multi_selection.len()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_is_batch_manage_mode(&self) -> bool {
+        self.is_dual_batch_mode()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_visible_clip_count(&self) -> usize {
+        self.rows
+            .iter()
+            .filter(|r| matches!(r, RowEntry::Clip(_)))
+            .count()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_is_search_focused(&self, window: &Window, cx: &App) -> bool {
+        self.is_search_focused(window, cx)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_active_index(&self) -> Option<usize> {
+        self.active_index
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_external_context_anchor_row(&self) -> Option<usize> {
+        self.external_context_anchor_row
     }
 }
 
@@ -922,19 +1014,10 @@ impl Render for HistoryPanel {
         let show_right = drawer_layout.map_or(!self.is_slim, |l| l.show_right_drawer);
         let show_slim_locked_vault = !show_right && slim_visual && is_accounts && !vault_unlocked;
 
-        let pad_top = drawer_layout
-            .map_or(spx(ui_scale, if slim_visual { 10.0 } else { 12.0 }), |l| {
-                l.pad_top
-            });
+        let pad_top = drawer_layout.map_or(spx(ui_scale, 10.0), |l| l.pad_top);
         let pad_bottom = drawer_layout.map_or(spx(ui_scale, 10.0), |l| l.pad_bottom);
-        let body_px = drawer_layout
-            .map_or(spx(ui_scale, if slim_visual { 10.0 } else { 12.0 }), |l| {
-                l.body_px
-            });
-        let outer_gap = drawer_layout
-            .map_or(spx(ui_scale, if slim_visual { 7.0 } else { 8.0 }), |l| {
-                l.outer_gap
-            });
+        let body_px = drawer_layout.map_or(spx(ui_scale, 10.0), |l| l.body_px);
+        let outer_gap = drawer_layout.map_or(spx(ui_scale, 7.0), |l| l.outer_gap);
         let body_gap = drawer_layout
             .map_or(if show_right { spx(ui_scale, 10.0) } else { 0.0 }, |l| {
                 l.body_gap
@@ -975,9 +1058,6 @@ impl Render for HistoryPanel {
         {
             self.load_preview_entry();
         }
-        if show_right {
-            self.word_explode.sync_for_item(self.selected_item.as_ref());
-        }
         self.runtime.flush_evicted_gpu_images(Some(window), cx);
 
         let cached_image = self.selected_item.as_ref().and_then(|item| {
@@ -1006,6 +1086,10 @@ impl Render for HistoryPanel {
         let chrome = PanelChromeCtx {
             palette: &palette,
             drawer_open,
+            in_drawer_transition: drawer_layout.is_some(),
+            extra_chrome_opacity: drawer_layout.map_or(if self.is_slim { 0.0 } else { 1.0 }, |l| {
+                l.extra_chrome_opacity
+            }),
             slim_visual,
             is_accounts,
             vault_unlocked,
@@ -1022,6 +1106,8 @@ impl Render for HistoryPanel {
         let filter_strip = self.render_filter_strip(&chrome, cx);
         let quick_tag_strip =
             self.render_quick_tag_filter_strip(slim_visual, is_accounts, ui_scale, &palette, cx);
+        let batch_header_strip =
+            self.render_batch_manage_header_strip(slim_visual, is_accounts, ui_scale, &palette, cx);
         let paste_queue_banner =
             self.render_paste_queue_banner(slim_visual, ui_scale, &palette, cx);
         let update_banner = self.render_update_banner(slim_visual, ui_scale, &palette);
@@ -1033,9 +1119,8 @@ impl Render for HistoryPanel {
             self.render_history_list(&chrome, cx)
         };
         let footer_bar = self.render_footer_bar(&chrome, count_text, cx);
-        let toast_banner = self.render_toast_banner(&palette, cx);
-        let multi_select_overlay =
-            self.render_multi_select_floating_overlay(slim_visual, ui_scale, &palette, cx);
+        let toast_banner = self.render_toast_banner(slim_visual, ui_scale, body_px, &palette, cx);
+        let batch_group_modal = self.render_batch_group_modal(ui_scale, &palette, cx);
         let note_group_modal = self.render_note_and_group_modal(ui_scale, &palette, cx);
         let confirm_clear_modal = self.render_confirm_clear_modal(ui_scale, &palette, cx);
         let color_picker_modal = self.render_color_picker_modal(ui_scale, &palette, cx);
@@ -1084,6 +1169,7 @@ impl Render for HistoryPanel {
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
             .relative()
             .size_full()
+            .rounded(px(cbx_model::LayoutSpec::WINDOW_RADIUS))
             .bg(palette.bg_window)
             .pt(px(pad_top))
             .pb(px(pad_bottom))
@@ -1096,10 +1182,6 @@ impl Render for HistoryPanel {
             .overflow_hidden()
             .child(row_drag_listener)
             .child(top_bar)
-            .child(filter_strip)
-            .when_some(quick_tag_strip, |el, strip| el.child(strip))
-            .when_some(paste_queue_banner, |el, banner| el.child(banner))
-            .when_some(update_banner, |el, banner| el.child(banner))
             .child(
                 div()
                     .flex_1()
@@ -1119,8 +1201,23 @@ impl Render for HistoryPanel {
                                 el.flex_1().min_w_0()
                             })
                             .h_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(outer_gap))
                             .overflow_hidden()
-                            .child(list_body),
+                            .child(filter_strip)
+                            .when_some(quick_tag_strip, |el, strip| el.child(strip))
+                            .when_some(batch_header_strip, |el, strip| el.child(strip))
+                            .when_some(paste_queue_banner, |el, banner| el.child(banner))
+                            .when_some(update_banner, |el, banner| el.child(banner))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_h_0()
+                                    .w_full()
+                                    .overflow_hidden()
+                                    .child(list_body),
+                            ),
                     )
                     .when(show_right, |el| {
                         if let Some(layout) = drawer_layout {
@@ -1156,8 +1253,8 @@ impl Render for HistoryPanel {
                     }),
             )
             .child(footer_bar)
-            .when_some(multi_select_overlay, |el, overlay| el.child(overlay))
             .when_some(toast_banner, |el, banner| el.child(banner))
+            .when_some(batch_group_modal, |el, modal| el.child(modal))
             .when_some(note_group_modal, |el, modal| el.child(modal))
             .when_some(confirm_clear_modal, |el, modal| el.child(modal))
             .when_some(color_picker_modal, |el, modal| el.child(modal))
@@ -1188,9 +1285,9 @@ mod tests {
 
     #[test]
     fn fluid_drawer_layout_matches_exact_slim_and_dual_endpoints_without_overflow() {
-        let left_list_w = 244.0;
+        let left_list_w = 316.0;
         let slim_w = 336.0;
-        let dual_w = 700.0;
+        let dual_w = 768.0;
 
         let at_slim = compute_drawer_layout(
             DrawerTransitionVisual {
@@ -1212,7 +1309,7 @@ mod tests {
         assert_eq!(at_slim.right_viewport_w, 0.0);
         assert_eq!(at_slim.extra_chrome_opacity, 0.0);
 
-        let mid_w = 518.0;
+        let mid_w = 552.0;
         let at_mid = compute_drawer_layout(
             DrawerTransitionVisual {
                 open: 0.5,
@@ -1224,6 +1321,7 @@ mod tests {
             1.0,
         );
         assert!(at_mid.show_right_drawer);
+        assert_eq!(at_mid.left_w, 316.0);
         assert!(at_mid.right_opacity > 0.0 && at_mid.right_opacity < 1.0);
         let used = at_mid.body_px * 2.0 + at_mid.left_w + at_mid.body_gap + at_mid.right_viewport_w;
         assert!((used - mid_w).abs() < 0.01);
@@ -1239,10 +1337,10 @@ mod tests {
             1.0,
         );
         assert!(at_dual.show_right_drawer);
-        assert_eq!(at_dual.pad_top, 12.0);
+        assert_eq!(at_dual.pad_top, 10.0);
         assert_eq!(at_dual.pad_bottom, 10.0);
-        assert_eq!(at_dual.body_px, 12.0);
-        assert_eq!(at_dual.outer_gap, 8.0);
+        assert_eq!(at_dual.body_px, 10.0);
+        assert_eq!(at_dual.outer_gap, 7.0);
         assert_eq!(at_dual.body_gap, 10.0);
         assert_eq!(at_dual.left_w, left_list_w);
         assert_eq!(at_dual.target_right_w, 422.0);
@@ -1250,6 +1348,34 @@ mod tests {
         assert_eq!(at_dual.right_opacity, 1.0);
         assert_eq!(at_dual.right_slide_x, 0.0);
         assert_eq!(at_dual.extra_chrome_opacity, 1.0);
+    }
+
+    #[test]
+    fn property_drawer_transition_locks_left_column_width_and_zero_slide_across_full_progress() {
+        let slim_w = cbx_model::LayoutSpec::WINDOW_SLIM_WIDTH;
+        let dual_w = cbx_model::LayoutSpec::WINDOW_DUAL_WIDTH;
+        let left_w = cbx_model::LayoutSpec::LEFT_LIST_WIDTH;
+        for step in 0..=40 {
+            let open = step as f32 / 40.0;
+            let cur_w = slim_w + (dual_w - slim_w) * open;
+            let layout = compute_drawer_layout(
+                DrawerTransitionVisual {
+                    open,
+                    current_w: cur_w,
+                    slim_w,
+                    dual_w,
+                },
+                left_w,
+                1.0,
+            );
+            assert!(
+                (layout.left_w - left_w).abs() < 1e-4,
+                "left column width drifted at open={open}: {}",
+                layout.left_w
+            );
+            assert_eq!(layout.right_slide_x, 0.0);
+            assert_eq!(layout.target_right_w, 422.0);
+        }
     }
 
     #[test]

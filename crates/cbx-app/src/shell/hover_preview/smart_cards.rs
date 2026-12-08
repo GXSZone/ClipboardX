@@ -8,12 +8,12 @@ use std::sync::Arc;
 use cbx_model::{SmartSubtype, VaultRowMeta};
 use cbx_ui_primitives::{
     SelectableTextSpec, ThemePalette, contrasting_fg_for_hex, inter_font_family, mono_font_family,
-    parse_hex_str_hsla, render_selectable_text_box, ui_font_family,
+    parse_hex_str_hsla, render_selectable_text_box, spx, ui_font_family,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, ImageSource, ObjectFit, SharedString, StyledText, div, hsla,
-    img, px,
+    AnyElement, Context, FontWeight, ImageSource, MouseButton, MouseDownEvent, ObjectFit,
+    SharedString, StyledText, div, hsla, img, px,
 };
 
 use crate::history::preview::{
@@ -22,7 +22,7 @@ use crate::history::preview::{
 use crate::i18n::current_locale;
 use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
 use crate::shell::hover_preview::HoverPreviewPopupView;
-use crate::shell::hover_preview::spec::HOVER_CARD_RADIUS;
+use crate::shell::hover_preview::spec::hover_zoom_ui_scale;
 use crate::shell::hover_preview::view::HoverPreviewRenderParams;
 use crate::t;
 
@@ -42,6 +42,7 @@ impl HoverPreviewPopupView {
         } = params;
         let use_cmd = primary_modifier_is_command();
         let is_zh = current_locale().to_ascii_lowercase().starts_with("zh");
+        let ui_s = hover_zoom_ui_scale(self.zoom_steps);
 
         match item.summary.subtype {
             SmartSubtype::Color => {
@@ -85,7 +86,7 @@ impl HoverPreviewPopupView {
                         info.oklch,
                     ),
                 ];
-                let mut grid = div().w_full().flex().items_center().gap(px(6.0));
+                let mut grid = div().w_full().flex().items_center().gap(px(spx(ui_s, 6.0)));
                 for (idx, (label, short_val, copy_val)) in cells.into_iter().enumerate() {
                     let key_id = SharedString::from(format!("hov-clr-{idx}"));
                     let key_click = key_id.clone();
@@ -96,18 +97,18 @@ impl HoverPreviewPopupView {
                             .cursor_pointer()
                             .flex_1()
                             .min_w_0()
-                            .rounded(px(8.0))
+                            .rounded(px(spx(ui_s, 8.0)))
                             .bg(if is_copied {
                                 palette.accent_green_soft
                             } else {
                                 palette.bg_control_secondary
                             })
                             .hover(|s| if is_copied { s } else { s.bg(palette.bg_hover) })
-                            .px(px(8.0))
-                            .py(px(6.0))
+                            .px(px(spx(ui_s, 8.0)))
+                            .py(px(spx(ui_s, 6.0)))
                             .flex()
                             .flex_col()
-                            .gap(px(2.0))
+                            .gap(px(spx(ui_s, 2.0)))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
                                 this.copy_text_with_feedback(
@@ -119,8 +120,8 @@ impl HoverPreviewPopupView {
                             .child(
                                 div()
                                     .font_family(inter_font_family())
-                                    .text_size(px(8.5))
-                                    .line_height(px(11.0))
+                                    .text_size(px(spx(ui_s, 8.5)))
+                                    .line_height(px(spx(ui_s, 11.0)))
                                     .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(if is_copied {
                                         palette.accent_green
@@ -136,8 +137,8 @@ impl HoverPreviewPopupView {
                             .child(
                                 div()
                                     .font_family(mono_font_family())
-                                    .text_size(px(9.5))
-                                    .line_height(px(13.0))
+                                    .text_size(px(spx(ui_s, 9.5)))
+                                    .line_height(px(spx(ui_s, 13.0)))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(palette.text_primary)
                                     .truncate()
@@ -155,35 +156,36 @@ impl HoverPreviewPopupView {
                     .size_full()
                     .flex()
                     .flex_col()
-                    .gap(px(8.0))
+                    .justify_between()
+                    .gap(px(spx(ui_s, 8.0)))
                     .child(
                         div()
                             .w_full()
-                            .h(px(42.0))
+                            .h(px(spx(ui_s, 42.0)))
                             .flex_shrink_0()
-                            .rounded(px(10.0))
+                            .rounded(px(spx(ui_s, 10.0)))
                             .bg(swatch_bg)
-                            .px(px(12.0))
+                            .px(px(spx(ui_s, 12.0)))
                             .flex()
                             .items_center()
                             .justify_between()
                             .child(
                                 div()
                                     .font_family(mono_font_family())
-                                    .text_size(px(17.0))
-                                    .line_height(px(22.0))
+                                    .text_size(px(spx(ui_s, 17.0)))
+                                    .line_height(px(spx(ui_s, 22.0)))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(swatch_fg)
                                     .child(info.hex),
                             )
                             .child(
                                 div()
-                                    .px(px(7.0))
-                                    .py(px(2.5))
-                                    .rounded(px(5.0))
+                                    .px(px(spx(ui_s, 7.0)))
+                                    .py(px(spx(ui_s, 2.5)))
+                                    .rounded(px(spx(ui_s, 5.0)))
                                     .bg(hsla(swatch_fg.h, swatch_fg.s, swatch_fg.l, 0.18))
-                                    .text_size(px(9.0))
-                                    .line_height(px(13.0))
+                                    .text_size(px(spx(ui_s, 9.0)))
+                                    .line_height(px(spx(ui_s, 13.0)))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(swatch_fg)
                                     .child(wcag_label),
@@ -195,14 +197,14 @@ impl HoverPreviewPopupView {
                             .w_full()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(spx(ui_s, 6.0)))
                             .child(
                                 div()
                                     .id("hov-clr-btn-hex")
                                     .cursor_pointer()
-                                    .h(px(26.0))
-                                    .px(px(10.0))
-                                    .rounded(px(8.0))
+                                    .h(px(spx(ui_s, 26.0)))
+                                    .px(px(spx(ui_s, 10.0)))
+                                    .rounded(px(spx(ui_s, 8.0)))
                                     .bg(if hex_copied {
                                         palette.accent_green
                                     } else {
@@ -211,8 +213,8 @@ impl HoverPreviewPopupView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(10.0))
-                                    .line_height(px(14.0))
+                                    .text_size(px(spx(ui_s, 10.0)))
+                                    .line_height(px(spx(ui_s, 14.0)))
                                     .font_weight(ui_weight_bold())
                                     .text_color(palette.accent_on_primary)
                                     .on_click(cx.listener(move |this, _, _, cx| {
@@ -235,9 +237,9 @@ impl HoverPreviewPopupView {
                                 div()
                                     .id("hov-clr-btn-rgb")
                                     .cursor_pointer()
-                                    .h(px(26.0))
-                                    .px(px(9.0))
-                                    .rounded(px(8.0))
+                                    .h(px(spx(ui_s, 26.0)))
+                                    .px(px(spx(ui_s, 9.0)))
+                                    .rounded(px(spx(ui_s, 8.0)))
                                     .bg(if rgb_copied {
                                         palette.accent_green_soft
                                     } else {
@@ -253,8 +255,8 @@ impl HoverPreviewPopupView {
                                     .flex()
                                     .items_center()
                                     .justify_center()
-                                    .text_size(px(10.0))
-                                    .line_height(px(14.0))
+                                    .text_size(px(spx(ui_s, 10.0)))
+                                    .line_height(px(spx(ui_s, 14.0)))
                                     .font_weight(FontWeight::MEDIUM)
                                     .text_color(if rgb_copied {
                                         palette.accent_green
@@ -600,10 +602,10 @@ impl HoverPreviewPopupView {
                         (
                             "hover-code-scroll",
                             "hover-code-selectable",
-                            10.0,
-                            8.0,
-                            10.5,
-                            15.5,
+                            spx(ui_s, 10.0),
+                            spx(ui_s, 8.0),
+                            spx(ui_s, 10.5),
+                            spx(ui_s, 15.5),
                             mono_font_family(),
                             "hov-copy-code",
                         )
@@ -611,10 +613,10 @@ impl HoverPreviewPopupView {
                         (
                             "hover-plain-scroll",
                             "hover-plain-selectable",
-                            10.0,
-                            8.0,
-                            11.5,
-                            18.0,
+                            spx(ui_s, 10.0),
+                            spx(ui_s, 8.0),
+                            spx(ui_s, 11.5),
+                            spx(ui_s, 18.0),
                             ui_font_family(),
                             "hov-copy-plain",
                         )
@@ -656,6 +658,8 @@ impl HoverPreviewPopupView {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
+        let ui_s = hover_zoom_ui_scale(self.zoom_steps);
+        let zoom_pill = self.render_zoom_reset_pill(ui_s, palette, cx);
         let copy_label = t!("preview.copy");
         let user_copy_chip = self.copy_micro_chip(
             "hov-vault-user",
@@ -674,15 +678,16 @@ impl HoverPreviewPopupView {
 
         div()
             .size_full()
-            .rounded(px(HOVER_CARD_RADIUS))
+            .rounded(px(self.spec.geometry.card_radius))
             .font_family(ui_font_family())
             .text_color(palette.text_primary)
-            .pt(px(12.0))
-            .px(px(14.0))
-            .pb(px(12.0))
+            .pt(px(spx(ui_s, 12.0)))
+            .px(px(spx(ui_s, 14.0)))
+            .pb(px(spx(ui_s, 12.0)))
             .flex()
             .flex_col()
-            .gap(px(7.0))
+            .justify_between()
+            .gap(px(spx(ui_s, 7.0)))
             .overflow_hidden()
             .child(
                 div()
@@ -690,24 +695,33 @@ impl HoverPreviewPopupView {
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(6.0))
+                    .gap(px(spx(ui_s, 6.0)))
+                    .on_mouse_down(
+                        MouseButton::Left,
+                        cx.listener(|this, ev: &MouseDownEvent, window, cx| {
+                            if ev.click_count >= 2 {
+                                cx.stop_propagation();
+                                this.reset_zoom(window, cx);
+                            }
+                        }),
+                    )
                     .child(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(6.0))
+                            .gap(px(spx(ui_s, 6.0)))
                             .min_w_0()
                             .flex_1()
                             .child(
                                 div()
-                                    .size(px(7.0))
+                                    .size(px(spx(ui_s, 7.0)))
                                     .rounded(px(999.0))
                                     .flex_shrink_0()
                                     .bg(palette.accent_amber),
                             )
                             .child(
                                 div()
-                                    .text_size(px(12.0))
+                                    .text_size(px(spx(ui_s, 12.0)))
                                     .font_weight(ui_weight_bold())
                                     .text_color(palette.text_primary)
                                     .truncate()
@@ -717,15 +731,22 @@ impl HoverPreviewPopupView {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .px(px(6.5))
-                            .py(px(1.5))
-                            .rounded(px(5.0))
-                            .bg(palette.accent_amber_soft)
-                            .font_family(mono_font_family())
-                            .text_size(px(9.0))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(palette.accent_amber_ink)
-                            .child("VAULT"),
+                            .flex()
+                            .items_center()
+                            .gap(px(spx(ui_s, 4.0)))
+                            .when_some(zoom_pill, |d, pill| d.child(pill))
+                            .child(
+                                div()
+                                    .px(px(spx(ui_s, 6.5)))
+                                    .py(px(spx(ui_s, 1.5)))
+                                    .rounded(px(spx(ui_s, 5.0)))
+                                    .bg(palette.accent_amber_soft)
+                                    .font_family(mono_font_family())
+                                    .text_size(px(spx(ui_s, 9.0)))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(palette.accent_amber_ink)
+                                    .child("VAULT"),
+                            ),
                     ),
             )
             .child(

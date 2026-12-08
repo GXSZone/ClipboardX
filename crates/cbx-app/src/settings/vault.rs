@@ -66,15 +66,15 @@ impl SettingsView {
                 self.vault_new_pass_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
                 self.vault_pass_changing = false;
-                self.vault_pass_status = Some((
-                    crate::t!("settings.vault_privacy.pass_updated").into_owned(),
-                    true,
-                ));
+                let msg = crate::t!("settings.vault_privacy.pass_updated").into_owned();
+                self.vault_pass_status = Some((msg.clone(), true));
                 self.focus_self(window, cx);
+                self.show_feedback_toast(msg, false, cx);
             }
             Err(_) => {
-                self.vault_pass_status =
-                    Some((crate::t!("vault.wrong_passphrase").into_owned(), false));
+                let msg = crate::t!("vault.wrong_passphrase").into_owned();
+                self.vault_pass_status = Some((msg.clone(), false));
+                self.show_feedback_toast(msg, true, cx);
             }
         }
         cx.notify();
@@ -221,10 +221,19 @@ impl SettingsView {
                         !unlocked,
                         false,
                         s,
-                        cx.listener(move |_, _, _, cx| {
-                            let _ = rt_lock.engine.lock_vault();
-                            rt_lock.notify_ui(UiEvent::HistoryUpdated);
-                            cx.notify();
+                        cx.listener({
+                            let locale = cfg.locale;
+                            move |this, _, _, cx| {
+                                let _ = rt_lock.engine.lock_vault();
+                                rt_lock.notify_ui(UiEvent::HistoryUpdated);
+                                let msg = bi(
+                                    locale,
+                                    "账号保险箱已立即锁定并擦除内存密钥",
+                                    "Account vault locked and memory keys wiped",
+                                )
+                                .to_owned();
+                                this.show_feedback_toast(msg, false, cx);
+                            }
                         }),
                     )),
             )

@@ -54,9 +54,96 @@ impl MultiSelection {
         self.ids.len()
     }
 
-    /// Returns `true` when at least 2 clip items are selected and the bottom bulk bar should show.
-    pub(crate) fn is_bar_active(&self) -> bool {
-        self.ids.len() >= 2
+    /// Returns `true` when at least 1 clip item is explicitly checked in the multi-selection set.
+    pub(crate) fn has_selection(&self) -> bool {
+        !self.ids.is_empty()
+    }
+
+    /// Returns `true` when a clip row is neither top-pinned nor starred as a favorite,
+    /// making it eligible for `Select All Unpinned` and `Clear Unpinned` bulk operations.
+    pub(crate) fn is_clip_unprotected(summary: &cbx_model::ClipRowMeta) -> bool {
+        !summary.is_pinned && !summary.is_top_pinned()
+    }
+
+    /// Counts how many clip rows in `rows` are neither top-pinned nor favorited.
+    pub(crate) fn count_unprotected_clips(rows: &[RowEntry]) -> usize {
+        rows.iter()
+            .filter(|row| matches!(row, RowEntry::Clip(s) if Self::is_clip_unprotected(s)))
+            .count()
+    }
+
+    /// Returns `true` when `rows` contains at least one unprotected clip and every unprotected
+    /// clip in `rows` is currently selected.
+    pub(crate) fn are_all_unprotected_selected(&self, rows: &[RowEntry]) -> bool {
+        let mut saw_unprotected = false;
+        for row in rows {
+            if let RowEntry::Clip(summary) = row
+                && Self::is_clip_unprotected(summary)
+            {
+                saw_unprotected = true;
+                if !self.ids.contains(&summary.id) {
+                    return false;
+                }
+            }
+        }
+        saw_unprotected
+    }
+
+    /// Selects every unprotected (non-pinned, non-favorited) clip in `rows`, or clears the
+    /// selection when all unprotected clips are already selected.
+    pub(crate) fn toggle_all_unprotected(&mut self, rows: &[RowEntry]) -> usize {
+        if self.are_all_unprotected_selected(rows) {
+            self.clear();
+            return 0;
+        }
+        self.clear();
+        let mut first_ix = None;
+        for (ix, row) in rows.iter().enumerate() {
+            if let RowEntry::Clip(summary) = row
+                && Self::is_clip_unprotected(summary)
+                && self.ids.insert(summary.id)
+            {
+                self.order.push(summary.id);
+                if first_ix.is_none() {
+                    first_ix = Some(ix);
+                }
+            }
+        }
+        self.anchor_index = first_ix;
+        self.ids.len()
+    }
+
+    /// Extends the selection across `[anchor..=target_index]` on `Shift+Click`, preserving any
+    /// previously checked items while keeping insertion order deterministic.
+    pub(crate) fn extend_click_range(
+        &mut self,
+        rows: &[RowEntry],
+        fallback_anchor: Option<usize>,
+        target_index: usize,
+    ) {
+        if rows.is_empty() {
+            return;
+        }
+        let max_ix = rows.len() - 1;
+        let clamped_target = target_index.min(max_ix);
+        let anchor = self
+            .anchor_index
+            .or(fallback_anchor)
+            .unwrap_or(clamped_target)
+            .min(max_ix);
+        self.anchor_index = Some(anchor);
+        let (lo, hi) = if anchor <= clamped_target {
+            (anchor, clamped_target)
+        } else {
+            (clamped_target, anchor)
+        };
+        for row in &rows[lo..=hi] {
+            if let RowEntry::Clip(summary) = row
+                && self.ids.insert(summary.id)
+            {
+                self.order.push(summary.id);
+            }
+        }
     }
 
     pub(crate) fn contains(&self, id: ClipItemId) -> bool {
@@ -497,22 +584,22 @@ mod tests {
         let rows = vec![row_clip(1), row_clip(2), row_clip(3), row_clip(4)];
         let mut sel = MultiSelection::new();
         assert!(sel.is_empty());
-        assert!(!sel.is_bar_active());
+        assert!(!sel.has_selection());
 
         // Secondary-modifier click preserves selection order.
         sel.toggle(ClipItemId(3), 2);
         assert_eq!(sel.len(), 1);
-        assert!(!sel.is_bar_active());
+        assert!(sel.has_selection());
 
         sel.toggle(ClipItemId(1), 0);
         assert_eq!(sel.len(), 2);
-        assert!(sel.is_bar_active());
+        assert!(sel.has_selection());
         assert_eq!(sel.ordered_ids(), &[ClipItemId(3), ClipItemId(1)]);
 
         // Toggling an existing ID removes it.
         sel.toggle(ClipItemId(3), 2);
         assert_eq!(sel.ordered_ids(), &[ClipItemId(1)]);
-        assert!(!sel.is_bar_active());
+        assert!(sel.has_selection());
 
         // Shift+Arrow range selection from anchor 1 to 3 selects rows 1..=3.
         sel.clear();
@@ -521,7 +608,7 @@ mod tests {
             sel.ordered_ids(),
             &[ClipItemId(2), ClipItemId(3), ClipItemId(4)]
         );
-        assert!(sel.is_bar_active());
+        assert!(sel.has_selection());
 
         // Retaining against a filtered list drops vanished rows cleanly.
         let filtered = vec![row_clip(2), row_clip(4)];
@@ -532,6 +619,68 @@ mod tests {
         let parts = vec!["alpha".to_owned(), String::new(), "beta".to_owned()];
         assert_eq!(merge_clip_texts(&parts, "\n"), "alpha\nbeta");
         assert_eq!(merge_clip_texts(&parts, " "), "alpha beta");
+    }
+
+    #[test]
+    fn counterexample_select_all_unprotected_skips_pinned_and_favorited_while_manual_toggle_allows_them()
+     {
+        let mut fav = match row_clip(10) {
+            RowEntry::Clip(c) => c,
+            RowEntry::Vault(_) => unreachable!(),
+        };
+        fav.is_pinned = true;
+        let mut top_pin = match row_clip(20) {
+            RowEntry::Clip(c) => c,
+            RowEntry::Vault(_) => unreachable!(),
+        };
+        top_pin.pin_order = Some(0);
+        let rows = vec![
+            RowEntry::Clip(top_pin),
+            row_clip(21),
+            RowEntry::Clip(fav),
+            row_clip(22),
+        ];
+
+        assert_eq!(MultiSelection::count_unprotected_clips(&rows), 2);
+
+        let mut sel = MultiSelection::new();
+        assert_eq!(sel.toggle_all_unprotected(&rows), 2);
+        assert!(sel.are_all_unprotected_selected(&rows));
+        assert_eq!(sel.ordered_ids(), &[ClipItemId(21), ClipItemId(22)]);
+        assert!(!sel.contains(ClipItemId(10)));
+        assert!(!sel.contains(ClipItemId(20)));
+
+        // Manual click on a favorited or top-pinned row is still permitted when explicitly chosen.
+        sel.toggle(ClipItemId(10), 2);
+        assert!(sel.contains(ClipItemId(10)));
+        assert_eq!(sel.len(), 3);
+
+        // Toggling `Select All` again when all unprotected clips are already checked clears all.
+        assert_eq!(sel.toggle_all_unprotected(&rows), 0);
+        assert!(sel.is_empty());
+    }
+
+    #[test]
+    fn property_extend_click_range_preserves_uniqueness_and_spans_both_directions() {
+        let rows: Vec<RowEntry> = (1..=8).map(row_clip).collect();
+        for anchor in 0..rows.len() {
+            for target in 0..rows.len() {
+                let mut sel = MultiSelection::new();
+                sel.toggle(ClipItemId((anchor + 1) as i64), anchor);
+                sel.extend_click_range(&rows, None, target);
+                let expected_len = anchor.abs_diff(target) + 1;
+                assert_eq!(sel.len(), expected_len);
+                assert_eq!(sel.ordered_ids().len(), expected_len);
+                let (lo, hi) = if anchor <= target {
+                    (anchor, target)
+                } else {
+                    (target, anchor)
+                };
+                for ix in lo..=hi {
+                    assert!(sel.contains(ClipItemId((ix + 1) as i64)));
+                }
+            }
+        }
     }
 
     #[test]

@@ -6,7 +6,10 @@ use std::rc::Rc;
 use cbx_model::ClipItem;
 use cbx_ui_primitives::{KitIcon, ThemePalette, kit_icon, mono_font_family, spx};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, FontWeight, ImageSource, ObjectFit, SharedString, div, img, px};
+use gpui_kit::{
+    AnyElement, CursorStyle, FontWeight, ImageSource, MouseButton, MouseDownEvent, MouseMoveEvent,
+    MouseUpEvent, ObjectFit, ScrollDelta, ScrollEvent, SharedString, div, img, px,
+};
 
 use super::{
     PreparedPreview, PreviewCallbacks, PreviewRenderProps, SnippetCopyAction, StringAction,
@@ -85,7 +88,91 @@ fn compute_image_fit_rendered_size(
     Some((cap_w * scale, cap_h * scale))
 }
 
-/// Renders the pure-white image preview canvas subcard and the offline OCR subcard.
+/// Minimum interactive zoom factor (`20%`) for right-pane image preview wheel zooming.
+pub(crate) const PREVIEW_IMAGE_ZOOM_MIN: f32 = 0.20;
+
+/// Maximum interactive zoom factor (`400%`) for right-pane image preview wheel zooming.
+pub(crate) const PREVIEW_IMAGE_ZOOM_MAX: f32 = 4.00;
+
+/// Multiplicative wheel zoom step (`1.18x` per notch).
+const PREVIEW_IMAGE_ZOOM_STEP_RATIO: f32 = 1.18;
+
+/// Estimates the baseline `Contain` scale ratio of `(orig_w, orig_h)` inside `approx_viewport`.
+pub(crate) fn estimate_image_fit_scale(orig_dims: (u64, u64), approx_viewport: (f32, f32)) -> f32 {
+    let (orig_w, orig_h) = orig_dims;
+    let (vp_w, vp_h) = (approx_viewport.0.max(80.0), approx_viewport.1.max(60.0));
+    if orig_w == 0 || orig_h == 0 {
+        return 1.0;
+    }
+    let ratio = (vp_w / orig_w as f32).min(vp_h / orig_h as f32).min(1.0);
+    ratio.clamp(PREVIEW_IMAGE_ZOOM_MIN, 1.0)
+}
+
+/// Steps the right-pane image preview zoom smoothly from either `Fit` mode (`!actual_size`) or
+/// active zoomed/actual mode (`actual_size`), returning `(next_actual_size, next_zoom_factor)`.
+///
+/// Zooming down to or below the baseline `Fit` ratio while shrinking automatically snaps back
+/// into clean `Fit` mode (`(false, 1.0)`) so the user never gets stuck in a tiny floating stamp.
+pub(crate) fn step_preview_image_zoom(
+    actual_size: bool,
+    current_zoom: f32,
+    wheel_steps: f32,
+    orig_dims: (u64, u64),
+    approx_viewport: (f32, f32),
+) -> (bool, f32) {
+    if !wheel_steps.is_finite() || wheel_steps.abs() < 0.01 {
+        return (
+            actual_size,
+            current_zoom.clamp(PREVIEW_IMAGE_ZOOM_MIN, PREVIEW_IMAGE_ZOOM_MAX),
+        );
+    }
+    let fit_scale = estimate_image_fit_scale(orig_dims, approx_viewport);
+    if !actual_size && wheel_steps < 0.0 {
+        return (false, 1.0);
+    }
+    let start_zoom = if actual_size {
+        current_zoom.clamp(PREVIEW_IMAGE_ZOOM_MIN, PREVIEW_IMAGE_ZOOM_MAX)
+    } else {
+        fit_scale
+    };
+    let factor = PREVIEW_IMAGE_ZOOM_STEP_RATIO.powf(wheel_steps.clamp(-4.0, 4.0));
+    let next = (start_zoom * factor).clamp(PREVIEW_IMAGE_ZOOM_MIN, PREVIEW_IMAGE_ZOOM_MAX);
+    if wheel_steps < 0.0 && next <= fit_scale + 0.008 {
+        (false, 1.0)
+    } else {
+        (true, next)
+    }
+}
+
+/// Clamps interactive pan offset `(pan_x, pan_y)` so at least `64px` (or half the image) always
+/// remains visible inside `approx_viewport`, keeping center `(0.0, 0.0)` when the image fits.
+pub(crate) fn clamp_preview_image_pan(
+    pan: (f32, f32),
+    scaled_size: (f32, f32),
+    approx_viewport: (f32, f32),
+) -> (f32, f32) {
+    let vp_w = approx_viewport.0.max(80.0);
+    let vp_h = approx_viewport.1.max(60.0);
+    let max_x = ((scaled_size.0 - vp_w * 0.45).max(0.0) * 0.5 + vp_w * 0.25).max(0.0);
+    let max_y = ((scaled_size.1 - vp_h * 0.45).max(0.0) * 0.5 + vp_h * 0.25).max(0.0);
+    let lim_x = if scaled_size.0 <= vp_w { 0.0 } else { max_x };
+    let lim_y = if scaled_size.1 <= vp_h { 0.0 } else { max_y };
+    (
+        if pan.0.is_finite() {
+            pan.0.clamp(-lim_x, lim_x)
+        } else {
+            0.0
+        },
+        if pan.1.is_finite() {
+            pan.1.clamp(-lim_y, lim_y)
+        } else {
+            0.0
+        },
+    )
+}
+
+/// Renders the recessed cool-gray framed image preview canvas subcard (supporting wheel zoom,
+/// centered `1:1` view, and drag-to-pan) alongside the offline OCR subcard.
 pub(super) fn render_image_main(
     item: &ClipItem,
     prep: &PreparedPreview,
@@ -95,6 +182,11 @@ pub(super) fn render_image_main(
 ) -> AnyElement {
     let image_preview = props.image_preview.clone();
     let actual_size = props.image_actual_size;
+    let zoom_factor = props
+        .image_zoom_factor
+        .clamp(PREVIEW_IMAGE_ZOOM_MIN, PREVIEW_IMAGE_ZOOM_MAX);
+    let (pan_x, pan_y) = props.image_pan;
+    let is_panning = props.image_panning;
     let copied_badge = props.copied_badge;
     let native_ocr_tag = props.native_ocr_tag;
     let ocr_engine_available = props.ocr_engine_available;
@@ -104,10 +196,27 @@ pub(super) fn render_image_main(
     let (w, h) = prep.image_dims;
     let ocr_cb = Rc::clone(&callbacks.on_run_ocr);
     let copy_ocr_cb = Rc::clone(&callbacks.on_copy_snippet);
+    let wheel_zoom_cb = Rc::clone(&callbacks.on_wheel_image_zoom);
+    let toggle_scale_cb = Rc::clone(&callbacks.on_toggle_image_scale);
+    let pan_start_cb = Rc::clone(&callbacks.on_image_pan_start);
+    let pan_move_cb = Rc::clone(&callbacks.on_image_pan_move);
+    let pan_end_cb = Rc::clone(&callbacks.on_image_pan_end);
     let item_id = item.summary.id;
     let ocr_text = item.summary.ocr_text.trim().to_owned();
     let has_ocr = !ocr_text.is_empty();
     let ocr_copied = copied_badge == Some("img-copy-ocr-btn");
+    let zoom_pct = (zoom_factor * 100.0).round() as u32;
+    let hud_badge = if actual_size {
+        if zh {
+            format!("{zoom_pct}% · 滚轮缩放 · 拖拽漫游")
+        } else {
+            format!("{zoom_pct}% · Wheel zoom · Drag pan")
+        }
+    } else if zh {
+        "滚轮放大 · 双击 1:1".to_owned()
+    } else {
+        "Wheel to zoom · Double-click 1:1".to_owned()
+    };
 
     let engine_caption = if zh {
         format!("{native_ocr_tag} · 本地引擎")
@@ -135,62 +244,187 @@ pub(super) fn render_image_main(
                 .min_w_0()
                 .rounded(px(spx(ui_scale, 10.0)))
                 .bg(palette.bg_subcard)
-                .py(px(spx(ui_scale, 14.0)))
-                .px(px(spx(ui_scale, 16.0)))
+                .p(px(spx(ui_scale, 8.0)))
                 .flex()
-                .items_center()
-                .justify_center()
+                .flex_col()
                 .overflow_hidden()
-                .child(if let Some(decoded) = image_preview {
-                    let mut image_el =
-                        img(ImageSource::Image(decoded)).rounded(px(spx(ui_scale, 8.0)));
-                    if !actual_size {
-                        image_el = image_el
-                            .min_w_0()
-                            .min_h_0()
-                            .size_full()
-                            .object_fit(ObjectFit::Contain);
-                        if let Some((cap_w, cap_h)) = image_fit_logical_cap(w, h) {
-                            image_el = image_el.max_w(px(cap_w)).max_h(px(cap_h));
-                        }
-                        div()
-                            .size_full()
-                            .min_w_0()
-                            .min_h_0()
-                            .overflow_hidden()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(image_el)
-                            .into_any_element()
-                    } else {
-                        if w > 0 && h > 0 {
-                            image_el = image_el.w(px(w as f32)).h(px(h as f32));
-                        }
-                        div()
-                            .id("preview-img-actual-scroll")
-                            .size_full()
-                            .min_w_0()
-                            .min_h_0()
-                            .overflow_scroll()
-                            .flex()
-                            .items_start()
-                            .justify_center()
-                            .child(image_el)
-                            .into_any_element()
-                    }
-                } else {
+                .child(
                     div()
+                        .id("preview-img-canvas-well")
+                        .relative()
                         .flex_1()
+                        .w_full()
+                        .min_w_0()
+                        .min_h_0()
+                        .rounded(px(spx(ui_scale, 8.0)))
+                        .bg(palette.bg_surface)
+                        .overflow_hidden()
                         .flex()
-                        .items_center()
-                        .justify_center()
-                        .font_family(mono_font_family())
-                        .text_size(px(spx(ui_scale, 11.0)))
-                        .text_color(palette.text_muted)
-                        .child(crate::t!("preview.image_loading").to_string())
-                        .into_any_element()
-                }),
+                        .flex_col()
+                        .on_scroll(move |ev: &ScrollEvent, _, cx| {
+                            let dy = match ev.delta {
+                                ScrollDelta::Lines(p) => p.y,
+                                ScrollDelta::Pixels(p) => f32::from(p.y) / 36.0,
+                            };
+                            if dy.abs() >= 0.01 {
+                                cx.stop_propagation();
+                                let step = if dy > 0.0 { 1.0 } else { -1.0 };
+                                wheel_zoom_cb(step, cx);
+                            }
+                        })
+                        .child(if let Some(decoded) = image_preview {
+                            let mut image_el =
+                                img(ImageSource::Image(decoded)).rounded(px(spx(ui_scale, 6.0)));
+                            if !actual_size {
+                                image_el = image_el
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain);
+                                if let Some((cap_w, cap_h)) = image_fit_logical_cap(w, h) {
+                                    image_el = image_el.max_w(px(cap_w)).max_h(px(cap_h));
+                                }
+                                let dbl_cb = Rc::clone(&toggle_scale_cb);
+                                div()
+                                    .id("preview-img-fit-box")
+                                    .debug_selector(|| "preview-img-fit-box".to_owned())
+                                    .flex_1()
+                                    .w_full()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .p(px(spx(ui_scale, 6.0)))
+                                    .overflow_hidden()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        move |ev: &MouseDownEvent, _, cx| {
+                                            if ev.click_count >= 2 {
+                                                cx.stop_propagation();
+                                                dbl_cb(cx);
+                                            }
+                                        },
+                                    )
+                                    .child(image_el)
+                                    .into_any_element()
+                            } else if w > 0 && h > 0 {
+                                let img_w = (w as f32 * zoom_factor).round().max(16.0);
+                                let img_h = (h as f32 * zoom_factor).round().max(16.0);
+                                image_el = image_el.size_full();
+                                let dbl_cb = Rc::clone(&toggle_scale_cb);
+                                let pan_end_move = Rc::clone(&pan_end_cb);
+                                div()
+                                    .id("preview-img-actual-scroll")
+                                    .debug_selector(|| "preview-img-actual-scroll".to_owned())
+                                    .cursor(if is_panning {
+                                        CursorStyle::ClosedHand
+                                    } else {
+                                        CursorStyle::OpenHand
+                                    })
+                                    .relative()
+                                    .flex_1()
+                                    .w_full()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(
+                                        MouseButton::Left,
+                                        move |ev: &MouseDownEvent, _, cx| {
+                                            cx.stop_propagation();
+                                            if ev.click_count >= 2 {
+                                                dbl_cb(cx);
+                                            } else {
+                                                pan_start_cb(ev.position, cx);
+                                            }
+                                        },
+                                    )
+                                    .on_mouse_move(move |ev: &MouseMoveEvent, _, cx| {
+                                        if is_panning {
+                                            cx.stop_propagation();
+                                            if ev.pressed_button == Some(MouseButton::Left) {
+                                                pan_move_cb(ev.position, cx);
+                                            } else {
+                                                pan_end_move(cx);
+                                            }
+                                        }
+                                    })
+                                    .on_mouse_up(
+                                        MouseButton::Left,
+                                        move |_: &MouseUpEvent, _, cx| {
+                                            if is_panning {
+                                                cx.stop_propagation();
+                                                pan_end_cb(cx);
+                                            }
+                                        },
+                                    )
+                                    .child(
+                                        div()
+                                            .debug_selector(|| "preview-img-actual-node".to_owned())
+                                            .relative()
+                                            .left(px(pan_x))
+                                            .top(px(pan_y))
+                                            .w(px(img_w))
+                                            .h(px(img_h))
+                                            .flex_shrink_0()
+                                            .child(image_el),
+                                    )
+                                    .into_any_element()
+                            } else {
+                                image_el = image_el
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .size_full()
+                                    .object_fit(ObjectFit::Contain);
+                                div()
+                                    .id("preview-img-actual-scroll")
+                                    .debug_selector(|| "preview-img-actual-scroll".to_owned())
+                                    .flex_1()
+                                    .w_full()
+                                    .min_w_0()
+                                    .min_h_0()
+                                    .overflow_hidden()
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .child(image_el)
+                                    .into_any_element()
+                            }
+                        } else {
+                            div()
+                                .flex_1()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .font_family(mono_font_family())
+                                .text_size(px(spx(ui_scale, 11.0)))
+                                .text_color(palette.text_muted)
+                                .child(crate::t!("preview.image_loading").to_string())
+                                .into_any_element()
+                        })
+                        .child(
+                            div()
+                                .absolute()
+                                .right(px(spx(ui_scale, 7.0)))
+                                .bottom(px(spx(ui_scale, 6.0)))
+                                .px(px(spx(ui_scale, 7.0)))
+                                .py(px(spx(ui_scale, 2.0)))
+                                .rounded(px(999.0))
+                                .bg(palette.bg_subcard.opacity(0.86))
+                                .text_size(px(spx(ui_scale, 9.5)))
+                                .line_height(px(spx(ui_scale, 13.0)))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(if actual_size {
+                                    palette.accent_blue
+                                } else {
+                                    palette.text_muted
+                                })
+                                .child(hud_badge),
+                        ),
+                ),
         )
         .child(
             div()
@@ -618,5 +852,66 @@ mod tests {
             ("/missing/c.txt".to_owned(), false),
         ];
         assert_eq!(count_missing_file_entries(&entries), 2);
+    }
+
+    #[test]
+    fn counterexample_preview_image_wheel_zoom_steps_continuously_from_fit_and_snaps_back() {
+        let orig = (1632_u64, 1155_u64);
+        let vp = (362.0_f32, 210.0_f32);
+        let fit = estimate_image_fit_scale(orig, vp);
+        assert!(fit > 0.18 && fit < 0.25);
+
+        // Scrolling down while already in Fit stays in Fit cleanly.
+        assert_eq!(
+            step_preview_image_zoom(false, 1.0, -1.0, orig, vp),
+            (false, 1.0)
+        );
+        // Scrolling up one notch from Fit starts smoothly from `fit` instead of jumping 4x to 100%.
+        let (actual1, z1) = step_preview_image_zoom(false, 1.0, 1.0, orig, vp);
+        assert!(actual1);
+        assert!(z1 > fit && z1 < fit * 1.25);
+
+        // Scrolling back down one notch snaps cleanly back into Fit mode (`(false, 1.0)`).
+        let (actual_back, z_back) = step_preview_image_zoom(actual1, z1, -1.0, orig, vp);
+        assert!(!actual_back);
+        assert_eq!(z_back, 1.0);
+    }
+
+    #[test]
+    fn property_preview_image_zoom_and_pan_stay_bounded_and_reversible() {
+        for &(ow, oh) in &[
+            (1920_u64, 1080),
+            (1080, 1920),
+            (64, 64),
+            (3840, 2160),
+            (0, 0),
+        ] {
+            let vp = (360.0_f32, 210.0_f32);
+            let mut actual = false;
+            let mut z = 1.0_f32;
+            for _ in 0..24 {
+                let (na, nz) = step_preview_image_zoom(actual, z, 1.0, (ow, oh), vp);
+                assert!(na);
+                assert!((PREVIEW_IMAGE_ZOOM_MIN..=PREVIEW_IMAGE_ZOOM_MAX).contains(&nz));
+                assert!(nz >= z - 1e-4 || !actual);
+                actual = na;
+                z = nz;
+            }
+            for _ in 0..32 {
+                let (na, nz) = step_preview_image_zoom(actual, z, -1.0, (ow, oh), vp);
+                assert!((PREVIEW_IMAGE_ZOOM_MIN..=PREVIEW_IMAGE_ZOOM_MAX).contains(&nz));
+                actual = na;
+                z = nz;
+            }
+            assert!(!actual);
+            assert_eq!(z, 1.0);
+
+            let (px_c, py_c) =
+                clamp_preview_image_pan((99_999.0, -99_999.0), (ow as f32, oh as f32), vp);
+            assert!(px_c.is_finite() && py_c.is_finite());
+            if (ow as f32) <= vp.0 && (oh as f32) <= vp.1 {
+                assert_eq!((px_c, py_c), (0.0, 0.0));
+            }
+        }
     }
 }

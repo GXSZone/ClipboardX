@@ -7,6 +7,7 @@ use cbx_model::{ScreenRect, WindowBlurBehavior, WindowPopupPosition};
 use cbx_platform::{PlatformBundle, cleanup_stale_temp_drag_pngs};
 use cbx_shell_fsm::{
     IdleReclaimTier, compute_standby_poll_interval, should_close_tray_menu, should_dismiss_on_blur,
+    should_promote_hover_expanded_to_focused,
 };
 use cbx_ui_primitives::{is_blind_dragging, is_hotkey_held, reset_window_input_arbiter};
 use gpui_kit::App;
@@ -40,6 +41,8 @@ pub(super) fn capture_caret_context(
 impl ShellController {
     pub(super) fn is_quiet_standby(&self, cx: &App) -> bool {
         if self.tray_menu_window.is_some()
+            || self.context_popup_window.is_some()
+            || self.color_loupe_window.is_some()
             || self.hover_preview_visible
             || self.hover_preview_pending.is_some()
             || is_blind_dragging()
@@ -71,6 +74,8 @@ impl ShellController {
     pub(super) fn recommended_poll_interval(&self, cx: &App) -> Duration {
         let active_gesture = self.hover_preview_pending.is_some()
             || self.hover_preview_leave_at.is_some()
+            || self.context_popup_window.is_some()
+            || self.context_popup_opening
             || self.mouse_hold_active
             || is_blind_dragging()
             || is_hotkey_held();
@@ -93,6 +98,20 @@ impl ShellController {
     pub(super) fn enter_standby_for_config(&mut self, cx: &mut App) {
         reset_window_input_arbiter();
         self.close_hover_preview(cx);
+        self.close_external_context_menu(cx);
+        if self
+            .runtime
+            .platform
+            .window_focus
+            .is_own_process_foreground()
+        {
+            self.runtime.restore_foreground_now();
+        }
+        self.non_activating_target = None;
+        self.runtime
+            .platform
+            .window_frame
+            .set_main_window_no_activate_click(false);
         self.last_window_focused = false;
         self.awaiting_initial_focus = false;
         self.panel_opened_at = None;
@@ -287,7 +306,47 @@ impl ShellController {
     }
 
     pub(super) fn poll_focus_and_docking(&mut self, cx: &mut App) {
-        if self.tray_menu_window.is_some() {
+        if self.tray_menu_window.is_some()
+            || self.color_loupe_window.is_some()
+            || self.color_loupe_opening
+        {
+            return;
+        }
+        if self.context_popup_window.is_some() || self.context_popup_opening {
+            let hover_expanded = !self.main_window_hidden
+                && self
+                    .active_window
+                    .as_ref()
+                    .is_some_and(|(_, view)| view.read(cx).hover_expanded_panel);
+            if !hover_expanded || self.context_popup_opening {
+                return;
+            }
+            if let Some((handle, view)) = self.active_window.as_ref().cloned() {
+                let now = Instant::now();
+                let over_preview = self.is_pointer_over_hover_preview(cx);
+                let over_context = self
+                    .runtime
+                    .platform
+                    .window_focus
+                    .is_cursor_over_tray_menu()
+                    .unwrap_or(false);
+                let cursor_over_any = self
+                    .runtime
+                    .platform
+                    .window_focus
+                    .is_cursor_over_main_window()
+                    .map(|over_main| over_main || over_preview || over_context);
+                let mut started_collapse = false;
+                let _ = handle.update(cx, |_, window, cx| {
+                    view.update(cx, |ws, cx| {
+                        let _ = ws.tick_capsule_hover(now, cursor_over_any, window, cx);
+                        started_collapse = ws.shell_morph.is_some_and(|m| m.is_closing_to_idle());
+                    });
+                });
+                if started_collapse {
+                    self.close_external_context_menu(cx);
+                }
+            }
             return;
         }
         if is_blind_dragging() {
@@ -331,7 +390,6 @@ impl ShellController {
             ws_hover_entered,
             ws_hover_left,
             ws_hover_expanded,
-            ws_edge_peeked,
             on_settings,
             window_pinned,
         ) = {
@@ -342,7 +400,6 @@ impl ShellController {
                 ws.hover_entered_at,
                 ws.hover_left_at,
                 ws.hover_expanded_panel,
-                ws.capsule_edge_peeked,
                 ws.is_on_settings(),
                 ws.is_window_pinned(),
             )
@@ -358,7 +415,6 @@ impl ShellController {
             .map(|over_main| over_main || over_preview);
         let hover_state_changed = cursor_over_opt.is_some_and(|over| over != ws_pointer_over);
         let capsule_timer_pending = (in_capsule && ws_pointer_over && ws_hover_entered.is_some())
-            || (in_capsule && ws_edge_peeked && !ws_pointer_over && ws_hover_left.is_some())
             || (ws_stage == FloatingStage::FullPanel
                 && ws_hover_expanded
                 && !window_pinned
@@ -420,6 +476,7 @@ impl ShellController {
         self.last_any_mouse_down = any_mouse_down;
 
         if !in_capsule
+            && os_fg
             && !over_preview
             && !any_mouse_down
             && self
@@ -460,25 +517,99 @@ impl ShellController {
         if now_focused {
             self.blur_started_at = None;
             self.awaiting_initial_focus = false;
-            if !self.last_window_focused {
-                self.last_window_focused = true;
-                let allow_expand = !in_capsule
-                    && self
-                        .suppress_focus_expand_until
-                        .is_none_or(|until| now >= until);
+            if ws_hover_expanded && !in_capsule {
+                let mut promoted = false;
                 let _ = handle.update(cx, |_, window, cx| {
                     view.update(cx, |ws, cx| {
-                        ws.restore_full_panel(allow_expand, false, window, cx);
+                        if should_promote_hover_expanded_to_focused(
+                            ws.hover_expand_lock_state(window, cx),
+                        ) {
+                            promoted = true;
+                            let allow_expand = self
+                                .suppress_focus_expand_until
+                                .is_none_or(|until| now >= until);
+                            ws.restore_full_panel(allow_expand, false, window, cx);
+                        }
                     });
                 });
+                if promoted {
+                    self.non_activating_target = None;
+                    self.runtime
+                        .platform
+                        .window_frame
+                        .set_main_window_no_activate_click(false);
+                    self.last_window_focused = true;
+                } else {
+                    self.runtime
+                        .platform
+                        .window_frame
+                        .set_main_window_no_activate_click(true);
+                    self.last_window_focused = true;
+                }
+            } else {
+                if self.non_activating_target.take().is_some() {
+                    self.runtime
+                        .platform
+                        .window_frame
+                        .set_main_window_no_activate_click(false);
+                }
+                if !self.last_window_focused {
+                    self.last_window_focused = true;
+                    let allow_expand = !in_capsule
+                        && self
+                            .suppress_focus_expand_until
+                            .is_none_or(|until| now >= until);
+                    let _ = handle.update(cx, |_, window, cx| {
+                        view.update(cx, |ws, cx| {
+                            ws.restore_full_panel(allow_expand, false, window, cx);
+                        });
+                    });
+                }
             }
         } else {
+            // Keep mouse clicks non-activating while hovered from the capsule or while targeting
+            // a focus-sensitive transient popup (e.g. a browser extension popup).
+            let keep_no_activate =
+                !in_capsule && (ws_hover_expanded || self.non_activating_target.is_some());
+            self.runtime
+                .platform
+                .window_frame
+                .set_main_window_no_activate_click(keep_no_activate);
+
             if !should_dismiss_on_blur(blur_exempt, on_settings) {
                 self.blur_started_at = None;
                 self.last_window_focused = false;
                 return;
             }
             if self.suppress_blur_until.is_some_and(|until| now < until) {
+                return;
+            }
+            if let Some(transient_tok) = self.non_activating_target
+                && !in_capsule
+            {
+                let clicked_outside =
+                    cursor_over_opt == Some(false) && !over_preview && mouse_just_pressed;
+                let grace_elapsed = self
+                    .panel_opened_at
+                    .is_none_or(|opened| now.duration_since(opened) >= Duration::from_millis(240));
+                let popup_closed_or_switched = grace_elapsed
+                    && !self
+                        .runtime
+                        .platform
+                        .window_focus
+                        .is_foreground_window(transient_tok);
+                if clicked_outside || popup_closed_or_switched {
+                    self.non_activating_target = None;
+                    self.runtime
+                        .platform
+                        .window_frame
+                        .set_main_window_no_activate_click(false);
+                    if cfg.blur_behavior == WindowBlurBehavior::AutoHide {
+                        self.hide_panel(cx);
+                    } else {
+                        self.enter_standby_for_config(cx);
+                    }
+                }
                 return;
             }
             if self.last_window_focused {

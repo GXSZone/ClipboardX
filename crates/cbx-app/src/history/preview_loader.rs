@@ -7,14 +7,11 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cbx_engine::{ViewFilterState, parse_data_image_uri, parse_query};
-use cbx_model::{
-    ClipItemId, ClipKind, FilterTab, LayoutSpec, ListItemStyle, SmartSubtype, VaultFilterTab,
-    VaultRowMeta,
-};
+use cbx_model::{ClipItemId, ClipKind, FilterTab, SmartSubtype, VaultFilterTab, VaultRowMeta};
 use cbx_ui_primitives::sync_readonly_textarea;
 use gpui_kit::{Context, Image, ImageFormat, Window, px};
 
-use crate::history::preview::{PreparedPreview, WordExplodeState, decode_base64_bytes};
+use crate::history::preview::{PreparedPreview, decode_base64_bytes};
 use crate::history::undo::UNDO_TTL;
 use crate::platform_bridge::supports_trusted_vault_keyring;
 
@@ -151,7 +148,7 @@ pub(crate) fn load_data_uri_image(raw: &str) -> Option<Arc<Image>> {
 }
 
 impl HistoryPanel {
-    /// Shows a standard transient toast message (`3.6s`).
+    /// Shows a standard transient toast message (`2.8s`).
     pub(super) fn show_toast(&mut self, msg: String, cx: &mut Context<'_, Self>) {
         let now = Instant::now();
         self.toast_banner = Some(ToastBanner {
@@ -161,11 +158,11 @@ impl HistoryPanel {
         });
         self.toast_clear_task = Some(cx.spawn(async move |weak, cx| {
             cx.background_executor()
-                .timer(Duration::from_millis(3600))
+                .timer(Duration::from_millis(2850))
                 .await;
             let _ = weak.update(cx, |panel, cx| {
                 if panel.toast_banner.as_ref().is_some_and(|b| {
-                    !b.undoable && b.shown_at.elapsed() >= Duration::from_millis(3500)
+                    !b.undoable && b.shown_at.elapsed() >= Duration::from_millis(2750)
                 }) {
                     panel.toast_banner = None;
                     cx.notify();
@@ -175,7 +172,7 @@ impl HistoryPanel {
         cx.notify();
     }
 
-    /// Shows a deletion Undo toast (`30s` TTL aligned with the in-memory undo stack).
+    /// Shows a compact deletion Undo capsule (`4.0s` visual display while `Ctrl+Z` remains valid for `UNDO_TTL = 30s`).
     pub(super) fn show_undo_toast(&mut self, msg: String, cx: &mut Context<'_, Self>) {
         let now = Instant::now();
         self.toast_banner = Some(ToastBanner {
@@ -184,17 +181,21 @@ impl HistoryPanel {
             undoable: true,
         });
         self.toast_clear_task = Some(cx.spawn(async move |weak, cx| {
-            cx.background_executor().timer(UNDO_TTL).await;
+            let visual_ttl = Duration::from_millis(4000);
+            cx.background_executor().timer(visual_ttl).await;
             let _ = weak.update(cx, |panel, cx| {
-                panel.undo_stack.prune_expired_at(Instant::now());
-                if panel
-                    .toast_banner
-                    .as_ref()
-                    .is_some_and(|b| b.undoable && b.shown_at.elapsed() >= UNDO_TTL)
-                {
+                if panel.toast_banner.as_ref().is_some_and(|b| {
+                    b.undoable && b.shown_at.elapsed() >= Duration::from_millis(3900)
+                }) {
                     panel.toast_banner = None;
                     cx.notify();
                 }
+            });
+            cx.background_executor()
+                .timer(UNDO_TTL.saturating_sub(visual_ttl))
+                .await;
+            let _ = weak.update(cx, |panel, _| {
+                panel.undo_stack.prune_expired_at(Instant::now());
             });
         }));
         cx.notify();
@@ -364,6 +365,11 @@ impl HistoryPanel {
         self.alias_editing_id = None;
         self.group_editing_id = None;
         self.confirm_clear_open = false;
+        self.scoped_clear_ids = None;
+        self.batch_group_modal_open = false;
+        if tab == FilterTab::Accounts {
+            self.batch_manage_mode = false;
+        }
         self.color_picker = None;
         let _ = self.stop_lan_drop_server();
         self.context_menu = None;
@@ -416,6 +422,9 @@ impl HistoryPanel {
     /// and zeroizes any revealed vault password when hiding the panel or collapsing to the mini-capsule.
     pub fn release_full_preview_image(&mut self) -> Option<Arc<Image>> {
         let _ = self.stop_lan_drop_server();
+        self.batch_manage_mode = false;
+        self.batch_group_modal_open = false;
+        self.scoped_clear_ids = None;
         self.multi_selection.clear();
         self.revealed_vault_secret = None;
         self.vault_ui.reveal_password = false;
@@ -441,7 +450,9 @@ impl HistoryPanel {
         self.revealed_sensitive_id = None;
         self.color_picker = None;
         let _ = self.stop_lan_drop_server();
-        self.word_explode = WordExplodeState::new();
+        self.batch_manage_mode = false;
+        self.batch_group_modal_open = false;
+        self.scoped_clear_ids = None;
         self.multi_selection.clear();
         self.undo_stack.prune_expired_at(Instant::now());
         sync_readonly_textarea(&self.preview_textarea, "", window, cx);
@@ -466,50 +477,28 @@ impl HistoryPanel {
         self.active_index
     }
 
-    /// Computes the logical vertical center coordinate of list row `ix` inside the visual shell.
-    pub(crate) fn row_visual_center_y(&self, ix: usize) -> f32 {
+    /// Computes the logical vertical top coordinate of list row `ix` inside the visual shell.
+    pub(crate) fn row_visual_top_y(&self, ix: usize) -> f32 {
         let cfg = self.runtime.snapshot_config();
         let ui_scale = cfg.ui_scale_factor();
         let top_y = (SLIM_LIST_TOP_LOGICAL_Y * ui_scale).round();
-
-        if self.is_slim
-            && self.active_tab == FilterTab::Accounts
-            && cfg.list_item_style == ListItemStyle::DefaultTwoLine
-        {
-            let font_factor = cfg.ui_font_scale.factor();
-            let rest_stride = (LayoutSpec::LIST_ROW_SLIM_ACCOUNT_HEIGHT * font_factor * ui_scale)
-                .round()
-                + (LayoutSpec::LIST_ROW_VAULT_GAP * ui_scale).round();
-            let expanded_stride =
-                (LayoutSpec::LIST_ROW_SLIM_ACCOUNT_EXPANDED_HEIGHT * font_factor * ui_scale)
-                    .round()
-                    + (LayoutSpec::LIST_ROW_VAULT_GAP * ui_scale).round();
-            let mut y = top_y;
-            for cur in 0..ix {
-                y += if self.active_index == Some(cur) {
-                    expanded_stride
-                } else {
-                    rest_stride
-                };
-            }
-            let half = if self.active_index == Some(ix) {
-                expanded_stride * 0.5
-            } else {
-                rest_stride * 0.5
-            };
-            return (y + half).clamp(
-                top_y + rest_stride * 0.5,
-                cfg.effective_window_height() - 33.0,
-            );
-        }
-
         let stride = self.current_list_row_stride(&cfg);
         let top = self.list_state.logical_scroll_top();
         let delta_rows = (ix as isize - top.item_ix as isize) as f32;
         let rel_y = delta_rows * stride - f32::from(top.offset_in_item);
-        let half = stride * 0.5;
-        let center = top_y + rel_y + half;
-        center.clamp(top_y + half, cfg.effective_window_height() - 33.0)
+        (top_y + rel_y).clamp(top_y, (cfg.effective_window_height() - 48.0).max(top_y))
+    }
+
+    /// Computes the logical vertical center coordinate of list row `ix` inside the visual shell.
+    pub(crate) fn row_visual_center_y(&self, ix: usize) -> f32 {
+        let cfg = self.runtime.snapshot_config();
+        let ui_scale = cfg.ui_scale_factor();
+        let row_top = self.row_visual_top_y(ix);
+        let half = self.current_list_row_stride(&cfg) * 0.5;
+        (row_top + half).clamp(
+            (SLIM_LIST_TOP_LOGICAL_Y * ui_scale).round() + half * 0.5,
+            cfg.effective_window_height() - 33.0,
+        )
     }
 
     pub(crate) fn hover_preview_request_for_index(
@@ -522,6 +511,7 @@ impl HistoryPanel {
             RowEntry::Vault(entry) => HoverPreviewTarget::Vault(entry.id),
         };
         Some(HoverPreviewRequest {
+            row_index: ix,
             target,
             row_visual_center_y: self.row_visual_center_y(ix),
             immediate,
@@ -606,6 +596,14 @@ impl HistoryPanel {
                 self.vault_ui.reveal_password = false;
                 self.vault_ui.confirm_delete_id = None;
                 let id = summary.id;
+                let switching_clip =
+                    self.selected_item.as_ref().map(|it| it.summary.id) != Some(id);
+                if switching_clip {
+                    self.image_actual_size = false;
+                    self.image_zoom_factor = 1.0;
+                    self.image_pan = (0.0, 0.0);
+                    self.image_pan_drag = None;
+                }
                 if self.revealed_sensitive_id != Some(id) {
                     self.revealed_sensitive_id = None;
                 }
@@ -675,13 +673,11 @@ impl HistoryPanel {
                         }
                         self.selected_item = Some(item);
                         self.prepared_preview = Some(prep);
-                        self.word_explode.sync_for_item(self.selected_item.as_ref());
                     }
                     None => {
                         self.selected_item = None;
                         self.prepared_preview = None;
                         self.cached_image = None;
-                        self.word_explode.sync_for_item(None);
                     }
                 }
             }
@@ -689,6 +685,10 @@ impl HistoryPanel {
                 self.selected_item = None;
                 self.prepared_preview = None;
                 self.cached_image = None;
+                self.image_actual_size = false;
+                self.image_zoom_factor = 1.0;
+                self.image_pan = (0.0, 0.0);
+                self.image_pan_drag = None;
                 if self.selected_vault.as_ref().map(|e| e.id) != Some(entry.id) {
                     self.revealed_vault_secret = None;
                     self.vault_ui.reveal_password = false;
@@ -704,6 +704,10 @@ impl HistoryPanel {
                 self.vault_ui.reveal_password = false;
                 self.vault_ui.confirm_delete_id = None;
                 self.cached_image = None;
+                self.image_actual_size = false;
+                self.image_zoom_factor = 1.0;
+                self.image_pan = (0.0, 0.0);
+                self.image_pan_drag = None;
             }
         }
         self.sync_lan_drop_shared_clip();

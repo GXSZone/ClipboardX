@@ -88,7 +88,7 @@ pub(super) fn sec_pill_btn(
     reason = "button helper binds id, label, dimensions, colors, state, scale, and click callback"
 )]
 pub(super) fn card_action_btn(
-    id: impl Into<ElementId>,
+    id: impl Into<SharedString>,
     label: &str,
     height_px: f32,
     pad_x: f32,
@@ -101,10 +101,15 @@ pub(super) fn card_action_btn(
     ui_scale: f32,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let shared_id: SharedString = id.into();
+    let debug_id = shared_id.clone();
     div()
-        .id(id)
+        .id(shared_id)
+        .debug_selector(move || debug_id.to_string())
         .when(!disabled, |el| {
-            el.cursor_pointer().hover(|s| s.opacity(0.88))
+            el.cursor_pointer()
+                .hover(|s| s.opacity(0.88))
+                .active(|s| s.opacity(0.72))
         })
         .when(disabled, |el| el.opacity(0.55))
         .when(fill_width, |el| el.flex_1().min_w_0())

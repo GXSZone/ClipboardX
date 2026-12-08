@@ -43,18 +43,20 @@ impl SettingsView {
                     let path_str = path.to_string_lossy();
                     match view.runtime.install_ocr_plugin(&path_str, None) {
                         Ok(p) => {
-                            view.ocr_status = Some(
-                                crate::t!(
-                                    "settings.ocr.installed_ok",
-                                    name = p.manifest.name,
-                                    version = p.manifest.version
-                                )
-                                .into_owned(),
-                            );
+                            let msg = crate::t!(
+                                "settings.ocr.installed_ok",
+                                name = p.manifest.name,
+                                version = p.manifest.version
+                            )
+                            .into_owned();
+                            view.ocr_status = Some(msg.clone());
                             view.cached_ocr_plugins = view.runtime.list_ocr_plugins();
+                            view.show_feedback_toast(msg, false, cx);
                         }
                         Err(err) => {
-                            view.ocr_status = Some(err.to_string());
+                            let msg = err.to_string();
+                            view.ocr_status = Some(msg.clone());
+                            view.show_feedback_toast(msg, true, cx);
                         }
                     }
                     cx.notify();
@@ -617,16 +619,18 @@ impl SettingsView {
                         match verify_installed_plugin_sha256(&plugin_for_verify) {
                             Ok(digest) => {
                                 let short = digest.get(..12).unwrap_or(&digest);
-                                this.ocr_status = Some(format!(
+                                let msg = format!(
                                     "{} ({short}…)",
                                     crate::t!("settings.ocr.sha256_verified_ok")
-                                ));
+                                );
+                                this.ocr_status = Some(msg.clone());
+                                this.show_feedback_toast(msg, false, cx);
                             }
                             Err(err) => {
-                                this.ocr_status = Some(err);
+                                this.ocr_status = Some(err.clone());
+                                this.show_feedback_toast(err, true, cx);
                             }
                         }
-                        cx.notify();
                     }),
                 ))
                 .child(div().flex_1())

@@ -35,14 +35,13 @@ use crate::vault::{
 
 use super::tag_editor::{RowTagClickCb, render_list_row_tag_pills};
 use super::{
-    ContextMenuState, HistoryPanel, MAX_FETCH_LIMIT, PanelRequest, RowEntry, RowIconDragState,
-    next_hover_state,
+    HistoryPanel, MAX_FETCH_LIMIT, PanelRequest, RowEntry, RowIconDragState, next_hover_state,
 };
 
 type RowIndexCb = Rc<dyn Fn(usize, &mut App)>;
 type RowHoverCb = Rc<dyn Fn(usize, bool, &mut App)>;
 type RowContextMenuCb = Rc<dyn Fn(usize, Point<Pixels>, &mut App)>;
-type ClipPressCb = Rc<dyn Fn(ClipItemId, usize, bool, &mut App)>;
+type ClipPressCb = Rc<dyn Fn(ClipItemId, usize, bool, bool, &mut App)>;
 type ClipActivateCb = Rc<dyn Fn(ClipItemId, bool, &mut App)>;
 type ClipPinToggleCb = Rc<dyn Fn(ClipItemId, bool, &mut App)>;
 type ClipFavToggleCb = Rc<dyn Fn(ClipItemId, &mut App)>;
@@ -66,12 +65,12 @@ pub(super) struct ClipRowProps<'a> {
     group_label: Option<&'a str>,
     search_query: &'a str,
     mask_sensitive: bool,
+    batch_mode: bool,
     is_active: bool,
     is_multi_selected: bool,
     is_pointer_hovered: bool,
     is_drag_source: bool,
     is_pin_drop_target: bool,
-    slim_visual: bool,
     list_item_style: ListItemStyle,
     font_scale: UiFontScale,
     ui_scale: f32,
@@ -180,6 +179,7 @@ impl HistoryPanel {
         let groups_for_list = self.groups.clone();
         let search_query_for_list = self.search_query.clone();
         let mask_sensitive_for_list = ctx.mask_sensitive;
+        let batch_mode_for_list = !slim_visual && !is_accounts && self.is_dual_batch_mode();
         let active_row_drag = self.row_icon_drag;
         let multi_sel_snapshot = self.multi_selection.clone();
         let list_palette = ctx.palette.clone();
@@ -194,43 +194,6 @@ impl HistoryPanel {
         };
         let clip_row_height = cfg.scaled_list_row_height_for(base_clip_h);
         let clip_row_gap = cfg.scaled_list_row_gap_for(LayoutSpec::LIST_ROW_GAP);
-
-        if is_accounts && slim_visual && list_item_style == ListItemStyle::DefaultTwoLine {
-            let mut scroll_col = div()
-                .id("slim-vault-variable-scroll")
-                .size_full()
-                .overflow_y_scroll()
-                .flex()
-                .flex_col();
-
-            for (ix, entry) in rows_snapshot.iter().enumerate() {
-                let RowEntry::Vault(v_entry) = entry else {
-                    continue;
-                };
-                let is_active = active_index == Some(ix);
-                let is_pointer_hovered = pointer_hovered_index == Some(ix);
-                let vault_actions =
-                    build_vault_row_actions(&list_weak, &runtime_for_list, &on_req_for_list);
-                let row_el = render_vault_list_row_v2(
-                    VaultRowRenderSpec {
-                        ix,
-                        is_active,
-                        is_pointer_hovered,
-                        is_slim: true,
-                        vault_unlocked,
-                        list_item_style,
-                        font_scale,
-                        ui_scale,
-                        primary_modifier_is_command: use_cmd,
-                    },
-                    v_entry,
-                    &list_palette,
-                    vault_actions,
-                );
-                scroll_col = scroll_col.child(div().w_full().flex_shrink_0().child(row_el));
-            }
-            return scroll_col.into_any_element();
-        }
 
         let virtual_list = list(self.list_state.clone(), move |ix, _window, cx| {
             let Some(entry) = rows_snapshot.get(ix) else {
@@ -252,11 +215,30 @@ impl HistoryPanel {
             let is_pointer_hovered = pointer_hovered_index == Some(ix);
 
             let weak_press = list_weak.clone();
-            let on_clip_press: ClipPressCb =
-                Rc::new(move |clip_id, row_ix, toggle_multi, cx: &mut App| {
+            let on_clip_press: ClipPressCb = Rc::new(
+                move |clip_id, row_ix, toggle_multi, shift_held, cx: &mut App| {
                     let _ = weak_press.update(cx, |panel, cx| {
-                        if toggle_multi {
+                        // Single-column slim mode remains strictly 100% direct-paste only.
+                        if panel.is_slim || panel.active_tab == cbx_model::FilterTab::Accounts {
+                            panel.pressed_clip_id = Some(clip_id);
+                            return;
+                        }
+                        if panel.is_dual_batch_mode() {
                             panel.pressed_clip_id = None;
+                            if shift_held {
+                                panel.multi_selection.extend_click_range(
+                                    &panel.rows,
+                                    panel.active_index,
+                                    row_ix,
+                                );
+                            } else {
+                                panel.multi_selection.toggle(clip_id, row_ix);
+                            }
+                            panel.select_index(row_ix, cx);
+                            cx.notify();
+                        } else if toggle_multi {
+                            panel.pressed_clip_id = None;
+                            panel.batch_manage_mode = true;
                             panel.multi_selection.toggle(clip_id, row_ix);
                             panel.select_index(row_ix, cx);
                             cx.notify();
@@ -264,7 +246,8 @@ impl HistoryPanel {
                             panel.pressed_clip_id = Some(clip_id);
                         }
                     });
-                });
+                },
+            );
 
             let weak_clip_act = list_weak.clone();
             let on_clip_activate: ClipActivateCb =
@@ -283,6 +266,23 @@ impl HistoryPanel {
             let on_hover: RowHoverCb = Rc::new(move |idx, entered, cx: &mut App| {
                 let _ = weak_hov.update(cx, |panel, cx| {
                     if panel.context_menu.is_some() {
+                        return;
+                    }
+                    if panel.is_slim && panel.external_context_anchor_row.is_some() {
+                        let (_, next_pointer) = next_hover_state(
+                            panel.active_index,
+                            panel.pointer_hovered_index,
+                            idx,
+                            entered,
+                        );
+                        if panel.pointer_hovered_index == next_pointer {
+                            return;
+                        }
+                        panel.pointer_hovered_index = next_pointer;
+                        let hover_req = next_pointer
+                            .and_then(|ix| panel.hover_preview_request_for_index(ix, false));
+                        (panel.on_request)(PanelRequest::HoverPreview(hover_req));
+                        cx.notify();
                         return;
                     }
                     let (next_active, next_pointer) = next_hover_state(
@@ -313,14 +313,20 @@ impl HistoryPanel {
             });
 
             let weak_ctx = list_weak.clone();
-            let on_context_menu: RowContextMenuCb = Rc::new(move |idx, pos, cx: &mut App| {
+            let on_context_menu: RowContextMenuCb = Rc::new(move |idx, _pos, cx: &mut App| {
                 let _ = weak_ctx.update(cx, |panel, cx| {
+                    if !panel.is_slim {
+                        return;
+                    }
                     (panel.on_request)(PanelRequest::HoverPreview(None));
                     panel.select_index(idx, cx);
                     panel.pointer_hovered_index = None;
-                    panel.context_menu = Some(ContextMenuState {
+                    panel.context_menu = None;
+                    panel.external_context_anchor_row = Some(idx);
+                    let row_top_y = panel.row_visual_top_y(idx);
+                    (panel.on_request)(PanelRequest::OpenExternalContextMenu {
                         row_index: idx,
-                        position: pos,
+                        row_top_logical_y: row_top_y,
                     });
                     cx.notify();
                 });
@@ -422,12 +428,12 @@ impl HistoryPanel {
                             group_label,
                             search_query: &search_query_for_list,
                             mask_sensitive: mask_sensitive_for_list,
+                            batch_mode: batch_mode_for_list,
                             is_active,
                             is_multi_selected,
                             is_pointer_hovered,
                             is_drag_source,
                             is_pin_drop_target,
-                            slim_visual,
                             list_item_style,
                             font_scale,
                             ui_scale,
@@ -487,12 +493,8 @@ fn build_vault_row_actions(
     let weak_act = list_weak.clone();
     let on_activate: RowIndexCb = Rc::new(move |idx, cx: &mut App| {
         let _ = weak_act.update(cx, |panel, cx| {
-            if panel.is_slim && panel.active_index != Some(idx) {
-                panel.select_index(idx, cx);
-            } else {
-                panel.select_index(idx, cx);
-                panel.activate_selected(false, cx);
-            }
+            panel.select_index(idx, cx);
+            panel.activate_selected(false, cx);
         });
     });
 
@@ -500,6 +502,23 @@ fn build_vault_row_actions(
     let on_hover: RowHoverCb = Rc::new(move |idx, entered, cx: &mut App| {
         let _ = weak_hov.update(cx, |panel, cx| {
             if panel.context_menu.is_some() {
+                return;
+            }
+            if panel.is_slim && panel.external_context_anchor_row.is_some() {
+                let (_, next_pointer) = next_hover_state(
+                    panel.active_index,
+                    panel.pointer_hovered_index,
+                    idx,
+                    entered,
+                );
+                if panel.pointer_hovered_index == next_pointer {
+                    return;
+                }
+                panel.pointer_hovered_index = next_pointer;
+                let hover_req =
+                    next_pointer.and_then(|ix| panel.hover_preview_request_for_index(ix, false));
+                (panel.on_request)(PanelRequest::HoverPreview(hover_req));
+                cx.notify();
                 return;
             }
             let (next_active, next_pointer) = next_hover_state(
@@ -513,9 +532,7 @@ fn build_vault_row_actions(
             if !active_changed && !pointer_changed {
                 return;
             }
-            if !panel.is_slim {
-                panel.active_index = next_active;
-            }
+            panel.active_index = next_active;
             panel.pointer_hovered_index = next_pointer;
 
             if !panel.is_slim && !panel.is_editing_inline() {
@@ -532,14 +549,20 @@ fn build_vault_row_actions(
     });
 
     let weak_ctx = list_weak.clone();
-    let on_context_menu: RowContextMenuCb = Rc::new(move |idx, pos, cx: &mut App| {
+    let on_context_menu: RowContextMenuCb = Rc::new(move |idx, _pos, cx: &mut App| {
         let _ = weak_ctx.update(cx, |panel, cx| {
+            if !panel.is_slim {
+                return;
+            }
             (panel.on_request)(PanelRequest::HoverPreview(None));
             panel.select_index(idx, cx);
             panel.pointer_hovered_index = None;
-            panel.context_menu = Some(ContextMenuState {
+            panel.context_menu = None;
+            panel.external_context_anchor_row = Some(idx);
+            let row_top_y = panel.row_visual_top_y(idx);
+            (panel.on_request)(PanelRequest::OpenExternalContextMenu {
                 row_index: idx,
-                position: pos,
+                row_top_logical_y: row_top_y,
             });
             cx.notify();
         });
@@ -651,6 +674,46 @@ fn build_two_line_subtitle(summary: &ClipRowMeta, group_label: Option<&str>) -> 
     format!("{rel_time} · {source}")
 }
 
+/// Renders a zero-border rounded checkbox tile for dual-pane batch management mode.
+fn render_batch_checkbox(
+    checked: bool,
+    hovered: bool,
+    box_px: f32,
+    radius_px: f32,
+    ui_scale: f32,
+    palette: &ThemePalette,
+) -> AnyElement {
+    let sz = spx(ui_scale, box_px);
+    let r = spx(ui_scale, radius_px);
+    if checked {
+        div()
+            .size(px(sz))
+            .rounded(px(r))
+            .bg(palette.accent_blue)
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .child(kit_icon(
+                KitIcon::Check,
+                spx(ui_scale, box_px - 4.5),
+                palette.accent_on_primary,
+            ))
+            .into_any_element()
+    } else {
+        div()
+            .size(px(sz))
+            .rounded(px(r))
+            .bg(if hovered {
+                palette.accent_blue_soft
+            } else {
+                palette.bg_control_secondary
+            })
+            .flex_shrink_0()
+            .into_any_element()
+    }
+}
+
 /// Renders a single clipboard history row in either two-line seamless style or compact 31px style.
 fn render_clip_row(
     props: ClipRowProps<'_>,
@@ -668,12 +731,12 @@ fn render_clip_row(
         group_label,
         search_query,
         mask_sensitive,
+        batch_mode,
         is_active,
         is_multi_selected,
         is_pointer_hovered,
         is_drag_source,
         is_pin_drop_target,
-        slim_visual,
         font_scale,
         ui_scale,
         use_command_mod,
@@ -707,16 +770,12 @@ fn render_clip_row(
         Vec::new()
     };
 
-    let geom = if slim_visual {
-        SeamlessRowGeometry::SLIM_QUICK_PASTE
-    } else {
-        SeamlessRowGeometry::DUAL_HISTORY
-    };
+    let geom = SeamlessRowGeometry::DUAL_HISTORY;
 
     let anchor_sz = spx(ui_scale, 26.0);
     let anchor_r = spx(ui_scale, 7.0);
 
-    let left_anchor_visual: AnyElement = if is_multi_selected {
+    let left_anchor_visual: AnyElement = if is_multi_selected && !batch_mode {
         div()
             .size(px(anchor_sz))
             .rounded(px(anchor_r))
@@ -743,7 +802,7 @@ fn render_clip_row(
                 )
                 .into_any_element()
         } else {
-            type_badge_tile("IMG", BadgeTone::Blue, 26.0, 7.0, 9.0, ui_scale, palette)
+            type_badge_tile("IMG", BadgeTone::Blue, 26.0, 7.0, 9.5, ui_scale, palette)
                 .into_any_element()
         }
     } else if is_color {
@@ -756,25 +815,50 @@ fn render_clip_row(
             .into_any_element()
     } else {
         let (badge_label, badge_tone) = summary.type_badge();
-        type_badge_tile(badge_label, badge_tone, 26.0, 7.0, 9.0, ui_scale, palette)
+        type_badge_tile(badge_label, badge_tone, 26.0, 7.0, 9.5, ui_scale, palette)
             .into_any_element()
     };
 
     let on_icon_drag = Rc::clone(&actions.on_icon_drag_start);
-    let left_slot = div()
-        .id(SharedString::from(format!("clip-row-drag-{}", id.0)))
-        .size(px(anchor_sz))
-        .rounded(px(anchor_r))
-        .flex_shrink_0()
-        .cursor_grab()
-        .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
-            if ev.modifiers.secondary(cx) {
-                return;
-            }
-            cx.stop_propagation();
-            on_icon_drag(ix, id, is_top_pinned, ev.position, cx);
-        })
-        .child(left_anchor_visual);
+    let left_slot = if batch_mode {
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(spx(ui_scale, 6.0)))
+            .child(render_batch_checkbox(
+                is_multi_selected,
+                is_pointer_hovered,
+                15.5,
+                4.5,
+                ui_scale,
+                palette,
+            ))
+            .child(
+                div()
+                    .size(px(anchor_sz))
+                    .rounded(px(anchor_r))
+                    .flex_shrink_0()
+                    .child(left_anchor_visual),
+            )
+            .into_any_element()
+    } else {
+        div()
+            .id(SharedString::from(format!("clip-row-drag-{}", id.0)))
+            .size(px(anchor_sz))
+            .rounded(px(anchor_r))
+            .flex_shrink_0()
+            .cursor_grab()
+            .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                if ev.modifiers.secondary(cx) {
+                    return;
+                }
+                cx.stop_propagation();
+                on_icon_drag(ix, id, is_top_pinned, ev.position, cx);
+            })
+            .child(left_anchor_visual)
+            .into_any_element()
+    };
 
     let title_div = div()
         .w_full()
@@ -845,13 +929,11 @@ fn render_clip_row(
         subtitle_div.w_full().into_any_element()
     };
 
-    let show_micro_actions = (is_active || is_pointer_hovered) && !is_multi_selected;
+    let show_micro_actions = (is_active || is_pointer_hovered) && !is_multi_selected && !batch_mode;
     let btn_sz = spx(ui_scale, geom.micro_btn_size);
     let btn_r = spx(ui_scale, 5.0);
-    let btn_ic_sz = spx(ui_scale, if slim_visual { 10.5 } else { 10.0 });
-    let neutral_btn_bg = palette
-        .bg_subcard
-        .opacity(if is_active { 0.78 } else { 0.90 });
+    let btn_ic_sz = spx(ui_scale, 10.0);
+    let neutral_btn_bg = palette.bg_subcard;
 
     let on_toggle_pin = Rc::clone(&actions.on_toggle_pin);
     let on_toggle_fav = Rc::clone(&actions.on_toggle_fav);
@@ -861,7 +943,7 @@ fn render_clip_row(
             .flex_shrink_0()
             .flex()
             .items_center()
-            .gap(px(spx(ui_scale, if slim_visual { 3.0 } else { 2.5 })))
+            .gap(px(spx(ui_scale, 3.5)))
             .child(
                 div()
                     .id(SharedString::from(format!("clip-row-pin-{}", id.0)))
@@ -893,7 +975,7 @@ fn render_clip_row(
                         if is_top_pinned {
                             palette.accent_blue
                         } else {
-                            palette.text_muted
+                            palette.text_secondary
                         },
                     )),
             )
@@ -932,19 +1014,10 @@ fn render_clip_row(
                         if is_pinned {
                             palette.accent_amber
                         } else {
-                            palette.text_muted
+                            palette.text_secondary
                         },
                     )),
             )
-            .when(is_active, |el| {
-                el.child(keycap_pill(
-                    "↵",
-                    KeycapTone::Selected,
-                    8.8,
-                    ui_scale,
-                    palette,
-                ))
-            })
             .when(!is_active && ix < 9, |el| {
                 let k = slot_keycap_label(ix, use_command_mod);
                 el.child(keycap_pill(&k, KeycapTone::Default, 8.8, ui_scale, palette))
@@ -955,7 +1028,7 @@ fn render_clip_row(
             .flex_shrink_0()
             .flex()
             .items_center()
-            .gap(px(spx(ui_scale, if slim_visual { 5.0 } else { 4.0 })))
+            .gap(px(spx(ui_scale, 4.5)))
             .when(is_top_pinned, |el| {
                 el.child(kit_icon(
                     KitIcon::Pin,
@@ -970,7 +1043,7 @@ fn render_clip_row(
                     palette.accent_amber,
                 ))
             })
-            .when(!is_multi_selected && ix < 9, |el| {
+            .when(!is_multi_selected && !batch_mode && ix < 9, |el| {
                 let k = slot_keycap_label(ix, use_command_mod);
                 el.child(keycap_pill(&k, KeycapTone::Muted, 8.8, ui_scale, palette))
             })
@@ -1022,7 +1095,7 @@ fn render_clip_row(
         })
         .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
             reset_blind_drag_click_guard();
-            on_press(id, ix, ev.modifiers.secondary(cx), cx);
+            on_press(id, ix, ev.modifiers.secondary(cx), ev.modifiers.shift, cx);
         })
         .on_mouse_up(MouseButton::Left, move |ev, _, cx| {
             if !ev.modifiers.secondary(cx) && !is_blind_dragging() && !was_blind_drag_consumed() {
@@ -1043,7 +1116,7 @@ fn render_clip_row(
                         .flex()
                         .flex_col()
                         .justify_center()
-                        .gap(px(spx(ui_scale, if slim_visual { 1.5 } else { 2.0 })))
+                        .gap(px(spx(ui_scale.min(1.0), 1.5)))
                         .child(title_div)
                         .child(subtitle_row),
                 )
@@ -1064,6 +1137,7 @@ fn render_clip_row_compact_single(
         thumb,
         search_query,
         mask_sensitive,
+        batch_mode,
         is_active,
         is_multi_selected,
         is_pointer_hovered,
@@ -1094,7 +1168,7 @@ fn render_clip_row_compact_single(
             ));
 
     let ic_sz = spx(ui_scale, 13.0);
-    let left_visual: AnyElement = if is_multi_selected {
+    let left_visual: AnyElement = if is_multi_selected && !batch_mode {
         div()
             .size(px(spx(ui_scale, 14.0)))
             .rounded(px(spx(ui_scale, 4.0)))
@@ -1152,21 +1226,40 @@ fn render_clip_row_compact_single(
     };
 
     let on_icon_drag = Rc::clone(&actions.on_icon_drag_start);
-    let left_slot = div()
-        .id(SharedString::from(format!("clip-row-drag-{}", id.0)))
-        .flex_shrink_0()
-        .flex()
-        .items_center()
-        .justify_center()
-        .cursor_grab()
-        .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
-            if ev.modifiers.secondary(cx) {
-                return;
-            }
-            cx.stop_propagation();
-            on_icon_drag(ix, id, is_top_pinned, ev.position, cx);
-        })
-        .child(left_visual);
+    let left_slot = if batch_mode {
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(spx(ui_scale, 5.5)))
+            .child(render_batch_checkbox(
+                is_multi_selected,
+                is_pointer_hovered,
+                13.5,
+                4.0,
+                ui_scale,
+                palette,
+            ))
+            .child(left_visual)
+            .into_any_element()
+    } else {
+        div()
+            .id(SharedString::from(format!("clip-row-drag-{}", id.0)))
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .justify_center()
+            .cursor_grab()
+            .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                if ev.modifiers.secondary(cx) {
+                    return;
+                }
+                cx.stop_propagation();
+                on_icon_drag(ix, id, is_top_pinned, ev.position, cx);
+            })
+            .child(left_visual)
+            .into_any_element()
+    };
 
     let display_title = display_preview_for_summary(summary, mask_sensitive);
     let title_highlights = build_query_highlights(&display_title, search_query, palette);
@@ -1217,7 +1310,7 @@ fn render_clip_row_compact_single(
         })
         .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
             reset_blind_drag_click_guard();
-            on_press(id, ix, ev.modifiers.secondary(cx), cx);
+            on_press(id, ix, ev.modifiers.secondary(cx), ev.modifiers.shift, cx);
         })
         .on_mouse_up(MouseButton::Left, move |ev, _, cx| {
             if !ev.modifiers.secondary(cx) && !is_blind_dragging() && !was_blind_drag_consumed() {
@@ -1295,15 +1388,6 @@ fn render_clip_row_compact_single(
                         .text_color(palette.text_muted)
                         .child(pill_label),
                 )
-                .when(is_active, |el| {
-                    el.child(keycap_pill(
-                        "↵",
-                        KeycapTone::SolidBlue,
-                        8.5,
-                        ui_scale,
-                        palette,
-                    ))
-                })
                 .when(!is_active && !is_multi_selected && ix < 9, |el| {
                     let k = slot_keycap_label(ix, use_command_mod);
                     el.child(keycap_pill(&k, KeycapTone::Default, 8.5, ui_scale, palette))

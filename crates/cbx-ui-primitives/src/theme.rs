@@ -12,15 +12,26 @@ const FIRA_CODE_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/FiraCode-
 const FIRA_CODE_MEDIUM: &[u8] = include_bytes!("../../../assets/fonts/FiraCode-Medium.ttf");
 const FIRA_CODE_BOLD: &[u8] = include_bytes!("../../../assets/fonts/FiraCode-Bold.ttf");
 
+/// Embedded Inter static font weights for crisp badge, keycap, and Latin/numeric typography
+/// across hosts where Inter is not preinstalled.
+const INTER_REGULAR: &[u8] = include_bytes!("../../../assets/fonts/Inter-Regular.ttf");
+const INTER_MEDIUM: &[u8] = include_bytes!("../../../assets/fonts/Inter-Medium.ttf");
+const INTER_SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf");
+const INTER_BOLD: &[u8] = include_bytes!("../../../assets/fonts/Inter-Bold.ttf");
+
 /// Registers embedded font faces into the GPUI text system at application startup.
 pub fn register_embedded_fonts(cx: &App) {
     let fonts = vec![
         Cow::Borrowed(FIRA_CODE_REGULAR),
         Cow::Borrowed(FIRA_CODE_MEDIUM),
         Cow::Borrowed(FIRA_CODE_BOLD),
+        Cow::Borrowed(INTER_REGULAR),
+        Cow::Borrowed(INTER_MEDIUM),
+        Cow::Borrowed(INTER_SEMIBOLD),
+        Cow::Borrowed(INTER_BOLD),
     ];
     if let Err(err) = cx.text_system().add_fonts(fonts) {
-        tracing::warn!(error = %err, "failed to register embedded Fira Code font faces");
+        tracing::warn!(error = %err, "failed to register embedded font faces");
     }
 }
 
@@ -222,29 +233,23 @@ impl ThemePalette {
         }
     }
 
-    /// Three-layer progressive ambient drop shadow sized inside the outer transparent
-    /// shadow margin so every Gaussian tail decays smoothly to exact `0.0` alpha.
+    /// Progressive ambient drop shadow sized strictly inside the compact `14px` outer
+    /// transparent shadow margin so every Gaussian tail decays smoothly to `0.0` alpha
+    /// without blocking clicks on underlying desktop applications.
     pub fn window_shadows(&self) -> Vec<BoxShadow> {
         if self.is_dark {
             vec![
                 BoxShadow {
-                    color: rgba_black(self.shadow_primary_alpha * 0.68),
-                    offset: point(px(0.0), px(8.0)),
-                    blur_radius: px(20.0),
-                    spread_radius: px(-3.0),
+                    color: rgba_black(self.shadow_primary_alpha * 0.52),
+                    offset: point(px(0.0), px(3.0)),
+                    blur_radius: px(9.5),
+                    spread_radius: px(-2.0),
                     inset: false,
                 },
                 BoxShadow {
-                    color: rgba_black(self.shadow_primary_alpha * 0.42),
-                    offset: point(px(0.0), px(4.0)),
-                    blur_radius: px(10.0),
-                    spread_radius: px(-1.5),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: rgba_black(self.shadow_tight_alpha * 0.90),
+                    color: rgba_black(self.shadow_tight_alpha * 0.80),
                     offset: point(px(0.0), px(1.0)),
-                    blur_radius: px(3.0),
+                    blur_radius: px(2.5),
                     spread_radius: px(0.0),
                     inset: false,
                 },
@@ -252,23 +257,16 @@ impl ThemePalette {
         } else {
             vec![
                 BoxShadow {
-                    color: hex_to_hsla(RgbHex(0x0F1729), 0.12),
-                    offset: point(px(0.0), px(10.0)),
-                    blur_radius: px(24.0),
-                    spread_radius: px(-4.0),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: hex_to_hsla(RgbHex(0x0F1729), 0.07),
-                    offset: point(px(0.0), px(5.0)),
-                    blur_radius: px(12.0),
+                    color: hex_to_hsla(RgbHex(0x0F1729), 0.10),
+                    offset: point(px(0.0), px(3.0)),
+                    blur_radius: px(9.5),
                     spread_radius: px(-2.0),
                     inset: false,
                 },
                 BoxShadow {
-                    color: hex_to_hsla(RgbHex(0x0F1729), 0.04),
+                    color: hex_to_hsla(RgbHex(0x0F1729), 0.045),
                     offset: point(px(0.0), px(1.0)),
-                    blur_radius: px(3.0),
+                    blur_radius: px(2.5),
                     spread_radius: px(0.0),
                     inset: false,
                 },
@@ -276,44 +274,44 @@ impl ThemePalette {
         }
     }
 
-    /// Ambient drop shadow for context menus and confirmation/editor modals (`r=14`).
+    /// Compact soft ambient drop shadow for context menus and confirmation/editor modals (`r=14`).
     pub fn modal_menu_shadows(&self) -> Vec<BoxShadow> {
-        let base_alpha = if self.is_dark { 0.36 } else { 0.14 };
-        let tight_alpha = if self.is_dark { 0.18 } else { 0.06 };
+        let base_alpha = if self.is_dark { 0.30 } else { 0.095 };
+        let tight_alpha = if self.is_dark { 0.15 } else { 0.04 };
         vec![
             BoxShadow {
                 color: hex_to_hsla(RgbHex(0x0F172A), base_alpha),
-                offset: point(px(0.0), px(14.0)),
-                blur_radius: px(30.0),
-                spread_radius: px(-5.0),
+                offset: point(px(0.0), px(3.0)),
+                blur_radius: px(9.0),
+                spread_radius: px(-2.0),
                 inset: false,
             },
             BoxShadow {
                 color: hex_to_hsla(RgbHex(0x0F172A), tight_alpha),
-                offset: point(px(0.0), px(2.0)),
-                blur_radius: px(6.0),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(2.5),
                 spread_radius: px(0.0),
                 inset: false,
             },
         ]
     }
 
-    /// Ambient drop shadow for anchored popovers such as the Group Filter Popover (`r=12`).
+    /// Compact soft ambient drop shadow for anchored popovers and hover preview cards (`r=12..14`).
     pub fn popover_shadows(&self) -> Vec<BoxShadow> {
-        let base_alpha = if self.is_dark { 0.34 } else { 0.14 };
-        let tight_alpha = if self.is_dark { 0.16 } else { 0.06 };
+        let base_alpha = if self.is_dark { 0.28 } else { 0.09 };
+        let tight_alpha = if self.is_dark { 0.14 } else { 0.04 };
         vec![
             BoxShadow {
                 color: hex_to_hsla(RgbHex(0x0F1729), base_alpha),
-                offset: point(px(0.0), px(12.0)),
-                blur_radius: px(28.0),
-                spread_radius: px(-4.0),
+                offset: point(px(0.0), px(3.0)),
+                blur_radius: px(9.0),
+                spread_radius: px(-2.0),
                 inset: false,
             },
             BoxShadow {
                 color: hex_to_hsla(RgbHex(0x0F1729), tight_alpha),
-                offset: point(px(0.0), px(2.0)),
-                blur_radius: px(6.0),
+                offset: point(px(0.0), px(1.0)),
+                blur_radius: px(2.5),
                 spread_radius: px(0.0),
                 inset: false,
             },
@@ -635,5 +633,41 @@ mod tests {
         assert!(direct.is_some());
         assert_eq!(direct, from_meta);
         assert!(extract_color_swatch_hsla("not a color", "{}").is_none());
+    }
+
+    #[test]
+    fn counterexample_custom_shadow_margin_never_blocks_wide_external_app_band_or_hard_clips() {
+        let margin = cbx_model::WINDOWS_CUSTOM_SHADOW_MARGIN_LOGICAL;
+        // Previously `52.0px` trapped cross-process mouse clicks in a wide invisible ring around
+        // the panel, while `16.0px` popup margins hard-clipped a `39px` shadow reach.
+        assert!(
+            (12.0..=18.0).contains(&margin),
+            "custom shadow margin must stay compact so adjacent app buttons remain clickable: {margin}"
+        );
+    }
+
+    #[test]
+    fn property_all_theme_window_and_popup_shadows_fit_strictly_inside_shadow_margin() {
+        let margin = cbx_model::WINDOWS_CUSTOM_SHADOW_MARGIN_LOGICAL;
+        for &theme_id in ThemeId::ALL {
+            let palette = ThemePalette::from_theme_id(theme_id);
+            for shadow in palette
+                .window_shadows()
+                .into_iter()
+                .chain(palette.modal_menu_shadows())
+                .chain(palette.popover_shadows())
+            {
+                let blur = f32::from(shadow.blur_radius);
+                let spread = f32::from(shadow.spread_radius);
+                let ox = f32::from(shadow.offset.x).abs();
+                let oy = f32::from(shadow.offset.y).abs();
+                let reach_x = ox + blur + spread;
+                let reach_y = oy + blur + spread;
+                assert!(
+                    reach_x < margin - 2.0 && reach_y < margin - 2.0,
+                    "shadow reach ({reach_x}, {reach_y}) exceeds margin {margin} for {theme_id:?}"
+                );
+            }
+        }
     }
 }

@@ -1,5 +1,5 @@
-//! Non-activating pooled hover preview popup view supporting click-to-select silent copying,
-//! bottom drag-to-resize height persistence, and double-click adaptive height reset.
+//! Non-activating pooled hover preview popup view supporting click-to-select silent copying
+//! and smooth mouse-wheel zoom scaling across every clipboard and vault card subtype.
 
 mod smart_cards;
 pub mod spec;
@@ -9,14 +9,14 @@ use std::cell::Cell;
 use std::rc::Rc;
 use std::time::{Duration, Instant};
 
-use cbx_model::{AppConfig, ClipboardPayload, HoverPopupPlacement};
+use cbx_model::{ClipboardPayload, HoverPopupPlacement};
 use cbx_ui_primitives::{
     MotionSpec, ThemePalette, ThemeSignature, ease_out_expo_cubic, lerp_f32, sync_readonly_textarea,
 };
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    Context, Entity, Focusable, MouseButton, MouseDownEvent, MouseMoveEvent, MouseUpEvent, Render,
+    Context, Entity, Focusable, MouseButton, MouseDownEvent, Render, ScrollDelta, ScrollEvent,
     SharedString, Task, Window, div, px,
 };
 
@@ -35,15 +35,16 @@ pub use self::spec::{
     HOVER_CARD_GAP, HOVER_CARD_RADIUS, HOVER_IMAGE_CARD_PADDING, HOVER_IMAGE_CARD_RADIUS,
     HOVER_IMAGE_INNER_RADIUS, HOVER_IMG_DEFAULT_HEIGHT, HOVER_IMG_MAX_HEIGHT, HOVER_IMG_MAX_WIDTH,
     HOVER_IMG_MIN_SIDE, HOVER_IMG_MIN_WIDTH, HOVER_POPUP_CANVAS_HEIGHT, HOVER_POPUP_CANVAS_WIDTH,
-    HoverCardGeometry, HoverPreviewSpec, compute_hover_image_geometry, compute_spec_geometry,
-    compute_spec_geometry_with_height, hover_content_supports_custom_height,
+    HOVER_ZOOM_STEP_MAX, HOVER_ZOOM_STEP_MIN, HoverCardGeometry, HoverPreviewSpec,
+    clamp_hover_zoom_steps, compute_hover_image_geometry, compute_spec_geometry,
+    compute_spec_geometry_with_zoom, hover_zoom_percent, hover_zoom_ui_scale,
 };
 
 /// Borderless smart hover preview window:
 /// - Positioned without stealing OS foreground focus so scrubbing list rows keeps search typing active;
 /// - Pre-activates on pointer entry while ClipboardX is foreground so drag-to-select highlights cleanly
 ///   and `Ctrl`/`Cmd+C` copies selected snippets silently without polluting clipboard history;
-/// - Supports bottom drag-to-resize height with silent persistence and double-click adaptive reset.
+/// - Supports smooth mouse-wheel zoom in/out across all card types with middle-click / pill reset.
 pub struct HoverPreviewPopupView {
     pub(super) runtime: Rc<AppRuntime>,
     pub(super) spec: HoverPreviewSpec,
@@ -53,7 +54,7 @@ pub struct HoverPreviewPopupView {
     cached_palette: ThemePalette,
     entrance_started_at: Option<Instant>,
     pointer_inside: bool,
-    pub(super) resizing_height: Option<(i32, f32)>,
+    pub(super) zoom_steps: i32,
     resize_finished_at: Option<Instant>,
     copied_feedback: Option<(SharedString, Instant)>,
     feedback_clear_task: Option<Task<()>>,
@@ -90,16 +91,20 @@ impl HoverPreviewPopupView {
             cached_palette: palette,
             entrance_started_at: Some(Instant::now()),
             pointer_inside: false,
-            resizing_height: None,
+            zoom_steps: 0,
             resize_finished_at: None,
             copied_feedback: None,
             feedback_clear_task: None,
         }
     }
 
+    pub fn current_zoom_steps(&self) -> i32 {
+        self.zoom_steps
+    }
+
     pub fn update_spec(
         &mut self,
-        spec: HoverPreviewSpec,
+        mut spec: HoverPreviewSpec,
         animate_entrance: bool,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
@@ -110,12 +115,17 @@ impl HoverPreviewPopupView {
             self.cached_theme_sig = next_sig;
             self.cached_palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         }
+        if animate_entrance {
+            self.zoom_steps = 0;
+        }
+        if self.zoom_steps != 0 {
+            spec.geometry = compute_spec_geometry_with_zoom(&spec.content, self.zoom_steps);
+        }
         let next_text = extract_hover_selectable_text(&spec, cfg.mask_sensitive_preview);
         sync_readonly_textarea(&self.selectable_text, &next_text, window, cx);
         let text_focus = self.selectable_text.read(cx).focus_handle(cx);
         focus_raw_handle(&text_focus, window, cx);
         self.spec = spec;
-        self.resizing_height = None;
         self.resize_finished_at = None;
         self.copied_feedback = None;
         self.feedback_clear_task = None;
@@ -138,44 +148,17 @@ impl HoverPreviewPopupView {
         self.pointer_inside || self.is_resize_guard_active()
     }
 
-    pub fn is_resizing_height(&self) -> bool {
-        self.resizing_height.is_some()
-    }
-
-    /// Returns `true` while actively dragging the bottom height handle or during a brief
-    /// post-release grace window so overshooting past max height never dismisses the card.
+    /// Returns `true` during a brief post-wheel-zoom grace window so shrinking a card under the
+    /// stationary cursor never prematurely dismisses the hover preview popup.
     pub fn is_resize_guard_active(&self) -> bool {
-        self.resizing_height.is_some()
-            || self
-                .resize_finished_at
-                .is_some_and(|at| at.elapsed() < Duration::from_millis(650))
+        self.resize_finished_at
+            .is_some_and(|at| at.elapsed() < Duration::from_millis(650))
     }
 
     pub fn clear_pointer_inside(&mut self) {
         self.pointer_inside = false;
-        self.resizing_height = None;
+        self.zoom_steps = 0;
         self.resize_finished_at = None;
-    }
-
-    /// Polls global screen cursor and left-button state while resizing so dragging beyond the
-    /// card's bottom edge clamps cleanly and commits on release anywhere on screen.
-    pub fn poll_height_resize(
-        &mut self,
-        left_button_down: bool,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) -> bool {
-        if self.resizing_height.is_none() {
-            return false;
-        }
-        if !left_button_down {
-            self.finish_height_resize(cx);
-            return false;
-        }
-        if let Some(cur_y) = self.runtime.platform.display.cursor_screen_y() {
-            self.apply_height_resize_screen_y(cur_y, window, cx);
-        }
-        true
     }
 
     fn sync_popup_hitbox(&self, window: &Window, cx: &mut Context<'_, Self>) {
@@ -200,85 +183,41 @@ impl HoverPreviewPopupView {
         schedule_hover_popup_position(&self.hover_op_gen, placement, cx);
     }
 
-    pub(super) fn start_height_resize(
-        &mut self,
-        ev: &MouseDownEvent,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        cx.stop_propagation();
-        if ev.click_count >= 2 {
-            // Double-click resets custom height back to content-adaptive sizing.
-            self.resizing_height = None;
+    pub(super) fn reset_zoom(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.zoom_steps != 0 {
+            self.zoom_steps = 0;
             self.resize_finished_at = Some(Instant::now());
-            self.runtime.persist_hover_preview_height(None);
             self.spec.geometry = compute_spec_geometry(&self.spec.content);
             self.sync_popup_hitbox(window, cx);
             cx.notify();
-            return;
         }
-        let start_y = self
-            .runtime
-            .platform
-            .display
-            .cursor_screen_y()
-            .unwrap_or_else(|| f32::from(ev.position.y).round() as i32);
-        self.resize_finished_at = None;
-        self.resizing_height = Some((start_y, self.spec.geometry.card_h));
-        cx.notify();
     }
 
-    fn apply_height_resize_screen_y(
+    fn handle_scroll_wheel(
         &mut self,
-        cur_y: i32,
+        ev: &ScrollEvent,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let Some((start_y, start_h)) = self.resizing_height else {
+        if ev.modifiers.shift {
+            // Allow `Shift + wheel` to scroll long inner text/file lists without changing card zoom.
             return;
+        }
+        let dy = match ev.delta {
+            ScrollDelta::Lines(p) => p.y,
+            ScrollDelta::Pixels(p) => f32::from(p.y) / 36.0,
         };
-        let scale = window.scale_factor().max(0.5);
-        // The card is vertically centered in the fixed pooled canvas, so multiplying vertical
-        // cursor delta by 2.0 keeps the bottom handle locked 1:1 under the pointer without
-        // moving the outer OS window.
-        let delta_logical = ((cur_y - start_y) as f32 / scale) * 2.0;
-        let next_h = AppConfig::clamp_hover_preview_height(start_h + delta_logical)
-            .min(HOVER_POPUP_CANVAS_HEIGHT);
-        if (next_h - self.spec.geometry.card_h).abs() >= 1.0 {
-            self.spec.geometry =
-                compute_spec_geometry_with_height(&self.spec.content, Some(next_h));
-            self.sync_popup_hitbox(window, cx);
-            cx.notify();
-        }
-    }
-
-    fn update_height_resize(
-        &mut self,
-        ev: &MouseMoveEvent,
-        window: &mut Window,
-        cx: &mut Context<'_, Self>,
-    ) {
-        if self.resizing_height.is_none() {
+        if dy.abs() < 0.01 {
             return;
         }
-        if ev.pressed_button != Some(MouseButton::Left) {
-            self.finish_height_resize(cx);
-            return;
-        }
-        let cur_y = self
-            .runtime
-            .platform
-            .display
-            .cursor_screen_y()
-            .unwrap_or_else(|| f32::from(ev.position.y).round() as i32);
-        self.apply_height_resize_screen_y(cur_y, window, cx);
-    }
-
-    fn finish_height_resize(&mut self, cx: &mut Context<'_, Self>) {
-        if self.resizing_height.take().is_some() {
+        cx.stop_propagation();
+        let delta_step = if dy > 0.0 { 1 } else { -1 };
+        let next_steps = clamp_hover_zoom_steps(self.zoom_steps + delta_step);
+        if next_steps != self.zoom_steps {
+            self.zoom_steps = next_steps;
             self.resize_finished_at = Some(Instant::now());
-            self.runtime
-                .persist_hover_preview_height(Some(self.spec.geometry.card_h));
+            self.spec.geometry = compute_spec_geometry_with_zoom(&self.spec.content, next_steps);
+            self.sync_popup_hitbox(window, cx);
             cx.notify();
         }
     }
@@ -370,16 +309,17 @@ impl Render for HoverPreviewPopupView {
             .items_center()
             .when(on_left, |d| d.justify_end())
             .when(!on_left, |d| d.justify_start())
-            .on_mouse_move(cx.listener(Self::update_height_resize))
-            .on_mouse_up(
-                MouseButton::Left,
-                cx.listener(|this, _: &MouseUpEvent, _, cx| {
-                    this.finish_height_resize(cx);
-                }),
-            )
             .child(
                 div()
                     .id("hover-preview-card")
+                    .on_scroll(cx.listener(Self::handle_scroll_wheel))
+                    .on_mouse_down(
+                        MouseButton::Middle,
+                        cx.listener(|this, _: &MouseDownEvent, window, cx| {
+                            cx.stop_propagation();
+                            this.reset_zoom(window, cx);
+                        }),
+                    )
                     .on_hover(cx.listener(|this, hovered, window, cx| {
                         let platform = &this.runtime.platform;
                         if *hovered {
@@ -393,7 +333,6 @@ impl Render for HoverPreviewPopupView {
                                 focus_raw_handle(&text_focus, window, cx);
                             }
                         } else if !platform.input.is_left_mouse_button_down()
-                            && this.resizing_height.is_none()
                             && platform.window_focus.is_cursor_over_main_window() == Some(true)
                         {
                             schedule_hover_popup_restore_main_focus(&this.hover_op_gen, cx);

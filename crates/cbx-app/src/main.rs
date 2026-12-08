@@ -11,6 +11,8 @@ static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 pub mod diagnose;
 pub mod focus_driver;
 #[cfg(test)]
+mod headless_focus_tests;
+#[cfg(test)]
 mod headless_sync_tests;
 #[cfg(test)]
 mod headless_ui_tests;
@@ -285,200 +287,195 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
     let ok_in_app = Arc::clone(&ok_flag);
     let completed_in_app = Arc::clone(&completed);
 
-    gpui_kit::application()
-        .with_assets(AppAssets)
-        .with_quit_mode(QuitMode::Explicit)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            register_embedded_fonts(cx);
+    build_gpui_application().run(move |cx| {
+        gpui_kit::init(cx);
+        register_embedded_fonts(cx);
 
-            if runtime.capabilities().uses_native_tray_menu {
-                if !runtime.ensure_tray_created() {
-                    let _ = writeln!(
-                        std::io::stderr(),
-                        "CLIPBOARDX_SMOKE_TRAY_ERR: tray creation failed"
-                    );
-                    completed_in_app.store(true, Ordering::Release);
-                    runtime.shutdown_gracefully();
-                    runtime.engine.shutdown();
-                    cx.spawn(async move |cx| cx.update(|cx| cx.quit())).detach();
+        if runtime.capabilities().uses_native_tray_menu {
+            if !runtime.ensure_tray_created() {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "CLIPBOARDX_SMOKE_TRAY_ERR: tray creation failed"
+                );
+                completed_in_app.store(true, Ordering::Release);
+                runtime.shutdown_gracefully();
+                runtime.engine.shutdown();
+                cx.spawn(async move |cx| cx.update(|cx| cx.quit())).detach();
+                return;
+            }
+            let _ = runtime.toggle_pause();
+            let _ = runtime.toggle_pause();
+            runtime.ignore_next_copy();
+        }
+
+        let make_smoke_options = |compositor: &str| WindowOptions {
+            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                point(px(32.0), px(32.0)),
+                size(px(680.0), px(420.0)),
+            ))),
+            app_id: resolve_window_role_app_id(compositor, AppWindowRole::MainPanel),
+            titlebar: None,
+            focus: false,
+            show: true,
+            kind: WindowKind::PopUp,
+            is_movable: false,
+            is_resizable: false,
+            is_minimizable: false,
+            window_background: WindowBackgroundAppearance::Transparent,
+            ..Default::default()
+        };
+
+        let compositor = cx.compositor_name().to_owned();
+        let active_handle: Rc<std::cell::RefCell<Option<gpui_kit::AnyWindowHandle>>> =
+            Rc::new(std::cell::RefCell::new(None));
+        let finish_once = Arc::new(AtomicBool::new(false));
+        let finish = {
+            let finish_once = Arc::clone(&finish_once);
+            let ok_flag = Arc::clone(&ok_in_app);
+            let completed = Arc::clone(&completed_in_app);
+            let rt = Rc::clone(&runtime);
+            let active_handle = Rc::clone(&active_handle);
+            Rc::new(move |cx: &mut gpui_kit::App| {
+                if finish_once.swap(true, Ordering::AcqRel) {
                     return;
                 }
-                let _ = runtime.toggle_pause();
-                let _ = runtime.toggle_pause();
-                runtime.ignore_next_copy();
-            }
-
-            let make_smoke_options = |compositor: &str| WindowOptions {
-                window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                    point(px(32.0), px(32.0)),
-                    size(px(680.0), px(420.0)),
-                ))),
-                app_id: resolve_window_role_app_id(compositor, AppWindowRole::MainPanel),
-                titlebar: None,
-                focus: false,
-                show: true,
-                kind: WindowKind::PopUp,
-                is_movable: false,
-                is_resizable: false,
-                is_minimizable: false,
-                window_background: WindowBackgroundAppearance::Transparent,
-                ..Default::default()
-            };
-
-            let compositor = cx.compositor_name().to_owned();
-            let active_handle: Rc<std::cell::RefCell<Option<gpui_kit::AnyWindowHandle>>> =
-                Rc::new(std::cell::RefCell::new(None));
-            let finish_once = Arc::new(AtomicBool::new(false));
-            let finish = {
-                let finish_once = Arc::clone(&finish_once);
-                let ok_flag = Arc::clone(&ok_in_app);
-                let completed = Arc::clone(&completed_in_app);
-                let rt = Rc::clone(&runtime);
-                let active_handle = Rc::clone(&active_handle);
-                Rc::new(move |cx: &mut gpui_kit::App| {
-                    if finish_once.swap(true, Ordering::AcqRel) {
-                        return;
-                    }
-                    if let Some(handle) = active_handle.borrow_mut().take() {
-                        let _ = handle.update(cx, |_, window, _| {
-                            window.remove_window();
-                        });
-                    }
-                    rt.platform.window_frame.reset_main_window();
-                    rt.shutdown_gracefully();
-                    rt.engine.shutdown();
-                    ok_flag.store(true, Ordering::Release);
-                    completed.store(true, Ordering::Release);
-                    cx.quit();
-                })
-            };
-
-            // Exercise both resident window hide/show reuse and full close -> async DestroyWindow -> reopen
-            // lifecycles on live native windows.
-            let finish_cycle = Rc::clone(&finish);
-            let active_for_cycle = Rc::clone(&active_handle);
-            let rt_for_cycle = Rc::clone(&runtime);
-            let completed_fail = Arc::clone(&completed_in_app);
-            cx.spawn(async move |cx| {
-                let rt_first = Rc::clone(&rt_for_cycle);
-                let frame_first = Arc::clone(&rt_for_cycle.platform.window_frame);
-                let first_task = cx.update(|cx| {
-                    cx.open_window(make_smoke_options(&compositor), move |window, cx| {
-                        frame_first.remember_main_window();
-                        let scale = window.scale_factor().max(0.5);
-                        frame_first.configure_custom_shadow_window(
-                            (window_shadow_margin() * scale).round() as i32,
-                            (LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
-                        );
-                        let view =
-                            cx.new(|cx| AppWorkspaceView::new_standalone(rt_first, window, cx));
-                        cx.new(|cx| {
-                            gpui_kit::base::Root::new(view, window, cx)
-                                .bg(gpui_kit::transparent_black())
-                        })
-                    })
-                });
-
-                let Ok(first_handle) = first_task.await else {
-                    completed_fail.store(true, Ordering::Release);
-                    cx.update(|cx| {
-                        rt_for_cycle.shutdown_gracefully();
-                        rt_for_cycle.engine.shutdown();
-                        cx.quit();
+                if let Some(handle) = active_handle.borrow_mut().take() {
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.remove_window();
                     });
-                    return;
-                };
-                *active_for_cycle.borrow_mut() = Some(first_handle.into());
+                }
+                rt.platform.window_frame.reset_main_window();
+                rt.shutdown_gracefully();
+                rt.engine.shutdown();
+                ok_flag.store(true, Ordering::Release);
+                completed.store(true, Ordering::Release);
+                cx.quit();
+            })
+        };
+
+        // Exercise both resident window hide/show reuse and full close -> async DestroyWindow -> reopen
+        // lifecycles on live native windows.
+        let finish_cycle = Rc::clone(&finish);
+        let active_for_cycle = Rc::clone(&active_handle);
+        let rt_for_cycle = Rc::clone(&runtime);
+        let completed_fail = Arc::clone(&completed_in_app);
+        cx.spawn(async move |cx| {
+            let rt_first = Rc::clone(&rt_for_cycle);
+            let frame_first = Arc::clone(&rt_for_cycle.platform.window_frame);
+            let first_task = cx.update(|cx| {
+                cx.open_window(make_smoke_options(&compositor), move |window, cx| {
+                    frame_first.remember_main_window();
+                    let scale = window.scale_factor().max(0.5);
+                    frame_first.configure_custom_shadow_window(
+                        (window_shadow_margin() * scale).round() as i32,
+                        (LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
+                    );
+                    let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt_first, window, cx));
+                    cx.new(|cx| {
+                        gpui_kit::base::Root::new(view, window, cx)
+                            .bg(gpui_kit::transparent_black())
+                    })
+                })
+            });
+
+            let Ok(first_handle) = first_task.await else {
+                completed_fail.store(true, Ordering::Release);
+                cx.update(|cx| {
+                    rt_for_cycle.shutdown_gracefully();
+                    rt_for_cycle.engine.shutdown();
+                    cx.quit();
+                });
+                return;
+            };
+            *active_for_cycle.borrow_mut() = Some(first_handle.into());
+            let _ = rt_for_cycle
+                .platform
+                .window_frame
+                .apply_main_window_visual_bounds(48, 48, 680, 420, None);
+
+            cx.background_executor()
+                .timer(Duration::from_millis(80))
+                .await;
+            if rt_for_cycle
+                .platform
+                .window_frame
+                .set_main_window_visible(false)
+            {
+                cx.background_executor()
+                    .timer(Duration::from_millis(60))
+                    .await;
                 let _ = rt_for_cycle
                     .platform
                     .window_frame
-                    .apply_main_window_visual_bounds(48, 48, 680, 420, None);
+                    .set_main_window_visible(true);
+            }
 
-                cx.background_executor()
-                    .timer(Duration::from_millis(80))
-                    .await;
-                if rt_for_cycle
-                    .platform
-                    .window_frame
-                    .set_main_window_visible(false)
-                {
-                    cx.background_executor()
-                        .timer(Duration::from_millis(60))
-                        .await;
-                    let _ = rt_for_cycle
-                        .platform
-                        .window_frame
-                        .set_main_window_visible(true);
+            cx.background_executor()
+                .timer(Duration::from_millis(80))
+                .await;
+            cx.update(|cx| {
+                if let Some(handle) = active_for_cycle.borrow_mut().take() {
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.remove_window();
+                    });
                 }
+                rt_for_cycle.platform.window_frame.reset_main_window();
+            });
 
-                cx.background_executor()
-                    .timer(Duration::from_millis(80))
-                    .await;
-                cx.update(|cx| {
-                    if let Some(handle) = active_for_cycle.borrow_mut().take() {
-                        let _ = handle.update(cx, |_, window, _| {
-                            window.remove_window();
-                        });
-                    }
-                    rt_for_cycle.platform.window_frame.reset_main_window();
-                });
+            cx.background_executor()
+                .timer(Duration::from_millis(160))
+                .await;
 
-                cx.background_executor()
-                    .timer(Duration::from_millis(160))
-                    .await;
-
-                let second_task = cx.update(|cx| {
-                    let rt_second = Rc::clone(&rt_for_cycle);
-                    let frame_second = Arc::clone(&rt_for_cycle.platform.window_frame);
-                    let comp = cx.compositor_name().to_owned();
-                    cx.open_window(make_smoke_options(&comp), move |window, cx| {
-                        frame_second.remember_main_window();
-                        let scale = window.scale_factor().max(0.5);
-                        frame_second.configure_custom_shadow_window(
-                            (window_shadow_margin() * scale).round() as i32,
-                            (LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
-                        );
-                        let view =
-                            cx.new(|cx| AppWorkspaceView::new_standalone(rt_second, window, cx));
-                        cx.new(|cx| {
-                            gpui_kit::base::Root::new(view, window, cx)
-                                .bg(gpui_kit::transparent_black())
-                        })
+            let second_task = cx.update(|cx| {
+                let rt_second = Rc::clone(&rt_for_cycle);
+                let frame_second = Arc::clone(&rt_for_cycle.platform.window_frame);
+                let comp = cx.compositor_name().to_owned();
+                cx.open_window(make_smoke_options(&comp), move |window, cx| {
+                    frame_second.remember_main_window();
+                    let scale = window.scale_factor().max(0.5);
+                    frame_second.configure_custom_shadow_window(
+                        (window_shadow_margin() * scale).round() as i32,
+                        (LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
+                    );
+                    let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt_second, window, cx));
+                    cx.new(|cx| {
+                        gpui_kit::base::Root::new(view, window, cx)
+                            .bg(gpui_kit::transparent_black())
                     })
-                });
+                })
+            });
 
-                match second_task.await {
-                    Ok(second_handle) => {
-                        let any_second: gpui_kit::AnyWindowHandle = second_handle.into();
-                        *active_for_cycle.borrow_mut() = Some(any_second);
-                        let finish_on_second = Rc::clone(&finish_cycle);
-                        cx.update(|cx| {
-                            let _ = any_second.update(cx, |_, window, _| {
-                                window.refresh();
-                                window.on_next_frame(move |_, cx| {
-                                    finish_on_second(cx);
-                                });
+            match second_task.await {
+                Ok(second_handle) => {
+                    let any_second: gpui_kit::AnyWindowHandle = second_handle.into();
+                    *active_for_cycle.borrow_mut() = Some(any_second);
+                    let finish_on_second = Rc::clone(&finish_cycle);
+                    cx.update(|cx| {
+                        let _ = any_second.update(cx, |_, window, _| {
+                            window.refresh();
+                            window.on_next_frame(move |_, cx| {
+                                finish_on_second(cx);
                             });
                         });
-                    }
-                    Err(_) => {
-                        cx.update(|cx| {
-                            finish_cycle(cx);
-                        });
-                        return;
-                    }
+                    });
                 }
+                Err(_) => {
+                    cx.update(|cx| {
+                        finish_cycle(cx);
+                    });
+                    return;
+                }
+            }
 
-                cx.background_executor()
-                    .timer(Duration::from_millis(700))
-                    .await;
-                cx.update(|cx| {
-                    finish_cycle(cx);
-                });
-            })
-            .detach();
-        });
+            cx.background_executor()
+                .timer(Duration::from_millis(700))
+                .await;
+            cx.update(|cx| {
+                finish_cycle(cx);
+            });
+        })
+        .detach();
+    });
 
     completed.store(true, Ordering::Release);
     if ok_flag.load(Ordering::Acquire) {
@@ -514,6 +511,17 @@ const fn wakeup_signal_kind(toggle_requested: bool) -> SingleInstanceWakeup {
         SingleInstanceWakeup::Toggle
     } else {
         SingleInstanceWakeup::Wake
+    }
+}
+
+fn build_gpui_application() -> gpui_kit::Application {
+    let app = gpui_kit::application()
+        .with_assets(AppAssets)
+        .with_quit_mode(QuitMode::Explicit);
+    if should_remember_window_on_launch() {
+        app.with_windowing(gpui_kit::WindowingRequest::Headless)
+    } else {
+        app
     }
 }
 
@@ -612,22 +620,19 @@ fn main() -> ExitCode {
         "ClipboardX runtime initialized; starting GPUI event loop"
     );
 
-    gpui_kit::application()
-        .with_assets(AppAssets)
-        .with_quit_mode(QuitMode::Explicit)
-        .run(move |cx| {
-            gpui_kit::init(cx);
-            register_embedded_fonts(cx);
-            runtime.init_desktop_integrations();
-            if should_remember_window_on_launch() {
-                runtime.platform.window_frame.remember_main_window();
-            }
-            ShellController::start(runtime, start_minimized, cx);
-            startup_guard.confirm_startup_ready();
-            if let Some(notice) = recovery_notice {
-                std::thread::spawn(move || present_update_recovery_notice(&notice));
-            }
-        });
+    build_gpui_application().run(move |cx| {
+        gpui_kit::init(cx);
+        register_embedded_fonts(cx);
+        runtime.init_desktop_integrations();
+        if should_remember_window_on_launch() {
+            runtime.platform.window_frame.remember_main_window();
+        }
+        ShellController::start(runtime, start_minimized, cx);
+        startup_guard.confirm_startup_ready();
+        if let Some(notice) = recovery_notice {
+            std::thread::spawn(move || present_update_recovery_notice(&notice));
+        }
+    });
 
     ExitCode::SUCCESS
 }

@@ -9,8 +9,8 @@ use cbx_model::FilterTab;
 /// Logical keyboard focus targets inside the floating ClipboardX workspace.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum FocusTarget {
-    #[default]
     SearchInput,
+    #[default]
     ClipList,
     PreviewPane,
     SettingsPanel,
@@ -37,7 +37,7 @@ impl FocusTarget {
 /// Deterministic action resolved when the user presses `Esc`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EscResolution {
-    /// Clears the non-empty search query while staying focused in `SearchInput`.
+    /// Clears the non-empty search query and returns keyboard focus to the panel root.
     ClearSearch,
     /// Pops the top transient focus layer and restores focus to the underlying target.
     RestoredFocus(FocusTarget),
@@ -53,7 +53,7 @@ pub struct FocusStack {
 
 impl Default for FocusStack {
     fn default() -> Self {
-        Self::new(FocusTarget::SearchInput)
+        Self::new(FocusTarget::ClipList)
     }
 }
 
@@ -68,24 +68,18 @@ impl FocusStack {
         if matches!(tab, FilterTab::Accounts) && !vault_unlocked {
             FocusTarget::VaultUnlockInput
         } else {
-            FocusTarget::SearchInput
+            FocusTarget::ClipList
         }
     }
 
     /// Returns the active top-of-stack focus target.
     pub fn current(&self) -> FocusTarget {
-        self.stack
-            .last()
-            .copied()
-            .unwrap_or(FocusTarget::SearchInput)
+        self.stack.last().copied().unwrap_or(FocusTarget::ClipList)
     }
 
     /// Returns the bottom root focus target.
     pub fn root(&self) -> FocusTarget {
-        self.stack
-            .first()
-            .copied()
-            .unwrap_or(FocusTarget::SearchInput)
+        self.stack.first().copied().unwrap_or(FocusTarget::ClipList)
     }
 
     /// Returns the current stack depth (always `>= 1`).
@@ -105,12 +99,12 @@ impl FocusStack {
         self.stack.push(target);
     }
 
-    /// Removes `target` anywhere in the stack, backfilling `SearchInput` if the last element
+    /// Removes `target` anywhere in the stack, backfilling `ClipList` if the last element
     /// was removed, and returns the resulting active focus target.
     pub fn remove(&mut self, target: FocusTarget) -> FocusTarget {
         self.stack.retain(|&existing| existing != target);
         if self.stack.is_empty() {
-            self.stack.push(FocusTarget::SearchInput);
+            self.stack.push(FocusTarget::ClipList);
         }
         self.current()
     }
@@ -143,10 +137,18 @@ impl FocusStack {
     /// Resolves an `Esc` key press against the current focus stack and search query state.
     pub fn handle_escape(&mut self, has_search_query: bool) -> EscResolution {
         if self.stack.len() > 1 {
+            if self.current() == FocusTarget::SearchInput && has_search_query {
+                self.stack.pop();
+                return EscResolution::ClearSearch;
+            }
             self.stack.pop();
             return EscResolution::RestoredFocus(self.current());
         }
-        if self.current() == FocusTarget::SearchInput && has_search_query {
+        if matches!(
+            self.current(),
+            FocusTarget::ClipList | FocusTarget::SearchInput
+        ) && has_search_query
+        {
             EscResolution::ClearSearch
         } else {
             EscResolution::DismissPanel
@@ -159,24 +161,21 @@ mod tests {
     use super::*;
 
     #[test]
-    fn default_stack_starts_at_search_input_and_never_empties() {
+    fn default_stack_starts_at_clip_list_root_and_never_empties() {
         let mut stack = FocusStack::default();
         assert_eq!(stack.depth(), 1);
-        assert_eq!(stack.current(), FocusTarget::SearchInput);
-        assert_eq!(stack.as_slice(), &[FocusTarget::SearchInput]);
+        assert_eq!(stack.current(), FocusTarget::ClipList);
+        assert_eq!(stack.as_slice(), &[FocusTarget::ClipList]);
 
-        assert_eq!(
-            stack.remove(FocusTarget::SearchInput),
-            FocusTarget::SearchInput
-        );
+        assert_eq!(stack.remove(FocusTarget::ClipList), FocusTarget::ClipList);
         assert_eq!(stack.depth(), 1);
-        assert_eq!(stack.current(), FocusTarget::SearchInput);
+        assert_eq!(stack.current(), FocusTarget::ClipList);
     }
 
     #[test]
     fn duplicate_push_deduplicates_in_place_so_escape_never_stalls() {
-        let mut stack = FocusStack::new(FocusTarget::SearchInput);
-        stack.push(FocusTarget::ClipList);
+        let mut stack = FocusStack::new(FocusTarget::ClipList);
+        stack.push(FocusTarget::SearchInput);
         stack.push(FocusTarget::ModalEditor);
         stack.push(FocusTarget::ContextPopover);
         // Pushing an already-present layer moves it to top instead of duplicating it.
@@ -185,8 +184,8 @@ mod tests {
         assert_eq!(
             stack.as_slice(),
             &[
-                FocusTarget::SearchInput,
                 FocusTarget::ClipList,
+                FocusTarget::SearchInput,
                 FocusTarget::ContextPopover,
                 FocusTarget::ModalEditor,
             ]
@@ -197,13 +196,10 @@ mod tests {
         );
         assert_eq!(
             stack.handle_escape(false),
-            EscResolution::RestoredFocus(FocusTarget::ClipList)
-        );
-        assert_eq!(
-            stack.handle_escape(true),
             EscResolution::RestoredFocus(FocusTarget::SearchInput)
         );
         assert_eq!(stack.handle_escape(true), EscResolution::ClearSearch);
+        assert_eq!(stack.current(), FocusTarget::ClipList);
         assert_eq!(stack.handle_escape(false), EscResolution::DismissPanel);
     }
 
@@ -219,7 +215,7 @@ mod tests {
 
         assert_eq!(
             stack.reset_for_panel_open(FilterTab::Accounts, true),
-            FocusTarget::SearchInput
+            FocusTarget::ClipList
         );
         stack.push(FocusTarget::VaultUnlockInput);
         stack.push(FocusTarget::ModalEditor);

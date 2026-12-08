@@ -237,7 +237,7 @@ impl ShellFsm {
             suppress_blur_until_ms: None,
             suppress_focus_expand_until_ms: None,
             idle_tier: IdleReclaimTier::Active,
-            focus_stack: FocusStack::new(FocusTarget::SearchInput),
+            focus_stack: FocusStack::new(FocusTarget::ClipList),
         }
     }
 
@@ -364,7 +364,7 @@ impl ShellFsm {
                 }
                 if self.surface == PanelSurfaceMode::InlineSettings {
                     self.surface = self.sanitized_non_settings_surface();
-                    self.focus_stack.replace_root(FocusTarget::SearchInput);
+                    self.focus_stack.replace_root(FocusTarget::ClipList);
                 }
                 if self.lifecycle != PanelLifecycle::Hidden {
                     self.enter_standby(
@@ -621,7 +621,7 @@ impl ShellFsm {
                     EscResolution::DismissPanel => {
                         if self.surface == PanelSurfaceMode::InlineSettings {
                             self.surface = self.sanitized_non_settings_surface();
-                            self.focus_stack.replace_root(FocusTarget::SearchInput);
+                            self.focus_stack.replace_root(FocusTarget::ClipList);
                         }
                         if self.lifecycle.is_panel_visible()
                             || self.lifecycle == PanelLifecycle::Hiding
@@ -899,7 +899,7 @@ mod tests {
         });
         assert!(fsm.is_panel_visible());
         assert_eq!(fsm.surface(), PanelSurfaceMode::DualWorkspace);
-        assert_eq!(fsm.current_focus(), FocusTarget::SearchInput);
+        assert_eq!(fsm.current_focus(), FocusTarget::ClipList);
         assert!(effects.contains(&ShellEffect::RememberExternalForeground));
 
         // OS acquires foreground focus.
@@ -1025,7 +1025,7 @@ mod tests {
         });
         assert!(fx.contains(&ShellEffect::DismissTransientPopovers));
         assert!(fsm.is_panel_visible());
-        assert_eq!(fsm.current_focus(), FocusTarget::SearchInput);
+        assert_eq!(fsm.current_focus(), FocusTarget::ClipList);
 
         // Unpin, open settings -> still blur-exempt on settings.
         let _ = fsm.step(ShellEvent::SetPinnedOnTop(false));

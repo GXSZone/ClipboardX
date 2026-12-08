@@ -1,8 +1,6 @@
 //! Native desktop screen magnifier color picker overlay (`9x9` live pixel grid, `1px` arrow-key
 //! precision nudging, negative multi-monitor coordinate display, and one-step `#RRGGBB` ingestion).
 
-use std::time::Duration;
-
 use cbx_model::{
     ClipboardPayload, DEFAULT_COLOR_PICKER_GRID_RADIUS, FilterTab, RgbColor, ScreenPixelGrid,
 };
@@ -12,23 +10,17 @@ use cbx_ui_primitives::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, Hsla, MouseButton, SharedString, Task, Window, div, px, rgb,
+    AnyElement, Context, FontWeight, Hsla, MouseButton, SharedString, Window, div, px, rgb,
 };
 
 use crate::platform_bridge::ui_weight_bold;
 
 use super::HistoryPanel;
 
-const COLOR_PICKER_POLL_INTERVAL_MS: u64 = 32;
-
 /// Transient state for the active screen magnifier color picker modal.
-/// Dropping this struct immediately cancels `_poll_task` so idle CPU overhead is strictly zero.
 pub(crate) struct ColorPickerOverlayState {
     pub(super) grid: ScreenPixelGrid,
-    last_raw_cursor: Option<(i32, i32)>,
-    keyboard_locked: bool,
     live_sampling: bool,
-    _poll_task: Option<Task<()>>,
 }
 
 fn rgb_to_hsla(c: RgbColor) -> Hsla {
@@ -74,107 +66,17 @@ impl HistoryPanel {
         self.color_picker.is_some()
     }
 
-    pub(super) fn toggle_color_picker(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        if self.color_picker.is_some() {
-            self.close_color_picker(window, cx);
-        } else {
-            self.open_color_picker(cx);
-        }
+    pub(crate) fn notify_color_picker_unavailable(&mut self, cx: &mut Context<'_, Self>) {
+        self.show_toast(crate::t!("color_picker.unavailable_toast").to_string(), cx);
     }
 
-    pub(super) fn open_color_picker(&mut self, cx: &mut Context<'_, Self>) {
-        if !self.runtime.platform.supports_screen_color_picker() {
-            self.show_toast(crate::t!("color_picker.unavailable_toast").to_string(), cx);
-            return;
-        }
-        let Some(initial_grid) = self
-            .runtime
-            .platform
-            .sample_cursor_pixel_grid(DEFAULT_COLOR_PICKER_GRID_RADIUS)
-        else {
-            self.show_toast(crate::t!("color_picker.unavailable_toast").to_string(), cx);
-            return;
-        };
-
-        let _ = self.stop_lan_drop_server();
-        self.group_popover_open = false;
-        self.confirm_clear_open = false;
-        self.context_menu = None;
-        self.alias_editing_id = None;
-        self.group_editing_id = None;
-
-        let raw_cursor = (initial_grid.center_x, initial_grid.center_y);
-        let poll_task = cx.spawn(async move |weak, cx| {
-            loop {
-                cx.background_executor()
-                    .timer(Duration::from_millis(COLOR_PICKER_POLL_INTERVAL_MS))
-                    .await;
-                let keep_alive = weak
-                    .update(cx, |panel, cx| panel.tick_color_picker_sample(cx))
-                    .unwrap_or(false);
-                if !keep_alive {
-                    break;
-                }
-            }
-        });
-
-        self.color_picker = Some(ColorPickerOverlayState {
-            grid: initial_grid,
-            last_raw_cursor: Some(raw_cursor),
-            keyboard_locked: false,
-            live_sampling: true,
-            _poll_task: Some(poll_task),
-        });
-        cx.notify();
-    }
-
-    fn tick_color_picker_sample(&mut self, cx: &mut Context<'_, Self>) -> bool {
-        let Some(state) = self.color_picker.as_ref() else {
-            return false;
-        };
-        if !state.live_sampling {
-            return false;
-        }
-        let radius = state.grid.radius;
-        let prev_raw = state.last_raw_cursor;
-        let was_locked = state.keyboard_locked;
-        let locked_target = (state.grid.center_x, state.grid.center_y);
-
-        let Some(cursor_grid) = self.runtime.platform.sample_cursor_pixel_grid(radius) else {
-            return true;
-        };
-        let raw_pos = (cursor_grid.center_x, cursor_grid.center_y);
-
-        if prev_raw != Some(raw_pos) {
-            if let Some(st) = self.color_picker.as_mut() {
-                st.last_raw_cursor = Some(raw_pos);
-                st.keyboard_locked = false;
-                if st.grid != cursor_grid {
-                    st.grid = cursor_grid;
-                    cx.notify();
-                }
-            }
-            return true;
-        }
-
-        if was_locked {
-            if let Some(locked_grid) = self.runtime.platform.sample_screen_pixel_grid(
-                locked_target.0,
-                locked_target.1,
-                radius,
-            ) && let Some(st) = self.color_picker.as_mut()
-                && st.grid != locked_grid
-            {
-                st.grid = locked_grid;
-                cx.notify();
-            }
-        } else if let Some(st) = self.color_picker.as_mut()
-            && st.grid != cursor_grid
-        {
-            st.grid = cursor_grid;
-            cx.notify();
-        }
-        true
+    pub(crate) fn ingest_picked_screen_color(
+        &mut self,
+        color: RgbColor,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.commit_picked_screen_color(color, window, cx);
     }
 
     pub(super) fn refresh_color_picker_at_cursor(&mut self, cx: &mut Context<'_, Self>) {
@@ -185,8 +87,6 @@ impl HistoryPanel {
         if let Some(sampled) = self.runtime.platform.sample_cursor_pixel_grid(radius)
             && let Some(st) = self.color_picker.as_mut()
         {
-            st.last_raw_cursor = Some((sampled.center_x, sampled.center_y));
-            st.keyboard_locked = false;
             st.grid = sampled;
             cx.notify();
         }
@@ -216,14 +116,17 @@ impl HistoryPanel {
 
         if let Some(st) = self.color_picker.as_mut() {
             st.grid = next_grid;
-            st.keyboard_locked = true;
             cx.notify();
         }
     }
 
     pub(super) fn close_color_picker(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.color_picker.take().is_some() {
-            self.focus_search(window, cx);
+            self.focus_for_trigger(
+                cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
+                window,
+                cx,
+            );
             cx.notify();
         }
     }
@@ -268,7 +171,11 @@ impl HistoryPanel {
             self.retarget_tab_spring(FilterTab::All);
         }
         self.item_cache.clear();
-        self.focus_search(window, cx);
+        self.focus_for_trigger(
+            cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
+            window,
+            cx,
+        );
         self.refresh_items_with_scroll(cx, true);
         if let Some(id) = created_id {
             self.select_clip_by_id(id, cx);
@@ -283,7 +190,7 @@ impl HistoryPanel {
     pub(super) fn render_topbar_color_picker_btn(
         &self,
         box_sz: f32,
-        slim_visual: bool,
+        _slim_visual: bool,
         ui_scale: f32,
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
@@ -297,7 +204,7 @@ impl HistoryPanel {
         } else {
             (palette.bg_recessed, palette.text_secondary)
         };
-        let ic_sz = spx(ui_scale, if slim_visual { 12.5 } else { 13.5 });
+        let ic_sz = spx(ui_scale, 13.0);
 
         Some(
             div()
@@ -306,7 +213,7 @@ impl HistoryPanel {
                 .cursor_pointer()
                 .size(px(box_sz))
                 .flex_shrink_0()
-                .rounded(px(spx(ui_scale, 8.0)))
+                .rounded(px(spx(ui_scale, 7.0)))
                 .bg(bg)
                 .hover(|s| {
                     if active {
@@ -321,9 +228,13 @@ impl HistoryPanel {
                 .on_mouse_down(MouseButton::Left, |_, _, _| {
                     reset_blind_drag_click_guard();
                 })
-                .on_click(cx.listener(|this, _, window, cx| {
+                .on_click(cx.listener(|this, _, _, cx| {
                     if !was_blind_drag_consumed() {
-                        this.toggle_color_picker(window, cx);
+                        this.group_popover_open = false;
+                        this.confirm_clear_open = false;
+                        this.context_menu = None;
+                        (this.on_request)(super::PanelRequest::StartScreenColorPick);
+                        cx.notify();
                     }
                 }))
                 .child(
@@ -663,10 +574,7 @@ impl HistoryPanel {
     ) {
         self.color_picker = Some(ColorPickerOverlayState {
             grid,
-            last_raw_cursor: None,
-            keyboard_locked: true,
             live_sampling: false,
-            _poll_task: None,
         });
         cx.notify();
     }

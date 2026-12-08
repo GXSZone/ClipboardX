@@ -485,7 +485,9 @@ fn hotkey_record_card(
         .min_h(px(spx(ui_scale, 63.0)))
         .rounded(px(spx(ui_scale, LayoutSpec::SETTINGS_CARD_RADIUS)))
         .bg(palette.bg_subcard)
-        .when(!disabled, |el| el.hover(|st| st.bg(palette.bg_hover)))
+        .when(!disabled, |el| {
+            el.hover(|st| st.bg(palette.accent_blue_soft))
+        })
         .pt(px(spx(ui_scale, 10.0)))
         .pb(px(spx(ui_scale, 11.0)))
         .px(px(spx(ui_scale, 11.0)))

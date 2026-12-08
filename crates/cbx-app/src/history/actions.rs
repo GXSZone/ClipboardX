@@ -6,10 +6,9 @@ use cbx_model::{
     ClipItemId, ClipKind, ClipboardPayload, FilterTab, HotkeyKeyDecision, PinMoveDirection,
 };
 use cbx_platform::AutofillAction;
+use cbx_shell_fsm::SearchFocusTrigger;
 use cbx_ui_primitives::handle_hotkey_key_down;
 use gpui_kit::{App, Context, Focusable, KeyDownEvent, Window};
-
-use crate::focus_driver::focus_text_input;
 
 use super::{
     ContextMenuAction, HistoryPanel, INITIAL_FETCH_LIMIT, PanelRequest, RowEntry,
@@ -315,7 +314,7 @@ impl HistoryPanel {
                 return;
             }
             HotkeyKeyDecision::ReleasedAndFocusSearch => {
-                self.focus_search_if_unlocked(window, cx);
+                self.restore_root_focus_if_unlocked(window, cx);
             }
             HotkeyKeyDecision::PassThrough => {}
         }
@@ -331,9 +330,15 @@ impl HistoryPanel {
                 cx.stop_propagation();
                 return;
             }
+            if self.batch_group_modal_open {
+                self.close_batch_group_modal(window, cx);
+                cx.stop_propagation();
+                return;
+            }
             if self.confirm_clear_open {
                 self.confirm_clear_open = false;
-                self.focus_search(window, cx);
+                self.scoped_clear_ids = None;
+                self.focus_for_trigger(SearchFocusTrigger::SubmodalDismissed, window, cx);
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -352,7 +357,7 @@ impl HistoryPanel {
             }
             if self.vault_ui.editor_open {
                 self.vault_ui.editor_open = false;
-                self.focus_search(window, cx);
+                self.focus_for_trigger(SearchFocusTrigger::SubmodalDismissed, window, cx);
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -383,7 +388,7 @@ impl HistoryPanel {
                     self.active_tab = FilterTab::All;
                     self.retarget_tab_spring(FilterTab::All);
                     self.revealed_vault_secret = None;
-                    self.focus_search(window, cx);
+                    self.focus_for_trigger(SearchFocusTrigger::SubmodalDismissed, window, cx);
                     self.refresh_items_with_scroll(cx, true);
                 }
                 cx.stop_propagation();
@@ -473,7 +478,9 @@ impl HistoryPanel {
                 cx.stop_propagation();
             }
             "up" if mods.shift && !secondary => {
-                if !self.rows.is_empty() && self.active_tab != FilterTab::Accounts {
+                if !self.is_slim && !self.rows.is_empty() && self.active_tab != FilterTab::Accounts
+                {
+                    self.batch_manage_mode = true;
                     let cur = self.active_index.unwrap_or(0);
                     let next = cur.saturating_sub(1);
                     self.multi_selection.select_range(&self.rows, cur, next);
@@ -482,7 +489,9 @@ impl HistoryPanel {
                 cx.stop_propagation();
             }
             "down" if mods.shift && !secondary => {
-                if !self.rows.is_empty() && self.active_tab != FilterTab::Accounts {
+                if !self.is_slim && !self.rows.is_empty() && self.active_tab != FilterTab::Accounts
+                {
+                    self.batch_manage_mode = true;
                     if self
                         .active_index
                         .is_some_and(|cur| cur + 4 >= self.rows.len())
@@ -498,7 +507,9 @@ impl HistoryPanel {
             }
             "up" => {
                 if !self.rows.is_empty() {
-                    self.multi_selection.clear();
+                    if !self.is_dual_batch_mode() {
+                        self.multi_selection.clear();
+                    }
                     let next = match self.active_index {
                         Some(cur) => cur.saturating_sub(1),
                         None => self.rows.len() - 1,
@@ -509,7 +520,9 @@ impl HistoryPanel {
             }
             "down" => {
                 if !self.rows.is_empty() {
-                    self.multi_selection.clear();
+                    if !self.is_dual_batch_mode() {
+                        self.multi_selection.clear();
+                    }
                     if self
                         .active_index
                         .is_some_and(|cur| cur + 4 >= self.rows.len())
@@ -578,16 +591,20 @@ impl HistoryPanel {
                 cx.stop_propagation();
             }
             "enter" => {
-                if self.multi_selection.is_bar_active() {
-                    let sep = if mods.shift { " " } else { "\n" };
-                    self.execute_multi_merge_paste(sep, cx);
+                if self.is_dual_batch_mode() {
+                    if self.multi_selection.has_selection() {
+                        let sep = if mods.shift { " " } else { "\n" };
+                        self.execute_multi_merge_paste(sep, cx);
+                    }
                 } else {
                     self.activate_selected(mods.shift, cx);
                 }
                 cx.stop_propagation();
             }
             "escape" => {
-                if self.multi_selection.clear() {
+                if self.is_dual_batch_mode() {
+                    self.exit_batch_manage_mode(cx);
+                } else if self.multi_selection.clear() {
                     cx.notify();
                 } else if self.active_group.is_some() {
                     self.active_group = None;
@@ -600,6 +617,7 @@ impl HistoryPanel {
                     self.fetch_limit = INITIAL_FETCH_LIMIT;
                     self.search_input
                         .update(cx, |state, cx| state.set_value("", window, cx));
+                    self.focus_panel_host(window, cx);
                     self.refresh_items_with_scroll(cx, true);
                 } else {
                     (self.on_request)(PanelRequest::HideWindow);
@@ -717,21 +735,43 @@ impl HistoryPanel {
                 }
                 cx.stop_propagation();
             }
+            "a" if secondary && !mods.shift && !mods.alt && (!search_focused || search_empty) => {
+                if !self.is_slim && self.active_tab != FilterTab::Accounts && !self.rows.is_empty()
+                {
+                    self.batch_manage_mode = true;
+                    let _ = self.multi_selection.toggle_all_unprotected(&self.rows);
+                    cx.notify();
+                    cx.stop_propagation();
+                }
+            }
             "delete" if !secondary && !mods.alt && (!search_focused || search_empty) => {
                 self.delete_selected(cx);
                 cx.stop_propagation();
             }
+            "backspace"
+                if !secondary
+                    && !mods.alt
+                    && self.is_dual_batch_mode()
+                    && (!search_focused || search_empty) =>
+            {
+                self.delete_selected(cx);
+                cx.stop_propagation();
+            }
             "delete" | "backspace" if secondary || mods.alt => {
-                if mods.shift && self.active_tab != FilterTab::Accounts {
-                    self.confirm_clear_open = true;
-                    cx.notify();
+                if mods.shift && self.active_tab != FilterTab::Accounts && !self.is_slim {
+                    self.open_clear_unpinned_prompt(cx);
                 } else {
                     self.delete_selected(cx);
                 }
                 cx.stop_propagation();
             }
             "f" if secondary => {
-                focus_text_input(&self.search_input, None, window, cx);
+                (self.on_request)(PanelRequest::CloseExternalContextMenu);
+                self.runtime
+                    .platform
+                    .window_frame
+                    .set_main_window_no_activate_click(false);
+                self.focus_for_trigger(SearchFocusTrigger::ExplicitShortcut, window, cx);
                 cx.stop_propagation();
             }
             _ if secondary && key.len() == 1 => {

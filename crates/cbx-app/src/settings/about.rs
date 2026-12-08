@@ -13,10 +13,10 @@ use cbx_model::{
 use cbx_platform::SystemBackend;
 use cbx_ui_primitives::{
     AppIcon, KitIcon, ThemePalette, app_icon, brand_app_icon, inter_font_family, kit_icon,
-    was_blind_drag_consumed,
+    reset_blind_drag_click_guard, was_blind_drag_consumed,
 };
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, FontWeight, Hsla, div, px};
+use gpui_kit::{AnyElement, Context, FontWeight, Hsla, MouseButton, div, px};
 
 use crate::platform_bridge::ui_weight_bold;
 use crate::runtime::UpdateStatus;
@@ -171,15 +171,31 @@ impl SettingsView {
                         s,
                         palette,
                     ))
-                    .child(external_pill_btn(
-                        "about-notices-btn",
-                        bi(cfg.locale, "致谢", "Credits"),
-                        NOTICES_URL,
-                        false,
-                        Arc::clone(system),
-                        s,
-                        palette,
-                    )),
+                    .child(
+                        div()
+                            .id("about-notices-btn")
+                            .debug_selector(|| "about-notices-btn".to_owned())
+                            .cursor_pointer()
+                            .rounded(px(spx(s, 7.0)))
+                            .bg(palette.bg_control_secondary)
+                            .hover(|st| st.bg(palette.bg_hover))
+                            .py(px(spx(s, 4.5)))
+                            .px(px(spx(s, 9.0)))
+                            .text_size(px(spx(s, 9.5)))
+                            .line_height(px(spx(s, 12.0)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.text_secondary)
+                            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                reset_blind_drag_click_guard();
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !was_blind_drag_consumed() {
+                                    this.credits_expanded = true;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(bi(cfg.locale, "致谢", "Credits")),
+                    ),
             )
             .into_any_element();
 
@@ -438,15 +454,30 @@ impl SettingsView {
                         s,
                         palette,
                     ))
-                    .child(external_pill_btn(
-                        "about-compact-notices-btn",
-                        bi(cfg.locale, "致谢", "Credits"),
-                        NOTICES_URL,
-                        false,
-                        Arc::clone(system),
-                        s,
-                        palette,
-                    )),
+                    .child(
+                        div()
+                            .id("about-compact-notices-btn")
+                            .cursor_pointer()
+                            .rounded(px(spx(s, 7.0)))
+                            .bg(palette.bg_control_secondary)
+                            .hover(|st| st.bg(palette.bg_hover))
+                            .py(px(spx(s, 4.5)))
+                            .px(px(spx(s, 9.0)))
+                            .text_size(px(spx(s, 9.5)))
+                            .line_height(px(spx(s, 12.0)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(palette.text_secondary)
+                            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                reset_blind_drag_click_guard();
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !was_blind_drag_consumed() {
+                                    this.credits_expanded = true;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(bi(cfg.locale, "致谢", "Credits")),
+                    ),
             )
             .into_any_element();
 
@@ -751,6 +782,202 @@ impl SettingsView {
             bold_weight,
             palette,
         )
+    }
+    /// Renders an instant offline open-source credits reader inside the right content island.
+    pub(super) fn render_full_island_credits(
+        &self,
+        cfg: &AppConfig,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let s = cfg.ui_scale_factor();
+        let bold = ui_weight_bold();
+        let system = Arc::clone(&self.runtime.platform.system);
+        let credits: &[(&str, &str, &str)] = &[
+            (
+                "GPUI & gpui-component",
+                "Apache-2.0 / MIT",
+                bi(
+                    cfg.locale,
+                    "硬件加速跨平台桌面 UI 渲染与基础交互组件",
+                    "Hardware-accelerated cross-platform desktop UI toolkit",
+                ),
+            ),
+            (
+                "SQLite 3 & rusqlite",
+                "Public Domain / MIT",
+                bi(
+                    cfg.locale,
+                    "嵌入式明文历史数据库、FTS5 全文索引与多格式持久化",
+                    "Embedded history database and FTS5 full-text search engine",
+                ),
+            ),
+            (
+                "RustCrypto (ChaCha20-Poly1305 / Argon2 / Ed25519)",
+                "Apache-2.0 / MIT",
+                bi(
+                    cfg.locale,
+                    "独立保险箱加密、端到端加密同步信封与更新包签名核验",
+                    "Vault encryption, E2EE sync envelopes, and update signature verification",
+                ),
+            ),
+            (
+                "Inter & Fira Code & Noto Sans SC",
+                "SIL OFL 1.1",
+                bi(
+                    cfg.locale,
+                    "跨平台统一开源 UI 排版、徽章键帽与等宽代码字体家族",
+                    "Open-source UI, badge/keycap, and monospace code font families",
+                ),
+            ),
+            (
+                "RapidOCR (ONNX Runtime Plugin)",
+                "Apache-2.0",
+                bi(
+                    cfg.locale,
+                    "可选离线高精度中英混合图像文字识别插件引擎",
+                    "Optional offline high-accuracy CJK/Latin OCR plugin engine",
+                ),
+            ),
+        ];
+
+        div()
+            .id("settings-credits-island")
+            .debug_selector(|| "settings-credits-island".to_owned())
+            .flex_1()
+            .min_w_0()
+            .h_full()
+            .rounded(px(spx(s, LayoutSpec::RIGHT_SURFACE_RADIUS)))
+            .bg(palette.bg_surface)
+            .pt(px(spx(s, 12.0)))
+            .pb(px(spx(s, 12.0)))
+            .px(px(spx(s, 14.0)))
+            .flex()
+            .flex_col()
+            .gap(px(spx(s, 10.0)))
+            .overflow_hidden()
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(spx(s, 8.0)))
+                    .child(
+                        div()
+                            .flex()
+                            .items_center()
+                            .gap(px(spx(s, 8.0)))
+                            .child(
+                                div()
+                                    .id("credits-back-btn")
+                                    .debug_selector(|| "credits-back-btn".to_owned())
+                                    .cursor_pointer()
+                                    .size(px(spx(s, 26.0)))
+                                    .rounded(px(spx(s, 7.0)))
+                                    .bg(palette.bg_subcard)
+                                    .hover(|st| st.bg(palette.bg_hover))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                        reset_blind_drag_click_guard();
+                                    })
+                                    .on_click(cx.listener(|this, _, _, cx| {
+                                        if !was_blind_drag_consumed() {
+                                            this.credits_expanded = false;
+                                            cx.notify();
+                                        }
+                                    }))
+                                    .child(kit_icon(
+                                        KitIcon::ChevronLeft,
+                                        spx(s, 13.0),
+                                        palette.text_secondary,
+                                    )),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(spx(s, 13.0)))
+                                    .line_height(px(spx(s, 17.0)))
+                                    .font_weight(bold)
+                                    .text_color(palette.text_primary)
+                                    .child(bi(
+                                        cfg.locale,
+                                        "开源组件与社区致谢",
+                                        "Open-Source Credits & Licenses",
+                                    )),
+                            ),
+                    )
+                    .child(external_pill_btn(
+                        "credits-license-external-btn",
+                        bi(cfg.locale, "查看许可证 ↗", "MIT License ↗"),
+                        NOTICES_URL,
+                        false,
+                        system,
+                        s,
+                        palette,
+                    )),
+            )
+            .child(
+                div()
+                    .id("credits-scroll-list")
+                    .flex_1()
+                    .min_h_0()
+                    .w_full()
+                    .overflow_y_scroll()
+                    .flex()
+                    .flex_col()
+                    .gap(px(spx(s, 7.0)))
+                    .children(credits.iter().map(|(name, lic, desc)| {
+                        div()
+                            .w_full()
+                            .rounded(px(spx(s, LayoutSpec::SETTINGS_CARD_RADIUS)))
+                            .bg(palette.bg_subcard)
+                            .py(px(spx(s, 9.0)))
+                            .px(px(spx(s, 12.0)))
+                            .flex()
+                            .flex_col()
+                            .gap(px(spx(s, 3.0)))
+                            .child(
+                                div()
+                                    .w_full()
+                                    .flex()
+                                    .items_center()
+                                    .justify_between()
+                                    .gap(px(spx(s, 8.0)))
+                                    .child(
+                                        div()
+                                            .font_family(inter_font_family())
+                                            .text_size(px(spx(s, 10.5)))
+                                            .line_height(px(spx(s, 14.0)))
+                                            .font_weight(FontWeight::BOLD)
+                                            .text_color(palette.text_primary)
+                                            .child((*name).to_owned()),
+                                    )
+                                    .child(
+                                        div()
+                                            .rounded(px(spx(s, 4.0)))
+                                            .bg(palette.bg_surface)
+                                            .py(px(spx(s, 1.5)))
+                                            .px(px(spx(s, 6.0)))
+                                            .font_family(inter_font_family())
+                                            .text_size(px(spx(s, 8.5)))
+                                            .line_height(px(spx(s, 11.0)))
+                                            .font_weight(FontWeight::SEMIBOLD)
+                                            .text_color(palette.text_muted)
+                                            .child((*lic).to_owned()),
+                                    ),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(spx(s, 9.2)))
+                                    .line_height(px(spx(s, 13.0)))
+                                    .text_color(palette.text_muted)
+                                    .child((*desc).to_owned()),
+                            )
+                    })),
+            )
+            .into_any_element()
     }
 }
 

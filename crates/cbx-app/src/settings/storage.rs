@@ -5,8 +5,10 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use cbx_model::{AppConfig, ClipboardPayload, LayoutSpec, SettingsTab};
-use cbx_ui_primitives::{ThemePalette, mono_font_family, was_blind_drag_consumed};
+use cbx_model::{AppConfig, ClipboardPayload, LayoutSpec, Locale, SettingsTab};
+use cbx_ui_primitives::{
+    KitIcon, ThemePalette, kit_icon, mono_font_family, was_blind_drag_consumed,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, FontWeight, Hsla, PathPromptOptions, SharedString, Window, div, px,
@@ -43,19 +45,20 @@ impl SettingsView {
                             } else {
                                 "settings.storage.cbx_export_ok"
                             };
-                            view.storage_status = Some((
-                                crate::t!(
-                                    key,
-                                    clips = stats.history_exported,
-                                    groups = stats.groups_exported,
-                                    vault = stats.vault_exported
-                                )
-                                .into_owned(),
-                                false,
-                            ));
+                            let msg = crate::t!(
+                                key,
+                                clips = stats.history_exported,
+                                groups = stats.groups_exported,
+                                vault = stats.vault_exported
+                            )
+                            .into_owned();
+                            view.storage_status = Some((msg.clone(), false));
+                            view.show_feedback_toast(msg, false, cx);
                         }
                         Err(err) => {
-                            view.storage_status = Some((err.to_string(), true));
+                            let msg = err.to_string();
+                            view.storage_status = Some((msg.clone(), true));
+                            view.show_feedback_toast(msg, true, cx);
                         }
                     }
                     cx.notify();
@@ -91,20 +94,21 @@ impl SettingsView {
                             } else {
                                 "settings.storage.cbx_import_ok"
                             };
-                            view.storage_status = Some((
-                                crate::t!(
-                                    key,
-                                    imported = stats.history_imported,
-                                    skipped = stats.history_skipped_duplicates,
-                                    vault = stats.vault_imported
-                                )
-                                .into_owned(),
-                                false,
-                            ));
+                            let msg = crate::t!(
+                                key,
+                                imported = stats.history_imported,
+                                skipped = stats.history_skipped_duplicates,
+                                vault = stats.vault_imported
+                            )
+                            .into_owned();
+                            view.storage_status = Some((msg.clone(), false));
                             view.refresh_tab_metrics(SettingsTab::StorageBackup);
+                            view.show_feedback_toast(msg, false, cx);
                         }
                         Err(err) => {
-                            view.storage_status = Some((err.to_string(), true));
+                            let msg = err.to_string();
+                            view.storage_status = Some((msg.clone(), true));
+                            view.show_feedback_toast(msg, true, cx);
                         }
                     }
                     cx.notify();
@@ -135,21 +139,22 @@ impl SettingsView {
                 view.ditto_importing = false;
                 match result {
                     Ok(stats) => {
-                        view.storage_status = Some((
-                            crate::t!(
-                                "settings.storage.ditto_import_ok",
-                                imported = stats.imported_items,
-                                groups = stats.groups_created,
-                                skipped = stats.skipped_duplicates
-                            )
-                            .into_owned(),
-                            false,
-                        ));
+                        let msg = crate::t!(
+                            "settings.storage.ditto_import_ok",
+                            imported = stats.imported_items,
+                            groups = stats.groups_created,
+                            skipped = stats.skipped_duplicates
+                        )
+                        .into_owned();
+                        view.storage_status = Some((msg.clone(), false));
                         view.refresh_tab_metrics(SettingsTab::StorageBackup);
                         view.runtime.notify_ui(UiEvent::HistoryUpdated);
+                        view.show_feedback_toast(msg, false, cx);
                     }
                     Err(err) => {
-                        view.storage_status = Some((err.to_string(), true));
+                        let msg = err.to_string();
+                        view.storage_status = Some((msg.clone(), true));
+                        view.show_feedback_toast(msg, true, cx);
                     }
                 }
                 cx.notify();
@@ -338,7 +343,8 @@ impl SettingsView {
                     s,
                     bold_weight,
                     palette,
-                    cx.listener(move |_, _, _, cx| {
+                    cx.listener(move |this, _, _, cx| {
+                        this.retention_action_status = None;
                         rt_days.update_config(|c| {
                             c.retention.max_days =
                                 next_cycle(KEEP_DAYS_OPTIONS, c.retention.max_days);
@@ -354,7 +360,8 @@ impl SettingsView {
                     s,
                     bold_weight,
                     palette,
-                    cx.listener(move |_, _, _, cx| {
+                    cx.listener(move |this, _, _, cx| {
+                        this.retention_action_status = None;
                         rt_items.update_config(|c| {
                             c.retention.max_items =
                                 next_cycle(MAX_ITEMS_OPTIONS, c.retention.max_items);
@@ -370,7 +377,8 @@ impl SettingsView {
                     s,
                     bold_weight,
                     palette,
-                    cx.listener(move |_, _, _, cx| {
+                    cx.listener(move |this, _, _, cx| {
+                        this.retention_action_status = None;
                         rt_mb.update_config(|c| {
                             let mb = next_cycle(
                                 MAX_MB_OPTIONS,
@@ -400,16 +408,30 @@ impl SettingsView {
                     false,
                     false,
                     s,
-                    cx.listener(move |this, _, _, cx| {
-                        let removed = rt_prune.engine.prune_retention().unwrap_or(0);
-                        let _ = rt_prune.engine.reclaim_disk_space();
-                        this.storage_status = Some((
-                            crate::t!("settings.storage.pruned_msg", count = removed).into_owned(),
-                            false,
-                        ));
-                        this.refresh_tab_metrics(SettingsTab::StorageBackup);
-                        rt_prune.notify_ui(UiEvent::HistoryUpdated);
-                        cx.notify();
+                    cx.listener({
+                        let locale = cfg.locale;
+                        move |this, _, _, cx| match rt_prune.engine.prune_retention() {
+                            Ok(removed) => {
+                                let _ = rt_prune.engine.reclaim_disk_space();
+                                this.refresh_tab_metrics(SettingsTab::StorageBackup);
+                                let msg = format_prune_feedback_message(
+                                    locale,
+                                    removed,
+                                    this.cached_total_count,
+                                    this.cached_storage_usage.total_bytes(),
+                                );
+                                this.retention_action_status = Some((msg.clone(), false));
+                                this.storage_status = Some((msg.clone(), false));
+                                rt_prune.notify_ui(UiEvent::HistoryUpdated);
+                                this.show_feedback_toast(msg, false, cx);
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                this.retention_action_status = Some((msg.clone(), true));
+                                this.storage_status = Some((msg.clone(), true));
+                                this.show_feedback_toast(msg, true, cx);
+                            }
+                        }
                     }),
                 ))
                 .child(card_action_btn(
@@ -424,27 +446,36 @@ impl SettingsView {
                     false,
                     false,
                     s,
-                    cx.listener(move |this, _, _, cx| {
-                        match rt_reclaim.engine.reclaim_disk_space() {
-                            Ok(()) => {
-                                this.storage_status = Some((
-                                    crate::t!("settings.storage.reclaim_done_msg").into_owned(),
-                                    false,
-                                ));
-                            }
-                            Err(err) => {
-                                this.storage_status = Some((
-                                    crate::t!(
+                    cx.listener({
+                        let locale = cfg.locale;
+                        move |this, _, _, cx| {
+                            let before_bytes = rt_reclaim.storage_breakdown().total_bytes();
+                            match rt_reclaim.engine.reclaim_disk_space() {
+                                Ok(()) => {
+                                    this.refresh_tab_metrics(SettingsTab::StorageBackup);
+                                    let after_bytes = this.cached_storage_usage.total_bytes();
+                                    let msg = format_reclaim_feedback_message(
+                                        locale,
+                                        before_bytes,
+                                        after_bytes,
+                                    );
+                                    this.retention_action_status = Some((msg.clone(), false));
+                                    this.storage_status = Some((msg.clone(), false));
+                                    this.show_feedback_toast(msg, false, cx);
+                                }
+                                Err(err) => {
+                                    let msg = crate::t!(
                                         "settings.storage.reclaim_err_msg",
                                         error = err.to_string()
                                     )
-                                    .into_owned(),
-                                    true,
-                                ));
+                                    .into_owned();
+                                    this.retention_action_status = Some((msg.clone(), true));
+                                    this.storage_status = Some((msg.clone(), true));
+                                    this.refresh_tab_metrics(SettingsTab::StorageBackup);
+                                    this.show_feedback_toast(msg, true, cx);
+                                }
                             }
                         }
-                        this.refresh_tab_metrics(SettingsTab::StorageBackup);
-                        cx.notify();
                     }),
                 ))
                 .child(div().flex_1())
@@ -464,17 +495,56 @@ impl SettingsView {
                         let removed = rt_clear.engine.clear_unpinned().unwrap_or(0);
                         let _ = rt_clear.engine.reclaim_disk_space();
                         rt_clear.reconcile_paste_queue_against_snapshot();
-                        this.storage_status = Some((
-                            crate::t!("settings.storage.clear_unpinned_msg", count = removed)
-                                .into_owned(),
-                            false,
-                        ));
+                        let msg = crate::t!("settings.storage.clear_unpinned_msg", count = removed)
+                            .into_owned();
+                        this.retention_action_status = Some((msg.clone(), false));
+                        this.storage_status = Some((msg.clone(), false));
                         this.refresh_tab_metrics(SettingsTab::StorageBackup);
                         rt_clear.notify_ui(UiEvent::HistoryUpdated);
-                        cx.notify();
+                        this.show_feedback_toast(msg, false, cx);
                     }),
                 )),
         )
+        .when_some(self.retention_action_status.clone(), |el, (msg, is_err)| {
+            let (bg, fg, icon) = if is_err {
+                (
+                    palette.accent_red_soft,
+                    palette.accent_red,
+                    kit_icon(KitIcon::CircleAlert, spx(s, 11.5), palette.accent_red),
+                )
+            } else {
+                (
+                    palette.accent_green_soft,
+                    palette.accent_green_ink,
+                    kit_icon(KitIcon::Check, spx(s, 11.5), palette.accent_green),
+                )
+            };
+            el.child(
+                div()
+                    .id("settings-retention-status-banner")
+                    .debug_selector(|| "settings-retention-status-banner".to_owned())
+                    .w_full()
+                    .rounded(px(spx(s, 7.0)))
+                    .bg(bg)
+                    .py(px(spx(s, 5.5)))
+                    .px(px(spx(s, 9.0)))
+                    .flex()
+                    .items_center()
+                    .gap(px(spx(s, 6.0)))
+                    .child(div().flex_shrink_0().child(icon))
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(spx(s, 9.2)))
+                            .line_height(px(spx(s, 12.5)))
+                            .font_weight(FontWeight::MEDIUM)
+                            .text_color(fg)
+                            .truncate()
+                            .child(msg),
+                    ),
+            )
+        })
         .into_any_element()
     }
 
@@ -596,14 +666,13 @@ impl SettingsView {
                             .restore_all_pending_eviction()
                             .unwrap_or(0);
                         let _ = rt_restore.engine.cas_thumb_bytes();
-                        this.storage_status = Some((
+                        let msg =
                             crate::t!("settings.storage.eviction_restored_msg", count = restored)
-                                .into_owned(),
-                            false,
-                        ));
+                                .into_owned();
+                        this.storage_status = Some((msg.clone(), false));
                         this.refresh_tab_metrics(SettingsTab::StorageBackup);
                         rt_restore.notify_ui(UiEvent::HistoryUpdated);
-                        cx.notify();
+                        this.show_feedback_toast(msg, false, cx);
                     }),
                 ))
                 .child(eviction_pool_action_btn(
@@ -616,14 +685,12 @@ impl SettingsView {
                     cx.listener(move |this, _, _, cx| {
                         let purged = rt_purge.engine.purge_pending_eviction_now().unwrap_or(0);
                         let _ = rt_purge.engine.reclaim_disk_space();
-                        this.storage_status = Some((
-                            crate::t!("settings.storage.eviction_purged_msg", count = purged)
-                                .into_owned(),
-                            false,
-                        ));
+                        let msg = crate::t!("settings.storage.eviction_purged_msg", count = purged)
+                            .into_owned();
+                        this.storage_status = Some((msg.clone(), false));
                         this.refresh_tab_metrics(SettingsTab::StorageBackup);
                         rt_purge.notify_ui(UiEvent::HistoryUpdated);
-                        cx.notify();
+                        this.show_feedback_toast(msg, false, cx);
                     }),
                 )),
         )
@@ -699,11 +766,10 @@ impl SettingsView {
                                         plain: dir_for_copy.clone(),
                                     };
                                     let _ = rt_copy.platform.write_clipboard(&payload);
-                                    this.storage_status = Some((
-                                        crate::t!("settings.storage.path_copied_msg").into_owned(),
-                                        false,
-                                    ));
-                                    cx.notify();
+                                    let msg =
+                                        crate::t!("settings.storage.path_copied_msg").into_owned();
+                                    this.storage_status = Some((msg.clone(), false));
+                                    this.show_feedback_toast(msg, false, cx);
                                 }),
                             ))
                             .child(card_action_btn(
@@ -719,18 +785,26 @@ impl SettingsView {
                                 false,
                                 s,
                                 cx.listener(move |this, _, _, cx| {
-                                    if let Err(err) =
-                                        rt_open.platform.system.reveal_file_in_os(&dir_for_open)
-                                    {
-                                        this.storage_status = Some((
-                                            crate::t!(
+                                    match rt_open.platform.system.reveal_file_in_os(&dir_for_open) {
+                                        Ok(()) => {
+                                            let locale = rt_open.snapshot_config().locale;
+                                            let msg = bi(
+                                                locale,
+                                                "已在系统文件管理器中打开数据目录",
+                                                "Opened data directory in system file manager",
+                                            )
+                                            .to_owned();
+                                            this.show_feedback_toast(msg, false, cx);
+                                        }
+                                        Err(err) => {
+                                            let msg = crate::t!(
                                                 "settings.storage.open_dir_err",
                                                 error = err.to_string()
                                             )
-                                            .into_owned(),
-                                            true,
-                                        ));
-                                        cx.notify();
+                                            .into_owned();
+                                            this.storage_status = Some((msg.clone(), true));
+                                            this.show_feedback_toast(msg, true, cx);
+                                        }
                                     }
                                 }),
                             )),
@@ -1149,6 +1223,65 @@ fn eviction_pool_action_btn(
         .into_any_element()
 }
 
+pub(crate) fn format_prune_feedback_message(
+    locale: Locale,
+    removed_count: usize,
+    remaining_count: u64,
+    after_bytes: u64,
+) -> String {
+    let rem_str = format_thousands_u64(remaining_count);
+    let size_str = format_storage_bytes(after_bytes);
+    if removed_count > 0 {
+        let removed_str = format_thousands_u64(removed_count as u64);
+        match locale {
+            Locale::ZhCn => format!(
+                "已按策略清理 {removed_str} 条过期/超限记录（剩余 {rem_str} 条 · 当前占用 {size_str}）"
+            ),
+            Locale::EnUs => format!(
+                "Pruned {removed_str} expired/excess items ({rem_str} remaining · {size_str} used)"
+            ),
+        }
+    } else {
+        match locale {
+            Locale::ZhCn => format!(
+                "检查完成：当前 {rem_str} 条记录均在保留策略内，无过期项需清理（{size_str}）"
+            ),
+            Locale::EnUs => format!(
+                "Check complete: all {rem_str} items satisfy retention policy (0 expired · {size_str})"
+            ),
+        }
+    }
+}
+
+pub(crate) fn format_reclaim_feedback_message(
+    locale: Locale,
+    before_bytes: u64,
+    after_bytes: u64,
+) -> String {
+    let freed = before_bytes.saturating_sub(after_bytes);
+    let after_str = format_storage_bytes(after_bytes);
+    if freed > 0 {
+        let freed_str = format_storage_bytes(freed);
+        match locale {
+            Locale::ZhCn => {
+                format!("空间回收完成：已释放 {freed_str} 数据库碎片（当前总占用 {after_str}）")
+            }
+            Locale::EnUs => {
+                format!("VACUUM complete: reclaimed {freed_str} disk space ({after_str} used)")
+            }
+        }
+    } else {
+        match locale {
+            Locale::ZhCn => format!(
+                "空间回收完成：已完成 VACUUM 整理，当前数据库紧凑无额外碎片（总占用 {after_str}）"
+            ),
+            Locale::EnUs => {
+                format!("VACUUM complete: database is already compact ({after_str} used)")
+            }
+        }
+    }
+}
+
 fn format_storage_bytes(bytes: u64) -> String {
     const GB_BYTES: u64 = 1024 * 1024 * 1024;
     if bytes >= GB_BYTES {
@@ -1211,5 +1344,41 @@ mod tests {
         assert_eq!(next_cycle(KEEP_DAYS_OPTIONS, 0), 7);
         assert_eq!(next_cycle(MAX_ITEMS_OPTIONS, 10000), 0);
         assert_eq!(next_cycle(MAX_ITEMS_OPTIONS, 0), 500);
+    }
+
+    #[test]
+    fn counterexample_zero_removed_or_zero_freed_storage_actions_emit_explicit_confirmation() {
+        let prune_zero_zh = format_prune_feedback_message(Locale::ZhCn, 0, 2435, 204 * 1024 * 1024);
+        assert!(prune_zero_zh.contains("检查完成"));
+        assert!(prune_zero_zh.contains("2,435"));
+        assert!(prune_zero_zh.contains("无过期项需清理"));
+
+        let vacuum_zero_zh =
+            format_reclaim_feedback_message(Locale::ZhCn, 204 * 1024 * 1024, 204 * 1024 * 1024);
+        assert!(vacuum_zero_zh.contains("空间回收完成"));
+        assert!(vacuum_zero_zh.contains("VACUUM"));
+        assert!(vacuum_zero_zh.contains("204.0 MB"));
+    }
+
+    #[test]
+    fn property_prune_and_reclaim_feedback_messages_remain_non_empty_and_monotonic() {
+        for locale in [Locale::ZhCn, Locale::EnUs] {
+            for removed in [0_usize, 1, 42, 12_500] {
+                for remaining in [0_u64, 15, 2435] {
+                    let msg =
+                        format_prune_feedback_message(locale, removed, remaining, 16 * 1024 * 1024);
+                    assert!(!msg.trim().is_empty());
+                }
+            }
+            for (before, after) in [
+                (0_u64, 0_u64),
+                (10_000, 10_000),
+                (20_000_000, 15_000_000),
+                (10_000, 12_000), // after > before saturates cleanly to 0 freed without underflow
+            ] {
+                let msg = format_reclaim_feedback_message(locale, before, after);
+                assert!(!msg.trim().is_empty());
+            }
+        }
     }
 }

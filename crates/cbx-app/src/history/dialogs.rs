@@ -4,11 +4,13 @@
 use cbx_model::{ClipItemId, ClipKind, ClipboardPayload, GroupId, SmartSubtype};
 use cbx_ui_primitives::{
     KitIcon, ThemePalette, input_shield, kit_icon, mono_font_family, settings_close_button, spx,
-    was_blind_drag_consumed,
+    textarea_shield, was_blind_drag_consumed,
 };
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, FontWeight, MouseButton, SharedString, Window, div, px};
+use gpui_kit::{
+    AnyElement, Context, FontWeight, MouseButton, SharedString, Window, div, px, relative,
+};
 
 use crate::focus_driver::{focus_text_input, focus_textarea};
 use crate::platform_bridge::ui_weight_bold;
@@ -54,6 +56,8 @@ impl HistoryPanel {
 
         self.group_popover_open = false;
         self.confirm_clear_open = false;
+        self.scoped_clear_ids = None;
+        self.batch_group_modal_open = false;
         self.color_picker = None;
         self.context_menu = None;
         self.content_editing_id = None;
@@ -80,7 +84,11 @@ impl HistoryPanel {
     ) {
         self.alias_editing_id = None;
         self.group_editing_id = None;
-        self.focus_search(window, cx);
+        self.focus_for_trigger(
+            cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
+            window,
+            cx,
+        );
         cx.notify();
     }
 
@@ -112,7 +120,11 @@ impl HistoryPanel {
         self.alias_editing_id = None;
         self.group_editing_id = None;
         self.item_cache.remove(&id);
-        self.focus_search(window, cx);
+        self.focus_for_trigger(
+            cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
+            window,
+            cx,
+        );
         self.refresh_items(cx);
     }
 
@@ -130,6 +142,10 @@ impl HistoryPanel {
     }
 
     pub(super) fn commit_group_create(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.batch_group_modal_open {
+            self.commit_batch_group_create(window, cx);
+            return;
+        }
         let Some(item_id) = self.group_editing_id.or(self.alias_editing_id) else {
             return;
         };
@@ -159,12 +175,21 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) {
         self.confirm_clear_open = false;
+        if let Some(scoped_ids) = self.scoped_clear_ids.take() {
+            self.execute_scoped_clear_unpinned(scoped_ids, window, cx);
+            return;
+        }
         let removed = self.runtime.engine.clear_unpinned().unwrap_or(0);
         let _ = self.runtime.engine.reclaim_disk_space();
         self.runtime.reconcile_paste_queue_against_snapshot();
         self.item_cache.clear();
         self.multi_selection.clear();
-        self.focus_search(window, cx);
+        self.batch_manage_mode = false;
+        self.focus_for_trigger(
+            cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
+            window,
+            cx,
+        );
         self.refresh_items_with_scroll(cx, true);
         self.show_toast(
             crate::t!("settings.storage.clear_unpinned_msg", count = removed).to_string(),
@@ -205,6 +230,8 @@ impl HistoryPanel {
         }
         self.group_popover_open = false;
         self.confirm_clear_open = false;
+        self.scoped_clear_ids = None;
+        self.batch_group_modal_open = false;
         self.alias_editing_id = None;
         self.group_editing_id = None;
         self.content_editing_id = Some(item.summary.id);
@@ -273,7 +300,11 @@ impl HistoryPanel {
                 .map(|()| source_id)
         };
 
-        self.focus_search(window, cx);
+        self.focus_for_trigger(
+            cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
+            window,
+            cx,
+        );
         self.item_cache.clear();
         self.refresh_items(cx);
 
@@ -299,7 +330,11 @@ impl HistoryPanel {
         }
         if self.content_editing_id == Some(id) {
             self.content_editing_id = None;
-            self.focus_search(window, cx);
+            self.focus_for_trigger(
+                cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
+                window,
+                cx,
+            );
         }
         self.item_cache.remove(&id);
         self.refresh_items(cx);
@@ -321,7 +356,11 @@ impl HistoryPanel {
 
     pub(super) fn close_content_editor(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         self.content_editing_id = None;
-        self.focus_search(window, cx);
+        self.focus_for_trigger(
+            cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
+            window,
+            cx,
+        );
         cx.notify();
     }
 
@@ -719,15 +758,21 @@ impl HistoryPanel {
             return None;
         }
         let zh = is_zh_locale();
-        let title_str = if zh {
-            "确认清除普通剪贴板历史？"
+        let (title_str, desc_str) = if let Some(scoped_ids) = self.scoped_clear_ids.as_ref() {
+            (
+                crate::t!("multi_select.clear_scoped_title", count = scoped_ids.len()).to_string(),
+                crate::t!("multi_select.clear_scoped_desc").to_string(),
+            )
+        } else if zh {
+            (
+                "确认清除普通剪贴板历史？".to_owned(),
+                "将清除未收藏、未置顶的普通历史条目并释放本地空间。已收藏项、自定义分组项及 vault.db 账号保险箱数据 100% 完整保留。".to_owned(),
+            )
         } else {
-            "Clear Unpinned Clipboard History?"
-        };
-        let desc_str = if zh {
-            "将清除未收藏、未置顶的普通历史条目并释放本地空间。已收藏项、自定义分组项及 vault.db 账号保险箱数据 100% 完整保留。"
-        } else {
-            "Removes unpinned regular history entries and reclaims disk space. Favorites, grouped items, and encrypted vault.db credentials remain untouched."
+            (
+                "Clear Unpinned Clipboard History?".to_owned(),
+                "Removes unpinned regular history entries and reclaims disk space. Favorites, grouped items, and encrypted vault.db credentials remain untouched.".to_owned(),
+            )
         };
         let cancel_str = if zh { "取消 (Esc)" } else { "Cancel (Esc)" };
         let confirm_str = if zh { "确认清除" } else { "Clear History" };
@@ -811,7 +856,12 @@ impl HistoryPanel {
                             .text_color(palette.text_secondary)
                             .on_click(cx.listener(|this, _, win, cx| {
                                 this.confirm_clear_open = false;
-                                this.focus_search(win, cx);
+                                this.scoped_clear_ids = None;
+                                this.focus_for_trigger(
+                                    cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
+                                    win,
+                                    cx,
+                                );
                                 cx.notify();
                             }))
                             .child(cancel_str),
@@ -855,7 +905,12 @@ impl HistoryPanel {
                     MouseButton::Left,
                     cx.listener(|this, _, win, cx| {
                         this.confirm_clear_open = false;
-                        this.focus_search(win, cx);
+                        this.scoped_clear_ids = None;
+                        this.focus_for_trigger(
+                            cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
+                            win,
+                            cx,
+                        );
                         cx.notify();
                     }),
                 )
@@ -1064,14 +1119,17 @@ impl HistoryPanel {
                     .overflow_hidden()
                     .px(px(spx(ui_scale, 10.0)))
                     .py(px(spx(ui_scale, 8.0)))
-                    .font_family(mono_font_family())
-                    .text_size(px(spx(ui_scale, 11.0)))
-                    .child(input_shield(
+                    .child(textarea_shield(
                         "content-editor-shield",
                         Textarea::new(&self.content_input)
                             .appearance(false)
                             .bordered(false)
-                            .h_full()
+                            .h(relative(1.0))
+                            .p_0()
+                            .font_family(mono_font_family())
+                            .text_size(px(spx(ui_scale, 11.5)))
+                            .line_height(px(spx(ui_scale, 17.5)))
+                            .text_color(palette.text_primary)
                             .into_any_element(),
                     )),
             )

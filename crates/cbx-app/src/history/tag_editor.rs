@@ -708,19 +708,6 @@ impl HistoryPanel {
     pub(crate) fn test_search_query_str(&self) -> &str {
         &self.search_query
     }
-
-    #[cfg(test)]
-    pub(crate) fn test_copied_badge_label(&mut self) -> Option<String> {
-        self.current_copied_label()
-    }
-
-    #[cfg(test)]
-    pub(crate) fn test_word_explode_selection(&self) -> (Vec<usize>, String) {
-        (
-            self.word_explode.selected_indices.clone(),
-            self.word_explode.joined_selected_text(),
-        )
-    }
 }
 
 #[cfg(test)]

@@ -235,6 +235,22 @@ pub fn input_shield(id: impl Into<ElementId>, inner: AnyElement) -> AnyElement {
         .into_any_element()
 }
 
+/// Full-viewport multi-line `Textarea` wrapper preserving `100%` parent height so soft-wrapped
+/// lines are never clipped while isolating pointer selection from blind window dragging.
+pub fn textarea_shield(id: impl Into<ElementId>, inner: AnyElement) -> AnyElement {
+    div()
+        .id(id)
+        .occlude()
+        .size_full()
+        .min_h_0()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            with_input_arbiter(WindowInputArbiter::on_text_input_mouse_down);
+            cx.stop_propagation();
+        })
+        .child(inner)
+        .into_any_element()
+}
+
 /// Shared close button / dismiss action callback signature.
 pub type CloseCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 /// Shared segmented control click handler signature.

@@ -266,7 +266,8 @@ impl AppRuntime {
         }
 
         let config_store = ConfigStore::new(paths.config_path.clone());
-        let config = config_store.load_or_default()?;
+        let mut config = config_store.load_or_default()?;
+        config.normalize_legacy_fields();
         crate::i18n::set_locale(config.locale.code());
 
         let suppressor = SelfWriteSuppressor::new();
@@ -926,7 +927,8 @@ impl AppRuntime {
             .and_then(|guard| guard.clone())
     }
 
-    pub(super) fn current_foreground_target(&self) -> Option<ForegroundWindowToken> {
+    /// Returns the last captured external OS foreground window token.
+    pub fn current_foreground_target(&self) -> Option<ForegroundWindowToken> {
         self.last_foreground.lock().ok().and_then(|guard| *guard)
     }
 

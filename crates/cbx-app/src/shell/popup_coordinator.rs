@@ -20,7 +20,7 @@ use cbx_ui_primitives::is_blind_dragging;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, Entity, WindowBackgroundAppearance, WindowBounds,
-    WindowKind, WindowOptions, point, px, size,
+    WindowDecorations, WindowKind, WindowOptions, point, px, size,
 };
 
 use crate::history::HoverPreviewRequest;
@@ -36,7 +36,7 @@ use crate::shell::effect_executor::{
 };
 use crate::shell::hover_preview::{
     HOVER_CARD_GAP, HOVER_POPUP_CANVAS_HEIGHT, HOVER_POPUP_CANVAS_WIDTH, HoverPreviewPopupView,
-    HoverPreviewSpec, compute_spec_geometry_with_height,
+    HoverPreviewSpec, compute_spec_geometry_with_zoom,
 };
 use crate::shell::pin_sticker::{
     PinStickerPayload, PinStickerView, compute_pin_base_size, decode_sticker_data_uri_image,
@@ -267,6 +267,9 @@ impl ShellController {
             });
         }
         if !self.hover_preview_visible {
+            if self.hover_preview_opening {
+                let _ = bump_effect_gen(&self.hover_op_gen);
+            }
             return;
         }
         self.hover_preview_visible = false;
@@ -320,6 +323,15 @@ impl ShellController {
         req_opt: Option<HoverPreviewRequest>,
         cx: &mut App,
     ) {
+        if self.context_popup_window.is_some()
+            || self.context_popup_opening
+            || self.context_hover_tracker.is_active()
+        {
+            self.hover_preview_pending = None;
+            self.hover_preview_aim_deferred = false;
+            self.context_hovered_preview_req = req_opt.filter(|r| !r.immediate);
+            return;
+        }
         match req_opt {
             Some(req) => {
                 self.hover_preview_leave_at = None;
@@ -415,18 +427,9 @@ impl ShellController {
             return;
         }
         if !self.hover_preview_visible {
-            return;
-        }
-        if let Some((handle, view)) = self.hover_preview_window.as_ref().cloned()
-            && view.read(cx).is_resizing_height()
-        {
-            let left_down = self.runtime.platform.input.is_left_mouse_button_down();
-            let _ = handle.update(cx, |_, win, cx| {
-                view.update(cx, |v, cx| {
-                    v.poll_height_resize(left_down, win, cx);
-                });
-            });
-            self.hover_preview_leave_at = None;
+            if self.hover_preview_opening {
+                let _ = bump_effect_gen(&self.hover_op_gen);
+            }
             return;
         }
         let over_preview = self.is_pointer_over_hover_preview(cx);
@@ -460,7 +463,10 @@ impl ShellController {
     }
 
     pub(super) fn show_hover_preview_now(&mut self, req: HoverPreviewRequest, cx: &mut App) {
-        if self.tray_menu_window.is_some() {
+        if self.tray_menu_window.is_some()
+            || self.context_popup_window.is_some()
+            || self.context_popup_opening
+        {
             return;
         }
         let Some((main_handle, ws_entity)) = self.active_window.as_ref().cloned() else {
@@ -500,8 +506,14 @@ impl ShellController {
             return;
         };
 
-        let custom_hover_h = self.runtime.snapshot_config().hover_preview_height;
-        let geom = compute_spec_geometry_with_height(&content, custom_hover_h);
+        let active_zoom_steps = if self.hover_preview_visible {
+            self.hover_preview_window
+                .as_ref()
+                .map_or(0, |(_, view)| view.read(cx).current_zoom_steps())
+        } else {
+            0
+        };
+        let geom = compute_spec_geometry_with_zoom(&content, active_zoom_steps);
         let platform = Arc::clone(&self.runtime.platform);
         let main_rect_opt = platform.window_frame.main_window_visual_rect();
         let work_area_opt = platform.display.main_window_monitor_work_area();
@@ -710,7 +722,12 @@ impl ShellController {
                 shell.hover_preview_opening = false;
                 if let (Ok(handle), Some(view)) = (opened, built_view) {
                     let any_handle: AnyWindowHandle = handle.into();
-                    if gen_cell.get() != open_token || shell.main_window_hidden {
+                    if gen_cell.get() != open_token
+                        || shell.main_window_hidden
+                        || shell.context_popup_window.is_some()
+                        || shell.context_popup_opening
+                        || shell.tray_menu_window.is_some()
+                    {
                         let _ = any_handle.update(cx, |_, window, _| {
                             window.remove_window();
                         });
@@ -943,6 +960,7 @@ impl ShellController {
             is_resizable: false,
             is_minimizable: false,
             window_background: WindowBackgroundAppearance::Transparent,
+            window_decorations: Some(WindowDecorations::Client),
             ..Default::default()
         };
 
@@ -963,6 +981,7 @@ impl ShellController {
         let built_view_capture = Rc::clone(&built_view_slot);
 
         let open_task = cx.open_window(options, move |window, cx| {
+            schedule_pin_sticker_window_config(cx);
             let on_close = Rc::new(move |sid: u64, _cx: &mut App| {
                 let _ = close_tx.send(sid);
                 wake();

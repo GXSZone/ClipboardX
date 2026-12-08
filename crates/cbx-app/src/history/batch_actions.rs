@@ -1,24 +1,70 @@
-//! Order-preserving multi-select batch operations (newline/space merge paste, bulk delete),
-//! undoable single deletion and restoration, top-pin slot reordering, and text-cleaning paste.
+//! Dual-pane batch management mode, order-preserving multi-select operations (newline/space
+//! merge paste, bulk group assignment, scoped unpinned clearing, and atomic undoable bulk delete),
+//! top-pin slot reordering, and text-cleaning paste.
 
 use std::time::Instant;
 
-use cbx_engine::apply_text_transform;
-use cbx_model::{ClipItemId, ClipKind, ClipboardPayload, PinMoveDirection, TextTransformKind};
-use cbx_ui_primitives::{ThemePalette, spx, was_blind_drag_consumed};
+use cbx_engine::{ViewFilterState, apply_text_transform};
+use cbx_model::{
+    ClipItemId, ClipKind, ClipboardPayload, FilterTab, GroupId, PinMoveDirection, TextTransformKind,
+};
+use cbx_ui_primitives::{
+    AppIcon, KitIcon, ThemePalette, app_icon, input_shield, kit_icon, reset_blind_drag_click_guard,
+    settings_close_button, spx, was_blind_drag_consumed,
+};
+use gpui_kit::component::input::Input;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, ClickEvent, Context, FontWeight, MouseButton, Window, div, px};
+use gpui_kit::{
+    AnyElement, App, ClickEvent, Context, FontWeight, MouseButton, SharedString, Window, div, px,
+};
 
-use crate::history::drag_paste::merge_clip_texts;
+use crate::focus_driver::focus_text_input;
+use crate::history::drag_paste::{MultiSelection, merge_clip_texts};
 use crate::history::preview::{extract_file_paths_from_item, format_file_paths_for_copy};
 use crate::history::undo::{UNDO_MAX_BLOB_BYTES, UndoBatch};
 use crate::platform_bridge::{primary_shortcut_modifier_label, ui_weight_bold};
 
-use super::{HistoryPanel, PanelRequest, RowEntry};
+use super::{HistoryPanel, MAX_FETCH_LIMIT, PanelRequest, RowEntry};
+
+/// Maximum number of clips captured into the in-memory `UndoBatch` during a scoped clear so
+/// clearing dozens of filtered items remains undoable via `Ctrl/Cmd+Z` without unbounded memory spikes.
+const SCOPED_CLEAR_MAX_UNDO_ITEMS: usize = 64;
 
 impl HistoryPanel {
+    /// Returns `true` when dual-pane history batch management mode is active.
+    ///
+    /// Single-column slim mode and the isolated `Accounts` vault tab never activate batch mode.
+    pub(super) fn is_dual_batch_mode(&self) -> bool {
+        !self.is_slim && self.active_tab != FilterTab::Accounts && self.batch_manage_mode
+    }
+
+    pub(super) fn enter_batch_manage_mode(&mut self, cx: &mut Context<'_, Self>) {
+        if self.is_slim || self.active_tab == FilterTab::Accounts {
+            return;
+        }
+        self.context_menu = None;
+        self.group_popover_open = false;
+        self.batch_manage_mode = true;
+        cx.notify();
+    }
+
+    pub(super) fn exit_batch_manage_mode(&mut self, cx: &mut Context<'_, Self>) {
+        self.batch_manage_mode = false;
+        self.batch_group_modal_open = false;
+        self.multi_selection.clear();
+        cx.notify();
+    }
+
+    pub(super) fn toggle_batch_manage_mode(&mut self, cx: &mut Context<'_, Self>) {
+        if self.is_dual_batch_mode() {
+            self.exit_batch_manage_mode(cx);
+        } else {
+            self.enter_batch_manage_mode(cx);
+        }
+    }
+
     /// Concatenates the plain-text representation of all multi-selected clips in selection order,
-    /// pastes the merged string, and clears the multi-selection state.
+    /// pastes the merged string, and exits batch management mode.
     pub(super) fn execute_multi_merge_paste(
         &mut self,
         separator: &str,
@@ -51,7 +97,7 @@ impl HistoryPanel {
             }
         }
         let merged = merge_clip_texts(&parts, separator);
-        self.multi_selection.clear();
+        self.exit_batch_manage_mode(cx);
         if merged.is_empty() {
             self.show_toast(crate::t!("toast.merge_paste_empty").to_string(), cx);
             return;
@@ -103,7 +149,7 @@ impl HistoryPanel {
     }
 
     /// Deletes a single clip item after capturing a lossless in-memory undo snapshot (`<= 30s` TTL)
-    /// and displays a bottom Toast banner with an interactive Undo button.
+    /// and displays a bottom Toast capsule with an interactive Undo button.
     pub(super) fn delete_clip_with_undo(&mut self, id: ClipItemId, cx: &mut Context<'_, Self>) {
         let snapshot = self
             .runtime
@@ -129,12 +175,13 @@ impl HistoryPanel {
         self.refresh_items(cx);
     }
 
-    /// Deletes all multi-selected clips as a single atomic undo batch and clears multi-selection.
+    /// Deletes all multi-selected clips as a single atomic undo batch and clears checked items.
     pub(super) fn delete_multi_selected_with_undo(&mut self, cx: &mut Context<'_, Self>) {
         let ids: Vec<ClipItemId> = self.multi_selection.ordered_ids().to_vec();
         if ids.is_empty() {
             return;
         }
+        self.batch_group_modal_open = false;
         let mut snapshots = Vec::with_capacity(ids.len());
         let mut deleted_count = 0usize;
         for id in ids {
@@ -170,6 +217,10 @@ impl HistoryPanel {
             self.show_undo_toast(msg, cx);
         }
         self.refresh_items(cx);
+        if self.rows.is_empty() {
+            self.batch_manage_mode = false;
+        }
+        cx.notify();
     }
 
     /// Restores the most recent non-expired deletion batch from the in-memory undo stack,
@@ -213,7 +264,15 @@ impl HistoryPanel {
     }
 
     pub(super) fn delete_selected(&mut self, cx: &mut Context<'_, Self>) {
-        if self.multi_selection.is_bar_active() {
+        if self.is_dual_batch_mode() {
+            // In dual-pane batch management mode, Delete strictly removes explicitly checked
+            // items and never deletes an unchecked hovered row by mistake.
+            if self.multi_selection.has_selection() {
+                self.delete_multi_selected_with_undo(cx);
+            }
+            return;
+        }
+        if self.multi_selection.has_selection() {
             self.delete_multi_selected_with_undo(cx);
             return;
         }
@@ -237,6 +296,243 @@ impl HistoryPanel {
                 self.refresh_items(cx);
             }
             _ => {}
+        }
+    }
+
+    pub(super) fn has_scoped_clear_filter(&self) -> bool {
+        self.active_tab != FilterTab::All
+            || self.active_group.is_some()
+            || !self.search_query.trim().is_empty()
+    }
+
+    fn collect_current_filter_unprotected_ids(&self) -> Vec<ClipItemId> {
+        if self.active_tab == FilterTab::Accounts || self.active_tab == FilterTab::Favorites {
+            return Vec::new();
+        }
+        let _ = self.runtime.engine.set_filter(ViewFilterState {
+            active_tab: self.active_tab,
+            active_group_id: self.active_group,
+            search_query: self.search_query.clone(),
+            active_app: self.runtime.last_foreground_app_name(),
+            limit: MAX_FETCH_LIMIT,
+        });
+        let _ = self.runtime.engine.cas_thumb_bytes();
+        let snap = self.runtime.render_snapshot();
+        let ids: Vec<ClipItemId> = snap
+            .clips
+            .iter()
+            .filter(|clip| MultiSelection::is_clip_unprotected(clip))
+            .map(|clip| clip.id)
+            .collect();
+        let _ = self.runtime.engine.set_filter(ViewFilterState {
+            active_tab: self.active_tab,
+            active_group_id: self.active_group,
+            search_query: self.search_query.clone(),
+            active_app: self.runtime.last_foreground_app_name(),
+            limit: self.fetch_limit,
+        });
+        let _ = self.runtime.engine.cas_thumb_bytes();
+        ids
+    }
+
+    /// Opens the unpinned-clear confirmation modal, adapting automatically between global clear
+    /// (`All` tab with no group/search filter) and scoped filter clear.
+    pub(super) fn open_clear_unpinned_prompt(&mut self, cx: &mut Context<'_, Self>) {
+        if self.is_slim || self.active_tab == FilterTab::Accounts {
+            return;
+        }
+        self.batch_group_modal_open = false;
+        self.group_popover_open = false;
+        self.context_menu = None;
+        if self.has_scoped_clear_filter() {
+            let ids = self.collect_current_filter_unprotected_ids();
+            if ids.is_empty() {
+                self.scoped_clear_ids = None;
+                self.confirm_clear_open = false;
+                self.show_toast(crate::t!("multi_select.clear_scoped_empty").to_string(), cx);
+                return;
+            }
+            self.scoped_clear_ids = Some(ids);
+        } else {
+            let total_unprotected = MultiSelection::count_unprotected_clips(&self.rows);
+            if self.rows.is_empty()
+                || (self.rows.len() < self.fetch_limit && total_unprotected == 0)
+            {
+                self.scoped_clear_ids = None;
+                self.confirm_clear_open = false;
+                self.show_toast(crate::t!("multi_select.clear_scoped_empty").to_string(), cx);
+                return;
+            }
+            self.scoped_clear_ids = None;
+        }
+        self.confirm_clear_open = true;
+        cx.notify();
+    }
+
+    pub(super) fn execute_scoped_clear_unpinned(
+        &mut self,
+        ids: Vec<ClipItemId>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if ids.is_empty() {
+            return;
+        }
+        let capture_undo = ids.len() <= SCOPED_CLEAR_MAX_UNDO_ITEMS;
+        let mut snapshots = Vec::new();
+        let mut deleted_count = 0usize;
+        for id in ids {
+            let snap = if capture_undo {
+                self.runtime
+                    .engine
+                    .capture_undo_snapshot(id, UNDO_MAX_BLOB_BYTES)
+                    .ok()
+            } else {
+                None
+            };
+            if self.runtime.engine.delete_item(id).is_ok() {
+                deleted_count += 1;
+                self.runtime.notify_clip_deleted_for_queue(id);
+                self.item_cache.remove(&id);
+                if let Some(s) = snap {
+                    snapshots.push(s);
+                }
+            }
+        }
+        if !capture_undo {
+            let _ = self.runtime.engine.reclaim_disk_space();
+        }
+        self.multi_selection.clear();
+        self.batch_manage_mode = false;
+        self.focus_for_trigger(
+            cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
+            window,
+            cx,
+        );
+        self.refresh_items_with_scroll(cx, true);
+        if !snapshots.is_empty() {
+            let now = Instant::now();
+            self.undo_stack.push_at(UndoBatch::new(snapshots, now), now);
+            let modifier = primary_shortcut_modifier_label();
+            let msg = if deleted_count == 1 {
+                crate::t!("toast.deleted_undo_single", modifier = modifier).to_string()
+            } else {
+                crate::t!(
+                    "toast.deleted_undo_batch",
+                    count = deleted_count,
+                    modifier = modifier
+                )
+                .to_string()
+            };
+            self.show_undo_toast(msg, cx);
+        } else {
+            self.show_toast(
+                crate::t!(
+                    "settings.storage.clear_unpinned_msg",
+                    count = deleted_count as u64
+                )
+                .to_string(),
+                cx,
+            );
+        }
+    }
+
+    pub(super) fn open_batch_group_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if !self.multi_selection.has_selection() {
+            return;
+        }
+        self.group_popover_open = false;
+        self.confirm_clear_open = false;
+        self.scoped_clear_ids = None;
+        self.alias_editing_id = None;
+        self.group_editing_id = None;
+        self.content_editing_id = None;
+        self.context_menu = None;
+        self.batch_group_modal_open = true;
+        self.group_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        focus_text_input(&self.group_input, None, window, cx);
+        cx.notify();
+    }
+
+    pub(super) fn close_batch_group_modal(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        self.batch_group_modal_open = false;
+        self.focus_for_trigger(
+            cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
+            window,
+            cx,
+        );
+        cx.notify();
+    }
+
+    pub(super) fn assign_multi_selected_group(
+        &mut self,
+        group_id: Option<GroupId>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let ids: Vec<ClipItemId> = self.multi_selection.ordered_ids().to_vec();
+        if ids.is_empty() {
+            self.close_batch_group_modal(window, cx);
+            return;
+        }
+        let mut updated = 0usize;
+        for id in ids {
+            if self.runtime.engine.assign_group(id, group_id).is_ok() {
+                updated += 1;
+                self.item_cache.remove(&id);
+            }
+        }
+        self.batch_group_modal_open = false;
+        self.focus_for_trigger(
+            cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
+            window,
+            cx,
+        );
+        self.refresh_items(cx);
+        if updated > 0 {
+            let group_name = group_id.and_then(|gid| {
+                self.groups
+                    .iter()
+                    .find(|g| g.id == gid)
+                    .map(|g| g.name.clone())
+            });
+            let msg = if let Some(gname) = group_name {
+                crate::t!(
+                    "multi_select.assigned_group_toast",
+                    count = updated,
+                    group = gname
+                )
+                .to_string()
+            } else {
+                crate::t!("multi_select.removed_group_toast", count = updated).to_string()
+            };
+            self.show_toast(msg, cx);
+        }
+    }
+
+    pub(super) fn commit_batch_group_create(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let name = self.group_input.read(cx).value().trim().to_owned();
+        if name.is_empty() {
+            return;
+        }
+        if let Ok(gid) = self.runtime.engine.create_group(name) {
+            self.group_input
+                .update(cx, |s, cx| s.set_value("", window, cx));
+            self.refresh_items(cx);
+            self.assign_multi_selected_group(Some(gid), window, cx);
         }
     }
 
@@ -276,135 +572,405 @@ impl HistoryPanel {
         (self.on_request)(PanelRequest::AfterPaste);
     }
 
-    /// Renders the floating zero-border multi-select batch action card (`w=186 r=14 p=[11,12] gap=7`)
-    /// whenever two or more history items are selected.
-    pub(super) fn render_multi_select_floating_overlay(
+    /// Renders the compact `26px` batch management toolbar directly above the left history list
+    /// when dual-pane batch management mode is active.
+    pub(super) fn render_batch_manage_header_strip(
         &self,
         slim_visual: bool,
+        is_accounts: bool,
         ui_scale: f32,
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> Option<AnyElement> {
-        if !self.multi_selection.is_bar_active() {
+        if slim_visual || is_accounts || !self.is_dual_batch_mode() {
             return None;
         }
         let count = self.multi_selection.len();
-        let zh = crate::i18n::current_locale()
-            .to_ascii_lowercase()
-            .starts_with("zh");
-        let title_str = if zh {
-            "多选批量操作"
+        let all_unprotected_selected = self
+            .multi_selection
+            .are_all_unprotected_selected(&self.rows);
+        let select_all_label = if all_unprotected_selected {
+            crate::t!("multi_select.deselect_all").to_string()
         } else {
-            "Batch Actions"
-        };
-        let nl_label = if zh {
-            "换行合并粘贴".to_owned()
-        } else {
-            crate::t!("multi_select.merge_newline_short").to_string()
-        };
-        let sp_label = if zh {
-            "空格合并粘贴".to_owned()
-        } else {
-            crate::t!("multi_select.merge_space_short").to_string()
-        };
-
-        let mut card = div()
-            .id("multi-select-floating-card")
-            .occlude()
-            .absolute()
-            .bottom(px(spx(ui_scale, 32.0)))
-            .w(px(spx(ui_scale, 186.0)))
-            .rounded(px(spx(ui_scale, 14.0)))
-            .bg(palette.bg_window)
-            .shadow(palette.modal_menu_shadows())
-            .py(px(spx(ui_scale, 11.0)))
-            .px(px(spx(ui_scale, 12.0)))
-            .flex()
-            .flex_col()
-            .gap(px(spx(ui_scale, 7.0)))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation());
-
-        card = if slim_visual {
-            card.right(px(spx(ui_scale, 12.0)))
-        } else {
-            card.left(px(spx(ui_scale, 64.0)))
+            crate::t!("multi_select.select_all_unprotected").to_string()
         };
 
         Some(
-            card.child(
+            div()
+                .id("batch-manage-header-strip")
+                .debug_selector(|| "batch-manage-header-strip".to_owned())
+                .w_full()
+                .h(px(spx(ui_scale, 26.0)))
+                .px(px(spx(ui_scale, 7.5)))
+                .rounded(px(spx(ui_scale, 7.0)))
+                .bg(palette.bg_surface)
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spx(ui_scale, 5.0)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spx(ui_scale, 5.0)))
+                        .min_w_0()
+                        .child(
+                            div()
+                                .px(px(spx(ui_scale, 6.0)))
+                                .py(px(spx(ui_scale, 1.5)))
+                                .rounded(px(spx(ui_scale, 5.0)))
+                                .bg(if count > 0 {
+                                    palette.accent_blue_soft
+                                } else {
+                                    palette.bg_control_secondary
+                                })
+                                .text_size(px(spx(ui_scale, 9.5)))
+                                .line_height(px(spx(ui_scale, 13.0)))
+                                .font_weight(ui_weight_bold())
+                                .text_color(if count > 0 {
+                                    palette.accent_blue
+                                } else {
+                                    palette.text_secondary
+                                })
+                                .child(
+                                    crate::t!("multi_select.selected_count", count = count)
+                                        .to_string(),
+                                ),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spx(ui_scale, 4.5)))
+                        .flex_shrink_0()
+                        .child(batch_strip_chip(
+                            "batch-select-all-btn",
+                            select_all_label,
+                            if all_unprotected_selected {
+                                palette.accent_blue_soft
+                            } else {
+                                palette.bg_control_secondary
+                            },
+                            if all_unprotected_selected {
+                                palette.accent_blue
+                            } else {
+                                palette.text_primary
+                            },
+                            ui_scale,
+                            cx.listener(|this, _, _, cx| {
+                                if !was_blind_drag_consumed() {
+                                    let _ = this.multi_selection.toggle_all_unprotected(&this.rows);
+                                    cx.notify();
+                                }
+                            }),
+                        ))
+                        .child(batch_strip_chip(
+                            "batch-clear-unpinned-btn",
+                            crate::t!("multi_select.clear_unprotected").to_string(),
+                            palette.accent_red_soft,
+                            palette.accent_red,
+                            ui_scale,
+                            cx.listener(|this, _, _, cx| {
+                                if !was_blind_drag_consumed() {
+                                    this.open_clear_unpinned_prompt(cx);
+                                }
+                            }),
+                        )),
+                )
+                .into_any_element(),
+        )
+    }
+
+    /// Renders the bottom batch Action Dock inside the right preview pane while keeping the upper
+    /// live image/text preview intact.
+    pub(super) fn render_right_pane_batch_dock(
+        &self,
+        ui_scale: f32,
+        right_pane_width: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<AnyElement> {
+        if !self.is_dual_batch_mode() {
+            return None;
+        }
+        let count = self.multi_selection.len();
+        let has_sel = count > 0;
+        let compact_dock = right_pane_width < spx(ui_scale, 390.0);
+        let btn_h = spx(ui_scale, 28.0);
+        let btn_r = spx(ui_scale, 8.0);
+
+        let del_label = if count > 0 {
+            crate::t!("multi_select.batch_delete_count", count = count).to_string()
+        } else {
+            crate::t!("multi_select.batch_delete").to_string()
+        };
+
+        let left_group = div()
+            .flex()
+            .items_center()
+            .gap(px(spx(ui_scale, 5.5)))
+            .min_w_0()
+            .child(
                 div()
-                    .w_full()
+                    .id("multi-batch-delete-btn")
+                    .debug_selector(|| "multi-batch-delete-btn".to_owned())
+                    .when(has_sel, |d| d.cursor_pointer().hover(|s| s.opacity(0.9)))
+                    .when(!has_sel, |d| d.opacity(0.45))
+                    .h(px(btn_h))
+                    .px(px(spx(ui_scale, 10.5)))
+                    .rounded(px(btn_r))
+                    .bg(if has_sel {
+                        palette.accent_red
+                    } else {
+                        palette.accent_red_soft
+                    })
+                    .flex_shrink_0()
                     .flex()
                     .items_center()
-                    .justify_between()
-                    .gap(px(spx(ui_scale, 4.0)))
+                    .gap(px(spx(ui_scale, 5.0)))
+                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                        reset_blind_drag_click_guard();
+                    })
+                    .on_click(cx.listener(move |this, _, _, cx| {
+                        if has_sel && !was_blind_drag_consumed() {
+                            this.delete_multi_selected_with_undo(cx);
+                        }
+                    }))
+                    .child(kit_icon(
+                        KitIcon::Trash,
+                        spx(ui_scale, 12.5),
+                        if has_sel {
+                            palette.accent_on_primary
+                        } else {
+                            palette.accent_red
+                        },
+                    ))
                     .child(
                         div()
                             .text_size(px(spx(ui_scale, 10.5)))
                             .line_height(px(spx(ui_scale, 14.0)))
                             .font_weight(ui_weight_bold())
-                            .text_color(palette.text_primary)
-                            .child(title_str),
-                    )
-                    .child(
-                        div()
-                            .px(px(spx(ui_scale, 6.0)))
-                            .py(px(spx(ui_scale, 1.5)))
-                            .rounded(px(spx(ui_scale, 5.0)))
-                            .bg(palette.accent_blue_soft)
-                            .text_size(px(spx(ui_scale, 8.5)))
-                            .line_height(px(spx(ui_scale, 11.0)))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.accent_blue)
-                            .child(
-                                crate::t!("multi_select.selected_count", count = count).to_string(),
-                            ),
+                            .text_color(if has_sel {
+                                palette.accent_on_primary
+                            } else {
+                                palette.accent_red
+                            })
+                            .child(del_label),
                     ),
             )
-            .child(multi_select_action_btn(
+            .child(batch_dock_secondary_btn(
+                "multi-assign-group-btn",
+                Some(kit_icon(
+                    KitIcon::Folder,
+                    spx(ui_scale, 12.5),
+                    palette.text_secondary,
+                )),
+                if compact_dock {
+                    String::new()
+                } else {
+                    crate::t!("multi_select.assign_group").to_string()
+                },
+                has_sel,
+                btn_h,
+                btn_r,
+                ui_scale,
+                palette,
+                cx.listener(move |this, _, win, cx| {
+                    if has_sel && !was_blind_drag_consumed() {
+                        this.open_batch_group_modal(win, cx);
+                    }
+                }),
+            ))
+            .child(batch_dock_secondary_btn(
                 "multi-merge-newline-btn",
-                nl_label,
-                palette.accent_blue,
-                palette.accent_on_primary,
-                ui_weight_bold(),
+                Some(app_icon(
+                    AppIcon::Copy,
+                    spx(ui_scale, 12.5),
+                    palette.text_secondary,
+                )),
+                crate::t!("multi_select.merge_newline_short").to_string(),
+                has_sel,
+                btn_h,
+                btn_r,
                 ui_scale,
-                cx.listener(|this, _, _, cx| {
-                    if !was_blind_drag_consumed() {
-                        this.execute_multi_merge_paste("\n", cx);
+                palette,
+                cx.listener(move |this, ev: &ClickEvent, _, cx| {
+                    if has_sel && !was_blind_drag_consumed() {
+                        let sep = if ev.modifiers().shift { " " } else { "\n" };
+                        this.execute_multi_merge_paste(sep, cx);
                     }
                 }),
             ))
-            .child(multi_select_action_btn(
-                "multi-merge-space-btn",
-                sp_label,
-                palette.bg_surface,
-                palette.text_primary,
-                FontWeight::MEDIUM,
-                ui_scale,
-                cx.listener(|this, _, _, cx| {
-                    if !was_blind_drag_consumed() {
-                        this.execute_multi_merge_paste(" ", cx);
-                    }
-                }),
-            ))
-            .child(multi_select_action_btn(
+            .child(batch_dock_secondary_btn(
                 "multi-enqueue-sequential-btn",
-                crate::t!("multi_select.enqueue_sequential").to_string(),
-                palette.accent_blue_soft,
-                palette.accent_blue,
-                ui_weight_bold(),
+                Some(app_icon(
+                    AppIcon::Paste,
+                    spx(ui_scale, 12.5),
+                    palette.accent_blue,
+                )),
+                if compact_dock {
+                    String::new()
+                } else {
+                    crate::t!("multi_select.enqueue_sequential").to_string()
+                },
+                has_sel,
+                btn_h,
+                btn_r,
                 ui_scale,
-                cx.listener(|this, _, _, cx| {
-                    if !was_blind_drag_consumed() {
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    if has_sel && !was_blind_drag_consumed() {
                         let ids = this.multi_selection.ordered_ids().to_vec();
-                        this.multi_selection.clear();
+                        this.exit_batch_manage_mode(cx);
                         if this.runtime.enqueue_sequential_paste(ids) > 0 {
                             cx.notify();
                             (this.on_request)(PanelRequest::HideWindow);
                         }
                     }
                 }),
-            ))
+            ));
+
+        let right_exit = batch_dock_secondary_btn(
+            "multi-cancel-btn",
+            None,
+            crate::t!("multi_select.exit_manage").to_string(),
+            true,
+            btn_h,
+            btn_r,
+            ui_scale,
+            palette,
+            cx.listener(|this, _, _, cx| {
+                if !was_blind_drag_consumed() {
+                    this.exit_batch_manage_mode(cx);
+                }
+            }),
+        );
+
+        Some(
+            div()
+                .id("right-pane-batch-dock")
+                .debug_selector(|| "right-pane-batch-dock".to_owned())
+                .w_full()
+                .flex_shrink_0()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spx(ui_scale, 6.0)))
+                .child(left_group)
+                .child(right_exit)
+                .into_any_element(),
+        )
+    }
+
+    /// Renders the zero-border floating modal for assigning all checked clips to an existing
+    /// or newly created custom group.
+    pub(super) fn render_batch_group_modal(
+        &self,
+        ui_scale: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<AnyElement> {
+        if !self.batch_group_modal_open {
+            return None;
+        }
+        let count = self.multi_selection.len();
+        let title_str = crate::t!("multi_select.assign_group_title", count = count).to_string();
+
+        let mut chips = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(spx(ui_scale, 6.0)))
+            .child(
+                div()
+                    .id("batch-group-chip-none")
+                    .cursor_pointer()
+                    .px(px(spx(ui_scale, 9.5)))
+                    .py(px(spx(ui_scale, 4.5)))
+                    .rounded(px(spx(ui_scale, 7.0)))
+                    .bg(palette.bg_surface)
+                    .hover(|s| s.bg(palette.bg_hover))
+                    .text_size(px(spx(ui_scale, 10.5)))
+                    .line_height(px(spx(ui_scale, 14.0)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.text_secondary)
+                    .on_click(cx.listener(|this, _, win, cx| {
+                        if !was_blind_drag_consumed() {
+                            this.assign_multi_selected_group(None, win, cx);
+                        }
+                    }))
+                    .child(crate::t!("multi_select.remove_from_group").to_string()),
+            );
+
+        for group in &self.groups {
+            let gid = group.id;
+            let gname = group.name.clone();
+            chips = chips.child(
+                div()
+                    .id(SharedString::from(format!("batch-group-chip-{}", gid.0)))
+                    .cursor_pointer()
+                    .px(px(spx(ui_scale, 9.5)))
+                    .py(px(spx(ui_scale, 4.5)))
+                    .rounded(px(spx(ui_scale, 7.0)))
+                    .bg(palette.accent_blue_soft)
+                    .hover(|s| s.opacity(0.88))
+                    .text_size(px(spx(ui_scale, 10.5)))
+                    .line_height(px(spx(ui_scale, 14.0)))
+                    .font_weight(ui_weight_bold())
+                    .text_color(palette.accent_blue)
+                    .on_click(cx.listener(move |this, _, win, cx| {
+                        if !was_blind_drag_consumed() {
+                            this.assign_multi_selected_group(Some(gid), win, cx);
+                        }
+                    }))
+                    .child(gname),
+            );
+        }
+
+        let card = div()
+            .id("batch-group-modal-card")
+            .debug_selector(|| "batch-group-modal-card".to_owned())
+            .occlude()
+            .w(px(spx(ui_scale, 384.0)))
+            .max_w_full()
+            .rounded(px(spx(ui_scale, 14.0)))
+            .bg(palette.bg_window)
+            .shadow(palette.modal_menu_shadows())
+            .py(px(spx(ui_scale, 13.0)))
+            .px(px(spx(ui_scale, 15.0)))
+            .flex()
+            .flex_col()
+            .gap(px(spx(ui_scale, 10.0)))
+            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(spx(ui_scale, 8.0)))
+                    .child(
+                        div()
+                            .text_size(px(spx(ui_scale, 12.5)))
+                            .line_height(px(spx(ui_scale, 17.0)))
+                            .font_weight(ui_weight_bold())
+                            .text_color(palette.text_primary)
+                            .child(title_str),
+                    )
+                    .child(settings_close_button(
+                        "batch-group-modal-close",
+                        ui_scale,
+                        false,
+                        palette,
+                        cx.listener(|this, _, win, cx| {
+                            this.close_batch_group_modal(win, cx);
+                        }),
+                    )),
+            )
+            .child(chips)
             .child(
                 div()
                     .w_full()
@@ -413,61 +979,76 @@ impl HistoryPanel {
                     .gap(px(spx(ui_scale, 6.0)))
                     .child(
                         div()
-                            .id("multi-batch-delete-btn")
-                            .cursor_pointer()
                             .flex_1()
-                            .h(px(spx(ui_scale, 25.0)))
-                            .rounded(px(spx(ui_scale, 8.0)))
-                            .bg(palette.accent_red_soft)
-                            .hover(|s| s.opacity(0.88))
+                            .min_w_0()
+                            .h(px(spx(ui_scale, 28.0)))
+                            .px(px(spx(ui_scale, 8.5)))
+                            .rounded(px(spx(ui_scale, 7.5)))
+                            .bg(palette.bg_recessed)
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .text_size(px(spx(ui_scale, 9.5)))
-                            .line_height(px(spx(ui_scale, 13.0)))
-                            .font_weight(ui_weight_bold())
-                            .text_color(palette.accent_red)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                if !was_blind_drag_consumed() {
-                                    this.delete_multi_selected_with_undo(cx);
-                                }
-                            }))
-                            .child(crate::t!("multi_select.batch_delete").to_string()),
+                            .child(input_shield(
+                                "batch-group-input-shield",
+                                Input::new(&self.group_input)
+                                    .appearance(false)
+                                    .cleanable(false)
+                                    .text_size(px(spx(ui_scale, 11.0)))
+                                    .into_any_element(),
+                            )),
                     )
                     .child(
                         div()
-                            .id("multi-cancel-btn")
+                            .id("batch-group-create-submit")
                             .cursor_pointer()
-                            .h(px(spx(ui_scale, 25.0)))
-                            .px(px(spx(ui_scale, 8.0)))
-                            .rounded(px(spx(ui_scale, 8.0)))
-                            .bg(palette.bg_surface)
-                            .hover(|s| s.bg(palette.bg_hover))
+                            .h(px(spx(ui_scale, 28.0)))
+                            .px(px(spx(ui_scale, 11.0)))
+                            .rounded(px(spx(ui_scale, 7.5)))
+                            .bg(palette.accent_blue)
+                            .hover(|s| s.opacity(0.9))
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
                             .justify_center()
-                            .text_size(px(spx(ui_scale, 9.5)))
-                            .line_height(px(spx(ui_scale, 13.0)))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.text_muted)
-                            .on_click(cx.listener(|this, _, _, cx| {
-                                this.multi_selection.clear();
-                                cx.notify();
+                            .text_size(px(spx(ui_scale, 10.5)))
+                            .line_height(px(spx(ui_scale, 14.0)))
+                            .font_weight(ui_weight_bold())
+                            .text_color(palette.accent_on_primary)
+                            .on_click(cx.listener(|this, _, win, cx| {
+                                if !was_blind_drag_consumed() {
+                                    this.commit_batch_group_create(win, cx);
+                                }
                             }))
-                            .child(crate::t!("multi_select.cancel").to_string()),
+                            .child(crate::t!("multi_select.create_and_assign").to_string()),
                     ),
-            )
-            .into_any_element(),
+            );
+
+        Some(
+            div()
+                .id("batch-group-modal-backdrop")
+                .occlude()
+                .absolute()
+                .inset_0()
+                .px(px(spx(ui_scale, 12.0)))
+                .flex()
+                .items_center()
+                .justify_center()
+                .on_mouse_down(
+                    MouseButton::Left,
+                    cx.listener(|this, _, win, cx| {
+                        this.close_batch_group_modal(win, cx);
+                    }),
+                )
+                .child(card)
+                .into_any_element(),
         )
     }
 }
 
-fn multi_select_action_btn(
+fn batch_strip_chip(
     id: &'static str,
     label: String,
     bg: gpui_kit::Hsla,
     fg: gpui_kit::Hsla,
-    weight: FontWeight,
     ui_scale: f32,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
@@ -475,20 +1056,73 @@ fn multi_select_action_btn(
         .id(id)
         .debug_selector(move || id.to_owned())
         .cursor_pointer()
-        .w_full()
-        .h(px(spx(ui_scale, 26.0)))
-        .rounded(px(spx(ui_scale, 8.0)))
+        .h(px(spx(ui_scale, 19.5)))
+        .px(px(spx(ui_scale, 6.5)))
+        .rounded(px(spx(ui_scale, 5.0)))
         .bg(bg)
-        .hover(|s| s.opacity(0.88))
+        .hover(|s| s.opacity(0.86))
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(spx(ui_scale, 10.0)))
-        .line_height(px(spx(ui_scale, 14.0)))
-        .font_weight(weight)
+        .text_size(px(spx(ui_scale, 9.5)))
+        .line_height(px(spx(ui_scale, 13.0)))
+        .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
+        .on_mouse_down(MouseButton::Left, |_, _, _| {
+            reset_blind_drag_click_guard();
+        })
         .on_click(on_click)
         .child(label)
+        .into_any_element()
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "renders compact borderless secondary buttons inside the right-pane batch dock"
+)]
+fn batch_dock_secondary_btn(
+    id: &'static str,
+    icon: Option<AnyElement>,
+    label: String,
+    enabled: bool,
+    btn_h: f32,
+    btn_r: f32,
+    ui_scale: f32,
+    palette: &ThemePalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let icon_only = label.is_empty();
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .when(enabled, |d| {
+            d.cursor_pointer().hover(|s| s.bg(palette.bg_hover))
+        })
+        .when(!enabled, |d| d.opacity(0.45))
+        .h(px(btn_h))
+        .px(px(spx(ui_scale, if icon_only { 8.0 } else { 9.0 })))
+        .rounded(px(btn_r))
+        .bg(palette.bg_control_secondary)
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .gap(px(spx(ui_scale, 4.5)))
+        .on_mouse_down(MouseButton::Left, |_, _, _| {
+            reset_blind_drag_click_guard();
+        })
+        .on_click(on_click)
+        .when_some(icon, |el, ic| el.child(ic))
+        .when(!icon_only, |el| {
+            el.child(
+                div()
+                    .text_size(px(spx(ui_scale, 10.5)))
+                    .line_height(px(spx(ui_scale, 14.0)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.text_primary)
+                    .child(label),
+            )
+        })
         .into_any_element()
 }
 

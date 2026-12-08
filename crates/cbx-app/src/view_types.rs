@@ -13,6 +13,7 @@ pub enum HoverPreviewTarget {
 /// Request payload emitted when hovering or keyboard-navigating rows in slim mode.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HoverPreviewRequest {
+    pub row_index: usize,
     pub target: HoverPreviewTarget,
     /// Logical vertical center of the row inside the main panel's visual shell.
     pub row_visual_center_y: f32,
@@ -33,4 +34,10 @@ pub enum PanelRequest {
     PinToScreen(ClipItemId),
     HoverPreview(Option<HoverPreviewRequest>),
     AdvancePasteQueue,
+    OpenExternalContextMenu {
+        row_index: usize,
+        row_top_logical_y: f32,
+    },
+    CloseExternalContextMenu,
+    StartScreenColorPick,
 }

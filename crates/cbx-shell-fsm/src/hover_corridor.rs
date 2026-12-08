@@ -15,6 +15,10 @@ pub const HOVER_SCRUB_COALESCE_MS: u64 = 28;
 /// travels across the narrow gap between the main list and the external preview card.
 pub const HOVER_BRIDGE_GRACE_MS: u64 = 140;
 
+/// Dwell threshold (milliseconds) on a different list row before an open external context menu
+/// automatically dismisses and hands over to that row's hover preview popup.
+pub const EXTERNAL_CONTEXT_ROW_SWITCH_DWELL_MS: u64 = 200;
+
 /// Progressive retry schedule (seconds) when tray icon registration fails during early OS login
 /// before the desktop notification area finishes initializing.
 pub const TRAY_RETRY_BACKOFF_SECS: &[u64] = &[1, 2, 5, 10, 10, 10];
@@ -255,6 +259,132 @@ impl HoverAimTracker {
     fn is_moving_toward_card(card: HoverCardRect, dx: f32, dy: f32) -> bool {
         let toward_dx = if card.opened_on_left { -dx } else { dx };
         toward_dx >= MIN_TOWARD_DX_PX && dy.abs() <= toward_dx * 2.4
+    }
+}
+
+/// Decision emitted while polling list-row hover state during an active external context menu.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ExternalContextHoverAction {
+    /// Keep the external context menu open on `anchor_row` and suppress hover preview popups.
+    KeepMenuLocked { anchor_row: usize },
+    /// Pointer rested on `target_row` for at least [`EXTERNAL_CONTEXT_ROW_SWITCH_DWELL_MS`]
+    /// outside the diagonal aim corridor: dismiss the context menu, select `target_row`, and open
+    /// its hover preview popup.
+    DismissAndPreviewRow { target_row: usize },
+}
+
+/// Coordinates mutual exclusion and smart dwell auto-dismiss between an active slim-mode external
+/// context menu and neighboring list rows' hover preview popups.
+#[derive(Debug, Clone, Default)]
+pub struct ExternalContextHoverTracker {
+    anchor_row: Option<usize>,
+    candidate_row: Option<(usize, Instant)>,
+    aim: HoverAimTracker,
+}
+
+impl ExternalContextHoverTracker {
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Arms tracking for an external context menu anchored at `anchor_row`.
+    pub fn open(
+        &mut self,
+        anchor_row: usize,
+        menu_card: Option<HoverCardRect>,
+        cursor: Option<(i32, i32)>,
+        now: Instant,
+    ) {
+        self.anchor_row = Some(anchor_row);
+        self.candidate_row = None;
+        if let Some(card) = menu_card {
+            self.aim.set_target_card(card, cursor, now);
+        } else {
+            self.aim.clear();
+        }
+    }
+
+    /// Updates the physical screen rectangle of the open external context menu once DPI placement settles.
+    pub fn update_menu_card(
+        &mut self,
+        menu_card: HoverCardRect,
+        cursor: Option<(i32, i32)>,
+        now: Instant,
+    ) {
+        if self.anchor_row.is_some() {
+            self.aim.set_target_card(menu_card, cursor, now);
+        }
+    }
+
+    /// Resets all tracking state when the external context menu closes.
+    pub fn clear(&mut self) {
+        self.anchor_row = None;
+        self.candidate_row = None;
+        self.aim.clear();
+    }
+
+    /// Returns whether an external context menu session is currently tracked.
+    pub const fn is_active(&self) -> bool {
+        self.anchor_row.is_some()
+    }
+
+    /// Returns the source row index that opened the active external context menu, if any.
+    pub const fn anchor_row(&self) -> Option<usize> {
+        self.anchor_row
+    }
+
+    /// Evaluates the latest pointer hover state and decides whether to keep the context menu
+    /// locked or automatically dismiss it and switch to `hovered_row`'s preview card.
+    pub fn observe_and_decide(
+        &mut self,
+        hovered_row: Option<usize>,
+        cursor_over_menu: bool,
+        cursor_pos: Option<(i32, i32)>,
+        now: Instant,
+    ) -> Option<ExternalContextHoverAction> {
+        let anchor_row = self.anchor_row?;
+
+        if cursor_over_menu {
+            self.candidate_row = None;
+            if let Some(pos) = cursor_pos {
+                self.aim.observe_pointer(pos, now);
+            }
+            return Some(ExternalContextHoverAction::KeepMenuLocked { anchor_row });
+        }
+
+        let Some(other_row) = hovered_row.filter(|&row| row != anchor_row) else {
+            self.candidate_row = None;
+            if hovered_row == Some(anchor_row)
+                && let Some(pos) = cursor_pos
+            {
+                self.aim.observe_pointer(pos, now);
+            }
+            return Some(ExternalContextHoverAction::KeepMenuLocked { anchor_row });
+        };
+
+        if self.aim.should_defer_row_switch(cursor_pos, now) {
+            self.candidate_row = Some((other_row, now));
+            return Some(ExternalContextHoverAction::KeepMenuLocked { anchor_row });
+        }
+
+        match self.candidate_row {
+            Some((prev_row, entered_at)) if prev_row == other_row => {
+                if now.saturating_duration_since(entered_at)
+                    >= Duration::from_millis(EXTERNAL_CONTEXT_ROW_SWITCH_DWELL_MS)
+                {
+                    self.clear();
+                    Some(ExternalContextHoverAction::DismissAndPreviewRow {
+                        target_row: other_row,
+                    })
+                } else {
+                    Some(ExternalContextHoverAction::KeepMenuLocked { anchor_row })
+                }
+            }
+            _ => {
+                self.candidate_row = Some((other_row, now));
+                Some(ExternalContextHoverAction::KeepMenuLocked { anchor_row })
+            }
+        }
     }
 }
 
@@ -670,5 +800,213 @@ mod tests {
             ),
             FullscreenCapsuleAction::None
         );
+    }
+
+    #[test]
+    fn counterexample_slim_context_menu_blocks_hover_preview_overlap_and_auto_dismisses_after_200ms_dwell_on_other_row()
+     {
+        let t0 = Instant::now();
+        // Right-docked slim panel (`x = 1560..1900`), row 3 right-clicked at `(1620, 310)`,
+        // opening the external context menu on the left (`x = 1290..1554, y = 290..590`).
+        let menu_rect = HoverCardRect::from_i32(1290, 290, 1554, 590, true);
+        let mut tracker = ExternalContextHoverTracker::new();
+        tracker.open(3, Some(menu_rect), Some((1620, 310)), t0);
+        assert!(tracker.is_active());
+        assert_eq!(tracker.anchor_row(), Some(3));
+
+        // 1. Diagonal sweep across rows 4, 5, and 6 toward the bottom "Delete" action of the menu:
+        //    even over 260ms total travel, diagonal corridor protection keeps the menu locked.
+        let diagonal_steps = [
+            (4usize, (1600, 345), 35u64),
+            (4usize, (1582, 378), 80u64),
+            (5usize, (1568, 412), 135u64),
+            (6usize, (1558, 448), 195u64),
+            (6usize, (1555, 476), 250u64),
+        ];
+        for (row, pos, dt_ms) in diagonal_steps {
+            let decision = tracker.observe_and_decide(
+                Some(row),
+                false,
+                Some(pos),
+                t0 + Duration::from_millis(dt_ms),
+            );
+            assert_eq!(
+                decision,
+                Some(ExternalContextHoverAction::KeepMenuLocked { anchor_row: 3 }),
+                "diagonal travel step at {dt_ms}ms across row {row} must never prematurely dismiss menu"
+            );
+        }
+
+        // Entering the external menu clears any pending candidate dwell timer.
+        assert_eq!(
+            tracker.observe_and_decide(
+                None,
+                true,
+                Some((1480, 520)),
+                t0 + Duration::from_millis(280)
+            ),
+            Some(ExternalContextHoverAction::KeepMenuLocked { anchor_row: 3 })
+        );
+
+        // 2. User moves back onto row 4 vertically and rests there to inspect row 4:
+        //    - Below 200ms (`199ms` dwell): menu stays locked and hover preview remains suppressed.
+        //    - At `>= 200ms` dwell: menu auto-dismisses and hands over directly to row 4 preview.
+        let enter_row4_at = t0 + Duration::from_millis(320);
+        assert_eq!(
+            tracker.observe_and_decide(Some(4), false, Some((1640, 355)), enter_row4_at),
+            Some(ExternalContextHoverAction::KeepMenuLocked { anchor_row: 3 })
+        );
+        assert_eq!(
+            tracker.observe_and_decide(
+                Some(4),
+                false,
+                Some((1640, 356)),
+                enter_row4_at + Duration::from_millis(EXTERNAL_CONTEXT_ROW_SWITCH_DWELL_MS - 1),
+            ),
+            Some(ExternalContextHoverAction::KeepMenuLocked { anchor_row: 3 })
+        );
+        assert_eq!(
+            tracker.observe_and_decide(
+                Some(4),
+                false,
+                Some((1640, 356)),
+                enter_row4_at + Duration::from_millis(EXTERNAL_CONTEXT_ROW_SWITCH_DWELL_MS),
+            ),
+            Some(ExternalContextHoverAction::DismissAndPreviewRow { target_row: 4 })
+        );
+        assert!(!tracker.is_active());
+    }
+
+    #[test]
+    fn property_external_context_menu_never_coexists_with_hover_preview_and_respects_diagonal_aim_corridor()
+     {
+        // Deterministic LCG over 256 randomized pointer trajectories covering left/right menu
+        // placement, rapid row scrubbing, return-to-anchor cancellation, diagonal travel, and dwell.
+        let mut seed: u64 = 0xCB20_2612_0907_A55A;
+        let mut next_u32 = || -> u32 {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            (seed >> 32) as u32
+        };
+
+        let base = Instant::now();
+        for trial in 0..256u32 {
+            let on_left = (trial & 1) == 0;
+            let menu_rect = if on_left {
+                HoverCardRect::from_i32(900, 200, 1160, 520, true)
+            } else {
+                HoverCardRect::from_i32(420, 200, 680, 520, false)
+            };
+            let anchor_row = (next_u32() % 8) as usize;
+            let start_x = if on_left { 1220 } else { 360 };
+            let start_y = 220 + (anchor_row as i32) * 38;
+
+            let mut tracker = ExternalContextHoverTracker::new();
+            tracker.open(anchor_row, Some(menu_rect), Some((start_x, start_y)), base);
+
+            let mut cur_t = base;
+            let mut cur_x = start_x;
+            let mut cur_y = start_y;
+            let mut context_menu_open = true;
+            let mut hover_preview_open = false;
+
+            for _step in 0..32 {
+                let dt_ms = 15 + (next_u32() % 85) as u64;
+                cur_t += Duration::from_millis(dt_ms);
+
+                let mode = next_u32() % 5;
+                let (hovered_row, over_menu, next_pos) = match mode {
+                    0 => {
+                        // Move diagonally toward the menu interior.
+                        let dx = if on_left { -18 } else { 18 };
+                        cur_x += dx;
+                        cur_y = (cur_y + 16).clamp(210, 505);
+                        let inside = menu_rect.contains(ScreenPoint::from_i32((cur_x, cur_y)));
+                        let row = if inside {
+                            None
+                        } else {
+                            Some(((cur_y - 200).max(0) as usize / 38).min(9))
+                        };
+                        (row, inside, (cur_x, cur_y))
+                    }
+                    1 => {
+                        // Return to anchor row.
+                        cur_x = start_x;
+                        cur_y = start_y;
+                        (Some(anchor_row), false, (cur_x, cur_y))
+                    }
+                    2 => {
+                        // Inside menu card.
+                        let mx = if on_left { 1030 } else { 540 };
+                        cur_x = mx;
+                        cur_y = 340;
+                        (None, true, (cur_x, cur_y))
+                    }
+                    _ => {
+                        // Scrub or dwell vertically on a non-anchor row without horizontal motion toward menu.
+                        let mut other = (next_u32() % 8) as usize;
+                        if other == anchor_row {
+                            other = (anchor_row + 1) % 8;
+                        }
+                        cur_x = start_x;
+                        cur_y = 220 + (other as i32) * 38;
+                        (Some(other), false, (cur_x, cur_y))
+                    }
+                };
+
+                if context_menu_open {
+                    match tracker.observe_and_decide(hovered_row, over_menu, Some(next_pos), cur_t)
+                    {
+                        Some(ExternalContextHoverAction::KeepMenuLocked { anchor_row: a }) => {
+                            assert_eq!(a, anchor_row);
+                            hover_preview_open = false;
+                        }
+                        Some(ExternalContextHoverAction::DismissAndPreviewRow { target_row }) => {
+                            assert_ne!(target_row, anchor_row);
+                            assert!(!over_menu);
+                            context_menu_open = false;
+                            hover_preview_open = true;
+                        }
+                        None => panic!("active tracker returned None before dismissal"),
+                    }
+                }
+
+                // Core mutual-exclusion invariant: external context menu and hover preview card
+                // never coexist on screen at any point in time.
+                assert!(
+                    !(context_menu_open && hover_preview_open),
+                    "context menu and hover preview overlapped on trial {trial}"
+                );
+            }
+
+            // Deterministically verify convergence: resting on another row for >= 200ms after the
+            // corridor dwell timeout always dismisses an open context menu and opens preview.
+            if context_menu_open {
+                let final_row = (anchor_row + 1) % 8;
+                let settle_pos = (start_x, 220 + (final_row as i32) * 38);
+                cur_t += Duration::from_millis(CORRIDOR_DWELL_TIMEOUT_MS + 20);
+                let first =
+                    tracker.observe_and_decide(Some(final_row), false, Some(settle_pos), cur_t);
+                if first == Some(ExternalContextHoverAction::KeepMenuLocked { anchor_row }) {
+                    cur_t += Duration::from_millis(EXTERNAL_CONTEXT_ROW_SWITCH_DWELL_MS);
+                    let second =
+                        tracker.observe_and_decide(Some(final_row), false, Some(settle_pos), cur_t);
+                    assert_eq!(
+                        second,
+                        Some(ExternalContextHoverAction::DismissAndPreviewRow {
+                            target_row: final_row
+                        })
+                    );
+                } else {
+                    assert_eq!(
+                        first,
+                        Some(ExternalContextHoverAction::DismissAndPreviewRow {
+                            target_row: final_row
+                        })
+                    );
+                }
+            }
+        }
     }
 }
