@@ -14,11 +14,11 @@
   <a href="https://linux.do/" style="display: inline-flex; align-items: center;"><img src="https://img.shields.io/badge/Community-LINUX%20DO-06B6D4?style=flat-square" width="138" height="20" alt="LINUX DO" style="display: inline-block; vertical-align: middle;" /></a>
 </p>
 
-[下载最新版安装包](https://github.com/GXSZone/ClipboardX/releases/latest) · [观看完整 50 秒有声宣传片](https://github.com/GXSZone/ClipboardX/releases/download/v0.1.0/clipboardx-promo-zh-preview.mp4)
+[下载最新版安装包](https://github.com/GXSZone/ClipboardX/releases/latest) · [观看完整 36 秒有声高清宣传片 (1080p MP4)](assets/screenshots/clipboardx-promo-zh-preview.mp4)
 
 <br />
 
-<img src="assets/screenshots/promo-zh.gif" width="840" alt="ClipboardX 宣传片高光预览" />
+<img src="assets/screenshots/promo-zh.gif" width="840" alt="ClipboardX V2 宣传片高光预览" />
 
 </div>
 
@@ -26,17 +26,21 @@
 
 ## 界面预览
 
-| 双栏主面板（Light 洁白） | 冰雾白贴边胶囊（38×58） |
+| 双栏主面板（Main V2 Light 四阶零描边） | 液态光学玻璃胶囊（38×58）与无抢焦单栏直贴 |
 | :---: | :---: |
-| ![双栏主面板 Light](assets/screenshots/zh-light-dual.png) | ![冰雾白贴边胶囊](assets/screenshots/zh-light-capsule.png) |
+| ![双栏主面板 Main V2 Light](assets/screenshots/zh-v2-01-dual-light.png) | ![液态光学玻璃胶囊与无抢焦单栏直贴](assets/screenshots/zh-v2-02-capsule-slim.png) |
 
-| 拼音极速检索与色卡 WCAG 解析 | 图片预览与离线 OCR 文字识别 |
+| 五维毫秒检索、智能解析卡与像素取色放大镜 | 1:1 原图预览、离线 OCR 与置顶桌面贴纸 |
 | :---: | :---: |
-| ![拼音检索与色卡解析](assets/screenshots/zh-light-search-color.png) | ![图片与离线 OCR](assets/screenshots/zh-light-ocr.png) |
+| ![五维毫秒检索与像素取色放大镜](assets/screenshots/zh-v2-03-search-loupe.png) | ![1:1 原图离线 OCR 与置顶桌面贴纸](assets/screenshots/zh-v2-04-ocr-stickers.png) |
 
-| 加密保险箱与实测低内存占用 | 同步内置 Night 暗夜模式 |
+| 双栏防误贴批量管理与顺序粘贴队列 | 零常驻端口扫码秒传与客户端 E2EE 同步 |
 | :---: | :---: |
-| ![加密保险箱与低内存实测](assets/screenshots/zh-light-vault-ram.png) | ![Night 暗夜主题](assets/screenshots/zh-night-theme.png) |
+| ![双栏防误贴批量管理与顺序粘贴队列](assets/screenshots/zh-v2-05-batch-queue.png) | ![零常驻端口扫码秒传与客户端 E2EE 同步](assets/screenshots/zh-v2-06-lan-sync.png) |
+
+| 独立主口令加密保险箱与 2.2 MB 低内存实测 | One Dark 暗夜主题与自定义四阶色系派生 |
+| :---: | :---: |
+| ![独立主口令加密保险箱与 2.2 MB 低内存实测](assets/screenshots/zh-v2-07-vault-ram.png) | ![One Dark 暗夜主题与自定义四阶色系派生](assets/screenshots/zh-v2-08-night-theme.png) |
 
 ---
 
@@ -48,7 +52,7 @@
 - **全局等比缩放与自定义配色**：支持 `90% ~ 150%`（5% 步进）全局等比界面缩放，窗口宽高、字体、行高与留白同步放大，彻底告别高分屏拥挤；支持任意 `#HEX` 自定义 **面板底色** 与 **主题强调色**（内置多款护眼暖纸 / 低饱和色点），自动派生 4 级零描边色阶并通过 WCAG 对比度保护文字可读性。
 - **双模热键与一步直贴**：`Alt + V`（macOS `Cmd + Shift + V`，Windows 支持可选接管 `Win + V`）短按常驻、长按松手即收（内置长按防连发与防搜索框漏字保护）；单击 / `Enter` 无感直贴原窗口，`Ctrl + 1~9` 极速盲贴前 9 条。
 - **多维毫秒检索与智能预览**：融合 FTS5 全文、中文拼音首字母/全拼、模糊与正则（`/pattern/`）及前缀过滤（`type:image`、`app:chrome`）；自动解析代码、JSON、JWT、色值（WCAG / OKLCH）、URL（去追踪参数）与图片离线 OCR（支持 WinRT / macOS Vision 与子进程沙箱化离线 OCR 插件，可导入 RapidOCR PP-OCRv4 / PP-OCRv5 离线包）。
-- **双库全量加密、账号保险箱与 Ditto 一键迁移**：`history.db` 与 `vault.db` 双库隔离，SQLCipher + 系统密钥环信封加密 + `XChaCha20-Poly1305` Blob 加密；支持 `账号 → Tab → 密码 → Enter` 一键连填并自动还原原剪贴板、密码管理器黑名单、**永不清理 / 不限条数**策略、**Ditto (`Ditto.db`)** 一键只读加密迁移、`.cbx` 加密备份、Linux 原生 Wayland 支持，100% 纯离线零遥测。
+- **极速历史库与独立加密保险箱解耦、扫码秒传 & E2EE 同步**：开放历史库 `history.db`（零密钥环阻塞毫秒直开 + 内容寻址 CAS `.blob` 压缩去重）与强制主口令加密密码保险箱 `vault.db`（`Argon2id` + `XChaCha20-Poly1305` 信封 + ChaCha20 全页加密，全库强制 `PRAGMA temp_store = MEMORY`）物理隔离；支持 `账号 → Tab → 密码 → Enter` 一键连填并自动还原剪贴板、双栏专属批量管理、按需零常驻端口 **局域网扫码秒传**、客户端 **端到端加密（E2EE）WebDAV 增量同步**、**Ditto (`Ditto.db`)** 一键只读迁移、`.cbx` 便携归档与 Linux 原生 Wayland 支持，100% 离线优先零遥测。
 
 ---
 
@@ -86,21 +90,24 @@
 
 ## 仓库架构
 
-ClipboardX 采用 **11-Crate 物理隔离六边形架构**与严格 DAG 依赖：8 个上层与核心 crate 全部强制 `#![forbid(unsafe_code)]`，所有 OS 原生 FFI 物理隔离在三个互不依赖的平台 crate（`clipboardx-platform-{win,macos,linux}`）中并按目标平台条件编译链接；全平台实现 **零 `enigo` 依赖**（Windows Win32 `SendInput`、macOS `CGEvent`、Linux `dlopen` `libXtst` + Wayland 优雅降级），并通过 `PlatformCapabilities` 能力表、OS 序列号防自回环与粘贴前精准验靶实现三端原生解耦，修改单端问题零跨端牵连。
+ClipboardX 采用 **14-Crate 三层同异分离架构**与严格 DAG 依赖：11 个上层与核心 crate 全部强制 `#![forbid(unsafe_code)]`，所有 OS 原生 FFI 物理隔离在三个互不依赖的平台 crate（`cbx-platform-{win,macos,linux}`，同端共享唯一 `src/ffi/`、兄弟能力单文件零横向互引）中并按目标平台条件链接；全平台实现 **零 `enigo`、零 `clipboard-rs` 依赖**（Windows 单锁原生剪贴板与 `SendInput`、macOS `NSPasteboard` 与 `CGEvent`、Linux 动态 `dlopen` `libX11`/`libXtst` + 纯 Rust `zbus` Wayland 原生协议接入），配合单写者 `CoreEngineActor` 无锁 `ArcSwap` 快照与瘦身 `gpui-kit 0.13` 驱动三端一致体验。
 
 | Crate | 职责 |
 | :--- | :--- |
-| `clipboardx-model` | 唯一事实来源（SSOT）：领域模型、`PlatformCapabilities`、`DisplaySession`、`SelfUpdateStrategy`、主题色表、布局常量、快捷键、配置 Schema 与端口 Trait |
-| `clipboardx-platform-shared` | 纯安全跨平台基座：6 大正交 OS 后端 Trait 及共享几何/多屏坐标算法、窗口角色互斥表、文件单实例锁、隐私保密标记规则表、拖放编解码与键位算法 |
-| `clipboardx-platform-win` | Windows 物理隔离后端（`unsafe` 边界）：Win32/DWM/OLE、`WH_KEYBOARD_LL` 低级热键钩子、`SendInput` 原子粘贴、冻帧幕布零撕裂切换与 OLE 原生拖出 |
-| `clipboardx-platform-macos` | macOS 物理隔离后端（`unsafe` 边界）：AppKit/CoreGraphics/AX、`CGEvent` 原子粘贴、异构 Retina 每屏独立缩放、全屏 Spaces 浮层与 `NSDraggingSession` 原生拖出 |
-| `clipboardx-platform-linux` | Linux 物理隔离后端（`unsafe` 边界）：动态 `dlopen` `libX11`/`libXrandr`/`libXtst`（零 `enigo`）、XDND v5 原生拖出、EWMH 窗口焦点控制与 Wayland 能力探测 |
-| `clipboardx-platform` | 纯安全统一平台门面（仅条件链接当前平台 OS crate）：剪贴板监听、OS 序列号双保险防自回环、Wayland 轻量防风暴、粘贴前验靶、双模热键状态机、系统托盘与自动连填 |
-| `clipboardx-storage` | 加密持久化：SQLCipher 双库、CAS `XChaCha20-Poly1305` 存储、缩略图缓存与系统密钥环 |
-| `clipboardx-core` | 纯业务逻辑：内容识别、多维检索、去重淘汰、Ditto 迁移与 `.cbx` 加密归档导入导出 |
-| `clipboardx-ocr` | OCR 适配层：系统原生识别（WinRT / macOS Vision）与子进程沙箱化离线插件管理 |
-| `clipboardx-updater` | 三端零胶水更新器：Ed25519 验签与 SHA-256 校验、跨平台更新策略探测与原子替换/事务回滚 |
-| `clipboardx-app` | GPUI 桌面应用：基于 `PlatformCapabilities` 能力驱动组装悬浮窗壳层、历史列表、账号保险箱、设置中心与主题动效 |
+| `cbx-model` | 唯一事实来源（SSOT）：领域模型、`PlatformCapabilities`、主题色表、多屏几何、窗口角色互斥表、快捷键、`AppConfig` 与错误契约 |
+| `cbx-platform-shared` | 纯安全跨平台基座：8 大正交 OS 后端 Trait 及防自回环、错位乱码自愈、多屏 DPI 几何、热键状态机、`QuirkEngine`、拖放编解码与隐私标记规则 |
+| `cbx-platform-win` | Windows 物理隔离后端（`unsafe` 边界）：Win32/DWM/OLE、非空 `HWND_MESSAGE` 单锁剪贴板、`WH_KEYBOARD_LL`、`SendInput`、分层冻帧幕布过渡与 OLE 原生拖出 |
+| `cbx-platform-macos` | macOS 物理隔离后端（`unsafe` 边界）：AppKit/CoreGraphics/AX、`NSPasteboard`、`CGEvent` 原子粘贴、异构 Retina 独立缩放、全屏 Spaces 浮层与 `NSDraggingSession` |
+| `cbx-platform-linux` | Linux 物理隔离后端（`unsafe` 边界）：动态 `dlopen` `libX11`/`libXrandr`/`libXFixes`/`libXtst`、XDND v5 原生拖出、纯 Rust `ksni`/`zbus` 托盘及 Wayland Portal/EIS 接入 |
+| `cbx-platform` | 纯安全统一平台门面（仅条件链接当前平台 OS crate）：输出 `PlatformBundle`，编排剪贴板监听、粘贴前验靶与 `SecureInput` 重检、自动连填及动态 `QuirkEngine` |
+| `cbx-storage` | 存储持久化：明文极速 SQLite `history.db` + LZ77/无损 WebP CAS `.blob`、强制主口令加密 `vault.db`、策略驱动 `OsSecretStore` 与 Ditto 流式迁移 |
+| `cbx-ocr` | 纯安全异步 OCR 调度：系统原生识别（WinRT / macOS Vision）与 Ed25519/SHA-256 验签有界解压子进程插件池 |
+| `cbx-updater` | 三端自更新器：Ed25519 清单验签、256 MiB 流式 SHA-256 校验、SemVer 2.0 排序与原子交换/事务回滚（macOS `renamex_np`） |
+| `cbx-sync` | 按需零常驻端口局域网扫码秒传 + 客户端 `Argon2id + XChaCha20-Poly1305` 端到端加密 WebDAV 增量 `sync_oplog` 同步 |
+| `cbx-engine` | SoA `HotIndex` 热索引、五维混合检索（FTS5/拼音/模糊/正则/标签）、离线分词、`.cbx` 归档、解析防崩隔离舱与单写者 `CoreEngineActor` |
+| `cbx-shell-fsm` | 纯函数窗口外壳状态机、焦点仲裁、安全悬停三角走廊与顺序粘贴队列（零 UI 依赖） |
+| `cbx-ui-primitives` | 瘦身 `gpui-kit` 视觉原语、色阶缓存、精选本地 SVG、弹簧动效参数与全局等比 `UiScale` |
+| `cbx-app` | GPUI 桌面应用主机（二进制名 `clipboardx`，零 `rusqlite`、零 `target_os`）：组装常驻面板、贴边胶囊、双栏批量管理、桌面贴纸、取色放大镜、保险箱与设置中心 |
 
 ---
 
@@ -108,7 +115,7 @@ ClipboardX 采用 **11-Crate 物理隔离六边形架构**与严格 DAG 依赖�
 
 ```bash
 # 启动桌面应用
-cargo run -p clipboardx-app
+cargo run -p cbx-app
 
 # 运行全仓编译检查、Clippy 门禁与单元测试
 cargo check --workspace --all-targets
