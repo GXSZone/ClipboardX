@@ -4,6 +4,38 @@
 
 发版时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会优先提取本文件中对应版本标签（如 `## [v0.3.2]`）下的内容作为 GitHub Release 正文与应用内更新说明；若未手动编写，则自动基于两次标签之间的提交历史按类别生成变更列表。
 
+## [v0.8.0] - 2026-12-09
+
+### ✨ 新功能与核心体验升级
+- **零描边四级色阶 UI、按需焦点与浮窗协同重塑**：全面升级零描边四级色阶 Bento 视觉体系、内置 Inter 字体、单行紧凑/双行默认密度切换与 9 页分组设置中心；单栏模式升级为窗外独立圆角右键菜单（与悬停预览浮卡严格互斥零叠压，支持斜向三角瞄准走廊防误触与异行驻留 `200ms` 自动切换预览），悬停预览卡全类型支持滚轮连续缩放；顶栏搜索框改为严格按需获焦（仅鼠标点击搜索框或按 `Ctrl/Cmd+F` 才激活输入光标，彻底消除小胶囊悬停展开移开鼠标不缩回的问题）。
+- **双栏批量管理、多标签 `#tag` 布尔检索与五维极速引擎**：双栏模式新增独立批量管理顶栏与右侧批量操作坞（「全选未固定」自动跳过置顶与收藏保护条目，支持原子批量删除 + 单步撤回、批量分组与合并粘贴）；新增条目多标签编辑器、快捷标签筛选条与 `tag:a tag:b|c` 布尔过滤，配合内存 SoA 热索引实现 FTS5 / 拼音 / 模糊 / 正则 / 标签五维毫秒级混合检索（5 万条历史基准门禁）。
+- **顺序粘贴队列、13 种文本清洗/命名转换与按应用粘贴规则**：新增顺序粘贴队列（独立推进热键、连续录制模式、停靠小胶囊实时 `k/N` 进度角标）；右键菜单集成 13 种离线文本清洗与开发者命名风格转换（去首尾空白、压成单行、PDF 断行合并、去重排序、引号转义/反转义、`camelCase` / `PascalCase` / `snake_case` / `kebab-case` / `SCREAMING_SNAKE_CASE`）；新增按目标应用匹配的可视化粘贴格式/快捷键/延迟规则与鼠标长按原地唤起。
+- **图片双通道粘贴、无损派生编辑与屏幕放大镜取色器**：默认支持图片双通道粘贴（同时写入内存图像与临时落盘 PNG 文件列表，无缝粘贴至终端、IDE 与各类聊天软件）；支持文本/富文本原地无损派生编辑并随时一键恢复原始多格式数据；新增独立置顶跟随的 `9×9` 屏幕放大镜像素取色器（支持 `1px` 方向键微调并自动复制记录 `#RRGGBB`）。
+- **按需局域网扫码秒传与端到端加密（E2EE）WebDAV 增量同步（`cbx-sync`）**：新增零常驻端口的局域网二维码快传弹窗（打开即建临时令牌会话、关闭即刻释放端口，支持手机浏览器与桌面端双向传文本/文件）；新增基于客户端 `Argon2id` + `XChaCha20-Poly1305` 零知识加密与 HLC/UUIDv7 `sync_oplog` 的 WebDAV 多端增量同步（凭据密封于系统凭据库或本地加密密钥文件，`config.toml` 零明文）。
+
+### 🏗️ 14-Crate 同异分离架构与存储解耦
+- **历史库与密码保险箱解耦 + 72 小时待淘汰缓冲池**：将 `history.db` 升级为标准明文 SQLite 3 WAL + `1:N` 跨端多格式存储（内置 `v0.7.x` 加密历史库首次启动一次性崩溃安全影子解密平滑迁移，零历史丢失）并新增 **72 小时待淘汰缓冲池**（超限自动淘汰条目先进入缓冲池，72 小时内可在设置页一键全量恢复或立即彻底清除）；`vault.db` 保持强制 `Argon2id` + `XChaCha20-Poly1305` + `SQLite3MC` 全量加密，并新增离线 `TOTP` 动态验证码与分类筛选。
+- **14-Crate 三层同异分离与强架构公理门禁**：全仓收敛为 14 个高内聚 Crate，三端 `unsafe` 严格隔离于 `cbx-platform-{win,macos,linux}` 的 8 个零横向互调故障域单文件，窗口外壳与焦点仲裁抽离为纯函数状态机 `cbx-shell-fsm`，强制执行单文件 `<= 1,500` 行零豁免、零 `#[allow(clippy::*)]`、应用层零 `rusqlite` / 零 `target_os` 及中英文语言包 100% 键与占位符对称。
+
+### 🛡️ 跨端稳定性、安全与防回归加固
+- **闪借去噪、防崩隔离舱与三端深度加固**：新增 `300ms` 瞬态剪贴板借用自动撤回（过滤划词翻译等工具短暂改写剪贴板造成的噪音记录）、同文本富格式渐进无损合并、不可信富文本解析 `catch_unwind` 隔离舱、UNC 网络共享路径零阻塞探测、Linux Wayland EIS 原生粘贴与 Portal 异步热键、Windows 跨屏 DPI 弹窗精准落位与子类化句柄防泄漏，以及 `--diagnose` 隐私脱敏诊断输出。
+
+---
+
+### ✨ What's New & Core UX Upgrades (English)
+- **Borderless 4-Tier Tonal UI, Opt-In Search Focus & Popup Coordination**: Redesigned borderless 4-tier tonal Bento surfaces with bundled Inter typography, compact single-line / two-line row density, and a 9-page grouped Settings Center; upgraded slim mode to a standalone borderless external context-menu window (strictly mutually exclusive with hover preview popups, protected by a diagonal hover-aim triangle corridor with `200ms` dwell handover across rows) and continuous scroll-wheel zoom across all hover preview card types; made search input focus strictly opt-in (focused only on explicit click or `Ctrl/Cmd+F`, eliminating unexpected hover-expanded capsule lockups).
+- **Dual-Pane Batch Management, Multi-Tag `#tag` Boolean Search & 5-Way Hybrid Engine**: Added a dedicated dual-pane batch management bar and right-pane batch dock ("Select All Unpinned" automatically protects top-pinned and favorited items, supporting atomic bulk delete with single-step undo, batch grouping, and merge-paste); added multi-tag editing, quick tag filter chips, and `tag:a tag:b|c` boolean queries backed by an in-memory SoA `HotIndex` and 5-way hybrid search (FTS5, Pinyin, fuzzy, regex, and tags, benchmark-gated at 50k items).
+- **Sequential Paste Queue, 13 Text Transforms & Per-App Paste Rules**: Added a sequential paste queue with dedicated advance hotkey, live capture recording, and standby capsule `k/N` progress badge; integrated 13 offline text-cleaning and developer case transforms (`camelCase`, `PascalCase`, `snake_case`, `kebab-case`, `SCREAMING_SNAKE_CASE`, PDF line merge, deduplicate/sort, quote escape/unescape); added per-application paste format/shortcut/delay rules and mouse-button hold summon triggers.
+- **Dual-Channel Image Paste, Lossless Derived Editing & Screen Magnifier Eyedropper**: Enabled dual-channel image paste by default (writing both in-memory bitmap data and a staged temporary PNG file path for terminals, IDEs, and chat apps); added in-place lossless `derived_text` editing with one-click restoration of original rich/native formats; added a native `9×9` screen magnifier color picker popup with `1px` arrow-key nudging and `#RRGGBB` capture.
+- **Ephemeral LAN QR Quick Drop & Client-Side E2EE WebDAV Sync (`cbx-sync`)**: Added an on-demand LAN QR quick-drop modal with zero standby listening ports (ephemeral token session, immediate TCP port release on close, bidirectional mobile/desktop text & file transfer) and zero-knowledge client-side `Argon2id` + `XChaCha20-Poly1305` WebDAV incremental `sync_oplog` synchronization (credentials sealed in OS keyring or encrypted local secret store with zero plaintext in `config.toml`).
+
+### 🏗️ 14-Crate Architecture & Storage Decoupling (English)
+- **Decoupled Plaintext History & Encrypted Vault + 72h Pending Eviction Buffer**: Decoupled `history.db` into standard plaintext SQLite 3 WAL with `1:N` multi-format storage (including automatic one-time crash-safe shadow decryption migration from `v0.7.x` encrypted `history.db`) and a **72-hour pending eviction buffer** (auto-pruned items remain restorable for 72 hours before physical purge); `vault.db` remains strictly encrypted with `Argon2id` + `XChaCha20-Poly1305` + `SQLite3MC` and gains offline `TOTP` code generation and category filtering.
+- **14-Crate Fault-Domain Isolation & Automated Architecture Axioms**: Consolidated the workspace into 14 high-cohesion crates with per-OS `unsafe` strictly quarantined inside 8 non-cross-calling fault-domain files per platform (`cbx-platform-{win,macos,linux}`), extracted pure window/focus policies into `cbx-shell-fsm`, and enforced `<= 1,500` lines per file, zero `#[allow(clippy::*)]`, zero `rusqlite` / `target_os` in `cbx-app`, and 100% `zh-CN` / `en-US` locale symmetry.
+
+### 🛡️ Cross-Platform Stability, Security & Anti-Regression Hardening (English)
+- **Flash-Borrow Denoising, Parser Bulkheads & Cross-OS Hardening**: Added `300ms` transient clipboard borrow retraction, progressive same-plain rich-format merging, `catch_unwind` isolation bulkheads for untrusted rich payload parsing, non-blocking UNC share path handling, Linux Wayland EIS paste and XDG Portal async hotkeys, Windows multi-DPI transient popup placement, and privacy-redacted `--diagnose` environment self-checks.
+
 ## [v0.7.4] - 2026-12-07
 
 ### 🐛 问题修复
