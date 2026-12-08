@@ -4,5 +4,6 @@
 pub(crate) mod kbd_hook;
 pub(crate) mod layered_curtain;
 pub(crate) mod ole;
+pub(crate) mod popup_hwnd;
 pub(crate) mod win32_clip;
 pub(crate) mod win32_hwnd;

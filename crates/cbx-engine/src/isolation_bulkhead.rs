@@ -54,4 +54,18 @@ mod tests {
             ))
         );
     }
+
+    #[test]
+    fn counterexample_workspace_release_profile_keeps_unwind_enabled_for_parser_bulkhead() {
+        let root_manifest =
+            std::path::Path::new(env!("CARGO_MANIFEST_DIR")).join("../../Cargo.toml");
+        let content = std::fs::read_to_string(&root_manifest).unwrap_or_default();
+        assert!(
+            !content.lines().any(|line| {
+                let trimmed = line.trim();
+                !trimmed.starts_with('#') && trimmed == r#"panic = "abort""#
+            }),
+            "workspace [profile.release] must not set panic = \"abort\" because catch_unwind parser bulkheads require unwinding"
+        );
+    }
 }

@@ -164,8 +164,10 @@ impl E2eeSyncCoordinator {
                 created_at_ms: now_ms,
                 events,
             };
-            let batch_json = serde_json::to_vec(&batch_payload)
-                .map_err(|err| SyncError::Crypto(format!("serialize sync batch: {err}")))?;
+            let batch_json = zeroize::Zeroizing::new(
+                serde_json::to_vec(&batch_payload)
+                    .map_err(|err| SyncError::Crypto(format!("serialize sync batch: {err}")))?,
+            );
             let sealed_batch = seal_e2ee_payload(&master_key, batch_aad.as_bytes(), &batch_json)?;
             transport.put_bytes(&batch_rel, &sealed_batch)?;
 
@@ -223,8 +225,11 @@ impl E2eeSyncCoordinator {
                     ))
                 })?;
                 let expected_aad = format!("batch:{peer_node_id}:{}", desc.max_seq);
-                let batch_plain =
-                    open_e2ee_payload(&master_key, expected_aad.as_bytes(), &raw_batch)?;
+                let batch_plain = zeroize::Zeroizing::new(open_e2ee_payload(
+                    &master_key,
+                    expected_aad.as_bytes(),
+                    &raw_batch,
+                )?);
                 let mut batch: EncryptedBatchPayload = serde_json::from_slice(&batch_plain)
                     .map_err(|err| {
                         SyncError::Crypto(format!("corrupt decrypted sync batch JSON: {err}"))
@@ -252,8 +257,11 @@ impl E2eeSyncCoordinator {
                         SyncError::Transport(format!("missing remote CAS blob {blob_rel}"))
                     })?;
                     let blob_aad = format!("blob:{blob_hash}");
-                    let plain_blob =
-                        open_e2ee_payload(&master_key, blob_aad.as_bytes(), &sealed_blob)?;
+                    let plain_blob = zeroize::Zeroizing::new(open_e2ee_payload(
+                        &master_key,
+                        blob_aad.as_bytes(),
+                        &sealed_blob,
+                    )?);
                     let actual_hash = sha256_hex(&plain_blob);
                     if actual_hash != blob_hash {
                         return Err(SyncError::AuthenticationFailed(format!(

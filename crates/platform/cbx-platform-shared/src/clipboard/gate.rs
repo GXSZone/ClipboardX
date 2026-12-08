@@ -202,6 +202,19 @@ impl SelfWriteSuppressor {
     }
 }
 
+pub type ReadBackoffResolver = Arc<dyn Fn(Option<&str>, Option<&str>) -> u64 + Send + Sync>;
+
+#[derive(Clone, Default)]
+struct ReadBackoffHook(Option<ReadBackoffResolver>);
+
+impl std::fmt::Debug for ReadBackoffHook {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.debug_tuple("ReadBackoffHook")
+            .field(&self.0.is_some())
+            .finish()
+    }
+}
+
 /// Runtime privacy and pause gate consulted before persisting any clipboard capture.
 #[derive(Debug, Clone)]
 pub struct CaptureGate {
@@ -212,6 +225,7 @@ pub struct CaptureGate {
     ignored_window_titles: Arc<Mutex<Vec<String>>>,
     ignore_next_once: Arc<AtomicBool>,
     resume_baseline_epoch: Arc<AtomicU64>,
+    read_backoff_hook: Arc<Mutex<ReadBackoffHook>>,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -230,7 +244,25 @@ impl CaptureGate {
             ignored_window_titles: Arc::new(Mutex::new(config.ignored_window_titles.clone())),
             ignore_next_once: Arc::new(AtomicBool::new(false)),
             resume_baseline_epoch: Arc::new(AtomicU64::new(0)),
+            read_backoff_hook: Arc::new(Mutex::new(ReadBackoffHook::default())),
         }
+    }
+
+    /// Attaches a dynamic foreground read-backoff resolver backed by [`crate::QuirkEngine`].
+    pub fn set_read_backoff_resolver(&self, resolver: ReadBackoffResolver) {
+        if let Ok(mut guard) = self.read_backoff_hook.lock() {
+            guard.0 = Some(resolver);
+        }
+    }
+
+    /// Evaluates the dynamically configured read-backoff duration in milliseconds for `(app_name, app_id)`.
+    pub fn resolve_read_backoff_ms(&self, app_name: Option<&str>, app_id: Option<&str>) -> u64 {
+        let hook = self
+            .read_backoff_hook
+            .lock()
+            .ok()
+            .and_then(|guard| guard.0.clone());
+        hook.map_or(0, |f| f(app_name, app_id))
     }
 
     pub fn update_from_config(&self, config: &AppConfig) {

@@ -29,10 +29,11 @@ mod frame {
         EnumWindows, GetCursorPos, GetWindowRect, GetWindowThreadProcessId, HTBOTTOM, HTBOTTOMLEFT,
         HTBOTTOMRIGHT, HTCAPTION, HTLEFT, HTRIGHT, HTTOP, HTTOPLEFT, HTTOPRIGHT, HTTRANSPARENT,
         HWND_NOTOPMOST, HWND_TOPMOST, ICON_BIG, ICON_SMALL, IMAGE_ICON, IsIconic, IsWindowVisible,
-        LR_DEFAULTSIZE, LR_SHARED, LoadImageW, MINMAXINFO, PostMessageW, SW_HIDE, SW_RESTORE,
-        SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE, SWP_NOOWNERZORDER,
-        SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow, SetWindowPos, ShowWindow,
-        WM_ERASEBKGND, WM_GETMINMAXINFO, WM_NCHITTEST, WM_NCLBUTTONDOWN, WM_SETICON,
+        LR_DEFAULTSIZE, LR_SHARED, LoadImageW, MA_NOACTIVATE, MINMAXINFO, PostMessageW, SW_HIDE,
+        SW_RESTORE, SW_SHOW, SW_SHOWNOACTIVATE, SWP_NOACTIVATE, SWP_NOCOPYBITS, SWP_NOMOVE,
+        SWP_NOOWNERZORDER, SWP_NOSIZE, SWP_NOZORDER, SendMessageW, SetForegroundWindow,
+        SetWindowPos, ShowWindow, WM_ERASEBKGND, WM_GETMINMAXINFO, WM_MOUSEACTIVATE, WM_NCHITTEST,
+        WM_NCLBUTTONDOWN, WM_SETICON,
     };
     use windows::core::{BOOL, PCWSTR};
 
@@ -40,8 +41,9 @@ mod frame {
     use crate::ffi::win32_hwnd::{
         apply_capture_protection_to_hwnd, compute_visual_rect_for_main_hwnd,
         corner_radius_for_hwnd, forward_to_original_wndproc, install_wndproc_subclass,
-        is_hwnd_live, is_layered_window, is_substantial_visible_hwnd, monitor_work_area_for_window,
-        non_client_size_delta, query_window_dpi, remember_main_window_hwnd, resolve_main_hwnd,
+        is_hwnd_live, is_layered_window, is_no_activate_click_mode, is_substantial_visible_hwnd,
+        monitor_work_area_for_window, non_client_size_delta, query_window_dpi,
+        remember_main_window_hwnd, resolve_main_hwnd, set_no_activate_click_mode,
         shadow_margin_for_hwnd, suppress_dwm_frame_and_shadow,
     };
 
@@ -53,7 +55,12 @@ mod frame {
         apply_capture_protection_to_hwnd(hwnd, enabled)
     }
 
+    pub(super) fn set_main_window_no_activate_click(enabled: bool) {
+        set_no_activate_click_mode(enabled);
+    }
+
     pub(super) fn reset_main_window() {
+        set_no_activate_click_mode(false);
         layered_curtain::hide_freeze_curtain();
         // Unregister only the active role binding; keep pending-destroy HWND entries in
         // `global_subclass_chain_table()` until `WM_NCDESTROY` finishes propagating to GPUI.
@@ -89,6 +96,9 @@ mod frame {
     ) -> LRESULT {
         if msg == WM_ERASEBKGND {
             return LRESULT(1);
+        }
+        if msg == WM_MOUSEACTIVATE && is_no_activate_click_mode() {
+            return LRESULT(MA_NOACTIVATE as isize);
         }
         if msg == WM_GETMINMAXINFO && lparam.0 != 0 {
             // SAFETY: For `WM_GETMINMAXINFO`, Win32 passes a valid mutable `MINMAXINFO` pointer in `lparam`.
@@ -163,12 +173,70 @@ mod frame {
         }
     }
 
+    unsafe extern "system" fn pin_sticker_wndproc(
+        hwnd: HWND,
+        msg: u32,
+        wparam: WPARAM,
+        lparam: LPARAM,
+    ) -> LRESULT {
+        if msg == WM_ERASEBKGND {
+            return LRESULT(1);
+        }
+        if msg == WM_MOUSEACTIVATE && is_no_activate_click_mode() {
+            return LRESULT(MA_NOACTIVATE as isize);
+        }
+        if msg == WM_NCHITTEST {
+            let sx = (lparam.0 & 0xFFFF) as i16 as i32;
+            let sy = ((lparam.0 >> 16) & 0xFFFF) as i16 as i32;
+            let mut rect = RECT::default();
+            // SAFETY: `GetWindowRect` is a read-only Win32 query on the live `hwnd`.
+            if unsafe { GetWindowRect(hwnd, &mut rect).is_ok() } {
+                let dpi = query_window_dpi(hwnd).max(48) as i32;
+                let margin = (10 * dpi + 48) / 96;
+                let radius = (13 * dpi + 48) / 96;
+                let inside = RoundedBox {
+                    left: rect.left + margin,
+                    top: rect.top + margin,
+                    right: rect.right - margin,
+                    bottom: rect.bottom - margin,
+                    radius,
+                }
+                .contains_point(sx, sy, true);
+                if !inside {
+                    return LRESULT(HTTRANSPARENT as isize);
+                }
+            }
+        }
+        // SAFETY: Forwards the message to the original toolkit `WNDPROC` and retires on `WM_NCDESTROY`.
+        unsafe { forward_to_original_wndproc(hwnd, msg, wparam, lparam) }
+    }
+
+    unsafe fn apply_pin_sticker_chrome(hwnd: HWND) {
+        let wrapper_addr = pin_sticker_wndproc as *const () as usize as isize;
+        global_subclass_chain_table().register_wrapper_proc(wrapper_addr);
+        // SAFETY: Caller guarantees `hwnd` is a validated live window owned by this process.
+        unsafe {
+            suppress_dwm_frame_and_shadow(hwnd);
+            install_wndproc_subclass(hwnd, wrapper_addr);
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+        }
+    }
+
     pub(super) fn configure_pin_sticker_window() {
         let self_pid = std::process::id();
         let roles = global_window_roles();
 
         // SAFETY: Validates process ownership and role mutual exclusion before applying idempotent
-        // DWM frame/border/rounding suppression to active pin-sticker windows.
+        // DWM frame/border/rounding suppression, outer-margin hit-test pass-through, and topmost
+        // elevation to every live pin-sticker window owned by this process.
         unsafe {
             let active = GetActiveWindow();
             if !active.0.is_null() {
@@ -181,8 +249,7 @@ mod frame {
                         && is_substantial_visible_hwnd(active).is_some()
                     {
                         roles.register_with_liveness(WindowRole::PinSticker, raw, is_hwnd_live);
-                        suppress_dwm_frame_and_shadow(active);
-                        return;
+                        apply_pin_sticker_chrome(active);
                     }
                 }
             }
@@ -211,7 +278,7 @@ mod frame {
                     roles.register_with_liveness(WindowRole::PinSticker, raw, is_hwnd_live);
                     // SAFETY: `hwnd` is a validated live window owned by the current process.
                     unsafe {
-                        suppress_dwm_frame_and_shadow(hwnd);
+                        apply_pin_sticker_chrome(hwnd);
                     }
                 }
                 BOOL(1)
@@ -273,18 +340,23 @@ mod frame {
         let Some(hwnd) = resolve_main_hwnd() else {
             return false;
         };
+        let pre_dpi = query_window_dpi(hwnd);
         let shadow_pad = shadow_margin_for_hwnd(hwnd);
         let (nc_w, nc_h) = non_client_size_delta(hwnd);
-        let total_w = phys_vis_w.max(24) + shadow_pad * 2 + nc_w;
-        let total_h = phys_vis_h.max(24) + shadow_pad * 2 + nc_h;
+        let vis_w = phys_vis_w.max(24);
+        let vis_h = phys_vis_h.max(24);
+        let total_w = vis_w + shadow_pad * 2 + nc_w;
+        let total_h = vis_h + shadow_pad * 2 + nc_h;
         let z_order = topmost.map(|top| if top { HWND_TOPMOST } else { HWND_NOTOPMOST });
         let mut flags = SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS;
         if z_order.is_none() {
             flags |= SWP_NOZORDER;
         }
         // SAFETY: `hwnd` was validated by `IsWindow`; atomically updates outer window position and size.
+        // If moving across mixed-DPI monitors updates the window's effective DPI, re-aligns outer
+        // shadow margins once against the destination monitor's DPI.
         unsafe {
-            SetWindowPos(
+            let ok = SetWindowPos(
                 hwnd,
                 z_order,
                 phys_vis_x - shadow_pad,
@@ -293,7 +365,24 @@ mod frame {
                 total_h,
                 flags,
             )
-            .is_ok()
+            .is_ok();
+            if ok {
+                let post_dpi = query_window_dpi(hwnd);
+                if post_dpi != pre_dpi {
+                    let post_pad = shadow_margin_for_hwnd(hwnd);
+                    let (post_nc_w, post_nc_h) = non_client_size_delta(hwnd);
+                    let _ = SetWindowPos(
+                        hwnd,
+                        None,
+                        phys_vis_x - post_pad,
+                        phys_vis_y - post_pad,
+                        vis_w + post_pad * 2 + post_nc_w,
+                        vis_h + post_pad * 2 + post_nc_h,
+                        SWP_NOZORDER | SWP_NOACTIVATE | SWP_NOOWNERZORDER | SWP_NOCOPYBITS,
+                    );
+                }
+            }
+            ok
         }
     }
 
@@ -466,6 +555,40 @@ mod frame {
         }
     }
 
+    pub(super) fn show_main_window_no_activate(keep_topmost: bool) {
+        let Some(hwnd) = resolve_main_hwnd() else {
+            return;
+        };
+        // SAFETY: `hwnd` was validated by `IsWindow`; shows and raises the window above the target
+        // transient popup using `SW_SHOWNOACTIVATE` + `SWP_NOACTIVATE` without calling
+        // `SetForegroundWindow` so focus-sensitive browser extension popups never self-dismiss.
+        unsafe {
+            if !IsWindowVisible(hwnd).as_bool() {
+                let _ = ShowWindow(hwnd, SW_SHOWNOACTIVATE);
+            }
+            let _ = SetWindowPos(
+                hwnd,
+                Some(HWND_TOPMOST),
+                0,
+                0,
+                0,
+                0,
+                SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+            );
+            if !keep_topmost {
+                let _ = SetWindowPos(
+                    hwnd,
+                    Some(HWND_NOTOPMOST),
+                    0,
+                    0,
+                    0,
+                    0,
+                    SWP_NOMOVE | SWP_NOSIZE | SWP_NOACTIVATE | SWP_NOOWNERZORDER,
+                );
+            }
+        }
+    }
+
     pub(super) fn begin_native_window_drag() {
         post_nc_lbutton_down(HTCAPTION);
     }
@@ -613,6 +736,14 @@ impl WindowFrameBackend for WinWindowFrameBackend {
 
     fn bring_main_window_to_front(&self, keep_topmost: bool) {
         frame::bring_main_window_to_front(keep_topmost);
+    }
+
+    fn show_main_window_no_activate(&self, keep_topmost: bool) {
+        frame::show_main_window_no_activate(keep_topmost);
+    }
+
+    fn set_main_window_no_activate_click(&self, enabled: bool) {
+        frame::set_main_window_no_activate_click(enabled);
     }
 
     fn configure_custom_shadow_window(&self, phys_shadow_margin: i32, phys_corner_radius: i32) {

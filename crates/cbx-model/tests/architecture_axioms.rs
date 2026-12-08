@@ -898,6 +898,39 @@ fn extract_placeholders(value: &str) -> BTreeSet<String> {
     out
 }
 
+fn extract_t_macro_keys_from_code(stripped_code: &str) -> Vec<String> {
+    let bytes = stripped_code.as_bytes();
+    let needle = b"t!(\"";
+    let mut keys = Vec::new();
+    let mut i = 0;
+    while i + needle.len() < bytes.len() {
+        if &bytes[i..i + needle.len()] == needle {
+            let valid_boundary = i == 0 || {
+                let prev = bytes[i - 1];
+                !(prev.is_ascii_alphanumeric() || prev == b'_')
+            };
+            if valid_boundary {
+                let start = i + needle.len();
+                let mut end = start;
+                while end < bytes.len() && bytes[end] != b'"' {
+                    end += 1;
+                }
+                if end < bytes.len()
+                    && end > start
+                    && let Ok(k) = std::str::from_utf8(&bytes[start..end])
+                    && k.contains('.')
+                {
+                    keys.push(k.to_owned());
+                }
+                i = end + 1;
+                continue;
+            }
+        }
+        i += 1;
+    }
+    keys
+}
+
 #[test]
 fn bilingual_locale_files_maintain_strict_key_and_placeholder_symmetry() {
     let root = workspace_root();
@@ -932,6 +965,43 @@ fn bilingual_locale_files_maintain_strict_key_and_placeholder_symmetry() {
             );
         }
     }
+
+    // Self-check that the scanner catches a broken unregistered `t!("...")` call
+    // while ignoring unrelated macros such as `concat!("a.b", "c")`.
+    let synthetic = "let a = concat!(\"foo.bar\", \"x\"); let b = crate::t!(\"settings.general.__broken_probe__\");";
+    let synthetic_hits = extract_t_macro_keys_from_code(synthetic);
+    assert_eq!(
+        synthetic_hits,
+        vec!["settings.general.__broken_probe__".to_owned()]
+    );
+
+    let mut rs_files = Vec::new();
+    collect_rs_files(&root.join("crates"), &mut rs_files);
+    let mut missing_in_catalog: Vec<(String, String)> = Vec::new();
+    for file in rs_files {
+        if file
+            .file_name()
+            .and_then(|n| n.to_str())
+            .is_some_and(|n| n == "architecture_axioms.rs")
+        {
+            continue;
+        }
+        let stripped = strip_rust_comments_for_scan(&fs::read_to_string(&file).unwrap_or_default());
+        for key in extract_t_macro_keys_from_code(&stripped) {
+            if !zh.contains_key(&key) || !en.contains_key(&key) {
+                let rel = file
+                    .strip_prefix(&root)
+                    .unwrap_or(&file)
+                    .to_string_lossy()
+                    .into_owned();
+                missing_in_catalog.push((key, rel));
+            }
+        }
+    }
+    assert!(
+        missing_in_catalog.is_empty(),
+        "unregistered `t!(...)` locale keys referenced in Rust sources: {missing_in_catalog:?}"
+    );
 }
 
 #[test]

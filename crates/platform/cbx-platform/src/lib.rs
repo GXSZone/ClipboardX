@@ -258,6 +258,22 @@ impl PlatformBundle {
         gate: CaptureGate,
         on_event: ClipboardEventHandler,
     ) -> Result<Box<dyn ClipboardWatchSubscription>, PlatformError> {
+        let os = self.system.detect_capabilities().os_kind();
+        let quirks = Arc::clone(&self.quirks);
+        gate.set_read_backoff_resolver(Arc::new(move |app_name, app_id| {
+            let eval_one = |candidate: &str| match quirks.read() {
+                Ok(guard) => guard.evaluate(os, candidate).clipboard_read_backoff_ms,
+                Err(poisoned) => {
+                    poisoned
+                        .into_inner()
+                        .evaluate(os, candidate)
+                        .clipboard_read_backoff_ms
+                }
+            };
+            let by_name = app_name.map_or(0, eval_one);
+            let by_id = app_id.map_or(0, eval_one);
+            by_name.max(by_id)
+        }));
         let focus = Arc::clone(&self.window_focus);
         let probe: ForegroundWindowProbe = Arc::new(move || focus.query_active_window_info());
         self.clipboard

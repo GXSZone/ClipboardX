@@ -50,8 +50,8 @@ pub use privacy_markers::{
     NativeFormatBudgetCollector, WIN_FORMAT_CAN_INCLUDE_IN_HISTORY, WIN_FORMAT_CAN_UPLOAD_TO_CLOUD,
     WIN_FORMAT_CLIPBOARD_VIEWER_IGNORE, WIN_FORMAT_EXCLUDE_MONITOR,
     WINDOWS_DWORD_FLAG_CONFIDENTIAL_FORMATS, WINDOWS_PRESENCE_CONFIDENTIAL_FORMATS,
-    WindowsPrivacyRuleKind, clipboard_read_backoff_ms_for_app, has_delay_saving_format,
-    is_forbidden_native_raw_format, is_heavy_deferred_design_format,
+    WindowsPrivacyRuleKind, clipboard_read_backoff_ms_for_app, has_deferred_word_link_formats,
+    has_delay_saving_format, is_forbidden_native_raw_format, is_heavy_deferred_design_format,
     is_linux_confidential_target_name, is_macos_confidential_pasteboard_type,
     is_private_browser_window_title, is_windows_confidential_format_value,
     is_windows_dword_flag_confidential_format, is_windows_presence_confidential_format,
@@ -244,10 +244,26 @@ pub fn should_skip_deferred_image_read(
     deferred_word_link_object: bool,
     formats: &[String],
 ) -> bool {
-    deferred_word_link_object
-        || formats
+    deferred_word_link_object || has_deferred_word_link_formats(formats)
+}
+
+fn should_skip_heavy_design_fallback_raster(
+    formats: &[String],
+    has_native_png: bool,
+    plain: Option<&str>,
+    html: Option<&str>,
+    rtf: Option<&str>,
+) -> bool {
+    if has_native_png
+        || !formats
             .iter()
             .any(|fmt| is_heavy_deferred_design_format(fmt))
+    {
+        return false;
+    }
+    plain.is_some_and(|p| !p.trim().is_empty())
+        || html.is_some_and(has_substantive_html)
+        || rtf.is_some_and(has_substantive_rtf)
 }
 
 pub fn sleep_interruptible(stop_flag: &AtomicBool, total_ms: u64) -> bool {
@@ -278,10 +294,12 @@ where
     RetrySnap: FnMut() -> Option<AtomicClipboardTextSnapshot>,
     FallbackImg: FnOnce() -> Option<(Vec<u8>, u32, u32)>,
 {
-    let skip_deferred_image =
+    let skip_word_link_image =
         should_skip_deferred_image_read(raw.deferred_word_link_object, &raw.formats);
+    let raw_formats = raw.formats;
     let native_png = raw.native_png;
-    let has_image = raw.has_image || native_png.is_some();
+    let has_native_png = native_png.is_some();
+    let has_image = raw.has_image || has_native_png;
 
     let mut fallback_slot = Some(fallback_image);
     let mut read_img = |png_opt: Option<Vec<u8>>| -> Option<(ClipboardPayload, String)> {
@@ -315,7 +333,7 @@ where
                 let hash = payload_hash(&payload);
                 return ClipboardReadOutcome::Captured(payload, hash);
             }
-            if !skip_deferred_image
+            if !skip_word_link_image
                 && has_image
                 && let Some((payload, hash)) = read_img(native_png)
             {
@@ -364,6 +382,15 @@ where
             (raw_plain, raw_html, raw_rtf)
         }
     };
+
+    let skip_deferred_image = skip_word_link_image
+        || should_skip_heavy_design_fallback_raster(
+            &raw_formats,
+            has_native_png,
+            plain.as_deref(),
+            html.as_deref(),
+            rtf.as_deref(),
+        );
 
     resolve_clipboard_text_or_image_payload(
         plain,
@@ -490,10 +517,14 @@ impl NativeChangeProcessor {
         }
 
         let win_info = (self.foreground_probe)();
-        let app_backoff_ms = clipboard_backoff_ms_for_window(
+        let static_backoff = clipboard_backoff_ms_for_window(
             win_info.app_name.as_deref(),
             win_info.app_id.as_deref(),
         );
+        let quirk_backoff = self
+            .gate
+            .resolve_read_backoff_ms(win_info.app_name.as_deref(), win_info.app_id.as_deref());
+        let app_backoff_ms = static_backoff.max(quirk_backoff);
         let remaining_backoff_ms = app_backoff_ms.saturating_sub(pre_coalesced_ms);
         if remaining_backoff_ms > 0 {
             thread::sleep(Duration::from_millis(remaining_backoff_ms));
@@ -631,8 +662,13 @@ mod tests {
         assert!(!is_clipboard_sequence_superseded(Some(10), Some(10)));
         assert!(should_skip_deferred_image_read(
             false,
+            &["Link Source".to_owned(), "ObjectLink".to_owned()]
+        ));
+        assert!(!should_skip_deferred_image_read(
+            false,
             &["Adobe Photoshop Image".to_owned()]
         ));
+        assert!(is_forbidden_native_raw_format("Adobe Photoshop Image"));
     }
 
     #[test]
@@ -769,5 +805,103 @@ mod tests {
         assert_eq!(captured[0].native_formats.len(), 1);
         assert_eq!(captured[0].native_formats[0].format_name, "Biff12");
         assert_eq!(captured[0].native_formats[0].bytes, vec![0x01, 0x02, 0x03]);
+    }
+
+    #[test]
+    fn counterexample_photoshop_and_illustrator_image_selections_are_captured_not_skipped() {
+        let Some((png_bytes, w, h)) = encode_rgba8_to_png(2, 2, [255u8, 0, 128, 180].repeat(4))
+        else {
+            return;
+        };
+
+        // 1. Photoshop selection with native PNG + "Adobe Photoshop Image" + "8BPS" (no text).
+        let raw_ps_png = RawClipboardData {
+            formats: vec![
+                "Adobe Photoshop Image".to_owned(),
+                "8BPS".to_owned(),
+                "PNG".to_owned(),
+            ],
+            has_image: true,
+            native_png: Some(png_bytes.clone()),
+            ..RawClipboardData::default()
+        };
+        assert!(matches!(
+            classify_raw_clipboard_data(raw_ps_png, Some("Photoshop.exe"), None, || None, || None),
+            ClipboardReadOutcome::Captured(ClipboardPayload::Image { width, height, .. }, _)
+                if (width, height) == (w, h)
+        ));
+
+        // 2. Photoshop / Illustrator selection exposing only CF_DIB / TIFF fallback without PNG.
+        let fb_png = png_bytes.clone();
+        let raw_ps_dib = RawClipboardData {
+            formats: vec!["8BPS".to_owned(), "CF_DIB".to_owned()],
+            has_image: true,
+            native_png: None,
+            ..RawClipboardData::default()
+        };
+        assert!(matches!(
+            classify_raw_clipboard_data(
+                raw_ps_dib,
+                Some("Photoshop.exe"),
+                None,
+                || None,
+                move || Some((fb_png, w, h)),
+            ),
+            ClipboardReadOutcome::Captured(ClipboardPayload::Image { width, height, .. }, _)
+                if (width, height) == (w, h)
+        ));
+    }
+
+    #[test]
+    fn property_word_link_and_design_text_skip_fallback_raster_while_pure_images_succeed() {
+        let Some((png_bytes, w, h)) = encode_rgba8_to_png(1, 1, vec![10, 20, 30, 255]) else {
+            return;
+        };
+
+        for has_word_link in [false, true] {
+            for has_design_fmt in [false, true] {
+                for has_text in [false, true] {
+                    let mut formats = vec!["CF_DIB".to_owned()];
+                    if has_word_link {
+                        formats.push("Link Source".to_owned());
+                        formats.push("ObjectLink".to_owned());
+                    }
+                    if has_design_fmt {
+                        formats.push("AICB".to_owned());
+                    }
+                    let fallback_invoked = Arc::new(AtomicBool::new(false));
+                    let flag = Arc::clone(&fallback_invoked);
+                    let fb = png_bytes.clone();
+                    let raw = RawClipboardData {
+                        formats,
+                        plain_text: has_text.then(|| "Design paragraph".to_owned()),
+                        has_image: true,
+                        native_png: None,
+                        ..RawClipboardData::default()
+                    };
+                    let out = classify_raw_clipboard_data(
+                        raw,
+                        Some("DesignSuite"),
+                        None,
+                        || None,
+                        move || {
+                            flag.store(true, Ordering::Release);
+                            Some((fb, w, h))
+                        },
+                    );
+                    if has_word_link || (has_design_fmt && has_text) {
+                        assert!(
+                            !fallback_invoked.load(Ordering::Acquire),
+                            "fallback rasterization must be skipped when word_link={has_word_link}, design={has_design_fmt}, text={has_text}"
+                        );
+                    } else if !has_text {
+                        assert!(matches!(
+                            out,
+                            ClipboardReadOutcome::Captured(ClipboardPayload::Image { .. }, _)
+                        ));
+                    }
+                }
+            }
+        }
     }
 }

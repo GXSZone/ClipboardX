@@ -366,7 +366,17 @@ mod macos_impl {
                                 continue;
                             }
                             let contents = badge_nsimage.unwrap_or_else(|| {
-                                msg_ptr1_ptr(ws, icon_for_file_sel, ns_path.cast_const())
+                                if cbx_model::is_network_unc_path(&raw)
+                                    || raw.starts_with("/Volumes/")
+                                {
+                                    if let Some(uti) = rust_to_nsstring("public.data") {
+                                        msg_ptr1_ptr(ws, sel(c"iconForFileType:"), uti.cast_const())
+                                    } else {
+                                        std::ptr::null_mut()
+                                    }
+                                } else {
+                                    msg_ptr1_ptr(ws, icon_for_file_sel, ns_path.cast_const())
+                                }
                             });
                             let drag_item = msg_ptr0(
                                 msg_ptr1_ptr(

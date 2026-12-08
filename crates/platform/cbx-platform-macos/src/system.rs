@@ -457,6 +457,15 @@ impl SystemBackend for MacosSystemBackend {
         let trimmed = validate_reveal_path(raw_path)?;
         #[cfg(target_os = "macos")]
         {
+            if cbx_model::is_network_unc_path(trimmed) || trimmed.starts_with("/Volumes/") {
+                Command::new("/usr/bin/open")
+                    .args(["-R", trimmed])
+                    .spawn()
+                    .map_err(|err| {
+                        PlatformError::Unsupported(format!("reveal volume file failed: {err}"))
+                    })?;
+                return Ok(());
+            }
             let target = Path::new(trimmed);
             if !target.exists() {
                 if let Some(parent) = target.parent().filter(|p| p.exists()) {

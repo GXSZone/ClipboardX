@@ -190,6 +190,15 @@ mod linux_imp {
 
     pub(super) fn reveal_path_on_linux(validated_path: &str) -> Result<(), PlatformError> {
         let target = Path::new(validated_path);
+        if cbx_model::is_network_unc_path(validated_path)
+            || validated_path.starts_with("/net/")
+            || validated_path.contains("/gvfs/")
+        {
+            if try_file_manager_show_item(target) {
+                return Ok(());
+            }
+            return open_directory_with_xdg(target.parent().unwrap_or(target));
+        }
         if !target.exists() {
             if let Some(parent) = target.parent().filter(|p| p.exists()) {
                 return open_directory_with_xdg(parent);

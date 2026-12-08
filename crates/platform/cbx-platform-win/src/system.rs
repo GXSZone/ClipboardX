@@ -256,29 +256,36 @@ mod win_impl {
     }
 
     pub(super) fn open_external_url(url: &str) -> Result<(), PlatformError> {
-        let validated = validate_external_http_url(url)?;
-        let open_w = encode_utf16_nul("open");
-        let url_w = encode_utf16_nul(validated);
-
-        // SAFETY: `open_w` and `url_w` are NUL-terminated UTF-16 buffers alive across the
-        // `ShellExecuteW` call, and `validated` is strictly constrained to `http(s)://`.
-        let status = unsafe {
-            ShellExecuteW(
-                std::ptr::null_mut(),
-                open_w.as_ptr(),
-                url_w.as_ptr(),
-                std::ptr::null(),
-                std::ptr::null(),
-                SW_SHOWNORMAL_CMD,
-            )
-        };
-        if status > 32 {
-            Ok(())
-        } else {
-            Err(PlatformError::Unsupported(format!(
-                "ShellExecuteW failed to open browser (code {status})"
-            )))
-        }
+        let validated = validate_external_http_url(url)?.to_owned();
+        // Dispatch `ShellExecuteW` onto a detached background thread so invoking an external
+        // browser never blocks the GPUI UI thread on DDE/Shell initialization or triggers
+        // synchronous `WM_ACTIVATE` reentrancy while a GPUI `RefCell` borrow is active.
+        std::thread::Builder::new()
+            .name("cbx-open-url".to_owned())
+            .spawn(move || {
+                let open_w = encode_utf16_nul("open");
+                let url_w = encode_utf16_nul(&validated);
+                // SAFETY: `open_w` and `url_w` are NUL-terminated UTF-16 buffers owned by this
+                // worker closure, and `validated` is strictly constrained to `http(s)://`.
+                let status = unsafe {
+                    ShellExecuteW(
+                        std::ptr::null_mut(),
+                        open_w.as_ptr(),
+                        url_w.as_ptr(),
+                        std::ptr::null(),
+                        std::ptr::null(),
+                        SW_SHOWNORMAL_CMD,
+                    )
+                };
+                if status <= 32 {
+                    tracing::warn!(
+                        code = status,
+                        "ShellExecuteW failed to launch default browser"
+                    );
+                }
+            })
+            .map_err(|err| PlatformError::Unsupported(format!("spawn url opener failed: {err}")))?;
+        Ok(())
     }
 
     fn open_directory_in_explorer(dir: &Path) -> Result<(), PlatformError> {
@@ -291,6 +298,16 @@ mod win_impl {
 
     pub(super) fn reveal_file_in_os(raw_path: &str) -> Result<(), PlatformError> {
         let trimmed = validate_reveal_path(raw_path)?;
+        if cbx_model::is_network_unc_path(trimmed) {
+            let normalized = trimmed.replace('/', "\\");
+            let mut cmd = Command::new("explorer.exe");
+            cmd.arg(format!("/select,{normalized}"))
+                .creation_flags(CREATE_NO_WINDOW);
+            cmd.spawn().map_err(|err| {
+                PlatformError::Unsupported(format!("reveal network file failed: {err}"))
+            })?;
+            return Ok(());
+        }
         let target = Path::new(trimmed);
         if !target.exists() {
             if let Some(parent) = target.parent().filter(|p| p.exists()) {

@@ -9,7 +9,7 @@ use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use keyring::Entry;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
 
 use crate::crypto::CryptoKeys;
 
@@ -24,7 +24,7 @@ const MASTER_KEY_LEN: usize = 32;
 /// Zeroizing `(webdav_password, e2ee_passphrase)` credential pair loaded from [`OsSecretStore`].
 pub type StoredSyncCredentialPair = (Zeroizing<String>, Zeroizing<Vec<u8>>);
 
-#[derive(Serialize, Deserialize)]
+#[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct StoredSyncCredentials {
     webdav_password: String,
     e2ee_passphrase_hex: String,
@@ -143,12 +143,10 @@ impl OsSecretStore {
                 let mut sealed = Vec::with_capacity(24 + ct.len());
                 sealed.extend_from_slice(&nonce);
                 sealed.extend_from_slice(&ct);
-                fs::create_dir_all(data_dir).map_err(|err| {
-                    StorageError::Keyring(format!("create data_dir for sync credentials: {err}"))
-                })?;
-                fs::write(data_dir.join(LOCAL_SYNC_CREDENTIALS_FILE), sealed).map_err(|err| {
-                    StorageError::Keyring(format!("write sealed sync credentials: {err}"))
-                })
+                file_migration::write_master_key_file_atomic(
+                    &data_dir.join(LOCAL_SYNC_CREDENTIALS_FILE),
+                    &sealed,
+                )
             }
         }
     }
@@ -204,12 +202,13 @@ impl OsSecretStore {
             }
         };
 
-        let parsed: StoredSyncCredentials = serde_json::from_slice(&raw_json)
+        let mut parsed: StoredSyncCredentials = serde_json::from_slice(&raw_json)
             .map_err(|err| StorageError::Crypto(format!("parse sync credentials: {err}")))?;
-        let e2ee_bytes = hex::decode(parsed.e2ee_passphrase_hex)
+        let e2ee_bytes = hex::decode(&parsed.e2ee_passphrase_hex)
             .map_err(|err| StorageError::Crypto(format!("decode sync passphrase hex: {err}")))?;
+        let webdav_pw = std::mem::take(&mut parsed.webdav_password);
         Ok(Some((
-            Zeroizing::new(parsed.webdav_password),
+            Zeroizing::new(webdav_pw),
             Zeroizing::new(e2ee_bytes),
         )))
     }
@@ -582,7 +581,10 @@ mod file_migration {
         Ok(Some(key))
     }
 
-    fn write_master_key_file_atomic(target_path: &Path, key: &[u8]) -> Result<(), StorageError> {
+    pub(super) fn write_master_key_file_atomic(
+        target_path: &Path,
+        key: &[u8],
+    ) -> Result<(), StorageError> {
         let parent = target_path.parent().ok_or_else(|| {
             StorageError::Keyring("local master key path has no parent directory".to_owned())
         })?;

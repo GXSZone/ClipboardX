@@ -3,6 +3,7 @@
 //! guards, and main-window role resolution.
 
 use std::sync::OnceLock;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cbx_model::{
     BASE_DPI, ScreenPoint, ScreenRect, WindowRole, global_subclass_chain_table,
@@ -15,9 +16,10 @@ use windows::Win32::Graphics::Dwm::{
     DwmSetWindowAttribute,
 };
 use windows::Win32::Graphics::Gdi::{
-    GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint, MonitorFromWindow,
+    GetMonitorInfoW, HMONITOR, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromPoint,
+    MonitorFromWindow,
 };
-use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress};
+use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::AttachThreadInput;
 use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetAsyncKeyState};
 use windows::Win32::UI::WindowsAndMessaging::{
@@ -420,6 +422,79 @@ pub(crate) fn monitor_work_area_for_window(hwnd: HWND) -> Option<ScreenRect> {
     }
 }
 
+pub(crate) fn monitor_full_rect_for_window(hwnd: HWND) -> Option<ScreenRect> {
+    // SAFETY: Read-only Win32 monitor bounds lookup for a live `hwnd`.
+    unsafe {
+        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
+        let mut info = MONITORINFO {
+            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+            ..Default::default()
+        };
+        if GetMonitorInfoW(monitor, &mut info).as_bool() {
+            let m = info.rcMonitor;
+            Some((m.left, m.top, m.right, m.bottom))
+        } else {
+            None
+        }
+    }
+}
+
+/// Queries per-monitor effective DPI scale factor (`1.0` = 96 DPI) at `(phys_x, phys_y)` via
+/// dynamically resolved `shcore!GetDpiForMonitor` (`MDT_EFFECTIVE_DPI = 0`).
+pub(crate) fn monitor_scale_factor_at_point(phys_x: i32, phys_y: i32) -> Option<f32> {
+    type GetDpiForMonitorFn = unsafe extern "system" fn(HMONITOR, i32, *mut u32, *mut u32) -> i32;
+    static GET_DPI_FOR_MONITOR: OnceLock<Option<GetDpiForMonitorFn>> = OnceLock::new();
+
+    let func = (*GET_DPI_FOR_MONITOR.get_or_init(|| {
+        const SHCORE_UTF16: &[u16] = &[
+            b's' as u16,
+            b'h' as u16,
+            b'c' as u16,
+            b'o' as u16,
+            b'r' as u16,
+            b'e' as u16,
+            b'.' as u16,
+            b'd' as u16,
+            b'l' as u16,
+            b'l' as u16,
+            0,
+        ];
+        // SAFETY: `LoadLibraryW("shcore.dll")` + `GetProcAddress("GetDpiForMonitor")` dynamically
+        // resolves the Windows 8.1+ per-monitor DPI query without hard import assumptions.
+        unsafe {
+            let module = GetModuleHandleW(PCWSTR(SHCORE_UTF16.as_ptr()))
+                .or_else(|_| LoadLibraryW(PCWSTR(SHCORE_UTF16.as_ptr())))
+                .ok()?;
+            let proc = GetProcAddress(module, PCSTR(c"GetDpiForMonitor".as_ptr().cast()))?;
+            Some(std::mem::transmute::<
+                unsafe extern "system" fn() -> isize,
+                GetDpiForMonitorFn,
+            >(proc))
+        }
+    }))?;
+
+    let pt = POINT {
+        x: phys_x,
+        y: phys_y,
+    };
+    // SAFETY: `MonitorFromPoint` returns a valid `HMONITOR` handle and `GetDpiForMonitor` writes
+    // effective horizontal/vertical DPI into stack `u32` variables (`S_OK == 0`).
+    unsafe {
+        let monitor = MonitorFromPoint(pt, MONITOR_DEFAULTTONEAREST);
+        if monitor.is_invalid() {
+            return None;
+        }
+        let mut dpi_x: u32 = 0;
+        let mut dpi_y: u32 = 0;
+        if func(monitor, 0, &mut dpi_x, &mut dpi_y) == 0 && dpi_x > 0 {
+            let scale = dpi_x as f32 / BASE_DPI as f32;
+            scale.is_finite().then(|| scale.clamp(0.5, 4.0))
+        } else {
+            None
+        }
+    }
+}
+
 /// Disables OS DWM non-client shadow, system rounding, and 1px rectangular border so custom
 /// transparent shadows fade cleanly without rectangular frame artifacts.
 ///
@@ -450,6 +525,19 @@ pub(crate) unsafe fn suppress_dwm_frame_and_shadow(hwnd: HWND) {
             std::mem::size_of::<u32>() as u32,
         );
     }
+}
+
+static NO_ACTIVATE_CLICK_MODE: AtomicBool = AtomicBool::new(false);
+
+/// Controls whether Win32 mouse clicks on ClipboardX surfaces return `MA_NOACTIVATE` so
+/// focus-sensitive external transient popups (such as browser extension popups) stay open.
+pub(crate) fn set_no_activate_click_mode(enabled: bool) {
+    NO_ACTIVATE_CLICK_MODE.store(enabled, Ordering::Release);
+}
+
+/// Returns whether non-activating click passthrough is currently armed across ClipboardX HWNDs.
+pub(crate) fn is_no_activate_click_mode() -> bool {
+    NO_ACTIVATE_CLICK_MODE.load(Ordering::Acquire)
 }
 
 /// Installs `wrapper_proc` on `hwnd` at most once using the shared [`SubclassChainTable`].

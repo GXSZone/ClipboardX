@@ -223,7 +223,7 @@ impl ThemeTokens {
                 self.bg_surface = surface.mix(RgbHex(0xFFFFFF), 0.055);
                 self.bg_subcard = surface.mix(RgbHex(0xFFFFFF), 0.105);
                 self.bg_recessed = surface.mix(RgbHex(0xFFFFFF), 0.075);
-                self.bg_hover = self.bg_recessed;
+                self.bg_hover = surface.mix(RgbHex(0xFFFFFF), 0.12);
                 self.bg_input = self.bg_recessed;
                 self.bg_control_secondary = surface.mix(RgbHex(0xFFFFFF), 0.145);
                 self.bg_elevated = self.bg_control_secondary;
@@ -259,12 +259,13 @@ impl ThemeTokens {
                     win.mix(RgbHex(0xFFFFFF), 0.72)
                 };
                 let recessed = win.mix(RgbHex(0x0F172A), 0.045);
+                let hover = win.mix(RgbHex(0x0F172A), 0.078);
                 let secondary = win.mix(RgbHex(0x0F172A), 0.068);
                 self.bg_window = win;
                 self.bg_surface = island;
                 self.bg_subcard = subcard;
                 self.bg_recessed = recessed;
-                self.bg_hover = recessed;
+                self.bg_hover = hover;
                 self.bg_input = recessed;
                 self.bg_control_secondary = secondary;
                 self.bg_elevated = secondary;
@@ -334,7 +335,7 @@ pub const ONE_DARK_TOKENS: ThemeTokens = ThemeTokens {
     bg_recessed: RgbHex(0x1E232E),
     bg_control_secondary: RgbHex(0x2B313E),
     bg_elevated: RgbHex(0x2B313E),
-    bg_hover: RgbHex(0x1E232E),
+    bg_hover: RgbHex(0x262D3B),
     bg_selected: RgbHex(0x223452),
     bg_selected_keycap: RgbHex(0x2B436B),
     bg_keycap: RgbHex(0x282E3B),
@@ -375,7 +376,7 @@ pub const MINIMAL_LIGHT_TOKENS: ThemeTokens = ThemeTokens {
     bg_recessed: RgbHex(0xF3F6FA),
     bg_control_secondary: RgbHex(0xEFF2F7),
     bg_elevated: RgbHex(0xEFF2F7),
-    bg_hover: RgbHex(0xF3F6FA),
+    bg_hover: RgbHex(0xE8EEF6),
     bg_selected: RgbHex(0xE8F1FF),
     bg_selected_keycap: RgbHex(0xD6E6FF),
     bg_keycap: RgbHex(0xE5EAF2),
@@ -415,7 +416,7 @@ pub const CATPPUCCIN_MOCHA_TOKENS: ThemeTokens = ThemeTokens {
     bg_recessed: RgbHex(0x282B3E),
     bg_control_secondary: RgbHex(0x3B3E54),
     bg_elevated: RgbHex(0x3B3E54),
-    bg_hover: RgbHex(0x282B3E),
+    bg_hover: RgbHex(0x30344B),
     bg_selected: RgbHex(0x363A59),
     bg_selected_keycap: RgbHex(0x454A70),
     bg_keycap: RgbHex(0x36394E),
@@ -455,7 +456,7 @@ pub const CATPPUCCIN_LATTE_TOKENS: ThemeTokens = ThemeTokens {
     bg_recessed: RgbHex(0xEFF1F6),
     bg_control_secondary: RgbHex(0xE6E9F0),
     bg_elevated: RgbHex(0xE6E9F0),
-    bg_hover: RgbHex(0xEFF1F6),
+    bg_hover: RgbHex(0xE3E8F2),
     bg_selected: RgbHex(0xE4ECFE),
     bg_selected_keycap: RgbHex(0xD2E0FD),
     bg_keycap: RgbHex(0xE2E5EE),
@@ -491,8 +492,8 @@ pub const CATPPUCCIN_LATTE_TOKENS: ThemeTokens = ThemeTokens {
 pub struct LayoutSpec;
 
 impl LayoutSpec {
-    pub const WINDOW_DUAL_WIDTH: f32 = 700.0;
-    pub const WINDOW_DUAL_MIN_WIDTH: f32 = 620.0;
+    pub const WINDOW_DUAL_WIDTH: f32 = 768.0;
+    pub const WINDOW_DUAL_MIN_WIDTH: f32 = 688.0;
     pub const WINDOW_SLIM_WIDTH: f32 = 336.0;
     pub const WINDOW_SLIM_MIN_WIDTH: f32 = 320.0;
     pub const WINDOW_HEIGHT: f32 = 440.0;
@@ -502,25 +503,24 @@ impl LayoutSpec {
     pub const STICKER_RADIUS: f32 = 13.0;
     pub const STICKER_SLOT_RADIUS: f32 = 9.0;
 
-    pub const TOPBAR_DUAL_HEIGHT: f32 = 32.0;
-    pub const TOPBAR_SLIM_HEIGHT: f32 = 30.0;
-    pub const FILTER_STRIP_HEIGHT: f32 = 28.0;
+    pub const TOPBAR_DUAL_HEIGHT: f32 = 26.0;
+    pub const TOPBAR_SLIM_HEIGHT: f32 = 26.0;
+    pub const FILTER_STRIP_HEIGHT: f32 = 26.0;
     pub const FILTER_STRIP_SLIM_HEIGHT: f32 = 26.0;
     pub const FOOTER_HEIGHT: f32 = 18.0;
-    pub const FOOTER_SLIM_HEIGHT: f32 = 16.0;
+    pub const FOOTER_SLIM_HEIGHT: f32 = 18.0;
 
-    pub const LEFT_LIST_WIDTH: f32 = 244.0;
-    pub const VAULT_LEFT_LIST_WIDTH: f32 = 236.0;
+    pub const LEFT_LIST_WIDTH: f32 = 316.0;
+    pub const VAULT_LEFT_LIST_WIDTH: f32 = 316.0;
     pub const RIGHT_PREVIEW_WIDTH: f32 = 422.0;
-    pub const VAULT_RIGHT_DETAIL_WIDTH: f32 = 430.0;
+    pub const VAULT_RIGHT_DETAIL_WIDTH: f32 = 422.0;
     pub const RIGHT_SURFACE_RADIUS: f32 = 12.0;
     pub const SUBCARD_RADIUS: f32 = 10.0;
 
     pub const LIST_ROW_HEIGHT: f32 = 46.0;
     pub const LIST_ROW_VAULT_HEIGHT: f32 = 45.0;
-    pub const LIST_ROW_SLIM_HEIGHT: f32 = 44.0;
+    pub const LIST_ROW_SLIM_HEIGHT: f32 = 46.0;
     pub const LIST_ROW_SLIM_ACCOUNT_HEIGHT: f32 = 46.0;
-    pub const LIST_ROW_SLIM_ACCOUNT_EXPANDED_HEIGHT: f32 = 81.0;
     pub const LIST_ROW_COMPACT_SINGLE_HEIGHT: f32 = 31.0;
     pub const LIST_ROW_GAP: f32 = 2.0;
     pub const LIST_ROW_VAULT_GAP: f32 = 3.0;

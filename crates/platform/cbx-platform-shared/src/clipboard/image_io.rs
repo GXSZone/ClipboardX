@@ -498,11 +498,48 @@ pub fn decode_win32_dib_to_png(dib_bytes: &[u8]) -> Option<(Vec<u8>, u32, u32)> 
         u32::from_le_bytes([dib_bytes[16], dib_bytes[17], dib_bytes[18], dib_bytes[19]]);
 
     // Fast, exact path for 32-bit and 24-bit uncompressed BI_RGB (0) and 32-bit standard BGRA BI_BITFIELDS (3).
-    if (bpp == 32 && compression == 0) || (bpp == 24 && compression == 0) {
-        let mut pixel_offset = header_size;
-        if bpp == 32 && header_size == 40 && compression == 3 {
-            pixel_offset = pixel_offset.saturating_add(12);
-        }
+    let standard_bgra_bitfields_offset = if bpp == 32 && compression == 3 {
+        let mask_pos = if header_size == 40 {
+            Some((40usize, 52usize))
+        } else if header_size >= 52 {
+            Some((40usize, header_size))
+        } else {
+            None
+        };
+        mask_pos.and_then(|(m_off, px_off)| {
+            if dib_bytes.len() < m_off + 12 {
+                return None;
+            }
+            let r_mask = u32::from_le_bytes([
+                dib_bytes[m_off],
+                dib_bytes[m_off + 1],
+                dib_bytes[m_off + 2],
+                dib_bytes[m_off + 3],
+            ]);
+            let g_mask = u32::from_le_bytes([
+                dib_bytes[m_off + 4],
+                dib_bytes[m_off + 5],
+                dib_bytes[m_off + 6],
+                dib_bytes[m_off + 7],
+            ]);
+            let b_mask = u32::from_le_bytes([
+                dib_bytes[m_off + 8],
+                dib_bytes[m_off + 9],
+                dib_bytes[m_off + 10],
+                dib_bytes[m_off + 11],
+            ]);
+            (r_mask == 0x00FF_0000 && g_mask == 0x0000_FF00 && b_mask == 0x0000_00FF)
+                .then_some(px_off)
+        })
+    } else {
+        None
+    };
+
+    if (bpp == 32 && compression == 0)
+        || (bpp == 24 && compression == 0)
+        || standard_bgra_bitfields_offset.is_some()
+    {
+        let pixel_offset = standard_bgra_bitfields_offset.unwrap_or(header_size);
         let stride = (usize::from(bpp) * (width as usize)).div_ceil(32) * 4;
         let needed = pixel_offset.checked_add(stride.checked_mul(height as usize)?)?;
         if dib_bytes.len() < needed {
@@ -1006,6 +1043,42 @@ mod tests {
         let (healed_png, _, _) = decode_win32_dib_to_png(&gdi_dib).unwrap_or_default();
         if let Ok(healed) = image::load_from_memory(&healed_png) {
             assert_eq!(healed.into_rgba8().get_pixel(0, 0)[3], 255);
+        }
+    }
+
+    #[test]
+    fn counterexample_win32_32bit_bi_bitfields_v1_and_dibv5_preserve_translucent_alpha() {
+        fn build_bgra_bitfields_dib(header_size: u32, px: [u8; 4]) -> Vec<u8> {
+            let extra_masks = if header_size == 40 { 12usize } else { 0usize };
+            let mut buf = vec![0u8; (header_size as usize) + extra_masks + 4];
+            buf[0..4].copy_from_slice(&header_size.to_le_bytes());
+            buf[4..8].copy_from_slice(&1i32.to_le_bytes());
+            buf[8..12].copy_from_slice(&(-1i32).to_le_bytes()); // top-down 1x1
+            buf[12..14].copy_from_slice(&1u16.to_le_bytes());
+            buf[14..16].copy_from_slice(&32u16.to_le_bytes());
+            buf[16..20].copy_from_slice(&3u32.to_le_bytes()); // BI_BITFIELDS
+            buf[40..44].copy_from_slice(&0x00FF_0000u32.to_le_bytes());
+            buf[44..48].copy_from_slice(&0x0000_FF00u32.to_le_bytes());
+            buf[48..52].copy_from_slice(&0x0000_00FFu32.to_le_bytes());
+            if header_size >= 56 {
+                buf[52..56].copy_from_slice(&0xFF00_0000u32.to_le_bytes());
+            }
+            let px_off = (header_size as usize) + extra_masks;
+            buf[px_off..px_off + 4].copy_from_slice(&px);
+            buf
+        }
+
+        // BGRA [B=30, G=140, R=250, A=96] -> RGBA [250, 140, 30, 96]
+        for hdr in [40u32, 108u32, 124u32] {
+            let dib = build_bgra_bitfields_dib(hdr, [30, 140, 250, 96]);
+            let (png, w, h) = decode_win32_dib_to_png(&dib).unwrap_or_default();
+            assert_eq!((w, h), (1, 1), "header_size={hdr}");
+            let rgba = image::load_from_memory(&png).ok().map(|d| d.into_rgba8());
+            assert_eq!(
+                rgba.as_ref().map(|img| *img.get_pixel(0, 0)),
+                Some(image::Rgba([250, 140, 30, 96])),
+                "alpha or channels corrupted for header_size={hdr}"
+            );
         }
     }
 }

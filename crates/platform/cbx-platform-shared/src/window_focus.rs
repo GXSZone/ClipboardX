@@ -44,6 +44,13 @@ pub trait WindowFocusBackend: Send + Sync {
         false
     }
 
+    /// Returns `true` when `token` identifies a transient popup window (such as a browser
+    /// extension popup or tray flyout) that closes immediately if another process steals
+    /// OS foreground activation.
+    fn is_transient_popup_target(&self, _token: ForegroundWindowToken) -> bool {
+        false
+    }
+
     /// Returns `true` when the currently focused OS foreground window belongs to this process.
     fn is_own_process_foreground(&self) -> bool;
 
@@ -79,6 +86,26 @@ pub trait WindowFocusBackend: Send + Sync {
         phys_visual_h: i32,
         phys_shadow_margin: i32,
     );
+
+    /// Positions the registered transient popup window at an exact physical visual origin,
+    /// optionally promoting it to the foreground and excluding it from OS screen capture.
+    /// Returns `true` when OS screen-capture exclusion is confirmed active for the popup.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "exact transient popup placement specifies physical bounds, shadow margin, activation, and capture affinity"
+    )]
+    fn place_transient_popup_exact(
+        &self,
+        _phys_vis_x: i32,
+        _phys_vis_y: i32,
+        _phys_vis_w: i32,
+        _phys_vis_h: i32,
+        _phys_shadow_margin: i32,
+        _activate: bool,
+        _exclude_from_capture: bool,
+    ) -> bool {
+        false
+    }
 
     /// Configures and positions the non-activating hover preview popup beside the main panel.
     /// Returns `true` if placed on the left, `false` if placed on the right.

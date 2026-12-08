@@ -557,7 +557,7 @@ fn extract_binary_from_zip_with_limit(
                 || name.eq_ignore_ascii_case("ClipboardX.exe")
                 || name.eq_ignore_ascii_case("clipboardx-app.exe")
                 || name.eq_ignore_ascii_case("cbx-app.exe")
-                || name == "ClipboardX"
+                || name.eq_ignore_ascii_case("clipboardx")
                 || name == "clipboardx-app"
                 || name == "cbx-app")
         {

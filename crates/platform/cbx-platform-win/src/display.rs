@@ -435,6 +435,10 @@ impl DisplayBackend for WinDisplayBackend {
         crate::ffi::win32_hwnd::monitor_work_area_at_point(phys_x, phys_y)
     }
 
+    fn monitor_scale_factor_at(&self, phys_x: i32, phys_y: i32) -> Option<f32> {
+        crate::ffi::win32_hwnd::monitor_scale_factor_at_point(phys_x, phys_y)
+    }
+
     fn all_monitor_work_areas(&self) -> Vec<ScreenRect> {
         win_impl::all_monitor_work_areas()
     }

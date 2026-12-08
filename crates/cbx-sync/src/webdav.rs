@@ -196,6 +196,11 @@ impl WebDavTransport {
                 "WebDAV endpoint URL must start with https:// or http://".to_owned(),
             ));
         }
+        if lower_url.starts_with("http://") && !is_private_or_loopback_endpoint(&lower_url) {
+            return Err(SyncError::InvalidConfig(
+                "plaintext http:// WebDAV is restricted to loopback or private LAN addresses; use https:// for public endpoints".to_owned(),
+            ));
+        }
 
         let remote_root = normalize_rel_path(&remote_dir.into(), true)?;
         let user = username.into();
@@ -442,18 +447,57 @@ fn build_webdav_agent(use_env_proxy: bool) -> Agent {
         .into()
 }
 
-fn is_loopback_endpoint(lower_url: &str) -> bool {
+fn extract_endpoint_host(lower_url: &str) -> &str {
     let after_scheme = lower_url
         .strip_prefix("http://")
         .or_else(|| lower_url.strip_prefix("https://"))
         .unwrap_or(lower_url);
     let authority = after_scheme.split('/').next().unwrap_or("");
-    let host = if let Some(bracketed) = authority.strip_prefix('[') {
+    let host_port = authority
+        .rsplit_once('@')
+        .map_or(authority, |(_, right)| right);
+    if let Some(bracketed) = host_port.strip_prefix('[') {
         bracketed.split(']').next().unwrap_or("")
     } else {
-        authority.split(':').next().unwrap_or("")
-    };
+        host_port.split(':').next().unwrap_or("")
+    }
+}
+
+fn is_loopback_endpoint(lower_url: &str) -> bool {
+    let host = extract_endpoint_host(lower_url);
     matches!(host, "127.0.0.1" | "localhost" | "::1")
+}
+
+fn is_private_or_loopback_endpoint(lower_url: &str) -> bool {
+    let host = extract_endpoint_host(lower_url);
+    if host.is_empty() {
+        return false;
+    }
+    if matches!(host, "localhost")
+        || host.ends_with(".localhost")
+        || host.ends_with(".local")
+        || host.ends_with(".lan")
+        || host.ends_with(".internal")
+        || (!host.contains('.') && !host.contains(':'))
+    {
+        return true;
+    }
+    if let Ok(ip) = host.parse::<std::net::IpAddr>() {
+        return match ip {
+            std::net::IpAddr::V4(v4) => {
+                let oct = v4.octets();
+                v4.is_loopback()
+                    || v4.is_private()
+                    || v4.is_link_local()
+                    || (oct[0] == 100 && (64..=127).contains(&oct[1]))
+            }
+            std::net::IpAddr::V6(v6) => {
+                let seg0 = v6.segments()[0];
+                v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
+            }
+        };
+    }
+    false
 }
 
 fn percent_encode_path_segment(segment: &str) -> String {
@@ -670,5 +714,62 @@ mod tests {
         );
         assert!(normalize_rel_path("../secret", false).is_err());
         assert!(normalize_rel_path("batches/../../etc/passwd", false).is_err());
+    }
+
+    #[test]
+    fn counterexample_public_plaintext_http_webdav_rejected_while_lan_and_https_allowed() {
+        assert!(
+            WebDavTransport::new(
+                "http://dav.example.com/dav",
+                "user",
+                Zeroizing::new("secret".to_owned()),
+                "ClipboardX-Sync",
+            )
+            .is_err()
+        );
+        assert!(
+            WebDavTransport::new(
+                "http://8.8.8.8:8080/dav",
+                "user",
+                Zeroizing::new("secret".to_owned()),
+                "ClipboardX-Sync",
+            )
+            .is_err()
+        );
+        for allowed in [
+            "https://dav.example.com/dav",
+            "http://127.0.0.1:5244/dav",
+            "http://192.168.1.50:5244/dav",
+            "http://10.0.0.12/dav",
+            "http://100.88.1.2:5244/dav",
+            "http://nas.local:5005/dav",
+        ] {
+            assert!(
+                WebDavTransport::new(
+                    allowed,
+                    "user",
+                    Zeroizing::new("secret".to_owned()),
+                    "ClipboardX-Sync",
+                )
+                .is_ok(),
+                "expected allowed endpoint {allowed}"
+            );
+        }
+    }
+
+    #[test]
+    fn property_plaintext_http_policy_allows_only_private_or_loopback_hosts() {
+        for (url, expected) in [
+            ("http://localhost:8080/dav", true),
+            ("http://[::1]:8080/dav", true),
+            ("http://[fd12:3456::1]:5244/dav", true),
+            ("http://172.16.0.1/dav", true),
+            ("http://172.31.255.254/dav", true),
+            ("http://172.32.0.1/dav", false),
+            ("http://1.1.1.1/dav", false),
+            ("http://cloud.jianguoyun.com/dav", false),
+        ] {
+            assert_eq!(is_private_or_loopback_endpoint(url), expected, "url={url}");
+        }
     }
 }

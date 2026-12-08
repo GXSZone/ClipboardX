@@ -91,6 +91,7 @@ pub fn merge_imported_config_for_os(
     merged.remembered_dual_width = local.remembered_dual_width;
     merged.hover_preview_height = local.hover_preview_height;
     merged.ignored_update_version = local.ignored_update_version.clone();
+    merged.sync_device_name = local.sync_device_name.clone();
 
     let is_cross_os = matches!(archive_source_os, Some(src) if src != local_os);
     if is_cross_os {
@@ -98,6 +99,7 @@ pub fn merge_imported_config_for_os(
         merged.compact_hotkey = local.compact_hotkey.clone();
         merged.pause_hotkey = local.pause_hotkey.clone();
         merged.queue_paste_hotkey = local.queue_paste_hotkey.clone();
+        merged.external_editor_command = local.external_editor_command.clone();
         return merged;
     }
 

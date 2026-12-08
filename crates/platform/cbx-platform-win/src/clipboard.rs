@@ -334,9 +334,10 @@ mod win_native {
 
         // SAFETY: `clip_guard` holds the clipboard open for single-lock multi-format extraction,
         // including custom registered formats (`>= 0xC000`) when `collect_native_raw` is enabled.
-        let (formats, native_formats, files, atomic_text, native_png, raw_dib) = unsafe {
+        let (formats, native_formats, deferred_word_link, files, atomic_text, native_png, raw_dib) = unsafe {
             let (formats, native_formats) =
                 enumerate_formats_and_native_raw_unlocked(collect_native_raw);
+            let deferred_word_link = cbx_platform_shared::has_deferred_word_link_formats(&formats);
             let files = if IsClipboardFormatAvailable(CF_HDROP_ID).is_ok() {
                 read_hdrop_paths_unlocked()
             } else {
@@ -346,9 +347,9 @@ mod win_native {
             let custom = cached_custom_formats();
             let atomic_text = read_atomic_text_unlocked(seq_before, MAX_CLIP_TEXT_BYTES);
 
-            let native_png = if custom.png_id != 0
-                && IsClipboardFormatAvailable(custom.png_id).is_ok()
-            {
+            let native_png = if deferred_word_link {
+                None
+            } else if custom.png_id != 0 && IsClipboardFormatAvailable(custom.png_id).is_ok() {
                 read_clipboard_bytes_unlocked(custom.png_id, MAX_CLIP_IMAGE_RAW_BYTES, true)
             } else if custom.mime_png_id != 0
                 && IsClipboardFormatAvailable(custom.mime_png_id).is_ok()
@@ -358,7 +359,7 @@ mod win_native {
                 None
             };
 
-            let raw_dib = if native_png.is_none() {
+            let raw_dib = if !deferred_word_link && native_png.is_none() {
                 if IsClipboardFormatAvailable(CF_DIBV5_ID).is_ok() {
                     read_clipboard_bytes_unlocked(CF_DIBV5_ID, MAX_CLIP_IMAGE_RAW_BYTES, true)
                         .or_else(|| {
@@ -376,6 +377,7 @@ mod win_native {
             (
                 formats,
                 native_formats,
+                deferred_word_link,
                 files,
                 atomic_text,
                 native_png,
@@ -397,6 +399,7 @@ mod win_native {
             atomic_text: Some(atomic_text),
             has_image,
             native_png,
+            deferred_word_link_object: deferred_word_link,
             native_formats,
             ..RawClipboardData::default()
         };
@@ -731,6 +734,16 @@ impl ClipboardBackend for WinClipboardBackend {
 
     fn has_confidential_marker(&self) -> bool {
         win_native::has_confidential_marker()
+    }
+
+    fn has_deferred_word_link_object(&self) -> bool {
+        let Some(_guard) = crate::ffi::win32_clip::ClipboardOpenGuard::open() else {
+            return false;
+        };
+        // SAFETY: `_guard` holds the Win32 clipboard open on this thread.
+        let (formats, _) =
+            unsafe { crate::ffi::win32_clip::enumerate_formats_and_native_raw_unlocked(false) };
+        cbx_platform_shared::has_deferred_word_link_formats(&formats)
     }
 
     fn read_atomic_text_snapshot(&self, max_bytes: usize) -> AtomicTextSnapshotResult {

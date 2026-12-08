@@ -28,6 +28,17 @@ pub trait WindowFrameBackend: Send + Sync {
     /// Raises the main floating window to the visual front and requests foreground activation.
     fn bring_main_window_to_front(&self, keep_topmost: bool);
 
+    /// Shows and raises the main floating window at the visual front without stealing OS
+    /// foreground activation (`SW_SHOWNOACTIVATE` + `SWP_NOACTIVATE`).
+    fn show_main_window_no_activate(&self, keep_topmost: bool) {
+        let _ = self.set_main_window_visible(true);
+        self.set_main_window_topmost(keep_topmost);
+    }
+
+    /// Controls whether mouse clicks on the main floating window suppress automatic OS foreground
+    /// activation (`WM_MOUSEACTIVATE -> MA_NOACTIVATE`) so transient external popups stay open.
+    fn set_main_window_no_activate_click(&self, _enabled: bool) {}
+
     /// Configures custom transparent shadow margins and rounded-corner hit-test pass-through.
     fn configure_custom_shadow_window(&self, phys_shadow_margin: i32, phys_corner_radius: i32);
 

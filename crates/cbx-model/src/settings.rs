@@ -272,7 +272,7 @@ fn default_pin_opacity_percent() -> u8 {
 }
 
 fn default_capsule_collapse_delay_ms() -> u64 {
-    300
+    0
 }
 
 fn default_queue_paste_hotkey() -> String {
@@ -464,7 +464,7 @@ impl AppConfig {
     pub const UI_SCALE_MAX: u16 = 150;
     pub const UI_SCALE_STEP: u16 = 5;
     pub const UI_SCALE_PRESETS: &'static [u16] = &[100, 115, 125, 140];
-    pub const CAPSULE_COLLAPSE_DELAY_PRESETS_MS: &'static [u64] = &[0, 300, 650, 1000, 2000];
+    pub const CAPSULE_COLLAPSE_DELAY_PRESETS_MS: &'static [u64] = &[0, 650, 1000, 2000];
     pub const PIN_OPACITY_PRESETS: &'static [u8] = &[70, 85, 95, 100];
     pub const OTP_EXPIRE_PRESETS_SECS: &'static [u32] = &[0, 60, 180, 300];
     pub const WINDOW_HEIGHT_MIN: f32 = 340.0;
@@ -670,10 +670,14 @@ impl AppConfig {
     }
 
     pub fn effective_dual_width(&self) -> f32 {
-        match self.remembered_dual_width {
-            Some(w) if w.is_finite() => Self::clamp_dual_width(w),
+        let min_for_slim = self.effective_slim_width() + self.scale_px(352.0);
+        let candidate = match self.remembered_dual_width {
+            Some(w) if w.is_finite() && (w - 700.0).abs() > 0.5 => Self::clamp_dual_width(w),
             _ => self.scaled_dual_width(),
-        }
+        };
+        candidate
+            .max(min_for_slim)
+            .clamp(Self::DUAL_WIDTH_MIN, Self::DUAL_WIDTH_MAX)
     }
 
     pub fn effective_window_height(&self) -> f32 {
@@ -683,16 +687,66 @@ impl AppConfig {
         }
     }
 
+    /// Normalizes legacy configuration fields loaded from disk (such as retired `300ms`
+    /// pointer-leave collapse delay or narrow pre-drawer dual-pane widths).
+    pub fn normalize_legacy_fields(&mut self) {
+        if self.capsule_collapse_delay_ms == 300 {
+            self.capsule_collapse_delay_ms = 0;
+        }
+        if let Some(w) = self.remembered_dual_width
+            && (!w.is_finite() || (w - 700.0).abs() <= 0.5)
+        {
+            self.remembered_dual_width = None;
+        }
+    }
+
+    /// Computes the left list column logical width so that the left column in dual-pane mode
+    /// has the exact same inner width as the single-column slim mode (`slim_width - 2 * pad_x`).
+    pub fn effective_left_column_width(&self) -> f32 {
+        let pad_x = self.scale_px(10.0);
+        (self.effective_slim_width() - pad_x * 2.0)
+            .round()
+            .max(self.scale_px(240.0))
+    }
+
     pub fn scaled_left_list_width(&self) -> f32 {
-        (LayoutSpec::LEFT_LIST_WIDTH * self.ui_scale_factor()).round()
+        self.effective_left_column_width()
     }
 
     pub fn scaled_vault_left_list_width(&self) -> f32 {
-        (LayoutSpec::VAULT_LEFT_LIST_WIDTH * self.ui_scale_factor()).round()
+        self.effective_left_column_width()
     }
 
     pub fn scaled_settings_nav_width(&self) -> f32 {
         (LayoutSpec::SETTINGS_NAV_WIDTH * self.ui_scale_factor()).round()
+    }
+
+    /// Computes a damped logical list row height so that `UiScale >= 115%` scales text and badges
+    /// legibly while keeping vertical inter-row whitespace locked to the comfortable `100%` baseline.
+    pub fn compute_damped_row_height(
+        base_height: f32,
+        text_core_height: f32,
+        font_factor: f32,
+        ui_scale: f32,
+    ) -> f32 {
+        let s = ui_scale.clamp(0.5, 2.0);
+        if s <= 1.001 {
+            return (base_height * font_factor * s).round();
+        }
+        let core = text_core_height.clamp(12.0, base_height);
+        let chrome = (base_height - core).max(0.0);
+        (core * font_factor * s + chrome * font_factor).round()
+    }
+
+    /// Computes a damped logical inter-row gap so `UiScale >= 115%` keeps the same crisp
+    /// inter-row spacing as `100%` scale.
+    pub fn compute_damped_row_gap(base_gap: f32, ui_scale: f32) -> f32 {
+        let s = ui_scale.clamp(0.5, 2.0);
+        if s <= 1.001 {
+            ((base_gap * s) * 2.0).round() / 2.0
+        } else {
+            base_gap
+        }
     }
 
     /// Computes the exact logical row height for a list view whose two-line base height is
@@ -701,11 +755,16 @@ impl AppConfig {
     ///
     /// Serves as the single source of truth shared between row rendering and virtual scroll hit-testing.
     pub fn scaled_list_row_height_for(&self, two_line_base: f32) -> f32 {
-        let base = match self.list_item_style {
-            ListItemStyle::DefaultTwoLine => two_line_base,
-            ListItemStyle::CompactSingleLine => LayoutSpec::LIST_ROW_COMPACT_SINGLE_HEIGHT,
+        let (base, core) = match self.list_item_style {
+            ListItemStyle::DefaultTwoLine => (two_line_base, 30.0),
+            ListItemStyle::CompactSingleLine => (LayoutSpec::LIST_ROW_COMPACT_SINGLE_HEIGHT, 17.0),
         };
-        (base * self.ui_font_scale.factor() * self.ui_scale_factor()).round()
+        Self::compute_damped_row_height(
+            base,
+            core,
+            self.ui_font_scale.factor(),
+            self.ui_scale_factor(),
+        )
     }
 
     /// Computes the exact logical row gap for a list view whose two-line base gap is `two_line_gap`.
@@ -714,7 +773,7 @@ impl AppConfig {
             ListItemStyle::DefaultTwoLine => two_line_gap,
             ListItemStyle::CompactSingleLine => LayoutSpec::LIST_ROW_COMPACT_GAP,
         };
-        self.scale_px(base_gap)
+        Self::compute_damped_row_gap(base_gap, self.ui_scale_factor())
     }
 
     /// Computes the exact virtualized row stride (`row_height + row_gap`) guaranteed to match
@@ -767,11 +826,12 @@ mod tests {
         assert_eq!(AppConfig::preset_password_manager_blacklist().len(), 11);
         assert_eq!(cfg.ui_scale_percent, 100);
         assert_eq!(cfg.list_item_style, ListItemStyle::DefaultTwoLine);
-        assert_eq!(cfg.capsule_collapse_delay_ms, 300);
+        assert_eq!(cfg.capsule_collapse_delay_ms, 0);
         assert_eq!(cfg.ocr_language_strategy, OcrLanguageStrategy::MixedZhEn);
         assert_eq!(cfg.effective_window_height(), 440.0);
-        assert_eq!(cfg.effective_dual_width(), 700.0);
+        assert_eq!(cfg.effective_dual_width(), 768.0);
         assert_eq!(cfg.effective_slim_width(), 336.0);
+        assert_eq!(cfg.effective_left_column_width(), 316.0);
         assert_eq!(SettingsTab::ALL.len(), 9);
         assert_eq!(SettingsTab::GROUPS.len(), 3);
     }
@@ -814,10 +874,11 @@ mod tests {
         assert_eq!(cfg.effective_slim_width(), 413.0);
         cfg.remembered_slim_width = Some(200.0);
         assert_eq!(cfg.effective_slim_width(), 320.0);
+        cfg.remembered_slim_width = None;
         cfg.remembered_dual_width = Some(820.2);
         assert_eq!(cfg.effective_dual_width(), 820.0);
         cfg.remembered_dual_width = Some(500.0);
-        assert_eq!(cfg.effective_dual_width(), 620.0);
+        assert_eq!(cfg.effective_dual_width(), 688.0);
     }
 
     #[test]
@@ -838,7 +899,7 @@ mod tests {
         );
         assert_eq!(
             cfg.scaled_list_row_height_for(LayoutSpec::LIST_ROW_SLIM_HEIGHT),
-            44.0
+            46.0
         );
         assert_eq!(cfg.scaled_list_row_stride(), 48.0);
 
@@ -872,11 +933,96 @@ mod tests {
         cfg.ui_scale_percent = 125;
         cfg.ui_font_scale = UiFontScale::Compact;
         cfg.list_item_style = ListItemStyle::DefaultTwoLine;
-        assert_eq!(cfg.scaled_dual_width(), 875.0);
+        assert_eq!(cfg.scaled_dual_width(), 960.0);
         assert_eq!(cfg.scaled_slim_width(), 420.0);
         assert_eq!(cfg.scaled_window_height(), 550.0);
         assert_eq!(AppConfig::step_ui_scale(100, 5), 105);
         assert_eq!(AppConfig::step_ui_scale(150, 5), 150);
         assert_eq!(AppConfig::step_ui_scale(90, -5), 90);
+    }
+
+    #[test]
+    fn counterexample_legacy_300ms_collapse_delay_migrates_to_0ms_and_excludes_300ms_preset() {
+        assert!(!AppConfig::CAPSULE_COLLAPSE_DELAY_PRESETS_MS.contains(&300));
+        assert_eq!(AppConfig::CAPSULE_COLLAPSE_DELAY_PRESETS_MS[0], 0);
+
+        let mut legacy_cfg = AppConfig {
+            capsule_collapse_delay_ms: 300,
+            remembered_dual_width: Some(700.0),
+            ..Default::default()
+        };
+        legacy_cfg.normalize_legacy_fields();
+        assert_eq!(legacy_cfg.capsule_collapse_delay_ms, 0);
+        assert_eq!(legacy_cfg.remembered_dual_width, None);
+        assert_eq!(legacy_cfg.effective_dual_width(), 768.0);
+    }
+
+    #[test]
+    fn counterexample_ui_scale_115_to_150_locks_inter_row_whitespace_to_100_percent_baseline() {
+        let base_h = LayoutSpec::LIST_ROW_HEIGHT;
+        let core_h = 30.0;
+        let baseline_chrome = base_h - core_h;
+        let baseline_gap = LayoutSpec::LIST_ROW_GAP;
+
+        for &scale_pct in &[115_u16, 125, 140, 150] {
+            let s = f32::from(scale_pct) / 100.0;
+            let damped_h = AppConfig::compute_damped_row_height(base_h, core_h, 1.0, s);
+            let damped_gap = AppConfig::compute_damped_row_gap(baseline_gap, s);
+            let naive_linear_h = (base_h * s).round();
+
+            assert!(
+                damped_h < naive_linear_h,
+                "damped row height ({damped_h}) must stay tighter than linear scaling ({naive_linear_h}) at {scale_pct}%"
+            );
+            assert_eq!(damped_gap, baseline_gap);
+            let actual_chrome = damped_h - (core_h * s).round();
+            assert!(
+                (actual_chrome - baseline_chrome).abs() <= 1.0,
+                "vertical chrome whitespace ({actual_chrome}) drifted from 100% baseline ({baseline_chrome}) at {scale_pct}%"
+            );
+        }
+    }
+
+    #[test]
+    fn property_damped_row_height_and_left_column_width_invariants_hold_across_scales_and_slim_widths()
+     {
+        for scale_pct in (AppConfig::UI_SCALE_MIN..=AppConfig::UI_SCALE_MAX).step_by(5) {
+            for &font_scale in UiFontScale::ALL {
+                let mut prev_h = 0.0_f32;
+                for base_h in [31.0_f32, 44.0, 45.0, 46.0] {
+                    let cfg = AppConfig {
+                        ui_scale_percent: scale_pct,
+                        ui_font_scale: font_scale,
+                        list_item_style: if (base_h - 31.0).abs() < 0.1 {
+                            ListItemStyle::CompactSingleLine
+                        } else {
+                            ListItemStyle::DefaultTwoLine
+                        },
+                        ..Default::default()
+                    };
+                    let h = cfg.scaled_list_row_height_for(base_h);
+                    assert!(h >= prev_h, "row height must be monotonic in base height");
+                    prev_h = h;
+                }
+            }
+
+            for slim_px in [320.0_f32, 336.0, 380.0, 460.0, 640.0] {
+                let cfg = AppConfig {
+                    ui_scale_percent: scale_pct,
+                    remembered_slim_width: Some(slim_px),
+                    ..Default::default()
+                };
+                let slim_inner = (cfg.effective_slim_width() - cfg.scale_px(10.0) * 2.0).round();
+                assert_eq!(
+                    cfg.effective_left_column_width(),
+                    slim_inner.max(cfg.scale_px(240.0)),
+                    "dual-pane left column must match slim inner width at scale={scale_pct}%, slim={slim_px}"
+                );
+                assert!(
+                    cfg.effective_dual_width() >= cfg.effective_slim_width() + 200.0,
+                    "dual-pane width must always leave room for the right island"
+                );
+            }
+        }
     }
 }

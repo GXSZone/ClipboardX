@@ -30,6 +30,12 @@ pub trait DisplayBackend: Send + Sync {
     /// Returns the physical monitor work area containing or nearest to `(phys_x, phys_y)`.
     fn monitor_work_area_at(&self, phys_x: i32, phys_y: i32) -> Option<ScreenRect>;
 
+    /// Queries the OS DPI scale factor (`1.0` = 96 DPI) of the monitor containing or nearest
+    /// to `(phys_x, phys_y)`, returning `None` when per-monitor DPI discovery is unavailable.
+    fn monitor_scale_factor_at(&self, _phys_x: i32, _phys_y: i32) -> Option<f32> {
+        None
+    }
+
     /// Returns the physical work areas of all active desktop monitors.
     fn all_monitor_work_areas(&self) -> Vec<ScreenRect>;
 

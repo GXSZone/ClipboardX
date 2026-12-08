@@ -266,6 +266,30 @@ pub fn is_heavy_deferred_design_format(fmt: &str) -> bool {
         || low.starts_with("autodesk.")
 }
 
+/// Returns `true` when `formats` simultaneously advertises both `Link Source` and `ObjectLink`
+/// (either Win32 OLE format names or macOS Microsoft Word pasteboard UTIs), signaling a deferred
+/// Word link object whose eager image rasterization can stall the source application.
+pub fn has_deferred_word_link_formats(formats: &[String]) -> bool {
+    let mut has_link_source = false;
+    let mut has_object_link = false;
+    for raw in formats {
+        let trimmed = raw.trim();
+        if trimmed.eq_ignore_ascii_case("Link Source")
+            || trimmed.eq_ignore_ascii_case("com.microsoft.Link-Source")
+        {
+            has_link_source = true;
+        } else if trimmed.eq_ignore_ascii_case("ObjectLink")
+            || trimmed.eq_ignore_ascii_case("com.microsoft.ObjectLink")
+        {
+            has_object_link = true;
+        }
+        if has_link_source && has_object_link {
+            return true;
+        }
+    }
+    false
+}
+
 /// Returns `true` when any advertised clipboard format indicates delayed rendering save
 /// (`DelaySavingData`, e.g. Windows 11 Snipping Tool / Screen Clipping Host).
 pub fn has_delay_saving_format(formats: &[String]) -> bool {
@@ -280,6 +304,24 @@ pub fn clipboard_read_backoff_ms_for_app(app_name: &str) -> u64 {
     let stem = normalize_app_stem(app_name);
     if stem.is_empty() {
         return 0;
+    }
+    const OFFICE_AND_WPS_APPS: &[&str] = &[
+        "excel",
+        "wps",
+        "et",
+        "wpp",
+        "winword",
+        "microsoft excel",
+        "microsoft word",
+        "com.microsoft.excel",
+        "com.microsoft.word",
+        "com.kingsoft.wpsoffice",
+    ];
+    if OFFICE_AND_WPS_APPS
+        .iter()
+        .any(|kw| stem == *kw || stem.ends_with(&format!(".{kw}")))
+    {
+        return 120;
     }
     const SNIPPING_TOOLS: &[&str] = &["snippingtool", "screenclippinghost", "screensketch"];
     if SNIPPING_TOOLS
@@ -858,5 +900,45 @@ mod tests {
         assert_eq!(out[0].format_name, "Biff12");
         assert_eq!(out[1].format_name, "XML Spreadsheet");
         assert_eq!(out[2].format_name, "Csv");
+    }
+
+    #[test]
+    fn counterexample_office_and_wps_apps_receive_cooperative_120ms_read_backoff() {
+        for app in [
+            "EXCEL.EXE",
+            "C:\\Program Files\\Microsoft Office\\root\\Office16\\EXCEL.EXE",
+            "wps.exe",
+            "et.exe",
+            "WINWORD.EXE",
+            "com.microsoft.Excel",
+        ] {
+            assert_eq!(
+                clipboard_read_backoff_ms_for_app(app),
+                120,
+                "expected 120ms backoff for {app}"
+            );
+        }
+        assert_eq!(clipboard_read_backoff_ms_for_app("notepad.exe"), 0);
+    }
+
+    #[test]
+    fn property_deferred_word_link_formats_require_both_link_source_and_object_link() {
+        assert!(has_deferred_word_link_formats(&[
+            "CF_UNICODETEXT".to_owned(),
+            "Link Source".to_owned(),
+            "ObjectLink".to_owned(),
+        ]));
+        assert!(has_deferred_word_link_formats(&[
+            "com.microsoft.Link-Source".to_owned(),
+            "com.microsoft.ObjectLink".to_owned(),
+        ]));
+        for incomplete in [
+            vec!["Link Source".to_owned()],
+            vec!["ObjectLink".to_owned()],
+            vec!["Adobe Photoshop Image".to_owned(), "PNG".to_owned()],
+            Vec::new(),
+        ] {
+            assert!(!has_deferred_word_link_formats(&incomplete));
+        }
     }
 }

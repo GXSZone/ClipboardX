@@ -9,7 +9,7 @@
 use serde::{Deserialize, Serialize};
 
 /// Logical shadow expansion margin required by transparent custom-shadow windows on Windows.
-pub const WINDOWS_CUSTOM_SHADOW_MARGIN_LOGICAL: f32 = 52.0;
+pub const WINDOWS_CUSTOM_SHADOW_MARGIN_LOGICAL: f32 = 14.0;
 
 /// Target operating system family (SSOT).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
