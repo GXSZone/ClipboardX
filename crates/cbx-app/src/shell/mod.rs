@@ -31,7 +31,7 @@ use cbx_shell_fsm::{
     next_idle_reclaim_tier,
 };
 use cbx_ui_primitives::{
-    arm_hotkey_hold, is_blind_dragging, is_hotkey_held, poll_hotkey_physical_release,
+    MotionSpec, arm_hotkey_hold, is_blind_dragging, is_hotkey_held, poll_hotkey_physical_release,
     reset_window_input_arbiter,
 };
 use gpui_kit::prelude::*;
@@ -44,7 +44,9 @@ use crate::history::{HoverPreviewRequest, HoverPreviewTarget, PanelRequest};
 use crate::image_registry::release_gpu_image;
 use crate::platform_bridge::{is_panel_initially_focused, resolve_window_role_app_id};
 use crate::runtime::{AppRuntime, UiEvent};
-use crate::shell::capsule::{CAPSULE_IDLE_HEIGHT, CAPSULE_IDLE_WIDTH};
+use crate::shell::capsule::{
+    CAPSULE_EDGE_RADIUS, CAPSULE_HALF_THICKNESS, CAPSULE_SNAP_DISTANCE_LOGICAL,
+};
 use crate::shell::effect_executor::{
     bump_effect_gen, compute_initial_popup_window_bounds, resize_visual_window,
     schedule_main_window_hide, schedule_main_window_placement, sync_native_shadow_region,
@@ -58,13 +60,19 @@ use crate::shell::tray_menu::TrayMenuCommand;
 /// programmatic stage transitions never overwrite persisted custom panel dimensions.
 pub(super) static USER_RESIZE_ARMED: AtomicBool = AtomicBool::new(false);
 
-pub(super) const CAPSULE_DOCK_MARGIN_LOGICAL: f32 = 10.0;
-pub(super) const CAPSULE_SNAP_THRESHOLD_LOGICAL: f32 = 42.0;
+pub(super) const CAPSULE_DOCK_MARGIN_LOGICAL: f32 = 0.0;
+pub(super) const CAPSULE_SNAP_THRESHOLD_LOGICAL: f32 = CAPSULE_SNAP_DISTANCE_LOGICAL;
 pub(super) const CAPSULE_OVERHANG_ALLOWANCE_LOGICAL: f32 = 16.0;
-pub(super) const CAPSULE_IDLE_RADIUS: f32 = CAPSULE_IDLE_WIDTH * 0.5;
-pub(super) const CAPSULE_LEAVE_COLLAPSE_MS: u64 = 650;
-pub(super) const HOVER_OPEN_DEBOUNCE_MS: u64 = 110;
+pub(super) const CAPSULE_IDLE_RADIUS: f32 = CAPSULE_EDGE_RADIUS;
+pub(super) const HOVER_OPEN_DEBOUNCE_MS: u64 = MotionSpec::IMAGE_HOVER_DELAY_MS;
 pub(super) const HOVER_SCRUB_COALESCE_MS: u64 = 20;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SettingsOpenTarget {
+    Default,
+    Tab(SettingsTab),
+    ReleaseNotesExpanded,
+}
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum ActivePage {
@@ -93,7 +101,7 @@ pub struct ShellController {
     pub(super) active_window: Option<(AnyWindowHandle, Entity<AppWorkspaceView>)>,
     pub(super) main_window_hidden: bool,
     pub(super) main_window_opening: bool,
-    pub(super) pending_open_settings: Option<Option<SettingsTab>>,
+    pub(super) pending_open_settings: Option<SettingsOpenTarget>,
     pub(super) pending_open_standby: bool,
     pub(super) tray_menu_window: Option<(AnyWindowHandle, Instant)>,
     pub(super) tray_menu_opening: bool,
@@ -272,9 +280,8 @@ impl ShellController {
         estimate_display_scale_factor(work, logical_size)
     }
 
-    fn ensure_window(&mut self, settings_target: Option<Option<SettingsTab>>, cx: &mut App) {
+    fn ensure_window(&mut self, settings_target: Option<SettingsOpenTarget>, cx: &mut App) {
         let open_settings_immediately = settings_target.is_some();
-        let target_tab = settings_target.flatten();
         self.runtime.remember_foreground_window();
         self.capsule_hidden_for_fullscreen = false;
         self.quiet_idle_since = None;
@@ -342,13 +349,13 @@ impl ShellController {
                 view.update(cx, |ws, cx| {
                     is_pinned = ws.is_window_pinned();
                     was_capsule_standby = !was_hidden && ws.stage != FloatingStage::FullPanel;
-                    if was_capsule_standby && open_settings_immediately {
-                        ws.prepare_settings_for_capsule_expand(target_tab, window, cx);
+                    if was_capsule_standby && let Some(target) = settings_target {
+                        ws.prepare_settings_target_for_capsule_expand(target, window, cx);
                         ws.restore_full_panel(true, false, window, cx);
                     } else {
                         ws.restore_full_panel(true, false, window, cx);
-                        if open_settings_immediately {
-                            ws.open_settings(target_tab, window, cx);
+                        if let Some(target) = settings_target {
+                            ws.open_settings_target(target, window, cx);
                         } else {
                             if ws.history_snapshot_dirty && !was_capsule_standby {
                                 ws.history_snapshot_dirty = false;
@@ -511,8 +518,8 @@ impl ShellController {
             is_minimizable: false,
             inactive_frame_interval: None,
             window_min_size: Some(size(
-                px(CAPSULE_IDLE_WIDTH + pad),
-                px(CAPSULE_IDLE_HEIGHT + pad),
+                px(CAPSULE_HALF_THICKNESS + pad),
+                px(CAPSULE_HALF_THICKNESS + pad),
             )),
             window_background: WindowBackgroundAppearance::Transparent,
             ..Default::default()
@@ -541,8 +548,8 @@ impl ShellController {
                     window,
                     cx,
                 );
-                if open_settings_immediately {
-                    ws.open_settings(target_tab, window, cx);
+                if let Some(target) = settings_target {
+                    ws.open_settings_target(target, window, cx);
                 }
                 ws
             });
@@ -584,8 +591,10 @@ impl ShellController {
                         let _ = any_handle.update(cx, |_, window, cx| {
                             scale = window.scale_factor().max(0.5);
                             sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
-                            if let Some(tab_opt) = latest_settings {
-                                view.update(cx, |ws, cx| ws.open_settings(tab_opt, window, cx));
+                            if let Some(target) = latest_settings {
+                                view.update(cx, |ws, cx| {
+                                    ws.open_settings_target(target, window, cx)
+                                });
                             }
                         });
                         shell.active_window = Some((any_handle, view));
@@ -659,11 +668,15 @@ impl ShellController {
     }
 
     pub(super) fn show_settings_inline(&mut self, cx: &mut App) {
-        self.ensure_window(Some(None), cx);
+        self.ensure_window(Some(SettingsOpenTarget::Default), cx);
     }
 
     pub(super) fn show_settings_tab_inline(&mut self, tab: SettingsTab, cx: &mut App) {
-        self.ensure_window(Some(Some(tab)), cx);
+        self.ensure_window(Some(SettingsOpenTarget::Tab(tab)), cx);
+    }
+
+    pub(super) fn show_settings_release_notes_inline(&mut self, cx: &mut App) {
+        self.ensure_window(Some(SettingsOpenTarget::ReleaseNotesExpanded), cx);
     }
 
     /// Hides the resident main panel via OS-native visibility toggle (`set_main_window_visible(false)`)
@@ -816,6 +829,9 @@ impl ShellController {
                 ShellAction::Panel(PanelRequest::OpenSettings) => self.show_settings_inline(cx),
                 ShellAction::Panel(PanelRequest::OpenSettingsAbout) => {
                     self.show_settings_tab_inline(SettingsTab::AboutUpdates, cx)
+                }
+                ShellAction::Panel(PanelRequest::OpenSettingsReleaseNotes) => {
+                    self.show_settings_release_notes_inline(cx)
                 }
                 ShellAction::Panel(PanelRequest::ToggleCompact) => {
                     self.close_hover_preview(cx);

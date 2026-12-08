@@ -1,8 +1,9 @@
-//! Right-pane smart preview surface assembling precomputed content analysis,
-//! semantic insight banners, type-specific preview bodies, and bottom quick actions.
+//! Right-pane smart preview island assembling precomputed content analysis,
+//! semantic smart cards, type-specific preview bodies, and the responsive Action Dock.
 
 mod header_footer;
 pub mod media_file;
+pub mod semantic_cards;
 pub mod smart_cards;
 pub mod text_code;
 
@@ -11,6 +12,7 @@ use std::path::Path;
 use std::rc::Rc;
 use std::sync::Arc;
 
+pub use cbx_engine::format_bytes;
 pub use cbx_engine::parsers::{
     ColorFormats, JwtParts, SyntaxTokenKind, TimestampFormats, UrlParts, compute_color_formats,
     decode_base64_bytes, decode_base64_utf8, decode_jwt, format_unix_timestamp_with_offset,
@@ -28,18 +30,17 @@ use crate::platform_bridge::ui_weight_bold;
 use self::header_footer::{render_clean_action_bar, render_clean_top_meta};
 pub(crate) use self::media_file::{extract_file_paths_from_item, format_file_paths_for_copy};
 use self::media_file::{render_files_main, render_image_main};
-use self::smart_cards::{
-    render_color_main, render_masked_sensitive_body, render_semantic_insights_strip,
+use self::semantic_cards::{
+    render_base64_card, render_cron_card, render_masked_sensitive_body, render_otp_card,
+    render_semantic_insights_strip, render_timestamp_card,
 };
+use self::smart_cards::{render_color_main, render_jwt_card, render_url_card};
 pub use self::text_code::{build_query_highlights, tokens_to_highlights};
-use self::text_code::{
-    line_number_gutter_width, render_base64_main, render_code_main, render_jwt_main,
-    render_plain_text_main, render_timestamp_main, render_url_main,
-};
+use self::text_code::{line_number_gutter_width, render_code_main, render_plain_text_main};
 
 /// Maximum UTF-8 byte window loaded into UI preview widgets and `TextareaState` (`64 KiB`),
 /// preventing multi-megabyte log or JSON clips from spiking UI memory while full lossless payloads
-/// remain in encrypted SQLite for paste operations.
+/// remain in SQLite for paste operations.
 pub const MAX_PREVIEW_TEXT_BYTES: usize = 64 * 1024;
 
 /// Returns a UTF-8 char-boundary-safe prefix slice capped at `max_bytes`, plus a flag indicating
@@ -324,19 +325,20 @@ pub struct PreviewRenderProps<'a> {
     pub ocr_running: bool,
     pub search_query: &'a str,
     pub ui_scale: f32,
+    pub right_pane_width: f32,
     pub selectable_textarea: Option<&'a Entity<TextareaState>>,
     pub selected_snippet: Option<String>,
     pub mask_sensitive: bool,
     pub reveal_sensitive: bool,
 }
 
-/// Renders the right-side preview surface (`bg/surface`, radius `12px`,
-/// `16px` padding, top single-line meta, main preview body, and action footer bar).
+/// Renders the right-side preview island (`bg_surface`, radius `12px`, `p=[12,14,12,14]`, `gap=10`).
 pub fn render_preview_card(
     props: PreviewRenderProps<'_>,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
+    let ui_scale = props.ui_scale;
     let Some(item) = props.item else {
         let (title_text, hint_text) = if props.has_items {
             (
@@ -351,38 +353,38 @@ pub fn render_preview_card(
         };
         return div()
             .size_full()
-            .rounded(px(12.0))
+            .rounded(px(spx(ui_scale, LayoutSpec::RIGHT_SURFACE_RADIUS)))
             .bg(palette.bg_surface)
             .flex()
             .flex_col()
             .items_center()
             .justify_center()
-            .gap(px(6.0))
-            .px(px(24.0))
+            .gap(px(spx(ui_scale, 6.0)))
+            .px(px(spx(ui_scale, 24.0)))
             .child(
                 div()
-                    .size(px(36.0))
-                    .rounded(px(10.0))
-                    .bg(palette.bg_elevated)
+                    .size(px(spx(ui_scale, 36.0)))
+                    .rounded(px(spx(ui_scale, 10.0)))
+                    .bg(palette.accent_blue_soft)
                     .flex()
                     .items_center()
                     .justify_center()
                     .font_family(mono_font_family())
-                    .text_size(px(13.0))
+                    .text_size(px(spx(ui_scale, 13.0)))
                     .font_weight(FontWeight::BOLD)
                     .text_color(palette.accent_blue)
                     .child("CX"),
             )
             .child(
                 div()
-                    .text_size(px(13.0))
+                    .text_size(px(spx(ui_scale, 13.0)))
                     .font_weight(ui_weight_bold())
                     .text_color(palette.text_primary)
                     .child(title_text),
             )
             .child(
                 div()
-                    .text_size(px(11.0))
+                    .text_size(px(spx(ui_scale, 11.0)))
                     .text_color(palette.text_muted)
                     .text_center()
                     .child(hint_text),
@@ -398,43 +400,67 @@ pub fn render_preview_card(
         &fallback_prep
     };
 
+    let is_dedicated_cron_card = item.summary.subtype == SmartSubtype::Plain
+        && prep.semantic.cron.is_some()
+        && prep.line_count <= 2;
+    let is_dedicated_otp_card = item.summary.subtype == SmartSubtype::Plain
+        && prep.semantic.otp_code.is_some()
+        && prep.char_count <= 160;
+
     let top_meta = render_clean_top_meta(item, prep, &props, palette, callbacks);
     let semantic_strip = render_semantic_insights_strip(
+        item.summary.subtype,
+        is_dedicated_cron_card,
+        is_dedicated_otp_card,
         prep,
         props.copied_badge,
         props.mask_sensitive,
         props.reveal_sensitive,
+        ui_scale,
         palette,
         callbacks,
     );
-    let is_masked_sensitive =
-        props.mask_sensitive && !props.reveal_sensitive && prep.semantic.sensitive.is_some();
+    let is_masked_sensitive = props.mask_sensitive
+        && !props.reveal_sensitive
+        && prep.semantic.sensitive.is_some()
+        && item.summary.subtype != SmartSubtype::Jwt;
+
     let main_body = if is_masked_sensitive && let Some(sensitive) = prep.semantic.sensitive.as_ref()
     {
-        render_masked_sensitive_body(sensitive, palette, callbacks)
+        render_masked_sensitive_body(sensitive, ui_scale, palette, callbacks)
+    } else if is_dedicated_cron_card && let Some(cron) = prep.semantic.cron.as_ref() {
+        render_cron_card(
+            cron,
+            props.copied_badge,
+            ui_scale,
+            palette,
+            &callbacks.on_copy_snippet,
+        )
+    } else if is_dedicated_otp_card && let Some(otp) = prep.semantic.otp_code.as_deref() {
+        render_otp_card(
+            otp,
+            &prep.plain_truncated,
+            props.copied_badge,
+            ui_scale,
+            palette,
+            &callbacks.on_copy_snippet,
+        )
     } else {
         render_main_section(item, prep, &props, palette, callbacks)
     };
 
-    let bottom_actions = render_clean_action_bar(
-        item,
-        props.ui_scale,
-        props.selected_snippet,
-        props.copied_badge,
-        palette,
-        callbacks,
-    );
+    let bottom_actions = render_clean_action_bar(item, &props, palette, callbacks);
     div()
         .size_full()
-        .rounded(px(LayoutSpec::RIGHT_SURFACE_RADIUS))
+        .rounded(px(spx(ui_scale, LayoutSpec::RIGHT_SURFACE_RADIUS)))
         .bg(palette.bg_surface)
         .overflow_hidden()
-        .pt(px(14.0))
-        .px(px(16.0))
-        .pb(px(12.0))
+        .pt(px(spx(ui_scale, 12.0)))
+        .px(px(spx(ui_scale, 14.0)))
+        .pb(px(spx(ui_scale, 12.0)))
         .flex()
         .flex_col()
-        .gap(px(10.0))
+        .gap(px(spx(ui_scale, 10.0)))
         .child(top_meta)
         .when_some(semantic_strip, |el, strip| el.child(strip))
         .child(
@@ -465,36 +491,50 @@ fn render_main_section(
         ClipKind::Files => render_files_main(
             prep,
             copied_badge,
+            ui_scale,
             palette,
             &callbacks.on_copy_snippet,
             &callbacks.on_reveal_file,
         ),
         ClipKind::Text | ClipKind::RichText => match item.summary.subtype {
-            SmartSubtype::Color => {
-                render_color_main(prep, copied_badge, palette, &callbacks.on_copy_snippet)
-            }
-            SmartSubtype::Url => render_url_main(
+            SmartSubtype::Color => render_color_main(
+                item.summary.id,
+                prep,
+                copied_badge,
+                ui_scale,
+                palette,
+                callbacks,
+            ),
+            SmartSubtype::Url => render_url_card(
                 item,
                 prep,
                 copied_badge,
+                ui_scale,
                 palette,
                 &callbacks.on_copy_snippet,
                 &callbacks.on_open_url,
             ),
-            SmartSubtype::Jwt => {
-                render_jwt_main(prep, copied_badge, palette, &callbacks.on_copy_snippet)
-            }
-            SmartSubtype::Timestamp => render_timestamp_main(
+            SmartSubtype::Jwt => render_jwt_card(
+                prep,
+                copied_badge,
+                props.mask_sensitive && !props.reveal_sensitive,
+                ui_scale,
+                palette,
+                callbacks,
+            ),
+            SmartSubtype::Timestamp => render_timestamp_card(
                 item,
                 prep,
                 copied_badge,
+                ui_scale,
                 palette,
                 &callbacks.on_copy_snippet,
             ),
-            SmartSubtype::Base64 => render_base64_main(
+            SmartSubtype::Base64 => render_base64_card(
                 prep,
                 props.image_preview.clone(),
                 copied_badge,
+                ui_scale,
                 palette,
                 &callbacks.on_copy_snippet,
             ),

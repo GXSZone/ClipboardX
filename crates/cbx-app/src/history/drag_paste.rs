@@ -393,7 +393,7 @@ impl HistoryPanel {
         let pinned_count = self.pinned_clip_count();
         if pinned_count > 1 {
             let cfg = self.runtime.snapshot_config();
-            let stride = cfg.scaled_list_row_stride().max(24.0);
+            let stride = self.current_list_row_stride(&cfg).max(20.0);
             let delta_rows = (dy / stride).round() as isize;
             let base_pin_idx = self
                 .rows

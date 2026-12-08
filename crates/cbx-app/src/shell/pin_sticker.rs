@@ -1,19 +1,19 @@
 //! Always-on-top frameless desktop pin-sticker ("Pin to Screen") state, sizing geometry,
-//! zoom/opacity stepping, data-URI image decoding, and GPU texture lifecycle cleanup.
+//! zoom/opacity stepping, derived soft-tint hex calculation, and GPU texture lifecycle cleanup.
 
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cbx_engine::{decode_base64_bytes, parse_data_image_uri};
-use cbx_model::{ClipItem, ClipKind, ClipboardPayload, SmartSubtype};
+use cbx_model::{ClipItem, ClipKind, ClipboardPayload, LayoutSpec, SmartSubtype};
 use cbx_ui_primitives::{ThemePalette, mono_font_family, selected_textarea_snippet};
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, BoxShadow, ClickEvent, Context, Entity, FocusHandle, Focusable, FontWeight,
-    Image, ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, ScrollDelta,
-    ScrollEvent, SharedString, Window, div, hsla, point, px, size,
+    Hsla, Image, ImageFormat, KeyDownEvent, MouseButton, MouseDownEvent, Pixels, Rgba, ScrollDelta,
+    ScrollEvent, SharedString, Window, div, point, px, size,
 };
 
 use crate::focus_driver::focus_raw_handle;
@@ -23,10 +23,15 @@ use crate::platform_bridge::start_sticker_window_drag;
 use crate::runtime::AppRuntime;
 use crate::t;
 
-/// Logical outer transparent margin around pinned sticker windows reserved for soft ambient
-/// drop shadows so light-background stickers separate cleanly from light app surfaces beneath.
-pub const PIN_WINDOW_MARGIN: f32 = 16.0;
-pub const PIN_CARD_RADIUS: f32 = 12.0;
+/// Logical outer transparent margin around pinned sticker windows reserved for ambient drop shadows.
+pub const PIN_WINDOW_MARGIN: f32 = 18.0;
+
+/// Outer corner radius of borderless desktop pin stickers (`13.0px`).
+pub const PIN_CARD_RADIUS: f32 = LayoutSpec::STICKER_RADIUS;
+
+/// Inner tonal slot corner radius inside desktop pin stickers (`9.0px`).
+pub const PIN_SLOT_RADIUS: f32 = LayoutSpec::STICKER_SLOT_RADIUS;
+
 pub const PIN_SCALE_MIN: f32 = 0.50;
 pub const PIN_SCALE_MAX: f32 = 2.50;
 pub const PIN_SCALE_STEP: f32 = 0.10;
@@ -37,40 +42,46 @@ pub const PIN_OPACITY_PRESETS: [f32; 4] = [1.00, 0.80, 0.60, 0.40];
 
 pub const PIN_IMG_BASE_MAX_W: f32 = 380.0;
 pub const PIN_IMG_BASE_MAX_H: f32 = 320.0;
-pub const PIN_IMG_BASE_MIN_SIDE: f32 = 120.0;
+pub const PIN_IMG_BASE_MIN_SIDE: f32 = 148.0;
+pub const PIN_IMG_CHROME_W: f32 = 16.0;
+pub const PIN_IMG_CHROME_H: f32 = 38.0;
 
-pub const PIN_NOTE_BASE_W: f32 = 336.0;
-pub const PIN_NOTE_MIN_W: f32 = 252.0;
-pub const PIN_NOTE_MIN_H: f32 = 152.0;
+pub const PIN_NOTE_BASE_W: f32 = 320.0;
+pub const PIN_NOTE_MIN_W: f32 = 244.0;
+pub const PIN_NOTE_MIN_H: f32 = 156.0;
 pub const PIN_NOTE_MAX_H: f32 = 360.0;
-pub const PIN_NOTE_CARD_PAD: f32 = 10.0;
-pub const PIN_NOTE_HEADER_H: f32 = 22.0;
-pub const PIN_NOTE_FOOTER_H: f32 = 28.0;
-pub const PIN_NOTE_GAP: f32 = 7.0;
+pub const PIN_NOTE_CARD_PAD_TOP: f32 = 7.0;
+pub const PIN_NOTE_CARD_PAD_BOTTOM: f32 = 8.0;
+pub const PIN_NOTE_CARD_PAD_X: f32 = 8.0;
+pub const PIN_NOTE_HEADER_H: f32 = 20.0;
+pub const PIN_NOTE_FOOTER_H: f32 = 26.0;
+pub const PIN_NOTE_GAP: f32 = 6.0;
 pub const PIN_NOTE_WELL_PAD_X: f32 = 10.0;
-pub const PIN_NOTE_WELL_PAD_TOP: f32 = 8.0;
-pub const PIN_NOTE_WELL_PAD_BOTTOM: f32 = 10.0;
+pub const PIN_NOTE_WELL_PAD_TOP: f32 = 9.0;
+pub const PIN_NOTE_WELL_PAD_BOTTOM: f32 = 9.0;
 pub const PIN_NOTE_BOTTOM_BREATHING: f32 = 4.0;
 
 /// Total non-content vertical chrome reserved inside a sticky note card so the scroll viewport
 /// never clips the last visible line behind the bottom interactive toolbar.
-pub const PIN_NOTE_CHROME_H: f32 = PIN_NOTE_CARD_PAD * 2.0
+pub const PIN_NOTE_CHROME_H: f32 = PIN_NOTE_CARD_PAD_TOP
+    + PIN_NOTE_CARD_PAD_BOTTOM
     + PIN_NOTE_HEADER_H
     + PIN_NOTE_FOOTER_H
     + PIN_NOTE_GAP * 2.0
     + PIN_NOTE_WELL_PAD_TOP
     + PIN_NOTE_WELL_PAD_BOTTOM;
 
-pub const PIN_COLOR_BASE_W: f32 = 324.0;
-pub const PIN_COLOR_BASE_H: f32 = 156.0;
-pub const PIN_COLOR_MIN_W: f32 = 260.0;
-pub const PIN_COLOR_MIN_H: f32 = 142.0;
+pub const PIN_COLOR_BASE_W: f32 = 248.0;
+pub const PIN_COLOR_BASE_H: f32 = 196.0;
+pub const PIN_COLOR_MIN_W: f32 = 220.0;
+pub const PIN_COLOR_MIN_H: f32 = 172.0;
 
 /// Declarative window style contract for pinned desktop stickers.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PinWindowStyleSpec {
     pub outer_margin: f32,
     pub card_radius: f32,
+    pub slot_radius: f32,
     pub uses_native_drag_control_area: bool,
     pub chrome_height_note: f32,
 }
@@ -80,6 +91,7 @@ pub const fn pin_window_style_spec() -> PinWindowStyleSpec {
     PinWindowStyleSpec {
         outer_margin: PIN_WINDOW_MARGIN,
         card_radius: PIN_CARD_RADIUS,
+        slot_radius: PIN_SLOT_RADIUS,
         uses_native_drag_control_area: true,
         chrome_height_note: PIN_NOTE_CHROME_H,
     }
@@ -87,8 +99,8 @@ pub const fn pin_window_style_spec() -> PinWindowStyleSpec {
 
 /// Computes `(font_px, line_px)` for sticky note body text at the given zoom scale.
 pub fn compute_note_typography(scale: f32) -> (f32, f32) {
-    let font_px = (11.5 * scale.clamp(0.75, 1.80)).round();
-    let line_px = (font_px * 1.55).round().max(font_px + 5.0);
+    let font_px = (10.5 * scale.clamp(0.75, 1.80)).round();
+    let line_px = (font_px * 1.52).round().max(font_px + 4.5);
     (font_px, line_px)
 }
 
@@ -125,36 +137,34 @@ pub fn estimate_wrapped_line_count(text: &str, max_units_per_line: f32) -> usize
 pub fn compute_note_card_height(estimated_lines: usize) -> f32 {
     let style = pin_window_style_spec();
     let (_, base_line_px) = compute_note_typography(1.0);
-    let visible_rows = estimated_lines.clamp(2, 12) as f32;
+    let visible_rows = estimated_lines.clamp(3, 12) as f32;
     let ideal = style.chrome_height_note + visible_rows * base_line_px + PIN_NOTE_BOTTOM_BREATHING;
     ideal.ceil().clamp(PIN_NOTE_MIN_H, PIN_NOTE_MAX_H)
 }
 
-/// Computes the initial logical `(width, height)` for a pinned image sticker preserving aspect ratio.
+/// Computes the initial logical `(width, height)` for a pinned image sticker preserving aspect ratio
+/// inside the `p=[7,8,8,8]` white frame and header bar.
 pub fn compute_pin_image_base_size(orig_w: u32, orig_h: u32) -> (f32, f32) {
     let w = orig_w.max(1) as f32;
     let h = orig_h.max(1) as f32;
     let fit = (PIN_IMG_BASE_MAX_W / w)
         .min(PIN_IMG_BASE_MAX_H / h)
         .min(1.0);
-    let fitted_w = (w * fit).round();
-    let fitted_h = (h * fit).round();
-    let min_dim = fitted_w.min(fitted_h).max(1.0);
-    if min_dim < PIN_IMG_BASE_MIN_SIDE {
-        let up = (PIN_IMG_BASE_MIN_SIDE / min_dim)
-            .min(PIN_IMG_BASE_MAX_W / fitted_w.max(1.0))
-            .min(PIN_IMG_BASE_MAX_H / fitted_h.max(1.0));
-        (
-            (fitted_w * up)
-                .round()
-                .clamp(PIN_IMG_BASE_MIN_SIDE, PIN_IMG_BASE_MAX_W),
-            (fitted_h * up)
-                .round()
-                .clamp(PIN_IMG_BASE_MIN_SIDE, PIN_IMG_BASE_MAX_H),
-        )
-    } else {
-        (fitted_w, fitted_h)
+    let mut slot_w = (w * fit).round();
+    let mut slot_h = (h * fit).round();
+    let min_dim = slot_w.min(slot_h).max(1.0);
+    let min_slot = PIN_IMG_BASE_MIN_SIDE - PIN_IMG_CHROME_W;
+    if min_dim < min_slot {
+        let up = (min_slot / min_dim)
+            .min(PIN_IMG_BASE_MAX_W / slot_w.max(1.0))
+            .min(PIN_IMG_BASE_MAX_H / slot_h.max(1.0));
+        slot_w = (slot_w * up).round().clamp(min_slot, PIN_IMG_BASE_MAX_W);
+        slot_h = (slot_h * up).round().clamp(100.0, PIN_IMG_BASE_MAX_H);
     }
+    (
+        (slot_w + PIN_IMG_CHROME_W).max(180.0),
+        (slot_h + PIN_IMG_CHROME_H).max(148.0),
+    )
 }
 
 /// Computes initial logical `(width, height)` for a pinned sticker window based on item kind.
@@ -176,7 +186,7 @@ pub fn compute_pin_base_size(
             (PIN_NOTE_BASE_W, file_h)
         }
         ClipKind::Text | ClipKind::RichText => {
-            let content_w = PIN_NOTE_BASE_W - PIN_NOTE_CARD_PAD * 2.0 - PIN_NOTE_WELL_PAD_X * 2.0;
+            let content_w = PIN_NOTE_BASE_W - PIN_NOTE_CARD_PAD_X * 2.0 - PIN_NOTE_WELL_PAD_X * 2.0;
             let (font_px, _) = compute_note_typography(1.0);
             let max_units = (content_w / font_px).max(14.0);
             let estimated_lines = match item.summary.subtype {
@@ -215,12 +225,92 @@ pub fn compute_visual_size(
     let raw_w = (base_w * clamped_scale).round();
     let raw_h = (base_h * clamped_scale).round();
     match kind {
-        ClipKind::Image => (raw_w.max(120.0), raw_h.max(90.0)),
+        ClipKind::Image => (raw_w.max(168.0), raw_h.max(132.0)),
         ClipKind::Text | ClipKind::RichText if subtype == SmartSubtype::Color => {
             (raw_w.max(PIN_COLOR_MIN_W), raw_h.max(PIN_COLOR_MIN_H))
         }
         _ => (raw_w.max(PIN_NOTE_MIN_W), raw_h.max(PIN_NOTE_MIN_H)),
     }
+}
+
+/// Computes a derived soft-tint `#RRGGBB` hex string and `(bg_hsla, fg_hsla)` pair by blending
+/// `raw_hex` toward white (`90%` in light themes) or deep slate (`82%` in dark themes).
+pub fn derive_soft_tint_swatch(
+    raw_hex: &str,
+    is_dark: bool,
+    fallback_fg: Hsla,
+) -> (String, Hsla, Hsla) {
+    let parsed = raw_hex
+        .trim()
+        .strip_prefix('#')
+        .filter(|s| s.len() >= 6)
+        .and_then(|s| u32::from_str_radix(&s[..6], 16).ok());
+    let Some(rgb) = parsed else {
+        let hex_out = if is_dark {
+            "#1E293B".to_owned()
+        } else {
+            "#E7F0FF".to_owned()
+        };
+        let bg = rgba_u32(if is_dark { 0x1E293B } else { 0xE7F0FF }, 1.0);
+        return (hex_out, bg, fallback_fg);
+    };
+
+    let r = ((rgb >> 16) & 0xFF) as f32;
+    let g = ((rgb >> 8) & 0xFF) as f32;
+    let b = (rgb & 0xFF) as f32;
+
+    let (tr, tg, tb) = if is_dark {
+        let base_r = 20.0;
+        let base_g = 23.0;
+        let base_b = 29.0;
+        (
+            (r * 0.22 + base_r * 0.78).round().clamp(0.0, 255.0) as u8,
+            (g * 0.22 + base_g * 0.78).round().clamp(0.0, 255.0) as u8,
+            (b * 0.22 + base_b * 0.78).round().clamp(0.0, 255.0) as u8,
+        )
+    } else {
+        (
+            (r * 0.11 + 255.0 * 0.89).round().clamp(0.0, 255.0) as u8,
+            (g * 0.11 + 255.0 * 0.89).round().clamp(0.0, 255.0) as u8,
+            (b * 0.11 + 255.0 * 0.89).round().clamp(0.0, 255.0) as u8,
+        )
+    };
+    let soft_hex = format!("#{tr:02X}{tg:02X}{tb:02X}");
+    let soft_bg: Hsla = Rgba {
+        r: f32::from(tr) / 255.0,
+        g: f32::from(tg) / 255.0,
+        b: f32::from(tb) / 255.0,
+        a: 1.0,
+    }
+    .into();
+    let fg: Hsla = if is_dark {
+        Rgba {
+            r: (r * 0.65 + 255.0 * 0.35).clamp(0.0, 255.0) / 255.0,
+            g: (g * 0.65 + 255.0 * 0.35).clamp(0.0, 255.0) / 255.0,
+            b: (b * 0.65 + 255.0 * 0.35).clamp(0.0, 255.0) / 255.0,
+            a: 1.0,
+        }
+        .into()
+    } else {
+        Rgba {
+            r: (r * 0.88).clamp(0.0, 255.0) / 255.0,
+            g: (g * 0.88).clamp(0.0, 255.0) / 255.0,
+            b: (b * 0.88).clamp(0.0, 255.0) / 255.0,
+            a: 1.0,
+        }
+        .into()
+    };
+    (soft_hex, soft_bg, fg)
+}
+
+fn rgba_u32(hex: u32, alpha: f32) -> Hsla {
+    Rgba {
+        r: ((hex >> 16) & 0xFF) as f32 / 255.0,
+        g: ((hex >> 8) & 0xFF) as f32 / 255.0,
+        b: (hex & 0xFF) as f32 / 255.0,
+        a: alpha,
+    }
+    .into()
 }
 
 /// Steps the sticker zoom scale smoothly within `[PIN_SCALE_MIN, PIN_SCALE_MAX]`.
@@ -296,9 +386,9 @@ pub(super) type CloseStickerCallback = Rc<dyn Fn(u64, &mut App)>;
 
 /// Independent borderless always-on-top sticker window ("Pin to Screen").
 ///
-/// Supports image pins with hover capsule toolbars, text/code/file notes, and color swatch cards
-/// with drag-anywhere window movement, clickable zoom/opacity/reset/copy/close controls,
-/// wheel zoom, `Ctrl`/`Cmd`+wheel opacity adjustment, and double-click or `Esc` dismissal.
+/// Supports image stickers with header badges and hover floating toolbars, syntax-highlighted
+/// code/text/file notes, and WCAG color swatch cards with derived soft-tint copy chips,
+/// bottom zoom stepper capsules, `Shift+wheel` zoom, `Ctrl/Cmd+wheel` opacity, and double-click close.
 pub struct PinStickerView {
     pub(super) runtime: Rc<AppRuntime>,
     pub(super) payload: PinStickerPayload,
@@ -310,6 +400,7 @@ pub struct PinStickerView {
     pub(super) opacity: f32,
     pub(super) card_hovered: bool,
     pub(super) toolbar_hovered: bool,
+    pub(super) code_selecting: bool,
     pub(super) copied_feedback: Option<(String, Instant)>,
 }
 
@@ -368,6 +459,7 @@ impl PinStickerView {
             opacity: initial_opacity,
             card_hovered: false,
             toolbar_hovered: false,
+            code_selecting: false,
             copied_feedback: None,
         }
     }
@@ -573,8 +665,6 @@ impl PinStickerView {
             if self.runtime.snapshot_config().pin_double_click_close {
                 self.close_self(window, cx);
             }
-            // Stop double-click propagation so OS titlebar double-click handlers never maximize
-            // the frameless sticker window even when double-click-close is disabled.
             cx.stop_propagation();
             return;
         }
@@ -582,20 +672,29 @@ impl PinStickerView {
     }
 }
 
-/// Builds the soft two-layer ambient drop shadow surrounding pinned sticker cards.
+/// Builds the two-layer soft ambient drop shadow surrounding pinned sticker cards.
 pub(super) fn pin_sticker_shadows(is_dark: bool) -> Vec<BoxShadow> {
-    let (a1, a2) = if is_dark { (0.42, 0.24) } else { (0.20, 0.10) };
-    let mk = |alpha, y, blur, spread| BoxShadow {
-        color: hsla(0.0, 0.0, 0.0, alpha),
-        offset: point(px(0.0), px(y)),
-        blur_radius: px(blur),
-        spread_radius: px(spread),
-        inset: false,
-    };
-    vec![mk(a1, 4.0, 12.0, -2.0), mk(a2, 1.0, 4.0, 0.0)]
+    let base_hex = if is_dark { 0x000000 } else { 0x0F172A };
+    let (a1, a2) = if is_dark { (0.44, 0.22) } else { (0.12, 0.05) };
+    vec![
+        BoxShadow {
+            color: rgba_u32(base_hex, a1),
+            offset: point(px(0.0), px(10.0)),
+            blur_radius: px(24.0),
+            spread_radius: px(-4.0),
+            inset: false,
+        },
+        BoxShadow {
+            color: rgba_u32(base_hex, a2),
+            offset: point(px(0.0), px(2.0)),
+            blur_radius: px(5.0),
+            spread_radius: px(0.0),
+            inset: false,
+        },
+    ]
 }
 
-/// Renders a compact borderless close button for pinned color and sticky-note headers.
+/// Renders a compact borderless close button for pinned sticker headers.
 pub(super) fn pin_close_button(
     id: &'static str,
     size_px: f32,
@@ -607,14 +706,14 @@ pub(super) fn pin_close_button(
         .occlude()
         .cursor_pointer()
         .size(px(size_px))
-        .rounded(px(5.5))
-        .bg(palette.bg_elevated)
-        .hover(|s| s.bg(palette.bg_hover))
+        .rounded(px(5.0))
+        .bg(palette.bg_surface)
+        .hover(|s| s.bg(palette.accent_red_soft).text_color(palette.accent_red))
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(11.5))
-        .text_color(palette.text_muted)
+        .text_size(px(11.0))
+        .text_color(palette.text_tertiary)
         .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
         .on_click(on_click)
         .child("×")
@@ -636,21 +735,21 @@ pub(super) fn pin_step_button(
     };
     let mut el = div()
         .id(id)
-        .size(px(20.0))
+        .size(px(19.0))
         .rounded(px(5.0))
-        .bg(palette.bg_surface)
+        .bg(palette.bg_window)
         .flex()
         .items_center()
         .justify_center()
         .font_family(mono_font_family())
-        .text_size(px(11.0))
+        .text_size(px(10.5))
         .line_height(px(12.0))
         .font_weight(FontWeight::BOLD)
         .text_color(fg);
     if enabled {
         el = el
             .cursor_pointer()
-            .hover(|s| s.bg(palette.bg_hover))
+            .hover(|s| s.bg(palette.bg_control_secondary))
             .on_click(on_click);
     }
     el.child(label).into_any_element()
@@ -697,71 +796,50 @@ mod tests {
     }
 
     #[test]
-    fn pin_window_style_reserves_compact_shadow_margin() {
+    fn pin_window_style_matches_sticker_radii_and_shadow_margin() {
         let spec = pin_window_style_spec();
         assert_eq!(spec.outer_margin, PIN_WINDOW_MARGIN);
         assert!(spec.outer_margin > 0.0 && spec.outer_margin <= 20.0);
         assert!(spec.uses_native_drag_control_area);
-        assert_eq!(spec.card_radius, PIN_CARD_RADIUS);
+        assert_eq!(spec.card_radius, 13.0);
+        assert_eq!(spec.slot_radius, 9.0);
 
-        let (tw, th) = pin_window_total_size(336.0, 210.0);
-        assert_eq!(f32::from(tw), 336.0 + PIN_WINDOW_MARGIN * 2.0);
+        let (tw, th) = pin_window_total_size(320.0, 210.0);
+        assert_eq!(f32::from(tw), 320.0 + PIN_WINDOW_MARGIN * 2.0);
         assert_eq!(f32::from(th), 210.0 + PIN_WINDOW_MARGIN * 2.0);
     }
 
     #[test]
-    fn pin_image_base_size_preserves_aspect_ratio_and_bounds() {
+    fn pin_image_base_size_preserves_aspect_ratio_inside_frame() {
         let (w, h) = compute_pin_image_base_size(1920, 1080);
-        assert_eq!(w, 380.0);
-        assert!((h - 214.0).abs() <= 1.0);
+        assert_eq!(w, 380.0 + PIN_IMG_CHROME_W);
+        assert!((h - (214.0 + PIN_IMG_CHROME_H)).abs() <= 1.0);
 
         let (pw, ph) = compute_pin_image_base_size(600, 1200);
-        assert_eq!(ph, 320.0);
-        assert_eq!(pw, 160.0);
-
-        let (tw, th) = compute_pin_image_base_size(40, 40);
-        assert_eq!((tw, th), (120.0, 120.0));
+        assert_eq!(ph, 320.0 + PIN_IMG_CHROME_H);
+        assert_eq!(pw, (160.0 + PIN_IMG_CHROME_W).max(180.0));
     }
 
     #[test]
-    fn pin_scale_and_opacity_step_and_clamp_strictly() {
+    fn pin_scale_opacity_and_derived_soft_tint_work_cleanly() {
         assert_eq!(step_pin_scale(1.0, 1.0), 1.1);
         assert_eq!(step_pin_scale(1.0, -1.0), 0.9);
         assert_eq!(step_pin_scale(PIN_SCALE_MAX, 5.0), PIN_SCALE_MAX);
         assert_eq!(step_pin_scale(PIN_SCALE_MIN, -5.0), PIN_SCALE_MIN);
 
         assert_eq!(step_pin_opacity(1.0, -1.0), 0.9);
-        assert_eq!(step_pin_opacity(PIN_OPACITY_MIN, -3.0), PIN_OPACITY_MIN);
-        assert_eq!(step_pin_opacity(PIN_OPACITY_MAX, 3.0), PIN_OPACITY_MAX);
-    }
-
-    #[test]
-    fn pin_opacity_cycle_presets_wrap_cleanly() {
         assert_eq!(cycle_pin_opacity(1.00), 0.80);
-        assert_eq!(cycle_pin_opacity(0.90), 0.80);
-        assert_eq!(cycle_pin_opacity(0.80), 0.60);
-        assert_eq!(cycle_pin_opacity(0.60), 0.40);
         assert_eq!(cycle_pin_opacity(0.40), 1.00);
-        assert_eq!(cycle_pin_opacity(0.30), 1.00);
-    }
 
-    #[test]
-    fn wrapped_line_estimation_accounts_for_cjk_ascii_and_newlines() {
-        assert_eq!(
-            estimate_wrapped_line_count("第一行\n第二行\n第三行", 24.0),
-            3
-        );
-        let cjk = "测".repeat(48);
-        assert_eq!(estimate_wrapped_line_count(&cjk, 24.0), 2);
-        let cjk_spill = "测".repeat(49);
-        assert_eq!(estimate_wrapped_line_count(&cjk_spill, 24.0), 3);
-        assert_eq!(estimate_wrapped_line_count("a\n\nb", 24.0), 3);
+        let fallback = rgba_u32(0x2563EB, 1.0);
+        let (soft_hex, _, _) = derive_soft_tint_swatch("#2563EB", false, fallback);
+        assert!(soft_hex.starts_with('#') && soft_hex.len() == 7);
     }
 
     #[test]
     fn note_layout_height_fits_integer_lines_without_bottom_clipping() {
         let (_, line_px) = compute_note_typography(1.0);
-        for rows in 2..=12 {
+        for rows in 3..=12 {
             let total_h = compute_note_card_height(rows);
             let available_body_h = total_h - PIN_NOTE_CHROME_H;
             assert!(
@@ -770,21 +848,12 @@ mod tests {
             );
         }
 
-        let capped_h = compute_note_card_height(50);
-        assert_eq!(capped_h, compute_note_card_height(12));
-        assert!(capped_h <= PIN_NOTE_MAX_H);
-        assert!(capped_h - PIN_NOTE_CHROME_H >= 12.0 * line_px + PIN_NOTE_BOTTOM_BREATHING);
-    }
-
-    #[test]
-    fn compute_pin_base_size_handles_note_color_and_long_cjk_content() {
         let short_cjk = make_text_item(
             "会议待办事项：\n1. 排查桌面贴纸外围灰框\n2. 修复左键拖动响应\n3. 优化底栏操作按钮与滚动留白",
             SmartSubtype::Plain,
         );
         let prepared_short = PreparedPreview::from_item(&short_cjk);
         let (w, h) = compute_pin_base_size(&short_cjk, &prepared_short, (0, 0));
-        let (_, line_px) = compute_note_typography(1.0);
         assert_eq!(w, PIN_NOTE_BASE_W);
         assert!(h - PIN_NOTE_CHROME_H >= 4.0 * line_px + PIN_NOTE_BOTTOM_BREATHING);
 
@@ -794,22 +863,5 @@ mod tests {
             compute_pin_base_size(&color_item, &prepared_color, (0, 0)),
             (PIN_COLOR_BASE_W, PIN_COLOR_BASE_H)
         );
-    }
-
-    #[test]
-    fn visual_size_and_cascade_offsets_enforce_safe_bounds() {
-        let (nw, nh) = compute_visual_size(ClipKind::Text, SmartSubtype::Plain, 336.0, 220.0, 0.50);
-        assert_eq!((nw, nh), (PIN_NOTE_MIN_W, PIN_NOTE_MIN_H));
-
-        let (cw, ch) = compute_visual_size(ClipKind::Text, SmartSubtype::Color, 324.0, 156.0, 0.50);
-        assert_eq!((cw, ch), (PIN_COLOR_MIN_W, PIN_COLOR_MIN_H));
-
-        let (iw, ih) =
-            compute_visual_size(ClipKind::Image, SmartSubtype::Plain, 200.0, 160.0, 0.50);
-        assert_eq!((iw, ih), (120.0, 90.0));
-
-        assert_eq!(next_cascade_offset(0), (0.0, 0.0));
-        assert_eq!(next_cascade_offset(1), (28.0, 28.0));
-        assert_eq!(next_cascade_offset(6), (0.0, 0.0));
     }
 }

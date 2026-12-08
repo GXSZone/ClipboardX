@@ -41,6 +41,15 @@ pub enum AppIcon {
     File,
     Copy,
     Clipboard,
+    Database,
+    Edit,
+    Lock,
+    Palette,
+    Paste,
+    PinScreen,
+    Sliders,
+    Sparkles,
+    Clock,
 }
 
 impl AppIcon {
@@ -69,6 +78,15 @@ impl AppIcon {
         Self::File,
         Self::Copy,
         Self::Clipboard,
+        Self::Database,
+        Self::Edit,
+        Self::Lock,
+        Self::Palette,
+        Self::Paste,
+        Self::PinScreen,
+        Self::Sliders,
+        Self::Sparkles,
+        Self::Clock,
     ];
 
     pub const fn asset_path(self) -> &'static str {
@@ -97,6 +115,15 @@ impl AppIcon {
             Self::File => "icons/file.svg",
             Self::Copy => "icons/copy.svg",
             Self::Clipboard => "icons/clipboard.svg",
+            Self::Database => "icons/database.svg",
+            Self::Edit => "icons/edit.svg",
+            Self::Lock => "icons/lock.svg",
+            Self::Palette => "icons/palette.svg",
+            Self::Paste => "icons/paste.svg",
+            Self::PinScreen => "icons/pin_screen.svg",
+            Self::Sliders => "icons/sliders.svg",
+            Self::Sparkles => "icons/sparkles.svg",
+            Self::Clock => "icons/clock.svg",
         }
     }
 }
@@ -393,6 +420,42 @@ const APP_SVG_ASSETS: &[(&str, &[u8])] = &[
     (
         AppIcon::Clipboard.asset_path(),
         include_bytes!("../../../assets/icons/clipboard.svg"),
+    ),
+    (
+        AppIcon::Database.asset_path(),
+        include_bytes!("../../../assets/icons/database.svg"),
+    ),
+    (
+        AppIcon::Edit.asset_path(),
+        include_bytes!("../../../assets/icons/edit.svg"),
+    ),
+    (
+        AppIcon::Lock.asset_path(),
+        include_bytes!("../../../assets/icons/lock.svg"),
+    ),
+    (
+        AppIcon::Palette.asset_path(),
+        include_bytes!("../../../assets/icons/palette.svg"),
+    ),
+    (
+        AppIcon::Paste.asset_path(),
+        include_bytes!("../../../assets/icons/paste.svg"),
+    ),
+    (
+        AppIcon::PinScreen.asset_path(),
+        include_bytes!("../../../assets/icons/pin_screen.svg"),
+    ),
+    (
+        AppIcon::Sliders.asset_path(),
+        include_bytes!("../../../assets/icons/sliders.svg"),
+    ),
+    (
+        AppIcon::Sparkles.asset_path(),
+        include_bytes!("../../../assets/icons/sparkles.svg"),
+    ),
+    (
+        AppIcon::Clock.asset_path(),
+        include_bytes!("../../../assets/icons/clock.svg"),
     ),
 ];
 

@@ -7,8 +7,8 @@ use std::sync::Arc;
 use cbx_engine::format_bytes;
 use cbx_model::{ClipItem, ClipKind, SmartSubtype};
 use cbx_ui_primitives::{
-    SelectableTextSpec, ThemePalette, mono_font_family, render_selectable_text_box,
-    selected_textarea_snippet, ui_font_family,
+    SelectableTextSpec, ThemePalette, inter_font_family, mono_font_family,
+    render_selectable_text_box, selected_textarea_snippet, ui_font_family,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -21,7 +21,10 @@ use crate::history::preview::{MAX_PREVIEW_TEXT_BYTES, PreparedPreview, format_re
 use crate::i18n::current_locale;
 use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
 use crate::shell::hover_preview::HoverPreviewPopupView;
-use crate::shell::hover_preview::spec::{HOVER_CARD_RADIUS, hover_content_supports_custom_height};
+use crate::shell::hover_preview::spec::{
+    HOVER_CARD_RADIUS, HOVER_IMAGE_CARD_PADDING, HOVER_IMAGE_CARD_RADIUS, HOVER_IMAGE_INNER_RADIUS,
+    hover_content_supports_custom_height,
+};
 use crate::t;
 
 /// Bundled rendering inputs for hover clip cards and type-specific bodies.
@@ -48,27 +51,80 @@ impl HoverPreviewPopupView {
                 image,
                 image_orig_dims,
             } => {
-                // Full-bleed borderless image card when no OCR text is attached.
-                if item.summary.kind == ClipKind::Image && item.summary.ocr_text.trim().is_empty() {
-                    if let Some(decoded) = image {
-                        return img(ImageSource::Image(Arc::clone(decoded)))
-                            .size_full()
-                            .rounded(px(HOVER_CARD_RADIUS))
-                            .object_fit(ObjectFit::Cover)
-                            .into_any_element();
-                    }
+                // Compact 80px borderless white image hover card with 6px frame and r=7 inner slot.
+                if item.summary.kind == ClipKind::Image && self.spec.geometry.compact_image {
+                    let is_resizing = self.resizing_height.is_some();
+                    let fit = if self.spec.geometry.card_h <= 96.0 {
+                        ObjectFit::Cover
+                    } else {
+                        ObjectFit::Contain
+                    };
                     let (w, h) = *image_orig_dims;
+                    let slot_content = if let Some(decoded) = image {
+                        img(ImageSource::Image(Arc::clone(decoded)))
+                            .size_full()
+                            .rounded(px(HOVER_IMAGE_INNER_RADIUS))
+                            .object_fit(fit)
+                            .into_any_element()
+                    } else {
+                        let label = if w > 0 && h > 0 {
+                            format!("{w} × {h}")
+                        } else {
+                            "IMG".to_owned()
+                        };
+                        div()
+                            .size_full()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .font_family(inter_font_family())
+                            .text_size(px(10.0))
+                            .font_weight(FontWeight::BOLD)
+                            .text_color(palette.accent_blue)
+                            .child(label)
+                            .into_any_element()
+                    };
+
                     return div()
+                        .relative()
                         .size_full()
-                        .rounded(px(HOVER_CARD_RADIUS))
-                        .bg(palette.bg_surface)
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .font_family(mono_font_family())
-                        .text_size(px(11.0))
-                        .text_color(palette.text_muted)
-                        .child(format!("PNG {w} × {h}"))
+                        .rounded(px(HOVER_IMAGE_CARD_RADIUS))
+                        .p(px(HOVER_IMAGE_CARD_PADDING))
+                        .child(
+                            div()
+                                .size_full()
+                                .rounded(px(HOVER_IMAGE_INNER_RADIUS))
+                                .bg(palette.bg_surface)
+                                .overflow_hidden()
+                                .child(slot_content),
+                        )
+                        .child(
+                            div()
+                                .id("hover-preview-resize-handle")
+                                .occlude()
+                                .absolute()
+                                .bottom_0()
+                                .left_0()
+                                .right_0()
+                                .h(px(7.0))
+                                .cursor_ns_resize()
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_mouse_down(
+                                    MouseButton::Left,
+                                    cx.listener(Self::start_height_resize),
+                                )
+                                .when(is_resizing, |el| {
+                                    el.child(
+                                        div()
+                                            .w(px(24.0))
+                                            .h(px(2.5))
+                                            .rounded(px(999.0))
+                                            .bg(palette.accent_blue),
+                                    )
+                                }),
+                        )
                         .into_any_element();
                 }
 
@@ -222,12 +278,12 @@ impl HoverPreviewPopupView {
             .rounded(px(HOVER_CARD_RADIUS))
             .font_family(ui_font_family())
             .text_color(palette.text_primary)
-            .pt(px(10.0))
-            .px(px(11.0))
-            .pb(px(if resizable { 2.0 } else { 10.0 }))
+            .pt(px(12.0))
+            .px(px(14.0))
+            .pb(px(if resizable { 3.0 } else { 12.0 }))
             .flex()
             .flex_col()
-            .gap(px(7.0))
+            .gap(px(8.0))
             .overflow_hidden()
             .child(
                 div()
@@ -290,8 +346,8 @@ impl HoverPreviewPopupView {
                         div()
                             .w_full()
                             .flex_shrink_0()
-                            .rounded(px(6.0))
-                            .bg(palette.bg_code)
+                            .rounded(px(7.0))
+                            .bg(palette.bg_surface)
                             .px(px(7.0))
                             .py(px(4.0))
                             .flex()
@@ -348,7 +404,7 @@ impl HoverPreviewPopupView {
                             if is_resizing {
                                 palette.accent_blue
                             } else {
-                                palette.bg_hover
+                                palette.bg_control_secondary
                             },
                         )),
                 )
@@ -444,20 +500,71 @@ impl HoverPreviewPopupView {
                     )
                 }
                 SmartSubtype::Jwt => {
+                    let is_zh = current_locale().to_ascii_lowercase().starts_with("zh");
+                    let (badge_text, badge_bg, badge_fg) =
+                        if let Some(decoded) = prep.jwt_parts.as_ref() {
+                            match decoded.is_expired {
+                                Some(true) => (
+                                    format!(
+                                        "{} · {}",
+                                        decoded.alg,
+                                        if is_zh { "已过期" } else { "Expired" }
+                                    ),
+                                    palette.accent_red_soft,
+                                    palette.accent_red,
+                                ),
+                                _ => (
+                                    format!(
+                                        "{} · {}",
+                                        decoded.alg,
+                                        if is_zh { "有效" } else { "Valid" }
+                                    ),
+                                    palette.accent_purple_soft,
+                                    palette.accent_purple,
+                                ),
+                            }
+                        } else {
+                            (
+                                "JWT".to_owned(),
+                                palette.accent_purple_soft,
+                                palette.accent_purple,
+                            )
+                        };
                     let payload = prep
                         .jwt_parts
                         .as_ref()
                         .map(|p| p.payload.clone())
                         .unwrap_or_default();
                     let label = t!("preview.copy_json");
-                    Some(self.copy_micro_chip(
+                    let copy_chip = self.copy_micro_chip(
                         "hov-copy-jwt",
                         label.as_ref(),
                         payload,
                         copied_key,
                         palette,
                         cx,
-                    ))
+                    );
+                    Some(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(5.0))
+                            .child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(2.0))
+                                    .rounded(px(5.0))
+                                    .bg(badge_bg)
+                                    .text_size(px(9.0))
+                                    .line_height(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(badge_fg)
+                                    .child(badge_text),
+                            )
+                            .child(copy_chip)
+                            .into_any_element(),
+                    )
                 }
                 SmartSubtype::Base64 => {
                     let decoded = prep.base64_decoded_full.clone()?;
@@ -492,7 +599,21 @@ impl HoverPreviewPopupView {
                         cx,
                     ))
                 }
-                SmartSubtype::Color | SmartSubtype::Timestamp => None,
+                SmartSubtype::Color => Some(
+                    div()
+                        .flex_shrink_0()
+                        .px(px(7.0))
+                        .py(px(2.0))
+                        .rounded(px(5.0))
+                        .bg(palette.accent_amber_soft)
+                        .text_size(px(9.0))
+                        .line_height(px(13.0))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.accent_amber_ink)
+                        .child("COLOR · WCAG")
+                        .into_any_element(),
+                ),
+                SmartSubtype::Timestamp => None,
             },
         }
     }
@@ -561,8 +682,8 @@ impl HoverPreviewPopupView {
                             .flex_1()
                             .min_h(px(88.0))
                             .w_full()
-                            .rounded(px(8.0))
-                            .bg(palette.bg_code)
+                            .rounded(px(9.0))
+                            .bg(palette.bg_surface)
                             .p(px(6.0))
                             .flex()
                             .items_center()
@@ -590,8 +711,8 @@ impl HoverPreviewPopupView {
                             .w_full()
                             .flex_1()
                             .min_h(px(74.0))
-                            .rounded(px(7.0))
-                            .bg(palette.bg_code)
+                            .rounded(px(9.0))
+                            .bg(palette.bg_surface)
                             .px(px(9.0))
                             .py(px(7.0))
                             .overflow_hidden()
@@ -622,8 +743,8 @@ impl HoverPreviewPopupView {
                     .w_full()
                     .when(has_ocr, |el| el.flex_shrink_0().max_h(px(116.0)))
                     .when(!has_ocr, |el| el.size_full())
-                    .rounded(px(8.0))
-                    .bg(palette.bg_code)
+                    .rounded(px(9.0))
+                    .bg(palette.bg_surface)
                     .p(px(6.0))
                     .overflow_y_scroll()
                     .flex()
@@ -735,8 +856,8 @@ impl HoverPreviewPopupView {
                                 .flex_1()
                                 .min_h(px(72.0))
                                 .w_full()
-                                .rounded(px(7.0))
-                                .bg(palette.bg_code)
+                                .rounded(px(9.0))
+                                .bg(palette.bg_surface)
                                 .px(px(9.0))
                                 .py(px(7.0))
                                 .overflow_hidden()

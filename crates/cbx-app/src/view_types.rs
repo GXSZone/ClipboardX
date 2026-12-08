@@ -27,6 +27,7 @@ pub enum PanelRequest {
     AfterPaste,
     OpenSettings,
     OpenSettingsAbout,
+    OpenSettingsReleaseNotes,
     ToggleCompact,
     ToggleWindowPin,
     PinToScreen(ClipItemId),

@@ -2,14 +2,15 @@
 //!
 //! Includes both full persistence/domain records ([`ClipSummary`], [`ClipItem`], [`VaultEntry`])
 //! and hot/cold separated projections ([`ClipRowMeta`], [`ColdClipDetail`], [`VaultRowMeta`],
-//! [`VaultSecretDetail`]) so lock-free render snapshots never retain plaintext vault passwords.
+//! [`VaultSecretDetail`]) so lock-free render snapshots never retain plaintext vault passwords
+//! or TOTP secrets.
 
 use std::fmt;
 
 use serde::{Deserialize, Serialize};
 use zeroize::{Zeroize, ZeroizeOnDrop};
 
-use crate::OsKind;
+use crate::{OsKind, has_valid_totp_secret};
 
 /// Strongly typed clipboard history item ID to prevent raw integer mix-ups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord, Hash, Serialize, Deserialize)]
@@ -72,6 +73,19 @@ impl ClipKind {
     }
 }
 
+/// Semantic color slot for `26x26 r=7` type badges and deterministic vault avatars.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum BadgeTone {
+    Purple,
+    Green,
+    Amber,
+    Blue,
+    Slate,
+    Ink,
+    Red,
+}
+
 /// Smart-detected content subtype assigned during content parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -114,18 +128,18 @@ impl SmartSubtype {
         }
     }
 
-    /// Short badge label rendered inside the 22x22 left icon tile.
+    /// Short uppercase badge label rendered inside the `26x26 r=7` left anchor tile.
     pub const fn badge_glyph(self, kind: ClipKind) -> &'static str {
         match kind {
             ClipKind::Image => "IMG",
-            ClipKind::Files => "DIR",
+            ClipKind::Files => "FIL",
             ClipKind::RichText => "RTF",
             ClipKind::Text => match self {
                 Self::Plain => "TXT",
-                Self::Color => "CLR",
+                Self::Color => "HEX",
                 Self::Url => "URL",
-                Self::Json => "{}",
-                Self::Code => "</>",
+                Self::Json => "JSN",
+                Self::Code => "COD",
                 Self::Timestamp => "TS",
                 Self::Base64 => "B64",
                 Self::Jwt => "JWT",
@@ -134,7 +148,90 @@ impl SmartSubtype {
     }
 }
 
+/// Resolves the `O(1)` precomputed `26x26` badge label and semantic color tone from
+/// row metadata without scanning payload bodies on the scroll render path.
+pub fn resolve_clip_badge(
+    kind: ClipKind,
+    subtype: SmartSubtype,
+    detected_lang: Option<&str>,
+) -> (&'static str, BadgeTone) {
+    match kind {
+        ClipKind::Image => ("IMG", BadgeTone::Blue),
+        ClipKind::Files => ("FIL", BadgeTone::Slate),
+        ClipKind::RichText => ("RTF", BadgeTone::Slate),
+        ClipKind::Text => match subtype {
+            SmartSubtype::Color => ("HEX", BadgeTone::Amber),
+            SmartSubtype::Url => ("URL", BadgeTone::Green),
+            SmartSubtype::Json => ("JSN", BadgeTone::Amber),
+            SmartSubtype::Jwt => ("JWT", BadgeTone::Purple),
+            SmartSubtype::Timestamp => ("TS", BadgeTone::Blue),
+            SmartSubtype::Base64 => ("B64", BadgeTone::Slate),
+            SmartSubtype::Code => match detected_lang.unwrap_or("") {
+                "rust" | "rs" => ("RS", BadgeTone::Purple),
+                "sql" => ("SQL", BadgeTone::Blue),
+                "postgres" | "pgsql" => ("PG", BadgeTone::Purple),
+                "sh" | "bash" | "zsh" | "shell" | "powershell" | "ps1" => ("SH", BadgeTone::Slate),
+                "python" | "py" => ("PY", BadgeTone::Blue),
+                "typescript" | "ts" | "tsx" => ("TS", BadgeTone::Blue),
+                "javascript" | "js" | "jsx" => ("JS", BadgeTone::Amber),
+                "go" | "golang" => ("GO", BadgeTone::Blue),
+                "html" | "css" => ("UI", BadgeTone::Purple),
+                "toml" | "yaml" | "yml" => ("CFG", BadgeTone::Amber),
+                _ => ("RS", BadgeTone::Purple),
+            },
+            SmartSubtype::Plain => ("TXT", BadgeTone::Slate),
+        },
+    }
+}
+
+/// Deterministically derives a 2-letter monogram and semantic [`BadgeTone`] for a vault service title.
+pub fn resolve_vault_monogram(title: &str) -> (String, BadgeTone) {
+    let trimmed = title.trim();
+    let lower = trimmed.to_ascii_lowercase();
+    if lower.contains("github") || lower.contains("gitlab") {
+        return ("GH".to_owned(), BadgeTone::Ink);
+    }
+    if lower.contains("postgres") || lower.contains("figma") {
+        let code = if lower.contains("figma") { "FG" } else { "PG" };
+        return (code.to_owned(), BadgeTone::Purple);
+    }
+    if lower.contains("aws") || lower.contains("amazon") {
+        return ("AW".to_owned(), BadgeTone::Amber);
+    }
+    if lower.contains("cloudflare") {
+        return ("CF".to_owned(), BadgeTone::Blue);
+    }
+
+    let mut chars = trimmed.chars().filter(|c| c.is_alphanumeric());
+    let first = chars
+        .next()
+        .map(|c| c.to_uppercase().next().unwrap_or(c))
+        .unwrap_or('K');
+    let second = chars
+        .next()
+        .filter(char::is_ascii_alphanumeric)
+        .map(|c| c.to_ascii_uppercase());
+    let label = match second {
+        Some(c2) if first.is_ascii() => format!("{first}{c2}"),
+        _ => first.to_string(),
+    };
+
+    let hash = trimmed.bytes().fold(0u32, |acc, b| {
+        acc.wrapping_mul(31).wrapping_add(u32::from(b))
+    });
+    let tone = match hash % 5 {
+        0 => BadgeTone::Blue,
+        1 => BadgeTone::Purple,
+        2 => BadgeTone::Green,
+        3 => BadgeTone::Amber,
+        _ => BadgeTone::Ink,
+    };
+    (label, tone)
+}
+
 /// Top filter strip tabs driving dual-pane, slim-pane, and search query prefixes.
+///
+/// Both dual-pane (`700x440`) and slim-pane (`336x440`) views share the full 8-tab track.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
 pub enum FilterTab {
@@ -161,14 +258,7 @@ impl FilterTab {
         Self::Files,
     ];
 
-    pub const ALL_SLIM: &'static [Self] = &[
-        Self::All,
-        Self::Favorites,
-        Self::Accounts,
-        Self::Text,
-        Self::Image,
-        Self::Code,
-    ];
+    pub const ALL_SLIM: &'static [Self] = Self::ALL_FULL;
 
     pub const fn i18n_key(self) -> &'static str {
         match self {
@@ -180,6 +270,76 @@ impl FilterTab {
             Self::Color => "filter.color",
             Self::Files => "filter.files",
             Self::Favorites => "filter.favorites",
+        }
+    }
+}
+
+/// Stored category tag for an encrypted account vault entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default, Zeroize)]
+#[serde(rename_all = "snake_case")]
+pub enum VaultCategory {
+    #[default]
+    Common,
+    Work,
+    Server,
+}
+
+impl VaultCategory {
+    pub const ALL: &'static [Self] = &[Self::Common, Self::Work, Self::Server];
+
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Common => "common",
+            Self::Work => "work",
+            Self::Server => "server",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Self {
+        match raw.trim() {
+            "work" => Self::Work,
+            "server" => Self::Server,
+            _ => Self::Common,
+        }
+    }
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Common => "vault.cat_common",
+            Self::Work => "vault.cat_work",
+            Self::Server => "vault.cat_server",
+        }
+    }
+}
+
+/// Left-pane 4-tab filter inside the dual-pane account vault (`All / Common / Work / Server`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+pub enum VaultFilterTab {
+    #[default]
+    All,
+    Common,
+    Work,
+    Server,
+}
+
+impl VaultFilterTab {
+    pub const ALL: &'static [Self] = &[Self::All, Self::Common, Self::Work, Self::Server];
+
+    pub const fn matches(self, category: VaultCategory) -> bool {
+        match self {
+            Self::All => true,
+            Self::Common => matches!(category, VaultCategory::Common),
+            Self::Work => matches!(category, VaultCategory::Work),
+            Self::Server => matches!(category, VaultCategory::Server),
+        }
+    }
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::All => "vault.cat_all",
+            Self::Common => "vault.cat_common",
+            Self::Work => "vault.cat_work",
+            Self::Server => "vault.cat_server",
         }
     }
 }
@@ -353,6 +513,10 @@ impl ClipSummary {
     pub const fn is_top_pinned(&self) -> bool {
         self.pin_order.is_some()
     }
+
+    pub fn type_badge(&self) -> (&'static str, BadgeTone) {
+        resolve_clip_badge(self.kind, self.subtype, self.detected_lang.as_deref())
+    }
 }
 
 /// Hot-path row metadata alias published in lock-free [`ClipSummary`] snapshots.
@@ -463,19 +627,25 @@ pub struct ClipItem {
 /// Cold-storage clip detail alias resolved on demand for preview and paste execution.
 pub type ColdClipDetail = ClipItem;
 
-/// Password-free vault row projection safe to retain inside lock-free UI render snapshots.
+/// Password-free and TOTP-secret-free vault row projection safe to retain inside lock-free UI snapshots.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct VaultRowMeta {
     pub id: VaultEntryId,
     pub title: String,
     pub username: String,
+    #[serde(default)]
+    pub login_url: String,
+    #[serde(default)]
+    pub category: VaultCategory,
+    #[serde(default)]
+    pub has_totp: bool,
     pub note: String,
     pub auto_submit: bool,
     pub pinyin_index: String,
     pub updated_at_ms: i64,
 }
 
-/// Zeroized on-demand decrypted credential detail for vault autofill, copy, or editing.
+/// Zeroized on-demand decrypted credential detail for vault autofill, TOTP evaluation, copy, or editing.
 #[derive(Debug, Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
 pub struct VaultSecretDetail {
     #[zeroize(skip)]
@@ -483,6 +653,10 @@ pub struct VaultSecretDetail {
     pub title: String,
     pub username: String,
     pub password: String,
+    pub login_url: String,
+    #[zeroize(skip)]
+    pub category: VaultCategory,
+    pub totp_secret: String,
     pub note: String,
     pub auto_submit: bool,
 }
@@ -495,6 +669,13 @@ pub struct VaultEntry {
     pub title: String,
     pub username: String,
     pub password: String,
+    #[serde(default)]
+    pub login_url: String,
+    #[serde(default)]
+    #[zeroize(skip)]
+    pub category: VaultCategory,
+    #[serde(default)]
+    pub totp_secret: String,
     pub note: String,
     pub auto_submit: bool,
     pub pinyin_index: String,
@@ -503,12 +684,15 @@ pub struct VaultEntry {
 }
 
 impl VaultEntry {
-    /// Projects password-free metadata safe for list snapshots.
+    /// Projects password-free and TOTP-secret-free metadata safe for list snapshots.
     pub fn to_row_meta(&self) -> VaultRowMeta {
         VaultRowMeta {
             id: self.id,
             title: self.title.clone(),
             username: self.username.clone(),
+            login_url: self.login_url.clone(),
+            category: self.category,
+            has_totp: has_valid_totp_secret(&self.totp_secret),
             note: self.note.clone(),
             auto_submit: self.auto_submit,
             pinyin_index: self.pinyin_index.clone(),
@@ -523,6 +707,9 @@ impl VaultEntry {
             title: self.title.clone(),
             username: self.username.clone(),
             password: self.password.clone(),
+            login_url: self.login_url.clone(),
+            category: self.category,
+            totp_secret: self.totp_secret.clone(),
             note: self.note.clone(),
             auto_submit: self.auto_submit,
         }
@@ -530,13 +717,38 @@ impl VaultEntry {
 }
 
 /// Input draft for creating or updating a vault entry.
-#[derive(Debug, Clone, PartialEq, Eq, Zeroize, ZeroizeOnDrop)]
+#[derive(Debug, Clone, PartialEq, Eq, Default, Zeroize, ZeroizeOnDrop)]
 pub struct VaultEntryDraft {
     pub title: String,
     pub username: String,
     pub password: String,
+    pub login_url: String,
+    #[zeroize(skip)]
+    pub category: VaultCategory,
+    pub totp_secret: String,
     pub note: String,
     pub auto_submit: bool,
+}
+
+impl VaultEntryDraft {
+    pub fn basic(
+        title: impl Into<String>,
+        username: impl Into<String>,
+        password: impl Into<String>,
+        note: impl Into<String>,
+        auto_submit: bool,
+    ) -> Self {
+        Self {
+            title: title.into(),
+            username: username.into(),
+            password: password.into(),
+            login_url: String::new(),
+            category: VaultCategory::Common,
+            totp_secret: String::new(),
+            note: note.into(),
+            auto_submit,
+        }
+    }
 }
 
 /// Returns `true` when `raw` points to a Windows/SMB UNC network share (`\\server\share...`,
@@ -618,20 +830,23 @@ mod tests {
     }
 
     #[test]
-    fn filter_tabs_cover_full_and_slim_modes() {
+    fn filter_tabs_unify_full_and_slim_eight_tab_track() {
         assert_eq!(FilterTab::ALL_FULL.len(), 8);
-        assert_eq!(FilterTab::ALL_SLIM.len(), 6);
+        assert_eq!(FilterTab::ALL_SLIM.len(), 8);
+        assert_eq!(FilterTab::ALL_FULL, FilterTab::ALL_SLIM);
         assert_eq!(FilterTab::ALL_FULL[1], FilterTab::Favorites);
-        assert_eq!(FilterTab::ALL_SLIM[1], FilterTab::Favorites);
     }
 
     #[test]
-    fn vault_entry_projects_password_free_row_meta() {
+    fn vault_entry_projects_password_and_totp_free_row_meta() {
         let entry = VaultEntry {
             id: VaultEntryId(7),
             title: "GitHub".to_owned(),
             username: "dev@example.com".to_owned(),
             password: "super-secret-password".to_owned(),
+            login_url: "https://github.com/login".to_owned(),
+            category: VaultCategory::Work,
+            totp_secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".to_owned(),
             note: "work".to_owned(),
             auto_submit: true,
             pinyin_index: "github".to_owned(),
@@ -641,8 +856,16 @@ mod tests {
         assert_eq!(meta.id, VaultEntryId(7));
         assert_eq!(meta.title, "GitHub");
         assert_eq!(meta.username, "dev@example.com");
+        assert_eq!(meta.login_url, "https://github.com/login");
+        assert_eq!(meta.category, VaultCategory::Work);
+        assert!(meta.has_totp);
+        assert!(VaultFilterTab::All.matches(meta.category));
+        assert!(VaultFilterTab::Work.matches(meta.category));
+        assert!(!VaultFilterTab::Server.matches(meta.category));
+
         let secret = entry.to_secret_detail();
         assert_eq!(secret.password, "super-secret-password");
+        assert_eq!(secret.totp_secret, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
     }
 
     #[test]

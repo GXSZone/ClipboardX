@@ -1,5 +1,5 @@
 //! Primary clipboard history and password-isolated account-vault panel state,
-//! drawer transition metrics, lifecycle controls, test hooks, and root `Render`.
+//! drawer transition metrics, spring tab tracking, lifecycle controls, test hooks, and root `Render`.
 
 mod actions;
 mod batch_actions;
@@ -20,13 +20,13 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use cbx_model::{
-    ClipItem, ClipItemId, ClipKind, ClipRowMeta, FilterTab, Group, GroupId, SmartSubtype,
-    VaultEntryId, VaultRowMeta,
+    ClipItem, ClipItemId, ClipKind, ClipRowMeta, FilterTab, Group, GroupId, ListItemStyle,
+    SmartSubtype, VaultEntryId, VaultRowMeta,
 };
 use cbx_platform::is_native_drag_active;
 use cbx_ui_primitives::{
-    ThemePalette, allows_search_focus, lerp_f32, sync_component_theme, sync_readonly_textarea,
-    ui_font_family,
+    SpringConfig, SpringState, ThemePalette, allows_search_focus, lerp_f32, spx,
+    sync_component_theme, sync_readonly_textarea, ui_font_family,
 };
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::prelude::*;
@@ -42,6 +42,7 @@ use crate::history::chrome::PanelChromeCtx;
 use crate::history::drag_paste::MultiSelection;
 use crate::history::preview::{PreparedPreview, clamp_textarea_preview_text};
 use crate::history::undo::DeletedClipUndoStack;
+use crate::platform_bridge::window_shadow_margin;
 use crate::runtime::AppRuntime;
 use crate::vault::VaultUiState;
 pub use crate::view_types::{HoverPreviewRequest, HoverPreviewTarget, PanelRequest};
@@ -50,10 +51,18 @@ pub(crate) use self::overlays::{ContextMenuAction, ContextMenuState, TextCleanTr
 
 pub(super) const WARM_THUMB_BATCH: usize = 2;
 pub(super) const TAB_HOVER_DWELL_MS: u64 = 55;
-pub(super) const SLIM_LIST_TOP_LOGICAL_Y: f32 = 70.0;
+pub(super) const SLIM_LIST_TOP_LOGICAL_Y: f32 = 80.0;
 pub(super) const INITIAL_FETCH_LIMIT: usize = 120;
 pub(super) const MAX_FETCH_LIMIT: usize = 2400;
 pub(super) const SEARCH_DEBOUNCE_MS: u64 = 60;
+
+/// Spring parameters (`k = 420, d = 34`) driving the 8-tab active pill indicator.
+pub(super) const FILTER_TAB_SPRING_CONFIG: SpringConfig = SpringConfig {
+    stiffness: 420.0,
+    damping: 34.0,
+    rest_position_eps: 0.001,
+    rest_velocity_eps: 0.005,
+};
 
 /// Resolved preview payload rendered inside the external slim-mode hover popup window.
 #[derive(Clone)]
@@ -143,7 +152,10 @@ pub struct DrawerTransitionVisual {
 
 #[derive(Debug, Clone, Copy, PartialEq)]
 struct DrawerLayoutMetrics {
+    pad_top: f32,
+    pad_bottom: f32,
     body_px: f32,
+    outer_gap: f32,
     body_gap: f32,
     left_w: f32,
     right_viewport_w: f32,
@@ -154,22 +166,39 @@ struct DrawerLayoutMetrics {
     show_right_drawer: bool,
 }
 
-fn compute_drawer_layout(dt: DrawerTransitionVisual, left_list_width: f32) -> DrawerLayoutMetrics {
+fn compute_drawer_layout(
+    dt: DrawerTransitionVisual,
+    left_list_width: f32,
+    ui_scale: f32,
+) -> DrawerLayoutMetrics {
     let open = dt.open.clamp(0.0, 1.0);
-    let body_px = lerp_f32(8.0, 10.0, open);
-    let body_gap = lerp_f32(0.0, 10.0, open);
-    let slim_inner_w = (dt.slim_w - 16.0).max(120.0);
+    let slim_pad = spx(ui_scale, 10.0);
+    let dual_pad_x = spx(ui_scale, 12.0);
+    let dual_pad_top = spx(ui_scale, 12.0);
+    let dual_pad_bottom = spx(ui_scale, 10.0);
+    let dual_col_gap = spx(ui_scale, 10.0);
+
+    let pad_top = lerp_f32(slim_pad, dual_pad_top, open);
+    let pad_bottom = lerp_f32(slim_pad, dual_pad_bottom, open);
+    let body_px = lerp_f32(slim_pad, dual_pad_x, open);
+    let outer_gap = lerp_f32(spx(ui_scale, 7.0), spx(ui_scale, 8.0), open);
+    let body_gap = lerp_f32(0.0, dual_col_gap, open);
+
+    let slim_inner_w = (dt.slim_w - slim_pad * 2.0).max(120.0);
     let avail_w = (dt.current_w - body_px * 2.0).max(120.0);
     let left_w = lerp_f32(slim_inner_w, left_list_width, open).min(avail_w);
     let right_viewport_w = (avail_w - left_w - body_gap).max(0.0);
-    let target_right_w = (dt.dual_w - 20.0 - left_list_width - 10.0).max(160.0);
+    let target_right_w = (dt.dual_w - dual_pad_x * 2.0 - left_list_width - dual_col_gap).max(160.0);
     let right_opacity = ((open - 0.10) / 0.72).clamp(0.0, 1.0);
     let right_slide_x = (1.0 - open) * 14.0;
     let extra_chrome_opacity = ((open - 0.35) / 0.55).clamp(0.0, 1.0);
     let show_right_drawer = open > 0.005 && right_viewport_w > 1.0;
 
     DrawerLayoutMetrics {
+        pad_top,
+        pad_bottom,
         body_px,
+        outer_gap,
         body_gap,
         left_w,
         right_viewport_w,
@@ -181,10 +210,17 @@ fn compute_drawer_layout(dt: DrawerTransitionVisual, left_list_width: f32) -> Dr
     }
 }
 
+pub(super) fn filter_tab_index(tab: FilterTab) -> usize {
+    FilterTab::ALL_FULL
+        .iter()
+        .position(|&candidate| candidate == tab)
+        .unwrap_or(0)
+}
+
 /// Primary clipboard and account-vault panel rendering both the dual-pane layout
 /// and the slim single-column mode with VSync-driven collapse animation,
-/// unified hover-sticky highlight, hover-to-switch tabs, instant image preview,
-/// multi-select batch actions, in-memory delete undo, and context menus.
+/// unified hover-sticky highlight, spring-animated 8-tab track, instant image preview,
+/// multi-select batch actions, in-memory delete undo, and zero-border context menus.
 pub struct HistoryPanel {
     pub(super) runtime: Rc<AppRuntime>,
     pub(super) on_request: Rc<dyn Fn(PanelRequest)>,
@@ -198,6 +234,7 @@ pub struct HistoryPanel {
     pub(super) content_editing_id: Option<ClipItemId>,
     pub(super) preview_textarea: Entity<TextareaState>,
     pub(super) group_popover_open: bool,
+    pub(super) confirm_clear_open: bool,
     pub(super) image_actual_size: bool,
     pub(super) vault_ui: VaultUiState,
     _subscriptions: Vec<Subscription>,
@@ -209,6 +246,9 @@ pub struct HistoryPanel {
     pub(super) window_pinned: bool,
 
     pub(super) active_tab: FilterTab,
+    pub(super) tab_spring: SpringState,
+    pub(super) tab_spring_last_tick: Option<Instant>,
+    pub(super) tab_anim_scheduled: bool,
     pub(super) hover_tab_task: Option<Task<()>>,
     pub(super) active_group: Option<GroupId>,
     pub(super) groups: Vec<Group>,
@@ -319,6 +359,15 @@ impl HistoryPanel {
             focus_raw_handle(&focus_handle, window, cx);
         }
 
+        let initial_stride = cfg.scaled_list_row_stride_for(
+            if is_slim {
+                cbx_model::LayoutSpec::LIST_ROW_SLIM_HEIGHT
+            } else {
+                cbx_model::LayoutSpec::LIST_ROW_HEIGHT
+            },
+            2.0,
+        );
+
         let mut panel = Self {
             runtime,
             on_request,
@@ -332,16 +381,20 @@ impl HistoryPanel {
             content_editing_id: None,
             preview_textarea,
             group_popover_open: false,
+            confirm_clear_open: false,
             image_actual_size: false,
             vault_ui,
             _subscriptions: vec![search_sub, alias_sub, group_sub],
             list_state: ListState::new(0, ListAlignment::Top, px(240.0))
-                .with_uniform_item_height(px(cfg.scaled_list_row_stride())),
+                .with_uniform_item_height(px(initial_stride)),
             palette,
             is_slim,
             drawer_transition: None,
             window_pinned: false,
             active_tab: FilterTab::All,
+            tab_spring: SpringState::new(0.0, 0.0, FILTER_TAB_SPRING_CONFIG),
+            tab_spring_last_tick: None,
+            tab_anim_scheduled: false,
             hover_tab_task: None,
             active_group: None,
             groups: Vec::new(),
@@ -402,7 +455,10 @@ impl HistoryPanel {
 
     /// Returns `true` while an inline form or context popover is open and blur-auto-hide must pause.
     pub fn is_editing_inline(&self) -> bool {
-        self.is_editing_inline_form() || self.group_popover_open || self.context_menu.is_some()
+        self.is_editing_inline_form()
+            || self.group_popover_open
+            || self.confirm_clear_open
+            || self.context_menu.is_some()
     }
 
     /// Returns `true` while the user is dragging a clip row (pin reorder or OS native drag-out).
@@ -416,6 +472,7 @@ impl HistoryPanel {
     /// active clip drag, or OS modal file dialog).
     pub fn is_blur_exempt(&self, cx: &App) -> bool {
         self.is_editing_inline_form()
+            || self.confirm_clear_open
             || self.has_active_ime_composition(cx)
             || self.is_dragging_clip()
             || self.runtime.has_active_modal_dialog()
@@ -425,10 +482,12 @@ impl HistoryPanel {
     /// when the panel loses focus or hides.
     pub fn dismiss_transient_popovers(&mut self, cx: &mut Context<'_, Self>) -> bool {
         let had = self.group_popover_open
+            || self.confirm_clear_open
             || self.context_menu.is_some()
             || !self.multi_selection.is_empty()
             || self.revealed_vault_secret.is_some();
         self.group_popover_open = false;
+        self.confirm_clear_open = false;
         self.context_menu = None;
         self.multi_selection.clear();
         self.revealed_vault_secret = None;
@@ -477,7 +536,9 @@ impl HistoryPanel {
 
     /// Updates localized input placeholders after settings/locale changes without disrupting theme fades.
     pub fn refresh_locale_placeholders(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let placeholder = if self.is_slim {
+        let placeholder = if self.active_tab == FilterTab::Accounts && !self.is_slim {
+            crate::t!("vault.search_placeholder").to_string()
+        } else if self.is_slim {
             crate::t!("search.placeholder_slim").to_string()
         } else {
             crate::t!("search.placeholder").to_string()
@@ -517,12 +578,19 @@ impl HistoryPanel {
 
         if target_slim && !FilterTab::ALL_SLIM.contains(&self.active_tab) {
             self.active_tab = FilterTab::All;
-            self.refresh_items(cx);
-        } else if !target_slim {
+            let idx = filter_tab_index(self.active_tab) as f32;
+            self.tab_spring.position = idx;
+            self.tab_spring.target = idx;
+            self.tab_spring.velocity = 0.0;
+        }
+        self.refresh_items_with_scroll(cx, false);
+        if !target_slim {
             self.load_preview_entry();
         }
 
-        let placeholder = if target_slim {
+        let placeholder = if self.active_tab == FilterTab::Accounts && !target_slim {
+            crate::t!("vault.search_placeholder").to_string()
+        } else if target_slim {
             crate::t!("search.placeholder_slim").to_string()
         } else {
             crate::t!("search.placeholder").to_string()
@@ -538,6 +606,67 @@ impl HistoryPanel {
         self.context_menu = None;
         (self.on_request)(PanelRequest::HoverPreview(None));
         (self.on_request)(PanelRequest::ToggleCompact);
+    }
+
+    pub(super) fn retarget_tab_spring(&mut self, tab: FilterTab) {
+        let target_idx = filter_tab_index(tab) as f32;
+        if self.runtime.snapshot_config().smooth_collapse_animation {
+            self.tab_spring.retarget(target_idx);
+            if self.tab_spring_last_tick.is_none() {
+                self.tab_spring_last_tick = Some(Instant::now());
+            }
+        } else {
+            self.tab_spring.position = target_idx;
+            self.tab_spring.target = target_idx;
+            self.tab_spring.velocity = 0.0;
+            self.tab_spring_last_tick = None;
+        }
+    }
+
+    fn step_tab_spring_frame(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if self.tab_spring.is_settled() {
+            self.tab_spring.position = self.tab_spring.target;
+            self.tab_spring.velocity = 0.0;
+            self.tab_spring_last_tick = None;
+            return;
+        }
+        let now = Instant::now();
+        let dt = self.tab_spring_last_tick.map_or(1.0 / 60.0, |prev| {
+            now.saturating_duration_since(prev).as_secs_f32()
+        });
+        self.tab_spring_last_tick = Some(now);
+        self.tab_spring.step(dt);
+        if self.tab_spring.is_settled() {
+            self.tab_spring.position = self.tab_spring.target;
+            self.tab_spring.velocity = 0.0;
+            self.tab_spring_last_tick = None;
+            return;
+        }
+        if !self.tab_anim_scheduled {
+            self.tab_anim_scheduled = true;
+            let weak = cx.weak_entity();
+            window.on_next_frame(move |_, cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    this.tab_anim_scheduled = false;
+                    cx.notify();
+                });
+            });
+        }
+    }
+
+    pub(super) fn current_list_row_stride(&self, cfg: &cbx_model::AppConfig) -> f32 {
+        let (base_h, base_gap) = if self.active_tab == FilterTab::Accounts {
+            if self.is_slim {
+                (cbx_model::LayoutSpec::LIST_ROW_SLIM_ACCOUNT_HEIGHT, 3.0)
+            } else {
+                (cbx_model::LayoutSpec::LIST_ROW_VAULT_HEIGHT, 3.0)
+            }
+        } else if self.is_slim {
+            (cbx_model::LayoutSpec::LIST_ROW_SLIM_HEIGHT, 2.0)
+        } else {
+            (cbx_model::LayoutSpec::LIST_ROW_HEIGHT, 2.0)
+        };
+        cfg.scaled_list_row_stride_for(base_h, base_gap)
     }
 
     #[cfg(test)]
@@ -599,23 +728,30 @@ impl HistoryPanel {
 impl Render for HistoryPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         self.runtime.flush_evicted_gpu_images(Some(window), cx);
+        self.step_tab_spring_frame(window, cx);
+
         let palette = self.palette.clone();
         let cfg = self.runtime.snapshot_config();
+        let ui_scale = cfg.ui_scale_factor();
         let drawer_open = self
             .drawer_transition
             .map_or(if self.is_slim { 0.0 } else { 1.0 }, |dt| {
                 dt.open.clamp(0.0, 1.0)
             });
-        let left_list_width = cfg.scaled_left_list_width();
+        let is_accounts = self.active_tab == FilterTab::Accounts;
+        let left_list_width = if is_accounts {
+            cfg.scaled_vault_left_list_width()
+        } else {
+            cfg.scaled_left_list_width()
+        };
         let drawer_layout = self
             .drawer_transition
-            .map(|dt| compute_drawer_layout(dt, left_list_width));
+            .map(|dt| compute_drawer_layout(dt, left_list_width, ui_scale));
         let slim_visual = if self.drawer_transition.is_some() {
             drawer_open < 0.5
         } else {
             self.is_slim
         };
-        let is_accounts = self.active_tab == FilterTab::Accounts;
 
         if !slim_visual
             && !is_accounts
@@ -672,8 +808,9 @@ impl Render for HistoryPanel {
                     self.active_index = self.rows.len().checked_sub(1);
                 }
             }
+            let stride = self.current_list_row_stride(&cfg);
             self.list_state
-                .reset_with_uniform_height(self.rows.len(), px(cfg.scaled_list_row_stride()));
+                .reset_with_uniform_height(self.rows.len(), px(stride));
             if self.is_slim {
                 (self.on_request)(PanelRequest::HoverPreview(None));
             }
@@ -681,11 +818,41 @@ impl Render for HistoryPanel {
 
         let show_right = drawer_layout.map_or(!self.is_slim, |l| l.show_right_drawer);
         let show_slim_locked_vault = !show_right && slim_visual && is_accounts && !vault_unlocked;
-        let body_px = drawer_layout.map_or(if slim_visual { 8.0 } else { 10.0 }, |l| l.body_px);
-        let body_gap = drawer_layout.map_or(if show_right { 10.0 } else { 0.0 }, |l| l.body_gap);
-        let extra_chrome_opacity = drawer_layout.map_or(if slim_visual { 0.0 } else { 1.0 }, |l| {
-            l.extra_chrome_opacity
-        });
+
+        let pad_top = drawer_layout
+            .map_or(spx(ui_scale, if slim_visual { 10.0 } else { 12.0 }), |l| {
+                l.pad_top
+            });
+        let pad_bottom = drawer_layout.map_or(spx(ui_scale, 10.0), |l| l.pad_bottom);
+        let body_px = drawer_layout
+            .map_or(spx(ui_scale, if slim_visual { 10.0 } else { 12.0 }), |l| {
+                l.body_px
+            });
+        let outer_gap = drawer_layout
+            .map_or(spx(ui_scale, if slim_visual { 7.0 } else { 8.0 }), |l| {
+                l.outer_gap
+            });
+        let body_gap = drawer_layout
+            .map_or(if show_right { spx(ui_scale, 10.0) } else { 0.0 }, |l| {
+                l.body_gap
+            });
+
+        let raw_win_w =
+            (f32::from(window.viewport_size().width) - window_shadow_margin() * 2.0).round();
+        let effective_win_w = if raw_win_w >= 200.0 {
+            raw_win_w
+        } else if slim_visual {
+            cfg.effective_slim_width()
+        } else {
+            cfg.effective_dual_width()
+        };
+        let right_pane_width = if let Some(layout) = drawer_layout {
+            layout.target_right_w
+        } else if show_right {
+            (effective_win_w - body_px * 2.0 - left_list_width - body_gap).max(160.0)
+        } else {
+            (effective_win_w - body_px * 2.0).max(160.0)
+        };
 
         let count_text = if is_accounts {
             crate::t!("vault.count_entries", count = self.total_count).to_string()
@@ -714,13 +881,13 @@ impl Render for HistoryPanel {
                 .map(|(_, img)| Arc::clone(img))
         });
 
-        let ui_scale = cfg.ui_scale_factor();
         let has_update_badge = self.runtime.update_status().has_actionable_update();
 
         let mut right_pane = if show_right || show_slim_locked_vault {
             Some(self.build_right_pane(
                 vault_unlocked,
                 &cfg,
+                right_pane_width,
                 cached_image,
                 copied_badge.as_deref(),
                 &palette,
@@ -733,19 +900,21 @@ impl Render for HistoryPanel {
         let chrome = PanelChromeCtx {
             palette: &palette,
             drawer_open,
-            extra_chrome_opacity,
             slim_visual,
             is_accounts,
             vault_unlocked,
+            vault_policy: cfg.vault_unlock_policy,
+            vault_timeout_minutes: cfg.vault_timeout_minutes,
             is_paused,
             mask_sensitive: cfg.mask_sensitive_preview,
+            is_compact_single_line: cfg.list_item_style == ListItemStyle::CompactSingleLine,
             has_update_badge,
             ui_scale,
         };
 
         let top_bar = self.render_top_bar(&chrome, cx);
-        let filter_strip = self.render_filter_strip(&chrome, count_text, cx);
-        let update_banner = self.render_update_banner(slim_visual, &palette);
+        let filter_strip = self.render_filter_strip(&chrome, cx);
+        let update_banner = self.render_update_banner(slim_visual, ui_scale, &palette);
         let list_body = if show_slim_locked_vault {
             right_pane
                 .take()
@@ -753,10 +922,15 @@ impl Render for HistoryPanel {
         } else {
             self.render_history_list(&chrome, cx)
         };
-        let footer_bar = self.render_footer_bar(&chrome, cx);
+        let footer_bar = self.render_footer_bar(&chrome, count_text, cx);
         let toast_banner = self.render_toast_banner(&palette, cx);
-        let context_overlay = self.render_context_menu_overlay(slim_visual, &palette, cx);
-        let group_popover_overlay = self.render_group_popover_overlay(slim_visual, &palette, cx);
+        let multi_select_overlay =
+            self.render_multi_select_floating_overlay(slim_visual, ui_scale, &palette, cx);
+        let note_group_modal = self.render_note_and_group_modal(ui_scale, &palette, cx);
+        let confirm_clear_modal = self.render_confirm_clear_modal(ui_scale, &palette, cx);
+        let context_overlay = self.render_context_menu_overlay(slim_visual, ui_scale, &palette, cx);
+        let group_popover_overlay =
+            self.render_group_popover_overlay(slim_visual, ui_scale, &palette, cx);
 
         let row_drag_listener = {
             let weak_move = cx.weak_entity();
@@ -798,10 +972,15 @@ impl Render for HistoryPanel {
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
             .relative()
             .size_full()
+            .bg(palette.bg_window)
+            .pt(px(pad_top))
+            .pb(px(pad_bottom))
+            .px(px(body_px))
             .font_family(ui_font_family())
             .text_color(palette.text_primary)
             .flex()
             .flex_col()
+            .gap(px(outer_gap))
             .overflow_hidden()
             .child(row_drag_listener)
             .child(top_bar)
@@ -812,8 +991,6 @@ impl Render for HistoryPanel {
                     .flex_1()
                     .min_h_0()
                     .w_full()
-                    .pb(px(6.0))
-                    .px(px(body_px))
                     .flex()
                     .gap(px(body_gap))
                     .child(
@@ -865,7 +1042,10 @@ impl Render for HistoryPanel {
                     }),
             )
             .child(footer_bar)
+            .when_some(multi_select_overlay, |el, overlay| el.child(overlay))
             .when_some(toast_banner, |el, banner| el.child(banner))
+            .when_some(note_group_modal, |el, modal| el.child(modal))
+            .when_some(confirm_clear_modal, |el, modal| el.child(modal))
             .when_some(group_popover_overlay, |el, overlay| el.child(overlay))
             .when_some(context_overlay, |el, overlay| el.child(overlay))
     }
@@ -892,9 +1072,9 @@ mod tests {
 
     #[test]
     fn fluid_drawer_layout_matches_exact_slim_and_dual_endpoints_without_overflow() {
-        let left_list_w = 246.0;
-        let slim_w = 328.0;
-        let dual_w = 680.0;
+        let left_list_w = 244.0;
+        let slim_w = 336.0;
+        let dual_w = 700.0;
 
         let at_slim = compute_drawer_layout(
             DrawerTransitionVisual {
@@ -904,15 +1084,19 @@ mod tests {
                 dual_w,
             },
             left_list_w,
+            1.0,
         );
         assert!(!at_slim.show_right_drawer);
-        assert_eq!(at_slim.body_px, 8.0);
+        assert_eq!(at_slim.pad_top, 10.0);
+        assert_eq!(at_slim.pad_bottom, 10.0);
+        assert_eq!(at_slim.body_px, 10.0);
+        assert_eq!(at_slim.outer_gap, 7.0);
         assert_eq!(at_slim.body_gap, 0.0);
-        assert_eq!(at_slim.left_w, slim_w - 16.0);
+        assert_eq!(at_slim.left_w, 316.0);
         assert_eq!(at_slim.right_viewport_w, 0.0);
         assert_eq!(at_slim.extra_chrome_opacity, 0.0);
 
-        let mid_w = 504.0;
+        let mid_w = 518.0;
         let at_mid = compute_drawer_layout(
             DrawerTransitionVisual {
                 open: 0.5,
@@ -921,6 +1105,7 @@ mod tests {
                 dual_w,
             },
             left_list_w,
+            1.0,
         );
         assert!(at_mid.show_right_drawer);
         assert!(at_mid.right_opacity > 0.0 && at_mid.right_opacity < 1.0);
@@ -935,11 +1120,16 @@ mod tests {
                 dual_w,
             },
             left_list_w,
+            1.0,
         );
         assert!(at_dual.show_right_drawer);
-        assert_eq!(at_dual.body_px, 10.0);
+        assert_eq!(at_dual.pad_top, 12.0);
+        assert_eq!(at_dual.pad_bottom, 10.0);
+        assert_eq!(at_dual.body_px, 12.0);
+        assert_eq!(at_dual.outer_gap, 8.0);
         assert_eq!(at_dual.body_gap, 10.0);
         assert_eq!(at_dual.left_w, left_list_w);
+        assert_eq!(at_dual.target_right_w, 422.0);
         assert_eq!(at_dual.right_viewport_w, at_dual.target_right_w);
         assert_eq!(at_dual.right_opacity, 1.0);
         assert_eq!(at_dual.right_slide_x, 0.0);

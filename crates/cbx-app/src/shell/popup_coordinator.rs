@@ -35,8 +35,8 @@ use crate::shell::effect_executor::{
     schedule_transient_tray_popup_config,
 };
 use crate::shell::hover_preview::{
-    HOVER_CARD_GAP, HOVER_CARD_RADIUS, HOVER_POPUP_CANVAS_HEIGHT, HOVER_POPUP_CANVAS_WIDTH,
-    HoverPreviewPopupView, HoverPreviewSpec, compute_spec_geometry_with_height,
+    HOVER_CARD_GAP, HOVER_POPUP_CANVAS_HEIGHT, HOVER_POPUP_CANVAS_WIDTH, HoverPreviewPopupView,
+    HoverPreviewSpec, compute_spec_geometry_with_height,
 };
 use crate::shell::pin_sticker::{
     PinStickerPayload, PinStickerView, compute_pin_base_size, decode_sticker_data_uri_image,
@@ -524,7 +524,7 @@ impl ShellController {
             phys_canvas_h: (canvas_h * scale).round() as i32,
             phys_card_w: (geom.card_w * scale).round() as i32,
             phys_card_h: (geom.card_h * scale).round() as i32,
-            phys_card_radius: (HOVER_CARD_RADIUS * scale).round() as i32,
+            phys_card_radius: (geom.card_radius * scale).round() as i32,
             phys_shadow_margin: (window_shadow_margin() * scale).round() as i32,
             phys_row_center_y: row_center_y,
             gap_phys: (HOVER_CARD_GAP * scale).round() as i32,

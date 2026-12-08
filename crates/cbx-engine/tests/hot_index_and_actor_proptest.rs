@@ -507,20 +507,20 @@ fn actor_concurrent_commands_publish_password_free_snapshots_and_load_vault_secr
     let secret_pw_alpha = "TopSecret!VaultCredential#Alpha_9911";
     let secret_pw_beta = "TopSecret!VaultCredential#Beta_8822";
 
-    let vid_alpha = actor.create_vault_entry(VaultEntryDraft {
-        title: "Corp Prod SSH".to_owned(),
-        username: "admin@corp.example".to_owned(),
-        password: secret_pw_alpha.to_owned(),
-        note: "bastion host".to_owned(),
-        auto_submit: true,
-    })?;
-    let vid_beta = actor.create_vault_entry(VaultEntryDraft {
-        title: "Registry Token".to_owned(),
-        username: "ci-bot@corp.example".to_owned(),
-        password: secret_pw_beta.to_owned(),
-        note: "container registry".to_owned(),
-        auto_submit: false,
-    })?;
+    let vid_alpha = actor.create_vault_entry(VaultEntryDraft::basic(
+        "Corp Prod SSH",
+        "admin@corp.example",
+        secret_pw_alpha,
+        "bastion host",
+        true,
+    ))?;
+    let vid_beta = actor.create_vault_entry(VaultEntryDraft::basic(
+        "Registry Token",
+        "ci-bot@corp.example",
+        secret_pw_beta,
+        "container registry",
+        false,
+    ))?;
 
     // Spawn concurrent producer threads and lock-free snapshot reader threads.
     let mut workers = Vec::new();

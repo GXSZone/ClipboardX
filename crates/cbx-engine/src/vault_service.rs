@@ -40,6 +40,14 @@ impl VaultService {
         self.store.is_unlocked(policy, timeout_minutes)
     }
 
+    pub fn remaining_unlock_seconds(
+        &self,
+        policy: VaultUnlockPolicy,
+        timeout_minutes: u32,
+    ) -> Option<u64> {
+        self.store.remaining_unlock_seconds(policy, timeout_minutes)
+    }
+
     pub fn lock(&self) {
         self.store.lock();
     }
@@ -165,7 +173,10 @@ impl VaultService {
     }
 
     pub fn create_entry(&self, draft: &VaultEntryDraft) -> Result<VaultEntryId, ClipboardXError> {
-        let pinyin_idx = build_pinyin_index(&format!("{} {}", draft.title, draft.note));
+        let pinyin_idx = build_pinyin_index(&format!(
+            "{} {} {}",
+            draft.title, draft.login_url, draft.note
+        ));
         Ok(self.store.create_entry(draft, &pinyin_idx, now_ms())?)
     }
 
@@ -174,7 +185,10 @@ impl VaultService {
         id: VaultEntryId,
         draft: &VaultEntryDraft,
     ) -> Result<(), ClipboardXError> {
-        let pinyin_idx = build_pinyin_index(&format!("{} {}", draft.title, draft.note));
+        let pinyin_idx = build_pinyin_index(&format!(
+            "{} {} {}",
+            draft.title, draft.login_url, draft.note
+        ));
         Ok(self.store.update_entry(id, draft, &pinyin_idx, now_ms())?)
     }
 

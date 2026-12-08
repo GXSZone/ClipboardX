@@ -212,10 +212,11 @@ impl HistoryPanel {
             ContextMenuAction::ClipCopyOcr(ocr_text) => {
                 let payload = ClipboardPayload::Text { plain: ocr_text };
                 let _ = self.runtime.platform.write_clipboard(&payload);
-                cx.notify();
+                self.record_copied_feedback("ocr".to_owned(), cx);
             }
             ContextMenuAction::ClipToggleFavorite(id) => {
                 let _ = self.runtime.engine.toggle_favorite(id);
+                self.item_cache.remove(&id);
                 self.refresh_items(cx);
             }
             ContextMenuAction::ClipEditAlias => {
@@ -269,6 +270,7 @@ impl HistoryPanel {
             || self.alias_editing_id.is_some()
             || self.group_editing_id.is_some()
             || self.content_editing_id.is_some()
+            || self.confirm_clear_open
         {
             return true;
         }
@@ -315,6 +317,13 @@ impl HistoryPanel {
         }
 
         if key == "escape" {
+            if self.confirm_clear_open {
+                self.confirm_clear_open = false;
+                self.focus_search(window, cx);
+                cx.notify();
+                cx.stop_propagation();
+                return;
+            }
             if self.group_popover_open {
                 self.group_popover_open = false;
                 cx.notify();
@@ -358,6 +367,7 @@ impl HistoryPanel {
                         .update(cx, |s, cx| s.set_value("", window, cx));
                 } else {
                     self.active_tab = FilterTab::All;
+                    self.retarget_tab_spring(FilterTab::All);
                     self.revealed_vault_secret = None;
                     self.focus_search(window, cx);
                     self.refresh_items_with_scroll(cx, true);
@@ -367,20 +377,27 @@ impl HistoryPanel {
             }
         }
 
+        if key == "enter" && self.confirm_clear_open {
+            self.confirm_clear_unpinned_history(window, cx);
+            cx.stop_propagation();
+            return;
+        }
+
         if key == "enter" && secondary && self.content_editing_id.is_some() {
             self.save_content_edit(false, true, window, cx);
             cx.stop_propagation();
             return;
         }
 
+        let search_focused = self
+            .search_input
+            .read(cx)
+            .focus_handle(cx)
+            .is_focused(window);
+        let search_empty = self.search_input.read(cx).value().is_empty();
         let in_subform = self.is_subform_focused(window, cx);
+
         if key == "z" && secondary && !mods.shift && !mods.alt {
-            let search_focused = self
-                .search_input
-                .read(cx)
-                .focus_handle(cx)
-                .is_focused(window);
-            let search_empty = self.search_input.read(cx).value().is_empty();
             let has_undo = self.undo_stack.has_valid_at(Instant::now());
             if should_handle_undo_shortcut(in_subform, search_focused, search_empty, has_undo) {
                 self.undo_last_delete(cx);
@@ -503,6 +520,22 @@ impl HistoryPanel {
                 }
                 cx.stop_propagation();
             }
+            "space" | " " if !secondary && !mods.alt && (!search_focused || search_empty) => {
+                if self.is_slim {
+                    if let Some(idx) = self.active_index {
+                        let req = self.hover_preview_request_for_index(idx, true);
+                        (self.on_request)(PanelRequest::HoverPreview(req));
+                    }
+                } else if self
+                    .selected_item
+                    .as_ref()
+                    .is_some_and(|it| it.summary.kind == ClipKind::Image)
+                {
+                    self.image_actual_size = !self.image_actual_size;
+                    cx.notify();
+                }
+                cx.stop_propagation();
+            }
             "enter" => {
                 if self.multi_selection.is_bar_active() {
                     let sep = if mods.shift { " " } else { "\n" };
@@ -536,11 +569,19 @@ impl HistoryPanel {
                 self.toggle_compact(window, cx);
                 cx.stop_propagation();
             }
-            "p" if secondary => {
-                self.toggle_pin_selected(cx);
+            "k" if secondary => {
+                if self.active_tab != FilterTab::Accounts {
+                    if self.is_slim {
+                        self.begin_group_edit(window, cx);
+                    } else {
+                        self.context_menu = None;
+                        self.group_popover_open = !self.group_popover_open;
+                        cx.notify();
+                    }
+                }
                 cx.stop_propagation();
             }
-            "t" if secondary => {
+            "p" if secondary => {
                 if let Some(idx) = self.active_index
                     && let Some(RowEntry::Clip(summary)) = self.rows.get(idx)
                 {
@@ -548,8 +589,66 @@ impl HistoryPanel {
                 }
                 cx.stop_propagation();
             }
+            "t" if secondary => {
+                self.toggle_pin_selected(cx);
+                cx.stop_propagation();
+            }
+            "s" if secondary => {
+                if let Some(idx) = self.active_index
+                    && let Some(RowEntry::Clip(summary)) = self.rows.get(idx)
+                {
+                    let id = summary.id;
+                    let _ = self.runtime.engine.toggle_favorite(id);
+                    self.item_cache.remove(&id);
+                    self.refresh_items(cx);
+                }
+                cx.stop_propagation();
+            }
+            "o" if secondary => {
+                if let Some(idx) = self.active_index
+                    && let Some(RowEntry::Clip(summary)) = self.rows.get(idx)
+                    && !summary.ocr_text.trim().is_empty()
+                {
+                    let payload = ClipboardPayload::Text {
+                        plain: summary.ocr_text.trim().to_owned(),
+                    };
+                    let _ = self.runtime.platform.write_clipboard(&payload);
+                    self.record_copied_feedback("ocr".to_owned(), cx);
+                }
+                cx.stop_propagation();
+            }
+            "u" if secondary => {
+                if let Some(idx) = self.active_index
+                    && let Some(RowEntry::Vault(entry)) = self.rows.get(idx)
+                {
+                    self.runtime
+                        .execute_vault_autofill(entry.id, AutofillAction::UsernameOnly);
+                    (self.on_request)(PanelRequest::AfterPaste);
+                }
+                cx.stop_propagation();
+            }
             "e" if secondary => {
-                self.begin_content_edit(window, cx);
+                if let Some(idx) = self.active_index {
+                    match self.rows.get(idx).cloned() {
+                        Some(RowEntry::Vault(row_meta)) => {
+                            if self.is_slim {
+                                self.toggle_compact(window, cx);
+                            }
+                            if let Ok(secret) = self.runtime.engine.load_vault_secret(row_meta.id) {
+                                self.vault_ui.open_edit(&row_meta, &secret, window, cx);
+                                cx.notify();
+                            }
+                        }
+                        Some(RowEntry::Clip(summary)) => {
+                            if matches!(summary.kind, ClipKind::Text | ClipKind::RichText) {
+                                self.begin_content_edit(window, cx);
+                            } else {
+                                self.begin_alias_edit(window, cx);
+                            }
+                        }
+                        None => {}
+                    }
+                }
                 cx.stop_propagation();
             }
             "f2" if !secondary && !mods.alt => {
@@ -566,6 +665,7 @@ impl HistoryPanel {
             }
             "n" if secondary => {
                 self.active_tab = FilterTab::Accounts;
+                self.retarget_tab_spring(FilterTab::Accounts);
                 self.revealed_vault_secret = None;
                 self.refresh_items_with_scroll(cx, true);
                 if self.runtime.render_snapshot().vault_unlocked {
@@ -576,8 +676,17 @@ impl HistoryPanel {
                 }
                 cx.stop_propagation();
             }
-            "delete" | "backspace" if secondary || mods.alt => {
+            "delete" if !secondary && !mods.alt && (!search_focused || search_empty) => {
                 self.delete_selected(cx);
+                cx.stop_propagation();
+            }
+            "delete" | "backspace" if secondary || mods.alt => {
+                if mods.shift && self.active_tab != FilterTab::Accounts {
+                    self.confirm_clear_open = true;
+                    cx.notify();
+                } else {
+                    self.delete_selected(cx);
+                }
                 cx.stop_propagation();
             }
             "f" if secondary => {

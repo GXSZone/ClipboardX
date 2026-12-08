@@ -1,205 +1,279 @@
-//! Shared borderless settings control primitives, option cards, removable rule chips,
-//! and inline input helpers.
+//! Shared borderless Bento helpers, two-column layout rows, pill buttons, removable chips,
+//! and recessed input slots used across the nine-page settings center.
 
 pub(super) use cbx_ui_primitives::{
-    CloseCallback, SegmentClickHandler, clean_segment_bar, clean_toggle_row,
-    clean_toggle_row_stateful, lang_pill, next_cycle, section_header, soft_group, spx,
-    toggle_switch,
+    CloseCallback, SegmentClickHandler, SegmentedTrackSpec, bento_subcard, bento_switch_card,
+    next_cycle, sec_head, segmented_track_bar, spx,
 };
 
-use cbx_ui_primitives::{ThemePalette, input_shield, mono_font_family, was_blind_drag_consumed};
+use cbx_model::{LayoutSpec, Locale};
+use cbx_ui_primitives::{
+    ThemePalette, input_shield, inter_font_family, mono_font_family, was_blind_drag_consumed,
+};
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Div, Entity, FontWeight, Hsla, SharedString, Window, div, px,
+    AnyElement, App, ClickEvent, Div, ElementId, Entity, FontWeight, Hsla, SharedString, Window,
+    div, px,
 };
 
-use crate::platform_bridge::ui_weight_bold;
-
-pub(super) fn header_action_link(
-    id: &'static str,
-    label: String,
-    color: Hsla,
-    hover_color: Option<Hsla>,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    div()
-        .id(id)
-        .cursor_pointer()
-        .text_size(px(10.0))
-        .line_height(px(13.0))
-        .font_weight(FontWeight::MEDIUM)
-        .text_color(color)
-        .when_some(hover_color, |el, hc| el.hover(move |s| s.text_color(hc)))
-        .on_click(move |ev, win, cx| {
-            if !was_blind_drag_consumed() {
-                on_click(ev, win, cx);
-            }
-        })
-        .child(label)
-        .into_any_element()
+/// Selects a concise localized string literal matching `locale` when a micro-label does not
+/// carry a dedicated catalog entry.
+pub(super) const fn bi(locale: Locale, zh: &'static str, en: &'static str) -> &'static str {
+    match locale {
+        Locale::ZhCn => zh,
+        Locale::EnUs => en,
+    }
 }
 
-pub(super) fn inline_add_box(
-    shield_id: &'static str,
-    input: &Entity<InputState>,
-    right_btn: AnyElement,
-    palette: &ThemePalette,
-) -> Div {
+/// Renders two equal-width cards side by side inside a `ContentIsland`.
+pub(super) fn two_col_row(
+    left: AnyElement,
+    right: AnyElement,
+    gap: f32,
+    ui_scale: f32,
+) -> AnyElement {
     div()
         .w_full()
-        .rounded(px(8.0))
-        .bg(palette.bg_surface)
-        .p(px(8.0))
         .flex()
-        .flex_col()
-        .gap(px(6.0))
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .h(px(24.0))
-                        .rounded(px(6.0))
-                        .bg(palette.bg_window)
-                        .px(px(8.0))
-                        .flex()
-                        .items_center()
-                        .child(input_shield(
-                            shield_id,
-                            Input::new(input)
-                                .appearance(false)
-                                .bordered(false)
-                                .focus_bordered(false)
-                                .text_size(px(10.0))
-                                .into_any_element(),
-                        )),
-                )
-                .child(right_btn),
-        )
+        .items_stretch()
+        .gap(px(spx(ui_scale, gap)))
+        .child(div().flex_1().min_w_0().flex().child(left))
+        .child(div().flex_1().min_w_0().flex().child(right))
+        .into_any_element()
 }
 
-pub(super) fn passphrase_input_box(
-    shield_id: &'static str,
-    input: &Entity<InputState>,
-    palette: &ThemePalette,
-) -> Div {
-    div()
-        .h(px(28.0))
-        .rounded(px(6.0))
-        .bg(palette.bg_surface)
-        .px(px(9.0))
-        .flex()
-        .items_center()
-        .child(input_shield(
-            shield_id,
-            Input::new(input)
-                .appearance(false)
-                .bordered(false)
-                .focus_bordered(false)
-                .text_size(px(11.0))
-                .into_any_element(),
-        ))
-}
-
-pub(super) fn removable_chip(
-    id: SharedString,
-    label: String,
-    mono: bool,
-    font_px: f32,
-    palette: &ThemePalette,
+/// Compact `r=6` section-header accessory pill button (`p=[3, 8]`, `9.0px`).
+pub(super) fn sec_pill_btn(
+    id: impl Into<ElementId>,
+    label: &str,
+    bg: Hsla,
+    fg: Hsla,
+    bold_weight: Option<FontWeight>,
+    ui_scale: f32,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     div()
         .id(id)
         .cursor_pointer()
-        .px(px(9.0))
-        .py(px(4.0))
-        .rounded(px(6.0))
-        .bg(palette.bg_surface)
-        .hover(|s| s.bg(palette.bg_hover))
-        .when(mono, |el| el.font_family(mono_font_family()))
-        .text_size(px(font_px))
-        .line_height(px(13.0))
-        .text_color(palette.text_primary)
+        .rounded(px(spx(ui_scale, 6.0)))
+        .bg(bg)
+        .hover(|s| s.opacity(0.86))
+        .py(px(spx(ui_scale, 3.0)))
+        .px(px(spx(ui_scale, 8.0)))
+        .flex()
+        .items_center()
+        .justify_center()
+        .flex_shrink_0()
+        .text_size(px(spx(ui_scale, 9.0)))
+        .line_height(px(spx(ui_scale, 12.0)))
+        .font_weight(bold_weight.unwrap_or(FontWeight::MEDIUM))
+        .text_color(fg)
         .on_click(move |ev, win, cx| {
             if !was_blind_drag_consumed() {
                 on_click(ev, win, cx);
             }
         })
-        .child(label)
+        .child(label.to_owned())
         .into_any_element()
 }
 
-pub(super) fn policy_option_card(
-    id: &'static str,
-    title: &str,
-    subtitle: &str,
-    active: bool,
+/// Zero-border `r=7` action button used inside Bento subcards (`h=25..27`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "button helper binds id, label, dimensions, colors, state, scale, and click callback"
+)]
+pub(super) fn card_action_btn(
+    id: impl Into<ElementId>,
+    label: &str,
+    height_px: f32,
+    pad_x: f32,
+    font_px: f32,
+    bg: Hsla,
+    fg: Hsla,
+    weight: FontWeight,
     disabled: bool,
-    palette: &ThemePalette,
+    fill_width: bool,
+    ui_scale: f32,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
-    let title_fg = if disabled {
-        palette.text_muted
-    } else if active {
-        palette.accent_blue
-    } else {
-        palette.text_primary
-    };
-    let title_weight = if active {
-        ui_weight_bold()
-    } else {
-        FontWeight::MEDIUM
-    };
-
     div()
         .id(id)
-        .when(!disabled, |el| el.cursor_pointer())
-        .flex_1()
-        .rounded(px(9.0))
-        .bg(if active {
-            palette.bg_selected
-        } else {
-            palette.bg_window
-        })
-        .when(!disabled && !active, |el| {
-            el.hover(|s| s.bg(palette.bg_hover))
+        .when(!disabled, |el| {
+            el.cursor_pointer().hover(|s| s.opacity(0.88))
         })
         .when(disabled, |el| el.opacity(0.55))
-        .px(px(10.0))
-        .py(px(9.0))
+        .when(fill_width, |el| el.flex_1().min_w_0())
+        .when(!fill_width, |el| el.flex_shrink_0())
+        .h(px(spx(ui_scale, height_px)))
+        .px(px(spx(ui_scale, pad_x)))
+        .rounded(px(spx(ui_scale, 7.0)))
+        .bg(bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(spx(ui_scale, font_px)))
+        .line_height(px(spx(ui_scale, font_px + 3.5)))
+        .font_weight(weight)
+        .text_color(fg)
         .on_click(move |ev, win, cx| {
             if !disabled && !was_blind_drag_consumed() {
                 on_click(ev, win, cx);
             }
         })
-        .flex()
-        .flex_col()
-        .gap(px(2.0))
-        .child(
-            div()
-                .text_size(px(11.0))
-                .line_height(px(14.0))
-                .font_weight(title_weight)
-                .text_color(title_fg)
-                .truncate()
-                .child(title.to_owned()),
-        )
-        .child(
-            div()
-                .text_size(px(9.5))
-                .line_height(px(13.0))
-                .text_color(palette.text_muted)
-                .truncate()
-                .child(subtitle.to_owned()),
-        )
+        .child(label.to_owned())
         .into_any_element()
+}
+
+/// Removable `r=5` tonal chip (`p=[3, 7]`) for regex rules and blacklisted applications.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "chip helper binds identity, label, colors, font choice, size, scale, and removal callback"
+)]
+pub(super) fn colored_removable_chip(
+    id: SharedString,
+    label: String,
+    bg: Hsla,
+    fg: Hsla,
+    mono: bool,
+    font_px: f32,
+    ui_scale: f32,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .cursor_pointer()
+        .rounded(px(spx(ui_scale, 5.0)))
+        .bg(bg)
+        .hover(|s| s.opacity(0.84))
+        .py(px(spx(ui_scale, 3.0)))
+        .px(px(spx(ui_scale, 7.0)))
+        .when(mono, |el| el.font_family(mono_font_family()))
+        .when(!mono, |el| el.font_family(inter_font_family()))
+        .text_size(px(spx(ui_scale, font_px)))
+        .line_height(px(spx(ui_scale, font_px + 3.2)))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .on_click(move |ev, win, cx| {
+            if !was_blind_drag_consumed() {
+                on_click(ev, win, cx);
+            }
+        })
+        .child(label)
+        .into_any_element()
+}
+
+/// Horizontal Bento preference card pairing a title (and optional subtitle) on the left with
+/// a segmented control or action cluster on the right (`r=10`, `bg_subcard`).
+#[expect(
+    clippy::too_many_arguments,
+    reason = "horizontal row card binds title, optional subtitle, right accessory, padding, scale, and palette"
+)]
+pub(super) fn bento_horizontal_card(
+    title: &str,
+    title_badge: Option<AnyElement>,
+    subtitle: Option<&str>,
+    right: AnyElement,
+    pad_y: f32,
+    pad_x_left: f32,
+    pad_x_right: f32,
+    ui_scale: f32,
+    bold_weight: FontWeight,
+    palette: &ThemePalette,
+) -> AnyElement {
+    div()
+        .w_full()
+        .rounded(px(spx(ui_scale, LayoutSpec::SETTINGS_CARD_RADIUS)))
+        .bg(palette.bg_subcard)
+        .pt(px(spx(ui_scale, pad_y)))
+        .pb(px(spx(ui_scale, pad_y)))
+        .pl(px(spx(ui_scale, pad_x_left)))
+        .pr(px(spx(ui_scale, pad_x_right)))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(spx(ui_scale, 10.0)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .flex()
+                .flex_col()
+                .gap(px(spx(ui_scale, 1.5)))
+                .child(
+                    div()
+                        .flex()
+                        .items_center()
+                        .gap(px(spx(ui_scale, 6.0)))
+                        .child(
+                            div()
+                                .text_size(px(spx(ui_scale, 10.2)))
+                                .line_height(px(spx(ui_scale, 13.5)))
+                                .font_weight(bold_weight)
+                                .text_color(palette.text_primary)
+                                .truncate()
+                                .child(title.to_owned()),
+                        )
+                        .when_some(title_badge, |el, badge| el.child(badge)),
+                )
+                .when_some(subtitle.filter(|s| !s.is_empty()), |el, sub| {
+                    el.child(
+                        div()
+                            .text_size(px(spx(ui_scale, 8.8)))
+                            .line_height(px(spx(ui_scale, 12.0)))
+                            .text_color(palette.text_muted)
+                            .truncate()
+                            .child(sub.to_owned()),
+                    )
+                }),
+        )
+        .child(div().flex_shrink_0().child(right))
+        .into_any_element()
+}
+
+/// Recessed zero-border text input slot (`bg_surface`, `r=7`) embedded inside a white Bento card.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "input slot helper binds shield id, input entity, dimensions, font mode, trailing badge, scale, and palette"
+)]
+pub(super) fn recessed_input_slot(
+    shield_id: impl Into<SharedString>,
+    input: &Entity<InputState>,
+    height_px: f32,
+    font_px: f32,
+    mono: bool,
+    trailing: Option<AnyElement>,
+    ui_scale: f32,
+    palette: &ThemePalette,
+) -> Div {
+    div()
+        .w_full()
+        .h(px(spx(ui_scale, height_px)))
+        .rounded(px(spx(ui_scale, 7.0)))
+        .bg(palette.bg_surface)
+        .px(px(spx(ui_scale, 9.0)))
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(spx(ui_scale, 6.0)))
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .when(mono, |el| el.font_family(mono_font_family()))
+                .child(input_shield(
+                    shield_id.into(),
+                    Input::new(input)
+                        .appearance(false)
+                        .bordered(false)
+                        .focus_bordered(false)
+                        .text_size(px(spx(ui_scale, font_px)))
+                        .into_any_element(),
+                )),
+        )
+        .when_some(trailing, |el, node| {
+            el.child(div().flex_shrink_0().child(node))
+        })
 }
 
 #[cfg(test)]
@@ -222,5 +296,11 @@ mod tests {
         assert_eq!(next_cycle(OPTS, 0), 7);
         assert_eq!(next_cycle(OPTS, 999), 7);
         assert_eq!(next_cycle(&[], 42_u32), 42);
+    }
+
+    #[test]
+    fn bilingual_helper_selects_matching_locale_copy() {
+        assert_eq!(bi(Locale::ZhCn, "中文", "EN"), "中文");
+        assert_eq!(bi(Locale::EnUs, "中文", "EN"), "EN");
     }
 }

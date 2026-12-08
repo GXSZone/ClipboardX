@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use cbx_model::{SmartSubtype, VaultRowMeta};
 use cbx_ui_primitives::{
-    SelectableTextSpec, ThemePalette, contrasting_fg_for_hex, mono_font_family, parse_hex_str_hsla,
-    render_selectable_text_box, ui_font_family,
+    SelectableTextSpec, ThemePalette, contrasting_fg_for_hex, inter_font_family, mono_font_family,
+    parse_hex_str_hsla, render_selectable_text_box, ui_font_family,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -41,6 +41,7 @@ impl HoverPreviewPopupView {
             ..
         } = params;
         let use_cmd = primary_modifier_is_command();
+        let is_zh = current_locale().to_ascii_lowercase().starts_with("zh");
 
         match item.summary.subtype {
             SmartSubtype::Color => {
@@ -51,125 +52,232 @@ impl HoverPreviewPopupView {
                     .color_formats
                     .clone()
                     .unwrap_or_else(|| compute_color_formats(hex_str));
+                let use_white = info.vs_white >= info.vs_black;
                 let best_ratio = info.vs_white.max(info.vs_black);
-                let wcag = format!("WCAG {best_ratio:.1}:1");
+                let grade = if best_ratio >= 7.0 {
+                    "AAA"
+                } else if best_ratio >= 4.5 {
+                    "AA+"
+                } else if best_ratio >= 3.0 {
+                    "AA"
+                } else {
+                    "LOW"
+                };
+                let fg_prefix = if is_zh {
+                    if use_white { "白字" } else { "黑字" }
+                } else if use_white {
+                    "White"
+                } else {
+                    "Dark"
+                };
+                let wcag_label = format!("{fg_prefix} {best_ratio:.2}:1 {grade}");
 
-                let rows = [
-                    ("HEX", info.hex.clone()),
-                    ("RGB", info.rgb),
-                    ("HSL", info.hsl),
-                    ("OKLCH", info.oklch),
+                let cells = [
+                    (
+                        "RGB",
+                        compact_color_value(&info.rgb, "rgb("),
+                        info.rgb.clone(),
+                    ),
+                    ("HSL", compact_color_value(&info.hsl, "hsl("), info.hsl),
+                    (
+                        "OKLCH",
+                        compact_color_value(&info.oklch, "oklch("),
+                        info.oklch,
+                    ),
                 ];
-                let mut list = div().w_full().flex().flex_col().gap(px(2.5));
-                for (idx, (k, v)) in rows.into_iter().enumerate() {
+                let mut grid = div().w_full().flex().items_center().gap(px(6.0));
+                for (idx, (label, short_val, copy_val)) in cells.into_iter().enumerate() {
                     let key_id = SharedString::from(format!("hov-clr-{idx}"));
                     let key_click = key_id.clone();
                     let is_copied = copied_key == Some(key_id.as_ref());
-                    let v_copy = v.clone();
-                    list = list.child(
+                    grid = grid.child(
                         div()
                             .id(key_id)
                             .cursor_pointer()
-                            .w_full()
-                            .h(px(22.0))
-                            .rounded(px(5.5))
+                            .flex_1()
+                            .min_w_0()
+                            .rounded(px(8.0))
                             .bg(if is_copied {
                                 palette.accent_green_soft
                             } else {
-                                palette.bg_code
+                                palette.bg_control_secondary
                             })
-                            .hover(|s| {
-                                if is_copied {
-                                    s
-                                } else {
-                                    s.bg(palette.bg_elevated)
-                                }
-                            })
+                            .hover(|s| if is_copied { s } else { s.bg(palette.bg_hover) })
                             .px(px(8.0))
+                            .py(px(6.0))
                             .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
+                            .flex_col()
+                            .gap(px(2.0))
                             .on_click(cx.listener(move |this, _, _, cx| {
                                 cx.stop_propagation();
-                                this.copy_text_with_feedback(key_click.clone(), v_copy.clone(), cx);
+                                this.copy_text_with_feedback(
+                                    key_click.clone(),
+                                    copy_val.clone(),
+                                    cx,
+                                );
                             }))
                             .child(
                                 div()
-                                    .w(px(36.0))
-                                    .flex_shrink_0()
-                                    .font_family(mono_font_family())
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::BOLD)
-                                    .text_color(palette.text_muted)
-                                    .child(k),
-                            )
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .font_family(mono_font_family())
-                                    .text_size(px(10.5))
-                                    .text_color(palette.text_primary)
-                                    .truncate()
-                                    .child(v),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(9.5))
+                                    .font_family(inter_font_family())
+                                    .text_size(px(8.5))
+                                    .line_height(px(11.0))
+                                    .font_weight(FontWeight::SEMIBOLD)
                                     .text_color(if is_copied {
                                         palette.accent_green
                                     } else {
                                         palette.text_muted
                                     })
                                     .child(if is_copied {
-                                        format!("{} ✓", t!("preview.copied"))
+                                        format!("{label} ✓")
                                     } else {
-                                        t!("preview.copy").into_owned()
+                                        label.to_owned()
                                     }),
+                            )
+                            .child(
+                                div()
+                                    .font_family(mono_font_family())
+                                    .text_size(px(9.5))
+                                    .line_height(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(palette.text_primary)
+                                    .truncate()
+                                    .child(short_val),
                             ),
                     );
                 }
+
+                let hex_copy = info.hex.clone();
+                let rgb_copy = info.rgb;
+                let hex_copied = copied_key == Some("hov-clr-btn-hex");
+                let rgb_copied = copied_key == Some("hov-clr-btn-rgb");
 
                 div()
                     .size_full()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(8.0))
                     .child(
                         div()
                             .w_full()
-                            .h(px(46.0))
+                            .h(px(42.0))
                             .flex_shrink_0()
-                            .rounded(px(8.0))
+                            .rounded(px(10.0))
                             .bg(swatch_bg)
-                            .px(px(10.0))
+                            .px(px(12.0))
                             .flex()
                             .items_center()
                             .justify_between()
                             .child(
                                 div()
                                     .font_family(mono_font_family())
-                                    .text_size(px(16.0))
+                                    .text_size(px(17.0))
+                                    .line_height(px(22.0))
                                     .font_weight(FontWeight::BOLD)
                                     .text_color(swatch_fg)
                                     .child(info.hex),
                             )
                             .child(
                                 div()
-                                    .px(px(6.0))
-                                    .py(px(2.0))
-                                    .rounded(px(999.0))
-                                    .bg(hsla(swatch_fg.h, swatch_fg.s, swatch_fg.l, 0.2))
-                                    .font_family(mono_font_family())
+                                    .px(px(7.0))
+                                    .py(px(2.5))
+                                    .rounded(px(5.0))
+                                    .bg(hsla(swatch_fg.h, swatch_fg.s, swatch_fg.l, 0.18))
                                     .text_size(px(9.0))
-                                    .font_weight(FontWeight::BOLD)
+                                    .line_height(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
                                     .text_color(swatch_fg)
-                                    .child(wcag),
+                                    .child(wcag_label),
                             ),
                     )
-                    .child(list)
+                    .child(grid)
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .id("hov-clr-btn-hex")
+                                    .cursor_pointer()
+                                    .h(px(26.0))
+                                    .px(px(10.0))
+                                    .rounded(px(8.0))
+                                    .bg(if hex_copied {
+                                        palette.accent_green
+                                    } else {
+                                        palette.accent_blue
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.0))
+                                    .line_height(px(14.0))
+                                    .font_weight(ui_weight_bold())
+                                    .text_color(palette.accent_on_primary)
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.copy_text_with_feedback(
+                                            "hov-clr-btn-hex",
+                                            hex_copy.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(if hex_copied {
+                                        format!("{} ✓", t!("preview.copied"))
+                                    } else if is_zh {
+                                        "复制 HEX".to_owned()
+                                    } else {
+                                        "Copy HEX".to_owned()
+                                    }),
+                            )
+                            .child(
+                                div()
+                                    .id("hov-clr-btn-rgb")
+                                    .cursor_pointer()
+                                    .h(px(26.0))
+                                    .px(px(9.0))
+                                    .rounded(px(8.0))
+                                    .bg(if rgb_copied {
+                                        palette.accent_green_soft
+                                    } else {
+                                        palette.bg_control_secondary
+                                    })
+                                    .hover(|s| {
+                                        if rgb_copied {
+                                            s
+                                        } else {
+                                            s.bg(palette.bg_hover)
+                                        }
+                                    })
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .text_size(px(10.0))
+                                    .line_height(px(14.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(if rgb_copied {
+                                        palette.accent_green
+                                    } else {
+                                        palette.text_secondary
+                                    })
+                                    .on_click(cx.listener(move |this, _, _, cx| {
+                                        cx.stop_propagation();
+                                        this.copy_text_with_feedback(
+                                            "hov-clr-btn-rgb",
+                                            rgb_copy.clone(),
+                                            cx,
+                                        );
+                                    }))
+                                    .child(if rgb_copied {
+                                        format!("{} ✓", t!("preview.copied"))
+                                    } else if is_zh {
+                                        "复制 RGB".to_owned()
+                                    } else {
+                                        "Copy RGB".to_owned()
+                                    }),
+                            ),
+                    )
                     .into_any_element()
             }
             SmartSubtype::Url => {
@@ -178,6 +286,9 @@ impl HoverPreviewPopupView {
                     .url_parts
                     .clone()
                     .unwrap_or_else(|| parse_url_parts(raw_url));
+                let is_https = parsed.scheme.eq_ignore_ascii_case("https");
+                let cleaned_tracking = prep.url_clean != raw_url;
+
                 let mut param_rows = div().w_full().flex().flex_col().gap(px(3.5));
                 for (idx, (k, v)) in parsed.params.iter().enumerate() {
                     let key_id = SharedString::from(format!("hov-url-p-{idx}"));
@@ -195,13 +306,19 @@ impl HoverPreviewPopupView {
                             .cursor_pointer()
                             .w_full()
                             .flex_shrink_0()
-                            .rounded(px(6.0))
+                            .rounded(px(7.0))
                             .bg(if is_copied {
                                 palette.accent_green_soft
                             } else {
-                                palette.bg_elevated
+                                palette.bg_surface
                             })
-                            .hover(|s| if is_copied { s } else { s.bg(palette.bg_hover) })
+                            .hover(|s| {
+                                if is_copied {
+                                    s
+                                } else {
+                                    s.bg(palette.bg_control_secondary)
+                                }
+                            })
                             .px(px(8.0))
                             .py(px(4.0))
                             .flex()
@@ -246,61 +363,99 @@ impl HoverPreviewPopupView {
                     );
                 }
 
+                let scheme_badge = if is_https {
+                    (
+                        if is_zh { "协议 HTTPS" } else { "HTTPS" }.to_owned(),
+                        palette.accent_green_soft,
+                        palette.accent_green_ink,
+                    )
+                } else {
+                    (
+                        format!(
+                            "{} {}",
+                            if is_zh { "协议" } else { "Scheme" },
+                            parsed.scheme.to_uppercase()
+                        ),
+                        palette.accent_amber_soft,
+                        palette.accent_amber_ink,
+                    )
+                };
+
                 div()
                     .id("hover-url-scroll")
                     .size_full()
                     .overflow_y_scroll()
                     .flex()
                     .flex_col()
-                    .gap(px(6.0))
+                    .gap(px(7.0))
                     .child(
                         div()
                             .w_full()
                             .flex_shrink_0()
-                            .rounded(px(8.0))
-                            .bg(palette.bg_code)
-                            .px(px(9.0))
-                            .py(px(7.0))
+                            .rounded(px(9.0))
+                            .bg(palette.bg_control_secondary)
+                            .px(px(10.0))
+                            .py(px(8.0))
                             .flex()
                             .flex_col()
                             .gap(px(4.0))
                             .child(
                                 div()
-                                    .flex()
-                                    .items_center()
-                                    .gap(px(5.0))
-                                    .child(
-                                        div()
-                                            .px(px(5.0))
-                                            .py(px(1.5))
-                                            .rounded(px(4.0))
-                                            .bg(palette.accent_blue_soft)
-                                            .font_family(mono_font_family())
-                                            .text_size(px(8.5))
-                                            .font_weight(FontWeight::BOLD)
-                                            .text_color(palette.accent_blue)
-                                            .child(parsed.scheme.to_uppercase()),
-                                    )
-                                    .child(
-                                        div()
-                                            .flex_1()
-                                            .min_w_0()
-                                            .font_family(mono_font_family())
-                                            .text_size(px(11.0))
-                                            .font_weight(FontWeight::MEDIUM)
-                                            .text_color(palette.text_primary)
-                                            .truncate()
-                                            .child(parsed.host),
-                                    ),
+                                    .font_family(mono_font_family())
+                                    .text_size(px(11.0))
+                                    .line_height(px(15.0))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(palette.accent_blue)
+                                    .truncate()
+                                    .child(parsed.host),
                             )
                             .child(
                                 div()
                                     .font_family(mono_font_family())
-                                    .text_size(px(10.5))
-                                    .line_height(px(15.0))
-                                    .text_color(palette.text_secondary)
+                                    .text_size(px(9.5))
+                                    .line_height(px(13.5))
+                                    .text_color(palette.text_tertiary)
+                                    .truncate()
                                     .child(prep.url_truncated.clone()),
                             ),
+                    )
+                    .child(
+                        div()
+                            .w_full()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(6.0))
+                            .child(
+                                div()
+                                    .px(px(7.0))
+                                    .py(px(2.5))
+                                    .rounded(px(5.0))
+                                    .bg(scheme_badge.1)
+                                    .text_size(px(9.0))
+                                    .line_height(px(13.0))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(scheme_badge.2)
+                                    .child(scheme_badge.0),
+                            )
+                            .when(cleaned_tracking, |el| {
+                                el.child(
+                                    div()
+                                        .px(px(7.0))
+                                        .py(px(2.5))
+                                        .rounded(px(5.0))
+                                        .bg(palette.accent_blue_soft)
+                                        .text_size(px(9.0))
+                                        .line_height(px(13.0))
+                                        .font_weight(FontWeight::MEDIUM)
+                                        .text_color(palette.accent_blue)
+                                        .child(if is_zh {
+                                            "参数已净化"
+                                        } else {
+                                            "Tracking stripped"
+                                        }),
+                                )
+                            }),
                     )
                     .when(!parsed.params.is_empty(), |el| el.child(param_rows))
                     .into_any_element()
@@ -309,81 +464,23 @@ impl HoverPreviewPopupView {
                 let Some(decoded) = prep.jwt_parts.as_ref() else {
                     return div().into_any_element();
                 };
+                let _ = decoded;
                 let payload_vis = prep.jwt_payload_vis.clone();
                 let payload_hl = tokens_to_highlights(&prep.jwt_payload_tokens, palette);
-                let is_zh = current_locale().to_ascii_lowercase().starts_with("zh");
-                let status_text = match decoded.is_expired {
-                    Some(false) => (
-                        if is_zh { "● 有效" } else { "● Valid" },
-                        palette.accent_green,
-                    ),
-                    Some(true) => (
-                        if is_zh {
-                            "● 已过期"
-                        } else {
-                            "● Expired"
-                        },
-                        palette.accent_red,
-                    ),
-                    None => ("Claims", palette.text_muted),
-                };
 
                 div()
+                    .id("hover-jwt-scroll")
                     .size_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(5.0))
-                    .child(
-                        div()
-                            .w_full()
-                            .flex_shrink_0()
-                            .rounded(px(6.5))
-                            .bg(palette.bg_code)
-                            .px(px(8.0))
-                            .py(px(4.5))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .child(
-                                div()
-                                    .flex_1()
-                                    .min_w_0()
-                                    .font_family(mono_font_family())
-                                    .text_size(px(10.0))
-                                    .text_color(palette.text_secondary)
-                                    .truncate()
-                                    .child(format!(
-                                        "{} · {}",
-                                        decoded.alg, prep.jwt_header_compact
-                                    )),
-                            )
-                            .child(
-                                div()
-                                    .flex_shrink_0()
-                                    .text_size(px(9.5))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(status_text.1)
-                                    .child(status_text.0),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id("hover-jwt-scroll")
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .rounded(px(8.0))
-                            .bg(palette.bg_code)
-                            .px(px(9.0))
-                            .py(px(7.0))
-                            .overflow_y_scroll()
-                            .font_family(mono_font_family())
-                            .text_size(px(10.5))
-                            .line_height(px(15.0))
-                            .text_color(palette.text_primary)
-                            .child(StyledText::new(payload_vis).with_highlights(payload_hl)),
-                    )
+                    .rounded(px(9.0))
+                    .bg(palette.bg_control_secondary)
+                    .px(px(10.0))
+                    .py(px(8.0))
+                    .overflow_y_scroll()
+                    .font_family(mono_font_family())
+                    .text_size(px(10.0))
+                    .line_height(px(15.0))
+                    .text_color(palette.text_primary)
+                    .child(StyledText::new(payload_vis).with_highlights(payload_hl))
                     .into_any_element()
             }
             SmartSubtype::Timestamp => {
@@ -411,17 +508,17 @@ impl HoverPreviewPopupView {
                             .cursor_pointer()
                             .w_full()
                             .h(px(29.0))
-                            .rounded(px(6.5))
+                            .rounded(px(7.0))
                             .bg(if is_copied {
                                 palette.accent_green_soft
                             } else {
-                                palette.bg_code
+                                palette.bg_surface
                             })
                             .hover(|s| {
                                 if is_copied {
                                     s
                                 } else {
-                                    s.bg(palette.bg_elevated)
+                                    s.bg(palette.bg_control_secondary)
                                 }
                             })
                             .px(px(9.0))
@@ -463,8 +560,8 @@ impl HoverPreviewPopupView {
                 if let Some(decoded_img) = image {
                     return div()
                         .size_full()
-                        .rounded(px(8.0))
-                        .bg(palette.bg_code)
+                        .rounded(px(9.0))
+                        .bg(palette.bg_surface)
                         .p(px(8.0))
                         .flex()
                         .items_center()
@@ -473,7 +570,7 @@ impl HoverPreviewPopupView {
                             img(ImageSource::Image(Arc::clone(&decoded_img)))
                                 .max_w_full()
                                 .max_h(px(148.0))
-                                .rounded(px(6.0))
+                                .rounded(px(7.0))
                                 .object_fit(ObjectFit::Contain),
                         )
                         .into_any_element();
@@ -481,8 +578,8 @@ impl HoverPreviewPopupView {
                 div()
                     .id("hover-b64-scroll")
                     .size_full()
-                    .rounded(px(8.0))
-                    .bg(palette.bg_code)
+                    .rounded(px(9.0))
+                    .bg(palette.bg_surface)
                     .px(px(9.0))
                     .py(px(7.0))
                     .overflow_y_scroll()
@@ -503,8 +600,8 @@ impl HoverPreviewPopupView {
                         (
                             "hover-code-scroll",
                             "hover-code-selectable",
-                            9.0,
-                            7.0,
+                            10.0,
+                            8.0,
                             10.5,
                             15.5,
                             mono_font_family(),
@@ -526,8 +623,8 @@ impl HoverPreviewPopupView {
                 div()
                     .id(scroll_id)
                     .size_full()
-                    .rounded(px(8.0))
-                    .bg(palette.bg_code)
+                    .rounded(px(9.0))
+                    .bg(palette.bg_surface)
                     .px(px(pad_x))
                     .py(px(pad_y))
                     .overflow_hidden()
@@ -580,12 +677,12 @@ impl HoverPreviewPopupView {
             .rounded(px(HOVER_CARD_RADIUS))
             .font_family(ui_font_family())
             .text_color(palette.text_primary)
-            .pt(px(10.0))
-            .px(px(11.0))
-            .pb(px(10.0))
+            .pt(px(12.0))
+            .px(px(14.0))
+            .pb(px(12.0))
             .flex()
             .flex_col()
-            .gap(px(6.5))
+            .gap(px(7.0))
             .overflow_hidden()
             .child(
                 div()
@@ -620,24 +717,24 @@ impl HoverPreviewPopupView {
                     .child(
                         div()
                             .flex_shrink_0()
-                            .px(px(6.0))
+                            .px(px(6.5))
                             .py(px(1.5))
-                            .rounded(px(4.0))
+                            .rounded(px(5.0))
                             .bg(palette.accent_amber_soft)
                             .font_family(mono_font_family())
                             .text_size(px(9.0))
                             .font_weight(FontWeight::BOLD)
-                            .text_color(palette.accent_amber)
+                            .text_color(palette.accent_amber_ink)
                             .child("VAULT"),
                     ),
             )
             .child(
                 div()
                     .w_full()
-                    .rounded(px(7.5))
-                    .bg(palette.bg_code)
-                    .px(px(9.0))
-                    .py(px(6.0))
+                    .rounded(px(9.0))
+                    .bg(palette.bg_surface)
+                    .px(px(10.0))
+                    .py(px(6.5))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -657,10 +754,10 @@ impl HoverPreviewPopupView {
             .child(
                 div()
                     .w_full()
-                    .rounded(px(7.5))
-                    .bg(palette.bg_code)
-                    .px(px(9.0))
-                    .py(px(5.5))
+                    .rounded(px(9.0))
+                    .bg(palette.bg_control_secondary)
+                    .px(px(10.0))
+                    .py(px(6.0))
                     .flex()
                     .items_center()
                     .justify_between()
@@ -693,4 +790,16 @@ impl HoverPreviewPopupView {
             })
             .into_any_element()
     }
+}
+
+/// Strips outer CSS function wrappers (`rgb(37, 99, 235)` -> `37, 99, 235`) for compact grid cells.
+fn compact_color_value(raw: &str, prefix_ci: &str) -> String {
+    let trimmed = raw.trim();
+    if trimmed.len() > prefix_ci.len()
+        && trimmed[..prefix_ci.len()].eq_ignore_ascii_case(prefix_ci)
+        && let Some(inner) = trimmed[prefix_ci.len()..].strip_suffix(')')
+    {
+        return inner.replace(',', ", ").replace("  ", " ");
+    }
+    trimmed.to_owned()
 }

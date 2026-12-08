@@ -2,43 +2,26 @@
 //! `XChaCha20-Poly1305` envelope encryption, trusted keyring DEK caching, password-free list
 //! projections (`VaultRowMeta`), and on-demand zeroizing secret queries (`VaultSecretDetail`).
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::fs;
+use std::path::PathBuf;
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
-use argon2::{Algorithm, Argon2, Params, Version};
 use cbx_model::{
-    SecretStore, StorageError, VaultEntry, VaultEntryDraft, VaultEntryId, VaultRowMeta,
-    VaultSecretDetail, VaultUnlockPolicy,
+    SecretStore, StorageError, VaultCategory, VaultEntry, VaultEntryDraft, VaultEntryId,
+    VaultRowMeta, VaultSecretDetail, VaultUnlockPolicy, has_valid_totp_secret,
 };
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rand::Rng;
 use rusqlite::{Connection, OptionalExtension, Row, params};
-use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::history_queries::{escape_like_token, has_non_ascii_cased_char};
 use crate::migrations::migrate_vault_db;
+use crate::vault_envelope::{
+    DEK_LEN, unwrap_passphrase_envelope, validate_passphrase, write_passphrase_envelope,
+};
 
-const ENVELOPE_AAD: &[u8] = b"clipboardx.vault.envelope.v1";
-const SALT_LEN: usize = 16;
-const NONCE_LEN: usize = 24;
-const DEK_LEN: usize = 32;
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
-
-static ENVELOPE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
-
-#[derive(Debug, Clone, Serialize, Deserialize)]
-struct PassphraseEnvelope {
-    version: u8,
-    salt_hex: String,
-    nonce_hex: String,
-    wrapped_dek_hex: String,
-}
 
 struct VaultSession {
     conn: Connection,
@@ -106,6 +89,23 @@ impl VaultStore {
         true
     }
 
+    /// Returns the remaining seconds until automatic timeout lock when `PromptWithTimeout` is active.
+    pub fn remaining_unlock_seconds(
+        &self,
+        policy: VaultUnlockPolicy,
+        timeout_minutes: u32,
+    ) -> Option<u64> {
+        if policy != VaultUnlockPolicy::PromptWithTimeout {
+            return None;
+        }
+        let guard = self.session.lock().ok()?;
+        let sess = guard.as_ref()?;
+        let max_age = Duration::from_secs(u64::from(timeout_minutes.max(1)) * 60);
+        max_age
+            .checked_sub(sess.unlocked_at.elapsed())
+            .map(|d| d.as_secs())
+    }
+
     /// Drops the active DB connection and zeroes the in-memory DEK immediately.
     pub fn lock(&self) {
         if let Ok(mut guard) = self.session.lock() {
@@ -160,10 +160,6 @@ impl VaultStore {
 
     /// Creates a new encrypted `vault.db` sealed by an Argon2id passphrase envelope
     /// (and optionally caches a trusted DEK copy in `secret_store`).
-    ///
-    /// Refuses to overwrite or mismatch an already-existing `vault.db`; callers upgrading
-    /// a trusted-keyring-only vault to passphrase protection must use
-    /// [`Self::attach_passphrase_via_trusted`].
     pub fn init_with_passphrase(
         &self,
         passphrase: &[u8],
@@ -231,7 +227,6 @@ impl VaultStore {
         dek.copy_from_slice(&raw_dek);
         let dek_copy = Zeroizing::new(*dek);
 
-        // Verify the keyring DEK actually decrypts the existing database before writing the envelope.
         self.open_with_dek(dek)?;
         if let Err(err) = write_passphrase_envelope(&self.envelope_path, passphrase, &dek_copy) {
             self.lock();
@@ -328,12 +323,18 @@ impl VaultStore {
 
         sess.conn
             .execute(
-                "INSERT INTO vault_entries (title, username, password, note, auto_submit, pinyin_index, updated_at)
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7)",
+                "INSERT INTO vault_entries (
+                    title, username, password, login_url, category, totp_secret,
+                    note, auto_submit, pinyin_index, updated_at
+                 )
+                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
                 params![
                     title,
                     draft.username.trim(),
                     draft.password,
+                    draft.login_url.trim(),
+                    draft.category.as_str(),
+                    draft.totp_secret.trim(),
                     draft.note.trim(),
                     i64::from(draft.auto_submit),
                     pinyin_index,
@@ -371,13 +372,17 @@ impl VaultStore {
             .conn
             .execute(
                 "UPDATE vault_entries
-                 SET title = ?1, username = ?2, password = ?3, note = ?4,
-                     auto_submit = ?5, pinyin_index = ?6, updated_at = ?7
-                 WHERE id = ?8",
+                 SET title = ?1, username = ?2, password = ?3, login_url = ?4,
+                     category = ?5, totp_secret = ?6, note = ?7,
+                     auto_submit = ?8, pinyin_index = ?9, updated_at = ?10
+                 WHERE id = ?11",
                 params![
                     title,
                     draft.username.trim(),
                     draft.password,
+                    draft.login_url.trim(),
+                    draft.category.as_str(),
+                    draft.totp_secret.trim(),
                     draft.note.trim(),
                     i64::from(draft.auto_submit),
                     pinyin_index,
@@ -438,8 +443,8 @@ impl VaultStore {
         Ok(())
     }
 
-    /// Lists password-free vault row metadata inside the unlocked vault without selecting
-    /// the `password` column, enforcing session timeout policy before querying.
+    /// Lists password-free and TOTP-secret-free vault row metadata inside the unlocked vault
+    /// without selecting the `password` column, enforcing session timeout policy before querying.
     pub fn list_row_metas(
         &self,
         query: &str,
@@ -458,7 +463,8 @@ impl VaultStore {
             let mut stmt = sess
                 .conn
                 .prepare(
-                    "SELECT id, title, username, note, auto_submit, pinyin_index, updated_at
+                    "SELECT id, title, username, login_url, category, totp_secret,
+                            note, auto_submit, pinyin_index, updated_at
                      FROM vault_entries
                      ORDER BY updated_at DESC",
                 )
@@ -474,7 +480,8 @@ impl VaultStore {
             let mut stmt = sess
                 .conn
                 .prepare(
-                    "SELECT id, title, username, note, auto_submit, pinyin_index, updated_at
+                    "SELECT id, title, username, login_url, category, totp_secret,
+                            note, auto_submit, pinyin_index, updated_at
                      FROM vault_entries
                      ORDER BY updated_at DESC",
                 )
@@ -488,6 +495,7 @@ impl VaultStore {
                 let meta = r.map_err(|err| StorageError::Database(err.to_string()))?;
                 if meta.title.to_lowercase().contains(&needle_lower)
                     || meta.username.to_lowercase().contains(&needle_lower)
+                    || meta.login_url.to_lowercase().contains(&needle_lower)
                     || meta.note.to_lowercase().contains(&needle_lower)
                     || meta.pinyin_index.to_lowercase().contains(&needle_lower)
                 {
@@ -500,10 +508,12 @@ impl VaultStore {
             let mut stmt = sess
                 .conn
                 .prepare(
-                    "SELECT id, title, username, note, auto_submit, pinyin_index, updated_at
+                    "SELECT id, title, username, login_url, category, totp_secret,
+                            note, auto_submit, pinyin_index, updated_at
                      FROM vault_entries
                      WHERE title LIKE ?1 ESCAPE '\\'
                         OR username LIKE ?1 ESCAPE '\\'
+                        OR login_url LIKE ?1 ESCAPE '\\'
                         OR note LIKE ?1 ESCAPE '\\'
                         OR pinyin_index LIKE ?1 ESCAPE '\\'
                      ORDER BY updated_at DESC",
@@ -538,7 +548,7 @@ impl VaultStore {
         let detail = sess
             .conn
             .query_row(
-                "SELECT id, title, username, password, note, auto_submit
+                "SELECT id, title, username, password, login_url, category, totp_secret, note, auto_submit
                  FROM vault_entries
                  WHERE id = ?1",
                 params![id.0],
@@ -550,7 +560,7 @@ impl VaultStore {
         detail.ok_or_else(|| StorageError::NotFound(id.to_string()))
     }
 
-    /// Lists or searches entries inside the unlocked vault by title, username, note, or pinyin.
+    /// Lists or searches entries inside the unlocked vault by title, username, URL, note, or pinyin.
     pub fn list_entries(&self, query: &str, limit: usize) -> Result<Vec<VaultEntry>, StorageError> {
         let mut guard = self
             .session
@@ -568,7 +578,8 @@ impl VaultStore {
             let mut stmt = sess
                 .conn
                 .prepare(
-                    "SELECT id, title, username, password, note, auto_submit, pinyin_index, updated_at
+                    "SELECT id, title, username, password, login_url, category, totp_secret,
+                            note, auto_submit, pinyin_index, updated_at
                      FROM vault_entries
                      ORDER BY updated_at DESC
                      LIMIT ?1",
@@ -585,7 +596,8 @@ impl VaultStore {
             let mut stmt = sess
                 .conn
                 .prepare(
-                    "SELECT id, title, username, password, note, auto_submit, pinyin_index, updated_at
+                    "SELECT id, title, username, password, login_url, category, totp_secret,
+                            note, auto_submit, pinyin_index, updated_at
                      FROM vault_entries
                      ORDER BY updated_at DESC",
                 )
@@ -597,6 +609,7 @@ impl VaultStore {
                 let entry = r.map_err(|err| StorageError::Database(err.to_string()))?;
                 if entry.title.to_lowercase().contains(&needle_lower)
                     || entry.username.to_lowercase().contains(&needle_lower)
+                    || entry.login_url.to_lowercase().contains(&needle_lower)
                     || entry.note.to_lowercase().contains(&needle_lower)
                     || entry.pinyin_index.to_lowercase().contains(&needle_lower)
                 {
@@ -612,10 +625,12 @@ impl VaultStore {
             let mut stmt = sess
                 .conn
                 .prepare(
-                    "SELECT id, title, username, password, note, auto_submit, pinyin_index, updated_at
+                    "SELECT id, title, username, password, login_url, category, totp_secret,
+                            note, auto_submit, pinyin_index, updated_at
                      FROM vault_entries
                      WHERE title LIKE ?1 ESCAPE '\\'
                         OR username LIKE ?1 ESCAPE '\\'
+                        OR login_url LIKE ?1 ESCAPE '\\'
                         OR note LIKE ?1 ESCAPE '\\'
                         OR pinyin_index LIKE ?1 ESCAPE '\\'
                      ORDER BY updated_at DESC
@@ -644,7 +659,8 @@ impl VaultStore {
         let mut stmt = sess
             .conn
             .prepare(
-                "SELECT id, title, username, password, note, auto_submit, pinyin_index, updated_at
+                "SELECT id, title, username, password, login_url, category, totp_secret,
+                        note, auto_submit, pinyin_index, updated_at
                  FROM vault_entries
                  ORDER BY updated_at DESC, id ASC",
             )
@@ -672,7 +688,8 @@ impl VaultStore {
         let entry = sess
             .conn
             .query_row(
-                "SELECT id, title, username, password, note, auto_submit, pinyin_index, updated_at
+                "SELECT id, title, username, password, login_url, category, totp_secret,
+                        note, auto_submit, pinyin_index, updated_at
                  FROM vault_entries
                  WHERE id = ?1",
                 params![id.0],
@@ -743,215 +760,62 @@ fn ensure_active_session(
     Ok(sess)
 }
 
-fn validate_passphrase(passphrase: &[u8]) -> Result<(), StorageError> {
-    if passphrase.len() < 4 {
-        return Err(StorageError::Crypto(
-            "vault passphrase must be at least 4 bytes".to_owned(),
-        ));
-    }
-    Ok(())
-}
-
-fn derive_kek(passphrase: &[u8], salt: &[u8]) -> Result<Zeroizing<[u8; DEK_LEN]>, StorageError> {
-    let params = Params::new(64 * 1024, 3, 1, Some(DEK_LEN))
-        .map_err(|err| StorageError::Crypto(format!("invalid argon2 params: {err}")))?;
-    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut kek = Zeroizing::new([0u8; DEK_LEN]);
-    argon2
-        .hash_password_into(passphrase, salt, &mut *kek)
-        .map_err(|err| StorageError::Crypto(format!("argon2id KDF failed: {err}")))?;
-    Ok(kek)
-}
-
-fn write_passphrase_envelope(
-    path: &Path,
-    passphrase: &[u8],
-    dek: &[u8; DEK_LEN],
-) -> Result<(), StorageError> {
-    if let Some(parent) = path.parent() {
-        fs::create_dir_all(parent)
-            .map_err(|err| StorageError::BlobIo(format!("create vault envelope dir: {err}")))?;
-    }
-
-    let mut salt = [0u8; SALT_LEN];
-    rand::rng().fill_bytes(&mut salt);
-    let mut nonce_bytes = [0u8; NONCE_LEN];
-    rand::rng().fill_bytes(&mut nonce_bytes);
-
-    let kek = derive_kek(passphrase, &salt)?;
-    let cipher = XChaCha20Poly1305::new((&*kek).into());
-    let nonce = XNonce::from(nonce_bytes);
-    let wrapped = cipher
-        .encrypt(
-            &nonce,
-            Payload {
-                msg: dek,
-                aad: ENVELOPE_AAD,
-            },
-        )
-        .map_err(|err| StorageError::Crypto(format!("encrypt vault DEK failed: {err}")))?;
-
-    let envelope = PassphraseEnvelope {
-        version: 1,
-        salt_hex: hex::encode(salt),
-        nonce_hex: hex::encode(nonce_bytes),
-        wrapped_dek_hex: hex::encode(wrapped),
-    };
-    let json = serde_json::to_vec_pretty(&envelope)
-        .map_err(|err| StorageError::BlobIo(format!("serialize envelope failed: {err}")))?;
-
-    let seq = ENVELOPE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let base_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("vault.key.json");
-    let tmp_path = path.with_file_name(format!(".{base_name}.{}.{seq}.tmp", std::process::id()));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp_path)?;
-        file.write_all(&json)?;
-        file.sync_all()?;
-        drop(file);
-        enforce_owner_only_permissions(&tmp_path)?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(StorageError::BlobIo(format!(
-            "write temp envelope failed: {err}"
-        )));
-    }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(StorageError::BlobIo(format!(
-            "commit envelope failed: {err}"
-        )));
-    }
-    enforce_owner_only_permissions(path).map_err(|err| {
-        StorageError::BlobIo(format!("set envelope permissions 0600 failed: {err}"))
-    })?;
-    Ok(())
-}
-
-#[cfg(unix)]
-fn enforce_owner_only_permissions(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let metadata = fs::metadata(path)?;
-    let mode = metadata.permissions().mode() & 0o777;
-    if mode != 0o600 {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn enforce_owner_only_permissions(_path: &Path) -> std::io::Result<()> {
-    Ok(())
-}
-
-fn unwrap_passphrase_envelope(
-    path: &Path,
-    passphrase: &[u8],
-) -> Result<Zeroizing<[u8; DEK_LEN]>, StorageError> {
-    if !path.exists() {
-        return Err(StorageError::NotFound(
-            "vault passphrase envelope missing".to_owned(),
-        ));
-    }
-
-    let raw = fs::read(path)
-        .map_err(|err| StorageError::BlobIo(format!("read vault envelope failed: {err}")))?;
-    let envelope: PassphraseEnvelope = serde_json::from_slice(&raw)
-        .map_err(|err| StorageError::Crypto(format!("corrupt vault envelope: {err}")))?;
-
-    let salt = hex::decode(&envelope.salt_hex)
-        .map_err(|err| StorageError::Crypto(format!("decode salt failed: {err}")))?;
-    let nonce_raw = hex::decode(&envelope.nonce_hex)
-        .map_err(|err| StorageError::Crypto(format!("decode nonce failed: {err}")))?;
-    let wrapped = hex::decode(&envelope.wrapped_dek_hex)
-        .map_err(|err| StorageError::Crypto(format!("decode wrapped DEK failed: {err}")))?;
-
-    if nonce_raw.len() != NONCE_LEN {
-        return Err(StorageError::Crypto(
-            "invalid vault envelope nonce length".to_owned(),
-        ));
-    }
-    let mut nonce_arr = [0u8; NONCE_LEN];
-    nonce_arr.copy_from_slice(&nonce_raw);
-
-    let kek = derive_kek(passphrase, &salt)?;
-    let cipher = XChaCha20Poly1305::new((&*kek).into());
-    let plain = Zeroizing::new(
-        cipher
-            .decrypt(
-                &XNonce::from(nonce_arr),
-                Payload {
-                    msg: &wrapped,
-                    aad: ENVELOPE_AAD,
-                },
-            )
-            .map_err(|_| StorageError::Crypto("invalid vault passphrase".to_owned()))?,
-    );
-
-    if plain.len() != DEK_LEN {
-        return Err(StorageError::Crypto(
-            "decrypted vault DEK has invalid length".to_owned(),
-        ));
-    }
-
-    let mut dek = Zeroizing::new([0u8; DEK_LEN]);
-    dek.copy_from_slice(&plain);
-    Ok(dek)
-}
-
 fn map_vault_row_meta(row: &Row<'_>) -> rusqlite::Result<VaultRowMeta> {
-    let auto_submit: i64 = row.get(4)?;
+    let cat_raw: String = row.get(4)?;
+    let totp_raw: Zeroizing<String> = Zeroizing::new(row.get(5)?);
+    let auto_submit: i64 = row.get(7)?;
     Ok(VaultRowMeta {
         id: VaultEntryId(row.get(0)?),
         title: row.get(1)?,
         username: row.get(2)?,
-        note: row.get(3)?,
+        login_url: row.get(3)?,
+        category: VaultCategory::parse(&cat_raw),
+        has_totp: has_valid_totp_secret(&totp_raw),
+        note: row.get(6)?,
         auto_submit: auto_submit != 0,
-        pinyin_index: row.get(5)?,
-        updated_at_ms: row.get(6)?,
+        pinyin_index: row.get(8)?,
+        updated_at_ms: row.get(9)?,
     })
 }
 
 fn map_vault_secret_detail(row: &Row<'_>) -> rusqlite::Result<VaultSecretDetail> {
-    let auto_submit: i64 = row.get(5)?;
+    let cat_raw: String = row.get(5)?;
+    let auto_submit: i64 = row.get(8)?;
     Ok(VaultSecretDetail {
         id: VaultEntryId(row.get(0)?),
         title: row.get(1)?,
         username: row.get(2)?,
         password: row.get(3)?,
-        note: row.get(4)?,
+        login_url: row.get(4)?,
+        category: VaultCategory::parse(&cat_raw),
+        totp_secret: row.get(6)?,
+        note: row.get(7)?,
         auto_submit: auto_submit != 0,
     })
 }
 
 fn map_vault_row(row: &Row<'_>) -> rusqlite::Result<VaultEntry> {
-    let auto_submit: i64 = row.get(5)?;
+    let cat_raw: String = row.get(5)?;
+    let auto_submit: i64 = row.get(8)?;
     Ok(VaultEntry {
         id: VaultEntryId(row.get(0)?),
         title: row.get(1)?,
         username: row.get(2)?,
         password: row.get(3)?,
-        note: row.get(4)?,
+        login_url: row.get(4)?,
+        category: VaultCategory::parse(&cat_raw),
+        totp_secret: row.get(6)?,
+        note: row.get(7)?,
         auto_submit: auto_submit != 0,
-        pinyin_index: row.get(6)?,
-        updated_at_ms: row.get(7)?,
+        pinyin_index: row.get(9)?,
+        updated_at_ms: row.get(10)?,
     })
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
+
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1057,25 +921,32 @@ mod tests {
             title: "GitHub".to_owned(),
             username: "octocat".to_owned(),
             password: "secret-password".to_owned(),
+            login_url: "https://github.com/login".to_owned(),
+            category: VaultCategory::Work,
+            totp_secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".to_owned(),
             note: "prod".to_owned(),
             auto_submit: true,
         };
         store.create_entry(&draft, "github", 1000)?;
         store.lock();
 
-        // Upgrading after lock must reuse the trusted DEK instead of generating a conflicting one.
         store.attach_passphrase_via_trusted(b"1234", &secrets, true)?;
         assert!(store.has_passphrase_envelope());
         assert_eq!(store.list_entries("", 10)?.len(), 1);
 
-        // Locking and unlocking via the newly attached passphrase must decrypt the same DB.
         store.lock();
         store.unlock_with_passphrase(b"1234")?;
         let entries = store.list_entries("", 10)?;
         assert_eq!(entries.len(), 1);
         assert_eq!(entries[0].username, "octocat");
+        assert_eq!(entries[0].login_url, "https://github.com/login");
+        assert_eq!(entries[0].category, VaultCategory::Work);
+        assert_eq!(entries[0].totp_secret, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
 
-        // Wrong passphrase must fail cleanly.
+        let metas = store.list_row_metas("", VaultUnlockPolicy::OncePerSession, 10)?;
+        assert_eq!(metas[0].category, VaultCategory::Work);
+        assert!(metas[0].has_totp);
+
         store.lock();
         assert!(store.unlock_with_passphrase(b"9999").is_err());
 
@@ -1092,12 +963,10 @@ mod tests {
         store.lock();
         secrets.clear_vault_trusted_dek()?;
 
-        // Existing vault.db without keyring DEK must fail without leaving a mismatched envelope.
         assert!(store.init_with_passphrase(b"1234", Some(&secrets)).is_err());
         assert!(!store.has_passphrase_envelope());
         assert!(secrets.load_vault_trusted_dek()?.is_none());
 
-        // Explicit reset clears the orphaned DB and allows a clean passphrase initialization.
         store.reset_vault(&secrets)?;
         assert!(!store.exists());
         store.init_with_passphrase(b"1234", Some(&secrets))?;
@@ -1137,7 +1006,6 @@ mod tests {
         let store = VaultStore::new(dir.path().join("vault.db"));
         let denied = DeniedTrustedDekStore;
 
-        // Fresh vault directory: unlock_trusted refuses bare creation without touching Keychain.
         assert!(matches!(
             store.unlock_trusted(&denied),
             Err(StorageError::VaultLocked)
@@ -1145,7 +1013,6 @@ mod tests {
         assert!(!store.is_unlocked(VaultUnlockPolicy::TrustedDeviceNoPrompt, 15));
         assert!(!store.exists());
 
-        // Existing passphrase-sealed vault: Keychain denial keeps the vault locked and intact.
         store.init_with_passphrase(b"1234", None)?;
         store.lock();
         assert!(matches!(
@@ -1202,13 +1069,8 @@ mod tests {
         });
 
         rx.recv()?;
-        let draft = VaultEntryDraft {
-            title: "BusyTimeoutEntry".to_owned(),
-            username: "tester".to_owned(),
-            password: "secret".to_owned(),
-            note: "lock test".to_owned(),
-            auto_submit: false,
-        };
+        let draft =
+            VaultEntryDraft::basic("BusyTimeoutEntry", "tester", "secret", "lock test", false);
         store.create_entry(&draft, "busytimeout", 2_000)?;
 
         let locker_res = locker
@@ -1293,13 +1155,13 @@ mod tests {
         .enumerate()
         {
             last_id = store.create_entry(
-                &VaultEntryDraft {
-                    title: title.to_owned(),
-                    username: user.to_owned(),
-                    password: format!("pw-secret-{idx}"),
-                    note: note.to_owned(),
-                    auto_submit: idx % 2 == 0,
-                },
+                &VaultEntryDraft::basic(
+                    title,
+                    user,
+                    format!("pw-secret-{idx}"),
+                    note,
+                    idx % 2 == 0,
+                ),
                 "",
                 1_000 + idx as i64,
             )?;
@@ -1329,7 +1191,6 @@ mod tests {
             Err(StorageError::NotFound(_))
         ));
 
-        // Simulate an expired PromptWithTimeout session and verify automatic lock & DEK drop.
         {
             let mut guard = store
                 .session
@@ -1348,7 +1209,6 @@ mod tests {
         ));
         assert!(!store.is_unlocked(VaultUnlockPolicy::OncePerSession, 10));
 
-        // Reopen with passphrase to verify WAL passive checkpoint and persistence.
         store.unlock_with_passphrase(b"pass-secure-1")?;
         store.checkpoint_wal_passive();
         store.lock();

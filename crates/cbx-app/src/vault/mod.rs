@@ -1,5 +1,5 @@
 //! Account vault UI state, hot/cold credential view contracts, password strength evaluation,
-//! and right-pane routing across lock, editor, empty, and detail cards.
+//! and right-pane routing across lock, editor, empty, and detail surfaces.
 
 mod detail_editor;
 mod list_pane;
@@ -8,32 +8,40 @@ mod unlock_panel;
 use std::rc::Rc;
 
 use cbx_model::{
-    VaultEntryDraft, VaultEntryId, VaultRowMeta, VaultSecretDetail, VaultUnlockPolicy,
+    LayoutSpec, TotpSnapshot, VaultCategory, VaultEntryDraft, VaultEntryId, VaultFilterTab,
+    VaultRowMeta, VaultSecretDetail, VaultUnlockPolicy,
 };
 use cbx_platform::AutofillAction;
 use cbx_storage::generate_strong_password;
-use cbx_ui_primitives::{ThemePalette, mono_font_family};
+use cbx_ui_primitives::{AppIcon, ThemePalette, app_icon, spx};
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, Entity, FontWeight, Subscription, Window, div, px};
+use gpui_kit::{AnyElement, App, Context, Entity, Subscription, Window, div, px};
 
 use crate::focus_driver::focus_text_input;
 use crate::platform_bridge::ui_weight_bold;
 
-use self::detail_editor::{render_editor_card, render_entry_detail_card};
-pub use self::list_pane::render_vault_list_row;
-use self::unlock_panel::render_locked_card;
+use self::detail_editor::{DetailCardProps, render_editor_card, render_entry_detail_card};
+use self::unlock_panel::{LockedCardProps, render_locked_card};
 
-/// Local UI state managing vault unlock prompts, inline credential editor,
-/// and password masking visibility.
+pub use self::list_pane::{
+    VaultRowRenderSpec, render_vault_category_tabs, render_vault_list_row, render_vault_list_row_v2,
+};
+
+/// Local UI state managing vault unlock prompts, inline credential editor fields,
+/// category selection, and password masking visibility.
 pub struct VaultUiState {
     pub passphrase_input: Entity<InputState>,
     pub title_input: Entity<InputState>,
     pub user_input: Entity<InputState>,
     pub pass_input: Entity<InputState>,
+    pub url_input: Entity<InputState>,
+    pub totp_input: Entity<InputState>,
     pub note_input: Entity<InputState>,
     pub editor_open: bool,
     pub editing_id: Option<VaultEntryId>,
+    pub editor_category: VaultCategory,
+    pub active_category_tab: VaultFilterTab,
     pub editor_auto_submit: bool,
     pub editor_error: Option<String>,
     pub unlock_error: Option<String>,
@@ -69,6 +77,13 @@ impl VaultUiState {
                 .masked(true)
                 .placeholder(crate::t!("vault.password_label").into_owned())
         });
+        let url_input = cx.new(|cx| {
+            InputState::new(window, cx).placeholder(crate::t!("vault.url_placeholder").into_owned())
+        });
+        let totp_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::t!("vault.totp_secret_placeholder").into_owned())
+        });
         let note_input = cx.new(|cx| {
             InputState::new(window, cx).placeholder(crate::t!("vault.note_label").into_owned())
         });
@@ -82,7 +97,14 @@ impl VaultUiState {
 
         let editor_cb = Rc::new(on_editor_submit);
         let mut subs = vec![sub_unlock];
-        for field in [&title_input, &user_input, &pass_input, &note_input] {
+        for field in [
+            &title_input,
+            &user_input,
+            &pass_input,
+            &url_input,
+            &totp_input,
+            &note_input,
+        ] {
             let cb = Rc::clone(&editor_cb);
             subs.push(
                 cx.subscribe_in(field, window, move |view, st, ev, win, cx| {
@@ -98,9 +120,13 @@ impl VaultUiState {
             title_input,
             user_input,
             pass_input,
+            url_input,
+            totp_input,
             note_input,
             editor_open: false,
             editing_id: None,
+            editor_category: VaultCategory::Common,
+            active_category_tab: VaultFilterTab::All,
             editor_auto_submit: true,
             editor_error: None,
             unlock_error: None,
@@ -120,6 +146,8 @@ impl VaultUiState {
             &self.title_input,
             &self.user_input,
             &self.pass_input,
+            &self.url_input,
+            &self.totp_input,
             &self.note_input,
         ]
         .into_iter()
@@ -130,6 +158,7 @@ impl VaultUiState {
     pub fn open_new(&mut self, window: &mut Window, cx: &mut App) {
         self.editor_open = true;
         self.editing_id = None;
+        self.editor_category = default_category_for_tab(self.active_category_tab);
         self.editor_auto_submit = true;
         self.editor_error = None;
         self.confirm_delete_id = None;
@@ -141,6 +170,10 @@ impl VaultUiState {
         self.user_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.pass_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.url_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.totp_input
             .update(cx, |s, cx| s.set_value("", window, cx));
         self.note_input
             .update(cx, |s, cx| s.set_value("", window, cx));
@@ -157,10 +190,16 @@ impl VaultUiState {
     ) {
         self.editor_open = true;
         self.editing_id = Some(row.id);
+        self.editor_category = row.category;
         self.editor_auto_submit = row.auto_submit;
         self.editor_error = None;
         self.confirm_delete_id = None;
         self.reveal_editor_password = false;
+        let resolved_url = if secret.login_url.is_empty() {
+            row.login_url.clone()
+        } else {
+            secret.login_url.clone()
+        };
         self.pass_input
             .update(cx, |s, cx| s.set_masked(true, window, cx));
         self.title_input
@@ -169,6 +208,11 @@ impl VaultUiState {
             .update(cx, |s, cx| s.set_value(row.username.clone(), window, cx));
         self.pass_input
             .update(cx, |s, cx| s.set_value(secret.password.clone(), window, cx));
+        self.url_input
+            .update(cx, |s, cx| s.set_value(resolved_url, window, cx));
+        self.totp_input.update(cx, |s, cx| {
+            s.set_value(secret.totp_secret.clone(), window, cx)
+        });
         self.note_input
             .update(cx, |s, cx| s.set_value(row.note.clone(), window, cx));
         focus_text_input(&self.title_input, None, window, cx);
@@ -201,11 +245,12 @@ impl VaultUiState {
         });
     }
 
-    /// Clears every sensitive credential editor field and resets editor/reveal state
-    /// whenever the vault locks (manual lock, auto-lock timeout, or settings lock).
+    /// Clears every sensitive credential editor field (including URL and TOTP secret) and resets
+    /// editor/reveal state whenever the vault locks (manual lock, auto-lock timeout, or settings lock).
     pub fn clear_sensitive_editor(&mut self, window: &mut Window, cx: &mut App) {
         self.editor_open = false;
         self.editing_id = None;
+        self.editor_category = VaultCategory::Common;
         self.editor_error = None;
         self.reveal_password = false;
         self.reveal_editor_password = false;
@@ -218,6 +263,10 @@ impl VaultUiState {
             s.set_value("", window, cx);
             s.set_masked(true, window, cx);
         });
+        self.url_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
+        self.totp_input
+            .update(cx, |s, cx| s.set_value("", window, cx));
         self.note_input
             .update(cx, |s, cx| s.set_value("", window, cx));
     }
@@ -228,9 +277,20 @@ impl VaultUiState {
             title: self.title_input.read(cx).value().to_string(),
             username: self.user_input.read(cx).value().to_string(),
             password: self.pass_input.read(cx).value().to_string(),
+            login_url: self.url_input.read(cx).value().trim().to_owned(),
+            category: self.editor_category,
+            totp_secret: self.totp_input.read(cx).value().trim().to_owned(),
             note: self.note_input.read(cx).value().to_string(),
             auto_submit: self.editor_auto_submit,
         }
+    }
+}
+
+pub(crate) const fn default_category_for_tab(tab: VaultFilterTab) -> VaultCategory {
+    match tab {
+        VaultFilterTab::Work => VaultCategory::Work,
+        VaultFilterTab::Server => VaultCategory::Server,
+        VaultFilterTab::All | VaultFilterTab::Common => VaultCategory::Common,
     }
 }
 
@@ -241,8 +301,10 @@ pub type VaultEntryEditCb = Rc<dyn Fn(VaultEntryId, &mut Window, &mut App)>;
 pub type RowIndexCb = Rc<dyn Fn(usize, &mut App)>;
 pub type RowHoverCb = Rc<dyn Fn(usize, bool, &mut App)>;
 pub type RowContextMenuCb = Rc<dyn Fn(usize, gpui_kit::Point<gpui_kit::Pixels>, &mut App)>;
+pub type VaultCategoryCb = Rc<dyn Fn(VaultCategory, &mut App)>;
+pub type VaultFilterTabCb = Rc<dyn Fn(VaultFilterTab, &mut App)>;
 
-/// Callbacks triggered from interactive vault preview, editor, and lock cards.
+/// Callbacks triggered from interactive vault detail, editor, and lock cards.
 #[derive(Clone)]
 pub struct VaultCallbacks {
     pub on_unlock_passphrase: VaultWindowCb,
@@ -260,6 +322,10 @@ pub struct VaultCallbacks {
     pub on_toggle_passphrase_mask: VaultWindowCb,
     pub on_toggle_editor_pass_mask: VaultWindowCb,
     pub on_generate_password: VaultWindowCb,
+    pub on_set_editor_category: VaultCategoryCb,
+    pub on_copy_username: VaultEntryActionCb,
+    pub on_copy_password: VaultEntryActionCb,
+    pub on_copy_totp: VaultEntryActionCb,
 }
 
 /// Interaction callbacks wired to each rendered vault list row.
@@ -268,9 +334,13 @@ pub struct VaultRowActions {
     pub on_hover: RowHoverCb,
     pub on_context_menu: RowContextMenuCb,
     pub on_quick_delete: VaultEntryActionCb,
+    pub on_autofill_inline: Option<Rc<dyn Fn(VaultEntryId, AutofillAction)>>,
+    pub on_copy_username_inline: Option<VaultEntryActionCb>,
+    pub on_copy_password_inline: Option<VaultEntryActionCb>,
 }
 
-/// Bundled password-free metadata and on-demand revealed secret for rendering the right vault pane.
+/// Bundled password-free metadata, on-demand revealed secret, live TOTP snapshot,
+/// and responsive layout metrics for rendering the right vault surface.
 pub struct VaultPaneProps<'a> {
     pub vault_unlocked: bool,
     pub vault_initialized: bool,
@@ -280,6 +350,9 @@ pub struct VaultPaneProps<'a> {
     pub selected_entry: Option<&'a VaultRowMeta>,
     pub revealed_password: Option<&'a str>,
     pub editor_password_value: &'a str,
+    pub active_totp: Option<TotpSnapshot>,
+    pub ui_scale: f32,
+    pub right_pane_width: f32,
 }
 
 /// Deterministic view-mode decision for the right-side vault pane.
@@ -311,41 +384,16 @@ pub const fn resolve_vault_right_pane_mode(
     }
 }
 
-/// Extracts a 1-to-2 character monogram from a credential title for its identity badge.
-pub(crate) fn vault_title_monogram(title: &str) -> String {
-    let trimmed = title.trim();
-    if trimmed.is_empty() {
-        return "KY".to_owned();
-    }
-    let words: Vec<&str> = trimmed.split_whitespace().collect();
-    let first = trimmed.chars().next().unwrap_or('K');
-    if !first.is_ascii() {
-        return first.to_string();
-    }
-    if words.len() >= 2
-        && let (Some(a), Some(b)) = (words[0].chars().next(), words[1].chars().next())
-        && a.is_ascii_alphanumeric()
-        && b.is_ascii_alphanumeric()
-    {
-        return format!("{}{}", a.to_ascii_uppercase(), b.to_ascii_uppercase());
-    }
-    let alnum: Vec<char> = trimmed
-        .chars()
-        .filter(|c| c.is_ascii_alphanumeric())
-        .take(2)
-        .collect();
-    if alnum.is_empty() {
-        "KY".to_owned()
-    } else {
-        alnum.into_iter().map(|c| c.to_ascii_uppercase()).collect()
-    }
+pub(super) fn is_english_locale() -> bool {
+    crate::i18n::current_locale().eq_ignore_ascii_case("en-US")
 }
 
 /// Evaluates password strength into `(segments 0..=4, label)` based on length and character diversity.
 pub(crate) fn evaluate_password_strength(pw: &str) -> (u8, &'static str) {
+    let en = is_english_locale();
     let len = pw.chars().count();
     if len == 0 {
-        return (0, "未输入");
+        return (0, if en { "Empty" } else { "未输入" });
     }
     let has_lower = pw.chars().any(|c| c.is_ascii_lowercase());
     let has_upper = pw.chars().any(|c| c.is_ascii_uppercase());
@@ -364,13 +412,21 @@ pub(crate) fn evaluate_password_strength(pw: &str) -> (u8, &'static str) {
         1
     };
 
-    let label = match score {
-        4 => "高强度",
-        3 => "较强",
-        2 => "一般",
-        _ => "偏弱",
+    let label = match (score, en) {
+        (4, false) => "高强度",
+        (4, true) => "Strong",
+        (3, false) => "较强",
+        (3, true) => "Good",
+        (2, false) => "一般",
+        (2, true) => "Fair",
+        (_, false) => "偏弱",
+        (_, true) => "Weak",
     };
     (score, label)
+}
+
+pub(super) const fn normalize_ui_scale(raw: f32) -> f32 {
+    if raw > 0.1 && raw < 3.0 { raw } else { 1.0 }
 }
 
 /// Renders the right-side vault surface (lock prompt first when locked, then editor, empty state, or credential detail).
@@ -380,98 +436,125 @@ pub fn render_vault_right_pane(
     palette: &ThemePalette,
     callbacks: &VaultCallbacks,
 ) -> AnyElement {
+    let ui_scale = normalize_ui_scale(props.ui_scale);
+    let locked_props = LockedCardProps {
+        vault_initialized: props.vault_initialized,
+        has_passphrase: props.has_passphrase,
+        policy: props.policy,
+        supports_trusted_keyring: props.supports_trusted_keyring,
+        ui_scale,
+    };
+
     match resolve_vault_right_pane_mode(
         props.vault_unlocked,
         state.editor_open,
         props.selected_entry.is_some(),
     ) {
-        VaultRightPaneMode::Locked => render_locked_card(
-            props.vault_initialized,
-            props.has_passphrase,
-            props.policy,
-            props.supports_trusted_keyring,
+        VaultRightPaneMode::Locked => render_locked_card(locked_props, state, palette, callbacks),
+        VaultRightPaneMode::Editor => render_editor_card(
             state,
+            props.editor_password_value,
+            ui_scale,
             palette,
             callbacks,
         ),
-        VaultRightPaneMode::Editor => {
-            render_editor_card(state, props.editor_password_value, palette, callbacks)
-        }
-        VaultRightPaneMode::Empty => div()
-            .size_full()
-            .rounded(px(12.0))
-            .bg(palette.bg_surface)
-            .p(px(24.0))
-            .flex()
-            .flex_col()
-            .items_center()
-            .justify_center()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .size(px(40.0))
-                    .rounded(px(11.0))
-                    .bg(palette.accent_amber_soft)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .font_family(mono_font_family())
-                    .text_size(px(11.0))
-                    .font_weight(FontWeight::BOLD)
-                    .text_color(palette.accent_amber)
-                    .child("KEY"),
-            )
-            .child(
-                div()
-                    .text_size(px(13.0))
-                    .font_weight(ui_weight_bold())
-                    .text_color(palette.text_primary)
-                    .child(crate::t!("vault.empty_title").into_owned()),
-            )
-            .child(
-                div()
-                    .text_size(px(11.0))
-                    .text_color(palette.text_muted)
-                    .text_center()
-                    .child(crate::t!("vault.empty_hint").into_owned()),
-            )
-            .into_any_element(),
+        VaultRightPaneMode::Empty => render_empty_vault_island(ui_scale, palette),
         VaultRightPaneMode::Detail => {
             if let Some(entry) = props.selected_entry {
+                let effective_right_w = if props.right_pane_width > 1.0 {
+                    props.right_pane_width
+                } else {
+                    LayoutSpec::VAULT_RIGHT_DETAIL_WIDTH * ui_scale
+                };
                 render_entry_detail_card(
-                    entry,
-                    props.policy,
-                    state.reveal_password,
-                    props.revealed_password,
-                    state.confirm_delete_id == Some(entry.id),
+                    DetailCardProps {
+                        entry,
+                        policy: props.policy,
+                        reveal_password: state.reveal_password,
+                        revealed_password: props.revealed_password,
+                        active_totp: props.active_totp.as_ref(),
+                        confirm_delete: state.confirm_delete_id == Some(entry.id),
+                        ui_scale,
+                        right_pane_width: effective_right_w,
+                    },
                     palette,
                     callbacks,
                 )
             } else {
-                render_locked_card(
-                    props.vault_initialized,
-                    props.has_passphrase,
-                    props.policy,
-                    props.supports_trusted_keyring,
-                    state,
-                    palette,
-                    callbacks,
-                )
+                render_locked_card(locked_props, state, palette, callbacks)
             }
         }
     }
 }
 
+fn render_empty_vault_island(ui_scale: f32, palette: &ThemePalette) -> AnyElement {
+    div()
+        .size_full()
+        .rounded(px(spx(ui_scale, LayoutSpec::RIGHT_SURFACE_RADIUS)))
+        .bg(palette.bg_surface)
+        .p(px(spx(ui_scale, 24.0)))
+        .flex()
+        .flex_col()
+        .items_center()
+        .justify_center()
+        .gap(px(spx(ui_scale, 10.0)))
+        .child(
+            div()
+                .size(px(spx(ui_scale, 48.0)))
+                .rounded(px(spx(ui_scale, LayoutSpec::MODAL_RADIUS)))
+                .bg(palette.accent_blue_soft)
+                .flex()
+                .items_center()
+                .justify_center()
+                .child(app_icon(
+                    AppIcon::Key,
+                    spx(ui_scale, 22.0),
+                    palette.accent_blue,
+                )),
+        )
+        .child(
+            div()
+                .text_size(px(spx(ui_scale, 13.5)))
+                .line_height(px(spx(ui_scale, 18.0)))
+                .font_weight(ui_weight_bold())
+                .text_color(palette.text_primary)
+                .child(crate::t!("vault.empty_title").into_owned()),
+        )
+        .child(
+            div()
+                .text_size(px(spx(ui_scale, 10.5)))
+                .line_height(px(spx(ui_scale, 15.0)))
+                .text_color(palette.text_muted)
+                .text_center()
+                .child(crate::t!("vault.empty_hint").into_owned()),
+        )
+        .into_any_element()
+}
+
 #[cfg(test)]
 mod tests {
+    use cbx_model::{BadgeTone, resolve_vault_monogram};
+
     use super::*;
 
     #[test]
-    fn monogram_handles_latin_multiword_and_cjk() {
-        assert_eq!(vault_title_monogram("GitHub 个人开发账号"), "GI");
-        assert_eq!(vault_title_monogram("Cloud Flare"), "CF");
-        assert_eq!(vault_title_monogram("生产数据库"), "生");
-        assert_eq!(vault_title_monogram("   "), "KY");
+    fn deterministic_monogram_resolves_known_services_and_fallbacks() {
+        assert_eq!(
+            resolve_vault_monogram("GitHub Enterprise"),
+            ("GH".to_owned(), BadgeTone::Ink)
+        );
+        assert_eq!(
+            resolve_vault_monogram("AWS Production"),
+            ("AW".to_owned(), BadgeTone::Amber)
+        );
+        assert_eq!(
+            resolve_vault_monogram("Cloudflare Edge"),
+            ("CF".to_owned(), BadgeTone::Blue)
+        );
+        assert_eq!(
+            resolve_vault_monogram("Figma Team Org"),
+            ("FG".to_owned(), BadgeTone::Purple)
+        );
     }
 
     #[test]
@@ -481,6 +564,26 @@ mod tests {
         assert_eq!(evaluate_password_strength("Abcd1234").0, 2);
         assert_eq!(evaluate_password_strength("Abcd1234!x").0, 3);
         assert_eq!(evaluate_password_strength("Kp9#vL2m!xR8qW4z").0, 4);
+    }
+
+    #[test]
+    fn default_category_inherits_active_filter_tab_cleanly() {
+        assert_eq!(
+            default_category_for_tab(VaultFilterTab::All),
+            VaultCategory::Common
+        );
+        assert_eq!(
+            default_category_for_tab(VaultFilterTab::Common),
+            VaultCategory::Common
+        );
+        assert_eq!(
+            default_category_for_tab(VaultFilterTab::Work),
+            VaultCategory::Work
+        );
+        assert_eq!(
+            default_category_for_tab(VaultFilterTab::Server),
+            VaultCategory::Server
+        );
     }
 
     #[test]

@@ -1,10 +1,14 @@
-//! Right-pane dispatcher and password-isolated vault unlock, edit, and reveal handlers for [`HistoryPanel`].
+//! Right-pane dispatcher and password-isolated vault unlock, edit, single-field copy,
+//! live TOTP evaluation, and reveal handlers for [`HistoryPanel`].
 
 use std::rc::Rc;
 use std::sync::Arc;
-use std::time::Duration;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
-use cbx_model::{AppConfig, ClipboardPayload, FilterTab, VaultEntryId, VaultUnlockPolicy};
+use cbx_model::{
+    AppConfig, ClipboardPayload, FilterTab, TotpSnapshot, VaultEntryId, VaultUnlockPolicy,
+    evaluate_totp_at,
+};
 use cbx_ui_primitives::{ThemePalette, selected_textarea_snippet, was_blind_drag_consumed};
 use gpui_kit::{AnyElement, Context, Image, Window};
 use zeroize::Zeroizing;
@@ -16,9 +20,16 @@ use crate::vault::{VaultCallbacks, VaultPaneProps, render_vault_right_pane};
 
 use super::{HistoryPanel, PanelRequest, RowEntry};
 
+fn current_unix_seconds() -> u64 {
+    SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_secs())
+        .unwrap_or(0)
+}
+
 impl HistoryPanel {
     /// Clears sensitive vault editor buffers and any revealed secret immediately when the vault
-    /// is locked externally (for example via Settings -> Vault & Privacy -> Lock Now).
+    /// is locked externally (for example via Settings -> Account Vault -> Lock Now).
     pub fn clear_vault_editor_if_locked(
         &mut self,
         window: &mut Window,
@@ -32,10 +43,79 @@ impl HistoryPanel {
             self.total_count = 0;
             self.active_index = None;
             let cfg = self.runtime.snapshot_config();
+            let stride = self.current_list_row_stride(&cfg);
             self.list_state
-                .reset_with_uniform_height(0, gpui_kit::px(cfg.scaled_list_row_stride()));
+                .reset_with_uniform_height(0, gpui_kit::px(stride));
         }
         cx.notify();
+    }
+
+    pub(super) fn lock_vault_now(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let _ = self.runtime.engine.lock_vault();
+        let _ = self.runtime.engine.cas_thumb_bytes();
+        self.selected_vault = None;
+        self.revealed_vault_secret = None;
+        self.vault_ui.clear_sensitive_editor(window, cx);
+        self.refresh_items(cx);
+    }
+
+    pub(super) fn copy_vault_username_by_id(
+        &mut self,
+        id: VaultEntryId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let username_opt = self
+            .selected_vault
+            .as_ref()
+            .filter(|v| v.id == id)
+            .map(|v| v.username.clone())
+            .or_else(|| {
+                self.rows.iter().find_map(|r| match r {
+                    RowEntry::Vault(v) if v.id == id => Some(v.username.clone()),
+                    _ => None,
+                })
+            })
+            .or_else(|| {
+                self.runtime
+                    .engine
+                    .load_vault_secret(id)
+                    .ok()
+                    .map(|s| s.username.clone())
+            });
+        if let Some(username) = username_opt.filter(|u| !u.is_empty()) {
+            let payload = ClipboardPayload::Text { plain: username };
+            if self.runtime.platform.write_clipboard(&payload).is_ok() {
+                self.show_toast(crate::t!("preview.copied").to_string(), cx);
+            }
+        }
+    }
+
+    pub(super) fn copy_vault_password_by_id(
+        &mut self,
+        id: VaultEntryId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if let Ok(secret) = self.runtime.engine.load_vault_secret(id)
+            && !secret.password.is_empty()
+        {
+            let payload = ClipboardPayload::Text {
+                plain: secret.password.clone(),
+            };
+            if self.runtime.platform.write_clipboard(&payload).is_ok() {
+                self.show_toast(crate::t!("preview.copied").to_string(), cx);
+            }
+        }
+    }
+
+    pub(super) fn copy_vault_totp_by_id(&mut self, id: VaultEntryId, cx: &mut Context<'_, Self>) {
+        if let Ok(secret) = self.runtime.engine.load_vault_secret(id)
+            && let Some(totp) = evaluate_totp_at(&secret.totp_secret, current_unix_seconds())
+        {
+            let payload = ClipboardPayload::Text { plain: totp.digits };
+            if self.runtime.platform.write_clipboard(&payload).is_ok() {
+                self.show_toast(crate::t!("preview.copied").to_string(), cx);
+            }
+        }
     }
 
     pub(super) fn submit_vault_unlock_passphrase(
@@ -101,7 +181,14 @@ impl HistoryPanel {
     pub(super) fn save_vault_editor(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         let draft = self.vault_ui.read_draft(cx);
         if draft.title.trim().is_empty() || draft.username.trim().is_empty() {
-            self.vault_ui.editor_error = Some("请输入名称与账号".to_owned());
+            let is_zh = crate::i18n::current_locale()
+                .to_ascii_lowercase()
+                .starts_with("zh");
+            self.vault_ui.editor_error = Some(if is_zh {
+                "请输入站点名称与账号".to_owned()
+            } else {
+                "Title and username are required".to_owned()
+            });
             cx.notify();
             return;
         }
@@ -129,10 +216,15 @@ impl HistoryPanel {
         }
     }
 
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "right pane builder routes across inline content editor, vault surface, and history preview island"
+    )]
     pub(super) fn build_right_pane(
         &self,
         vault_unlocked: bool,
         cfg: &AppConfig,
+        right_pane_width: f32,
         cached_image: Option<Arc<Image>>,
         copied_badge: Option<&str>,
         palette: &ThemePalette,
@@ -142,16 +234,12 @@ impl HistoryPanel {
             return self.render_content_editor_card(palette, cx);
         }
 
-        if let Some(target_item_id) = self.alias_editing_id.or(self.group_editing_id) {
-            return self.render_note_and_group_card(target_item_id, palette, cx);
-        }
-
         let is_vault_context = self.active_tab == FilterTab::Accounts
             || self.vault_ui.editor_open
             || self.selected_vault.is_some();
 
         if is_vault_context {
-            return self.build_vault_right_pane(vault_unlocked, cfg, palette, cx);
+            return self.build_vault_right_pane(vault_unlocked, cfg, right_pane_width, palette, cx);
         }
 
         let runtime_copy = Rc::clone(&self.runtime);
@@ -337,6 +425,7 @@ impl HistoryPanel {
                 ocr_running,
                 search_query: &self.search_query,
                 ui_scale: cfg.ui_scale_factor(),
+                right_pane_width,
                 selectable_textarea: Some(&self.preview_textarea),
                 selected_snippet,
                 mask_sensitive: cfg.mask_sensitive_preview,
@@ -351,6 +440,7 @@ impl HistoryPanel {
         &self,
         vault_unlocked: bool,
         cfg: &AppConfig,
+        right_pane_width: f32,
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
@@ -365,6 +455,10 @@ impl HistoryPanel {
         let weak_save = cx.weak_entity();
         let weak_cancel = cx.weak_entity();
         let weak_ed_sub = cx.weak_entity();
+        let weak_set_cat = cx.weak_entity();
+        let weak_copy_u = cx.weak_entity();
+        let weak_copy_p = cx.weak_entity();
+        let weak_copy_t = cx.weak_entity();
         let rt_autofill = Rc::clone(&self.runtime);
         let req_hide = Rc::clone(&self.on_request);
 
@@ -445,12 +539,7 @@ impl HistoryPanel {
                     return;
                 }
                 let _ = weak_lock.update(cx, |p, cx| {
-                    let _ = p.runtime.engine.lock_vault();
-                    let _ = p.runtime.engine.cas_thumb_bytes();
-                    p.selected_vault = None;
-                    p.revealed_vault_secret = None;
-                    p.vault_ui.clear_sensitive_editor(window, cx);
-                    p.refresh_items(cx);
+                    p.lock_vault_now(window, cx);
                 });
             }),
             on_autofill: Rc::new(move |id, action| {
@@ -624,6 +713,39 @@ impl HistoryPanel {
                     });
                 }
             }),
+            on_set_editor_category: Rc::new(move |category, cx| {
+                if was_blind_drag_consumed() {
+                    return;
+                }
+                let _ = weak_set_cat.update(cx, |p, cx| {
+                    p.vault_ui.editor_category = category;
+                    cx.notify();
+                });
+            }),
+            on_copy_username: Rc::new(move |id, cx| {
+                if was_blind_drag_consumed() {
+                    return;
+                }
+                let _ = weak_copy_u.update(cx, |p, cx| {
+                    p.copy_vault_username_by_id(id, cx);
+                });
+            }),
+            on_copy_password: Rc::new(move |id, cx| {
+                if was_blind_drag_consumed() {
+                    return;
+                }
+                let _ = weak_copy_p.update(cx, |p, cx| {
+                    p.copy_vault_password_by_id(id, cx);
+                });
+            }),
+            on_copy_totp: Rc::new(move |id, cx| {
+                if was_blind_drag_consumed() {
+                    return;
+                }
+                let _ = weak_copy_t.update(cx, |p, cx| {
+                    p.copy_vault_totp_by_id(id, cx);
+                });
+            }),
         };
 
         let editor_password_snapshot = self.vault_ui.pass_input.read(cx).value().to_string();
@@ -637,6 +759,19 @@ impl HistoryPanel {
         } else {
             None
         };
+
+        let active_totp: Option<TotpSnapshot> = if vault_unlocked && !self.vault_ui.editor_open {
+            self.selected_vault
+                .as_ref()
+                .filter(|v| v.has_totp)
+                .and_then(|sel| {
+                    let secret = self.runtime.engine.load_vault_secret(sel.id).ok()?;
+                    evaluate_totp_at(&secret.totp_secret, current_unix_seconds())
+                })
+        } else {
+            None
+        };
+
         render_vault_right_pane(
             VaultPaneProps {
                 vault_unlocked,
@@ -647,6 +782,9 @@ impl HistoryPanel {
                 selected_entry: self.selected_vault.as_ref(),
                 revealed_password,
                 editor_password_value: &editor_password_snapshot,
+                active_totp,
+                ui_scale: cfg.ui_scale_factor(),
+                right_pane_width,
             },
             &self.vault_ui,
             palette,

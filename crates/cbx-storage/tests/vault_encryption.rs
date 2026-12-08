@@ -100,13 +100,13 @@ fn vault_encrypts_at_rest_enforces_memory_temp_store_and_projects_password_free_
     assert_eq!(store.pragma_temp_store()?, 2);
 
     let entry_id = store.create_entry(
-        &VaultEntryDraft {
-            title: "Production Bastion".to_owned(),
-            username: secret_user.to_owned(),
-            password: secret_pass.to_owned(),
-            note: "SSH gateway".to_owned(),
-            auto_submit: true,
-        },
+        &VaultEntryDraft::basic(
+            "Production Bastion",
+            secret_user,
+            secret_pass,
+            "SSH gateway",
+            true,
+        ),
         "shengchan",
         10_000,
     )?;
@@ -206,13 +206,13 @@ fn trusted_device_unlock_requires_initial_passphrase_and_persists_across_reopen(
     assert!(store.has_passphrase_envelope());
     assert_eq!(store.pragma_temp_store()?, 2);
     let id = store.create_entry(
-        &VaultEntryDraft {
-            title: "GitHub".to_owned(),
-            username: "dev@clipboardx.io".to_owned(),
-            password: "ghp_secret_value".to_owned(),
-            note: "OSS repo".to_owned(),
-            auto_submit: false,
-        },
+        &VaultEntryDraft::basic(
+            "GitHub",
+            "dev@clipboardx.io",
+            "ghp_secret_value",
+            "OSS repo",
+            false,
+        ),
         "github",
         20_000,
     )?;

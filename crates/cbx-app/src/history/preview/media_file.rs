@@ -1,17 +1,22 @@
-//! Image preview canvas (fit vs. 1:1 original zoom, PNG export, on-demand OCR panel)
-//! and file list preview with missing-path detection and native file manager reveal.
+//! Image preview subcard (fit vs. original zoom and offline OCR card) and file list preview
+//! subcard with missing-path detection, UNC non-blocking guard, and native file manager reveal.
 
 use std::rc::Rc;
 
-use cbx_engine::format_bytes;
 use cbx_model::ClipItem;
-use cbx_ui_primitives::{KitIcon, ThemePalette, kit_icon, mono_font_family};
+use cbx_ui_primitives::{KitIcon, ThemePalette, kit_icon, mono_font_family, spx};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, FontWeight, ImageSource, ObjectFit, SharedString, div, img, px};
 
 use super::{
-    PreparedPreview, PreviewCallbacks, PreviewRenderProps, SnippetCopyAction, StringAction, spx,
+    PreparedPreview, PreviewCallbacks, PreviewRenderProps, SnippetCopyAction, StringAction,
 };
+
+fn is_zh_locale() -> bool {
+    crate::i18n::current_locale()
+        .to_ascii_lowercase()
+        .starts_with("zh")
+}
 
 /// Extracts canonical file path entries from a `ClipKind::Files` clip item (`meta_json["paths"]`
 /// falling back to non-empty lines of `full_text`).
@@ -80,7 +85,7 @@ fn compute_image_fit_rendered_size(
     Some((cap_w * scale, cap_h * scale))
 }
 
-/// Renders the image preview canvas well and the secondary scrollable OCR card.
+/// Renders the pure-white image preview canvas subcard and the offline OCR subcard.
 pub(super) fn render_image_main(
     item: &ClipItem,
     prep: &PreparedPreview,
@@ -95,19 +100,24 @@ pub(super) fn render_image_main(
     let ocr_engine_available = props.ocr_engine_available;
     let ocr_running = props.ocr_running;
     let ui_scale = props.ui_scale;
+    let zh = is_zh_locale();
     let (w, h) = prep.image_dims;
     let ocr_cb = Rc::clone(&callbacks.on_run_ocr);
     let copy_ocr_cb = Rc::clone(&callbacks.on_copy_snippet);
     let item_id = item.summary.id;
     let ocr_text = item.summary.ocr_text.trim().to_owned();
     let has_ocr = !ocr_text.is_empty();
-    let ocr_char_count = ocr_text.chars().count();
     let ocr_copied = copied_badge == Some("img-copy-ocr-btn");
 
-    let canvas_caption = if w > 0 && h > 0 {
-        format!("{w} × {h} · PNG")
+    let engine_caption = if zh {
+        format!("{native_ocr_tag} · 本地引擎")
     } else {
-        format!("PNG · {}", format_bytes(item.summary.byte_size))
+        format!("{native_ocr_tag} · Local Engine")
+    };
+    let ocr_ready_pill = if zh {
+        "● 离线 OCR 已识别".to_owned()
+    } else {
+        "● Offline OCR Ready".to_owned()
     };
 
     div()
@@ -120,21 +130,20 @@ pub(super) fn render_image_main(
         .child(
             div()
                 .flex_1()
-                .min_h(px(spx(ui_scale, 140.0)))
+                .min_h(px(spx(ui_scale, 128.0)))
                 .w_full()
                 .min_w_0()
-                .rounded(px(10.0))
-                .bg(palette.bg_code)
-                .pt(px(spx(ui_scale, 10.0)))
-                .px(px(spx(ui_scale, 12.0)))
-                .pb(px(spx(ui_scale, 8.0)))
+                .rounded(px(spx(ui_scale, 10.0)))
+                .bg(palette.bg_subcard)
+                .py(px(spx(ui_scale, 14.0)))
+                .px(px(spx(ui_scale, 16.0)))
                 .flex()
-                .flex_col()
                 .items_center()
-                .justify_between()
-                .gap(px(spx(ui_scale, 6.0)))
+                .justify_center()
+                .overflow_hidden()
                 .child(if let Some(decoded) = image_preview {
-                    let mut image_el = img(ImageSource::Image(decoded)).rounded(px(7.0));
+                    let mut image_el =
+                        img(ImageSource::Image(decoded)).rounded(px(spx(ui_scale, 8.0)));
                     if !actual_size {
                         image_el = image_el
                             .min_w_0()
@@ -145,8 +154,7 @@ pub(super) fn render_image_main(
                             image_el = image_el.max_w(px(cap_w)).max_h(px(cap_h));
                         }
                         div()
-                            .flex_1()
-                            .w_full()
+                            .size_full()
                             .min_w_0()
                             .min_h_0()
                             .overflow_hidden()
@@ -161,8 +169,7 @@ pub(super) fn render_image_main(
                         }
                         div()
                             .id("preview-img-actual-scroll")
-                            .flex_1()
-                            .w_full()
+                            .size_full()
                             .min_w_0()
                             .min_h_0()
                             .overflow_scroll()
@@ -181,31 +188,23 @@ pub(super) fn render_image_main(
                         .font_family(mono_font_family())
                         .text_size(px(spx(ui_scale, 11.0)))
                         .text_color(palette.text_muted)
-                        .child(format!("PNG {w} × {h}"))
+                        .child(crate::t!("preview.image_loading").to_string())
                         .into_any_element()
-                })
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .font_family(mono_font_family())
-                        .text_size(px(spx(ui_scale, 10.0)))
-                        .line_height(px(spx(ui_scale, 13.0)))
-                        .text_color(palette.text_muted)
-                        .child(canvas_caption),
-                ),
+                }),
         )
         .child(
             div()
                 .w_full()
                 .flex_shrink_0()
-                .max_h(px(spx(ui_scale, 86.0)))
-                .rounded(px(9.0))
-                .bg(palette.bg_code)
-                .px(px(10.0))
-                .py(px(8.0))
+                .max_h(px(spx(ui_scale, 88.0)))
+                .rounded(px(spx(ui_scale, 10.0)))
+                .bg(palette.bg_subcard)
+                .pt(px(spx(ui_scale, 9.0)))
+                .px(px(spx(ui_scale, 12.0)))
+                .pb(px(spx(ui_scale, 10.0)))
                 .flex()
                 .flex_col()
-                .gap(px(5.0))
+                .gap(px(spx(ui_scale, 5.0)))
                 .overflow_hidden()
                 .child(
                     div()
@@ -213,84 +212,28 @@ pub(super) fn render_image_main(
                         .flex()
                         .items_center()
                         .justify_between()
-                        .gap(px(6.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(6.0))
-                                .child(
-                                    div()
-                                        .px(px(6.0))
-                                        .py(px(2.0))
-                                        .rounded(px(4.0))
-                                        .bg(palette.accent_purple_soft)
-                                        .text_size(px(9.0))
-                                        .line_height(px(12.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(palette.accent_purple)
-                                        .child(format!("OCR · {native_ocr_tag}")),
-                                )
-                                .when(has_ocr, |el| {
-                                    el.child(
-                                        div()
-                                            .text_size(px(9.0))
-                                            .line_height(px(12.0))
-                                            .text_color(palette.text_muted)
-                                            .child(format!("{ocr_char_count} 字 · 可滚动")),
-                                    )
-                                }),
-                        )
+                        .gap(px(spx(ui_scale, 6.0)))
                         .child(if has_ocr {
-                            let text_for_copy = ocr_text.clone();
                             div()
-                                .id("img-copy-ocr-btn")
-                                .cursor_pointer()
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .bg(if ocr_copied {
-                                    palette.accent_green_soft
-                                } else {
-                                    palette.bg_elevated
-                                })
-                                .hover(|s| {
-                                    if ocr_copied {
-                                        s
-                                    } else {
-                                        s.bg(palette.bg_hover)
-                                    }
-                                })
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
+                                .px(px(spx(ui_scale, 7.0)))
+                                .py(px(spx(ui_scale, 2.0)))
+                                .rounded(px(spx(ui_scale, 5.0)))
+                                .bg(palette.accent_green_soft)
+                                .text_size(px(spx(ui_scale, 9.5)))
+                                .line_height(px(spx(ui_scale, 13.0)))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(if ocr_copied {
-                                    palette.accent_green
-                                } else {
-                                    palette.text_secondary
-                                })
-                                .on_click(move |_, _, cx| {
-                                    copy_ocr_cb(
-                                        SharedString::from("img-copy-ocr-btn"),
-                                        text_for_copy.clone(),
-                                        cx,
-                                    )
-                                })
-                                .child(if ocr_copied {
-                                    format!("{} ✓", crate::t!("preview.copied"))
-                                } else {
-                                    crate::t!("preview.ocr_copy").to_string()
-                                })
+                                .text_color(palette.accent_green_ink)
+                                .child(ocr_ready_pill)
                                 .into_any_element()
                         } else if ocr_running {
                             div()
                                 .id("img-ocr-running-chip")
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
+                                .px(px(spx(ui_scale, 7.0)))
+                                .py(px(spx(ui_scale, 2.0)))
+                                .rounded(px(spx(ui_scale, 5.0)))
                                 .bg(palette.accent_purple_soft)
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
+                                .text_size(px(spx(ui_scale, 9.5)))
+                                .line_height(px(spx(ui_scale, 13.0)))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.accent_purple)
                                 .child(crate::t!("preview.ocr_running").to_string())
@@ -298,35 +241,78 @@ pub(super) fn render_image_main(
                         } else if !ocr_engine_available {
                             div()
                                 .id("img-ocr-unavailable-chip")
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
+                                .px(px(spx(ui_scale, 7.0)))
+                                .py(px(spx(ui_scale, 2.0)))
+                                .rounded(px(spx(ui_scale, 5.0)))
                                 .bg(palette.accent_amber_soft)
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
+                                .text_size(px(spx(ui_scale, 9.5)))
+                                .line_height(px(spx(ui_scale, 13.0)))
                                 .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.accent_amber)
+                                .text_color(palette.accent_amber_ink)
                                 .child(crate::t!("preview.ocr_unavailable_badge").to_string())
                                 .into_any_element()
                         } else {
                             div()
                                 .id("img-run-ocr-btn")
                                 .cursor_pointer()
-                                .px(px(8.0))
-                                .py(px(2.0))
-                                .rounded(px(5.0))
-                                .bg(palette.bg_elevated)
-                                .hover(|s| s.bg(palette.bg_hover))
+                                .px(px(spx(ui_scale, 8.0)))
+                                .py(px(spx(ui_scale, 2.0)))
+                                .rounded(px(spx(ui_scale, 5.0)))
+                                .bg(palette.bg_control_secondary)
+                                .hover(|s| s.opacity(0.86))
                                 .flex()
                                 .items_center()
-                                .gap(px(4.0))
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
+                                .gap(px(spx(ui_scale, 4.0)))
+                                .text_size(px(spx(ui_scale, 9.5)))
+                                .line_height(px(spx(ui_scale, 13.0)))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text_secondary)
                                 .on_click(move |_, _, _| ocr_cb(item_id))
-                                .child(kit_icon(KitIcon::ScanText, 10.0, palette.text_secondary))
+                                .child(kit_icon(
+                                    KitIcon::ScanText,
+                                    spx(ui_scale, 10.5),
+                                    palette.text_secondary,
+                                ))
                                 .child(crate::t!("preview.ocr_run").to_string())
+                                .into_any_element()
+                        })
+                        .child(if has_ocr {
+                            let text_for_copy = ocr_text.clone();
+                            div()
+                                .id("img-copy-ocr-btn")
+                                .cursor_pointer()
+                                .flex()
+                                .items_center()
+                                .gap(px(spx(ui_scale, 6.0)))
+                                .on_click(move |_, _, cx| {
+                                    copy_ocr_cb(
+                                        SharedString::from("img-copy-ocr-btn"),
+                                        text_for_copy.clone(),
+                                        cx,
+                                    )
+                                })
+                                .child(
+                                    div()
+                                        .text_size(px(spx(ui_scale, 9.5)))
+                                        .line_height(px(spx(ui_scale, 13.0)))
+                                        .text_color(if ocr_copied {
+                                            palette.accent_green_ink
+                                        } else {
+                                            palette.text_placeholder
+                                        })
+                                        .child(if ocr_copied {
+                                            format!("{} ✓", crate::t!("preview.copied"))
+                                        } else {
+                                            engine_caption
+                                        }),
+                                )
+                                .into_any_element()
+                        } else {
+                            div()
+                                .text_size(px(spx(ui_scale, 9.5)))
+                                .line_height(px(spx(ui_scale, 13.0)))
+                                .text_color(palette.text_placeholder)
+                                .child(engine_caption)
                                 .into_any_element()
                         }),
                 )
@@ -334,16 +320,16 @@ pub(super) fn render_image_main(
                     div()
                         .id("img-ocr-text-scroll")
                         .w_full()
-                        .max_h(px(48.0))
+                        .max_h(px(spx(ui_scale, 48.0)))
                         .overflow_y_scroll()
-                        .text_size(px(11.0))
-                        .line_height(px(16.0))
+                        .text_size(px(spx(ui_scale, 11.0)))
+                        .line_height(px(spx(ui_scale, 16.0)))
                         .text_color(if has_ocr {
-                            palette.text_primary
+                            palette.text_secondary
                         } else if ocr_running {
                             palette.accent_purple
                         } else if !ocr_engine_available {
-                            palette.accent_amber
+                            palette.accent_amber_ink
                         } else {
                             palette.text_muted
                         })
@@ -361,11 +347,12 @@ pub(super) fn render_image_main(
         .into_any_element()
 }
 
-/// Renders the file list preview, dimming missing or moved paths with an explicit status hint badge
-/// while preserving click-to-copy-path functionality.
+/// Renders the pure-white file list preview subcard, dimming missing or moved paths with an
+/// explicit status hint badge while preserving click-to-copy-path and native OS reveal.
 pub(super) fn render_files_main(
     prep: &PreparedPreview,
     copied_badge: Option<&str>,
+    ui_scale: f32,
     palette: &ThemePalette,
     on_copy_snippet: &SnippetCopyAction,
     on_reveal_file: &StringAction,
@@ -374,12 +361,12 @@ pub(super) fn render_files_main(
     let mut list = div()
         .id("preview-files-scroll")
         .size_full()
-        .rounded(px(8.0))
-        .bg(palette.bg_code)
-        .p(px(8.0))
+        .rounded(px(spx(ui_scale, 10.0)))
+        .bg(palette.bg_subcard)
+        .p(px(spx(ui_scale, 10.0)))
         .flex()
         .flex_col()
-        .gap(px(5.0))
+        .gap(px(spx(ui_scale, 6.0)))
         .overflow_y_scroll();
 
     if missing_count > 0 {
@@ -387,16 +374,16 @@ pub(super) fn render_files_main(
             div()
                 .w_full()
                 .flex_shrink_0()
-                .rounded(px(6.0))
+                .rounded(px(spx(ui_scale, 7.0)))
                 .bg(palette.accent_amber_soft)
-                .px(px(9.0))
-                .py(px(4.5))
+                .px(px(spx(ui_scale, 9.0)))
+                .py(px(spx(ui_scale, 5.0)))
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(spx(ui_scale, 6.0)))
                 .child(
                     div()
-                        .size(px(6.0))
+                        .size(px(spx(ui_scale, 6.0)))
                         .rounded(px(999.0))
                         .flex_shrink_0()
                         .bg(palette.accent_amber),
@@ -405,10 +392,10 @@ pub(super) fn render_files_main(
                     div()
                         .flex_1()
                         .min_w_0()
-                        .text_size(px(10.0))
-                        .line_height(px(13.5))
+                        .text_size(px(spx(ui_scale, 10.0)))
+                        .line_height(px(spx(ui_scale, 13.5)))
                         .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.accent_amber)
+                        .text_color(palette.accent_amber_ink)
                         .truncate()
                         .child(
                             crate::t!("preview.missing_files_summary", count = missing_count)
@@ -433,46 +420,40 @@ pub(super) fn render_files_main(
                 .cursor_pointer()
                 .w_full()
                 .flex_shrink_0()
-                .rounded(px(7.0))
+                .rounded(px(spx(ui_scale, 8.0)))
                 .bg(if show_copied {
                     palette.accent_green_soft
                 } else if exists {
-                    palette.bg_elevated
+                    palette.bg_control_secondary
                 } else {
                     palette.bg_surface
                 })
                 .when(!exists && !show_copied, |el| el.opacity(0.68))
-                .hover(|s| {
-                    if show_copied {
-                        s
-                    } else {
-                        s.bg(palette.bg_hover)
-                    }
-                })
-                .px(px(9.0))
-                .py(px(5.0))
+                .hover(|s| s.opacity(0.88))
+                .px(px(spx(ui_scale, 9.0)))
+                .py(px(spx(ui_scale, 6.0)))
                 .on_click(move |_, _, cx| cb(row_key_click.clone(), path_copy.clone(), cx))
                 .flex()
                 .items_center()
-                .gap(px(8.0))
+                .gap(px(spx(ui_scale, 8.0)))
                 .child(
                     div()
-                        .px(px(5.0))
-                        .py(px(1.0))
-                        .rounded(px(4.0))
+                        .px(px(spx(ui_scale, 5.5)))
+                        .py(px(spx(ui_scale, 1.5)))
+                        .rounded(px(spx(ui_scale, 4.5)))
                         .bg(if exists {
                             palette.accent_green_soft
                         } else {
                             palette.accent_amber_soft
                         })
                         .font_family(mono_font_family())
-                        .text_size(px(9.0))
-                        .line_height(px(12.0))
+                        .text_size(px(spx(ui_scale, 9.0)))
+                        .line_height(px(spx(ui_scale, 12.0)))
                         .font_weight(FontWeight::BOLD)
                         .text_color(if exists {
-                            palette.accent_green
+                            palette.accent_green_ink
                         } else {
-                            palette.accent_amber
+                            palette.accent_amber_ink
                         })
                         .child(if exists {
                             "FILE".to_owned()
@@ -485,8 +466,8 @@ pub(super) fn render_files_main(
                         .flex_1()
                         .min_w_0()
                         .font_family(mono_font_family())
-                        .text_size(px(11.0))
-                        .line_height(px(15.0))
+                        .text_size(px(spx(ui_scale, 10.5)))
+                        .line_height(px(spx(ui_scale, 15.0)))
                         .text_color(if exists {
                             palette.text_primary
                         } else {
@@ -499,9 +480,9 @@ pub(super) fn render_files_main(
                     el.child(
                         div()
                             .flex_shrink_0()
-                            .text_size(px(10.0))
+                            .text_size(px(spx(ui_scale, 10.0)))
                             .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.accent_green)
+                            .text_color(palette.accent_green_ink)
                             .child(format!("{} ✓", crate::t!("preview.copied"))),
                     )
                 })
@@ -509,12 +490,12 @@ pub(super) fn render_files_main(
                     el.child(
                         div()
                             .flex_shrink_0()
-                            .px(px(6.0))
-                            .py(px(1.5))
-                            .rounded(px(4.0))
-                            .bg(palette.bg_code)
-                            .text_size(px(9.0))
-                            .line_height(px(12.0))
+                            .px(px(spx(ui_scale, 6.0)))
+                            .py(px(spx(ui_scale, 1.5)))
+                            .rounded(px(spx(ui_scale, 4.0)))
+                            .bg(palette.bg_subcard)
+                            .text_size(px(spx(ui_scale, 9.0)))
+                            .line_height(px(spx(ui_scale, 12.0)))
                             .text_color(palette.text_muted)
                             .child(crate::t!("preview.missing_file_hint").to_string()),
                     )
@@ -525,16 +506,17 @@ pub(super) fn render_files_main(
                             .id(SharedString::from(format!("file-reveal-{idx}")))
                             .cursor_pointer()
                             .flex_shrink_0()
-                            .px(px(6.0))
-                            .py(px(1.5))
-                            .rounded(px(4.0))
-                            .bg(palette.bg_surface)
+                            .px(px(spx(ui_scale, 7.0)))
+                            .py(px(spx(ui_scale, 2.0)))
+                            .rounded(px(spx(ui_scale, 5.0)))
+                            .bg(palette.bg_subcard)
                             .hover(|s| {
                                 s.bg(palette.accent_blue_soft)
                                     .text_color(palette.accent_blue)
                             })
-                            .text_size(px(9.5))
-                            .line_height(px(12.0))
+                            .text_size(px(spx(ui_scale, 9.5)))
+                            .line_height(px(spx(ui_scale, 12.0)))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.text_secondary)
                             .on_click(move |_, _, cx| {
                                 cx.stop_propagation();

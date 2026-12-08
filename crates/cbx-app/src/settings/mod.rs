@@ -1,48 +1,56 @@
-//! Borderless settings center view coordinating six preference sections, live hotkey capture,
-//! theme cross-fading, and bilingual UI switching.
+//! Borderless nine-page settings center coordinating grouped sidebar navigation, live hotkey
+//! capture, theme cross-fading, bilingual switching, and full-island release notes reading.
 
 mod about;
 mod appearance;
 mod general;
+mod hotkeys;
 mod ocr;
+mod privacy;
+mod release_notes;
 mod shared;
 mod storage;
 mod vault;
+mod window_sticker;
 
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
 use cbx_engine::detect_default_ditto_db_path;
-use cbx_model::{LayoutSpec, Locale, PlatformCapabilities, SelfUpdateStrategy, SettingsTab};
+use cbx_model::{
+    AppConfig, LayoutSpec, Locale, PlatformCapabilities, SelfUpdateStrategy, SettingsTab,
+};
 use cbx_ocr::InstalledOcrPlugin;
 use cbx_platform::{
     CapturedHotkeyEvent, HotkeyCaptureSubscription, is_reserved_system_hotkey, parse_hotkey,
 };
 use cbx_ui_primitives::{
-    AppIcon, ThemePalette, app_icon, brand_app_icon, mono_font_family,
-    reset_blind_drag_click_guard, sync_component_theme, ui_font_family, was_blind_drag_consumed,
+    AppIcon, KitIcon, ThemePalette, app_icon, brand_app_icon, inter_font_family, kit_icon,
+    reset_blind_drag_click_guard, settings_close_button, sync_component_theme, ui_font_family,
+    was_blind_drag_consumed,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    App, Context, Entity, FocusHandle, Focusable, FontWeight, KeyDownEvent, MouseButton, Render,
-    SharedString, Subscription, Window, div, px,
+    AnyElement, App, Context, Entity, FocusHandle, Focusable, FontWeight, Hsla, KeyDownEvent,
+    MouseButton, Render, SharedString, Subscription, Window, div, px,
 };
 
 use crate::focus_driver::focus_raw_handle;
 use crate::platform_bridge::{platform_meta_key_label, ui_weight_bold};
 use crate::runtime::{AppRuntime, HotkeySlot, StorageBreakdown};
 
-use self::shared::{CloseCallback, lang_pill, spx};
-use self::vault::push_unique_blacklist_app;
+use self::privacy::push_unique_blacklist_app;
+use self::shared::{CloseCallback, bi, spx};
 
-/// Borderless settings center with a calm left navigation rail and tonal content surface.
+/// Borderless nine-page settings center with a three-group navigation rail and `L1` content island.
 pub struct SettingsView {
     pub(super) runtime: Rc<AppRuntime>,
     pub(super) on_close: CloseCallback,
     focus_handle: FocusHandle,
     pub active_tab: SettingsTab,
+    pub(super) release_notes_expanded: bool,
     palette: ThemePalette,
     pub(super) blacklist_input: Entity<InputState>,
     pub(super) blacklist_adding: bool,
@@ -59,7 +67,6 @@ pub struct SettingsView {
     pub(super) vault_pass_changing: bool,
     pub(super) vault_pass_status: Option<(String, bool)>,
     pub(super) cbx_pass_input: Entity<InputState>,
-    pub(super) cbx_pass_expanded: bool,
     pub(super) storage_status: Option<(String, bool)>,
     pub(super) ocr_status: Option<String>,
     pub(super) cached_total_count: u64,
@@ -82,7 +89,7 @@ impl Focusable for SettingsView {
 }
 
 impl SettingsView {
-    /// Initializes the settings center view and binds inline input submission listeners.
+    /// Initializes the nine-page settings center view and binds inline input submission listeners.
     pub fn new(
         runtime: Rc<AppRuntime>,
         on_close: cbx_ui_primitives::CloseCallback,
@@ -108,27 +115,37 @@ impl SettingsView {
                 .masked(true)
                 .placeholder(crate::t!("settings.storage.cbx_pass_placeholder").into_owned())
         });
+        let old_pw_ph = bi(
+            cfg.locale,
+            "输入当前主密码...",
+            "Enter current master passphrase...",
+        );
+        let new_pw_ph = bi(
+            cfg.locale,
+            "输入新主密码（至少 4 位）...",
+            "Enter new master passphrase (min 4 chars)...",
+        );
         let vault_old_pass_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder("输入当前主密码...")
+                .placeholder(old_pw_ph)
         });
         let vault_new_pass_input = cx.new(|cx| {
             InputState::new(window, cx)
                 .masked(true)
-                .placeholder("输入新主密码（至少 4 位）...")
+                .placeholder(new_pw_ph)
         });
         let init_surface = cfg.custom_surface_hex.clone().unwrap_or_default();
         let init_accent = cfg.custom_accent_hex.clone().unwrap_or_default();
         let surface_hex_input = cx.new(|cx| {
-            let mut st = InputState::new(window, cx).placeholder("#F3F1EC");
+            let mut st = InputState::new(window, cx).placeholder("#FFFFFF");
             if !init_surface.is_empty() {
                 st.set_value(init_surface, window, cx);
             }
             st
         });
         let accent_hex_input = cx.new(|cx| {
-            let mut st = InputState::new(window, cx).placeholder("#475569");
+            let mut st = InputState::new(window, cx).placeholder("#2563EB");
             if !init_accent.is_empty() {
                 st.set_value(init_accent, window, cx);
             }
@@ -181,7 +198,8 @@ impl SettingsView {
             runtime,
             on_close,
             focus_handle,
-            active_tab: SettingsTab::General,
+            active_tab: SettingsTab::GeneralPaste,
+            release_notes_expanded: false,
             palette,
             blacklist_input,
             blacklist_adding: false,
@@ -198,7 +216,6 @@ impl SettingsView {
             vault_pass_changing: false,
             vault_pass_status: None,
             cbx_pass_input,
-            cbx_pass_expanded: false,
             storage_status: None,
             ocr_status: None,
             cached_total_count: 0,
@@ -226,14 +243,15 @@ impl SettingsView {
         focus_raw_handle(&self.focus_handle, window, cx);
     }
 
-    /// Refreshes disk and snapshot metrics for the currently active tab outside animation frames.
+    /// Refreshes disk and capability metrics for the currently active tab outside animation frames.
     pub fn refresh_active_tab_metrics(&mut self) {
         self.refresh_tab_metrics(self.active_tab);
     }
 
-    /// Switches the settings center to `tab`, clearing any transient inline form state.
+    /// Switches the settings center to `tab`, clearing transient inline forms and full-island reader mode.
     pub fn select_tab(&mut self, tab: SettingsTab, cx: &mut Context<'_, Self>) {
         self.active_tab = tab;
+        self.release_notes_expanded = false;
         self.storage_status = None;
         self.ocr_status = None;
         self.blacklist_adding = false;
@@ -247,7 +265,15 @@ impl SettingsView {
         cx.notify();
     }
 
+    /// Switches directly into the full-island Markdown release notes reader on the About page.
+    pub fn open_release_notes_expanded(&mut self, cx: &mut Context<'_, Self>) {
+        self.select_tab(SettingsTab::AboutUpdates, cx);
+        self.release_notes_expanded = true;
+        cx.notify();
+    }
+
     pub(super) fn refresh_tab_metrics(&mut self, tab: SettingsTab) {
+        self.cached_capabilities = self.runtime.capabilities();
         match tab {
             SettingsTab::StorageBackup => {
                 self.cached_total_count = self.runtime.render_snapshot().total_clip_count;
@@ -258,10 +284,14 @@ impl SettingsView {
                 self.cached_ocr_plugins = self.runtime.list_ocr_plugins();
             }
             SettingsTab::AboutUpdates => {
-                self.cached_capabilities = self.runtime.capabilities();
                 self.cached_update_strategy = self.runtime.self_update_strategy();
             }
-            _ => {}
+            SettingsTab::GeneralPaste
+            | SettingsTab::WindowSticker
+            | SettingsTab::Hotkeys
+            | SettingsTab::AppearanceTheme
+            | SettingsTab::AccountVault
+            | SettingsTab::PrivacyFilter => {}
         }
     }
 
@@ -273,6 +303,7 @@ impl SettingsView {
 
     /// Synchronizes input placeholder texts after an interactive UI locale change.
     pub fn refresh_locale_placeholders(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let locale = self.runtime.snapshot_config().locale;
         self.blacklist_input.update(cx, |state, cx| {
             state.set_placeholder(
                 crate::t!("settings.vault_privacy.blacklist_placeholder").into_owned(),
@@ -290,6 +321,28 @@ impl SettingsView {
         self.cbx_pass_input.update(cx, |state, cx| {
             state.set_placeholder(
                 crate::t!("settings.storage.cbx_pass_placeholder").into_owned(),
+                window,
+                cx,
+            );
+        });
+        self.vault_old_pass_input.update(cx, |state, cx| {
+            state.set_placeholder(
+                bi(
+                    locale,
+                    "输入当前主密码...",
+                    "Enter current master passphrase...",
+                ),
+                window,
+                cx,
+            );
+        });
+        self.vault_new_pass_input.update(cx, |state, cx| {
+            state.set_placeholder(
+                bi(
+                    locale,
+                    "输入新主密码（至少 4 位）...",
+                    "Enter new master passphrase (min 4 chars)...",
+                ),
                 window,
                 cx,
             );
@@ -502,8 +555,8 @@ impl SettingsView {
                 cx.stop_propagation();
                 return;
             }
-            if self.cbx_pass_expanded {
-                self.cbx_pass_expanded = false;
+            if self.active_tab == SettingsTab::AboutUpdates && self.release_notes_expanded {
+                self.release_notes_expanded = false;
                 self.focus_self(window, cx);
                 cx.notify();
                 cx.stop_propagation();
@@ -512,6 +565,250 @@ impl SettingsView {
             (self.on_close)(window, cx);
             cx.stop_propagation();
         }
+    }
+
+    fn render_sidebar(
+        &self,
+        cfg: &AppConfig,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let s = cfg.ui_scale_factor();
+        let nav_width = cfg.scaled_settings_nav_width();
+        let bold = ui_weight_bold();
+        let has_update_dot = self.runtime.update_status().has_actionable_update();
+        let rt_zh = Rc::clone(&self.runtime);
+        let rt_en = Rc::clone(&self.runtime);
+
+        div()
+            .id("settings-sidebar")
+            .w(px(nav_width))
+            .h_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .justify_between()
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(spx(s, 9.0)))
+                    // BrandHeader: Back button (24x24 r=7 bg_recessed) + AppIcon (20x20) + ClipboardX (12.5px Inter Bold)
+                    .child(
+                        div()
+                            .id("settings-nav-brand-drag")
+                            .w_full()
+                            .h(px(spx(s, 24.0)))
+                            .flex()
+                            .items_center()
+                            .gap(px(spx(s, 7.0)))
+                            .child(
+                                div()
+                                    .id("settings-sidebar-back-btn")
+                                    .cursor_pointer()
+                                    .size(px(spx(s, 24.0)))
+                                    .rounded(px(spx(s, 7.0)))
+                                    .bg(palette.bg_recessed)
+                                    .hover(|st| st.bg(palette.bg_control_secondary))
+                                    .flex()
+                                    .items_center()
+                                    .justify_center()
+                                    .flex_shrink_0()
+                                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                        reset_blind_drag_click_guard();
+                                    })
+                                    .on_click(cx.listener(|this, _, window, cx| {
+                                        if !was_blind_drag_consumed() {
+                                            (this.on_close)(window, cx);
+                                        }
+                                    }))
+                                    .child(kit_icon(
+                                        KitIcon::ChevronLeft,
+                                        spx(s, 12.0),
+                                        palette.text_tertiary,
+                                    )),
+                            )
+                            .child(brand_app_icon(spx(s, 20.0)))
+                            .child(
+                                div()
+                                    .font_family(inter_font_family())
+                                    .text_size(px(spx(s, 12.5)))
+                                    .line_height(px(spx(s, 15.0)))
+                                    .font_weight(FontWeight::BOLD)
+                                    .text_color(palette.text_primary)
+                                    .truncate()
+                                    .child("ClipboardX"),
+                            ),
+                    )
+                    // 3 semantic navigation groups (gap=6 between groups, gap=1.5 within group)
+                    .child(
+                        div()
+                            .w_full()
+                            .flex()
+                            .flex_col()
+                            .gap(px(spx(s, 6.0)))
+                            .children(SettingsTab::GROUPS.iter().enumerate().map(
+                                |(group_idx, group)| {
+                                    div()
+                                        .id(SharedString::from(format!(
+                                            "settings-nav-group-{group_idx}"
+                                        )))
+                                        .w_full()
+                                        .flex()
+                                        .flex_col()
+                                        .gap(px(spx(s, 1.5)))
+                                        .children(group.iter().copied().map(|tab| {
+                                            let active = self.active_tab == tab;
+                                            let show_dot =
+                                                tab == SettingsTab::AboutUpdates && has_update_dot;
+                                            let icon_color = if active {
+                                                palette.accent_blue
+                                            } else {
+                                                palette.text_muted
+                                            };
+                                            let text_color = if active {
+                                                palette.accent_blue
+                                            } else {
+                                                palette.text_secondary
+                                            };
+                                            div()
+                                                .id(SharedString::from(format!(
+                                                    "settings-nav-{}",
+                                                    tab.i18n_key()
+                                                )))
+                                                .cursor_pointer()
+                                                .w_full()
+                                                .h(px(spx(s, 26.5)))
+                                                .rounded(px(spx(s, 7.0)))
+                                                .bg(if active {
+                                                    palette.bg_selected
+                                                } else {
+                                                    gpui_kit::transparent_black()
+                                                })
+                                                .hover(|st| {
+                                                    if active {
+                                                        st
+                                                    } else {
+                                                        st.bg(palette.bg_hover)
+                                                    }
+                                                })
+                                                .pl(px(spx(s, 9.0)))
+                                                .pr(px(spx(s, 8.0)))
+                                                .flex()
+                                                .items_center()
+                                                .justify_between()
+                                                .gap(px(spx(s, 7.0)))
+                                                .on_click(cx.listener(move |this, _, _, cx| {
+                                                    if !was_blind_drag_consumed()
+                                                        && (this.active_tab != tab
+                                                            || this.release_notes_expanded)
+                                                    {
+                                                        this.select_tab(tab, cx);
+                                                    }
+                                                }))
+                                                .child(
+                                                    div()
+                                                        .flex_1()
+                                                        .min_w_0()
+                                                        .flex()
+                                                        .items_center()
+                                                        .gap(px(spx(s, 7.0)))
+                                                        .child(render_nav_tab_icon(
+                                                            tab,
+                                                            spx(s, 12.5),
+                                                            icon_color,
+                                                        ))
+                                                        .child(
+                                                            div()
+                                                                .text_size(px(spx(s, 10.5)))
+                                                                .line_height(px(spx(s, 13.5)))
+                                                                .font_weight(if active {
+                                                                    bold
+                                                                } else {
+                                                                    FontWeight::MEDIUM
+                                                                })
+                                                                .text_color(text_color)
+                                                                .truncate()
+                                                                .child(
+                                                                    crate::t!(tab.i18n_key())
+                                                                        .into_owned(),
+                                                                ),
+                                                        ),
+                                                )
+                                                .when(show_dot, |el| {
+                                                    el.child(
+                                                        div()
+                                                            .size(px(spx(s, 5.5)))
+                                                            .rounded(px(999.0))
+                                                            .bg(palette.accent_green)
+                                                            .flex_shrink_0(),
+                                                    )
+                                                })
+                                        }))
+                                },
+                            )),
+                    ),
+            )
+            .child(div().id("settings-nav-drag-spacer").flex_1().w_full())
+            // SidebarFooter: bilingual segmented track (168x21 r=7) + version auto-save hint (8.5px)
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(spx(s, 5.0)))
+                    .child(
+                        div()
+                            .w_full()
+                            .h(px(spx(s, 21.0)))
+                            .rounded(px(spx(s, 7.0)))
+                            .bg(palette.bg_surface)
+                            .p(px(spx(s, 2.0)))
+                            .flex()
+                            .items_center()
+                            .gap(px(spx(s, 2.0)))
+                            .child(sidebar_locale_seg(
+                                "lang-zh",
+                                "中文",
+                                cfg.locale == Locale::ZhCn,
+                                s,
+                                bold,
+                                palette,
+                                cx.listener(move |this, _, win, cx| {
+                                    rt_zh.update_config(|c| c.locale = Locale::ZhCn);
+                                    this.refresh_locale_placeholders(win, cx);
+                                }),
+                            ))
+                            .child(sidebar_locale_seg(
+                                "lang-en",
+                                "EN",
+                                cfg.locale == Locale::EnUs,
+                                s,
+                                bold,
+                                palette,
+                                cx.listener(move |this, _, win, cx| {
+                                    rt_en.update_config(|c| c.locale = Locale::EnUs);
+                                    this.refresh_locale_placeholders(win, cx);
+                                }),
+                            )),
+                    )
+                    .child(
+                        div()
+                            .text_size(px(spx(s, 8.5)))
+                            .line_height(px(spx(s, 11.0)))
+                            .text_color(palette.text_placeholder)
+                            .truncate()
+                            .child(
+                                crate::t!(
+                                    "settings.nav.auto_saved_hint",
+                                    version = env!("CARGO_PKG_VERSION")
+                                )
+                                .into_owned(),
+                            ),
+                    ),
+            )
+            .into_any_element()
     }
 }
 
@@ -522,231 +819,85 @@ impl Render for SettingsView {
         }
         let palette = self.palette.clone();
         let cfg = self.runtime.snapshot_config();
+        let s = cfg.ui_scale_factor();
+        let bold = ui_weight_bold();
 
-        let (title, content) = match self.active_tab {
-            SettingsTab::General => (
-                crate::t!("settings.general.title").into_owned(),
-                self.render_general(&cfg, &palette, cx),
-            ),
-            SettingsTab::Appearance => (
-                crate::t!("settings.appearance.title").into_owned(),
-                self.render_appearance(&cfg, &palette, cx),
-            ),
-            SettingsTab::VaultPrivacy => (
-                crate::t!("settings.vault_privacy.title").into_owned(),
-                self.render_vault_privacy(&cfg, &palette, cx),
-            ),
-            SettingsTab::StorageBackup => (
-                crate::t!("settings.storage.title").into_owned(),
-                self.render_storage_backup(&cfg, &palette, cx),
-            ),
-            SettingsTab::OcrPlugins => (
-                crate::t!("settings.ocr.title").into_owned(),
-                self.render_ocr_plugins(&cfg, &palette, cx),
-            ),
-            SettingsTab::AboutUpdates => (
-                crate::t!("settings.about.title").into_owned(),
-                self.render_about_updates(&cfg, &palette, cx),
-            ),
-        };
+        let sidebar = self.render_sidebar(&cfg, &palette, cx);
 
-        let rt_zh = Rc::clone(&self.runtime);
-        let rt_en = Rc::clone(&self.runtime);
-        let ui_scale = cfg.ui_scale_factor();
-        let nav_width = cfg.scaled_settings_nav_width();
+        let right_island: AnyElement =
+            if self.active_tab == SettingsTab::AboutUpdates && self.release_notes_expanded {
+                self.render_full_island_release_notes(&cfg, &palette, cx)
+            } else {
+                let title = crate::t!(self.active_tab.i18n_key()).into_owned();
+                let subtitle = crate::t!(self.active_tab.subtitle_i18n_key()).into_owned();
+                let content = match self.active_tab {
+                    SettingsTab::GeneralPaste => self.render_general(&cfg, &palette, cx),
+                    SettingsTab::WindowSticker => self.render_window_sticker(&cfg, &palette, cx),
+                    SettingsTab::Hotkeys => self.render_hotkeys(&cfg, &palette, cx),
+                    SettingsTab::AppearanceTheme => self.render_appearance(&cfg, &palette, cx),
+                    SettingsTab::AccountVault => self.render_account_vault(&cfg, &palette, cx),
+                    SettingsTab::PrivacyFilter => self.render_privacy_filter(&cfg, &palette, cx),
+                    SettingsTab::StorageBackup => self.render_storage_backup(&cfg, &palette, cx),
+                    SettingsTab::OcrPlugins => self.render_ocr_plugins(&cfg, &palette, cx),
+                    SettingsTab::AboutUpdates => self.render_about_updates(&cfg, &palette, cx),
+                };
 
-        div()
-            .id("settings-root")
-            .track_focus(&self.focus_handle)
-            .capture_key_down(cx.listener(Self::handle_capture_key_down))
-            .size_full()
-            .font_family(ui_font_family())
-            .text_color(palette.text_primary)
-            .p(px(8.0))
-            .flex()
-            .gap(px(8.0))
-            .overflow_hidden()
-            // Left navigation rail scaling proportionally with global UI scale
-            .child(
                 div()
-                    .w(px(nav_width))
-                    .h_full()
-                    .flex_shrink_0()
-                    .pt(px(10.0))
-                    .px(px(6.0))
-                    .pb(px(6.0))
-                    .flex()
-                    .flex_col()
-                    .gap(px(3.0))
-                    .child(
-                        div()
-                            .id("settings-nav-brand-drag")
-                            .pl(px(8.0))
-                            .pb(px(12.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(7.0))
-                            .child(brand_app_icon(spx(ui_scale, 22.0)))
-                            .child(
-                                div()
-                                    .text_size(px(spx(ui_scale, 13.0)))
-                                    .line_height(px(spx(ui_scale, 16.0)))
-                                    .font_weight(ui_weight_bold())
-                                    .text_color(palette.text_primary)
-                                    .child("ClipboardX"),
-                            ),
-                    )
-                    .children(SettingsTab::ALL.iter().copied().map(|tab| {
-                        let active = self.active_tab == tab;
-                        let show_new_badge = tab == SettingsTab::AboutUpdates
-                            && self.runtime.update_status().has_actionable_update();
-                        div()
-                            .id(SharedString::from(format!(
-                                "settings-nav-{}",
-                                tab.i18n_key()
-                            )))
-                            .cursor_pointer()
-                            .w_full()
-                            .h(px(spx(ui_scale, 30.0)))
-                            .rounded(px(8.0))
-                            .bg(if active {
-                                palette.bg_selected
-                            } else {
-                                gpui_kit::transparent_black()
-                            })
-                            .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
-                            .px(px(10.0))
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(6.0))
-                            .text_size(px(spx(ui_scale, 12.0)))
-                            .line_height(px(spx(ui_scale, 16.0)))
-                            .font_weight(if active {
-                                FontWeight::MEDIUM
-                            } else {
-                                FontWeight::NORMAL
-                            })
-                            .text_color(if active {
-                                palette.accent_blue
-                            } else {
-                                palette.text_secondary
-                            })
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !was_blind_drag_consumed() && this.active_tab != tab {
-                                    this.select_tab(tab, cx);
-                                }
-                            }))
-                            .child(crate::t!(tab.i18n_key()).into_owned())
-                            .when(show_new_badge, |el| {
-                                el.child(
-                                    div()
-                                        .flex_shrink_0()
-                                        .px(px(5.0))
-                                        .py(px(1.0))
-                                        .rounded(px(99.0))
-                                        .bg(palette.accent_green_soft)
-                                        .font_family(mono_font_family())
-                                        .text_size(px(8.0))
-                                        .line_height(px(11.0))
-                                        .font_weight(FontWeight::BOLD)
-                                        .text_color(palette.accent_green)
-                                        .child(
-                                            crate::t!("settings.about.nav_new_badge").into_owned(),
-                                        ),
-                                )
-                            })
-                    }))
-                    .child(div().id("settings-nav-drag-spacer").flex_1().w_full())
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(28.0))
-                            .rounded(px(8.0))
-                            .bg(palette.bg_surface)
-                            .p(px(3.0))
-                            .flex()
-                            .items_center()
-                            .gap(px(3.0))
-                            .child(lang_pill(
-                                "lang-zh",
-                                "中文",
-                                cfg.locale == Locale::ZhCn,
-                                &palette,
-                                cx.listener(move |this, _, win, cx| {
-                                    rt_zh.update_config(|c| c.locale = Locale::ZhCn);
-                                    this.refresh_locale_placeholders(win, cx);
-                                }),
-                            ))
-                            .child(lang_pill(
-                                "lang-en",
-                                "EN",
-                                cfg.locale == Locale::EnUs,
-                                &palette,
-                                cx.listener(move |this, _, win, cx| {
-                                    rt_en.update_config(|c| c.locale = Locale::EnUs);
-                                    this.refresh_locale_placeholders(win, cx);
-                                }),
-                            )),
-                    ),
-            )
-            // Right clean content surface
-            .child(
-                div()
+                    .id("settings-content-island")
                     .flex_1()
                     .min_w_0()
                     .h_full()
-                    .rounded(px(LayoutSpec::RIGHT_SURFACE_RADIUS))
+                    .rounded(px(spx(s, LayoutSpec::RIGHT_SURFACE_RADIUS)))
                     .bg(palette.bg_surface)
-                    .pt(px(18.0))
-                    .px(px(22.0))
-                    .pb(px(16.0))
+                    .pt(px(spx(s, 14.0)))
+                    .pb(px(spx(s, 14.0)))
+                    .px(px(spx(s, 16.0)))
                     .flex()
                     .flex_col()
-                    .gap(px(12.0))
+                    .gap(px(spx(s, 10.0)))
                     .overflow_hidden()
-                    // Single-line minimal header
                     .child(
                         div()
                             .w_full()
                             .flex()
                             .items_center()
                             .justify_between()
-                            .gap(px(8.0))
+                            .gap(px(spx(s, 8.0)))
                             .child(
                                 div()
                                     .id("settings-header-drag-title")
                                     .flex_1()
                                     .min_w_0()
-                                    .text_size(px(15.0))
-                                    .line_height(px(20.0))
-                                    .font_weight(ui_weight_bold())
-                                    .text_color(palette.text_primary)
-                                    .truncate()
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .id("settings-back-btn")
-                                    .cursor_pointer()
-                                    .flex_shrink_0()
-                                    .size(px(26.0))
-                                    .rounded(px(7.0))
-                                    .bg(gpui_kit::transparent_black())
-                                    .hover(|s| s.bg(palette.bg_hover))
                                     .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_mouse_down(MouseButton::Left, |_, _, _| {
-                                        reset_blind_drag_click_guard();
-                                    })
-                                    .on_click(cx.listener(|this, _, window, cx| {
-                                        if !was_blind_drag_consumed() {
-                                            (this.on_close)(window, cx);
-                                        }
-                                    }))
-                                    .child(app_icon(AppIcon::Close, 13.0, palette.text_secondary)),
-                            ),
+                                    .flex_col()
+                                    .gap(px(spx(s, 2.0)))
+                                    .child(
+                                        div()
+                                            .text_size(px(spx(s, 14.0)))
+                                            .line_height(px(spx(s, 18.0)))
+                                            .font_weight(bold)
+                                            .text_color(palette.text_primary)
+                                            .truncate()
+                                            .child(title),
+                                    )
+                                    .child(
+                                        div()
+                                            .text_size(px(spx(s, 9.5)))
+                                            .line_height(px(spx(s, 12.5)))
+                                            .text_color(palette.text_muted)
+                                            .truncate()
+                                            .child(subtitle),
+                                    ),
+                            )
+                            .child(settings_close_button(
+                                "settings-back-btn",
+                                s,
+                                true,
+                                &palette,
+                                cx.listener(|this, _, window, cx| {
+                                    (this.on_close)(window, cx);
+                                }),
+                            )),
                     )
                     .child(
                         div()
@@ -756,9 +907,86 @@ impl Render for SettingsView {
                             .w_full()
                             .overflow_y_scroll()
                             .child(div().w_full().child(content)),
-                    ),
-            )
+                    )
+                    .into_any_element()
+            };
+
+        div()
+            .id("settings-root")
+            .track_focus(&self.focus_handle)
+            .capture_key_down(cx.listener(Self::handle_capture_key_down))
+            .size_full()
+            .bg(palette.bg_window)
+            .font_family(ui_font_family())
+            .text_color(palette.text_primary)
+            .p(px(spx(s, 12.0)))
+            .flex()
+            .gap(px(spx(s, 12.0)))
+            .overflow_hidden()
+            .child(sidebar)
+            .child(right_island)
     }
+}
+
+fn render_nav_tab_icon(tab: SettingsTab, size_px: f32, color: Hsla) -> AnyElement {
+    match tab {
+        SettingsTab::GeneralPaste => app_icon(AppIcon::Sliders, size_px, color),
+        SettingsTab::WindowSticker => kit_icon(KitIcon::WindowMaximize, size_px, color),
+        SettingsTab::Hotkeys => app_icon(AppIcon::Key, size_px, color),
+        SettingsTab::AppearanceTheme => app_icon(AppIcon::Palette, size_px, color),
+        SettingsTab::AccountVault => app_icon(AppIcon::Lock, size_px, color),
+        SettingsTab::PrivacyFilter => app_icon(AppIcon::Shield, size_px, color),
+        SettingsTab::StorageBackup => app_icon(AppIcon::Database, size_px, color),
+        SettingsTab::OcrPlugins => kit_icon(KitIcon::ScanText, size_px, color),
+        SettingsTab::AboutUpdates => kit_icon(KitIcon::Info, size_px, color),
+    }
+}
+
+fn sidebar_locale_seg(
+    id: &'static str,
+    label: &'static str,
+    active: bool,
+    ui_scale: f32,
+    bold_weight: FontWeight,
+    palette: &ThemePalette,
+    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    let shadows = palette.segmented_pill_shadows();
+    div()
+        .id(id)
+        .cursor_pointer()
+        .flex_1()
+        .h_full()
+        .rounded(px(spx(ui_scale, 5.5)))
+        .bg(if active {
+            palette.bg_subcard
+        } else {
+            gpui_kit::transparent_black()
+        })
+        .when(active, |el| el.shadow(shadows))
+        .hover(|st| if active { st } else { st.bg(palette.bg_hover) })
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(spx(ui_scale, 9.2)))
+        .line_height(px(spx(ui_scale, 11.5)))
+        .font_weight(if active {
+            bold_weight
+        } else {
+            FontWeight::MEDIUM
+        })
+        .text_color(if active {
+            palette.accent_blue
+        } else {
+            palette.text_muted
+        })
+        .on_click(move |ev, win, cx| {
+            if !was_blind_drag_consumed() {
+                on_click(ev, win, cx);
+            }
+        })
+        .child(label)
+        .into_any_element()
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

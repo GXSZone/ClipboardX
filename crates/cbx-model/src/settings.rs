@@ -117,23 +117,93 @@ pub enum UpdateChannel {
     Beta,
 }
 
-/// Borderless settings window navigation sections.
+/// Preferred offline OCR recognition language strategy.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum OcrLanguageStrategy {
+    #[default]
+    MixedZhEn,
+    ZhHans,
+    EnUs,
+    Auto,
+}
+
+impl OcrLanguageStrategy {
+    pub const ALL: &'static [Self] = &[Self::MixedZhEn, Self::ZhHans, Self::EnUs, Self::Auto];
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::MixedZhEn => "settings.ocr.lang_mixed",
+            Self::ZhHans => "settings.ocr.lang_zh",
+            Self::EnUs => "settings.ocr.lang_en",
+            Self::Auto => "settings.ocr.lang_auto",
+        }
+    }
+}
+
+/// List row visual density mode across slim and dual-pane views.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
+#[serde(rename_all = "snake_case")]
+pub enum ListItemStyle {
+    #[default]
+    DefaultTwoLine,
+    CompactSingleLine,
+}
+
+impl ListItemStyle {
+    pub const ALL: &'static [Self] = &[Self::DefaultTwoLine, Self::CompactSingleLine];
+
+    pub const fn is_compact_single_line(self) -> bool {
+        matches!(self, Self::CompactSingleLine)
+    }
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::DefaultTwoLine => "settings.appearance.row_style_two_line",
+            Self::CompactSingleLine => "settings.appearance.row_style_compact_single",
+        }
+    }
+}
+
+/// Nine-page borderless settings center navigation sections organized into three semantic groups.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
 pub enum SettingsTab {
     #[default]
-    General,
-    Appearance,
-    VaultPrivacy,
+    GeneralPaste,
+    WindowSticker,
+    Hotkeys,
+    AppearanceTheme,
+    AccountVault,
+    PrivacyFilter,
     StorageBackup,
     OcrPlugins,
     AboutUpdates,
 }
 
 impl SettingsTab {
+    pub const GROUP_EXPERIENCE: &'static [Self] = &[
+        Self::GeneralPaste,
+        Self::WindowSticker,
+        Self::Hotkeys,
+        Self::AppearanceTheme,
+    ];
+    pub const GROUP_SECURITY: &'static [Self] = &[Self::AccountVault, Self::PrivacyFilter];
+    pub const GROUP_SYSTEM: &'static [Self] =
+        &[Self::StorageBackup, Self::OcrPlugins, Self::AboutUpdates];
+
+    pub const GROUPS: &'static [&'static [Self]] = &[
+        Self::GROUP_EXPERIENCE,
+        Self::GROUP_SECURITY,
+        Self::GROUP_SYSTEM,
+    ];
+
     pub const ALL: &'static [Self] = &[
-        Self::General,
-        Self::Appearance,
-        Self::VaultPrivacy,
+        Self::GeneralPaste,
+        Self::WindowSticker,
+        Self::Hotkeys,
+        Self::AppearanceTheme,
+        Self::AccountVault,
+        Self::PrivacyFilter,
         Self::StorageBackup,
         Self::OcrPlugins,
         Self::AboutUpdates,
@@ -141,12 +211,29 @@ impl SettingsTab {
 
     pub const fn i18n_key(self) -> &'static str {
         match self {
-            Self::General => "settings.nav.general",
-            Self::Appearance => "settings.nav.appearance",
-            Self::VaultPrivacy => "settings.nav.vault_privacy",
+            Self::GeneralPaste => "settings.nav.general_paste",
+            Self::WindowSticker => "settings.nav.window_sticker",
+            Self::Hotkeys => "settings.nav.hotkeys",
+            Self::AppearanceTheme => "settings.nav.appearance",
+            Self::AccountVault => "settings.nav.account_vault",
+            Self::PrivacyFilter => "settings.nav.privacy_filter",
             Self::StorageBackup => "settings.nav.storage_backup",
             Self::OcrPlugins => "settings.nav.ocr_plugins",
             Self::AboutUpdates => "settings.nav.about_updates",
+        }
+    }
+
+    pub const fn subtitle_i18n_key(self) -> &'static str {
+        match self {
+            Self::GeneralPaste => "settings.nav.general_paste_sub",
+            Self::WindowSticker => "settings.nav.window_sticker_sub",
+            Self::Hotkeys => "settings.nav.hotkeys_sub",
+            Self::AppearanceTheme => "settings.nav.appearance_sub",
+            Self::AccountVault => "settings.nav.account_vault_sub",
+            Self::PrivacyFilter => "settings.nav.privacy_filter_sub",
+            Self::StorageBackup => "settings.nav.storage_backup_sub",
+            Self::OcrPlugins => "settings.nav.ocr_plugins_sub",
+            Self::AboutUpdates => "settings.nav.about_updates_sub",
         }
     }
 }
@@ -182,6 +269,10 @@ fn default_pin_opacity_percent() -> u8 {
     100
 }
 
+fn default_capsule_collapse_delay_ms() -> u64 {
+    300
+}
+
 /// Three-tier UI typography and row-density scale preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -205,14 +296,14 @@ impl UiFontScale {
 
     pub const fn list_row_height(self) -> f32 {
         match self {
-            Self::Compact => 40.0,
-            Self::Standard => 44.0,
-            Self::Comfortable => 48.0,
+            Self::Compact => 46.0,
+            Self::Standard => 51.0,
+            Self::Comfortable => 57.0,
         }
     }
 
     pub const fn list_row_stride(self) -> f32 {
-        self.list_row_height() + 4.0
+        self.list_row_height() + 2.0
     }
 
     pub fn px(self, base: f32) -> f32 {
@@ -269,6 +360,8 @@ pub struct AppConfig {
     pub pin_default_opacity_percent: u8,
     #[serde(default)]
     pub capsule_expand_trigger: CapsuleExpandTrigger,
+    #[serde(default = "default_capsule_collapse_delay_ms")]
+    pub capsule_collapse_delay_ms: u64,
     #[serde(default = "default_true")]
     pub auto_edge_snap: bool,
     pub launch_at_startup: bool,
@@ -284,6 +377,8 @@ pub struct AppConfig {
     pub custom_surface_hex: Option<String>,
     #[serde(default)]
     pub custom_accent_hex: Option<String>,
+    #[serde(default)]
+    pub list_item_style: ListItemStyle,
     #[serde(default)]
     pub ui_font_scale: UiFontScale,
     #[serde(default = "default_ui_scale_percent")]
@@ -312,6 +407,8 @@ pub struct AppConfig {
     pub app_blacklist: Vec<String>,
     pub retention: RetentionPolicy,
     pub auto_ocr_native: bool,
+    #[serde(default)]
+    pub ocr_language_strategy: OcrLanguageStrategy,
     pub active_ocr_plugin: Option<String>,
     pub background_auto_update: bool,
     pub update_channel: UpdateChannel,
@@ -330,13 +427,17 @@ impl AppConfig {
     pub const UI_SCALE_DEFAULT: u16 = 100;
     pub const UI_SCALE_MAX: u16 = 150;
     pub const UI_SCALE_STEP: u16 = 5;
-    pub const WINDOW_HEIGHT_MIN: f32 = 320.0;
+    pub const UI_SCALE_PRESETS: &'static [u16] = &[100, 115, 125, 140];
+    pub const CAPSULE_COLLAPSE_DELAY_PRESETS_MS: &'static [u64] = &[0, 300, 650, 1000, 2000];
+    pub const PIN_OPACITY_PRESETS: &'static [u8] = &[70, 85, 95, 100];
+    pub const OTP_EXPIRE_PRESETS_SECS: &'static [u32] = &[0, 60, 180, 300];
+    pub const WINDOW_HEIGHT_MIN: f32 = 340.0;
     pub const WINDOW_HEIGHT_MAX: f32 = 1400.0;
-    pub const SLIM_WIDTH_MIN: f32 = 280.0;
+    pub const SLIM_WIDTH_MIN: f32 = LayoutSpec::WINDOW_SLIM_MIN_WIDTH;
     pub const SLIM_WIDTH_MAX: f32 = 640.0;
-    pub const DUAL_WIDTH_MIN: f32 = 560.0;
+    pub const DUAL_WIDTH_MIN: f32 = LayoutSpec::WINDOW_DUAL_MIN_WIDTH;
     pub const DUAL_WIDTH_MAX: f32 = 1280.0;
-    pub const HOVER_PREVIEW_HEIGHT_MIN: f32 = 160.0;
+    pub const HOVER_PREVIEW_HEIGHT_MIN: f32 = 80.0;
     pub const HOVER_PREVIEW_HEIGHT_MAX: f32 = 560.0;
 
     /// Returns the default configuration tailored to `os` without `target_os` conditional compilation.
@@ -370,6 +471,7 @@ impl AppConfig {
             pin_hide_panel_after_pin: true,
             pin_default_opacity_percent: 100,
             capsule_expand_trigger: CapsuleExpandTrigger::Hover,
+            capsule_collapse_delay_ms: default_capsule_collapse_delay_ms(),
             auto_edge_snap: true,
             launch_at_startup: false,
             remember_compact_mode: true,
@@ -381,6 +483,7 @@ impl AppConfig {
             light_theme: ThemeId::MinimalLight,
             custom_surface_hex: None,
             custom_accent_hex: None,
+            list_item_style: ListItemStyle::DefaultTwoLine,
             ui_font_scale: UiFontScale::Compact,
             ui_scale_percent: Self::UI_SCALE_DEFAULT,
             window_vibrancy: false,
@@ -398,6 +501,7 @@ impl AppConfig {
             app_blacklist: Vec::new(),
             retention: RetentionPolicy::default(),
             auto_ocr_native: true,
+            ocr_language_strategy: OcrLanguageStrategy::MixedZhEn,
             active_ocr_plugin: None,
             background_auto_update: true,
             update_channel: UpdateChannel::Stable,
@@ -530,16 +634,48 @@ impl AppConfig {
         (LayoutSpec::LEFT_LIST_WIDTH * self.ui_scale_factor()).round()
     }
 
+    pub fn scaled_vault_left_list_width(&self) -> f32 {
+        (LayoutSpec::VAULT_LEFT_LIST_WIDTH * self.ui_scale_factor()).round()
+    }
+
     pub fn scaled_settings_nav_width(&self) -> f32 {
         (LayoutSpec::SETTINGS_NAV_WIDTH * self.ui_scale_factor()).round()
     }
 
+    /// Computes the exact logical row height for a list view whose two-line base height is
+    /// `two_line_base` (`46.0` dual history, `45.0` dual vault, `44.0` slim quick-paste,
+    /// `46.0` slim account), switching seamlessly to `31.0` when `CompactSingleLine` is active.
+    ///
+    /// Serves as the single source of truth shared between row rendering and virtual scroll hit-testing.
+    pub fn scaled_list_row_height_for(&self, two_line_base: f32) -> f32 {
+        let base = match self.list_item_style {
+            ListItemStyle::DefaultTwoLine => two_line_base,
+            ListItemStyle::CompactSingleLine => LayoutSpec::LIST_ROW_COMPACT_SINGLE_HEIGHT,
+        };
+        (base * self.ui_font_scale.factor() * self.ui_scale_factor()).round()
+    }
+
+    /// Computes the exact logical row gap for a list view whose two-line base gap is `two_line_gap`.
+    pub fn scaled_list_row_gap_for(&self, two_line_gap: f32) -> f32 {
+        let base_gap = match self.list_item_style {
+            ListItemStyle::DefaultTwoLine => two_line_gap,
+            ListItemStyle::CompactSingleLine => LayoutSpec::LIST_ROW_COMPACT_GAP,
+        };
+        self.scale_px(base_gap)
+    }
+
+    /// Computes the exact virtualized row stride (`row_height + row_gap`) guaranteed to match
+    /// [`Self::scaled_list_row_height_for`] + [`Self::scaled_list_row_gap_for`].
+    pub fn scaled_list_row_stride_for(&self, two_line_base: f32, two_line_gap: f32) -> f32 {
+        self.scaled_list_row_height_for(two_line_base) + self.scaled_list_row_gap_for(two_line_gap)
+    }
+
     pub fn scaled_list_row_height(&self) -> f32 {
-        (LayoutSpec::LIST_ROW_HEIGHT * self.ui_scale_factor()).round()
+        self.scaled_list_row_height_for(LayoutSpec::LIST_ROW_HEIGHT)
     }
 
     pub fn scaled_list_row_stride(&self) -> f32 {
-        self.scaled_list_row_height() + (4.0 * self.ui_scale_factor()).round().max(3.0)
+        self.scaled_list_row_stride_for(LayoutSpec::LIST_ROW_HEIGHT, LayoutSpec::LIST_ROW_GAP)
     }
 
     pub fn step_ui_scale(current: u16, delta: i16) -> u16 {
@@ -577,7 +713,14 @@ mod tests {
         assert_eq!(cfg.auto_expire_otp_seconds, 0);
         assert_eq!(AppConfig::preset_password_manager_blacklist().len(), 11);
         assert_eq!(cfg.ui_scale_percent, 100);
-        assert_eq!(cfg.effective_window_height(), LayoutSpec::WINDOW_HEIGHT);
+        assert_eq!(cfg.list_item_style, ListItemStyle::DefaultTwoLine);
+        assert_eq!(cfg.capsule_collapse_delay_ms, 300);
+        assert_eq!(cfg.ocr_language_strategy, OcrLanguageStrategy::MixedZhEn);
+        assert_eq!(cfg.effective_window_height(), 440.0);
+        assert_eq!(cfg.effective_dual_width(), 700.0);
+        assert_eq!(cfg.effective_slim_width(), 336.0);
+        assert_eq!(SettingsTab::ALL.len(), 9);
+        assert_eq!(SettingsTab::GROUPS.len(), 3);
     }
 
     #[test]
@@ -616,20 +759,69 @@ mod tests {
 
         cfg.remembered_slim_width = Some(412.6);
         assert_eq!(cfg.effective_slim_width(), 413.0);
+        cfg.remembered_slim_width = Some(200.0);
+        assert_eq!(cfg.effective_slim_width(), 320.0);
         cfg.remembered_dual_width = Some(820.2);
         assert_eq!(cfg.effective_dual_width(), 820.0);
+        cfg.remembered_dual_width = Some(500.0);
+        assert_eq!(cfg.effective_dual_width(), 620.0);
     }
 
     #[test]
-    fn ui_scale_clamps_and_scales_window_geometry_proportionally() {
-        let cfg = AppConfig {
-            ui_scale_percent: 125,
+    fn ui_scale_and_list_item_style_maintain_exact_virtual_row_stride_invariants() {
+        let mut cfg = AppConfig {
+            ui_scale_percent: 100,
+            list_item_style: ListItemStyle::DefaultTwoLine,
+            ui_font_scale: UiFontScale::Compact,
             ..Default::default()
         };
-        assert_eq!(cfg.scaled_dual_width(), 850.0);
-        assert_eq!(cfg.scaled_slim_width(), 410.0);
-        assert_eq!(cfg.scaled_window_height(), 525.0);
-        assert_eq!(cfg.scaled_list_row_height(), 50.0);
+        assert_eq!(
+            cfg.scaled_list_row_height_for(LayoutSpec::LIST_ROW_HEIGHT),
+            46.0
+        );
+        assert_eq!(
+            cfg.scaled_list_row_height_for(LayoutSpec::LIST_ROW_VAULT_HEIGHT),
+            45.0
+        );
+        assert_eq!(
+            cfg.scaled_list_row_height_for(LayoutSpec::LIST_ROW_SLIM_HEIGHT),
+            44.0
+        );
+        assert_eq!(cfg.scaled_list_row_stride(), 48.0);
+
+        cfg.list_item_style = ListItemStyle::CompactSingleLine;
+        assert_eq!(
+            cfg.scaled_list_row_height_for(LayoutSpec::LIST_ROW_HEIGHT),
+            31.0
+        );
+        assert_eq!(
+            cfg.scaled_list_row_height_for(LayoutSpec::LIST_ROW_SLIM_HEIGHT),
+            31.0
+        );
+        assert_eq!(cfg.scaled_list_row_stride(), 33.5);
+
+        for &scale in &[90_u16, 100, 115, 125, 140, 150] {
+            for &font in UiFontScale::ALL {
+                for &style in ListItemStyle::ALL {
+                    cfg.ui_scale_percent = scale;
+                    cfg.ui_font_scale = font;
+                    cfg.list_item_style = style;
+                    for &base in &[31.0_f32, 44.0, 45.0, 46.0] {
+                        let h = cfg.scaled_list_row_height_for(base);
+                        let g = cfg.scaled_list_row_gap_for(2.0);
+                        let stride = cfg.scaled_list_row_stride_for(base, 2.0);
+                        assert!((stride - (h + g)).abs() < 1e-5);
+                    }
+                }
+            }
+        }
+
+        cfg.ui_scale_percent = 125;
+        cfg.ui_font_scale = UiFontScale::Compact;
+        cfg.list_item_style = ListItemStyle::DefaultTwoLine;
+        assert_eq!(cfg.scaled_dual_width(), 875.0);
+        assert_eq!(cfg.scaled_slim_width(), 420.0);
+        assert_eq!(cfg.scaled_window_height(), 550.0);
         assert_eq!(AppConfig::step_ui_scale(100, 5), 105);
         assert_eq!(AppConfig::step_ui_scale(150, 5), 150);
         assert_eq!(AppConfig::step_ui_scale(90, -5), 90);

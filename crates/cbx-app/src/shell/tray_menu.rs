@@ -3,7 +3,7 @@
 use std::rc::Rc;
 use std::time::Instant;
 
-use cbx_model::TrayAction;
+use cbx_model::{LayoutSpec, TrayAction};
 pub use cbx_shell_fsm::{TRAY_MENU_HEIGHT, TRAY_MENU_WIDTH};
 use cbx_ui_primitives::{
     AppIcon, MotionSpec, ThemePalette, app_icon, brand_app_icon, ease_out_expo_cubic, lerp_f32,
@@ -155,9 +155,9 @@ impl Render for TrayMenuView {
                     .size_full()
                     .opacity(p)
                     .font_family(ui_font_family())
-                    .rounded(px(12.0))
-                    .bg(palette.bg_surface)
-                    .shadow(palette.window_shadows())
+                    .rounded(px(LayoutSpec::MODAL_RADIUS))
+                    .bg(palette.bg_window)
+                    .shadow(palette.modal_menu_shadows())
                     .p(px(6.0))
                     .flex()
                     .flex_col()

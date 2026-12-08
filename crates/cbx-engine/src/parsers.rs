@@ -112,18 +112,22 @@ pub fn compute_color_formats(hex: &str) -> ColorFormats {
 pub struct UrlParts {
     pub scheme: String,
     pub host: String,
+    pub path: String,
     pub params: Vec<(String, String)>,
 }
 
-/// Splits a raw URL string into scheme, host, and ordered query key/value pairs.
+/// Splits a raw URL string into scheme, host, path, and ordered query key/value pairs.
 pub fn parse_url_parts(raw: &str) -> UrlParts {
     let (scheme, rest) = raw.split_once("://").unwrap_or(("http", raw));
-    let (authority_and_path, query) = rest.split_once('?').unwrap_or((rest, ""));
-    let host = authority_and_path
-        .split('/')
-        .next()
-        .unwrap_or(authority_and_path)
-        .to_owned();
+    let (before_frag, _) = rest.split_once('#').unwrap_or((rest, ""));
+    let (authority_and_path, query) = before_frag.split_once('?').unwrap_or((before_frag, ""));
+    let (host, path) = match authority_and_path.find('/') {
+        Some(idx) => (
+            authority_and_path[..idx].to_owned(),
+            authority_and_path[idx..].to_owned(),
+        ),
+        None => (authority_and_path.to_owned(), String::new()),
+    };
     let params = query
         .split('&')
         .filter(|pair| !pair.is_empty())
@@ -135,6 +139,7 @@ pub fn parse_url_parts(raw: &str) -> UrlParts {
     UrlParts {
         scheme: scheme.to_owned(),
         host,
+        path,
         params,
     }
 }

@@ -1,10 +1,14 @@
-//! Top metadata strip, utility copy/zoom/export chips, and bottom action bar for [`super::render_preview_card`].
+//! Top metadata strip, context utility pills, and three-tier responsive bottom Action Dock
+//! for [`super::render_preview_card`].
 
 use std::rc::Rc;
 
 use cbx_engine::format_bytes;
-use cbx_model::{ClipItem, ClipKind, SmartSubtype};
-use cbx_ui_primitives::{ThemePalette, spx};
+use cbx_model::{BadgeTone, ClipItem, ClipKind, SmartSubtype};
+use cbx_ui_primitives::{
+    ActionDockTier, AppIcon, KitIcon, ThemePalette, action_dock_icon_btn, action_dock_primary_btn,
+    action_dock_secondary_btn, app_icon, kit_icon, spx, was_blind_drag_consumed,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, FontWeight, SharedString, div, px};
 
@@ -12,49 +16,55 @@ use crate::platform_bridge::ui_weight_bold;
 
 use super::media_file::format_file_paths_for_copy;
 use super::{
-    MAX_PREVIEW_TEXT_BYTES, PreparedPreview, PreviewCallbacks, PreviewRenderProps, WindowAction,
+    MAX_PREVIEW_TEXT_BYTES, PreparedPreview, PreviewCallbacks, PreviewRenderProps,
     format_relative_time,
 };
+
+fn is_zh_locale() -> bool {
+    crate::i18n::current_locale()
+        .to_ascii_lowercase()
+        .starts_with("zh")
+}
 
 fn render_top_utility_chip(
     id: &'static str,
     label: String,
     active_copied: bool,
+    ui_scale: f32,
     palette: &ThemePalette,
     on_click: impl Fn(&mut App) + 'static,
 ) -> AnyElement {
     div()
         .id(id)
         .cursor_pointer()
-        .px(px(7.0))
-        .py(px(2.0))
-        .rounded(px(5.0))
+        .px(px(spx(ui_scale, 8.0)))
+        .py(px(spx(ui_scale, 3.0)))
+        .rounded(px(spx(ui_scale, 6.0)))
         .bg(if active_copied {
             palette.accent_green_soft
         } else {
-            palette.bg_elevated
+            palette.bg_control_secondary
         })
-        .hover(|s| {
-            if active_copied {
-                s
-            } else {
-                s.bg(palette.bg_hover)
-            }
-        })
-        .text_size(px(9.0))
-        .line_height(px(12.0))
+        .hover(|s| s.opacity(0.86))
+        .text_size(px(spx(ui_scale, 10.0)))
+        .line_height(px(spx(ui_scale, 14.0)))
         .font_weight(FontWeight::MEDIUM)
         .text_color(if active_copied {
-            palette.accent_green
+            palette.accent_green_ink
         } else {
             palette.text_secondary
         })
-        .on_click(move |_, _, cx| on_click(cx))
+        .on_click(move |_, _, cx| {
+            if !was_blind_drag_consumed() {
+                on_click(cx);
+            }
+        })
         .child(label)
         .into_any_element()
 }
 
-/// Renders the top metadata header with type indicator, title/alias, group tag, and utility action.
+/// Renders the `h=20` top metadata header with colored type pill, optional group tag,
+/// dimensions/size/time summary, and context utility pills (`Fit`/`1:1`, `Save PNG`, `Copy Paths`, `Minify`).
 pub(super) fn render_clean_top_meta(
     item: &ClipItem,
     prep: &PreparedPreview,
@@ -62,6 +72,7 @@ pub(super) fn render_clean_top_meta(
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
+    let ui_scale = props.ui_scale;
     let group_name = props.group_name;
     let image_actual_size = props.image_actual_size;
     let copied_badge = props.copied_badge;
@@ -69,36 +80,79 @@ pub(super) fn render_clean_top_meta(
     let source = summary.source_app_name.as_deref().unwrap_or("System");
     let alias_trimmed = summary.alias.trim();
     let has_alias = !alias_trimmed.is_empty();
+    let zh = is_zh_locale();
 
-    let (kind_label, dot_color) = match summary.kind {
-        ClipKind::Image => (crate::t!("filter.image").to_string(), palette.accent_purple),
-        ClipKind::Files => (
-            crate::t!("filter.files").to_string(),
-            palette.text_secondary,
+    let (type_pill_text, type_tone) = match summary.kind {
+        ClipKind::Image => (
+            format!("{} · PNG", crate::t!("filter.image")),
+            BadgeTone::Blue,
         ),
+        ClipKind::Files => (crate::t!("filter.files").to_string(), BadgeTone::Slate),
         ClipKind::Text | ClipKind::RichText => match summary.subtype {
-            SmartSubtype::Color => (crate::t!("filter.color").to_string(), palette.accent_blue),
-            SmartSubtype::Url => ("链接".to_owned(), palette.accent_blue),
-            SmartSubtype::Jwt => ("JWT 令牌".to_owned(), palette.accent_amber),
-            SmartSubtype::Json => ("JSON".to_owned(), palette.accent_green),
-            SmartSubtype::Code => (crate::t!("filter.code").to_string(), palette.accent_purple),
-            SmartSubtype::Timestamp => ("时间戳".to_owned(), palette.accent_amber),
-            SmartSubtype::Base64 => ("Base64".to_owned(), palette.accent_purple),
-            SmartSubtype::Plain => (crate::t!("filter.text").to_string(), palette.accent_blue),
+            SmartSubtype::Color => ("COLOR · WCAG".to_owned(), BadgeTone::Amber),
+            SmartSubtype::Url => {
+                let is_https = item
+                    .full_text
+                    .trim()
+                    .to_ascii_lowercase()
+                    .starts_with("https:");
+                if is_https {
+                    ("HTTPS · SAFE".to_owned(), BadgeTone::Green)
+                } else {
+                    ("HTTP · URL".to_owned(), BadgeTone::Blue)
+                }
+            }
+            SmartSubtype::Jwt => {
+                let alg = prep.jwt_parts.as_ref().map_or("HS256", |j| j.alg.as_str());
+                (format!("JWT · {alg}"), BadgeTone::Purple)
+            }
+            SmartSubtype::Json => {
+                let suffix = if zh { "行" } else { "lines" };
+                (
+                    format!("JSON · {} {suffix}", prep.code_total_lines),
+                    BadgeTone::Purple,
+                )
+            }
+            SmartSubtype::Code => {
+                let lang = summary.detected_lang.as_deref().unwrap_or("Code");
+                let suffix = if zh { "行" } else { "lines" };
+                (
+                    format!("{lang} · {} {suffix}", prep.code_total_lines),
+                    BadgeTone::Purple,
+                )
+            }
+            SmartSubtype::Timestamp => ("UNIX · TIME".to_owned(), BadgeTone::Amber),
+            SmartSubtype::Base64 => ("BASE64".to_owned(), BadgeTone::Purple),
+            SmartSubtype::Plain => {
+                if summary.kind == ClipKind::RichText {
+                    ("RTF".to_owned(), BadgeTone::Blue)
+                } else {
+                    (crate::t!("filter.text").to_string(), BadgeTone::Blue)
+                }
+            }
         },
     };
+    let (pill_bg, pill_fg) = palette.badge_tone_colors(type_tone);
+
     let time_str = format_relative_time(summary.updated_at_ms);
-    let size_metric = match summary.kind {
+    let size_bytes = format_bytes(summary.byte_size);
+    let meta_summary = match summary.kind {
+        ClipKind::Image => {
+            let (w, h) = prep.image_dims;
+            if w > 0 && h > 0 {
+                format!("{w} × {h} · {size_bytes} · {time_str}")
+            } else {
+                format!("{size_bytes} · {time_str}")
+            }
+        }
         ClipKind::Text | ClipKind::RichText
-            if matches!(summary.subtype, SmartSubtype::Json | SmartSubtype::Code) =>
+            if matches!(summary.subtype, SmartSubtype::Code | SmartSubtype::Json) =>
         {
-            format!("{} 行", prep.code_total_lines)
+            format!("{size_bytes} · {source} · {time_str}")
         }
-        ClipKind::Text | ClipKind::RichText if summary.subtype != SmartSubtype::Color => {
-            format!("{} ch", prep.char_count)
-        }
-        _ => format_bytes(summary.byte_size),
+        _ => format!("{size_bytes} · {source} · {time_str}"),
     };
+
     let on_group = Rc::clone(&callbacks.on_edit_group);
 
     let utility_chip: Option<AnyElement> = match summary.kind {
@@ -109,6 +163,8 @@ pub(super) fn render_clean_top_meta(
             let img_saved = copied_badge == Some("top-img-save-chip");
             let scale_label = if image_actual_size {
                 crate::t!("preview.actual_scale").to_string()
+            } else if zh {
+                "适应窗口".to_owned()
             } else {
                 crate::t!("preview.fit_scale").to_string()
             };
@@ -121,11 +177,12 @@ pub(super) fn render_clean_top_meta(
                 div()
                     .flex()
                     .items_center()
-                    .gap(px(4.0))
+                    .gap(px(spx(ui_scale, 4.0)))
                     .child(render_top_utility_chip(
                         "top-img-scale-chip",
                         scale_label,
                         false,
+                        ui_scale,
                         palette,
                         move |cx| toggle_cb(cx),
                     ))
@@ -133,6 +190,7 @@ pub(super) fn render_clean_top_meta(
                         "top-img-save-chip",
                         save_label,
                         img_saved,
+                        ui_scale,
                         palette,
                         move |cx| save_cb(img_id, cx),
                     ))
@@ -159,18 +217,16 @@ pub(super) fn render_clean_top_meta(
                     "top-code-copy-chip",
                     copy_label,
                     show_copied,
+                    ui_scale,
                     palette,
                     move |cx| cb(SharedString::from("top-code-copy-chip"), text.clone(), cx),
                 );
                 if let Some(minified) = prep.json_minified.clone() {
                     let cb_min = Rc::clone(&callbacks.on_copy_snippet);
                     let min_copied = copied_badge == Some("top-json-minify-chip");
-                    let is_zh = crate::i18n::current_locale()
-                        .to_ascii_lowercase()
-                        .starts_with("zh");
                     let min_label = if min_copied {
                         format!("{} ✓", crate::t!("preview.copied"))
-                    } else if is_zh {
+                    } else if zh {
                         "压缩".to_owned()
                     } else {
                         "Minify".to_owned()
@@ -179,11 +235,12 @@ pub(super) fn render_clean_top_meta(
                         div()
                             .flex()
                             .items_center()
-                            .gap(px(4.0))
+                            .gap(px(spx(ui_scale, 4.0)))
                             .child(render_top_utility_chip(
                                 "top-json-minify-chip",
                                 min_label,
                                 min_copied,
+                                ui_scale,
                                 palette,
                                 move |cx| {
                                     cb_min(
@@ -199,23 +256,6 @@ pub(super) fn render_clean_top_meta(
                 } else {
                     Some(formatted_chip)
                 }
-            }
-            SmartSubtype::Url => {
-                let cb = Rc::clone(&callbacks.on_copy_snippet);
-                let clean = prep.url_clean.clone();
-                let show_copied = copied_badge == Some("top-url-clean-chip");
-                let label = if show_copied {
-                    format!("{} ✓", crate::t!("preview.copied"))
-                } else {
-                    crate::t!("url.copy_clean").to_string()
-                };
-                Some(render_top_utility_chip(
-                    "top-url-clean-chip",
-                    label,
-                    show_copied,
-                    palette,
-                    move |cx| cb(SharedString::from("top-url-clean-chip"), clean.clone(), cx),
-                ))
             }
             _ => None,
         },
@@ -236,6 +276,7 @@ pub(super) fn render_clean_top_meta(
                     "top-files-copy-paths",
                     label,
                     show_copied,
+                    ui_scale,
                     palette,
                     move |cx| {
                         cb(
@@ -251,51 +292,32 @@ pub(super) fn render_clean_top_meta(
 
     div()
         .w_full()
+        .h(px(spx(ui_scale, 20.0)))
+        .flex_shrink_0()
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
+        .gap(px(spx(ui_scale, 8.0)))
         .child(
             div()
                 .flex()
                 .items_center()
-                .gap(px(6.0))
+                .gap(px(spx(ui_scale, 6.0)))
                 .min_w_0()
                 .flex_1()
                 .child(
                     div()
-                        .size(px(7.0))
-                        .rounded(px(999.0))
                         .flex_shrink_0()
-                        .bg(dot_color),
+                        .px(px(spx(ui_scale, 8.0)))
+                        .py(px(spx(ui_scale, 3.0)))
+                        .rounded(px(spx(ui_scale, 6.0)))
+                        .bg(pill_bg)
+                        .text_size(px(spx(ui_scale, 10.0)))
+                        .line_height(px(spx(ui_scale, 14.0)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(pill_fg)
+                        .child(type_pill_text),
                 )
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .line_height(px(16.0))
-                        .font_weight(if has_alias {
-                            ui_weight_bold()
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(palette.text_primary)
-                        .truncate()
-                        .child(if has_alias {
-                            alias_trimmed.to_owned()
-                        } else {
-                            kind_label
-                        }),
-                )
-                .when(!has_alias, |el| {
-                    el.child(
-                        div()
-                            .text_size(px(11.0))
-                            .line_height(px(15.0))
-                            .text_color(palette.text_muted)
-                            .truncate()
-                            .child(format!("· {source}")),
-                    )
-                })
                 .when_some(group_name, |el, gname| {
                     let cb = Rc::clone(&on_group);
                     el.child(
@@ -303,271 +325,402 @@ pub(super) fn render_clean_top_meta(
                             .id("meta-group-tag")
                             .cursor_pointer()
                             .flex_shrink_0()
-                            .px(px(6.0))
-                            .py(px(1.5))
-                            .rounded(px(4.0))
+                            .px(px(spx(ui_scale, 8.0)))
+                            .py(px(spx(ui_scale, 3.0)))
+                            .rounded(px(spx(ui_scale, 6.0)))
                             .bg(palette.accent_blue_soft)
-                            .hover(|s| s.bg(palette.bg_hover))
-                            .text_size(px(9.0))
-                            .line_height(px(12.0))
+                            .hover(|s| s.opacity(0.88))
+                            .text_size(px(spx(ui_scale, 10.0)))
+                            .line_height(px(spx(ui_scale, 14.0)))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.accent_blue)
                             .on_click(move |_, win, cx| cb(win, cx))
                             .child(gname.to_owned()),
                     )
-                }),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
+                })
+                .when(has_alias, |el| {
+                    el.child(
+                        div()
+                            .text_size(px(spx(ui_scale, 11.0)))
+                            .line_height(px(spx(ui_scale, 15.0)))
+                            .font_weight(ui_weight_bold())
+                            .text_color(palette.text_primary)
+                            .truncate()
+                            .child(alias_trimmed.to_owned()),
+                    )
+                })
                 .child(
                     div()
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(spx(ui_scale, 10.5)))
+                        .line_height(px(spx(ui_scale, 14.0)))
                         .text_color(palette.text_muted)
-                        .child(format!("{time_str} · {size_metric}")),
-                )
-                .when_some(utility_chip, |el, chip| el.child(chip)),
+                        .truncate()
+                        .child(meta_summary),
+                ),
         )
+        .when_some(utility_chip, |el, chip| {
+            el.child(div().flex_shrink_0().child(chip))
+        })
         .into_any_element()
 }
 
-/// Renders the bottom action bar with secondary item operations and the primary paste action.
+/// Renders the three-tier responsive bottom Action Dock (`h=30 r=8`).
 pub(super) fn render_clean_action_bar(
     item: &ClipItem,
-    ui_scale: f32,
-    selected_snippet: Option<String>,
-    copied_badge: Option<&str>,
+    props: &PreviewRenderProps<'_>,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> AnyElement {
-    let act_font = spx(ui_scale, 11.0);
-    let act_lh = spx(ui_scale, 15.0);
+    let ui_scale = props.ui_scale;
+    let tier = ActionDockTier::from_right_pane_width(props.right_pane_width, ui_scale);
+    let zh = is_zh_locale();
+
     let id = item.summary.id;
     let is_pinned = item.summary.is_pinned;
-    let has_alias = !item.summary.alias.trim().is_empty();
-    let has_group = item.summary.group_id.is_some();
+    let has_alias_or_group =
+        !item.summary.alias.trim().is_empty() || item.summary.group_id.is_some();
+    let is_image = item.summary.kind == ClipKind::Image;
+    let is_files = item.summary.kind == ClipKind::Files;
     let is_editable_text = matches!(item.summary.kind, ClipKind::Text | ClipKind::RichText);
-    let is_url = is_editable_text && item.summary.subtype == SmartSubtype::Url;
-    let show_plain_btn = item.summary.kind == ClipKind::RichText
-        || matches!(
-            item.summary.subtype,
-            SmartSubtype::Json | SmartSubtype::Code
-        );
+    let ocr_trimmed = item.summary.ocr_text.trim();
+    let has_ocr = !ocr_trimmed.is_empty();
 
+    let on_paste = Rc::clone(&callbacks.on_copy);
+    let on_paste_plain = Rc::clone(&callbacks.on_copy);
+    let on_copy_snippet = Rc::clone(&callbacks.on_copy_snippet);
+    let on_run_ocr = Rc::clone(&callbacks.on_run_ocr);
     let on_pin = Rc::clone(&callbacks.on_toggle_pin);
     let on_pin_screen = Rc::clone(&callbacks.on_pin_to_screen);
     let on_alias = Rc::clone(&callbacks.on_edit_alias);
-    let on_group = Rc::clone(&callbacks.on_edit_group);
     let on_edit = Rc::clone(&callbacks.on_edit_content);
     let on_del = Rc::clone(&callbacks.on_delete);
-    let on_paste = Rc::clone(&callbacks.on_copy);
-    let on_paste_plain = Rc::clone(&callbacks.on_copy);
-    let on_copy_selected = Rc::clone(&callbacks.on_copy_snippet);
-    let on_open_url = Rc::clone(&callbacks.on_open_url);
-    let selected_copied = copied_badge == Some("preview-copy-selected");
-    let raw_url = item.full_text.trim().to_owned();
 
-    let left_link_btn = |btn_id: &'static str, label: String, fg, hover_fg, cb: WindowAction| {
-        div()
-            .id(btn_id)
-            .cursor_pointer()
-            .px(px(7.0))
-            .py(px(4.0))
-            .rounded(px(6.0))
-            .hover(move |s| s.bg(palette.bg_elevated).text_color(hover_fg))
-            .text_size(px(11.0))
-            .line_height(px(14.0))
-            .text_color(fg)
-            .on_click(move |_, win, cx| cb(win, cx))
-            .child(label)
-    };
-
-    div()
-        .w_full()
+    let paste_label = crate::t!("footer.key_paste").to_string();
+    let mut left_group = div()
         .flex()
         .items_center()
-        .justify_between()
-        .gap(px(6.0))
-        .child(
-            div()
-                .flex()
-                .items_center()
-                .gap(px(2.0))
-                .child(left_link_btn(
-                    "preview-act-favorite",
-                    if is_pinned {
-                        crate::t!("footer.favorited_state").to_string()
+        .gap(px(spx(ui_scale, 6.0)))
+        .child(action_dock_primary_btn(
+            "preview-act-paste",
+            Some(AppIcon::Paste),
+            &paste_label,
+            ui_scale,
+            ui_weight_bold(),
+            palette,
+            move |_, _, _| on_paste(id, false),
+        ));
+
+    if let Some(snippet) = props.selected_snippet.clone() {
+        let selected_copied = props.copied_badge == Some("preview-copy-selected");
+        let label = if selected_copied {
+            format!("{} ✓", crate::t!("preview.copied"))
+        } else {
+            crate::t!("preview.copy_selected").to_string()
+        };
+        let cb = Rc::clone(&on_copy_snippet);
+        if tier == ActionDockTier::Compact {
+            left_group = left_group.child(action_dock_icon_btn(
+                "preview-act-copy-selected",
+                app_icon(AppIcon::Copy, spx(ui_scale, 14.0), palette.accent_blue),
+                false,
+                Some((palette.accent_blue_soft, palette.accent_blue)),
+                ui_scale,
+                palette,
+                move |_, _, cx| {
+                    cb(
+                        SharedString::from("preview-copy-selected"),
+                        snippet.clone(),
+                        cx,
+                    )
+                },
+            ));
+        } else {
+            left_group = left_group.child(action_dock_secondary_btn(
+                "preview-act-copy-selected",
+                Some(app_icon(
+                    AppIcon::Copy,
+                    spx(ui_scale, 13.0),
+                    if selected_copied {
+                        palette.accent_green_ink
                     } else {
-                        crate::t!("footer.favorite").to_string()
+                        palette.text_secondary
                     },
+                )),
+                &label,
+                false,
+                ui_scale,
+                palette,
+                move |_, _, cx| {
+                    cb(
+                        SharedString::from("preview-copy-selected"),
+                        snippet.clone(),
+                        cx,
+                    )
+                },
+            ));
+        }
+    } else if is_image {
+        if has_ocr {
+            let ocr_copied = props.copied_badge == Some("dock-copy-ocr");
+            let ocr_val = ocr_trimmed.to_owned();
+            let cb = Rc::clone(&on_copy_snippet);
+            let label = if ocr_copied {
+                format!("{} ✓", crate::t!("preview.copied"))
+            } else if zh {
+                "复制 OCR".to_owned()
+            } else {
+                "Copy OCR".to_owned()
+            };
+            if tier == ActionDockTier::Compact {
+                left_group = left_group.child(action_dock_icon_btn(
+                    "preview-act-copy-ocr",
+                    app_icon(AppIcon::Copy, spx(ui_scale, 14.0), palette.text_secondary),
+                    false,
+                    ocr_copied.then_some((palette.accent_green_soft, palette.accent_green_ink)),
+                    ui_scale,
+                    palette,
+                    move |_, _, cx| cb(SharedString::from("dock-copy-ocr"), ocr_val.clone(), cx),
+                ));
+            } else {
+                left_group = left_group.child(action_dock_secondary_btn(
+                    "preview-act-copy-ocr",
+                    Some(app_icon(
+                        AppIcon::Copy,
+                        spx(ui_scale, 13.0),
+                        palette.text_secondary,
+                    )),
+                    &label,
+                    false,
+                    ui_scale,
+                    palette,
+                    move |_, _, cx| cb(SharedString::from("dock-copy-ocr"), ocr_val.clone(), cx),
+                ));
+            }
+        } else if props.ocr_engine_available && !props.ocr_running {
+            let run_label = crate::t!("preview.ocr_run").to_string();
+            if tier == ActionDockTier::Compact {
+                left_group = left_group.child(action_dock_icon_btn(
+                    "preview-act-run-ocr",
+                    kit_icon(
+                        KitIcon::ScanText,
+                        spx(ui_scale, 14.0),
+                        palette.text_secondary,
+                    ),
+                    false,
+                    None,
+                    ui_scale,
+                    palette,
+                    move |_, _, _| on_run_ocr(id),
+                ));
+            } else {
+                left_group = left_group.child(action_dock_secondary_btn(
+                    "preview-act-run-ocr",
+                    Some(kit_icon(
+                        KitIcon::ScanText,
+                        spx(ui_scale, 13.0),
+                        palette.text_secondary,
+                    )),
+                    &run_label,
+                    false,
+                    ui_scale,
+                    palette,
+                    move |_, _, _| on_run_ocr(id),
+                ));
+            }
+        }
+    } else if !is_files && is_editable_text {
+        let plain_label = crate::t!("footer.paste_plain").to_string();
+        if tier == ActionDockTier::Compact {
+            left_group = left_group.child(action_dock_icon_btn(
+                "preview-act-paste-plain",
+                app_icon(AppIcon::Text, spx(ui_scale, 14.0), palette.text_secondary),
+                false,
+                None,
+                ui_scale,
+                palette,
+                move |_, _, _| on_paste_plain(id, true),
+            ));
+        } else {
+            left_group = left_group.child(action_dock_secondary_btn(
+                "preview-act-paste-plain",
+                Some(app_icon(
+                    AppIcon::Text,
+                    spx(ui_scale, 13.0),
+                    palette.text_secondary,
+                )),
+                &plain_label,
+                false,
+                ui_scale,
+                palette,
+                move |_, _, _| on_paste_plain(id, true),
+            ));
+        }
+    }
+
+    let mut right_group = div()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .gap(px(spx(ui_scale, 5.0)));
+
+    if tier == ActionDockTier::Wide {
+        if is_editable_text {
+            let edit_label = crate::t!("preview.edit").to_string();
+            right_group = right_group.child(action_dock_secondary_btn(
+                "preview-act-edit",
+                Some(app_icon(
+                    AppIcon::Edit,
+                    spx(ui_scale, 13.0),
+                    palette.text_secondary,
+                )),
+                &edit_label,
+                false,
+                ui_scale,
+                palette,
+                move |_, win, cx| on_edit(win, cx),
+            ));
+        }
+        let pin_screen_label = crate::t!("preview.pin_to_screen").to_string();
+        right_group = right_group.child(action_dock_secondary_btn(
+            "preview-act-pin-screen",
+            Some(app_icon(
+                AppIcon::PinScreen,
+                spx(ui_scale, 13.0),
+                palette.text_secondary,
+            )),
+            &pin_screen_label,
+            false,
+            ui_scale,
+            palette,
+            move |_, _, _| on_pin_screen(id),
+        ));
+        let fav_label = if is_pinned {
+            crate::t!("footer.favorited_state").to_string()
+        } else {
+            crate::t!("footer.favorite").to_string()
+        };
+        right_group = right_group.child(action_dock_secondary_btn(
+            "preview-act-favorite",
+            Some(kit_icon(
+                if is_pinned {
+                    KitIcon::StarFill
+                } else {
+                    KitIcon::Star
+                },
+                spx(ui_scale, 13.0),
+                if is_pinned {
+                    palette.accent_amber
+                } else {
+                    palette.text_secondary
+                },
+            )),
+            &fav_label,
+            false,
+            ui_scale,
+            palette,
+            move |_, _, _| on_pin(id),
+        ));
+        let del_label = crate::t!("preview.delete").to_string();
+        right_group = right_group.child(action_dock_secondary_btn(
+            "preview-act-del",
+            Some(kit_icon(
+                KitIcon::Trash,
+                spx(ui_scale, 13.0),
+                palette.accent_red,
+            )),
+            &del_label,
+            true,
+            ui_scale,
+            palette,
+            move |_, _, cx| on_del(id, cx),
+        ));
+    } else {
+        if tier == ActionDockTier::Standard {
+            right_group = right_group.child(action_dock_icon_btn(
+                "preview-act-alias",
+                kit_icon(
+                    KitIcon::Folder,
+                    spx(ui_scale, 13.5),
+                    if has_alias_or_group {
+                        palette.accent_blue
+                    } else {
+                        palette.text_secondary
+                    },
+                ),
+                false,
+                has_alias_or_group.then_some((palette.accent_blue_soft, palette.accent_blue)),
+                ui_scale,
+                palette,
+                move |_, win, cx| on_alias(win, cx),
+            ));
+        }
+        if is_editable_text {
+            right_group = right_group.child(action_dock_icon_btn(
+                "preview-act-edit",
+                app_icon(AppIcon::Edit, spx(ui_scale, 14.0), palette.text_secondary),
+                false,
+                None,
+                ui_scale,
+                palette,
+                move |_, win, cx| on_edit(win, cx),
+            ));
+        }
+        right_group = right_group
+            .child(action_dock_icon_btn(
+                "preview-act-pin-screen",
+                app_icon(
+                    AppIcon::PinScreen,
+                    spx(ui_scale, 14.0),
+                    palette.text_secondary,
+                ),
+                false,
+                None,
+                ui_scale,
+                palette,
+                move |_, _, _| on_pin_screen(id),
+            ))
+            .child(action_dock_icon_btn(
+                "preview-act-favorite",
+                kit_icon(
+                    if is_pinned {
+                        KitIcon::StarFill
+                    } else {
+                        KitIcon::Star
+                    },
+                    spx(ui_scale, 14.0),
                     if is_pinned {
                         palette.accent_amber
                     } else {
-                        palette.text_muted
+                        palette.text_secondary
                     },
-                    palette.text_primary,
-                    Rc::new(move |_, _| on_pin(id)),
-                ))
-                .child(left_link_btn(
-                    "preview-act-alias",
-                    crate::t!("preview.alias").to_string(),
-                    if has_alias {
-                        palette.text_primary
-                    } else {
-                        palette.text_muted
-                    },
-                    palette.text_primary,
-                    on_alias,
-                ))
-                .child(left_link_btn(
-                    "preview-act-group",
-                    "分组".to_owned(),
-                    if has_group {
-                        palette.accent_blue
-                    } else {
-                        palette.text_muted
-                    },
-                    palette.text_primary,
-                    on_group,
-                ))
-                .when(is_editable_text, |el| {
-                    el.child(left_link_btn(
-                        "preview-act-edit",
-                        crate::t!("preview.edit").to_string(),
-                        palette.text_muted,
-                        palette.text_primary,
-                        on_edit,
-                    ))
-                })
-                .child(left_link_btn(
-                    "preview-act-del",
-                    crate::t!("preview.delete").to_string(),
-                    palette.text_muted,
-                    palette.accent_red,
-                    Rc::new(move |_, cx| on_del(id, cx)),
-                )),
-        )
-        .child(
-            div()
-                .flex_shrink_0()
-                .flex()
-                .items_center()
-                .gap(px(6.0))
-                .when(is_url, |el| {
-                    let u = raw_url.clone();
-                    el.child(
-                        div()
-                            .id("preview-act-open-url")
-                            .cursor_pointer()
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(7.0))
-                            .bg(palette.bg_elevated)
-                            .hover(|s| s.bg(palette.bg_hover))
-                            .text_size(px(11.0))
-                            .line_height(px(15.0))
-                            .text_color(palette.text_secondary)
-                            .on_click(move |_, _, _| on_open_url(u.clone()))
-                            .child(crate::t!("url.open_browser").to_string()),
-                    )
-                })
-                .when(!is_url && show_plain_btn, |el| {
-                    el.child(
-                        div()
-                            .id("preview-act-paste-plain")
-                            .cursor_pointer()
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(7.0))
-                            .bg(palette.bg_elevated)
-                            .hover(|s| s.bg(palette.bg_hover))
-                            .text_size(px(11.0))
-                            .line_height(px(15.0))
-                            .text_color(palette.text_secondary)
-                            .on_click(move |_, _, _| on_paste_plain(id, true))
-                            .child(crate::t!("footer.paste_plain").to_string()),
-                    )
-                })
-                .when_some(selected_snippet, |el, snippet| {
-                    let cb = Rc::clone(&on_copy_selected);
-                    el.child(
-                        div()
-                            .id("preview-act-copy-selected")
-                            .cursor_pointer()
-                            .px(px(10.0))
-                            .py(px(5.0))
-                            .rounded(px(7.0))
-                            .bg(if selected_copied {
-                                palette.accent_green_soft
-                            } else {
-                                palette.accent_blue_soft
-                            })
-                            .hover(|s| {
-                                if selected_copied {
-                                    s
-                                } else {
-                                    s.bg(palette.bg_selected)
-                                }
-                            })
-                            .text_size(px(act_font))
-                            .line_height(px(act_lh))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(if selected_copied {
-                                palette.accent_green
-                            } else {
-                                palette.accent_blue
-                            })
-                            .on_click(move |_, _, cx| {
-                                cb(
-                                    SharedString::from("preview-copy-selected"),
-                                    snippet.clone(),
-                                    cx,
-                                )
-                            })
-                            .child(if selected_copied {
-                                format!("{} ✓", crate::t!("preview.copied"))
-                            } else {
-                                crate::t!("preview.copy_selected").to_string()
-                            }),
-                    )
-                })
-                .child(
-                    div()
-                        .id("preview-act-pin-screen")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .px(px(10.0))
-                        .py(px(5.0))
-                        .rounded(px(7.0))
-                        .bg(palette.accent_blue_soft)
-                        .hover(|s| s.bg(palette.bg_hover))
-                        .text_size(px(act_font))
-                        .line_height(px(act_lh))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.accent_blue)
-                        .on_click(move |_, _, _| on_pin_screen(id))
-                        .child(crate::t!("preview.pin_to_screen").to_string()),
-                )
-                .child(
-                    div()
-                        .id("preview-act-paste")
-                        .cursor_pointer()
-                        .flex_shrink_0()
-                        .px(px(spx(ui_scale, 13.0)))
-                        .py(px(spx(ui_scale, 5.0)))
-                        .rounded(px(7.0))
-                        .bg(palette.accent_blue)
-                        .text_size(px(act_font))
-                        .line_height(px(act_lh))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.accent_on_primary)
-                        .on_click(move |_, _, _| on_paste(id, false))
-                        .child(crate::t!("footer.paste_now").to_string()),
                 ),
-        )
+                false,
+                is_pinned.then_some((palette.accent_amber_soft, palette.accent_amber)),
+                ui_scale,
+                palette,
+                move |_, _, _| on_pin(id),
+            ))
+            .child(action_dock_icon_btn(
+                "preview-act-del",
+                kit_icon(KitIcon::Trash, spx(ui_scale, 14.0), palette.accent_red),
+                true,
+                None,
+                ui_scale,
+                palette,
+                move |_, _, cx| on_del(id, cx),
+            ));
+    }
+
+    div()
+        .w_full()
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_between()
+        .gap(px(spx(ui_scale, 6.0)))
+        .child(left_group)
+        .child(right_group)
         .into_any_element()
 }

@@ -20,6 +20,7 @@ pub mod keyring;
 pub mod legacy_decrypt;
 pub mod migrations;
 pub mod vault;
+mod vault_envelope;
 
 pub use compress::{compress_lz77, decompress_lz77, is_likely_precompressed};
 pub use crypto::{

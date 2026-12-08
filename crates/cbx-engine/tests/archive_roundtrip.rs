@@ -87,13 +87,13 @@ fn encrypted_cbx_archive_roundtrip_preserves_history_groups_and_vault_without_pl
     );
     src_vault.init_with_passphrase(b"vault-pass-1", false)?;
     let vault_secret = "VaultPassword!Archive77";
-    src_vault.create_entry(&VaultEntryDraft {
-        title: "GitLab Corp".to_owned(),
-        username: "guo@corp.local".to_owned(),
-        password: vault_secret.to_owned(),
-        note: "Internal git".to_owned(),
-        auto_submit: true,
-    })?;
+    src_vault.create_entry(&VaultEntryDraft::basic(
+        "GitLab Corp",
+        "guo@corp.local",
+        vault_secret,
+        "Internal git",
+        true,
+    ))?;
 
     let export_stats = CbxArchive::export_to_path(
         &cbx_path,

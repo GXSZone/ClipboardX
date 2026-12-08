@@ -318,6 +318,7 @@ impl ShellController {
             ws_hover_entered,
             ws_hover_left,
             ws_hover_expanded,
+            ws_edge_peeked,
             on_settings,
             window_pinned,
         ) = {
@@ -328,6 +329,7 @@ impl ShellController {
                 ws.hover_entered_at,
                 ws.hover_left_at,
                 ws.hover_expanded_panel,
+                ws.capsule_edge_peeked,
                 ws.is_on_settings(),
                 ws.is_window_pinned(),
             )
@@ -343,6 +345,7 @@ impl ShellController {
             .map(|over_main| over_main || over_preview);
         let hover_state_changed = cursor_over_opt.is_some_and(|over| over != ws_pointer_over);
         let capsule_timer_pending = (in_capsule && ws_pointer_over && ws_hover_entered.is_some())
+            || (in_capsule && ws_edge_peeked && !ws_pointer_over && ws_hover_left.is_some())
             || (ws_stage == FloatingStage::FullPanel
                 && ws_hover_expanded
                 && !window_pinned

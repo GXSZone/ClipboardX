@@ -18,6 +18,7 @@ pub mod settings;
 pub mod shortcuts;
 pub mod sync_primitives;
 pub mod theme;
+pub mod totp;
 pub mod window_roles;
 
 pub use capabilities::*;
@@ -31,4 +32,5 @@ pub use settings::*;
 pub use shortcuts::*;
 pub use sync_primitives::*;
 pub use theme::*;
+pub use totp::*;
 pub use window_roles::*;

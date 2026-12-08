@@ -1,9 +1,9 @@
-//! Semantic theme palette projection, Fira Code font registration, glass surface tokens,
+//! Semantic theme palette projection, Fira Code font registration, ambient drop shadows,
 //! and easing curves derived strictly from `cbx_model::ThemeTokens`.
 
 use std::borrow::Cow;
 
-use cbx_model::{AppConfig, RgbHex, ThemeId, ThemeMode, ThemeTokens};
+use cbx_model::{AppConfig, BadgeTone, RgbHex, ThemeId, ThemeMode, ThemeTokens};
 use gpui_kit::component::{Theme as ComponentTheme, ThemeMode as ComponentThemeMode};
 use gpui_kit::{App, BoxShadow, FontWeight, Hsla, Rgba, Window, WindowAppearance, point, px};
 
@@ -29,6 +29,11 @@ pub const fn ui_font_family() -> &'static str {
     "Noto Sans SC"
 }
 
+/// Latin / numeric badge and keycap font family (`Inter`).
+pub const fn inter_font_family() -> &'static str {
+    "Inter"
+}
+
 /// Monospace font family (`Fira Code`, embedded cross-platform).
 pub const fn mono_font_family() -> &'static str {
     "Fira Code"
@@ -51,23 +56,37 @@ pub struct ThemePalette {
     pub is_dark: bool,
     pub bg_window: Hsla,
     pub bg_surface: Hsla,
+    pub bg_subcard: Hsla,
+    pub bg_recessed: Hsla,
+    pub bg_control_secondary: Hsla,
     pub bg_elevated: Hsla,
     pub bg_hover: Hsla,
     pub bg_selected: Hsla,
+    pub bg_selected_keycap: Hsla,
+    pub bg_keycap: Hsla,
+    pub bg_keycap_muted: Hsla,
     pub bg_input: Hsla,
     pub bg_code: Hsla,
+    pub toggle_off: Hsla,
+    pub scrollbar_track: Hsla,
+    pub scrollbar_thumb: Hsla,
     pub text_primary: Hsla,
     pub text_secondary: Hsla,
+    pub text_tertiary: Hsla,
     pub text_muted: Hsla,
+    pub text_placeholder: Hsla,
     pub accent_blue: Hsla,
     pub accent_blue_soft: Hsla,
     pub accent_green: Hsla,
     pub accent_green_soft: Hsla,
+    pub accent_green_ink: Hsla,
     pub accent_amber: Hsla,
     pub accent_amber_soft: Hsla,
+    pub accent_amber_ink: Hsla,
     pub accent_purple: Hsla,
     pub accent_purple_soft: Hsla,
     pub accent_red: Hsla,
+    pub accent_red_soft: Hsla,
     pub accent_on_primary: Hsla,
     pub shadow_primary_alpha: f32,
     pub shadow_tight_alpha: f32,
@@ -141,92 +160,176 @@ impl ThemePalette {
             is_dark,
             bg_window: hex_to_hsla(tokens.bg_window, 1.0),
             bg_surface: hex_to_hsla(tokens.bg_surface, 1.0),
+            bg_subcard: hex_to_hsla(tokens.bg_subcard, 1.0),
+            bg_recessed: hex_to_hsla(tokens.bg_recessed, 1.0),
+            bg_control_secondary: hex_to_hsla(tokens.bg_control_secondary, 1.0),
             bg_elevated: hex_to_hsla(tokens.bg_elevated, 1.0),
             bg_hover: hex_to_hsla(tokens.bg_hover, 1.0),
             bg_selected: hex_to_hsla(tokens.bg_selected, 1.0),
+            bg_selected_keycap: hex_to_hsla(tokens.bg_selected_keycap, 1.0),
+            bg_keycap: hex_to_hsla(tokens.bg_keycap, 1.0),
+            bg_keycap_muted: hex_to_hsla(tokens.bg_keycap_muted, 1.0),
             bg_input: hex_to_hsla(tokens.bg_input, 1.0),
             bg_code: hex_to_hsla(tokens.bg_code, 1.0),
+            toggle_off: hex_to_hsla(tokens.toggle_off, 1.0),
+            scrollbar_track: hex_to_hsla(tokens.scrollbar_track, 1.0),
+            scrollbar_thumb: hex_to_hsla(tokens.scrollbar_thumb, 1.0),
             text_primary: hex_to_hsla(tokens.text_primary, 1.0),
             text_secondary: hex_to_hsla(tokens.text_secondary, 1.0),
+            text_tertiary: hex_to_hsla(tokens.text_tertiary, 1.0),
             text_muted: hex_to_hsla(tokens.text_muted, 1.0),
+            text_placeholder: hex_to_hsla(tokens.text_placeholder, 1.0),
             accent_blue: hex_to_hsla(tokens.accent_blue, 1.0),
             accent_blue_soft: hex_to_hsla(tokens.accent_blue_soft, 1.0),
             accent_green: hex_to_hsla(tokens.accent_green, 1.0),
             accent_green_soft: hex_to_hsla(tokens.accent_green_soft, 1.0),
+            accent_green_ink: hex_to_hsla(tokens.accent_green_ink, 1.0),
             accent_amber: hex_to_hsla(tokens.accent_amber, 1.0),
             accent_amber_soft: hex_to_hsla(tokens.accent_amber_soft, 1.0),
+            accent_amber_ink: hex_to_hsla(tokens.accent_amber_ink, 1.0),
             accent_purple: hex_to_hsla(tokens.accent_purple, 1.0),
             accent_purple_soft: hex_to_hsla(tokens.accent_purple_soft, 1.0),
             accent_red: hex_to_hsla(tokens.accent_red, 1.0),
+            accent_red_soft: hex_to_hsla(tokens.accent_red_soft, 1.0),
             accent_on_primary: hex_to_hsla(tokens.accent_on_primary, 1.0),
             shadow_primary_alpha: f32::from(tokens.shadow_primary_alpha) / 255.0,
             shadow_tight_alpha: f32::from(tokens.shadow_tight_alpha) / 255.0,
         }
     }
 
-    /// Three-layer progressive ambient drop shadow sized well inside the `52px` outer
-    /// transparent shadow margin (`max extent <= 41px < 52px`) so every Gaussian tail
-    /// decays smoothly to exact `0.0` alpha with zero rectangular clipping artifacts.
+    /// Resolves `(background, foreground)` colors for a semantic [`BadgeTone`].
+    pub fn badge_tone_colors(&self, tone: BadgeTone) -> (Hsla, Hsla) {
+        match tone {
+            BadgeTone::Purple => (self.accent_purple_soft, self.accent_purple),
+            BadgeTone::Green => (self.accent_green_soft, self.accent_green_ink),
+            BadgeTone::Amber => (self.accent_amber_soft, self.accent_amber_ink),
+            BadgeTone::Blue => (self.accent_blue_soft, self.accent_blue),
+            BadgeTone::Slate => (self.bg_keycap, self.text_secondary),
+            BadgeTone::Ink => {
+                if self.is_dark {
+                    (
+                        hex_to_hsla(RgbHex(0x0F172A), 1.0),
+                        hex_to_hsla(RgbHex(0xF8FAFC), 1.0),
+                    )
+                } else {
+                    (
+                        hex_to_hsla(RgbHex(0x0F172A), 1.0),
+                        hex_to_hsla(RgbHex(0xFFFFFF), 1.0),
+                    )
+                }
+            }
+            BadgeTone::Red => (self.accent_red_soft, self.accent_red),
+        }
+    }
+
+    /// Three-layer progressive ambient drop shadow sized inside the outer transparent
+    /// shadow margin so every Gaussian tail decays smoothly to exact `0.0` alpha.
     pub fn window_shadows(&self) -> Vec<BoxShadow> {
         if self.is_dark {
             vec![
                 BoxShadow {
                     color: rgba_black(self.shadow_primary_alpha * 0.68),
-                    offset: point(px(0.0), px(7.0)),
-                    blur_radius: px(18.0),
-                    spread_radius: px(-2.0),
+                    offset: point(px(0.0), px(8.0)),
+                    blur_radius: px(20.0),
+                    spread_radius: px(-3.0),
                     inset: false,
                 },
                 BoxShadow {
                     color: rgba_black(self.shadow_primary_alpha * 0.42),
-                    offset: point(px(0.0), px(3.0)),
-                    blur_radius: px(8.0),
-                    spread_radius: px(-1.0),
+                    offset: point(px(0.0), px(4.0)),
+                    blur_radius: px(10.0),
+                    spread_radius: px(-1.5),
                     inset: false,
                 },
                 BoxShadow {
                     color: rgba_black(self.shadow_tight_alpha * 0.90),
                     offset: point(px(0.0), px(1.0)),
-                    blur_radius: px(2.5),
+                    blur_radius: px(3.0),
                     spread_radius: px(0.0),
                     inset: false,
                 },
             ]
         } else {
-            let mut tint = self.text_primary;
             vec![
                 BoxShadow {
-                    color: {
-                        tint.a = self.shadow_primary_alpha * 0.31;
-                        tint
-                    },
-                    offset: point(px(0.0), px(7.0)),
-                    blur_radius: px(18.0),
+                    color: hex_to_hsla(RgbHex(0x0F1729), 0.12),
+                    offset: point(px(0.0), px(10.0)),
+                    blur_radius: px(24.0),
+                    spread_radius: px(-4.0),
+                    inset: false,
+                },
+                BoxShadow {
+                    color: hex_to_hsla(RgbHex(0x0F1729), 0.07),
+                    offset: point(px(0.0), px(5.0)),
+                    blur_radius: px(12.0),
                     spread_radius: px(-2.0),
                     inset: false,
                 },
                 BoxShadow {
-                    color: {
-                        tint.a = self.shadow_primary_alpha * 0.23;
-                        tint
-                    },
-                    offset: point(px(0.0), px(3.0)),
-                    blur_radius: px(8.0),
-                    spread_radius: px(-1.0),
-                    inset: false,
-                },
-                BoxShadow {
-                    color: {
-                        tint.a = self.shadow_tight_alpha * 0.45;
-                        tint
-                    },
-                    offset: point(px(0.0), px(0.5)),
-                    blur_radius: px(2.5),
+                    color: hex_to_hsla(RgbHex(0x0F1729), 0.04),
+                    offset: point(px(0.0), px(1.0)),
+                    blur_radius: px(3.0),
                     spread_radius: px(0.0),
                     inset: false,
                 },
             ]
         }
+    }
+
+    /// Ambient drop shadow for context menus and confirmation/editor modals (`r=14`).
+    pub fn modal_menu_shadows(&self) -> Vec<BoxShadow> {
+        let base_alpha = if self.is_dark { 0.36 } else { 0.14 };
+        let tight_alpha = if self.is_dark { 0.18 } else { 0.06 };
+        vec![
+            BoxShadow {
+                color: hex_to_hsla(RgbHex(0x0F172A), base_alpha),
+                offset: point(px(0.0), px(14.0)),
+                blur_radius: px(30.0),
+                spread_radius: px(-5.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: hex_to_hsla(RgbHex(0x0F172A), tight_alpha),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(6.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+        ]
+    }
+
+    /// Ambient drop shadow for anchored popovers such as the Group Filter Popover (`r=12`).
+    pub fn popover_shadows(&self) -> Vec<BoxShadow> {
+        let base_alpha = if self.is_dark { 0.34 } else { 0.14 };
+        let tight_alpha = if self.is_dark { 0.16 } else { 0.06 };
+        vec![
+            BoxShadow {
+                color: hex_to_hsla(RgbHex(0x0F1729), base_alpha),
+                offset: point(px(0.0), px(12.0)),
+                blur_radius: px(28.0),
+                spread_radius: px(-4.0),
+                inset: false,
+            },
+            BoxShadow {
+                color: hex_to_hsla(RgbHex(0x0F1729), tight_alpha),
+                offset: point(px(0.0), px(2.0)),
+                blur_radius: px(6.0),
+                spread_radius: px(0.0),
+                inset: false,
+            },
+        ]
+    }
+
+    /// Subtle single-layer elevation shadow exclusively for active segmented pills (`blur=2, off=(0,1)`).
+    pub fn segmented_pill_shadows(&self) -> Vec<BoxShadow> {
+        let alpha = if self.is_dark { 0.22 } else { 0.06 };
+        vec![BoxShadow {
+            color: hex_to_hsla(RgbHex(0x0F1729), alpha),
+            offset: point(px(0.0), px(1.0)),
+            blur_radius: px(2.0),
+            spread_radius: px(0.0),
+            inset: false,
+        }]
     }
 
     /// Smoothly interpolates every semantic color token between two themes for the
@@ -243,23 +346,37 @@ impl ThemePalette {
             is_dark: if p < 0.5 { from.is_dark } else { to.is_dark },
             bg_window: lerp_hsla(from.bg_window, to.bg_window, p),
             bg_surface: lerp_hsla(from.bg_surface, to.bg_surface, p),
+            bg_subcard: lerp_hsla(from.bg_subcard, to.bg_subcard, p),
+            bg_recessed: lerp_hsla(from.bg_recessed, to.bg_recessed, p),
+            bg_control_secondary: lerp_hsla(from.bg_control_secondary, to.bg_control_secondary, p),
             bg_elevated: lerp_hsla(from.bg_elevated, to.bg_elevated, p),
             bg_hover: lerp_hsla(from.bg_hover, to.bg_hover, p),
             bg_selected: lerp_hsla(from.bg_selected, to.bg_selected, p),
+            bg_selected_keycap: lerp_hsla(from.bg_selected_keycap, to.bg_selected_keycap, p),
+            bg_keycap: lerp_hsla(from.bg_keycap, to.bg_keycap, p),
+            bg_keycap_muted: lerp_hsla(from.bg_keycap_muted, to.bg_keycap_muted, p),
             bg_input: lerp_hsla(from.bg_input, to.bg_input, p),
             bg_code: lerp_hsla(from.bg_code, to.bg_code, p),
+            toggle_off: lerp_hsla(from.toggle_off, to.toggle_off, p),
+            scrollbar_track: lerp_hsla(from.scrollbar_track, to.scrollbar_track, p),
+            scrollbar_thumb: lerp_hsla(from.scrollbar_thumb, to.scrollbar_thumb, p),
             text_primary: lerp_hsla(from.text_primary, to.text_primary, p),
             text_secondary: lerp_hsla(from.text_secondary, to.text_secondary, p),
+            text_tertiary: lerp_hsla(from.text_tertiary, to.text_tertiary, p),
             text_muted: lerp_hsla(from.text_muted, to.text_muted, p),
+            text_placeholder: lerp_hsla(from.text_placeholder, to.text_placeholder, p),
             accent_blue: lerp_hsla(from.accent_blue, to.accent_blue, p),
             accent_blue_soft: lerp_hsla(from.accent_blue_soft, to.accent_blue_soft, p),
             accent_green: lerp_hsla(from.accent_green, to.accent_green, p),
             accent_green_soft: lerp_hsla(from.accent_green_soft, to.accent_green_soft, p),
+            accent_green_ink: lerp_hsla(from.accent_green_ink, to.accent_green_ink, p),
             accent_amber: lerp_hsla(from.accent_amber, to.accent_amber, p),
             accent_amber_soft: lerp_hsla(from.accent_amber_soft, to.accent_amber_soft, p),
+            accent_amber_ink: lerp_hsla(from.accent_amber_ink, to.accent_amber_ink, p),
             accent_purple: lerp_hsla(from.accent_purple, to.accent_purple, p),
             accent_purple_soft: lerp_hsla(from.accent_purple_soft, to.accent_purple_soft, p),
             accent_red: lerp_hsla(from.accent_red, to.accent_red, p),
+            accent_red_soft: lerp_hsla(from.accent_red_soft, to.accent_red_soft, p),
             accent_on_primary: lerp_hsla(from.accent_on_primary, to.accent_on_primary, p),
             shadow_primary_alpha: lerp_f32(from.shadow_primary_alpha, to.shadow_primary_alpha, p),
             shadow_tight_alpha: lerp_f32(from.shadow_tight_alpha, to.shadow_tight_alpha, p),
@@ -271,9 +388,9 @@ impl ThemePalette {
 pub struct MotionSpec;
 
 impl MotionSpec {
-    /// Dual-pane collapse (`680 -> 328`) shell width duration.
+    /// Dual-pane collapse (`700 -> 336`) shell width duration.
     pub const DRAWER_COLLAPSE_MS: f32 = 180.0;
-    /// Slim expand (`328 -> 680`) shell width duration.
+    /// Slim expand (`336 -> 700`) shell width duration.
     pub const DRAWER_EXPAND_MS: f32 = 180.0;
     /// Capsule hover spring anticipation and hover open threshold.
     pub const CAPSULE_HOVER_SPRING_MS: f32 = 180.0;
@@ -290,9 +407,12 @@ impl MotionSpec {
     pub const SETTINGS_ENTER_SLIDE_X: f32 = 16.0;
     pub const SETTINGS_EXIT_MS: f32 = 220.0;
     pub const SETTINGS_EXIT_SLIDE_X: f32 = -12.0;
-    /// Smart hover preview card entrance duration and horizontal slide offset.
+    /// Slim image hover preview card popup delay (`160ms`) and entrance slide offset.
+    pub const IMAGE_HOVER_DELAY_MS: u64 = 160;
     pub const IMAGE_HOVER_ENTER_MS: f32 = 150.0;
     pub const IMAGE_HOVER_SLIDE_X: f32 = 6.0;
+    /// Capsule new-clip capture pulse duration (`240ms`).
+    pub const CAPSULE_CAPTURE_PULSE_MS: u64 = 240;
     /// Tray context menu pop-in duration (`160ms`, `+6px -> 0`).
     pub const TRAY_MENU_ENTER_MS: f32 = 160.0;
     pub const TRAY_MENU_SLIDE_Y: f32 = 6.0;
@@ -388,7 +508,7 @@ pub fn sync_component_theme(palette: &ThemePalette, window: Option<&mut Window>,
     theme.background = gpui_kit::transparent_black();
     theme.tokens.background = gpui_kit::transparent_black().into();
     theme.foreground = palette.text_primary;
-    theme.muted_foreground = palette.text_muted;
+    theme.muted_foreground = palette.text_placeholder;
     theme.caret = palette.accent_blue;
     theme.selection = gpui_kit::Hsla {
         a: if palette.is_dark { 0.42 } else { 0.28 },
@@ -495,13 +615,16 @@ mod tests {
         assert_eq!(MotionSpec::FULL_EXPAND_MS, 180.0);
         assert_eq!(MotionSpec::CAPSULE_COLLAPSE_MS, 180.0);
         assert_eq!(MotionSpec::THEME_CROSSFADE_MS, 280.0);
-        assert_eq!(MotionSpec::IMAGE_HOVER_ENTER_MS, 150.0);
-        assert_eq!(MotionSpec::IMAGE_HOVER_SLIDE_X, 6.0);
+        assert_eq!(MotionSpec::IMAGE_HOVER_DELAY_MS, 160);
+        assert_eq!(MotionSpec::CAPSULE_CAPTURE_PULSE_MS, 240);
 
         let palette = ThemePalette::from_theme_id(ThemeId::ZedOneDark);
         let glass = GlassTokensCache::from_palette(&palette, 80);
         assert!((glass.opacity_factor - 0.8).abs() < 1e-4);
         assert!(glass.bg_window_glass.a >= 0.45 && glass.bg_window_glass.a <= 1.0);
+        assert_eq!(palette.segmented_pill_shadows().len(), 1);
+        assert_eq!(palette.popover_shadows().len(), 2);
+        assert_eq!(palette.modal_menu_shadows().len(), 2);
     }
 
     #[test]

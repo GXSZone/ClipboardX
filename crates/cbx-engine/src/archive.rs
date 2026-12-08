@@ -602,6 +602,9 @@ impl CbxArchive {
                         title: entry.title.clone(),
                         username: entry.username.clone(),
                         password: entry.password.clone(),
+                        login_url: entry.login_url.clone(),
+                        category: entry.category,
+                        totp_secret: entry.totp_secret.clone(),
                         note: entry.note.clone(),
                         auto_submit: entry.auto_submit,
                     };
@@ -908,13 +911,13 @@ mod tests {
 
         const TOTAL_VAULT: usize = 2_005;
         for i in 0..TOTAL_VAULT {
-            src_vault.create_entry(&VaultEntryDraft {
-                title: format!("Site-{i:04}"),
-                username: format!("user-{i:04}@example.com"),
-                password: format!("pw-{i:04}"),
-                note: String::new(),
-                auto_submit: false,
-            })?;
+            src_vault.create_entry(&VaultEntryDraft::basic(
+                format!("Site-{i:04}"),
+                format!("user-{i:04}@example.com"),
+                format!("pw-{i:04}"),
+                "",
+                false,
+            ))?;
         }
 
         let export_stats =

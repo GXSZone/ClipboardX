@@ -483,8 +483,56 @@ fn migrate_history_v3(conn: &Connection) -> Result<(), StorageError> {
     Ok(())
 }
 
-/// Applies initial schema migrations for `vault.db`.
+/// Applies idempotent schema migrations for `vault.db` (v1 -> v2).
 pub fn migrate_vault_db(conn: &Connection) -> Result<(), StorageError> {
     conn.execute_batch(VAULT_SCHEMA_V1)
-        .map_err(|err| StorageError::Database(format!("vault migration failed: {err}")))
+        .map_err(|err| StorageError::Database(format!("vault migration v1 failed: {err}")))?;
+    migrate_vault_v2(conn)
+}
+
+fn migrate_vault_v2(conn: &Connection) -> Result<(), StorageError> {
+    let mut existing_cols = BTreeSet::new();
+    let mut stmt = conn
+        .prepare("PRAGMA table_info(vault_entries)")
+        .map_err(|err| StorageError::Database(format!("inspect vault_entries schema: {err}")))?;
+    let rows = stmt
+        .query_map([], |row| row.get::<_, String>(1))
+        .map_err(|err| StorageError::Database(format!("read vault_entries columns: {err}")))?;
+    for col in rows {
+        existing_cols.insert(col.map_err(|err| StorageError::Database(err.to_string()))?);
+    }
+
+    let additions = [
+        (
+            "login_url",
+            "ALTER TABLE vault_entries ADD COLUMN login_url TEXT NOT NULL DEFAULT ''",
+        ),
+        (
+            "category",
+            "ALTER TABLE vault_entries ADD COLUMN category TEXT NOT NULL DEFAULT 'common'",
+        ),
+        (
+            "totp_secret",
+            "ALTER TABLE vault_entries ADD COLUMN totp_secret TEXT NOT NULL DEFAULT ''",
+        ),
+    ];
+
+    for (col_name, ddl) in additions {
+        if !existing_cols.contains(col_name) {
+            conn.execute_batch(ddl).map_err(|err| {
+                StorageError::Database(format!("vault migration v2 add {col_name} failed: {err}"))
+            })?;
+        }
+    }
+
+    conn.execute_batch(
+        r#"
+        CREATE INDEX IF NOT EXISTS idx_vault_category_updated
+            ON vault_entries(category, updated_at DESC);
+        INSERT OR REPLACE INTO vault_meta(key, value) VALUES ('version', '2');
+        "#,
+    )
+    .map_err(|err| StorageError::Database(format!("vault migration v2 finalize failed: {err}")))?;
+
+    Ok(())
 }

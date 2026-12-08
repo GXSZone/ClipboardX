@@ -1,23 +1,24 @@
-//! Encrypted storage disk-usage breakdown, retention policy controls, data directory actions,
-//! offline `.cbx` backup export/import, and asynchronous Ditto database migration.
+//! Storage & Backup preferences page covering three-segment disk usage breakdown,
+//! three-column retention policy selectors, prune/VACUUM/clear actions, local data directory
+//! inspection, Argon2id `.cbx` encrypted archive export/import, and streaming `Ditto.db` migration.
 
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use cbx_model::{AppConfig, ClipboardPayload, SettingsTab};
-use cbx_ui_primitives::{ThemePalette, input_shield, mono_font_family, was_blind_drag_consumed};
-use gpui_kit::component::input::Input;
+use cbx_model::{AppConfig, ClipboardPayload, LayoutSpec, SettingsTab};
+use cbx_ui_primitives::{ThemePalette, mono_font_family, was_blind_drag_consumed};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, Context, FontWeight, PathPromptOptions, SharedString, Window, div, px,
+    AnyElement, App, Context, FontWeight, Hsla, PathPromptOptions, SharedString, Window, div, px,
 };
 
-use crate::focus_driver::focus_text_input;
 use crate::platform_bridge::ui_weight_bold;
 use crate::runtime::{StorageBreakdown, UiEvent};
 
 use super::SettingsView;
-use super::shared::{next_cycle, section_header, soft_group};
+use super::shared::{
+    bento_subcard, bi, card_action_btn, next_cycle, recessed_input_slot, sec_head, spx,
+};
 
 const KEEP_DAYS_OPTIONS: &[u32] = &[7, 30, 90, 365, 0];
 const MAX_ITEMS_OPTIONS: &[u32] = &[500, 2000, 5000, 10000, 0];
@@ -180,182 +181,94 @@ impl SettingsView {
         .detach();
     }
 
-    /// Renders Storage Breakdown, retention policy, data directory, `.cbx` archive, and Ditto migration settings.
+    /// Renders the Storage & Backup settings page.
     pub(super) fn render_storage_backup(
         &self,
         cfg: &AppConfig,
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
+        let s = cfg.ui_scale_factor();
+        let bold = ui_weight_bold();
         let count = self.cached_total_count;
         let usage = self.cached_storage_usage;
-        let rt_prune = Rc::clone(&self.runtime);
-        let rt_reclaim = Rc::clone(&self.runtime);
-        let rt_clear = Rc::clone(&self.runtime);
+
+        let usage_right = div()
+            .font_family(mono_font_family())
+            .text_size(px(spx(s, 10.0)))
+            .line_height(px(spx(s, 14.0)))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette.accent_blue)
+            .child(format!(
+                "{} · {}",
+                format_storage_bytes(usage.total_bytes()),
+                crate::t!("search.count_items", count = format_thousands_u64(count))
+            ))
+            .into_any_element();
+
+        let retention_card = self.render_retention_card(cfg, s, bold, palette, cx);
+        let data_dir_card = self.render_data_dir_card(s, bold, palette, cx);
+        let cbx_card = self.render_cbx_archive_card(s, bold, palette, cx);
+        let ditto_card = self.render_ditto_migration_card(cfg, s, bold, palette, cx);
 
         div()
+            .w_full()
             .flex()
             .flex_col()
-            .gap(px(11.0))
-            .child(section_header(
+            .gap(px(spx(s, 7.0)))
+            .child(sec_head(
                 &crate::t!("settings.storage.total_usage"),
-                Some(
-                    div()
-                        .text_size(px(10.5))
-                        .line_height(px(14.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.accent_blue)
-                        .child(format!(
-                            "{} · {}",
-                            format_storage_bytes(usage.total_bytes()),
-                            crate::t!("search.count_items", count = count)
-                        ))
-                        .into_any_element(),
-                ),
+                Some(usage_right),
+                s,
+                bold,
                 palette,
             ))
-            .child(render_storage_usage_card(usage, palette))
-            .child(section_header(
+            .child(render_storage_usage_card(usage, s, palette))
+            .child(sec_head(
                 &crate::t!("settings.storage.retention_title"),
-                Some(
-                    div()
-                        .flex()
-                        .items_center()
-                        .gap(px(10.0))
-                        .child(
-                            div()
-                                .id("settings-prune-now")
-                                .cursor_pointer()
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.text_secondary)
-                                .hover(|s| s.text_color(palette.text_primary))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !was_blind_drag_consumed() {
-                                        let removed =
-                                            rt_prune.engine.prune_retention().unwrap_or(0);
-                                        let _ = rt_prune.engine.reclaim_disk_space();
-                                        this.storage_status = Some((
-                                            crate::t!(
-                                                "settings.storage.pruned_msg",
-                                                count = removed
-                                            )
-                                            .into_owned(),
-                                            false,
-                                        ));
-                                        this.refresh_tab_metrics(SettingsTab::StorageBackup);
-                                        rt_prune.notify_ui(UiEvent::HistoryUpdated);
-                                        cx.notify();
-                                    }
-                                }))
-                                .child(crate::t!("settings.storage.prune_now").into_owned()),
-                        )
-                        .child(
-                            div()
-                                .id("settings-reclaim-disk-space")
-                                .cursor_pointer()
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.accent_blue)
-                                .hover(|s| s.text_color(palette.text_primary))
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !was_blind_drag_consumed() {
-                                        match rt_reclaim.engine.reclaim_disk_space() {
-                                            Ok(()) => {
-                                                this.storage_status = Some((
-                                                    crate::t!("settings.storage.reclaim_done_msg")
-                                                        .into_owned(),
-                                                    false,
-                                                ));
-                                            }
-                                            Err(err) => {
-                                                this.storage_status = Some((
-                                                    crate::t!(
-                                                        "settings.storage.reclaim_err_msg",
-                                                        error = err.to_string()
-                                                    )
-                                                    .into_owned(),
-                                                    true,
-                                                ));
-                                            }
-                                        }
-                                        this.refresh_tab_metrics(SettingsTab::StorageBackup);
-                                        cx.notify();
-                                    }
-                                }))
-                                .child(crate::t!("settings.storage.reclaim_space").into_owned()),
-                        )
-                        .child(
-                            div()
-                                .id("settings-clear-unpinned")
-                                .cursor_pointer()
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(palette.accent_red)
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !was_blind_drag_consumed() {
-                                        let removed = rt_clear.engine.clear_unpinned().unwrap_or(0);
-                                        let _ = rt_clear.engine.reclaim_disk_space();
-                                        this.storage_status = Some((
-                                            crate::t!(
-                                                "settings.storage.clear_unpinned_msg",
-                                                count = removed
-                                            )
-                                            .into_owned(),
-                                            false,
-                                        ));
-                                        this.refresh_tab_metrics(SettingsTab::StorageBackup);
-                                        rt_clear.notify_ui(UiEvent::HistoryUpdated);
-                                        cx.notify();
-                                    }
-                                }))
-                                .child(
-                                    crate::t!("settings.storage.clear_unpinned_btn").into_owned(),
-                                ),
-                        )
-                        .into_any_element(),
-                ),
+                None,
+                s,
+                bold,
                 palette,
             ))
-            .child(self.render_retention_cells(cfg, palette, cx))
-            .child(self.render_data_dir_card(palette, cx))
-            .child(self.render_cbx_archive_header(palette, cx))
-            .when(self.cbx_pass_expanded, |el| {
+            .child(retention_card)
+            .child(sec_head(
+                &crate::t!("settings.storage.data_dir_title"),
+                None,
+                s,
+                bold,
+                palette,
+            ))
+            .child(data_dir_card)
+            .child(sec_head(
+                bi(
+                    cfg.locale,
+                    ".cbx 离线加密归档 & Ditto 迁移",
+                    ".cbx Encrypted Archive & Ditto Migration",
+                ),
+                None,
+                s,
+                bold,
+                palette,
+            ))
+            .child(cbx_card)
+            .child(ditto_card)
+            .when_some(self.storage_status.clone(), |el, (msg, is_err)| {
+                let (bg, fg) = if is_err {
+                    (palette.accent_red_soft, palette.accent_red)
+                } else {
+                    (palette.accent_green_soft, palette.accent_green_ink)
+                };
                 el.child(
                     div()
                         .w_full()
-                        .h(px(28.0))
-                        .rounded(px(8.0))
-                        .bg(palette.bg_window)
-                        .px(px(10.0))
-                        .flex()
-                        .items_center()
-                        .child(input_shield(
-                            "cbx-pass-shield",
-                            Input::new(&self.cbx_pass_input)
-                                .appearance(false)
-                                .bordered(false)
-                                .focus_bordered(false)
-                                .text_size(px(10.5))
-                                .into_any_element(),
-                        )),
-                )
-            })
-            .child(self.render_cbx_action_row(palette, cx))
-            .child(self.render_ditto_migration_card(palette, cx))
-            .when_some(self.storage_status.clone(), |el, (msg, is_err)| {
-                el.child(
-                    div()
-                        .text_size(px(10.0))
-                        .line_height(px(13.0))
-                        .text_color(if is_err {
-                            palette.accent_red
-                        } else {
-                            palette.accent_green
-                        })
+                        .rounded(px(spx(s, 8.0)))
+                        .bg(bg)
+                        .py(px(spx(s, 6.0)))
+                        .px(px(spx(s, 10.0)))
+                        .text_size(px(spx(s, 9.2)))
+                        .line_height(px(spx(s, 12.5)))
+                        .text_color(fg)
                         .truncate()
                         .child(msg),
                 )
@@ -363,413 +276,493 @@ impl SettingsView {
             .into_any_element()
     }
 
-    fn render_retention_cells(
+    fn render_retention_card(
         &self,
         cfg: &AppConfig,
+        ui_scale: f32,
+        bold_weight: FontWeight,
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
+        let s = ui_scale;
         let rt_days = Rc::clone(&self.runtime);
         let rt_items = Rc::clone(&self.runtime);
         let rt_mb = Rc::clone(&self.runtime);
+        let rt_prune = Rc::clone(&self.runtime);
+        let rt_reclaim = Rc::clone(&self.runtime);
+        let rt_clear = Rc::clone(&self.runtime);
         let current_mb = (cfg.retention.max_item_bytes / (1024 * 1024)).max(1);
 
-        div()
-            .w_full()
-            .flex()
-            .gap(px(8.0))
-            .child(retention_selector_cell(
-                "ret-days",
-                &crate::t!("settings.storage.keep_days_label"),
-                &if cfg.retention.max_days == 0 {
-                    crate::t!("settings.storage.keep_days_never").into_owned()
-                } else {
-                    crate::t!(
-                        "settings.storage.keep_days_val",
-                        days = cfg.retention.max_days
-                    )
-                    .into_owned()
-                },
-                cfg.retention.max_days == 0,
-                palette,
-                cx.listener(move |_, _, _, cx| {
-                    rt_days.update_config(|c| {
-                        c.retention.max_days = next_cycle(KEEP_DAYS_OPTIONS, c.retention.max_days);
-                    });
-                    cx.notify();
-                }),
-            ))
-            .child(retention_selector_cell(
-                "ret-items",
-                &crate::t!("settings.storage.max_items_label"),
-                &if cfg.retention.max_items == 0 {
-                    crate::t!("settings.storage.max_items_unlimited").into_owned()
-                } else {
-                    crate::t!(
-                        "settings.storage.max_items_val",
-                        items = format_thousands(cfg.retention.max_items)
-                    )
-                    .into_owned()
-                },
-                cfg.retention.max_items == 0,
-                palette,
-                cx.listener(move |_, _, _, cx| {
-                    rt_items.update_config(|c| {
-                        c.retention.max_items =
-                            next_cycle(MAX_ITEMS_OPTIONS, c.retention.max_items);
-                    });
-                    cx.notify();
-                }),
-            ))
-            .child(retention_selector_cell(
-                "ret-mb",
-                &crate::t!("settings.storage.max_size_label"),
-                &crate::t!("settings.storage.max_size_val", mb = current_mb),
-                false,
-                palette,
-                cx.listener(move |_, _, _, cx| {
-                    rt_mb.update_config(|c| {
-                        let mb = next_cycle(
-                            MAX_MB_OPTIONS,
-                            (c.retention.max_item_bytes / (1024 * 1024)).max(1),
-                        );
-                        c.retention.max_item_bytes = mb * 1024 * 1024;
-                    });
-                    cx.notify();
-                }),
-            ))
-            .into_any_element()
+        let days_value = if cfg.retention.max_days == 0 {
+            crate::t!("settings.storage.keep_days_never").into_owned()
+        } else {
+            crate::t!(
+                "settings.storage.keep_days_val",
+                days = cfg.retention.max_days
+            )
+            .into_owned()
+        };
+        let items_value = if cfg.retention.max_items == 0 {
+            crate::t!("settings.storage.max_items_unlimited").into_owned()
+        } else {
+            crate::t!(
+                "settings.storage.max_items_val",
+                items = format_thousands(cfg.retention.max_items)
+            )
+            .into_owned()
+        };
+
+        bento_subcard(
+            10.0,
+            12.0,
+            9.0,
+            LayoutSpec::SETTINGS_CARD_RADIUS,
+            s,
+            palette,
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_stretch()
+                .gap(px(spx(s, 8.0)))
+                .child(retention_selector_cell(
+                    "ret-days",
+                    &crate::t!("settings.storage.keep_days_label"),
+                    &days_value,
+                    cfg.retention.max_days == 0,
+                    s,
+                    bold_weight,
+                    palette,
+                    cx.listener(move |_, _, _, cx| {
+                        rt_days.update_config(|c| {
+                            c.retention.max_days =
+                                next_cycle(KEEP_DAYS_OPTIONS, c.retention.max_days);
+                        });
+                        cx.notify();
+                    }),
+                ))
+                .child(retention_selector_cell(
+                    "ret-items",
+                    &crate::t!("settings.storage.max_items_label"),
+                    &items_value,
+                    cfg.retention.max_items == 0,
+                    s,
+                    bold_weight,
+                    palette,
+                    cx.listener(move |_, _, _, cx| {
+                        rt_items.update_config(|c| {
+                            c.retention.max_items =
+                                next_cycle(MAX_ITEMS_OPTIONS, c.retention.max_items);
+                        });
+                        cx.notify();
+                    }),
+                ))
+                .child(retention_selector_cell(
+                    "ret-mb",
+                    &crate::t!("settings.storage.max_size_label"),
+                    &crate::t!("settings.storage.max_size_val", mb = current_mb),
+                    false,
+                    s,
+                    bold_weight,
+                    palette,
+                    cx.listener(move |_, _, _, cx| {
+                        rt_mb.update_config(|c| {
+                            let mb = next_cycle(
+                                MAX_MB_OPTIONS,
+                                (c.retention.max_item_bytes / (1024 * 1024)).max(1),
+                            );
+                            c.retention.max_item_bytes = mb * 1024 * 1024;
+                        });
+                        cx.notify();
+                    }),
+                )),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(spx(s, 6.0)))
+                .child(card_action_btn(
+                    "settings-prune-now",
+                    &crate::t!("settings.storage.prune_now"),
+                    26.0,
+                    10.0,
+                    9.5,
+                    palette.bg_control_secondary,
+                    palette.text_secondary,
+                    FontWeight::MEDIUM,
+                    false,
+                    false,
+                    s,
+                    cx.listener(move |this, _, _, cx| {
+                        let removed = rt_prune.engine.prune_retention().unwrap_or(0);
+                        let _ = rt_prune.engine.reclaim_disk_space();
+                        this.storage_status = Some((
+                            crate::t!("settings.storage.pruned_msg", count = removed).into_owned(),
+                            false,
+                        ));
+                        this.refresh_tab_metrics(SettingsTab::StorageBackup);
+                        rt_prune.notify_ui(UiEvent::HistoryUpdated);
+                        cx.notify();
+                    }),
+                ))
+                .child(card_action_btn(
+                    "settings-reclaim-disk-space",
+                    &crate::t!("settings.storage.reclaim_space"),
+                    26.0,
+                    10.0,
+                    9.5,
+                    palette.bg_control_secondary,
+                    palette.text_secondary,
+                    FontWeight::MEDIUM,
+                    false,
+                    false,
+                    s,
+                    cx.listener(move |this, _, _, cx| {
+                        match rt_reclaim.engine.reclaim_disk_space() {
+                            Ok(()) => {
+                                this.storage_status = Some((
+                                    crate::t!("settings.storage.reclaim_done_msg").into_owned(),
+                                    false,
+                                ));
+                            }
+                            Err(err) => {
+                                this.storage_status = Some((
+                                    crate::t!(
+                                        "settings.storage.reclaim_err_msg",
+                                        error = err.to_string()
+                                    )
+                                    .into_owned(),
+                                    true,
+                                ));
+                            }
+                        }
+                        this.refresh_tab_metrics(SettingsTab::StorageBackup);
+                        cx.notify();
+                    }),
+                ))
+                .child(div().flex_1())
+                .child(card_action_btn(
+                    "settings-clear-unpinned",
+                    &crate::t!("settings.storage.clear_unpinned_btn"),
+                    26.0,
+                    10.0,
+                    9.5,
+                    palette.accent_red_soft,
+                    palette.accent_red,
+                    bold_weight,
+                    false,
+                    false,
+                    s,
+                    cx.listener(move |this, _, _, cx| {
+                        let removed = rt_clear.engine.clear_unpinned().unwrap_or(0);
+                        let _ = rt_clear.engine.reclaim_disk_space();
+                        this.storage_status = Some((
+                            crate::t!("settings.storage.clear_unpinned_msg", count = removed)
+                                .into_owned(),
+                            false,
+                        ));
+                        this.refresh_tab_metrics(SettingsTab::StorageBackup);
+                        rt_clear.notify_ui(UiEvent::HistoryUpdated);
+                        cx.notify();
+                    }),
+                )),
+        )
+        .into_any_element()
     }
 
     fn render_data_dir_card(
         &self,
+        ui_scale: f32,
+        bold_weight: FontWeight,
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
+        let s = ui_scale;
         let data_dir_str = self.runtime.data_dir().to_string_lossy().into_owned();
-        let dir_for_open = data_dir_str.clone();
         let dir_for_copy = data_dir_str.clone();
+        let dir_for_open = data_dir_str.clone();
         let rt_copy = Rc::clone(&self.runtime);
         let rt_open = Rc::clone(&self.runtime);
 
-        soft_group(10.0, 12.0, 6.0, palette)
+        bento_subcard(9.0, 12.0, 0.0, LayoutSpec::SETTINGS_CARD_RADIUS, s, palette)
             .child(
                 div()
                     .w_full()
                     .flex()
                     .items_center()
                     .justify_between()
-                    .gap(px(8.0))
+                    .gap(px(spx(s, 8.0)))
                     .child(
                         div()
-                            .text_size(px(10.5))
-                            .line_height(px(14.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.text_secondary)
-                            .child(crate::t!("settings.storage.data_dir_title").into_owned()),
-                    )
-                    .child(
-                        div()
+                            .flex_1()
+                            .min_w_0()
                             .flex()
-                            .items_center()
-                            .gap(px(6.0))
+                            .flex_col()
+                            .gap(px(spx(s, 1.5)))
                             .child(
                                 div()
-                                    .id("settings-copy-data-dir")
-                                    .cursor_pointer()
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(6.0))
-                                    .bg(palette.bg_elevated)
-                                    .hover(|s| s.bg(palette.bg_hover))
-                                    .text_size(px(10.0))
-                                    .line_height(px(13.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text_secondary)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !was_blind_drag_consumed() {
-                                            let payload = ClipboardPayload::Text {
-                                                plain: dir_for_copy.clone(),
-                                            };
-                                            let _ = rt_copy.platform.write_clipboard(&payload);
-                                            this.storage_status = Some((
-                                                crate::t!("settings.storage.path_copied_msg")
-                                                    .into_owned(),
-                                                false,
-                                            ));
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(
-                                        crate::t!("settings.storage.copy_path_btn").into_owned(),
-                                    ),
+                                    .text_size(px(spx(s, 10.5)))
+                                    .line_height(px(spx(s, 14.0)))
+                                    .font_weight(bold_weight)
+                                    .text_color(palette.text_primary)
+                                    .truncate()
+                                    .child(data_dir_str),
                             )
                             .child(
                                 div()
-                                    .id("settings-open-data-dir")
-                                    .cursor_pointer()
-                                    .px(px(8.0))
-                                    .py(px(3.0))
-                                    .rounded(px(6.0))
-                                    .bg(palette.accent_blue_soft)
-                                    .hover(|s| s.bg(palette.bg_hover))
-                                    .text_size(px(10.0))
-                                    .line_height(px(13.0))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.accent_blue)
-                                    .on_click(cx.listener(move |this, _, _, cx| {
-                                        if !was_blind_drag_consumed()
-                                            && let Err(err) = rt_open
-                                                .platform
-                                                .system
-                                                .reveal_file_in_os(&dir_for_open)
-                                        {
-                                            this.storage_status = Some((
-                                                crate::t!(
-                                                    "settings.storage.open_dir_err",
-                                                    error = err.to_string()
-                                                )
-                                                .into_owned(),
-                                                true,
-                                            ));
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(crate::t!("settings.storage.open_dir_btn").into_owned()),
+                                    .text_size(px(spx(s, 9.0)))
+                                    .line_height(px(spx(s, 12.5)))
+                                    .text_color(palette.text_muted)
+                                    .child("history.db · vault.db · blobs"),
                             ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
+                            .flex()
+                            .items_center()
+                            .gap(px(spx(s, 5.0)))
+                            .child(card_action_btn(
+                                "settings-copy-data-dir",
+                                &crate::t!("settings.storage.copy_path_btn"),
+                                25.0,
+                                8.0,
+                                9.0,
+                                palette.bg_control_secondary,
+                                palette.text_secondary,
+                                FontWeight::MEDIUM,
+                                false,
+                                false,
+                                s,
+                                cx.listener(move |this, _, _, cx| {
+                                    let payload = ClipboardPayload::Text {
+                                        plain: dir_for_copy.clone(),
+                                    };
+                                    let _ = rt_copy.platform.write_clipboard(&payload);
+                                    this.storage_status = Some((
+                                        crate::t!("settings.storage.path_copied_msg").into_owned(),
+                                        false,
+                                    ));
+                                    cx.notify();
+                                }),
+                            ))
+                            .child(card_action_btn(
+                                "settings-open-data-dir",
+                                &crate::t!("settings.storage.open_dir_btn"),
+                                25.0,
+                                9.0,
+                                9.0,
+                                palette.accent_blue_soft,
+                                palette.accent_blue,
+                                bold_weight,
+                                false,
+                                false,
+                                s,
+                                cx.listener(move |this, _, _, cx| {
+                                    if let Err(err) =
+                                        rt_open.platform.system.reveal_file_in_os(&dir_for_open)
+                                    {
+                                        this.storage_status = Some((
+                                            crate::t!(
+                                                "settings.storage.open_dir_err",
+                                                error = err.to_string()
+                                            )
+                                            .into_owned(),
+                                            true,
+                                        ));
+                                        cx.notify();
+                                    }
+                                }),
+                            )),
                     ),
             )
-            .child(
-                div()
-                    .w_full()
-                    .px(px(8.0))
-                    .py(px(5.0))
-                    .rounded(px(6.0))
-                    .bg(palette.bg_code)
-                    .font_family(mono_font_family())
-                    .text_size(px(10.0))
-                    .line_height(px(14.0))
-                    .text_color(palette.text_muted)
-                    .truncate()
-                    .child(data_dir_str),
-            )
             .into_any_element()
     }
 
-    fn render_cbx_archive_header(
+    fn render_cbx_archive_card(
         &self,
+        ui_scale: f32,
+        bold_weight: FontWeight,
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        section_header(
-            &crate::t!("settings.storage.cbx_section_title"),
-            Some(
-                div()
-                    .id("cbx-pass-toggle")
-                    .cursor_pointer()
-                    .text_size(px(10.0))
-                    .line_height(px(13.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(if self.cbx_pass_expanded {
-                        palette.accent_blue
-                    } else {
-                        palette.text_secondary
-                    })
-                    .on_click(cx.listener(|this, _, window, cx| {
-                        if !was_blind_drag_consumed() {
-                            this.cbx_pass_expanded = !this.cbx_pass_expanded;
-                            if this.cbx_pass_expanded {
-                                focus_text_input(&this.cbx_pass_input, None, window, cx);
-                            }
-                            cx.notify();
-                        }
-                    }))
-                    .child(crate::t!("settings.storage.cbx_pass_btn").into_owned())
-                    .into_any_element(),
-            ),
+        let s = ui_scale;
+        let argon2_badge = div()
+            .rounded(px(spx(s, 5.0)))
+            .bg(palette.accent_blue_soft)
+            .py(px(spx(s, 1.5)))
+            .px(px(spx(s, 6.0)))
+            .text_size(px(spx(s, 8.5)))
+            .line_height(px(spx(s, 12.0)))
+            .font_weight(FontWeight::MEDIUM)
+            .text_color(palette.accent_blue)
+            .child("Argon2id")
+            .into_any_element();
+
+        bento_subcard(
+            10.0,
+            12.0,
+            8.0,
+            LayoutSpec::SETTINGS_CARD_RADIUS,
+            s,
             palette,
         )
-    }
-
-    fn render_cbx_action_row(
-        &self,
-        palette: &ThemePalette,
-        cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
-        div()
-            .w_full()
-            .flex()
-            .items_center()
-            .gap(px(8.0))
-            .child(
-                div()
-                    .id("settings-cbx-export")
-                    .cursor_pointer()
-                    .flex_1()
-                    .h(px(32.0))
-                    .rounded(px(8.0))
-                    .bg(palette.accent_blue)
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(11.0))
-                    .line_height(px(15.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.accent_on_primary)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if !was_blind_drag_consumed() {
-                            this.open_cbx_export_picker(cx);
-                        }
-                    }))
-                    .child(crate::t!("settings.storage.cbx_export").into_owned()),
-            )
-            .child(
-                div()
-                    .id("settings-cbx-import")
-                    .cursor_pointer()
-                    .flex_1()
-                    .h(px(32.0))
-                    .rounded(px(8.0))
-                    .bg(palette.bg_elevated)
-                    .hover(|s| s.bg(palette.bg_hover))
-                    .flex()
-                    .items_center()
-                    .justify_center()
-                    .text_size(px(11.0))
-                    .line_height(px(15.0))
-                    .font_weight(FontWeight::MEDIUM)
-                    .text_color(palette.text_primary)
-                    .on_click(cx.listener(|this, _, _, cx| {
-                        if !was_blind_drag_consumed() {
-                            this.open_cbx_import_picker(cx);
-                        }
-                    }))
-                    .child(crate::t!("settings.storage.cbx_import").into_owned()),
-            )
-            .into_any_element()
+        .child(recessed_input_slot(
+            "cbx-pass-shield",
+            &self.cbx_pass_input,
+            27.0,
+            9.5,
+            false,
+            Some(argon2_badge),
+            s,
+            palette,
+        ))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(spx(s, 7.0)))
+                .child(card_action_btn(
+                    "settings-cbx-export",
+                    &crate::t!("settings.storage.cbx_export"),
+                    27.0,
+                    12.0,
+                    10.0,
+                    palette.accent_blue,
+                    palette.accent_on_primary,
+                    bold_weight,
+                    false,
+                    true,
+                    s,
+                    cx.listener(|this, _, _, cx| {
+                        this.open_cbx_export_picker(cx);
+                    }),
+                ))
+                .child(card_action_btn(
+                    "settings-cbx-import",
+                    &crate::t!("settings.storage.cbx_import"),
+                    27.0,
+                    12.0,
+                    10.0,
+                    palette.bg_control_secondary,
+                    palette.text_primary,
+                    bold_weight,
+                    false,
+                    true,
+                    s,
+                    cx.listener(|this, _, _, cx| {
+                        this.open_cbx_import_picker(cx);
+                    }),
+                )),
+        )
+        .into_any_element()
     }
 
     fn render_ditto_migration_card(
         &self,
+        cfg: &AppConfig,
+        ui_scale: f32,
+        bold_weight: FontWeight,
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
+        let s = ui_scale;
         let detected_ditto = self.cached_ditto_path.clone();
         let is_importing = self.ditto_importing;
 
-        soft_group(10.0, 12.0, 8.0, palette)
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(2.0))
-                    .child(
-                        div()
-                            .text_size(px(11.5))
-                            .line_height(px(15.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.text_primary)
-                            .child(crate::t!("settings.storage.ditto_title").into_owned()),
-                    )
-                    .child(
-                        div()
-                            .text_size(px(10.0))
-                            .line_height(px(14.0))
-                            .text_color(palette.text_muted)
-                            .child(crate::t!("settings.storage.ditto_sub").into_owned()),
-                    ),
+        let title = if detected_ditto.is_some() {
+            bi(
+                cfg.locale,
+                "已检测到本机 Ditto.db（流式迁移）",
+                "Local Ditto.db Detected (Streaming)",
             )
-            .when_some(detected_ditto.as_ref(), |el, path| {
-                el.child(
-                    div()
-                        .w_full()
-                        .px(px(8.0))
-                        .py(px(4.0))
-                        .rounded(px(6.0))
-                        .bg(palette.accent_green_soft)
-                        .text_size(px(9.5))
-                        .line_height(px(13.0))
-                        .text_color(palette.accent_green)
-                        .truncate()
-                        .child(
-                            crate::t!(
-                                "settings.storage.ditto_detected_hint",
-                                path = path.to_string_lossy()
-                            )
-                            .into_owned(),
-                        ),
-                )
-            })
+            .to_owned()
+        } else {
+            crate::t!("settings.storage.ditto_title").into_owned()
+        };
+        let subtitle = bi(
+            cfg.locale,
+            "只读导入文本/图片/分组/收藏与备注，自动去重",
+            "Read-only import of clips, images, groups, and pins",
+        );
+
+        bento_subcard(9.0, 12.0, 0.0, LayoutSpec::SETTINGS_CARD_RADIUS, s, palette)
             .child(
                 div()
                     .w_full()
                     .flex()
                     .items_center()
-                    .gap(px(8.0))
-                    .when_some(detected_ditto, |row, path| {
-                        row.child(
-                            div()
-                                .id("settings-ditto-quick-import")
-                                .when(!is_importing, |el| el.cursor_pointer())
-                                .flex_1()
-                                .h(px(30.0))
-                                .rounded(px(7.0))
-                                .bg(if is_importing {
-                                    palette.bg_selected
-                                } else {
-                                    palette.accent_blue
-                                })
-                                .flex()
-                                .items_center()
-                                .justify_center()
-                                .text_size(px(10.5))
-                                .line_height(px(14.0))
-                                .font_weight(FontWeight::MEDIUM)
-                                .text_color(if is_importing {
-                                    palette.accent_blue
-                                } else {
-                                    palette.accent_on_primary
-                                })
-                                .on_click(cx.listener(move |this, _, _, cx| {
-                                    if !is_importing && !was_blind_drag_consumed() {
-                                        this.run_ditto_import(path.clone(), cx);
-                                    }
-                                }))
-                                .child(
-                                    crate::t!("settings.storage.ditto_quick_import_btn")
-                                        .into_owned(),
-                                ),
-                        )
-                    })
+                    .justify_between()
+                    .gap(px(spx(s, 8.0)))
                     .child(
                         div()
-                            .id("settings-ditto-choose-import")
-                            .when(!is_importing, |el| el.cursor_pointer())
                             .flex_1()
-                            .h(px(30.0))
-                            .rounded(px(7.0))
-                            .bg(palette.bg_elevated)
-                            .hover(|s| {
-                                if is_importing {
-                                    s
-                                } else {
-                                    s.bg(palette.bg_hover)
-                                }
-                            })
+                            .min_w_0()
+                            .flex()
+                            .flex_col()
+                            .gap(px(spx(s, 1.5)))
+                            .child(
+                                div()
+                                    .text_size(px(spx(s, 10.5)))
+                                    .line_height(px(spx(s, 14.0)))
+                                    .font_weight(bold_weight)
+                                    .text_color(palette.text_primary)
+                                    .truncate()
+                                    .child(title),
+                            )
+                            .child(
+                                div()
+                                    .text_size(px(spx(s, 9.0)))
+                                    .line_height(px(spx(s, 12.5)))
+                                    .text_color(palette.text_muted)
+                                    .truncate()
+                                    .child(subtitle),
+                            ),
+                    )
+                    .child(
+                        div()
+                            .flex_shrink_0()
                             .flex()
                             .items_center()
-                            .justify_center()
-                            .text_size(px(10.5))
-                            .line_height(px(14.0))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.text_primary)
-                            .on_click(cx.listener(move |this, _, _, cx| {
-                                if !is_importing && !was_blind_drag_consumed() {
+                            .gap(px(spx(s, 5.0)))
+                            .when_some(detected_ditto, |row, path| {
+                                row.child(card_action_btn(
+                                    "settings-ditto-quick-import",
+                                    bi(cfg.locale, "一键导入", "Quick Import"),
+                                    25.0,
+                                    9.0,
+                                    9.5,
+                                    palette.accent_green_soft,
+                                    palette.accent_green_ink,
+                                    bold_weight,
+                                    is_importing,
+                                    false,
+                                    s,
+                                    cx.listener(move |this, _, _, cx| {
+                                        this.run_ditto_import(path.clone(), cx);
+                                    }),
+                                ))
+                            })
+                            .child(card_action_btn(
+                                "settings-ditto-choose-import",
+                                bi(cfg.locale, "选择文件...", "Choose File..."),
+                                25.0,
+                                8.0,
+                                9.5,
+                                palette.bg_control_secondary,
+                                palette.text_secondary,
+                                FontWeight::MEDIUM,
+                                is_importing,
+                                false,
+                                s,
+                                cx.listener(move |this, _, _, cx| {
                                     this.open_ditto_import_picker(cx);
-                                }
-                            }))
-                            .child(crate::t!("settings.storage.ditto_choose_btn").into_owned()),
+                                }),
+                            )),
                     ),
             )
             .into_any_element()
@@ -789,106 +782,133 @@ fn compute_storage_bar_ratios(usage: StorageBreakdown) -> (f32, f32, f32) {
     )
 }
 
-fn render_storage_usage_card(usage: StorageBreakdown, palette: &ThemePalette) -> AnyElement {
+fn render_storage_usage_card(
+    usage: StorageBreakdown,
+    ui_scale: f32,
+    palette: &ThemePalette,
+) -> AnyElement {
+    let s = ui_scale;
     let (db_pct, blob_pct, thumb_pct) = compute_storage_bar_ratios(usage);
-    let segments: Vec<(f32, gpui_kit::Hsla)> = [
+    let segments: Vec<(f32, Hsla)> = [
         (
             usage.db_bytes > 0 || usage.total_bytes() == 0,
             db_pct,
             palette.accent_blue,
         ),
-        (usage.blobs_bytes > 0, blob_pct, palette.accent_purple),
-        (usage.thumbs_bytes > 0, thumb_pct, palette.accent_green),
+        (
+            usage.blobs_bytes > 0 || usage.total_bytes() == 0,
+            blob_pct,
+            palette.accent_purple,
+        ),
+        (
+            usage.thumbs_bytes > 0 || usage.total_bytes() == 0,
+            thumb_pct,
+            palette.accent_green,
+        ),
     ]
     .into_iter()
     .filter(|(show, _, _)| *show)
     .map(|(_, pct, color)| (pct, color))
     .collect();
 
-    let seg_count = segments.len();
-    let mut bar = div()
+    let bar = div()
         .w_full()
-        .h(px(7.0))
-        .rounded(px(999.0))
-        .bg(palette.bg_surface)
-        .overflow_hidden()
+        .h(px(spx(s, 9.0)))
         .flex()
-        .gap(px(2.0));
-    for (idx, (pct, color)) in segments.into_iter().enumerate() {
-        let is_first = idx == 0;
-        let is_last = idx + 1 == seg_count;
-        let mut seg = div()
-            .w(gpui_kit::relative(pct))
-            .min_w(px(8.0))
-            .h_full()
-            .bg(color)
-            .rounded(px(2.0));
-        if is_first && is_last {
-            seg = seg.rounded(px(999.0));
-        } else if is_first {
-            seg = seg.rounded_l(px(999.0));
-        } else if is_last {
-            seg = seg.rounded_r(px(999.0));
-        }
-        bar = bar.child(seg);
-    }
-
-    soft_group(12.0, 14.0, 9.0, palette)
-        .child(bar)
-        .child(
+        .items_center()
+        .gap(px(spx(s, 3.0)))
+        .children(segments.into_iter().map(|(pct, color)| {
             div()
-                .flex()
-                .items_center()
-                .gap(px(14.0))
-                .child(storage_legend_dot(
-                    palette.accent_blue,
-                    &crate::t!(
-                        "settings.storage.legend_db",
-                        size = format_storage_bytes(usage.db_bytes)
-                    ),
-                    palette,
-                ))
-                .child(storage_legend_dot(
-                    palette.accent_purple,
-                    &crate::t!(
-                        "settings.storage.legend_blobs",
-                        size = format_storage_bytes(usage.blobs_bytes)
-                    ),
-                    palette,
-                ))
-                .child(storage_legend_dot(
-                    palette.accent_green,
-                    &crate::t!(
-                        "settings.storage.legend_thumbs",
-                        size = format_storage_bytes(usage.thumbs_bytes)
-                    ),
-                    palette,
-                )),
-        )
-        .into_any_element()
+                .w(gpui_kit::relative(pct))
+                .min_w(px(spx(s, 8.0)))
+                .h_full()
+                .rounded(px(spx(s, 4.5)))
+                .bg(color)
+        }));
+
+    bento_subcard(
+        10.0,
+        12.0,
+        8.0,
+        LayoutSpec::SETTINGS_CARD_RADIUS,
+        s,
+        palette,
+    )
+    .child(bar)
+    .child(
+        div()
+            .flex()
+            .flex_wrap()
+            .items_center()
+            .gap(px(spx(s, 14.0)))
+            .child(storage_legend_dot(
+                palette.accent_blue,
+                &crate::t!(
+                    "settings.storage.legend_db",
+                    size = format_storage_bytes(usage.db_bytes)
+                ),
+                s,
+                palette,
+            ))
+            .child(storage_legend_dot(
+                palette.accent_purple,
+                &crate::t!(
+                    "settings.storage.legend_blobs",
+                    size = format_storage_bytes(usage.blobs_bytes)
+                ),
+                s,
+                palette,
+            ))
+            .child(storage_legend_dot(
+                palette.accent_green,
+                &crate::t!(
+                    "settings.storage.legend_thumbs",
+                    size = format_storage_bytes(usage.thumbs_bytes)
+                ),
+                s,
+                palette,
+            )),
+    )
+    .into_any_element()
 }
 
-fn storage_legend_dot(color: gpui_kit::Hsla, label: &str, palette: &ThemePalette) -> AnyElement {
+fn storage_legend_dot(
+    color: Hsla,
+    label: &str,
+    ui_scale: f32,
+    palette: &ThemePalette,
+) -> AnyElement {
     div()
         .flex()
         .items_center()
-        .gap(px(5.0))
-        .child(div().size(px(6.0)).rounded(px(999.0)).bg(color))
+        .gap(px(spx(ui_scale, 5.0)))
         .child(
             div()
-                .text_size(px(10.0))
-                .line_height(px(13.0))
+                .size(px(spx(ui_scale, 6.0)))
+                .rounded(px(999.0))
+                .bg(color),
+        )
+        .child(
+            div()
+                .text_size(px(spx(ui_scale, 9.0)))
+                .line_height(px(spx(ui_scale, 12.5)))
                 .text_color(palette.text_muted)
                 .child(label.to_owned()),
         )
         .into_any_element()
 }
 
+#[expect(
+    clippy::too_many_arguments,
+    reason = "retention cell binds id, label, value, highlight state, scale, weight, palette, and click handler"
+)]
 fn retention_selector_cell(
     id: &'static str,
     label: &str,
     value: &str,
     highlight_green: bool,
+    ui_scale: f32,
+    bold_weight: FontWeight,
     palette: &ThemePalette,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
@@ -896,36 +916,39 @@ fn retention_selector_cell(
         .id(id)
         .cursor_pointer()
         .flex_1()
-        .rounded(px(9.0))
-        .bg(palette.bg_window)
+        .min_w_0()
+        .rounded(px(spx(ui_scale, 8.0)))
+        .bg(palette.bg_surface)
         .hover(|s| s.bg(palette.bg_hover))
-        .px(px(12.0))
-        .py(px(9.0))
+        .py(px(spx(ui_scale, 7.0)))
+        .px(px(spx(ui_scale, 10.0)))
+        .flex()
+        .flex_col()
+        .gap(px(spx(ui_scale, 2.0)))
         .on_click(move |ev, win, cx| {
             if !was_blind_drag_consumed() {
                 on_click(ev, win, cx);
             }
         })
-        .flex()
-        .flex_col()
-        .gap(px(3.0))
         .child(
             div()
-                .text_size(px(10.0))
-                .line_height(px(13.0))
+                .text_size(px(spx(ui_scale, 9.0)))
+                .line_height(px(spx(ui_scale, 12.0)))
                 .text_color(palette.text_muted)
+                .truncate()
                 .child(label.to_owned()),
         )
         .child(
             div()
-                .text_size(px(13.0))
-                .line_height(px(17.0))
-                .font_weight(ui_weight_bold())
+                .text_size(px(spx(ui_scale, 11.0)))
+                .line_height(px(spx(ui_scale, 15.0)))
+                .font_weight(bold_weight)
                 .text_color(if highlight_green {
                     palette.accent_green
                 } else {
                     palette.text_primary
                 })
+                .truncate()
                 .child(value.to_owned()),
         )
         .into_any_element()
@@ -941,6 +964,10 @@ fn format_storage_bytes(bytes: u64) -> String {
 }
 
 fn format_thousands(n: u32) -> String {
+    format_thousands_u64(u64::from(n))
+}
+
+fn format_thousands_u64(n: u64) -> String {
     let s = n.to_string();
     let mut out = String::with_capacity(s.len() + s.len() / 3);
     for (idx, ch) in s.chars().rev().enumerate() {

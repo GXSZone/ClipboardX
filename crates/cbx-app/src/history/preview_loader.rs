@@ -1,12 +1,16 @@
-//! Snapshot list synchronization, thumbnail warming, two-tier standby cache reclamation,
-//! hover-preview resolution, active entry loading, and transient feedback for [`HistoryPanel`].
+//! Snapshot list synchronization, vault category filtering, thumbnail warming,
+//! two-tier standby cache reclamation, hover-preview resolution, active entry loading,
+//! and transient feedback for [`HistoryPanel`].
 
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cbx_engine::{ViewFilterState, parse_data_image_uri, parse_query};
-use cbx_model::{ClipItemId, ClipKind, FilterTab, SmartSubtype, VaultRowMeta};
+use cbx_model::{
+    ClipItemId, ClipKind, FilterTab, LayoutSpec, ListItemStyle, SmartSubtype, VaultFilterTab,
+    VaultRowMeta,
+};
 use cbx_ui_primitives::sync_readonly_textarea;
 use gpui_kit::{Context, Image, ImageFormat, Window, px};
 
@@ -45,8 +49,59 @@ pub(crate) fn resolve_anchored_active_index(
     }
 }
 
+fn vault_row_matches_tokens(row: &VaultRowMeta, tokens: &[String]) -> bool {
+    if tokens.is_empty() {
+        return true;
+    }
+    let title = row.title.to_lowercase();
+    let user = row.username.to_lowercase();
+    let url = row.login_url.to_lowercase();
+    let note = row.note.to_lowercase();
+    let py = row.pinyin_index.to_lowercase();
+    tokens.iter().all(|tok| {
+        title.contains(tok)
+            || user.contains(tok)
+            || url.contains(tok)
+            || note.contains(tok)
+            || py.contains(tok)
+    })
+}
+
+/// Filters password-free [`VaultRowMeta`] entries inside the `Accounts` tab by category tab
+/// (`All / Common / Work / Server`) and optional search query tokens.
+pub(crate) fn filter_vault_rows_for_accounts_tab(
+    vault_rows: &[VaultRowMeta],
+    category_tab: VaultFilterTab,
+    raw_query: &str,
+    limit: usize,
+) -> Vec<VaultRowMeta> {
+    if limit == 0 || vault_rows.is_empty() {
+        return Vec::new();
+    }
+    let trimmed = raw_query.trim();
+    let tokens: Vec<String> = if trimmed.is_empty() {
+        Vec::new()
+    } else {
+        let parsed = parse_query(trimmed);
+        let src = if parsed.type_filter == Some(FilterTab::Accounts) {
+            parsed.free_text.trim()
+        } else {
+            trimmed
+        };
+        src.split_whitespace().map(str::to_lowercase).collect()
+    };
+
+    vault_rows
+        .iter()
+        .filter(|row| category_tab.matches(row.category) && vault_row_matches_tokens(row, &tokens))
+        .take(limit)
+        .cloned()
+        .collect()
+}
+
 /// Filters password-free [`VaultRowMeta`] entries against the `All`-tab search query
-/// (case-insensitive across `title`, `username`, `note`, and `pinyin_index`), returning up to `limit` hits.
+/// (case-insensitive across `title`, `username`, `login_url`, `note`, and `pinyin_index`),
+/// returning up to `limit` hits.
 pub(crate) fn filter_vault_rows_for_all_tab(
     vault_rows: &[VaultRowMeta],
     raw_query: &str,
@@ -76,15 +131,7 @@ pub(crate) fn filter_vault_rows_for_all_tab(
         .collect();
     vault_rows
         .iter()
-        .filter(|row| {
-            let title = row.title.to_lowercase();
-            let user = row.username.to_lowercase();
-            let note = row.note.to_lowercase();
-            let py = row.pinyin_index.to_lowercase();
-            tokens.iter().all(|tok| {
-                title.contains(tok) || user.contains(tok) || note.contains(tok) || py.contains(tok)
-            })
-        })
+        .filter(|row| vault_row_matches_tokens(row, &tokens))
         .take(limit)
         .cloned()
         .collect()
@@ -221,9 +268,15 @@ impl HistoryPanel {
         let mut combined = Vec::new();
         if tab == FilterTab::Accounts {
             if vault_unlocked {
-                self.total_count = snap.vault_rows.len() as u64;
-                for entry in snap.vault_rows.iter().take(200) {
-                    combined.push(RowEntry::Vault(entry.clone()));
+                let filtered = filter_vault_rows_for_accounts_tab(
+                    &snap.vault_rows,
+                    self.vault_ui.active_category_tab,
+                    &query,
+                    200,
+                );
+                self.total_count = filtered.len() as u64;
+                for entry in filtered {
+                    combined.push(RowEntry::Vault(entry));
                 }
             } else {
                 self.total_count = 0;
@@ -244,8 +297,9 @@ impl HistoryPanel {
         self.multi_selection.retain_in_rows(&self.rows);
         self.selected_item = None;
         self.prepared_preview = None;
+        let row_stride = self.current_list_row_stride(&cfg);
         self.list_state
-            .reset_with_uniform_height(self.rows.len(), px(cfg.scaled_list_row_stride()));
+            .reset_with_uniform_height(self.rows.len(), px(row_stride));
         if !reset_scroll
             && !self.rows.is_empty()
             && (prev_scroll.item_ix > 0 || f32::from(prev_scroll.offset_in_item) > 0.5)
@@ -301,6 +355,7 @@ impl HistoryPanel {
             return;
         }
         self.active_tab = tab;
+        self.retarget_tab_spring(tab);
         self.fetch_limit = INITIAL_FETCH_LIMIT;
         self.vault_ui.editor_open = false;
         self.vault_ui.reveal_password = false;
@@ -308,6 +363,7 @@ impl HistoryPanel {
         self.revealed_vault_secret = None;
         self.alias_editing_id = None;
         self.group_editing_id = None;
+        self.confirm_clear_open = false;
         self.context_menu = None;
         self.active_index = None;
         self.pointer_hovered_index = None;
@@ -406,12 +462,45 @@ impl HistoryPanel {
     /// Computes the logical vertical center coordinate of list row `ix` inside the visual shell.
     pub(crate) fn row_visual_center_y(&self, ix: usize) -> f32 {
         let cfg = self.runtime.snapshot_config();
-        let stride = cfg.scaled_list_row_stride();
+        let ui_scale = cfg.ui_scale_factor();
+        let top_y = (SLIM_LIST_TOP_LOGICAL_Y * ui_scale).round();
+
+        if self.is_slim
+            && self.active_tab == FilterTab::Accounts
+            && cfg.list_item_style == ListItemStyle::DefaultTwoLine
+        {
+            let font_factor = cfg.ui_font_scale.factor();
+            let rest_stride = (LayoutSpec::LIST_ROW_SLIM_ACCOUNT_HEIGHT * font_factor * ui_scale)
+                .round()
+                + (LayoutSpec::LIST_ROW_VAULT_GAP * ui_scale).round();
+            let expanded_stride =
+                (LayoutSpec::LIST_ROW_SLIM_ACCOUNT_EXPANDED_HEIGHT * font_factor * ui_scale)
+                    .round()
+                    + (LayoutSpec::LIST_ROW_VAULT_GAP * ui_scale).round();
+            let mut y = top_y;
+            for cur in 0..ix {
+                y += if self.active_index == Some(cur) {
+                    expanded_stride
+                } else {
+                    rest_stride
+                };
+            }
+            let half = if self.active_index == Some(ix) {
+                expanded_stride * 0.5
+            } else {
+                rest_stride * 0.5
+            };
+            return (y + half).clamp(
+                top_y + rest_stride * 0.5,
+                cfg.effective_window_height() - 33.0,
+            );
+        }
+
+        let stride = self.current_list_row_stride(&cfg);
         let top = self.list_state.logical_scroll_top();
         let delta_rows = (ix as isize - top.item_ix as isize) as f32;
         let rel_y = delta_rows * stride - f32::from(top.offset_in_item);
         let half = stride * 0.5;
-        let top_y = (SLIM_LIST_TOP_LOGICAL_Y * cfg.ui_scale_factor()).round();
         let center = top_y + rel_y + half;
         center.clamp(top_y + half, cfg.effective_window_height() - 33.0)
     }
@@ -672,7 +761,7 @@ impl HistoryPanel {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::{ClipRowMeta, VaultEntryId};
+    use cbx_model::{ClipRowMeta, VaultCategory, VaultEntryId};
 
     use super::*;
 
@@ -718,12 +807,19 @@ mod tests {
     }
 
     #[test]
-    fn filter_vault_rows_for_all_tab_matches_case_insensitively_and_caps_at_five() {
+    fn filter_vault_rows_matches_categories_and_search_tokens() {
         let rows: Vec<VaultRowMeta> = (1..=8)
             .map(|i| VaultRowMeta {
                 id: VaultEntryId(i),
                 title: format!("GitHub Org {i}"),
                 username: format!("dev{i}@example.com"),
+                login_url: "https://github.com/login".to_owned(),
+                category: if i % 2 == 0 {
+                    VaultCategory::Work
+                } else {
+                    VaultCategory::Server
+                },
+                has_totp: i == 1,
                 note: "production token".to_owned(),
                 auto_submit: false,
                 pinyin_index: "github".to_owned(),
@@ -741,6 +837,14 @@ mod tests {
         assert!(filter_vault_rows_for_all_tab(&rows, "type:code github", 5).is_empty());
         assert_eq!(
             filter_vault_rows_for_all_tab(&rows, "type:accounts dev4", 5).len(),
+            1
+        );
+        assert_eq!(
+            filter_vault_rows_for_accounts_tab(&rows, VaultFilterTab::Work, "", 200).len(),
+            4
+        );
+        assert_eq!(
+            filter_vault_rows_for_accounts_tab(&rows, VaultFilterTab::Server, "dev1", 200).len(),
             1
         );
     }

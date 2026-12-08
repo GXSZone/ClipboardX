@@ -32,9 +32,10 @@ use crate::shell::effect_executor::{
 
 use self::spec::extract_hover_selectable_text;
 pub use self::spec::{
-    HOVER_CARD_GAP, HOVER_CARD_RADIUS, HOVER_IMG_MAX_HEIGHT, HOVER_IMG_MAX_WIDTH,
-    HOVER_IMG_MIN_SIDE, HOVER_POPUP_CANVAS_HEIGHT, HOVER_POPUP_CANVAS_WIDTH, HoverCardGeometry,
-    HoverPreviewSpec, compute_hover_image_geometry, compute_spec_geometry,
+    HOVER_CARD_GAP, HOVER_CARD_RADIUS, HOVER_IMAGE_CARD_PADDING, HOVER_IMAGE_CARD_RADIUS,
+    HOVER_IMAGE_INNER_RADIUS, HOVER_IMG_DEFAULT_HEIGHT, HOVER_IMG_MAX_HEIGHT, HOVER_IMG_MAX_WIDTH,
+    HOVER_IMG_MIN_SIDE, HOVER_IMG_MIN_WIDTH, HOVER_POPUP_CANVAS_HEIGHT, HOVER_POPUP_CANVAS_WIDTH,
+    HoverCardGeometry, HoverPreviewSpec, compute_hover_image_geometry, compute_spec_geometry,
     compute_spec_geometry_with_height, hover_content_supports_custom_height,
 };
 
@@ -191,7 +192,7 @@ impl HoverPreviewPopupView {
             phys_canvas_h: (canvas_h * scale).round() as i32,
             phys_card_w: (geom.card_w * scale).round() as i32,
             phys_card_h: (geom.card_h * scale).round() as i32,
-            phys_card_radius: (HOVER_CARD_RADIUS * scale).round() as i32,
+            phys_card_radius: (geom.card_radius * scale).round() as i32,
             phys_shadow_margin: (window_shadow_margin() * scale).round() as i32,
             phys_row_center_y: self.spec.anchor_row_center_y,
             gap_phys: (HOVER_CARD_GAP * scale).round() as i32,
@@ -244,7 +245,8 @@ impl HoverPreviewPopupView {
         let next_h = AppConfig::clamp_hover_preview_height(start_h + delta_logical)
             .min(HOVER_POPUP_CANVAS_HEIGHT);
         if (next_h - self.spec.geometry.card_h).abs() >= 1.0 {
-            self.spec.geometry.card_h = next_h;
+            self.spec.geometry =
+                compute_spec_geometry_with_height(&self.spec.content, Some(next_h));
             self.sync_popup_hitbox(window, cx);
             cx.notify();
         }
@@ -406,13 +408,13 @@ impl Render for HoverPreviewPopupView {
                     .w(px(geom.card_w))
                     .h(px(geom.card_h))
                     .opacity(cur_opacity)
-                    .rounded(px(HOVER_CARD_RADIUS))
-                    .bg(palette.bg_surface)
-                    .when(fixed_canvas, |d| d.shadow(palette.window_shadows()))
+                    .rounded(px(geom.card_radius))
+                    .bg(palette.bg_window)
+                    .when(fixed_canvas, |d| d.shadow(palette.popover_shadows()))
                     .child(
                         div()
                             .size_full()
-                            .rounded(px(HOVER_CARD_RADIUS))
+                            .rounded(px(geom.card_radius))
                             .overflow_hidden()
                             .child(interior),
                     ),

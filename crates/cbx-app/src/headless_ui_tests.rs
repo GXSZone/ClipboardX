@@ -11,7 +11,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_model::{
-    CapturedClipboardEvent, ClipboardPayload, FilterTab, SettingsTab, TrayAction, VaultEntryDraft,
+    CapturedClipboardEvent, ClipboardPayload, FilterTab, ListItemStyle, SettingsTab, TrayAction,
+    VaultCategory, VaultEntryDraft,
 };
 use gpui_kit::{
     AppContext, Modifiers, MouseButton, Styled, TestAppContext, VisualTestContext, point, px, size,
@@ -300,15 +301,20 @@ fn workspace_headless_renders_history_filters_search_and_settings(cx: &mut TestA
     vcx.run_until_parked();
     assert_eq!(vcx.read(|cx| history.read(cx).test_visible_row_count()), 1);
 
-    // Open Settings and cycle through all 6 tabs, then exit back to History cleanly.
-    for tab in [
-        SettingsTab::General,
-        SettingsTab::Appearance,
-        SettingsTab::VaultPrivacy,
-        SettingsTab::StorageBackup,
-        SettingsTab::OcrPlugins,
-        SettingsTab::AboutUpdates,
-    ] {
+    // Toggle CompactSingleLine (31px) row density and verify headless draw succeeds.
+    runtime.update_config(|cfg| cfg.list_item_style = ListItemStyle::CompactSingleLine);
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.test_set_search_query("", cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(vcx.read(|cx| history.read(cx).test_visible_row_count()), 3);
+    runtime.update_config(|cfg| cfg.list_item_style = ListItemStyle::DefaultTwoLine);
+
+    // Open Settings and cycle through all 9 tabs across the 3 navigation groups, then exit cleanly.
+    for &tab in SettingsTab::ALL {
         vcx.update(|window, cx| {
             workspace.update(cx, |ws, cx| ws.open_settings(Some(tab), window, cx));
             let _ = window.draw(cx);
@@ -348,6 +354,9 @@ fn workspace_headless_vault_lock_screen_enforces_lock_and_unlocks(cx: &mut TestA
         title: "GitHub Production".to_owned(),
         username: "octocat".to_owned(),
         password: Zeroizing::new("s3cr3t-p@ss".to_owned()).to_string(),
+        login_url: "https://github.com/login".to_owned(),
+        category: VaultCategory::Work,
+        totp_secret: "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ".to_owned(),
         note: "release signing account".to_owned(),
         auto_submit: false,
     };

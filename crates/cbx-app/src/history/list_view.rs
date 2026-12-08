@@ -1,25 +1,35 @@
-//! Virtualized clipboard and vault list rows plus slim-mode empty state for [`HistoryPanel`].
+//! Virtualized clipboard and account-vault list rows (two-line seamless rows,
+//! compact single-line rows, vault category filter header, and slim inline vault expansion)
+//! for [`HistoryPanel`].
 
 use std::rc::Rc;
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use cbx_model::{ClipItemId, ClipKind, ClipRowMeta, LayoutSpec, SmartSubtype};
+use cbx_model::{
+    BadgeTone, ClipItemId, ClipKind, ClipRowMeta, LayoutSpec, ListItemStyle, SmartSubtype,
+    UiFontScale,
+};
+use cbx_platform::AutofillAction;
 use cbx_ui_primitives::{
-    AppIcon, KitIcon, ThemePalette, app_icon, extract_color_swatch_hsla, is_blind_dragging,
-    kit_icon, mono_font_family, reset_blind_drag_click_guard, spx, was_blind_drag_consumed,
+    AppIcon, KeycapTone, KitIcon, SeamlessRowGeometry, ThemePalette, app_icon,
+    extract_color_swatch_hsla, inter_font_family, is_blind_dragging, keycap_pill, kit_icon,
+    mono_font_family, reset_blind_drag_click_guard, seamless_list_row_shell, spx, type_badge_tile,
+    was_blind_drag_consumed,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, FontWeight, Image, ImageSource, MouseButton, ObjectFit, Pixels,
-    Point, SharedString, StyledText, div, img, list, px,
+    Point, SharedString, StyledText, div, img, list, px, rgb,
 };
 
 use crate::history::chrome::PanelChromeCtx;
 use crate::history::drag_paste::should_activate_pressed_clip;
-use crate::history::preview::{build_query_highlights, format_relative_time};
-use crate::platform_bridge::ui_weight_bold;
-use crate::vault::{VaultRowActions, render_vault_list_row};
+use crate::history::preview::{build_query_highlights, format_bytes, format_relative_time};
+use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
+use crate::vault::{
+    VaultRowActions, VaultRowRenderSpec, render_vault_category_tabs, render_vault_list_row_v2,
+};
 
 use super::{
     ContextMenuState, HistoryPanel, MAX_FETCH_LIMIT, PanelRequest, RowEntry, RowIconDragState,
@@ -31,6 +41,8 @@ type RowHoverCb = Rc<dyn Fn(usize, bool, &mut App)>;
 type RowContextMenuCb = Rc<dyn Fn(usize, Point<Pixels>, &mut App)>;
 type ClipPressCb = Rc<dyn Fn(ClipItemId, usize, bool, &mut App)>;
 type ClipActivateCb = Rc<dyn Fn(ClipItemId, bool, &mut App)>;
+type ClipPinToggleCb = Rc<dyn Fn(ClipItemId, bool, &mut App)>;
+type ClipFavToggleCb = Rc<dyn Fn(ClipItemId, &mut App)>;
 type RowIconDragStartCb = Rc<dyn Fn(usize, ClipItemId, bool, Point<Pixels>, &mut App)>;
 
 pub(super) struct ClipRowActions {
@@ -39,6 +51,8 @@ pub(super) struct ClipRowActions {
     on_hover: RowHoverCb,
     on_context_menu: RowContextMenuCb,
     on_icon_drag_start: RowIconDragStartCb,
+    on_toggle_pin: ClipPinToggleCb,
+    on_toggle_fav: ClipFavToggleCb,
 }
 
 pub(super) struct ClipRowProps<'a> {
@@ -54,7 +68,52 @@ pub(super) struct ClipRowProps<'a> {
     is_drag_source: bool,
     is_pin_drop_target: bool,
     slim_visual: bool,
+    list_item_style: ListItemStyle,
+    font_scale: UiFontScale,
     ui_scale: f32,
+    use_command_mod: bool,
+    row_height: f32,
+    row_gap: f32,
+}
+
+fn slot_keycap_label(ix: usize, use_command_mod: bool) -> String {
+    let slot = ix + 1;
+    if use_command_mod {
+        format!("⌘{slot}")
+    } else {
+        format!("^{slot}")
+    }
+}
+
+fn summary_is_sensitive(meta_json: &str) -> bool {
+    if meta_json.is_empty() {
+        return false;
+    }
+    serde_json::from_str::<serde_json::Value>(meta_json)
+        .ok()
+        .and_then(|v| v["is_sensitive"].as_bool())
+        .unwrap_or(false)
+}
+
+fn compact_source_pill_text(summary: &ClipRowMeta) -> String {
+    if summary.kind == ClipKind::Image && !summary.ocr_text.trim().is_empty() {
+        return "OCR".to_owned();
+    }
+    match summary.subtype {
+        SmartSubtype::Jwt => return "JWT".to_owned(),
+        SmartSubtype::Timestamp => return "TS".to_owned(),
+        _ => {}
+    }
+    if summary.kind == ClipKind::Files && summary.byte_size > 0 {
+        return format_bytes(summary.byte_size).replace(' ', "");
+    }
+    let src = summary.source_app_name.as_deref().unwrap_or("App").trim();
+    let short: String = src.chars().take(10).collect();
+    if short.is_empty() {
+        "App".to_owned()
+    } else {
+        short
+    }
 }
 
 impl HistoryPanel {
@@ -63,27 +122,113 @@ impl HistoryPanel {
         ctx: &PanelChromeCtx<'_>,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
+        let cfg = self.runtime.snapshot_config();
+        let list_item_style = cfg.list_item_style;
+        let font_scale = cfg.ui_font_scale;
+        let ui_scale = ctx.ui_scale;
+        let slim_visual = ctx.slim_visual;
+        let is_accounts = ctx.is_accounts;
+        let vault_unlocked = ctx.vault_unlocked;
+        let use_cmd = primary_modifier_is_command();
+
+        let category_header = if is_accounts && !slim_visual {
+            let weak_cat = cx.weak_entity();
+            let on_select_cat: crate::vault::VaultFilterTabCb =
+                Rc::new(move |tab, cx: &mut App| {
+                    let _ = weak_cat.update(cx, |panel, cx| {
+                        if panel.vault_ui.active_category_tab != tab {
+                            panel.vault_ui.active_category_tab = tab;
+                            panel.refresh_items_with_scroll(cx, true);
+                        }
+                    });
+                });
+            Some(render_vault_category_tabs(
+                self.vault_ui.active_category_tab,
+                ui_scale,
+                ctx.palette,
+                on_select_cat,
+            ))
+        } else {
+            None
+        };
+
         let rows_snapshot = Rc::clone(&self.rows);
-        if ctx.slim_visual && rows_snapshot.is_empty() {
-            return render_slim_empty_state(ctx.is_accounts, ctx.palette);
+        if rows_snapshot.is_empty() {
+            let empty_view = render_list_empty_state(is_accounts, ui_scale, ctx.palette);
+            return if let Some(header) = category_header {
+                div()
+                    .size_full()
+                    .flex()
+                    .flex_col()
+                    .gap(px(spx(ui_scale, 5.0)))
+                    .child(header)
+                    .child(div().flex_1().min_h_0().w_full().child(empty_view))
+                    .into_any_element()
+            } else {
+                empty_view
+            };
         }
 
         let active_index = self.active_index;
         let pointer_hovered_index = self.pointer_hovered_index;
         let runtime_for_list = Rc::clone(&self.runtime);
+        let on_req_for_list = Rc::clone(&self.on_request);
         let groups_for_list = self.groups.clone();
         let search_query_for_list = self.search_query.clone();
         let mask_sensitive_for_list = ctx.mask_sensitive;
         let active_row_drag = self.row_icon_drag;
         let multi_sel_snapshot = self.multi_selection.clone();
-        let ui_scale = ctx.ui_scale;
-        let slim_visual = ctx.slim_visual;
         let list_palette = ctx.palette.clone();
         let list_weak = cx.weak_entity();
         let total_count_for_list = self.total_count;
         let fetch_limit_for_list = self.fetch_limit;
 
-        list(self.list_state.clone(), move |ix, _window, cx| {
+        let base_clip_h = if slim_visual {
+            LayoutSpec::LIST_ROW_SLIM_HEIGHT
+        } else {
+            LayoutSpec::LIST_ROW_HEIGHT
+        };
+        let clip_row_height = cfg.scaled_list_row_height_for(base_clip_h);
+        let clip_row_gap = cfg.scaled_list_row_gap_for(LayoutSpec::LIST_ROW_GAP);
+
+        if is_accounts && slim_visual && list_item_style == ListItemStyle::DefaultTwoLine {
+            let mut scroll_col = div()
+                .id("slim-vault-variable-scroll")
+                .size_full()
+                .overflow_y_scroll()
+                .flex()
+                .flex_col();
+
+            for (ix, entry) in rows_snapshot.iter().enumerate() {
+                let RowEntry::Vault(v_entry) = entry else {
+                    continue;
+                };
+                let is_active = active_index == Some(ix);
+                let is_pointer_hovered = pointer_hovered_index == Some(ix);
+                let vault_actions =
+                    build_vault_row_actions(&list_weak, &runtime_for_list, &on_req_for_list);
+                let row_el = render_vault_list_row_v2(
+                    VaultRowRenderSpec {
+                        ix,
+                        is_active,
+                        is_pointer_hovered,
+                        is_slim: true,
+                        vault_unlocked,
+                        list_item_style,
+                        font_scale,
+                        ui_scale,
+                        primary_modifier_is_command: use_cmd,
+                    },
+                    v_entry,
+                    &list_palette,
+                    vault_actions,
+                );
+                scroll_col = scroll_col.child(div().w_full().flex_shrink_0().child(row_el));
+            }
+            return scroll_col.into_any_element();
+        }
+
+        let virtual_list = list(self.list_state.clone(), move |ix, _window, cx| {
             let Some(entry) = rows_snapshot.get(ix) else {
                 return div().into_any_element();
             };
@@ -129,14 +274,6 @@ impl HistoryPanel {
                         panel.activate_clip_by_id(clip_id, shift_held, cx);
                     });
                 });
-
-            let weak_act = list_weak.clone();
-            let on_activate: RowIndexCb = Rc::new(move |idx, cx: &mut App| {
-                let _ = weak_act.update(cx, |panel, cx| {
-                    panel.select_index(idx, cx);
-                    panel.activate_selected(false, cx);
-                });
-            });
 
             let weak_hov = list_weak.clone();
             let on_hover: RowHoverCb = Rc::new(move |idx, entered, cx: &mut App| {
@@ -218,6 +355,26 @@ impl HistoryPanel {
                                 cx.notify();
                             });
                         });
+
+                    let weak_pin = list_weak.clone();
+                    let on_toggle_pin: ClipPinToggleCb =
+                        Rc::new(move |clip_id, cur_pinned, cx: &mut App| {
+                            let _ = weak_pin.update(cx, |panel, cx| {
+                                panel.pressed_clip_id = None;
+                                panel.toggle_top_pin_and_follow(clip_id, cur_pinned, cx);
+                            });
+                        });
+
+                    let weak_fav = list_weak.clone();
+                    let on_toggle_fav: ClipFavToggleCb = Rc::new(move |clip_id, cx: &mut App| {
+                        let _ = weak_fav.update(cx, |panel, cx| {
+                            panel.pressed_clip_id = None;
+                            let _ = panel.runtime.engine.toggle_favorite(clip_id);
+                            panel.item_cache.remove(&clip_id);
+                            panel.refresh_items(cx);
+                        });
+                    });
+
                     let is_drag_source = active_row_drag.is_some_and(|d| d.item_id == summary.id);
                     let is_pin_drop_target = active_row_drag.is_some_and(|d| {
                         d.active
@@ -240,6 +397,8 @@ impl HistoryPanel {
                         on_hover,
                         on_context_menu,
                         on_icon_drag_start,
+                        on_toggle_pin,
+                        on_toggle_fav,
                     };
                     render_clip_row(
                         ClipRowProps {
@@ -255,45 +414,168 @@ impl HistoryPanel {
                             is_drag_source,
                             is_pin_drop_target,
                             slim_visual,
+                            list_item_style,
+                            font_scale,
                             ui_scale,
+                            use_command_mod: use_cmd,
+                            row_height: clip_row_height,
+                            row_gap: clip_row_gap,
                         },
                         &list_palette,
                         actions,
                     )
                 }
                 RowEntry::Vault(v_entry) => {
-                    let weak_del = list_weak.clone();
-                    render_vault_list_row(
-                        ix,
-                        v_entry,
-                        is_active,
-                        is_pointer_hovered,
-                        ui_scale,
-                        &list_palette,
-                        VaultRowActions {
-                            on_activate,
-                            on_hover,
-                            on_context_menu,
-                            on_quick_delete: Rc::new(move |id, cx| {
-                                let _ = weak_del.update(cx, |panel, cx| {
-                                    let _ = panel.runtime.engine.delete_vault_entry(id);
-                                    if panel
-                                        .revealed_vault_secret
-                                        .as_ref()
-                                        .is_some_and(|(vid, _)| *vid == id)
-                                    {
-                                        panel.revealed_vault_secret = None;
-                                    }
-                                    panel.refresh_items(cx);
-                                });
-                            }),
+                    let vault_actions =
+                        build_vault_row_actions(&list_weak, &runtime_for_list, &on_req_for_list);
+                    render_vault_list_row_v2(
+                        VaultRowRenderSpec {
+                            ix,
+                            is_active,
+                            is_pointer_hovered,
+                            is_slim: slim_visual,
+                            vault_unlocked,
+                            list_item_style,
+                            font_scale,
+                            ui_scale,
+                            primary_modifier_is_command: use_cmd,
                         },
+                        v_entry,
+                        &list_palette,
+                        vault_actions,
                     )
                 }
             }
         })
         .size_full()
-        .into_any_element()
+        .into_any_element();
+
+        if let Some(header) = category_header {
+            div()
+                .size_full()
+                .flex()
+                .flex_col()
+                .gap(px(spx(ui_scale, 5.0)))
+                .child(header)
+                .child(div().flex_1().min_h_0().w_full().child(virtual_list))
+                .into_any_element()
+        } else {
+            virtual_list
+        }
+    }
+}
+
+fn build_vault_row_actions(
+    list_weak: &gpui_kit::WeakEntity<HistoryPanel>,
+    runtime: &Rc<crate::runtime::AppRuntime>,
+    on_request: &Rc<dyn Fn(PanelRequest)>,
+) -> VaultRowActions {
+    let weak_act = list_weak.clone();
+    let on_activate: RowIndexCb = Rc::new(move |idx, cx: &mut App| {
+        let _ = weak_act.update(cx, |panel, cx| {
+            if panel.is_slim && panel.active_index != Some(idx) {
+                panel.select_index(idx, cx);
+            } else {
+                panel.select_index(idx, cx);
+                panel.activate_selected(false, cx);
+            }
+        });
+    });
+
+    let weak_hov = list_weak.clone();
+    let on_hover: RowHoverCb = Rc::new(move |idx, entered, cx: &mut App| {
+        let _ = weak_hov.update(cx, |panel, cx| {
+            if panel.context_menu.is_some() {
+                return;
+            }
+            let (next_active, next_pointer) = next_hover_state(
+                panel.active_index,
+                panel.pointer_hovered_index,
+                idx,
+                entered,
+            );
+            let active_changed = panel.active_index != next_active;
+            let pointer_changed = panel.pointer_hovered_index != next_pointer;
+            if !active_changed && !pointer_changed {
+                return;
+            }
+            if !panel.is_slim {
+                panel.active_index = next_active;
+            }
+            panel.pointer_hovered_index = next_pointer;
+
+            if !panel.is_slim && !panel.is_editing_inline() {
+                if active_changed {
+                    panel.load_preview_entry();
+                }
+            } else if panel.is_slim {
+                let hover_req =
+                    next_pointer.and_then(|ix| panel.hover_preview_request_for_index(ix, false));
+                (panel.on_request)(PanelRequest::HoverPreview(hover_req));
+            }
+            cx.notify();
+        });
+    });
+
+    let weak_ctx = list_weak.clone();
+    let on_context_menu: RowContextMenuCb = Rc::new(move |idx, pos, cx: &mut App| {
+        let _ = weak_ctx.update(cx, |panel, cx| {
+            (panel.on_request)(PanelRequest::HoverPreview(None));
+            panel.select_index(idx, cx);
+            panel.pointer_hovered_index = None;
+            panel.context_menu = Some(ContextMenuState {
+                row_index: idx,
+                position: pos,
+            });
+            cx.notify();
+        });
+    });
+
+    let weak_del = list_weak.clone();
+    let on_quick_delete = Rc::new(move |id, cx: &mut App| {
+        let _ = weak_del.update(cx, |panel, cx| {
+            let _ = panel.runtime.engine.delete_vault_entry(id);
+            if panel
+                .revealed_vault_secret
+                .as_ref()
+                .is_some_and(|(vid, _)| *vid == id)
+            {
+                panel.revealed_vault_secret = None;
+            }
+            panel.refresh_items(cx);
+        });
+    });
+
+    let rt_af = Rc::clone(runtime);
+    let req_af = Rc::clone(on_request);
+    let on_autofill_inline: Rc<dyn Fn(cbx_model::VaultEntryId, AutofillAction)> =
+        Rc::new(move |id, action| {
+            rt_af.execute_vault_autofill(id, action);
+            (req_af)(PanelRequest::AfterPaste);
+        });
+
+    let weak_cu = list_weak.clone();
+    let on_copy_username_inline = Rc::new(move |id, cx: &mut App| {
+        let _ = weak_cu.update(cx, |panel, cx| {
+            panel.copy_vault_username_by_id(id, cx);
+        });
+    });
+
+    let weak_cp = list_weak.clone();
+    let on_copy_password_inline = Rc::new(move |id, cx: &mut App| {
+        let _ = weak_cp.update(cx, |panel, cx| {
+            panel.copy_vault_password_by_id(id, cx);
+        });
+    });
+
+    VaultRowActions {
+        on_activate,
+        on_hover,
+        on_context_menu,
+        on_quick_delete,
+        on_autofill_inline: Some(on_autofill_inline),
+        on_copy_username_inline: Some(on_copy_username_inline),
+        on_copy_password_inline: Some(on_copy_password_inline),
     }
 }
 
@@ -314,12 +596,45 @@ pub(super) fn display_preview_for_summary(summary: &ClipRowMeta, mask_sensitive:
     summary.preview_text.clone()
 }
 
-/// Renders a single clipboard history row inside the virtualized list.
+fn build_two_line_subtitle(summary: &ClipRowMeta, group_label: Option<&str>) -> String {
+    let source = summary.source_app_name.as_deref().unwrap_or("System");
+    if let Some(snippet) = summary.match_snippet.as_deref() {
+        return format!("{source} · {snippet}");
+    }
+    let rel_time = format_relative_time(summary.updated_at_ms);
+    if summary.kind == ClipKind::Image {
+        let size_str = format_bytes(summary.byte_size);
+        return if !summary.ocr_text.trim().is_empty() {
+            format!(
+                "{rel_time} · {size_str} · {}",
+                crate::t!("preview.ocr_done_tag")
+            )
+        } else {
+            format!("{rel_time} · {size_str}")
+        };
+    }
+    if summary.kind == ClipKind::Files {
+        return format!("{source} · {}", format_bytes(summary.byte_size));
+    }
+    if let Some(gname) = group_label {
+        return format!("{rel_time} · {gname} · {source}");
+    }
+    if let Some(lang) = summary.detected_lang.as_deref().filter(|s| !s.is_empty()) {
+        return format!("{rel_time} · {lang} · {source}");
+    }
+    format!("{rel_time} · {source}")
+}
+
+/// Renders a single clipboard history row in either two-line seamless style or compact 31px style.
 fn render_clip_row(
     props: ClipRowProps<'_>,
     palette: &ThemePalette,
     actions: ClipRowActions,
 ) -> AnyElement {
+    if props.list_item_style == ListItemStyle::CompactSingleLine {
+        return render_clip_row_compact_single(props, palette, actions);
+    }
+
     let ClipRowProps {
         ix,
         summary,
@@ -333,20 +648,17 @@ fn render_clip_row(
         is_drag_source,
         is_pin_drop_target,
         slim_visual,
+        font_scale,
         ui_scale,
+        use_command_mod,
+        row_height,
+        row_gap,
+        ..
     } = props;
-    let row_stride =
-        (LayoutSpec::LIST_ROW_HEIGHT * ui_scale).round() + (4.0 * ui_scale).round().max(3.0);
-    let row_bg = if is_multi_selected {
-        palette.accent_blue_soft
-    } else if is_active {
-        palette.bg_selected
-    } else if is_pointer_hovered {
-        palette.bg_hover
-    } else {
-        gpui_kit::transparent_black()
-    };
 
+    let id = summary.id;
+    let is_pinned = summary.is_pinned;
+    let is_top_pinned = summary.is_top_pinned();
     let alias_trimmed = summary.alias.trim();
     let has_alias = !alias_trimmed.is_empty();
     let is_color = summary.subtype == SmartSubtype::Color;
@@ -354,138 +666,79 @@ fn render_clip_row(
         && (is_color
             || matches!(
                 summary.subtype,
-                SmartSubtype::Code | SmartSubtype::Json | SmartSubtype::Jwt
+                SmartSubtype::Code
+                    | SmartSubtype::Json
+                    | SmartSubtype::Jwt
+                    | SmartSubtype::Timestamp
             ));
-    let source = summary.source_app_name.as_deref().unwrap_or("System");
-    let rel_time = format_relative_time(summary.updated_at_ms);
 
-    let subtitle = if let Some(snippet) = summary.match_snippet.as_deref() {
-        format!("{source} · {snippet}")
-    } else if let Some(gname) = group_label {
-        format!("{source} · {gname}")
-    } else if !summary.ocr_text.trim().is_empty() {
-        format!("{source} · {}", crate::t!("preview.ocr_done_tag"))
-    } else {
-        source.to_owned()
-    };
     let display_title = display_preview_for_summary(summary, mask_sensitive);
     let title_highlights = build_query_highlights(&display_title, search_query, palette);
+    let subtitle = build_two_line_subtitle(summary, group_label);
     let subtitle_highlights = if summary.match_snippet.is_some() {
         build_query_highlights(&subtitle, search_query, palette)
     } else {
         Vec::new()
     };
 
-    let show_paste_action = is_active && slim_visual && !is_multi_selected;
-    let right_tag = if show_paste_action {
-        crate::t!("footer.paste").to_string()
+    let geom = if slim_visual {
+        SeamlessRowGeometry::SLIM_QUICK_PASTE
     } else {
-        rel_time
+        SeamlessRowGeometry::DUAL_HISTORY
     };
 
-    let left_icon_inner: AnyElement = if is_multi_selected {
+    let anchor_sz = spx(ui_scale, 26.0);
+    let anchor_r = spx(ui_scale, 7.0);
+
+    let left_anchor_visual: AnyElement = if is_multi_selected {
         div()
-            .size(px(22.0))
-            .rounded(px(6.0))
+            .size(px(anchor_sz))
+            .rounded(px(anchor_r))
             .bg(palette.accent_blue)
-            .flex_shrink_0()
             .flex()
             .items_center()
             .justify_center()
-            .text_size(px(11.0))
+            .text_size(px(spx(ui_scale, 11.5)))
             .font_weight(FontWeight::BOLD)
             .text_color(palette.accent_on_primary)
             .child("✓")
             .into_any_element()
+    } else if summary.kind == ClipKind::Image {
+        if let Some(decoded) = thumb {
+            div()
+                .size(px(anchor_sz))
+                .rounded(px(anchor_r))
+                .overflow_hidden()
+                .bg(palette.bg_recessed)
+                .child(
+                    img(ImageSource::Image(decoded))
+                        .size_full()
+                        .object_fit(ObjectFit::Cover),
+                )
+                .into_any_element()
+        } else {
+            type_badge_tile("IMG", BadgeTone::Blue, 26.0, 7.0, 9.0, ui_scale, palette)
+                .into_any_element()
+        }
     } else if is_color {
         let swatch = extract_color_swatch_hsla(&summary.preview_text, &summary.meta_json)
             .unwrap_or(palette.accent_blue);
         div()
-            .size(px(22.0))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(div().size(px(16.0)).rounded(px(5.0)).bg(swatch))
-            .into_any_element()
-    } else if summary.kind == ClipKind::Image {
-        div()
-            .size(px(22.0))
-            .rounded(px(5.0))
-            .bg(palette.bg_elevated)
-            .overflow_hidden()
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(if let Some(decoded) = thumb {
-                img(ImageSource::Image(decoded))
-                    .size_full()
-                    .object_fit(ObjectFit::Cover)
-                    .into_any_element()
-            } else {
-                kit_icon(KitIcon::Image, 12.0, palette.text_muted)
-            })
+            .size(px(anchor_sz))
+            .rounded(px(anchor_r))
+            .bg(swatch)
             .into_any_element()
     } else {
-        let ic = match summary.kind {
-            ClipKind::Files => AppIcon::File,
-            _ => match summary.subtype {
-                SmartSubtype::Code | SmartSubtype::Json | SmartSubtype::Jwt => AppIcon::Code,
-                SmartSubtype::Url => AppIcon::Link,
-                _ => AppIcon::Text,
-            },
-        };
-        let fg = if is_active {
-            palette.text_primary
-        } else {
-            palette.text_muted
-        };
-        div()
-            .size(px(22.0))
-            .flex_shrink_0()
-            .flex()
-            .items_center()
-            .justify_center()
-            .child(app_icon(ic, 14.0, fg))
+        let (badge_label, badge_tone) = summary.type_badge();
+        type_badge_tile(badge_label, badge_tone, 26.0, 7.0, 9.0, ui_scale, palette)
             .into_any_element()
     };
 
-    let id = summary.id;
-    let is_pinned = summary.is_pinned;
-    let is_top_pinned = summary.is_top_pinned();
     let on_icon_drag = Rc::clone(&actions.on_icon_drag_start);
-    let left_visual: AnyElement =
-        if !is_multi_selected && is_top_pinned && (is_pointer_hovered || is_drag_source) {
-            let dot_color = palette.accent_blue;
-            let grip_bg = if is_drag_source {
-                palette.accent_blue_soft
-            } else {
-                palette.bg_elevated
-            };
-            let dot = move || div().size(px(2.4)).rounded(px(999.0)).bg(dot_color);
-            div()
-                .size(px(22.0))
-                .rounded(px(6.0))
-                .bg(grip_bg)
-                .flex_shrink_0()
-                .flex()
-                .flex_col()
-                .items_center()
-                .justify_center()
-                .gap(px(2.2))
-                .child(div().flex().gap(px(2.6)).child(dot()).child(dot()))
-                .child(div().flex().gap(px(2.6)).child(dot()).child(dot()))
-                .child(div().flex().gap(px(2.6)).child(dot()).child(dot()))
-                .into_any_element()
-        } else {
-            left_icon_inner
-        };
     let left_slot = div()
         .id(SharedString::from(format!("clip-row-drag-{}", id.0)))
-        .size(px(22.0))
-        .rounded(px(6.0))
-        .hover(|s| s.bg(palette.bg_hover))
+        .size(px(anchor_sz))
+        .rounded(px(anchor_r))
         .flex_shrink_0()
         .cursor_grab()
         .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
@@ -495,18 +748,17 @@ fn render_clip_row(
             cx.stop_propagation();
             on_icon_drag(ix, id, is_top_pinned, ev.position, cx);
         })
-        .child(left_visual);
+        .child(left_anchor_visual);
 
     let title_div = div()
-        .flex_1()
-        .min_w_0()
+        .w_full()
         .when(is_mono_title, |el| el.font_family(mono_font_family()))
-        .text_size(px(spx(ui_scale, 12.0)))
-        .line_height(px(spx(ui_scale, 15.5)))
+        .text_size(px(spx(ui_scale, font_scale.px(11.5))))
+        .line_height(px(spx(ui_scale, font_scale.px(15.0))))
         .font_weight(if is_active || is_multi_selected {
-            FontWeight::MEDIUM
+            ui_weight_bold()
         } else {
-            FontWeight::NORMAL
+            FontWeight::MEDIUM
         })
         .text_color(palette.text_primary)
         .truncate()
@@ -519,8 +771,9 @@ fn render_clip_row(
         });
 
     let subtitle_div = div()
-        .text_size(px(spx(ui_scale, 10.0)))
-        .line_height(px(spx(ui_scale, 13.0)))
+        .w_full()
+        .text_size(px(spx(ui_scale, font_scale.px(9.5))))
+        .line_height(px(spx(ui_scale, font_scale.px(13.0))))
         .text_color(palette.text_muted)
         .truncate()
         .child(if subtitle_highlights.is_empty() {
@@ -531,16 +784,176 @@ fn render_clip_row(
                 .into_any_element()
         });
 
+    let show_micro_actions = (is_active || is_pointer_hovered) && !is_multi_selected;
+    let btn_sz = spx(ui_scale, geom.micro_btn_size);
+    let btn_r = spx(ui_scale, 5.0);
+    let btn_ic_sz = spx(ui_scale, if slim_visual { 10.5 } else { 10.0 });
+    let neutral_btn_bg = palette
+        .bg_subcard
+        .opacity(if is_active { 0.78 } else { 0.90 });
+
+    let on_toggle_pin = Rc::clone(&actions.on_toggle_pin);
+    let on_toggle_fav = Rc::clone(&actions.on_toggle_fav);
+
+    let right_slot: AnyElement = if show_micro_actions {
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(spx(ui_scale, if slim_visual { 3.0 } else { 2.5 })))
+            .child(
+                div()
+                    .id(SharedString::from(format!("clip-row-pin-{}", id.0)))
+                    .cursor_pointer()
+                    .size(px(btn_sz))
+                    .rounded(px(btn_r))
+                    .bg(if is_top_pinned {
+                        palette.accent_blue_soft
+                    } else {
+                        neutral_btn_bg
+                    })
+                    .hover(|s| s.bg(palette.accent_blue_soft))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        reset_blind_drag_click_guard();
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        if !is_blind_dragging() && !was_blind_drag_consumed() {
+                            on_toggle_pin(id, is_top_pinned, cx);
+                        }
+                    })
+                    .child(kit_icon(
+                        KitIcon::Pin,
+                        btn_ic_sz,
+                        if is_top_pinned {
+                            palette.accent_blue
+                        } else {
+                            palette.text_muted
+                        },
+                    )),
+            )
+            .child(
+                div()
+                    .id(SharedString::from(format!("clip-row-fav-{}", id.0)))
+                    .cursor_pointer()
+                    .size(px(btn_sz))
+                    .rounded(px(btn_r))
+                    .bg(if is_pinned {
+                        palette.accent_amber_soft
+                    } else {
+                        neutral_btn_bg
+                    })
+                    .hover(|s| s.bg(palette.accent_amber_soft))
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        reset_blind_drag_click_guard();
+                        cx.stop_propagation();
+                    })
+                    .on_mouse_up(MouseButton::Left, move |_, _, cx| {
+                        cx.stop_propagation();
+                        if !is_blind_dragging() && !was_blind_drag_consumed() {
+                            on_toggle_fav(id, cx);
+                        }
+                    })
+                    .child(kit_icon(
+                        if is_pinned {
+                            KitIcon::StarFill
+                        } else {
+                            KitIcon::Star
+                        },
+                        btn_ic_sz,
+                        if is_pinned {
+                            palette.accent_amber
+                        } else {
+                            palette.text_muted
+                        },
+                    )),
+            )
+            .when(is_active, |el| {
+                el.child(keycap_pill(
+                    "↵",
+                    KeycapTone::Selected,
+                    8.8,
+                    ui_scale,
+                    palette,
+                ))
+            })
+            .when(!is_active && ix < 9, |el| {
+                let k = slot_keycap_label(ix, use_command_mod);
+                el.child(keycap_pill(&k, KeycapTone::Default, 8.8, ui_scale, palette))
+            })
+            .into_any_element()
+    } else {
+        div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(spx(ui_scale, if slim_visual { 5.0 } else { 4.0 })))
+            .when(is_top_pinned, |el| {
+                el.child(kit_icon(
+                    KitIcon::Pin,
+                    spx(ui_scale, 10.0),
+                    palette.accent_blue,
+                ))
+            })
+            .when(is_pinned, |el| {
+                el.child(kit_icon(
+                    KitIcon::StarFill,
+                    spx(ui_scale, 10.0),
+                    palette.accent_amber,
+                ))
+            })
+            .when(!is_multi_selected && ix < 9, |el| {
+                let k = slot_keycap_label(ix, use_command_mod);
+                el.child(keycap_pill(&k, KeycapTone::Muted, 8.8, ui_scale, palette))
+            })
+            .into_any_element()
+    };
+
     let on_press = Rc::clone(&actions.on_press);
     let on_activate = Rc::clone(&actions.on_activate);
     let on_hover = Rc::clone(&actions.on_hover);
     let on_ctx = Rc::clone(&actions.on_context_menu);
 
+    let mut shell = seamless_list_row_shell(
+        SharedString::from(format!("clip-row-shell-{}", id.0)),
+        geom,
+        row_height,
+        is_active || is_multi_selected,
+        is_pointer_hovered,
+        ui_scale,
+        palette,
+    )
+    .relative()
+    .when(is_multi_selected && !is_active, |el| {
+        el.bg(palette.accent_blue_soft)
+    })
+    .when(is_drag_source, |el| el.opacity(0.55));
+
+    if is_pin_drop_target {
+        shell = shell.child(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(8.0))
+                .right(px(8.0))
+                .h(px(2.0))
+                .rounded(px(99.0))
+                .bg(palette.accent_blue),
+        );
+    }
+
     div()
         .id(SharedString::from(format!("clip-row-{}", id.0)))
         .w_full()
-        .h(px(row_stride))
-        .pb(px(2.0))
+        .h(px(row_height + row_gap))
+        .pb(px(row_gap))
         .on_hover(move |hovered, _, cx| {
             if !is_blind_dragging() {
                 on_hover(ix, *hovered, cx);
@@ -560,30 +973,7 @@ fn render_clip_row(
             on_ctx(ix, ev.position, cx);
         })
         .child(
-            div()
-                .relative()
-                .size_full()
-                .rounded(px(9.0))
-                .bg(row_bg)
-                .when(is_drag_source, |el| el.opacity(0.55))
-                .px(px(10.0))
-                .py(px(6.0))
-                .cursor_pointer()
-                .flex()
-                .items_center()
-                .gap(px(10.0))
-                .when(is_pin_drop_target, |el| {
-                    el.child(
-                        div()
-                            .absolute()
-                            .top(px(0.0))
-                            .left(px(8.0))
-                            .right(px(8.0))
-                            .h(px(2.0))
-                            .rounded(px(99.0))
-                            .bg(palette.accent_blue),
-                    )
-                })
+            shell
                 .child(left_slot)
                 .child(
                     div()
@@ -592,77 +982,264 @@ fn render_clip_row(
                         .flex()
                         .flex_col()
                         .justify_center()
-                        .gap(px(2.0))
-                        .child(
-                            div()
-                                .flex()
-                                .items_center()
-                                .gap(px(4.0))
-                                .min_w_0()
-                                .when(is_top_pinned, |el| {
-                                    el.child(kit_icon(KitIcon::Pin, 9.5, palette.accent_blue))
-                                })
-                                .when(is_pinned, |el| {
-                                    el.child(kit_icon(KitIcon::StarFill, 9.5, palette.accent_amber))
-                                })
-                                .child(title_div),
-                        )
+                        .gap(px(spx(ui_scale, if slim_visual { 1.5 } else { 2.0 })))
+                        .child(title_div)
                         .child(subtitle_div),
                 )
-                .child(
-                    div()
-                        .flex_shrink_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(5.0))
-                        .child(
-                            div()
-                                .text_size(px(10.0))
-                                .line_height(px(13.0))
-                                .font_weight(if show_paste_action {
-                                    FontWeight::MEDIUM
-                                } else {
-                                    FontWeight::NORMAL
-                                })
-                                .text_color(if show_paste_action {
-                                    palette.accent_blue
-                                } else {
-                                    palette.text_muted
-                                })
-                                .child(right_tag),
-                        )
-                        .when(!show_paste_action && !is_multi_selected && ix < 9, |el| {
-                            el.child(
-                                div()
-                                    .px(px(3.5))
-                                    .py(px(1.0))
-                                    .rounded(px(4.0))
-                                    .bg(palette.bg_elevated)
-                                    .font_family(mono_font_family())
-                                    .text_size(px(8.5))
-                                    .line_height(px(11.0))
-                                    .text_color(palette.text_muted)
-                                    .child(format!("^{}", ix + 1)),
-                            )
-                        }),
-                ),
+                .child(right_slot),
         )
         .into_any_element()
 }
 
-fn render_slim_empty_state(is_accounts: bool, palette: &ThemePalette) -> AnyElement {
+/// Renders the compact 31px single-line geek variant (`SeamlessRowGeometry::COMPACT_SINGLE_31`).
+fn render_clip_row_compact_single(
+    props: ClipRowProps<'_>,
+    palette: &ThemePalette,
+    actions: ClipRowActions,
+) -> AnyElement {
+    let ClipRowProps {
+        ix,
+        summary,
+        thumb,
+        search_query,
+        mask_sensitive,
+        is_active,
+        is_multi_selected,
+        is_pointer_hovered,
+        is_drag_source,
+        is_pin_drop_target,
+        font_scale,
+        ui_scale,
+        use_command_mod,
+        row_height,
+        row_gap,
+        ..
+    } = props;
+
+    let id = summary.id;
+    let is_top_pinned = summary.is_top_pinned();
+    let has_alias = !summary.alias.trim().is_empty();
+    let is_sensitive = summary_is_sensitive(&summary.meta_json);
+    let is_color = summary.subtype == SmartSubtype::Color;
+    let is_mono = !has_alias
+        && (is_color
+            || is_sensitive
+            || matches!(
+                summary.subtype,
+                SmartSubtype::Code
+                    | SmartSubtype::Json
+                    | SmartSubtype::Jwt
+                    | SmartSubtype::Timestamp
+            ));
+
+    let ic_sz = spx(ui_scale, 13.0);
+    let left_visual: AnyElement = if is_multi_selected {
+        div()
+            .size(px(spx(ui_scale, 14.0)))
+            .rounded(px(spx(ui_scale, 4.0)))
+            .bg(palette.accent_blue)
+            .flex()
+            .items_center()
+            .justify_center()
+            .text_size(px(spx(ui_scale, 9.0)))
+            .font_weight(FontWeight::BOLD)
+            .text_color(palette.accent_on_primary)
+            .child("✓")
+            .into_any_element()
+    } else if is_color {
+        let swatch = extract_color_swatch_hsla(&summary.preview_text, &summary.meta_json)
+            .unwrap_or(palette.accent_blue);
+        div()
+            .size(px(ic_sz))
+            .rounded(px(spx(ui_scale, 4.0)))
+            .bg(swatch)
+            .into_any_element()
+    } else if summary.kind == ClipKind::Image {
+        let thumb_sz = spx(ui_scale, 16.0);
+        if let Some(decoded) = thumb {
+            div()
+                .size(px(thumb_sz))
+                .rounded(px(spx(ui_scale, 4.0)))
+                .overflow_hidden()
+                .bg(palette.bg_recessed)
+                .child(
+                    img(ImageSource::Image(decoded))
+                        .size_full()
+                        .object_fit(ObjectFit::Cover),
+                )
+                .into_any_element()
+        } else {
+            kit_icon(KitIcon::Image, ic_sz, palette.accent_blue)
+        }
+    } else if is_sensitive || summary.subtype == SmartSubtype::Jwt {
+        app_icon(AppIcon::Shield, ic_sz, palette.accent_red)
+    } else if summary.subtype == SmartSubtype::Url {
+        app_icon(AppIcon::Link, ic_sz, palette.accent_green)
+    } else if matches!(summary.subtype, SmartSubtype::Code | SmartSubtype::Json) {
+        app_icon(AppIcon::Code, ic_sz, palette.accent_purple)
+    } else if summary.subtype == SmartSubtype::Timestamp {
+        let cyan_fg = if palette.is_dark {
+            rgb(0x38BDF8).into()
+        } else {
+            rgb(0x0284C7).into()
+        };
+        app_icon(AppIcon::Clock, ic_sz, cyan_fg)
+    } else if summary.kind == ClipKind::Files {
+        app_icon(AppIcon::File, ic_sz, palette.text_tertiary)
+    } else {
+        app_icon(AppIcon::Text, ic_sz, palette.text_muted)
+    };
+
+    let on_icon_drag = Rc::clone(&actions.on_icon_drag_start);
+    let left_slot = div()
+        .id(SharedString::from(format!("clip-row-drag-{}", id.0)))
+        .flex_shrink_0()
+        .flex()
+        .items_center()
+        .justify_center()
+        .cursor_grab()
+        .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+            if ev.modifiers.secondary(cx) {
+                return;
+            }
+            cx.stop_propagation();
+            on_icon_drag(ix, id, is_top_pinned, ev.position, cx);
+        })
+        .child(left_visual);
+
+    let display_title = display_preview_for_summary(summary, mask_sensitive);
+    let title_highlights = build_query_highlights(&display_title, search_query, palette);
+    let pill_label = compact_source_pill_text(summary);
+
+    let on_press = Rc::clone(&actions.on_press);
+    let on_activate = Rc::clone(&actions.on_activate);
+    let on_hover = Rc::clone(&actions.on_hover);
+    let on_ctx = Rc::clone(&actions.on_context_menu);
+
+    let mut shell = seamless_list_row_shell(
+        SharedString::from(format!("clip-row-compact-{}", id.0)),
+        SeamlessRowGeometry::COMPACT_SINGLE_31,
+        row_height,
+        is_active || is_multi_selected,
+        is_pointer_hovered,
+        ui_scale,
+        palette,
+    )
+    .relative()
+    .when(is_multi_selected && !is_active, |el| {
+        el.bg(palette.accent_blue_soft)
+    })
+    .when(is_drag_source, |el| el.opacity(0.55));
+
+    if is_pin_drop_target {
+        shell = shell.child(
+            div()
+                .absolute()
+                .top(px(0.0))
+                .left(px(6.0))
+                .right(px(6.0))
+                .h(px(2.0))
+                .rounded(px(99.0))
+                .bg(palette.accent_blue),
+        );
+    }
+
+    div()
+        .id(SharedString::from(format!("clip-row-{}", id.0)))
+        .w_full()
+        .h(px(row_height + row_gap))
+        .pb(px(row_gap))
+        .on_hover(move |hovered, _, cx| {
+            if !is_blind_dragging() {
+                on_hover(ix, *hovered, cx);
+            }
+        })
+        .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+            reset_blind_drag_click_guard();
+            on_press(id, ix, ev.modifiers.secondary(cx), cx);
+        })
+        .on_mouse_up(MouseButton::Left, move |ev, _, cx| {
+            if !ev.modifiers.secondary(cx) && !is_blind_dragging() && !was_blind_drag_consumed() {
+                on_activate(id, ev.modifiers.shift, cx);
+            }
+        })
+        .on_mouse_down(MouseButton::Right, move |ev, _, cx| {
+            cx.stop_propagation();
+            on_ctx(ix, ev.position, cx);
+        })
+        .child(
+            shell
+                .child(left_slot)
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .when(is_mono, |el| el.font_family(mono_font_family()))
+                        .text_size(px(spx(ui_scale, font_scale.px(10.8))))
+                        .line_height(px(spx(ui_scale, font_scale.px(14.0))))
+                        .font_weight(if is_active || is_multi_selected {
+                            ui_weight_bold()
+                        } else {
+                            FontWeight::MEDIUM
+                        })
+                        .text_color(palette.text_primary)
+                        .truncate()
+                        .child(if title_highlights.is_empty() {
+                            StyledText::new(display_title).into_any_element()
+                        } else {
+                            StyledText::new(display_title)
+                                .with_highlights(title_highlights)
+                                .into_any_element()
+                        }),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .rounded(px(spx(ui_scale, 4.0)))
+                        .bg(if is_active {
+                            palette.bg_subcard
+                        } else {
+                            palette.bg_control_secondary
+                        })
+                        .px(px(spx(ui_scale, 5.0)))
+                        .py(px(spx(ui_scale, 1.5)))
+                        .font_family(inter_font_family())
+                        .text_size(px(spx(ui_scale, 8.5)))
+                        .line_height(px(spx(ui_scale, 11.0)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_muted)
+                        .child(pill_label),
+                )
+                .when(is_active, |el| {
+                    el.child(keycap_pill(
+                        "↵",
+                        KeycapTone::SolidBlue,
+                        8.5,
+                        ui_scale,
+                        palette,
+                    ))
+                })
+                .when(!is_active && !is_multi_selected && ix < 9, |el| {
+                    let k = slot_keycap_label(ix, use_command_mod);
+                    el.child(keycap_pill(&k, KeycapTone::Default, 8.5, ui_scale, palette))
+                }),
+        )
+        .into_any_element()
+}
+
+fn render_list_empty_state(is_accounts: bool, ui_scale: f32, palette: &ThemePalette) -> AnyElement {
     let (badge, badge_bg, badge_fg, title, hint) = if is_accounts {
         (
             "KEY",
             palette.accent_amber_soft,
-            palette.accent_amber,
+            palette.accent_amber_ink,
             crate::t!("vault.empty_title").to_string(),
             crate::t!("vault.empty_hint").to_string(),
         )
     } else {
         (
             "CX",
-            palette.bg_elevated,
+            palette.accent_blue_soft,
             palette.accent_blue,
             crate::t!("search.empty_title").to_string(),
             crate::t!("search.empty_hint").to_string(),
@@ -671,39 +1248,39 @@ fn render_slim_empty_state(is_accounts: bool, palette: &ThemePalette) -> AnyElem
 
     div()
         .size_full()
-        .rounded(px(10.0))
+        .rounded(px(spx(ui_scale, 10.0)))
         .bg(palette.bg_surface)
-        .px(px(20.0))
+        .px(px(spx(ui_scale, 20.0)))
         .flex()
         .flex_col()
         .items_center()
         .justify_center()
-        .gap(px(6.0))
+        .gap(px(spx(ui_scale, 6.0)))
         .child(
             div()
-                .size(px(34.0))
-                .rounded(px(10.0))
+                .size(px(spx(ui_scale, 34.0)))
+                .rounded(px(spx(ui_scale, 10.0)))
                 .bg(badge_bg)
                 .flex()
                 .items_center()
                 .justify_center()
                 .font_family(mono_font_family())
-                .text_size(px(11.0))
+                .text_size(px(spx(ui_scale, 11.0)))
                 .font_weight(FontWeight::BOLD)
                 .text_color(badge_fg)
                 .child(badge),
         )
         .child(
             div()
-                .text_size(px(12.5))
+                .text_size(px(spx(ui_scale, 12.5)))
                 .font_weight(ui_weight_bold())
                 .text_color(palette.text_primary)
                 .child(title),
         )
         .child(
             div()
-                .text_size(px(10.5))
-                .line_height(px(15.0))
+                .text_size(px(spx(ui_scale, 10.5)))
+                .line_height(px(spx(ui_scale, 15.0)))
                 .text_color(palette.text_muted)
                 .text_center()
                 .child(hint),

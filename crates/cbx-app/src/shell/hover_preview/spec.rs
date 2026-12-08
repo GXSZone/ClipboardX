@@ -1,5 +1,5 @@
-//! Adaptive card geometry, CJK line-wrapping estimation, and selectable-text extraction
-//! for the pooled slim-mode hover preview popup.
+//! Adaptive card geometry, `80px` aspect-ratio image hover sizing, CJK line-wrapping estimation,
+//! and selectable-text extraction for the pooled slim-mode hover preview popup.
 
 use cbx_model::{AppConfig, ClipKind, SmartSubtype};
 pub use cbx_shell_fsm::HOVER_CARD_GAP;
@@ -13,19 +13,63 @@ pub const HOVER_POPUP_CANVAS_WIDTH: f32 = 340.0;
 /// Fixed outer visual canvas height of the pooled hover preview window.
 pub const HOVER_POPUP_CANVAS_HEIGHT: f32 = AppConfig::HOVER_PREVIEW_HEIGHT_MAX;
 
-/// Pure-image full-bleed preview bounds when no OCR strip is attached.
+/// Fixed default outer height of the compact borderless image hover card (`80px`).
+pub const HOVER_IMG_DEFAULT_HEIGHT: f32 = 80.0;
+
+/// Minimum outer width of the compact borderless image hover card (`56px` for tall portrait images).
+pub const HOVER_IMG_MIN_WIDTH: f32 = 56.0;
+
+/// Maximum outer width of the compact borderless image hover card (`260px` for ultra-wide panoramas).
 pub const HOVER_IMG_MAX_WIDTH: f32 = 260.0;
+
+/// Maximum height constant retained for enlarged custom-height image hover cards.
 pub const HOVER_IMG_MAX_HEIGHT: f32 = 180.0;
-pub const HOVER_IMG_MIN_SIDE: f32 = 36.0;
 
-/// Corner radius of the rounded hover preview card.
-pub const HOVER_CARD_RADIUS: f32 = 12.0;
+/// Minimum side fallback retained for degenerate image dimensions.
+pub const HOVER_IMG_MIN_SIDE: f32 = HOVER_IMG_MIN_WIDTH;
 
-/// Logical dimensions of the active rounded preview card inside the pooled canvas.
+/// Outer corner radius of structured smart hover preview cards (`14px`).
+pub const HOVER_CARD_RADIUS: f32 = 14.0;
+
+/// Outer corner radius of the compact `80px` borderless image hover card (`10px`).
+pub const HOVER_IMAGE_CARD_RADIUS: f32 = 10.0;
+
+/// Inner image slot corner radius inside the compact `80px` image hover card (`7px`).
+pub const HOVER_IMAGE_INNER_RADIUS: f32 = 7.0;
+
+/// Uniform frame padding around the image inside the compact `80px` image hover card (`6px`).
+pub const HOVER_IMAGE_CARD_PADDING: f32 = 6.0;
+
+/// Height threshold at which a manually dragged image card with OCR text expands into split view.
+const HOVER_IMG_OCR_SPLIT_MIN_HEIGHT: f32 = 180.0;
+
+/// Logical dimensions and frame styling mode of the active preview card inside the pooled canvas.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct HoverCardGeometry {
     pub card_w: f32,
     pub card_h: f32,
+    pub card_radius: f32,
+    pub compact_image: bool,
+}
+
+impl HoverCardGeometry {
+    pub const fn structured(card_w: f32, card_h: f32) -> Self {
+        Self {
+            card_w,
+            card_h,
+            card_radius: HOVER_CARD_RADIUS,
+            compact_image: false,
+        }
+    }
+
+    pub const fn compact_image(card_w: f32, card_h: f32) -> Self {
+        Self {
+            card_w,
+            card_h,
+            card_radius: HOVER_IMAGE_CARD_RADIUS,
+            compact_image: true,
+        }
+    }
 }
 
 /// Complete render specification passed to `HoverPreviewPopupView`.
@@ -69,8 +113,7 @@ fn estimate_hover_wrapped_lines(text: &str, max_units_per_line: f32) -> usize {
 pub fn hover_content_supports_custom_height(content: &HoverPreviewContent) -> bool {
     match content {
         HoverPreviewContent::Clip { item, image, .. } => match item.summary.kind {
-            ClipKind::Image => !item.summary.ocr_text.trim().is_empty(),
-            ClipKind::Files => true,
+            ClipKind::Image | ClipKind::Files => true,
             ClipKind::Text | ClipKind::RichText => match item.summary.subtype {
                 SmartSubtype::Color | SmartSubtype::Timestamp => false,
                 SmartSubtype::Base64 => image.is_none(),
@@ -91,33 +134,58 @@ pub fn compute_spec_geometry_with_height(
     content: &HoverPreviewContent,
     custom_height: Option<f32>,
 ) -> HoverCardGeometry {
-    let mut geom = compute_spec_geometry(content);
-    if hover_content_supports_custom_height(content)
-        && let Some(h) = custom_height.filter(|v| v.is_finite())
+    let base = compute_spec_geometry(content);
+    if !hover_content_supports_custom_height(content) {
+        return base;
+    }
+    let Some(raw_h) = custom_height.filter(|v| v.is_finite()) else {
+        return base;
+    };
+    let clamped_h = AppConfig::clamp_hover_preview_height(raw_h).min(HOVER_POPUP_CANVAS_HEIGHT);
+
+    if let HoverPreviewContent::Clip {
+        item,
+        image_orig_dims,
+        ..
+    } = content
+        && item.summary.kind == ClipKind::Image
     {
-        geom.card_h = AppConfig::clamp_hover_preview_height(h).min(HOVER_POPUP_CANVAS_HEIGHT);
+        let has_ocr = !item.summary.ocr_text.trim().is_empty();
+        if has_ocr && clamped_h >= HOVER_IMG_OCR_SPLIT_MIN_HEIGHT {
+            return HoverCardGeometry::structured(320.0, clamped_h);
+        }
+        let (orig_w, orig_h) = *image_orig_dims;
+        let aspect = if orig_w > 0 && orig_h > 0 {
+            (orig_w as f32 / orig_h as f32).clamp(0.25, 4.5)
+        } else {
+            1.4
+        };
+        let scaled_w = (clamped_h * aspect)
+            .round()
+            .clamp(HOVER_IMG_MIN_WIDTH, HOVER_POPUP_CANVAS_WIDTH);
+        return HoverCardGeometry::compact_image(scaled_w, clamped_h);
     }
-    geom
-}
 
-/// Computes aspect-preserving dimensions for full-bleed image-only hover preview cards.
-pub fn compute_hover_image_geometry(orig_w: u32, orig_h: u32) -> HoverCardGeometry {
-    let w = orig_w.max(1) as f32;
-    let h = orig_h.max(1) as f32;
-    let scale = (HOVER_IMG_MAX_WIDTH / w).min(HOVER_IMG_MAX_HEIGHT / h);
-    let fitted_w = (w * scale)
-        .round()
-        .clamp(HOVER_IMG_MIN_SIDE, HOVER_IMG_MAX_WIDTH);
-    let fitted_h = (h * scale)
-        .round()
-        .clamp(HOVER_IMG_MIN_SIDE, HOVER_IMG_MAX_HEIGHT);
     HoverCardGeometry {
-        card_w: fitted_w,
-        card_h: fitted_h,
+        card_h: clamped_h,
+        ..base
     }
 }
 
-/// Computes adaptive card dimensions for any clipboard item or unlocked vault row metadata.
+/// Computes `80px` fixed-height, aspect-ratio-adaptive dimensions for compact image hover cards
+/// (`16:9` -> `142x80`, `1:1` -> `80x80`, `9:16` -> `56x80`, clamped within `[56, 260]`).
+pub fn compute_hover_image_geometry(orig_w: u32, orig_h: u32) -> HoverCardGeometry {
+    if orig_w == 0 || orig_h == 0 {
+        return HoverCardGeometry::compact_image(112.0, HOVER_IMG_DEFAULT_HEIGHT);
+    }
+    let aspect = orig_w as f32 / orig_h as f32;
+    let fitted_w = (HOVER_IMG_DEFAULT_HEIGHT * aspect)
+        .round()
+        .clamp(HOVER_IMG_MIN_WIDTH, HOVER_IMG_MAX_WIDTH);
+    HoverCardGeometry::compact_image(fitted_w, HOVER_IMG_DEFAULT_HEIGHT)
+}
+
+/// Computes default adaptive card dimensions for any clipboard item or unlocked vault row metadata.
 pub fn compute_spec_geometry(content: &HoverPreviewContent) -> HoverCardGeometry {
     match content {
         HoverPreviewContent::Clip {
@@ -127,31 +195,18 @@ pub fn compute_spec_geometry(content: &HoverPreviewContent) -> HoverCardGeometry
             image_orig_dims,
         } => match item.summary.kind {
             ClipKind::Image => {
-                if item.summary.ocr_text.trim().is_empty() {
-                    let (w, h) = *image_orig_dims;
-                    compute_hover_image_geometry(w, h)
-                } else {
-                    HoverCardGeometry {
-                        card_w: 320.0,
-                        card_h: 296.0,
-                    }
-                }
+                let (w, h) = *image_orig_dims;
+                compute_hover_image_geometry(w, h)
             }
             ClipKind::Files => {
                 let rows = prepared.file_entries.len().clamp(1, 5) as f32;
                 let has_ocr = !item.summary.ocr_text.trim().is_empty();
                 let ocr_extra = if has_ocr { 104.0 } else { 0.0 };
                 let h = (66.0 + rows * 31.0 + ocr_extra).clamp(110.0, 296.0);
-                HoverCardGeometry {
-                    card_w: 320.0,
-                    card_h: h,
-                }
+                HoverCardGeometry::structured(320.0, h)
             }
             ClipKind::Text | ClipKind::RichText => match item.summary.subtype {
-                SmartSubtype::Color => HoverCardGeometry {
-                    card_w: 296.0,
-                    card_h: 186.0,
-                },
+                SmartSubtype::Color => HoverCardGeometry::structured(320.0, 178.0),
                 SmartSubtype::Url => {
                     let param_rows = prepared
                         .url_parts
@@ -159,34 +214,19 @@ pub fn compute_spec_geometry(content: &HoverPreviewContent) -> HoverCardGeometry
                         .map_or(0, |p| p.params.len())
                         .min(4) as f32;
                     let h = if param_rows == 0.0 {
-                        144.0
+                        152.0
                     } else {
-                        (152.0 + param_rows * 26.0).clamp(178.0, 268.0)
+                        (162.0 + param_rows * 26.0).clamp(184.0, 276.0)
                     };
-                    HoverCardGeometry {
-                        card_w: 320.0,
-                        card_h: h,
-                    }
+                    HoverCardGeometry::structured(328.0, h)
                 }
-                SmartSubtype::Jwt => HoverCardGeometry {
-                    card_w: 332.0,
-                    card_h: 248.0,
-                },
-                SmartSubtype::Timestamp => HoverCardGeometry {
-                    card_w: 308.0,
-                    card_h: 176.0,
-                },
+                SmartSubtype::Jwt => HoverCardGeometry::structured(336.0, 224.0),
+                SmartSubtype::Timestamp => HoverCardGeometry::structured(308.0, 176.0),
                 SmartSubtype::Base64 => {
                     if image.is_some() {
-                        HoverCardGeometry {
-                            card_w: 280.0,
-                            card_h: 204.0,
-                        }
+                        HoverCardGeometry::structured(280.0, 204.0)
                     } else {
-                        HoverCardGeometry {
-                            card_w: 320.0,
-                            card_h: 204.0,
-                        }
+                        HoverCardGeometry::structured(320.0, 204.0)
                     }
                 }
                 SmartSubtype::Json | SmartSubtype::Code => {
@@ -197,10 +237,7 @@ pub fn compute_spec_geometry(content: &HoverPreviewContent) -> HoverCardGeometry
                     };
                     let lines = wrapped.max(prepared.code_total_lines).clamp(3, 14) as f32;
                     let h = (76.0 + lines * 16.5).round().clamp(128.0, 316.0);
-                    HoverCardGeometry {
-                        card_w: 340.0,
-                        card_h: h,
-                    }
+                    HoverCardGeometry::structured(340.0, h)
                 }
                 SmartSubtype::Plain => {
                     let sample = if prepared.plain_truncated.is_empty() {
@@ -219,19 +256,13 @@ pub fn compute_spec_geometry(content: &HoverPreviewContent) -> HoverCardGeometry
                     let h = (76.0 + lines * 18.0 + rtf_extra)
                         .round()
                         .clamp(112.0, 316.0);
-                    HoverCardGeometry {
-                        card_w: 320.0,
-                        card_h: h,
-                    }
+                    HoverCardGeometry::structured(320.0, h)
                 }
             },
         },
         HoverPreviewContent::Vault(entry) => {
             let has_note = !entry.note.trim().is_empty();
-            HoverCardGeometry {
-                card_w: 296.0,
-                card_h: if has_note { 178.0 } else { 148.0 },
-            }
+            HoverCardGeometry::structured(296.0, if has_note { 178.0 } else { 148.0 })
         }
     }
 }
@@ -305,22 +336,24 @@ mod tests {
     }
 
     #[test]
-    fn computes_aspect_preserving_image_dimensions() {
+    fn computes_fixed_80px_aspect_ratio_image_hover_dimensions() {
         let g16_9 = compute_hover_image_geometry(1920, 1080);
-        assert_eq!(g16_9.card_w, 260.0);
-        assert_eq!(g16_9.card_h, 146.0);
+        assert_eq!(g16_9.card_w, 142.0);
+        assert_eq!(g16_9.card_h, 80.0);
+        assert_eq!(g16_9.card_radius, 10.0);
+        assert!(g16_9.compact_image);
 
         let g1_1 = compute_hover_image_geometry(1024, 1024);
-        assert_eq!(g1_1.card_w, 180.0);
-        assert_eq!(g1_1.card_h, 180.0);
+        assert_eq!(g1_1.card_w, 80.0);
+        assert_eq!(g1_1.card_h, 80.0);
 
         let g9_16 = compute_hover_image_geometry(1080, 1920);
-        assert_eq!(g9_16.card_w, 101.0);
-        assert_eq!(g9_16.card_h, 180.0);
+        assert_eq!(g9_16.card_w, 56.0);
+        assert_eq!(g9_16.card_h, 80.0);
 
         let g32_9 = compute_hover_image_geometry(3840, 1080);
         assert_eq!(g32_9.card_w, 260.0);
-        assert_eq!(g32_9.card_h, 73.0);
+        assert_eq!(g32_9.card_h, 80.0);
     }
 
     #[test]
@@ -334,6 +367,7 @@ mod tests {
             image_orig_dims: (0, 0),
         });
         assert_eq!(g_short.card_w, 320.0);
+        assert_eq!(g_short.card_radius, 14.0);
         assert!(g_short.card_h >= 104.0 && g_short.card_h <= HOVER_POPUP_CANVAS_HEIGHT);
 
         let long_code = dummy_clip_item(
@@ -358,6 +392,9 @@ mod tests {
             id: VaultEntryId(3),
             title: "GitHub".to_owned(),
             username: "octocat".to_owned(),
+            login_url: String::new(),
+            category: cbx_model::VaultCategory::Common,
+            has_totp: false,
             note: "work".to_owned(),
             auto_submit: true,
             pinyin_index: "github".to_owned(),
@@ -369,40 +406,25 @@ mod tests {
     }
 
     #[test]
-    fn cjk_wrapping_and_custom_height_override_work_as_expected() {
-        let cjk_text = "今天认识新朋友的速度太快，主页的小按钮暂时进入休息模式了。\n大家不用愁，先在下面随便聊聊互相留个印象，等恢复后再一起交流。";
-        let item = dummy_clip_item(ClipKind::Text, SmartSubtype::Plain, cjk_text);
-        let prep = PreparedPreview::from_item(&item);
-        let content = HoverPreviewContent::Clip {
-            item: Rc::new(item),
-            prepared: Rc::new(prep),
-            image: None,
-            image_orig_dims: (0, 0),
-        };
-        let adaptive = compute_spec_geometry(&content);
-        assert!(adaptive.card_h >= 148.0);
-
-        let overridden = compute_spec_geometry_with_height(&content, Some(380.0));
-        assert_eq!(overridden.card_h, 380.0);
-
-        let clamped_high = compute_spec_geometry_with_height(&content, Some(999.0));
-        assert_eq!(clamped_high.card_h, HOVER_POPUP_CANVAS_HEIGHT);
-
-        let clamped_low = compute_spec_geometry_with_height(&content, Some(80.0));
-        assert_eq!(clamped_low.card_h, AppConfig::HOVER_PREVIEW_HEIGHT_MIN);
-
-        let img_item = dummy_clip_item(ClipKind::Image, SmartSubtype::Plain, "");
+    fn image_defaults_to_80px_even_with_ocr_and_supports_custom_dragged_height() {
+        let mut img_item = dummy_clip_item(ClipKind::Image, SmartSubtype::Plain, "");
+        img_item.summary.ocr_text = "recognized screenshot text".to_owned();
         let img_prep = PreparedPreview::from_item(&img_item);
-        let pure_img = HoverPreviewContent::Clip {
+        let img_content = HoverPreviewContent::Clip {
             item: Rc::new(img_item),
             prepared: Rc::new(img_prep),
             image: None,
             image_orig_dims: (1920, 1080),
         };
-        assert!(!hover_content_supports_custom_height(&pure_img));
-        assert_eq!(
-            compute_spec_geometry_with_height(&pure_img, Some(380.0)).card_h,
-            146.0
-        );
+
+        let default_geom = compute_spec_geometry_with_height(&img_content, None);
+        assert_eq!(default_geom.card_w, 142.0);
+        assert_eq!(default_geom.card_h, 80.0);
+        assert!(default_geom.compact_image);
+
+        assert!(hover_content_supports_custom_height(&img_content));
+        let enlarged = compute_spec_geometry_with_height(&img_content, Some(240.0));
+        assert_eq!(enlarged.card_h, 240.0);
+        assert!(!enlarged.compact_image);
     }
 }

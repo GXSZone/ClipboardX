@@ -264,12 +264,12 @@ pub fn section_header(
         .into_any_element()
 }
 
-/// Constructs a zero-border rounded tonal card container following `LayoutSpec::SETTINGS_CARD_RADIUS`.
+/// Constructs a zero-border rounded Bento subcard container (`bg_subcard`, `r=10`).
 pub fn soft_group(pad_y: f32, pad_x: f32, gap: f32, palette: &ThemePalette) -> Div {
     div()
         .w_full()
         .rounded(px(LayoutSpec::SETTINGS_CARD_RADIUS))
-        .bg(palette.bg_code)
+        .bg(palette.bg_subcard)
         .px(px(pad_x))
         .py(px(pad_y))
         .flex()
@@ -289,22 +289,23 @@ pub fn lang_pill(
         .id(id)
         .cursor_pointer()
         .flex_1()
-        .h(px(22.0))
-        .rounded(px(6.0))
+        .h(px(17.0))
+        .rounded(px(5.5))
         .bg(if active {
-            palette.bg_selected
+            palette.bg_subcard
         } else {
             gpui_kit::transparent_black()
         })
+        .when(active, |el| el.shadow(palette.segmented_pill_shadows()))
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(10.5))
-        .line_height(px(14.0))
+        .text_size(px(9.2))
+        .line_height(px(12.0))
         .font_weight(if active {
-            FontWeight::MEDIUM
+            FontWeight::BOLD
         } else {
-            FontWeight::NORMAL
+            FontWeight::MEDIUM
         })
         .text_color(if active {
             palette.accent_blue
@@ -328,12 +329,12 @@ pub fn clean_segment_bar(
 ) -> AnyElement {
     div()
         .w_full()
-        .rounded(px(8.0))
+        .rounded(px(7.0))
         .bg(track_bg)
-        .p(px(3.0))
+        .p(px(2.0))
         .flex()
         .items_center()
-        .gap(px(3.0))
+        .gap(px(2.0))
         .children(
             items
                 .into_iter()
@@ -343,29 +344,30 @@ pub fn clean_segment_bar(
                         .id(SharedString::from(format!("clean-seg-{idx}-{label}")))
                         .cursor_pointer()
                         .flex_1()
-                        .py(px(5.0))
-                        .px(px(8.0))
-                        .rounded(px(6.0))
+                        .py(px(3.5))
+                        .px(px(10.0))
+                        .rounded(px(5.5))
                         .bg(if active {
-                            palette.bg_selected
+                            palette.bg_subcard
                         } else {
                             gpui_kit::transparent_black()
                         })
+                        .when(active, |el| el.shadow(palette.segmented_pill_shadows()))
                         .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
                         .flex()
                         .items_center()
                         .justify_center()
-                        .text_size(px(11.0))
-                        .line_height(px(14.0))
+                        .text_size(px(9.5))
+                        .line_height(px(12.0))
                         .font_weight(if active {
-                            FontWeight::MEDIUM
+                            FontWeight::BOLD
                         } else {
-                            FontWeight::NORMAL
+                            FontWeight::MEDIUM
                         })
                         .text_color(if active {
                             palette.accent_blue
                         } else {
-                            palette.text_secondary
+                            palette.text_muted
                         })
                         .on_click(move |ev, win, cx| {
                             if !was_blind_drag_consumed() {
@@ -378,28 +380,32 @@ pub fn clean_segment_bar(
         .into_any_element()
 }
 
-fn toggle_track(enabled: bool, palette: &ThemePalette) -> Div {
+pub fn scaled_toggle_track(enabled: bool, ui_scale: f32, palette: &ThemePalette) -> Div {
     div()
-        .w(px(32.0))
-        .h(px(18.0))
+        .w(px(spx(ui_scale, LayoutSpec::TOGGLE_WIDTH)))
+        .h(px(spx(ui_scale, LayoutSpec::TOGGLE_HEIGHT)))
         .flex_shrink_0()
         .rounded(px(999.0))
         .bg(if enabled {
-            palette.accent_blue
+            palette.accent_green
         } else {
-            palette.bg_elevated
+            palette.toggle_off
         })
-        .p(px(2.0))
+        .p(px(spx(ui_scale, 2.0)))
         .flex()
         .items_center()
         .justify_end()
         .when(!enabled, |el| el.justify_start())
         .child(
             div()
-                .size(px(14.0))
+                .size(px(spx(ui_scale, LayoutSpec::TOGGLE_KNOB_SIZE)))
                 .rounded(px(999.0))
                 .bg(gpui_kit::rgb(0xFFFFFF)),
         )
+}
+
+fn toggle_track(enabled: bool, palette: &ThemePalette) -> Div {
+    scaled_toggle_track(enabled, 1.0, palette)
 }
 
 /// Renders a standalone pill toggle switch guarded against blind-drag click leakage.
