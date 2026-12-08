@@ -2,6 +2,7 @@
 //! capture, theme cross-fading, bilingual switching, and full-island release notes reading.
 
 mod about;
+mod app_rules;
 mod appearance;
 mod general;
 mod hotkeys;
@@ -79,6 +80,7 @@ pub struct SettingsView {
     pub(super) surface_hex_input: Entity<InputState>,
     pub(super) accent_hex_input: Entity<InputState>,
     pub(super) external_editor_input: Entity<InputState>,
+    pub(super) app_rule_input: Entity<InputState>,
     pub(super) custom_color_error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
@@ -162,6 +164,10 @@ impl SettingsView {
             }
             st
         });
+        let app_rule_input = cx.new(|cx| {
+            InputState::new(window, cx)
+                .placeholder(crate::t!("settings.app_rules.input_placeholder").into_owned())
+        });
 
         let sub = cx.subscribe_in(&blacklist_input, window, |this, state, ev, win, cx| {
             if matches!(ev, InputEvent::PressEnter { .. }) && !state.read(cx).is_composing() {
@@ -220,8 +226,15 @@ impl SettingsView {
             },
         );
 
+        let sub_app_rule = cx.subscribe_in(&app_rule_input, window, |this, state, ev, win, cx| {
+            if matches!(ev, InputEvent::PressEnter { .. }) && !state.read(cx).is_composing() {
+                this.submit_app_paste_rule(win, cx);
+            }
+        });
+
         let cached_capabilities = runtime.capabilities();
         let cached_update_strategy = runtime.self_update_strategy();
+        let running_apps = runtime.platform.window_focus.list_running_desktop_apps();
 
         Self {
             runtime,
@@ -235,7 +248,7 @@ impl SettingsView {
             ignore_regex_input,
             ignore_regex_adding: false,
             ignore_regex_error: None,
-            running_apps: Vec::new(),
+            running_apps,
             recording_hotkey: None,
             hotkey_capture_guard: None,
             hotkey_capture_epoch: 0,
@@ -257,6 +270,7 @@ impl SettingsView {
             surface_hex_input,
             accent_hex_input,
             external_editor_input,
+            app_rule_input,
             custom_color_error: None,
             _subscriptions: vec![
                 sub,
@@ -265,6 +279,7 @@ impl SettingsView {
                 sub_surface_hex,
                 sub_accent_hex,
                 sub_external_editor,
+                sub_app_rule,
             ],
         }
     }
@@ -318,12 +333,17 @@ impl SettingsView {
             SettingsTab::AboutUpdates => {
                 self.cached_update_strategy = self.runtime.self_update_strategy();
             }
-            SettingsTab::GeneralPaste
-            | SettingsTab::WindowSticker
+            SettingsTab::GeneralPaste | SettingsTab::PrivacyFilter => {
+                self.running_apps = self
+                    .runtime
+                    .platform
+                    .window_focus
+                    .list_running_desktop_apps();
+            }
+            SettingsTab::WindowSticker
             | SettingsTab::Hotkeys
             | SettingsTab::AppearanceTheme
-            | SettingsTab::AccountVault
-            | SettingsTab::PrivacyFilter => {}
+            | SettingsTab::AccountVault => {}
         }
     }
 
@@ -386,6 +406,13 @@ impl SettingsView {
                 cx,
             );
         });
+        self.app_rule_input.update(cx, |state, cx| {
+            state.set_placeholder(
+                crate::t!("settings.app_rules.input_placeholder").into_owned(),
+                window,
+                cx,
+            );
+        });
         cx.notify();
     }
 
@@ -420,6 +447,7 @@ impl SettingsView {
             &self.surface_hex_input,
             &self.accent_hex_input,
             &self.external_editor_input,
+            &self.app_rule_input,
         ]
         .into_iter()
         .any(|input| input.read(cx).is_composing())

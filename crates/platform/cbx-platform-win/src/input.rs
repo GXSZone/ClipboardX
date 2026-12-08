@@ -1,7 +1,7 @@
-//! Windows physical key/mouse polling, atomic `SendInput` paste/key synthesis, three-slot
+//! Windows physical key/mouse polling, atomic `SendInput` paste/key synthesis, four-slot
 //! `global-hotkey` registration, and `WH_KEYBOARD_LL` low-level hook fallback for `Win+*` shortcuts.
 
-use cbx_model::{HotkeyEventKind, PlatformError, SimulatedKey};
+use cbx_model::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
 use cbx_platform_shared::{
     HotkeyCaptureSubscription, HotkeyRegistrationIssueCallback, HotkeySubscription, InputBackend,
     PasteShortcut,
@@ -19,14 +19,14 @@ impl WinInputBackend {
 
 #[cfg(target_os = "windows")]
 mod sim {
-    use cbx_model::{PlatformError, SimulatedKey};
+    use cbx_model::{MouseTriggerButton, PlatformError, SimulatedKey};
     use cbx_platform_shared::{
         PasteShortcut, parse_hotkey_spec, split_hotkey_spec, windows_vk_for_key,
     };
     use windows::Win32::UI::Input::KeyboardAndMouse::{
         INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
         VIRTUAL_KEY, VK_CONTROL, VK_LBUTTON, VK_LWIN, VK_MBUTTON, VK_MENU, VK_RBUTTON, VK_RETURN,
-        VK_RWIN, VK_SHIFT, VK_TAB, VK_V,
+        VK_RWIN, VK_SHIFT, VK_TAB, VK_V, VK_XBUTTON1, VK_XBUTTON2,
     };
 
     use crate::ffi::win32_hwnd::is_vk_down;
@@ -47,6 +47,19 @@ mod sim {
         is_vk_down(i32::from(VK_LBUTTON.0))
             || is_vk_down(i32::from(VK_RBUTTON.0))
             || is_vk_down(i32::from(VK_MBUTTON.0))
+    }
+
+    const fn mouse_trigger_button_vk(button: MouseTriggerButton) -> Option<i32> {
+        match button {
+            MouseTriggerButton::Disabled => None,
+            MouseTriggerButton::MiddleClickHold => Some(VK_MBUTTON.0 as i32),
+            MouseTriggerButton::SideBackHold => Some(VK_XBUTTON1.0 as i32),
+            MouseTriggerButton::SideForwardHold => Some(VK_XBUTTON2.0 as i32),
+        }
+    }
+
+    pub(super) fn is_mouse_trigger_button_down(button: MouseTriggerButton) -> bool {
+        mouse_trigger_button_vk(button).is_some_and(is_vk_down)
     }
 
     pub(super) fn are_any_modifiers_held() -> bool {
@@ -292,6 +305,23 @@ mod sim {
                 }
             }
         }
+
+        #[test]
+        fn mouse_trigger_button_maps_to_expected_win32_virtual_keys() {
+            assert_eq!(mouse_trigger_button_vk(MouseTriggerButton::Disabled), None);
+            assert_eq!(
+                mouse_trigger_button_vk(MouseTriggerButton::MiddleClickHold),
+                Some(0x04)
+            );
+            assert_eq!(
+                mouse_trigger_button_vk(MouseTriggerButton::SideBackHold),
+                Some(0x05)
+            );
+            assert_eq!(
+                mouse_trigger_button_vk(MouseTriggerButton::SideForwardHold),
+                Some(0x06)
+            );
+        }
     }
 }
 
@@ -300,52 +330,12 @@ mod hook_engine {
     use std::time::{Duration, Instant};
 
     use cbx_model::HotkeyEventKind;
-    use cbx_platform_shared::{
-        CapturedHotkeyEvent, HotkeyModifiers, PlannedHookBinding, is_reserved_system_key,
+    use cbx_platform_shared::{CapturedHotkeyEvent, PlannedHookBinding, is_reserved_system_key};
+
+    use crate::ffi::kbd_hook::{
+        RawKeyInput, VK_ESCAPE_U32, VK_F1_U32, VK_F12_U32, format_canonical_hotkey, is_modifier_vk,
+        vk_to_canonical_key,
     };
-
-    use crate::ffi::kbd_hook::RawKeyInput;
-
-    const VK_BACK: u32 = 0x08;
-    const VK_TAB: u32 = 0x09;
-    const VK_RETURN: u32 = 0x0D;
-    const VK_SHIFT: u32 = 0x10;
-    const VK_CONTROL: u32 = 0x11;
-    const VK_MENU: u32 = 0x12;
-    const VK_CAPITAL: u32 = 0x14;
-    const VK_ESCAPE: u32 = 0x1B;
-    const VK_SPACE: u32 = 0x20;
-    const VK_PRIOR: u32 = 0x21;
-    const VK_NEXT: u32 = 0x22;
-    const VK_END: u32 = 0x23;
-    const VK_HOME: u32 = 0x24;
-    const VK_LEFT: u32 = 0x25;
-    const VK_UP: u32 = 0x26;
-    const VK_RIGHT: u32 = 0x27;
-    const VK_DOWN: u32 = 0x28;
-    const VK_INSERT: u32 = 0x2D;
-    const VK_DELETE: u32 = 0x2E;
-    const VK_LWIN: u32 = 0x5B;
-    const VK_RWIN: u32 = 0x5C;
-    const VK_F1: u32 = 0x70;
-    const VK_F12: u32 = 0x7B;
-    const VK_LSHIFT: u32 = 0xA0;
-    const VK_RSHIFT: u32 = 0xA1;
-    const VK_LCONTROL: u32 = 0xA2;
-    const VK_RCONTROL: u32 = 0xA3;
-    const VK_LMENU: u32 = 0xA4;
-    const VK_RMENU: u32 = 0xA5;
-    const VK_OEM_1: u32 = 0xBA;
-    const VK_OEM_PLUS: u32 = 0xBB;
-    const VK_OEM_COMMA: u32 = 0xBC;
-    const VK_OEM_MINUS: u32 = 0xBD;
-    const VK_OEM_PERIOD: u32 = 0xBE;
-    const VK_OEM_2: u32 = 0xBF;
-    const VK_OEM_3: u32 = 0xC0;
-    const VK_OEM_4: u32 = 0xDB;
-    const VK_OEM_5: u32 = 0xDC;
-    const VK_OEM_6: u32 = 0xDD;
-    const VK_OEM_7: u32 = 0xDE;
 
     /// Maximum time a swallowed virtual-key stays latched without seeing its paired `KEYUP`.
     const SWALLOWED_VK_TTL: Duration = Duration::from_secs(3);
@@ -380,122 +370,6 @@ mod hook_engine {
             send_win_mask: false,
             event: None,
         };
-    }
-
-    const fn is_modifier_vk(vk: u32) -> bool {
-        matches!(
-            vk,
-            VK_SHIFT
-                | VK_CONTROL
-                | VK_MENU
-                | VK_CAPITAL
-                | VK_LWIN
-                | VK_RWIN
-                | VK_LSHIFT
-                | VK_RSHIFT
-                | VK_LCONTROL
-                | VK_RCONTROL
-                | VK_LMENU
-                | VK_RMENU
-        )
-    }
-
-    fn format_canonical_hotkey(mods: HotkeyModifiers, canonical_key: &str) -> String {
-        let mut parts = Vec::with_capacity(5);
-        if mods.ctrl {
-            parts.push("Ctrl");
-        }
-        if mods.alt {
-            parts.push("Alt");
-        }
-        if mods.shift {
-            parts.push("Shift");
-        }
-        if mods.meta {
-            parts.push("Win");
-        }
-        parts.push(canonical_key);
-        parts.join("+")
-    }
-
-    /// Maps a Win32 virtual-key code back into its canonical ClipboardX hotkey display token.
-    fn vk_to_canonical_key(vk: u32) -> Option<&'static str> {
-        match vk {
-            0x41 => Some("A"),
-            0x42 => Some("B"),
-            0x43 => Some("C"),
-            0x44 => Some("D"),
-            0x45 => Some("E"),
-            0x46 => Some("F"),
-            0x47 => Some("G"),
-            0x48 => Some("H"),
-            0x49 => Some("I"),
-            0x4A => Some("J"),
-            0x4B => Some("K"),
-            0x4C => Some("L"),
-            0x4D => Some("M"),
-            0x4E => Some("N"),
-            0x4F => Some("O"),
-            0x50 => Some("P"),
-            0x51 => Some("Q"),
-            0x52 => Some("R"),
-            0x53 => Some("S"),
-            0x54 => Some("T"),
-            0x55 => Some("U"),
-            0x56 => Some("V"),
-            0x57 => Some("W"),
-            0x58 => Some("X"),
-            0x59 => Some("Y"),
-            0x5A => Some("Z"),
-            0x30 => Some("0"),
-            0x31 => Some("1"),
-            0x32 => Some("2"),
-            0x33 => Some("3"),
-            0x34 => Some("4"),
-            0x35 => Some("5"),
-            0x36 => Some("6"),
-            0x37 => Some("7"),
-            0x38 => Some("8"),
-            0x39 => Some("9"),
-            0x70 => Some("F1"),
-            0x71 => Some("F2"),
-            0x72 => Some("F3"),
-            0x73 => Some("F4"),
-            0x74 => Some("F5"),
-            0x75 => Some("F6"),
-            0x76 => Some("F7"),
-            0x77 => Some("F8"),
-            0x78 => Some("F9"),
-            0x79 => Some("F10"),
-            0x7A => Some("F11"),
-            0x7B => Some("F12"),
-            VK_SPACE => Some("Space"),
-            VK_TAB => Some("Tab"),
-            VK_RETURN => Some("Enter"),
-            VK_BACK => Some("Backspace"),
-            VK_INSERT => Some("Insert"),
-            VK_DELETE => Some("Delete"),
-            VK_HOME => Some("Home"),
-            VK_END => Some("End"),
-            VK_PRIOR => Some("PageUp"),
-            VK_NEXT => Some("PageDown"),
-            VK_UP => Some("Up"),
-            VK_DOWN => Some("Down"),
-            VK_LEFT => Some("Left"),
-            VK_RIGHT => Some("Right"),
-            VK_OEM_5 => Some("\\"),
-            VK_OEM_3 => Some("`"),
-            VK_OEM_MINUS => Some("-"),
-            VK_OEM_PLUS => Some("="),
-            VK_OEM_4 => Some("["),
-            VK_OEM_6 => Some("]"),
-            VK_OEM_1 => Some(";"),
-            VK_OEM_7 => Some("'"),
-            VK_OEM_COMMA => Some(","),
-            VK_OEM_PERIOD => Some("."),
-            VK_OEM_2 => Some("/"),
-            _ => None,
-        }
     }
 
     /// Runtime hook state machine matching overridden `Win+*` shortcuts while suppressing auto-repeat.
@@ -653,7 +527,7 @@ mod hook_engine {
 
             self.swallowed_vks.push((input.vk, now));
 
-            if input.vk == VK_ESCAPE {
+            if input.vk == VK_ESCAPE_U32 {
                 return CaptureDecision {
                     suppress: true,
                     send_win_mask: input.physical_mods.meta,
@@ -672,7 +546,7 @@ mod hook_engine {
                 };
             };
 
-            let is_fn_key = (VK_F1..=VK_F12).contains(&input.vk);
+            let is_fn_key = (VK_F1_U32..=VK_F12_U32).contains(&input.vk);
             if !input.physical_mods.has_primary() && !is_fn_key {
                 return CaptureDecision {
                     suppress: true,
@@ -692,9 +566,11 @@ mod hook_engine {
 
     #[cfg(test)]
     mod tests {
+        use cbx_platform_shared::HotkeyModifiers;
+
         use crate::ffi::kbd_hook::{
-            PBT_APMRESUMEAUTOMATIC_PARAM, PBT_APMRESUMESUSPEND_PARAM, WM_POWERBROADCAST_MSG,
-            is_power_resume_event,
+            PBT_APMRESUMEAUTOMATIC_PARAM, PBT_APMRESUMESUSPEND_PARAM, VK_DELETE_U32,
+            WM_POWERBROADCAST_MSG, is_power_resume_event,
         };
 
         use super::*;
@@ -800,7 +676,7 @@ mod hook_engine {
 
             let mut capture = CaptureDecisionEngine::new();
             let cad = capture.process(RawKeyInput {
-                vk: VK_DELETE,
+                vk: VK_DELETE_U32,
                 is_key_down: true,
                 is_injected_self: false,
                 physical_mods: CTRL_ALT,
@@ -821,7 +697,7 @@ mod hook_engine {
 
             let esc = capture.process_at(
                 RawKeyInput {
-                    vk: VK_ESCAPE,
+                    vk: VK_ESCAPE_U32,
                     is_key_down: true,
                     is_injected_self: false,
                     physical_mods: NO_MODS,
@@ -929,6 +805,26 @@ mod hook_engine {
             );
             assert!(after_resume.suppress);
             assert_eq!(after_resume.emit, Some(HotkeyEventKind::TogglePanelPressed));
+
+            let mut queue_engine = HookDecisionEngine::new(vec![PlannedHookBinding {
+                event: HotkeyEventKind::AdvancePasteQueuePressed,
+                modifiers: WIN_ONLY,
+                vk: 0x47,
+            }]);
+            let queue_hit = queue_engine.process_at(
+                RawKeyInput {
+                    vk: 0x47,
+                    is_key_down: true,
+                    is_injected_self: false,
+                    physical_mods: WIN_ONLY,
+                },
+                t0,
+            );
+            assert!(queue_hit.suppress);
+            assert_eq!(
+                queue_hit.emit,
+                Some(HotkeyEventKind::AdvancePasteQueuePressed)
+            );
         }
     }
 }
@@ -941,8 +837,8 @@ mod win_hotkey {
     use cbx_model::{HotkeyEventKind, PlatformError};
     use cbx_platform_shared::{
         CapturedHotkeyEvent, GlobalHotkeyDispatchSlot, HotkeyCaptureSubscription,
-        HotkeyRegistrationIssueCallback, HotkeySlotSpecs, HotkeySubscription, PlannedHookBinding,
-        plan_and_register_hotkey_slots,
+        HotkeyRegistrationIssueCallback, HotkeySlotSpecsWithQueue, HotkeySubscription,
+        PlannedHookBinding, plan_and_register_hotkey_slots_with_queue,
     };
     use global_hotkey::hotkey::HotKey;
     use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -1100,6 +996,7 @@ mod win_hotkey {
         toggle_id: u32,
         compact_id: u32,
         pause_id: u32,
+        queue_id: Option<u32>,
         hook: Option<WinHotkeyHook>,
         owns_dispatch: AtomicBool,
     }
@@ -1134,6 +1031,9 @@ mod win_hotkey {
                     if ev.id == self.pause_id {
                         return Some(HotkeyEventKind::TogglePausePressed);
                     }
+                    if self.queue_id == Some(ev.id) {
+                        return Some(HotkeyEventKind::AdvancePasteQueuePressed);
+                    }
                 }
             }
             self.hook.as_ref().and_then(WinHotkeyHook::try_recv)
@@ -1157,29 +1057,33 @@ mod win_hotkey {
         toggle_id: u32,
         compact_id: u32,
         pause_id: u32,
+        queue_id: Option<u32>,
         hook_bindings: Vec<PlannedHookBinding>,
     }
 
-    pub(super) fn register_hotkeys(
+    pub(super) fn register_hotkeys_with_queue(
         toggle_spec: &str,
         compact_spec: &str,
         pause_spec: &str,
+        queue_spec: Option<&str>,
         required_slot: Option<HotkeyEventKind>,
         on_issue: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
         let toggle_owned = toggle_spec.to_owned();
         let compact_owned = compact_spec.to_owned();
         let pause_owned = pause_spec.to_owned();
+        let queue_owned = queue_spec.map(str::to_owned);
 
         let (pump, meta) = PowerAwareMessagePump::start("clipboardx-hotkey-pump", move || {
             let manager = GlobalHotKeyManager::new().map_err(|err| {
                 PlatformError::Hotkey(format!("init hotkey manager failed: {err}"))
             })?;
-            let plan = plan_and_register_hotkey_slots(
-                HotkeySlotSpecs {
+            let plan = plan_and_register_hotkey_slots_with_queue(
+                HotkeySlotSpecsWithQueue {
                     toggle: &toggle_owned,
                     compact: &compact_owned,
                     pause: &pause_owned,
+                    queue: queue_owned.as_deref(),
                 },
                 required_slot,
                 true,
@@ -1197,6 +1101,7 @@ mod win_hotkey {
                 toggle_id: plan.toggle_id,
                 compact_id: plan.compact_id,
                 pause_id: plan.pause_id,
+                queue_id: plan.queue_id,
                 hook_bindings: plan.hook_bindings,
             };
             Ok((state, meta))
@@ -1207,6 +1112,7 @@ mod win_hotkey {
             toggle_id: meta.toggle_id,
             compact_id: meta.compact_id,
             pause_id: meta.pause_id,
+            queue_id: meta.queue_id,
             hook: None,
             owns_dispatch: AtomicBool::new(false),
         };
@@ -1285,6 +1191,10 @@ impl InputBackend for WinInputBackend {
         sim::is_any_mouse_button_down()
     }
 
+    fn is_mouse_trigger_button_down(&self, button: MouseTriggerButton) -> bool {
+        sim::is_mouse_trigger_button_down(button)
+    }
+
     fn is_accessibility_trusted(&self) -> bool {
         true
     }
@@ -1308,10 +1218,30 @@ impl InputBackend for WinInputBackend {
         required_slot: Option<HotkeyEventKind>,
         on_issue: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
-        win_hotkey::register_hotkeys(
+        win_hotkey::register_hotkeys_with_queue(
             toggle_spec,
             compact_spec,
             pause_spec,
+            None,
+            required_slot,
+            on_issue,
+        )
+    }
+
+    fn register_hotkeys_with_queue(
+        &self,
+        toggle_spec: &str,
+        compact_spec: &str,
+        pause_spec: &str,
+        queue_spec: Option<&str>,
+        required_slot: Option<HotkeyEventKind>,
+        on_issue: HotkeyRegistrationIssueCallback,
+    ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
+        win_hotkey::register_hotkeys_with_queue(
+            toggle_spec,
+            compact_spec,
+            pause_spec,
+            queue_spec,
             required_slot,
             on_issue,
         )
@@ -1346,6 +1276,10 @@ impl InputBackend for WinInputBackend {
         false
     }
 
+    fn is_mouse_trigger_button_down(&self, _button: MouseTriggerButton) -> bool {
+        false
+    }
+
     fn is_accessibility_trusted(&self) -> bool {
         false
     }
@@ -1366,6 +1300,20 @@ impl InputBackend for WinInputBackend {
         _toggle_spec: &str,
         _compact_spec: &str,
         _pause_spec: &str,
+        _required_slot: Option<HotkeyEventKind>,
+        _on_issue: HotkeyRegistrationIssueCallback,
+    ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
+        Err(PlatformError::Unsupported(
+            "Windows input backend is unavailable on non-Windows targets".to_owned(),
+        ))
+    }
+
+    fn register_hotkeys_with_queue(
+        &self,
+        _toggle_spec: &str,
+        _compact_spec: &str,
+        _pause_spec: &str,
+        _queue_spec: Option<&str>,
         _required_slot: Option<HotkeyEventKind>,
         _on_issue: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {

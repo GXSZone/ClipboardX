@@ -204,6 +204,12 @@ impl AppWorkspaceView {
         self.settings.clone()
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_enter_capsule_stage_immediate(&mut self, cx: &mut Context<'_, Self>) {
+        self.stage = FloatingStage::MiniCapsuleIdle;
+        cx.notify();
+    }
+
     pub fn is_on_settings(&self) -> bool {
         self.page == ActivePage::Settings
     }
@@ -875,11 +881,13 @@ impl Render for AppWorkspaceView {
         let body: AnyElement = match self.stage {
             FloatingStage::MiniCapsuleIdle => {
                 let act = Rc::clone(&self.on_action);
+                let queue_snap = self.runtime.paste_queue_snapshot();
                 render_idle_mini_capsule(
                     cap_form,
                     capsule_scale,
                     1.0,
                     capsule_pulse_strength,
+                    queue_snap,
                     &palette,
                     Rc::new(move || act(ShellAction::CapsuleExpandFull)),
                 )

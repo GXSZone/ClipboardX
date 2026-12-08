@@ -10,10 +10,13 @@ use std::rc::Rc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
+use cbx_engine::apply_text_transform;
 use cbx_model::{
-    CapturedClipboardEvent, CapturedNativeFormat, ClipboardPayload, FilterTab, ListItemStyle,
-    OsKind, SettingsTab, TrayAction, VaultCategory, VaultEntryDraft,
+    AppPasteFormatMode, AppPasteShortcutMode, CapturedClipboardEvent, CapturedNativeFormat,
+    ClipboardPayload, FilterTab, ListItemStyle, MouseTriggerButton, OsKind, PasteActionMode,
+    SettingsTab, TextTransformKind, TrayAction, VaultCategory, VaultEntryDraft,
 };
+use cbx_shell_fsm::QueueAdvanceOutcome;
 use gpui_kit::{
     AppContext, Modifiers, MouseButton, Styled, TestAppContext, VisualTestContext, point, px, size,
 };
@@ -689,6 +692,292 @@ fn workspace_headless_general_settings_and_lossless_derived_edit_restore_cycle(
         "code --reuse-window"
     );
 
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}
+
+#[gpui_kit::test]
+fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut TestAppContext) {
+    let dir = IsolatedTestDir::new("sequential_queue_and_rules");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
+    runtime.update_config(|c| {
+        c.paste_mode = PasteActionMode::CopyOnly;
+    });
+
+    ingest_text(&runtime, "cell-alpha", "Excel", 1_700_000_101_000);
+    ingest_text(&runtime, "cell-beta", "Excel", 1_700_000_102_000);
+    ingest_text(
+        &runtime,
+        "parseHTTPResponseURL",
+        "VSCode",
+        1_700_000_103_000,
+    );
+
+    // 1. Verify all 13 offline text cleaning & developer case transforms deterministically.
+    assert_eq!(
+        apply_text_transform("  hi \n ", TextTransformKind::Trim),
+        "hi"
+    );
+    assert_eq!(
+        apply_text_transform("a\n  b\tc", TextTransformKind::SingleLine),
+        "a b c"
+    );
+    assert_eq!(
+        apply_text_transform("AbC", TextTransformKind::Lowercase),
+        "abc"
+    );
+    assert_eq!(
+        apply_text_transform("AbC", TextTransformKind::Uppercase),
+        "ABC"
+    );
+    assert_eq!(
+        apply_text_transform("inter-\nnational\ntext", TextTransformKind::MergePdfLines),
+        "international text"
+    );
+    assert_eq!(
+        apply_text_transform("z\na\nz\n", TextTransformKind::DeduplicateSortLines),
+        "a\nz"
+    );
+    assert_eq!(
+        apply_text_transform("say \"hi\"", TextTransformKind::EscapeQuotes),
+        "say \\\"hi\\\""
+    );
+    assert_eq!(
+        apply_text_transform("\"say \\\"hi\\\"\"", TextTransformKind::UnescapeQuotes),
+        "say \"hi\""
+    );
+    assert_eq!(
+        apply_text_transform("parse_http_url", TextTransformKind::CamelCase),
+        "parseHttpUrl"
+    );
+    assert_eq!(
+        apply_text_transform("parse_http_url", TextTransformKind::PascalCase),
+        "ParseHttpUrl"
+    );
+    assert_eq!(
+        apply_text_transform("parseHTTPResponseURL", TextTransformKind::SnakeCase),
+        "parse_http_response_url"
+    );
+    assert_eq!(
+        apply_text_transform("parseHTTPResponseURL", TextTransformKind::KebabCase),
+        "parse-http-response-url"
+    );
+    assert_eq!(
+        apply_text_transform(
+            "parseHTTPResponseURL",
+            TextTransformKind::ScreamingSnakeCase
+        ),
+        "PARSE_HTTP_RESPONSE_URL"
+    );
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(820.0), px(920.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+
+    let history = vcx.read(|cx| workspace.read(cx).test_history());
+    assert!(vcx.debug_bounds("topbar-queue-record-btn").is_some());
+
+    // 2. Open right-click context menu on a text entry and verify all 13 transform chips render cleanly.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| h.test_open_context_menu_for_first_row(cx));
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    for chip_sel in [
+        "ctx-clean-trim",
+        "ctx-clean-single-line",
+        "ctx-clean-lower",
+        "ctx-clean-upper",
+        "ctx-clean-merge-pdf",
+        "ctx-clean-dedup-sort",
+        "ctx-clean-escape-quotes",
+        "ctx-clean-unescape-quotes",
+        "ctx-case-camel",
+        "ctx-case-pascal",
+        "ctx-case-snake",
+        "ctx-case-kebab",
+        "ctx-case-screaming-snake",
+    ] {
+        assert!(
+            vcx.debug_bounds(chip_sel).is_some(),
+            "expected context-menu transform chip `{chip_sel}` to be rendered"
+        );
+    }
+
+    // Dismiss context menu, multi-select all 3 clips, and verify `[Queue Paste]` button in floating card.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            let _ = h.dismiss_transient_popovers(cx);
+            assert_eq!(h.test_select_all_visible_clips(cx), 3);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("multi-enqueue-sequential-btn").is_some());
+
+    // 3. Load sequential paste queue, verify history banner + standby capsule badge (`1/3` -> `2/3` -> clear).
+    let clip_ids: Vec<_> = runtime
+        .render_snapshot()
+        .clips
+        .iter()
+        .map(|c| c.id)
+        .collect();
+    assert_eq!(clip_ids.len(), 3);
+    assert_eq!(runtime.enqueue_sequential_paste(clip_ids.clone()), 3);
+    assert_eq!(runtime.paste_queue_snapshot().badge_fraction(), (1, 3));
+
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            let _ = h.dismiss_transient_popovers(cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("history-paste-queue-banner").is_some());
+    assert!(vcx.debug_bounds("queue-banner-advance-btn").is_some());
+
+    let first_out = runtime.advance_sequential_paste_queue();
+    assert!(matches!(
+        first_out,
+        QueueAdvanceOutcome::Advanced { item_id, .. } if item_id == clip_ids[0]
+    ));
+    assert_eq!(runtime.paste_queue_snapshot().badge_fraction(), (2, 3));
+
+    // Switch workspace into standby mini-capsule stage and verify live `2/3` progress badge renders.
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| ws.test_enter_capsule_stage_immediate(cx));
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("mini-capsule-queue-badge").is_some());
+
+    runtime.clear_sequential_paste_queue();
+    assert!(!runtime.paste_queue_snapshot().is_active());
+
+    // Toggle continuous queue recording on and off.
+    assert!(runtime.toggle_sequential_queue_recording());
+    assert!(runtime.paste_queue_snapshot().capture_recording);
+    assert!(!runtime.toggle_sequential_queue_recording());
+    assert!(!runtime.paste_queue_snapshot().is_active());
+
+    // Restore full panel and open Settings -> General & Paste to test Per-App Paste Rules UI.
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.restore_full_panel(false, false, window, cx);
+            ws.open_settings(Some(SettingsTab::GeneralPaste), window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("app-paste-rules-card").is_some());
+
+    if let Some(settings) = vcx.read(|cx| workspace.read(cx).test_settings()) {
+        vcx.update(|window, cx| {
+            settings.update(cx, |s, cx| s.test_focus_app_rule_input(window, cx));
+            let _ = window.draw(cx);
+        });
+        vcx.run_until_parked();
+        vcx.simulate_input("wezterm");
+        vcx.simulate_keystrokes("enter");
+        vcx.run_until_parked();
+    }
+    assert_eq!(runtime.snapshot_config().app_paste_rules.len(), 1);
+    assert_eq!(
+        runtime.snapshot_config().app_paste_rules[0].app_pattern,
+        "wezterm"
+    );
+
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+
+    for rule_sel in [
+        "app-rule-fmt-0",
+        "app-rule-key-0",
+        "app-rule-delay-0",
+        "app-rule-del-0",
+    ] {
+        assert!(
+            vcx.debug_bounds(rule_sel).is_some(),
+            "expected app paste rule control `{rule_sel}`"
+        );
+    }
+    if let Some(b) = vcx.debug_bounds("app-rule-fmt-0") {
+        let pt = b.center();
+        vcx.simulate_mouse_down(pt, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(pt, MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+    }
+    if let Some(b) = vcx.debug_bounds("app-rule-key-0") {
+        let pt = b.center();
+        vcx.simulate_mouse_down(pt, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(pt, MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+    }
+    if let Some(b) = vcx.debug_bounds("app-rule-delay-0") {
+        let pt = b.center();
+        vcx.simulate_mouse_down(pt, MouseButton::Left, Modifiers::none());
+        vcx.simulate_mouse_up(pt, MouseButton::Left, Modifiers::none());
+        vcx.run_until_parked();
+    }
+    let updated_rule = runtime.snapshot_config().app_paste_rules[0].clone();
+    assert_eq!(updated_rule.format_mode, AppPasteFormatMode::ForcePlainText);
+    assert_eq!(updated_rule.shortcut_mode, AppPasteShortcutMode::PrimaryV);
+    assert_eq!(updated_rule.extra_delay_ms, 35);
+    assert!(AppRuntime::resolve_app_rule_paste_plain_mode(
+        updated_rule.format_mode,
+        false,
+        false,
+    ));
+    assert!(!AppRuntime::resolve_app_rule_paste_plain_mode(
+        updated_rule.format_mode,
+        false,
+        true,
+    ));
+
+    // 5. Switch to Settings -> Hotkeys: verify 4th queue-advance slot & mouse hold trigger controls.
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.open_settings(Some(SettingsTab::Hotkeys), window, cx)
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("hotkey-row-queue-advance").is_some());
+    assert!(vcx.debug_bounds("mouse-trigger-card").is_some());
+    assert_eq!(
+        vcx.debug_bounds("win-v-takeover-section").is_some(),
+        runtime.platform.supports_native_win_v_takeover()
+    );
+
+    runtime.update_config(|c| {
+        c.mouse_trigger_button = MouseTriggerButton::MiddleClickHold;
+    });
+    assert!(runtime.snapshot_config().mouse_trigger_button.is_enabled());
+
+    if let Some(prev) = prior_clip {
+        let _ = runtime.platform.write_clipboard(&prev);
+    }
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();
 }

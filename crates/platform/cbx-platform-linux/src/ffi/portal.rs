@@ -13,6 +13,7 @@ use cbx_platform_shared::{
 pub const PORTAL_SHORTCUT_ID_TOGGLE: &str = "toggle_panel";
 pub const PORTAL_SHORTCUT_ID_COMPACT: &str = "toggle_compact";
 pub const PORTAL_SHORTCUT_ID_PAUSE: &str = "toggle_pause";
+pub const PORTAL_SHORTCUT_ID_QUEUE: &str = "clipboardx-queue-advance";
 
 /// Sanitizes a D-Bus unique connection name (e.g. `":1.142"`) into the XDG Portal sender token
 /// format (`"1_142"`).
@@ -139,11 +140,12 @@ pub fn map_portal_shortcut_signal(shortcut_id: &str, activated: bool) -> Option<
         (PORTAL_SHORTCUT_ID_TOGGLE, false) => Some(HotkeyEventKind::TogglePanelReleased),
         (PORTAL_SHORTCUT_ID_COMPACT, true) => Some(HotkeyEventKind::ToggleCompactPressed),
         (PORTAL_SHORTCUT_ID_PAUSE, true) => Some(HotkeyEventKind::TogglePausePressed),
+        (PORTAL_SHORTCUT_ID_QUEUE, true) => Some(HotkeyEventKind::AdvancePasteQueuePressed),
         _ => None,
     }
 }
 
-/// Evaluates a Portal `BindShortcuts` response (`response_code`, `bound_ids`) against the 3
+/// Evaluates a Portal `BindShortcuts` response (`response_code`, `bound_ids`) against the
 /// requested shortcut slots, surfacing user cancellation (`response_code == 1`), primary toggle
 /// failure, or partial secondary slot omissions as structured [`HotkeyRegistrationIssue`] items.
 pub fn evaluate_portal_bound_shortcuts(
@@ -306,7 +308,7 @@ pub fn write_portal_restore_token_at(path: &Path, token: &str) -> io::Result<()>
 }
 
 #[cfg(target_os = "linux")]
-pub(crate) use linux_imp::{send_wayland_portal_eis_steps, try_register_portal_hotkeys};
+pub(crate) use linux_imp::{send_wayland_portal_eis_steps, try_register_portal_hotkeys_with_queue};
 
 #[cfg(target_os = "linux")]
 mod linux_imp {
@@ -326,9 +328,9 @@ mod linux_imp {
     use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
     use super::{
-        PORTAL_SHORTCUT_ID_COMPACT, PORTAL_SHORTCUT_ID_PAUSE, PORTAL_SHORTCUT_ID_TOGGLE,
-        evaluate_portal_bound_shortcuts, map_portal_shortcut_signal, sanitize_dbus_sender_token,
-        to_xdg_portal_preferred_trigger,
+        PORTAL_SHORTCUT_ID_COMPACT, PORTAL_SHORTCUT_ID_PAUSE, PORTAL_SHORTCUT_ID_QUEUE,
+        PORTAL_SHORTCUT_ID_TOGGLE, evaluate_portal_bound_shortcuts, map_portal_shortcut_signal,
+        sanitize_dbus_sender_token, to_xdg_portal_preferred_trigger,
     };
     use crate::ffi::dbus::has_live_dbus_session_bus;
 
@@ -481,10 +483,11 @@ mod linux_imp {
         }
     }
 
-    pub(crate) fn try_register_portal_hotkeys(
+    pub(crate) fn try_register_portal_hotkeys_with_queue(
         toggle_spec: &str,
         compact_spec: &str,
         pause_spec: &str,
+        queue_spec: Option<&str>,
         required_slot: Option<HotkeyEventKind>,
         toggle_held: Arc<AtomicBool>,
         on_issue: HotkeyRegistrationIssueCallback,
@@ -495,6 +498,15 @@ mod linux_imp {
             .ok_or_else(|| PlatformError::Hotkey(format!("unsupported hotkey '{compact_spec}'")))?;
         let pause_trigger = to_xdg_portal_preferred_trigger(pause_spec)
             .ok_or_else(|| PlatformError::Hotkey(format!("unsupported hotkey '{pause_spec}'")))?;
+        let queue_pair = match queue_spec.map(str::trim).filter(|s| !s.is_empty()) {
+            Some(q_spec) => {
+                let q_trigger = to_xdg_portal_preferred_trigger(q_spec).ok_or_else(|| {
+                    PlatformError::Hotkey(format!("unsupported hotkey '{q_spec}'"))
+                })?;
+                Some((q_spec.to_owned(), q_trigger))
+            }
+            None => None,
+        };
 
         if !has_live_dbus_session_bus() {
             return Err(PlatformError::Unsupported(
@@ -545,6 +557,7 @@ mod linux_imp {
         let params = PortalWorkerParams {
             conn,
             specs: specs_owned,
+            queue: queue_pair,
             required_slot,
             tx,
             stop_flag: worker_stop,
@@ -576,6 +589,7 @@ mod linux_imp {
     struct PortalWorkerParams {
         conn: Connection,
         specs: (String, String, String, String, String, String),
+        queue: Option<(String, String)>,
         required_slot: Option<HotkeyEventKind>,
         tx: Sender<HotkeyEventKind>,
         stop_flag: Arc<AtomicBool>,
@@ -589,6 +603,7 @@ mod linux_imp {
         let PortalWorkerParams {
             conn,
             specs,
+            queue,
             required_slot,
             tx,
             stop_flag,
@@ -714,7 +729,7 @@ mod linux_imp {
             m.insert("preferred_trigger", Value::from(trig));
             m
         }
-        let shortcuts_arg = vec![
+        let mut shortcuts_arg = vec![
             (
                 PORTAL_SHORTCUT_ID_TOGGLE,
                 build_entry("Toggle ClipboardX Panel", &toggle_trig),
@@ -728,6 +743,12 @@ mod linux_imp {
                 build_entry("Pause or Resume Capture", &pause_trig),
             ),
         ];
+        if let Some((_, ref queue_trig)) = queue {
+            shortcuts_arg.push((
+                PORTAL_SHORTCUT_ID_QUEUE,
+                build_entry("Advance Paste Queue", queue_trig),
+            ));
+        }
         let mut bind_opts: HashMap<&str, Value<'_>> = HashMap::new();
         bind_opts.insert("handle_token", Value::from(bind_token.as_str()));
 
@@ -767,7 +788,7 @@ mod linux_imp {
             *g = None;
         }
 
-        let requested_table = [
+        let mut requested_table = vec![
             (
                 PORTAL_SHORTCUT_ID_TOGGLE,
                 HotkeyEventKind::TogglePanelPressed,
@@ -784,6 +805,13 @@ mod linux_imp {
                 pause_spec.as_str(),
             ),
         ];
+        if let Some((ref queue_spec, _)) = queue {
+            requested_table.push((
+                PORTAL_SHORTCUT_ID_QUEUE,
+                HotkeyEventKind::AdvancePasteQueuePressed,
+                queue_spec.as_str(),
+            ));
+        }
 
         match bind_outcome {
             Ok((code, results)) => {

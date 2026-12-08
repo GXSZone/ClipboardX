@@ -147,6 +147,7 @@ impl HistoryPanel {
         self.confirm_clear_open = false;
         let removed = self.runtime.engine.clear_unpinned().unwrap_or(0);
         let _ = self.runtime.engine.reclaim_disk_space();
+        self.runtime.reconcile_paste_queue_against_snapshot();
         self.item_cache.clear();
         self.multi_selection.clear();
         self.focus_search(window, cx);

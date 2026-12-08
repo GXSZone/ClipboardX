@@ -20,6 +20,7 @@ pub mod sync_primitives;
 pub mod theme;
 pub mod totp;
 pub mod window_roles;
+pub mod workflow;
 
 pub use capabilities::*;
 pub use clip::*;
@@ -34,3 +35,4 @@ pub use sync_primitives::*;
 pub use theme::*;
 pub use totp::*;
 pub use window_roles::*;
+pub use workflow::*;

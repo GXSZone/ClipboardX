@@ -23,12 +23,15 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
-use cbx_model::{AppWindowRole, HotkeyEventKind, LayoutSpec, SettingsTab, WindowBlurBehavior};
+use cbx_model::{
+    AppWindowRole, HotkeyEventKind, LayoutSpec, SettingsTab, WindowBlurBehavior,
+    WindowPopupPosition,
+};
 use cbx_platform::TriggerOutcome;
 use cbx_shell_fsm::{
-    DOCK_MARGIN_LOGICAL, HoverAimTracker, IdleReclaimTier, PopupPositionInput, TrayRetryState,
-    clamp_height_to_work_area, compute_popup_visual_origin, estimate_display_scale_factor,
-    next_idle_reclaim_tier,
+    DOCK_MARGIN_LOGICAL, HoverAimTracker, IdleReclaimTier, MouseHoldOutcome, MouseHoldTriggerFsm,
+    PopupPositionInput, TrayRetryState, clamp_height_to_work_area, compute_popup_visual_origin,
+    estimate_display_scale_factor, next_idle_reclaim_tier,
 };
 use cbx_ui_primitives::{
     MotionSpec, arm_hotkey_hold, is_blind_dragging, is_hotkey_held, poll_hotkey_physical_release,
@@ -142,6 +145,9 @@ pub struct ShellController {
     pub(super) last_fullscreen_check_at: Option<Instant>,
     window_placement_gen: Rc<Cell<u64>>,
     pub(super) hover_op_gen: Rc<Cell<u64>>,
+    pub(super) mouse_hold_fsm: MouseHoldTriggerFsm,
+    mouse_hold_epoch: Instant,
+    pub(super) mouse_hold_active: bool,
 }
 
 impl ShellController {
@@ -199,6 +205,9 @@ impl ShellController {
             last_fullscreen_check_at: None,
             window_placement_gen: Rc::new(Cell::new(0)),
             hover_op_gen: Rc::new(Cell::new(0)),
+            mouse_hold_fsm: MouseHoldTriggerFsm::new(),
+            mouse_hold_epoch: Instant::now(),
+            mouse_hold_active: false,
         }));
         controller.borrow_mut().weak_self = Rc::downgrade(&controller);
 
@@ -257,7 +266,7 @@ impl ShellController {
         .detach();
     }
 
-    fn is_full_panel_visible(&self, cx: &App) -> bool {
+    pub(super) fn is_full_panel_visible(&self, cx: &App) -> bool {
         !self.main_window_hidden
             && self
                 .active_window
@@ -280,7 +289,12 @@ impl ShellController {
         estimate_display_scale_factor(work, logical_size)
     }
 
-    fn ensure_window(&mut self, settings_target: Option<SettingsOpenTarget>, cx: &mut App) {
+    fn ensure_window(
+        &mut self,
+        settings_target: Option<SettingsOpenTarget>,
+        cursor_summon_override: Option<(i32, i32)>,
+        cx: &mut App,
+    ) {
         let open_settings_immediately = settings_target.is_some();
         self.runtime.remember_foreground_window();
         self.capsule_hidden_for_fullscreen = false;
@@ -292,10 +306,16 @@ impl ShellController {
         self.blur_started_at = None;
 
         let cfg = self.runtime.snapshot_config();
+        let effective_popup_mode = if cursor_summon_override.is_some() {
+            WindowPopupPosition::FollowCursor
+        } else {
+            cfg.popup_position
+        };
         let platform = Arc::clone(&self.runtime.platform);
 
         if let Some((handle, view)) = &self.active_window {
             let was_hidden = self.main_window_hidden;
+            let reposition_to_cursor = cursor_summon_override.is_some();
             self.main_window_hidden = false;
             self.pending_open_standby = false;
             let view = view.clone();
@@ -305,13 +325,16 @@ impl ShellController {
             let plat_in_win = Arc::clone(&platform);
             let hide_capture = cfg.hide_from_screen_capture;
 
-            let hidden_popup_ctx = was_hidden.then(|| {
-                let cursor_pos = platform.display.cursor_screen_pos();
-                let cursor_work = platform.display.cursor_monitor_work_area();
+            let hidden_popup_ctx = (was_hidden || reposition_to_cursor).then(|| {
+                let cursor_pos =
+                    cursor_summon_override.or_else(|| platform.display.cursor_screen_pos());
+                let cursor_work = cursor_pos
+                    .and_then(|(cx_p, cy_p)| platform.display.monitor_work_area_at(cx_p, cy_p))
+                    .or_else(|| platform.display.cursor_monitor_work_area());
                 let fallback_work = platform.display.main_window_monitor_work_area();
                 let all_monitors = platform.display.all_monitor_work_areas();
                 let (caret_rect, caret_work) =
-                    capture_caret_context(platform.as_ref(), cfg.popup_position);
+                    capture_caret_context(platform.as_ref(), effective_popup_mode);
                 let scale_est = self.estimated_target_scale(
                     caret_work
                         .or(cursor_work)
@@ -348,7 +371,13 @@ impl ShellController {
                 }
                 view.update(cx, |ws, cx| {
                     is_pinned = ws.is_window_pinned();
-                    was_capsule_standby = !was_hidden && ws.stage != FloatingStage::FullPanel;
+                    if reposition_to_cursor && ws.stage != FloatingStage::FullPanel {
+                        let _ = ws.cancel_pending_geometry();
+                        ws.stage = FloatingStage::FullPanel;
+                    }
+                    was_capsule_standby = !was_hidden
+                        && !reposition_to_cursor
+                        && ws.stage != FloatingStage::FullPanel;
                     if was_capsule_standby && let Some(target) = settings_target {
                         ws.prepare_settings_target_for_capsule_expand(target, window, cx);
                         ws.restore_full_panel(true, false, window, cx);
@@ -361,7 +390,7 @@ impl ShellController {
                                 ws.history_snapshot_dirty = false;
                                 ws.history.update(cx, |h, cx| h.refresh_items(cx));
                             }
-                            if was_hidden && !ws.is_on_settings() {
+                            if (was_hidden || reposition_to_cursor) && !ws.is_on_settings() {
                                 ws.history.update(cx, |h, cx| h.focus_search(window, cx));
                             }
                         }
@@ -395,7 +424,7 @@ impl ShellController {
                     let phys_h = (vis_h * live_scale).round() as i32;
                     let phys_margin = (DOCK_MARGIN_LOGICAL * live_scale).round() as i32;
                     let target_bounds = compute_popup_visual_origin(PopupPositionInput {
-                        mode: cfg.popup_position,
+                        mode: effective_popup_mode,
                         phys_w,
                         phys_h,
                         margin: phys_margin,
@@ -463,11 +492,14 @@ impl ShellController {
         } else {
             cfg.effective_slim_width()
         };
-        let cursor_pos = platform.display.cursor_screen_pos();
-        let cursor_work = platform.display.cursor_monitor_work_area();
+        let cursor_pos = cursor_summon_override.or_else(|| platform.display.cursor_screen_pos());
+        let cursor_work = cursor_pos
+            .and_then(|(cx_p, cy_p)| platform.display.monitor_work_area_at(cx_p, cy_p))
+            .or_else(|| platform.display.cursor_monitor_work_area());
         let fallback_work = platform.display.main_window_monitor_work_area();
         let all_monitors = platform.display.all_monitor_work_areas();
-        let (caret_rect, caret_work) = capture_caret_context(platform.as_ref(), cfg.popup_position);
+        let (caret_rect, caret_work) =
+            capture_caret_context(platform.as_ref(), effective_popup_mode);
         let scale_est = self.estimated_target_scale(
             caret_work
                 .or(cursor_work)
@@ -489,7 +521,7 @@ impl ShellController {
             (visual_w, visual_h),
             scale_est,
             PopupPositionInput {
-                mode: cfg.popup_position,
+                mode: effective_popup_mode,
                 phys_w: est_phys_w,
                 phys_h: est_phys_h,
                 margin: est_margin,
@@ -618,7 +650,11 @@ impl ShellController {
                         let phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
                         let keep_topmost = latest_cfg.blur_behavior != WindowBlurBehavior::AutoHide;
                         let target_bounds = compute_popup_visual_origin(PopupPositionInput {
-                            mode: latest_cfg.popup_position,
+                            mode: if cursor_summon_override.is_some() {
+                                WindowPopupPosition::FollowCursor
+                            } else {
+                                latest_cfg.popup_position
+                            },
                             phys_w,
                             phys_h,
                             margin: phys_margin,
@@ -664,19 +700,109 @@ impl ShellController {
     }
 
     pub(super) fn show_panel(&mut self, cx: &mut App) {
-        self.ensure_window(None, cx);
+        self.ensure_window(None, None, cx);
+    }
+
+    pub(super) fn summon_panel_at_cursor(&mut self, cursor_pos: (i32, i32), cx: &mut App) {
+        self.ensure_window(None, Some(cursor_pos), cx);
     }
 
     pub(super) fn show_settings_inline(&mut self, cx: &mut App) {
-        self.ensure_window(Some(SettingsOpenTarget::Default), cx);
+        self.ensure_window(Some(SettingsOpenTarget::Default), None, cx);
     }
 
     pub(super) fn show_settings_tab_inline(&mut self, tab: SettingsTab, cx: &mut App) {
-        self.ensure_window(Some(SettingsOpenTarget::Tab(tab)), cx);
+        self.ensure_window(Some(SettingsOpenTarget::Tab(tab)), None, cx);
     }
 
     pub(super) fn show_settings_release_notes_inline(&mut self, cx: &mut App) {
-        self.ensure_window(Some(SettingsOpenTarget::ReleaseNotesExpanded), cx);
+        self.ensure_window(Some(SettingsOpenTarget::ReleaseNotesExpanded), None, cx);
+    }
+
+    fn trigger_advance_paste_queue(&mut self, cx: &mut App) {
+        if self.is_full_panel_visible(cx) {
+            self.close_hover_preview(cx);
+            self.runtime.restore_foreground_now();
+            let is_pinned = !self.main_window_hidden
+                && self
+                    .active_window
+                    .as_ref()
+                    .is_some_and(|(_, view)| view.read(cx).is_window_pinned());
+            if !is_pinned {
+                let cfg = self.runtime.snapshot_config();
+                if cfg.blur_behavior == WindowBlurBehavior::AutoHide {
+                    self.hide_panel(cx);
+                } else {
+                    self.suppress_focus_expand_until =
+                        Some(Instant::now() + Duration::from_millis(420));
+                    self.last_window_focused = false;
+                    self.blur_started_at = None;
+                    self.enter_standby_for_config(cx);
+                }
+            }
+        }
+        let _ = self.runtime.advance_sequential_paste_queue();
+    }
+
+    fn poll_mouse_hold_trigger(&mut self, cfg: &cbx_model::AppConfig, now: Instant, cx: &mut App) {
+        if !cfg.mouse_trigger_button.is_enabled() {
+            if self.mouse_hold_active {
+                self.mouse_hold_active = false;
+            }
+            self.mouse_hold_fsm.reset();
+            return;
+        }
+
+        let button_down = self
+            .runtime
+            .platform
+            .input
+            .is_mouse_trigger_button_down(cfg.mouse_trigger_button);
+        if !button_down && !self.mouse_hold_active {
+            self.mouse_hold_fsm.reset();
+            return;
+        }
+
+        let other_or_panel_active = self.is_full_panel_visible(cx)
+            || self.tray_menu_window.is_some()
+            || self.runtime.platform.input.is_left_mouse_button_down();
+        let cursor_pos = if button_down {
+            self.runtime.platform.display.cursor_screen_pos()
+        } else {
+            None
+        };
+        let scale = if button_down {
+            self.estimated_target_scale(
+                self.runtime.platform.display.cursor_monitor_work_area(),
+                cx,
+            )
+        } else {
+            1.0
+        };
+        let now_ms = now
+            .saturating_duration_since(self.mouse_hold_epoch)
+            .as_millis() as u64;
+
+        match self.mouse_hold_fsm.tick(
+            button_down,
+            other_or_panel_active,
+            cursor_pos,
+            now_ms,
+            cfg.mouse_hold_threshold_ms,
+            scale,
+        ) {
+            MouseHoldOutcome::Idle => {
+                self.mouse_hold_active = false;
+            }
+            MouseHoldOutcome::Holding => {
+                self.mouse_hold_active = true;
+                self.quiet_idle_since = None;
+            }
+            MouseHoldOutcome::SummonAtCursor { cursor_x, cursor_y } => {
+                self.mouse_hold_active = false;
+                self.summon_panel_at_cursor((cursor_x, cursor_y), cx);
+            }
+        }
     }
 
     /// Hides the resident main panel via OS-native visibility toggle (`set_main_window_visible(false)`)
@@ -868,6 +994,9 @@ impl ShellController {
                 ShellAction::Panel(PanelRequest::PinToScreen(item_id)) => {
                     self.open_pin_sticker(item_id, cx);
                 }
+                ShellAction::Panel(PanelRequest::AdvancePasteQueue) => {
+                    self.trigger_advance_paste_queue(cx);
+                }
                 ShellAction::CapsuleExpandFull => {
                     self.close_hover_preview(cx);
                     self.show_panel(cx);
@@ -886,6 +1015,7 @@ impl ShellController {
         let cfg = self.runtime.snapshot_config();
         self.sync_tray_visibility_and_retry(cfg.show_tray_icon, now, cx);
         self.sync_fullscreen_capsule_visibility(&cfg, now, cx);
+        self.poll_mouse_hold_trigger(&cfg, now, cx);
 
         let skip_window_polling = self.is_quiet_standby(cx)
             && self.idle_reclaim_tier != IdleReclaimTier::Active
@@ -965,6 +1095,9 @@ impl ShellController {
                 HotkeyEventKind::TogglePausePressed => {
                     let _ = self.runtime.toggle_pause();
                     self.runtime.notify_ui(UiEvent::HistoryUpdated);
+                }
+                HotkeyEventKind::AdvancePasteQueuePressed => {
+                    self.trigger_advance_paste_queue(cx);
                 }
             }
         }

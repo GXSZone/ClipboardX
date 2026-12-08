@@ -32,4 +32,5 @@ pub enum PanelRequest {
     ToggleWindowPin,
     PinToScreen(ClipItemId),
     HoverPreview(Option<HoverPreviewRequest>),
+    AdvancePasteQueue,
 }

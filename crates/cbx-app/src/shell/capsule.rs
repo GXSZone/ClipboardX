@@ -6,17 +6,17 @@ pub use cbx_shell_fsm::{
     CAPSULE_IDLE_HEIGHT, CAPSULE_IDLE_WIDTH, CAPSULE_TOP_HEIGHT, CAPSULE_TOP_WIDTH,
 };
 use cbx_shell_fsm::{
-    CapsulePlacement, CapsuleSnapOutcome, DockEdge, ScreenRect,
+    CapsulePlacement, CapsuleSnapOutcome, DockEdge, PasteQueueSnapshot, ScreenRect,
     compute_capsule_snap_after_drag_with_velocity,
 };
 use cbx_ui_primitives::{
-    MotionSpec, ThemePalette, brand_app_icon, brand_capsule_mark, is_blind_dragging,
-    reset_blind_drag_click_guard, was_blind_drag_consumed,
+    MotionSpec, ThemePalette, brand_app_icon, brand_capsule_mark, inter_font_family,
+    is_blind_dragging, reset_blind_drag_click_guard, was_blind_drag_consumed,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Background, BoxShadow, Hsla, MouseButton, Rgba, Styled, div, linear_color_stop,
-    linear_gradient, point, px,
+    AnyElement, Background, BoxShadow, FontWeight, Hsla, MouseButton, Rgba, Styled, div,
+    linear_color_stop, linear_gradient, point, px,
 };
 
 /// Logical narrow thickness of the edge-docked half-hidden capsule (`22x58` vertical, `58x22` top).
@@ -633,19 +633,38 @@ pub fn capsule_liquid_glass_style(
     }
 }
 
+/// Formats the compact badge text (e.g. `"2/5"` or `"REC"`) and tone (`true` = recording amber,
+/// `false` = pending sapphire blue) for the standby floating capsule when the sequential paste
+/// queue is active.
+pub fn format_capsule_queue_badge(queue_snap: PasteQueueSnapshot) -> Option<(String, bool)> {
+    if !queue_snap.is_active() {
+        return None;
+    }
+    if queue_snap.has_pending_items() {
+        let (cur, total) = queue_snap.badge_fraction();
+        Some((format!("{cur}/{total}"), queue_snap.capture_recording))
+    } else {
+        Some(("REC".to_owned(), true))
+    }
+}
+
 /// Renders the inner content of the dual-form liquid frosted mini-capsule:
 /// top specular sheen arc, edge-docked breathing indicator bar or layered brand icon/mark,
-/// blind-drag click guard, and `240ms` `5.5x5.5` blue capture-confirmation pulse dot.
+/// live sequential paste queue progress badge, blind-drag click guard, and `240ms` `5.5x5.5`
+/// blue capture-confirmation pulse dot.
 pub fn render_idle_mini_capsule(
     form: CapsuleVisualForm,
     icon_scale: f32,
     icon_opacity: f32,
     pulse_strength: f32,
+    queue_snap: PasteQueueSnapshot,
     palette: &ThemePalette,
     on_expand: Rc<dyn Fn()>,
 ) -> AnyElement {
     let pulse = pulse_strength.clamp(0.0, 1.0);
     let is_horizontal = form.is_horizontal();
+    let queue_badge = format_capsule_queue_badge(queue_snap);
+    let has_queue_badge = queue_badge.is_some();
 
     let (sheen_top, sheen_left, sheen_w, sheen_h, sheen_alpha_light) = match form {
         CapsuleVisualForm::DockedHalfHidden(DockEdge::Top) => (-4.0, -2.0, 62.0, 14.0, 0.90),
@@ -679,30 +698,39 @@ pub fn render_idle_mini_capsule(
             } else {
                 rgba_hex(0x2563EB, bar_alpha)
             };
+            let (bar_top, bar_span) = if has_queue_badge {
+                (37.0, 12.0)
+            } else {
+                (18.0, CAPSULE_INDICATOR_SPAN)
+            };
             match edge {
                 DockEdge::Right => div()
                     .absolute()
-                    .left(px(7.0))
-                    .top(px(18.0))
+                    .left(px(if has_queue_badge { 9.0 } else { 7.0 }))
+                    .top(px(bar_top))
                     .w(px(CAPSULE_INDICATOR_THICKNESS))
-                    .h(px(CAPSULE_INDICATOR_SPAN))
+                    .h(px(bar_span))
                     .rounded(px(CAPSULE_INDICATOR_RADIUS))
                     .bg(bar_color)
                     .into_any_element(),
                 DockEdge::Left => div()
                     .absolute()
-                    .right(px(7.0))
-                    .top(px(18.0))
+                    .right(px(if has_queue_badge { 9.0 } else { 7.0 }))
+                    .top(px(bar_top))
                     .w(px(CAPSULE_INDICATOR_THICKNESS))
-                    .h(px(CAPSULE_INDICATOR_SPAN))
+                    .h(px(bar_span))
                     .rounded(px(CAPSULE_INDICATOR_RADIUS))
                     .bg(bar_color)
                     .into_any_element(),
                 DockEdge::Top => div()
                     .absolute()
-                    .bottom(px(7.0))
-                    .left(px(18.0))
-                    .w(px(CAPSULE_INDICATOR_SPAN))
+                    .bottom(px(if has_queue_badge { 3.5 } else { 7.0 }))
+                    .left(px(if has_queue_badge { 23.0 } else { 18.0 }))
+                    .w(px(if has_queue_badge {
+                        12.0
+                    } else {
+                        CAPSULE_INDICATOR_SPAN
+                    }))
                     .h(px(CAPSULE_INDICATOR_THICKNESS))
                     .rounded(px(CAPSULE_INDICATOR_RADIUS))
                     .bg(bar_color)
@@ -710,8 +738,9 @@ pub fn render_idle_mini_capsule(
             }
         }
         CapsuleVisualForm::DockedHoverPeek(_) => {
-            let sz = (20.0 * icon_scale).clamp(16.0, 25.0);
+            let sz = (if has_queue_badge { 18.0 } else { 20.0 } * icon_scale).clamp(15.0, 24.0);
             div()
+                .when(has_queue_badge && !is_horizontal, |el| el.pb(px(12.0)))
                 .opacity(icon_opacity.clamp(0.0, 1.0))
                 .flex()
                 .items_center()
@@ -721,8 +750,9 @@ pub fn render_idle_mini_capsule(
         }
         CapsuleVisualForm::FreeOval | CapsuleVisualForm::BlindDragging => {
             if pulse > 0.02 {
-                let sz = (20.0 * icon_scale).clamp(16.0, 25.0);
+                let sz = (if has_queue_badge { 18.0 } else { 20.0 } * icon_scale).clamp(15.0, 24.0);
                 div()
+                    .when(has_queue_badge, |el| el.pb(px(12.0)))
                     .opacity(icon_opacity.clamp(0.0, 1.0))
                     .flex()
                     .items_center()
@@ -730,8 +760,9 @@ pub fn render_idle_mini_capsule(
                     .child(brand_app_icon(sz))
                     .into_any_element()
             } else {
-                let sz = (22.0 * icon_scale).clamp(18.0, 26.0);
+                let sz = (if has_queue_badge { 19.0 } else { 22.0 } * icon_scale).clamp(16.0, 25.0);
                 div()
+                    .when(has_queue_badge, |el| el.pb(px(12.0)))
                     .opacity(icon_opacity.clamp(0.0, 1.0))
                     .flex()
                     .items_center()
@@ -784,7 +815,88 @@ pub fn render_idle_mini_capsule(
             .bg(sheen_bg),
     )
     .child(center_content)
-    .when(pulse > 0.02, |el| {
+    .when_some(queue_badge, |el, (badge_text, is_amber)| {
+        let (badge_bg, badge_fg) = if is_amber {
+            if palette.is_dark {
+                (rgba_hex(0xF59E0B, 0.90), rgba_hex(0x0F172A, 1.0))
+            } else {
+                (palette.accent_amber_soft, palette.accent_amber_ink)
+            }
+        } else if palette.is_dark {
+            (rgba_hex(0x2563EB, 0.92), rgba_hex(0xFFFFFF, 1.0))
+        } else {
+            (palette.accent_blue_soft, palette.accent_blue)
+        };
+        let is_narrow_vertical = matches!(
+            form,
+            CapsuleVisualForm::DockedHalfHidden(DockEdge::Left | DockEdge::Right)
+        );
+        let font_sz = if is_narrow_vertical {
+            if badge_text.len() >= 4 { 6.8 } else { 7.6 }
+        } else {
+            8.0
+        };
+        let pill = div()
+            .id("mini-capsule-queue-badge")
+            .debug_selector(|| "mini-capsule-queue-badge".to_owned())
+            .h(px(13.0))
+            .px(px(if is_narrow_vertical { 2.5 } else { 4.5 }))
+            .rounded(px(if is_narrow_vertical { 4.5 } else { 999.0 }))
+            .bg(badge_bg)
+            .flex()
+            .items_center()
+            .justify_center()
+            .font_family(inter_font_family())
+            .text_size(px(font_sz))
+            .line_height(px(10.0))
+            .font_weight(FontWeight::BOLD)
+            .text_color(badge_fg)
+            .child(badge_text);
+
+        match form {
+            CapsuleVisualForm::DockedHalfHidden(DockEdge::Left | DockEdge::Right) => el.child(
+                div()
+                    .absolute()
+                    .top(px(14.0))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(pill),
+            ),
+            CapsuleVisualForm::DockedHalfHidden(DockEdge::Top) => el.child(
+                div()
+                    .absolute()
+                    .top(px(3.0))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(pill),
+            ),
+            CapsuleVisualForm::DockedHoverPeek(DockEdge::Top) => el.child(
+                div()
+                    .absolute()
+                    .right(px(4.0))
+                    .top_0()
+                    .bottom_0()
+                    .flex()
+                    .items_center()
+                    .child(pill),
+            ),
+            _ => el.child(
+                div()
+                    .absolute()
+                    .bottom(px(4.0))
+                    .left_0()
+                    .right_0()
+                    .flex()
+                    .justify_center()
+                    .child(pill),
+            ),
+        }
+    })
+    .when(pulse > 0.02 && !has_queue_badge, |el| {
         let dot = div()
             .size(px(CAPSULE_PULSE_DOT_SIZE))
             .rounded(px(999.0))
@@ -891,5 +1003,37 @@ mod tests {
         let free = compute_dual_form_snap_after_drag(detached, work, true, 1.0, (0.0, 0.0));
         assert!(matches!(free.placement, CapsulePlacement::Free { .. }));
         assert_eq!((free.phys_w, free.phys_h), (38, 58));
+    }
+
+    #[test]
+    fn capsule_queue_badge_formats_fraction_and_recording_states() {
+        assert_eq!(
+            format_capsule_queue_badge(PasteQueueSnapshot::default()),
+            None
+        );
+        assert_eq!(
+            format_capsule_queue_badge(PasteQueueSnapshot {
+                capture_recording: false,
+                cursor: 1,
+                total: 5,
+            }),
+            Some(("2/5".to_owned(), false))
+        );
+        assert_eq!(
+            format_capsule_queue_badge(PasteQueueSnapshot {
+                capture_recording: true,
+                cursor: 0,
+                total: 0,
+            }),
+            Some(("REC".to_owned(), true))
+        );
+        assert_eq!(
+            format_capsule_queue_badge(PasteQueueSnapshot {
+                capture_recording: true,
+                cursor: 0,
+                total: 3,
+            }),
+            Some(("1/3".to_owned(), true))
+        );
     }
 }

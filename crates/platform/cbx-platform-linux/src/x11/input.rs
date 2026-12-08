@@ -1,8 +1,8 @@
-//! Linux X11 [`InputBackend`] implementation (`XTestFakeKeyEvent`, `XQueryKeymap`, `global-hotkey`).
+//! Linux X11 [`InputBackend`] implementation (`XTestFakeKeyEvent`, `XQueryKeymap`, `XQueryPointer`, `global-hotkey`).
 
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cbx_model::{HotkeyEventKind, PlatformError, SimulatedKey};
+use cbx_model::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
 use cbx_platform_shared::{
     GlobalHotkeyDispatchSlot, HotkeyRegistrationIssueCallback, HotkeySubscription, InputBackend,
     PasteShortcut,
@@ -11,6 +11,22 @@ use cbx_platform_shared::{
 /// Standard evdev X11 keycode (`KEY_V (47) + 8 = 55`) used when a non-Latin XKB keyboard layout
 /// causes `XKeysymToKeycode(dpy, XK_v)` to return `0`.
 pub const EVDEV_FALLBACK_V_KEYCODE: u8 = 55;
+
+/// X11 core `Button2Mask` (`1 << 9`) reported by `XQueryPointer` when the middle mouse button is held.
+pub const X11_BUTTON2_MASK: u32 = 1 << 9;
+
+/// Evaluates an X11 core `XQueryPointer` modifier/button mask against `button`.
+///
+/// Core X11 pointer state masks only expose `Button1Mask..Button5Mask` (bits `8..=12`), so middle
+/// mouse hold (`Button2Mask = 1 << 9`) is matched accurately while side buttons (`8`/`9`) return `false`.
+pub const fn x11_pointer_mask_matches_trigger(mask: u32, button: MouseTriggerButton) -> bool {
+    match button {
+        MouseTriggerButton::MiddleClickHold => (mask & X11_BUTTON2_MASK) != 0,
+        MouseTriggerButton::Disabled
+        | MouseTriggerButton::SideBackHold
+        | MouseTriggerButton::SideForwardHold => false,
+    }
+}
 
 /// Resolves the X11 keycode for physical `'v'`, falling back to [`EVDEV_FALLBACK_V_KEYCODE`]
 /// whenever `XKeysymToKeycode` reports `0` under a non-Latin XKB layout.
@@ -152,18 +168,20 @@ impl LinuxX11InputBackend {
 mod imp {
     use std::sync::atomic::AtomicU64;
 
-    use cbx_model::{HotkeyEventKind, PlatformError, SimulatedKey};
+    use cbx_model::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
     use cbx_platform_shared::{
-        CanonicalKey, GlobalHotkeyDispatchSlot, HotkeyRegistrationIssueCallback, HotkeySlotSpecs,
-        HotkeySubscription, PasteShortcut, XK_ALT_L, XK_ALT_R, XK_CONTROL_L, XK_CONTROL_R,
-        XK_SHIFT_L, XK_SHIFT_R, XK_SUPER_L, XK_SUPER_R, is_wayland_env_from_process,
-        parse_hotkey_spec, plan_and_register_hotkey_slots, x11_keysym_for_key,
+        CanonicalKey, GlobalHotkeyDispatchSlot, HotkeyRegistrationIssueCallback,
+        HotkeySlotSpecsWithQueue, HotkeySubscription, PasteShortcut, XK_ALT_L, XK_ALT_R,
+        XK_CONTROL_L, XK_CONTROL_R, XK_SHIFT_L, XK_SHIFT_R, XK_SUPER_L, XK_SUPER_R,
+        is_wayland_env_from_process, parse_hotkey_spec, plan_and_register_hotkey_slots_with_queue,
+        x11_keysym_for_key,
     };
     use global_hotkey::hotkey::HotKey;
     use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
     use super::{
         HotkeyDispatchGenerationGuard, execute_x11_paste_sequence_with, resolve_v_keycode,
+        x11_pointer_mask_matches_trigger,
     };
     use crate::ffi::x11::{
         BUTTON1_MASK, BUTTON2_MASK, BUTTON3_MASK, init_x11_threads_if_available, u64_to_ulong,
@@ -238,6 +256,17 @@ mod imp {
         with_x11(|conn| {
             conn.query_pointer_mask()
                 .is_some_and(|mask| (mask & (BUTTON1_MASK | BUTTON2_MASK | BUTTON3_MASK)) != 0)
+        })
+        .unwrap_or(false)
+    }
+
+    pub(super) fn is_mouse_trigger_button_down(button: MouseTriggerButton) -> bool {
+        if !matches!(button, MouseTriggerButton::MiddleClickHold) || is_wayland_env_from_process() {
+            return false;
+        }
+        with_x11(|conn| {
+            conn.query_pointer_mask()
+                .is_some_and(|mask| x11_pointer_mask_matches_trigger(mask, button))
         })
         .unwrap_or(false)
     }
@@ -368,6 +397,7 @@ mod imp {
         toggle_id: u32,
         compact_id: u32,
         pause_id: u32,
+        queue_id: Option<u32>,
         registered: Vec<HotKey>,
         guard: HotkeyDispatchGenerationGuard<'static>,
     }
@@ -390,6 +420,9 @@ mod imp {
                 if ev.id == self.pause_id {
                     return Some(HotkeyEventKind::TogglePausePressed);
                 }
+                if self.queue_id == Some(ev.id) {
+                    return Some(HotkeyEventKind::AdvancePasteQueuePressed);
+                }
             }
             None
         }
@@ -401,10 +434,11 @@ mod imp {
         }
     }
 
-    pub(super) fn register_hotkeys(
+    pub(super) fn register_hotkeys_with_queue(
         toggle_spec: &str,
         compact_spec: &str,
         pause_spec: &str,
+        queue_spec: Option<&str>,
         required_slot: Option<HotkeyEventKind>,
         on_issue: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
@@ -413,11 +447,12 @@ mod imp {
             PlatformError::Hotkey(format!("init X11 hotkey manager failed: {err}"))
         })?;
 
-        let plan = plan_and_register_hotkey_slots(
-            HotkeySlotSpecs {
+        let plan = plan_and_register_hotkey_slots_with_queue(
+            HotkeySlotSpecsWithQueue {
                 toggle: toggle_spec,
                 compact: compact_spec,
                 pause: pause_spec,
+                queue: queue_spec,
             },
             required_slot,
             false,
@@ -440,6 +475,7 @@ mod imp {
             toggle_id: plan.toggle_id,
             compact_id: plan.compact_id,
             pause_id: plan.pause_id,
+            queue_id: plan.queue_id,
             registered: plan.registered,
             guard,
         }))
@@ -504,6 +540,18 @@ impl InputBackend for LinuxX11InputBackend {
         }
     }
 
+    fn is_mouse_trigger_button_down(&self, button: MouseTriggerButton) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            imp::is_mouse_trigger_button_down(button)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = button;
+            false
+        }
+    }
+
     fn is_accessibility_trusted(&self) -> bool {
         true
     }
@@ -547,12 +595,32 @@ impl InputBackend for LinuxX11InputBackend {
         required_slot: Option<HotkeyEventKind>,
         on_issue: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
+        self.register_hotkeys_with_queue(
+            toggle_spec,
+            compact_spec,
+            pause_spec,
+            None,
+            required_slot,
+            on_issue,
+        )
+    }
+
+    fn register_hotkeys_with_queue(
+        &self,
+        toggle_spec: &str,
+        compact_spec: &str,
+        pause_spec: &str,
+        queue_spec: Option<&str>,
+        required_slot: Option<HotkeyEventKind>,
+        on_issue: HotkeyRegistrationIssueCallback,
+    ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
         #[cfg(target_os = "linux")]
         {
-            imp::register_hotkeys(
+            imp::register_hotkeys_with_queue(
                 toggle_spec,
                 compact_spec,
                 pause_spec,
+                queue_spec,
                 required_slot,
                 on_issue,
             )
@@ -563,6 +631,7 @@ impl InputBackend for LinuxX11InputBackend {
                 toggle_spec,
                 compact_spec,
                 pause_spec,
+                queue_spec,
                 required_slot,
                 on_issue,
             );
@@ -577,9 +646,36 @@ impl InputBackend for LinuxX11InputBackend {
 mod tests {
     use std::sync::{Arc, Mutex};
 
-    use cbx_platform_shared::{HotkeySlotSpecs, parse_hotkey, plan_and_register_hotkey_slots};
+    use cbx_platform_shared::{
+        HotkeySlotSpecsWithQueue, parse_hotkey, plan_and_register_hotkey_slots_with_queue,
+    };
 
     use super::*;
+
+    #[test]
+    fn x11_pointer_mask_supports_middle_click_and_rejects_disabled_or_unexposed_side_buttons() {
+        assert_eq!(X11_BUTTON2_MASK, 1 << 9);
+        assert!(x11_pointer_mask_matches_trigger(
+            X11_BUTTON2_MASK,
+            MouseTriggerButton::MiddleClickHold
+        ));
+        assert!(!x11_pointer_mask_matches_trigger(
+            (1 << 8) | (1 << 10),
+            MouseTriggerButton::MiddleClickHold
+        ));
+        assert!(!x11_pointer_mask_matches_trigger(
+            0xFFFF,
+            MouseTriggerButton::Disabled
+        ));
+        assert!(!x11_pointer_mask_matches_trigger(
+            0xFFFF,
+            MouseTriggerButton::SideBackHold
+        ));
+        assert!(!x11_pointer_mask_matches_trigger(
+            0xFFFF,
+            MouseTriggerButton::SideForwardHold
+        ));
+    }
 
     #[test]
     fn resolve_v_keycode_falls_back_to_evdev_55_on_non_latin_layout() {
@@ -641,17 +737,19 @@ mod tests {
         });
 
         let pause_id = parse_hotkey("Ctrl+Alt+P")?.id();
-        let plan = plan_and_register_hotkey_slots(
-            HotkeySlotSpecs {
+        let queue_id = parse_hotkey("Ctrl+Shift+G")?.id();
+        let plan = plan_and_register_hotkey_slots_with_queue(
+            HotkeySlotSpecsWithQueue {
                 toggle: "Alt+V",
                 compact: "Ctrl+\\",
                 pause: "Ctrl+Alt+P",
+                queue: Some("Ctrl+Shift+G"),
             },
             Some(HotkeyEventKind::TogglePanelPressed),
             false,
             &cb,
             |hk| {
-                if hk.id() == pause_id {
+                if hk.id() == pause_id || hk.id() == queue_id {
                     Err("grabbed by another X11 client".to_owned())
                 } else {
                     Ok(())
@@ -659,9 +757,10 @@ mod tests {
             },
             |_| {},
         )?;
+        assert_eq!(plan.queue_id, Some(queue_id));
         assert_eq!(plan.registered.len(), 2);
         assert!(plan.hook_bindings.is_empty());
-        assert_eq!(issues.lock().map(|g| g.len()).unwrap_or(0), 1);
+        assert_eq!(issues.lock().map(|g| g.len()).unwrap_or(0), 2);
 
         let slot = GlobalHotkeyDispatchSlot::new();
         let active_gen = AtomicU64::new(0);

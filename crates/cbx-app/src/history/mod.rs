@@ -4,6 +4,7 @@
 mod actions;
 mod batch_actions;
 mod chrome;
+mod clean_transform_strip;
 mod dialogs;
 mod drag_paste;
 mod list_view;
@@ -47,7 +48,7 @@ use crate::runtime::AppRuntime;
 use crate::vault::VaultUiState;
 pub use crate::view_types::{HoverPreviewRequest, HoverPreviewTarget, PanelRequest};
 
-pub(crate) use self::overlays::{ContextMenuAction, ContextMenuState, TextCleanTransform};
+pub(crate) use self::overlays::{ContextMenuAction, ContextMenuState};
 
 pub(super) const WARM_THUMB_BATCH: usize = 2;
 pub(super) const TAB_HOVER_DWELL_MS: u64 = 55;
@@ -767,6 +768,29 @@ impl HistoryPanel {
     ) {
         self.restore_original_content(id, window, cx);
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_open_context_menu_for_first_row(&mut self, cx: &mut Context<'_, Self>) {
+        if !self.rows.is_empty() {
+            self.context_menu = Some(ContextMenuState {
+                row_index: 0,
+                position: Point::new(px(48.0), px(48.0)),
+            });
+            cx.notify();
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_select_all_visible_clips(&mut self, cx: &mut Context<'_, Self>) -> usize {
+        self.multi_selection.clear();
+        for (idx, row) in self.rows.iter().enumerate() {
+            if let RowEntry::Clip(summary) = row {
+                self.multi_selection.toggle(summary.id, idx);
+            }
+        }
+        cx.notify();
+        self.multi_selection.len()
+    }
 }
 
 impl Render for HistoryPanel {
@@ -958,6 +982,8 @@ impl Render for HistoryPanel {
 
         let top_bar = self.render_top_bar(&chrome, cx);
         let filter_strip = self.render_filter_strip(&chrome, cx);
+        let paste_queue_banner =
+            self.render_paste_queue_banner(slim_visual, ui_scale, &palette, cx);
         let update_banner = self.render_update_banner(slim_visual, ui_scale, &palette);
         let list_body = if show_slim_locked_vault {
             right_pane
@@ -1029,6 +1055,7 @@ impl Render for HistoryPanel {
             .child(row_drag_listener)
             .child(top_bar)
             .child(filter_strip)
+            .when_some(paste_queue_banner, |el, banner| el.child(banner))
             .when_some(update_banner, |el, banner| el.child(banner))
             .child(
                 div()

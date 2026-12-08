@@ -71,10 +71,23 @@ impl ShellController {
     pub(super) fn recommended_poll_interval(&self, cx: &App) -> Duration {
         let active_gesture = self.hover_preview_pending.is_some()
             || self.hover_preview_leave_at.is_some()
+            || self.mouse_hold_active
             || is_blind_dragging()
             || is_hotkey_held();
         let quiet = self.is_quiet_standby(cx);
-        compute_standby_poll_interval(active_gesture, quiet, self.idle_reclaim_tier)
+        let base = compute_standby_poll_interval(active_gesture, quiet, self.idle_reclaim_tier);
+        if !active_gesture
+            && self
+                .runtime
+                .snapshot_config()
+                .mouse_trigger_button
+                .is_enabled()
+            && !self.is_full_panel_visible(cx)
+        {
+            base.min(Duration::from_millis(60))
+        } else {
+            base
+        }
     }
 
     pub(super) fn enter_standby_for_config(&mut self, cx: &mut App) {

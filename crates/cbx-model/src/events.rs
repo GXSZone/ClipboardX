@@ -15,6 +15,7 @@ pub enum HotkeyEventKind {
     TogglePanelReleased,
     ToggleCompactPressed,
     TogglePausePressed,
+    AdvancePasteQueuePressed,
 }
 
 /// Control keys used by the account vault autofill sequence.

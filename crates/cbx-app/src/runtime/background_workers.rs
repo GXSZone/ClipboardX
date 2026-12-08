@@ -25,6 +25,7 @@ use cbx_platform::{
     clear_stale_single_instance_wakeup, load_image_file_as_png_bytes, poll_single_instance_wakeup,
     single_image_file_path_from_payload,
 };
+use cbx_shell_fsm::SequentialPasteQueue;
 use cbx_updater::GitHubUpdateClient;
 
 use super::config_persister::should_skip_captured_payload;
@@ -143,10 +144,14 @@ pub(super) struct ClipboardWatcherDeps {
     pub(super) paused: Arc<AtomicBool>,
     pub(super) ocr_tx: Sender<ClipItemId>,
     pub(super) ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
+    pub(super) paste_queue: Arc<Mutex<SequentialPasteQueue>>,
+    pub(super) ui_tx: Sender<UiEvent>,
+    pub(super) ui_wakeup: UiWakeupSlot,
 }
 
 /// Starts the background OS clipboard watcher with duplicate-burst coalescing, sensitive/regex
-/// skip evaluation, automatic image OCR queueing, and post-image working-set trimming.
+/// skip evaluation, continuous paste-queue recording, automatic image OCR queueing, and post-image
+/// working-set trimming.
 pub(super) fn start_background_clipboard_watcher(
     deps: ClipboardWatcherDeps,
 ) -> Option<Box<dyn ClipboardWatchSubscription>> {
@@ -158,6 +163,9 @@ pub(super) fn start_background_clipboard_watcher(
         paused,
         ocr_tx,
         ocr_in_flight,
+        paste_queue,
+        ui_tx,
+        ui_wakeup,
     } = deps;
     let platform_for_watch = Arc::clone(&platform);
     let coalescer = Arc::new(Mutex::new(ClipboardCoalescer::default()));
@@ -191,6 +199,14 @@ pub(super) fn start_background_clipboard_watcher(
             let is_image_event = event.payload.kind() == ClipKind::Image;
             match engine.ingest_event(event) {
                 Ok(Some(id)) => {
+                    let auto_enqueued = paste_queue
+                        .lock()
+                        .map(|mut q| q.on_captured_clip(id))
+                        .unwrap_or(false);
+                    if auto_enqueued {
+                        let _ = ui_tx.send(UiEvent::HistoryUpdated);
+                        trigger_ui_wakeup(&ui_wakeup);
+                    }
                     if is_image_event && cfg_snap.auto_ocr_native {
                         if let Ok(mut set) = ocr_in_flight.lock() {
                             set.insert(id);

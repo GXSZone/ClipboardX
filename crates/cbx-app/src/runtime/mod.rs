@@ -6,6 +6,7 @@ mod background_workers;
 pub mod config_persister;
 pub(crate) mod external_editor;
 mod paste_executor;
+mod paste_queue_runtime;
 mod services;
 mod storage_worker;
 mod updater_worker;
@@ -34,6 +35,7 @@ use cbx_platform::{
     is_reserved_system_hotkey, parse_hotkey,
 };
 use cbx_platform_shared::{ShutdownFlushHook, ShutdownHookGuard};
+use cbx_shell_fsm::SequentialPasteQueue;
 use cbx_updater::StagedUpdate;
 use gpui_kit::Image;
 
@@ -64,12 +66,13 @@ pub enum UiEvent {
     TogglePanelFromCli,
 }
 
-/// Identifies one of the three configurable global shortcut bindings.
+/// Identifies one of the four configurable global shortcut bindings.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum HotkeySlot {
     Toggle,
     Compact,
     Pause,
+    QueueAdvance,
 }
 
 /// Runtime state machine for zero-telemetry background and manual software updates.
@@ -219,6 +222,7 @@ pub struct AppRuntime {
     pub(super) ui_wakeup: UiWakeupSlot,
     pub(super) pending_toast: PendingToastSlot,
     pub(super) pending_auto_paste: Mutex<Option<(Option<ForegroundWindowToken>, &'static str)>>,
+    pub(super) paste_queue: Arc<Mutex<SequentialPasteQueue>>,
 }
 
 impl AppRuntime {
@@ -264,7 +268,7 @@ impl AppRuntime {
 
         let suppressor = SelfWriteSuppressor::new();
         let platform = Arc::new(PlatformBundle::detect_with_suppressor(suppressor.clone()));
-        platform.reload_quirks_from_dir(&paths.data_dir);
+        platform.sync_user_app_paste_rules(&paths.data_dir, &config.app_paste_rules);
         let caps = platform.capabilities();
         let async_portal_hotkey_init = start_background_workers && caps.portal_global_shortcuts;
 
@@ -338,6 +342,7 @@ impl AppRuntime {
             );
         }
 
+        let paste_queue = Arc::new(Mutex::new(SequentialPasteQueue::new()));
         let watcher = if start_background_workers {
             start_background_clipboard_watcher(ClipboardWatcherDeps {
                 platform: Arc::clone(&platform),
@@ -347,6 +352,9 @@ impl AppRuntime {
                 paused: Arc::clone(&paused),
                 ocr_tx: ocr_tx.clone(),
                 ocr_in_flight: Arc::clone(&ocr_in_flight),
+                paste_queue: Arc::clone(&paste_queue),
+                ui_tx: ui_tx.clone(),
+                ui_wakeup: Arc::clone(&ui_wakeup),
             })
         } else {
             None
@@ -422,6 +430,7 @@ impl AppRuntime {
             ui_wakeup,
             pending_toast: Arc::new(Mutex::new(None)),
             pending_auto_paste: Mutex::new(None),
+            paste_queue,
             last_hotkey_issue: Arc::new(Mutex::new(None)),
         }))
     }
@@ -474,15 +483,17 @@ impl AppRuntime {
         toggle: &str,
         compact: &str,
         pause: &str,
+        queue: Option<&str>,
         required_slot: Option<HotkeyEventKind>,
     ) -> Result<Box<dyn HotkeySubscription>, cbx_model::PlatformError> {
         if let Ok(mut guard) = self.last_hotkey_issue.lock() {
             *guard = None;
         }
-        self.platform.input.register_hotkeys(
+        self.platform.input.register_hotkeys_with_queue(
             toggle,
             compact,
             pause,
+            queue,
             required_slot,
             self.build_hotkey_issue_callback(),
         )
@@ -504,11 +515,21 @@ impl AppRuntime {
             let toggle = cfg.toggle_hotkey.clone();
             let compact = cfg.compact_hotkey.clone();
             let pause = cfg.pause_hotkey.clone();
+            let queue = cfg.queue_paste_hotkey.clone();
             let issue_cb = self.build_hotkey_issue_callback();
             let ui_tx = self.ui_tx.clone();
             let wakeup = Arc::clone(&self.ui_wakeup);
             let proxy = WorkerOwnedHotkeySubscription::spawn(
-                move || input.register_hotkeys(&toggle, &compact, &pause, None, issue_cb),
+                move || {
+                    input.register_hotkeys_with_queue(
+                        &toggle,
+                        &compact,
+                        &pause,
+                        Some(&queue),
+                        None,
+                        issue_cb,
+                    )
+                },
                 move || {
                     let _ = ui_tx.send(UiEvent::ConfigUpdated);
                     trigger_ui_wakeup(&wakeup);
@@ -520,6 +541,7 @@ impl AppRuntime {
                 &cfg.toggle_hotkey,
                 &cfg.compact_hotkey,
                 &cfg.pause_hotkey,
+                Some(&cfg.queue_paste_hotkey),
                 None,
             ) {
                 Ok(sub) => Some(sub),
@@ -729,6 +751,8 @@ impl AppRuntime {
             self.sync_tray_labels();
         }
         self.capture_gate.update_from_config(&snapshot);
+        self.platform
+            .sync_user_app_paste_rules(&self.data_dir, &snapshot.app_paste_rules);
         let _ = self.engine.update_config(snapshot.clone());
         self.notify_ui(UiEvent::ConfigUpdated);
 
@@ -736,6 +760,12 @@ impl AppRuntime {
             (snapshot.launch_at_startup != prev_startup).then_some(snapshot.launch_at_startup);
         self.config_persister.schedule_save(sync_startup);
         snapshot
+    }
+
+    /// Updates user-defined per-application paste rules, persists `config.toml`, and refreshes
+    /// the live [`cbx_platform::QuirkEngine`] immediately.
+    pub fn mutate_app_paste_rules(&self, mutator: impl FnOnce(&mut Vec<cbx_model::AppPasteRule>)) {
+        self.update_config(|cfg| mutator(&mut cfg.app_paste_rules));
     }
 
     pub fn set_compact_mode(&self, compact: bool) {
@@ -956,20 +986,29 @@ impl AppRuntime {
             ));
         }
         let prev = self.snapshot_config();
-        let (next_toggle, next_compact, next_pause) = match slot {
+        let (next_toggle, next_compact, next_pause, next_queue) = match slot {
             HotkeySlot::Toggle => (
                 new_spec,
                 prev.compact_hotkey.clone(),
                 prev.pause_hotkey.clone(),
+                prev.queue_paste_hotkey.clone(),
             ),
             HotkeySlot::Compact => (
                 prev.toggle_hotkey.clone(),
                 new_spec,
                 prev.pause_hotkey.clone(),
+                prev.queue_paste_hotkey.clone(),
             ),
             HotkeySlot::Pause => (
                 prev.toggle_hotkey.clone(),
                 prev.compact_hotkey.clone(),
+                new_spec,
+                prev.queue_paste_hotkey.clone(),
+            ),
+            HotkeySlot::QueueAdvance => (
+                prev.toggle_hotkey.clone(),
+                prev.compact_hotkey.clone(),
+                prev.pause_hotkey.clone(),
                 new_spec,
             ),
         };
@@ -983,12 +1022,14 @@ impl AppRuntime {
                 HotkeySlot::Toggle => HotkeyEventKind::TogglePanelPressed,
                 HotkeySlot::Compact => HotkeyEventKind::ToggleCompactPressed,
                 HotkeySlot::Pause => HotkeyEventKind::TogglePausePressed,
+                HotkeySlot::QueueAdvance => HotkeyEventKind::AdvancePasteQueuePressed,
             };
             *guard = None;
             match self.register_hotkeys_with_slot(
                 &next_toggle,
                 &next_compact,
                 &next_pause,
+                Some(&next_queue),
                 Some(required_event),
             ) {
                 Ok(sub) => {
@@ -1000,6 +1041,7 @@ impl AppRuntime {
                             &prev.toggle_hotkey,
                             &prev.compact_hotkey,
                             &prev.pause_hotkey,
+                            Some(&prev.queue_paste_hotkey),
                             None,
                         )
                         .ok();
@@ -1012,11 +1054,12 @@ impl AppRuntime {
             c.toggle_hotkey = next_toggle;
             c.compact_hotkey = next_compact;
             c.pause_hotkey = next_pause;
+            c.queue_paste_hotkey = next_queue;
         });
         Ok(())
     }
 
-    /// Resets all three global hotkeys back to platform defaults and re-registers them.
+    /// Resets all four global hotkeys back to platform defaults and re-registers them.
     pub fn reset_default_hotkeys(&self) -> Result<(), String> {
         let defaults = AppConfig::default_for_capabilities(&self.capabilities());
         let prev = self.snapshot_config();
@@ -1030,6 +1073,7 @@ impl AppRuntime {
                 &defaults.toggle_hotkey,
                 &defaults.compact_hotkey,
                 &defaults.pause_hotkey,
+                Some(&defaults.queue_paste_hotkey),
                 None,
             ) {
                 Ok(sub) => *guard = Some(sub),
@@ -1039,6 +1083,7 @@ impl AppRuntime {
                             &prev.toggle_hotkey,
                             &prev.compact_hotkey,
                             &prev.pause_hotkey,
+                            Some(&prev.queue_paste_hotkey),
                             None,
                         )
                         .ok();
@@ -1050,6 +1095,7 @@ impl AppRuntime {
             c.toggle_hotkey = defaults.toggle_hotkey;
             c.compact_hotkey = defaults.compact_hotkey;
             c.pause_hotkey = defaults.pause_hotkey;
+            c.queue_paste_hotkey = defaults.queue_paste_hotkey;
         });
         Ok(())
     }

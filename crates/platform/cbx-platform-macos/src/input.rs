@@ -1,12 +1,12 @@
 //! macOS CoreGraphics physical keyboard/mouse polling, Accessibility trust checks, thread-safe
 //! synthetic paste/key-tap injection (`Cmd+V` / `Ctrl+Shift+V` / `Tab` / `Enter` via `CGEventPost`),
-//! and three-slot `global-hotkey` registration (`InputBackend`).
+//! and four-slot `global-hotkey` registration (`InputBackend`).
 
-use cbx_model::{HotkeyEventKind, PlatformError, SimulatedKey};
+use cbx_model::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
 #[cfg(target_os = "macos")]
 use cbx_platform_shared::{
-    GlobalHotkeyDispatchSlot, HotkeySlotSpecs, MACOS_VK_ANSI_V, macos_virtual_keycode,
-    parse_hotkey_spec, plan_and_register_hotkey_slots,
+    GlobalHotkeyDispatchSlot, HotkeySlotSpecsWithQueue, MACOS_VK_ANSI_V, macos_virtual_keycode,
+    parse_hotkey_spec, plan_and_register_hotkey_slots_with_queue,
 };
 use cbx_platform_shared::{
     HotkeyModifiers, HotkeyRegistrationIssueCallback, HotkeySubscription, InputBackend,
@@ -46,6 +46,8 @@ pub const K_CG_EVENT_FILTER_MASK_PERMIT_SYSTEM_DEFINED_EVENTS: u32 = 0x0000_0004
 pub const K_CG_EVENT_SUPPRESSION_STATE_SUPPRESSION_INTERVAL: u32 = 0;
 /// CoreGraphics suppression state active during remote mouse drag (`1`).
 pub const K_CG_EVENT_SUPPRESSION_STATE_REMOTE_MOUSE_DRAG: u32 = 1;
+/// CoreGraphics HID system event source state (`kCGEventSourceStateHIDSystemState = 1`).
+pub const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
 
 #[cfg(target_os = "macos")]
 static HOTKEY_DISPATCH_SLOT: GlobalHotkeyDispatchSlot = GlobalHotkeyDispatchSlot::new();
@@ -88,6 +90,17 @@ pub const fn modifiers_match_cg_flags(mods: HotkeyModifiers, flags: u64) -> bool
         && (!mods.meta || (flags & K_CG_EVENT_FLAG_MASK_COMMAND) != 0)
 }
 
+/// Maps a [`MouseTriggerButton`] into its CoreGraphics mouse button number
+/// (`MiddleClickHold => 2`, `SideBackHold => 3`, `SideForwardHold => 4`).
+pub const fn mouse_trigger_to_cg_button(button: MouseTriggerButton) -> Option<u32> {
+    match button {
+        MouseTriggerButton::Disabled => None,
+        MouseTriggerButton::MiddleClickHold => Some(2),
+        MouseTriggerButton::SideBackHold => Some(3),
+        MouseTriggerButton::SideForwardHold => Some(4),
+    }
+}
+
 #[cfg(target_os = "macos")]
 struct DispatchSlotGuard {
     active: bool,
@@ -125,6 +138,7 @@ struct MacosHotkeySubscription {
     toggle_id: u32,
     compact_id: u32,
     pause_id: u32,
+    queue_id: Option<u32>,
     registered: Vec<HotKey>,
 }
 
@@ -144,6 +158,9 @@ impl HotkeySubscription for MacosHotkeySubscription {
             if ev.id == self.pause_id {
                 return Some(HotkeyEventKind::TogglePausePressed);
             }
+            if self.queue_id == Some(ev.id) {
+                return Some(HotkeyEventKind::AdvancePasteQueuePressed);
+            }
         }
         None
     }
@@ -158,10 +175,11 @@ impl Drop for MacosHotkeySubscription {
 }
 
 #[cfg(target_os = "macos")]
-fn register_three_slot_hotkeys(
+fn register_hotkey_slots(
     toggle_spec: &str,
     compact_spec: &str,
     pause_spec: &str,
+    queue_spec: Option<&str>,
     required_slot: Option<HotkeyEventKind>,
     on_issue: HotkeyRegistrationIssueCallback,
 ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
@@ -171,11 +189,12 @@ fn register_three_slot_hotkeys(
 
     while GlobalHotKeyEvent::receiver().try_recv().is_ok() {}
 
-    let plan = plan_and_register_hotkey_slots(
-        HotkeySlotSpecs {
+    let plan = plan_and_register_hotkey_slots_with_queue(
+        HotkeySlotSpecsWithQueue {
             toggle: toggle_spec,
             compact: compact_spec,
             pause: pause_spec,
+            queue: queue_spec,
         },
         required_slot,
         false,
@@ -196,6 +215,7 @@ fn register_three_slot_hotkeys(
         toggle_id: plan.toggle_id,
         compact_id: plan.compact_id,
         pause_id: plan.pause_id,
+        queue_id: plan.queue_id,
         registered: plan.registered,
     }))
 }
@@ -267,6 +287,17 @@ impl InputBackend for MacosInputBackend {
         }
     }
 
+    fn is_mouse_trigger_button_down(&self, button: MouseTriggerButton) -> bool {
+        let Some(button_num) = mouse_trigger_to_cg_button(button) else {
+            return false;
+        };
+        // SAFETY: `CGEventSourceButtonState` is a thread-safe read-only CoreGraphics query against
+        // `kCGEventSourceStateHIDSystemState` (`1`).
+        unsafe {
+            ax_cg::CGEventSourceButtonState(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, button_num)
+        }
+    }
+
     fn is_accessibility_trusted(&self) -> bool {
         ax_cg::is_accessibility_trusted()
     }
@@ -308,10 +339,30 @@ impl InputBackend for MacosInputBackend {
         required_slot: Option<HotkeyEventKind>,
         on_issue: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
-        register_three_slot_hotkeys(
+        register_hotkey_slots(
             toggle_spec,
             compact_spec,
             pause_spec,
+            None,
+            required_slot,
+            on_issue,
+        )
+    }
+
+    fn register_hotkeys_with_queue(
+        &self,
+        toggle_spec: &str,
+        compact_spec: &str,
+        pause_spec: &str,
+        queue_spec: Option<&str>,
+        required_slot: Option<HotkeyEventKind>,
+        on_issue: HotkeyRegistrationIssueCallback,
+    ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
+        register_hotkey_slots(
+            toggle_spec,
+            compact_spec,
+            pause_spec,
+            queue_spec,
             required_slot,
             on_issue,
         )
@@ -337,6 +388,10 @@ impl InputBackend for MacosInputBackend {
     }
 
     fn is_any_mouse_button_down(&self) -> bool {
+        false
+    }
+
+    fn is_mouse_trigger_button_down(&self, _button: MouseTriggerButton) -> bool {
         false
     }
 
@@ -371,6 +426,20 @@ impl InputBackend for MacosInputBackend {
             "macOS input backend requires macOS".to_owned(),
         ))
     }
+
+    fn register_hotkeys_with_queue(
+        &self,
+        _toggle_spec: &str,
+        _compact_spec: &str,
+        _pause_spec: &str,
+        _queue_spec: Option<&str>,
+        _required_slot: Option<HotkeyEventKind>,
+        _on_issue: HotkeyRegistrationIssueCallback,
+    ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
+        Err(PlatformError::Unsupported(
+            "macOS input backend requires macOS".to_owned(),
+        ))
+    }
 }
 
 #[cfg(test)]
@@ -378,7 +447,8 @@ mod tests {
     use std::sync::{Arc, Mutex};
 
     use cbx_platform_shared::{
-        HotkeyRegistrationIssue, HotkeySlotSpecs, parse_hotkey, plan_and_register_hotkey_slots,
+        HotkeyRegistrationIssue, HotkeySlotSpecsWithQueue, parse_hotkey,
+        plan_and_register_hotkey_slots_with_queue,
     };
 
     use super::*;
@@ -435,10 +505,29 @@ mod tests {
             HotkeyModifiers::default(),
             0xFFFF_FFFF
         ));
+
+        assert_eq!(K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE, 1);
+        assert_eq!(
+            mouse_trigger_to_cg_button(MouseTriggerButton::Disabled),
+            None
+        );
+        assert_eq!(
+            mouse_trigger_to_cg_button(MouseTriggerButton::MiddleClickHold),
+            Some(2)
+        );
+        assert_eq!(
+            mouse_trigger_to_cg_button(MouseTriggerButton::SideBackHold),
+            Some(3)
+        );
+        assert_eq!(
+            mouse_trigger_to_cg_button(MouseTriggerButton::SideForwardHold),
+            Some(4)
+        );
     }
 
     #[test]
-    fn macos_three_slot_planner_disables_windows_hook_fallback() -> Result<(), PlatformError> {
+    fn macos_four_slot_planner_disables_windows_hook_fallback_and_tolerates_queue_conflict()
+    -> Result<(), PlatformError> {
         let issues: Arc<Mutex<Vec<HotkeyRegistrationIssue>>> = Arc::new(Mutex::new(Vec::new()));
         let sink = Arc::clone(&issues);
         let cb: HotkeyRegistrationIssueCallback = Arc::new(move |issue| {
@@ -448,17 +537,19 @@ mod tests {
         });
 
         let pause_id = parse_hotkey("Cmd+Alt+P")?.id();
-        let plan = plan_and_register_hotkey_slots(
-            HotkeySlotSpecs {
+        let queue_id = parse_hotkey("Cmd+Shift+G")?.id();
+        let plan = plan_and_register_hotkey_slots_with_queue(
+            HotkeySlotSpecsWithQueue {
                 toggle: "Cmd+Shift+V",
                 compact: "Cmd+\\",
                 pause: "Cmd+Alt+P",
+                queue: Some("Cmd+Shift+G"),
             },
             Some(HotkeyEventKind::TogglePanelPressed),
             false,
             &cb,
             |hk| {
-                if hk.id() == pause_id {
+                if hk.id() == pause_id || hk.id() == queue_id {
                     Err("shortcut occupied".to_owned())
                 } else {
                     Ok(())
@@ -466,9 +557,10 @@ mod tests {
             },
             |_| {},
         )?;
+        assert_eq!(plan.queue_id, Some(queue_id));
         assert_eq!(plan.registered.len(), 2);
         assert!(plan.hook_bindings.is_empty());
-        assert_eq!(issues.lock().map(|g| g.len()).unwrap_or(0), 1);
+        assert_eq!(issues.lock().map(|g| g.len()).unwrap_or(0), 2);
         Ok(())
     }
 }

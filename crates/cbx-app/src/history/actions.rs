@@ -10,7 +10,6 @@ use cbx_ui_primitives::handle_hotkey_key_down;
 use gpui_kit::{App, Context, Focusable, KeyDownEvent, Window};
 
 use crate::focus_driver::focus_text_input;
-use crate::history::drag_paste::resolve_paste_plain_mode;
 
 use super::{
     ContextMenuAction, HistoryPanel, INITIAL_FETCH_LIMIT, PanelRequest, RowEntry,
@@ -143,13 +142,7 @@ impl HistoryPanel {
                     (self.on_request)(PanelRequest::AfterPaste);
                     return;
                 }
-                let cfg = self.runtime.snapshot_config();
-                let effective_plain =
-                    resolve_paste_plain_mode(cfg.paste_plain_text_by_default, shift);
-                if let Err(err) =
-                    self.runtime
-                        .execute_paste_with_mode(summary.id, effective_plain, false)
-                {
+                if let Err(err) = self.runtime.execute_paste(summary.id, shift, false) {
                     tracing::warn!(error = %err, "paste execution failed");
                 }
                 (self.on_request)(PanelRequest::AfterPaste);
@@ -186,7 +179,11 @@ impl HistoryPanel {
         self.context_menu = None;
         match action {
             ContextMenuAction::ClipPaste { id, plain } => {
-                let _ = self.runtime.execute_paste_with_mode(id, plain, false);
+                if plain {
+                    let _ = self.runtime.execute_paste_with_mode(id, true, false);
+                } else {
+                    let _ = self.runtime.execute_paste(id, false, false);
+                }
                 (self.on_request)(PanelRequest::AfterPaste);
             }
             ContextMenuAction::ClipCopyOnly(id) => {
@@ -196,8 +193,8 @@ impl HistoryPanel {
             ContextMenuAction::ClipCopyFilePaths(id) => {
                 self.copy_file_paths_for_clip(id, cx);
             }
-            ContextMenuAction::ClipCleanPaste { id, mode } => {
-                self.clean_paste_text_clip(id, mode, cx);
+            ContextMenuAction::ClipCleanPaste { id, kind } => {
+                self.clean_paste_text_clip(id, kind, cx);
             }
             ContextMenuAction::ClipPinToScreen(id) => {
                 (self.on_request)(PanelRequest::PinToScreen(id));

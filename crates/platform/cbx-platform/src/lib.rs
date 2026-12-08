@@ -11,9 +11,9 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cbx_model::{
-    ClipboardEventHandler, ClipboardPayload, ClipboardWriteBatch, ClipboardXError,
-    ForegroundWindowToken, OsKind, PlatformCapabilities, PlatformError, SimulatedKey, VaultEntry,
-    VaultSecretDetail,
+    AppPasteFormatMode, AppPasteRule, ClipboardEventHandler, ClipboardPayload, ClipboardWriteBatch,
+    ClipboardXError, ForegroundWindowToken, OsKind, PlatformCapabilities, PlatformError,
+    SimulatedKey, VaultEntry, VaultSecretDetail,
 };
 pub use cbx_platform_shared::*;
 
@@ -310,12 +310,50 @@ impl PlatformBundle {
 
     /// Reloads `<data_dir>/quirks.override.toml` in Fail-Closed mode into the active [`QuirkEngine`].
     pub fn reload_quirks_from_dir(&self, data_dir: &Path) {
+        self.sync_user_app_paste_rules(data_dir, &[]);
+    }
+
+    /// Rebuilds the live [`QuirkEngine`] from built-in profiles, optional `<data_dir>/quirks.override.toml`,
+    /// and the user's configured [`AppPasteRule`] list (highest precedence).
+    pub fn sync_user_app_paste_rules(&self, data_dir: &Path, user_rules: &[AppPasteRule]) {
         let override_path = data_dir.join(QUIRKS_OVERRIDE_FILE_NAME);
-        let refreshed = QuirkEngine::builtin().with_override_file(&override_path);
+        let refreshed = QuirkEngine::builtin()
+            .with_override_file(&override_path)
+            .with_user_app_paste_rules(user_rules);
         match self.quirks.write() {
             Ok(mut guard) => *guard = refreshed,
             Err(mut poisoned) => **poisoned.get_mut() = refreshed,
         }
+    }
+
+    /// Resolves the highest-priority enabled user [`AppPasteFormatMode`] for the current foreground app
+    /// (or a fallback `last_app_name` captured before opening the panel).
+    pub fn resolve_foreground_app_paste_format(
+        &self,
+        user_rules: &[AppPasteRule],
+        fallback_app_name: Option<&str>,
+    ) -> AppPasteFormatMode {
+        if user_rules.is_empty() {
+            return AppPasteFormatMode::FollowDefault;
+        }
+        let info = self.window_focus.query_active_window_info();
+        let name = info.app_name.as_deref().or(fallback_app_name);
+        cbx_platform_shared::resolve_user_app_paste_format(user_rules, name, info.app_id.as_deref())
+    }
+
+    /// Returns `true` when the active OS supports native Explorer `Win+V` registry takeover.
+    pub fn supports_native_win_v_takeover(&self) -> bool {
+        self.desktop.supports_native_win_v_takeover()
+    }
+
+    /// Queries whether Windows Explorer `DisabledHotkeys` currently releases `Win+V`.
+    pub fn is_native_win_v_takeover_enabled(&self) -> bool {
+        self.desktop.is_native_win_v_takeover_enabled()
+    }
+
+    /// Toggles `'V'` inside Windows Explorer `DisabledHotkeys` registry configuration.
+    pub fn set_native_win_v_takeover(&self, enabled: bool) -> Result<(), PlatformError> {
+        self.desktop.set_native_win_v_takeover(enabled)
     }
 
     /// Alias of [`Self::reload_quirks_from_dir`] loading `<data_dir>/quirks.override.toml`.

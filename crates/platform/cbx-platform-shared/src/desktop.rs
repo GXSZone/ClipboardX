@@ -141,6 +141,41 @@ pub const fn is_windows_startup_approved_bytes(raw: &[u8]) -> bool {
     }
 }
 
+/// Returns `true` when a Windows `Explorer\Advanced\DisabledHotkeys` string disables `Win+V`
+/// (case-insensitive check for `'V'`).
+pub fn is_explorer_win_v_disabled_in_value(existing: Option<&str>) -> bool {
+    existing.is_some_and(|s| s.chars().any(|c| c.eq_ignore_ascii_case(&'V')))
+}
+
+/// Non-destructively adds or removes `'V'` inside a Windows `Explorer\Advanced\DisabledHotkeys`
+/// `REG_SZ` string while preserving all other user-disabled letters:
+/// - Returns `Some(updated)` when the resulting registry string should be written.
+/// - Returns `None` when the resulting string becomes empty and the `DisabledHotkeys` value
+///   should be deleted cleanly.
+pub fn update_explorer_disabled_hotkeys_value(
+    existing: Option<&str>,
+    disable_v: bool,
+) -> Option<String> {
+    let mut kept = String::new();
+    if let Some(raw) = existing {
+        for ch in raw.chars() {
+            if ch.is_control() || ch.is_whitespace() {
+                continue;
+            }
+            if !disable_v && ch.eq_ignore_ascii_case(&'V') {
+                continue;
+            }
+            if !kept.chars().any(|prev| prev.eq_ignore_ascii_case(&ch)) {
+                kept.push(ch.to_ascii_uppercase());
+            }
+        }
+    }
+    if disable_v && !kept.chars().any(|c| c.eq_ignore_ascii_case(&'V')) {
+        kept.push('V');
+    }
+    if kept.is_empty() { None } else { Some(kept) }
+}
+
 /// Platform backend contract for single-instance locking, launch-at-startup, system tray,
 /// and OS shutdown/logoff flush hooks.
 pub trait DesktopBackend: Send + Sync {
@@ -172,6 +207,25 @@ pub trait DesktopBackend: Send + Sync {
         &self,
         initial_labels: &NativeTrayLabels,
     ) -> Result<Box<dyn TrayController>, PlatformError>;
+
+    /// Returns `true` when the OS supports releasing its built-in `Win+V` clipboard shortcut via
+    /// user-hive configuration (Windows `Explorer\Advanced\DisabledHotkeys`).
+    fn supports_native_win_v_takeover(&self) -> bool {
+        false
+    }
+
+    /// Queries whether `Explorer\Advanced\DisabledHotkeys` currently contains `'V'`.
+    fn is_native_win_v_takeover_enabled(&self) -> bool {
+        false
+    }
+
+    /// Adds or removes `'V'` in `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\DisabledHotkeys`
+    /// using native OS registry APIs without spawning external shell interpreters.
+    fn set_native_win_v_takeover(&self, _enabled: bool) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported(
+            "native Explorer Win+V takeover is only available on Windows".to_owned(),
+        ))
+    }
 }
 
 /// Kernel-enforced single-instance lock backed by `std::fs::File::try_lock`.
@@ -383,6 +437,8 @@ pub fn sync_launch_at_startup_for_os(os: OsKind, enabled: bool) -> Result<(), Pl
 mod tests {
     use std::time::{SystemTime, UNIX_EPOCH};
 
+    use proptest::prelude::*;
+
     use super::*;
 
     #[test]
@@ -451,5 +507,95 @@ mod tests {
         assert!(is_windows_startup_approved_bytes(&[0x06, 0, 0, 0]));
         assert!(!is_windows_startup_approved_bytes(&[0x03, 0, 0, 0]));
         assert!(!is_windows_startup_approved_bytes(&[0x01, 0, 0, 0]));
+    }
+
+    #[test]
+    fn counterexample_explorer_disabled_hotkeys_preserves_other_keys_and_deletes_when_empty() {
+        assert!(!is_explorer_win_v_disabled_in_value(None));
+        assert!(!is_explorer_win_v_disabled_in_value(Some("")));
+        assert!(!is_explorer_win_v_disabled_in_value(Some("SC")));
+        assert!(is_explorer_win_v_disabled_in_value(Some("v")));
+        assert!(is_explorer_win_v_disabled_in_value(Some("scV")));
+
+        assert_eq!(
+            update_explorer_disabled_hotkeys_value(None, true),
+            Some("V".to_owned())
+        );
+        assert_eq!(update_explorer_disabled_hotkeys_value(None, false), None);
+        assert_eq!(
+            update_explorer_disabled_hotkeys_value(Some("V"), false),
+            None
+        );
+        assert_eq!(
+            update_explorer_disabled_hotkeys_value(Some("vV \t\r\n\0"), false),
+            None
+        );
+
+        // Counterexample: user previously disabled Win+S and Win+C; toggling Win+V on and off
+        // must never clobber existing 'S' and 'C' entries.
+        assert_eq!(
+            update_explorer_disabled_hotkeys_value(Some("SC"), true),
+            Some("SCV".to_owned())
+        );
+        assert_eq!(
+            update_explorer_disabled_hotkeys_value(Some("SCV"), false),
+            Some("SC".to_owned())
+        );
+        assert_eq!(
+            update_explorer_disabled_hotkeys_value(Some(" s c v S "), false),
+            Some("SC".to_owned())
+        );
+    }
+
+    proptest! {
+        #[test]
+        fn explorer_disabled_hotkeys_update_is_idempotent(
+            existing in proptest::option::of("[A-Za-z0-9 \\t\\r\\n]{0,24}"),
+            disable_v in any::<bool>(),
+        ) {
+            let once = update_explorer_disabled_hotkeys_value(existing.as_deref(), disable_v);
+            let twice = update_explorer_disabled_hotkeys_value(once.as_deref(), disable_v);
+            prop_assert_eq!(&once, &twice);
+            prop_assert_eq!(
+                is_explorer_win_v_disabled_in_value(once.as_deref()),
+                disable_v
+            );
+        }
+
+        #[test]
+        fn explorer_disabled_hotkeys_preserves_all_non_v_letters_and_strips_v_on_disable(
+            raw in "[A-Za-z0-9 \\t\\r\\n]{0,32}",
+            disable_v in any::<bool>(),
+        ) {
+            let mut expected_non_v: Vec<char> = Vec::new();
+            for ch in raw.chars() {
+                if ch.is_control() || ch.is_whitespace() || ch.eq_ignore_ascii_case(&'V') {
+                    continue;
+                }
+                let upper = ch.to_ascii_uppercase();
+                if !expected_non_v.contains(&upper) {
+                    expected_non_v.push(upper);
+                }
+            }
+
+            let updated = update_explorer_disabled_hotkeys_value(Some(&raw), disable_v);
+            if !disable_v {
+                if expected_non_v.is_empty() {
+                    prop_assert_eq!(updated, None);
+                } else {
+                    let expected_str: String = expected_non_v.iter().collect();
+                    prop_assert_eq!(updated.as_deref(), Some(expected_str.as_str()));
+                    prop_assert!(!is_explorer_win_v_disabled_in_value(updated.as_deref()));
+                }
+            } else {
+                let text = updated.unwrap_or_default();
+                prop_assert!(text.chars().any(|c| c == 'V'));
+                for ch in &expected_non_v {
+                    prop_assert!(text.contains(*ch));
+                }
+                let actual_non_v: Vec<char> = text.chars().filter(|&c| c != 'V').collect();
+                prop_assert_eq!(actual_non_v, expected_non_v);
+            }
+        }
     }
 }

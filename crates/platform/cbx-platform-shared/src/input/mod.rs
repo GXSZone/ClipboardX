@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
-use cbx_model::{HotkeyEventKind, HotkeyTriggerMode, PlatformError, SimulatedKey};
+use cbx_model::{
+    HotkeyEventKind, HotkeyTriggerMode, MouseTriggerButton, PlatformError, SimulatedKey,
+};
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 pub use keymap::*;
 pub use quirks::*;
@@ -88,6 +90,9 @@ pub trait InputBackend: Send + Sync {
     fn are_any_modifiers_held(&self) -> bool;
     fn is_left_mouse_button_down(&self) -> bool;
     fn is_any_mouse_button_down(&self) -> bool;
+    fn is_mouse_trigger_button_down(&self, _button: MouseTriggerButton) -> bool {
+        false
+    }
     fn is_accessibility_trusted(&self) -> bool;
 
     fn send_native_paste(&self) -> Option<Result<(), PlatformError>> {
@@ -109,6 +114,24 @@ pub trait InputBackend: Send + Sync {
         required_slot: Option<HotkeyEventKind>,
         on_issue: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError>;
+
+    fn register_hotkeys_with_queue(
+        &self,
+        toggle_spec: &str,
+        compact_spec: &str,
+        pause_spec: &str,
+        _queue_spec: Option<&str>,
+        required_slot: Option<HotkeyEventKind>,
+        on_issue: HotkeyRegistrationIssueCallback,
+    ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
+        self.register_hotkeys(
+            toggle_spec,
+            compact_spec,
+            pause_spec,
+            required_slot,
+            on_issue,
+        )
+    }
 
     fn start_hotkey_capture(
         &self,
@@ -194,6 +217,14 @@ pub struct HotkeySlotSpecs<'a> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct HotkeySlotSpecsWithQueue<'a> {
+    pub toggle: &'a str,
+    pub compact: &'a str,
+    pub pause: &'a str,
+    pub queue: Option<&'a str>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlannedHookBinding {
     pub event: HotkeyEventKind,
     pub modifiers: HotkeyModifiers,
@@ -204,13 +235,42 @@ pub struct SlotRegistrationPlan {
     pub toggle_id: u32,
     pub compact_id: u32,
     pub pause_id: u32,
+    pub queue_id: Option<u32>,
     pub registered: Vec<HotKey>,
     pub hook_bindings: Vec<PlannedHookBinding>,
 }
 
-/// Shared pure-safe slot registration planner used across OS hotkey implementations.
+/// Shared pure-safe three-slot registration planner delegating to [`plan_and_register_hotkey_slots_with_queue`].
 pub fn plan_and_register_hotkey_slots<R, U>(
     specs: HotkeySlotSpecs<'_>,
+    required_slot: Option<HotkeyEventKind>,
+    allow_windows_hook_fallback: bool,
+    on_issue: &HotkeyRegistrationIssueCallback,
+    register_fn: R,
+    rollback_fn: U,
+) -> Result<SlotRegistrationPlan, PlatformError>
+where
+    R: FnMut(HotKey) -> Result<(), String>,
+    U: FnMut(&[HotKey]),
+{
+    plan_and_register_hotkey_slots_with_queue(
+        HotkeySlotSpecsWithQueue {
+            toggle: specs.toggle,
+            compact: specs.compact,
+            pause: specs.pause,
+            queue: None,
+        },
+        required_slot,
+        allow_windows_hook_fallback,
+        on_issue,
+        register_fn,
+        rollback_fn,
+    )
+}
+
+/// Shared pure-safe four-slot registration planner used across OS hotkey implementations.
+pub fn plan_and_register_hotkey_slots_with_queue<R, U>(
+    specs: HotkeySlotSpecsWithQueue<'_>,
     required_slot: Option<HotkeyEventKind>,
     allow_windows_hook_fallback: bool,
     on_issue: &HotkeyRegistrationIssueCallback,
@@ -233,37 +293,58 @@ where
     let compact_hk = compact_parsed.to_global_hotkey();
     let pause_hk = pause_parsed.to_global_hotkey();
 
-    if toggle_hk.id() == compact_hk.id()
+    let queue_slot = match specs.queue.map(str::trim).filter(|s| !s.is_empty()) {
+        Some(queue_spec) => {
+            let queue_parsed = parse_global_hotkey_spec(queue_spec)?;
+            validate_hotkey_policy(queue_spec, &queue_parsed)?;
+            let queue_hk = queue_parsed.to_global_hotkey();
+            Some((queue_spec, queue_parsed, queue_hk))
+        }
+        None => None,
+    };
+
+    let queue_id = queue_slot.map(|(_, _, hk)| hk.id());
+    let has_duplicate = toggle_hk.id() == compact_hk.id()
         || toggle_hk.id() == pause_hk.id()
         || compact_hk.id() == pause_hk.id()
-    {
+        || queue_id.is_some_and(|qid| {
+            qid == toggle_hk.id() || qid == compact_hk.id() || qid == pause_hk.id()
+        });
+    if has_duplicate {
         return Err(PlatformError::Hotkey(
             "duplicate shortcut assigned to multiple actions".to_owned(),
         ));
     }
 
-    let slots = [
-        (
-            specs.toggle,
-            toggle_parsed,
-            toggle_hk,
-            HotkeyEventKind::TogglePanelPressed,
-        ),
-        (
-            specs.compact,
-            compact_parsed,
-            compact_hk,
-            HotkeyEventKind::ToggleCompactPressed,
-        ),
-        (
-            specs.pause,
-            pause_parsed,
-            pause_hk,
-            HotkeyEventKind::TogglePausePressed,
-        ),
-    ];
+    let mut slots = Vec::with_capacity(4);
+    slots.push((
+        specs.toggle,
+        toggle_parsed,
+        toggle_hk,
+        HotkeyEventKind::TogglePanelPressed,
+    ));
+    slots.push((
+        specs.compact,
+        compact_parsed,
+        compact_hk,
+        HotkeyEventKind::ToggleCompactPressed,
+    ));
+    slots.push((
+        specs.pause,
+        pause_parsed,
+        pause_hk,
+        HotkeyEventKind::TogglePausePressed,
+    ));
+    if let Some((queue_spec, queue_parsed, queue_hk)) = queue_slot {
+        slots.push((
+            queue_spec,
+            queue_parsed,
+            queue_hk,
+            HotkeyEventKind::AdvancePasteQueuePressed,
+        ));
+    }
 
-    let mut registered = Vec::with_capacity(3);
+    let mut registered = Vec::with_capacity(slots.len());
     let mut hook_bindings = Vec::new();
 
     for (spec, parsed, hk, event) in slots {
@@ -306,6 +387,7 @@ where
         toggle_id: toggle_hk.id(),
         compact_id: compact_hk.id(),
         pause_id: pause_hk.id(),
+        queue_id,
         registered,
         hook_bindings,
     })
@@ -556,9 +638,139 @@ mod tests {
             },
             |_| {},
         )?;
+        assert_eq!(plan.queue_id, None);
         assert_eq!(plan.registered.len(), 1);
         assert_eq!(plan.hook_bindings.len(), 1);
         assert_eq!(issues.lock().map(|g| g.len()).unwrap_or(0), 1);
+        Ok(())
+    }
+
+    #[test]
+    fn fourth_queue_hotkey_slot_validates_conflicts_degrades_gracefully_and_supports_win_hooks()
+    -> Result<(), PlatformError> {
+        let issues: Arc<Mutex<Vec<HotkeyRegistrationIssue>>> = Arc::new(Mutex::new(Vec::new()));
+        let sink = Arc::clone(&issues);
+        let cb: HotkeyRegistrationIssueCallback = Arc::new(move |issue| {
+            if let Ok(mut guard) = sink.lock() {
+                guard.push(issue);
+            }
+        });
+
+        let blank_plan = plan_and_register_hotkey_slots_with_queue(
+            HotkeySlotSpecsWithQueue {
+                toggle: "Alt+V",
+                compact: "Ctrl+\\",
+                pause: "Ctrl+Alt+P",
+                queue: Some("   "),
+            },
+            Some(HotkeyEventKind::TogglePanelPressed),
+            false,
+            &cb,
+            |_| Ok(()),
+            |_| {},
+        )?;
+        assert_eq!(blank_plan.queue_id, None);
+        assert_eq!(blank_plan.registered.len(), 3);
+
+        let dup_err = plan_and_register_hotkey_slots_with_queue(
+            HotkeySlotSpecsWithQueue {
+                toggle: "Alt+V",
+                compact: "Ctrl+\\",
+                pause: "Ctrl+Alt+P",
+                queue: Some("ctrl+alt+p"),
+            },
+            Some(HotkeyEventKind::TogglePanelPressed),
+            false,
+            &cb,
+            |_| Ok(()),
+            |_| {},
+        );
+        assert!(dup_err.is_err());
+
+        let queue_hk_id = parse_hotkey("Ctrl+Shift+G")?.id();
+        let occupied_plan = plan_and_register_hotkey_slots_with_queue(
+            HotkeySlotSpecsWithQueue {
+                toggle: "Alt+V",
+                compact: "Ctrl+\\",
+                pause: "Ctrl+Alt+P",
+                queue: Some("Ctrl+Shift+G"),
+            },
+            Some(HotkeyEventKind::TogglePanelPressed),
+            false,
+            &cb,
+            |hk| {
+                if hk.id() == queue_hk_id {
+                    Err("occupied by another app".to_owned())
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {},
+        )?;
+        assert_eq!(occupied_plan.queue_id, Some(queue_hk_id));
+        assert_eq!(occupied_plan.registered.len(), 3);
+        let recorded = issues.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(recorded.len(), 1);
+        assert_eq!(
+            recorded[0].slot,
+            Some(HotkeyEventKind::AdvancePasteQueuePressed)
+        );
+        assert_eq!(recorded[0].shortcut, "Ctrl+Shift+G");
+
+        let rolled_back = Arc::new(Mutex::new(0usize));
+        let rb_sink = Arc::clone(&rolled_back);
+        let required_fail = plan_and_register_hotkey_slots_with_queue(
+            HotkeySlotSpecsWithQueue {
+                toggle: "Alt+V",
+                compact: "Ctrl+\\",
+                pause: "Ctrl+Alt+P",
+                queue: Some("Ctrl+Shift+G"),
+            },
+            Some(HotkeyEventKind::AdvancePasteQueuePressed),
+            false,
+            &cb,
+            |hk| {
+                if hk.id() == queue_hk_id {
+                    Err("occupied".to_owned())
+                } else {
+                    Ok(())
+                }
+            },
+            move |regs| {
+                if let Ok(mut g) = rb_sink.lock() {
+                    *g = regs.len();
+                }
+            },
+        );
+        assert!(required_fail.is_err());
+        assert_eq!(rolled_back.lock().map(|g| *g).unwrap_or(0), 3);
+
+        let win_g_id = parse_hotkey("Win+Shift+G")?.id();
+        let hook_plan = plan_and_register_hotkey_slots_with_queue(
+            HotkeySlotSpecsWithQueue {
+                toggle: "Alt+V",
+                compact: "Ctrl+\\",
+                pause: "Ctrl+Alt+P",
+                queue: Some("Win+Shift+G"),
+            },
+            Some(HotkeyEventKind::TogglePanelPressed),
+            true,
+            &cb,
+            |hk| {
+                if hk.id() == win_g_id {
+                    Err("os reserved win chord".to_owned())
+                } else {
+                    Ok(())
+                }
+            },
+            |_| {},
+        )?;
+        assert_eq!(hook_plan.queue_id, Some(win_g_id));
+        assert_eq!(hook_plan.hook_bindings.len(), 1);
+        assert_eq!(
+            hook_plan.hook_bindings[0].event,
+            HotkeyEventKind::AdvancePasteQueuePressed
+        );
         Ok(())
     }
 }

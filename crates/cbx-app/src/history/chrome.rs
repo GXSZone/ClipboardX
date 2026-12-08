@@ -133,6 +133,55 @@ impl HistoryPanel {
                     .items_center()
                     .gap(px(spx(ui_scale, lerp_f32(4.0, 5.0, drawer_open))))
                     .flex_shrink_0()
+                    .when(!is_accounts, |el| {
+                        let q_snap = self.runtime.paste_queue_snapshot();
+                        let recording = q_snap.capture_recording;
+                        let (q_bg, q_fg) = if recording {
+                            (palette.accent_amber_soft, palette.accent_amber_ink)
+                        } else if q_snap.has_pending_items() {
+                            (palette.accent_blue_soft, palette.accent_blue)
+                        } else {
+                            (palette.bg_recessed, palette.text_secondary)
+                        };
+                        let icon_node = div()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(app_icon(
+                                AppIcon::Paste,
+                                spx(ui_scale, if slim_visual { 12.5 } else { 13.5 }),
+                                q_fg,
+                            ))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(spx(ui_scale, -2.0)))
+                                    .right(px(spx(ui_scale, -2.5)))
+                                    .size(px(spx(ui_scale, 5.0)))
+                                    .rounded(px(999.0))
+                                    .bg(if recording {
+                                        palette.accent_amber
+                                    } else if q_snap.has_pending_items() {
+                                        palette.accent_blue
+                                    } else {
+                                        palette.text_placeholder
+                                    }),
+                            )
+                            .into_any_element();
+                        el.child(recessed_topbar_btn(
+                            "topbar-queue-record-btn",
+                            ctrl_box_sz,
+                            spx(ui_scale, 8.0),
+                            q_bg,
+                            palette,
+                            icon_node,
+                            cx.listener(|this, _, _, cx| {
+                                let _ = this.runtime.toggle_sequential_queue_recording();
+                                cx.notify();
+                            }),
+                        ))
+                    })
                     .when(!slim_visual && !is_accounts, |el| {
                         let (pill_bg, pill_fg, status_text) = if is_paused {
                             (
@@ -271,6 +320,55 @@ impl HistoryPanel {
                                         .child(crate::t!("topbar.new_account").to_string()),
                                 ),
                         )
+                    })
+                    .when(!is_accounts, |el| {
+                        let q_snap = self.runtime.paste_queue_snapshot();
+                        let recording = q_snap.capture_recording;
+                        let (q_bg, q_fg) = if recording {
+                            (palette.accent_amber_soft, palette.accent_amber_ink)
+                        } else if q_snap.has_pending_items() {
+                            (palette.accent_blue_soft, palette.accent_blue)
+                        } else {
+                            (palette.bg_recessed, palette.text_secondary)
+                        };
+                        let icon_node = div()
+                            .relative()
+                            .flex()
+                            .items_center()
+                            .justify_center()
+                            .child(app_icon(
+                                AppIcon::Paste,
+                                spx(ui_scale, if slim_visual { 12.5 } else { 13.5 }),
+                                q_fg,
+                            ))
+                            .child(
+                                div()
+                                    .absolute()
+                                    .top(px(spx(ui_scale, -2.0)))
+                                    .right(px(spx(ui_scale, -2.5)))
+                                    .size(px(spx(ui_scale, 5.0)))
+                                    .rounded(px(999.0))
+                                    .bg(if recording {
+                                        palette.accent_amber
+                                    } else if q_snap.has_pending_items() {
+                                        palette.accent_blue
+                                    } else {
+                                        palette.text_placeholder
+                                    }),
+                            )
+                            .into_any_element();
+                        el.child(recessed_topbar_btn(
+                            "topbar-queue-record-btn",
+                            ctrl_box_sz,
+                            spx(ui_scale, 8.0),
+                            q_bg,
+                            palette,
+                            icon_node,
+                            cx.listener(|this, _, _, cx| {
+                                let _ = this.runtime.toggle_sequential_queue_recording();
+                                cx.notify();
+                            }),
+                        ))
                     })
                     .when(!slim_visual && !is_accounts, |el| {
                         let (g_bg, g_fg) = if group_active {
@@ -464,6 +562,141 @@ impl HistoryPanel {
                     })),
             )
             .into_any_element()
+    }
+
+    pub(super) fn render_paste_queue_banner(
+        &self,
+        slim_visual: bool,
+        ui_scale: f32,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<AnyElement> {
+        let snap = self.runtime.paste_queue_snapshot();
+        if !snap.is_active() {
+            return None;
+        }
+
+        let status_label = if snap.has_pending_items() {
+            let (cur, total) = snap.badge_fraction();
+            if snap.capture_recording && !slim_visual {
+                format!(
+                    "{} · {}",
+                    crate::t!("queue.status_badge", current = cur, total = total),
+                    crate::t!("queue.recording_badge", total = total)
+                )
+            } else {
+                crate::t!("queue.status_badge", current = cur, total = total).into_owned()
+            }
+        } else {
+            crate::t!("queue.recording_badge", total = snap.total).into_owned()
+        };
+
+        let rec_label = if snap.capture_recording {
+            crate::t!("queue.stop_record").into_owned()
+        } else {
+            crate::t!("queue.start_record").into_owned()
+        };
+        let (rec_bg, rec_fg) = if snap.capture_recording {
+            (palette.accent_amber_soft, palette.accent_amber_ink)
+        } else {
+            (palette.bg_subcard, palette.text_secondary)
+        };
+        let has_pending = snap.has_pending_items();
+
+        Some(
+            div()
+                .id("history-paste-queue-banner")
+                .debug_selector(|| "history-paste-queue-banner".to_owned())
+                .w_full()
+                .h(px(spx(ui_scale, 26.0)))
+                .flex_shrink_0()
+                .px(px(spx(ui_scale, 9.0)))
+                .rounded(px(spx(ui_scale, 8.0)))
+                .bg(palette.accent_blue_soft)
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spx(ui_scale, 6.0)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(spx(ui_scale, 5.5)))
+                        .child(
+                            div()
+                                .size(px(spx(ui_scale, 6.0)))
+                                .flex_shrink_0()
+                                .rounded(px(999.0))
+                                .bg(if snap.capture_recording {
+                                    palette.accent_amber
+                                } else {
+                                    palette.accent_blue
+                                }),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .truncate()
+                                .font_family(inter_font_family())
+                                .text_size(px(spx(ui_scale, 10.0)))
+                                .line_height(px(spx(ui_scale, 13.5)))
+                                .font_weight(ui_weight_bold())
+                                .text_color(palette.accent_blue)
+                                .child(status_label),
+                        ),
+                )
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(spx(ui_scale, 4.0)))
+                        .child(queue_banner_pill_btn(
+                            "queue-banner-record-btn",
+                            rec_label,
+                            rec_bg,
+                            rec_fg,
+                            FontWeight::MEDIUM,
+                            true,
+                            ui_scale,
+                            cx.listener(|this, _, _, cx| {
+                                let _ = this.runtime.toggle_sequential_queue_recording();
+                                cx.notify();
+                            }),
+                        ))
+                        .child(queue_banner_pill_btn(
+                            "queue-banner-advance-btn",
+                            crate::t!("queue.advance_now").into_owned(),
+                            palette.accent_blue,
+                            palette.accent_on_primary,
+                            ui_weight_bold(),
+                            has_pending,
+                            ui_scale,
+                            cx.listener(move |this, _, _, _| {
+                                if has_pending {
+                                    (this.on_request)(PanelRequest::AdvancePasteQueue);
+                                }
+                            }),
+                        ))
+                        .child(queue_banner_pill_btn(
+                            "queue-banner-clear-btn",
+                            crate::t!("queue.clear_btn").into_owned(),
+                            palette.bg_subcard,
+                            palette.text_muted,
+                            FontWeight::MEDIUM,
+                            true,
+                            ui_scale,
+                            cx.listener(|this, _, _, cx| {
+                                this.runtime.clear_sequential_paste_queue();
+                                cx.notify();
+                            }),
+                        )),
+                )
+                .into_any_element(),
+        )
     }
 
     pub(super) fn render_update_banner(
@@ -915,6 +1148,7 @@ fn recessed_topbar_btn(
 ) -> AnyElement {
     div()
         .id(id)
+        .debug_selector(move || id.to_owned())
         .cursor_pointer()
         .size(px(box_sz))
         .flex_shrink_0()
@@ -976,5 +1210,49 @@ fn settings_topbar_icon_btn(
                     .bg(palette.accent_green),
             )
         })
+        .into_any_element()
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "queue banner pill button binds id, label, colors, weight, enabled state, scale, and click handler"
+)]
+fn queue_banner_pill_btn(
+    id: &'static str,
+    label: String,
+    bg: Hsla,
+    fg: Hsla,
+    weight: FontWeight,
+    enabled: bool,
+    ui_scale: f32,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .when(enabled, |el| el.cursor_pointer().hover(|s| s.opacity(0.88)))
+        .when(!enabled, |el| el.opacity(0.42))
+        .h(px(spx(ui_scale, 18.5)))
+        .px(px(spx(ui_scale, 6.5)))
+        .rounded(px(spx(ui_scale, 5.0)))
+        .bg(bg)
+        .flex()
+        .items_center()
+        .justify_center()
+        .text_size(px(spx(ui_scale, 9.0)))
+        .line_height(px(spx(ui_scale, 12.0)))
+        .font_weight(weight)
+        .text_color(fg)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            reset_blind_drag_click_guard();
+            cx.stop_propagation();
+        })
+        .on_click(move |ev, win, cx| {
+            cx.stop_propagation();
+            if enabled && !was_blind_drag_consumed() {
+                on_click(ev, win, cx);
+            }
+        })
+        .child(label)
         .into_any_element()
 }

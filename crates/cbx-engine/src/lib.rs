@@ -29,6 +29,7 @@ pub mod semantic;
 pub mod service;
 pub mod snapshot;
 pub mod text_hygiene;
+pub mod text_transforms;
 pub mod vault_service;
 
 pub use actor::{CoreEngineActor, EngineCommand};
@@ -79,5 +80,9 @@ pub use snapshot::{RenderSnapshot, SnapshotReadHandle};
 pub use text_hygiene::{
     format_bytes, is_high_confidence_secret_text, matches_any_ignore_regex,
     merge_plain_texts_in_order, sanitize_preview_text, validate_ignore_regex,
+};
+pub use text_transforms::{
+    apply_text_transform, deduplicate_and_sort_lines, escape_string_quotes,
+    merge_pdf_hard_wrapped_lines, split_identifier_words, unescape_string_quotes,
 };
 pub use vault_service::VaultService;

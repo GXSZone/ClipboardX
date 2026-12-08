@@ -12,16 +12,8 @@ use cbx_ui_primitives::{ThemePalette, extract_color_swatch_hsla};
 use gpui_kit::{Context, Hsla, MouseButton, MouseMoveEvent, MouseUpEvent, Rgba, Window};
 
 use crate::history::preview::extract_file_paths_from_item;
-use crate::runtime::AppRuntime;
 
 use super::{HistoryPanel, NativeDragFlightGuard, PanelRequest, RowEntry};
-
-/// Resolves whether a paste action strips rich formatting into plain text:
-/// - Default (`plain_by_default = false`): `Enter` preserves rich formatting, `Shift+Enter` pastes plain text.
-/// - Enabled (`plain_by_default = true`): `Enter` pastes plain text, `Shift+Enter` inverts back to rich formatting.
-pub(crate) const fn resolve_paste_plain_mode(plain_by_default: bool, shift_held: bool) -> bool {
-    AppRuntime::resolve_paste_plain_mode(plain_by_default, shift_held)
-}
 
 pub(crate) fn should_activate_pressed_clip(
     pressed: Option<ClipItemId>,
@@ -476,11 +468,19 @@ mod tests {
     #[test]
     fn resolve_paste_plain_mode_truth_table() {
         // Default off: Enter -> rich, Shift+Enter -> plain.
-        assert!(!resolve_paste_plain_mode(false, false));
-        assert!(resolve_paste_plain_mode(false, true));
+        assert!(!crate::runtime::AppRuntime::resolve_paste_plain_mode(
+            false, false
+        ));
+        assert!(crate::runtime::AppRuntime::resolve_paste_plain_mode(
+            false, true
+        ));
         // Default on: Enter -> plain, Shift+Enter -> rich (inverted).
-        assert!(resolve_paste_plain_mode(true, false));
-        assert!(!resolve_paste_plain_mode(true, true));
+        assert!(crate::runtime::AppRuntime::resolve_paste_plain_mode(
+            true, false
+        ));
+        assert!(!crate::runtime::AppRuntime::resolve_paste_plain_mode(
+            true, true
+        ));
     }
 
     #[test]

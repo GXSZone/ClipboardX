@@ -8,8 +8,8 @@ use std::thread;
 
 use cbx_engine::{CoreEngineActor, ImagePasteStaging};
 use cbx_model::{
-    ClipItemId, ClipboardPayload, ClipboardWriteBatch, ClipboardXError, ForegroundWindowToken,
-    PasteActionMode, VaultEntryId,
+    AppConfig, AppPasteFormatMode, ClipItemId, ClipboardPayload, ClipboardWriteBatch,
+    ClipboardXError, ForegroundWindowToken, PasteActionMode, VaultEntryId,
 };
 use cbx_platform::{AutofillAction, PlatformBundle};
 
@@ -182,8 +182,44 @@ impl AppRuntime {
         plain_by_default ^ shift_held
     }
 
-    /// Writes `id`'s payload to the OS clipboard using the default-plain toggle XOR `shift_held`
-    /// and queues Stage-2 focus restoration + paste if configured and supported.
+    /// Combines a matched per-application [`AppPasteFormatMode`] with the global plain-text default
+    /// and applies `shift_held` as an XOR temporary inversion override.
+    pub const fn resolve_app_rule_paste_plain_mode(
+        app_format_mode: AppPasteFormatMode,
+        global_plain_by_default: bool,
+        shift_held: bool,
+    ) -> bool {
+        let base_plain = match app_format_mode {
+            AppPasteFormatMode::FollowDefault => global_plain_by_default,
+            AppPasteFormatMode::ForcePlainText => true,
+            AppPasteFormatMode::PreferRichAndNative => false,
+        };
+        base_plain ^ shift_held
+    }
+
+    /// Evaluates effective plain-text paste mode for the active target application and `shift_held`.
+    pub fn resolve_effective_paste_plain(
+        &self,
+        cfg: &AppConfig,
+        shift_held: bool,
+        copy_only: bool,
+    ) -> bool {
+        if copy_only {
+            return shift_held;
+        }
+        let app_format = self.platform.resolve_foreground_app_paste_format(
+            &cfg.app_paste_rules,
+            self.last_foreground_app_name().as_deref(),
+        );
+        Self::resolve_app_rule_paste_plain_mode(
+            app_format,
+            cfg.paste_plain_text_by_default,
+            shift_held,
+        )
+    }
+
+    /// Writes `id`'s payload to the OS clipboard respecting per-application paste rules, the global
+    /// default-plain toggle, and `shift_held` XOR inversion, then queues Stage-2 verified paste.
     pub fn execute_paste(
         &self,
         id: ClipItemId,
@@ -191,11 +227,7 @@ impl AppRuntime {
         copy_only: bool,
     ) -> Result<(), ClipboardXError> {
         let cfg = self.snapshot_config();
-        let effective_plain = if copy_only {
-            shift_held
-        } else {
-            Self::resolve_paste_plain_mode(cfg.paste_plain_text_by_default, shift_held)
-        };
+        let effective_plain = self.resolve_effective_paste_plain(&cfg, shift_held, copy_only);
         self.execute_paste_with_mode(id, effective_plain, copy_only)
     }
 
@@ -285,7 +317,7 @@ impl AppRuntime {
     }
 }
 
-fn attach_dual_channel_staged_image(
+pub(super) fn attach_dual_channel_staged_image(
     batch: &mut ClipboardWriteBatch,
     dual_channel_enabled: bool,
     effective_plain: bool,
@@ -410,5 +442,39 @@ mod tests {
         assert!(fallback_batch.staged_file_paths.is_empty());
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn app_rule_paste_plain_mode_honors_rule_override_and_shift_xor() {
+        assert!(!AppRuntime::resolve_app_rule_paste_plain_mode(
+            AppPasteFormatMode::FollowDefault,
+            false,
+            false,
+        ));
+        assert!(AppRuntime::resolve_app_rule_paste_plain_mode(
+            AppPasteFormatMode::FollowDefault,
+            true,
+            false,
+        ));
+        assert!(AppRuntime::resolve_app_rule_paste_plain_mode(
+            AppPasteFormatMode::ForcePlainText,
+            false,
+            false,
+        ));
+        assert!(!AppRuntime::resolve_app_rule_paste_plain_mode(
+            AppPasteFormatMode::ForcePlainText,
+            false,
+            true,
+        ));
+        assert!(!AppRuntime::resolve_app_rule_paste_plain_mode(
+            AppPasteFormatMode::PreferRichAndNative,
+            true,
+            false,
+        ));
+        assert!(AppRuntime::resolve_app_rule_paste_plain_mode(
+            AppPasteFormatMode::PreferRichAndNative,
+            true,
+            true,
+        ));
     }
 }

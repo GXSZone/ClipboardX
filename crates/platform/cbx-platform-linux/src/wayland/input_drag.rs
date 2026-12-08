@@ -8,10 +8,11 @@
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cbx_model::{HotkeyEventKind, PlatformError, SimulatedKey};
+use cbx_model::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
 use cbx_platform_shared::{
     DragBackend, HotkeyRegistrationIssue, HotkeyRegistrationIssueCallback, HotkeySubscription,
     InputBackend, NativeDragBadgeVisual, NativeDragData, NativeDragOutcome, PasteShortcut,
+    parse_hotkey,
 };
 
 pub use crate::ffi::eis::{
@@ -20,8 +21,8 @@ pub use crate::ffi::eis::{
     encode_eis_frame, read_eis_frame,
 };
 pub use crate::ffi::portal::{
-    PORTAL_SHORTCUT_ID_COMPACT, PORTAL_SHORTCUT_ID_PAUSE, PORTAL_SHORTCUT_ID_TOGGLE,
-    default_portal_restore_token_path, evaluate_portal_bound_shortcuts,
+    PORTAL_SHORTCUT_ID_COMPACT, PORTAL_SHORTCUT_ID_PAUSE, PORTAL_SHORTCUT_ID_QUEUE,
+    PORTAL_SHORTCUT_ID_TOGGLE, default_portal_restore_token_path, evaluate_portal_bound_shortcuts,
     is_private_portal_token_mode, map_portal_shortcut_signal, read_portal_restore_token_at,
     resolve_portal_restore_token_path_from_env, sanitize_dbus_sender_token,
     to_xdg_portal_preferred_trigger, write_portal_restore_token_at,
@@ -79,6 +80,7 @@ fn shortcut_for_requested_slot<'a>(
     toggle_spec: &'a str,
     compact_spec: &'a str,
     pause_spec: &'a str,
+    queue_spec: Option<&'a str>,
     required_slot: Option<HotkeyEventKind>,
 ) -> &'a str {
     match required_slot {
@@ -87,6 +89,20 @@ fn shortcut_for_requested_slot<'a>(
         }
         Some(HotkeyEventKind::ToggleCompactPressed) => compact_spec,
         Some(HotkeyEventKind::TogglePausePressed) => pause_spec,
+        Some(HotkeyEventKind::AdvancePasteQueuePressed) => queue_spec
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(toggle_spec),
+    }
+}
+
+fn shortcuts_conflict(lhs: &str, rhs: &str) -> bool {
+    if lhs.trim().eq_ignore_ascii_case(rhs.trim()) {
+        return true;
+    }
+    match (parse_hotkey(lhs), parse_hotkey(rhs)) {
+        (Ok(a), Ok(b)) => a.id() == b.id(),
+        _ => false,
     }
 }
 
@@ -108,6 +124,10 @@ impl InputBackend for LinuxWaylandInputBackend {
     }
 
     fn is_any_mouse_button_down(&self) -> bool {
+        false
+    }
+
+    fn is_mouse_trigger_button_down(&self, _button: MouseTriggerButton) -> bool {
         false
     }
 
@@ -150,21 +170,47 @@ impl InputBackend for LinuxWaylandInputBackend {
         required_slot: Option<HotkeyEventKind>,
         on_issue: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
-        if toggle_spec.trim().eq_ignore_ascii_case(compact_spec.trim())
-            || toggle_spec.trim().eq_ignore_ascii_case(pause_spec.trim())
-            || compact_spec.trim().eq_ignore_ascii_case(pause_spec.trim())
-        {
-            return Err(PlatformError::Hotkey(
-                "duplicate shortcut assigned to multiple actions".to_owned(),
-            ));
+        self.register_hotkeys_with_queue(
+            toggle_spec,
+            compact_spec,
+            pause_spec,
+            None,
+            required_slot,
+            on_issue,
+        )
+    }
+
+    fn register_hotkeys_with_queue(
+        &self,
+        toggle_spec: &str,
+        compact_spec: &str,
+        pause_spec: &str,
+        queue_spec: Option<&str>,
+        required_slot: Option<HotkeyEventKind>,
+        on_issue: HotkeyRegistrationIssueCallback,
+    ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
+        let queue_trimmed = queue_spec.map(str::trim).filter(|s| !s.is_empty());
+        let mut active_specs = vec![toggle_spec, compact_spec, pause_spec];
+        if let Some(q) = queue_trimmed {
+            active_specs.push(q);
+        }
+        for i in 0..active_specs.len() {
+            for j in (i + 1)..active_specs.len() {
+                if shortcuts_conflict(active_specs[i], active_specs[j]) {
+                    return Err(PlatformError::Hotkey(
+                        "duplicate shortcut assigned to multiple actions".to_owned(),
+                    ));
+                }
+            }
         }
 
         #[cfg(target_os = "linux")]
         if self.portal_enabled {
-            match crate::ffi::portal::try_register_portal_hotkeys(
+            match crate::ffi::portal::try_register_portal_hotkeys_with_queue(
                 toggle_spec,
                 compact_spec,
                 pause_spec,
+                queue_trimmed,
                 required_slot,
                 Arc::clone(&self.toggle_held),
                 Arc::clone(&on_issue),
@@ -176,8 +222,13 @@ impl InputBackend for LinuxWaylandInputBackend {
             }
         }
 
-        let shortcut =
-            shortcut_for_requested_slot(toggle_spec, compact_spec, pause_spec, required_slot);
+        let shortcut = shortcut_for_requested_slot(
+            toggle_spec,
+            compact_spec,
+            pause_spec,
+            queue_trimmed,
+            required_slot,
+        );
         let reason = WAYLAND_HOTKEY_LIMITATION_REASON.to_owned();
         on_issue(HotkeyRegistrationIssue {
             slot: required_slot,
@@ -240,6 +291,15 @@ mod tests {
             Some(HotkeyEventKind::ToggleCompactPressed)
         );
         assert_eq!(map_portal_shortcut_signal("toggle_compact", false), None);
+        assert_eq!(PORTAL_SHORTCUT_ID_QUEUE, "clipboardx-queue-advance");
+        assert_eq!(
+            map_portal_shortcut_signal(PORTAL_SHORTCUT_ID_QUEUE, true),
+            Some(HotkeyEventKind::AdvancePasteQueuePressed)
+        );
+        assert_eq!(
+            map_portal_shortcut_signal(PORTAL_SHORTCUT_ID_QUEUE, false),
+            None
+        );
 
         let requested = [
             ("toggle_panel", HotkeyEventKind::TogglePanelPressed, "Alt+V"),
@@ -253,15 +313,25 @@ mod tests {
                 HotkeyEventKind::TogglePausePressed,
                 "Ctrl+Alt+P",
             ),
+            (
+                PORTAL_SHORTCUT_ID_QUEUE,
+                HotkeyEventKind::AdvancePasteQueuePressed,
+                "Ctrl+Shift+G",
+            ),
         ];
 
         let partial =
             evaluate_portal_bound_shortcuts(&requested, &["toggle_panel", "toggle_compact"], 0);
         assert!(partial.is_ok());
         if let Ok(issues) = partial {
-            assert_eq!(issues.len(), 1);
+            assert_eq!(issues.len(), 2);
             assert_eq!(issues[0].slot, Some(HotkeyEventKind::TogglePausePressed));
             assert_eq!(issues[0].shortcut, "Ctrl+Alt+P");
+            assert_eq!(
+                issues[1].slot,
+                Some(HotkeyEventKind::AdvancePasteQueuePressed)
+            );
+            assert_eq!(issues[1].shortcut, "Ctrl+Shift+G");
         }
 
         let cancelled = evaluate_portal_bound_shortcuts(&requested, &["toggle_panel"], 1);
@@ -276,6 +346,7 @@ mod tests {
         assert!(!input.are_any_modifiers_held());
         assert!(!input.is_left_mouse_button_down());
         assert!(!input.is_any_mouse_button_down());
+        assert!(!input.is_mouse_trigger_button_down(MouseTriggerButton::MiddleClickHold));
         assert!(input.is_accessibility_trusted());
         assert!(matches!(
             input.send_native_paste(),
@@ -313,6 +384,39 @@ mod tests {
             Some(HotkeyEventKind::ToggleCompactPressed)
         );
         assert_eq!(recorded[0].shortcut, "Ctrl+\\");
+
+        let dup_queue = input.register_hotkeys_with_queue(
+            "Alt+V",
+            "Ctrl+\\",
+            "Ctrl+Alt+P",
+            Some("alt+v"),
+            Some(HotkeyEventKind::AdvancePasteQueuePressed),
+            Arc::new(|_| {}),
+        );
+        assert!(matches!(dup_queue, Err(PlatformError::Hotkey(_))));
+
+        let queue_issues = Arc::new(Mutex::new(Vec::new()));
+        let queue_sink = Arc::clone(&queue_issues);
+        let queue_res = input.register_hotkeys_with_queue(
+            "Alt+V",
+            "Ctrl+\\",
+            "Ctrl+Alt+P",
+            Some("Ctrl+Shift+G"),
+            Some(HotkeyEventKind::AdvancePasteQueuePressed),
+            Arc::new(move |issue| {
+                if let Ok(mut g) = queue_sink.lock() {
+                    g.push(issue);
+                }
+            }),
+        );
+        assert!(matches!(queue_res, Err(PlatformError::Unsupported(_))));
+        let q_rec = queue_issues.lock().map(|g| g.clone()).unwrap_or_default();
+        assert_eq!(q_rec.len(), 1);
+        assert_eq!(
+            q_rec[0].slot,
+            Some(HotkeyEventKind::AdvancePasteQueuePressed)
+        );
+        assert_eq!(q_rec[0].shortcut, "Ctrl+Shift+G");
 
         let drag = LinuxWaylandDragBackend::new();
         assert_eq!(

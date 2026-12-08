@@ -459,6 +459,7 @@ impl SettingsView {
                     cx.listener(move |this, _, _, cx| {
                         let removed = rt_clear.engine.clear_unpinned().unwrap_or(0);
                         let _ = rt_clear.engine.reclaim_disk_space();
+                        rt_clear.reconcile_paste_queue_against_snapshot();
                         this.storage_status = Some((
                             crate::t!("settings.storage.clear_unpinned_msg", count = removed)
                                 .into_owned(),

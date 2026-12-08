@@ -2,7 +2,9 @@
 
 use serde::{Deserialize, Serialize};
 
-use crate::{LayoutSpec, OsKind, PlatformCapabilities, ThemeId, ThemeMode};
+use crate::{
+    AppPasteRule, LayoutSpec, MouseTriggerButton, OsKind, PlatformCapabilities, ThemeId, ThemeMode,
+};
 
 /// Supported UI locales.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
@@ -273,6 +275,14 @@ fn default_capsule_collapse_delay_ms() -> u64 {
     300
 }
 
+fn default_queue_paste_hotkey() -> String {
+    "Ctrl+Shift+G".to_owned()
+}
+
+fn default_mouse_hold_threshold_ms() -> u64 {
+    320
+}
+
 /// Three-tier UI typography and row-density scale preset.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -327,8 +337,14 @@ pub struct AppConfig {
     pub toggle_hotkey: String,
     pub compact_hotkey: String,
     pub pause_hotkey: String,
+    #[serde(default = "default_queue_paste_hotkey")]
+    pub queue_paste_hotkey: String,
     pub hotkey_trigger_mode: HotkeyTriggerMode,
     pub hold_threshold_ms: u64,
+    #[serde(default)]
+    pub mouse_trigger_button: MouseTriggerButton,
+    #[serde(default = "default_mouse_hold_threshold_ms")]
+    pub mouse_hold_threshold_ms: u64,
     pub paste_mode: PasteActionMode,
     #[serde(default)]
     pub paste_plain_text_by_default: bool,
@@ -336,6 +352,8 @@ pub struct AppConfig {
     pub dual_channel_image_paste: bool,
     #[serde(default)]
     pub external_editor_command: String,
+    #[serde(default)]
+    pub app_paste_rules: Vec<AppPasteRule>,
     #[serde(default = "default_true")]
     pub show_tray_icon: bool,
     #[serde(default = "default_true")]
@@ -451,18 +469,27 @@ impl AppConfig {
         } else {
             "Alt+V".to_owned()
         };
+        let queue_paste_hotkey = if os.is_macos() {
+            "Cmd+Shift+G".to_owned()
+        } else {
+            "Ctrl+Shift+G".to_owned()
+        };
 
         Self {
             locale: Locale::ZhCn,
             toggle_hotkey,
             compact_hotkey: "Ctrl+\\".to_owned(),
             pause_hotkey: "Ctrl+Alt+P".to_owned(),
+            queue_paste_hotkey,
             hotkey_trigger_mode: HotkeyTriggerMode::SmartHybrid,
             hold_threshold_ms: 260,
+            mouse_trigger_button: MouseTriggerButton::Disabled,
+            mouse_hold_threshold_ms: default_mouse_hold_threshold_ms(),
             paste_mode: PasteActionMode::AutoPaste,
             paste_plain_text_by_default: false,
             dual_channel_image_paste: true,
             external_editor_command: String::new(),
+            app_paste_rules: Vec::new(),
             show_tray_icon: true,
             hide_capsule_in_fullscreen: true,
             move_to_top_on_use: true,
@@ -540,6 +567,7 @@ impl AppConfig {
         let mut cfg = Self::default_for_os(caps.os_kind());
         if caps.primary_modifier_is_command {
             cfg.toggle_hotkey = "Cmd+Shift+V".to_owned();
+            cfg.queue_paste_hotkey = "Cmd+Shift+G".to_owned();
         }
         cfg
     }

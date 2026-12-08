@@ -1,10 +1,11 @@
-//! Hotkeys preferences page providing three live global hotkey recording cards,
-//! smart hybrid / hold-to-peek / toggle activation mode selection, and a read-only
+//! Hotkeys preferences page providing four live global hotkey recording cards,
+//! smart hybrid / hold-to-peek / toggle activation mode selection, stationary mouse-button
+//! hold invocation, capability-gated native `Win+V` registry takeover, and a read-only
 //! panel keyboard shortcut cheat sheet.
 
 use std::rc::Rc;
 
-use cbx_model::{AppConfig, HotkeyTriggerMode, LayoutSpec};
+use cbx_model::{AppConfig, HotkeyTriggerMode, LayoutSpec, MouseTriggerButton};
 use cbx_ui_primitives::{
     ThemePalette, inter_font_family, mono_font_family, was_blind_drag_consumed,
 };
@@ -16,8 +17,8 @@ use crate::runtime::HotkeySlot;
 
 use super::SettingsView;
 use super::shared::{
-    SegmentClickHandler, SegmentedTrackSpec, bento_horizontal_card, bento_subcard, bi, sec_head,
-    sec_pill_btn, segmented_track_bar, spx,
+    SegmentClickHandler, SegmentedTrackSpec, bento_horizontal_card, bento_subcard,
+    bento_switch_card, bi, sec_head, sec_pill_btn, segmented_track_bar, spx, two_col_row,
 };
 
 impl SettingsView {
@@ -52,55 +53,78 @@ impl SettingsView {
             )
         });
 
-        let cards_row = div()
+        let cards_grid = div()
             .w_full()
             .flex()
-            .items_stretch()
+            .flex_col()
             .gap(px(spx(s, 8.0)))
-            .child(hotkey_record_card(
-                "hotkey-row-toggle",
-                bi(cfg.locale, "唤出 / 隐藏主面板", "Toggle Main Panel"),
-                &cfg.toggle_hotkey,
-                true,
-                self.recording_hotkey == Some(HotkeySlot::Toggle),
-                disabled,
+            .child(two_col_row(
+                hotkey_record_card(
+                    "hotkey-row-toggle",
+                    bi(cfg.locale, "唤出 / 隐藏主面板", "Toggle Main Panel"),
+                    &cfg.toggle_hotkey,
+                    true,
+                    self.recording_hotkey == Some(HotkeySlot::Toggle),
+                    disabled,
+                    s,
+                    palette,
+                    cx.listener(move |this, _, window, cx| {
+                        if !disabled {
+                            this.begin_hotkey_recording(HotkeySlot::Toggle, window, cx);
+                        }
+                    }),
+                ),
+                hotkey_record_card(
+                    "hotkey-row-queue-advance",
+                    &crate::t!("settings.hotkeys.queue_advance_card"),
+                    &cfg.queue_paste_hotkey,
+                    false,
+                    self.recording_hotkey == Some(HotkeySlot::QueueAdvance),
+                    disabled,
+                    s,
+                    palette,
+                    cx.listener(move |this, _, window, cx| {
+                        if !disabled {
+                            this.begin_hotkey_recording(HotkeySlot::QueueAdvance, window, cx);
+                        }
+                    }),
+                ),
+                8.0,
                 s,
-                palette,
-                cx.listener(move |this, _, window, cx| {
-                    if !disabled {
-                        this.begin_hotkey_recording(HotkeySlot::Toggle, window, cx);
-                    }
-                }),
             ))
-            .child(hotkey_record_card(
-                "hotkey-row-compact",
-                bi(cfg.locale, "切换单双栏模式", "Toggle Slim / Dual"),
-                &cfg.compact_hotkey,
-                false,
-                self.recording_hotkey == Some(HotkeySlot::Compact),
-                disabled,
+            .child(two_col_row(
+                hotkey_record_card(
+                    "hotkey-row-compact",
+                    bi(cfg.locale, "切换单双栏模式", "Toggle Slim / Dual"),
+                    &cfg.compact_hotkey,
+                    false,
+                    self.recording_hotkey == Some(HotkeySlot::Compact),
+                    disabled,
+                    s,
+                    palette,
+                    cx.listener(move |this, _, window, cx| {
+                        if !disabled {
+                            this.begin_hotkey_recording(HotkeySlot::Compact, window, cx);
+                        }
+                    }),
+                ),
+                hotkey_record_card(
+                    "hotkey-row-pause",
+                    bi(cfg.locale, "暂停 / 恢复监听", "Pause / Resume Watch"),
+                    &cfg.pause_hotkey,
+                    false,
+                    self.recording_hotkey == Some(HotkeySlot::Pause),
+                    disabled,
+                    s,
+                    palette,
+                    cx.listener(move |this, _, window, cx| {
+                        if !disabled {
+                            this.begin_hotkey_recording(HotkeySlot::Pause, window, cx);
+                        }
+                    }),
+                ),
+                8.0,
                 s,
-                palette,
-                cx.listener(move |this, _, window, cx| {
-                    if !disabled {
-                        this.begin_hotkey_recording(HotkeySlot::Compact, window, cx);
-                    }
-                }),
-            ))
-            .child(hotkey_record_card(
-                "hotkey-row-pause",
-                bi(cfg.locale, "暂停 / 恢复监听", "Pause / Resume Watch"),
-                &cfg.pause_hotkey,
-                false,
-                self.recording_hotkey == Some(HotkeySlot::Pause),
-                disabled,
-                s,
-                palette,
-                cx.listener(move |this, _, window, cx| {
-                    if !disabled {
-                        this.begin_hotkey_recording(HotkeySlot::Pause, window, cx);
-                    }
-                }),
             ))
             .into_any_element();
 
@@ -161,6 +185,145 @@ impl SettingsView {
             bold,
             palette,
         );
+
+        let mouse_spec = SegmentedTrackSpec {
+            pill_pad_y: 3.0,
+            pill_pad_x: 6.5,
+            ..SegmentedTrackSpec::settings_compact(s)
+        };
+        let mouse_items: Vec<(String, bool, SegmentClickHandler)> = MouseTriggerButton::ALL
+            .iter()
+            .copied()
+            .map(|button| {
+                let rt_mouse = Rc::clone(&self.runtime);
+                let label = crate::t!(button.i18n_key()).into_owned();
+                let active = cfg.mouse_trigger_button == button;
+                let handler: SegmentClickHandler = Rc::new(cx.listener(move |_, _, _, cx| {
+                    rt_mouse.update_config(|c| {
+                        c.mouse_trigger_button = button;
+                    });
+                    cx.notify();
+                }));
+                (label, active, handler)
+            })
+            .collect();
+
+        let mouse_trigger_card = div()
+            .w_full()
+            .debug_selector(|| "mouse-trigger-card".to_owned())
+            .child(bento_horizontal_card(
+                &crate::t!("settings.hotkeys.mouse_trigger_title"),
+                None,
+                Some(&crate::t!("settings.hotkeys.mouse_trigger_sub")),
+                segmented_track_bar("mouse-trigger-seg", mouse_spec, bold, mouse_items, palette),
+                10.5,
+                13.0,
+                12.0,
+                s,
+                bold,
+                palette,
+            ))
+            .into_any_element();
+
+        let supports_win_v = self.runtime.platform.supports_native_win_v_takeover();
+        let win_v_active = supports_win_v
+            && self.runtime.platform.is_native_win_v_takeover_enabled()
+            && cfg.toggle_hotkey.eq_ignore_ascii_case("Win+V");
+        let win_v_section = supports_win_v.then(|| {
+            div()
+                .w_full()
+                .debug_selector(|| "win-v-takeover-section".to_owned())
+                .flex()
+                .flex_col()
+                .gap(px(spx(s, 8.0)))
+                .child(sec_head(
+                    &crate::t!("settings.hotkeys.win_v_section_title"),
+                    None,
+                    s,
+                    bold,
+                    palette,
+                ))
+                .child(bento_switch_card(
+                    "toggle-native-win-v",
+                    &crate::t!("settings.hotkeys.win_v_title"),
+                    &crate::t!("settings.hotkeys.win_v_sub"),
+                    win_v_active,
+                    disabled,
+                    s,
+                    bold,
+                    palette,
+                    cx.listener(move |this, _, _, cx| {
+                        if disabled {
+                            return;
+                        }
+                        this.stop_hotkey_recording();
+                        let next_enable = !win_v_active;
+                        match this.runtime.platform.set_native_win_v_takeover(next_enable) {
+                            Ok(()) => {
+                                if next_enable {
+                                    match this
+                                        .runtime
+                                        .update_hotkey(HotkeySlot::Toggle, "Win+V".to_owned())
+                                    {
+                                        Ok(()) => {
+                                            this.hotkey_error = None;
+                                        }
+                                        Err(err) => {
+                                            this.hotkey_error = Some(
+                                                crate::t!(
+                                                    "settings.general.hotkey_err_conflict",
+                                                    reason = err
+                                                )
+                                                .into_owned(),
+                                            );
+                                        }
+                                    }
+                                } else {
+                                    this.hotkey_error = None;
+                                    if this
+                                        .runtime
+                                        .snapshot_config()
+                                        .toggle_hotkey
+                                        .eq_ignore_ascii_case("Win+V")
+                                        && let Err(err) = this
+                                            .runtime
+                                            .update_hotkey(HotkeySlot::Toggle, "Alt+V".to_owned())
+                                    {
+                                        this.hotkey_error = Some(
+                                            crate::t!(
+                                                "settings.general.hotkey_err_conflict",
+                                                reason = err
+                                            )
+                                            .into_owned(),
+                                        );
+                                    }
+                                }
+                            }
+                            Err(err) => {
+                                this.hotkey_error = Some(err.to_string());
+                            }
+                        }
+                        cx.notify();
+                    }),
+                ))
+                .when(win_v_active, |el| {
+                    el.child(
+                        div()
+                            .id("win-v-active-hint")
+                            .debug_selector(|| "win-v-active-hint".to_owned())
+                            .w_full()
+                            .rounded(px(spx(s, 8.0)))
+                            .bg(palette.accent_blue_soft)
+                            .py(px(spx(s, 6.0)))
+                            .px(px(spx(s, 10.0)))
+                            .text_size(px(spx(s, 9.2)))
+                            .line_height(px(spx(s, 12.5)))
+                            .text_color(palette.accent_blue)
+                            .child(crate::t!("settings.hotkeys.win_v_active_hint").into_owned()),
+                    )
+                })
+                .into_any_element()
+        });
 
         let num_key_label = if self.cached_capabilities.primary_modifier_is_command {
             "⌘1 ~ ⌘9"
@@ -227,7 +390,7 @@ impl SettingsView {
                 bold,
                 palette,
             ))
-            .child(cards_row)
+            .child(cards_grid)
             .when_some(self.hotkey_error.clone(), |el, err| {
                 el.child(hotkey_notice_banner(&err, true, s, palette))
             })
@@ -254,6 +417,7 @@ impl SettingsView {
                     palette,
                 ))
             })
+            .when_some(win_v_section, |el, sec| el.child(sec))
             .child(sec_head(
                 &crate::t!("settings.general.hotkey_mechanism_section_title"),
                 None,
@@ -262,6 +426,14 @@ impl SettingsView {
                 palette,
             ))
             .child(trigger_card)
+            .child(sec_head(
+                &crate::t!("settings.hotkeys.mouse_section_title"),
+                None,
+                s,
+                bold,
+                palette,
+            ))
+            .child(mouse_trigger_card)
             .child(sec_head(
                 &crate::t!("settings.general.hotkey_cheatsheet_section_title"),
                 None,
@@ -305,6 +477,7 @@ fn hotkey_record_card(
 
     div()
         .id(id)
+        .debug_selector(move || id.to_owned())
         .when(!disabled, |el| el.cursor_pointer())
         .when(disabled, |el| el.opacity(0.55))
         .flex_1()

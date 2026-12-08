@@ -1,7 +1,8 @@
 //! Windows desktop shell integration: SID/session-isolated Win32 named single-instance mutex
 //! (with file-lock fallback), registry launch-at-startup synchronization and Task Manager
-//! `StartupApproved\Run` inspection, plus a dedicated hidden top-level lifecycle host thread
-//! handling `TaskbarCreated` tray self-healing and lock-free `WM_ENDSESSION` shutdown flushes.
+//! `StartupApproved\Run` inspection, native Win32 Explorer `DisabledHotkeys` `Win+V` takeover,
+//! plus a dedicated hidden top-level lifecycle host thread handling `TaskbarCreated` tray
+//! self-healing and lock-free `WM_ENDSESSION` shutdown flushes.
 
 #[cfg(target_os = "windows")]
 use cbx_model::OsKind;
@@ -10,7 +11,10 @@ use cbx_platform_shared::{
     DesktopBackend, ShutdownFlushHook, ShutdownFlushSlot, ShutdownHookGuard, TrayController,
 };
 #[cfg(target_os = "windows")]
-use cbx_platform_shared::{is_windows_startup_approved_bytes, sync_launch_at_startup_for_os};
+use cbx_platform_shared::{
+    is_explorer_win_v_disabled_in_value, is_windows_startup_approved_bytes,
+    sync_launch_at_startup_for_os, update_explorer_disabled_hotkeys_value,
+};
 
 /// Windows native implementation of [`DesktopBackend`].
 #[derive(Debug, Default, Clone, Copy)]
@@ -102,7 +106,11 @@ mod win_impl {
     };
     use windows::Win32::Security::{GetTokenInformation, TOKEN_QUERY, TokenUser};
     use windows::Win32::System::LibraryLoader::GetModuleHandleW;
-    use windows::Win32::System::Registry::{HKEY_CURRENT_USER, RRF_RT_ANY, RegGetValueW};
+    use windows::Win32::System::Registry::{
+        HKEY, HKEY_CURRENT_USER, KEY_QUERY_VALUE, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ,
+        RRF_RT_ANY, RRF_RT_REG_SZ, RegCloseKey, RegCreateKeyExW, RegDeleteValueW, RegGetValueW,
+        RegOpenKeyExW, RegSetValueExW,
+    };
     use windows::Win32::System::Threading::{CreateMutexW, GetCurrentProcess, OpenProcessToken};
     use windows::Win32::UI::WindowsAndMessaging::{
         CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW, IsWindow,
@@ -114,7 +122,7 @@ mod win_impl {
 
     use super::{
         GLOBAL_SHUTDOWN_SLOT, build_single_instance_mutex_name, format_binary_sid,
-        is_windows_startup_approved_bytes,
+        is_windows_startup_approved_bytes, update_explorer_disabled_hotkeys_value,
     };
     use crate::ffi::win32_hwnd::{OwnedHandle, encode_utf16_nul};
 
@@ -131,6 +139,10 @@ mod win_impl {
     const STARTUP_APPROVED_RUN_SUBKEY: &str =
         r"Software\Microsoft\Windows\CurrentVersion\Explorer\StartupApproved\Run";
     const STARTUP_APPROVED_VALUE_NAME: &str = "ClipboardX";
+
+    pub(super) const EXPLORER_ADVANCED_SUBKEY: &str =
+        r"Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced";
+    pub(super) const DISABLED_HOTKEYS_VALUE_NAME: &str = "DisabledHotkeys";
 
     const LIFECYCLE_HOST_CLASS_UTF16: &[u16] = &[
         b'C' as u16,
@@ -601,6 +613,220 @@ mod win_impl {
         None
     }
 
+    /// RAII ownership guard closing an opened or created Win32 `HKEY` via `RegCloseKey` on drop.
+    struct OwnedRegKey(HKEY);
+
+    impl OwnedRegKey {
+        const fn new(hkey: HKEY) -> Self {
+            Self(hkey)
+        }
+
+        const fn as_raw(&self) -> HKEY {
+            self.0
+        }
+    }
+
+    impl Drop for OwnedRegKey {
+        fn drop(&mut self) {
+            if !self.0.is_invalid() {
+                // SAFETY: `self.0` is a valid opened/created Win32 registry handle owned by `Self`.
+                unsafe {
+                    let _ = RegCloseKey(self.0);
+                }
+                self.0 = HKEY::default();
+            }
+        }
+    }
+
+    fn decode_reg_sz_utf16(units: &[u16], byte_len: u32) -> String {
+        let u16_len = ((byte_len as usize) / 2).min(units.len());
+        let slice = &units[..u16_len];
+        let nul_pos = slice.iter().position(|&u| u == 0).unwrap_or(slice.len());
+        String::from_utf16_lossy(&slice[..nul_pos])
+    }
+
+    /// Reads the `DisabledHotkeys` `REG_SZ` value under `HKCU\<subkey>` using pure in-process
+    /// Win32 Registry APIs (`RegOpenKeyExW` + `RegGetValueW` + `RegCloseKey`) without spawning
+    /// any external shell or command-line utility.
+    pub(super) fn read_disabled_hotkeys_at(subkey: &str) -> Result<Option<String>, PlatformError> {
+        let subkey_wide = encode_utf16_nul(subkey);
+        let value_wide = encode_utf16_nul(DISABLED_HOTKEYS_VALUE_NAME);
+        let mut raw_key = HKEY::default();
+        // SAFETY: Opens `HKCU\<subkey>` with read-only `KEY_QUERY_VALUE` permissions; on success
+        // `raw_key` is immediately wrapped in `OwnedRegKey` to guarantee `RegCloseKey`.
+        let open_status = unsafe {
+            RegOpenKeyExW(
+                HKEY_CURRENT_USER,
+                PCWSTR(subkey_wide.as_ptr()),
+                Some(0),
+                KEY_QUERY_VALUE,
+                &mut raw_key,
+            )
+        };
+        if open_status == ERROR_FILE_NOT_FOUND || open_status == ERROR_PATH_NOT_FOUND {
+            return Ok(None);
+        }
+        if open_status != ERROR_SUCCESS {
+            return Err(PlatformError::Hotkey(format!(
+                "open registry key HKCU\\{subkey} failed (Win32 error {})",
+                open_status.0
+            )));
+        }
+        let key = OwnedRegKey::new(raw_key);
+
+        let mut stack_units = [0u16; 128];
+        let mut byte_len = (stack_units.len() * std::mem::size_of::<u16>()) as u32;
+        // SAFETY: Queries `DisabledHotkeys` (`RRF_RT_REG_SZ`) from `key.as_raw()` into `stack_units`
+        // bounded by `byte_len` bytes.
+        let status = unsafe {
+            RegGetValueW(
+                key.as_raw(),
+                PCWSTR::null(),
+                PCWSTR(value_wide.as_ptr()),
+                RRF_RT_REG_SZ,
+                None,
+                Some(stack_units.as_mut_ptr().cast()),
+                Some(&mut byte_len),
+            )
+        };
+        if status == ERROR_SUCCESS {
+            return Ok(Some(decode_reg_sz_utf16(&stack_units, byte_len)));
+        }
+        if status == ERROR_FILE_NOT_FOUND || status == ERROR_PATH_NOT_FOUND {
+            return Ok(None);
+        }
+        if status == ERROR_MORE_DATA && byte_len > 0 && byte_len <= 8192 {
+            let unit_cap = (byte_len as usize).div_ceil(2) + 1;
+            let mut heap_units = vec![0u16; unit_cap];
+            let mut retry_bytes = (heap_units.len() * std::mem::size_of::<u16>()) as u32;
+            // SAFETY: `heap_units` provides `retry_bytes` capacity for the second `RegGetValueW` read.
+            let retry_status = unsafe {
+                RegGetValueW(
+                    key.as_raw(),
+                    PCWSTR::null(),
+                    PCWSTR(value_wide.as_ptr()),
+                    RRF_RT_REG_SZ,
+                    None,
+                    Some(heap_units.as_mut_ptr().cast()),
+                    Some(&mut retry_bytes),
+                )
+            };
+            if retry_status == ERROR_SUCCESS {
+                return Ok(Some(decode_reg_sz_utf16(&heap_units, retry_bytes)));
+            }
+            return Err(PlatformError::Hotkey(format!(
+                "read registry value DisabledHotkeys failed on retry (Win32 error {})",
+                retry_status.0
+            )));
+        }
+        Err(PlatformError::Hotkey(format!(
+            "read registry value DisabledHotkeys failed (Win32 error {})",
+            status.0
+        )))
+    }
+
+    /// Non-destructively sets or clears `'V'` inside `HKCU\<subkey>\DisabledHotkeys` using pure
+    /// in-process Win32 Registry APIs (`RegCreateKeyExW` / `RegSetValueExW` / `RegDeleteValueW` /
+    /// `RegCloseKey`), preserving any other disabled shortcut letters and deleting the value
+    /// cleanly when the resulting string becomes empty.
+    pub(super) fn write_win_v_disabled_at(
+        subkey: &str,
+        disable_v: bool,
+    ) -> Result<(), PlatformError> {
+        let existing = read_disabled_hotkeys_at(subkey)?;
+        let updated = update_explorer_disabled_hotkeys_value(existing.as_deref(), disable_v);
+        let subkey_wide = encode_utf16_nul(subkey);
+        let value_wide = encode_utf16_nul(DISABLED_HOTKEYS_VALUE_NAME);
+
+        match updated {
+            Some(new_value) => {
+                let mut raw_key = HKEY::default();
+                // SAFETY: Opens or creates `HKCU\<subkey>` with `KEY_SET_VALUE | KEY_QUERY_VALUE`;
+                // `raw_key` is wrapped in `OwnedRegKey` so `RegCloseKey` always executes.
+                let create_status = unsafe {
+                    RegCreateKeyExW(
+                        HKEY_CURRENT_USER,
+                        PCWSTR(subkey_wide.as_ptr()),
+                        Some(0),
+                        PCWSTR::null(),
+                        REG_OPTION_NON_VOLATILE,
+                        KEY_SET_VALUE | KEY_QUERY_VALUE,
+                        None,
+                        &mut raw_key,
+                        None,
+                    )
+                };
+                if create_status != ERROR_SUCCESS {
+                    return Err(PlatformError::Hotkey(format!(
+                        "create or open registry key HKCU\\{subkey} failed (Win32 error {})",
+                        create_status.0
+                    )));
+                }
+                let key = OwnedRegKey::new(raw_key);
+
+                let data_units = encode_utf16_nul(&new_value);
+                let mut data_bytes = Vec::with_capacity(data_units.len() * 2);
+                for unit in data_units {
+                    data_bytes.extend_from_slice(&unit.to_ne_bytes());
+                }
+
+                // SAFETY: Writes a NUL-terminated UTF-16 `REG_SZ` byte slice to `DisabledHotkeys`.
+                let set_status = unsafe {
+                    RegSetValueExW(
+                        key.as_raw(),
+                        PCWSTR(value_wide.as_ptr()),
+                        Some(0),
+                        REG_SZ,
+                        Some(&data_bytes),
+                    )
+                };
+                if set_status != ERROR_SUCCESS {
+                    return Err(PlatformError::Hotkey(format!(
+                        "write registry value DisabledHotkeys failed (Win32 error {})",
+                        set_status.0
+                    )));
+                }
+                Ok(())
+            }
+            None => {
+                let mut raw_key = HKEY::default();
+                // SAFETY: Opens `HKCU\<subkey>` with `KEY_SET_VALUE` to remove `DisabledHotkeys`.
+                let open_status = unsafe {
+                    RegOpenKeyExW(
+                        HKEY_CURRENT_USER,
+                        PCWSTR(subkey_wide.as_ptr()),
+                        Some(0),
+                        KEY_SET_VALUE,
+                        &mut raw_key,
+                    )
+                };
+                if open_status == ERROR_FILE_NOT_FOUND || open_status == ERROR_PATH_NOT_FOUND {
+                    return Ok(());
+                }
+                if open_status != ERROR_SUCCESS {
+                    return Err(PlatformError::Hotkey(format!(
+                        "open registry key HKCU\\{subkey} for delete failed (Win32 error {})",
+                        open_status.0
+                    )));
+                }
+                let key = OwnedRegKey::new(raw_key);
+
+                // SAFETY: Deletes `DisabledHotkeys` from `key.as_raw()`; `ERROR_FILE_NOT_FOUND`
+                // means the value is already absent.
+                let del_status =
+                    unsafe { RegDeleteValueW(key.as_raw(), PCWSTR(value_wide.as_ptr())) };
+                if del_status == ERROR_SUCCESS || del_status == ERROR_FILE_NOT_FOUND {
+                    Ok(())
+                } else {
+                    Err(PlatformError::Hotkey(format!(
+                        "delete registry value DisabledHotkeys failed (Win32 error {})",
+                        del_status.0
+                    )))
+                }
+            }
+        }
+    }
+
     struct WinTrayController {
         host: Arc<WinLifecycleHost>,
         owns_dispatch: AtomicBool,
@@ -721,6 +947,20 @@ impl DesktopBackend for WinDesktopBackend {
         initial_labels: &NativeTrayLabels,
     ) -> Result<Box<dyn TrayController>, PlatformError> {
         win_impl::create_tray(initial_labels)
+    }
+
+    fn supports_native_win_v_takeover(&self) -> bool {
+        true
+    }
+
+    fn is_native_win_v_takeover_enabled(&self) -> bool {
+        win_impl::read_disabled_hotkeys_at(win_impl::EXPLORER_ADVANCED_SUBKEY)
+            .ok()
+            .is_some_and(|val| is_explorer_win_v_disabled_in_value(val.as_deref()))
+    }
+
+    fn set_native_win_v_takeover(&self, enabled: bool) -> Result<(), PlatformError> {
+        win_impl::write_win_v_disabled_at(win_impl::EXPLORER_ADVANCED_SUBKEY, enabled)
     }
 }
 
@@ -883,5 +1123,122 @@ mod tests {
                 assert_eq!(wm_hits.load(Ordering::Acquire), 1);
             }
         }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn isolated_registry_subkey_roundtrips_explorer_disabled_hotkeys_non_destructively()
+    -> Result<(), PlatformError> {
+        use std::sync::atomic::{AtomicU64, Ordering};
+        use std::time::{SystemTime, UNIX_EPOCH};
+        use windows::Win32::Foundation::ERROR_SUCCESS;
+        use windows::Win32::System::Registry::{
+            HKEY, HKEY_CURRENT_USER, KEY_SET_VALUE, REG_OPTION_NON_VOLATILE, REG_SZ, RegCloseKey,
+            RegCreateKeyExW, RegDeleteKeyW, RegSetValueExW,
+        };
+        use windows::core::PCWSTR;
+
+        use crate::ffi::win32_hwnd::encode_utf16_nul;
+
+        static TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+        struct TempRegistrySubkeyGuard {
+            subkey: String,
+        }
+
+        impl Drop for TempRegistrySubkeyGuard {
+            fn drop(&mut self) {
+                let wide = encode_utf16_nul(&self.subkey);
+                // SAFETY: Deletes only the isolated temporary unit-test subkey created under
+                // `HKCU\Software\ClipboardX\UnitTestExplorerAdvanced_*`, never touching Explorer.
+                unsafe {
+                    let _ = RegDeleteKeyW(HKEY_CURRENT_USER, PCWSTR(wide.as_ptr()));
+                }
+            }
+        }
+
+        fn seed_reg_sz_value(subkey: &str, value_name: &str, content: &str) {
+            let subkey_wide = encode_utf16_nul(subkey);
+            let value_wide = encode_utf16_nul(value_name);
+            let mut raw_key = HKEY::default();
+            // SAFETY: Creates or opens the isolated unit-test subkey and writes a UTF-16 `REG_SZ`
+            // seed string before closing the handle via `RegCloseKey`.
+            unsafe {
+                let status = RegCreateKeyExW(
+                    HKEY_CURRENT_USER,
+                    PCWSTR(subkey_wide.as_ptr()),
+                    Some(0),
+                    PCWSTR::null(),
+                    REG_OPTION_NON_VOLATILE,
+                    KEY_SET_VALUE,
+                    None,
+                    &mut raw_key,
+                    None,
+                );
+                assert_eq!(status, ERROR_SUCCESS);
+                let units = encode_utf16_nul(content);
+                let mut bytes = Vec::with_capacity(units.len() * 2);
+                for u in units {
+                    bytes.extend_from_slice(&u.to_ne_bytes());
+                }
+                let set_status = RegSetValueExW(
+                    raw_key,
+                    PCWSTR(value_wide.as_ptr()),
+                    Some(0),
+                    REG_SZ,
+                    Some(&bytes),
+                );
+                let _ = RegCloseKey(raw_key);
+                assert_eq!(set_status, ERROR_SUCCESS);
+            }
+        }
+
+        let backend = WinDesktopBackend::new();
+        assert!(backend.supports_native_win_v_takeover());
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let seq = TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let subkey = format!(
+            r"Software\ClipboardX\UnitTestExplorerAdvanced_{}_{nanos}_{seq}",
+            std::process::id()
+        );
+        let _cleanup = TempRegistrySubkeyGuard {
+            subkey: subkey.clone(),
+        };
+
+        // 1. Empty temporary subkey -> enabling writes `"V"`.
+        assert_eq!(win_impl::read_disabled_hotkeys_at(&subkey)?, None);
+        win_impl::write_win_v_disabled_at(&subkey, true)?;
+        let step1 = win_impl::read_disabled_hotkeys_at(&subkey)?;
+        assert_eq!(step1.as_deref(), Some("V"));
+        assert!(is_explorer_win_v_disabled_in_value(step1.as_deref()));
+
+        // 2. Pre-seeded `"SC"` -> enabling appends `'V'` into `"SCV"` without losing `'S'` or `'C'`.
+        seed_reg_sz_value(&subkey, win_impl::DISABLED_HOTKEYS_VALUE_NAME, "SC");
+        win_impl::write_win_v_disabled_at(&subkey, true)?;
+        let step2 = win_impl::read_disabled_hotkeys_at(&subkey)?;
+        assert_eq!(step2.as_deref(), Some("SCV"));
+        assert!(is_explorer_win_v_disabled_in_value(step2.as_deref()));
+
+        // 3. Disabling from `"SCV"` -> removes only `'V'`, leaving `"SC"` intact.
+        win_impl::write_win_v_disabled_at(&subkey, false)?;
+        let step3 = win_impl::read_disabled_hotkeys_at(&subkey)?;
+        assert_eq!(step3.as_deref(), Some("SC"));
+        assert!(!is_explorer_win_v_disabled_in_value(step3.as_deref()));
+
+        // 4. Disabling when `"V"` is the sole letter -> deletes `DisabledHotkeys` value cleanly.
+        seed_reg_sz_value(&subkey, win_impl::DISABLED_HOTKEYS_VALUE_NAME, "V");
+        win_impl::write_win_v_disabled_at(&subkey, false)?;
+        let step4 = win_impl::read_disabled_hotkeys_at(&subkey)?;
+        assert_eq!(step4, None);
+        assert!(!is_explorer_win_v_disabled_in_value(step4.as_deref()));
+
+        // Idempotent disable when value is already deleted.
+        win_impl::write_win_v_disabled_at(&subkey, false)?;
+        assert_eq!(win_impl::read_disabled_hotkeys_at(&subkey)?, None);
+        Ok(())
     }
 }

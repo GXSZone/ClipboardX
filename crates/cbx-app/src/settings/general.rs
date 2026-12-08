@@ -303,6 +303,7 @@ impl SettingsView {
                         ),
                 )
             })
+            .child(self.render_app_paste_rules_section(cfg, palette, cx))
             .into_any_element()
     }
 }

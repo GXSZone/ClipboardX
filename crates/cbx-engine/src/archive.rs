@@ -97,6 +97,7 @@ pub fn merge_imported_config_for_os(
         merged.toggle_hotkey = local.toggle_hotkey.clone();
         merged.compact_hotkey = local.compact_hotkey.clone();
         merged.pause_hotkey = local.pause_hotkey.clone();
+        merged.queue_paste_hotkey = local.queue_paste_hotkey.clone();
         return merged;
     }
 
@@ -108,6 +109,9 @@ pub fn merge_imported_config_for_os(
     }
     if !is_hotkey_compatible_with_os(&merged.pause_hotkey, local_os, false) {
         merged.pause_hotkey = local.pause_hotkey.clone();
+    }
+    if !is_hotkey_compatible_with_os(&merged.queue_paste_hotkey, local_os, false) {
+        merged.queue_paste_hotkey = local.queue_paste_hotkey.clone();
     }
 
     merged
