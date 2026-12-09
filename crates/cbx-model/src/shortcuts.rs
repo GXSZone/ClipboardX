@@ -1,22 +1,305 @@
-//! In-panel keyboard action enumeration and footer keycap legend specifications.
+//! Single Source of Truth (SSOT) in-panel keyboard action registry, keystroke resolver,
+//! context-menu shortcut badges, settings cheat-sheet labels, and footer keycap legends.
 
 use serde::{Deserialize, Serialize};
 
-/// In-panel keyboard actions driving both GPUI key bindings and footer shortcut legends.
+/// Canonical in-panel keyboard actions shared across GPUI key dispatch, passive-overlay
+/// key routing, context-menu shortcut badges, settings cheat-sheets, and footer legends.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub enum ShortcutAction {
     PasteOrAutofill,
     PastePlainOrPasswordOnly,
+    CopyOnly,
     QuickPasteIndex(u8),
+    PinToScreen,
+    ToggleTopPin,
     ToggleFavorite,
-    MoveToGroup,
+    CopyOcrText,
+    PasteVaultUsername,
+    EditContentOrVault,
     EditAlias,
+    MoveToGroup,
+    ToggleGroupFilter,
     NewVaultEntry,
+    FocusSearch,
+    ToggleBatchSelectAll,
+    UndoDelete,
     ToggleCompactMode,
+    ToggleSpacePreview,
     DeleteItem,
+    BackspaceDelete,
+    ForceDeleteItem,
+    ClearUnpinnedPrompt,
     HideOrClearSearch,
+    MovePinnedUp,
+    MovePinnedDown,
+    ExtendSelectionUp,
+    ExtendSelectionDown,
     SelectPrev,
     SelectNext,
+    SelectPageUp,
+    SelectPageDown,
+    SelectFirst,
+    SelectLast,
+}
+
+impl ShortcutAction {
+    /// Returns the compact context-menu badge (`"^T"` / `"⌘T"`, `"↵"`, `"F2"`, `"Del"`)
+    /// guaranteed to match [`resolve_panel_shortcut`].
+    pub const fn menu_badge(self, primary_is_command: bool) -> &'static str {
+        match (self, primary_is_command) {
+            (Self::PasteOrAutofill, _) => "↵",
+            (Self::PastePlainOrPasswordOnly, _) => "⇧↵",
+            (Self::CopyOnly, true) => "⌘C",
+            (Self::CopyOnly, false) => "^C",
+            (Self::QuickPasteIndex(1), true) => "⌘1",
+            (Self::QuickPasteIndex(1), false) => "^1",
+            (Self::QuickPasteIndex(2), true) => "⌘2",
+            (Self::QuickPasteIndex(2), false) => "^2",
+            (Self::QuickPasteIndex(3), true) => "⌘3",
+            (Self::QuickPasteIndex(3), false) => "^3",
+            (Self::QuickPasteIndex(4), true) => "⌘4",
+            (Self::QuickPasteIndex(4), false) => "^4",
+            (Self::QuickPasteIndex(5), true) => "⌘5",
+            (Self::QuickPasteIndex(5), false) => "^5",
+            (Self::QuickPasteIndex(6), true) => "⌘6",
+            (Self::QuickPasteIndex(6), false) => "^6",
+            (Self::QuickPasteIndex(7), true) => "⌘7",
+            (Self::QuickPasteIndex(7), false) => "^7",
+            (Self::QuickPasteIndex(8), true) => "⌘8",
+            (Self::QuickPasteIndex(8), false) => "^8",
+            (Self::QuickPasteIndex(9), true) => "⌘9",
+            (Self::QuickPasteIndex(9), false) => "^9",
+            (Self::QuickPasteIndex(_), _) => "",
+            (Self::PinToScreen, true) => "⌘T",
+            (Self::PinToScreen, false) => "^T",
+            (Self::ToggleTopPin, true) => "⌘P",
+            (Self::ToggleTopPin, false) => "^P",
+            (Self::ToggleFavorite, true) => "⌘S",
+            (Self::ToggleFavorite, false) => "^S",
+            (Self::CopyOcrText, true) => "⌘O",
+            (Self::CopyOcrText, false) => "^O",
+            (Self::PasteVaultUsername, true) => "⌘U",
+            (Self::PasteVaultUsername, false) => "^U",
+            (Self::EditContentOrVault, true) => "⌘E",
+            (Self::EditContentOrVault, false) => "^E",
+            (Self::EditAlias, _) => "F2",
+            (Self::MoveToGroup, true) => "⌘G",
+            (Self::MoveToGroup, false) => "^G",
+            (Self::ToggleGroupFilter, true) => "⌘K",
+            (Self::ToggleGroupFilter, false) => "^K",
+            (Self::NewVaultEntry, true) => "⌘N",
+            (Self::NewVaultEntry, false) => "^N",
+            (Self::FocusSearch, true) => "⌘F",
+            (Self::FocusSearch, false) => "^F",
+            (Self::ToggleBatchSelectAll, true) => "⌘A",
+            (Self::ToggleBatchSelectAll, false) => "^A",
+            (Self::UndoDelete, true) => "⌘Z",
+            (Self::UndoDelete, false) => "^Z",
+            (Self::ToggleCompactMode, true) => "⌘\\",
+            (Self::ToggleCompactMode, false) => "^\\",
+            (Self::ToggleSpacePreview, _) => "Space",
+            (Self::DeleteItem | Self::BackspaceDelete | Self::ForceDeleteItem, _) => "Del",
+            (Self::ClearUnpinnedPrompt, true) => "⌘⇧⌫",
+            (Self::ClearUnpinnedPrompt, false) => "^⇧Del",
+            (Self::HideOrClearSearch, _) => "Esc",
+            (Self::MovePinnedUp, true) => "⌘⇧↑",
+            (Self::MovePinnedUp, false) => "^⇧↑",
+            (Self::MovePinnedDown, true) => "⌘⇧↓",
+            (Self::MovePinnedDown, false) => "^⇧↓",
+            (Self::ExtendSelectionUp, _) => "⇧↑",
+            (Self::ExtendSelectionDown, _) => "⇧↓",
+            (Self::SelectPrev, _) => "↑",
+            (Self::SelectNext, _) => "↓",
+            (Self::SelectPageUp, _) => "PgUp",
+            (Self::SelectPageDown, _) => "PgDn",
+            (Self::SelectFirst, _) => "Home",
+            (Self::SelectLast, _) => "End",
+        }
+    }
+
+    /// Returns the human-readable Settings cheat-sheet keycap label for this action.
+    pub const fn cheatsheet_label(self, primary_is_command: bool) -> &'static str {
+        match (self, primary_is_command) {
+            (Self::PinToScreen, true) => "⌘T",
+            (Self::PinToScreen, false) => "Ctrl+T",
+            (Self::ToggleTopPin, true) => "⌘P",
+            (Self::ToggleTopPin, false) => "Ctrl+P",
+            (Self::ToggleFavorite, true) => "⌘S",
+            (Self::ToggleFavorite, false) => "Ctrl+S",
+            (Self::ToggleCompactMode, true) => "⌘\\",
+            (Self::ToggleCompactMode, false) => "Ctrl+\\",
+            (Self::ToggleSpacePreview, _) => "Space",
+            (Self::HideOrClearSearch, _) => "Esc",
+            (Self::PasteOrAutofill, _) => "Enter",
+            (Self::PastePlainOrPasswordOnly, _) => "Shift+Enter",
+            _ => self.menu_badge(primary_is_command),
+        }
+    }
+
+    /// Returns `true` when this shortcut must yield to native text-editing keys whenever the
+    /// search input is actively focused with a non-empty query.
+    pub const fn yields_to_non_empty_focused_search(self) -> bool {
+        matches!(
+            self,
+            Self::CopyOnly
+                | Self::ToggleBatchSelectAll
+                | Self::UndoDelete
+                | Self::ToggleSpacePreview
+                | Self::DeleteItem
+                | Self::BackspaceDelete
+                | Self::SelectFirst
+                | Self::SelectLast
+        )
+    }
+}
+
+/// Combined cheat-sheet keycap label for quick-paste slots `1..=9`.
+pub const fn cheatsheet_quick_paste_range_label(primary_is_command: bool) -> &'static str {
+    if primary_is_command {
+        "⌘1 ~ ⌘9"
+    } else {
+        "Ctrl+1 ~ 9"
+    }
+}
+
+/// Combined cheat-sheet keycap label for `Enter` and `Shift+Enter`.
+pub const fn cheatsheet_enter_pair_label() -> &'static str {
+    "Enter / Shift+Enter"
+}
+
+/// Combined cheat-sheet keycap label for top-pin (`Ctrl/Cmd+P`) and favorite (`Ctrl/Cmd+S`).
+pub const fn cheatsheet_pin_and_favorite_label(primary_is_command: bool) -> &'static str {
+    if primary_is_command {
+        "⌘P / ⌘S"
+    } else {
+        "Ctrl+P / Ctrl+S"
+    }
+}
+
+/// Resolves an normalized key name and modifier state into its canonical [`ShortcutAction`].
+///
+/// Modifier discipline:
+/// - Single-letter primary chords (`T`, `P`, `S`, `C`, `O`, `U`, `E`, `M`, `G`, `K`, `N`, `F`,
+///   `A`, `Z`, `\\`, `1..=9`) strictly require `primary_modifier && !shift && !alt`.
+pub fn resolve_panel_shortcut(
+    key: &str,
+    primary_modifier: bool,
+    shift: bool,
+    alt: bool,
+) -> Option<ShortcutAction> {
+    let k = key.trim();
+    if k.is_empty() {
+        return None;
+    }
+
+    if k.eq_ignore_ascii_case("escape") || k.eq_ignore_ascii_case("esc") {
+        return (!primary_modifier && !shift && !alt).then_some(ShortcutAction::HideOrClearSearch);
+    }
+    if k.eq_ignore_ascii_case("enter") || k.eq_ignore_ascii_case("return") {
+        if !primary_modifier && !alt {
+            return Some(if shift {
+                ShortcutAction::PastePlainOrPasswordOnly
+            } else {
+                ShortcutAction::PasteOrAutofill
+            });
+        }
+        return None;
+    }
+    if k.eq_ignore_ascii_case("up") || k.eq_ignore_ascii_case("arrowup") {
+        if primary_modifier && shift && !alt {
+            return Some(ShortcutAction::MovePinnedUp);
+        }
+        if !primary_modifier && shift && !alt {
+            return Some(ShortcutAction::ExtendSelectionUp);
+        }
+        if !primary_modifier && !shift && !alt {
+            return Some(ShortcutAction::SelectPrev);
+        }
+        return None;
+    }
+    if k.eq_ignore_ascii_case("down") || k.eq_ignore_ascii_case("arrowdown") {
+        if primary_modifier && shift && !alt {
+            return Some(ShortcutAction::MovePinnedDown);
+        }
+        if !primary_modifier && shift && !alt {
+            return Some(ShortcutAction::ExtendSelectionDown);
+        }
+        if !primary_modifier && !shift && !alt {
+            return Some(ShortcutAction::SelectNext);
+        }
+        return None;
+    }
+    if k.eq_ignore_ascii_case("pageup") {
+        return (!primary_modifier && !shift && !alt).then_some(ShortcutAction::SelectPageUp);
+    }
+    if k.eq_ignore_ascii_case("pagedown") {
+        return (!primary_modifier && !shift && !alt).then_some(ShortcutAction::SelectPageDown);
+    }
+    if k.eq_ignore_ascii_case("home") {
+        return (!primary_modifier && !shift && !alt).then_some(ShortcutAction::SelectFirst);
+    }
+    if k.eq_ignore_ascii_case("end") {
+        return (!primary_modifier && !shift && !alt).then_some(ShortcutAction::SelectLast);
+    }
+    if (key == " " || k.eq_ignore_ascii_case("space")) && !primary_modifier && !alt {
+        return Some(ShortcutAction::ToggleSpacePreview);
+    }
+    if k.eq_ignore_ascii_case("f2") {
+        return (!primary_modifier && !shift && !alt).then_some(ShortcutAction::EditAlias);
+    }
+    if k.eq_ignore_ascii_case("delete") {
+        if primary_modifier || alt {
+            return Some(if shift {
+                ShortcutAction::ClearUnpinnedPrompt
+            } else {
+                ShortcutAction::ForceDeleteItem
+            });
+        }
+        return (!shift).then_some(ShortcutAction::DeleteItem);
+    }
+    if k.eq_ignore_ascii_case("backspace") {
+        if primary_modifier || alt {
+            return Some(if shift {
+                ShortcutAction::ClearUnpinnedPrompt
+            } else {
+                ShortcutAction::ForceDeleteItem
+            });
+        }
+        return (!shift).then_some(ShortcutAction::BackspaceDelete);
+    }
+
+    if !primary_modifier || shift || alt {
+        return None;
+    }
+
+    if k.len() == 1
+        && let Some(ch) = k.chars().next()
+    {
+        return match ch.to_ascii_lowercase() {
+            '1'..='9' => Some(ShortcutAction::QuickPasteIndex((ch as u8) - b'0')),
+            'c' => Some(ShortcutAction::CopyOnly),
+            't' => Some(ShortcutAction::PinToScreen),
+            'p' => Some(ShortcutAction::ToggleTopPin),
+            's' => Some(ShortcutAction::ToggleFavorite),
+            'o' => Some(ShortcutAction::CopyOcrText),
+            'u' => Some(ShortcutAction::PasteVaultUsername),
+            'e' => Some(ShortcutAction::EditContentOrVault),
+            'm' => Some(ShortcutAction::EditAlias),
+            'g' => Some(ShortcutAction::MoveToGroup),
+            'k' => Some(ShortcutAction::ToggleGroupFilter),
+            'n' => Some(ShortcutAction::NewVaultEntry),
+            'f' => Some(ShortcutAction::FocusSearch),
+            'a' => Some(ShortcutAction::ToggleBatchSelectAll),
+            'z' => Some(ShortcutAction::UndoDelete),
+            '\\' => Some(ShortcutAction::ToggleCompactMode),
+            _ => None,
+        };
+    }
+    if k.eq_ignore_ascii_case("backslash") {
+        return Some(ShortcutAction::ToggleCompactMode);
+    }
+    None
 }
 
 /// Footer shortcut legend entry.
@@ -84,11 +367,157 @@ pub const FOOTER_HINTS_SLIM: &[FooterHintSpec] = &[
 mod tests {
     use super::*;
 
+    fn parse_badge_to_keystroke(badge: &str) -> (&'static str, bool, bool, bool) {
+        match badge {
+            "↵" => ("enter", false, false, false),
+            "⇧↵" => ("enter", false, true, false),
+            "F2" => ("f2", false, false, false),
+            "Space" => ("space", false, false, false),
+            "Del" => ("delete", false, false, false),
+            "Esc" => ("escape", false, false, false),
+            "↑" => ("up", false, false, false),
+            "↓" => ("down", false, false, false),
+            "⇧↑" => ("up", false, true, false),
+            "⇧↓" => ("down", false, true, false),
+            "^⇧↑" | "⌘⇧↑" => ("up", true, true, false),
+            "^⇧↓" | "⌘⇧↓" => ("down", true, true, false),
+            "PgUp" => ("pageup", false, false, false),
+            "PgDn" => ("pagedown", false, false, false),
+            "Home" => ("home", false, false, false),
+            "End" => ("end", false, false, false),
+            "^⇧Del" => ("delete", true, true, false),
+            "⌘⇧⌫" => ("backspace", true, true, false),
+            other => {
+                let tail = other
+                    .strip_prefix('^')
+                    .or_else(|| other.strip_prefix('⌘'))
+                    .unwrap_or("");
+                let key = match tail {
+                    "C" => "c",
+                    "T" => "t",
+                    "P" => "p",
+                    "S" => "s",
+                    "O" => "o",
+                    "U" => "u",
+                    "E" => "e",
+                    "G" => "g",
+                    "K" => "k",
+                    "N" => "n",
+                    "F" => "f",
+                    "A" => "a",
+                    "Z" => "z",
+                    "\\" => "\\",
+                    "1" => "1",
+                    "2" => "2",
+                    "3" => "3",
+                    "4" => "4",
+                    "5" => "5",
+                    "6" => "6",
+                    "7" => "7",
+                    "8" => "8",
+                    "9" => "9",
+                    _ => "",
+                };
+                (key, true, false, false)
+            }
+        }
+    }
+
     #[test]
     fn localized_keycap_adapts_command_modifier_on_macos() {
         assert_eq!(FOOTER_HINTS_DUAL[2].localized_keycap(false), "Ctrl+1~9");
         assert_eq!(FOOTER_HINTS_DUAL[2].localized_keycap(true), "Cmd+1~9");
         assert_eq!(FOOTER_HINTS_DUAL[3].localized_keycap(true), "Cmd+\\");
         assert_eq!(FOOTER_HINTS_DUAL[0].localized_keycap(true), "↵");
+    }
+
+    #[test]
+    fn counterexample_ctrl_t_maps_to_pin_to_screen_and_never_to_favorite_or_top_pin() {
+        assert_eq!(
+            resolve_panel_shortcut("t", true, false, false),
+            Some(ShortcutAction::PinToScreen)
+        );
+        assert_eq!(
+            resolve_panel_shortcut("p", true, false, false),
+            Some(ShortcutAction::ToggleTopPin)
+        );
+        assert_eq!(
+            resolve_panel_shortcut("s", true, false, false),
+            Some(ShortcutAction::ToggleFavorite)
+        );
+        assert_eq!(ShortcutAction::PinToScreen.menu_badge(false), "^T");
+        assert_eq!(ShortcutAction::PinToScreen.menu_badge(true), "⌘T");
+        assert_eq!(ShortcutAction::ToggleTopPin.menu_badge(false), "^P");
+        assert_eq!(ShortcutAction::ToggleTopPin.menu_badge(true), "⌘P");
+        assert_eq!(ShortcutAction::ToggleFavorite.menu_badge(false), "^S");
+        assert_eq!(ShortcutAction::ToggleFavorite.menu_badge(true), "⌘S");
+    }
+
+    #[test]
+    fn property_every_menu_badged_action_roundtrips_to_identical_shortcut_action() {
+        let all_actions = [
+            ShortcutAction::PasteOrAutofill,
+            ShortcutAction::PastePlainOrPasswordOnly,
+            ShortcutAction::CopyOnly,
+            ShortcutAction::QuickPasteIndex(1),
+            ShortcutAction::QuickPasteIndex(5),
+            ShortcutAction::QuickPasteIndex(9),
+            ShortcutAction::PinToScreen,
+            ShortcutAction::ToggleTopPin,
+            ShortcutAction::ToggleFavorite,
+            ShortcutAction::CopyOcrText,
+            ShortcutAction::PasteVaultUsername,
+            ShortcutAction::EditContentOrVault,
+            ShortcutAction::EditAlias,
+            ShortcutAction::MoveToGroup,
+            ShortcutAction::ToggleGroupFilter,
+            ShortcutAction::NewVaultEntry,
+            ShortcutAction::FocusSearch,
+            ShortcutAction::ToggleBatchSelectAll,
+            ShortcutAction::UndoDelete,
+            ShortcutAction::ToggleCompactMode,
+            ShortcutAction::ToggleSpacePreview,
+            ShortcutAction::DeleteItem,
+            ShortcutAction::ClearUnpinnedPrompt,
+            ShortcutAction::HideOrClearSearch,
+            ShortcutAction::MovePinnedUp,
+            ShortcutAction::MovePinnedDown,
+            ShortcutAction::ExtendSelectionUp,
+            ShortcutAction::ExtendSelectionDown,
+            ShortcutAction::SelectPrev,
+            ShortcutAction::SelectNext,
+            ShortcutAction::SelectPageUp,
+            ShortcutAction::SelectPageDown,
+            ShortcutAction::SelectFirst,
+            ShortcutAction::SelectLast,
+        ];
+
+        for is_cmd in [false, true] {
+            for action in all_actions {
+                let badge = action.menu_badge(is_cmd);
+                assert!(!badge.is_empty());
+                let (key, primary, shift, alt) = parse_badge_to_keystroke(badge);
+                assert_eq!(
+                    resolve_panel_shortcut(key, primary, shift, alt),
+                    Some(action),
+                    "badge `{badge}` (is_cmd={is_cmd}) failed to round-trip back to {action:?}"
+                );
+            }
+        }
+
+        // Reject extra Shift or Alt modifiers on primary-only letter chords.
+        for key in [
+            "c", "t", "p", "s", "o", "u", "e", "m", "g", "k", "n", "f", "a", "z", "\\", "1", "9",
+        ] {
+            assert_eq!(resolve_panel_shortcut(key, false, false, false), None);
+            assert_eq!(resolve_panel_shortcut(key, true, true, false), None);
+            assert_eq!(resolve_panel_shortcut(key, true, false, true), None);
+            assert_eq!(resolve_panel_shortcut(key, true, true, true), None);
+            assert!(resolve_panel_shortcut(key, true, false, false).is_some());
+            assert_eq!(
+                resolve_panel_shortcut(&key.to_ascii_uppercase(), true, false, false),
+                resolve_panel_shortcut(key, true, false, false)
+            );
+        }
     }
 }

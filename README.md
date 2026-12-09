@@ -67,6 +67,7 @@
 | `Shift + Enter` | Paste plain text (or password only in Vault) |
 | `Ctrl + 1` – `Ctrl + 9` | Direct-paste item #1 – #9 immediately |
 | `Ctrl + T` (`Cmd + T` on macOS) | Pin selected item to screen as an always-on-top desktop sticker |
+| `Ctrl + P` / `Ctrl + S` (`Cmd + P` / `Cmd + S` on macOS) | Pin selected item to top of list / toggle `★ Favorites` |
 | `Esc` | Clear search query, press again to collapse to capsule/tray (or close active sticker) |
 
 ---

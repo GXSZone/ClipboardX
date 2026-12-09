@@ -256,6 +256,7 @@ toast:
   undo_restored_batch: "Restored %{count} deleted items"
   copied_file_paths: "Copied file paths (plain text)"
   merge_paste_empty: "No mergeable text in selected items"
+  moved_to_favorites: "Moved to ★ Favorites tab"
 multi_select:
   selected_count: "%{count} selected"
   manage_mode: "Batch Select"
@@ -391,6 +392,8 @@ settings:
     cheatsheet_enter: "Default paste / plain-text paste"
     cheatsheet_space: "Quick original image & detail preview"
     cheatsheet_esc: "Clear search or dismiss panel"
+    cheatsheet_pin_screen: "Pin item to screen as desktop sticker"
+    cheatsheet_pin_fav: "Pin to top / save to ★ Favorites"
     paste_auto_short: "Auto-Paste"
     paste_copy_short: "Copy Only"
     auto_edge_snap: "Snap Mini Capsule to Screen Edges"

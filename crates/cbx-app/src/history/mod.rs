@@ -914,6 +914,19 @@ impl HistoryPanel {
     pub(crate) fn test_external_context_anchor_row(&self) -> Option<usize> {
         self.external_context_anchor_row
     }
+
+    #[cfg(test)]
+    pub(crate) fn test_first_clip_summary(&self) -> Option<cbx_model::ClipRowMeta> {
+        self.rows.iter().find_map(|r| match r {
+            RowEntry::Clip(s) => Some((**s).clone()),
+            RowEntry::Vault(_) => None,
+        })
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_toast_message(&self) -> Option<String> {
+        self.toast_banner.as_ref().map(|b| b.message.clone())
+    }
 }
 
 impl Render for HistoryPanel {

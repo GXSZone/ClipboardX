@@ -4,8 +4,8 @@
 use std::rc::Rc;
 
 use cbx_model::{
-    ClipItemId, ClipKind, FilterTab, PinMoveDirection, TextTransformKind, VaultEntryId,
-    VaultRowMeta,
+    ClipItemId, ClipKind, FilterTab, PinMoveDirection, ShortcutAction, TextTransformKind,
+    VaultEntryId, VaultRowMeta,
 };
 use cbx_platform::AutofillAction;
 use cbx_ui_primitives::{
@@ -93,10 +93,10 @@ pub(crate) enum ContextMenuAction {
 
 #[derive(Debug, Clone)]
 pub(crate) struct ContextMenuItem {
-    pub(super) id: &'static str,
+    pub(crate) id: &'static str,
     pub(super) icon: ContextMenuIcon,
     pub(super) label: String,
-    pub(super) shortcut: Option<String>,
+    pub(crate) shortcut: Option<String>,
     pub(super) style: ContextMenuItemStyle,
     pub(super) inline_pin_reorder_for: Option<ClipItemId>,
     pub(super) action: ContextMenuAction,
@@ -148,6 +148,16 @@ pub(crate) enum ContextMenuSection {
     DangerItem(Box<ContextMenuItem>),
 }
 
+impl ContextMenuSection {
+    pub(crate) fn items(&self) -> &[ContextMenuItem] {
+        match self {
+            Self::Header(_) | Self::CleanPasteBlock { .. } => &[],
+            Self::Group(items) => items.as_slice(),
+            Self::DangerItem(item) => std::slice::from_ref(item.as_ref()),
+        }
+    }
+}
+
 #[derive(Debug, Clone)]
 pub(crate) struct BuiltContextMenu {
     pub(crate) base_width: f32,
@@ -170,12 +180,8 @@ fn is_zh_locale() -> bool {
         .starts_with("zh")
 }
 
-fn mod_key(suffix: &str) -> String {
-    if primary_modifier_is_command() {
-        format!("⌘{suffix}")
-    } else {
-        format!("^{suffix}")
-    }
+fn action_badge(action: ShortcutAction) -> String {
+    action.menu_badge(primary_modifier_is_command()).to_owned()
 }
 
 impl HistoryPanel {
@@ -772,7 +778,7 @@ pub(crate) fn build_context_menu(row: &RowEntry) -> BuiltContextMenu {
                 "ctx-paste",
                 ContextMenuIcon::App(AppIcon::Paste),
                 crate::t!("footer.key_paste").to_string(),
-                Some("↵".to_owned()),
+                Some(action_badge(ShortcutAction::PasteOrAutofill)),
                 ContextMenuItemStyle::PrimaryDefault,
                 ContextMenuAction::ClipPaste { id, plain: false },
             )];
@@ -781,7 +787,7 @@ pub(crate) fn build_context_menu(row: &RowEntry) -> BuiltContextMenu {
                     "ctx-paste-plain",
                     ContextMenuIcon::App(AppIcon::Text),
                     crate::t!("context_menu.paste_plain").to_string(),
-                    Some("⇧↵".to_owned()),
+                    Some(action_badge(ShortcutAction::PastePlainOrPasswordOnly)),
                     ContextMenuAction::ClipPaste { id, plain: true },
                 ));
             }
@@ -789,7 +795,7 @@ pub(crate) fn build_context_menu(row: &RowEntry) -> BuiltContextMenu {
                 "ctx-copy-only",
                 ContextMenuIcon::App(AppIcon::Copy),
                 crate::t!("context_menu.copy_only").to_string(),
-                Some(mod_key("C")),
+                Some(action_badge(ShortcutAction::CopyOnly)),
                 ContextMenuAction::ClipCopyOnly(id),
             ));
             if summary.kind == ClipKind::Files {
@@ -807,7 +813,7 @@ pub(crate) fn build_context_menu(row: &RowEntry) -> BuiltContextMenu {
                     "ctx-pin-screen",
                     ContextMenuIcon::App(AppIcon::PinScreen),
                     crate::t!("context_menu.pin_to_screen").to_string(),
-                    Some(mod_key("P")),
+                    Some(action_badge(ShortcutAction::PinToScreen)),
                     ContextMenuAction::ClipPinToScreen(id),
                 ),
                 ContextMenuItem {
@@ -822,7 +828,8 @@ pub(crate) fn build_context_menu(row: &RowEntry) -> BuiltContextMenu {
                     } else {
                         crate::t!("context_menu.pin_top").to_string()
                     },
-                    shortcut: (!summary.is_top_pinned()).then(|| mod_key("T")),
+                    shortcut: (!summary.is_top_pinned())
+                        .then(|| action_badge(ShortcutAction::ToggleTopPin)),
                     style: ContextMenuItemStyle::Standard,
                     inline_pin_reorder_for: summary.is_top_pinned().then_some(id),
                     action: ContextMenuAction::ClipToggleTopPin {
@@ -842,7 +849,7 @@ pub(crate) fn build_context_menu(row: &RowEntry) -> BuiltContextMenu {
                     } else {
                         crate::t!("context_menu.favorite").to_string()
                     },
-                    Some(mod_key("S")),
+                    Some(action_badge(ShortcutAction::ToggleFavorite)),
                     ContextMenuAction::ClipToggleFavorite(id),
                 ),
             ];
@@ -851,7 +858,7 @@ pub(crate) fn build_context_menu(row: &RowEntry) -> BuiltContextMenu {
                     "ctx-copy-ocr",
                     ContextMenuIcon::Kit(KitIcon::ScanText),
                     crate::t!("context_menu.copy_ocr").to_string(),
-                    Some(mod_key("O")),
+                    Some(action_badge(ShortcutAction::CopyOcrText)),
                     ContextMenuAction::ClipCopyOcr(ocr_text.to_owned()),
                 ));
             }
@@ -862,7 +869,7 @@ pub(crate) fn build_context_menu(row: &RowEntry) -> BuiltContextMenu {
                     "ctx-edit-content",
                     ContextMenuIcon::App(AppIcon::Edit),
                     crate::t!("context_menu.edit_content").to_string(),
-                    Some(mod_key("E")),
+                    Some(action_badge(ShortcutAction::EditContentOrVault)),
                     ContextMenuAction::ClipEditContent,
                 ));
             } else {
@@ -870,7 +877,7 @@ pub(crate) fn build_context_menu(row: &RowEntry) -> BuiltContextMenu {
                     "ctx-alias",
                     ContextMenuIcon::App(AppIcon::Edit),
                     crate::t!("context_menu.edit_alias").to_string(),
-                    Some("F2".to_owned()),
+                    Some(action_badge(ShortcutAction::EditAlias)),
                     ContextMenuAction::ClipEditAlias,
                 ));
             }
@@ -890,7 +897,7 @@ pub(crate) fn build_context_menu(row: &RowEntry) -> BuiltContextMenu {
                         crate::t!("tags.context_manage")
                     )
                 },
-                Some(mod_key("G")),
+                Some(action_badge(ShortcutAction::MoveToGroup)),
                 ContextMenuAction::ClipAssignGroup,
             ));
 
@@ -905,7 +912,7 @@ pub(crate) fn build_context_menu(row: &RowEntry) -> BuiltContextMenu {
                     "ctx-del",
                     ContextMenuIcon::Kit(KitIcon::Trash),
                     crate::t!("context_menu.delete").to_string(),
-                    Some("Del".to_owned()),
+                    Some(action_badge(ShortcutAction::DeleteItem)),
                     ContextMenuItemStyle::Danger,
                     ContextMenuAction::ClipDelete(id),
                 ),
@@ -937,7 +944,7 @@ pub(crate) fn build_context_menu(row: &RowEntry) -> BuiltContextMenu {
                     "ctx-v-autofill",
                     ContextMenuIcon::App(AppIcon::Bolt),
                     crate::t!("context_menu.autofill").to_string(),
-                    Some("↵".to_owned()),
+                    Some(action_badge(ShortcutAction::PasteOrAutofill)),
                     ContextMenuItemStyle::PrimaryDefault,
                     ContextMenuAction::VaultAutofill {
                         id: entry.id,
@@ -948,7 +955,7 @@ pub(crate) fn build_context_menu(row: &RowEntry) -> BuiltContextMenu {
                     "ctx-v-user",
                     ContextMenuIcon::Kit(KitIcon::User),
                     crate::t!("context_menu.paste_user").to_string(),
-                    Some(mod_key("U")),
+                    Some(action_badge(ShortcutAction::PasteVaultUsername)),
                     ContextMenuAction::VaultAutofill {
                         id: entry.id,
                         action: AutofillAction::UsernameOnly,
@@ -958,7 +965,7 @@ pub(crate) fn build_context_menu(row: &RowEntry) -> BuiltContextMenu {
                     "ctx-v-pass",
                     ContextMenuIcon::App(AppIcon::Key),
                     crate::t!("context_menu.paste_pass").to_string(),
-                    Some("⇧↵".to_owned()),
+                    Some(action_badge(ShortcutAction::PastePlainOrPasswordOnly)),
                     ContextMenuAction::VaultAutofill {
                         id: entry.id,
                         action: AutofillAction::PasswordOnly,
@@ -968,7 +975,7 @@ pub(crate) fn build_context_menu(row: &RowEntry) -> BuiltContextMenu {
                     "ctx-v-edit",
                     ContextMenuIcon::App(AppIcon::Edit),
                     crate::t!("context_menu.edit_vault").to_string(),
-                    Some(mod_key("E")),
+                    Some(action_badge(ShortcutAction::EditContentOrVault)),
                     ContextMenuAction::VaultEdit(entry.clone()),
                 ),
             ];
@@ -983,7 +990,7 @@ pub(crate) fn build_context_menu(row: &RowEntry) -> BuiltContextMenu {
                         "ctx-v-del",
                         ContextMenuIcon::Kit(KitIcon::Trash),
                         del_label,
-                        Some("Del".to_owned()),
+                        Some(action_badge(ShortcutAction::DeleteItem)),
                         ContextMenuItemStyle::Danger,
                         ContextMenuAction::VaultDelete(entry.id),
                     ))),

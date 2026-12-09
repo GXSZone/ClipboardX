@@ -438,12 +438,25 @@ impl HistoryPanel {
                 }
                 runtime_ocr.trigger_ocr_now(id);
             }),
-            on_toggle_pin: Rc::new(move |id| {
-                if was_blind_drag_consumed() {
-                    return;
+            on_toggle_pin: Rc::new({
+                let filtered_when_favorited = self.active_tab == cbx_model::FilterTab::All
+                    && self.active_group.is_none()
+                    && self.search_query.trim().is_empty();
+                move |id| {
+                    if was_blind_drag_consumed() {
+                        return;
+                    }
+                    if let Ok(now_favorited) = runtime_pin.engine.toggle_favorite(id)
+                        && super::batch_actions::should_notify_moved_to_favorites(
+                            now_favorited,
+                            runtime_pin.snapshot_config().hide_favorites_in_all,
+                            !filtered_when_favorited,
+                        )
+                    {
+                        runtime_pin.push_toast(crate::t!("toast.moved_to_favorites").into_owned());
+                    }
+                    runtime_pin.notify_ui(UiEvent::HistoryUpdated);
                 }
-                let _ = runtime_pin.engine.toggle_favorite(id);
-                runtime_pin.notify_ui(UiEvent::HistoryUpdated);
             }),
             on_pin_to_screen: Rc::new({
                 let on_req_pin_screen = Rc::clone(&self.on_request);

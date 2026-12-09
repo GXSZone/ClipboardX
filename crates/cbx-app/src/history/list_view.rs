@@ -379,9 +379,7 @@ impl HistoryPanel {
                     let on_toggle_fav: ClipFavToggleCb = Rc::new(move |clip_id, cx: &mut App| {
                         let _ = weak_fav.update(cx, |panel, cx| {
                             panel.pressed_clip_id = None;
-                            let _ = panel.runtime.engine.toggle_favorite(clip_id);
-                            panel.item_cache.remove(&clip_id);
-                            panel.refresh_items(cx);
+                            panel.toggle_favorite_and_notify(clip_id, cx);
                         });
                     });
 

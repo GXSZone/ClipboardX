@@ -4,6 +4,7 @@ use std::time::{Duration, Instant};
 
 use cbx_model::{
     ClipItemId, ClipKind, ClipboardPayload, FilterTab, HotkeyKeyDecision, PinMoveDirection,
+    ShortcutAction, resolve_panel_shortcut,
 };
 use cbx_platform::AutofillAction;
 use cbx_shell_fsm::SearchFocusTrigger;
@@ -211,9 +212,7 @@ impl HistoryPanel {
                 self.record_copied_feedback("ocr".to_owned(), cx);
             }
             ContextMenuAction::ClipToggleFavorite(id) => {
-                let _ = self.runtime.engine.toggle_favorite(id);
-                self.item_cache.remove(&id);
-                self.refresh_items(cx);
+                self.toggle_favorite_and_notify(id, cx);
             }
             ContextMenuAction::ClipEditAlias => {
                 self.begin_alias_edit(window, cx);
@@ -456,8 +455,36 @@ impl HistoryPanel {
             return;
         }
 
-        match key {
-            "up" if secondary && mods.shift => {
+        if let Some(action) = resolve_panel_shortcut(key, secondary, mods.shift, mods.alt)
+            && self.dispatch_shortcut_action(action, search_focused, search_empty, window, cx)
+        {
+            cx.stop_propagation();
+        }
+    }
+
+    /// Executes a canonical [`ShortcutAction`] resolved from either a GPUI `KeyDownEvent` or the
+    /// non-activating passive-overlay keyboard router, returning `true` when consumed.
+    pub(crate) fn dispatch_shortcut_action(
+        &mut self,
+        action: ShortcutAction,
+        search_focused: bool,
+        search_empty: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> bool {
+        if search_focused && !search_empty && action.yields_to_non_empty_focused_search() {
+            return false;
+        }
+
+        match action {
+            ShortcutAction::UndoDelete => {
+                if self.undo_stack.has_valid_at(Instant::now()) {
+                    self.undo_last_delete(cx);
+                    return true;
+                }
+                false
+            }
+            ShortcutAction::MovePinnedUp => {
                 if let Some(idx) = self.active_index
                     && let Some(RowEntry::Clip(summary)) = self.rows.get(idx)
                     && summary.is_top_pinned()
@@ -465,9 +492,9 @@ impl HistoryPanel {
                     let id = summary.id;
                     self.move_pinned_and_follow(id, PinMoveDirection::Up, cx);
                 }
-                cx.stop_propagation();
+                true
             }
-            "down" if secondary && mods.shift => {
+            ShortcutAction::MovePinnedDown => {
                 if let Some(idx) = self.active_index
                     && let Some(RowEntry::Clip(summary)) = self.rows.get(idx)
                     && summary.is_top_pinned()
@@ -475,9 +502,9 @@ impl HistoryPanel {
                     let id = summary.id;
                     self.move_pinned_and_follow(id, PinMoveDirection::Down, cx);
                 }
-                cx.stop_propagation();
+                true
             }
-            "up" if mods.shift && !secondary => {
+            ShortcutAction::ExtendSelectionUp => {
                 if !self.is_slim && !self.rows.is_empty() && self.active_tab != FilterTab::Accounts
                 {
                     self.batch_manage_mode = true;
@@ -486,9 +513,9 @@ impl HistoryPanel {
                     self.multi_selection.select_range(&self.rows, cur, next);
                     self.select_index(next, cx);
                 }
-                cx.stop_propagation();
+                true
             }
-            "down" if mods.shift && !secondary => {
+            ShortcutAction::ExtendSelectionDown => {
                 if !self.is_slim && !self.rows.is_empty() && self.active_tab != FilterTab::Accounts
                 {
                     self.batch_manage_mode = true;
@@ -503,9 +530,9 @@ impl HistoryPanel {
                     self.multi_selection.select_range(&self.rows, cur, next);
                     self.select_index(next, cx);
                 }
-                cx.stop_propagation();
+                true
             }
-            "up" => {
+            ShortcutAction::SelectPrev => {
                 if !self.rows.is_empty() {
                     if !self.is_dual_batch_mode() {
                         self.multi_selection.clear();
@@ -516,9 +543,9 @@ impl HistoryPanel {
                     };
                     self.select_index(next, cx);
                 }
-                cx.stop_propagation();
+                true
             }
-            "down" => {
+            ShortcutAction::SelectNext => {
                 if !self.rows.is_empty() {
                     if !self.is_dual_batch_mode() {
                         self.multi_selection.clear();
@@ -535,17 +562,17 @@ impl HistoryPanel {
                     };
                     self.select_index(next, cx);
                 }
-                cx.stop_propagation();
+                true
             }
-            "pageup" => {
+            ShortcutAction::SelectPageUp => {
                 if !self.rows.is_empty() {
                     self.multi_selection.clear();
                     let next = self.active_index.unwrap_or(0).saturating_sub(7);
                     self.select_index(next, cx);
                 }
-                cx.stop_propagation();
+                true
             }
-            "pagedown" => {
+            ShortcutAction::SelectPageDown => {
                 if !self.rows.is_empty() {
                     self.multi_selection.clear();
                     if self
@@ -557,24 +584,30 @@ impl HistoryPanel {
                     let next = (self.active_index.unwrap_or(0) + 7).min(self.rows.len() - 1);
                     self.select_index(next, cx);
                 }
-                cx.stop_propagation();
+                true
             }
-            "home" if self.search_query.is_empty() && !secondary => {
+            ShortcutAction::SelectFirst => {
+                if !self.search_query.is_empty() {
+                    return false;
+                }
                 if !self.rows.is_empty() {
                     self.multi_selection.clear();
                     self.select_index(0, cx);
                 }
-                cx.stop_propagation();
+                true
             }
-            "end" if self.search_query.is_empty() && !secondary => {
+            ShortcutAction::SelectLast => {
+                if !self.search_query.is_empty() {
+                    return false;
+                }
                 if !self.rows.is_empty() {
                     self.multi_selection.clear();
                     let _ = self.maybe_load_more(cx);
                     self.select_index(self.rows.len() - 1, cx);
                 }
-                cx.stop_propagation();
+                true
             }
-            "space" | " " if !secondary && !mods.alt && (!search_focused || search_empty) => {
+            ShortcutAction::ToggleSpacePreview => {
                 if self.is_slim {
                     if let Some(idx) = self.active_index {
                         let req = self.hover_preview_request_for_index(idx, true);
@@ -588,20 +621,32 @@ impl HistoryPanel {
                     self.image_actual_size = !self.image_actual_size;
                     cx.notify();
                 }
-                cx.stop_propagation();
+                true
             }
-            "enter" => {
+            ShortcutAction::PasteOrAutofill | ShortcutAction::PastePlainOrPasswordOnly => {
+                let shift = matches!(action, ShortcutAction::PastePlainOrPasswordOnly);
                 if self.is_dual_batch_mode() {
                     if self.multi_selection.has_selection() {
-                        let sep = if mods.shift { " " } else { "\n" };
+                        let sep = if shift { " " } else { "\n" };
                         self.execute_multi_merge_paste(sep, cx);
                     }
                 } else {
-                    self.activate_selected(mods.shift, cx);
+                    self.activate_selected(shift, cx);
                 }
-                cx.stop_propagation();
+                true
             }
-            "escape" => {
+            ShortcutAction::CopyOnly => {
+                if let Some(idx) = self.active_index
+                    && let Some(RowEntry::Clip(summary)) = self.rows.get(idx)
+                {
+                    let id = summary.id;
+                    let _ = self.runtime.execute_paste_with_mode(id, false, true);
+                    self.record_copied_feedback("clip".to_owned(), cx);
+                    return true;
+                }
+                false
+            }
+            ShortcutAction::HideOrClearSearch => {
                 if self.is_dual_batch_mode() {
                     self.exit_batch_manage_mode(cx);
                 } else if self.multi_selection.clear() {
@@ -622,13 +667,13 @@ impl HistoryPanel {
                 } else {
                     (self.on_request)(PanelRequest::HideWindow);
                 }
-                cx.stop_propagation();
+                true
             }
-            "\\" if secondary => {
+            ShortcutAction::ToggleCompactMode => {
                 self.toggle_compact(window, cx);
-                cx.stop_propagation();
+                true
             }
-            "k" if secondary => {
+            ShortcutAction::ToggleGroupFilter => {
                 if self.active_tab != FilterTab::Accounts {
                     if self.is_slim {
                         self.begin_group_edit(window, cx);
@@ -638,32 +683,34 @@ impl HistoryPanel {
                         cx.notify();
                     }
                 }
-                cx.stop_propagation();
+                true
             }
-            "p" if secondary => {
+            ShortcutAction::PinToScreen => {
                 if let Some(idx) = self.active_index
                     && let Some(RowEntry::Clip(summary)) = self.rows.get(idx)
                 {
                     (self.on_request)(PanelRequest::PinToScreen(summary.id));
                 }
-                cx.stop_propagation();
+                true
             }
-            "t" if secondary => {
-                self.toggle_pin_selected(cx);
-                cx.stop_propagation();
+            ShortcutAction::ToggleTopPin => {
+                if let Some(idx) = self.active_index
+                    && let Some(RowEntry::Clip(summary)) = self.rows.get(idx).cloned()
+                {
+                    self.toggle_top_pin_and_follow(summary.id, summary.is_top_pinned(), cx);
+                }
+                true
             }
-            "s" if secondary => {
+            ShortcutAction::ToggleFavorite => {
                 if let Some(idx) = self.active_index
                     && let Some(RowEntry::Clip(summary)) = self.rows.get(idx)
                 {
                     let id = summary.id;
-                    let _ = self.runtime.engine.toggle_favorite(id);
-                    self.item_cache.remove(&id);
-                    self.refresh_items(cx);
+                    self.toggle_favorite_and_notify(id, cx);
                 }
-                cx.stop_propagation();
+                true
             }
-            "o" if secondary => {
+            ShortcutAction::CopyOcrText => {
                 if let Some(idx) = self.active_index
                     && let Some(RowEntry::Clip(summary)) = self.rows.get(idx)
                     && !summary.ocr_text.trim().is_empty()
@@ -674,9 +721,9 @@ impl HistoryPanel {
                     let _ = self.runtime.platform.write_clipboard(&payload);
                     self.record_copied_feedback("ocr".to_owned(), cx);
                 }
-                cx.stop_propagation();
+                true
             }
-            "u" if secondary => {
+            ShortcutAction::PasteVaultUsername => {
                 if let Some(idx) = self.active_index
                     && let Some(RowEntry::Vault(entry)) = self.rows.get(idx)
                 {
@@ -684,9 +731,9 @@ impl HistoryPanel {
                         .execute_vault_autofill(entry.id, AutofillAction::UsernameOnly);
                     (self.on_request)(PanelRequest::AfterPaste);
                 }
-                cx.stop_propagation();
+                true
             }
-            "e" if secondary => {
+            ShortcutAction::EditContentOrVault => {
                 if let Some(idx) = self.active_index {
                     match self.rows.get(idx).cloned() {
                         Some(RowEntry::Vault(row_meta)) => {
@@ -708,21 +755,17 @@ impl HistoryPanel {
                         None => {}
                     }
                 }
-                cx.stop_propagation();
+                true
             }
-            "f2" if !secondary && !mods.alt => {
+            ShortcutAction::EditAlias => {
                 self.begin_alias_edit(window, cx);
-                cx.stop_propagation();
+                true
             }
-            "m" if secondary => {
-                self.begin_alias_edit(window, cx);
-                cx.stop_propagation();
-            }
-            "g" if secondary => {
+            ShortcutAction::MoveToGroup => {
                 self.begin_group_edit(window, cx);
-                cx.stop_propagation();
+                true
             }
-            "n" if secondary => {
+            ShortcutAction::NewVaultEntry => {
                 self.active_tab = FilterTab::Accounts;
                 self.retarget_tab_spring(FilterTab::Accounts);
                 self.revealed_vault_secret = None;
@@ -733,56 +776,50 @@ impl HistoryPanel {
                     }
                     self.vault_ui.open_new(window, cx);
                 }
-                cx.stop_propagation();
+                true
             }
-            "a" if secondary && !mods.shift && !mods.alt && (!search_focused || search_empty) => {
+            ShortcutAction::ToggleBatchSelectAll => {
                 if !self.is_slim && self.active_tab != FilterTab::Accounts && !self.rows.is_empty()
                 {
                     self.batch_manage_mode = true;
                     let _ = self.multi_selection.toggle_all_unprotected(&self.rows);
                     cx.notify();
-                    cx.stop_propagation();
+                    return true;
                 }
+                false
             }
-            "delete" if !secondary && !mods.alt && (!search_focused || search_empty) => {
+            ShortcutAction::DeleteItem | ShortcutAction::ForceDeleteItem => {
                 self.delete_selected(cx);
-                cx.stop_propagation();
+                true
             }
-            "backspace"
-                if !secondary
-                    && !mods.alt
-                    && self.is_dual_batch_mode()
-                    && (!search_focused || search_empty) =>
-            {
-                self.delete_selected(cx);
-                cx.stop_propagation();
+            ShortcutAction::BackspaceDelete => {
+                if self.is_dual_batch_mode() {
+                    self.delete_selected(cx);
+                    return true;
+                }
+                false
             }
-            "delete" | "backspace" if secondary || mods.alt => {
-                if mods.shift && self.active_tab != FilterTab::Accounts && !self.is_slim {
+            ShortcutAction::ClearUnpinnedPrompt => {
+                if self.active_tab != FilterTab::Accounts && !self.is_slim {
                     self.open_clear_unpinned_prompt(cx);
                 } else {
                     self.delete_selected(cx);
                 }
-                cx.stop_propagation();
+                true
             }
-            "f" if secondary => {
+            ShortcutAction::FocusSearch => {
                 (self.on_request)(PanelRequest::CloseExternalContextMenu);
                 self.runtime
                     .platform
                     .window_frame
                     .set_main_window_no_activate_click(false);
                 self.focus_for_trigger(SearchFocusTrigger::ExplicitShortcut, window, cx);
-                cx.stop_propagation();
+                true
             }
-            _ if secondary && key.len() == 1 => {
-                if let Some(digit) = key.chars().next().and_then(|c| c.to_digit(10))
-                    && (1..=9).contains(&digit)
-                {
-                    self.activate_slot(digit as usize, cx);
-                    cx.stop_propagation();
-                }
+            ShortcutAction::QuickPasteIndex(slot) => {
+                self.activate_slot(usize::from(slot), cx);
+                true
             }
-            _ => {}
         }
     }
 }
@@ -805,5 +842,51 @@ mod tests {
         assert!(!should_handle_undo_shortcut(false, false, true, false));
         assert!(should_handle_undo_shortcut(false, false, false, true));
         assert!(should_handle_undo_shortcut(false, true, true, true));
+    }
+
+    #[test]
+    fn counterexample_ctrl_t_routes_to_pin_to_screen_instead_of_hiding_item_into_favorites() {
+        assert_eq!(
+            resolve_panel_shortcut("t", true, false, false),
+            Some(ShortcutAction::PinToScreen),
+        );
+        assert_eq!(
+            resolve_panel_shortcut("p", true, false, false),
+            Some(ShortcutAction::ToggleTopPin),
+        );
+        assert_eq!(
+            resolve_panel_shortcut("s", true, false, false),
+            Some(ShortcutAction::ToggleFavorite),
+        );
+        assert_eq!(
+            resolve_panel_shortcut("c", true, false, false),
+            Some(ShortcutAction::CopyOnly),
+        );
+    }
+
+    #[test]
+    fn property_search_yield_guard_preserves_typing_when_search_non_empty() {
+        for action in [
+            ShortcutAction::CopyOnly,
+            ShortcutAction::ToggleBatchSelectAll,
+            ShortcutAction::UndoDelete,
+            ShortcutAction::ToggleSpacePreview,
+            ShortcutAction::DeleteItem,
+            ShortcutAction::BackspaceDelete,
+            ShortcutAction::SelectFirst,
+            ShortcutAction::SelectLast,
+        ] {
+            assert!(action.yields_to_non_empty_focused_search());
+        }
+        for action in [
+            ShortcutAction::PinToScreen,
+            ShortcutAction::ToggleTopPin,
+            ShortcutAction::ToggleFavorite,
+            ShortcutAction::PasteOrAutofill,
+            ShortcutAction::ToggleCompactMode,
+            ShortcutAction::QuickPasteIndex(1),
+        ] {
+            assert!(!action.yields_to_non_empty_focused_search());
+        }
     }
 }

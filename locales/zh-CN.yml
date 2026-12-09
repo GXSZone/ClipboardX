@@ -256,6 +256,7 @@ toast:
   undo_restored_batch: "已撤回删除并恢复 %{count} 条记录"
   copied_file_paths: "已复制文件路径（纯文本）"
   merge_paste_empty: "所选条目无可合并的文本内容"
+  moved_to_favorites: "已归入「★ 收藏」列表"
 multi_select:
   selected_count: "已选 %{count} 条"
   manage_mode: "批量管理"
@@ -391,6 +392,8 @@ settings:
     cheatsheet_enter: "默认粘贴 / 纯文本直贴"
     cheatsheet_space: "快速预览原图与详情"
     cheatsheet_esc: "清空搜索或收起面板"
+    cheatsheet_pin_screen: "贴到屏幕（置顶桌面贴纸）"
+    cheatsheet_pin_fav: "固定到顶部 / 加入 ★ 收藏"
     paste_auto_short: "自动直贴"
     paste_copy_short: "仅写回"
     auto_edge_snap: "迷你胶囊靠近屏幕边缘自动贴边"

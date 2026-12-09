@@ -24,6 +24,16 @@ use crate::history::preview::{extract_file_paths_from_item, format_file_paths_fo
 use crate::history::undo::{UNDO_MAX_BLOB_BYTES, UndoBatch};
 use crate::platform_bridge::{primary_shortcut_modifier_label, ui_weight_bold};
 
+/// Decides whether toggling a clip's favorite state should emit a localized Toast explaining
+/// why the item disappeared from the active list (`hide_favorites_in_all == true`).
+pub(crate) const fn should_notify_moved_to_favorites(
+    now_favorited: bool,
+    hide_favorites_in_all: bool,
+    still_visible_in_rows: bool,
+) -> bool {
+    now_favorited && hide_favorites_in_all && !still_visible_in_rows
+}
+
 use super::{HistoryPanel, MAX_FETCH_LIMIT, PanelRequest, RowEntry};
 
 /// Maximum number of clips captured into the in-memory `UndoBatch` during a scoped clear so
@@ -107,14 +117,28 @@ impl HistoryPanel {
         (self.on_request)(PanelRequest::AfterPaste);
     }
 
-    pub(super) fn toggle_pin_selected(&mut self, cx: &mut Context<'_, Self>) {
-        if let Some(idx) = self.active_index
-            && let Some(RowEntry::Clip(summary)) = self.rows.get(idx)
-        {
-            if let Err(err) = self.runtime.engine.toggle_favorite(summary.id) {
-                tracing::warn!(error = %err, "toggle favorite failed");
-            } else {
+    /// Toggles the favorite (`★`) state of `id`, refreshes the list, and emits a clarifying
+    /// Toast whenever `hide_favorites_in_all` filters the newly favorited clip out of view.
+    pub(super) fn toggle_favorite_and_notify(
+        &mut self,
+        id: ClipItemId,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match self.runtime.engine.toggle_favorite(id) {
+            Ok(now_favorited) => {
+                self.item_cache.remove(&id);
                 self.refresh_items(cx);
+                let hide_fav = self.runtime.snapshot_config().hide_favorites_in_all;
+                let still_visible = self
+                    .rows
+                    .iter()
+                    .any(|r| matches!(r, RowEntry::Clip(s) if s.id == id));
+                if should_notify_moved_to_favorites(now_favorited, hide_fav, still_visible) {
+                    self.show_toast(crate::t!("toast.moved_to_favorites").into_owned(), cx);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "toggle favorite failed");
             }
         }
     }
@@ -1157,5 +1181,29 @@ mod tests {
             apply_text_transform("parseHTTPResponse", TextTransformKind::SnakeCase),
             "parse_http_response"
         );
+    }
+
+    #[test]
+    fn counterexample_favoriting_in_all_tab_with_hide_favorites_enabled_emits_toast() {
+        assert!(should_notify_moved_to_favorites(true, true, false));
+        // When `hide_favorites_in_all` is disabled or the item stays visible (e.g. search/group/favorites tab), skip toast.
+        assert!(!should_notify_moved_to_favorites(true, false, false));
+        assert!(!should_notify_moved_to_favorites(true, true, true));
+        // Unfavoriting never claims the item moved into favorites.
+        assert!(!should_notify_moved_to_favorites(false, true, false));
+    }
+
+    #[test]
+    fn property_moved_to_favorites_toast_fires_iff_favorited_hidden_and_absent_from_rows() {
+        for now_fav in [false, true] {
+            for hide_in_all in [false, true] {
+                for still_visible in [false, true] {
+                    assert_eq!(
+                        should_notify_moved_to_favorites(now_fav, hide_in_all, still_visible),
+                        now_fav && hide_in_all && !still_visible,
+                    );
+                }
+            }
+        }
     }
 }

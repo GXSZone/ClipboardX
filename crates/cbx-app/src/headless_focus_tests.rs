@@ -328,3 +328,147 @@ fn history_panel_new_does_not_resync_already_synced_component_theme(cx: &mut Tes
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();
 }
+
+#[gpui_kit::test]
+fn counterexample_headless_ctrl_t_pins_to_screen_ctrl_p_pins_top_and_ctrl_s_favorites_with_toast(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("ctrl_t_p_s_chord_alignment");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    let is_cmd = runtime.capabilities().primary_modifier_is_command;
+    let (chord_c, chord_t, chord_p, chord_s, badge_c, badge_t, badge_p, badge_s) = if is_cmd {
+        ("cmd-c", "cmd-t", "cmd-p", "cmd-s", "⌘C", "⌘T", "⌘P", "⌘S")
+    } else {
+        (
+            "ctrl-c", "ctrl-t", "ctrl-p", "ctrl-s", "^C", "^T", "^P", "^S",
+        )
+    };
+
+    ingest_text(&runtime, "sticker-target-clip", "Editor", 1_700_000_020_000);
+    let _ = runtime.engine.cas_thumb_bytes();
+
+    cx.update(gpui_kit::init);
+    let requests: Rc<RefCell<Vec<crate::view_types::PanelRequest>>> =
+        Rc::new(RefCell::new(Vec::new()));
+    let req_sink = Rc::clone(&requests);
+    let panel_slot: Rc<RefCell<Option<gpui_kit::Entity<crate::history::HistoryPanel>>>> =
+        Rc::new(RefCell::new(None));
+    let panel_capture = Rc::clone(&panel_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(760.0), px(480.0)), move |window, cx| {
+        cbx_ui_primitives::sync_component_theme(
+            &cbx_ui_primitives::ThemePalette::resolve_for_config(
+                &rt.snapshot_config(),
+                window.appearance(),
+            ),
+            Some(window),
+            cx,
+        );
+        let view = cx.new(|cx| {
+            let p = crate::history::HistoryPanel::new(
+                rt,
+                Rc::new(move |req| req_sink.borrow_mut().push(req)),
+                window,
+                cx,
+            );
+            p.focus_for_trigger(SearchFocusTrigger::PanelSummonOrRestore, window, cx);
+            p
+        });
+        *panel_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(history) = panel_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+
+    let first_clip = vcx.read(|cx| history.read(cx).test_first_clip_summary());
+    assert!(first_clip.is_some());
+    let Some(clip) = first_clip else {
+        return;
+    };
+
+    // 1. Verify context menu shortcut badges match the unified T/P/S contract in both slim & dual menus.
+    let built_menu = vcx.read(|cx| history.read(cx).build_context_menu_for_row(0));
+    assert!(built_menu.is_some());
+    if let Some(menu) = built_menu {
+        let find_shortcut = |id: &str| -> Option<String> {
+            menu.sections
+                .iter()
+                .flat_map(|sec| sec.items().iter())
+                .find(|item| item.id == id)
+                .and_then(|item| item.shortcut.clone())
+        };
+        assert_eq!(find_shortcut("ctx-copy-only").as_deref(), Some(badge_c));
+        assert_eq!(find_shortcut("ctx-pin-screen").as_deref(), Some(badge_t));
+        assert_eq!(find_shortcut("ctx-top-pin").as_deref(), Some(badge_p));
+        assert_eq!(find_shortcut("ctx-favorite").as_deref(), Some(badge_s));
+    }
+
+    // 1b. Pressing Ctrl/Cmd+C copies only without hiding the panel or emitting AfterPaste.
+    vcx.simulate_keystrokes(chord_c);
+    redraw_headless(&mut vcx);
+    assert_eq!(vcx.read(|cx| history.read(cx).test_visible_clip_count()), 1);
+    assert!(
+        !requests
+            .borrow()
+            .iter()
+            .any(|req| matches!(req, crate::view_types::PanelRequest::AfterPaste)),
+        "Ctrl/Cmd+C must copy without dismissing the panel via AfterPaste"
+    );
+
+    // 2. Pressing Ctrl/Cmd+T emits `PanelRequest::PinToScreen` and NEVER hides the item into Favorites.
+    vcx.simulate_keystrokes(chord_t);
+    redraw_headless(&mut vcx);
+    assert_eq!(vcx.read(|cx| history.read(cx).test_visible_clip_count()), 1);
+    assert!(
+        requests.borrow().iter().any(
+            |req| matches!(req, crate::view_types::PanelRequest::PinToScreen(id) if *id == clip.id)
+        ),
+        "Ctrl/Cmd+T must emit PanelRequest::PinToScreen for the active clip"
+    );
+
+    // 3. Pressing Ctrl/Cmd+P toggles top-pin (`pin_order`) while keeping the item visible in All.
+    vcx.simulate_keystrokes(chord_p);
+    redraw_headless(&mut vcx);
+    assert_eq!(vcx.read(|cx| history.read(cx).test_visible_clip_count()), 1);
+    assert!(
+        vcx.read(|cx| {
+            history
+                .read(cx)
+                .test_first_clip_summary()
+                .is_some_and(|s| s.is_top_pinned() && !s.is_pinned)
+        }),
+        "Ctrl/Cmd+P must pin the item to the top without marking it as a favorite"
+    );
+    vcx.simulate_keystrokes(chord_p);
+    redraw_headless(&mut vcx);
+    assert!(vcx.read(|cx| {
+        history
+            .read(cx)
+            .test_first_clip_summary()
+            .is_some_and(|s| !s.is_top_pinned())
+    }));
+
+    // 4. Pressing Ctrl/Cmd+S moves the item to Favorites (under default `hide_favorites_in_all = true`)
+    //    and displays an explicit Toast so the user knows where it went.
+    vcx.simulate_keystrokes(chord_s);
+    redraw_headless(&mut vcx);
+    assert_eq!(vcx.read(|cx| history.read(cx).test_visible_clip_count()), 0);
+    assert!(
+        vcx.read(|cx| {
+            history
+                .read(cx)
+                .test_toast_message()
+                .is_some_and(|m| !m.trim().is_empty())
+        }),
+        "favoriting an item hidden from All must display a clarifying Toast"
+    );
+
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}

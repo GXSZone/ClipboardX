@@ -325,11 +325,15 @@ impl SettingsView {
                 .into_any_element()
         });
 
-        let num_key_label = if self.cached_capabilities.primary_modifier_is_command {
-            "⌘1 ~ ⌘9"
-        } else {
-            "Ctrl+1 ~ 9"
-        };
+        let is_cmd_mod = self.cached_capabilities.primary_modifier_is_command;
+        let num_key_label = cbx_model::cheatsheet_quick_paste_range_label(is_cmd_mod);
+        let pin_screen_key_label =
+            cbx_model::ShortcutAction::PinToScreen.cheatsheet_label(is_cmd_mod);
+        let pin_fav_key_label = cbx_model::cheatsheet_pin_and_favorite_label(is_cmd_mod);
+        let enter_pair_label = cbx_model::cheatsheet_enter_pair_label();
+        let space_label =
+            cbx_model::ShortcutAction::ToggleSpacePreview.cheatsheet_label(is_cmd_mod);
+        let esc_label = cbx_model::ShortcutAction::HideOrClearSearch.cheatsheet_label(is_cmd_mod);
         let cheat_sheet = bento_subcard(
             10.0,
             13.0,
@@ -351,7 +355,7 @@ impl SettingsView {
                     palette,
                 ))
                 .child(cheat_sheet_cell(
-                    "Enter / Shift+Enter",
+                    enter_pair_label,
                     &crate::t!("settings.general.cheatsheet_enter"),
                     s,
                     palette,
@@ -364,13 +368,32 @@ impl SettingsView {
                 .items_center()
                 .gap(px(spx(s, 10.0)))
                 .child(cheat_sheet_cell(
-                    "Space",
+                    pin_screen_key_label,
+                    &crate::t!("settings.general.cheatsheet_pin_screen"),
+                    s,
+                    palette,
+                ))
+                .child(cheat_sheet_cell(
+                    pin_fav_key_label,
+                    &crate::t!("settings.general.cheatsheet_pin_fav"),
+                    s,
+                    palette,
+                )),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(spx(s, 10.0)))
+                .child(cheat_sheet_cell(
+                    space_label,
                     &crate::t!("settings.general.cheatsheet_space"),
                     s,
                     palette,
                 ))
                 .child(cheat_sheet_cell(
-                    "Esc",
+                    esc_label,
                     &crate::t!("settings.general.cheatsheet_esc"),
                     s,
                     palette,

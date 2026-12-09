@@ -1162,6 +1162,24 @@ fn cbx_app_enforces_single_focus_driver_single_storage_boundary_and_binary_name(
         history_actions.contains("is_composing()"),
         "history/actions.rs must guard key handling with `InputState::is_composing()`"
     );
+    assert!(
+        history_actions.contains("resolve_panel_shortcut("),
+        "history/actions.rs must delegate shortcut resolution to `cbx_model::resolve_panel_shortcut`"
+    );
+
+    let history_overlays =
+        fs::read_to_string(root.join("crates/cbx-app/src/history/overlays.rs")).unwrap_or_default();
+    assert!(
+        history_overlays.contains("ShortcutAction::") && !history_overlays.contains("fn mod_key("),
+        "history/overlays.rs must source context-menu shortcut badges exclusively from `cbx_model::ShortcutAction`"
+    );
+
+    let settings_hotkeys =
+        fs::read_to_string(root.join("crates/cbx-app/src/settings/hotkeys.rs")).unwrap_or_default();
+    assert!(
+        settings_hotkeys.contains("ShortcutAction::"),
+        "settings/hotkeys.rs cheat-sheet must source keycap labels from `cbx_model::ShortcutAction`"
+    );
 
     for forbidden_dep in [
         "rust-i18n",
