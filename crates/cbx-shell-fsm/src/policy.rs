@@ -229,6 +229,78 @@ pub const fn evaluate_unfocused_panel_dismiss(
     }
 }
 
+/// Two-state OS focus ownership mode for the floating ClipboardX panel.
+///
+/// - [`PanelFocusMode::PassiveOverlay`]: Default state for every history summon (`Win+V`,
+///   `Cmd+Shift+V`, mouse hold, capsule hover/click). ClipboardX never steals OS foreground
+///   application activation, keeping focus-sensitive external popups (such as IntelliJ IDEA
+///   `Search Everywhere`, VS Code Quick Open, and browser extension popups) alive and undisturbed.
+/// - [`PanelFocusMode::ActiveInput`]: Opt-in state promoted immediately when the user opens
+///   Settings, clicks the search bar or an inline editor, presses `Ctrl/Cmd+F` / `F2` / `Ctrl/Cmd+E`,
+///   or types a search character, attaching full OS foreground focus and native IME composition.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+pub enum PanelFocusMode {
+    PassiveOverlay,
+    ActiveInput,
+}
+
+/// Resolves the initial [`PanelFocusMode`] when summoning or expanding the main window.
+pub const fn initial_panel_focus_mode(opening_settings: bool) -> PanelFocusMode {
+    if opening_settings {
+        PanelFocusMode::ActiveInput
+    } else {
+        PanelFocusMode::PassiveOverlay
+    }
+}
+
+/// Grace period (milliseconds) after opening a passive overlay before outside clicks dismiss it.
+pub const PASSIVE_OVERLAY_OUTSIDE_CLICK_GRACE_MS: u64 = 160;
+
+/// Grace period (milliseconds) after opening a passive overlay before external foreground target
+/// switching (`Alt+Tab` to a different external window) dismisses it.
+pub const PASSIVE_OVERLAY_ANCHOR_SWITCH_GRACE_MS: u64 = 260;
+
+/// Inputs deciding whether a visible panel running in [`PanelFocusMode::PassiveOverlay`] should
+/// dismiss into standby.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct PassiveOverlayDismissInput {
+    pub in_capsule: bool,
+    pub closing_to_idle: bool,
+    pub hover_expanded: bool,
+    pub blur_exempt: bool,
+    pub on_settings: bool,
+    pub in_open_blur_suppress_window: bool,
+    pub clicked_outside: bool,
+    pub outside_click_grace_elapsed: bool,
+    pub has_anchor_target: bool,
+    pub anchor_still_foreground: bool,
+    pub anchor_switch_grace_elapsed: bool,
+}
+
+/// Evaluates whether a panel in [`PanelFocusMode::PassiveOverlay`] should dismiss immediately.
+pub const fn should_dismiss_passive_overlay(input: PassiveOverlayDismissInput) -> bool {
+    if !should_dismiss_on_blur(input.blur_exempt, input.on_settings) {
+        return false;
+    }
+    if input.in_capsule || input.closing_to_idle || input.in_open_blur_suppress_window {
+        return false;
+    }
+    if input.clicked_outside && (input.hover_expanded || input.outside_click_grace_elapsed) {
+        return true;
+    }
+    // Hover-expanded panels remain governed by pointer-leave dwell unless clicked outside;
+    // hotkey/mouse-summoned passive overlays dismiss cleanly if the user switches to a different
+    // external foreground window (e.g. via Alt+Tab or closing the target popup).
+    if !input.hover_expanded
+        && input.has_anchor_target
+        && input.anchor_switch_grace_elapsed
+        && !input.anchor_still_foreground
+    {
+        return true;
+    }
+    false
+}
+
 /// Trigger source requesting keyboard focus transfer inside the history panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SearchFocusTrigger {
@@ -838,6 +910,81 @@ mod tests {
                     decision,
                     UnfocusedDismissDecision::DismissNow,
                     "deadlock detected for outside click state {input:?}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn counterexample_idea_search_everywhere_summon_starts_in_passive_overlay_and_stays_open_while_anchor_lives()
+     {
+        assert_eq!(
+            initial_panel_focus_mode(false),
+            PanelFocusMode::PassiveOverlay
+        );
+        assert_eq!(initial_panel_focus_mode(true), PanelFocusMode::ActiveInput);
+
+        // While IDEA's Search Everywhere remains the foreground anchor, the passive overlay stays
+        // open without stealing focus, then dismisses on outside click or external window switch.
+        let steady = PassiveOverlayDismissInput {
+            in_capsule: false,
+            closing_to_idle: false,
+            hover_expanded: false,
+            blur_exempt: false,
+            on_settings: false,
+            in_open_blur_suppress_window: false,
+            clicked_outside: false,
+            outside_click_grace_elapsed: true,
+            has_anchor_target: true,
+            anchor_still_foreground: true,
+            anchor_switch_grace_elapsed: true,
+        };
+        assert!(!should_dismiss_passive_overlay(steady));
+
+        assert!(should_dismiss_passive_overlay(PassiveOverlayDismissInput {
+            clicked_outside: true,
+            ..steady
+        }));
+        assert!(should_dismiss_passive_overlay(PassiveOverlayDismissInput {
+            anchor_still_foreground: false,
+            ..steady
+        }));
+    }
+
+    #[test]
+    fn property_passive_overlay_dismiss_never_deadlocks_and_honors_exemptions() {
+        for mask in 0u32..2048 {
+            let input = PassiveOverlayDismissInput {
+                in_capsule: (mask & 1) != 0,
+                closing_to_idle: (mask & 2) != 0,
+                hover_expanded: (mask & 4) != 0,
+                blur_exempt: (mask & 8) != 0,
+                on_settings: (mask & 16) != 0,
+                in_open_blur_suppress_window: (mask & 32) != 0,
+                clicked_outside: (mask & 64) != 0,
+                outside_click_grace_elapsed: (mask & 128) != 0,
+                has_anchor_target: (mask & 256) != 0,
+                anchor_still_foreground: (mask & 512) != 0,
+                anchor_switch_grace_elapsed: (mask & 1024) != 0,
+            };
+            let dismiss = should_dismiss_passive_overlay(input);
+
+            if input.blur_exempt
+                || input.on_settings
+                || input.in_capsule
+                || input.closing_to_idle
+                || input.in_open_blur_suppress_window
+            {
+                assert!(
+                    !dismiss,
+                    "exempt or hidden state must never dismiss: {input:?}"
+                );
+                continue;
+            }
+            if input.clicked_outside && input.outside_click_grace_elapsed {
+                assert!(
+                    dismiss,
+                    "outside click past grace must always dismiss passive overlay: {input:?}"
                 );
             }
         }

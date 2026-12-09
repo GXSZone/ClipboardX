@@ -31,7 +31,8 @@ use gpui_kit::{
 
 use crate::history::DrawerTransitionVisual;
 use crate::platform_bridge::{
-    PlatformBundle, global_platform_bundle, hover_popup_shadow_margin, window_shadow_margin,
+    PlatformBundle, global_platform_bundle, hover_popup_shadow_margin, static_capabilities,
+    window_shadow_margin,
 };
 use crate::shell::capsule::CAPSULE_IDLE_WIDTH;
 use crate::shell::focus_controller::capture_caret_context;
@@ -224,12 +225,27 @@ pub(super) struct MainWindowPlacement {
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(super) enum MainWindowShowAction {
-    /// Raises and activates the window (`SetForegroundWindow`).
+    /// Raises and activates the window (`SetForegroundWindow` / `activateIgnoringOtherApps:`).
     Activate { keep_topmost: bool },
-    /// Shows and raises the window above transient external popups without stealing OS focus.
+    /// Shows the panel for passive keyboard navigation without activating the app process.
+    ShowPassiveKey { keep_topmost: bool },
+    /// Shows and raises the window above external popups without stealing OS or key-window focus.
     ShowNoActivate { keep_topmost: bool },
     /// Updates topmost state without changing visibility or focus.
     TopmostOnly(bool),
+}
+
+/// Resolves the [`MainWindowShowAction`] for summoning the floating history panel in
+/// [`cbx_shell_fsm::PanelFocusMode::PassiveOverlay`].
+pub(super) fn passive_panel_show_action(
+    keep_topmost: bool,
+    from_hover: bool,
+) -> MainWindowShowAction {
+    if from_hover || static_capabilities().supports_passive_overlay_key_hook() {
+        MainWindowShowAction::ShowNoActivate { keep_topmost: true }
+    } else {
+        MainWindowShowAction::ShowPassiveKey { keep_topmost }
+    }
 }
 
 /// Defers OS main-window visual bounds, foreground activation, or non-activating topmost changes
@@ -266,6 +282,11 @@ pub(super) fn schedule_main_window_placement(
                 platform
                     .window_frame
                     .bring_main_window_to_front(keep_topmost);
+            }
+            Some(MainWindowShowAction::ShowPassiveKey { keep_topmost }) => {
+                platform
+                    .window_frame
+                    .show_main_window_passive_key(keep_topmost);
             }
             Some(MainWindowShowAction::ShowNoActivate { keep_topmost }) => {
                 platform

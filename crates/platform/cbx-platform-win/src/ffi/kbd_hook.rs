@@ -7,14 +7,14 @@ use std::mem::size_of;
 use std::sync::{OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 
-use cbx_model::PlatformError;
-use cbx_platform_shared::HotkeyModifiers;
+use cbx_model::{PlatformError, SimulatedKey};
+use cbx_platform_shared::{HotkeyModifiers, PasteShortcut};
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::GetCurrentThreadId;
 use windows::Win32::UI::Input::KeyboardAndMouse::{
-    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput, VIRTUAL_KEY,
-    VK_CONTROL, VK_LWIN, VK_MENU, VK_RWIN, VK_SHIFT,
+    INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT, KEYEVENTF_KEYUP, SendInput,
+    VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU, VK_RETURN, VK_RWIN, VK_SHIFT, VK_TAB, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
@@ -745,5 +745,174 @@ pub(crate) fn vk_to_canonical_key(vk: u32) -> Option<&'static str> {
         VK_OEM_PERIOD_U32 => Some("."),
         VK_OEM_2_U32 => Some("/"),
         _ => None,
+    }
+}
+
+/// Maps a Win32 virtual-key code into a normalized panel key token suitable for
+/// [`cbx_model::classify_passive_overlay_key`], including `Escape`.
+pub(crate) fn vk_to_panel_key(vk: u32) -> Option<&'static str> {
+    if vk == VK_ESCAPE_U32 {
+        Some("Escape")
+    } else {
+        vk_to_canonical_key(vk)
+    }
+}
+
+fn make_keyboard_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
+    INPUT {
+        r#type: INPUT_KEYBOARD,
+        Anonymous: INPUT_0 {
+            ki: KEYBDINPUT {
+                wVk: vk,
+                wScan: 0,
+                dwFlags: if key_up {
+                    KEYEVENTF_KEYUP
+                } else {
+                    KEYBD_EVENT_FLAGS(0)
+                },
+                time: 0,
+                dwExtraInfo: 0,
+            },
+        },
+    }
+}
+
+fn build_ctrl_v_inputs() -> [INPUT; 4] {
+    [
+        make_keyboard_input(VK_CONTROL, false),
+        make_keyboard_input(VK_V, false),
+        make_keyboard_input(VK_V, true),
+        make_keyboard_input(VK_CONTROL, true),
+    ]
+}
+
+fn build_ctrl_shift_v_inputs() -> [INPUT; 6] {
+    [
+        make_keyboard_input(VK_CONTROL, false),
+        make_keyboard_input(VK_SHIFT, false),
+        make_keyboard_input(VK_V, false),
+        make_keyboard_input(VK_V, true),
+        make_keyboard_input(VK_SHIFT, true),
+        make_keyboard_input(VK_CONTROL, true),
+    ]
+}
+
+fn build_key_tap_inputs(key: SimulatedKey) -> [INPUT; 2] {
+    let vk = match key {
+        SimulatedKey::Tab => VK_TAB,
+        SimulatedKey::Enter => VK_RETURN,
+    };
+    [
+        make_keyboard_input(vk, false),
+        make_keyboard_input(vk, true),
+    ]
+}
+
+/// Synthesizes an atomic Win32 `Ctrl+V` or `Ctrl+Shift+V` paste chord via `SendInput`.
+pub(crate) fn send_native_paste_chord(shortcut: PasteShortcut) -> Result<(), PlatformError> {
+    match shortcut {
+        PasteShortcut::PrimaryV => {
+            let inputs = build_ctrl_v_inputs();
+            // SAFETY: `inputs` is a fully initialized 4-element `INPUT_KEYBOARD` stack array whose
+            // element size matches `size_of::<INPUT>()`; atomic injection guarantees paired keydown/keyup.
+            let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+            if sent != inputs.len() as u32 {
+                return Err(PlatformError::InputSimulation(format!(
+                    "SendInput(Ctrl+V) injected {sent}/{} events",
+                    inputs.len()
+                )));
+            }
+            Ok(())
+        }
+        PasteShortcut::CtrlShiftV => {
+            let inputs = build_ctrl_shift_v_inputs();
+            // SAFETY: `inputs` is a fully initialized 6-element `INPUT_KEYBOARD` stack array whose
+            // element size matches `size_of::<INPUT>()`; atomic injection guarantees paired keydown/keyup
+            // in strict LIFO release order (V -> Shift -> Control).
+            let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+            if sent != inputs.len() as u32 {
+                return Err(PlatformError::InputSimulation(format!(
+                    "SendInput(Ctrl+Shift+V) injected {sent}/{} events",
+                    inputs.len()
+                )));
+            }
+            Ok(())
+        }
+    }
+}
+
+/// Synthesizes an atomic Win32 `Tab` or `Enter` key tap via `SendInput`.
+pub(crate) fn send_native_key_tap(key: SimulatedKey) -> Result<(), PlatformError> {
+    let inputs = build_key_tap_inputs(key);
+    // SAFETY: `inputs` is a fully initialized 2-element `INPUT_KEYBOARD` stack array whose
+    // element size matches `size_of::<INPUT>()`; atomic injection guarantees paired keydown/keyup.
+    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    if sent != inputs.len() as u32 {
+        return Err(PlatformError::InputSimulation(format!(
+            "SendInput({key:?}) injected {sent}/{} events",
+            inputs.len()
+        )));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod send_input_tests {
+    use super::*;
+
+    #[test]
+    fn native_ctrl_v_input_batch_is_atomic_and_uses_vk_codes() {
+        let inputs = build_ctrl_v_inputs();
+        assert_eq!(inputs.len(), 4);
+        // SAFETY: `build_ctrl_v_inputs` initializes all 4 entries as `INPUT_KEYBOARD` (`ki`).
+        unsafe {
+            assert_eq!(inputs[0].Anonymous.ki.wVk, VK_CONTROL);
+            assert_eq!(inputs[0].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
+            assert_eq!(inputs[1].Anonymous.ki.wVk, VK_V);
+            assert_eq!(inputs[1].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
+            assert_eq!(inputs[2].Anonymous.ki.wVk, VK_V);
+            assert_eq!(inputs[2].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+            assert_eq!(inputs[3].Anonymous.ki.wVk, VK_CONTROL);
+            assert_eq!(inputs[3].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+        }
+    }
+
+    #[test]
+    fn native_ctrl_shift_v_input_batch_releases_modifiers_in_reverse_order() {
+        let inputs = build_ctrl_shift_v_inputs();
+        assert_eq!(inputs.len(), 6);
+        // SAFETY: `build_ctrl_shift_v_inputs` initializes all 6 entries as `INPUT_KEYBOARD` (`ki`).
+        unsafe {
+            assert_eq!(inputs[0].Anonymous.ki.wVk, VK_CONTROL);
+            assert_eq!(inputs[0].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
+            assert_eq!(inputs[1].Anonymous.ki.wVk, VK_SHIFT);
+            assert_eq!(inputs[1].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
+            assert_eq!(inputs[2].Anonymous.ki.wVk, VK_V);
+            assert_eq!(inputs[2].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
+            assert_eq!(inputs[3].Anonymous.ki.wVk, VK_V);
+            assert_eq!(inputs[3].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+            assert_eq!(inputs[4].Anonymous.ki.wVk, VK_SHIFT);
+            assert_eq!(inputs[4].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+            assert_eq!(inputs[5].Anonymous.ki.wVk, VK_CONTROL);
+            assert_eq!(inputs[5].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+        }
+    }
+
+    #[test]
+    fn native_key_tap_input_batch_is_atomic_for_tab_and_enter() {
+        for (key, expected_vk) in [
+            (SimulatedKey::Tab, VK_TAB),
+            (SimulatedKey::Enter, VK_RETURN),
+        ] {
+            let inputs = build_key_tap_inputs(key);
+            assert_eq!(inputs.len(), 2);
+            // SAFETY: `build_key_tap_inputs` initializes both entries as `INPUT_KEYBOARD` (`ki`).
+            unsafe {
+                assert_eq!(inputs[0].Anonymous.ki.wVk, expected_vk);
+                assert_eq!(inputs[0].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
+                assert_eq!(inputs[1].Anonymous.ki.wVk, expected_vk);
+                assert_eq!(inputs[1].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+            }
+        }
     }
 }

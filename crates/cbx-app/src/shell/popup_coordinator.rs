@@ -12,7 +12,7 @@ use cbx_model::{
     WindowBlurBehavior,
 };
 use cbx_shell_fsm::{
-    FullscreenCapsuleAction, HoverBridgeAction, HoverPopupLayoutInput,
+    FullscreenCapsuleAction, HoverBridgeAction, HoverPopupLayoutInput, PanelFocusMode,
     compute_hover_card_screen_rect, estimate_hover_popup_on_left,
     evaluate_fullscreen_capsule_action, next_hover_bridge_action,
 };
@@ -154,7 +154,12 @@ impl ShellController {
         self.capsule_hidden_for_fullscreen = false;
         self.close_hover_preview(cx);
         self.close_external_context_menu(cx);
-        self.non_activating_target = None;
+        self.runtime
+            .platform
+            .input
+            .set_passive_overlay_key_capture(false);
+        self.panel_focus_mode = PanelFocusMode::PassiveOverlay;
+        self.passive_anchor_target = None;
         self.last_window_focused = false;
         self.awaiting_initial_focus = false;
         self.panel_opened_at = None;

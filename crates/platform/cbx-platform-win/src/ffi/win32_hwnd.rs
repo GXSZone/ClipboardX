@@ -26,7 +26,7 @@ use windows::Win32::UI::WindowsAndMessaging::{
     CallWindowProcW, DefWindowProcW, EnumWindows, GWL_EXSTYLE, GWLP_WNDPROC, GetClientRect,
     GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect, GetWindowThreadProcessId,
     IsWindow, IsWindowVisible, SetWindowDisplayAffinity, SetWindowLongPtrW, WDA_EXCLUDEFROMCAPTURE,
-    WDA_NONE, WINDOW_DISPLAY_AFFINITY, WM_NCDESTROY, WNDPROC, WS_EX_LAYERED,
+    WDA_NONE, WINDOW_DISPLAY_AFFINITY, WM_NCDESTROY, WNDPROC, WS_EX_LAYERED, WS_EX_NOACTIVATE,
 };
 use windows::core::{BOOL, PCSTR, PCWSTR};
 
@@ -239,12 +239,27 @@ pub(crate) fn apply_capture_protection_to_hwnd(hwnd: HWND, enabled: bool) -> boo
     unsafe { SetWindowDisplayAffinity(hwnd, affinity).is_ok() }
 }
 
+pub(crate) fn apply_no_activate_exstyle(hwnd: HWND, enabled: bool) {
+    // SAFETY: `hwnd` is a live top-level window owned by the current process; updates only the
+    // `WS_EX_NOACTIVATE` bit in `GWL_EXSTYLE` so passive overlay clicks and drags never trigger
+    // `WM_ACTIVATEAPP(FALSE)` on focus-sensitive external popups such as IDEA Search Everywhere.
+    unsafe {
+        let cur = GetWindowLongPtrW(hwnd, GWL_EXSTYLE);
+        let bit = WS_EX_NOACTIVATE.0 as isize;
+        let next = if enabled { cur | bit } else { cur & !bit };
+        if next != cur {
+            let _ = SetWindowLongPtrW(hwnd, GWL_EXSTYLE, next);
+        }
+    }
+}
+
 pub(crate) fn register_main_hwnd(raw: usize) {
     global_window_roles().register(WindowRole::Main, raw);
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
     if global_window_chrome().desired_capture_protection() {
-        let hwnd = HWND(raw as *mut core::ffi::c_void);
         let _ = apply_capture_protection_to_hwnd(hwnd, true);
     }
+    apply_no_activate_exstyle(hwnd, is_no_activate_click_mode());
 }
 
 /// Discovers and registers the current process's main floating window handle under `WindowRole::Main`.
@@ -348,6 +363,14 @@ pub(crate) fn resolve_registered_main_hwnd() -> Option<HWND> {
     }
 }
 
+/// Returns `true` without `EnumWindows` when the registered main HWND is currently live and visible.
+pub(crate) fn is_registered_main_hwnd_visible() -> bool {
+    resolve_registered_main_hwnd().is_some_and(|hwnd| {
+        // SAFETY: `hwnd` was validated by `is_hwnd_live`; `IsWindowVisible` is a read-only query.
+        unsafe { IsWindowVisible(hwnd).as_bool() }
+    })
+}
+
 /// Resolves the live `WindowRole::Main` handle, running auto-discovery once if currently unset.
 pub(crate) fn resolve_main_hwnd() -> Option<HWND> {
     if global_window_roles().get(WindowRole::Main) == 0 {
@@ -416,23 +439,6 @@ pub(crate) fn monitor_work_area_for_window(hwnd: HWND) -> Option<ScreenRect> {
         if GetMonitorInfoW(monitor, &mut info).as_bool() {
             let w = info.rcWork;
             Some((w.left, w.top, w.right, w.bottom))
-        } else {
-            None
-        }
-    }
-}
-
-pub(crate) fn monitor_full_rect_for_window(hwnd: HWND) -> Option<ScreenRect> {
-    // SAFETY: Read-only Win32 monitor bounds lookup for a live `hwnd`.
-    unsafe {
-        let monitor = MonitorFromWindow(hwnd, MONITOR_DEFAULTTONEAREST);
-        let mut info = MONITORINFO {
-            cbSize: std::mem::size_of::<MONITORINFO>() as u32,
-            ..Default::default()
-        };
-        if GetMonitorInfoW(monitor, &mut info).as_bool() {
-            let m = info.rcMonitor;
-            Some((m.left, m.top, m.right, m.bottom))
         } else {
             None
         }
@@ -529,10 +535,13 @@ pub(crate) unsafe fn suppress_dwm_frame_and_shadow(hwnd: HWND) {
 
 static NO_ACTIVATE_CLICK_MODE: AtomicBool = AtomicBool::new(false);
 
-/// Controls whether Win32 mouse clicks on ClipboardX surfaces return `MA_NOACTIVATE` so
-/// focus-sensitive external transient popups (such as browser extension popups) stay open.
+/// Controls whether Win32 mouse clicks and borderless drags on the main ClipboardX surface
+/// return `MA_NOACTIVATE` and carry `WS_EX_NOACTIVATE` so external focus-sensitive popups stay open.
 pub(crate) fn set_no_activate_click_mode(enabled: bool) {
     NO_ACTIVATE_CLICK_MODE.store(enabled, Ordering::Release);
+    if let Some(hwnd) = resolve_registered_main_hwnd() {
+        apply_no_activate_exstyle(hwnd, enabled);
+    }
 }
 
 /// Returns whether non-activating click passthrough is currently armed across ClipboardX HWNDs.

@@ -152,6 +152,106 @@ impl ShortcutAction {
                 | Self::SelectLast
         )
     }
+
+    /// Returns `true` when executing this action requires promoting the main window from
+    /// non-activating passive overlay mode into foreground active-input mode for text/IME editing.
+    pub const fn promotes_to_active_input(self) -> bool {
+        matches!(
+            self,
+            Self::EditContentOrVault
+                | Self::EditAlias
+                | Self::MoveToGroup
+                | Self::ToggleGroupFilter
+                | Self::NewVaultEntry
+                | Self::FocusSearch
+                | Self::ClearUnpinnedPrompt
+        )
+    }
+}
+
+/// Keystroke routed from a low-level passive-overlay keyboard hook while the floating history
+/// panel is visible without stealing external OS foreground activation.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PassivePanelKeyEvent {
+    /// Dispatches a canonical in-panel navigation or command shortcut.
+    Action(ShortcutAction),
+    /// Promotes the panel into active-input mode, focuses the search box, and appends `char`.
+    TypeToSearch(char),
+}
+
+fn shifted_us_printable_char(base: char, shift: bool) -> Option<char> {
+    if base.is_ascii_alphabetic() {
+        return Some(if shift {
+            base.to_ascii_uppercase()
+        } else {
+            base.to_ascii_lowercase()
+        });
+    }
+    Some(match (base, shift) {
+        ('0'..='9', false) => base,
+        ('1', true) => '!',
+        ('2', true) => '@',
+        ('3', true) => '#',
+        ('4', true) => '$',
+        ('5', true) => '%',
+        ('6', true) => '^',
+        ('7', true) => '&',
+        ('8', true) => '*',
+        ('9', true) => '(',
+        ('0', true) => ')',
+        ('-', false) => '-',
+        ('-', true) => '_',
+        ('=', false) => '=',
+        ('=', true) => '+',
+        ('[', false) => '[',
+        ('[', true) => '{',
+        (']', false) => ']',
+        (']', true) => '}',
+        ('\\', false) => '\\',
+        ('\\', true) => '|',
+        (';', false) => ';',
+        (';', true) => ':',
+        ('\'', false) => '\'',
+        ('\'', true) => '"',
+        (',', false) => ',',
+        (',', true) => '<',
+        ('.', false) => '.',
+        ('.', true) => '>',
+        ('/', false) => '/',
+        ('/', true) => '?',
+        ('`', false) => '`',
+        ('`', true) => '~',
+        _ => return None,
+    })
+}
+
+/// Classifies a normalized key token observed while the history panel is in non-activating
+/// passive-overlay mode into either an in-panel [`ShortcutAction`] or a type-to-search character,
+/// returning `None` for unrelated system/function keys so they pass through untouched.
+pub fn classify_passive_overlay_key(
+    key: &str,
+    primary_modifier: bool,
+    shift: bool,
+    alt: bool,
+    meta: bool,
+) -> Option<PassivePanelKeyEvent> {
+    if meta {
+        return None;
+    }
+    if let Some(action) = resolve_panel_shortcut(key, primary_modifier, shift, alt) {
+        return Some(PassivePanelKeyEvent::Action(action));
+    }
+    if primary_modifier || alt {
+        return None;
+    }
+    let trimmed = key.trim();
+    if trimmed.len() == 1
+        && let Some(raw) = trimmed.chars().next()
+        && let Some(ch) = shifted_us_printable_char(raw, shift)
+    {
+        return Some(PassivePanelKeyEvent::TypeToSearch(ch));
+    }
+    None
 }
 
 /// Combined cheat-sheet keycap label for quick-paste slots `1..=9`.
@@ -519,5 +619,49 @@ mod tests {
                 resolve_panel_shortcut(key, true, false, false)
             );
         }
+    }
+
+    #[test]
+    fn passive_overlay_classifier_routes_navigation_chords_and_type_to_search_without_swallowing_unrelated_keys()
+     {
+        assert_eq!(
+            classify_passive_overlay_key("down", false, false, false, false),
+            Some(PassivePanelKeyEvent::Action(ShortcutAction::SelectNext))
+        );
+        assert_eq!(
+            classify_passive_overlay_key("enter", false, false, false, false),
+            Some(PassivePanelKeyEvent::Action(
+                ShortcutAction::PasteOrAutofill
+            ))
+        );
+        assert_eq!(
+            classify_passive_overlay_key("t", true, false, false, false),
+            Some(PassivePanelKeyEvent::Action(ShortcutAction::PinToScreen))
+        );
+        assert_eq!(
+            classify_passive_overlay_key("a", false, false, false, false),
+            Some(PassivePanelKeyEvent::TypeToSearch('a'))
+        );
+        assert_eq!(
+            classify_passive_overlay_key("a", false, true, false, false),
+            Some(PassivePanelKeyEvent::TypeToSearch('A'))
+        );
+        assert_eq!(
+            classify_passive_overlay_key("3", false, true, false, false),
+            Some(PassivePanelKeyEvent::TypeToSearch('#'))
+        );
+        // Unmapped function keys, Alt combos, and Win/Meta combos pass through untouched.
+        assert_eq!(
+            classify_passive_overlay_key("f5", false, false, false, false),
+            None
+        );
+        assert_eq!(
+            classify_passive_overlay_key("tab", false, false, true, false),
+            None
+        );
+        assert_eq!(
+            classify_passive_overlay_key("v", false, false, false, true),
+            None
+        );
     }
 }

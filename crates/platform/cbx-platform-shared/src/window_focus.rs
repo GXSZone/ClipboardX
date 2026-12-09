@@ -44,12 +44,9 @@ pub trait WindowFocusBackend: Send + Sync {
         false
     }
 
-    /// Returns `true` when `token` identifies a transient popup window (such as a browser
-    /// extension popup or tray flyout) that closes immediately if another process steals
-    /// OS foreground activation.
-    fn is_transient_popup_target(&self, _token: ForegroundWindowToken) -> bool {
-        false
-    }
+    /// Immediately relinquishes any key-window or foreground activation held by ClipboardX's own
+    /// windows prior to restoring focus and emitting synthetic paste keystrokes into an external target.
+    fn relinquish_own_window_focus(&self) {}
 
     /// Returns `true` when the currently focused OS foreground window belongs to this process.
     fn is_own_process_foreground(&self) -> bool;

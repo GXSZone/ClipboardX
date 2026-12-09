@@ -2,6 +2,7 @@
 //! `NSScreen` coordinate mapping, and `NSPasteboard` / `NSBitmapImageRep` FFI helpers.
 
 use std::ffi::c_void;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use cbx_model::{
     CapturedNativeFormat, ClipboardPayload, ClipboardWriteBatch, CocoaMultiDisplaySpace,
@@ -21,14 +22,31 @@ use super::objc::{
     AutoreleasePool, CgPoint, CgRect, CgSize, cls, msg_bool0, msg_bool1_isize, msg_bool1_ptr,
     msg_bool2_ptr_ptr, msg_f64_0, msg_init_rgba_bitmap_rep, msg_init_with_size, msg_isize0,
     msg_point0, msg_ptr0, msg_ptr1_ptr, msg_ptr1_usize, msg_ptr2_usize_ptr, msg_rect0, msg_usize0,
-    msg_void_set_frame, msg_void1_bool, msg_void1_ptr, msg_void1_size, msg_void1_usize,
+    msg_void_set_frame, msg_void0, msg_void1_bool, msg_void1_ptr, msg_void1_size, msg_void1_usize,
     nsdata_to_vec, nsstring_to_rust_lossless, rust_to_nsstring, sel, slice_to_nsdata,
 };
 
 pub(crate) const NS_NORMAL_WINDOW_LEVEL: isize = 0;
 pub(crate) const NS_FLOATING_WINDOW_LEVEL: isize = 3;
 pub(crate) const NS_APPLICATION_ACTIVATION_POLICY_REGULAR: isize = 0;
+pub(crate) const NS_APPLICATION_ACTIVATE_ALL_WINDOWS: usize = 1 << 0;
 pub(crate) const NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS: usize = 1 << 1;
+
+static OWN_PANEL_HOLDS_KEY: AtomicBool = AtomicBool::new(false);
+
+/// Records whether any ClipboardX `NSPanel` / `NSWindow` currently holds AppKit `keyWindow` focus.
+///
+/// On macOS, a `NonactivatingPanel` (`WindowKind::PopUp`) can hold `[NSApp keyWindow]` keyboard
+/// routing while `[NSWorkspace frontmostApplication]` still reports the underlying external editor
+/// PID; tracking key-window ownership explicitly ensures synthetic `Cmd+V` paste never fires into
+/// ClipboardX's own shrinking capsule panel.
+pub(crate) fn set_own_panel_holds_key(holds_key: bool) {
+    OWN_PANEL_HOLDS_KEY.store(holds_key, Ordering::Release);
+}
+
+pub(crate) fn own_panel_holds_key() -> bool {
+    OWN_PANEL_HOLDS_KEY.load(Ordering::Acquire)
+}
 
 const NS_APPLICATION_ACTIVATION_POLICY_ACCESSORY: isize = 1;
 const NS_WINDOW_SHARING_NONE: usize = 0;
@@ -307,6 +325,49 @@ fn phys_rect_to_cocoa(phys_x: i32, phys_y: i32, phys_w: i32, phys_h: i32) -> CgR
             height: f64::from(safe_h),
         },
     }
+}
+
+/// Configures `NSPanel.becomesKeyOnlyIfNeeded` when supported so passive capsule and overlay clicks
+/// never steal `[NSApp keyWindow]` from the underlying target editor.
+pub(crate) unsafe fn set_window_becomes_key_only_if_needed(win: *mut c_void, enabled: bool) {
+    if win.is_null() {
+        return;
+    }
+    // SAFETY: Guards `setBecomesKeyOnlyIfNeeded:` behind `respondsToSelector:` so regular
+    // non-`NSPanel` windows ignore the call safely.
+    unsafe {
+        let s = sel(c"setBecomesKeyOnlyIfNeeded:");
+        if msg_bool1_ptr(win, sel(c"respondsToSelector:"), s) {
+            msg_void1_bool(win, s, enabled);
+        }
+    }
+}
+
+/// Synchronously relinquishes AppKit `keyWindow` status across all ClipboardX panels and
+/// deactivates `NSApp` so synthetic `Cmd+V` keystrokes land cleanly in the external paste target.
+pub(crate) unsafe fn relinquish_all_own_key_windows() {
+    // SAFETY: Executes on an AppKit-capable thread inside an active autorelease pool; restores
+    // `becomesKeyOnlyIfNeeded = true` on the main panel, resigns any active `keyWindow`, and
+    // clears `OWN_PANEL_HOLDS_KEY`.
+    unsafe {
+        if let Some(main_win) = resolve_role_window(WindowRole::Main) {
+            set_window_becomes_key_only_if_needed(main_win, true);
+            if msg_bool0(main_win, sel(c"isKeyWindow")) {
+                msg_void0(main_win, sel(c"resignKeyWindow"));
+            }
+        }
+        let app = shared_application();
+        if !app.is_null() {
+            let key = msg_ptr0(app, sel(c"keyWindow"));
+            if !key.is_null() {
+                msg_void0(key, sel(c"resignKeyWindow"));
+            }
+            if msg_bool0(app, sel(c"isActive")) {
+                msg_void0(app, sel(c"deactivate"));
+            }
+        }
+    }
+    set_own_panel_holds_key(false);
 }
 
 /// Configures an AppKit `NSWindow` for GPUI-rendered custom drop shadows by enforcing zero-alpha

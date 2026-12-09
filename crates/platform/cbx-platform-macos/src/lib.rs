@@ -34,7 +34,8 @@ pub use drag::{
 };
 pub use focus::{
     MacosWindowFocusBackend, POPUP_HIDDEN_COLLECTION_BEHAVIOR, POPUP_VISIBLE_COLLECTION_BEHAVIOR,
-    is_valid_ax_caret_size, popup_collection_behavior, popup_logical_corner_radius,
+    is_macos_target_ready_for_paste, is_valid_ax_caret_size, popup_collection_behavior,
+    popup_logical_corner_radius,
 };
 pub use input::{
     ACCESSIBILITY_PROMPT_COOLDOWN, K_CG_EVENT_FILTER_MASK_PERMIT_LOCAL_KEYBOARD_EVENTS,

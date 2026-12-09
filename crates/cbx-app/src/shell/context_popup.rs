@@ -8,7 +8,9 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use cbx_model::{AppWindowRole, ScreenRect};
-use cbx_shell_fsm::{ExternalContextHoverAction, HoverCardRect, should_close_tray_menu};
+use cbx_shell_fsm::{
+    ExternalContextHoverAction, HoverCardRect, PanelFocusMode, should_close_tray_menu,
+};
 use cbx_ui_primitives::{ThemePalette, spx, ui_font_family};
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -270,8 +272,8 @@ impl ShellController {
             });
         });
 
-        let keep_no_activate =
-            self.non_activating_target.is_some() || ws_view.read(cx).hover_expanded_panel;
+        let keep_no_activate = self.panel_focus_mode == PanelFocusMode::PassiveOverlay
+            || ws_view.read(cx).hover_expanded_panel;
         let activate_popup = !keep_no_activate;
         self.context_popup_opening = true;
         self.context_popup_non_activating = keep_no_activate;
@@ -488,7 +490,7 @@ impl ShellController {
         } else {
             None
         };
-        let transient_target_alive = match self.non_activating_target {
+        let transient_target_alive = match self.passive_anchor_target {
             Some(tok) => platform.window_focus.is_foreground_window(tok),
             None => true,
         };

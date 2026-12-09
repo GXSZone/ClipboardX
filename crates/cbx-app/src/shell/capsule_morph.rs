@@ -11,7 +11,9 @@ use cbx_shell_fsm::{
     compute_resting_capsule_bounds, compute_slim_collapse_target,
     should_collapse_hover_expanded_panel, should_promote_hover_expanded_to_focused,
 };
-use cbx_ui_primitives::{MotionSpec, SpringConfig, SpringState, is_blind_dragging};
+use cbx_ui_primitives::{
+    MotionSpec, SpringConfig, SpringState, is_blind_dragging, request_active_input_promotion,
+};
 use gpui_kit::{App, Context, Window};
 
 use crate::platform_bridge::{static_capabilities, window_shadow_margin};
@@ -153,6 +155,10 @@ impl AppWorkspaceView {
         self.hover_left_at = None;
         self.suppress_hover_until_leave = self.is_pointer_over;
         self.capsule_hover_pop_start = None;
+        self.runtime
+            .platform
+            .input
+            .set_passive_overlay_key_capture(false);
         self.capsule_collapse_task = None;
         self.page_transition = None;
         let prev_morph = self.shell_morph;
@@ -288,8 +294,12 @@ impl AppWorkspaceView {
         });
         self.runtime
             .platform
+            .input
+            .set_passive_overlay_key_capture(false);
+        self.runtime
+            .platform
             .window_frame
-            .set_main_window_no_activate_click(false);
+            .set_main_window_no_activate_click(true);
         if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
             sm.mark_hidden();
         }
@@ -366,8 +376,12 @@ impl AppWorkspaceView {
         self.capsule_hover_pop_start = None;
         self.runtime
             .platform
+            .input
+            .set_passive_overlay_key_capture(false);
+        self.runtime
+            .platform
             .window_frame
-            .set_main_window_no_activate_click(false);
+            .set_main_window_no_activate_click(true);
         self.runtime
             .platform
             .window_frame
@@ -648,16 +662,19 @@ impl AppWorkspaceView {
 
         let cfg = self.runtime.snapshot_config();
         let platform = Arc::clone(&self.runtime.platform);
-        let transient_fg = !from_hover
-            && self.page != ActivePage::Settings
-            && self
-                .runtime
-                .current_foreground_target()
-                .is_some_and(|tok| platform.window_focus.is_transient_popup_target(tok));
+        let opening_settings = self.page == ActivePage::Settings;
+        let use_passive_key_hook =
+            !opening_settings && static_capabilities().supports_passive_overlay_key_hook();
+        let no_activate_clicks = !opening_settings && (from_hover || use_passive_key_hook);
         platform
             .window_frame
-            .set_main_window_no_activate_click(from_hover || transient_fg);
-        if transient_fg {
+            .set_main_window_no_activate_click(no_activate_clicks);
+        platform
+            .input
+            .set_passive_overlay_key_capture(use_passive_key_hook);
+        if opening_settings {
+            request_active_input_promotion();
+        } else if use_passive_key_hook {
             self.is_focused = false;
         }
         let keep_topmost =
@@ -805,20 +822,18 @@ impl AppWorkspaceView {
                         return;
                     }
                     active_gen = true;
-                    if !from_hover && !transient_fg {
-                        if ws.page == ActivePage::Settings {
-                            if let Some(settings) = &ws.settings {
-                                settings.update(cx, |s, cx| s.focus_self(window, cx));
-                            }
-                        } else {
-                            ws.history.update(cx, |h, cx| {
-                                h.focus_for_trigger(
-                                    SearchFocusTrigger::PanelSummonOrRestore,
-                                    window,
-                                    cx,
-                                )
-                            });
+                    if opening_settings {
+                        if let Some(settings) = &ws.settings {
+                            settings.update(cx, |s, cx| s.focus_self(window, cx));
                         }
+                    } else if !from_hover && !use_passive_key_hook {
+                        ws.history.update(cx, |h, cx| {
+                            h.focus_for_trigger(
+                                SearchFocusTrigger::PanelSummonOrRestore,
+                                window,
+                                cx,
+                            )
+                        });
                     }
                     ws.schedule_animation_frame(window, cx);
                     cx.notify();
@@ -827,19 +842,22 @@ impl AppWorkspaceView {
                     window.refresh();
                 }
             });
-            // Perform OS foreground activation strictly outside `win_handle.update` so cross-monitor
-            // `WM_ACTIVATE` / `WM_DISPLAYCHANGE` callbacks never re-enter an active GPUI `App` borrow,
-            // and skip activation when pasting into a transient browser extension popup.
+            // Perform OS window show/focus changes strictly outside `win_handle.update` so
+            // cross-monitor callbacks never re-enter an active GPUI `App` borrow.
             let still_active = this
                 .read_with(cx, |ws, _| ws.geom_gen == geom_token)
                 .unwrap_or(false);
             if still_active {
-                if !from_hover && !transient_fg {
+                if opening_settings {
                     platform
                         .window_frame
                         .bring_main_window_to_front(keep_topmost);
-                } else if transient_fg {
+                } else if from_hover || use_passive_key_hook {
                     platform.window_frame.show_main_window_no_activate(true);
+                } else {
+                    platform
+                        .window_frame
+                        .show_main_window_passive_key(keep_topmost);
                 }
             }
         }));
@@ -887,6 +905,15 @@ impl AppWorkspaceView {
             return;
         }
         self.commit_user_resize_if_armed(window, cx);
+        request_active_input_promotion();
+        self.runtime
+            .platform
+            .input
+            .set_passive_overlay_key_capture(false);
+        self.runtime
+            .platform
+            .window_frame
+            .set_main_window_no_activate_click(false);
         let slim_now = self.history.read(cx).is_slim();
         self.was_slim_before_settings = slim_now;
         let geom_token = self.cancel_pending_geometry();

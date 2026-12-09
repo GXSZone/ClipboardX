@@ -133,6 +133,17 @@ pub fn reset_window_input_arbiter() {
     with_input_arbiter(WindowInputArbiter::on_window_hidden_or_standby);
 }
 
+/// Requests promoting the main floating panel from passive-overlay mode into active-input mode
+/// so OS foreground focus and IME composition attach to a newly focused text input.
+pub fn request_active_input_promotion() {
+    with_input_arbiter(WindowInputArbiter::request_active_input_promotion);
+}
+
+/// Atomically consumes any pending active-input promotion request.
+pub fn take_active_input_promotion_request() -> bool {
+    with_input_arbiter(WindowInputArbiter::take_active_input_promotion_request)
+}
+
 /// Extracts the currently selected non-empty text slice from a read-only `TextareaState`.
 pub fn selected_textarea_snippet(state: &Entity<TextareaState>, cx: &App) -> Option<String> {
     let selected = state.read(cx).selected_text().to_string();

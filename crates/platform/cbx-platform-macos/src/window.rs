@@ -116,7 +116,8 @@ mod macos_impl {
         capture_active_window_for_role, cursor_screen_pos_phys, ensure_accessory_activation_policy,
         is_nswindow_live, main_window_visual_rect_phys, monitor_work_area_at_phys, nswindow_dpi,
         preserve_capture_protection_if_enabled, resolve_role_window,
-        set_main_window_visual_bounds_phys, shared_application,
+        set_main_window_visual_bounds_phys, set_own_panel_holds_key,
+        set_window_becomes_key_only_if_needed, shared_application,
     };
     use crate::ffi::objc::{
         AutoreleasePool, msg_ptr0, msg_void0, msg_void1_bool, msg_void1_isize, msg_void1_ptr,
@@ -161,6 +162,7 @@ mod macos_impl {
                     preserve_capture_protection_if_enabled(cached);
                 }
                 roles.unregister(WindowRole::Main);
+                set_own_panel_holds_key(false);
                 ensure_accessory_activation_policy();
             }
         }
@@ -198,7 +200,9 @@ mod macos_impl {
                 } else {
                     apply_collection_behavior_to_nswindow(win, false);
                     preserve_capture_protection_if_enabled(win);
+                    set_window_becomes_key_only_if_needed(win, true);
                     msg_void1_ptr(win, sel(c"orderOut:"), null_mut());
+                    set_own_panel_holds_key(false);
                     ensure_accessory_activation_policy();
                 }
                 true
@@ -230,8 +234,8 @@ mod macos_impl {
         fn bring_main_window_to_front(&self, keep_topmost: bool) {
             self.set_main_window_topmost(keep_topmost);
             let _pool = AutoreleasePool::new();
-            // SAFETY: Preserves Accessory policy and capture protection, activates ClipboardX,
-            // enforces visible all-Spaces collection behavior, and raises the main `NSWindow`.
+            // SAFETY: Full active-input promotion (e.g. search typing / IME or Settings): activates
+            // ClipboardX, clears `becomesKeyOnlyIfNeeded`, and makes the main `NSPanel` key.
             unsafe {
                 ensure_accessory_activation_policy();
                 let app = shared_application();
@@ -239,7 +243,57 @@ mod macos_impl {
                 if let Some(win) = resolve_role_window(WindowRole::Main) {
                     apply_collection_behavior_to_nswindow(win, true);
                     preserve_capture_protection_if_enabled(win);
+                    set_window_becomes_key_only_if_needed(win, false);
                     msg_void1_ptr(win, sel(c"makeKeyAndOrderFront:"), null_mut());
+                    set_own_panel_holds_key(true);
+                }
+            }
+        }
+
+        fn show_main_window_no_activate(&self, keep_topmost: bool) {
+            self.set_main_window_topmost(keep_topmost);
+            let _pool = AutoreleasePool::new();
+            // SAFETY: Non-activating capsule standby and hover-expand path: raises the main
+            // `NSPanel` with `becomesKeyOnlyIfNeeded = true` and `orderFrontRegardless` so neither
+            // `frontmostApplication` nor `[NSApp keyWindow]` is stolen from the underlying editor.
+            unsafe {
+                ensure_accessory_activation_policy();
+                if let Some(win) = resolve_role_window(WindowRole::Main) {
+                    apply_collection_behavior_to_nswindow(win, true);
+                    preserve_capture_protection_if_enabled(win);
+                    set_window_becomes_key_only_if_needed(win, true);
+                    msg_void0(win, sel(c"orderFrontRegardless"));
+                    set_own_panel_holds_key(false);
+                }
+            }
+        }
+
+        fn show_main_window_passive_key(&self, keep_topmost: bool) {
+            self.set_main_window_topmost(keep_topmost);
+            let _pool = AutoreleasePool::new();
+            // SAFETY: Passive hotkey summon on macOS: makes the `NSNonactivatingPanelMask` panel key
+            // for arrow/Enter keyboard navigation WITHOUT calling `activateIgnoringOtherApps:`, so
+            // external apps never receive `applicationDidResignActive`, while tracking `OWN_PANEL_HOLDS_KEY`
+            // so `relinquish_own_window_focus` drains key status synchronously before `Cmd+V`.
+            unsafe {
+                ensure_accessory_activation_policy();
+                if let Some(win) = resolve_role_window(WindowRole::Main) {
+                    apply_collection_behavior_to_nswindow(win, true);
+                    preserve_capture_protection_if_enabled(win);
+                    set_window_becomes_key_only_if_needed(win, false);
+                    msg_void1_ptr(win, sel(c"makeKeyAndOrderFront:"), null_mut());
+                    set_own_panel_holds_key(true);
+                }
+            }
+        }
+
+        fn set_main_window_no_activate_click(&self, enabled: bool) {
+            let _pool = AutoreleasePool::new();
+            // SAFETY: Synchronizes `NSPanel.becomesKeyOnlyIfNeeded` so clicks on history rows in
+            // passive/hover-expanded mode never steal keyWindow focus from the paste target.
+            unsafe {
+                if let Some(win) = resolve_role_window(WindowRole::Main) {
+                    set_window_becomes_key_only_if_needed(win, enabled);
                 }
             }
         }

@@ -26,7 +26,7 @@ mod foreground {
         ActiveWindowInfo, ForegroundWindowToken, PlatformError, ScreenRect, WindowRole,
         global_window_roles,
     };
-    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, POINT, RECT};
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, POINT};
     use windows::Win32::Graphics::Gdi::ClientToScreen;
     use windows::Win32::Security::{
         GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
@@ -40,17 +40,15 @@ mod foreground {
         QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, EnumWindows, GUITHREADINFO, GW_OWNER, GWL_EXSTYLE, GWL_STYLE,
-        GetForegroundWindow, GetGUIThreadInfo, GetWindow, GetWindowLongPtrW, GetWindowRect,
+        BringWindowToTop, EnumWindows, GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo,
         GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-        IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow, WS_CAPTION, WS_CHILD,
-        WS_EX_TOOLWINDOW, WS_MAXIMIZEBOX, WS_MINIMIZEBOX, WS_POPUP, WS_THICKFRAME,
+        IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow,
     };
     use windows::core::{BOOL, PWSTR};
 
     use crate::ffi::win32_hwnd::{
         OwnedHandle, ThreadInputAttachGuard, is_layered_window, is_substantial_visible_hwnd,
-        monitor_full_rect_for_window, register_main_hwnd,
+        register_main_hwnd, set_no_activate_click_mode,
     };
 
     fn read_window_title(hwnd: HWND) -> Option<String> {
@@ -355,78 +353,8 @@ mod foreground {
         should_block_for_uac_elevation(self_elevated, target_probe)
     }
 
-    /// Pure Win32 style/geometry classifier identifying transient focus-sensitive popups
-    /// (such as Chromium/Firefox browser extension popups and tray flyouts) that immediately
-    /// self-dismiss when another process steals OS foreground activation.
-    pub(super) fn classify_transient_popup_style(
-        style: u32,
-        ex_style: u32,
-        has_owner: bool,
-        win_rect: ScreenRect,
-        mon_rect: Option<ScreenRect>,
-    ) -> bool {
-        let is_popup = (style & WS_POPUP.0) != 0 && (style & WS_CHILD.0) == 0;
-        if !is_popup {
-            return false;
-        }
-        let main_frame_bits = WS_CAPTION.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0 | WS_MAXIMIZEBOX.0;
-        if (style & main_frame_bits) != 0 {
-            return false;
-        }
-        let is_toolwindow = (ex_style & WS_EX_TOOLWINDOW.0) != 0;
-        if !has_owner && !is_toolwindow {
-            return false;
-        }
-        let win_w = i64::from(win_rect.2) - i64::from(win_rect.0);
-        let win_h = i64::from(win_rect.3) - i64::from(win_rect.1);
-        if win_w < 40 || win_h < 40 {
-            return false;
-        }
-        if let Some((ml, mt, mr, mb)) = mon_rect {
-            let mon_w = (i64::from(mr) - i64::from(ml)).max(1);
-            let mon_h = (i64::from(mb) - i64::from(mt)).max(1);
-            // Exclude borderless fullscreen games or full-monitor overlays (`>= 75%` monitor area).
-            if win_w * win_h * 4 >= mon_w * mon_h * 3 {
-                return false;
-            }
-        }
-        true
-    }
-
-    pub(super) fn is_transient_popup_target(token: ForegroundWindowToken) -> bool {
-        if token.0 == 0 {
-            return false;
-        }
-        let hwnd = HWND(token.0 as *mut core::ffi::c_void);
-        // SAFETY: Validates `hwnd` liveness and process ownership before reading Win32 window
-        // styles, owner relationship, and screen bounds.
-        unsafe {
-            if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
-                return false;
-            }
-            let mut pid: u32 = 0;
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-            if pid == 0 || pid == std::process::id() {
-                return false;
-            }
-            let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-            let ex_style = GetWindowLongPtrW(hwnd, GWL_EXSTYLE) as u32;
-            let has_owner = GetWindow(hwnd, GW_OWNER)
-                .ok()
-                .is_some_and(|owner| !owner.0.is_null());
-            let mut wr = RECT::default();
-            if GetWindowRect(hwnd, &mut wr).is_err() {
-                return false;
-            }
-            let mon = monitor_full_rect_for_window(hwnd);
-            classify_transient_popup_style(
-                style,
-                ex_style,
-                has_owner,
-                (wr.left, wr.top, wr.right, wr.bottom),
-                mon,
-            )
-        }
+    pub(super) fn relinquish_own_window_focus() {
+        set_no_activate_click_mode(true);
     }
 
     pub(super) fn is_own_process_foreground() -> bool {
@@ -623,77 +551,6 @@ mod foreground {
         }
 
         #[test]
-        fn counterexample_browser_extension_popup_classified_as_transient_while_main_apps_are_not()
-        {
-            let mon = Some((0, 0, 1920, 1080));
-            // Chromium / Firefox browser extension popup: `WS_POPUP` bubble owned by the browser
-            // top-level window without `WS_THICKFRAME` / `WS_MINIMIZEBOX` / `WS_CAPTION`.
-            assert!(classify_transient_popup_style(
-                WS_POPUP.0,
-                0,
-                true,
-                (1420, 72, 1780, 612),
-                mon,
-            ));
-            // Unowned floating tray / IME flyout with `WS_EX_TOOLWINDOW`.
-            assert!(classify_transient_popup_style(
-                WS_POPUP.0,
-                WS_EX_TOOLWINDOW.0,
-                false,
-                (1520, 680, 1880, 1020),
-                mon,
-            ));
-            // Browser / Electron / VS Code main window (`WS_THICKFRAME | WS_MINIMIZEBOX`).
-            assert!(!classify_transient_popup_style(
-                WS_POPUP.0 | WS_THICKFRAME.0 | WS_MINIMIZEBOX.0,
-                0,
-                false,
-                (100, 80, 1600, 980),
-                mon,
-            ));
-            // Custom borderless standalone desktop app on taskbar (`WS_POPUP`, no owner, no toolwindow).
-            assert!(!classify_transient_popup_style(
-                WS_POPUP.0,
-                0,
-                false,
-                (300, 200, 1100, 820),
-                mon,
-            ));
-        }
-
-        #[test]
-        fn property_transient_popup_classifier_rejects_resizable_or_fullscreen_windows() {
-            let mon = Some((-1920, 0, 0, 1080));
-            for frame_bit in [
-                WS_CAPTION.0,
-                WS_THICKFRAME.0,
-                WS_MINIMIZEBOX.0,
-                WS_MAXIMIZEBOX.0,
-                WS_CHILD.0,
-            ] {
-                for has_owner in [false, true] {
-                    for tool in [0_u32, WS_EX_TOOLWINDOW.0] {
-                        assert!(!classify_transient_popup_style(
-                            WS_POPUP.0 | frame_bit,
-                            tool,
-                            has_owner,
-                            (-600, 80, -220, 560),
-                            mon,
-                        ));
-                    }
-                }
-            }
-            // Borderless fullscreen game or full-monitor overlay must never be treated as a small popup.
-            assert!(!classify_transient_popup_style(
-                WS_POPUP.0,
-                WS_EX_TOOLWINDOW.0,
-                true,
-                (-1920, 0, 0, 1080),
-                mon,
-            ));
-        }
-
-        #[test]
         fn is_foreground_window_rejects_null_and_invalid_tokens() {
             let backend = WinWindowFocusBackend::new();
             assert!(!backend.is_foreground_window(ForegroundWindowToken(0)));
@@ -804,8 +661,8 @@ impl WindowFocusBackend for WinWindowFocusBackend {
         foreground::is_foreground_target_elevated(token)
     }
 
-    fn is_transient_popup_target(&self, token: ForegroundWindowToken) -> bool {
-        foreground::is_transient_popup_target(token)
+    fn relinquish_own_window_focus(&self) {
+        foreground::relinquish_own_window_focus();
     }
 
     fn is_own_process_foreground(&self) -> bool {

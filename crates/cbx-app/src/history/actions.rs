@@ -76,7 +76,7 @@ impl HistoryPanel {
 
     /// Synchronously applies any pending debounced search query (called before `Enter` / paste
     /// activation so fast typists never paste a stale pre-filter entry).
-    pub(super) fn flush_pending_search(&mut self, cx: &mut Context<'_, Self>) -> bool {
+    pub(crate) fn flush_pending_search(&mut self, cx: &mut Context<'_, Self>) -> bool {
         self.search_debounce_task = None;
         let pending = self.pending_search_query.take();
         let live_text = self.search_input.read(cx).value().to_string();
@@ -460,6 +460,29 @@ impl HistoryPanel {
         {
             cx.stop_propagation();
         }
+    }
+
+    /// Appends `ch` to the search box, moves the caret to the end of the inserted character,
+    /// focuses the search input (requesting [`cbx_shell_fsm::PanelFocusMode::ActiveInput`]
+    /// promotion), and flushes the initial filter query immediately.
+    pub(crate) fn promote_and_type_into_search(
+        &mut self,
+        ch: char,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let token = ch.to_string();
+        if matches!(
+            handle_hotkey_key_down(&token),
+            HotkeyKeyDecision::SwallowRepeat
+        ) {
+            return;
+        }
+        self.focus_for_trigger(SearchFocusTrigger::ExplicitShortcut, window, cx);
+        self.search_input.update(cx, |state, cx| {
+            state.insert(token, window, cx);
+        });
+        let _ = self.flush_pending_search(cx);
     }
 
     /// Executes a canonical [`ShortcutAction`] resolved from either a GPUI `KeyDownEvent` or the

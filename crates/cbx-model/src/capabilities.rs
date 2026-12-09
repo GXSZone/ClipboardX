@@ -350,6 +350,7 @@ pub struct PlatformCapabilities {
     pub global_hotkey_supported: bool,
     pub portal_global_shortcuts: bool,
     pub global_hotkey_capture_hook: bool,
+    pub passive_overlay_key_hook: bool,
     pub native_drag_out: bool,
     pub absolute_screen_coords: bool,
     pub foreground_caret_tracking: bool,
@@ -381,6 +382,7 @@ impl PlatformCapabilities {
             global_hotkey_supported: true,
             portal_global_shortcuts: false,
             global_hotkey_capture_hook: true,
+            passive_overlay_key_hook: true,
             native_drag_out: true,
             absolute_screen_coords: true,
             foreground_caret_tracking: true,
@@ -412,6 +414,7 @@ impl PlatformCapabilities {
             global_hotkey_supported: true,
             portal_global_shortcuts: false,
             global_hotkey_capture_hook: false,
+            passive_overlay_key_hook: false,
             native_drag_out: true,
             absolute_screen_coords: true,
             foreground_caret_tracking: accessibility_granted,
@@ -443,6 +446,7 @@ impl PlatformCapabilities {
             global_hotkey_supported: true,
             portal_global_shortcuts: false,
             global_hotkey_capture_hook: false,
+            passive_overlay_key_hook: false,
             native_drag_out: true,
             absolute_screen_coords: true,
             foreground_caret_tracking: false,
@@ -481,6 +485,7 @@ impl PlatformCapabilities {
             global_hotkey_supported: false,
             portal_global_shortcuts: false,
             global_hotkey_capture_hook: false,
+            passive_overlay_key_hook: false,
             native_drag_out: has_xwayland,
             absolute_screen_coords: has_xwayland,
             foreground_caret_tracking: false,
@@ -558,6 +563,17 @@ impl PlatformCapabilities {
 
     pub const fn has_custom_shadow_margin(&self) -> bool {
         self.custom_shadow_margin_logical > 0.0
+    }
+
+    pub const fn supports_passive_overlay_key_hook(&self) -> bool {
+        self.passive_overlay_key_hook
+    }
+
+    /// Returns whether the history panel can be opened and summoned without claiming OS foreground
+    /// application focus (`WindowOptions::focus = false`), either via a passive low-level keyboard
+    /// hook (Windows) or a non-activating key panel (macOS `NSPanel`).
+    pub const fn supports_non_activating_panel_summon(&self) -> bool {
+        self.passive_overlay_key_hook || matches!(self.session, DisplaySession::MacOsCocoa)
     }
 
     pub const fn uses_fixed_hover_popup_canvas(&self) -> bool {

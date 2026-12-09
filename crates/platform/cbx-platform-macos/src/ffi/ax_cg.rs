@@ -31,6 +31,7 @@ unsafe extern "C" {
     fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
     pub(crate) fn AXUIElementCreateSystemWide() -> *mut c_void;
     pub(crate) fn AXUIElementCreateApplication(pid: i32) -> *mut c_void;
+    pub(crate) fn AXUIElementGetPid(element: *const c_void, pid: *mut i32) -> i32;
     pub(crate) fn AXUIElementCopyAttributeValue(
         element: *mut c_void,
         attribute: *const c_void,

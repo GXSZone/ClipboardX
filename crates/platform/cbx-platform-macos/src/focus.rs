@@ -53,6 +53,31 @@ pub fn is_valid_ax_caret_size(width_pts: f64, height_pts: f64) -> bool {
         && (0.0..=200.0).contains(&width_pts)
 }
 
+/// Pure gate deciding whether `target_pid` genuinely owns macOS keyboard routing prior to emitting
+/// synthetic `Cmd+V` keystrokes.
+///
+/// Rejects false-positive readiness whenever ClipboardX's own `NonactivatingPanel` still holds
+/// `[NSApp keyWindow]` (`own_holds_key == true`) or when Accessibility reports ClipboardX itself
+/// (`ax_focused_pid == Some(self_pid)`) as the focused keyboard receiver.
+pub const fn is_macos_target_ready_for_paste(
+    own_holds_key: bool,
+    frontmost_pid: Option<i32>,
+    ax_focused_pid: Option<i32>,
+    self_pid: i32,
+    target_pid: i32,
+) -> bool {
+    if target_pid <= 0 || own_holds_key {
+        return false;
+    }
+    if !matches!(frontmost_pid, Some(fp) if fp == target_pid) {
+        return false;
+    }
+    if matches!(ax_focused_pid, Some(ap) if ap == self_pid) {
+        return false;
+    }
+    true
+}
+
 /// macOS AppKit / Accessibility / CoreGraphics backend implementing [`WindowFocusBackend`].
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MacosWindowFocusBackend;
@@ -77,31 +102,34 @@ mod macos_impl {
     use cbx_platform_shared::WindowFocusBackend;
 
     use super::{
-        MacosWindowFocusBackend, POPUP_VISIBLE_COLLECTION_BEHAVIOR, is_valid_ax_caret_size,
-        popup_collection_behavior, popup_logical_corner_radius,
+        MacosWindowFocusBackend, POPUP_VISIBLE_COLLECTION_BEHAVIOR,
+        is_macos_target_ready_for_paste, is_valid_ax_caret_size, popup_collection_behavior,
+        popup_logical_corner_radius,
     };
     use crate::ffi::appkit::{
-        NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS, NS_APPLICATION_ACTIVATION_POLICY_REGULAR,
-        NS_FLOATING_WINDOW_LEVEL, apply_transparent_custom_shadow_chrome,
-        capture_active_window_for_role, cursor_screen_pos_phys, expand_bounds_by_margin,
-        inset_rect_by_margin, main_window_corner_radius_phys_at, main_window_visual_rect_phys,
-        monitor_work_area_at_phys, resolve_role_window, set_window_frame_phys, shared_application,
-        shared_workspace, snapshot_display_space, window_frame_rect_phys,
+        NS_APPLICATION_ACTIVATE_ALL_WINDOWS, NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS,
+        NS_APPLICATION_ACTIVATION_POLICY_REGULAR, NS_FLOATING_WINDOW_LEVEL,
+        apply_transparent_custom_shadow_chrome, capture_active_window_for_role,
+        cursor_screen_pos_phys, expand_bounds_by_margin, inset_rect_by_margin,
+        main_window_corner_radius_phys_at, main_window_visual_rect_phys, monitor_work_area_at_phys,
+        own_panel_holds_key, relinquish_all_own_key_windows, resolve_role_window,
+        set_own_panel_holds_key, set_window_frame_phys, shared_application, shared_workspace,
+        snapshot_display_space, window_frame_rect_phys,
     };
     use crate::ffi::ax_cg::{
         AXUIElementCopyAttributeValue, AXUIElementCopyParameterizedAttributeValue,
-        AXUIElementCreateApplication, AXUIElementCreateSystemWide, AXValueGetValue,
-        CFArrayGetCount, CFArrayGetValueAtIndex, CFBooleanGetTypeID, CFBooleanGetValue,
-        CFDictionaryGetValue, CFGetTypeID, CGRectMakeWithDictionaryRepresentation,
-        CGWindowListCopyWindowInfo, CfGuard, K_AX_VALUE_TYPE_CGPOINT, K_AX_VALUE_TYPE_CGRECT,
-        K_AX_VALUE_TYPE_CGSIZE, K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS,
-        K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, cf_str, cfnumber_to_i32, cfstring_to_rust,
-        is_accessibility_trusted,
+        AXUIElementCreateApplication, AXUIElementCreateSystemWide, AXUIElementGetPid,
+        AXValueGetValue, CFArrayGetCount, CFArrayGetValueAtIndex, CFBooleanGetTypeID,
+        CFBooleanGetValue, CFDictionaryGetValue, CFGetTypeID,
+        CGRectMakeWithDictionaryRepresentation, CGWindowListCopyWindowInfo, CfGuard,
+        K_AX_VALUE_TYPE_CGPOINT, K_AX_VALUE_TYPE_CGRECT, K_AX_VALUE_TYPE_CGSIZE,
+        K_CG_WINDOW_LIST_EXCLUDE_DESKTOP_ELEMENTS, K_CG_WINDOW_LIST_OPTION_ON_SCREEN_ONLY, cf_str,
+        cfnumber_to_i32, cfstring_to_rust, is_accessibility_trusted,
     };
     use crate::ffi::objc::{
-        AutoreleasePool, CgPoint, CgRect, CgSize, cls, msg_bool0, msg_bool1_usize, msg_f64_0,
-        msg_i32_0, msg_isize0, msg_ptr0, msg_ptr1_i32, msg_ptr1_usize, msg_usize0, msg_void0,
-        msg_void1_bool, msg_void1_f64, msg_void1_isize, msg_void1_ptr, msg_void1_usize,
+        AutoreleasePool, CgPoint, CgRect, CgSize, cls, msg_bool0, msg_bool1_ptr, msg_bool1_usize,
+        msg_f64_0, msg_i32_0, msg_isize0, msg_ptr0, msg_ptr1_i32, msg_ptr1_usize, msg_usize0,
+        msg_void0, msg_void1_bool, msg_void1_f64, msg_void1_isize, msg_void1_ptr, msg_void1_usize,
         nsstring_to_rust_trimmed, sel,
     };
 
@@ -117,6 +145,34 @@ mod macos_impl {
             msg_i32_0(app, sel(c"processIdentifier"))
         };
         if pid > 0 { Some(pid) } else { None }
+    }
+
+    fn query_ax_focused_application_pid() -> Option<i32> {
+        if !is_accessibility_trusted() {
+            return None;
+        }
+        let attr_app = cf_str("AXFocusedApplication")?;
+        // SAFETY: Thread-safe system-wide Accessibility query inspecting `AXFocusedApplication`'s PID.
+        unsafe {
+            let sys = AXUIElementCreateSystemWide();
+            let sys_guard = CfGuard::from_owned(sys.cast())?;
+            let mut app_raw: *mut c_void = null_mut();
+            if AXUIElementCopyAttributeValue(
+                sys_guard.as_ptr().cast_mut(),
+                attr_app.as_ptr(),
+                &mut app_raw,
+            ) != 0
+            {
+                return None;
+            }
+            let app_guard = CfGuard::from_owned(app_raw.cast())?;
+            let mut pid: i32 = 0;
+            if AXUIElementGetPid(app_guard.as_ptr(), &mut pid) == 0 && pid > 0 {
+                Some(pid)
+            } else {
+                None
+            }
+        }
     }
 
     fn copy_focused_ax_window(pid: i32) -> Option<CfGuard> {
@@ -405,6 +461,7 @@ mod macos_impl {
             &self,
             token: ForegroundWindowToken,
         ) -> Result<(), PlatformError> {
+            self.relinquish_own_window_focus();
             let Ok(pid) = i32::try_from(token.0) else {
                 return Ok(());
             };
@@ -412,35 +469,59 @@ mod macos_impl {
                 return Ok(());
             }
             let _pool = AutoreleasePool::new();
-            // SAFETY: Activates the target application by PID via `NSRunningApplication`.
+            // SAFETY: Yields cooperative activation on macOS 14+ when available and activates the
+            // target `NSRunningApplication` by PID so its key window regains keyboard focus immediately.
             unsafe {
-                let app = msg_ptr1_i32(
+                let target_app = msg_ptr1_i32(
                     cls(c"NSRunningApplication"),
                     sel(c"runningApplicationWithProcessIdentifier:"),
                     pid,
                 );
-                if !app.is_null() {
+                if !target_app.is_null() {
+                    let ns_app = shared_application();
+                    if !ns_app.is_null() {
+                        let yield_sel = sel(c"yieldActivationToApplication:");
+                        if msg_bool1_ptr(ns_app, sel(c"respondsToSelector:"), yield_sel) {
+                            msg_void1_ptr(ns_app, yield_sel, target_app);
+                        }
+                    }
                     let _ = msg_bool1_usize(
-                        app,
+                        target_app,
                         sel(c"activateWithOptions:"),
-                        NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS,
+                        NS_APPLICATION_ACTIVATE_ALL_WINDOWS
+                            | NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS,
                     );
                 }
             }
             Ok(())
         }
 
+        fn relinquish_own_window_focus(&self) {
+            let _pool = AutoreleasePool::new();
+            // SAFETY: Synchronously resigns any ClipboardX `keyWindow` and deactivates `NSApp`.
+            unsafe {
+                relinquish_all_own_key_windows();
+            }
+        }
+
         fn is_foreground_window(&self, token: ForegroundWindowToken) -> bool {
             let Ok(target_pid) = i32::try_from(token.0) else {
                 return false;
             };
-            if target_pid <= 0 {
-                return false;
-            }
-            frontmost_application_pid() == Some(target_pid)
+            let self_pid = std::process::id() as i32;
+            is_macos_target_ready_for_paste(
+                own_panel_holds_key(),
+                frontmost_application_pid(),
+                query_ax_focused_application_pid(),
+                self_pid,
+                target_pid,
+            )
         }
 
         fn is_own_process_foreground(&self) -> bool {
+            if own_panel_holds_key() {
+                return true;
+            }
             let self_pid = std::process::id() as i32;
             frontmost_application_pid() == Some(self_pid)
         }
@@ -634,6 +715,7 @@ mod macos_impl {
                         msg_void0(win, sel(c"invalidateShadow"));
                     }
                     msg_void1_ptr(win, sel(c"makeKeyAndOrderFront:"), null_mut());
+                    set_own_panel_holds_key(true);
                 }
             }
         }
@@ -709,6 +791,7 @@ mod macos_impl {
                     && msg_bool0(win, sel(c"isVisible"))
                 {
                     msg_void1_ptr(win, sel(c"makeKeyAndOrderFront:"), null_mut());
+                    set_own_panel_holds_key(true);
                 }
             }
         }
@@ -879,5 +962,46 @@ mod tests {
         assert_eq!(hid & NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES, 0);
         assert_eq!(popup_logical_corner_radius(24, 2.0), 12.0);
         assert_eq!(popup_logical_corner_radius(12, 0.0), 12.0);
+    }
+
+    #[test]
+    fn counterexample_nonactivating_panel_holding_key_window_blocks_premature_cmd_v_paste() {
+        let self_pid = 9001;
+        let editor_pid = 4242;
+
+        // Exact macOS capsule click failure scenario: `NSWorkspace.frontmostApplication` still
+        // reports `editor_pid`, while ClipboardX's shrinking `NSPanel` holds `[NSApp keyWindow]`
+        // or Accessibility keyboard focus.
+        assert!(!is_macos_target_ready_for_paste(
+            true,
+            Some(editor_pid),
+            Some(editor_pid),
+            self_pid,
+            editor_pid,
+        ));
+        assert!(!is_macos_target_ready_for_paste(
+            false,
+            Some(editor_pid),
+            Some(self_pid),
+            self_pid,
+            editor_pid,
+        ));
+
+        // Once `relinquish_own_window_focus` resigns keyWindow and Accessibility focus leaves
+        // `self_pid`, paste emission proceeds cleanly.
+        assert!(is_macos_target_ready_for_paste(
+            false,
+            Some(editor_pid),
+            Some(editor_pid),
+            self_pid,
+            editor_pid,
+        ));
+        assert!(is_macos_target_ready_for_paste(
+            false,
+            Some(editor_pid),
+            None,
+            self_pid,
+            editor_pid,
+        ));
     }
 }

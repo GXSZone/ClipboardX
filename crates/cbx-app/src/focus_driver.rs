@@ -4,6 +4,7 @@
 //! focus transfer methods, keeping live toolkit focus synchronized with [`cbx_shell_fsm::FocusStack`].
 
 use cbx_shell_fsm::{FocusStack, FocusTarget};
+use cbx_ui_primitives::request_active_input_promotion;
 use gpui_kit::component::input::{InputState, TextareaState};
 use gpui_kit::{App, Entity, FocusHandle, Window};
 
@@ -31,6 +32,7 @@ pub fn focus_text_input(
     window: &mut Window,
     cx: &mut App,
 ) {
+    request_active_input_promotion();
     if let Some((stack, focus_target)) = target {
         stack.push(focus_target);
     }
@@ -46,6 +48,7 @@ pub fn focus_textarea(
     window: &mut Window,
     cx: &mut App,
 ) {
+    request_active_input_promotion();
     if let Some((stack, focus_target)) = target {
         stack.push(focus_target);
     }

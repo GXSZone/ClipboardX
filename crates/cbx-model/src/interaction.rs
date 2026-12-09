@@ -115,6 +115,7 @@ pub struct WindowInputArbiter {
     held_hotkey: Option<String>,
     pointer: PointerGesture,
     last_drag_consumed: bool,
+    active_input_promotion_requested: bool,
 }
 
 impl Default for WindowInputArbiter {
@@ -129,6 +130,7 @@ impl WindowInputArbiter {
             held_hotkey: None,
             pointer: PointerGesture::Idle,
             last_drag_consumed: false,
+            active_input_promotion_requested: false,
         }
     }
 
@@ -207,6 +209,17 @@ impl WindowInputArbiter {
     pub fn on_text_input_mouse_down(&mut self) {
         self.pointer = PointerGesture::TextInputShielded;
         self.last_drag_consumed = false;
+        self.active_input_promotion_requested = true;
+    }
+
+    pub fn request_active_input_promotion(&mut self) {
+        self.active_input_promotion_requested = true;
+    }
+
+    pub fn take_active_input_promotion_request(&mut self) -> bool {
+        let requested = self.active_input_promotion_requested;
+        self.active_input_promotion_requested = false;
+        requested
     }
 
     pub fn on_interactive_mouse_down(&mut self) {
@@ -280,6 +293,7 @@ impl WindowInputArbiter {
         self.held_hotkey = None;
         self.pointer = PointerGesture::Idle;
         self.last_drag_consumed = false;
+        self.active_input_promotion_requested = false;
     }
 }
 

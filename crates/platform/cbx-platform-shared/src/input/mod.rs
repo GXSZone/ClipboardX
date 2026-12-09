@@ -9,7 +9,8 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Instant;
 
 use cbx_model::{
-    HotkeyEventKind, HotkeyTriggerMode, MouseTriggerButton, PlatformError, SimulatedKey,
+    HotkeyEventKind, HotkeyTriggerMode, MouseTriggerButton, PassivePanelKeyEvent, PlatformError,
+    SimulatedKey,
 };
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 pub use keymap::*;
@@ -39,6 +40,9 @@ pub struct HotkeyRegistrationIssue {
 
 pub type HotkeyRegistrationIssueCallback =
     Arc<dyn Fn(HotkeyRegistrationIssue) + Send + Sync + 'static>;
+
+/// Callback invoked when a passive-overlay keystroke is queued from an OS low-level hook thread.
+pub type PassiveOverlayWakeupCallback = Arc<dyn Fn() + Send + Sync + 'static>;
 
 /// Active global hotkey subscription handle (unregisters OS shortcuts when dropped).
 pub trait HotkeySubscription {
@@ -144,6 +148,17 @@ pub trait InputBackend: Send + Sync {
     /// subject to a per-process cooldown so missing permissions never fail silently.
     fn request_accessibility_permission_prompt(&self) -> bool {
         self.is_accessibility_trusted()
+    }
+
+    /// Registers the UI wakeup callback invoked whenever a passive-overlay keystroke arrives.
+    fn set_passive_overlay_wakeup(&self, _wakeup: Option<PassiveOverlayWakeupCallback>) {}
+
+    /// Enables or disables low-level keyboard routing for [`cbx_shell_fsm::PanelFocusMode::PassiveOverlay`].
+    fn set_passive_overlay_key_capture(&self, _enabled: bool) {}
+
+    /// Non-blocking poll draining the next routed keystroke while in passive-overlay mode.
+    fn poll_passive_overlay_key(&self) -> Option<PassivePanelKeyEvent> {
+        None
     }
 }
 

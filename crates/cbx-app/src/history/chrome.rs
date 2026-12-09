@@ -431,22 +431,11 @@ impl HistoryPanel {
                         MouseButton::Left,
                         cx.listener(|this, _, window, cx| {
                             (this.on_request)(PanelRequest::CloseExternalContextMenu);
-                            this.runtime
-                                .platform
-                                .window_frame
-                                .set_main_window_no_activate_click(false);
                             this.focus_for_trigger(
                                 cbx_shell_fsm::SearchFocusTrigger::ExplicitPointerClick,
                                 window,
                                 cx,
                             );
-                            if !window.is_window_active() {
-                                let platform = std::sync::Arc::clone(&this.runtime.platform);
-                                cx.spawn(async move |_, _| {
-                                    platform.window_frame.bring_main_window_to_front(true);
-                                })
-                                .detach();
-                            }
                         }),
                     )
                     .child(app_icon(AppIcon::Search, search_icon_sz, search_icon_fg))

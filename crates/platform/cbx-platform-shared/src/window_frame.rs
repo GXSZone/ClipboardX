@@ -35,6 +35,13 @@ pub trait WindowFrameBackend: Send + Sync {
         self.set_main_window_topmost(keep_topmost);
     }
 
+    /// Shows the main floating panel ready for passive keyboard navigation without activating
+    /// the ClipboardX application process (`NonactivatingPanel` key window on macOS; non-activating
+    /// `SW_SHOWNOACTIVATE` paired with low-level key routing on Windows).
+    fn show_main_window_passive_key(&self, keep_topmost: bool) {
+        self.show_main_window_no_activate(keep_topmost);
+    }
+
     /// Controls whether mouse clicks on the main floating window suppress automatic OS foreground
     /// activation (`WM_MOUSEACTIVATE -> MA_NOACTIVATE`) so transient external popups stay open.
     fn set_main_window_no_activate_click(&self, _enabled: bool) {}

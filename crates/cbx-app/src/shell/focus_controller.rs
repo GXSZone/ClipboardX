@@ -3,22 +3,31 @@
 
 use std::time::{Duration, Instant};
 
-use cbx_model::{ScreenRect, WindowBlurBehavior, WindowPopupPosition};
+use cbx_model::{
+    PassivePanelKeyEvent, ScreenRect, ShortcutAction, WindowBlurBehavior, WindowPopupPosition,
+};
 use cbx_platform::{PlatformBundle, cleanup_stale_temp_drag_pngs};
 use cbx_shell_fsm::{
-    BLUR_DEBOUNCE_MS, FOREGROUND_LOCK_CLICK_GRACE_MS, IdleReclaimTier, UnfocusedDismissDecision,
-    UnfocusedPanelDismissInput, compute_standby_poll_interval, evaluate_unfocused_panel_dismiss,
-    should_close_tray_menu, should_promote_hover_expanded_to_focused,
+    BLUR_DEBOUNCE_MS, FOREGROUND_LOCK_CLICK_GRACE_MS, IdleReclaimTier, MouseHoldOutcome,
+    PASSIVE_OVERLAY_ANCHOR_SWITCH_GRACE_MS, PASSIVE_OVERLAY_OUTSIDE_CLICK_GRACE_MS, PanelFocusMode,
+    PassiveOverlayDismissInput, UnfocusedDismissDecision, UnfocusedPanelDismissInput,
+    compute_standby_poll_interval, evaluate_unfocused_panel_dismiss, should_close_tray_menu,
+    should_dismiss_passive_overlay, should_promote_hover_expanded_to_focused,
 };
-use cbx_ui_primitives::{is_blind_dragging, is_hotkey_held, reset_window_input_arbiter};
+use cbx_ui_primitives::{
+    is_blind_dragging, is_hotkey_held, reset_window_input_arbiter,
+    take_active_input_promotion_request,
+};
 use gpui_kit::App;
 
 use crate::image_registry::release_gpu_image;
 use crate::platform_bridge::{
     needs_window_active_poll, resolve_panel_focus, should_poll_hover_preview_activation,
-    uses_strict_os_foreground_focus,
+    static_capabilities, uses_strict_os_foreground_focus,
 };
-use crate::shell::effect_executor::schedule_hover_popup_restore_main_focus;
+use crate::shell::effect_executor::{
+    MainWindowShowAction, schedule_hover_popup_restore_main_focus, schedule_main_window_placement,
+};
 use crate::shell::{FloatingStage, ShellController};
 
 /// Resolves live caret screen rectangle and its containing monitor work area when `FollowCaret`
@@ -108,11 +117,16 @@ impl ShellController {
         {
             self.runtime.restore_foreground_now();
         }
-        self.non_activating_target = None;
+        self.runtime
+            .platform
+            .input
+            .set_passive_overlay_key_capture(false);
+        self.panel_focus_mode = PanelFocusMode::PassiveOverlay;
+        self.passive_anchor_target = None;
         self.runtime
             .platform
             .window_frame
-            .set_main_window_no_activate_click(false);
+            .set_main_window_no_activate_click(true);
         self.last_window_focused = false;
         self.awaiting_initial_focus = false;
         self.panel_opened_at = None;
@@ -258,6 +272,189 @@ impl ShellController {
         }
         // Stage 2: Launch background foreground verification and synthetic paste injection if queued.
         self.runtime.dispatch_pending_auto_paste();
+    }
+
+    /// Promotes the visible history panel from [`PanelFocusMode::PassiveOverlay`] into
+    /// [`PanelFocusMode::ActiveInput`], disabling passive key interception and activating the
+    /// native window so OS text input and IME composition attach cleanly.
+    pub(super) fn promote_to_active_input(&mut self, cx: &mut App) {
+        self.runtime
+            .platform
+            .input
+            .set_passive_overlay_key_capture(false);
+        self.runtime
+            .platform
+            .window_frame
+            .set_main_window_no_activate_click(false);
+        self.passive_anchor_target = None;
+        if self.panel_focus_mode == PanelFocusMode::ActiveInput && self.last_window_focused {
+            return;
+        }
+        self.panel_focus_mode = PanelFocusMode::ActiveInput;
+        self.blur_started_at = None;
+        self.awaiting_initial_focus = false;
+        self.last_window_focused = true;
+
+        let mut is_pinned = false;
+        if let Some((handle, view)) = self.active_window.as_ref().cloned() {
+            let _ = handle.update(cx, |_, _, cx| {
+                view.update(cx, |ws, cx| {
+                    is_pinned = ws.is_window_pinned();
+                    ws.hover_expanded_panel = false;
+                    ws.is_focused = true;
+                    cx.notify();
+                });
+            });
+        }
+        let cfg = self.runtime.snapshot_config();
+        let keep_topmost = is_pinned || cfg.blur_behavior != WindowBlurBehavior::AutoHide;
+        schedule_main_window_placement(
+            &self.window_placement_gen,
+            None,
+            Some(MainWindowShowAction::Activate { keep_topmost }),
+            cx,
+        );
+    }
+
+    /// Drains any pending active-input promotion requests (triggered by pointer clicks or shortcut
+    /// focus transfers into text inputs) and routes queued passive-overlay keystrokes into
+    /// [`crate::history::HistoryPanel`].
+    pub(super) fn drain_passive_overlay_keys(&mut self, cx: &mut App) {
+        if take_active_input_promotion_request() {
+            if !self.main_window_hidden && self.is_full_panel_visible(cx) {
+                self.promote_to_active_input(cx);
+            }
+        }
+
+        while let Some(pev) = self.runtime.platform.input.poll_passive_overlay_key() {
+            if self.main_window_hidden || !self.is_full_panel_visible(cx) {
+                self.runtime
+                    .platform
+                    .input
+                    .set_passive_overlay_key_capture(false);
+                break;
+            }
+            match pev {
+                PassivePanelKeyEvent::Action(action) => {
+                    if self.context_popup_window.is_some()
+                        && action == ShortcutAction::HideOrClearSearch
+                    {
+                        self.close_external_context_menu(cx);
+                        continue;
+                    }
+                    if action.promotes_to_active_input() {
+                        self.promote_to_active_input(cx);
+                    }
+                    if let Some((handle, view)) = self.active_window.as_ref().cloned() {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            view.update(cx, |ws, cx| {
+                                if !ws.is_on_settings() {
+                                    ws.history.update(cx, |h, cx| {
+                                        let search_empty = h.search_query.is_empty();
+                                        let _ = h.dispatch_shortcut_action(
+                                            action,
+                                            false,
+                                            search_empty,
+                                            window,
+                                            cx,
+                                        );
+                                    });
+                                }
+                            });
+                        });
+                    }
+                }
+                PassivePanelKeyEvent::TypeToSearch(ch) => {
+                    // Defer `promote_to_active_input` until `promote_and_type_into_search`
+                    // confirms `ch` is not a residual summon-hotkey main-key auto-repeat
+                    // (`SwallowRepeat`), which sets the promotion request via `focus_for_trigger`.
+                    if let Some((handle, view)) = self.active_window.as_ref().cloned() {
+                        let _ = handle.update(cx, |_, window, cx| {
+                            view.update(cx, |ws, cx| {
+                                if !ws.is_on_settings() {
+                                    ws.history.update(cx, |h, cx| {
+                                        h.promote_and_type_into_search(ch, window, cx);
+                                    });
+                                }
+                            });
+                        });
+                    }
+                }
+            }
+        }
+
+        if take_active_input_promotion_request()
+            && !self.main_window_hidden
+            && self.is_full_panel_visible(cx)
+        {
+            self.promote_to_active_input(cx);
+        }
+    }
+
+    pub(super) fn poll_mouse_hold_trigger(
+        &mut self,
+        cfg: &cbx_model::AppConfig,
+        now: Instant,
+        cx: &mut App,
+    ) {
+        if !cfg.mouse_trigger_button.is_enabled() {
+            if self.mouse_hold_active {
+                self.mouse_hold_active = false;
+            }
+            self.mouse_hold_fsm.reset();
+            return;
+        }
+
+        let button_down = self
+            .runtime
+            .platform
+            .input
+            .is_mouse_trigger_button_down(cfg.mouse_trigger_button);
+        if !button_down && !self.mouse_hold_active {
+            self.mouse_hold_fsm.reset();
+            return;
+        }
+
+        let other_or_panel_active = self.is_full_panel_visible(cx)
+            || self.tray_menu_window.is_some()
+            || self.runtime.platform.input.is_left_mouse_button_down();
+        let cursor_pos = if button_down {
+            self.runtime.platform.display.cursor_screen_pos()
+        } else {
+            None
+        };
+        let scale = if button_down {
+            self.estimated_target_scale(
+                self.runtime.platform.display.cursor_monitor_work_area(),
+                cx,
+            )
+        } else {
+            1.0
+        };
+        let now_ms = now
+            .saturating_duration_since(self.mouse_hold_epoch)
+            .as_millis() as u64;
+
+        match self.mouse_hold_fsm.tick(
+            button_down,
+            other_or_panel_active,
+            cursor_pos,
+            now_ms,
+            cfg.mouse_hold_threshold_ms,
+            scale,
+        ) {
+            MouseHoldOutcome::Idle => {
+                self.mouse_hold_active = false;
+            }
+            MouseHoldOutcome::Holding => {
+                self.mouse_hold_active = true;
+                self.quiet_idle_since = None;
+            }
+            MouseHoldOutcome::SummonAtCursor { cursor_x, cursor_y } => {
+                self.mouse_hold_active = false;
+                self.summon_panel_at_cursor((cursor_x, cursor_y), cx);
+            }
+        }
     }
 
     pub(super) fn poll_tray_menu_focus(&mut self, cx: &mut App) {
@@ -517,17 +714,21 @@ impl ShellController {
             }
         }
 
+        if !in_capsule && on_settings && self.panel_focus_mode == PanelFocusMode::PassiveOverlay {
+            self.promote_to_active_input(cx);
+        }
+
         if now_focused {
             self.blur_started_at = None;
             self.awaiting_initial_focus = false;
             if ws_hover_expanded && !in_capsule {
-                let mut promoted = false;
+                let mut should_promote = false;
                 let _ = handle.update(cx, |_, window, cx| {
                     view.update(cx, |ws, cx| {
                         if should_promote_hover_expanded_to_focused(
                             ws.hover_expand_lock_state(window, cx),
                         ) {
-                            promoted = true;
+                            should_promote = true;
                             let allow_expand = self
                                 .suppress_focus_expand_until
                                 .is_none_or(|until| now >= until);
@@ -535,13 +736,8 @@ impl ShellController {
                         }
                     });
                 });
-                if promoted {
-                    self.non_activating_target = None;
-                    self.runtime
-                        .platform
-                        .window_frame
-                        .set_main_window_no_activate_click(false);
-                    self.last_window_focused = true;
+                if should_promote {
+                    self.promote_to_active_input(cx);
                 } else {
                     self.runtime
                         .platform
@@ -550,12 +746,6 @@ impl ShellController {
                     self.last_window_focused = true;
                 }
             } else {
-                if self.non_activating_target.take().is_some() {
-                    self.runtime
-                        .platform
-                        .window_frame
-                        .set_main_window_no_activate_click(false);
-                }
                 if !self.last_window_focused {
                     self.last_window_focused = true;
                     let allow_expand = !in_capsule
@@ -570,40 +760,53 @@ impl ShellController {
                 }
             }
         } else {
-            // Keep mouse clicks non-activating while hovered from the capsule or while targeting
-            // a focus-sensitive transient popup (e.g. a browser extension popup).
-            let keep_no_activate =
-                !in_capsule && (ws_hover_expanded || self.non_activating_target.is_some());
-            self.runtime
-                .platform
-                .window_frame
-                .set_main_window_no_activate_click(keep_no_activate);
-
             let in_open_blur_suppress_window =
                 self.suppress_blur_until.is_some_and(|until| now < until);
-            if let Some(transient_tok) = self.non_activating_target
+            let clicked_outside =
+                cursor_over_opt == Some(false) && !over_preview && mouse_just_pressed;
+
+            if self.panel_focus_mode == PanelFocusMode::PassiveOverlay
                 && !in_capsule
+                && static_capabilities().supports_passive_overlay_key_hook()
             {
-                if blur_exempt || on_settings || in_open_blur_suppress_window {
-                    return;
-                }
-                let clicked_outside =
-                    cursor_over_opt == Some(false) && !over_preview && mouse_just_pressed;
-                let grace_elapsed = self
-                    .panel_opened_at
-                    .is_none_or(|opened| now.duration_since(opened) >= Duration::from_millis(240));
-                let popup_closed_or_switched = grace_elapsed
-                    && !self
-                        .runtime
-                        .platform
-                        .window_focus
-                        .is_foreground_window(transient_tok);
-                if clicked_outside || popup_closed_or_switched {
-                    self.non_activating_target = None;
+                self.runtime
+                    .platform
+                    .window_frame
+                    .set_main_window_no_activate_click(true);
+                let outside_click_grace_elapsed = self.panel_opened_at.is_none_or(|opened| {
+                    now.duration_since(opened)
+                        >= Duration::from_millis(PASSIVE_OVERLAY_OUTSIDE_CLICK_GRACE_MS)
+                });
+                let anchor_switch_grace_elapsed = self.panel_opened_at.is_none_or(|opened| {
+                    now.duration_since(opened)
+                        >= Duration::from_millis(PASSIVE_OVERLAY_ANCHOR_SWITCH_GRACE_MS)
+                });
+                let (has_anchor_target, anchor_still_foreground) = match self.passive_anchor_target
+                {
+                    Some(tok) => (
+                        true,
+                        self.runtime.platform.window_focus.is_foreground_window(tok),
+                    ),
+                    None => (false, true),
+                };
+                if should_dismiss_passive_overlay(PassiveOverlayDismissInput {
+                    in_capsule,
+                    closing_to_idle: ws_closing_to_idle,
+                    hover_expanded: ws_hover_expanded,
+                    blur_exempt,
+                    on_settings,
+                    in_open_blur_suppress_window,
+                    clicked_outside,
+                    outside_click_grace_elapsed,
+                    has_anchor_target,
+                    anchor_still_foreground,
+                    anchor_switch_grace_elapsed,
+                }) {
                     self.runtime
                         .platform
-                        .window_frame
-                        .set_main_window_no_activate_click(false);
+                        .input
+                        .set_passive_overlay_key_capture(false);
+                    self.passive_anchor_target = None;
                     if cfg.blur_behavior == WindowBlurBehavior::AutoHide {
                         self.hide_panel(cx);
                     } else {
@@ -613,8 +816,11 @@ impl ShellController {
                 return;
             }
 
-            let clicked_outside =
-                cursor_over_opt == Some(false) && !over_preview && mouse_just_pressed;
+            self.runtime
+                .platform
+                .window_frame
+                .set_main_window_no_activate_click(!in_capsule && ws_hover_expanded);
+
             let outside_click_grace_elapsed = self.panel_opened_at.is_none_or(|opened| {
                 now.duration_since(opened) >= Duration::from_millis(FOREGROUND_LOCK_CLICK_GRACE_MS)
             });
