@@ -278,6 +278,9 @@ impl ShellController {
     /// [`PanelFocusMode::ActiveInput`], disabling passive key interception and activating the
     /// native window so OS text input and IME composition attach cleanly.
     pub(super) fn promote_to_active_input(&mut self, cx: &mut App) {
+        if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
+            sm.mark_interacted();
+        }
         self.runtime
             .platform
             .input
@@ -333,6 +336,9 @@ impl ShellController {
                     .input
                     .set_passive_overlay_key_capture(false);
                 break;
+            }
+            if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
+                sm.mark_interacted();
             }
             match pev {
                 PassivePanelKeyEvent::Action(action) => {
@@ -674,6 +680,13 @@ impl ShellController {
         let any_mouse_down = self.runtime.platform.input.is_any_mouse_button_down();
         let mouse_just_pressed = any_mouse_down && !self.last_any_mouse_down;
         self.last_any_mouse_down = any_mouse_down;
+        if !in_capsule
+            && mouse_just_pressed
+            && cursor_over_opt == Some(true)
+            && let Ok(mut sm) = self.runtime.trigger_sm.lock()
+        {
+            sm.mark_interacted();
+        }
 
         if !in_capsule
             && os_fg

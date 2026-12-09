@@ -571,3 +571,77 @@ fn counterexample_headless_passive_overlay_active_input_promotion_and_type_to_se
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();
 }
+
+#[gpui_kit::test]
+fn counterexample_headless_dual_to_slim_then_immediate_capsule_collapse_preserves_slim_on_reexpand(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("dual_to_slim_immediate_capsule_reexpand");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    runtime.update_config(|c| {
+        c.is_compact_mode = false;
+        c.remember_compact_mode = true;
+        c.smooth_collapse_animation = true;
+        c.paste_mode = PasteActionMode::CopyOnly;
+    });
+    ingest_text(&runtime, "dual-to-slim-item", "Editor", 1_700_000_080_000);
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(796.0), px(540.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+    let history = vcx.read(|cx| workspace.read(cx).test_history());
+
+    // 1. Starts in dual-pane mode (`is_slim == false`).
+    assert!(!vcx.read(|cx| history.read(cx).is_slim()));
+
+    // 2. Mid-animation double-toggle seamlessly reverses back to dual-pane (`is_slim == false`).
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.toggle_compact_animated(window, cx);
+            assert!(ws.test_history().read(cx).is_slim());
+            ws.toggle_compact_animated(window, cx);
+            assert!(!ws.test_history().read(cx).is_slim());
+        });
+    });
+
+    // 3. Reproduces the exact user flow: Dual -> collapse to Slim -> immediately collapse into
+    //    mini-capsule before the 180ms drawer spring settles -> hover/expand capsule again.
+    //    The re-expanded panel MUST remain in Slim mode rather than reverting to Dual-pane.
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.toggle_compact_animated(window, cx);
+            ws.enter_mini_capsule_idle(window, cx);
+            ws.test_enter_capsule_stage_immediate(cx);
+            ws.restore_full_panel(true, true, window, cx);
+        });
+    });
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+
+    assert!(
+        vcx.read(|cx| history.read(cx).is_slim()),
+        "collapsing dual-pane to slim and immediately parking in capsule must stay slim on re-expand"
+    );
+    assert!(
+        runtime.snapshot_config().is_compact_mode,
+        "persisted config must record compact mode immediately at frame 0"
+    );
+
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}

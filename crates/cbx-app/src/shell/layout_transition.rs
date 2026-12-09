@@ -35,7 +35,6 @@ pub(super) enum MorphCompletion {
         target_origin: Option<(i32, i32)>,
         target_width: f32,
         target_height: f32,
-        apply_slim: Option<bool>,
     },
 }
 
@@ -362,13 +361,11 @@ impl AppWorkspaceView {
                         target_origin,
                         target_width,
                         target_height,
-                        apply_slim,
                     } => {
                         self.finish_shrink_to_panel(
                             morph,
                             target_origin,
                             (target_width, target_height),
-                            apply_slim,
                             window,
                             cx,
                         );
@@ -418,20 +415,7 @@ impl AppWorkspaceView {
         self.commit_user_resize_if_armed(window, cx);
         let now = Instant::now();
         let interrupted_morph = self.shell_morph.map(|m| (m, m.sample(now)));
-        let target_slim = match interrupted_morph {
-            Some((
-                ShellMorphAnim {
-                    completion:
-                        MorphCompletion::ShrinkToPanel {
-                            apply_slim: Some(applying_slim),
-                            ..
-                        },
-                    ..
-                },
-                _,
-            )) => !applying_slim,
-            _ => !self.history.read(cx).is_slim(),
-        };
+        let target_slim = !self.history.read(cx).is_slim();
 
         let cfg = self.runtime.snapshot_config();
         let cur_h = self.current_visual_height(window);
@@ -441,16 +425,12 @@ impl AppWorkspaceView {
         let slim_w = self.slim_width();
         let r = LayoutSpec::WINDOW_RADIUS;
 
-        // Fast-path seamless reversal when clicking toggle mid-shrink.
-        if let Some((m, (mx, my, mw, mh, mr, _, _))) = interrupted_morph
+        // Fast-path seamless reversal when clicking toggle mid-shrink (`is_slim` was already
+        // committed to `true` at frame 0, so `!target_slim` reverses smoothly back to dual-pane).
+        if !target_slim
+            && let Some((m, (mx, my, mw, mh, mr, _, _))) = interrupted_morph
             && !m.hold_at_start
-            && matches!(
-                m.completion,
-                MorphCompletion::ShrinkToPanel {
-                    apply_slim: Some(_),
-                    ..
-                }
-            )
+            && matches!(m.completion, MorphCompletion::ShrinkToPanel { .. })
         {
             let _ = self.cancel_pending_geometry();
             let target_w = m.from_w.max(mw);
@@ -482,8 +462,10 @@ impl AppWorkspaceView {
                 SpringConfig::drawer(),
             ));
             let initial_vis = morph.sample_drawer_visual(now);
-            self.history
-                .update(cx, |h, cx| h.set_drawer_transition(initial_vis, cx));
+            self.history.update(cx, |h, cx| {
+                h.apply_slim_mode(false, window, cx);
+                h.set_drawer_transition(initial_vis, cx);
+            });
             self.shell_morph = Some(morph);
             self.schedule_animation_frame(window, cx);
             cx.notify();
@@ -534,7 +516,6 @@ impl AppWorkspaceView {
                     target_origin,
                     target_width: dual_w,
                     target_height: cur_h,
-                    apply_slim: Some(false),
                 })
                 .with_spring(SpringState::new(0.0, 1.0, SpringConfig::drawer()));
                 let initial_vis = morph.sample_drawer_visual(now);
@@ -580,6 +561,11 @@ impl AppWorkspaceView {
             self.pre_expand_origin = None;
             self.expanded_settled_origin = None;
 
+            // Commit slim domain state and persisted compact flag synchronously at frame 0 so
+            // collapsing into the mini-capsule mid-animation never loses the slim transition.
+            self.history
+                .update(cx, |h, cx| h.apply_slim_mode(true, window, cx));
+
             if !cfg.smooth_collapse_animation {
                 self.pending_stage_transition = true;
                 let needs_curtain = to_x.abs() > 0.5
@@ -613,8 +599,6 @@ impl AppWorkspaceView {
                     let _ = win_handle.update(cx, |_, window, cx| {
                         let _ = this.update(cx, |ws, cx| {
                             if ws.geom_gen == geom_token {
-                                ws.history
-                                    .update(cx, |h, cx| h.apply_slim_mode(true, window, cx));
                                 post_resize_baseline = ws.render_count;
                                 cx.notify();
                             }
@@ -698,7 +682,6 @@ impl AppWorkspaceView {
                 target_origin,
                 target_width: slim_w,
                 target_height: cur_h,
-                apply_slim: Some(true),
             })
             .with_spring(SpringState::with_velocity(
                 0.0,

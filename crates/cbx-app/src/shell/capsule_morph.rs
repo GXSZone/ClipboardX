@@ -1037,7 +1037,6 @@ impl AppWorkspaceView {
                     target_origin,
                     target_width: slim_w,
                     target_height: cur_h,
-                    apply_slim: None,
                 })
                 .with_spring(SpringState::new(0.0, 1.0, SpringConfig::drawer())),
             );

@@ -475,6 +475,8 @@ impl AppConfig {
     pub const DUAL_WIDTH_MAX: f32 = 1280.0;
     pub const HOVER_PREVIEW_HEIGHT_MIN: f32 = 80.0;
     pub const HOVER_PREVIEW_HEIGHT_MAX: f32 = 560.0;
+    pub const DEFAULT_HOLD_THRESHOLD_MS: u64 = 500;
+    const LEGACY_HOLD_THRESHOLD_MS: u64 = 260;
 
     /// Returns the default configuration tailored to `os` without `target_os` conditional compilation.
     pub fn default_for_os(os: OsKind) -> Self {
@@ -496,7 +498,7 @@ impl AppConfig {
             pause_hotkey: "Ctrl+Alt+P".to_owned(),
             queue_paste_hotkey,
             hotkey_trigger_mode: HotkeyTriggerMode::SmartHybrid,
-            hold_threshold_ms: 260,
+            hold_threshold_ms: Self::DEFAULT_HOLD_THRESHOLD_MS,
             mouse_trigger_button: MouseTriggerButton::Disabled,
             mouse_hold_threshold_ms: default_mouse_hold_threshold_ms(),
             paste_mode: PasteActionMode::AutoPaste,
@@ -688,10 +690,14 @@ impl AppConfig {
     }
 
     /// Normalizes legacy configuration fields loaded from disk (such as retired `300ms`
-    /// pointer-leave collapse delay or narrow pre-drawer dual-pane widths).
+    /// pointer-leave collapse delay, `260ms` hybrid hotkey hold threshold, or narrow pre-drawer
+    /// dual-pane widths) without overriding custom user values.
     pub fn normalize_legacy_fields(&mut self) {
         if self.capsule_collapse_delay_ms == 300 {
             self.capsule_collapse_delay_ms = 0;
+        }
+        if self.hold_threshold_ms == Self::LEGACY_HOLD_THRESHOLD_MS {
+            self.hold_threshold_ms = Self::DEFAULT_HOLD_THRESHOLD_MS;
         }
         if let Some(w) = self.remembered_dual_width
             && (!w.is_finite() || (w - 700.0).abs() <= 0.5)
@@ -1023,6 +1029,31 @@ mod tests {
                     "dual-pane width must always leave room for the right island"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn counterexample_legacy_260ms_hold_threshold_migrates_to_500ms_without_overwriting_custom_values()
+     {
+        assert_eq!(
+            AppConfig::default().hold_threshold_ms,
+            AppConfig::DEFAULT_HOLD_THRESHOLD_MS
+        );
+
+        let mut legacy = AppConfig {
+            hold_threshold_ms: 260,
+            ..Default::default()
+        };
+        legacy.normalize_legacy_fields();
+        assert_eq!(legacy.hold_threshold_ms, 500);
+
+        for custom in [180_u64, 350, 500, 750] {
+            let mut user_cfg = AppConfig {
+                hold_threshold_ms: custom,
+                ..Default::default()
+            };
+            user_cfg.normalize_legacy_fields();
+            assert_eq!(user_cfg.hold_threshold_ms, custom);
         }
     }
 }

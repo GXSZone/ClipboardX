@@ -547,17 +547,12 @@ impl AppWorkspaceView {
         morph: ShellMorphAnim,
         target_origin: Option<(i32, i32)>,
         target_size: (f32, f32),
-        apply_slim: Option<bool>,
-        window: &mut Window,
+        window: &Window,
         cx: &mut Context<'_, Self>,
     ) {
         let (target_width, target_height) = target_size;
         self.geom_gen = self.geom_gen.wrapping_add(1);
         let geom_token = self.geom_gen;
-        if let Some(slim_flag) = apply_slim {
-            self.history
-                .update(cx, |h, cx| h.apply_slim_mode(slim_flag, window, cx));
-        }
         self.pending_stage_transition = true;
         self.locked_shell_rect = Some((morph.to_x, morph.to_y, target_width, target_height));
         self.locked_shell_hide_content = false;

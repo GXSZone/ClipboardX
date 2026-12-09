@@ -351,23 +351,42 @@ fn schedule_win_menu_mask() {
     let _ = tx.try_send(());
 }
 
-fn send_win_menu_mask() {
-    let input = INPUT {
-        r#type: INPUT_KEYBOARD,
-        Anonymous: INPUT_0 {
-            ki: KEYBDINPUT {
-                wVk: VIRTUAL_KEY(VK_WIN_MASK),
-                wScan: 0,
-                dwFlags: KEYEVENTF_KEYUP,
-                time: 0,
-                dwExtraInfo: CLIPBOARDX_MASK_EXTRA_INFO,
+fn build_win_menu_mask_inputs() -> [INPUT; 2] {
+    [
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(VK_WIN_MASK),
+                    wScan: 0,
+                    dwFlags: KEYBD_EVENT_FLAGS(0),
+                    time: 0,
+                    dwExtraInfo: CLIPBOARDX_MASK_EXTRA_INFO,
+                },
             },
         },
-    };
-    // SAFETY: `input` is a fully initialized single `INPUT_KEYBOARD` record with exact struct
-    // size; `dwExtraInfo` tags the event so our hook passes it straight through.
+        INPUT {
+            r#type: INPUT_KEYBOARD,
+            Anonymous: INPUT_0 {
+                ki: KEYBDINPUT {
+                    wVk: VIRTUAL_KEY(VK_WIN_MASK),
+                    wScan: 0,
+                    dwFlags: KEYEVENTF_KEYUP,
+                    time: 0,
+                    dwExtraInfo: CLIPBOARDX_MASK_EXTRA_INFO,
+                },
+            },
+        },
+    ]
+}
+
+fn send_win_menu_mask() {
+    let inputs = build_win_menu_mask_inputs();
+    // SAFETY: `inputs` is a fully initialized paired `[KEYDOWN, KEYUP]` `INPUT_KEYBOARD` stack
+    // array tagged with `CLIPBOARDX_MASK_EXTRA_INFO` so our hook passes it through while reliably
+    // disarming Windows 11 Start-menu activation on `Win` key release.
     unsafe {
-        let _ = SendInput(&[input], size_of::<INPUT>() as i32);
+        let _ = SendInput(&inputs, size_of::<INPUT>() as i32);
     }
 }
 
@@ -913,6 +932,27 @@ mod send_input_tests {
                 assert_eq!(inputs[1].Anonymous.ki.wVk, expected_vk);
                 assert_eq!(inputs[1].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
             }
+        }
+    }
+
+    #[test]
+    fn win_menu_mask_synthesizes_paired_keydown_and_keyup_with_self_tag() {
+        let inputs = build_win_menu_mask_inputs();
+        assert_eq!(inputs.len(), 2);
+        // SAFETY: `build_win_menu_mask_inputs` initializes both entries as `INPUT_KEYBOARD` (`ki`).
+        unsafe {
+            assert_eq!(inputs[0].Anonymous.ki.wVk, VIRTUAL_KEY(VK_WIN_MASK));
+            assert_eq!(inputs[0].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
+            assert_eq!(
+                inputs[0].Anonymous.ki.dwExtraInfo,
+                CLIPBOARDX_MASK_EXTRA_INFO
+            );
+            assert_eq!(inputs[1].Anonymous.ki.wVk, VIRTUAL_KEY(VK_WIN_MASK));
+            assert_eq!(inputs[1].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+            assert_eq!(
+                inputs[1].Anonymous.ki.dwExtraInfo,
+                CLIPBOARDX_MASK_EXTRA_INFO
+            );
         }
     }
 }

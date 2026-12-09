@@ -521,6 +521,12 @@ impl HotkeyTriggerStateMachine {
     pub fn mark_shown(&mut self) {
         self.visible = true;
     }
+
+    /// Disarms any active `HoldToPeek` / `SmartHybrid` modifier-release auto-hide session once the
+    /// user explicitly interacts with the summoned panel via keyboard or pointer.
+    pub fn mark_interacted(&mut self) {
+        self.hold_session_active = false;
+    }
 }
 
 const fn canonical_key_to_global_code(key: CanonicalKey) -> Option<Code> {
@@ -794,5 +800,102 @@ mod tests {
             HotkeyEventKind::AdvancePasteQueuePressed
         );
         Ok(())
+    }
+
+    #[test]
+    fn counterexample_slow_380ms_win_v_chord_stays_open_and_user_interaction_disarms_hold_hide() {
+        let default_threshold = cbx_model::AppConfig::DEFAULT_HOLD_THRESHOLD_MS;
+        let t0 = Instant::now();
+
+        // 1. A deliberate 380ms `Win+V` chord release must keep the summoned panel open instead of
+        //    immediately collapsing back into standby.
+        let mut slow_tap = HotkeyTriggerStateMachine::new();
+        assert_eq!(
+            slow_tap.on_hotkey_pressed(HotkeyTriggerMode::SmartHybrid, t0),
+            TriggerOutcome::Show
+        );
+        assert_eq!(
+            slow_tap.on_modifier_tick(
+                HotkeyTriggerMode::SmartHybrid,
+                false,
+                default_threshold,
+                t0 + Duration::from_millis(380),
+            ),
+            TriggerOutcome::None
+        );
+        assert!(slow_tap.is_visible());
+
+        // 2. Once the user navigates or clicks inside the panel, releasing the modifier after
+        //    700ms must never auto-hide the panel mid-interaction.
+        let mut interacted = HotkeyTriggerStateMachine::new();
+        assert_eq!(
+            interacted.on_hotkey_pressed(HotkeyTriggerMode::SmartHybrid, t0),
+            TriggerOutcome::Show
+        );
+        interacted.mark_interacted();
+        assert!(!interacted.needs_modifier_polling());
+        assert_eq!(
+            interacted.on_modifier_tick(
+                HotkeyTriggerMode::SmartHybrid,
+                false,
+                default_threshold,
+                t0 + Duration::from_millis(700),
+            ),
+            TriggerOutcome::None
+        );
+        assert!(interacted.is_visible());
+
+        // 3. Pure hold-to-peek (>= 500ms without interaction) still auto-hides cleanly on release.
+        let mut peek = HotkeyTriggerStateMachine::new();
+        assert_eq!(
+            peek.on_hotkey_pressed(HotkeyTriggerMode::SmartHybrid, t0),
+            TriggerOutcome::Show
+        );
+        assert_eq!(
+            peek.on_modifier_tick(
+                HotkeyTriggerMode::SmartHybrid,
+                false,
+                default_threshold,
+                t0 + Duration::from_millis(620),
+            ),
+            TriggerOutcome::Hide
+        );
+        assert!(!peek.is_visible());
+    }
+
+    #[test]
+    fn property_hotkey_trigger_fsm_smart_hybrid_monotonic_across_durations_and_interaction_states()
+    {
+        let t0 = Instant::now();
+        for threshold_ms in [250_u64, 500, 800] {
+            for interacted in [false, true] {
+                for held_ms in (0_u64..=1100).step_by(50) {
+                    let mut sm = HotkeyTriggerStateMachine::new();
+                    assert_eq!(
+                        sm.on_hotkey_pressed(HotkeyTriggerMode::SmartHybrid, t0),
+                        TriggerOutcome::Show
+                    );
+                    if interacted {
+                        sm.mark_interacted();
+                    }
+                    let outcome = sm.on_modifier_tick(
+                        HotkeyTriggerMode::SmartHybrid,
+                        false,
+                        threshold_ms,
+                        t0 + Duration::from_millis(held_ms),
+                    );
+                    let expected_hide = !interacted && held_ms >= threshold_ms;
+                    assert_eq!(
+                        outcome,
+                        if expected_hide {
+                            TriggerOutcome::Hide
+                        } else {
+                            TriggerOutcome::None
+                        }
+                    );
+                    assert_eq!(sm.is_visible(), !expected_hide);
+                }
+            }
+        }
     }
 }
