@@ -4,6 +4,36 @@
 
 发版时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会优先提取本文件中对应版本标签（如 `## [v0.3.2]`）下的内容作为 GitHub Release 正文与应用内更新说明；若未手动编写，则自动基于两次标签之间的提交历史按类别生成变更列表。
 
+## [v0.8.2] - 2026-12-09
+
+### ✨ 新功能与核心交互重构
+- **两态无抢焦覆盖层（`PassiveOverlay` / `ActiveInput`）与瞬态弹窗保护**：彻底移除旧版按窗口类名猜测瞬态弹窗的启发式补丁，所有历史面板唤起（快捷键、鼠标长按、小胶囊展开）默认运行于零抢焦覆盖层模式——在 IntelliJ IDEA `Search Everywhere`、VS Code `Quick Open`、浏览器扩展浮窗或 Raycast 等失焦即隐的输入框上按快捷键呼出时，原输入框全程保持存活且不被顶掉；支持方向键/回车/面板快捷键与打字即搜无缝导航，仅在点击搜索框/编辑框、按 `Ctrl/Cmd+F` / `F2` / `Ctrl/Cmd+E` 或直接输入搜索字符时自动按需晋升至 `ActiveInput` 挂载完整输入法（感谢 `@taozi` 反馈）。
+- **支持收录文件管理器 `Ctrl+C` 复制的文件并随时复用直贴**：解除旧版对资源管理器（Explorer / Finder / Nautilus / Dolphin）复制文件列表的硬编码拦截，默认支持收录单批 `1 ~ 256` 个本地复制文件进入「文件」分类（可在「设置 → 账号与隐私」按需开关），普通点击或 `Enter` 执行原生文件对象直贴，`Shift+Enter` 直接粘贴换行分隔的文件绝对路径纯文本（感谢 `@XianYuDaXian` 反馈）。
+
+### 🐛 问题修复
+- **统一面板快捷键单一事实源（SSOT）与收藏移出提示**：彻底统一键盘路由与单栏/双栏右键菜单角标——`Ctrl/Cmd+T` 贴到屏幕（置顶桌面贴纸）、`Ctrl/Cmd+P` 固定到顶部、`Ctrl/Cmd+S` 加入/取消收藏、`Ctrl/Cmd+C` 仅复制到剪贴板；当开启「全部列表隐藏已收藏条目」并在非收藏页按 `Ctrl/Cmd+S` 收藏时弹出明确 Toast 提示去向，避免误以为条目丢失（感谢 `@taozi` 反馈）。
+- **异构混合 DPI 双屏跨屏唤起零压扁物理几何求解**：重构两阶段不动点目标显示器优先物理几何求解器（`resolve_popup_physical_placement`），彻底修复在 200% 与 100% 缩放异构双屏下使用「记住上次位置」、「跟随输入光标」或跨屏展开小胶囊时窗口按错误屏幕 DPI 换算导致 UI 严重压扁变形的问题，并为 macOS 补齐目标坐标 `NSScreen.backingScaleFactor` 硬件级缩放探测（感谢 `@taozi` 反馈）。
+- **macOS 悬浮胶囊幽灵阴影/末帧闪白消除与焦点排空直贴栅栏**：
+  - 将 macOS 主窗口升级为与 Windows 对齐的 `14pt` 透明自绘阴影画布，用全透明 `[NSColor clearColor]`（`alpha = 0.0`）+ `setHasShadow: false` 覆盖工具包默认的 `0.0001` 微透明底色，并跳过非 DWM 合成器的收缩冻结幕布空等帧，彻底消除 macOS 小胶囊展开/收缩背后的 `336×440` 原生大阴影残框、静止态边角灰影及收缩落地第 21 帧空壳闪白；
+  - 精确追踪 macOS `NonactivatingPanel` 的 `keyWindow` 持有状态，在点击条目直贴前同步隐藏左侧悬停预览浮卡、主动释放自身 `keyWindow` 并调用 macOS 14+ `yieldActivationToApplication:`，在 `is_macos_target_ready_for_paste` 确认目标编辑器真正重获键盘路由后再注入合成 `⌘V`，修复点击胶囊条目发出了 `⌘V` 却粘贴不进目标编辑器的问题（感谢 `@wyztony` 反馈）。
+- **双栏拖拽缩放防回弹跳动与单栏切换即时提交**：实现阶段感知的动态原生最小追踪尺寸（Windows `WM_GETMINMAXINFO` / macOS `contentMinSize`：胶囊与变形期 `38×38`、单栏 `280×320`、双栏与设置页 `560×320`），修复双栏缩窄越过 `560px` 边界松手回弹跳动、拖左/上边框后未保存新坐标导致下次呼出跳回原位的问题；将双栏收拢单栏的领域状态改为第 0 帧同步提交落盘，彻底修复「展开双栏 → 收缩单栏 → 立即缩成胶囊 → 再悬停展开仍显示双栏」的状态回退。
+- **`Win+V` 智能混合触发防误缩回加固**：将智能混合模式默认长按速览阈值从 `260ms` 提升至 `500ms`（自动平滑迁移旧默认 `260ms`，保留用户自定义值），一旦在面板内产生按键或点击交互即解除松手自动收起，并将 Windows 开始菜单掩码键升级为成对原子 `KEYDOWN + KEYUP` 注入，消除偶发按 `Win+V` 展开后立即缩回的问题。
+
+---
+
+### ✨ What's New & Core Interaction Redesign (English)
+- **Two-State Non-Activating Overlay (`PassiveOverlay` / `ActiveInput`)**: Replaced fragile Win32 class/style transient-popup heuristics with an explicit two-state focus architecture. Every history summon now opens in `PassiveOverlay` without stealing OS foreground activation—keeping focus-sensitive external popups such as IntelliJ IDEA `Search Everywhere`, VS Code `Quick Open`, browser extension popups, and Raycast alive—while routing arrow keys, shortcuts, and type-to-search seamlessly and promoting to `ActiveInput` on demand when clicking an input, pressing `Ctrl/Cmd+F` / `F2` / `Ctrl/Cmd+E`, or typing a search query (thanks `@taozi`).
+- **Capture & Re-Paste Files Copied in File Managers**: Enabled bounded file-list capture (`1..=256` files per copy, configurable under **Settings → Account Vault & Privacy**) from Explorer, Finder, Nautilus, Dolphin, and other desktop file managers into the **Files** tab; pressing `Enter` or clicking re-pastes native file objects, while `Shift+Enter` pastes newline-separated file paths as plain text (thanks `@XianYuDaXian`).
+
+### 🐛 Bug Fixes (English)
+- **Unified Panel Shortcut SSOT & Favorite Move Toast**: Unified keyboard routing and context-menu shortcut badges on `cbx-model::ShortcutAction` (`Ctrl/Cmd+T` Pin to Screen desktop sticker, `Ctrl/Cmd+P` Pin to Top, `Ctrl/Cmd+S` Favorite, `Ctrl/Cmd+C` Copy Only) and added an explicit clarifying Toast when favoriting an item moves it out of the filtered **All** timeline (thanks `@taozi`).
+- **Target-Monitor-First Mixed-DPI Multi-Display Placement**: Built a two-stage fixed-point physical placement solver (`resolve_popup_physical_placement`) paired with per-point `NSScreen.backingScaleFactor` probing so summoning via **Remember Last**, **Follow Caret**, or cross-monitor capsule expansion across heterogeneous 200% / 100% displays never squashes or mis-scales the UI (thanks `@taozi`).
+- **macOS Transparent Custom-Shadow Chrome & Key-Window Drain Paste Gate**:
+  - Enabled `14pt` transparent custom-shadow margins on macOS with zero-alpha `[NSColor clearColor]` + `setHasShadow: false` and single-step `!atomic_window_transition` capsule landing, eliminating WindowServer `336×440` ghost shadow frames, resting capsule corner artifacts, and frame-21 blank capsule flashes;
+  - Tracked `NonactivatingPanel` key-window ownership, synchronously hid hover preview popups and yielded focus (`relinquish_own_window_focus` + macOS 14+ `yieldActivationToApplication:`), and gated synthetic `Cmd+V` emission on `is_macos_target_ready_for_paste` so capsule paste clicks reliably reach the target editor (thanks `@wyztony`).
+- **Stage-Aware Native Min-Track Resize & Frame-0 Compact State Commit**: Enforced dynamic stage-aware native minimum track sizes (`38×38` capsule/morph, `280×320` slim, `560×320` dual/settings) with resting origin persistence after left/top border drags to eliminate dual-pane resize bounce and origin jumps; committed compact-mode transitions synchronously at frame 0 so collapsing dual-pane to slim and immediately parking into the mini-capsule never reverts to dual-pane on re-expand.
+- **`Win+V` Hybrid Trigger Anti-Collapse Hardening**: Raised the default `SmartHybrid` hold-to-peek threshold from `260ms` to `500ms` (migrating legacy `260ms` defaults without overriding custom values), disarmed release auto-hide upon any panel interaction, and emitted paired atomic `KEYDOWN + KEYUP` Win-menu mask events to eliminate intermittent immediate collapse after pressing `Win+V`.
+
 ## [v0.8.1] - 2026-12-09
 
 ### ✨ 新功能与核心体验升级

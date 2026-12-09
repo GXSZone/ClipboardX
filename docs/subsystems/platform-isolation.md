@@ -13,11 +13,11 @@
    - `tests/architecture_axioms.rs` 作为全仓编译与测试期架构护栏。
 2. **跨端共性契约与共享算法层（`crates/platform/cbx-platform-shared`）**
    - `#![forbid(unsafe_code)]`，仅依赖 `cbx-model`，统一承载 8 大正交能力契约与 100% 跨端无 OS API 共享算法：
-     - `window_frame`（无边框、圆角、阴影、录屏保护、常驻显隐 `set_main_window_visible`、拖拽限宽、原子窗口过渡）
-     - `window_focus`（前景应用记录/还原、辅助弹窗协调、失焦探测与光标悬停检测）
-     - `display`（多屏工作区、光标屏定位、DPI 缩放、X11 工作区与 `WM_CLASS` 字节解析）
-     - `clipboard`（零黑盒原生剪贴板事件处理器 `NativeChangeProcessor`、多格式编解码、纯 HTML 可见文本回填、UNC 网络路径零阻塞防护、隐私标记开关短路、序列号防自回环与 RAII 还原守卫）
-     - `input`（零 `enigo` 粘贴与按键注入、物理键态查询、全局热键槽位规划与触发状态机）
+     - `window_frame`（无边框、圆角、跨端 `14pt` 透明自绘阴影 `CUSTOM_SHADOW_MARGIN_LOGICAL`、录屏保护、常驻显隐 `set_main_window_visible`、被动键焦点展示 `show_main_window_passive_key`、阶段感知动态最小追踪尺寸 `set_main_window_min_visual_size`、原子窗口过渡）
+     - `window_focus`（前景应用记录/还原、本进程焦点排空 `relinquish_own_window_focus`、辅助弹窗协调、失焦探测与光标悬停检测）
+     - `display`（多屏工作区、光标屏定位、目标屏硬件级 DPI 缩放 `monitor_scale_factor_at`、X11 工作区与 `WM_CLASS` 字节解析）
+     - `clipboard`（零黑盒原生剪贴板事件处理器 `NativeChangeProcessor`、多格式编解码、可配置有界文件管理器复制入库、纯 HTML 可见文本回填、UNC 网络路径零阻塞防护、隐私标记开关短路、序列号防自回环与 RAII 还原守卫）
+     - `input`（零 `enigo` 粘贴与按键注入、物理键态查询、两态无抢焦覆盖层被动按键路由、全局热键槽位规划与交互感知触发状态机）
      - `drag`（跨应用原生拖出编解码、临时文件托管与 RAII 拖拽状态守卫）
      - `desktop`（系统托盘契约、开机自启路径转义与防 AppTranslocation/AppImage 陷阱、单实例锁与唤醒 IPC）
      - `system`（能力探测契约、系统原生 OCR 契约、回滚安全原子目录交换、外部 URL 与文件定位安全校验）
@@ -34,7 +34,7 @@
    - `#![forbid(unsafe_code)]`，全仓唯一通过 `[target.'cfg(target_os = "...")'.dependencies]` 条件链接并装配当前宿主机后端实现、编排跨能力粘贴/自动填充流程并输出 `PlatformBundle` 的模块。
 5. **纯安全持久化、业务与桌面端层**
    - 存储与外围：`cbx-storage`（合并 SQLite + CAS Blob 持久化与 Ditto 流式迁移）、`cbx-ocr`、`cbx-updater`、`cbx-sync`（按需零常驻端口局域网扫码秒传 + 客户端 E2EE WebDAV 增量 `sync_oplog` 合并同步）；
-   - 引擎与状态机：`cbx-engine`（SoA `HotIndex` + 完整正则/拼音/FTS 混合检索 + 单写者 `CoreEngineActor` 发布 `ArcSwap<RenderSnapshot>`）、`cbx-shell-fsm`（纯函数 `ShellFsm` + `FocusStack`）；
+   - 引擎与状态机：`cbx-engine`（SoA `HotIndex` + 完整正则/拼音/FTS 混合检索 + 单写者 `CoreEngineActor` 发布 `ArcSwap<RenderSnapshot>`）、`cbx-shell-fsm`（纯函数 `ShellFsm` + `FocusStack` + 两态焦点模式 `PanelFocusMode` + 目标屏优先混合 DPI 物理几何求解器）；
    - UI 与宿主：`cbx-ui-primitives`（瘦身 `gpui-kit 0.13.0`、精选本地 SVG、色阶缓存、统一 `UiScale`）、`cbx-app`（单 `FocusDriver`、单 `EffectExecutor`、常驻隐藏主窗口复用与前置焦点归还、设置页全量三态 `CapabilityState` 门控、输入法 `is_composing()` 防误触、单 `storage_worker` 写者、分层 `GpuImageRegistry`、零 `rusqlite`、零 `target_os`）。
 
 ---
@@ -49,9 +49,9 @@
 | Windows 屏幕放大镜 `9×9` 像素网格 GDI 采样（含负坐标副屏与 RAII 句柄保护） | `crates/platform/cbx-platform-win/src/display.rs` |
 | Windows 拖出文本/图片/文件及 `28×28` 浮动圆角徽章到外部应用 | `crates/platform/cbx-platform-win/src/drag.rs` |
 | Windows 托盘/自启/`TaskbarCreated` 自愈/`Explorer\Advanced\DisabledHotkeys` `Win+V` 原生接管 | `crates/platform/cbx-platform-win/src/desktop.rs` |
-| macOS 无边框/Space 切换/Accessory 策略 | `crates/platform/cbx-platform-macos/src/window.rs` |
-| macOS 屏幕放大镜像素网格 CoreGraphics 采样与多屏工作区 | `crates/platform/cbx-platform-macos/src/display.rs` |
-| macOS 悬停预览/托盘弹窗尺寸贴合、圆角裁剪与原生阴影 | `crates/platform/cbx-platform-macos/src/focus.rs` |
+| macOS 无边框全透明画布（`[NSColor clearColor]` + `setHasShadow: false`）、`14pt` 阴影边距、动态 `contentMinSize` / Space 切换 / Accessory 策略 | `crates/platform/cbx-platform-macos/src/window.rs` |
+| macOS 屏幕放大镜像素网格 CoreGraphics 采样、异构双屏 `backingScaleFactor` 与多屏工作区 | `crates/platform/cbx-platform-macos/src/display.rs` |
+| macOS `NonactivatingPanel` 被动 keyWindow 追踪、`yieldActivationToApplication:` 焦点排空栅栏与悬停预览/托盘弹窗 | `crates/platform/cbx-platform-macos/src/focus.rs` |
 | macOS Vision OCR / Keychain 签名探针 / `.app` 原子交换 | `crates/platform/cbx-platform-macos/src/system.rs` |
 | Linux 托盘（纯 Rust KSNI D-Bus）/ 自启 / 单实例唤醒 | `crates/platform/cbx-platform-linux/src/common/desktop.rs` |
 | Linux X11 `XGetImage` 屏幕放大镜像素采样与纯 Wayland 诚实能力门控 | `crates/platform/cbx-platform-linux/src/common/display.rs` |

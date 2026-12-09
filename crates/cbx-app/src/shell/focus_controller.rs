@@ -323,10 +323,11 @@ impl ShellController {
     /// focus transfers into text inputs) and routes queued passive-overlay keystrokes into
     /// [`crate::history::HistoryPanel`].
     pub(super) fn drain_passive_overlay_keys(&mut self, cx: &mut App) {
-        if take_active_input_promotion_request() {
-            if !self.main_window_hidden && self.is_full_panel_visible(cx) {
-                self.promote_to_active_input(cx);
-            }
+        if take_active_input_promotion_request()
+            && !self.main_window_hidden
+            && self.is_full_panel_visible(cx)
+        {
+            self.promote_to_active_input(cx);
         }
 
         while let Some(pev) = self.runtime.platform.input.poll_passive_overlay_key() {
