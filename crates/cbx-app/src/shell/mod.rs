@@ -1336,6 +1336,10 @@ impl ShellController {
 
         let updates = self.runtime.drain_ui_events();
         if !updates.is_empty() {
+            if updates.contains(&UiEvent::ShutdownAndRelaunch) {
+                self.shutdown_and_quit(cx);
+                return;
+            }
             if updates.contains(&UiEvent::TogglePanelFromCli) {
                 if self.is_full_panel_visible(cx) {
                     if cfg.blur_behavior == WindowBlurBehavior::AutoHide {

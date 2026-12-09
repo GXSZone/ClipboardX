@@ -7,7 +7,11 @@ use std::sync::mpsc::Sender;
 use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
-use cbx_engine::{CbxExportStats, CbxImportStats, DittoImportStats, merge_imported_config_for_os};
+use cbx_engine::{
+    AppPaths, CbxExportStats, CbxImportStats, DataDirSource, DittoImportStats, MigrationNoticeKind,
+    PlannedStorageSwitch, merge_imported_config_for_os, stage_pending_storage_switch,
+    take_last_migration_notice,
+};
 use cbx_model::{
     ClipItemId, ClipboardXError, PlatformCapabilities, SelfUpdateStrategy, StorageError,
     UpdateReleaseInfo,
@@ -24,7 +28,7 @@ use super::updater_worker::{
 };
 use super::{
     AppRuntime, OcrDownloadStatus, PendingToastSlot, StorageBreakdown, UiEvent, UiWakeupSlot,
-    UpdateStatus, dir_size, file_len, trigger_ui_wakeup,
+    UpdateStatus, dir_size, file_len, request_relaunch_on_exit, trigger_ui_wakeup,
 };
 
 /// `Send + Sync` event sink allowing background HTTP or sync workers to enqueue Toast banners
@@ -88,6 +92,63 @@ impl AppRuntime {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn bootstrap_dir(&self) -> &Path {
+        &self.bootstrap_dir
+    }
+
+    pub fn data_dir_source(&self) -> DataDirSource {
+        self.data_dir_source
+    }
+
+    /// Reconstructs an [`AppPaths`] snapshot reflecting the active runtime paths and provenance.
+    pub fn app_paths_snapshot(&self) -> AppPaths {
+        AppPaths::from_root_with_meta(
+            self.data_dir.clone(),
+            self.bootstrap_dir.clone(),
+            self.data_dir_source,
+        )
+    }
+
+    /// Stages a validated storage directory switch in `storage-location.toml`, arms an automatic
+    /// post-unlock relaunch, and asks `ShellController` to shut down cleanly.
+    pub fn stage_storage_switch_and_relaunch(
+        &self,
+        plan: &PlannedStorageSwitch,
+    ) -> Result<(), ClipboardXError> {
+        stage_pending_storage_switch(&self.bootstrap_dir, plan)?;
+        request_relaunch_on_exit();
+        self.notify_ui(UiEvent::ShutdownAndRelaunch);
+        Ok(())
+    }
+
+    /// Consumes any one-shot startup migration outcome and enqueues a localized UI Toast.
+    pub fn emit_startup_migration_toast_if_any(&self) {
+        if self.data_dir_source.is_externally_locked() {
+            return;
+        }
+        let Some(notice) = take_last_migration_notice(&self.bootstrap_dir) else {
+            return;
+        };
+        let path_str = notice.target_dir.display().to_string();
+        let msg = match notice.kind {
+            MigrationNoticeKind::Migrated => {
+                crate::t!("settings.storage.migration_done_toast", path = path_str).into_owned()
+            }
+            MigrationNoticeKind::AttachedExisting => {
+                crate::t!("settings.storage.migration_attached_toast", path = path_str).into_owned()
+            }
+            MigrationNoticeKind::RestoredDefault => {
+                crate::t!("settings.storage.migration_restored_toast", path = path_str).into_owned()
+            }
+            MigrationNoticeKind::RolledBackError => {
+                let err = notice.detail.unwrap_or_else(|| "I/O error".to_owned());
+                tracing::error!(error = %err, "storage directory migration rolled back on startup");
+                crate::t!("settings.storage.migration_rolled_back_toast", error = err).into_owned()
+            }
+        };
+        self.push_toast(msg);
     }
 
     /// Returns a cloneable `Send + Sync` sink for background worker threads to emit toasts and UI events.

@@ -452,10 +452,16 @@ pub fn build_rolling_log_sink(logs_dir: &Path) -> Option<LogFlushGuard> {
     Some(LogFlushGuard(Arc::new(Mutex::new(redacting))))
 }
 
-/// Initializes process-wide `tracing` file logging and installs the privacy-sanitized panic hook.
+/// Initializes process-wide `tracing` file logging and installs the privacy-sanitized panic hook
+/// using the default resolved [`AppPaths`].
 pub fn init_logging() -> Option<LogFlushGuard> {
     let paths = AppPaths::resolve_default().ok()?;
-    let guard = build_rolling_log_sink(&paths.logs_dir)?;
+    init_logging_at(&paths.logs_dir)
+}
+
+/// Initializes process-wide `tracing` file logging and the sanitized panic hook under `logs_dir`.
+pub fn init_logging_at(logs_dir: &Path) -> Option<LogFlushGuard> {
+    let guard = build_rolling_log_sink(logs_dir)?;
     let writer = SharedMakeWriter(Arc::clone(&guard.0));
     let filter = EnvFilter::try_from_default_env().unwrap_or_else(|_| EnvFilter::new("info"));
 
@@ -468,7 +474,7 @@ pub fn init_logging() -> Option<LogFlushGuard> {
         )
         .try_init();
 
-    install_sanitized_panic_hook(paths.logs_dir);
+    install_sanitized_panic_hook(logs_dir.to_path_buf());
     Some(guard)
 }
 

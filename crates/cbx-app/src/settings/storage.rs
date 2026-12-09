@@ -5,7 +5,7 @@
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use cbx_model::{AppConfig, ClipboardPayload, LayoutSpec, Locale, SettingsTab};
+use cbx_model::{AppConfig, LayoutSpec, Locale, SettingsTab};
 use cbx_ui_primitives::{
     KitIcon, ThemePalette, kit_icon, mono_font_family, was_blind_drag_consumed,
 };
@@ -697,122 +697,6 @@ impl SettingsView {
         .into_any_element()
     }
 
-    fn render_data_dir_card(
-        &self,
-        ui_scale: f32,
-        bold_weight: FontWeight,
-        palette: &ThemePalette,
-        cx: &mut Context<'_, Self>,
-    ) -> AnyElement {
-        let s = ui_scale;
-        let data_dir_str = self.runtime.data_dir().to_string_lossy().into_owned();
-        let dir_for_copy = data_dir_str.clone();
-        let dir_for_open = data_dir_str.clone();
-        let rt_copy = Rc::clone(&self.runtime);
-        let rt_open = Rc::clone(&self.runtime);
-
-        bento_subcard(9.0, 12.0, 0.0, LayoutSpec::SETTINGS_CARD_RADIUS, s, palette)
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(spx(s, 8.0)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(spx(s, 1.5)))
-                            .child(
-                                div()
-                                    .text_size(px(spx(s, 10.5)))
-                                    .line_height(px(spx(s, 14.0)))
-                                    .font_weight(bold_weight)
-                                    .text_color(palette.text_primary)
-                                    .truncate()
-                                    .child(data_dir_str),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(spx(s, 9.0)))
-                                    .line_height(px(spx(s, 12.5)))
-                                    .text_color(palette.text_muted)
-                                    .child("history.db · vault.db · blobs"),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(spx(s, 5.0)))
-                            .child(card_action_btn(
-                                "settings-copy-data-dir",
-                                &crate::t!("settings.storage.copy_path_btn"),
-                                25.0,
-                                8.0,
-                                9.0,
-                                palette.bg_control_secondary,
-                                palette.text_secondary,
-                                FontWeight::MEDIUM,
-                                false,
-                                false,
-                                s,
-                                cx.listener(move |this, _, _, cx| {
-                                    let payload = ClipboardPayload::Text {
-                                        plain: dir_for_copy.clone(),
-                                    };
-                                    let _ = rt_copy.platform.write_clipboard(&payload);
-                                    let msg =
-                                        crate::t!("settings.storage.path_copied_msg").into_owned();
-                                    this.storage_status = Some((msg.clone(), false));
-                                    this.show_feedback_toast(msg, false, cx);
-                                }),
-                            ))
-                            .child(card_action_btn(
-                                "settings-open-data-dir",
-                                &crate::t!("settings.storage.open_dir_btn"),
-                                25.0,
-                                9.0,
-                                9.0,
-                                palette.accent_blue_soft,
-                                palette.accent_blue,
-                                bold_weight,
-                                false,
-                                false,
-                                s,
-                                cx.listener(move |this, _, _, cx| {
-                                    match rt_open.platform.system.reveal_file_in_os(&dir_for_open) {
-                                        Ok(()) => {
-                                            let locale = rt_open.snapshot_config().locale;
-                                            let msg = bi(
-                                                locale,
-                                                "已在系统文件管理器中打开数据目录",
-                                                "Opened data directory in system file manager",
-                                            )
-                                            .to_owned();
-                                            this.show_feedback_toast(msg, false, cx);
-                                        }
-                                        Err(err) => {
-                                            let msg = crate::t!(
-                                                "settings.storage.open_dir_err",
-                                                error = err.to_string()
-                                            )
-                                            .into_owned();
-                                            this.storage_status = Some((msg.clone(), true));
-                                            this.show_feedback_toast(msg, true, cx);
-                                        }
-                                    }
-                                }),
-                            )),
-                    ),
-            )
-            .into_any_element()
-    }
-
     fn render_cbx_archive_card(
         &self,
         ui_scale: f32,
@@ -1282,7 +1166,7 @@ pub(crate) fn format_reclaim_feedback_message(
     }
 }
 
-fn format_storage_bytes(bytes: u64) -> String {
+pub(super) fn format_storage_bytes(bytes: u64) -> String {
     const GB_BYTES: u64 = 1024 * 1024 * 1024;
     if bytes >= GB_BYTES {
         format!("{:.1} GB", bytes as f64 / GB_BYTES as f64)

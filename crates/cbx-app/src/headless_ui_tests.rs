@@ -59,7 +59,7 @@ impl IsolatedTestDir {
         Self(path)
     }
 
-    fn path(&self) -> PathBuf {
+    pub(crate) fn path(&self) -> PathBuf {
         self.0.clone()
     }
 }

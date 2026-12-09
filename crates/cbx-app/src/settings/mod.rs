@@ -11,6 +11,7 @@ mod privacy;
 mod release_notes;
 mod shared;
 mod storage;
+mod storage_location;
 mod sync_card;
 mod vault;
 mod window_sticker;

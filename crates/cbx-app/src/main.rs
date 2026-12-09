@@ -189,21 +189,7 @@ fn parse_smoke_launch_config(
             || trimmed.eq_ignore_ascii_case("yes")
     });
 
-    let mut cli_data_dir: Option<PathBuf> = None;
-    let mut iter = args.iter().skip(1);
-    while let Some(arg) = iter.next() {
-        if let Some(val) = arg.strip_prefix("--data-dir=") {
-            if !val.trim().is_empty() {
-                cli_data_dir = Some(PathBuf::from(val));
-            }
-        } else if arg == "--data-dir"
-            && let Some(next) = iter.next()
-            && !next.trim().is_empty()
-        {
-            cli_data_dir = Some(PathBuf::from(next));
-        }
-    }
-
+    let cli_data_dir = cbx_engine::extract_cli_data_dir_arg(args);
     let data_dir = cli_data_dir.or_else(|| {
         env_data_dir
             .filter(|v| !v.trim().is_empty())
@@ -495,15 +481,59 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
 }
 
 fn should_preinit_logging_for_cli(args: &[String]) -> bool {
-    args.iter().skip(1).any(|arg| {
-        arg != "--minimized"
-            && arg != "--silent"
-            && arg != "--toggle"
-            && arg != "--diagnose"
-            && arg != "--smoke-test"
-            && arg != "--data-dir"
-            && !arg.starts_with("--data-dir=")
-    })
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--data-dir" {
+            let _ = iter.next();
+            continue;
+        }
+        if arg == "--minimized"
+            || arg == "--silent"
+            || arg == "--toggle"
+            || arg == "--diagnose"
+            || arg == "--smoke-test"
+            || arg.starts_with("--data-dir=")
+        {
+            continue;
+        }
+        return true;
+    }
+    false
+}
+
+fn build_relaunch_args(args: &[String]) -> Vec<String> {
+    let mut kept = Vec::new();
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--data-dir" {
+            if let Some(val) = iter.next() {
+                kept.push("--data-dir".to_owned());
+                kept.push(val.clone());
+            }
+        } else if arg.starts_with("--data-dir=") {
+            kept.push(arg.clone());
+        }
+    }
+    kept
+}
+
+fn resolve_relaunch_executable() -> Option<PathBuf> {
+    if let Some(appimage) = std::env::var_os("APPIMAGE").filter(|v| !v.is_empty()) {
+        let candidate = PathBuf::from(appimage);
+        if candidate.is_file() {
+            return Some(candidate);
+        }
+    }
+    std::env::current_exe().ok()
+}
+
+fn spawn_relaunch_after_lock_release(cli_args: &[String]) {
+    let Some(exe) = resolve_relaunch_executable() else {
+        return;
+    };
+    let mut cmd = std::process::Command::new(exe);
+    cmd.args(build_relaunch_args(cli_args));
+    let _ = cmd.spawn();
 }
 
 fn is_diagnose_cli_requested(args: &[String]) -> bool {
@@ -570,7 +600,7 @@ fn main() -> ExitCode {
             .skip(1)
             .any(|arg| arg == "--minimized" || arg == "--silent");
 
-    let Some(_instance_guard) = platform.desktop.try_acquire_single_instance() else {
+    let Some(instance_guard) = platform.desktop.try_acquire_single_instance() else {
         if let Ok(paths) = AppPaths::resolve_default() {
             let _ =
                 send_single_instance_wakeup(&paths.data_dir, wakeup_signal_kind(toggle_requested));
@@ -578,19 +608,27 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     };
 
-    let _log_guard = helper_log_guard.or_else(logging::init_logging);
-
-    let paths = match AppPaths::resolve_default() {
-        Ok(paths) => paths,
+    let paths = match AppPaths::reconcile_startup_migration_and_resolve() {
+        Ok((paths, _notice)) => paths,
         Err(err) => {
-            tracing::error!(error = %err, "failed to resolve ClipboardX data directory");
+            let err_text = err.to_string();
             let _ = writeln!(
                 std::io::stderr(),
-                "ClipboardX failed to resolve data directory: {err}"
+                "ClipboardX failed to resolve data directory: {err_text}"
             );
+            if !is_update_handoff_launch(&cli_args)
+                && let Ok(fallback) =
+                    AppPaths::resolve_for_os(cbx_model::OsKind::from_std_env(), |k| {
+                        std::env::var_os(k)
+                    })
+            {
+                present_bootstrap_failure_dialog(&fallback, &err_text);
+            }
             return ExitCode::FAILURE;
         }
     };
+
+    let log_guard = helper_log_guard.or_else(|| logging::init_logging_at(&paths.logs_dir));
 
     let mut startup_guard = begin_startup_session(&paths.data_dir);
     if startup_guard.should_abort_startup() {
@@ -598,7 +636,7 @@ fn main() -> ExitCode {
         return ExitCode::FAILURE;
     }
 
-    let runtime = match AppRuntime::bootstrap(|| {
+    let runtime = match AppRuntime::bootstrap_with_paths(paths.clone(), || {
         startup_guard
             .mark_opening_data()
             .map_err(cbx_model::ClipboardXError::from)
@@ -631,12 +669,21 @@ fn main() -> ExitCode {
         if should_remember_window_on_launch() {
             runtime.platform.window_frame.remember_main_window();
         }
+        runtime.emit_startup_migration_toast_if_any();
         ShellController::start(runtime, start_minimized, cx);
         startup_guard.confirm_startup_ready();
         if let Some(notice) = recovery_notice {
             std::thread::spawn(move || present_update_recovery_notice(&notice));
         }
     });
+
+    // Release log file handles and the OS single-instance lock BEFORE spawning any requested
+    // relaunch process so the successor acquires the lock and migrates files with zero contention.
+    drop(log_guard);
+    drop(instance_guard);
+    if runtime::take_relaunch_on_exit() {
+        spawn_relaunch_after_lock_release(&cli_args);
+    }
 
     ExitCode::SUCCESS
 }
@@ -765,5 +812,21 @@ mod tests {
             "--smoke-test".to_owned(),
             "--data-dir=/tmp/cbx".to_owned(),
         ]));
+        assert!(!super::should_preinit_logging_for_cli(&[
+            "clipboardx".to_owned(),
+            "--data-dir".to_owned(),
+            "/tmp/cbx".to_owned(),
+            "--minimized".to_owned(),
+        ]));
+        assert_eq!(
+            super::build_relaunch_args(&[
+                "clipboardx".to_owned(),
+                "--minimized".to_owned(),
+                "--data-dir".to_owned(),
+                "/mnt/d/cbx".to_owned(),
+                "--toggle".to_owned(),
+            ]),
+            vec!["--data-dir".to_owned(), "/mnt/d/cbx".to_owned()]
+        );
     }
 }

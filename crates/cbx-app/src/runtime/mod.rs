@@ -21,7 +21,8 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cbx_engine::{
-    AppPaths, ConfigStore, CoreEngineActor, EngineWakeup, RenderSnapshot, SnapshotReadHandle,
+    AppPaths, ConfigStore, CoreEngineActor, DataDirSource, EngineWakeup, RenderSnapshot,
+    SnapshotReadHandle,
 };
 use cbx_model::{
     AppConfig, ClipItemId, ClipboardXError, ForegroundWindowToken, HotkeyEventKind, Locale,
@@ -57,6 +58,19 @@ pub use self::services::RuntimeEventSink;
 use self::storage_worker::spawn_isolated_engine_actor;
 pub use self::storage_worker::{LoadedSyncCredentials, SyncCredentialsStore};
 
+static RELAUNCH_ON_EXIT: AtomicBool = AtomicBool::new(false);
+
+/// Arms a clean process relaunch to execute after the GPUI loop exits and both rolling-log and
+/// single-instance handles have been dropped.
+pub fn request_relaunch_on_exit() {
+    RELAUNCH_ON_EXIT.store(true, Ordering::Release);
+}
+
+/// Atomically consumes the pending exit-relaunch flag.
+pub fn take_relaunch_on_exit() -> bool {
+    RELAUNCH_ON_EXIT.swap(false, Ordering::AcqRel)
+}
+
 /// Events sent from background listeners, engine snapshots, or settings to the GPUI UI loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum UiEvent {
@@ -66,6 +80,7 @@ pub enum UiEvent {
     ToastUpdated,
     ActivateExistingInstance,
     TogglePanelFromCli,
+    ShutdownAndRelaunch,
 }
 
 /// Identifies one of the four configurable global shortcut bindings.
@@ -185,6 +200,8 @@ impl Drop for ModalDialogGuard {
 /// reads, cross-platform [`PlatformBundle`] services, and UI-thread GPU image caches.
 pub struct AppRuntime {
     pub(super) data_dir: PathBuf,
+    pub(super) bootstrap_dir: PathBuf,
+    pub(super) data_dir_source: DataDirSource,
     history_db_path: PathBuf,
     vault_db_path: PathBuf,
     blobs_dir: PathBuf,
@@ -235,6 +252,14 @@ impl AppRuntime {
         before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
     ) -> Result<Rc<Self>, ClipboardXError> {
         let paths = AppPaths::resolve_default()?;
+        Self::bootstrap_with_paths(paths, before_opening_data)
+    }
+
+    /// Initializes the full production runtime against pre-resolved [`AppPaths`].
+    pub fn bootstrap_with_paths(
+        paths: AppPaths,
+        before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
+    ) -> Result<Rc<Self>, ClipboardXError> {
         Self::bootstrap_with_options(paths, false, true, true, before_opening_data)
     }
 
@@ -248,7 +273,15 @@ impl AppRuntime {
     /// Initializes a deterministic, fully encrypted isolated runtime for headless GPUI UI tests.
     #[cfg(test)]
     pub fn new_for_headless_ui_test(root: PathBuf) -> Result<Rc<Self>, ClipboardXError> {
-        Self::bootstrap_with_options(AppPaths::from_root(root), true, false, false, || Ok(()))
+        Self::new_for_headless_ui_test_with_paths(AppPaths::from_root(root))
+    }
+
+    /// Initializes a deterministic headless UI test runtime with custom [`AppPaths`] provenance.
+    #[cfg(test)]
+    pub fn new_for_headless_ui_test_with_paths(
+        paths: AppPaths,
+    ) -> Result<Rc<Self>, ClipboardXError> {
+        Self::bootstrap_with_options(paths, true, false, false, || Ok(()))
     }
 
     fn bootstrap_with_options(
@@ -390,6 +423,8 @@ impl AppRuntime {
         let thumbs_dir = paths.data_dir.join("thumbs");
         Ok(Rc::new(Self {
             data_dir: paths.data_dir,
+            bootstrap_dir: paths.bootstrap_dir,
+            data_dir_source: paths.source,
             history_db_path: paths.history_db_path,
             vault_db_path: paths.vault_db_path,
             blobs_dir: paths.blobs_dir,

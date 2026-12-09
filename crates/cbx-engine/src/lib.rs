@@ -30,6 +30,7 @@ pub mod service;
 pub mod service_sync;
 pub mod service_tags;
 pub mod snapshot;
+pub mod storage_migration;
 pub mod text_hygiene;
 pub mod text_transforms;
 pub mod vault_service;
@@ -71,7 +72,10 @@ pub use parsers::{
     decode_base64_bytes, decode_base64_utf8, decode_jwt, format_unix_timestamp,
     format_unix_timestamp_with_offset, parse_url_parts, tokenize_syntax,
 };
-pub use paths::AppPaths;
+pub use paths::{
+    AppPaths, DataDirSource, PORTABLE_DATA_SUBDIR, PORTABLE_MARKER_FILES,
+    STORAGE_LOCATION_POINTER_FILE, detect_portable_data_dir, extract_cli_data_dir_arg,
+};
 pub use pinyin_index::build_pinyin_index;
 pub use search::{
     MAX_HIGHLIGHT_RANGES, MAX_REGEX_PATTERN_BYTES, ParsedQuery, SearchContext,
@@ -86,6 +90,14 @@ pub use semantic::{
 pub use service::{ClipboardService, DeletedClipSnapshot};
 pub use service_sync::LAN_QUICK_DROP_SOURCE_APP;
 pub use snapshot::{RenderSnapshot, SnapshotReadHandle};
+pub use storage_migration::{
+    MigrationNotice, MigrationNoticeKind, PendingStorageMigration, PlannedStorageSwitch,
+    StorageLocationConfig, StorageSwitchMode, StorageSwitchValidationError,
+    directory_contains_existing_dataset, estimate_migratable_bytes,
+    inspect_and_plan_storage_switch, load_storage_location_config, plan_restore_default_storage,
+    reconcile_pending_storage_migration_in, save_storage_location_config_atomic,
+    stage_pending_storage_switch, storage_location_pointer_path, take_last_migration_notice,
+};
 pub use text_hygiene::{
     format_bytes, is_high_confidence_secret_text, matches_any_ignore_regex,
     merge_plain_texts_in_order, sanitize_preview_text, validate_ignore_regex,
