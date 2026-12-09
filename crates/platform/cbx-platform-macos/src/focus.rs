@@ -70,8 +70,8 @@ mod macos_impl {
     use std::ptr::null_mut;
 
     use cbx_model::{
-        ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement, PlatformError, ScreenRect,
-        WindowRole, compute_hover_popup_layout, compute_transient_popup_origin,
+        ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement, PlatformError, RoundedBox,
+        ScreenRect, WindowRole, compute_hover_popup_layout, compute_transient_popup_origin,
         global_window_chrome, global_window_roles, point_in_rect, rect_covers_display,
     };
     use cbx_platform_shared::WindowFocusBackend;
@@ -82,9 +82,11 @@ mod macos_impl {
     };
     use crate::ffi::appkit::{
         NS_APPLICATION_ACTIVATE_IGNORING_OTHER_APPS, NS_APPLICATION_ACTIVATION_POLICY_REGULAR,
-        NS_FLOATING_WINDOW_LEVEL, capture_active_window_for_role, cursor_screen_pos_phys,
-        monitor_work_area_at_phys, resolve_role_window, set_window_bounds_phys, shared_application,
-        shared_workspace, snapshot_display_space, window_visual_rect_phys,
+        NS_FLOATING_WINDOW_LEVEL, apply_transparent_custom_shadow_chrome,
+        capture_active_window_for_role, cursor_screen_pos_phys, expand_bounds_by_margin,
+        inset_rect_by_margin, main_window_corner_radius_phys_at, main_window_visual_rect_phys,
+        monitor_work_area_at_phys, resolve_role_window, set_window_frame_phys, shared_application,
+        shared_workspace, snapshot_display_space, window_frame_rect_phys,
     };
     use crate::ffi::ax_cg::{
         AXUIElementCopyAttributeValue, AXUIElementCopyParameterizedAttributeValue,
@@ -339,12 +341,12 @@ mod macos_impl {
         }
     }
 
-    fn main_window_visual_rect_phys() -> Option<ScreenRect> {
+    fn main_window_visual_rect_inner() -> Option<ScreenRect> {
         let _pool = AutoreleasePool::new();
-        // SAFETY: Queries validated main `NSWindow` frame mapped via `CocoaMultiDisplaySpace`.
+        // SAFETY: Queries validated main `NSWindow` visual rect inset by its custom shadow margin.
         unsafe {
             let win = resolve_role_window(WindowRole::Main)?;
-            Some(window_visual_rect_phys(win))
+            Some(main_window_visual_rect_phys(win))
         }
     }
 
@@ -607,7 +609,7 @@ mod macos_impl {
                 work,
                 phys_shadow_margin.max(8),
             );
-            // SAFETY: Positions the registered tray menu `NSWindow` floating beside the tray anchor.
+            // SAFETY: Positions the registered tray/context menu `NSWindow` floating beside the anchor.
             unsafe {
                 if let Some(win) = resolve_role_window(WindowRole::TrayMenu) {
                     msg_void1_isize(win, sel(c"setLevel:"), NS_FLOATING_WINDOW_LEVEL + 1);
@@ -616,16 +618,28 @@ mod macos_impl {
                         sel(c"setCollectionBehavior:"),
                         POPUP_VISIBLE_COLLECTION_BEHAVIOR,
                     );
-                    apply_fit_to_card_native_surface(win, 12.0);
-                    set_window_bounds_phys(win, x, y, phys_visual_w, phys_visual_h);
-                    msg_void0(win, sel(c"invalidateShadow"));
+                    if phys_shadow_margin > 0 {
+                        apply_transparent_custom_shadow_chrome(win);
+                        let (ox, oy, ow, oh) = expand_bounds_by_margin(
+                            x,
+                            y,
+                            phys_visual_w,
+                            phys_visual_h,
+                            phys_shadow_margin,
+                        );
+                        set_window_frame_phys(win, ox, oy, ow, oh);
+                    } else {
+                        apply_fit_to_card_native_surface(win, 12.0);
+                        set_window_frame_phys(win, x, y, phys_visual_w, phys_visual_h);
+                        msg_void0(win, sel(c"invalidateShadow"));
+                    }
                     msg_void1_ptr(win, sel(c"makeKeyAndOrderFront:"), null_mut());
                 }
             }
         }
 
         fn position_hover_preview_popup(&self, placement: HoverPopupPlacement) -> bool {
-            let Some(main_rect) = main_window_visual_rect_phys() else {
+            let Some(main_rect) = main_window_visual_rect_inner() else {
                 return true;
             };
             let main_center = (
@@ -658,7 +672,7 @@ mod macos_impl {
                     let scale = window_backing_scale(win, fallback_scale);
                     let radius_pt = popup_logical_corner_radius(placement.phys_card_radius, scale);
                     apply_fit_to_card_native_surface(win, radius_pt);
-                    set_window_bounds_phys(win, card_rect.0, card_rect.1, card_w, card_h);
+                    set_window_frame_phys(win, card_rect.0, card_rect.1, card_w, card_h);
                     msg_void0(win, sel(c"invalidateShadow"));
                     msg_void0(win, sel(c"orderFrontRegardless"));
                 }
@@ -706,14 +720,25 @@ mod macos_impl {
         fn is_cursor_over_main_window(&self) -> Option<bool> {
             let (cx, cy) = cursor_screen_pos_phys()?;
             let _pool = AutoreleasePool::new();
-            // SAFETY: Checks main `NSWindow` visibility and tests cursor against its physical bounds.
+            // SAFETY: Checks main `NSWindow` visibility and tests cursor against its rounded inner
+            // visual card bounds (excluding the 14pt transparent custom shadow margin).
             unsafe {
                 let win = resolve_role_window(WindowRole::Main)?;
                 if !msg_bool0(win, sel(c"isVisible")) {
                     return Some(false);
                 }
-                let rect = window_visual_rect_phys(win);
-                Some(point_in_rect(rect, cx, cy))
+                let (l, t, r, b) = main_window_visual_rect_phys(win);
+                let radius = main_window_corner_radius_phys_at(l + (r - l) / 2, t + (b - t) / 2);
+                Some(
+                    RoundedBox {
+                        left: l,
+                        top: t,
+                        right: r,
+                        bottom: b,
+                        radius,
+                    }
+                    .contains_point(cx, cy, true),
+                )
             }
         }
 
@@ -729,7 +754,7 @@ mod macos_impl {
                 if !msg_bool0(win, sel(c"isVisible")) {
                     return Some(false);
                 }
-                let rect = window_visual_rect_phys(win);
+                let rect = window_frame_rect_phys(win);
                 Some(point_in_rect(rect, cx, cy))
             }
         }
@@ -737,14 +762,16 @@ mod macos_impl {
         fn is_cursor_over_tray_menu(&self) -> Option<bool> {
             let (cx, cy) = cursor_screen_pos_phys()?;
             let _pool = AutoreleasePool::new();
-            // SAFETY: Queries validated tray menu `NSWindow` visibility and physical bounds.
+            // SAFETY: Queries validated tray/context menu `NSWindow` visibility and inner visual bounds.
             unsafe {
                 let win = resolve_role_window(WindowRole::TrayMenu)?;
                 if !msg_bool0(win, sel(c"isVisible")) {
                     return Some(false);
                 }
-                let rect = window_visual_rect_phys(win);
-                Some(point_in_rect(rect, cx, cy))
+                let outer = window_frame_rect_phys(win);
+                let margin = global_window_chrome().tray_shadow_margin_phys();
+                let inner = inset_rect_by_margin(outer, margin);
+                Some(point_in_rect(inner, cx, cy))
             }
         }
     }

@@ -30,7 +30,10 @@ use gpui_kit::{
 };
 
 use crate::history::DrawerTransitionVisual;
-use crate::platform_bridge::{PlatformBundle, global_platform_bundle, window_shadow_margin};
+use crate::platform_bridge::{
+    PlatformBundle, global_platform_bundle, hover_popup_shadow_margin, window_shadow_margin,
+};
+use crate::shell::capsule::CAPSULE_IDLE_WIDTH;
 use crate::shell::focus_controller::capture_caret_context;
 use crate::shell::layout_transition::{AtomicDrawerExpandTarget, FluidDrawerSpec, ShellMorphAnim};
 use crate::shell::{ActivePage, AppWorkspaceView, ShellController};
@@ -175,7 +178,7 @@ pub(super) fn compute_logical_popup_bounds(
         card_w,
         total_w,
         total_h,
-        window_shadow_margin(),
+        hover_popup_shadow_margin(),
     );
     (logical_rect_to_bounds(rect), on_left)
 }
@@ -192,12 +195,14 @@ pub(super) fn sync_native_shadow_region_scaled(scale: f32, visual_radius: f32) {
     } else {
         1.0
     };
+    let logical_margin = window_shadow_margin();
     global_platform_bundle()
         .window_frame
         .configure_custom_shadow_window(
-            (window_shadow_margin() * safe_scale).round() as i32,
+            (logical_margin * safe_scale).round() as i32,
             (visual_radius * safe_scale).round() as i32,
         );
+    cbx_model::global_window_chrome().record_main_chrome_logical(logical_margin, visual_radius);
 }
 
 /// Resizes `window`'s outer GPUI bounds to fit `(visual_w, visual_h)` plus the custom shadow margin.
@@ -242,6 +247,9 @@ pub(super) fn schedule_main_window_placement(
         }
         let platform = global_platform_bundle();
         if let Some(spec) = placement {
+            platform
+                .window_frame
+                .set_main_window_min_visual_size(CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_WIDTH);
             if let Some((target_scale, visual_radius)) = spec.shadow_scale_and_radius {
                 sync_native_shadow_region_scaled(target_scale, visual_radius);
             }
@@ -466,6 +474,9 @@ pub(super) async fn place_panel_and_wait(
     spec: PanelPlaceSpec,
     cx: &mut AsyncApp,
 ) -> bool {
+    platform
+        .window_frame
+        .set_main_window_min_visual_size(CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_WIDTH);
     sync_native_shadow_region_scaled(spec.scale, LayoutSpec::WINDOW_RADIUS);
     let placed = if let Some((tx, ty)) = spec.exact_origin {
         platform.window_frame.apply_main_window_visual_bounds(
@@ -623,6 +634,7 @@ impl AppWorkspaceView {
         cx: &mut Context<'_, Self>,
     ) {
         let geom_token = self.cancel_pending_geometry();
+        self.last_synced_min_visual_size = (0.0, 0.0);
         let scale = window.scale_factor();
         let win_handle = window.window_handle();
         let phys_w = (visual_w * scale).round() as i32;
@@ -636,6 +648,9 @@ impl AppWorkspaceView {
             if !still_valid {
                 return;
             }
+            platform
+                .window_frame
+                .set_main_window_min_visual_size(CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_WIDTH);
             sync_native_shadow_region_scaled(scale, LayoutSpec::WINDOW_RADIUS);
             let settled = platform.window_frame.resize_main_window_clamped(
                 phys_w,
@@ -1032,5 +1047,26 @@ mod tests {
             assert_eq!(f32::from(b.origin.x), 400.0 - window_shadow_margin());
             assert_eq!(f32::from(b.origin.y), 200.0 - window_shadow_margin());
         }
+    }
+
+    #[test]
+    fn stage_min_visual_size_locks_slim_and_dual_while_freeing_capsule_morphs() {
+        use cbx_model::AppConfig;
+        assert_eq!(
+            AppWorkspaceView::stage_min_visual_size(true, true),
+            (CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_WIDTH)
+        );
+        assert_eq!(
+            AppWorkspaceView::stage_min_visual_size(true, false),
+            (CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_WIDTH)
+        );
+        assert_eq!(
+            AppWorkspaceView::stage_min_visual_size(false, false),
+            (AppConfig::SLIM_WIDTH_MIN, AppConfig::WINDOW_HEIGHT_MIN)
+        );
+        assert_eq!(
+            AppWorkspaceView::stage_min_visual_size(false, true),
+            (AppConfig::DUAL_WIDTH_MIN, AppConfig::WINDOW_HEIGHT_MIN)
+        );
     }
 }

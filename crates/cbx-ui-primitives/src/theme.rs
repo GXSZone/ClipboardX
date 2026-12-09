@@ -637,7 +637,7 @@ mod tests {
 
     #[test]
     fn counterexample_custom_shadow_margin_never_blocks_wide_external_app_band_or_hard_clips() {
-        let margin = cbx_model::WINDOWS_CUSTOM_SHADOW_MARGIN_LOGICAL;
+        let margin = cbx_model::CUSTOM_SHADOW_MARGIN_LOGICAL;
         // Previously `52.0px` trapped cross-process mouse clicks in a wide invisible ring around
         // the panel, while `16.0px` popup margins hard-clipped a `39px` shadow reach.
         assert!(
@@ -648,7 +648,7 @@ mod tests {
 
     #[test]
     fn property_all_theme_window_and_popup_shadows_fit_strictly_inside_shadow_margin() {
-        let margin = cbx_model::WINDOWS_CUSTOM_SHADOW_MARGIN_LOGICAL;
+        let margin = cbx_model::CUSTOM_SHADOW_MARGIN_LOGICAL;
         for &theme_id in ThemeId::ALL {
             let palette = ThemePalette::from_theme_id(theme_id);
             for shadow in palette

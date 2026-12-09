@@ -41,10 +41,20 @@ pub fn supports_trusted_vault_keyring() -> bool {
     static_capabilities().supports_trusted_vault_keyring()
 }
 
-/// Returns the outer transparent shadow expansion margin in logical pixels
-/// (`52.0` on Windows transparent custom-shadow HWNDs; `0.0` on macOS/Linux).
+/// Returns the outer transparent shadow expansion margin in logical pixels around custom-shadow
+/// main/menu windows (`14.0` on Windows and macOS; `0.0` on Linux).
 pub fn window_shadow_margin() -> f32 {
     static_capabilities().custom_shadow_margin_logical
+}
+
+/// Returns the outer transparent shadow margin for the hover preview popup window (`14.0` on
+/// fixed-canvas platforms with hit-test passthrough; `0.0` on `FitToCardNativeShadow` platforms).
+pub fn hover_popup_shadow_margin() -> f32 {
+    if uses_fixed_hover_popup_canvas() {
+        window_shadow_margin()
+    } else {
+        0.0
+    }
 }
 
 /// Returns whether the hover preview popup uses a fixed maximum-size canvas with transparent

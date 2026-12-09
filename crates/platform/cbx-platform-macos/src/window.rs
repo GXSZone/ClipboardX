@@ -60,6 +60,31 @@ pub fn logical_corner_radius(phys_radius: i32, backing_scale: f64) -> f64 {
     (f64::from(phys_radius.max(0)) / scale).max(0.0)
 }
 
+/// Computes the AppKit `contentMinSize` `(outer_min_w_pt, outer_min_h_pt)` in logical points by
+/// combining the stage's minimum visual dimensions with both sides of the custom shadow margin.
+pub fn content_min_size_points(
+    min_logical_w: f32,
+    min_logical_h: f32,
+    shadow_margin_pt: f32,
+) -> (f64, f64) {
+    let w = if min_logical_w.is_finite() {
+        f64::from(min_logical_w.max(24.0))
+    } else {
+        38.0
+    };
+    let h = if min_logical_h.is_finite() {
+        f64::from(min_logical_h.max(24.0))
+    } else {
+        38.0
+    };
+    let pad = if shadow_margin_pt.is_finite() {
+        f64::from(shadow_margin_pt.max(0.0)) * 2.0
+    } else {
+        0.0
+    };
+    ((w + pad).max(24.0), (h + pad).max(24.0))
+}
+
 /// macOS AppKit backend implementing [`WindowFrameBackend`] for the main panel and pin stickers.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MacosWindowFrameBackend;
@@ -76,20 +101,22 @@ mod macos_impl {
     use std::ptr::null_mut;
 
     use cbx_model::{
-        BASE_DPI, ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole, clamp_origin_in_work_area,
-        global_window_chrome, global_window_roles,
+        BASE_DPI, CUSTOM_SHADOW_MARGIN_LOGICAL, ScreenPoint, ScreenRect, WindowResizeEdge,
+        WindowRole, clamp_origin_in_work_area, global_window_chrome, global_window_roles,
     };
     use cbx_platform_shared::WindowFrameBackend;
 
     use super::{
-        MAIN_WINDOW_VISIBLE_COLLECTION_BEHAVIOR, MacosWindowFrameBackend,
+        MAIN_WINDOW_VISIBLE_COLLECTION_BEHAVIOR, MacosWindowFrameBackend, content_min_size_points,
         main_window_collection_behavior, sharing_type_for_capture_protection,
     };
     use crate::ffi::appkit::{
-        NS_FLOATING_WINDOW_LEVEL, NS_NORMAL_WINDOW_LEVEL, apply_window_sharing_type,
+        NS_FLOATING_WINDOW_LEVEL, NS_NORMAL_WINDOW_LEVEL, apply_transparent_custom_shadow_chrome,
+        apply_window_min_content_size_pts, apply_window_sharing_type,
         capture_active_window_for_role, cursor_screen_pos_phys, ensure_accessory_activation_policy,
-        is_nswindow_live, monitor_work_area_at_phys, preserve_capture_protection_if_enabled,
-        resolve_role_window, set_window_bounds_phys, shared_application, window_visual_rect_phys,
+        is_nswindow_live, main_window_visual_rect_phys, monitor_work_area_at_phys, nswindow_dpi,
+        preserve_capture_protection_if_enabled, resolve_role_window,
+        set_main_window_visual_bounds_phys, shared_application,
     };
     use crate::ffi::objc::{
         AutoreleasePool, msg_ptr0, msg_void0, msg_void1_bool, msg_void1_isize, msg_void1_ptr,
@@ -218,20 +245,48 @@ mod macos_impl {
         }
 
         fn configure_custom_shadow_window(&self, phys_shadow_margin: i32, phys_corner_radius: i32) {
-            global_window_chrome().record_main_chrome(
-                phys_shadow_margin,
-                phys_corner_radius,
-                BASE_DPI,
-            );
             let _pool = AutoreleasePool::new();
-            // SAFETY: Preserves Accessory policy and capture protection while ensuring borderless
-            // transparency and visible multi-Space collection behavior on the main `NSWindow`.
+            // SAFETY: Preserves Accessory policy and capture protection while disabling native
+            // WindowServer shadow and enforcing zero-alpha `[NSColor clearColor]` transparency on
+            // the main `NSWindow` so GPUI renders smooth morphing shadows inside the 14pt margin.
             unsafe {
                 ensure_accessory_activation_policy();
                 if let Some(win) = resolve_role_window(WindowRole::Main) {
-                    msg_void1_bool(win, sel(c"setOpaque:"), false);
+                    let dpi = nswindow_dpi(win);
+                    global_window_chrome().record_main_chrome(
+                        phys_shadow_margin,
+                        phys_corner_radius,
+                        dpi,
+                    );
+                    apply_transparent_custom_shadow_chrome(win);
+                    let (min_w, min_h) = global_window_chrome().main_min_visual_size_logical();
+                    apply_window_min_content_size_pts(
+                        win,
+                        f64::from(min_w),
+                        f64::from(min_h),
+                        f64::from(CUSTOM_SHADOW_MARGIN_LOGICAL),
+                    );
                     apply_collection_behavior_to_nswindow(win, true);
                     preserve_capture_protection_if_enabled(win);
+                } else {
+                    global_window_chrome().record_main_chrome(
+                        phys_shadow_margin,
+                        phys_corner_radius,
+                        BASE_DPI,
+                    );
+                }
+            }
+        }
+
+        fn set_main_window_min_visual_size(&self, min_logical_w: f32, min_logical_h: f32) {
+            global_window_chrome().set_main_min_visual_size_logical(min_logical_w, min_logical_h);
+            let (outer_w, outer_h) =
+                content_min_size_points(min_logical_w, min_logical_h, CUSTOM_SHADOW_MARGIN_LOGICAL);
+            let _pool = AutoreleasePool::new();
+            // SAFETY: Updates `contentMinSize` on the live main `NSWindow` when present.
+            unsafe {
+                if let Some(win) = resolve_role_window(WindowRole::Main) {
+                    apply_window_min_content_size_pts(win, outer_w, outer_h, 0.0);
                 }
             }
         }
@@ -239,9 +294,11 @@ mod macos_impl {
         fn configure_pin_sticker_window(&self) {
             let _pool = AutoreleasePool::new();
             capture_active_window_for_role(WindowRole::PinSticker);
-            // SAFETY: Marks the newly active pin-sticker `NSWindow` as floating across all Spaces.
+            // SAFETY: Marks the newly active pin-sticker `NSWindow` as floating across all Spaces
+            // with zero-alpha clear background and GPUI-owned custom shadow margin.
             unsafe {
                 if let Some(win) = resolve_role_window(WindowRole::PinSticker) {
+                    apply_transparent_custom_shadow_chrome(win);
                     msg_void1_isize(win, sel(c"setLevel:"), NS_FLOATING_WINDOW_LEVEL);
                     msg_void1_usize(
                         win,
@@ -272,22 +329,22 @@ mod macos_impl {
 
         fn main_window_visual_rect(&self) -> Option<ScreenRect> {
             let _pool = AutoreleasePool::new();
-            // SAFETY: Queries validated main `NSWindow` frame mapped via `CocoaMultiDisplaySpace`.
+            // SAFETY: Queries validated main `NSWindow` visual rect inset by its custom shadow margin.
             unsafe {
                 let win = resolve_role_window(WindowRole::Main)?;
-                Some(window_visual_rect_phys(win))
+                Some(main_window_visual_rect_phys(win))
             }
         }
 
         fn move_main_window_visual_to(&self, phys_visual_x: i32, phys_visual_y: i32) -> bool {
             let _pool = AutoreleasePool::new();
-            // SAFETY: Translates main `NSWindow` while preserving its current physical size.
+            // SAFETY: Translates main `NSWindow` visual origin while preserving its inner visual size.
             unsafe {
                 let Some(win) = resolve_role_window(WindowRole::Main) else {
                     return false;
                 };
-                let (l, t, r, b) = window_visual_rect_phys(win);
-                set_window_bounds_phys(
+                let (l, t, r, b) = main_window_visual_rect_phys(win);
+                set_main_window_visual_bounds_phys(
                     win,
                     phys_visual_x,
                     phys_visual_y,
@@ -310,12 +367,15 @@ mod macos_impl {
                 self.set_main_window_topmost(top);
             }
             let _pool = AutoreleasePool::new();
-            // SAFETY: Atomically repositions and resizes the main `NSWindow` in target display space.
+            // SAFETY: Atomically repositions and resizes the main `NSWindow` expanded by its
+            // target-display custom shadow margin.
             unsafe {
                 let Some(win) = resolve_role_window(WindowRole::Main) else {
                     return false;
                 };
-                set_window_bounds_phys(win, phys_vis_x, phys_vis_y, phys_vis_w, phys_vis_h);
+                set_main_window_visual_bounds_phys(
+                    win, phys_vis_x, phys_vis_y, phys_vis_w, phys_vis_h,
+                );
                 true
             }
         }
@@ -551,5 +611,13 @@ mod tests {
 
         let backend = MacosWindowFrameBackend::new();
         assert!(!backend.begin_atomic_window_transition(0, 0, 320, 480, false));
+    }
+
+    #[test]
+    fn content_min_size_points_accounts_for_custom_shadow_margins_across_stages() {
+        assert_eq!(content_min_size_points(38.0, 38.0, 14.0), (66.0, 66.0));
+        assert_eq!(content_min_size_points(280.0, 320.0, 14.0), (308.0, 348.0));
+        assert_eq!(content_min_size_points(560.0, 320.0, 14.0), (588.0, 348.0));
+        assert_eq!(content_min_size_points(f32::NAN, -10.0, -5.0), (38.0, 24.0));
     }
 }

@@ -359,6 +359,17 @@ pub(crate) unsafe fn msg_void1_bool(obj: *mut c_void, s: *mut c_void, a1: bool) 
     unsafe { f(obj, s, a1) };
 }
 
+pub(crate) unsafe fn msg_void1_size(obj: *mut c_void, s: *mut c_void, size: CgSize) {
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: 16-byte `NSSize` (`CgSize`) passes in registers on both x86_64 and aarch64 macOS.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, CgSize) =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` match `(NSSize) -> void`.
+    unsafe { f(obj, s, size) };
+}
+
 pub(crate) unsafe fn msg_point0(obj: *mut c_void, s: *mut c_void) -> CgPoint {
     if obj.is_null() {
         return CgPoint::default();

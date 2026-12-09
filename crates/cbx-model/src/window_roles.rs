@@ -216,13 +216,71 @@ impl WindowRoleRegistry {
     }
 }
 
-/// Shared DPI-aware custom shadow margins, corner radii, capture-protection flag, and active
-/// popup card hit-test bounds coordinated across `window-frame` and `window-focus` backends.
+/// Computes the outer native minimum track size `(outer_min_w, outer_min_h)` in physical pixels
+/// from the stage's minimum inner visual dimensions, single-side custom shadow margin, and any
+/// OS non-client frame delta.
+pub fn compute_min_track_outer_size(
+    min_visual_phys: (i32, i32),
+    shadow_margin_phys: i32,
+    non_client_delta: (i32, i32),
+) -> (i32, i32) {
+    let pad = shadow_margin_phys.max(0).saturating_mul(2);
+    let min_w = min_visual_phys
+        .0
+        .max(24)
+        .saturating_add(pad)
+        .saturating_add(non_client_delta.0.max(0));
+    let min_h = min_visual_phys
+        .1
+        .max(24)
+        .saturating_add(pad)
+        .saturating_add(non_client_delta.1.max(0));
+    (min_w, min_h)
+}
+
+/// Insets an outer OS window rectangle `(l, t, r, b)` by `shadow_margin_phys` on all four sides to
+/// yield the inner visible card rectangle.
+pub fn inset_visual_rect_by_shadow_margin(
+    outer_rect: ScreenRect,
+    shadow_margin_phys: i32,
+) -> ScreenRect {
+    let m = shadow_margin_phys.max(0);
+    let l = outer_rect.0.saturating_add(m);
+    let t = outer_rect.1.saturating_add(m);
+    let r = outer_rect.2.saturating_sub(m).max(l.saturating_add(1));
+    let b = outer_rect.3.saturating_sub(m).max(t.saturating_add(1));
+    (l, t, r, b)
+}
+
+/// Expands an inner visual placement `(vis_x, vis_y, vis_w, vis_h)` outward by `shadow_margin_phys`
+/// on all four sides to yield the outer transparent custom-shadow window bounds `(x, y, w, h)`.
+pub fn expand_visual_bounds_by_shadow_margin(
+    vis_x: i32,
+    vis_y: i32,
+    vis_w: i32,
+    vis_h: i32,
+    shadow_margin_phys: i32,
+) -> (i32, i32, i32, i32) {
+    let m = shadow_margin_phys.max(0);
+    let pad = m.saturating_mul(2);
+    (
+        vis_x.saturating_sub(m),
+        vis_y.saturating_sub(m),
+        vis_w.max(24).saturating_add(pad),
+        vis_h.max(24).saturating_add(pad),
+    )
+}
+
+/// Shared DPI-aware custom shadow margins, corner radii, stage-aware minimum visual dimensions,
+/// capture-protection flag, and active popup card hit-test bounds coordinated across
+/// `window-frame` and `window-focus` backends.
 pub struct WindowChromeMetrics {
     shadow_margin_logical_x100: AtomicI32,
     corner_radius_logical_x100: AtomicI32,
     shadow_margin_fallback_phys: AtomicI32,
     corner_radius_fallback_phys: AtomicI32,
+    min_visual_w_logical_x100: AtomicI32,
+    min_visual_h_logical_x100: AtomicI32,
     tray_shadow_margin_phys: AtomicI32,
     desired_capture_protection: AtomicBool,
     hover_card_rect_phys: Mutex<Option<ScreenRect>>,
@@ -241,6 +299,8 @@ impl WindowChromeMetrics {
             corner_radius_logical_x100: AtomicI32::new(-1),
             shadow_margin_fallback_phys: AtomicI32::new(0),
             corner_radius_fallback_phys: AtomicI32::new(0),
+            min_visual_w_logical_x100: AtomicI32::new(3800),
+            min_visual_h_logical_x100: AtomicI32::new(3800),
             tray_shadow_margin_phys: AtomicI32::new(0),
             desired_capture_protection: AtomicBool::new(false),
             hover_card_rect_phys: Mutex::new(None),
@@ -260,6 +320,29 @@ impl WindowChromeMetrics {
             .store(phys_to_logical_x100(clamped_radius, dpi), Ordering::Release);
     }
 
+    /// Records exact logical shadow margin and corner radius directly without integer physical-to-DPI
+    /// rounding drift across mixed-DPI monitor transitions.
+    pub fn record_main_chrome_logical(
+        &self,
+        logical_shadow_margin: f32,
+        logical_corner_radius: f32,
+    ) {
+        let margin_x100 = if logical_shadow_margin.is_finite() {
+            (logical_shadow_margin.max(0.0) * 100.0).round() as i32
+        } else {
+            0
+        };
+        let radius_x100 = if logical_corner_radius.is_finite() {
+            (logical_corner_radius.max(0.0) * 100.0).round() as i32
+        } else {
+            0
+        };
+        self.shadow_margin_logical_x100
+            .store(margin_x100, Ordering::Release);
+        self.corner_radius_logical_x100
+            .store(radius_x100, Ordering::Release);
+    }
+
     pub fn main_shadow_margin_phys(&self, dpi: u32) -> i32 {
         let logical = self.shadow_margin_logical_x100.load(Ordering::Acquire);
         if logical >= 0 {
@@ -276,6 +359,38 @@ impl WindowChromeMetrics {
         } else {
             self.corner_radius_fallback_phys.load(Ordering::Acquire)
         }
+    }
+
+    pub fn set_main_min_visual_size_logical(&self, min_logical_w: f32, min_logical_h: f32) {
+        let w_x100 = if min_logical_w.is_finite() {
+            (min_logical_w.clamp(24.0, 4096.0) * 100.0).round() as i32
+        } else {
+            3800
+        };
+        let h_x100 = if min_logical_h.is_finite() {
+            (min_logical_h.clamp(24.0, 4096.0) * 100.0).round() as i32
+        } else {
+            3800
+        };
+        self.min_visual_w_logical_x100
+            .store(w_x100, Ordering::Release);
+        self.min_visual_h_logical_x100
+            .store(h_x100, Ordering::Release);
+    }
+
+    pub fn main_min_visual_size_logical(&self) -> (f32, f32) {
+        let w = self.min_visual_w_logical_x100.load(Ordering::Acquire) as f32 / 100.0;
+        let h = self.min_visual_h_logical_x100.load(Ordering::Acquire) as f32 / 100.0;
+        (w.max(24.0), h.max(24.0))
+    }
+
+    pub fn main_min_visual_size_phys(&self, dpi: u32) -> (i32, i32) {
+        let w_x100 = self.min_visual_w_logical_x100.load(Ordering::Acquire);
+        let h_x100 = self.min_visual_h_logical_x100.load(Ordering::Acquire);
+        (
+            logical_x100_to_phys(w_x100, dpi).max(24),
+            logical_x100_to_phys(h_x100, dpi).max(24),
+        )
     }
 
     pub fn set_tray_shadow_margin_phys(&self, phys_margin: i32) {
@@ -465,5 +580,72 @@ mod tests {
         assert_eq!(chrome.main_shadow_margin_phys(96), 52);
         assert_eq!(chrome.main_shadow_margin_phys(192), 104);
         assert_eq!(chrome.main_corner_radius_phys(96), 14);
+    }
+
+    #[test]
+    fn counterexample_dual_pane_min_track_size_blocks_sub_560_narrowing_bounce() {
+        let chrome = WindowChromeMetrics::new();
+        chrome.record_main_chrome(14, 14, 96);
+        chrome.set_main_min_visual_size_logical(560.0, 320.0);
+
+        let outer_96 = compute_min_track_outer_size(
+            chrome.main_min_visual_size_phys(96),
+            chrome.main_shadow_margin_phys(96),
+            (0, 0),
+        );
+        // Inner 560x320 + 2*14 shadow margin = 588x348 (never the legacy hardcoded 32x32).
+        assert_eq!(outer_96, (588, 348));
+
+        let outer_192 = compute_min_track_outer_size(
+            chrome.main_min_visual_size_phys(192),
+            chrome.main_shadow_margin_phys(192),
+            (0, 0),
+        );
+        assert_eq!(outer_192, (1176, 696));
+    }
+
+    #[test]
+    fn property_stage_min_track_outer_size_is_monotonic_across_stages_and_dpi() {
+        let stages = [(38.0_f32, 38.0_f32), (280.0, 320.0), (560.0, 320.0)];
+        let chrome = WindowChromeMetrics::new();
+        chrome.record_main_chrome(14, 14, 96);
+
+        for dpi in [96_u32, 120, 144, 168, 192, 240, 288] {
+            let margin = chrome.main_shadow_margin_phys(dpi);
+            let mut prev_w = 0;
+            let mut prev_h = 0;
+            for (lw, lh) in stages {
+                chrome.set_main_min_visual_size_logical(lw, lh);
+                let vis_phys = chrome.main_min_visual_size_phys(dpi);
+                let (ow, oh) = compute_min_track_outer_size(vis_phys, margin, (2, 4));
+                assert_eq!(ow, vis_phys.0 + margin * 2 + 2);
+                assert_eq!(oh, vis_phys.1 + margin * 2 + 4);
+                assert!(ow >= prev_w, "width must not decrease across wider stages");
+                assert!(
+                    oh >= prev_h,
+                    "height must not decrease across taller stages"
+                );
+                prev_w = ow;
+                prev_h = oh;
+            }
+        }
+    }
+
+    #[test]
+    fn property_expand_and_inset_visual_bounds_by_shadow_margin_roundtrip_symmetrically() {
+        for margin in [0_i32, 14, 21, 28, 42] {
+            for (vx, vy, vw, vh) in [
+                (0, 0, 38, 58),
+                (1820, 460, 76, 116),
+                (-1920, 120, 336, 520),
+                (640, 240, 700, 480),
+            ] {
+                let (ox, oy, ow, oh) =
+                    expand_visual_bounds_by_shadow_margin(vx, vy, vw, vh, margin);
+                let outer_rect = (ox, oy, ox + ow, oy + oh);
+                let inner = inset_visual_rect_by_shadow_margin(outer_rect, margin);
+                assert_eq!(inner, (vx, vy, vx + vw, vy + vh));
+            }
+        }
     }
 }

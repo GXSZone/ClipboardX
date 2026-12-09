@@ -7,7 +7,8 @@ use cbx_model::{
     CapturedNativeFormat, ClipboardPayload, ClipboardWriteBatch, CocoaMultiDisplaySpace,
     CocoaScreenMetrics, MAX_SINGLE_NATIVE_FORMAT_BYTES, MAX_TOTAL_NATIVE_BATCH_BYTES, OsKind,
     PlatformError, ScreenPoint, ScreenRect, WindowRole, cocoa_rect_to_top_left,
-    global_window_chrome, global_window_roles, sanitize_backing_scale, select_work_area_for_point,
+    expand_visual_bounds_by_shadow_margin, global_window_chrome, global_window_roles,
+    inset_visual_rect_by_shadow_margin, sanitize_backing_scale, select_work_area_for_point,
     top_left_to_cocoa_origin,
 };
 use cbx_platform_shared::{
@@ -20,8 +21,8 @@ use super::objc::{
     AutoreleasePool, CgPoint, CgRect, CgSize, cls, msg_bool0, msg_bool1_isize, msg_bool1_ptr,
     msg_bool2_ptr_ptr, msg_f64_0, msg_init_rgba_bitmap_rep, msg_init_with_size, msg_isize0,
     msg_point0, msg_ptr0, msg_ptr1_ptr, msg_ptr1_usize, msg_ptr2_usize_ptr, msg_rect0, msg_usize0,
-    msg_void_set_frame, msg_void1_ptr, msg_void1_usize, nsdata_to_vec, nsstring_to_rust_lossless,
-    rust_to_nsstring, sel, slice_to_nsdata,
+    msg_void_set_frame, msg_void1_bool, msg_void1_ptr, msg_void1_size, msg_void1_usize,
+    nsdata_to_vec, nsstring_to_rust_lossless, rust_to_nsstring, sel, slice_to_nsdata,
 };
 
 pub(crate) const NS_NORMAL_WINDOW_LEVEL: isize = 0;
@@ -308,17 +309,122 @@ fn phys_rect_to_cocoa(phys_x: i32, phys_y: i32, phys_w: i32, phys_h: i32) -> CgR
     }
 }
 
-pub(crate) unsafe fn window_visual_rect_phys(win: *mut c_void) -> ScreenRect {
+/// Configures an AppKit `NSWindow` for GPUI-rendered custom drop shadows by enforcing zero-alpha
+/// `[NSColor clearColor]` background (overriding GPUI's `0.0001` alpha workaround so transparent
+/// outer shadow margins pass through mouse clicks naturally) and disabling WindowServer's native
+/// rectangular/theme-frame drop shadow (`setHasShadow: false`).
+pub(crate) unsafe fn apply_transparent_custom_shadow_chrome(win: *mut c_void) {
+    if win.is_null() {
+        return;
+    }
+    // SAFETY: Caller verified `win` is a live `NSWindow*` inside an active autorelease pool.
+    unsafe {
+        msg_void1_bool(win, sel(c"setOpaque:"), false);
+        let clear = msg_ptr0(cls(c"NSColor"), sel(c"clearColor"));
+        if !clear.is_null() {
+            msg_void1_ptr(win, sel(c"setBackgroundColor:"), clear);
+        }
+        msg_void1_bool(win, sel(c"setHasShadow:"), false);
+    }
+}
+
+/// Applies `[win setContentMinSize:]` in AppKit logical points to enforce stage-aware minimum
+/// resize tracking dimensions including both sides of the custom shadow margin.
+pub(crate) unsafe fn apply_window_min_content_size_pts(
+    win: *mut c_void,
+    min_logical_w: f64,
+    min_logical_h: f64,
+    shadow_margin_pt: f64,
+) {
+    if win.is_null() {
+        return;
+    }
+    let pad = shadow_margin_pt.max(0.0) * 2.0;
+    let size = CgSize {
+        width: (min_logical_w.max(24.0) + pad).max(24.0),
+        height: (min_logical_h.max(24.0) + pad).max(24.0),
+    };
+    // SAFETY: Caller verified `win` is a live `NSWindow*`; `setContentMinSize:` accepts `NSSize`.
+    unsafe {
+        msg_void1_size(win, sel(c"setContentMinSize:"), size);
+    }
+}
+
+pub(crate) unsafe fn nswindow_dpi(win: *mut c_void) -> u32 {
+    if win.is_null() {
+        return 96;
+    }
+    // SAFETY: Caller verified `win` is a live `NSWindow*`.
+    let scale = sanitize_backing_scale(unsafe { msg_f64_0(win, sel(c"backingScaleFactor")) });
+    (scale * 96.0).round().clamp(48.0, 768.0) as u32
+}
+
+fn dpi_at_phys_point(space: &CocoaMultiDisplaySpace, phys_x: i32, phys_y: i32) -> u32 {
+    let scale = space.scale_for_point_phys(phys_x, phys_y);
+    (scale * 96.0).round().clamp(48.0, 768.0) as u32
+}
+
+pub(crate) fn inset_rect_by_margin(rect: ScreenRect, margin: i32) -> ScreenRect {
+    inset_visual_rect_by_shadow_margin(rect, margin)
+}
+
+pub(crate) fn expand_bounds_by_margin(
+    vis_x: i32,
+    vis_y: i32,
+    vis_w: i32,
+    vis_h: i32,
+    margin: i32,
+) -> (i32, i32, i32, i32) {
+    expand_visual_bounds_by_shadow_margin(vis_x, vis_y, vis_w, vis_h, margin)
+}
+
+pub(crate) unsafe fn window_frame_rect_phys(win: *mut c_void) -> ScreenRect {
     // SAFETY: Caller verified `win` is a live `NSWindow*`.
     let frame = unsafe { msg_rect0(win, sel(c"frame")) };
     cocoa_frame_to_phys_rect(frame)
 }
 
-pub(crate) unsafe fn set_window_bounds_phys(win: *mut c_void, x: i32, y: i32, w: i32, h: i32) {
+pub(crate) unsafe fn set_window_frame_phys(win: *mut c_void, x: i32, y: i32, w: i32, h: i32) {
     let rect = phys_rect_to_cocoa(x, y, w, h);
     // SAFETY: Caller verified `win` is a live `NSWindow*`.
     unsafe {
         msg_void_set_frame(win, rect, true, false);
+    }
+}
+
+pub(crate) unsafe fn main_window_visual_rect_phys(win: *mut c_void) -> ScreenRect {
+    // SAFETY: Caller verified `win` is a live `NSWindow*`.
+    let outer = unsafe { window_frame_rect_phys(win) };
+    let (_, space) = snapshot_display_space();
+    let cx = outer.0.saturating_add((outer.2 - outer.0) / 2);
+    let cy = outer.1.saturating_add((outer.3 - outer.1) / 2);
+    let dpi = dpi_at_phys_point(&space, cx, cy);
+    let margin = global_window_chrome().main_shadow_margin_phys(dpi);
+    inset_rect_by_margin(outer, margin)
+}
+
+pub(crate) fn main_window_corner_radius_phys_at(phys_x: i32, phys_y: i32) -> i32 {
+    let (_, space) = snapshot_display_space();
+    let dpi = dpi_at_phys_point(&space, phys_x, phys_y);
+    global_window_chrome().main_corner_radius_phys(dpi)
+}
+
+pub(crate) unsafe fn set_main_window_visual_bounds_phys(
+    win: *mut c_void,
+    vis_x: i32,
+    vis_y: i32,
+    vis_w: i32,
+    vis_h: i32,
+) {
+    let (_, space) = snapshot_display_space();
+    let cx = vis_x.saturating_add(vis_w.max(24) / 2);
+    let cy = vis_y.saturating_add(vis_h.max(24) / 2);
+    let dpi = dpi_at_phys_point(&space, cx, cy);
+    let margin = global_window_chrome().main_shadow_margin_phys(dpi);
+    let (ox, oy, ow, oh) = expand_bounds_by_margin(vis_x, vis_y, vis_w, vis_h, margin);
+    // SAFETY: Caller verified `win` is a live `NSWindow*`.
+    unsafe {
+        set_window_frame_phys(win, ox, oy, ow, oh);
     }
 }
 

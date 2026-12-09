@@ -29,8 +29,8 @@ use crate::platform_bridge::{
 use crate::runtime::AppRuntime;
 use crate::settings::SettingsView;
 use crate::shell::capsule::{
-    CAPSULE_PULSE_MS, capsule_liquid_glass_style_blended, compute_capsule_morph_blend,
-    render_idle_mini_capsule,
+    CAPSULE_IDLE_WIDTH, CAPSULE_PULSE_MS, capsule_liquid_glass_style_blended,
+    compute_capsule_morph_blend, render_idle_mini_capsule,
 };
 use crate::shell::effect_executor::{BlindDragTracker, sync_native_shadow_region_scaled};
 use crate::shell::layout_transition::{PageTransition, ShellMorphAnim, ThemeTransition};
@@ -80,6 +80,7 @@ pub struct AppWorkspaceView {
     pub(super) last_observed_visual_width: f32,
     pub(super) last_observed_width_is_slim: bool,
     pub(super) pending_width_persist: Option<(bool, f32)>,
+    pub(super) last_synced_min_visual_size: (f32, f32),
     pub(super) frame_scheduled: bool,
 
     pub(super) shell_morph: Option<ShellMorphAnim>,
@@ -160,6 +161,7 @@ impl AppWorkspaceView {
             },
             last_observed_width_is_slim: cfg.is_compact_mode,
             pending_width_persist: None,
+            last_synced_min_visual_size: (0.0, 0.0),
             frame_scheduled: false,
             shell_morph: None,
             capsule_hover_pop_start: None,
@@ -304,6 +306,39 @@ impl AppWorkspaceView {
         self.shell_morph.is_some()
             || self.locked_shell_rect.is_some()
             || self.pending_stage_transition
+    }
+
+    /// Computes the stage-aware minimum logical visual dimensions `(min_w, min_h)` enforced during
+    /// interactive OS window border resizing so dual-pane mode never narrows below `560px` and
+    /// bounces back on release, while capsule and morph transitions freely shrink down to `38x38`.
+    pub const fn stage_min_visual_size(
+        is_capsule_or_morphing: bool,
+        is_dual_or_settings: bool,
+    ) -> (f32, f32) {
+        if is_capsule_or_morphing {
+            (CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_WIDTH)
+        } else if is_dual_or_settings {
+            (AppConfig::DUAL_WIDTH_MIN, AppConfig::WINDOW_HEIGHT_MIN)
+        } else {
+            (AppConfig::SLIM_WIDTH_MIN, AppConfig::WINDOW_HEIGHT_MIN)
+        }
+    }
+
+    pub(super) fn sync_stage_min_visual_size(&mut self, cx: &App) {
+        let is_capsule_or_morphing =
+            self.stage == FloatingStage::MiniCapsuleIdle || self.is_morphing_or_locked();
+        let is_dual_or_settings =
+            self.page == ActivePage::Settings || !self.history.read(cx).is_slim();
+        let desired = Self::stage_min_visual_size(is_capsule_or_morphing, is_dual_or_settings);
+        if (desired.0 - self.last_synced_min_visual_size.0).abs() > 0.5
+            || (desired.1 - self.last_synced_min_visual_size.1).abs() > 0.5
+        {
+            self.last_synced_min_visual_size = desired;
+            self.runtime
+                .platform
+                .window_frame
+                .set_main_window_min_visual_size(desired.0, desired.1);
+        }
     }
 
     pub fn toggle_window_pin(&mut self, cx: &mut Context<'_, Self>) -> bool {
@@ -493,6 +528,7 @@ impl AppWorkspaceView {
             return;
         }
 
+        let mut any_geometry_persisted = false;
         let observed_h =
             (f32::from(window.viewport_size().height) - window_shadow_margin() * 2.0).round();
         let pending_h = self.pending_height_persist.take();
@@ -502,9 +538,11 @@ impl AppWorkspaceView {
             self.last_observed_visual_height = clamped_h;
             if h_changed {
                 self.runtime.persist_window_height(Some(clamped_h));
+                any_geometry_persisted = true;
             }
         } else if let Some(h) = pending_h {
             self.runtime.persist_window_height(Some(h));
+            any_geometry_persisted = true;
         }
 
         let cur_is_slim = self.page == ActivePage::History && self.history.read(cx).is_slim();
@@ -527,9 +565,23 @@ impl AppWorkspaceView {
                 self.expanded_settled_origin = None;
                 self.pre_settings_origin = None;
                 self.settings_settled_origin = None;
+                any_geometry_persisted = true;
             }
         } else if let Some((is_slim, w)) = pending_w {
             self.runtime.persist_window_width(is_slim, Some(w));
+            any_geometry_persisted = true;
+        }
+
+        // Persist the resting top-left visual origin as well so resizing from the left or top
+        // edges/corners never snaps the window back to its pre-resize origin on subsequent summons.
+        if any_geometry_persisted
+            && let Some(origin) = self
+                .runtime
+                .platform
+                .window_frame
+                .main_window_visual_origin()
+        {
+            self.runtime.persist_window_origin(origin);
         }
     }
 
@@ -739,6 +791,7 @@ impl Render for AppWorkspaceView {
         }
 
         self.schedule_animation_frame(window, cx);
+        self.sync_stage_min_visual_size(cx);
 
         let palette = self.rendered_palette.clone();
         let is_capsule_mode = self.stage == FloatingStage::MiniCapsuleIdle;

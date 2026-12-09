@@ -889,6 +889,7 @@ impl ShellController {
             let alive = handle
                 .update(cx, |_, window, cx| {
                     view.update(cx, |ws, cx| {
+                        ws.commit_user_resize_if_armed(window, cx);
                         let _ = ws.cancel_pending_geometry();
                         ws.dismiss_transient_popovers(cx);
                         ws.history

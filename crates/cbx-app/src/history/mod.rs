@@ -237,6 +237,7 @@ pub struct HistoryPanel {
     pub(super) content_input: Entity<TextareaState>,
     pub(super) content_editing_id: Option<ClipItemId>,
     pub(super) preview_textarea: Entity<TextareaState>,
+    pub(super) last_synced_preview_sig: Option<(ClipItemId, usize, usize)>,
     pub(super) color_picker: Option<ColorPickerOverlayState>,
     pub(super) lan_drop: Option<LanDropModalState>,
     pub(super) group_popover_open: bool,
@@ -396,6 +397,7 @@ impl HistoryPanel {
             content_input,
             content_editing_id: None,
             preview_textarea,
+            last_synced_preview_sig: None,
             color_picker: None,
             lan_drop: None,
             group_popover_open: false,
@@ -976,8 +978,12 @@ impl Render for HistoryPanel {
                 }
             };
             if let Some(text) = text_opt {
-                let bounded = clamp_textarea_preview_text(text);
-                sync_readonly_textarea(&self.preview_textarea, &bounded, window, cx);
+                let sig = (item.summary.id, text.as_ptr() as usize, text.len());
+                if self.last_synced_preview_sig != Some(sig) {
+                    self.last_synced_preview_sig = Some(sig);
+                    let bounded = clamp_textarea_preview_text(text);
+                    sync_readonly_textarea(&self.preview_textarea, &bounded, window, cx);
+                }
             }
         }
 

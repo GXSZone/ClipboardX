@@ -14,7 +14,7 @@ use cbx_shell_fsm::{
 use cbx_ui_primitives::{MotionSpec, SpringConfig, SpringState, is_blind_dragging};
 use gpui_kit::{App, Context, Window};
 
-use crate::platform_bridge::window_shadow_margin;
+use crate::platform_bridge::{static_capabilities, window_shadow_margin};
 use crate::shell::capsule::{CAPSULE_IDLE_HEIGHT, CAPSULE_IDLE_WIDTH};
 use crate::shell::effect_executor::{
     MainWindowPlacement, resize_visual_window, resolve_panel_placement_with_platform,
@@ -363,18 +363,93 @@ impl AppWorkspaceView {
         self.hover_expanded_panel = false;
         self.is_focused = false;
         self.pending_stage_transition = true;
-        self.locked_shell_rect = Some((morph.to_x, morph.to_y, morph.to_w, morph.to_h));
-        self.locked_shell_hide_content = true;
         self.capsule_hover_pop_start = None;
         self.runtime
             .platform
             .window_frame
             .set_main_window_no_activate_click(false);
-        let pre_handoff_render = self.render_count;
+        self.runtime
+            .platform
+            .window_frame
+            .set_main_window_min_visual_size(CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_WIDTH);
+        self.last_synced_min_visual_size = (CAPSULE_IDLE_WIDTH, CAPSULE_IDLE_WIDTH);
         let scale = window.scale_factor().max(0.5);
         let win_handle = window.window_handle();
         let (phys_w, phys_h) = self.capsule_placement.capsule_physical_size(scale);
         let platform = Arc::clone(&self.runtime.platform);
+
+        if !static_capabilities().atomic_window_transition {
+            // On compositors without DWM freeze-curtain capture (such as macOS AppKit and Linux),
+            // skip the intermediate content-hidden capture frame and switch directly into the
+            // shrunken `MiniCapsuleIdle` surface in a single non-reentrant handoff so frame 21
+            // never flashes a blank empty capsule shell.
+            if self.page == ActivePage::Settings {
+                self.page = ActivePage::History;
+            }
+            self.stage = FloatingStage::MiniCapsuleIdle;
+            self.locked_shell_rect = None;
+            self.locked_shell_hide_content = false;
+            if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
+                sm.mark_hidden();
+            }
+            self.window_geom_task = Some(cx.spawn(async move |this, cx| {
+                let still_valid = this
+                    .read_with(cx, |ws, _| ws.geom_gen == geom_token)
+                    .unwrap_or(false);
+                if !still_valid {
+                    return;
+                }
+                sync_native_shadow_region_scaled(scale, CAPSULE_IDLE_RADIUS);
+                let placed = target_vis_origin.is_some_and(|(tx, ty)| {
+                    platform.window_frame.apply_main_window_visual_bounds(
+                        tx,
+                        ty,
+                        phys_w,
+                        phys_h,
+                        Some(true),
+                    )
+                });
+                if !placed {
+                    let _ = win_handle.update(cx, |_, window, _| {
+                        resize_visual_window(window, capsule_w, capsule_h);
+                    });
+                }
+                let cursor_still_on_capsule = platform
+                    .window_focus
+                    .is_cursor_over_main_window()
+                    .unwrap_or(false);
+                let _ = win_handle.update(cx, |_, window, cx| {
+                    let _ = this.update(cx, |ws, cx| {
+                        if ws.geom_gen != geom_token {
+                            return;
+                        }
+                        ws.pending_stage_transition = false;
+                        ws.is_pointer_over = cursor_still_on_capsule;
+                        ws.suppress_hover_until_leave = cursor_still_on_capsule;
+                        if !cursor_still_on_capsule {
+                            ws.hover_entered_at = None;
+                        }
+                        ws.capsule_scale_spring = Some((
+                            SpringState::with_velocity(
+                                1.0,
+                                1.0,
+                                -2.5,
+                                SpringConfig::capsule_bounce(),
+                            ),
+                            Instant::now(),
+                        ));
+                        ws.schedule_animation_frame(window, cx);
+                        cx.notify();
+                    });
+                    window.refresh();
+                });
+            }));
+            return;
+        }
+
+        self.locked_shell_rect = Some((morph.to_x, morph.to_y, morph.to_w, morph.to_h));
+        self.locked_shell_hide_content = true;
+        let pre_handoff_render = self.render_count;
 
         self.window_geom_task = Some(cx.spawn(async move |this, cx| {
             if !wait_for_render_advance(

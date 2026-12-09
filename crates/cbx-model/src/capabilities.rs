@@ -8,8 +8,8 @@
 
 use serde::{Deserialize, Serialize};
 
-/// Logical shadow expansion margin required by transparent custom-shadow windows on Windows.
-pub const WINDOWS_CUSTOM_SHADOW_MARGIN_LOGICAL: f32 = 14.0;
+/// Logical shadow expansion margin reserved around transparent custom-shadow windows (Windows / macOS).
+pub const CUSTOM_SHADOW_MARGIN_LOGICAL: f32 = 14.0;
 
 /// Target operating system family (SSOT).
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -384,7 +384,7 @@ impl PlatformCapabilities {
             native_drag_out: true,
             absolute_screen_coords: true,
             foreground_caret_tracking: true,
-            custom_shadow_margin_logical: WINDOWS_CUSTOM_SHADOW_MARGIN_LOGICAL,
+            custom_shadow_margin_logical: CUSTOM_SHADOW_MARGIN_LOGICAL,
             hover_popup_strategy: HoverPopupSurfaceStrategy::FixedCanvasWithHitTestPassthrough,
             native_window_resize: true,
             toolkit_window_move_for_stickers: false,
@@ -415,7 +415,7 @@ impl PlatformCapabilities {
             native_drag_out: true,
             absolute_screen_coords: true,
             foreground_caret_tracking: accessibility_granted,
-            custom_shadow_margin_logical: 0.0,
+            custom_shadow_margin_logical: CUSTOM_SHADOW_MARGIN_LOGICAL,
             hover_popup_strategy: HoverPopupSurfaceStrategy::FitToCardNativeShadow,
             native_window_resize: false,
             toolkit_window_move_for_stickers: true,
@@ -816,6 +816,8 @@ mod tests {
             }
         );
         assert!(untrusted.requires_accessibility_permission());
+        assert!(untrusted.has_custom_shadow_margin());
+        assert!(!untrusted.uses_fixed_hover_popup_canvas());
 
         let tahoe_ask = PlatformCapabilities::macos_cocoa(true)
             .with_clipboard_access_permission(ClipboardAccessPermission::PromptOnBackgroundRead);

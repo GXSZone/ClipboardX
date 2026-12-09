@@ -26,8 +26,8 @@ use gpui_kit::{
 use crate::history::HoverPreviewRequest;
 use crate::history::preview::PreparedPreview;
 use crate::platform_bridge::{
-    apply_borderless_window_chrome, hover_popup_canvas_size, resolve_window_role_app_id,
-    restore_borderless_window_decorations, window_shadow_margin,
+    apply_borderless_window_chrome, hover_popup_canvas_size, hover_popup_shadow_margin,
+    resolve_window_role_app_id, restore_borderless_window_decorations, window_shadow_margin,
 };
 use crate::runtime::UiEvent;
 use crate::shell::effect_executor::{
@@ -571,19 +571,20 @@ impl ShellController {
             HOVER_POPUP_CANVAS_WIDTH,
             HOVER_POPUP_CANVAS_HEIGHT,
         );
+        let hover_shadow = hover_popup_shadow_margin();
         let placement = HoverPopupPlacement {
             phys_canvas_w: (canvas_w * scale).round() as i32,
             phys_canvas_h: (canvas_h * scale).round() as i32,
             phys_card_w: (geom.card_w * scale).round() as i32,
             phys_card_h: (geom.card_h * scale).round() as i32,
             phys_card_radius: (geom.card_radius * scale).round() as i32,
-            phys_shadow_margin: (window_shadow_margin() * scale).round() as i32,
+            phys_shadow_margin: (hover_shadow * scale).round() as i32,
             phys_row_center_y: row_center_y,
             gap_phys: (HOVER_CARD_GAP * scale).round() as i32,
         };
         let layout_input = HoverPopupLayoutInput::from(placement);
 
-        let pad = window_shadow_margin() * 2.0;
+        let pad = hover_shadow * 2.0;
         let total_w = canvas_w + pad;
         let total_h = canvas_h + pad;
 
@@ -681,10 +682,7 @@ impl ShellController {
                 let vis_y = (anchor_y - canvas_h * 0.5).max(4.0);
                 (
                     WindowBounds::Windowed(Bounds::new(
-                        point(
-                            px(vis_x - window_shadow_margin()),
-                            px(vis_y - window_shadow_margin()),
-                        ),
+                        point(px(vis_x - hover_shadow), px(vis_y - hover_shadow)),
                         size(px(total_w), px(total_h)),
                     )),
                     on_left,

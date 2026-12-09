@@ -22,7 +22,7 @@ use gpui_kit::{
 
 use crate::focus_driver::focus_raw_handle;
 use crate::platform_bridge::{
-    hover_popup_canvas_size, uses_fixed_hover_popup_canvas, window_shadow_margin,
+    hover_popup_canvas_size, hover_popup_shadow_margin, uses_fixed_hover_popup_canvas,
 };
 use crate::runtime::AppRuntime;
 use crate::shell::effect_executor::{
@@ -176,7 +176,7 @@ impl HoverPreviewPopupView {
             phys_card_w: (geom.card_w * scale).round() as i32,
             phys_card_h: (geom.card_h * scale).round() as i32,
             phys_card_radius: (geom.card_radius * scale).round() as i32,
-            phys_shadow_margin: (window_shadow_margin() * scale).round() as i32,
+            phys_shadow_margin: (hover_popup_shadow_margin() * scale).round() as i32,
             phys_row_center_y: self.spec.anchor_row_center_y,
             gap_phys: (HOVER_CARD_GAP * scale).round() as i32,
         };
@@ -303,7 +303,7 @@ impl Render for HoverPreviewPopupView {
         div()
             .id("hover-preview-host")
             .size_full()
-            .p(px(window_shadow_margin()))
+            .p(px(hover_popup_shadow_margin()))
             .bg(gpui_kit::transparent_black())
             .flex()
             .items_center()

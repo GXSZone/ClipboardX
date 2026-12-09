@@ -149,6 +149,7 @@ pub(crate) enum ContextMenuSection {
 }
 
 impl ContextMenuSection {
+    #[cfg(test)]
     pub(crate) fn items(&self) -> &[ContextMenuItem] {
         match self {
             Self::Header(_) | Self::CleanPasteBlock { .. } => &[],

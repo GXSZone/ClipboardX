@@ -42,6 +42,13 @@ pub trait WindowFrameBackend: Send + Sync {
     /// Configures custom transparent shadow margins and rounded-corner hit-test pass-through.
     fn configure_custom_shadow_window(&self, phys_shadow_margin: i32, phys_corner_radius: i32);
 
+    /// Updates the stage-aware minimum logical visual dimensions `(min_logical_w, min_logical_h)`
+    /// enforced by the OS native resize loop (`WM_GETMINMAXINFO` / `NSWindow.contentMinSize`).
+    fn set_main_window_min_visual_size(&self, min_logical_w: f32, min_logical_h: f32) {
+        cbx_model::global_window_chrome()
+            .set_main_min_visual_size_logical(min_logical_w, min_logical_h);
+    }
+
     /// Configures an active desktop pin-sticker window without touching other window roles.
     fn configure_pin_sticker_window(&self);
 
