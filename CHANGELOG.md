@@ -4,6 +4,28 @@
 
 发版时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会优先提取本文件中对应版本标签（如 `## [v0.3.2]`）下的内容作为 GitHub Release 正文与应用内更新说明；若未手动编写，则自动基于两次标签之间的提交历史按类别生成变更列表。
 
+## [v0.8.1] - 2026-12-09
+
+### ✨ 新功能与核心体验升级
+- **自定义数据存储目录与无锁跨盘原子迁移**：在「设置 → 数据与备份」新增数据存储位置管理卡片，支持一键打开当前目录、选择自定义存储文件夹（如 `D:\ClipboardXData`）并在重启进程锁释放前完成 SQLite WAL 刷盘、跨盘全量复制校验、故障自动回滚与原目录清理；当目标目录已存在历史数据时支持无损直接挂载，亦可随时一键迁回系统默认路径。
+- **零系统盘留痕绿色便携模式（Portable Mode）**：在可执行文件同级目录（含 Linux `$APPIMAGE` 所在目录、macOS `.app` 所在父目录）放置 `clipboardx.portable` 或 `portable` 标记文件后，所有历史库、加密保险箱、缩略图、OCR 插件与日志均 100% 写入同级 `./data/` 目录，不在 C 盘或系统用户目录创建任何文件；同时支持 `--data-dir <PATH>` 启动参数与 `CLIPBOARDX_DATA_DIR` 环境变量覆盖。
+- **「设置 → 关于」一键复制脱敏诊断报告与打开日志目录**：新增可视化环境诊断与运行日志卡片，支持无需命令行一键复制零隐私脱敏 JSON 诊断报告（内置自写防回环抑制不污染剪贴板历史，并附带存储目录模式与脱敏后的全局快捷键冲突原因）以及直接在系统文件管理器中打开本地滚动日志目录。
+
+### 🐛 问题修复
+- **macOS 辅助功能权限引导与自动粘贴提示闭环**：修复在 macOS 新装或 ad-hoc 签名版本升级后（系统因二进制签名变更使旧辅助功能授权失效）点击条目静默跳过自动粘贴且无提示的问题；现自动触发 macOS 原生辅助功能授权引导弹窗（带 30 秒防连点冷却）并弹出明确引导 Toast，用户在「系统设置 → 隐私与安全性 → 辅助功能」重新勾选后无需重启即时恢复自动直贴。
+- **待机外部前台窗口跟踪与全局主热键冲突提醒**：修复进入静默待机层后切换外部目标软件再通过菜单栏/小胶囊手动唤起时目标前台窗口未实时更新的问题（同时在窗口令牌未变化时跳过冗余跨进程元数据查询以保持零待机开销）；启动时若主唤起快捷键（如 `Cmd+Shift+V` / `Alt+V`）被其他应用占用，立即弹出 Toast 提醒更换；修复局部字段缺失的 `config.toml` 在非 Windows 平台回落 Windows 默认热键的问题。
+
+---
+
+### ✨ What's New & Core UX Upgrades (English)
+- **Custom Data Storage Directory & Lock-Free Cross-Volume Migration**: Added a Data Storage Location card under **Settings → Data & Backup** supporting one-click folder reveal, custom directory selection (e.g. moving off `C:` to another drive), pre-lock startup migration after clean SQLite WAL truncation with full verification and automatic rollback on failure, direct non-destructive attachment to existing datasets, and one-click restoration to the OS default path.
+- **Zero-System-Drive Portable Mode**: Placing a `clipboardx.portable` or `portable` marker next to the executable (including the host folder of a Linux `$APPIMAGE` or parent directory of a macOS `.app` bundle) stores all databases, blobs, thumbnails, OCR plugins, and logs strictly inside `./data/` without touching the system user profile; also added `--data-dir <PATH>` CLI flag and `CLIPBOARDX_DATA_DIR` environment variable overrides.
+- **One-Click Privacy-Redacted Diagnostics & Logs Folder in Settings → About**: Added **Copy Diagnostic Report** (using self-write suppression so clipboard history stays clean, enriched with storage source provenance and home-redacted hotkey conflict diagnostics) and **Open Logs Folder** buttons across Windows, macOS, and Linux.
+
+### 🐛 Bug Fixes (English)
+- **macOS Accessibility Authorization Prompt & Paste Feedback Loop**: Fixed silent auto-paste skips when macOS Accessibility trust is missing or invalidated after an ad-hoc signed upgrade; ClipboardX now invokes `AXIsProcessTrustedWithOptions` (with a 30s cooldown) to trigger the native macOS Accessibility prompt alongside a localized guidance Toast, recovering live auto-paste immediately once re-authorized without restarting.
+- **Standby Foreground Window Tracking & Toggle Hotkey Conflict Toast**: Fixed stale target foreground window tokens when switching external apps during quiet standby before manually opening ClipboardX from the menu bar or mini-capsule (while skipping redundant cross-process metadata IPC when the token is unchanged); surfaced an immediate Toast when the primary toggle shortcut conflicts with another app; ensured partial `config.toml` files backfill missing hotkey keys with OS-native defaults.
+
 ## [v0.8.0] - 2026-12-09
 
 ### ✨ 新功能与核心体验升级
