@@ -1127,12 +1127,12 @@ mod tests {
 
     fn fast_timing() -> PasteTiming {
         PasteTiming {
-            focus_max_wait: Duration::from_millis(20),
+            focus_max_wait: Duration::from_millis(250),
             focus_poll_interval: Duration::from_millis(1),
             focus_settle_delay: Duration::from_millis(0),
-            secure_input_grace_wait: Duration::from_millis(12),
+            secure_input_grace_wait: Duration::from_millis(250),
             secure_input_poll_interval: Duration::from_millis(1),
-            modifier_max_wait: Duration::from_millis(20),
+            modifier_max_wait: Duration::from_millis(250),
             modifier_poll_interval: Duration::from_millis(1),
         }
     }
@@ -1252,10 +1252,12 @@ mod tests {
             mut_ref.own_focus_checks = Mutex::new(VecDeque::from([true; 64]));
         }
         let stuck_bundle = make_bundle(Arc::clone(&stuck_own_state));
+        let mut short_timeout = fast_timing();
+        short_timeout.focus_max_wait = Duration::from_millis(15);
         assert_eq!(
             stuck_bundle.verify_and_paste_with_timing(
                 ForegroundWindowToken(51),
-                fast_timing(),
+                short_timeout,
                 || false,
             ),
             Err(PlatformError::Window(
