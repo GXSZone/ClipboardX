@@ -293,3 +293,38 @@ fn counterexample_headless_fullscreen_screenshot_capsule_restore_and_in_flight_e
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();
 }
+
+#[gpui_kit::test]
+fn history_panel_new_does_not_resync_already_synced_component_theme(cx: &mut TestAppContext) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("history_no_resync_theme");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    let sentinel = gpui_kit::Hsla {
+        h: 0.33,
+        s: 0.77,
+        l: 0.44,
+        a: 0.91,
+    };
+
+    cx.update(gpui_kit::init);
+    let caret_slot: Rc<RefCell<Option<gpui_kit::Hsla>>> = Rc::new(RefCell::new(None));
+    let caret_capture = Rc::clone(&caret_slot);
+    let rt = Rc::clone(&runtime);
+    let _handle = cx.open_window(size(px(680.0), px(420.0)), move |window, cx| {
+        gpui_kit::component::Theme::global_mut(cx).caret = sentinel;
+        let view = cx.new(|cx| crate::history::HistoryPanel::new(rt, Rc::new(|_| {}), window, cx));
+        *caret_capture.borrow_mut() = Some(gpui_kit::component::Theme::global(cx).caret);
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+
+    assert_eq!(
+        *caret_slot.borrow(),
+        Some(sentinel),
+        "HistoryPanel::new must rely on AppWorkspaceView's prior sync_component_theme instead of re-invoking ComponentTheme::change"
+    );
+
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}

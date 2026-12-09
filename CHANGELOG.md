@@ -18,7 +18,7 @@
 - **14-Crate 三层同异分离与强架构公理门禁**：全仓收敛为 14 个高内聚 Crate，三端 `unsafe` 严格隔离于 `cbx-platform-{win,macos,linux}` 的 8 个零横向互调故障域单文件，窗口外壳与焦点仲裁抽离为纯函数状态机 `cbx-shell-fsm`，强制执行单文件 `<= 1,500` 行零豁免、零 `#[allow(clippy::*)]`、应用层零 `rusqlite` / 零 `target_os` 及中英文语言包 100% 键与占位符对称。
 
 ### 🛡️ 跨端稳定性、安全与防回归加固
-- **闪借去噪、防崩隔离舱与三端深度加固**：新增 `300ms` 瞬态剪贴板借用自动撤回（过滤划词翻译等工具短暂改写剪贴板造成的噪音记录）、同文本富格式渐进无损合并、不可信富文本解析 `catch_unwind` 隔离舱、UNC 网络共享路径零阻塞探测、Linux Wayland EIS 原生粘贴与 Portal 异步热键、Windows 跨屏 DPI 弹窗精准落位与子类化句柄防泄漏，以及 `--diagnose` 隐私脱敏诊断输出。
+- **闪借去噪、防崩隔离舱与三端深度加固**：新增 `300ms` 瞬态剪贴板借用自动撤回（过滤划词翻译等工具短暂改写剪贴板造成的噪音记录）、同文本富格式渐进无损合并、不可信富文本解析 `catch_unwind` 隔离舱、UNC 网络共享路径零阻塞探测、Linux Wayland EIS 原生粘贴与 Portal 异步热键、Wayland 无边框窗口零 Vulkan 管线三重重建与 XWayland 桥接对齐（#21，感谢 `@DabengBa` 贡献）、全屏或无边框截图遮罩退出后小胶囊原地无激活静默恢复、Windows 跨屏 DPI 弹窗精准落位与子类化句柄防泄漏，以及 `--diagnose` 隐私脱敏诊断输出。
 
 ---
 
@@ -34,7 +34,7 @@
 - **14-Crate Fault-Domain Isolation & Automated Architecture Axioms**: Consolidated the workspace into 14 high-cohesion crates with per-OS `unsafe` strictly quarantined inside 8 non-cross-calling fault-domain files per platform (`cbx-platform-{win,macos,linux}`), extracted pure window/focus policies into `cbx-shell-fsm`, and enforced `<= 1,500` lines per file, zero `#[allow(clippy::*)]`, zero `rusqlite` / `target_os` in `cbx-app`, and 100% `zh-CN` / `en-US` locale symmetry.
 
 ### 🛡️ Cross-Platform Stability, Security & Anti-Regression Hardening (English)
-- **Flash-Borrow Denoising, Parser Bulkheads & Cross-OS Hardening**: Added `300ms` transient clipboard borrow retraction, progressive same-plain rich-format merging, `catch_unwind` isolation bulkheads for untrusted rich payload parsing, non-blocking UNC share path handling, Linux Wayland EIS paste and XDG Portal async hotkeys, Windows multi-DPI transient popup placement, and privacy-redacted `--diagnose` environment self-checks.
+- **Flash-Borrow Denoising, Parser Bulkheads & Cross-OS Hardening**: Added `300ms` transient clipboard borrow retraction, progressive same-plain rich-format merging, `catch_unwind` isolation bulkheads for untrusted rich payload parsing, non-blocking UNC share path handling, Linux Wayland EIS paste and XDG Portal async hotkeys, zero-rebuild Wayland borderless window initialization and XWayland own-window routing alignment (#21, thanks `@DabengBa`), silent non-activating mini-capsule restoration after fullscreen or screen-capture overlays, Windows multi-DPI transient popup placement, and privacy-redacted `--diagnose` environment self-checks.
 
 ## [v0.7.4] - 2026-12-07
 

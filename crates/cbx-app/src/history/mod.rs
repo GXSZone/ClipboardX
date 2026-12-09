@@ -31,7 +31,7 @@ use cbx_platform::is_native_drag_active;
 use cbx_shell_fsm::{SearchFocusTrigger, should_focus_search_input};
 use cbx_ui_primitives::{
     SpringConfig, SpringState, ThemePalette, allows_search_focus, lerp_f32, spx,
-    sync_component_theme, sync_readonly_textarea, ui_font_family,
+    sync_readonly_textarea, ui_font_family,
 };
 use gpui_kit::component::input::{InputEvent, InputState, TextareaState};
 use gpui_kit::prelude::*;
@@ -310,7 +310,6 @@ impl HistoryPanel {
     ) -> Self {
         let cfg = runtime.snapshot_config();
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
-        sync_component_theme(&palette, Some(window), cx);
 
         let is_slim = cfg.is_compact_mode;
 
