@@ -732,8 +732,7 @@ impl ShellController {
 
                         if should_standby {
                             platform.input.set_passive_overlay_key_capture(false);
-                            let latest_blur = latest_cfg.blur_behavior;
-                            if latest_blur == WindowBlurBehavior::DockRightCapsule {
+                            if latest_cfg.blur_behavior == WindowBlurBehavior::DockRightCapsule {
                                 shell.restore_capsule_from_fullscreen(cx);
                             } else {
                                 shell.hide_panel(cx);
@@ -873,16 +872,18 @@ impl ShellController {
                     .as_ref()
                     .is_some_and(|(_, view)| view.read(cx).is_window_pinned());
             if !is_pinned {
-                let cfg = self.runtime.snapshot_config();
-                if cfg.blur_behavior == WindowBlurBehavior::AutoHide {
-                    self.hide_panel(cx);
-                } else {
-                    self.suppress_focus_expand_until =
-                        Some(Instant::now() + Duration::from_millis(420));
-                    self.last_window_focused = false;
-                    self.blur_started_at = None;
-                    self.enter_standby_for_config(cx);
-                }
+                self.dismiss_panel_explicitly(420, cx);
+            } else {
+                self.runtime
+                    .platform
+                    .input
+                    .set_passive_overlay_key_capture(false);
+                self.runtime
+                    .platform
+                    .window_frame
+                    .set_main_window_no_activate_click(false);
+                self.last_window_focused = false;
+                self.passive_anchor_target = None;
             }
         }
         let _ = self.runtime.advance_sequential_paste_queue();
@@ -1045,29 +1046,10 @@ impl ShellController {
             match act {
                 ShellAction::Panel(PanelRequest::HideWindow) => {
                     self.close_hover_preview(cx);
-                    if let Some((handle, view)) = &self.active_window {
-                        let view = view.clone();
-                        let _ = handle.update(cx, |_, _, cx| {
-                            view.update(cx, |ws, cx| {
-                                if ws.is_window_pinned() {
-                                    ws.toggle_window_pin(cx);
-                                }
-                            });
-                        });
-                    }
                     // Restore foreground focus to the target external window BEFORE hiding the
                     // resident panel while ClipboardX still owns foreground focus rights.
                     self.runtime.restore_foreground_now();
-                    let blur_mode = self.runtime.snapshot_config().blur_behavior;
-                    if blur_mode == WindowBlurBehavior::DockRightCapsule {
-                        self.last_window_focused = false;
-                        self.blur_started_at = None;
-                        self.suppress_focus_expand_until =
-                            Some(Instant::now() + Duration::from_millis(520));
-                        self.enter_standby_for_config(cx);
-                    } else {
-                        self.hide_panel(cx);
-                    }
+                    self.dismiss_panel_explicitly(520, cx);
                 }
                 ShellAction::Panel(PanelRequest::AfterPaste) => self.handle_after_paste(cx),
                 ShellAction::Panel(PanelRequest::OpenSettings) => self.show_settings_inline(cx),
@@ -1092,7 +1074,12 @@ impl ShellController {
                         let mut pinned = false;
                         let _ = handle.update(cx, |_, _, cx| {
                             view.update(cx, |ws, cx| {
-                                pinned = ws.toggle_window_pin(cx);
+                                let desired = ws.history.read(cx).is_window_pinned();
+                                pinned = if desired != ws.is_window_pinned() {
+                                    ws.set_window_pinned(desired, cx)
+                                } else {
+                                    ws.toggle_window_pin(cx)
+                                };
                             });
                         });
                         let cfg = self.runtime.snapshot_config();
@@ -1211,29 +1198,13 @@ impl ShellController {
                         }
                     }
                     TriggerOutcome::Hide => {
-                        if cfg.blur_behavior == WindowBlurBehavior::AutoHide {
-                            self.hide_panel(cx);
-                        } else {
-                            self.last_window_focused = false;
-                            self.blur_started_at = None;
-                            self.suppress_focus_expand_until =
-                                Some(Instant::now() + Duration::from_millis(360));
-                            self.enter_standby_for_config(cx);
-                        }
+                        self.dismiss_panel_explicitly(360, cx);
                     }
                     TriggerOutcome::None => {}
                 },
                 HotkeyEventKind::TogglePanelReleased => {
                     if toggle_outcome == TriggerOutcome::Hide {
-                        if cfg.blur_behavior == WindowBlurBehavior::AutoHide {
-                            self.hide_panel(cx);
-                        } else {
-                            self.last_window_focused = false;
-                            self.blur_started_at = None;
-                            self.suppress_focus_expand_until =
-                                Some(Instant::now() + Duration::from_millis(360));
-                            self.enter_standby_for_config(cx);
-                        }
+                        self.dismiss_panel_explicitly(360, cx);
                     }
                 }
                 HotkeyEventKind::ToggleCompactPressed => {
@@ -1279,15 +1250,7 @@ impl ShellController {
                 })
                 .unwrap_or(TriggerOutcome::None);
             if outcome == TriggerOutcome::Hide {
-                if cfg.blur_behavior == WindowBlurBehavior::AutoHide {
-                    self.hide_panel(cx);
-                } else {
-                    self.last_window_focused = false;
-                    self.blur_started_at = None;
-                    self.suppress_focus_expand_until =
-                        Some(Instant::now() + Duration::from_millis(360));
-                    self.enter_standby_for_config(cx);
-                }
+                self.dismiss_panel_explicitly(360, cx);
             }
         }
 
@@ -1321,15 +1284,7 @@ impl ShellController {
             }
             if updates.contains(&UiEvent::TogglePanelFromCli) {
                 if self.is_full_panel_visible(cx) {
-                    if cfg.blur_behavior == WindowBlurBehavior::AutoHide {
-                        self.hide_panel(cx);
-                    } else {
-                        self.last_window_focused = false;
-                        self.blur_started_at = None;
-                        self.suppress_focus_expand_until =
-                            Some(Instant::now() + Duration::from_millis(360));
-                        self.enter_standby_for_config(cx);
-                    }
+                    self.dismiss_panel_explicitly(360, cx);
                 } else {
                     self.show_panel(cx);
                 }

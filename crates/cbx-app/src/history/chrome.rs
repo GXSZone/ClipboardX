@@ -380,8 +380,8 @@ impl HistoryPanel {
                 palette.bg_recessed,
                 palette,
                 app_icon(AppIcon::Close, spx(ui_scale, 11.5), palette.text_muted),
-                cx.listener(|this, _, _, _| {
-                    (this.on_request)(PanelRequest::HideWindow);
+                cx.listener(|this, _, _, cx| {
+                    this.request_hide_window(cx);
                 }),
             );
             if in_transition {
@@ -405,6 +405,73 @@ impl HistoryPanel {
             None
         };
 
+        let pinned = self.window_pinned;
+        let brand_hovered = self.brand_pin_hovered;
+        let brand_pin_slot = div()
+            .id("topbar-brand-pin-btn")
+            .debug_selector(|| "topbar-brand-pin-btn".to_owned())
+            .cursor_pointer()
+            .size(px(brand_sz))
+            .flex_shrink_0()
+            .rounded(px(ctrl_r))
+            .when(pinned, |el| {
+                el.bg(palette.accent_blue).hover(|s| s.opacity(0.88))
+            })
+            .when(!pinned && brand_hovered, |el| {
+                el.bg(palette.bg_recessed)
+                    .hover(|s| s.bg(palette.bg_control_secondary))
+            })
+            .flex()
+            .items_center()
+            .justify_center()
+            .on_hover(cx.listener(|this, hovered: &bool, _, cx| {
+                if this.brand_pin_hovered != *hovered {
+                    this.brand_pin_hovered = *hovered;
+                    cx.notify();
+                }
+            }))
+            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                reset_blind_drag_click_guard();
+            })
+            .on_click(cx.listener(|this, _, _, cx| {
+                if !was_blind_drag_consumed() {
+                    this.toggle_brand_window_pin(cx);
+                }
+            }))
+            .child(if pinned {
+                div()
+                    .debug_selector(|| "topbar-brand-pin-active-icon".to_owned())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(kit_icon(
+                        KitIcon::Pin,
+                        spx(ui_scale, 13.5),
+                        palette.accent_on_primary,
+                    ))
+                    .into_any_element()
+            } else if brand_hovered {
+                div()
+                    .debug_selector(|| "topbar-brand-pin-hover-icon".to_owned())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(kit_icon(
+                        KitIcon::Pin,
+                        spx(ui_scale, 13.5),
+                        palette.text_secondary,
+                    ))
+                    .into_any_element()
+            } else {
+                div()
+                    .debug_selector(|| "topbar-brand-logo-icon".to_owned())
+                    .flex()
+                    .items_center()
+                    .justify_center()
+                    .child(brand_app_icon(brand_sz))
+                    .into_any_element()
+            });
+
         div()
             .w_full()
             .h(px(bar_h))
@@ -412,7 +479,7 @@ impl HistoryPanel {
             .flex()
             .items_center()
             .gap(px(bar_gap))
-            .child(brand_app_icon(brand_sz))
+            .child(brand_pin_slot)
             .child(
                 div()
                     .id("topbar-search-box")
@@ -1058,8 +1125,8 @@ impl HistoryPanel {
                             .line_height(px(spx(ui_scale, 11.5)))
                             .font_weight(FontWeight::SEMIBOLD)
                             .text_color(palette.text_muted)
-                            .on_click(cx.listener(|this, _, _, _| {
-                                (this.on_request)(PanelRequest::HideWindow);
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                this.request_hide_window(cx);
                             }))
                             .child("Esc"),
                     ),
@@ -1258,6 +1325,7 @@ fn settings_topbar_icon_btn(
 ) -> AnyElement {
     div()
         .id(id)
+        .debug_selector(move || id.to_owned())
         .relative()
         .cursor_pointer()
         .size(px(box_sz))

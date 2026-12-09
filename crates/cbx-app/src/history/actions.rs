@@ -688,7 +688,7 @@ impl HistoryPanel {
                     self.focus_panel_host(window, cx);
                     self.refresh_items_with_scroll(cx, true);
                 } else {
-                    (self.on_request)(PanelRequest::HideWindow);
+                    self.request_hide_window(cx);
                 }
                 true
             }

@@ -341,9 +341,8 @@ impl AppWorkspaceView {
         }
     }
 
-    pub fn toggle_window_pin(&mut self, cx: &mut Context<'_, Self>) -> bool {
-        self.window_pinned = !self.window_pinned;
-        let pinned = self.window_pinned;
+    pub fn set_window_pinned(&mut self, pinned: bool, cx: &mut Context<'_, Self>) -> bool {
+        self.window_pinned = pinned;
         if pinned {
             self.hover_expanded_panel = false;
         } else if !self.is_pointer_over {
@@ -353,6 +352,11 @@ impl AppWorkspaceView {
             .update(cx, |h, cx| h.set_window_pinned(pinned, cx));
         cx.notify();
         pinned
+    }
+
+    pub fn toggle_window_pin(&mut self, cx: &mut Context<'_, Self>) -> bool {
+        let next = !self.window_pinned;
+        self.set_window_pinned(next, cx)
     }
 
     pub(super) fn current_visual_height(&self, window: &Window) -> f32 {

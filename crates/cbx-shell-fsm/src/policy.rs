@@ -301,6 +301,30 @@ pub const fn should_dismiss_passive_overlay(input: PassiveOverlayDismissInput) -
     false
 }
 
+/// Evaluates whether a blur-exempt panel (such as a temporarily pinned window or active inline
+/// editor) running in [`PanelFocusMode::PassiveOverlay`] must release passive keyboard hook
+/// interception once the user clicks into or switches to an external application window, keeping
+/// the panel visibly open while returning unrestricted typing to the external app.
+pub const fn should_release_passive_overlay_key_on_external_activity(
+    input: PassiveOverlayDismissInput,
+) -> bool {
+    if !input.blur_exempt
+        || input.on_settings
+        || input.in_capsule
+        || input.closing_to_idle
+        || input.in_open_blur_suppress_window
+    {
+        return false;
+    }
+    if input.clicked_outside && (input.hover_expanded || input.outside_click_grace_elapsed) {
+        return true;
+    }
+    !input.hover_expanded
+        && input.has_anchor_target
+        && input.anchor_switch_grace_elapsed
+        && !input.anchor_still_foreground
+}
+
 /// Trigger source requesting keyboard focus transfer inside the history panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SearchFocusTrigger {
@@ -988,5 +1012,45 @@ mod tests {
                 );
             }
         }
+    }
+
+    #[test]
+    fn counterexample_pinned_passive_overlay_stays_open_but_releases_key_hook_on_external_activity()
+    {
+        let pinned_steady = PassiveOverlayDismissInput {
+            in_capsule: false,
+            closing_to_idle: false,
+            hover_expanded: false,
+            blur_exempt: true,
+            on_settings: false,
+            in_open_blur_suppress_window: false,
+            clicked_outside: false,
+            outside_click_grace_elapsed: true,
+            has_anchor_target: true,
+            anchor_still_foreground: true,
+            anchor_switch_grace_elapsed: true,
+        };
+        assert!(!should_dismiss_passive_overlay(pinned_steady));
+        assert!(!should_release_passive_overlay_key_on_external_activity(
+            pinned_steady
+        ));
+
+        let outside_click = PassiveOverlayDismissInput {
+            clicked_outside: true,
+            ..pinned_steady
+        };
+        assert!(!should_dismiss_passive_overlay(outside_click));
+        assert!(should_release_passive_overlay_key_on_external_activity(
+            outside_click
+        ));
+
+        let external_window_switch = PassiveOverlayDismissInput {
+            anchor_still_foreground: false,
+            ..pinned_steady
+        };
+        assert!(!should_dismiss_passive_overlay(external_window_switch));
+        assert!(should_release_passive_overlay_key_on_external_activity(
+            external_window_switch
+        ));
     }
 }

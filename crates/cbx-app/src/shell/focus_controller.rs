@@ -13,6 +13,7 @@ use cbx_shell_fsm::{
     PassiveOverlayDismissInput, UnfocusedDismissDecision, UnfocusedPanelDismissInput,
     compute_standby_poll_interval, evaluate_unfocused_panel_dismiss, should_close_tray_menu,
     should_dismiss_passive_overlay, should_promote_hover_expanded_to_focused,
+    should_release_passive_overlay_key_on_external_activity,
 };
 use cbx_ui_primitives::{
     is_blind_dragging, is_hotkey_held, reset_window_input_arbiter,
@@ -173,6 +174,30 @@ impl ShellController {
         }
     }
 
+    /// Explicitly dismisses the visible full panel (via `Esc`, global toggle hotkey, tray toggle,
+    /// or CLI `--toggle`), clearing any temporary window pin first so the brand icon resets cleanly
+    /// and then parking into the docked mini-capsule or hiding to the tray per user config.
+    pub(super) fn dismiss_panel_explicitly(&mut self, suppress_ms: u64, cx: &mut App) {
+        if let Some((handle, view)) = self.active_window.as_ref().cloned() {
+            let _ = handle.update(cx, |_, _, cx| {
+                view.update(cx, |ws, cx| {
+                    if ws.is_window_pinned() {
+                        ws.set_window_pinned(false, cx);
+                    }
+                });
+            });
+        }
+        if self.runtime.snapshot_config().blur_behavior == WindowBlurBehavior::DockRightCapsule {
+            self.last_window_focused = false;
+            self.blur_started_at = None;
+            self.suppress_focus_expand_until =
+                Some(Instant::now() + Duration::from_millis(suppress_ms));
+            self.enter_standby_for_config(cx);
+        } else {
+            self.hide_panel(cx);
+        }
+    }
+
     /// Light standby reclamation (`10s` quiet capsule/tray): clears lazy `SettingsView`,
     /// parsed `HistoryPanel` preview cache, full-resolution preview images, and editor buffers
     /// while retaining warm thumbnails and the pooled hover popup window for instant re-open.
@@ -259,16 +284,18 @@ impl ShellController {
                 .as_ref()
                 .is_some_and(|(_, view)| view.read(cx).is_window_pinned());
         if !is_pinned {
-            let cfg = self.runtime.snapshot_config();
-            if cfg.blur_behavior == WindowBlurBehavior::AutoHide {
-                self.hide_panel(cx);
-            } else {
-                self.suppress_focus_expand_until =
-                    Some(Instant::now() + Duration::from_millis(420));
-                self.last_window_focused = false;
-                self.blur_started_at = None;
-                self.enter_standby_for_config(cx);
-            }
+            self.dismiss_panel_explicitly(420, cx);
+        } else {
+            self.runtime
+                .platform
+                .input
+                .set_passive_overlay_key_capture(false);
+            self.runtime
+                .platform
+                .window_frame
+                .set_main_window_no_activate_click(false);
+            self.last_window_focused = false;
+            self.passive_anchor_target = None;
         }
         // Stage 2: Launch background foreground verification and synthetic paste injection if queued.
         self.runtime.dispatch_pending_auto_paste();
@@ -803,7 +830,7 @@ impl ShellController {
                     ),
                     None => (false, true),
                 };
-                if should_dismiss_passive_overlay(PassiveOverlayDismissInput {
+                let dismiss_input = PassiveOverlayDismissInput {
                     in_capsule,
                     closing_to_idle: ws_closing_to_idle,
                     hover_expanded: ws_hover_expanded,
@@ -815,17 +842,30 @@ impl ShellController {
                     has_anchor_target,
                     anchor_still_foreground,
                     anchor_switch_grace_elapsed,
-                }) {
+                };
+                if should_dismiss_passive_overlay(dismiss_input) {
                     self.runtime
                         .platform
                         .input
                         .set_passive_overlay_key_capture(false);
                     self.passive_anchor_target = None;
-                    if cfg.blur_behavior == WindowBlurBehavior::AutoHide {
-                        self.hide_panel(cx);
-                    } else {
+                    if cfg.blur_behavior == WindowBlurBehavior::DockRightCapsule {
                         self.enter_standby_for_config(cx);
+                    } else {
+                        self.hide_panel(cx);
                     }
+                } else if should_release_passive_overlay_key_on_external_activity(dismiss_input) {
+                    self.runtime
+                        .platform
+                        .input
+                        .set_passive_overlay_key_capture(false);
+                    self.runtime
+                        .platform
+                        .window_frame
+                        .set_main_window_no_activate_click(false);
+                    self.panel_focus_mode = PanelFocusMode::ActiveInput;
+                    self.passive_anchor_target = None;
+                    self.last_window_focused = false;
                 }
                 return;
             }
@@ -867,10 +907,10 @@ impl ShellController {
                     self.awaiting_initial_focus = false;
                     self.panel_opened_at = None;
                     self.blur_started_at = None;
-                    if cfg.blur_behavior == WindowBlurBehavior::AutoHide {
-                        self.hide_panel(cx);
-                    } else {
+                    if cfg.blur_behavior == WindowBlurBehavior::DockRightCapsule {
                         self.enter_standby_for_config(cx);
+                    } else {
+                        self.hide_panel(cx);
                     }
                 }
             }

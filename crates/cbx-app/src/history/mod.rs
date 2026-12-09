@@ -257,6 +257,7 @@ pub struct HistoryPanel {
     pub(super) is_slim: bool,
     pub(super) drawer_transition: Option<DrawerTransitionVisual>,
     pub(super) window_pinned: bool,
+    pub(super) brand_pin_hovered: bool,
 
     pub(super) active_tab: FilterTab,
     pub(super) tab_spring: SpringState,
@@ -417,6 +418,7 @@ impl HistoryPanel {
             is_slim,
             drawer_transition: None,
             window_pinned: false,
+            brand_pin_hovered: false,
             active_tab: FilterTab::All,
             tab_spring: SpringState::new(0.0, 0.0, FILTER_TAB_SPRING_CONFIG),
             tab_spring_last_tick: None,
@@ -471,12 +473,40 @@ impl HistoryPanel {
         cx.notify();
     }
 
+    pub fn is_window_pinned(&self) -> bool {
+        self.window_pinned
+    }
+
     /// Syncs the shell's pin-window (always-on-top / disable blur-hide) indicator into the top bar.
     pub fn set_window_pinned(&mut self, pinned: bool, cx: &mut Context<'_, Self>) {
-        if self.window_pinned != pinned {
+        let reset_hover = !pinned && self.brand_pin_hovered;
+        if self.window_pinned != pinned || reset_hover {
             self.window_pinned = pinned;
+            if !pinned {
+                self.brand_pin_hovered = false;
+            }
             cx.notify();
         }
+    }
+
+    /// Toggles the temporary window-pin state from the top-left brand slot and notifies the shell.
+    pub(super) fn toggle_brand_window_pin(&mut self, cx: &mut Context<'_, Self>) {
+        self.window_pinned = !self.window_pinned;
+        if !self.window_pinned {
+            self.brand_pin_hovered = false;
+        }
+        cx.notify();
+        (self.on_request)(PanelRequest::ToggleWindowPin);
+    }
+
+    /// Requests hiding the main panel while resetting any temporary window pin back to the brand icon.
+    pub(super) fn request_hide_window(&mut self, cx: &mut Context<'_, Self>) {
+        if self.window_pinned || self.brand_pin_hovered {
+            self.window_pinned = false;
+            self.brand_pin_hovered = false;
+            cx.notify();
+        }
+        (self.on_request)(PanelRequest::HideWindow);
     }
 
     /// Returns `true` while an inline form or context popover is open and blur-auto-hide must pause.
@@ -497,10 +527,11 @@ impl HistoryPanel {
             || is_native_drag_active()
     }
 
-    /// Returns `true` when focus loss should be ignored (editing form, active IME composition,
-    /// active clip drag, or OS modal file dialog).
+    /// Returns `true` when focus loss should be ignored (temporarily pinned window, editing form,
+    /// active IME composition, active clip drag, or OS modal file dialog).
     pub fn is_blur_exempt(&self, cx: &App) -> bool {
-        self.is_editing_inline_form()
+        self.window_pinned
+            || self.is_editing_inline_form()
             || self.confirm_clear_open
             || self.batch_group_modal_open
             || self.is_color_picker_open()

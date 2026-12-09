@@ -197,7 +197,9 @@ pub fn segmented_track_bar(
     palette: &ThemePalette,
 ) -> AnyElement {
     let s = spec.ui_scale;
+    let track_debug_id = id_prefix.to_owned();
     div()
+        .debug_selector(move || track_debug_id.clone())
         .when(spec.equal_width, |el| el.w_full())
         .rounded(px(spx(s, spec.track_radius)))
         .bg(palette.bg_surface)
@@ -211,8 +213,11 @@ pub fn segmented_track_bar(
                 .enumerate()
                 .map(|(idx, (label, active, cb))| {
                     let pill_shadows = palette.segmented_pill_shadows();
+                    let pill_id = SharedString::from(format!("{id_prefix}-{idx}"));
+                    let pill_debug_id = pill_id.clone();
                     div()
-                        .id(SharedString::from(format!("{id_prefix}-{idx}")))
+                        .id(pill_id)
+                        .debug_selector(move || pill_debug_id.to_string())
                         .cursor_pointer()
                         .when(spec.equal_width, |el| el.flex_1())
                         .py(px(spx(s, spec.pill_pad_y)))

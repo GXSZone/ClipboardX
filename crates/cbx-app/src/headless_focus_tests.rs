@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 
 use cbx_model::{PasteActionMode, SettingsTab};
 use cbx_shell_fsm::SearchFocusTrigger;
-use gpui_kit::{AppContext, Modifiers, Styled, TestAppContext, VisualTestContext, px, size};
+use gpui_kit::{AppContext, Modifiers, Styled, TestAppContext, VisualTestContext, point, px, size};
 
 use crate::headless_ui_tests::{
     IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime, click_debug_selector,
@@ -640,6 +640,115 @@ fn counterexample_headless_dual_to_slim_then_immediate_capsule_collapse_preserve
     assert!(
         runtime.snapshot_config().is_compact_mode,
         "persisted config must record compact mode immediately at frame 0"
+    );
+
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}
+
+#[gpui_kit::test]
+fn counterexample_headless_brand_pin_slot_hovers_pins_unpins_and_resets_on_escape_with_two_right_buttons(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("brand_pin_slot_headless");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    runtime.update_config(|c| {
+        c.is_compact_mode = true;
+        c.blur_behavior = cbx_model::WindowBlurBehavior::DockRightCapsule;
+        c.smooth_collapse_animation = false;
+    });
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(364.0), px(560.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+
+    let history = vcx.read(|cx| workspace.read(cx).test_history());
+
+    // 1. Default resting state: top-left renders brand logo, right side renders strictly 2 buttons.
+    assert!(vcx.debug_bounds("topbar-brand-pin-btn").is_some());
+    assert!(vcx.debug_bounds("topbar-brand-logo-icon").is_some());
+    assert!(vcx.debug_bounds("topbar-brand-pin-hover-icon").is_none());
+    assert!(vcx.debug_bounds("topbar-brand-pin-active-icon").is_none());
+    assert!(vcx.debug_bounds("btn-compact").is_some());
+    assert!(vcx.debug_bounds("btn-settings").is_some());
+    assert!(!vcx.read(|cx| workspace.read(cx).is_blur_exempt(cx)));
+
+    // 2. Hovering over the 26x26 brand slot swaps the brand logo to the hover pin icon.
+    if let Some(brand_bounds) = vcx.debug_bounds("topbar-brand-pin-btn") {
+        vcx.simulate_mouse_move(brand_bounds.center(), None, Modifiers::none());
+        vcx.run_until_parked();
+        redraw_headless(&mut vcx);
+    }
+    assert!(
+        vcx.debug_bounds("topbar-brand-pin-hover-icon").is_some(),
+        "hovering over the top-left brand icon must reveal the pin icon"
+    );
+    assert!(vcx.debug_bounds("topbar-brand-logo-icon").is_none());
+
+    // 3. Clicking pins the window: blue active pin icon stays visible even after pointer moves away,
+    //    and `is_blur_exempt` becomes true so blur / paste does not collapse the panel.
+    click_debug_selector(&mut vcx, "topbar-brand-pin-btn", Modifiers::none());
+    vcx.simulate_mouse_move(point(px(220.0), px(220.0)), None, Modifiers::none());
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert!(vcx.read(|cx| history.read(cx).is_window_pinned()));
+    assert!(
+        vcx.read(|cx| workspace.read(cx).is_blur_exempt(cx)),
+        "pinned window must be exempt from passive blur dismissal"
+    );
+    assert!(vcx.debug_bounds("topbar-brand-pin-active-icon").is_some());
+    assert!(vcx.debug_bounds("topbar-brand-logo-icon").is_none());
+
+    // 4. Clicking a second time unpins and restores the resting brand logo.
+    click_debug_selector(&mut vcx, "topbar-brand-pin-btn", Modifiers::none());
+    vcx.simulate_mouse_move(point(px(220.0), px(220.0)), None, Modifiers::none());
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert!(!vcx.read(|cx| history.read(cx).is_window_pinned()));
+    assert!(!vcx.read(|cx| workspace.read(cx).is_blur_exempt(cx)));
+    assert!(vcx.debug_bounds("topbar-brand-logo-icon").is_some());
+
+    // 5. Pinning again and pressing `Esc` resets the temporary pin back to the brand logo.
+    click_debug_selector(&mut vcx, "topbar-brand-pin-btn", Modifiers::none());
+    redraw_headless(&mut vcx);
+    assert!(vcx.read(|cx| history.read(cx).is_window_pinned()));
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert!(
+        !vcx.read(|cx| history.read(cx).is_window_pinned()),
+        "explicit Esc dismiss must clear temporary window pin"
+    );
+    assert!(vcx.debug_bounds("topbar-brand-logo-icon").is_some());
+
+    // 6. Settings -> Window & Sticker retains strictly 2 blur behavior options (no permanent KeepOpen).
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.open_settings(Some(SettingsTab::WindowSticker), window, cx);
+        });
+    });
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert!(vcx.debug_bounds("win-blur-seg-0").is_some());
+    assert!(vcx.debug_bounds("win-blur-seg-1").is_some());
+    assert!(
+        vcx.debug_bounds("win-blur-seg-2").is_none(),
+        "permanent KeepOpen option must not appear in Settings"
     );
 
     runtime.shutdown_gracefully();
