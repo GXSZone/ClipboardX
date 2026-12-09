@@ -192,7 +192,7 @@ impl PlatformBundle {
             let display = Arc::new(cbx_platform_linux::LinuxDisplayBackend::new());
             let desktop = Arc::new(cbx_platform_linux::LinuxDesktopBackend::new());
             let system = Arc::new(cbx_platform_linux::LinuxSystemBackend::new());
-            if is_wayland_env_from_process() {
+            if should_use_linux_wayland_backends_from_process() {
                 Self {
                     window_frame: Arc::new(
                         cbx_platform_linux::LinuxWaylandWindowFrameBackend::new(),

@@ -12,6 +12,8 @@ use std::sync::{Mutex, Once, OnceLock};
 use cbx_model::{RgbColor, ScreenPixelGrid};
 use cbx_platform_shared::{compute_root_clipped_grid_region, extract_masked_pixel_rgb};
 
+#[cfg(target_os = "linux")]
+pub(crate) use super::x11_conn::with_own_x11_window;
 pub(crate) use super::x11_conn::with_x11;
 
 const RTLD_LAZY: c_int = 1;

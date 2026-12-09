@@ -370,6 +370,38 @@ pub fn is_wayland_env_from_process() -> bool {
     is_wayland_env(has_wayland_display, xdg_session_type.as_deref())
 }
 
+/// Returns `true` when ClipboardX's own GPUI windows are backed by X11 and can be queried or
+/// managed via EWMH.
+///
+/// Matches `gpui-pre-linux`'s exact backend selection: GPUI uses native Wayland (`wl_surface`,
+/// never present in XWayland's `_NET_CLIENT_LIST`) iff `WAYLAND_DISPLAY` is set and non-empty,
+/// regardless of `XDG_SESSION_TYPE`.
+pub fn should_use_x11_own_window_bridge(wayland_display: Option<&str>) -> bool {
+    wayland_display.is_none_or(str::is_empty)
+}
+
+/// Decides whether `PlatformBundle` should wire the native Wayland window/clipboard/input
+/// backends (`true`) or the X11 backends (`false`), aligning with `gpui-pre-linux`'s display
+/// selection so XWayland-forced launches (`WAYLAND_DISPLAY=""` with a valid `DISPLAY` under
+/// `XDG_SESSION_TYPE=wayland`) retain full X11 own-window EWMH management.
+pub const fn should_use_linux_wayland_backends(
+    has_wayland_display: bool,
+    has_x11_display: bool,
+    is_wayland_session: bool,
+) -> bool {
+    has_wayland_display || (!has_x11_display && is_wayland_session)
+}
+
+/// Reads `WAYLAND_DISPLAY`, `DISPLAY`, and `XDG_SESSION_TYPE` to select between Linux native
+/// Wayland backends and X11/XWayland backends consistently with GPUI's own window backend.
+pub fn should_use_linux_wayland_backends_from_process() -> bool {
+    let has_wayland_display = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let has_x11_display = std::env::var_os("DISPLAY").is_some_and(|v| !v.is_empty());
+    let xdg_session_type = std::env::var("XDG_SESSION_TYPE").ok();
+    let is_wayland_session = is_wayland_env(has_wayland_display, xdg_session_type.as_deref());
+    should_use_linux_wayland_backends(has_wayland_display, has_x11_display, is_wayland_session)
+}
+
 #[cfg(test)]
 mod tests {
     use cbx_model::DEFAULT_COLOR_PICKER_GRID_RADIUS;
@@ -430,6 +462,21 @@ mod tests {
         assert!(is_wayland_env(true, None));
         assert!(is_wayland_env(false, Some("Wayland")));
         assert!(!is_wayland_env(false, Some("x11")));
+
+        assert!(!should_use_x11_own_window_bridge(Some("wayland-0")));
+        assert!(!should_use_x11_own_window_bridge(Some("wayland-1")));
+        assert!(should_use_x11_own_window_bridge(None));
+        assert!(should_use_x11_own_window_bridge(Some("")));
+
+        // Native Wayland (`WAYLAND_DISPLAY` non-empty, with or without XWayland `DISPLAY`).
+        assert!(should_use_linux_wayland_backends(true, true, true));
+        assert!(should_use_linux_wayland_backends(true, false, true));
+        // XWayland-forced launch (`WAYLAND_DISPLAY=""`, `DISPLAY=":0"`, `XDG_SESSION_TYPE=wayland`).
+        assert!(!should_use_linux_wayland_backends(false, true, true));
+        // Pure X11 desktop (`WAYLAND_DISPLAY` unset/empty, `DISPLAY=":0"`).
+        assert!(!should_use_linux_wayland_backends(false, true, false));
+        // Socketless Wayland container (`WAYLAND_DISPLAY=""`, no `DISPLAY`, `XDG_SESSION_TYPE=wayland`).
+        assert!(should_use_linux_wayland_backends(false, false, true));
     }
 
     #[test]

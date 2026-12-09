@@ -24,7 +24,9 @@ impl LinuxDisplayBackend {
 mod imp {
     use cbx_model::{ScreenPixelGrid, ScreenPoint, ScreenRect, select_work_area_for_point};
 
-    use crate::ffi::x11::{sample_x11_root_pixel_grid, supports_x11_screen_color_picker, with_x11};
+    use crate::ffi::x11::{
+        sample_x11_root_pixel_grid, supports_x11_screen_color_picker, with_own_x11_window, with_x11,
+    };
 
     pub(super) fn cursor_screen_pos() -> Option<ScreenPoint> {
         with_x11(|conn| conn.query_pointer_root()).flatten()
@@ -40,7 +42,7 @@ mod imp {
     }
 
     pub(super) fn main_window_monitor_work_area() -> Option<ScreenRect> {
-        with_x11(|conn| {
+        with_own_x11_window(|conn| {
             let win = conn.resolve_main_window()?;
             let (l, t, r, b) = conn.window_rect(win)?;
             let areas = conn.query_all_monitor_work_areas();
@@ -162,6 +164,16 @@ mod tests {
 
         let pure_wayland_empty = resolve_linux_monitor_work_areas(None, &[], None);
         assert!(pure_wayland_empty.is_empty());
+    }
+
+    #[test]
+    fn x11_own_window_bridge_matches_gpui_wayland_backend_selection() {
+        use cbx_platform_shared::should_use_x11_own_window_bridge;
+
+        assert!(!should_use_x11_own_window_bridge(Some("wayland-0")));
+        assert!(!should_use_x11_own_window_bridge(Some("wayland-1")));
+        assert!(should_use_x11_own_window_bridge(None));
+        assert!(should_use_x11_own_window_bridge(Some("")));
     }
 
     #[cfg(not(target_os = "linux"))]

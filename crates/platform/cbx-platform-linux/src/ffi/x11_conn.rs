@@ -7,7 +7,7 @@ use std::ptr::null_mut;
 use std::sync::Mutex;
 
 use cbx_model::{ScreenRect, WindowRole, global_window_roles};
-use cbx_platform_shared::x11_keymap_has_keycode;
+use cbx_platform_shared::{should_use_x11_own_window_bridge, x11_keymap_has_keycode};
 
 use super::resolve_linux_monitor_work_areas;
 use super::x11::{
@@ -63,6 +63,26 @@ pub(crate) fn with_x11<R>(f: impl FnOnce(&mut X11Conn) -> R) -> Option<R> {
         });
     }
     guard.as_mut().map(f)
+}
+
+/// Runs `f` against the shared X11 connection only when ClipboardX's own GPUI windows live on X11
+/// (`WAYLAND_DISPLAY` unset or empty), avoiding futile XWayland `_NET_CLIENT_LIST` roundtrips when
+/// GPUI runs as a native Wayland `wl_surface` client.
+#[cfg_attr(
+    not(target_os = "linux"),
+    expect(dead_code, reason = "Consumed by Linux display own-window queries")
+)]
+pub(crate) fn with_own_x11_window<R>(f: impl FnOnce(&mut X11Conn) -> R) -> Option<R> {
+    let has_non_empty_wayland = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
+    let probe = if has_non_empty_wayland {
+        Some("wayland")
+    } else {
+        None
+    };
+    if !should_use_x11_own_window_bridge(probe) {
+        return None;
+    }
+    with_x11(f)
 }
 
 impl X11Conn {
