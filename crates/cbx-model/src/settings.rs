@@ -429,6 +429,8 @@ pub struct AppConfig {
     pub auto_expire_otp_seconds: u32,
     #[serde(default = "default_true")]
     pub mask_sensitive_preview: bool,
+    #[serde(default = "default_true")]
+    pub capture_file_manager_files: bool,
     #[serde(default)]
     pub app_blacklist: Vec<String>,
     pub retention: RetentionPolicy,
@@ -476,6 +478,7 @@ impl AppConfig {
     pub const HOVER_PREVIEW_HEIGHT_MIN: f32 = 80.0;
     pub const HOVER_PREVIEW_HEIGHT_MAX: f32 = 560.0;
     pub const DEFAULT_HOLD_THRESHOLD_MS: u64 = 500;
+    pub const MAX_CAPTURED_FILE_LIST_ENTRIES: usize = 256;
     const LEGACY_HOLD_THRESHOLD_MS: u64 = 260;
 
     /// Returns the default configuration tailored to `os` without `target_os` conditional compilation.
@@ -547,6 +550,7 @@ impl AppConfig {
             restore_clipboard_after_autofill: true,
             auto_expire_otp_seconds: 0,
             mask_sensitive_preview: true,
+            capture_file_manager_files: true,
             app_blacklist: Vec::new(),
             retention: RetentionPolicy::default(),
             auto_ocr_native: true,

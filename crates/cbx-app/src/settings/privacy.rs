@@ -223,22 +223,43 @@ impl SettingsView {
         );
 
         let rt_mask = Rc::clone(&self.runtime);
-        let mask_card = bento_switch_card(
-            "toggle-mask-sensitive-preview",
-            bi(cfg.locale, "敏感凭据列表脱敏", "Mask Sensitive Previews"),
-            &crate::t!("settings.vault_privacy.mask_sensitive_sub"),
-            cfg.mask_sensitive_preview,
-            false,
+        let rt_files = Rc::clone(&self.runtime);
+        let sw_row_3 = two_col_row(
+            bento_switch_card(
+                "toggle-mask-sensitive-preview",
+                bi(cfg.locale, "敏感凭据列表脱敏", "Mask Sensitive Previews"),
+                &crate::t!("settings.vault_privacy.mask_sensitive_sub"),
+                cfg.mask_sensitive_preview,
+                false,
+                s,
+                bold,
+                palette,
+                cx.listener(move |_, _, _, cx| {
+                    rt_mask.update_config(|c| {
+                        c.mask_sensitive_preview = !c.mask_sensitive_preview;
+                    });
+                    rt_mask.notify_ui(UiEvent::HistoryUpdated);
+                    cx.notify();
+                }),
+            ),
+            bento_switch_card(
+                "toggle-capture-file-manager-files",
+                &crate::t!("settings.vault_privacy.capture_file_manager_files"),
+                &crate::t!("settings.vault_privacy.capture_file_manager_files_sub"),
+                cfg.capture_file_manager_files,
+                false,
+                s,
+                bold,
+                palette,
+                cx.listener(move |_, _, _, cx| {
+                    rt_files.update_config(|c| {
+                        c.capture_file_manager_files = !c.capture_file_manager_files;
+                    });
+                    cx.notify();
+                }),
+            ),
+            8.0,
             s,
-            bold,
-            palette,
-            cx.listener(move |_, _, _, cx| {
-                rt_mask.update_config(|c| {
-                    c.mask_sensitive_preview = !c.mask_sensitive_preview;
-                });
-                rt_mask.notify_ui(UiEvent::HistoryUpdated);
-                cx.notify();
-            }),
         );
 
         let otp_spec = SegmentedTrackSpec {
@@ -553,7 +574,7 @@ impl SettingsView {
             ))
             .child(sw_row_1)
             .child(sw_row_2)
-            .child(mask_card)
+            .child(sw_row_3)
             .child(otp_card)
             .child(sec_head(
                 &crate::t!("settings.vault_privacy.ignore_regex_title"),

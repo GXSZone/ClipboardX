@@ -289,6 +289,7 @@ pub fn is_file_manager_app(source_app_name: Option<&str>, source_app_id: Option<
                 stem == *kw
                     || stem.ends_with(&format!("\\{kw}"))
                     || stem.ends_with(&format!("/{kw}"))
+                    || stem.ends_with(&format!(".{kw}"))
             })
         })
 }

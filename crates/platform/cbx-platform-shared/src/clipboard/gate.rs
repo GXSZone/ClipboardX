@@ -222,6 +222,7 @@ pub struct CaptureGate {
     blacklist: Arc<Mutex<Vec<String>>>,
     ignore_confidential: Arc<Mutex<bool>>,
     ignore_private_browsing: Arc<Mutex<bool>>,
+    capture_file_manager_files: Arc<AtomicBool>,
     ignored_window_titles: Arc<Mutex<Vec<String>>>,
     ignore_next_once: Arc<AtomicBool>,
     resume_baseline_epoch: Arc<AtomicU64>,
@@ -241,6 +242,9 @@ impl CaptureGate {
             blacklist: Arc::new(Mutex::new(config.app_blacklist.clone())),
             ignore_confidential: Arc::new(Mutex::new(config.ignore_confidential_clipboard)),
             ignore_private_browsing: Arc::new(Mutex::new(config.ignore_private_browsing)),
+            capture_file_manager_files: Arc::new(AtomicBool::new(
+                config.capture_file_manager_files,
+            )),
             ignored_window_titles: Arc::new(Mutex::new(config.ignored_window_titles.clone())),
             ignore_next_once: Arc::new(AtomicBool::new(false)),
             resume_baseline_epoch: Arc::new(AtomicU64::new(0)),
@@ -275,9 +279,17 @@ impl CaptureGate {
         if let Ok(mut ipb) = self.ignore_private_browsing.lock() {
             *ipb = config.ignore_private_browsing;
         }
+        self.capture_file_manager_files
+            .store(config.capture_file_manager_files, Ordering::Release);
         if let Ok(mut titles) = self.ignored_window_titles.lock() {
             *titles = config.ignored_window_titles.clone();
         }
+    }
+
+    /// Returns whether file lists copied inside OS file managers (Explorer / Finder / Nautilus)
+    /// should be recorded into clipboard history.
+    pub fn captures_file_manager_files(&self) -> bool {
+        self.capture_file_manager_files.load(Ordering::Acquire)
     }
 
     /// Arms a one-shot bypass that skips the next external clipboard change and automatically

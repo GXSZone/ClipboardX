@@ -280,8 +280,21 @@ pub fn sleep_interruptible(stop_flag: &AtomicBool, total_ms: u64) -> bool {
     !stop_flag.load(Ordering::Acquire)
 }
 
+/// Evaluates whether a copied file list should be skipped based on entry-count safety bounds
+/// (`1..=AppConfig::MAX_CAPTURED_FILE_LIST_ENTRIES`) and the user's file-manager capture toggle.
+pub fn should_skip_file_list_capture(
+    capture_file_manager_files: bool,
+    file_count: usize,
+    source_app_name: Option<&str>,
+    source_app_id: Option<&str>,
+) -> bool {
+    file_count == 0
+        || file_count > cbx_model::AppConfig::MAX_CAPTURED_FILE_LIST_ENTRIES
+        || (!capture_file_manager_files && is_file_manager_app(source_app_name, source_app_id))
+}
+
 /// Classifies raw native clipboard data into a canonical [`ClipboardReadOutcome`], enforcing
-/// IM single-image file promotion, file-manager noise suppression, UTF-16/`CF_HTML`/`CF_LOCALE`
+/// IM single-image file promotion, bounded file-list capture, UTF-16/`CF_HTML`/`CF_LOCALE`
 /// corruption healing, HTML visible-text backfill, and zero-copy PNG passthrough.
 pub fn classify_raw_clipboard_data<RetrySnap, FallbackImg>(
     raw: RawClipboardData,
@@ -340,7 +353,7 @@ where
                 return ClipboardReadOutcome::Captured(payload, hash);
             }
         }
-        if is_file_manager_app(source_app_name, source_app_id) {
+        if raw.files.len() > cbx_model::AppConfig::MAX_CAPTURED_FILE_LIST_ENTRIES {
             return ClipboardReadOutcome::Skipped;
         }
         let payload = ClipboardPayload::Files { paths: raw.files };
@@ -579,6 +592,16 @@ impl NativeChangeProcessor {
                     }
                     match outcome {
                         ClipboardReadOutcome::Captured(payload, hash) => {
+                            if let ClipboardPayload::Files { ref paths } = payload
+                                && should_skip_file_list_capture(
+                                    self.gate.captures_file_manager_files(),
+                                    paths.len(),
+                                    win_info.app_name.as_deref(),
+                                    win_info.app_id.as_deref(),
+                                )
+                            {
+                                return Ok(None);
+                            }
                             Ok(Some((payload, hash, native_formats)))
                         }
                         ClipboardReadOutcome::Skipped => Ok(None),
@@ -672,14 +695,33 @@ mod tests {
     }
 
     #[test]
-    fn classify_raw_clipboard_data_handles_plain_html_backfill_and_file_manager_skip() {
+    fn counterexample_file_manager_copies_capture_bounded_files_by_default_and_respect_gate_opt_out()
+     {
         let raw_fm = RawClipboardData {
             formats: vec!["CF_HDROP".to_owned()],
-            files: vec![r"C:\Temp\report.pdf".to_owned()],
+            files: vec![
+                r"C:\Temp\report.pdf".to_owned(),
+                r"C:\Temp\diagram.png".to_owned(),
+            ],
+            ..RawClipboardData::default()
+        };
+        let fm_out =
+            classify_raw_clipboard_data(raw_fm, Some("explorer.exe"), None, || None, || None);
+        assert!(matches!(
+            fm_out,
+            ClipboardReadOutcome::Captured(ClipboardPayload::Files { ref paths }, _)
+                if paths.len() == 2
+        ));
+
+        let oversized_fm = RawClipboardData {
+            formats: vec!["CF_HDROP".to_owned()],
+            files: (0..=cbx_model::AppConfig::MAX_CAPTURED_FILE_LIST_ENTRIES)
+                .map(|idx| format!(r"C:\Temp\batch_{idx}.txt"))
+                .collect(),
             ..RawClipboardData::default()
         };
         assert_eq!(
-            classify_raw_clipboard_data(raw_fm, Some("explorer.exe"), None, || None, || None),
+            classify_raw_clipboard_data(oversized_fm, Some("Finder"), None, || None, || None),
             ClipboardReadOutcome::Skipped
         );
 
@@ -694,6 +736,28 @@ mod tests {
             ClipboardReadOutcome::Captured(ClipboardPayload::RichText { ref plain, .. }, _)
                 if plain == "Pure HTML Copy"
         ));
+    }
+
+    #[test]
+    fn property_file_list_capture_gate_enforces_count_bounds_and_file_manager_toggle() {
+        let max_entries = cbx_model::AppConfig::MAX_CAPTURED_FILE_LIST_ENTRIES;
+        for capture_enabled in [false, true] {
+            for &(app_name, app_id, is_fm) in &[
+                (Some("explorer.exe"), None, true),
+                (Some("Finder"), Some("com.apple.finder"), true),
+                (Some("Files"), Some("org.gnome.Nautilus"), true),
+                (Some("Code.exe"), None, false),
+                (None, None, false),
+            ] {
+                for count in [0_usize, 1, 8, max_entries, max_entries + 1, 512] {
+                    let skipped =
+                        should_skip_file_list_capture(capture_enabled, count, app_name, app_id);
+                    let expected_skip =
+                        count == 0 || count > max_entries || (!capture_enabled && is_fm);
+                    assert_eq!(skipped, expected_skip);
+                }
+            }
+        }
     }
 
     #[test]

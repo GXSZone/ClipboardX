@@ -515,6 +515,20 @@ fn v2_legacy_rows_backfill_deterministic_uuidv7_canonical_formats_and_favorite_l
     let item4 = store.get_item(cbx_model::ClipItemId(4))?;
     assert_eq!(item4.formats.len(), 1);
     assert_eq!(item4.formats[0].format_name, CANONICAL_MIME_URI_LIST);
+    let files_native_batch = store.load_write_batch(cbx_model::ClipItemId(4), false, None)?;
+    assert_eq!(
+        files_native_batch.primary,
+        ClipboardPayload::Files {
+            paths: vec!["/tmp/a.txt".to_owned(), "/tmp/b.txt".to_owned()],
+        }
+    );
+    let files_plain_batch = store.load_write_batch(cbx_model::ClipItemId(4), true, None)?;
+    assert_eq!(
+        files_plain_batch.primary,
+        ClipboardPayload::Text {
+            plain: "/tmp/a.txt\n/tmp/b.txt".to_owned(),
+        }
+    );
 
     // Both legacy favorited item 1 and legacy top-pinned item 3 received favorite_locks rows.
     let raw_conn = Connection::open(&db_path)?;
