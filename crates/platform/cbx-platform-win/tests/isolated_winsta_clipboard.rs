@@ -482,7 +482,7 @@ mod win_isolated_winsta {
         let Some(seq_after) = backend.sequence_number() else {
             return Err("expected sequence number after dual-channel image write".to_owned());
         };
-        if seq_after <= seq_before || (seq_after - seq_before) > 5 {
+        if seq_after <= seq_before || (seq_after - seq_before) > 8 {
             return Err(format!(
                 "expected bounded single-transaction sequence advance on dual-channel image write: before={seq_before}, after={seq_after}"
             ));

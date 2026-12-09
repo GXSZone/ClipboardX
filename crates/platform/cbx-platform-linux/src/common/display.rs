@@ -139,7 +139,7 @@ impl DisplayBackend for LinuxDisplayBackend {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::{DEFAULT_COLOR_PICKER_GRID_RADIUS, select_work_area_for_point};
+    use cbx_model::select_work_area_for_point;
 
     use super::*;
 
@@ -167,6 +167,8 @@ mod tests {
     #[cfg(not(target_os = "linux"))]
     #[test]
     fn non_linux_host_degrades_cleanly_without_panicking() {
+        use cbx_model::DEFAULT_COLOR_PICKER_GRID_RADIUS;
+
         let backend = LinuxDisplayBackend::new();
         assert_eq!(backend.cursor_screen_pos(), None);
         assert_eq!(backend.cursor_screen_y(), None);
