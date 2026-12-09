@@ -15,14 +15,14 @@ use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, BoxShadow, Context, CursorStyle, Entity, FocusHandle,
     Focusable, FontWeight, Hsla, KeyDownEvent, MouseButton, Render, Rgba, SharedString, Task,
-    Window, WindowBackgroundAppearance, WindowBounds, WindowDecorations, WindowKind, WindowOptions,
-    div, point, px, rgb, size,
+    Window, WindowBounds, WindowKind, WindowOptions, div, point, px, rgb, size,
 };
 
 use crate::focus_driver::focus_raw_handle;
 use crate::history::color_picker::shift_static_pixel_grid;
 use crate::platform_bridge::{
-    capture_protection_supported, global_platform_bundle, resolve_window_role_app_id,
+    apply_borderless_window_chrome, capture_protection_supported, global_platform_bundle,
+    resolve_window_role_app_id, restore_borderless_window_decorations,
 };
 use crate::runtime::AppRuntime;
 use crate::shell::effect_executor::bump_effect_gen;
@@ -629,20 +629,21 @@ impl ShellController {
             ),
         ));
 
-        let options = WindowOptions {
-            window_bounds: Some(bounds),
-            app_id: resolve_window_role_app_id(cx.compositor_name(), AppWindowRole::TrayMenu),
-            titlebar: None,
-            focus: true,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            window_decorations: Some(WindowDecorations::Client),
-            ..Default::default()
-        };
+        let compositor = cx.compositor_name();
+        let options = apply_borderless_window_chrome(
+            WindowOptions {
+                window_bounds: Some(bounds),
+                app_id: resolve_window_role_app_id(compositor, AppWindowRole::TrayMenu),
+                focus: true,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                ..Default::default()
+            },
+            compositor,
+        );
 
         let (loupe_gen, loupe_token) = bump_effect_gen(&self.color_loupe_gen);
         let runtime = Rc::clone(&self.runtime);
@@ -654,6 +655,7 @@ impl ShellController {
         let view_slot_cap = Rc::clone(&view_slot);
 
         let open_task = cx.open_window(options, move |window, cx| {
+            restore_borderless_window_decorations(window, cx.compositor_name());
             plat_reg.window_focus.register_tray_popup_window();
             let scale = window.scale_factor().max(0.5);
             let pw = (COLOR_LOUPE_VISUAL_WIDTH * scale).round() as i32;

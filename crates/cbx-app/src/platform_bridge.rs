@@ -10,10 +10,13 @@ use cbx_shell_fsm::{
     hover_popup_canvas_size_for, is_panel_initially_focused_for, needs_window_active_poll_for,
     platform_meta_key_label_for, primary_shortcut_modifier_label_for, resolve_main_panel_app_id,
     resolve_panel_focus_for, should_poll_hover_preview_activation_for,
-    should_remember_window_on_launch_for, uses_fixed_hover_popup_canvas_for,
+    should_remember_window_on_launch_for, should_restore_server_decorations_after_open,
+    uses_fixed_hover_popup_canvas_for, uses_wayland_initial_client_decorations,
 };
 use cbx_ui_primitives::ui_weight_bold_for;
-use gpui_kit::{FontWeight, ResizeEdge, Window};
+use gpui_kit::{
+    FontWeight, ResizeEdge, Window, WindowBackgroundAppearance, WindowDecorations, WindowOptions,
+};
 
 /// Returns a process-lifetime shared [`PlatformBundle`] for read-only OS queries and window actions.
 pub fn global_platform_bundle() -> &'static Arc<PlatformBundle> {
@@ -158,6 +161,40 @@ pub fn resolve_window_role_app_id(compositor_name: &str, role: AppWindowRole) ->
     }
 }
 
+/// Resolves initial `WindowOptions::window_decorations` for borderless transparent GPUI windows.
+///
+/// On native Wayland, `gpui-pre`'s `Window::new` initializes `WaylandWindowState` with
+/// `decorations = Client, background = Opaque` (building transparent Wgpu pipelines once) and then
+/// calls `request_decorations(options.window_decorations.unwrap_or(Server))` before
+/// `set_background_appearance(options.window_background)`. Requesting `Client` initially on
+/// Wayland keeps `is_transparent()` continuously `true` (avoiding two redundant Vulkan pipeline
+/// rebuilds), while leaving `None` on X11, Windows, and macOS avoids activating `gpui-component`'s
+/// 20px Linux CSD `WindowBorder` inset.
+pub fn resolve_initial_borderless_decorations(compositor_name: &str) -> Option<WindowDecorations> {
+    uses_wayland_initial_client_decorations(compositor_name).then_some(WindowDecorations::Client)
+}
+
+/// Applies shared borderless transparent chrome options (`titlebar = None`,
+/// `WindowBackgroundAppearance::Transparent`, and Wayland initial `WindowDecorations::Client`).
+pub fn apply_borderless_window_chrome(
+    mut options: WindowOptions,
+    compositor_name: &str,
+) -> WindowOptions {
+    options.titlebar = None;
+    options.window_background = WindowBackgroundAppearance::Transparent;
+    options.window_decorations = resolve_initial_borderless_decorations(compositor_name);
+    options
+}
+
+/// Restores `WindowDecorations::Server` on native Wayland once `Window::new` has already applied
+/// `WindowBackgroundAppearance::Transparent`, keeping `is_transparent()` true (zero pipeline
+/// rebuilds) while keeping `gpui_kit::base::Root` on the frameless zero-inset passthrough path.
+pub fn restore_borderless_window_decorations(window: &Window, compositor_name: &str) {
+    if should_restore_server_decorations_after_open(compositor_name) {
+        window.request_decorations(WindowDecorations::Server);
+    }
+}
+
 /// Configures a short-lived background helper child process via [`SystemBackend`] without `target_os`.
 pub fn configure_background_child_command(cmd: &mut Command) {
     global_platform_bundle()
@@ -197,5 +234,42 @@ mod tests {
             resolve_window_role_app_id("X11", AppWindowRole::MainPanel),
             None
         );
+    }
+
+    #[test]
+    fn borderless_chrome_avoids_wayland_opaque_bounce_without_affecting_other_backends() {
+        assert_eq!(
+            resolve_initial_borderless_decorations("Wayland"),
+            Some(WindowDecorations::Client)
+        );
+        for other in ["X11", "headless", ""] {
+            assert_eq!(resolve_initial_borderless_decorations(other), None);
+        }
+
+        let wayland_opts = apply_borderless_window_chrome(
+            WindowOptions {
+                kind: gpui_kit::WindowKind::PopUp,
+                ..Default::default()
+            },
+            "Wayland",
+        );
+        assert_eq!(
+            wayland_opts.window_decorations,
+            Some(WindowDecorations::Client)
+        );
+        assert_eq!(
+            wayland_opts.window_background,
+            WindowBackgroundAppearance::Transparent
+        );
+        assert!(wayland_opts.titlebar.is_none());
+        assert_eq!(wayland_opts.kind, gpui_kit::WindowKind::PopUp);
+
+        let x11_opts = apply_borderless_window_chrome(WindowOptions::default(), "X11");
+        assert_eq!(x11_opts.window_decorations, None);
+        assert_eq!(
+            x11_opts.window_background,
+            WindowBackgroundAppearance::Transparent
+        );
+        assert!(x11_opts.titlebar.is_none());
     }
 }

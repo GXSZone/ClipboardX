@@ -43,13 +43,12 @@ use cbx_platform::send_single_instance_wakeup;
 use cbx_ui_primitives::{AppAssets, register_embedded_fonts};
 use cbx_updater::{UpdateRecoveryNotice, begin_startup_session, handle_updater_cli_args};
 use gpui_kit::{
-    AppContext, Bounds, QuitMode, Styled, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowOptions, point, px, size,
+    AppContext, Bounds, QuitMode, Styled, WindowBounds, WindowKind, WindowOptions, point, px, size,
 };
 
 use crate::platform_bridge::{
-    global_platform_bundle, resolve_window_role_app_id, should_remember_window_on_launch,
-    window_shadow_margin,
+    apply_borderless_window_chrome, global_platform_bundle, resolve_window_role_app_id,
+    restore_borderless_window_decorations, should_remember_window_on_launch, window_shadow_margin,
 };
 use crate::runtime::AppRuntime;
 use crate::shell::{AppWorkspaceView, ShellController};
@@ -308,21 +307,24 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
             runtime.ignore_next_copy();
         }
 
-        let make_smoke_options = |compositor: &str| WindowOptions {
-            window_bounds: Some(WindowBounds::Windowed(Bounds::new(
-                point(px(32.0), px(32.0)),
-                size(px(680.0), px(420.0)),
-            ))),
-            app_id: resolve_window_role_app_id(compositor, AppWindowRole::MainPanel),
-            titlebar: None,
-            focus: false,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            ..Default::default()
+        let make_smoke_options = |compositor: &str| {
+            apply_borderless_window_chrome(
+                WindowOptions {
+                    window_bounds: Some(WindowBounds::Windowed(Bounds::new(
+                        point(px(32.0), px(32.0)),
+                        size(px(680.0), px(420.0)),
+                    ))),
+                    app_id: resolve_window_role_app_id(compositor, AppWindowRole::MainPanel),
+                    focus: false,
+                    show: true,
+                    kind: WindowKind::PopUp,
+                    is_movable: false,
+                    is_resizable: false,
+                    is_minimizable: false,
+                    ..Default::default()
+                },
+                compositor,
+            )
         };
 
         let compositor = cx.compositor_name().to_owned();
@@ -364,6 +366,7 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
             let frame_first = Arc::clone(&rt_for_cycle.platform.window_frame);
             let first_task = cx.update(|cx| {
                 cx.open_window(make_smoke_options(&compositor), move |window, cx| {
+                    restore_borderless_window_decorations(window, cx.compositor_name());
                     frame_first.remember_main_window();
                     let scale = window.scale_factor().max(0.5);
                     frame_first.configure_custom_shadow_window(
@@ -431,6 +434,7 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
                 let frame_second = Arc::clone(&rt_for_cycle.platform.window_frame);
                 let comp = cx.compositor_name().to_owned();
                 cx.open_window(make_smoke_options(&comp), move |window, cx| {
+                    restore_borderless_window_decorations(window, cx.compositor_name());
                     frame_second.remember_main_window();
                     let scale = window.scale_factor().max(0.5);
                     frame_second.configure_custom_shadow_window(

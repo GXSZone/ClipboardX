@@ -13,8 +13,7 @@ use cbx_ui_primitives::{ThemePalette, spx, ui_font_family};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, Context, FocusHandle, Focusable, KeyDownEvent,
-    MouseButton, Render, Window, WindowBackgroundAppearance, WindowBounds, WindowKind,
-    WindowOptions, div, point, px, size,
+    MouseButton, Render, Window, WindowBounds, WindowKind, WindowOptions, div, point, px, size,
 };
 
 use crate::focus_driver::focus_raw_handle;
@@ -24,8 +23,8 @@ use crate::history::overlays::{
     render_standalone_context_menu_card,
 };
 use crate::platform_bridge::{
-    global_platform_bundle, resolve_window_role_app_id, uses_strict_os_foreground_focus,
-    window_shadow_margin,
+    apply_borderless_window_chrome, global_platform_bundle, resolve_window_role_app_id,
+    restore_borderless_window_decorations, uses_strict_os_foreground_focus, window_shadow_margin,
 };
 use crate::runtime::AppRuntime;
 use crate::shell::effect_executor::{bump_effect_gen, schedule_hover_popup_restore_main_focus};
@@ -338,19 +337,21 @@ impl ShellController {
             )
         };
 
-        let options = WindowOptions {
-            window_bounds: Some(bounds),
-            app_id: resolve_window_role_app_id(cx.compositor_name(), AppWindowRole::TrayMenu),
-            titlebar: None,
-            focus: activate_popup,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            ..Default::default()
-        };
+        let compositor = cx.compositor_name();
+        let options = apply_borderless_window_chrome(
+            WindowOptions {
+                window_bounds: Some(bounds),
+                app_id: resolve_window_role_app_id(compositor, AppWindowRole::TrayMenu),
+                focus: activate_popup,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                ..Default::default()
+            },
+            compositor,
+        );
 
         let (ctx_gen, ctx_token) = bump_effect_gen(&self.context_popup_gen);
         let runtime = Rc::clone(&self.runtime);
@@ -364,6 +365,7 @@ impl ShellController {
         let exact_card_writer = Rc::clone(&exact_card_slot);
 
         let open_task = cx.open_window(options, move |window, cx| {
+            restore_borderless_window_decorations(window, cx.compositor_name());
             plat_register.window_focus.register_tray_popup_window();
             let scale = window.scale_factor().max(0.5);
             let pw = (vis_w_log * scale).round() as i32;

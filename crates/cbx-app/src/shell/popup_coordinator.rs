@@ -19,14 +19,15 @@ use cbx_shell_fsm::{
 use cbx_ui_primitives::is_blind_dragging;
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Bounds, Entity, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowKind, WindowOptions, point, px, size,
+    AnyWindowHandle, App, AppContext, Bounds, Entity, WindowBounds, WindowKind, WindowOptions,
+    point, px, size,
 };
 
 use crate::history::HoverPreviewRequest;
 use crate::history::preview::PreparedPreview;
 use crate::platform_bridge::{
-    hover_popup_canvas_size, resolve_window_role_app_id, window_shadow_margin,
+    apply_borderless_window_chrome, hover_popup_canvas_size, resolve_window_role_app_id,
+    restore_borderless_window_decorations, window_shadow_margin,
 };
 use crate::runtime::UiEvent;
 use crate::shell::effect_executor::{
@@ -704,20 +705,22 @@ impl ShellController {
                 )
             };
 
-        let options = WindowOptions {
-            window_bounds: Some(bounds),
-            app_id: resolve_window_role_app_id(cx.compositor_name(), AppWindowRole::HoverPreview),
-            titlebar: None,
-            focus: false,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            inactive_frame_interval: None,
-            window_background: WindowBackgroundAppearance::Transparent,
-            ..Default::default()
-        };
+        let compositor = cx.compositor_name();
+        let options = apply_borderless_window_chrome(
+            WindowOptions {
+                window_bounds: Some(bounds),
+                app_id: resolve_window_role_app_id(compositor, AppWindowRole::HoverPreview),
+                focus: false,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                inactive_frame_interval: None,
+                ..Default::default()
+            },
+            compositor,
+        );
 
         let (gen_cell, open_token) = bump_effect_gen(&self.hover_op_gen);
         let runtime = Rc::clone(&self.runtime);
@@ -733,6 +736,7 @@ impl ShellController {
             anchor_row_center_y: row_center_y,
         };
         let open_task = cx.open_window(options, move |window, cx| {
+            restore_borderless_window_decorations(window, cx.compositor_name());
             plat_register.window_focus.register_hover_preview_window();
             let view = cx.new(|cx| {
                 HoverPreviewPopupView::new(runtime, initial_spec, hover_op_gen, window, cx)
@@ -856,19 +860,21 @@ impl ShellController {
                     cx,
                 )
             });
-        let options = WindowOptions {
-            window_bounds: Some(bounds),
-            app_id: resolve_window_role_app_id(cx.compositor_name(), AppWindowRole::TrayMenu),
-            titlebar: None,
-            focus: true,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: false,
-            is_resizable: false,
-            is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            ..Default::default()
-        };
+        let compositor = cx.compositor_name();
+        let options = apply_borderless_window_chrome(
+            WindowOptions {
+                window_bounds: Some(bounds),
+                app_id: resolve_window_role_app_id(compositor, AppWindowRole::TrayMenu),
+                focus: true,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: false,
+                is_resizable: false,
+                is_minimizable: false,
+                ..Default::default()
+            },
+            compositor,
+        );
 
         let (tray_gen, tray_token) = bump_effect_gen(&self.tray_menu_gen);
         let runtime = Rc::clone(&self.runtime);
@@ -876,6 +882,7 @@ impl ShellController {
         let wake_tray = Rc::clone(&self.wake_drain);
         let plat_register = Arc::clone(&platform);
         let open_task = cx.open_window(options, move |window, cx| {
+            restore_borderless_window_decorations(window, cx.compositor_name());
             plat_register.window_focus.register_tray_popup_window();
             let scale = window.scale_factor();
             let phys_w = (TRAY_MENU_WIDTH * scale).round() as i32;
@@ -988,20 +995,21 @@ impl ShellController {
             other => other,
         };
 
-        let options = WindowOptions {
-            window_bounds: Some(cascaded_bounds),
-            app_id: resolve_window_role_app_id(cx.compositor_name(), AppWindowRole::PinSticker),
-            titlebar: None,
-            focus: true,
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: true,
-            is_resizable: false,
-            is_minimizable: false,
-            window_background: WindowBackgroundAppearance::Transparent,
-            window_decorations: Some(WindowDecorations::Client),
-            ..Default::default()
-        };
+        let compositor = cx.compositor_name();
+        let options = apply_borderless_window_chrome(
+            WindowOptions {
+                window_bounds: Some(cascaded_bounds),
+                app_id: resolve_window_role_app_id(compositor, AppWindowRole::PinSticker),
+                focus: true,
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: true,
+                is_resizable: false,
+                is_minimizable: false,
+                ..Default::default()
+            },
+            compositor,
+        );
 
         let payload = PinStickerPayload {
             sticker_id,
@@ -1020,6 +1028,7 @@ impl ShellController {
         let built_view_capture = Rc::clone(&built_view_slot);
 
         let open_task = cx.open_window(options, move |window, cx| {
+            restore_borderless_window_decorations(window, cx.compositor_name());
             schedule_pin_sticker_window_config(cx);
             let on_close = Rc::new(move |sid: u64, _cx: &mut App| {
                 let _ = close_tx.send(sid);

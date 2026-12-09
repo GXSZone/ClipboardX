@@ -42,13 +42,15 @@ use cbx_ui_primitives::{
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyWindowHandle, App, AppContext, Entity, WindowBackgroundAppearance, WindowBounds,
-    WindowDecorations, WindowKind, WindowOptions, px, size,
+    AnyWindowHandle, App, AppContext, Entity, WindowBounds, WindowKind, WindowOptions, px, size,
 };
 
 use crate::history::{HoverPreviewRequest, HoverPreviewTarget, PanelRequest};
 use crate::image_registry::release_gpu_image;
-use crate::platform_bridge::{is_panel_initially_focused, resolve_window_role_app_id};
+use crate::platform_bridge::{
+    apply_borderless_window_chrome, is_panel_initially_focused, resolve_window_role_app_id,
+    restore_borderless_window_decorations,
+};
 use crate::runtime::{AppRuntime, UiEvent};
 use crate::shell::capsule::CAPSULE_IDLE_WIDTH;
 use crate::shell::effect_executor::{
@@ -605,25 +607,26 @@ impl ShellController {
         .unwrap_or_else(|| {
             WindowBounds::centered(None, size(px(visual_w + pad), px(visual_h + pad)), cx)
         });
-        let options = WindowOptions {
-            window_bounds: Some(bounds),
-            app_id: resolve_window_role_app_id(cx.compositor_name(), AppWindowRole::MainPanel),
-            titlebar: None,
-            focus: transient_target.is_none(),
-            show: true,
-            kind: WindowKind::PopUp,
-            is_movable: true,
-            is_resizable: true,
-            is_minimizable: false,
-            inactive_frame_interval: None,
-            window_min_size: Some(size(
-                px(CAPSULE_IDLE_WIDTH + pad),
-                px(CAPSULE_IDLE_WIDTH + pad),
-            )),
-            window_background: WindowBackgroundAppearance::Transparent,
-            window_decorations: Some(WindowDecorations::Client),
-            ..Default::default()
-        };
+        let compositor = cx.compositor_name();
+        let options = apply_borderless_window_chrome(
+            WindowOptions {
+                window_bounds: Some(bounds),
+                app_id: resolve_window_role_app_id(compositor, AppWindowRole::MainPanel),
+                focus: transient_target.is_none(),
+                show: true,
+                kind: WindowKind::PopUp,
+                is_movable: true,
+                is_resizable: true,
+                is_minimizable: false,
+                inactive_frame_interval: None,
+                window_min_size: Some(size(
+                    px(CAPSULE_IDLE_WIDTH + pad),
+                    px(CAPSULE_IDLE_WIDTH + pad),
+                )),
+                ..Default::default()
+            },
+            compositor,
+        );
 
         let runtime = Rc::clone(&self.runtime);
         let tx = self.action_tx.clone();
@@ -633,6 +636,7 @@ impl ShellController {
             Rc::new(RefCell::new(None));
         let built_view_capture = Rc::clone(&built_view_slot);
         let open_task = cx.open_window(options, move |window, cx| {
+            restore_borderless_window_decorations(window, cx.compositor_name());
             plat_open.window_frame.remember_main_window();
             sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
             let rt = Rc::clone(&runtime);

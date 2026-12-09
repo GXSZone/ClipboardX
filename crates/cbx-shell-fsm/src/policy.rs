@@ -117,6 +117,21 @@ pub fn resolve_main_panel_app_id(compositor_name: &str) -> Option<String> {
     (compositor_name == "Wayland").then(|| MAIN_PANEL_WAYLAND_APP_ID.to_owned())
 }
 
+/// Returns `true` when borderless transparent GPUI windows must request `WindowDecorations::Client`
+/// during initial `Window::new` construction to avoid Wayland `is_transparent()` bouncing
+/// (`true -> false -> true`) and rebuilding Wgpu/Vulkan pipelines twice on every window open.
+pub fn uses_wayland_initial_client_decorations(compositor_name: &str) -> bool {
+    compositor_name == "Wayland"
+}
+
+/// Returns `true` when `window.request_decorations(WindowDecorations::Server)` should run inside
+/// the `open_window` builder once `background_appearance` is already `Transparent`, keeping
+/// `is_transparent()` continuously `true` (zero pipeline rebuilds) while preventing
+/// `gpui-component`'s `WindowBorder` from adding a duplicate 20px Linux CSD inset.
+pub fn should_restore_server_decorations_after_open(compositor_name: &str) -> bool {
+    compositor_name == "Wayland"
+}
+
 /// Evaluates whether the custom tray context menu should close based on outside clicks and focus.
 pub fn should_close_tray_menu(
     elapsed: Duration,
@@ -449,6 +464,17 @@ mod tests {
         assert_eq!(resolve_main_panel_app_id("X11"), None);
         assert_eq!(resolve_main_panel_app_id("headless"), None);
         assert_eq!(resolve_main_panel_app_id(""), None);
+    }
+
+    #[test]
+    fn borderless_wayland_decoration_policy_scopes_strictly_to_native_wayland() {
+        assert!(uses_wayland_initial_client_decorations("Wayland"));
+        assert!(should_restore_server_decorations_after_open("Wayland"));
+
+        for other in ["X11", "headless", "", "Windows", "macOS"] {
+            assert!(!uses_wayland_initial_client_decorations(other));
+            assert!(!should_restore_server_decorations_after_open(other));
+        }
     }
 
     #[test]
