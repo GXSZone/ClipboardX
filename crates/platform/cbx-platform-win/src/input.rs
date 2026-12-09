@@ -1,12 +1,14 @@
 //! Windows physical key/mouse polling, atomic `SendInput` paste/key synthesis, four-slot
 //! `global-hotkey` registration, and `WH_KEYBOARD_LL` low-level hook fallback for `Win+*` shortcuts.
 
-use cbx_model::{
-    HotkeyEventKind, MouseTriggerButton, PassivePanelKeyEvent, PlatformError, SimulatedKey,
-};
+#[cfg(target_os = "windows")]
+use cbx_model::PassivePanelKeyEvent;
+use cbx_model::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
+#[cfg(target_os = "windows")]
+use cbx_platform_shared::PassiveOverlayWakeupCallback;
 use cbx_platform_shared::{
     HotkeyCaptureSubscription, HotkeyRegistrationIssueCallback, HotkeySubscription, InputBackend,
-    PassiveOverlayWakeupCallback, PasteShortcut,
+    PasteShortcut,
 };
 
 /// Windows native implementation of [`InputBackend`].
