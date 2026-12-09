@@ -6,11 +6,10 @@ use std::time::{Duration, Instant};
 
 use cbx_model::{AppConfig, CapsuleExpandTrigger, LayoutSpec, SettingsTab, WindowPopupPosition};
 use cbx_shell_fsm::{
-    DOCK_MARGIN_LOGICAL, HoverExpandLockState, HoverExpandedCollapseInput, PopupPositionInput,
-    ScreenRect, SearchFocusTrigger, compute_capsule_collapse_plan,
-    compute_panel_bounds_from_capsule, compute_popup_visual_origin, compute_resting_capsule_bounds,
-    compute_slim_collapse_target, should_collapse_hover_expanded_panel,
-    should_promote_hover_expanded_to_focused,
+    DOCK_MARGIN_LOGICAL, HoverExpandLockState, HoverExpandedCollapseInput, ScreenRect,
+    SearchFocusTrigger, compute_capsule_collapse_plan, compute_panel_bounds_from_capsule,
+    compute_resting_capsule_bounds, compute_slim_collapse_target,
+    should_collapse_hover_expanded_panel, should_promote_hover_expanded_to_focused,
 };
 use cbx_ui_primitives::{MotionSpec, SpringConfig, SpringState, is_blind_dragging};
 use gpui_kit::{App, Context, Window};
@@ -18,10 +17,9 @@ use gpui_kit::{App, Context, Window};
 use crate::platform_bridge::window_shadow_margin;
 use crate::shell::capsule::{CAPSULE_IDLE_HEIGHT, CAPSULE_IDLE_WIDTH};
 use crate::shell::effect_executor::{
-    resize_visual_window, sync_native_shadow_region, sync_native_shadow_region_scaled,
-    wait_for_render_advance,
+    MainWindowPlacement, resize_visual_window, resolve_panel_placement_with_platform,
+    sync_native_shadow_region, sync_native_shadow_region_scaled, wait_for_render_advance,
 };
-use crate::shell::focus_controller::capture_caret_context;
 use crate::shell::layout_transition::{AtomicDrawerExpandTarget, MorphCompletion, ShellMorphAnim};
 use crate::shell::{
     ActivePage, AppWorkspaceView, CAPSULE_DOCK_MARGIN_LOGICAL, CAPSULE_IDLE_RADIUS,
@@ -264,13 +262,13 @@ impl AppWorkspaceView {
 
     /// Resets the workspace directly into a quiet, non-focused `MiniCapsuleIdle` footprint without
     /// expanding into `FullPanel` or stealing OS foreground focus, returning the target physical
-    /// capsule bounds `(cap_x, cap_y, phys_w, phys_h, keep_topmost)` when display metrics exist.
+    /// capsule placement spec when display metrics exist.
     pub(super) fn prepare_silent_capsule_restore(
         &mut self,
         cursor_screen_pos: Option<(i32, i32)>,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
-    ) -> Option<(i32, i32, i32, i32, bool)> {
+    ) -> Option<MainWindowPlacement> {
         let _ = self.cancel_pending_geometry();
         if self.page == ActivePage::Settings {
             self.page = ActivePage::History;
@@ -296,15 +294,21 @@ impl AppWorkspaceView {
             sm.mark_hidden();
         }
 
-        let scale = window.scale_factor().max(0.5);
-        sync_native_shadow_region_scaled(scale, CAPSULE_IDLE_RADIUS);
-
+        let fallback_scale = window.scale_factor().max(0.5);
         let platform = &self.runtime.platform;
         let work_opt = platform
             .display
             .main_window_monitor_work_area()
             .or_else(|| platform.display.cursor_monitor_work_area());
         if let Some(work) = work_opt {
+            let probe_x = work.0.saturating_add(work.2.saturating_sub(work.0) / 2);
+            let probe_y = work.1.saturating_add(work.3.saturating_sub(work.1) / 2);
+            let scale = platform
+                .display
+                .monitor_scale_factor_at(probe_x, probe_y)
+                .unwrap_or(fallback_scale)
+                .max(0.5);
+            sync_native_shadow_region_scaled(scale, CAPSULE_IDLE_RADIUS);
             let phys_cap_margin = (CAPSULE_DOCK_MARGIN_LOGICAL * scale).round() as i32;
             let (cap_x, cap_y, phys_w, phys_h, updated_placement) = compute_resting_capsule_bounds(
                 ScreenRect::from_tuple(work),
@@ -322,8 +326,16 @@ impl AppWorkspaceView {
             self.is_pointer_over = cursor_on_capsule;
             self.suppress_hover_until_leave = cursor_on_capsule;
             cx.notify();
-            Some((cap_x, cap_y, phys_w, phys_h, true))
+            Some(MainWindowPlacement {
+                x: cap_x,
+                y: cap_y,
+                phys_w,
+                phys_h,
+                shadow_scale_and_radius: Some((scale, CAPSULE_IDLE_RADIUS)),
+                keep_topmost: true,
+            })
         } else {
+            sync_native_shadow_region_scaled(fallback_scale, CAPSULE_IDLE_RADIUS);
             self.is_pointer_over = false;
             self.suppress_hover_until_leave = false;
             let (cap_w, cap_h) = self.capsule_placement.capsule_logical_size();
@@ -556,12 +568,8 @@ impl AppWorkspaceView {
         } else {
             self.slim_width()
         };
-        let scale = window.scale_factor().max(0.5);
-        let target_h = self.base_height_for_monitor(scale);
+        let capsule_scale = window.scale_factor().max(0.5);
         let win_handle = window.window_handle();
-        let phys_w = (target_w * scale).round() as i32;
-        let phys_h = (target_h * scale).round() as i32;
-        let phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
 
         let cfg = self.runtime.snapshot_config();
         let platform = Arc::clone(&self.runtime.platform);
@@ -579,46 +587,90 @@ impl AppWorkspaceView {
         }
         let keep_topmost =
             self.window_pinned || cfg.blur_behavior != cbx_model::WindowBlurBehavior::AutoHide;
-        let all_monitors = platform.display.all_monitor_work_areas();
-        let (caret_rect, caret_work_area) =
-            capture_caret_context(platform.as_ref(), cfg.popup_position);
-        let (target_panel_origin, from_x, from_y) = if !from_hover
-            && cfg.popup_position != WindowPopupPosition::AutoEdge
-            && let Some((px_x, px_y)) = compute_popup_visual_origin(PopupPositionInput {
-                mode: cfg.popup_position,
-                phys_w,
-                phys_h,
-                margin: phys_margin,
-                cursor_pos: platform.display.cursor_screen_pos(),
-                cursor_work_area: platform.display.cursor_monitor_work_area(),
-                caret_rect,
-                caret_work_area,
-                remembered_origin: cfg.remembered_window_origin,
-                fallback_work_area: platform.display.main_window_monitor_work_area(),
-                all_work_areas: &all_monitors,
-            }) {
-            (Some((px_x, px_y)), 0.0, 0.0)
+        let primary_logical = cx.primary_display().map(|d| {
+            let b = d.bounds();
+            (f32::from(b.size.width), f32::from(b.size.height))
+        });
+
+        let (
+            target_panel_origin,
+            target_scale,
+            target_h,
+            phys_w,
+            phys_h,
+            phys_margin,
+            from_x,
+            from_y,
+        ) = if !from_hover && cfg.popup_position != WindowPopupPosition::AutoEdge {
+            let placement = resolve_panel_placement_with_platform(
+                platform.as_ref(),
+                cfg.popup_position,
+                cfg.remembered_window_origin,
+                target_w,
+                self.base_height(),
+                None,
+                capsule_scale,
+                primary_logical,
+            );
+            if let Some((px_x, px_y)) = placement.visual_origin {
+                (
+                    Some((px_x, px_y)),
+                    placement.scale,
+                    placement.logical_h,
+                    placement.phys_w,
+                    placement.phys_h,
+                    placement.phys_margin,
+                    0.0,
+                    0.0,
+                )
+            } else {
+                let h = self.base_height_for_monitor(capsule_scale);
+                (
+                    None,
+                    capsule_scale,
+                    h,
+                    (target_w * capsule_scale).round() as i32,
+                    (h * capsule_scale).round() as i32,
+                    (DOCK_MARGIN_LOGICAL * capsule_scale).round() as i32,
+                    0.0,
+                    0.0,
+                )
+            }
         } else if let (Some(cap_rect), Some(work)) = (
             platform.window_frame.main_window_visual_rect(),
             platform.display.main_window_monitor_work_area(),
         ) {
+            let h = self.base_height_for_monitor(capsule_scale);
+            let pw = (target_w * capsule_scale).round() as i32;
+            let ph = (h * capsule_scale).round() as i32;
+            let pm = (DOCK_MARGIN_LOGICAL * capsule_scale).round() as i32;
             let (px_x, px_y, new_free_offset) = compute_panel_bounds_from_capsule(
                 ScreenRect::from_tuple(cap_rect),
                 ScreenRect::from_tuple(work),
                 self.capsule_placement,
                 self.free_capsule_panel_offset,
-                phys_w,
-                phys_h,
-                phys_margin,
+                pw,
+                ph,
+                pm,
             );
             if new_free_offset.is_some() {
                 self.free_capsule_panel_offset = new_free_offset;
             }
-            let lx = (cap_rect.0 - px_x) as f32 / scale;
-            let ly = (cap_rect.1 - px_y) as f32 / scale;
-            (Some((px_x, px_y)), lx, ly)
+            let lx = (cap_rect.0 - px_x) as f32 / capsule_scale;
+            let ly = (cap_rect.1 - px_y) as f32 / capsule_scale;
+            (Some((px_x, px_y)), capsule_scale, h, pw, ph, pm, lx, ly)
         } else {
-            (None, 0.0, 0.0)
+            let h = self.base_height_for_monitor(capsule_scale);
+            (
+                None,
+                capsule_scale,
+                h,
+                (target_w * capsule_scale).round() as i32,
+                (h * capsule_scale).round() as i32,
+                (DOCK_MARGIN_LOGICAL * capsule_scale).round() as i32,
+                0.0,
+                0.0,
+            )
         };
 
         self.window_geom_task = Some(cx.spawn(async move |this, cx| {
@@ -652,7 +704,7 @@ impl AppWorkspaceView {
                 return;
             }
 
-            sync_native_shadow_region_scaled(scale, LayoutSpec::WINDOW_RADIUS);
+            sync_native_shadow_region_scaled(target_scale, LayoutSpec::WINDOW_RADIUS);
             let placed = if let Some((px_x, px_y)) = target_panel_origin {
                 platform
                     .window_frame

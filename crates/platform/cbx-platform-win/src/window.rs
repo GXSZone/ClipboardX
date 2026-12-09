@@ -42,8 +42,8 @@ mod frame {
         apply_capture_protection_to_hwnd, compute_visual_rect_for_main_hwnd,
         corner_radius_for_hwnd, forward_to_original_wndproc, install_wndproc_subclass,
         is_hwnd_live, is_layered_window, is_no_activate_click_mode, is_substantial_visible_hwnd,
-        monitor_work_area_for_window, non_client_size_delta, query_window_dpi,
-        remember_main_window_hwnd, resolve_main_hwnd, set_no_activate_click_mode,
+        monitor_work_area_at_point, monitor_work_area_for_window, non_client_size_delta,
+        query_window_dpi, remember_main_window_hwnd, resolve_main_hwnd, set_no_activate_click_mode,
         shadow_margin_for_hwnd, suppress_dwm_frame_and_shadow,
     };
 
@@ -418,7 +418,10 @@ mod frame {
             current_rect.left + shadow_pad,
             current_rect.top + shadow_pad,
         ));
-        if let Some(work_area) = monitor_work_area_for_window(hwnd) {
+        let target_work = preferred_visual_origin
+            .and_then(|(px, py)| monitor_work_area_at_point(px, py))
+            .or_else(|| monitor_work_area_for_window(hwnd));
+        if let Some(work_area) = target_work {
             Some(clamp_origin_in_work_area(
                 work_area,
                 vis_w,
@@ -455,7 +458,10 @@ mod frame {
             current_rect.left + shadow_pad,
             current_rect.top + shadow_pad,
         ));
-        let (vis_x, vis_y) = if let Some(work_area) = monitor_work_area_for_window(hwnd) {
+        let target_work = preferred_visual_origin
+            .and_then(|(px, py)| monitor_work_area_at_point(px, py))
+            .or_else(|| monitor_work_area_for_window(hwnd));
+        let (vis_x, vis_y) = if let Some(work_area) = target_work {
             clamp_origin_in_work_area(work_area, vis_w, vis_h, preferred, edge_margin)
         } else {
             preferred

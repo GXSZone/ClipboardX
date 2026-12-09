@@ -31,9 +31,8 @@ use cbx_model::{
 };
 use cbx_platform::TriggerOutcome;
 use cbx_shell_fsm::{
-    DOCK_MARGIN_LOGICAL, ExternalContextHoverTracker, HoverAimTracker, IdleReclaimTier,
-    MouseHoldOutcome, MouseHoldTriggerFsm, PopupPositionInput, SearchFocusTrigger, TrayRetryState,
-    clamp_height_to_work_area, compute_popup_visual_origin, estimate_display_scale_factor,
+    ExternalContextHoverTracker, HoverAimTracker, IdleReclaimTier, MouseHoldOutcome,
+    MouseHoldTriggerFsm, SearchFocusTrigger, TrayRetryState, estimate_display_scale_factor,
     next_idle_reclaim_tier,
 };
 use cbx_ui_primitives::{
@@ -54,10 +53,10 @@ use crate::platform_bridge::{
 use crate::runtime::{AppRuntime, UiEvent};
 use crate::shell::capsule::CAPSULE_IDLE_WIDTH;
 use crate::shell::effect_executor::{
-    MainWindowShowAction, bump_effect_gen, compute_initial_popup_window_bounds,
+    MainWindowPlacement, MainWindowShowAction, bump_effect_gen,
+    compute_initial_popup_window_bounds, resolve_panel_placement_with_platform,
     schedule_main_window_hide, schedule_main_window_placement, sync_native_shadow_region,
 };
-use crate::shell::focus_controller::capture_caret_context;
 use crate::shell::hover_preview::HoverPreviewPopupView;
 use crate::shell::pin_sticker::PinStickerView;
 use crate::shell::tray_menu::TrayMenuCommand;
@@ -367,47 +366,17 @@ impl ShellController {
             let plat_in_win = Arc::clone(&platform);
             let hide_capture = cfg.hide_from_screen_capture;
 
-            let currently_on_settings = view.read(cx).is_on_settings();
-            let hidden_popup_ctx = (was_hidden || reposition_to_cursor).then(|| {
-                let cursor_pos =
-                    cursor_summon_override.or_else(|| platform.display.cursor_screen_pos());
-                let cursor_work = cursor_pos
-                    .and_then(|(cx_p, cy_p)| platform.display.monitor_work_area_at(cx_p, cy_p))
-                    .or_else(|| platform.display.cursor_monitor_work_area());
-                let fallback_work = platform.display.main_window_monitor_work_area();
-                let all_monitors = platform.display.all_monitor_work_areas();
-                let (caret_rect, caret_work) =
-                    capture_caret_context(platform.as_ref(), effective_popup_mode);
-                let target_scale = self.estimated_target_scale(
-                    caret_work
-                        .or(cursor_work)
-                        .or(fallback_work)
-                        .or_else(|| all_monitors.first().copied()),
-                    cx,
-                );
-                let visual_w =
-                    if open_settings_immediately || currently_on_settings || !cfg.is_compact_mode {
-                        cfg.effective_dual_width()
-                    } else {
-                        cfg.effective_slim_width()
-                    };
-                let visual_h = clamp_height_to_work_area(
-                    cfg.effective_window_height(),
-                    caret_work.or(cursor_work).or(fallback_work),
-                    target_scale,
-                );
-                (
-                    visual_w,
-                    visual_h,
-                    target_scale,
-                    cursor_pos,
-                    cursor_work,
-                    fallback_work,
-                    all_monitors,
-                    caret_rect,
-                    caret_work,
-                )
+            let primary_logical = cx.primary_display().map(|d| {
+                let b = d.bounds();
+                (f32::from(b.size.width), f32::from(b.size.height))
             });
+            let currently_on_settings = view.read(cx).is_on_settings();
+            let desired_visual_w =
+                if open_settings_immediately || currently_on_settings || !cfg.is_compact_mode {
+                    cfg.effective_dual_width()
+                } else {
+                    cfg.effective_slim_width()
+                };
 
             // Never invoke `window.resize` or `window.activate_window` synchronously inside
             // `handle.update` because moving or activating across monitors triggers synchronous
@@ -470,40 +439,31 @@ impl ShellController {
                 } else {
                     MainWindowShowAction::Activate { keep_topmost }
                 };
-                if let Some((
-                    vis_w,
-                    vis_h,
-                    target_scale,
-                    cursor_pos,
-                    cursor_work,
-                    fallback_work,
-                    all_monitors,
-                    caret_rect,
-                    caret_work,
-                )) = hidden_popup_ctx
-                {
-                    let eff_scale = if target_scale > 0.5 {
-                        target_scale
-                    } else {
-                        live_scale
-                    };
-                    let phys_w = (vis_w * eff_scale).round() as i32;
-                    let phys_h = (vis_h * eff_scale).round() as i32;
-                    let phys_margin = (DOCK_MARGIN_LOGICAL * eff_scale).round() as i32;
-                    let target_bounds = compute_popup_visual_origin(PopupPositionInput {
-                        mode: effective_popup_mode,
-                        phys_w,
-                        phys_h,
-                        margin: phys_margin,
-                        cursor_pos,
-                        cursor_work_area: cursor_work,
-                        caret_rect,
-                        caret_work_area: caret_work,
-                        remembered_origin: cfg.remembered_window_origin,
-                        fallback_work_area: fallback_work,
-                        all_work_areas: &all_monitors,
-                    })
-                    .map(|(px_x, px_y)| (px_x, px_y, phys_w, phys_h, keep_topmost));
+                if was_hidden || reposition_to_cursor {
+                    let placement = resolve_panel_placement_with_platform(
+                        platform.as_ref(),
+                        effective_popup_mode,
+                        cfg.remembered_window_origin,
+                        desired_visual_w,
+                        cfg.effective_window_height(),
+                        cursor_summon_override,
+                        live_scale,
+                        primary_logical,
+                    );
+                    let target_bounds =
+                        placement
+                            .visual_origin
+                            .map(|(px_x, px_y)| MainWindowPlacement {
+                                x: px_x,
+                                y: px_y,
+                                phys_w: placement.phys_w,
+                                phys_h: placement.phys_h,
+                                shadow_scale_and_radius: Some((
+                                    placement.scale,
+                                    LayoutSpec::WINDOW_RADIUS,
+                                )),
+                                keep_topmost,
+                            });
                     schedule_main_window_placement(
                         &self.window_placement_gen,
                         target_bounds,
@@ -561,52 +521,33 @@ impl ShellController {
         } else {
             cfg.effective_slim_width()
         };
-        let cursor_pos = cursor_summon_override.or_else(|| platform.display.cursor_screen_pos());
-        let cursor_work = cursor_pos
-            .and_then(|(cx_p, cy_p)| platform.display.monitor_work_area_at(cx_p, cy_p))
-            .or_else(|| platform.display.cursor_monitor_work_area());
-        let fallback_work = platform.display.main_window_monitor_work_area();
-        let all_monitors = platform.display.all_monitor_work_areas();
-        let (caret_rect, caret_work) =
-            capture_caret_context(platform.as_ref(), effective_popup_mode);
-        let scale_est = self.estimated_target_scale(
-            caret_work
-                .or(cursor_work)
-                .or(fallback_work)
-                .or_else(|| all_monitors.first().copied()),
-            cx,
-        );
-        let visual_h = clamp_height_to_work_area(
+        let primary_logical = cx.primary_display().map(|d| {
+            let b = d.bounds();
+            (f32::from(b.size.width), f32::from(b.size.height))
+        });
+        let initial_placement = resolve_panel_placement_with_platform(
+            platform.as_ref(),
+            effective_popup_mode,
+            cfg.remembered_window_origin,
+            visual_w,
             cfg.effective_window_height(),
-            caret_work.or(cursor_work).or(fallback_work),
-            scale_est,
+            cursor_summon_override,
+            1.0,
+            primary_logical,
         );
         let pad = window_shadow_margin() * 2.0;
-
-        let est_phys_w = (visual_w * scale_est).round() as i32;
-        let est_phys_h = (visual_h * scale_est).round() as i32;
-        let est_margin = (DOCK_MARGIN_LOGICAL * scale_est).round() as i32;
-        let bounds = compute_initial_popup_window_bounds(
-            (visual_w, visual_h),
-            scale_est,
-            PopupPositionInput {
-                mode: effective_popup_mode,
-                phys_w: est_phys_w,
-                phys_h: est_phys_h,
-                margin: est_margin,
-                cursor_pos,
-                cursor_work_area: cursor_work,
-                caret_rect,
-                caret_work_area: caret_work,
-                remembered_origin: cfg.remembered_window_origin,
-                fallback_work_area: fallback_work,
-                all_work_areas: &all_monitors,
-            },
-        )
-        .map(WindowBounds::Windowed)
-        .unwrap_or_else(|| {
-            WindowBounds::centered(None, size(px(visual_w + pad), px(visual_h + pad)), cx)
-        });
+        let bounds = compute_initial_popup_window_bounds(initial_placement)
+            .map(WindowBounds::Windowed)
+            .unwrap_or_else(|| {
+                WindowBounds::centered(
+                    None,
+                    size(
+                        px(initial_placement.logical_w + pad),
+                        px(initial_placement.logical_h + pad),
+                    ),
+                    cx,
+                )
+            });
         let compositor = cx.compositor_name();
         let options = apply_borderless_window_chrome(
             WindowOptions {
@@ -727,21 +668,21 @@ impl ShellController {
                         } else {
                             latest_cfg.effective_slim_width()
                         };
-                        let target_scale = shell.estimated_target_scale(
-                            caret_work
-                                .or(cursor_work)
-                                .or(fallback_work)
-                                .or_else(|| all_monitors.first().copied()),
-                            cx,
-                        );
-                        let eff_scale = if target_scale > 0.5 {
-                            target_scale
+                        let post_open_mode = if cursor_summon_override.is_some() {
+                            WindowPopupPosition::FollowCursor
                         } else {
-                            scale
+                            latest_cfg.popup_position
                         };
-                        let phys_w = (effective_w * eff_scale).round() as i32;
-                        let phys_h = (visual_h * eff_scale).round() as i32;
-                        let phys_margin = (DOCK_MARGIN_LOGICAL * eff_scale).round() as i32;
+                        let settled_placement = resolve_panel_placement_with_platform(
+                            platform.as_ref(),
+                            post_open_mode,
+                            latest_cfg.remembered_window_origin,
+                            effective_w,
+                            latest_cfg.effective_window_height(),
+                            cursor_summon_override,
+                            scale,
+                            primary_logical,
+                        );
                         let keep_topmost = transient_target.is_some()
                             || latest_cfg.blur_behavior != WindowBlurBehavior::AutoHide;
                         let show_act = if transient_target.is_some() {
@@ -749,24 +690,19 @@ impl ShellController {
                         } else {
                             MainWindowShowAction::Activate { keep_topmost }
                         };
-                        let target_bounds = compute_popup_visual_origin(PopupPositionInput {
-                            mode: if cursor_summon_override.is_some() {
-                                WindowPopupPosition::FollowCursor
-                            } else {
-                                latest_cfg.popup_position
-                            },
-                            phys_w,
-                            phys_h,
-                            margin: phys_margin,
-                            cursor_pos,
-                            cursor_work_area: cursor_work,
-                            caret_rect,
-                            caret_work_area: caret_work,
-                            remembered_origin: latest_cfg.remembered_window_origin,
-                            fallback_work_area: fallback_work,
-                            all_work_areas: &all_monitors,
-                        })
-                        .map(|(px_x, px_y)| (px_x, px_y, phys_w, phys_h, keep_topmost));
+                        let target_bounds = settled_placement.visual_origin.map(|(px_x, px_y)| {
+                            MainWindowPlacement {
+                                x: px_x,
+                                y: px_y,
+                                phys_w: settled_placement.phys_w,
+                                phys_h: settled_placement.phys_h,
+                                shadow_scale_and_radius: Some((
+                                    settled_placement.scale,
+                                    LayoutSpec::WINDOW_RADIUS,
+                                )),
+                                keep_topmost,
+                            }
+                        });
                         schedule_main_window_placement(
                             &shell.window_placement_gen,
                             target_bounds,

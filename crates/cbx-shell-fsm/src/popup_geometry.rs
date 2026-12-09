@@ -1,7 +1,7 @@
 //! Multi-monitor work-area clamping, popup invocation positioning, DPI scale estimation,
 //! drawer expand/collapse origin planning, and toolkit-agnostic logical popup bounds.
 
-use cbx_model::{AppConfig, WindowPopupPosition};
+use cbx_model::{AppConfig, WindowPopupPosition, select_work_area_for_point};
 
 use crate::dock_geometry::{
     DOCK_MARGIN_LOGICAL, HOVER_CARD_GAP, LogicalRect, TRAY_MENU_HEIGHT, TRAY_MENU_WIDTH,
@@ -128,6 +128,208 @@ pub fn clamp_remembered_origin_to_online_monitors(
     };
 
     centered_origin_in_work_area(target_work, phys_w, phys_h, margin)
+}
+
+/// Input parameters for determining which monitor will host the invoked main panel BEFORE
+/// converting logical panel dimensions into physical pixels.
+#[derive(Debug, Clone, Copy)]
+pub struct TargetMonitorInput<'a> {
+    pub mode: WindowPopupPosition,
+    pub cursor_pos: Option<(i32, i32)>,
+    pub cursor_work_area: Option<(i32, i32, i32, i32)>,
+    pub caret_rect: Option<(i32, i32, i32, i32)>,
+    pub caret_work_area: Option<(i32, i32, i32, i32)>,
+    pub remembered_origin: Option<(i32, i32)>,
+    pub fallback_work_area: Option<(i32, i32, i32, i32)>,
+    pub all_work_areas: &'a [(i32, i32, i32, i32)],
+}
+
+fn sanitize_scale(scale: f32) -> f32 {
+    if scale.is_finite() && scale >= 0.5 {
+        scale.clamp(0.5, 8.0)
+    } else {
+        1.0
+    }
+}
+
+fn find_monitor_for_remembered_origin(
+    remembered: (i32, i32),
+    all_work_areas: &[(i32, i32, i32, i32)],
+) -> Option<(i32, i32, i32, i32)> {
+    let (rx, ry) = remembered;
+    // Direct containment of the remembered top-left visual origin.
+    if let Some(exact) = all_work_areas
+        .iter()
+        .copied()
+        .find(|&(ml, mt, mr, mb)| rx >= ml && rx < mr && ry >= mt && ry < mb)
+    {
+        return Some(exact);
+    }
+    // Check whether a minimum 280x320 visual footprint anchored at `(rx, ry)` visibly intersects
+    // an online monitor (`>= 48px` inside bounds, matching `clamp_remembered_origin_to_online_monitors`).
+    let pad = 48_i64;
+    let probe_w = 280_i64;
+    let probe_h = 320_i64;
+    let rx64 = i64::from(rx);
+    let ry64 = i64::from(ry);
+    all_work_areas.iter().copied().find(|&(ml, mt, mr, mb)| {
+        let (ml, mt, mr, mb) = (i64::from(ml), i64::from(mt), i64::from(mr), i64::from(mb));
+        mr - ml > pad * 2
+            && mb - mt > pad * 2
+            && rx64 + probe_w > ml + pad
+            && rx64 < mr - pad
+            && ry64 + probe_h > mt + pad
+            && ry64 < mb - pad
+    })
+}
+
+/// Resolves the destination monitor work area that will host the summoned panel BEFORE computing
+/// DPI-scaled physical pixel dimensions.
+pub fn resolve_popup_target_work_area(
+    input: TargetMonitorInput<'_>,
+) -> Option<(i32, i32, i32, i32)> {
+    let TargetMonitorInput {
+        mode,
+        cursor_pos,
+        cursor_work_area,
+        caret_rect,
+        caret_work_area,
+        remembered_origin,
+        fallback_work_area,
+        all_work_areas,
+    } = input;
+
+    let active_cursor_work = cursor_work_area
+        .or_else(|| {
+            cursor_pos.and_then(|(cx, cy)| select_work_area_for_point(all_work_areas, cx, cy))
+        })
+        .or(fallback_work_area)
+        .or_else(|| all_work_areas.first().copied());
+
+    match mode {
+        WindowPopupPosition::RememberLast => {
+            if let Some(rem) = remembered_origin {
+                if let Some(matched) = find_monitor_for_remembered_origin(rem, all_work_areas) {
+                    return Some(matched);
+                }
+                if all_work_areas.is_empty()
+                    && let Some(active) = active_cursor_work
+                    && find_monitor_for_remembered_origin(rem, &[active]).is_some()
+                {
+                    return Some(active);
+                }
+            }
+            active_cursor_work
+        }
+        WindowPopupPosition::FollowCaret => {
+            if let Some((cl, ct, cr, cb)) = caret_rect {
+                let caret_match = caret_work_area.or_else(|| {
+                    select_work_area_for_point(
+                        all_work_areas,
+                        cl.saturating_add(cr.saturating_sub(cl) / 2),
+                        ct.saturating_add(cb.saturating_sub(ct) / 2),
+                    )
+                });
+                if caret_match.is_some() {
+                    return caret_match;
+                }
+            }
+            active_cursor_work
+        }
+        WindowPopupPosition::AutoEdge | WindowPopupPosition::FollowCursor => active_cursor_work,
+    }
+}
+
+/// Fully converged target-monitor physical placement for summoning or expanding the main panel
+/// across heterogeneous mixed-DPI monitor setups.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ResolvedPopupPlacement {
+    pub target_work_area: Option<(i32, i32, i32, i32)>,
+    pub scale: f32,
+    pub logical_w: f32,
+    pub logical_h: f32,
+    pub phys_w: i32,
+    pub phys_h: i32,
+    pub phys_margin: i32,
+    pub visual_origin: Option<(i32, i32)>,
+}
+
+/// Two-pass target-monitor-first physical popup placement solver.
+///
+/// 1. Resolves the destination monitor FIRST (for example Monitor A at 200% DPI under
+///    `RememberLast`, even when the mouse cursor is currently on Monitor B at 100% DPI).
+/// 2. Queries `scale_for_work_area` on that destination monitor to compute `logical_h`,
+///    `phys_w`, `phys_h`, and `phys_margin` in the destination monitor's true physical space.
+/// 3. Verifies the landed panel center against `all_work_areas` and re-converges once if monitor
+///    fit/clamping shifted the window onto a neighbor display with a different DPI scale factor.
+pub fn resolve_popup_physical_placement<F>(
+    target_input: TargetMonitorInput<'_>,
+    desired_logical_w: f32,
+    desired_logical_h: f32,
+    mut scale_for_work_area: F,
+) -> ResolvedPopupPlacement
+where
+    F: FnMut(Option<(i32, i32, i32, i32)>) -> f32,
+{
+    let logical_w = desired_logical_w.max(24.0);
+    let initial_work = resolve_popup_target_work_area(target_input);
+    let mut scale = sanitize_scale(scale_for_work_area(initial_work));
+    let mut target_work = initial_work;
+    let mut logical_h = clamp_height_to_work_area(desired_logical_h, target_work, scale);
+    let mut phys_w = (logical_w * scale).round() as i32;
+    let mut phys_h = (logical_h * scale).round() as i32;
+    let mut phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
+
+    let mut visual_origin = compute_popup_visual_origin(PopupPositionInput {
+        mode: target_input.mode,
+        phys_w,
+        phys_h,
+        margin: phys_margin,
+        cursor_pos: target_input.cursor_pos,
+        cursor_work_area: target_input.cursor_work_area,
+        caret_rect: target_input.caret_rect,
+        caret_work_area: target_input.caret_work_area,
+        remembered_origin: target_input.remembered_origin,
+        fallback_work_area: target_work.or(target_input.fallback_work_area),
+        all_work_areas: target_input.all_work_areas,
+    });
+
+    if let Some((ox, oy)) = visual_origin
+        && !target_input.all_work_areas.is_empty()
+    {
+        let center_x = ox.saturating_add(phys_w / 2);
+        let center_y = oy.saturating_add(phys_h / 2);
+        if let Some(landed_work) =
+            select_work_area_for_point(target_input.all_work_areas, center_x, center_y)
+            && Some(landed_work) != target_work
+        {
+            let landed_scale = sanitize_scale(scale_for_work_area(Some(landed_work)));
+            target_work = Some(landed_work);
+            if (landed_scale - scale).abs() > 0.005 {
+                scale = landed_scale;
+                logical_h = clamp_height_to_work_area(desired_logical_h, target_work, scale);
+                phys_w = (logical_w * scale).round() as i32;
+                phys_h = (logical_h * scale).round() as i32;
+                phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
+                let (min_x, max_x) =
+                    work_span_bounds(landed_work.0, landed_work.2, phys_w, phys_margin);
+                let (min_y, max_y) =
+                    work_span_bounds(landed_work.1, landed_work.3, phys_h, phys_margin);
+                visual_origin = Some((ox.clamp(min_x, max_x), oy.clamp(min_y, max_y)));
+            }
+        }
+    }
+
+    ResolvedPopupPlacement {
+        target_work_area: target_work,
+        scale,
+        logical_w,
+        logical_h,
+        phys_w,
+        phys_h,
+        phys_margin,
+        visual_origin,
+    }
 }
 
 /// Input parameters for resolving main panel invocation coordinates across monitor layouts.
@@ -659,5 +861,130 @@ mod tests {
         );
         assert_eq!((rx, ry), flush_right_pre);
         assert_eq!((rlx, rly), (352.0, 0.0));
+    }
+
+    #[test]
+    fn counterexample_remember_last_on_200_dpi_screen_a_summoned_from_100_dpi_screen_b_never_squashes()
+     {
+        // Monitor A (primary, 200% DPI): 3840x2080 physical pixels -> logical 1920x1040.
+        let screen_a = (0, 0, 3840, 2080);
+        // Monitor B (secondary right, 100% DPI): 1920x1040 physical pixels.
+        let screen_b = (3840, 0, 5760, 1040);
+        let all = [screen_a, screen_b];
+
+        // Remembered position sits on Monitor A (`(400, 300)`), while the user presses `Win+V`
+        // with the mouse cursor resting on Monitor B (`(4500, 500)`).
+        let resolved = resolve_popup_physical_placement(
+            TargetMonitorInput {
+                mode: WindowPopupPosition::RememberLast,
+                cursor_pos: Some((4500, 500)),
+                cursor_work_area: Some(screen_b),
+                caret_rect: None,
+                caret_work_area: None,
+                remembered_origin: Some((400, 300)),
+                fallback_work_area: Some(screen_b),
+                all_work_areas: &all,
+            },
+            336.0,
+            440.0,
+            |work| match work {
+                Some(w) if w == screen_a => 2.0,
+                Some(w) if w == screen_b => 1.0,
+                _ => 1.0,
+            },
+        );
+
+        assert_eq!(resolved.target_work_area, Some(screen_a));
+        assert!((resolved.scale - 2.0).abs() < f32::EPSILON);
+        assert_eq!(resolved.phys_w, 672);
+        assert_eq!(resolved.phys_h, 880);
+        assert_eq!(resolved.visual_origin, Some((400, 300)));
+    }
+
+    #[test]
+    fn property_heterogeneous_multi_monitor_placement_always_matches_landed_monitor_dpi() {
+        let screen_left_150 = (-2880, 0, 0, 1560); // 150% DPI
+        let screen_mid_200 = (0, 0, 3840, 2080); // 200% DPI
+        let screen_right_100 = (3840, 0, 5760, 1040); // 100% DPI
+        let monitors = [screen_left_150, screen_mid_200, screen_right_100];
+
+        let scale_lookup = |work: Option<(i32, i32, i32, i32)>| -> f32 {
+            match work {
+                Some(w) if w == screen_left_150 => 1.5,
+                Some(w) if w == screen_mid_200 => 2.0,
+                Some(w) if w == screen_right_100 => 1.0,
+                _ => 1.0,
+            }
+        };
+
+        let modes = [
+            WindowPopupPosition::AutoEdge,
+            WindowPopupPosition::FollowCursor,
+            WindowPopupPosition::FollowCaret,
+            WindowPopupPosition::RememberLast,
+        ];
+        let cursors = [(-1400, 600), (1200, 800), (4600, 500)];
+        let remembered_pts = [
+            None,
+            Some((-2200, 200)),
+            Some((600, 400)),
+            Some((4200, 180)),
+            Some((99999, 99999)), // Unplugged third display -> must re-converge cleanly!
+        ];
+        let carets = [
+            None,
+            Some((-1800, 300, -1798, 324)),
+            Some((900, 500, 902, 532)),
+            Some((4100, 260, 4102, 280)),
+        ];
+
+        for mode in modes {
+            for &(cx, cy) in &cursors {
+                let c_work = select_work_area_for_point(&monitors, cx, cy);
+                for &rem in &remembered_pts {
+                    for &caret in &carets {
+                        let caret_work = caret
+                            .and_then(|(l, t, _, _)| select_work_area_for_point(&monitors, l, t));
+                        for &(want_w, want_h) in &[(336.0_f32, 440.0_f32), (700.0, 520.0)] {
+                            let res = resolve_popup_physical_placement(
+                                TargetMonitorInput {
+                                    mode,
+                                    cursor_pos: Some((cx, cy)),
+                                    cursor_work_area: c_work,
+                                    caret_rect: caret,
+                                    caret_work_area: caret_work,
+                                    remembered_origin: rem,
+                                    fallback_work_area: Some(screen_right_100),
+                                    all_work_areas: &monitors,
+                                },
+                                want_w,
+                                want_h,
+                                scale_lookup,
+                            );
+
+                            let (ox, oy) = res.visual_origin.unwrap_or((0, 0));
+                            let landed = select_work_area_for_point(
+                                &monitors,
+                                ox + res.phys_w / 2,
+                                oy + res.phys_h / 2,
+                            );
+                            let expected_scale = scale_lookup(landed);
+                            assert!(
+                                (res.scale - expected_scale).abs() < 0.001,
+                                "mode={mode:?} cursor=({cx},{cy}) rem={rem:?} caret={caret:?}: scale {} != landed monitor scale {}",
+                                res.scale,
+                                expected_scale
+                            );
+                            assert_eq!(res.phys_w, (res.logical_w * expected_scale).round() as i32);
+                            assert_eq!(res.phys_h, (res.logical_h * expected_scale).round() as i32);
+                            if let Some((ml, mt, mr, mb)) = landed {
+                                assert!(ox >= ml && ox + res.phys_w <= mr);
+                                assert!(oy >= mt && oy + res.phys_h <= mb);
+                            }
+                        }
+                    }
+                }
+            }
+        }
     }
 }

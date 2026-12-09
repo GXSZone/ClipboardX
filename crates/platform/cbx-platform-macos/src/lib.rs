@@ -24,7 +24,8 @@ pub use clipboard::{
 };
 pub use desktop::{MacosDesktopBackend, decode_brand_tray_icon_rgba, map_macos_tray_click};
 pub use display::{
-    MacosDisplayBackend, cocoa_mouse_location_to_top_left_pts, resolve_work_area_in_space,
+    MacosDisplayBackend, cocoa_mouse_location_to_top_left_pts, resolve_scale_factor_in_space,
+    resolve_work_area_in_space,
 };
 pub use drag::{
     MacosDragBackend, NS_DRAG_OPERATION_COPY, NS_DRAG_OPERATION_GENERIC,

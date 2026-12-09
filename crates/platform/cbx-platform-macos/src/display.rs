@@ -35,6 +35,20 @@ pub fn resolve_work_area_in_space(
     })
 }
 
+/// Resolves the backing scale factor (`1.0` / `2.0`) of the display containing or nearest to
+/// `(phys_x, phys_y)` inside `space`, returning `None` when `space` has no active displays.
+pub fn resolve_scale_factor_in_space(
+    space: &CocoaMultiDisplaySpace,
+    phys_x: i32,
+    phys_y: i32,
+) -> Option<f32> {
+    if space.all_work_areas_phys().is_empty() {
+        return None;
+    }
+    let scale = space.scale_for_point_phys(phys_x, phys_y) as f32;
+    (scale.is_finite() && scale >= 0.5).then_some(scale)
+}
+
 /// Maps a `(2 * radius + 1)^2` stitched physical pixel sampling square centered at
 /// `(center_x, center_y)` into CoreGraphics global top-left logical point bounds.
 pub fn phys_grid_capture_rect_pts(
@@ -303,6 +317,11 @@ impl DisplayBackend for MacosDisplayBackend {
         resolve_work_area_in_space(&space, phys_x, phys_y)
     }
 
+    fn monitor_scale_factor_at(&self, phys_x: i32, phys_y: i32) -> Option<f32> {
+        let (_, space) = appkit::snapshot_display_space();
+        resolve_scale_factor_in_space(&space, phys_x, phys_y)
+    }
+
     fn all_monitor_work_areas(&self) -> Vec<ScreenRect> {
         appkit::snapshot_display_space().1.all_work_areas_phys()
     }
@@ -395,6 +414,12 @@ mod tests {
         assert_eq!(
             resolve_work_area_in_space(&space, 3080, 20),
             Some((2880, -335, 4800, 720))
+        );
+        assert_eq!(resolve_scale_factor_in_space(&space, 200, 100), Some(2.0));
+        assert_eq!(resolve_scale_factor_in_space(&space, 3080, 20), Some(1.0));
+        assert_eq!(
+            resolve_scale_factor_in_space(&CocoaMultiDisplaySpace::new(&[]), 0, 0),
+            None
         );
 
         // Negative-Y physical coordinates on the taller external display preserve negative CG logical Y.
