@@ -635,9 +635,13 @@ mod tests {
             balance_before,
             "every GDI DC and DIB section must be confirmed deleted by Win32 on scope exit"
         );
+        // `LIVE_GUARD_BALANCE` enforces an exact zero-delta per-thread Win32 deletion invariant;
+        // the process-wide `GetGuiResources` check allows one-time `user32` stock GDI initialization
+        // (~35-45 objects when sibling tests first call `CreateWindowExW` in parallel) while still
+        // catching any per-iteration handle leak across 200 iterations (>= 200 leaked handles).
         let gdi_after = current_process_gdi_object_count();
         assert!(
-            gdi_after <= gdi_before.saturating_add(16),
+            gdi_after <= gdi_before.saturating_add(96),
             "200 GDI DIB sampling iterations must not leak GDI handles (before={gdi_before}, after={gdi_after})"
         );
     }
@@ -677,7 +681,7 @@ mod tests {
         );
         let gdi_after = current_process_gdi_object_count();
         assert!(
-            gdi_after <= gdi_before.saturating_add(16),
+            gdi_after <= gdi_before.saturating_add(96),
             "200 live screen sampling iterations must not leak GDI handles (before={gdi_before}, after={gdi_after})"
         );
     }
