@@ -597,21 +597,17 @@ pub struct CapsuleCollapsePlan {
     pub updated_placement: CapsulePlacement,
 }
 
-/// Computes the exact collapse trajectory from `panel_rect` into the mini-capsule across
-/// `Left`, `Right`, `Top`, and `Free` placements: collapses in-place whenever the target capsule
-/// lies inside the panel bounds, or glides the OS window smoothly when folding a distant panel.
-pub fn compute_capsule_collapse_plan(
-    panel_rect: ScreenRect,
+/// Resolves the resting physical capsule origin, dimensions, and normalized placement
+/// `(cap_x, cap_y, phys_cap_w, phys_cap_h, updated_placement)` inside `work` without requiring
+/// an expanded panel rectangle (used both during panel collapse planning and when silently
+/// restoring a docked mini-capsule after a fullscreen or screen-capture overlay exits).
+pub fn compute_resting_capsule_bounds(
     work: ScreenRect,
     placement: CapsulePlacement,
     phys_cap_margin: i32,
-    phys_overhang_allowance: i32,
     scale: f32,
-) -> CapsuleCollapsePlan {
-    let (cap_logical_w, cap_logical_h) = placement.capsule_logical_size();
+) -> (i32, i32, i32, i32, CapsulePlacement) {
     let (phys_cap_w, phys_cap_h) = placement.capsule_physical_size(scale);
-    let pw = panel_rect.width().max(phys_cap_w);
-    let ph = panel_rect.height().max(phys_cap_h);
     let margin = phys_cap_margin.max(0);
 
     let (cap_x, cap_y, updated_placement) = match placement {
@@ -670,6 +666,26 @@ pub fn compute_capsule_collapse_plan(
             )
         }
     };
+
+    (cap_x, cap_y, phys_cap_w, phys_cap_h, updated_placement)
+}
+
+/// Computes the exact collapse trajectory from `panel_rect` into the mini-capsule across
+/// `Left`, `Right`, `Top`, and `Free` placements: collapses in-place whenever the target capsule
+/// lies inside the panel bounds, or glides the OS window smoothly when folding a distant panel.
+pub fn compute_capsule_collapse_plan(
+    panel_rect: ScreenRect,
+    work: ScreenRect,
+    placement: CapsulePlacement,
+    phys_cap_margin: i32,
+    phys_overhang_allowance: i32,
+    scale: f32,
+) -> CapsuleCollapsePlan {
+    let (cap_logical_w, cap_logical_h) = placement.capsule_logical_size();
+    let (cap_x, cap_y, phys_cap_w, phys_cap_h, updated_placement) =
+        compute_resting_capsule_bounds(work, placement, phys_cap_margin, scale);
+    let pw = panel_rect.width().max(phys_cap_w);
+    let ph = panel_rect.height().max(phys_cap_h);
 
     let allow = phys_overhang_allowance.max(0);
     let inside_x = i64::from(cap_x) >= i64::from(panel_rect.left) - i64::from(allow)
@@ -945,6 +961,50 @@ mod tests {
         assert_eq!(
             tracker.velocity_px_per_sec(t0 + Duration::from_millis(200)),
             (0.0, 0.0)
+        );
+    }
+
+    #[test]
+    fn resting_capsule_bounds_clamps_docked_and_free_placements_within_work_area() {
+        let (rx, ry, rw, rh, r_place) =
+            compute_resting_capsule_bounds(WORK_1080P, CapsulePlacement::default(), 10, 1.0);
+        assert_eq!((rx, rw, rh), (1920 - 38 - 10, 38, 58));
+        assert!(ry >= 10 && ry + rh <= 1040 - 10);
+        assert!(matches!(
+            r_place,
+            CapsulePlacement::Docked {
+                edge: DockEdge::Right,
+                anchor_center: Some(_),
+            }
+        ));
+
+        let (tx, ty, tw, th, _) = compute_resting_capsule_bounds(
+            WORK_1080P,
+            CapsulePlacement::Docked {
+                edge: DockEdge::Top,
+                anchor_center: Some(9000),
+            },
+            10,
+            1.0,
+        );
+        assert_eq!((tx, ty, tw, th), (1920 - 58 - 10, 10, 58, 38));
+
+        let (fx, fy, fw, fh, f_place) = compute_resting_capsule_bounds(
+            WORK_1080P,
+            CapsulePlacement::Free {
+                vis_x: -500,
+                vis_y: 5000,
+            },
+            10,
+            1.0,
+        );
+        assert_eq!((fx, fy, fw, fh), (0, 1040 - 58, 38, 58));
+        assert_eq!(
+            f_place,
+            CapsulePlacement::Free {
+                vis_x: 0,
+                vis_y: 1040 - 58,
+            }
         );
     }
 }

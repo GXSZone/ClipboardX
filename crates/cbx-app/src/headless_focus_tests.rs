@@ -201,3 +201,95 @@ fn counterexample_headless_search_opt_in_focus_capsule_hover_collapse_and_slim_c
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();
 }
+
+#[gpui_kit::test]
+fn counterexample_headless_fullscreen_screenshot_capsule_restore_and_in_flight_expand_abort(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("fullscreen_screenshot_capsule_restore");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
+    runtime.update_config(|c| {
+        c.is_compact_mode = true;
+        c.paste_mode = PasteActionMode::CopyOnly;
+    });
+
+    ingest_text(
+        &runtime,
+        "screenshot-test-clip",
+        "WeChat",
+        1_700_000_010_000,
+    );
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(360.0), px(540.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+
+    // 1. Reproduces the exact same-frame async race where `restore_full_panel` queued an async
+    //    `window_geom_task` from `MiniCapsuleIdle` followed immediately by `enter_mini_capsule_idle`:
+    //    `enter_mini_capsule_idle` MUST cancel the in-flight expansion so the capsule never pops open
+    //    into a slim panel on the next tick.
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.test_enter_capsule_stage_immediate(cx);
+            ws.restore_full_panel(true, false, window, cx);
+            ws.enter_mini_capsule_idle(window, cx);
+        });
+    });
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert!(
+        vcx.read(|cx| workspace.read(cx).test_is_mini_capsule_idle()),
+        "in-flight full-panel expansion must be aborted when capsule standby is requested immediately"
+    );
+
+    // 2. Verifies silent capsule restoration after a fullscreen / WeChat Alt+A screenshot overlay
+    //    exits keeps the workspace parked in `MiniCapsuleIdle` without expanding or focusing search.
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.restore_full_panel(true, false, window, cx);
+        });
+    });
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert!(!vcx.read(|cx| workspace.read(cx).test_is_mini_capsule_idle()));
+
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.test_prepare_silent_capsule_restore(None, window, cx);
+        });
+    });
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert!(
+        vcx.read(|cx| workspace.read(cx).test_is_mini_capsule_idle()),
+        "silent fullscreen/screenshot capsule restore must park directly in MiniCapsuleIdle"
+    );
+
+    let history = vcx.read(|cx| workspace.read(cx).test_history());
+    assert!(
+        !vcx.update(|window, cx| history.read(cx).test_is_search_focused(window, cx)),
+        "silent capsule restore must never focus the search input"
+    );
+
+    if let Some(prev) = prior_clip {
+        let _ = runtime.platform.write_clipboard(&prev);
+    }
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}

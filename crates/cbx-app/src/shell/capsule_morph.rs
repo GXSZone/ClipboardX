@@ -8,8 +8,9 @@ use cbx_model::{AppConfig, CapsuleExpandTrigger, LayoutSpec, SettingsTab, Window
 use cbx_shell_fsm::{
     DOCK_MARGIN_LOGICAL, HoverExpandLockState, HoverExpandedCollapseInput, PopupPositionInput,
     ScreenRect, SearchFocusTrigger, compute_capsule_collapse_plan,
-    compute_panel_bounds_from_capsule, compute_popup_visual_origin, compute_slim_collapse_target,
-    should_collapse_hover_expanded_panel, should_promote_hover_expanded_to_focused,
+    compute_panel_bounds_from_capsule, compute_popup_visual_origin, compute_resting_capsule_bounds,
+    compute_slim_collapse_target, should_collapse_hover_expanded_panel,
+    should_promote_hover_expanded_to_focused,
 };
 use cbx_ui_primitives::{MotionSpec, SpringConfig, SpringState, is_blind_dragging};
 use gpui_kit::{App, Context, Window};
@@ -137,6 +138,12 @@ impl AppWorkspaceView {
     /// mini-capsule (`38x58` vertical or `58x38` top-docked horizontal).
     pub fn enter_mini_capsule_idle(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         if self.stage == FloatingStage::MiniCapsuleIdle {
+            if self.pending_stage_transition
+                || self.window_geom_task.is_some()
+                || self.shell_morph.is_some()
+            {
+                let _ = self.prepare_silent_capsule_restore(None, window, cx);
+            }
             return;
         }
         if self.shell_morph.is_some_and(|m| m.is_closing_to_idle()) {
@@ -253,6 +260,77 @@ impl AppWorkspaceView {
         );
         self.schedule_animation_frame(window, cx);
         cx.notify();
+    }
+
+    /// Resets the workspace directly into a quiet, non-focused `MiniCapsuleIdle` footprint without
+    /// expanding into `FullPanel` or stealing OS foreground focus, returning the target physical
+    /// capsule bounds `(cap_x, cap_y, phys_w, phys_h, keep_topmost)` when display metrics exist.
+    pub(super) fn prepare_silent_capsule_restore(
+        &mut self,
+        cursor_screen_pos: Option<(i32, i32)>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<(i32, i32, i32, i32, bool)> {
+        let _ = self.cancel_pending_geometry();
+        if self.page == ActivePage::Settings {
+            self.page = ActivePage::History;
+        }
+        self.stage = FloatingStage::MiniCapsuleIdle;
+        self.is_focused = false;
+        self.hover_expanded_panel = false;
+        self.hover_entered_at = None;
+        self.hover_left_at = None;
+        self.capsule_hover_pop_start = None;
+        self.capsule_scale_spring = None;
+        self.page_transition = None;
+        self.history.update(cx, |h, cx| {
+            h.dismiss_transient_popovers(cx);
+            h.focus_panel_host(window, cx);
+            h.set_drawer_transition(None, cx);
+        });
+        self.runtime
+            .platform
+            .window_frame
+            .set_main_window_no_activate_click(false);
+        if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
+            sm.mark_hidden();
+        }
+
+        let scale = window.scale_factor().max(0.5);
+        sync_native_shadow_region_scaled(scale, CAPSULE_IDLE_RADIUS);
+
+        let platform = &self.runtime.platform;
+        let work_opt = platform
+            .display
+            .main_window_monitor_work_area()
+            .or_else(|| platform.display.cursor_monitor_work_area());
+        if let Some(work) = work_opt {
+            let phys_cap_margin = (CAPSULE_DOCK_MARGIN_LOGICAL * scale).round() as i32;
+            let (cap_x, cap_y, phys_w, phys_h, updated_placement) = compute_resting_capsule_bounds(
+                ScreenRect::from_tuple(work),
+                self.capsule_placement,
+                phys_cap_margin,
+                scale,
+            );
+            self.capsule_placement = updated_placement;
+            let cursor_on_capsule = cursor_screen_pos.is_some_and(|(cx_px, cy_px)| {
+                cx_px >= cap_x
+                    && cx_px <= cap_x.saturating_add(phys_w)
+                    && cy_px >= cap_y
+                    && cy_px <= cap_y.saturating_add(phys_h)
+            });
+            self.is_pointer_over = cursor_on_capsule;
+            self.suppress_hover_until_leave = cursor_on_capsule;
+            cx.notify();
+            Some((cap_x, cap_y, phys_w, phys_h, true))
+        } else {
+            self.is_pointer_over = false;
+            self.suppress_hover_until_leave = false;
+            let (cap_w, cap_h) = self.capsule_placement.capsule_logical_size();
+            resize_visual_window(window, cap_w, cap_h);
+            cx.notify();
+            None
+        }
     }
 
     /// Finalizes `MorphCompletion::ShrinkToCapsuleIdle` by shrinking the native window to the

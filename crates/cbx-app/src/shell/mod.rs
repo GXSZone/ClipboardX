@@ -264,13 +264,7 @@ impl ShellController {
         if start_minimized {
             let blur_mode = controller.borrow().runtime.snapshot_config().blur_behavior;
             if blur_mode == WindowBlurBehavior::DockRightCapsule {
-                controller.borrow_mut().show_panel(cx);
-                controller.borrow_mut().last_window_focused = false;
-                controller.borrow_mut().awaiting_initial_focus = false;
-                controller.borrow_mut().panel_opened_at = None;
-                controller.borrow_mut().suppress_focus_expand_until =
-                    Some(Instant::now() + Duration::from_millis(800));
-                controller.borrow_mut().enter_standby_for_config(cx);
+                controller.borrow_mut().park_initial_capsule_standby(cx);
             }
         } else {
             controller.borrow_mut().show_panel(cx);
@@ -712,7 +706,12 @@ impl ShellController {
                         shell.main_window_hidden = false;
 
                         if should_standby {
-                            shell.enter_standby_for_config(cx);
+                            let latest_blur = latest_cfg.blur_behavior;
+                            if latest_blur == WindowBlurBehavior::DockRightCapsule {
+                                shell.restore_capsule_from_fullscreen(cx);
+                            } else {
+                                shell.hide_panel(cx);
+                            }
                             return;
                         }
 
@@ -802,6 +801,21 @@ impl ShellController {
 
     pub(super) fn show_panel(&mut self, cx: &mut App) {
         self.ensure_window(None, None, cx);
+    }
+
+    /// Creates the resident floating window directly parked in non-activating `MiniCapsuleIdle`
+    /// standby (used for `--minimized` login autostart and Wayland fullscreen capsule remapping).
+    pub(super) fn park_initial_capsule_standby(&mut self, cx: &mut App) {
+        self.last_window_focused = false;
+        self.awaiting_initial_focus = false;
+        self.panel_opened_at = None;
+        self.suppress_focus_expand_until = Some(Instant::now() + Duration::from_millis(800));
+        if self.active_window.is_some() {
+            self.restore_capsule_from_fullscreen(cx);
+            return;
+        }
+        self.show_panel(cx);
+        self.pending_open_standby = true;
     }
 
     pub(super) fn summon_panel_at_cursor(&mut self, cursor_pos: (i32, i32), cx: &mut App) {

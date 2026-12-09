@@ -220,6 +220,21 @@ impl AppWorkspaceView {
         self.shell_morph.is_some_and(|m| m.is_closing_to_idle())
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_is_mini_capsule_idle(&self) -> bool {
+        self.stage == FloatingStage::MiniCapsuleIdle
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_prepare_silent_capsule_restore(
+        &mut self,
+        cursor_pos: Option<(i32, i32)>,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let _ = self.prepare_silent_capsule_restore(cursor_pos, window, cx);
+    }
+
     pub fn is_on_settings(&self) -> bool {
         self.page == ActivePage::Settings
     }

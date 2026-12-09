@@ -147,6 +147,73 @@ pub const fn should_dismiss_on_blur(blur_exempt: bool, on_settings: bool) -> boo
     !blur_exempt && !on_settings
 }
 
+/// Inputs deciding whether an unfocused full floating panel (`!now_focused && !in_capsule`)
+/// should keep open, arm/advance blur debounce, or collapse into standby immediately.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UnfocusedPanelDismissInput {
+    pub in_capsule: bool,
+    pub closing_to_idle: bool,
+    pub hover_expanded: bool,
+    pub blur_exempt: bool,
+    pub on_settings: bool,
+    pub in_open_blur_suppress_window: bool,
+    pub last_window_focused: bool,
+    pub blur_debounce_elapsed: bool,
+    pub clicked_outside: bool,
+    pub outside_click_grace_elapsed: bool,
+}
+
+/// Disposition returned by [`evaluate_unfocused_panel_dismiss`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum UnfocusedDismissDecision {
+    /// Panel stays open and clears any blur-debounce timestamp (`blur_exempt` / `on_settings`).
+    ExemptResetFocus,
+    /// Panel stays open without clearing existing focus/debounce state.
+    KeepOpen,
+    /// Panel was previously focused and just lost focus; arm or continue the 120ms blur debounce.
+    ArmOrWaitBlurDebounce,
+    /// Panel must collapse into capsule standby (or auto-hide) immediately.
+    DismissNow,
+}
+
+/// Evaluates whether an unfocused full panel should dismiss into standby on blur or outside click.
+///
+/// Guarantees no deadlock sink state exists: even if an expanded history panel failed to acquire
+/// OS foreground activation (`last_window_focused == false`, e.g. blocked by an OS foreground lock
+/// during a screen-capture overlay), an explicit pointer click outside the panel and hover preview
+/// dismisses it cleanly once the initial open grace window has elapsed.
+pub const fn evaluate_unfocused_panel_dismiss(
+    input: UnfocusedPanelDismissInput,
+) -> UnfocusedDismissDecision {
+    if !should_dismiss_on_blur(input.blur_exempt, input.on_settings) {
+        return UnfocusedDismissDecision::ExemptResetFocus;
+    }
+    if input.in_capsule || input.closing_to_idle || input.in_open_blur_suppress_window {
+        return UnfocusedDismissDecision::KeepOpen;
+    }
+    if input.hover_expanded {
+        // Hover-expanded panels run without stealing OS foreground focus and normally collapse via
+        // pointer-leave dwell; however, an explicit click outside all ClipboardX surfaces collapses
+        // the panel immediately without waiting for the dwell timer.
+        return if input.clicked_outside {
+            UnfocusedDismissDecision::DismissNow
+        } else {
+            UnfocusedDismissDecision::KeepOpen
+        };
+    }
+    if input.last_window_focused {
+        if input.clicked_outside || input.blur_debounce_elapsed {
+            UnfocusedDismissDecision::DismissNow
+        } else {
+            UnfocusedDismissDecision::ArmOrWaitBlurDebounce
+        }
+    } else if input.clicked_outside && input.outside_click_grace_elapsed {
+        UnfocusedDismissDecision::DismissNow
+    } else {
+        UnfocusedDismissDecision::KeepOpen
+    }
+}
+
 /// Trigger source requesting keyboard focus transfer inside the history panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SearchFocusTrigger {
@@ -654,6 +721,98 @@ mod tests {
                     && !pointer_over
                     && elapsed_opt.is_some_and(|d| d >= collapse_delay);
                 assert_eq!(collapse, expected);
+            }
+        }
+    }
+
+    #[test]
+    fn counterexample_orphaned_unfocused_full_panel_after_screen_capture_still_dismisses_on_outside_click()
+     {
+        // Reproduces the exact WeChat Alt+A screenshot bug where a non-hover full panel ended up
+        // visible without OS foreground focus (`last_window_focused == false`) and without
+        // `awaiting_initial_focus`, leaving outside mouse clicks unable to collapse it back into
+        // the mini-capsule.
+        let orphaned_idle = UnfocusedPanelDismissInput {
+            in_capsule: false,
+            closing_to_idle: false,
+            hover_expanded: false,
+            blur_exempt: false,
+            on_settings: false,
+            in_open_blur_suppress_window: false,
+            last_window_focused: false,
+            blur_debounce_elapsed: false,
+            clicked_outside: false,
+            outside_click_grace_elapsed: true,
+        };
+        assert_eq!(
+            evaluate_unfocused_panel_dismiss(orphaned_idle),
+            UnfocusedDismissDecision::KeepOpen
+        );
+
+        let clicked_elsewhere = UnfocusedPanelDismissInput {
+            clicked_outside: true,
+            ..orphaned_idle
+        };
+        assert_eq!(
+            evaluate_unfocused_panel_dismiss(clicked_elsewhere),
+            UnfocusedDismissDecision::DismissNow,
+            "clicking outside an unfocused non-exempt full panel must always collapse it to standby"
+        );
+
+        // Hover-expanded panels also collapse immediately on an explicit outside click while
+        // staying open during passive pointer browsing.
+        let hover_browsing = UnfocusedPanelDismissInput {
+            hover_expanded: true,
+            clicked_outside: false,
+            ..orphaned_idle
+        };
+        assert_eq!(
+            evaluate_unfocused_panel_dismiss(hover_browsing),
+            UnfocusedDismissDecision::KeepOpen
+        );
+        assert_eq!(
+            evaluate_unfocused_panel_dismiss(UnfocusedPanelDismissInput {
+                clicked_outside: true,
+                ..hover_browsing
+            }),
+            UnfocusedDismissDecision::DismissNow
+        );
+    }
+
+    #[test]
+    fn property_unfocused_panel_dismiss_has_zero_outside_click_deadlock_states() {
+        for mask in 0u32..1024 {
+            let input = UnfocusedPanelDismissInput {
+                in_capsule: (mask & 1) != 0,
+                closing_to_idle: (mask & 2) != 0,
+                hover_expanded: (mask & 4) != 0,
+                blur_exempt: (mask & 8) != 0,
+                on_settings: (mask & 16) != 0,
+                in_open_blur_suppress_window: (mask & 32) != 0,
+                last_window_focused: (mask & 64) != 0,
+                blur_debounce_elapsed: (mask & 128) != 0,
+                clicked_outside: (mask & 256) != 0,
+                outside_click_grace_elapsed: (mask & 512) != 0,
+            };
+            let decision = evaluate_unfocused_panel_dismiss(input);
+
+            if input.blur_exempt || input.on_settings {
+                assert_eq!(decision, UnfocusedDismissDecision::ExemptResetFocus);
+                continue;
+            }
+            if input.in_capsule || input.closing_to_idle || input.in_open_blur_suppress_window {
+                assert_eq!(decision, UnfocusedDismissDecision::KeepOpen);
+                continue;
+            }
+
+            // Core anti-deadlock invariant: any visible, non-closing, non-exempt history panel
+            // past its open guards MUST dismiss immediately when the user clicks outside.
+            if input.clicked_outside && input.outside_click_grace_elapsed {
+                assert_eq!(
+                    decision,
+                    UnfocusedDismissDecision::DismissNow,
+                    "deadlock detected for outside click state {input:?}"
+                );
             }
         }
     }

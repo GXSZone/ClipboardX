@@ -30,9 +30,9 @@ use crate::platform_bridge::{
 };
 use crate::runtime::UiEvent;
 use crate::shell::effect_executor::{
-    bump_effect_gen, compute_initial_tray_menu_bounds, compute_logical_popup_bounds,
-    schedule_hover_popup_hide, schedule_pin_sticker_window_config,
-    schedule_transient_tray_popup_config,
+    MainWindowShowAction, bump_effect_gen, compute_initial_tray_menu_bounds,
+    compute_logical_popup_bounds, schedule_hover_popup_hide, schedule_main_window_placement,
+    schedule_pin_sticker_window_config, schedule_transient_tray_popup_config,
 };
 use crate::shell::hover_preview::{
     HOVER_CARD_GAP, HOVER_POPUP_CANVAS_HEIGHT, HOVER_POPUP_CANVAS_WIDTH, HoverPreviewPopupView,
@@ -142,18 +142,57 @@ impl ShellController {
                 self.capsule_hidden_for_fullscreen = true;
             }
             FullscreenCapsuleAction::RestoreCapsule => {
-                self.capsule_hidden_for_fullscreen = false;
-                if self.active_window.is_none() || self.main_window_hidden {
-                    self.show_panel(cx);
-                    self.last_window_focused = false;
-                    self.awaiting_initial_focus = false;
-                    self.panel_opened_at = None;
-                    self.suppress_focus_expand_until =
-                        Some(Instant::now() + Duration::from_millis(600));
-                    self.enter_standby_for_config(cx);
-                }
+                self.restore_capsule_from_fullscreen(cx);
             }
         }
+    }
+
+    /// Silently restores the docked mini-capsule in-place without expanding to `FullPanel` or
+    /// stealing OS foreground focus after a fullscreen session or screen-capture overlay exits.
+    pub(super) fn restore_capsule_from_fullscreen(&mut self, cx: &mut App) {
+        self.capsule_hidden_for_fullscreen = false;
+        self.close_hover_preview(cx);
+        self.close_external_context_menu(cx);
+        self.non_activating_target = None;
+        self.last_window_focused = false;
+        self.awaiting_initial_focus = false;
+        self.panel_opened_at = None;
+        self.blur_started_at = None;
+        self.suppress_focus_expand_until = Some(Instant::now() + Duration::from_millis(600));
+
+        if let Some((handle, view)) = self.active_window.as_ref().cloned() {
+            let cursor_pos = self.runtime.platform.display.cursor_screen_pos();
+            let hide_capture = self.runtime.snapshot_config().hide_from_screen_capture;
+            let platform = Arc::clone(&self.runtime.platform);
+            let mut capsule_bounds = None;
+            let alive = handle
+                .update(cx, |_, window, cx| {
+                    platform.window_frame.remember_main_window();
+                    let _ = platform
+                        .window_frame
+                        .set_main_window_capture_protection(hide_capture);
+                    capsule_bounds = view.update(cx, |ws, cx| {
+                        ws.prepare_silent_capsule_restore(cursor_pos, window, cx)
+                    });
+                })
+                .is_ok();
+            if alive {
+                self.main_window_hidden = false;
+                self.pending_open_standby = false;
+                schedule_main_window_placement(
+                    &self.window_placement_gen,
+                    capsule_bounds,
+                    Some(MainWindowShowAction::ShowNoActivate { keep_topmost: true }),
+                    cx,
+                );
+                return;
+            }
+            self.active_window = None;
+            self.main_window_hidden = false;
+            self.runtime.platform.window_frame.reset_main_window();
+        }
+
+        self.park_initial_capsule_standby(cx);
     }
 
     pub(super) fn close_tray_menu(&mut self, cx: &mut App) {

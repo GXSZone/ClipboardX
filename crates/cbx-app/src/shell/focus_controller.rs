@@ -6,8 +6,9 @@ use std::time::{Duration, Instant};
 use cbx_model::{ScreenRect, WindowBlurBehavior, WindowPopupPosition};
 use cbx_platform::{PlatformBundle, cleanup_stale_temp_drag_pngs};
 use cbx_shell_fsm::{
-    IdleReclaimTier, compute_standby_poll_interval, should_close_tray_menu, should_dismiss_on_blur,
-    should_promote_hover_expanded_to_focused,
+    BLUR_DEBOUNCE_MS, FOREGROUND_LOCK_CLICK_GRACE_MS, IdleReclaimTier, UnfocusedDismissDecision,
+    UnfocusedPanelDismissInput, compute_standby_poll_interval, evaluate_unfocused_panel_dismiss,
+    should_close_tray_menu, should_promote_hover_expanded_to_focused,
 };
 use cbx_ui_primitives::{is_blind_dragging, is_hotkey_held, reset_window_input_arbiter};
 use gpui_kit::App;
@@ -390,6 +391,7 @@ impl ShellController {
             ws_hover_entered,
             ws_hover_left,
             ws_hover_expanded,
+            ws_closing_to_idle,
             on_settings,
             window_pinned,
         ) = {
@@ -400,6 +402,7 @@ impl ShellController {
                 ws.hover_entered_at,
                 ws.hover_left_at,
                 ws.hover_expanded_panel,
+                ws.shell_morph.is_some_and(|m| m.is_closing_to_idle()),
                 ws.is_on_settings(),
                 ws.is_window_pinned(),
             )
@@ -576,17 +579,14 @@ impl ShellController {
                 .window_frame
                 .set_main_window_no_activate_click(keep_no_activate);
 
-            if !should_dismiss_on_blur(blur_exempt, on_settings) {
-                self.blur_started_at = None;
-                self.last_window_focused = false;
-                return;
-            }
-            if self.suppress_blur_until.is_some_and(|until| now < until) {
-                return;
-            }
+            let in_open_blur_suppress_window =
+                self.suppress_blur_until.is_some_and(|until| now < until);
             if let Some(transient_tok) = self.non_activating_target
                 && !in_capsule
             {
+                if blur_exempt || on_settings || in_open_blur_suppress_window {
+                    return;
+                }
                 let clicked_outside =
                     cursor_over_opt == Some(false) && !over_preview && mouse_just_pressed;
                 let grace_elapsed = self
@@ -612,27 +612,41 @@ impl ShellController {
                 }
                 return;
             }
-            if self.last_window_focused {
-                let blur_since = *self.blur_started_at.get_or_insert(now);
-                if now.duration_since(blur_since) < Duration::from_millis(120) {
-                    return;
+
+            let clicked_outside =
+                cursor_over_opt == Some(false) && !over_preview && mouse_just_pressed;
+            let outside_click_grace_elapsed = self.panel_opened_at.is_none_or(|opened| {
+                now.duration_since(opened) >= Duration::from_millis(FOREGROUND_LOCK_CLICK_GRACE_MS)
+            });
+            let blur_debounce_elapsed = self.blur_started_at.is_some_and(|since| {
+                now.duration_since(since) >= Duration::from_millis(BLUR_DEBOUNCE_MS)
+            });
+
+            match evaluate_unfocused_panel_dismiss(UnfocusedPanelDismissInput {
+                in_capsule,
+                closing_to_idle: ws_closing_to_idle,
+                hover_expanded: ws_hover_expanded,
+                blur_exempt,
+                on_settings,
+                in_open_blur_suppress_window,
+                last_window_focused: self.last_window_focused,
+                blur_debounce_elapsed,
+                clicked_outside,
+                outside_click_grace_elapsed,
+            }) {
+                UnfocusedDismissDecision::ExemptResetFocus => {
+                    self.blur_started_at = None;
+                    self.last_window_focused = false;
                 }
-                self.last_window_focused = false;
-                self.awaiting_initial_focus = false;
-                if cfg.blur_behavior == WindowBlurBehavior::AutoHide {
-                    self.hide_panel(cx);
-                } else if !in_capsule {
-                    self.enter_standby_for_config(cx);
+                UnfocusedDismissDecision::KeepOpen => {}
+                UnfocusedDismissDecision::ArmOrWaitBlurDebounce => {
+                    let _ = self.blur_started_at.get_or_insert(now);
                 }
-            } else if self.awaiting_initial_focus && !in_capsule {
-                let grace_elapsed = self
-                    .panel_opened_at
-                    .is_none_or(|opened| now.duration_since(opened) >= Duration::from_millis(600));
-                let clicked_outside =
-                    cursor_over_opt == Some(false) && !over_preview && mouse_just_pressed;
-                if grace_elapsed && clicked_outside {
+                UnfocusedDismissDecision::DismissNow => {
+                    self.last_window_focused = false;
                     self.awaiting_initial_focus = false;
                     self.panel_opened_at = None;
+                    self.blur_started_at = None;
                     if cfg.blur_behavior == WindowBlurBehavior::AutoHide {
                         self.hide_panel(cx);
                     } else {
