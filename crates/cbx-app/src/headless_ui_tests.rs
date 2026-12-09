@@ -340,6 +340,10 @@ fn workspace_headless_renders_history_filters_search_and_settings(cx: &mut TestA
         });
         vcx.run_until_parked();
         assert!(vcx.read(|cx| workspace.read(cx).is_on_settings()));
+        if tab == SettingsTab::AboutUpdates {
+            assert!(vcx.debug_bounds("about-copy-diagnostics-btn").is_some());
+            assert!(vcx.debug_bounds("about-open-logs-btn").is_some());
+        }
     }
 
     vcx.update(|window, cx| {

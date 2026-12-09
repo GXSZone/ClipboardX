@@ -9,7 +9,8 @@ use std::thread;
 use cbx_engine::{CoreEngineActor, ImagePasteStaging};
 use cbx_model::{
     AppConfig, AppPasteFormatMode, ClipItemId, ClipboardPayload, ClipboardWriteBatch,
-    ClipboardXError, ForegroundWindowToken, PasteActionMode, VaultEntryId,
+    ClipboardXError, ForegroundWindowToken, PasteActionMode, PlatformCapabilities, PlatformError,
+    VaultEntryId,
 };
 use cbx_platform::{AutofillAction, PlatformBundle};
 
@@ -17,6 +18,36 @@ use super::config_persister::{push_toast_to_slot, toast_message_for_platform_err
 use super::{AppRuntime, PendingToastSlot, UiEvent, UiWakeupSlot};
 
 type BoxedPasteTask = Box<dyn FnOnce() + Send + 'static>;
+
+/// Pure dispatch decision for Stage-2 synthetic auto-paste after Stage-1 clipboard write succeeds.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AutoPasteDispatch {
+    /// Explicit copy-only invocation or user selected `CopyOnly` paste mode.
+    SkipCopyOnly,
+    /// Platform supports auto-paste right now; enqueue focus verification and keystroke emission.
+    EnqueueVerifyAndPaste,
+    /// Auto-paste is blocked solely because OS Accessibility permission has not been granted yet.
+    BlockedMissingAccessibility,
+    /// Auto-paste is unsupported by the display server (for example pure Wayland without EIS).
+    DegradeSilentUnsupported,
+}
+
+/// Classifies how Stage-2 auto-paste should proceed without hiding missing Accessibility trust.
+pub(crate) const fn classify_auto_paste_dispatch(
+    copy_only: bool,
+    paste_mode: PasteActionMode,
+    caps: &PlatformCapabilities,
+) -> AutoPasteDispatch {
+    if copy_only || !matches!(paste_mode, PasteActionMode::AutoPaste) {
+        AutoPasteDispatch::SkipCopyOnly
+    } else if caps.auto_paste {
+        AutoPasteDispatch::EnqueueVerifyAndPaste
+    } else if caps.requires_accessibility_permission() {
+        AutoPasteDispatch::BlockedMissingAccessibility
+    } else {
+        AutoPasteDispatch::DegradeSilentUnsupported
+    }
+}
 
 /// On-demand single-queue serial worker executing OS focus verification, synthetic paste
 /// chords, and vault autofill sequences strictly one after another in FIFO order.
@@ -262,16 +293,7 @@ impl AppRuntime {
             self.notify_ui(UiEvent::HistoryUpdated);
         }
 
-        let should_auto_paste = !copy_only
-            && cfg.paste_mode == PasteActionMode::AutoPaste
-            && self.capabilities().auto_paste;
-
-        if should_auto_paste {
-            let token = self.current_foreground_target();
-            if let Ok(mut guard) = self.pending_auto_paste.lock() {
-                *guard = Some((token, "auto-paste"));
-            }
-        }
+        self.handle_auto_paste_dispatch(copy_only, cfg.paste_mode, "auto-paste");
 
         Ok(())
     }
@@ -285,12 +307,45 @@ impl AppRuntime {
             return;
         }
         let cfg = self.snapshot_config();
-        let should_auto_paste =
-            cfg.paste_mode == PasteActionMode::AutoPaste && self.capabilities().auto_paste;
-        if should_auto_paste {
-            let token = self.current_foreground_target();
-            if let Ok(mut guard) = self.pending_auto_paste.lock() {
-                *guard = Some((token, "raw text auto-paste"));
+        self.handle_auto_paste_dispatch(false, cfg.paste_mode, "raw text auto-paste");
+    }
+
+    fn handle_auto_paste_dispatch(
+        &self,
+        copy_only: bool,
+        paste_mode: PasteActionMode,
+        label: &'static str,
+    ) {
+        let caps = self.capabilities();
+        match classify_auto_paste_dispatch(copy_only, paste_mode, &caps) {
+            AutoPasteDispatch::SkipCopyOnly | AutoPasteDispatch::DegradeSilentUnsupported => {}
+            AutoPasteDispatch::EnqueueVerifyAndPaste => {
+                let token = self.current_foreground_target();
+                if let Ok(mut guard) = self.pending_auto_paste.lock() {
+                    *guard = Some((token, label));
+                }
+            }
+            AutoPasteDispatch::BlockedMissingAccessibility => {
+                if self
+                    .platform
+                    .input
+                    .request_accessibility_permission_prompt()
+                {
+                    let token = self.current_foreground_target();
+                    if let Ok(mut guard) = self.pending_auto_paste.lock() {
+                        *guard = Some((token, label));
+                    }
+                } else {
+                    tracing::warn!(
+                        action = label,
+                        "Accessibility permission missing for auto-paste; triggered system prompt and copied item to clipboard"
+                    );
+                    if let Some(msg) = toast_message_for_platform_error(
+                        &PlatformError::AccessibilityPermissionDenied,
+                    ) {
+                        self.push_toast(msg);
+                    }
+                }
             }
         }
     }
@@ -476,5 +531,55 @@ mod tests {
             true,
             true,
         ));
+    }
+
+    #[test]
+    fn counterexample_macos_untrusted_accessibility_emits_guidance_instead_of_silent_skip() {
+        let macos_untrusted = PlatformCapabilities::macos_cocoa(false);
+        assert!(!macos_untrusted.auto_paste);
+        assert!(macos_untrusted.requires_accessibility_permission());
+        assert_eq!(
+            classify_auto_paste_dispatch(false, PasteActionMode::AutoPaste, &macos_untrusted),
+            AutoPasteDispatch::BlockedMissingAccessibility,
+        );
+        assert!(
+            toast_message_for_platform_error(&PlatformError::AccessibilityPermissionDenied)
+                .is_some()
+        );
+    }
+
+    #[test]
+    fn property_auto_paste_dispatch_invariants_across_modes_and_capabilities() {
+        let sessions = [
+            PlatformCapabilities::windows_desktop(),
+            PlatformCapabilities::macos_cocoa(true),
+            PlatformCapabilities::macos_cocoa(false),
+            PlatformCapabilities::linux_x11(),
+            PlatformCapabilities::linux_wayland(
+                false,
+                cbx_model::ClipboardWatchMode::WaylandDataControlEventStream,
+            ),
+            PlatformCapabilities::linux_wayland(
+                false,
+                cbx_model::ClipboardWatchMode::WaylandDataControlEventStream,
+            )
+            .with_wayland_portal_auto_paste(true),
+        ];
+        for caps in &sessions {
+            for copy_only in [false, true] {
+                for paste_mode in [PasteActionMode::AutoPaste, PasteActionMode::CopyOnly] {
+                    let outcome = classify_auto_paste_dispatch(copy_only, paste_mode, caps);
+                    if copy_only || paste_mode == PasteActionMode::CopyOnly {
+                        assert_eq!(outcome, AutoPasteDispatch::SkipCopyOnly);
+                    } else if caps.auto_paste {
+                        assert_eq!(outcome, AutoPasteDispatch::EnqueueVerifyAndPaste);
+                    } else if caps.requires_accessibility_permission() {
+                        assert_eq!(outcome, AutoPasteDispatch::BlockedMissingAccessibility);
+                    } else {
+                        assert_eq!(outcome, AutoPasteDispatch::DegradeSilentUnsupported);
+                    }
+                }
+            }
+        }
     }
 }

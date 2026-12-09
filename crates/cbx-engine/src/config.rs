@@ -11,6 +11,27 @@ use cbx_model::{AppConfig, ClipboardXError, OsKind};
 
 static CONFIG_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
+/// Fills omitted top-level hotkey fields in a partial `config.toml` using `os`-native defaults
+/// rather than serde's platform-agnostic struct default so partial macOS configs keep `Cmd+...`.
+pub fn apply_os_hotkey_defaults_for_missing_keys(cfg: &mut AppConfig, raw_toml: &str, os: OsKind) {
+    let Ok(toml::Value::Table(table)) = toml::from_str::<toml::Value>(raw_toml) else {
+        return;
+    };
+    let os_defaults = AppConfig::default_for_os(os);
+    if !table.contains_key("toggle_hotkey") {
+        cfg.toggle_hotkey = os_defaults.toggle_hotkey;
+    }
+    if !table.contains_key("compact_hotkey") {
+        cfg.compact_hotkey = os_defaults.compact_hotkey;
+    }
+    if !table.contains_key("pause_hotkey") {
+        cfg.pause_hotkey = os_defaults.pause_hotkey;
+    }
+    if !table.contains_key("queue_paste_hotkey") {
+        cfg.queue_paste_hotkey = os_defaults.queue_paste_hotkey;
+    }
+}
+
 /// Loads and persists [`AppConfig`] atomically as TOML.
 #[derive(Debug, Clone)]
 pub struct ConfigStore {
@@ -38,8 +59,11 @@ impl ConfigStore {
         }
         let raw = fs::read_to_string(&self.path)
             .map_err(|err| ClipboardXError::Config(format!("read config failed: {err}")))?;
-        match toml::from_str(&raw) {
-            Ok(cfg) => Ok(cfg),
+        match toml::from_str::<AppConfig>(&raw) {
+            Ok(mut cfg) => {
+                apply_os_hotkey_defaults_for_missing_keys(&mut cfg, &raw, os);
+                Ok(cfg)
+            }
             Err(err) => {
                 let backup_path = corrupt_backup_path(&self.path);
                 fs::rename(&self.path, &backup_path).map_err(|backup_err| {
@@ -275,6 +299,92 @@ mod tests {
         }
 
         let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn counterexample_partial_macos_config_without_toggle_hotkey_preserves_cmd_shift_v()
+    -> TestResult {
+        let dir = std::env::temp_dir().join(format!(
+            "cbx_cfg_macos_partial_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&dir)?;
+        let config_path = dir.join("config.toml");
+        fs::write(
+            &config_path,
+            "locale = \"zh-CN\"\n[retention]\nmax_days = 60\n",
+        )?;
+
+        let macos_defaults = AppConfig::default_for_os(OsKind::MacOs);
+        let store = ConfigStore::new(config_path);
+        let loaded = store.load_or_default_for_os(OsKind::MacOs)?;
+        assert_eq!(loaded.toggle_hotkey, "Cmd+Shift+V");
+        assert_eq!(loaded.queue_paste_hotkey, "Cmd+Shift+G");
+        assert_eq!(loaded.compact_hotkey, macos_defaults.compact_hotkey);
+        assert_eq!(loaded.pause_hotkey, macos_defaults.pause_hotkey);
+
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn property_os_hotkey_defaults_apply_iff_keys_absent_across_os_matrix() -> TestResult {
+        for os in [OsKind::Windows, OsKind::MacOs, OsKind::Linux] {
+            let os_defaults = AppConfig::default_for_os(os);
+            for mask in 0_u8..16 {
+                let mut lines = vec!["locale = \"en-US\"".to_owned()];
+                if (mask & 1) != 0 {
+                    lines.push("toggle_hotkey = \"Ctrl+Alt+1\"".to_owned());
+                }
+                if (mask & 2) != 0 {
+                    lines.push("compact_hotkey = \"Ctrl+Alt+2\"".to_owned());
+                }
+                if (mask & 4) != 0 {
+                    lines.push("pause_hotkey = \"Ctrl+Alt+3\"".to_owned());
+                }
+                if (mask & 8) != 0 {
+                    lines.push("queue_paste_hotkey = \"Ctrl+Alt+4\"".to_owned());
+                }
+                let raw = lines.join("\n");
+                let mut parsed: AppConfig = toml::from_str(&raw)?;
+                apply_os_hotkey_defaults_for_missing_keys(&mut parsed, &raw, os);
+
+                assert_eq!(
+                    parsed.toggle_hotkey,
+                    if (mask & 1) != 0 {
+                        "Ctrl+Alt+1"
+                    } else {
+                        os_defaults.toggle_hotkey.as_str()
+                    }
+                );
+                assert_eq!(
+                    parsed.compact_hotkey,
+                    if (mask & 2) != 0 {
+                        "Ctrl+Alt+2"
+                    } else {
+                        os_defaults.compact_hotkey.as_str()
+                    }
+                );
+                assert_eq!(
+                    parsed.pause_hotkey,
+                    if (mask & 4) != 0 {
+                        "Ctrl+Alt+3"
+                    } else {
+                        os_defaults.pause_hotkey.as_str()
+                    }
+                );
+                assert_eq!(
+                    parsed.queue_paste_hotkey,
+                    if (mask & 8) != 0 {
+                        "Ctrl+Alt+4"
+                    } else {
+                        os_defaults.queue_paste_hotkey.as_str()
+                    }
+                );
+            }
+        }
         Ok(())
     }
 }

@@ -488,6 +488,7 @@ impl AppRuntime {
 
     fn build_hotkey_issue_callback(&self) -> HotkeyRegistrationIssueCallback {
         let sink = Arc::clone(&self.last_hotkey_issue);
+        let toast_slot = Arc::clone(&self.pending_toast);
         let ui_tx = self.ui_tx.clone();
         let wakeup = Arc::clone(&self.ui_wakeup);
         Arc::new(move |issue| {
@@ -499,6 +500,14 @@ impl AppRuntime {
             );
             if let Ok(mut guard) = sink.lock() {
                 *guard = Some(format!("{}: {}", issue.shortcut, issue.reason));
+            }
+            if issue.slot == Some(HotkeyEventKind::TogglePanelPressed) {
+                let msg = crate::t!(
+                    "toast.toggle_hotkey_conflict",
+                    shortcut = issue.shortcut.as_str()
+                )
+                .into_owned();
+                push_toast_to_slot(&toast_slot, &ui_tx, &wakeup, msg);
             }
             let _ = ui_tx.send(UiEvent::ConfigUpdated);
             if let Ok(guard) = wakeup.lock()
@@ -940,10 +949,21 @@ impl AppRuntime {
             return;
         }
         let token = self.platform.window_focus.capture_foreground_window();
-        if token.is_some()
-            && let Ok(mut guard) = self.last_foreground.lock()
-        {
-            *guard = token;
+        let prev_token = if let Ok(mut guard) = self.last_foreground.lock() {
+            let prev = *guard;
+            if token.is_some() {
+                *guard = token;
+            }
+            prev
+        } else {
+            None
+        };
+        let has_cached_app = self
+            .last_foreground_app
+            .lock()
+            .is_ok_and(|guard| guard.is_some());
+        if !should_refresh_foreground_app_metadata(prev_token, token, has_cached_app) {
+            return;
         }
         let app_info = self.platform.window_focus.query_active_window_info();
         if let Some(app_name) = app_info.app_name.filter(|name| !name.trim().is_empty()) {
@@ -1194,6 +1214,20 @@ fn dir_size(dir: &Path) -> u64 {
     total
 }
 
+/// Decides whether `remember_foreground_window` must query active-window metadata IPC
+/// (`AXUIElement` / Win32 / X11) and notify the engine actor, skipping redundant cross-process
+/// queries when the active external foreground token has not changed.
+pub(crate) fn should_refresh_foreground_app_metadata(
+    prev_token: Option<ForegroundWindowToken>,
+    next_token: Option<ForegroundWindowToken>,
+    has_cached_app: bool,
+) -> bool {
+    match next_token {
+        Some(next) => prev_token != Some(next) || !has_cached_app,
+        None => !has_cached_app,
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1288,5 +1322,45 @@ mod tests {
             rt.engine.shutdown();
         }
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn counterexample_standby_external_app_switch_refreshes_metadata_while_same_token_skips_ipc() {
+        let browser = Some(ForegroundWindowToken(101));
+        let editor = Some(ForegroundWindowToken(202));
+
+        // Initial capture without cached app name must query metadata.
+        assert!(should_refresh_foreground_app_metadata(None, browser, false));
+        // Repeated standby ticks on the exact same external app/window skip redundant AX/IPC calls.
+        assert!(!should_refresh_foreground_app_metadata(
+            browser, browser, true
+        ));
+        // Switching to a different external app during quiet standby immediately refreshes metadata.
+        assert!(should_refresh_foreground_app_metadata(
+            browser, editor, true
+        ));
+    }
+
+    #[test]
+    fn property_foreground_metadata_refresh_only_triggers_on_token_change_or_missing_app() {
+        let tokens = [
+            None,
+            Some(ForegroundWindowToken(1)),
+            Some(ForegroundWindowToken(2)),
+            Some(ForegroundWindowToken(isize::MAX)),
+        ];
+        for prev in tokens {
+            for next in tokens {
+                for has_cached_app in [false, true] {
+                    let refresh =
+                        should_refresh_foreground_app_metadata(prev, next, has_cached_app);
+                    let expected = match next {
+                        Some(n) => prev != Some(n) || !has_cached_app,
+                        None => !has_cached_app,
+                    };
+                    assert_eq!(refresh, expected);
+                }
+            }
+        }
     }
 }

@@ -26,7 +26,9 @@ pub(crate) const K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION: i32 = 0;
     link(name = "ApplicationServices", kind = "framework")
 )]
 unsafe extern "C" {
+    static kAXTrustedCheckOptionPrompt: *const c_void;
     fn AXIsProcessTrusted() -> bool;
+    fn AXIsProcessTrustedWithOptions(options: *const c_void) -> bool;
     pub(crate) fn AXUIElementCreateSystemWide() -> *mut c_void;
     pub(crate) fn AXUIElementCreateApplication(pid: i32) -> *mut c_void;
     pub(crate) fn AXUIElementCopyAttributeValue(
@@ -52,6 +54,9 @@ unsafe extern "C" {
     link(name = "CoreFoundation", kind = "framework")
 )]
 unsafe extern "C" {
+    static kCFBooleanTrue: *const c_void;
+    static kCFTypeDictionaryKeyCallBacks: u8;
+    static kCFTypeDictionaryValueCallBacks: u8;
     fn CFRelease(cf: *const c_void);
     pub(crate) fn CFGetTypeID(cf: *const c_void) -> usize;
     pub(crate) fn CFBooleanGetTypeID() -> usize;
@@ -74,6 +79,14 @@ unsafe extern "C" {
     pub(crate) fn CFDictionaryGetValue(
         the_dict: *const c_void,
         key: *const c_void,
+    ) -> *const c_void;
+    fn CFDictionaryCreate(
+        allocator: *const c_void,
+        keys: *const *const c_void,
+        values: *const *const c_void,
+        num_values: isize,
+        key_callbacks: *const c_void,
+        value_callbacks: *const c_void,
     ) -> *const c_void;
     fn CFNumberGetTypeID() -> usize;
     fn CFNumberGetValue(number: *const c_void, the_type: isize, value_ptr: *mut c_void) -> bool;
@@ -202,6 +215,44 @@ pub(crate) fn cfnumber_to_i32(cf: *const c_void) -> Option<i32> {
 pub(crate) fn is_accessibility_trusted() -> bool {
     // SAFETY: `AXIsProcessTrusted` is a thread-safe read-only ApplicationServices query.
     unsafe { AXIsProcessTrusted() }
+}
+
+/// Checks macOS Accessibility trust and asks `ApplicationServices` to display the system
+/// Accessibility permission guidance dialog when the process is not yet trusted.
+pub(crate) fn request_accessibility_trust_prompt() -> bool {
+    if is_accessibility_trusted() {
+        return true;
+    }
+    let fallback_key = cf_str("AXTrustedCheckOptionPrompt");
+    // SAFETY: Reads exported CoreFoundation/ApplicationServices constants, builds a 1-entry
+    // `CFDictionary` wrapped in `CfGuard` for automatic `CFRelease`, and invokes thread-safe
+    // `AXIsProcessTrustedWithOptions` to trigger the native macOS Accessibility prompt.
+    unsafe {
+        let prompt_key = if !kAXTrustedCheckOptionPrompt.is_null() {
+            kAXTrustedCheckOptionPrompt
+        } else if let Some(ref fb) = fallback_key {
+            fb.as_ptr()
+        } else {
+            return false;
+        };
+        if kCFBooleanTrue.is_null() {
+            return false;
+        }
+        let keys = [prompt_key];
+        let values = [kCFBooleanTrue];
+        let dict_raw = CFDictionaryCreate(
+            null(),
+            keys.as_ptr(),
+            values.as_ptr(),
+            1,
+            (&raw const kCFTypeDictionaryKeyCallBacks).cast::<c_void>(),
+            (&raw const kCFTypeDictionaryValueCallBacks).cast::<c_void>(),
+        );
+        let Some(dict) = CfGuard::from_owned(dict_raw) else {
+            return false;
+        };
+        AXIsProcessTrustedWithOptions(dict.as_ptr())
+    }
 }
 
 pub(crate) fn is_left_mouse_button_down() -> bool {

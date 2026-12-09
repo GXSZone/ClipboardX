@@ -1202,6 +1202,8 @@ impl ShellController {
             self.poll_external_context_menu_focus(cx);
             self.poll_hover_preview_lifecycle(now, cx);
             self.poll_focus_and_docking(cx);
+        } else {
+            self.runtime.remember_foreground_window();
         }
 
         let (hk_event, toggle_outcome) = self

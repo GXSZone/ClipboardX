@@ -248,6 +248,7 @@ toast:
   paste_elevated_blocked: "Target window is elevated (Admin); copied to clipboard, press Ctrl+V manually"
   paste_secure_input_blocked: "OS Secure Input mode is active; copied to clipboard, paste manually"
   paste_accessibility_denied: "Accessibility permission required; copied to clipboard — re-enable in System Settings → Privacy & Security → Accessibility"
+  toggle_hotkey_conflict: "Toggle shortcut %{shortcut} is occupied by another app; change it in Settings → Hotkeys"
   deleted_undo_single: "Deleted · %{modifier}+Z to undo"
   deleted_undo_batch: "Deleted %{count} items · %{modifier}+Z to undo"
   undo_btn: "Undo"
@@ -714,6 +715,13 @@ settings:
     banner_ready: "v%{version} ready to install"
     banner_view_btn: "View"
     banner_restart_btn: "Restart"
+    diag_card_title: "Diagnostics & Runtime Logs"
+    diag_card_sub: "Copy a privacy-redacted diagnostic report (never includes clipboard or vault data) or open the rolling logs folder"
+    copy_diag_btn: "Copy Diagnostic Report"
+    open_logs_btn: "Open Logs Folder"
+    diag_copied_toast: "Copied redacted diagnostic report to clipboard"
+    logs_opened_toast: "Opened logs folder in file manager"
+    diag_action_failed_toast: "Action failed: %{error}"
 capabilities:
   degrade:
     requires_compositor_support: "Requires desktop window compositor support for full protection"

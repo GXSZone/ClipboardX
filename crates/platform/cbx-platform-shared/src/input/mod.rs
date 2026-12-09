@@ -138,6 +138,13 @@ pub trait InputBackend: Send + Sync {
     ) -> Result<Option<Box<dyn HotkeyCaptureSubscription>>, PlatformError> {
         Ok(None)
     }
+
+    /// Checks Accessibility trust and, when untrusted on platforms supporting an OS authorization
+    /// dialog (such as macOS `AXIsProcessTrustedWithOptions`), requests the native system prompt
+    /// subject to a per-process cooldown so missing permissions never fail silently.
+    fn request_accessibility_permission_prompt(&self) -> bool {
+        self.is_accessibility_trusted()
+    }
 }
 
 /// Canonical parsed representation of a hotkey string compatible with `global-hotkey` and hooks.

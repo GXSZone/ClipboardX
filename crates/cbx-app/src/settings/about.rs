@@ -236,7 +236,7 @@ impl SettingsView {
                 bi(
                     cfg.locale,
                     "三端物理隔离 · 零遥测纯离线",
-                    "Strict 13-Crate DAG · Offline",
+                    "Strict 14-Crate DAG · Offline",
                 ),
                 s,
                 bold_weight,
@@ -366,6 +366,7 @@ impl SettingsView {
             .child(up_to_date_card)
             .child(self.render_silent_check_card(cfg, s, bold_weight, palette, cx))
             .child(self.render_update_channel_card(cfg, s, bold_weight, palette, cx))
+            .child(self.render_diagnostics_logs_card(s, bold_weight, palette, cx))
             .when_some(env_warning, |el, warn| {
                 el.child(render_env_capability_banner(&warn, s, palette))
             })
@@ -696,6 +697,7 @@ impl SettingsView {
             .child(update_card)
             .child(self.render_silent_check_card(cfg, s, bold_weight, palette, cx))
             .child(self.render_update_channel_card(cfg, s, bold_weight, palette, cx))
+            .child(self.render_diagnostics_logs_card(s, bold_weight, palette, cx))
             .when_some(env_warning, |el, warn| {
                 el.child(render_env_capability_banner(&warn, s, palette))
             })
@@ -779,6 +781,91 @@ impl SettingsView {
             13.0,
             13.0,
             ui_scale,
+            bold_weight,
+            palette,
+        )
+    }
+
+    fn render_diagnostics_logs_card(
+        &self,
+        ui_scale: f32,
+        bold_weight: FontWeight,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let s = ui_scale;
+        let actions = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(spx(s, 6.0)))
+            .child(card_action_btn(
+                "about-copy-diagnostics-btn",
+                &crate::t!("settings.about.copy_diag_btn"),
+                25.0,
+                10.0,
+                9.5,
+                palette.bg_selected,
+                palette.accent_blue,
+                bold_weight,
+                false,
+                false,
+                s,
+                cx.listener(|this, _, _, cx| {
+                    match this.runtime.copy_diagnostic_report_to_clipboard() {
+                        Ok(()) => {
+                            let msg = crate::t!("settings.about.diag_copied_toast").into_owned();
+                            this.show_feedback_toast(msg, false, cx);
+                        }
+                        Err(err) => {
+                            let msg = crate::t!(
+                                "settings.about.diag_action_failed_toast",
+                                error = err.to_string()
+                            )
+                            .into_owned();
+                            this.show_feedback_toast(msg, true, cx);
+                        }
+                    }
+                }),
+            ))
+            .child(card_action_btn(
+                "about-open-logs-btn",
+                &crate::t!("settings.about.open_logs_btn"),
+                25.0,
+                10.0,
+                9.5,
+                palette.bg_control_secondary,
+                palette.text_secondary,
+                FontWeight::MEDIUM,
+                false,
+                false,
+                s,
+                cx.listener(|this, _, _, cx| match this.runtime.open_logs_directory() {
+                    Ok(()) => {
+                        let msg = crate::t!("settings.about.logs_opened_toast").into_owned();
+                        this.show_feedback_toast(msg, false, cx);
+                    }
+                    Err(err) => {
+                        let msg = crate::t!(
+                            "settings.about.diag_action_failed_toast",
+                            error = err.to_string()
+                        )
+                        .into_owned();
+                        this.show_feedback_toast(msg, true, cx);
+                    }
+                }),
+            ))
+            .into_any_element();
+
+        bento_horizontal_card(
+            &crate::t!("settings.about.diag_card_title"),
+            None,
+            Some(&crate::t!("settings.about.diag_card_sub")),
+            actions,
+            8.0,
+            13.0,
+            13.0,
+            s,
             bold_weight,
             palette,
         )

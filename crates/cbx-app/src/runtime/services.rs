@@ -111,6 +111,42 @@ impl AppRuntime {
         )
     }
 
+    /// Directory holding rolling daily and crash diagnostic logs under the active data root.
+    pub fn logs_dir(&self) -> PathBuf {
+        self.data_dir.join("logs")
+    }
+
+    /// Builds a privacy-redacted Markdown JSON diagnostic report including live hotkey issues.
+    pub fn generate_diagnostic_markdown(&self) -> String {
+        let paths = self.app_paths_snapshot();
+        let hk_issue = self.last_hotkey_issue();
+        let report = crate::diagnose::collect_diagnostic_report_with_runtime_context(
+            &self.platform,
+            Some(&paths),
+            hk_issue.as_deref(),
+        );
+        crate::diagnose::format_diagnostic_markdown(&report)
+    }
+
+    /// Copies the privacy-redacted diagnostic report to the OS clipboard with self-write
+    /// suppression active so the report never pollutes clipboard history.
+    pub fn copy_diagnostic_report_to_clipboard(&self) -> Result<(), ClipboardXError> {
+        let plain = self.generate_diagnostic_markdown();
+        self.platform
+            .write_clipboard(&cbx_model::ClipboardPayload::Text { plain })
+            .map_err(ClipboardXError::Platform)
+    }
+
+    /// Ensures the rolling logs directory exists on disk and opens it in the OS file manager.
+    pub fn open_logs_directory(&self) -> Result<(), ClipboardXError> {
+        let dir = self.logs_dir();
+        let _ = std::fs::create_dir_all(&dir);
+        self.platform
+            .system
+            .reveal_file_in_os(&dir.to_string_lossy())
+            .map_err(ClipboardXError::Platform)
+    }
+
     /// Stages a validated storage directory switch in `storage-location.toml`, arms an automatic
     /// post-unlock relaunch, and asks `ShellController` to shut down cleanly.
     pub fn stage_storage_switch_and_relaunch(

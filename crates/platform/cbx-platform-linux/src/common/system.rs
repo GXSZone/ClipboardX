@@ -208,15 +208,15 @@ mod linux_imp {
             ));
         }
 
+        if target.is_dir() {
+            return open_directory_with_xdg(target);
+        }
+
         if try_file_manager_show_item(target) {
             return Ok(());
         }
 
-        if target.is_dir() {
-            open_directory_with_xdg(target)
-        } else {
-            open_directory_with_xdg(target.parent().unwrap_or(target))
-        }
+        open_directory_with_xdg(target.parent().unwrap_or(target))
     }
 
     pub(super) fn open_url_on_linux(validated_url: &str) -> Result<(), PlatformError> {

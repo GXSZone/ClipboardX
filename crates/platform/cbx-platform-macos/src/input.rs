@@ -2,6 +2,10 @@
 //! synthetic paste/key-tap injection (`Cmd+V` / `Ctrl+Shift+V` / `Tab` / `Enter` via `CGEventPost`),
 //! and four-slot `global-hotkey` registration (`InputBackend`).
 
+#[cfg(target_os = "macos")]
+use std::sync::Mutex;
+use std::time::{Duration, Instant};
+
 use cbx_model::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
 #[cfg(target_os = "macos")]
 use cbx_platform_shared::{
@@ -48,9 +52,27 @@ pub const K_CG_EVENT_SUPPRESSION_STATE_SUPPRESSION_INTERVAL: u32 = 0;
 pub const K_CG_EVENT_SUPPRESSION_STATE_REMOTE_MOUSE_DRAG: u32 = 1;
 /// CoreGraphics HID system event source state (`kCGEventSourceStateHIDSystemState = 1`).
 pub const K_CG_EVENT_SOURCE_STATE_HID_SYSTEM_STATE: i32 = 1;
+/// Cooldown window throttling consecutive `AXIsProcessTrustedWithOptions` native dialogs.
+pub const ACCESSIBILITY_PROMPT_COOLDOWN: Duration = Duration::from_secs(30);
 
 #[cfg(target_os = "macos")]
 static HOTKEY_DISPATCH_SLOT: GlobalHotkeyDispatchSlot = GlobalHotkeyDispatchSlot::new();
+#[cfg(target_os = "macos")]
+static LAST_AX_PROMPT_AT: Mutex<Option<Instant>> = Mutex::new(None);
+
+/// Pure cooldown gate deciding whether a new OS Accessibility authorization prompt may fire at `now`.
+pub fn should_emit_accessibility_prompt(
+    last_prompt_at: Option<Instant>,
+    now: Instant,
+    cooldown: Duration,
+) -> bool {
+    match last_prompt_at {
+        None => true,
+        Some(prev) => now
+            .checked_duration_since(prev)
+            .is_some_and(|elapsed| elapsed >= cooldown),
+    }
+}
 
 /// Returns the CoreGraphics modifier flags for standard macOS `Cmd+V` pasting.
 pub const fn paste_command_event_flags() -> u64 {
@@ -300,6 +322,28 @@ impl InputBackend for MacosInputBackend {
 
     fn is_accessibility_trusted(&self) -> bool {
         ax_cg::is_accessibility_trusted()
+    }
+
+    fn request_accessibility_permission_prompt(&self) -> bool {
+        if ax_cg::is_accessibility_trusted() {
+            return true;
+        }
+        let now = Instant::now();
+        let should_prompt = if let Ok(mut guard) = LAST_AX_PROMPT_AT.lock() {
+            if should_emit_accessibility_prompt(*guard, now, ACCESSIBILITY_PROMPT_COOLDOWN) {
+                *guard = Some(now);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+        if should_prompt {
+            ax_cg::request_accessibility_trust_prompt()
+        } else {
+            false
+        }
     }
 
     fn send_native_paste_with_shortcut(
@@ -562,5 +606,57 @@ mod tests {
         assert!(plan.hook_bindings.is_empty());
         assert_eq!(issues.lock().map(|g| g.len()).unwrap_or(0), 2);
         Ok(())
+    }
+
+    #[test]
+    fn counterexample_accessibility_prompt_cooldown_throttles_burst_clicks() {
+        let t0 = Instant::now();
+        assert!(should_emit_accessibility_prompt(
+            None,
+            t0,
+            ACCESSIBILITY_PROMPT_COOLDOWN
+        ));
+        assert!(!should_emit_accessibility_prompt(
+            Some(t0),
+            t0 + Duration::from_millis(250),
+            ACCESSIBILITY_PROMPT_COOLDOWN,
+        ));
+        assert!(!should_emit_accessibility_prompt(
+            Some(t0),
+            t0 + Duration::from_secs(29),
+            ACCESSIBILITY_PROMPT_COOLDOWN,
+        ));
+        assert!(should_emit_accessibility_prompt(
+            Some(t0),
+            t0 + ACCESSIBILITY_PROMPT_COOLDOWN,
+            ACCESSIBILITY_PROMPT_COOLDOWN,
+        ));
+    }
+
+    #[test]
+    fn property_accessibility_prompt_cooldown_monotonic_across_intervals() {
+        let base = Instant::now();
+        for cooldown_ms in [0_u64, 1, 500, 5_000, 30_000] {
+            let cooldown = Duration::from_millis(cooldown_ms);
+            assert!(should_emit_accessibility_prompt(None, base, cooldown));
+            for delta_ms in [
+                0_u64, 1, 250, 499, 500, 4_999, 5_000, 29_999, 30_000, 60_000,
+            ] {
+                let allowed = should_emit_accessibility_prompt(
+                    Some(base),
+                    base + Duration::from_millis(delta_ms),
+                    cooldown,
+                );
+                assert_eq!(allowed, delta_ms >= cooldown_ms);
+            }
+            if let Some(earlier) = base.checked_sub(Duration::from_millis(10)) {
+                // Non-monotonic `now < last_prompt_at` must fail closed without panicking.
+                assert!(!should_emit_accessibility_prompt(
+                    Some(base),
+                    earlier,
+                    Duration::from_millis(1),
+                ));
+            }
+        }
     }
 }

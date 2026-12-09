@@ -248,6 +248,7 @@ toast:
   paste_elevated_blocked: "目标为管理员权限窗口，已写入剪贴板，请手动 Ctrl+V 粘贴"
   paste_secure_input_blocked: "系统处于安全密码输入模式，已写入剪贴板，请手动粘贴"
   paste_accessibility_denied: "未授予辅助功能权限，已写入剪贴板；请到系统设置 → 隐私与安全性 → 辅助功能重新授权"
+  toggle_hotkey_conflict: "主唤起快捷键 %{shortcut} 被其他应用占用，请在「设置 → 全局快捷键」中更换"
   deleted_undo_single: "已删除 · %{modifier}+Z 撤回"
   deleted_undo_batch: "已删除 %{count} 条 · %{modifier}+Z 撤回"
   undo_btn: "撤回"
@@ -714,6 +715,13 @@ settings:
     banner_ready: "v%{version} 已就绪，可重启更新"
     banner_view_btn: "查看更新"
     banner_restart_btn: "重启更新"
+    diag_card_title: "环境诊断与运行日志"
+    diag_card_sub: "一键复制零隐私脱敏诊断报告（不含任何剪贴板或密码内容），或直接打开本地滚动日志目录排查问题"
+    copy_diag_btn: "复制诊断报告"
+    open_logs_btn: "打开日志目录"
+    diag_copied_toast: "已复制脱敏诊断报告到剪贴板，可直接粘贴至 Issue"
+    logs_opened_toast: "已在文件管理器中打开日志目录"
+    diag_action_failed_toast: "操作失败：%{error}"
 capabilities:
   degrade:
     requires_compositor_support: "需桌面窗口合成器支持方可完整生效"

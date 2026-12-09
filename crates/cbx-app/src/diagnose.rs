@@ -10,7 +10,7 @@ use std::fs::{self, File};
 use std::io::{Read, Seek, SeekFrom};
 use std::path::{Path, PathBuf};
 
-use cbx_engine::AppPaths;
+use cbx_engine::{AppPaths, DataDirSource};
 use cbx_model::{
     CapabilityState, ClipboardAccessPermission, ClipboardWatchMode, DisplaySession,
     PlatformCapabilities, ScreenRect, SecretStorePolicy,
@@ -165,8 +165,36 @@ pub struct DiagnosticReport {
     pub monitors: Vec<MonitorGeometryDiagnostic>,
     pub history_db: DatabaseFileDiagnostic,
     pub vault_db: DatabaseFileDiagnostic,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub data_dir_source: Option<&'static str>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub last_hotkey_issue: Option<String>,
     pub env: EnvironmentSummaryDiagnostic,
     pub recent_warn_error_logs: Vec<String>,
+}
+
+const fn data_dir_source_label(source: DataDirSource) -> &'static str {
+    match source {
+        DataDirSource::CliArg => "CliArg",
+        DataDirSource::EnvVar => "EnvVar",
+        DataDirSource::Portable => "Portable",
+        DataDirSource::CustomPointer => "CustomPointer",
+        DataDirSource::OsDefault => "OsDefault",
+    }
+}
+
+fn sanitize_diagnostic_issue(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    let redacted = redact_home_paths(trimmed);
+    let bounded: String = redacted
+        .chars()
+        .filter(|c| !c.is_control())
+        .take(MAX_DIAGNOSTIC_LOG_LINE_CHARS)
+        .collect();
+    (!bounded.is_empty()).then_some(bounded)
 }
 
 /// Inspects at most the first 16 bytes of a database file on disk without opening SQLite.
@@ -311,6 +339,15 @@ pub fn collect_diagnostic_report(
     platform: &PlatformBundle,
     paths: Option<&AppPaths>,
 ) -> DiagnosticReport {
+    collect_diagnostic_report_with_runtime_context(platform, paths, None)
+}
+
+/// Builds a [`DiagnosticReport`] enriched with live in-process hotkey conflict diagnostics.
+pub fn collect_diagnostic_report_with_runtime_context(
+    platform: &PlatformBundle,
+    paths: Option<&AppPaths>,
+    last_hotkey_issue: Option<&str>,
+) -> DiagnosticReport {
     let caps = platform.capabilities();
     let native_ocr_provider = platform.system.native_ocr_provider();
     let monitors = platform
@@ -361,6 +398,8 @@ pub fn collect_diagnostic_report(
         monitors,
         history_db,
         vault_db,
+        data_dir_source: paths.map(|p| data_dir_source_label(p.source)),
+        last_hotkey_issue: last_hotkey_issue.and_then(sanitize_diagnostic_issue),
         env: EnvironmentSummaryDiagnostic::from_process(),
         recent_warn_error_logs,
     }
@@ -514,6 +553,10 @@ mod tests {
                 byte_size: 8192,
                 header_format: "EncryptedOrCustomHeader",
             },
+            data_dir_source: Some("CustomOverride"),
+            last_hotkey_issue: sanitize_diagnostic_issue(
+                "Cmd+Shift+V: shortcut occupied at /Users/alice/Library",
+            ),
             env: env_summary,
             recent_warn_error_logs: vec![
                 "2026-12-08T09:00:00Z WARN fallback in <HOME>/.local/share/clipboardx".to_owned(),
@@ -530,6 +573,12 @@ mod tests {
             assert_eq!(val["version"], "0.8.0-alpha.1");
             assert_eq!(val["history_db"]["header_format"], "PlaintextSqlite3");
             assert_eq!(val["vault_db"]["header_format"], "EncryptedOrCustomHeader");
+            assert_eq!(val["data_dir_source"], "CustomOverride");
+            assert!(
+                val["last_hotkey_issue"]
+                    .as_str()
+                    .is_some_and(|s| !s.contains("alice") && s.contains("<HOME>"))
+            );
             assert_eq!(val["monitors"][0]["width"], 2560);
             assert_eq!(val["monitors"][0]["height"], 1440);
             assert_eq!(
