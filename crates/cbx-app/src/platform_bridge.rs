@@ -4,7 +4,10 @@
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
-use cbx_model::{AppWindowRole, PlatformCapabilities, WindowResizeEdge, wayland_window_app_id};
+use cbx_model::{
+    AppConfig, AppWindowRole, PlatformCapabilities, WindowBlurBehavior, WindowResizeEdge,
+    wayland_window_app_id,
+};
 pub use cbx_platform::PlatformBundle;
 use cbx_shell_fsm::{
     hover_popup_canvas_size_for, is_panel_initially_focused_for, needs_window_active_poll_for,
@@ -33,6 +36,17 @@ pub fn static_capabilities() -> &'static PlatformCapabilities {
 /// Queries live desktop capabilities (including dynamic accessibility trust status).
 pub fn live_capabilities() -> PlatformCapabilities {
     global_platform_bundle().capabilities()
+}
+
+/// Returns `true` when the active desktop session supports client-driven screen-edge capsule docking.
+pub fn supports_edge_capsule_docking() -> bool {
+    static_capabilities().edge_capsule_docking
+}
+
+/// Resolves the runtime focus-loss behavior, degrading `DockRightCapsule` to `AutoHide` on
+/// Wayland sessions that cannot dock floating capsules to screen edges.
+pub fn effective_blur_behavior(cfg: &AppConfig) -> WindowBlurBehavior {
+    cfg.effective_blur_behavior(static_capabilities())
 }
 
 /// Returns `true` when the active runtime has a stable OS credential store capable of

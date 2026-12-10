@@ -24,8 +24,8 @@ use gpui_kit::App;
 
 use crate::image_registry::release_gpu_image;
 use crate::platform_bridge::{
-    needs_window_active_poll, resolve_panel_focus, should_poll_hover_preview_activation,
-    static_capabilities, uses_strict_os_foreground_focus,
+    effective_blur_behavior, needs_window_active_poll, resolve_panel_focus,
+    should_poll_hover_preview_activation, static_capabilities, uses_strict_os_foreground_focus,
 };
 use crate::shell::effect_executor::{
     MainWindowShowAction, schedule_hover_popup_restore_main_focus, schedule_main_window_placement,
@@ -141,7 +141,7 @@ impl ShellController {
             return;
         }
         let cfg = self.runtime.snapshot_config();
-        match cfg.blur_behavior {
+        match effective_blur_behavior(&cfg) {
             WindowBlurBehavior::DockRightCapsule => {
                 self.main_window_hidden = false;
                 let mut full_images = self.runtime.drain_full_image_cache();
@@ -188,7 +188,9 @@ impl ShellController {
                 });
             });
         }
-        if self.runtime.snapshot_config().blur_behavior == WindowBlurBehavior::DockRightCapsule {
+        if effective_blur_behavior(&self.runtime.snapshot_config())
+            == WindowBlurBehavior::DockRightCapsule
+        {
             self.last_window_focused = false;
             self.blur_started_at = None;
             self.suppress_focus_expand_until =
@@ -867,7 +869,7 @@ impl ShellController {
                         .input
                         .set_passive_overlay_key_capture(false);
                     self.passive_anchor_target = None;
-                    if cfg.blur_behavior == WindowBlurBehavior::DockRightCapsule {
+                    if effective_blur_behavior(&cfg) == WindowBlurBehavior::DockRightCapsule {
                         self.enter_standby_for_config(cx);
                     } else {
                         self.hide_panel(cx);
@@ -925,7 +927,7 @@ impl ShellController {
                     self.awaiting_initial_focus = false;
                     self.panel_opened_at = None;
                     self.blur_started_at = None;
-                    if cfg.blur_behavior == WindowBlurBehavior::DockRightCapsule {
+                    if effective_blur_behavior(&cfg) == WindowBlurBehavior::DockRightCapsule {
                         self.enter_standby_for_config(cx);
                     } else {
                         self.hide_panel(cx);

@@ -693,6 +693,18 @@ impl AppConfig {
         }
     }
 
+    /// Resolves the effective focus-loss behavior for `caps`, degrading `DockRightCapsule` to
+    /// `AutoHide` on sessions (such as native Wayland) where client-driven screen-edge capsule
+    /// docking is unsupported so idle panels tear down their GPU swapchain instead of retaining
+    /// ~200 MB of Vulkan/Mesa surface memory without preserving or mutating `self.blur_behavior`.
+    pub const fn effective_blur_behavior(&self, caps: &PlatformCapabilities) -> WindowBlurBehavior {
+        if caps.edge_capsule_docking {
+            self.blur_behavior
+        } else {
+            WindowBlurBehavior::AutoHide
+        }
+    }
+
     /// Normalizes legacy configuration fields loaded from disk (such as retired `300ms`
     /// pointer-leave collapse delay, `260ms` hybrid hotkey hold threshold, or narrow pre-drawer
     /// dual-pane widths) without overriding custom user values.
@@ -1058,6 +1070,57 @@ mod tests {
             };
             user_cfg.normalize_legacy_fields();
             assert_eq!(user_cfg.hold_threshold_ms, custom);
+        }
+    }
+
+    #[test]
+    fn counterexample_wayland_default_capsule_config_resolves_to_auto_hide_for_zero_swapchain_standby()
+     {
+        let cfg = AppConfig::default();
+        assert_eq!(cfg.blur_behavior, WindowBlurBehavior::DockRightCapsule);
+
+        let wayland_pure =
+            PlatformCapabilities::linux_wayland(false, crate::ClipboardWatchMode::EventDriven);
+        let wayland_xw =
+            PlatformCapabilities::linux_wayland(true, crate::ClipboardWatchMode::EventDriven);
+        assert_eq!(
+            cfg.effective_blur_behavior(&wayland_pure),
+            WindowBlurBehavior::AutoHide
+        );
+        assert_eq!(
+            cfg.effective_blur_behavior(&wayland_xw),
+            WindowBlurBehavior::AutoHide
+        );
+        assert_eq!(cfg.blur_behavior, WindowBlurBehavior::DockRightCapsule);
+    }
+
+    #[test]
+    fn property_effective_blur_behavior_degrades_capsule_only_without_edge_docking_and_preserves_persisted_field()
+     {
+        let all_caps = [
+            PlatformCapabilities::windows_desktop(),
+            PlatformCapabilities::macos_cocoa(true),
+            PlatformCapabilities::linux_x11(),
+            PlatformCapabilities::linux_wayland(false, crate::ClipboardWatchMode::EventDriven),
+            PlatformCapabilities::linux_wayland(true, crate::ClipboardWatchMode::EventDriven),
+        ];
+        for configured in [
+            WindowBlurBehavior::DockRightCapsule,
+            WindowBlurBehavior::AutoHide,
+        ] {
+            let cfg = AppConfig {
+                blur_behavior: configured,
+                ..Default::default()
+            };
+            for caps in &all_caps {
+                let effective = cfg.effective_blur_behavior(caps);
+                if caps.edge_capsule_docking {
+                    assert_eq!(effective, configured);
+                } else {
+                    assert_eq!(effective, WindowBlurBehavior::AutoHide);
+                }
+                assert_eq!(cfg.blur_behavior, configured);
+            }
         }
     }
 }

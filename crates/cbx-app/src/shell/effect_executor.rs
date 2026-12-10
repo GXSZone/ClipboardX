@@ -317,24 +317,40 @@ pub(super) fn schedule_main_window_hide(
             return;
         }
         let platform = global_platform_bundle();
-        if platform.window_frame.set_main_window_visible(false) {
+        if !platform.window_frame.set_main_window_visible(false) {
+            cx.update(|cx| {
+                if guard_cell.get() != token {
+                    return;
+                }
+                if let Some(handle) = fallback_handle {
+                    let _ = handle.update(cx, |_, window, _| {
+                        window.remove_window();
+                    });
+                }
+                if let Some(ctrl) = weak_ctrl.upgrade() {
+                    let mut shell = ctrl.borrow_mut();
+                    if shell.main_window_hidden {
+                        shell.active_window = None;
+                        shell.main_window_hidden = false;
+                        shell.runtime.platform.window_frame.reset_main_window();
+                    }
+                }
+            });
+        }
+        // Give the GPU driver (e.g. Mesa Vulkan on Wayland) a short grace window to finalize
+        // asynchronous swapchain / buffer destruction, then purge allocator segments immediately.
+        cx.background_executor()
+            .timer(Duration::from_millis(200))
+            .await;
+        if guard_cell.get() != token {
             return;
         }
-        cx.update(|cx| {
-            if guard_cell.get() != token {
-                return;
-            }
-            if let Some(handle) = fallback_handle {
-                let _ = handle.update(cx, |_, window, _| {
-                    window.remove_window();
-                });
-            }
+        cx.update(|_| {
             if let Some(ctrl) = weak_ctrl.upgrade() {
-                let mut shell = ctrl.borrow_mut();
-                if shell.main_window_hidden {
-                    shell.active_window = None;
-                    shell.main_window_hidden = false;
-                    shell.runtime.platform.window_frame.reset_main_window();
+                let shell = ctrl.borrow();
+                if shell.main_window_hidden || shell.active_window.is_none() {
+                    shell.runtime.reclaim_storage_memory();
+                    shell.runtime.platform.system.trim_process_working_set();
                 }
             }
         });

@@ -97,9 +97,24 @@ impl SettingsView {
             font_px: 9.2,
             ..SegmentedTrackSpec::settings_full_width(s)
         };
+        let capsule_supported = self.cached_capabilities.edge_capsule_docking;
+        let effective_blur = cfg.effective_blur_behavior(&self.cached_capabilities);
         let rt_blur = Rc::clone(&self.runtime);
+        let blur_title = if capsule_supported {
+            crate::t!("settings.general.blur_behavior").into_owned()
+        } else {
+            format!(
+                "{} · {}",
+                crate::t!("settings.general.blur_behavior"),
+                bi(
+                    cfg.locale,
+                    "Wayland 自动隐藏并释放显存",
+                    "Wayland Auto-Hide"
+                )
+            )
+        };
         let blur_card = vertical_seg_subcard(
-            &crate::t!("settings.general.blur_behavior"),
+            &blur_title,
             segmented_track_bar(
                 "win-blur-seg",
                 full_seg_spec,
@@ -107,20 +122,22 @@ impl SettingsView {
                 vec![
                     (
                         bi(cfg.locale, "悬浮胶囊", "Floating Capsule").to_owned(),
-                        cfg.blur_behavior == WindowBlurBehavior::DockRightCapsule,
+                        effective_blur == WindowBlurBehavior::DockRightCapsule,
                         Rc::new(cx.listener({
                             let rt = Rc::clone(&rt_blur);
                             move |_, _, _, cx| {
-                                rt.update_config(|c| {
-                                    c.blur_behavior = WindowBlurBehavior::DockRightCapsule;
-                                });
-                                cx.notify();
+                                if capsule_supported {
+                                    rt.update_config(|c| {
+                                        c.blur_behavior = WindowBlurBehavior::DockRightCapsule;
+                                    });
+                                    cx.notify();
+                                }
                             }
                         })),
                     ),
                     (
                         bi(cfg.locale, "自动隐藏", "Auto Hide").to_owned(),
-                        cfg.blur_behavior == WindowBlurBehavior::AutoHide,
+                        effective_blur == WindowBlurBehavior::AutoHide,
                         Rc::new(cx.listener(move |_, _, _, cx| {
                             rt_blur.update_config(|c| {
                                 c.blur_behavior = WindowBlurBehavior::AutoHide;
@@ -226,7 +243,7 @@ impl SettingsView {
                     "Snap near edges or float freely anywhere",
                 ),
                 cfg.auto_edge_snap,
-                false,
+                !capsule_supported,
                 s,
                 bold,
                 palette,

@@ -100,8 +100,31 @@ pub(crate) fn install_sigterm_flush_watcher(on_sigterm: fn()) {
     });
 }
 
-/// Hints glibc to return free top-of-heap pages back to the OS kernel when on GNU/Linux.
+/// Reclaims unused memory pages from both `mimalloc` (when linked as the process global allocator)
+/// and GNU `libc` (`malloc_trim(0)` for Mesa/Vulkan/Fontconfig C heap allocations) back to the
+/// Linux kernel after tearing down transient GPU surfaces or entering standby.
 pub(crate) fn trim_glibc_working_set() {
+    type MiCollectFn = unsafe extern "C" fn(bool);
+    static MI_COLLECT: OnceLock<Option<MiCollectFn>> = OnceLock::new();
+
+    if let Some(collect_fn) = *MI_COLLECT.get_or_init(|| {
+        // SAFETY: Probes optional `mi_collect` symbol from `RTLD_DEFAULT` (`NULL`) once per process.
+        unsafe {
+            let sym = dlsym(null_mut(), c"mi_collect".as_ptr());
+            if sym.is_null() {
+                None
+            } else {
+                Some(std::mem::transmute::<*mut c_void, MiCollectFn>(sym))
+            }
+        }
+    }) {
+        // SAFETY: `mi_collect(true)` is thread-safe and instructs mimalloc to purge abandoned and
+        // unused segment pages back to the OS kernel via `madvise(..., MADV_DONTNEED)`.
+        unsafe {
+            collect_fn(true);
+        }
+    }
+
     #[cfg(target_env = "gnu")]
     {
         unsafe extern "C" {

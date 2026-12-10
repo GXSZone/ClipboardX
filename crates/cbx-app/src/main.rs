@@ -40,7 +40,7 @@ use cbx_model::{
     AppWindowRole, CapturedClipboardEvent, ClipboardPayload, LayoutSpec, SingleInstanceWakeup,
 };
 use cbx_platform::send_single_instance_wakeup;
-use cbx_ui_primitives::{AppAssets, register_embedded_fonts};
+use cbx_ui_primitives::{AppAssets, ensure_embedded_fonts_registered};
 use cbx_updater::{UpdateRecoveryNotice, begin_startup_session, handle_updater_cli_args};
 use gpui_kit::{
     AppContext, Bounds, QuitMode, Styled, WindowBounds, WindowKind, WindowOptions, point, px, size,
@@ -274,7 +274,6 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
 
     build_gpui_application().run(move |cx| {
         gpui_kit::init(cx);
-        register_embedded_fonts(cx);
 
         if runtime.capabilities().uses_native_tray_menu {
             if !runtime.ensure_tray_created() {
@@ -351,6 +350,7 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
             let rt_first = Rc::clone(&rt_for_cycle);
             let frame_first = Arc::clone(&rt_for_cycle.platform.window_frame);
             let first_task = cx.update(|cx| {
+                ensure_embedded_fonts_registered(cx);
                 cx.open_window(make_smoke_options(&compositor), move |window, cx| {
                     restore_borderless_window_decorations(window, cx.compositor_name());
                     frame_first.remember_main_window();
@@ -664,7 +664,6 @@ fn main() -> ExitCode {
 
     build_gpui_application().run(move |cx| {
         gpui_kit::init(cx);
-        register_embedded_fonts(cx);
         runtime.init_desktop_integrations();
         if should_remember_window_on_launch() {
             runtime.platform.window_frame.remember_main_window();

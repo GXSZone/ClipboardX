@@ -353,6 +353,7 @@ pub struct PlatformCapabilities {
     pub passive_overlay_key_hook: bool,
     pub native_drag_out: bool,
     pub absolute_screen_coords: bool,
+    pub edge_capsule_docking: bool,
     pub foreground_caret_tracking: bool,
     pub custom_shadow_margin_logical: f32,
     pub hover_popup_strategy: HoverPopupSurfaceStrategy,
@@ -385,6 +386,7 @@ impl PlatformCapabilities {
             passive_overlay_key_hook: true,
             native_drag_out: true,
             absolute_screen_coords: true,
+            edge_capsule_docking: true,
             foreground_caret_tracking: true,
             custom_shadow_margin_logical: CUSTOM_SHADOW_MARGIN_LOGICAL,
             hover_popup_strategy: HoverPopupSurfaceStrategy::FixedCanvasWithHitTestPassthrough,
@@ -417,6 +419,7 @@ impl PlatformCapabilities {
             passive_overlay_key_hook: false,
             native_drag_out: true,
             absolute_screen_coords: true,
+            edge_capsule_docking: true,
             foreground_caret_tracking: accessibility_granted,
             custom_shadow_margin_logical: CUSTOM_SHADOW_MARGIN_LOGICAL,
             hover_popup_strategy: HoverPopupSurfaceStrategy::FitToCardNativeShadow,
@@ -449,6 +452,7 @@ impl PlatformCapabilities {
             passive_overlay_key_hook: false,
             native_drag_out: true,
             absolute_screen_coords: true,
+            edge_capsule_docking: true,
             foreground_caret_tracking: false,
             custom_shadow_margin_logical: 0.0,
             hover_popup_strategy: HoverPopupSurfaceStrategy::FitToCardNativeShadow,
@@ -488,6 +492,7 @@ impl PlatformCapabilities {
             passive_overlay_key_hook: false,
             native_drag_out: has_xwayland,
             absolute_screen_coords: has_xwayland,
+            edge_capsule_docking: false,
             foreground_caret_tracking: false,
             custom_shadow_margin_logical: 0.0,
             hover_popup_strategy: HoverPopupSurfaceStrategy::FitToCardNativeShadow,
@@ -927,5 +932,10 @@ mod tests {
                 .reason_locale_key()
                 .is_some()
         );
+        assert!(PlatformCapabilities::windows_desktop().edge_capsule_docking);
+        assert!(PlatformCapabilities::macos_cocoa(true).edge_capsule_docking);
+        assert!(PlatformCapabilities::linux_x11().edge_capsule_docking);
+        assert!(!xwayland.edge_capsule_docking);
+        assert!(!gnome_wayland.edge_capsule_docking);
     }
 }

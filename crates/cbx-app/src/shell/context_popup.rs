@@ -366,6 +366,7 @@ impl ShellController {
         let exact_card_slot: Rc<Cell<Option<HoverCardRect>>> = Rc::new(Cell::new(None));
         let exact_card_writer = Rc::clone(&exact_card_slot);
 
+        cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
         let open_task = cx.open_window(options, move |window, cx| {
             restore_borderless_window_decorations(window, cx.compositor_name());
             plat_register.window_focus.register_tray_popup_window();

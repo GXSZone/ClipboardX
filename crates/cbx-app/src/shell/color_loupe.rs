@@ -654,6 +654,7 @@ impl ShellController {
             Rc::new(RefCell::new(None));
         let view_slot_cap = Rc::clone(&view_slot);
 
+        cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
         let open_task = cx.open_window(options, move |window, cx| {
             restore_borderless_window_decorations(window, cx.compositor_name());
             plat_reg.window_focus.register_tray_popup_window();

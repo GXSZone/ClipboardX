@@ -36,8 +36,8 @@ use cbx_shell_fsm::{
     initial_panel_focus_mode, next_idle_reclaim_tier, resolve_visible_panel_topmost,
 };
 use cbx_ui_primitives::{
-    MotionSpec, arm_hotkey_hold, is_blind_dragging, is_hotkey_held, poll_hotkey_physical_release,
-    reset_window_input_arbiter,
+    MotionSpec, arm_hotkey_hold, ensure_embedded_fonts_registered, is_blind_dragging,
+    is_hotkey_held, poll_hotkey_physical_release, reset_window_input_arbiter,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -47,8 +47,8 @@ use gpui_kit::{
 use crate::history::{HoverPreviewRequest, HoverPreviewTarget, PanelRequest};
 use crate::image_registry::release_gpu_image;
 use crate::platform_bridge::{
-    apply_borderless_window_chrome, is_panel_initially_focused, resolve_window_role_app_id,
-    restore_borderless_window_decorations, static_capabilities,
+    apply_borderless_window_chrome, effective_blur_behavior, is_panel_initially_focused,
+    resolve_window_role_app_id, restore_borderless_window_decorations, static_capabilities,
 };
 use crate::runtime::{AppRuntime, UiEvent};
 use crate::shell::capsule::CAPSULE_IDLE_WIDTH;
@@ -297,7 +297,7 @@ impl ShellController {
         controller.borrow_mut().weak_self = Rc::downgrade(&controller);
 
         if start_minimized {
-            let blur_mode = controller.borrow().runtime.snapshot_config().blur_behavior;
+            let blur_mode = effective_blur_behavior(&controller.borrow().runtime.snapshot_config());
             if blur_mode == WindowBlurBehavior::DockRightCapsule {
                 controller.borrow_mut().park_initial_capsule_standby(cx);
             }
@@ -643,6 +643,7 @@ impl ShellController {
         let built_view_slot: Rc<RefCell<Option<Entity<AppWorkspaceView>>>> =
             Rc::new(RefCell::new(None));
         let built_view_capture = Rc::clone(&built_view_slot);
+        ensure_embedded_fonts_registered(cx);
         let open_task = cx.open_window(options, move |window, cx| {
             restore_borderless_window_decorations(window, cx.compositor_name());
             plat_open.window_frame.remember_main_window();
@@ -738,7 +739,9 @@ impl ShellController {
 
                         if should_standby {
                             platform.input.set_passive_overlay_key_capture(false);
-                            if latest_cfg.blur_behavior == WindowBlurBehavior::DockRightCapsule {
+                            if effective_blur_behavior(&latest_cfg)
+                                == WindowBlurBehavior::DockRightCapsule
+                            {
                                 shell.restore_capsule_from_fullscreen(cx);
                             } else {
                                 shell.hide_panel(cx);
@@ -937,7 +940,8 @@ impl ShellController {
                         ws.history
                             .update(cx, |h, cx| h.focus_panel_host(window, cx));
                     });
-                    if let Some(extra) = view.update(cx, |ws, cx| ws.release_full_preview_image(cx))
+                    if let Some(extra) =
+                        view.update(cx, |ws, cx| ws.reclaim_light_idle_caches(window, cx))
                     {
                         full_images.push(extra);
                     }

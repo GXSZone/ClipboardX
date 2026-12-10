@@ -103,9 +103,10 @@ impl ShellController {
                 .as_ref()
                 .is_some_and(|(_, view)| view.read(cx).is_quiet_capsule_idle());
 
+        let effective_blur = crate::platform_bridge::effective_blur_behavior(cfg);
         if !self.capsule_hidden_for_fullscreen
             && (!cfg.hide_capsule_in_fullscreen
-                || cfg.blur_behavior != WindowBlurBehavior::DockRightCapsule
+                || effective_blur != WindowBlurBehavior::DockRightCapsule
                 || !is_capsule_idle)
         {
             return;
@@ -120,7 +121,7 @@ impl ShellController {
         self.last_fullscreen_check_at = Some(now);
 
         let fullscreen_active = if cfg.hide_capsule_in_fullscreen
-            && cfg.blur_behavior == WindowBlurBehavior::DockRightCapsule
+            && effective_blur == WindowBlurBehavior::DockRightCapsule
         {
             self.runtime
                 .platform
@@ -132,7 +133,7 @@ impl ShellController {
 
         match evaluate_fullscreen_capsule_action(
             cfg.hide_capsule_in_fullscreen,
-            cfg.blur_behavior,
+            effective_blur,
             is_capsule_idle,
             self.capsule_hidden_for_fullscreen,
             fullscreen_active,
@@ -232,16 +233,7 @@ impl ShellController {
                         .as_ref()
                         .is_some_and(|(_, view)| view.read(cx).stage == FloatingStage::FullPanel);
                 if is_full_visible_and_active {
-                    let blur_mode = self.runtime.snapshot_config().blur_behavior;
-                    if blur_mode == WindowBlurBehavior::AutoHide {
-                        self.hide_panel(cx);
-                    } else {
-                        self.last_window_focused = false;
-                        self.blur_started_at = None;
-                        self.suppress_focus_expand_until =
-                            Some(Instant::now() + Duration::from_millis(360));
-                        self.enter_standby_for_config(cx);
-                    }
+                    self.dismiss_panel_explicitly(360, cx);
                 } else {
                     self.show_panel(cx);
                 }
@@ -738,6 +730,7 @@ impl ShellController {
             opened_on_left: initial_on_left,
             anchor_row_center_y: row_center_y,
         };
+        cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
         let open_task = cx.open_window(options, move |window, cx| {
             restore_borderless_window_decorations(window, cx.compositor_name());
             plat_register.window_focus.register_hover_preview_window();
@@ -884,6 +877,7 @@ impl ShellController {
         let tx = self.tray_menu_tx.clone();
         let wake_tray = Rc::clone(&self.wake_drain);
         let plat_register = Arc::clone(&platform);
+        cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
         let open_task = cx.open_window(options, move |window, cx| {
             restore_borderless_window_decorations(window, cx.compositor_name());
             plat_register.window_focus.register_tray_popup_window();
@@ -1030,6 +1024,7 @@ impl ShellController {
             Rc::new(RefCell::new(None));
         let built_view_capture = Rc::clone(&built_view_slot);
 
+        cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
         let open_task = cx.open_window(options, move |window, cx| {
             restore_borderless_window_decorations(window, cx.compositor_name());
             schedule_pin_sticker_window_config(cx);
