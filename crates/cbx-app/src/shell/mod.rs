@@ -824,6 +824,7 @@ impl ShellController {
                             shell.awaiting_initial_focus = !focused_now;
                         }
                         shell.panel_opened_at = Some(Instant::now());
+                        shell.startup_trim_at = Some(Instant::now() + Duration::from_millis(900));
                         if let Ok(mut sm) = shell.runtime.trigger_sm.lock() {
                             sm.mark_shown();
                         }

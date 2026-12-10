@@ -6,7 +6,7 @@
 
 pub(crate) mod dbus;
 pub(crate) mod eis;
-#[cfg(target_os = "linux")]
+#[cfg(any(target_os = "linux", test))]
 pub(crate) mod libc_ext;
 pub(crate) mod portal;
 #[cfg(target_os = "linux")]
