@@ -112,9 +112,9 @@ mod macos_impl {
         apply_transparent_custom_shadow_chrome, capture_active_window_for_role,
         cursor_screen_pos_phys, expand_bounds_by_margin, inset_rect_by_margin,
         main_window_corner_radius_phys_at, main_window_visual_rect_phys, monitor_work_area_at_phys,
-        own_panel_holds_key, relinquish_all_own_key_windows, resolve_role_window,
-        set_own_panel_holds_key, set_window_frame_phys, shared_application, shared_workspace,
-        snapshot_display_space, window_frame_rect_phys,
+        order_panel_front_and_make_key, own_panel_holds_key, relinquish_all_own_key_windows,
+        resolve_role_window, set_own_panel_holds_key, set_window_frame_phys, shared_application,
+        shared_workspace, snapshot_display_space, window_frame_rect_phys,
     };
     use crate::ffi::ax_cg::{
         AXUIElementCopyAttributeValue, AXUIElementCopyParameterizedAttributeValue,
@@ -419,7 +419,7 @@ mod macos_impl {
                 && let Some(main) = resolve_role_window(WindowRole::Main)
                 && msg_bool0(main, sel(c"isVisible"))
             {
-                msg_void1_ptr(main, sel(c"makeKeyAndOrderFront:"), null_mut());
+                order_panel_front_and_make_key(main);
             }
         }
     }

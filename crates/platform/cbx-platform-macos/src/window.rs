@@ -115,8 +115,8 @@ mod macos_impl {
         apply_window_min_content_size_pts, apply_window_sharing_type,
         capture_active_window_for_role, cursor_screen_pos_phys, ensure_accessory_activation_policy,
         is_nswindow_live, main_window_visual_rect_phys, monitor_work_area_at_phys, nswindow_dpi,
-        preserve_capture_protection_if_enabled, resolve_role_window,
-        set_main_window_visual_bounds_phys, set_own_panel_holds_key,
+        order_panel_front_and_make_key, preserve_capture_protection_if_enabled,
+        resolve_role_window, set_main_window_visual_bounds_phys, set_own_panel_holds_key,
         set_window_becomes_key_only_if_needed, shared_application,
     };
     use crate::ffi::objc::{
@@ -247,9 +247,7 @@ mod macos_impl {
                 if let Some(win) = resolve_role_window(WindowRole::Main) {
                     apply_collection_behavior_to_nswindow(win, true);
                     preserve_capture_protection_if_enabled(win);
-                    set_window_becomes_key_only_if_needed(win, false);
-                    msg_void1_ptr(win, sel(c"makeKeyAndOrderFront:"), null_mut());
-                    set_own_panel_holds_key(true);
+                    order_panel_front_and_make_key(win);
                 }
             }
         }
@@ -284,12 +282,7 @@ mod macos_impl {
                 if let Some(win) = resolve_role_window(WindowRole::Main) {
                     apply_collection_behavior_to_nswindow(win, true);
                     preserve_capture_protection_if_enabled(win);
-                    set_window_becomes_key_only_if_needed(win, false);
-                    // Raise within the current level without letting AppKit reorder behind
-                    // the foreground application's window when granting keyboard focus.
-                    msg_void0(win, sel(c"orderFrontRegardless"));
-                    msg_void0(win, sel(c"makeKeyWindow"));
-                    set_own_panel_holds_key(true);
+                    order_panel_front_and_make_key(win);
                 }
             }
         }

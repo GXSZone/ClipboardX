@@ -51,12 +51,40 @@ pub(crate) fn own_panel_holds_key() -> bool {
         if msg_bool0(cls(c"NSThread"), sel(c"isMainThread")) {
             let app = shared_application();
             let key = msg_ptr0(app, sel(c"keyWindow"));
-            Some(!key.is_null() && msg_bool0(key, sel(c"isKeyWindow")))
+            let holds = if key.is_null() {
+                false
+            } else {
+                let is_key = msg_bool0(key, sel(c"isKeyWindow"));
+                let is_vis = msg_bool0(key, sel(c"isVisible"));
+                let style = msg_usize0(key, sel(c"styleMask"));
+                is_own_visible_panel_key(is_key, is_vis, style)
+            };
+            Some(holds)
         } else {
             None
         }
     };
     resolve_panel_key_focus(&OWN_PANEL_HOLDS_KEY, observed)
+}
+
+const fn is_own_visible_panel_key(is_key: bool, is_visible: bool, style: usize) -> bool {
+    is_key && is_visible && is_main_panel_style(style)
+}
+
+/// Raises `win` to the front of its assigned window level and grants AppKit `keyWindow` focus
+/// without requiring process activation, preventing `makeKeyAndOrderFront:` from ordering a
+/// nonactivating panel behind an overlapping frontmost external window.
+pub(crate) unsafe fn order_panel_front_and_make_key(win: *mut c_void) {
+    if win.is_null() {
+        return;
+    }
+    // SAFETY: Caller verified `win` is a live ClipboardX `NSPanel` / `NSWindow`.
+    unsafe {
+        set_window_becomes_key_only_if_needed(win, false);
+        msg_void0(win, sel(c"orderFrontRegardless"));
+        msg_void0(win, sel(c"makeKeyWindow"));
+    }
+    set_own_panel_holds_key(true);
 }
 
 fn resolve_panel_key_focus(cache: &AtomicBool, observed: Option<bool>) -> bool {
@@ -174,7 +202,7 @@ unsafe fn register_role_window(role: WindowRole, win: *mut c_void) {
 // GPUI creates the ClipboardX main window as a nonactivating NSPanel.
 const NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL: usize = 1 << 7;
 
-fn is_main_panel_style(style: usize) -> bool {
+const fn is_main_panel_style(style: usize) -> bool {
     style & NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL != 0
 }
 
@@ -1060,9 +1088,11 @@ pub(crate) fn write_pasteboard_batch(batch: &ClipboardWriteBatch) -> Result<(), 
 
 #[cfg(test)]
 mod tests {
+    use std::sync::atomic::Ordering;
+
     use super::{
         AtomicBool, NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL, is_main_panel_style,
-        resolve_panel_key_focus,
+        is_own_visible_panel_key, resolve_panel_key_focus,
     };
 
     #[test]
@@ -1085,5 +1115,33 @@ mod tests {
         // After AppKit reports key loss, the old true value must not keep the panel open.
         assert!(!resolve_panel_key_focus(&cached, Some(false)));
         assert!(!resolve_panel_key_focus(&cached, None));
+    }
+
+    #[test]
+    fn counterexample_hidden_or_status_bar_window_never_counts_as_holding_panel_key() {
+        assert!(!is_own_visible_panel_key(
+            true,
+            false,
+            NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL
+        ));
+        assert!(!is_own_visible_panel_key(true, true, 0));
+        assert!(is_own_visible_panel_key(
+            true,
+            true,
+            NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL
+        ));
+    }
+
+    #[test]
+    fn property_panel_key_focus_cache_synchronizes_all_observations() {
+        for initial in [false, true] {
+            for observed in [None, Some(false), Some(true)] {
+                let cache = AtomicBool::new(initial);
+                let out = resolve_panel_key_focus(&cache, observed);
+                let expected = observed.unwrap_or(initial);
+                assert_eq!(out, expected);
+                assert_eq!(cache.load(Ordering::Acquire), expected);
+            }
+        }
     }
 }

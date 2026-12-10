@@ -677,8 +677,11 @@ impl AppWorkspaceView {
         } else if use_passive_key_hook {
             self.is_focused = false;
         }
-        let keep_topmost =
-            self.window_pinned || cfg.blur_behavior != cbx_model::WindowBlurBehavior::AutoHide;
+        let keep_topmost = cbx_shell_fsm::resolve_visible_panel_topmost(
+            opening_settings,
+            self.runtime.has_active_modal_dialog(),
+            self.window_pinned,
+        );
         let primary_logical = cx.primary_display().map(|d| {
             let b = d.bounds();
             (f32::from(b.size.width), f32::from(b.size.height))

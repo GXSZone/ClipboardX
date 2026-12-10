@@ -33,7 +33,7 @@ use cbx_platform::TriggerOutcome;
 use cbx_shell_fsm::{
     ExternalContextHoverTracker, HoverAimTracker, IdleReclaimTier, MouseHoldTriggerFsm,
     PanelFocusMode, SearchFocusTrigger, TrayRetryState, estimate_display_scale_factor,
-    initial_panel_focus_mode, next_idle_reclaim_tier,
+    initial_panel_focus_mode, next_idle_reclaim_tier, resolve_visible_panel_topmost,
 };
 use cbx_ui_primitives::{
     MotionSpec, arm_hotkey_hold, is_blind_dragging, is_hotkey_held, poll_hotkey_physical_release,
@@ -160,6 +160,7 @@ pub struct ShellController {
     pub(super) last_tray_ignore_next_armed: bool,
     pub(super) capsule_hidden_for_fullscreen: bool,
     pub(super) last_fullscreen_check_at: Option<Instant>,
+    pub(super) last_applied_topmost: Option<bool>,
     window_placement_gen: Rc<Cell<u64>>,
     pub(super) hover_op_gen: Rc<Cell<u64>>,
     pub(super) mouse_hold_fsm: MouseHoldTriggerFsm,
@@ -231,6 +232,7 @@ impl ShellController {
             last_tray_ignore_next_armed: false,
             capsule_hidden_for_fullscreen: false,
             last_fullscreen_check_at: None,
+            last_applied_topmost: None,
             window_placement_gen: Rc::new(Cell::new(0)),
             hover_op_gen: Rc::new(Cell::new(0)),
             mouse_hold_fsm: MouseHoldTriggerFsm::new(),
@@ -469,9 +471,13 @@ impl ShellController {
                 }
             });
             if res.is_ok() {
-                let keep_topmost = use_passive_key_hook
-                    || is_pinned
-                    || cfg.blur_behavior != WindowBlurBehavior::AutoHide;
+                let target_on_settings = open_settings_immediately || currently_on_settings;
+                let keep_topmost = resolve_visible_panel_topmost(
+                    target_on_settings,
+                    self.runtime.has_active_modal_dialog(),
+                    is_pinned,
+                );
+                self.last_applied_topmost = Some(keep_topmost);
                 let show_act = match focus_mode {
                     PanelFocusMode::ActiveInput => MainWindowShowAction::Activate { keep_topmost },
                     PanelFocusMode::PassiveOverlay => {
@@ -763,8 +769,14 @@ impl ShellController {
                             scale,
                             primary_logical,
                         );
-                        let keep_topmost = settled_passive_key_hook
-                            || latest_cfg.blur_behavior != WindowBlurBehavior::AutoHide;
+                        let target_on_settings =
+                            latest_settings.is_some() || open_settings_immediately;
+                        let keep_topmost = resolve_visible_panel_topmost(
+                            target_on_settings,
+                            shell.runtime.has_active_modal_dialog(),
+                            false,
+                        );
+                        shell.last_applied_topmost = Some(keep_topmost);
                         let show_act = match settled_focus_mode {
                             PanelFocusMode::ActiveInput => {
                                 MainWindowShowAction::Activate { keep_topmost }
@@ -835,6 +847,7 @@ impl ShellController {
     /// standby (used for `--minimized` login autostart and Wayland fullscreen capsule remapping).
     pub(super) fn park_initial_capsule_standby(&mut self, cx: &mut App) {
         self.last_window_focused = false;
+        self.last_applied_topmost = None;
         self.awaiting_initial_focus = false;
         self.panel_opened_at = None;
         self.suppress_focus_expand_until = Some(Instant::now() + Duration::from_millis(800));
@@ -966,6 +979,7 @@ impl ShellController {
             .window_frame
             .set_main_window_no_activate_click(false);
         self.last_window_focused = false;
+        self.last_applied_topmost = None;
         self.awaiting_initial_focus = false;
         self.panel_opened_at = None;
         self.blur_started_at = None;
@@ -1011,6 +1025,7 @@ impl ShellController {
             .window_frame
             .set_main_window_no_activate_click(false);
         self.last_window_focused = false;
+        self.last_applied_topmost = None;
         self.awaiting_initial_focus = false;
         self.panel_opened_at = None;
         self.blur_started_at = None;
@@ -1072,6 +1087,7 @@ impl ShellController {
                     if let Some((handle, view)) = &self.active_window {
                         let view = view.clone();
                         let mut pinned = false;
+                        let mut on_settings = false;
                         let _ = handle.update(cx, |_, _, cx| {
                             view.update(cx, |ws, cx| {
                                 let desired = ws.history.read(cx).is_window_pinned();
@@ -1080,10 +1096,15 @@ impl ShellController {
                                 } else {
                                     ws.toggle_window_pin(cx)
                                 };
+                                on_settings = ws.is_on_settings();
                             });
                         });
-                        let cfg = self.runtime.snapshot_config();
-                        let topmost = pinned || cfg.blur_behavior != WindowBlurBehavior::AutoHide;
+                        let topmost = resolve_visible_panel_topmost(
+                            on_settings,
+                            self.runtime.has_active_modal_dialog(),
+                            pinned,
+                        );
+                        self.last_applied_topmost = Some(topmost);
                         schedule_main_window_placement(
                             &self.window_placement_gen,
                             None,
@@ -1297,14 +1318,22 @@ impl ShellController {
             let toast_changed = updates.contains(&UiEvent::ToastUpdated);
             if config_changed {
                 let latest_cfg = self.runtime.snapshot_config();
-                let is_pinned = !self.main_window_hidden
-                    && self
-                        .active_window
-                        .as_ref()
-                        .is_some_and(|(_, view)| view.read(cx).is_window_pinned());
+                let mut is_pinned = false;
+                let mut on_settings = false;
+                if !self.main_window_hidden
+                    && let Some((_, view)) = &self.active_window
+                {
+                    let ws = view.read(cx);
+                    is_pinned = ws.is_window_pinned();
+                    on_settings = ws.is_on_settings();
+                }
                 if !self.main_window_hidden {
-                    let topmost =
-                        is_pinned || latest_cfg.blur_behavior != WindowBlurBehavior::AutoHide;
+                    let topmost = resolve_visible_panel_topmost(
+                        on_settings,
+                        self.runtime.has_active_modal_dialog(),
+                        is_pinned,
+                    );
+                    self.last_applied_topmost = Some(topmost);
                     schedule_main_window_placement(
                         &self.window_placement_gen,
                         None,

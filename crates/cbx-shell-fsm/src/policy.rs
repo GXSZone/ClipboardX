@@ -301,6 +301,32 @@ pub const fn should_dismiss_passive_overlay(input: PassiveOverlayDismissInput) -
     false
 }
 
+/// Decides whether the visible main window should remain in the OS floating-topmost layer
+/// (`NSFloatingWindowLevel` / `HWND_TOPMOST`).
+///
+/// - Yields topmost status (`false`) while a native OS modal confirm/file dialog is active so the
+///   modal dialog is never occluded behind the panel.
+/// - While viewing Settings (`on_settings == true`), uses normal window level unless the user
+///   explicitly pinned the window, allowing external reference apps (such as browsers) to rise
+///   above Settings freely.
+/// - While viewing the transient History / Vault quick-paste panel or docked mini-capsule
+///   (`on_settings == false`), stays topmost (`true`) regardless of whether blur behavior is
+///   `DockRightCapsule` or `AutoHide`, preventing overlapping foreground or pinned external
+///   windows from occluding hotkey-summoned panels.
+pub const fn resolve_visible_panel_topmost(
+    on_settings: bool,
+    has_modal_dialog: bool,
+    window_pinned: bool,
+) -> bool {
+    if has_modal_dialog {
+        return false;
+    }
+    if on_settings {
+        return window_pinned;
+    }
+    true
+}
+
 /// Evaluates whether a blur-exempt panel (such as a temporarily pinned window or active inline
 /// editor) running in [`PanelFocusMode::PassiveOverlay`] must release passive keyboard hook
 /// interception once the user clicks into or switches to an external application window, keeping
@@ -1052,5 +1078,43 @@ mod tests {
         assert!(should_release_passive_overlay_key_on_external_activity(
             external_window_switch
         ));
+    }
+
+    #[test]
+    fn counterexample_auto_hide_history_panel_stays_topmost_while_visible_and_yields_to_modal_or_settings()
+     {
+        // Hotkey-summoned history panel under AutoHide (unpinned, not on settings, no modal)
+        // must stay topmost while visible so frontmost or floating external apps never occlude it.
+        assert!(resolve_visible_panel_topmost(false, false, false));
+
+        // Opening Settings without an explicit window pin drops to normal z-order so users can
+        // switch to an external browser or document without Settings covering it.
+        assert!(!resolve_visible_panel_topmost(true, false, false));
+        assert!(resolve_visible_panel_topmost(true, false, true));
+
+        // Active native OS file/confirm dialogs always take z-order precedence over the panel.
+        assert!(!resolve_visible_panel_topmost(false, true, true));
+        assert!(!resolve_visible_panel_topmost(true, true, true));
+    }
+
+    #[test]
+    fn property_visible_panel_topmost_invariants() {
+        for mask in 0u8..8 {
+            let on_settings = (mask & 1) != 0;
+            let has_modal = (mask & 2) != 0;
+            let pinned = (mask & 4) != 0;
+            let topmost = resolve_visible_panel_topmost(on_settings, has_modal, pinned);
+
+            if has_modal {
+                assert!(!topmost, "modal dialog must always clear topmost");
+            } else if !on_settings {
+                assert!(
+                    topmost,
+                    "visible history/capsule surface without modal must always stay topmost"
+                );
+            } else {
+                assert_eq!(topmost, pinned);
+            }
+        }
     }
 }

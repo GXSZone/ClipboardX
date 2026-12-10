@@ -11,8 +11,9 @@ use cbx_shell_fsm::{
     BLUR_DEBOUNCE_MS, FOREGROUND_LOCK_CLICK_GRACE_MS, IdleReclaimTier, MouseHoldOutcome,
     PASSIVE_OVERLAY_ANCHOR_SWITCH_GRACE_MS, PASSIVE_OVERLAY_OUTSIDE_CLICK_GRACE_MS, PanelFocusMode,
     PassiveOverlayDismissInput, UnfocusedDismissDecision, UnfocusedPanelDismissInput,
-    compute_standby_poll_interval, evaluate_unfocused_panel_dismiss, should_close_tray_menu,
-    should_dismiss_passive_overlay, should_promote_hover_expanded_to_focused,
+    compute_standby_poll_interval, evaluate_unfocused_panel_dismiss, resolve_visible_panel_topmost,
+    should_close_tray_menu, should_dismiss_passive_overlay,
+    should_promote_hover_expanded_to_focused,
     should_release_passive_overlay_key_on_external_activity,
 };
 use cbx_ui_primitives::{
@@ -326,18 +327,24 @@ impl ShellController {
         self.last_window_focused = true;
 
         let mut is_pinned = false;
+        let mut on_settings = false;
         if let Some((handle, view)) = self.active_window.as_ref().cloned() {
             let _ = handle.update(cx, |_, _, cx| {
                 view.update(cx, |ws, cx| {
                     is_pinned = ws.is_window_pinned();
+                    on_settings = ws.is_on_settings();
                     ws.hover_expanded_panel = false;
                     ws.is_focused = true;
                     cx.notify();
                 });
             });
         }
-        let cfg = self.runtime.snapshot_config();
-        let keep_topmost = is_pinned || cfg.blur_behavior != WindowBlurBehavior::AutoHide;
+        let keep_topmost = resolve_visible_panel_topmost(
+            on_settings,
+            self.runtime.has_active_modal_dialog(),
+            is_pinned,
+        );
+        self.last_applied_topmost = Some(keep_topmost);
         schedule_main_window_placement(
             &self.window_placement_gen,
             None,
@@ -656,8 +663,19 @@ impl ShellController {
                 && ws_hover_left.is_some());
 
         let mut left_window = false;
-        let mut blur_exempt =
-            on_settings || window_pinned || self.runtime.has_active_modal_dialog();
+        let has_modal = self.runtime.has_active_modal_dialog();
+        let mut blur_exempt = on_settings || window_pinned || has_modal;
+        let desired_topmost = resolve_visible_panel_topmost(on_settings, has_modal, window_pinned);
+        if self.last_applied_topmost != Some(desired_topmost) {
+            self.last_applied_topmost = Some(desired_topmost);
+            let plat_top = self.runtime.platform.clone();
+            cx.spawn(async move |_| {
+                plat_top
+                    .window_frame
+                    .set_main_window_topmost(desired_topmost);
+            })
+            .detach();
+        }
         if os_fg {
             self.runtime.platform.window_frame.remember_main_window();
         }
