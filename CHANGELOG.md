@@ -4,6 +4,32 @@
 
 发版时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会优先提取本文件中对应版本标签（如 `## [v0.3.2]`）下的内容作为 GitHub Release 正文与应用内更新说明；若未手动编写，则自动基于两次标签之间的提交历史按类别生成变更列表。
 
+## [v0.8.3] - 2026-12-10
+
+### ✨ 新功能与交互升级
+- **左上角品牌图标悬停图钉「临时固定窗口」**：保持顶栏右侧仅两个功能按钮的极简布局，直接复用左上角 `26×26` 品牌图标槽位——平时显示品牌 Logo，鼠标悬停时切换为图钉图标，点击即可临时钉住面板（切换外部窗口与点击外部均保持置顶常显不收起），再次点击图钉或按 `Esc` 即可解除固定。
+- **可选的零依赖「复制 / 粘贴微音效」反馈**：在「设置 → 常规与粘贴」新增「复制微音效」与「粘贴微音效」两个独立开关（全平台默认关闭，开启时即时试听）；采用纯内存程序化合成的无爆音微音效（复制 `34ms` 清脆微点击音、粘贴 `46ms` 上行双音提示）与 `75ms` 无锁防连响节流，分别通过 Windows `PlaySoundW`、macOS `NSSound` 及 Linux `pw-play` / `paplay` / `aplay` 零阻塞播放，密码保险箱与隐私排除拷贝全程静默（#25，感谢 `@kabuka7777` 建议）。
+
+### 🐛 问题修复与性能优化
+- **macOS 全局快捷键唤起面板置顶与 `AutoHide` 失焦收起修复**：修复 macOS 下按全局快捷键唤起历史面板时被当前前台窗口遮挡，以及开启「自动隐藏」后点击外部应用窗口不自动收起的问题；在 `cbx-shell-fsm` 统一收敛 `resolve_visible_panel_topmost` 置顶层级仲裁，并在 `cbx-platform-macos` 统一 `order_panel_front_and_make_key` 与可见面板 `keyWindow` 归属判定（#23, PR #24，感谢 `@Korov` 贡献与反馈）。
+- **Linux Wayland（`niri` / `Hyprland` / `Sway`）待机内存深度瘦身**：
+  - 新增 `PlatformCapabilities.edge_capsule_docking` 平台能力探针，在不支持边缘胶囊停靠的 Wayland 会话下自动以 `AutoHide` 运行（不覆盖用户落盘配置），收起面板时直接销毁 `WaylandWindow` 以彻底释放 `wl_surface`、Vulkan 交换链帧缓冲与 `WgpuRenderer` 纹理图集；
+  - 将内嵌 UI 字体改为首次开窗前惰性注册，消除 `--minimized` 静默自启时的早期字体内存驻留；
+  - 隐窗 `200ms` 后立即执行 `mi_collect(true)` 与 `malloc_trim(0)` 双层工作集修剪，主动将 Rust `mimalloc` 空闲段与 C 堆物理页归还内核（#22，感谢 `@sxqsfun` 反馈）。
+
+---
+
+### ✨ What's New & UX Upgrades (English)
+- **Top-Left Brand Slot Hover-to-Pin Temporary Window Lock**: Preserved the clean two-button top-right header chrome by reusing the top-left `26×26` brand icon slot—displaying the brand logo at rest, morphing into a pin button on hover, and locking the panel topmost across external focus switches when pinned (click again or press `Esc` to unpin).
+- **Zero-Dependency Opt-In Copy & Paste Micro-Sound Cues**: Added independent **Copy Micro-Sound** and **Paste Micro-Sound** toggles under **Settings → General & Paste** (disabled by default across all platforms, with instant preview on enable and a `75ms` lock-free cooldown; muted automatically for Vault and privacy-excluded copies), backed by procedural click-free WAV synthesis (`34ms` copy droplet click, `46ms` paste ascending chime) over native WinMM `PlaySoundW`, AppKit `NSSound`, and non-blocking Linux `pw-play` / `paplay` / `aplay` (#25, thanks `@kabuka7777`).
+
+### 🐛 Bug Fixes & Performance (English)
+- **macOS Summoned Panel Front-Ordering & `AutoHide` Blur Dismissal**: Fixed summoned history panels opening behind the active application window on macOS and restored `AutoHide` dismissal on external window activation; unified visible panel z-order arbitration via `cbx-shell-fsm::resolve_visible_panel_topmost` and consolidated AppKit `order_panel_front_and_make_key` + visible `keyWindow` ownership checks (#23, PR #24, thanks `@Korov`).
+- **Linux Wayland (`niri` / `Hyprland` / `Sway`) Idle Memory Reduction**:
+  - Added `PlatformCapabilities.edge_capsule_docking` so Wayland sessions without edge-docking protocol support resolve blur behavior to `AutoHide` without mutating saved config, tearing down `WaylandWindow`, `wl_surface`, Vulkan swapchains, and `WgpuRenderer` texture atlases whenever the panel closes;
+  - Deferred bundled font registration until right before the first window opens, keeping `--minimized` background autostart lean;
+  - Triggered immediate `200ms` post-hide `mi_collect(true)` + `malloc_trim(0)` purging to return idle `mimalloc` segments and C heap pages to the OS kernel (#22, thanks `@sxqsfun`).
+
 ## [v0.8.2] - 2026-12-09
 
 ### ✨ 新功能与核心交互重构

@@ -9,7 +9,9 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::{OcrError, OcrOutput, OcrProvider, PlatformCapabilities, PlatformError, SoundCue};
+#[cfg(target_os = "windows")]
+use cbx_model::SoundCue;
+use cbx_model::{OcrError, OcrOutput, OcrProvider, PlatformCapabilities, PlatformError};
 use cbx_platform_shared::{SystemBackend, validate_external_http_url, validate_reveal_path};
 
 #[cfg(target_os = "windows")]
