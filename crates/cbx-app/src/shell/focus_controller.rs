@@ -8,12 +8,13 @@ use cbx_model::{
 };
 use cbx_platform::{PlatformBundle, cleanup_stale_temp_drag_pngs};
 use cbx_shell_fsm::{
-    BLUR_DEBOUNCE_MS, FOREGROUND_LOCK_CLICK_GRACE_MS, IdleReclaimTier, MouseHoldOutcome,
-    PASSIVE_OVERLAY_ANCHOR_SWITCH_GRACE_MS, PASSIVE_OVERLAY_OUTSIDE_CLICK_GRACE_MS, PanelFocusMode,
-    PassiveOverlayDismissInput, UnfocusedDismissDecision, UnfocusedPanelDismissInput,
+    ACTIVE_INPUT_PROMOTION_BLUR_SUPPRESS_MS, BLUR_DEBOUNCE_MS, FOREGROUND_LOCK_CLICK_GRACE_MS,
+    IdleReclaimTier, MouseHoldOutcome, PASSIVE_OVERLAY_ANCHOR_SWITCH_GRACE_MS,
+    PASSIVE_OVERLAY_OUTSIDE_CLICK_GRACE_MS, PanelFocusMode, PassiveOverlayDismissInput,
+    TransientPopoverPollInput, UnfocusedDismissDecision, UnfocusedPanelDismissInput,
     compute_standby_poll_interval, evaluate_unfocused_panel_dismiss, resolve_visible_panel_topmost,
     should_close_tray_menu, should_dismiss_passive_overlay,
-    should_promote_hover_expanded_to_focused,
+    should_dismiss_transient_popovers_on_poll, should_promote_hover_expanded_to_focused,
     should_release_passive_overlay_key_on_external_activity,
 };
 use cbx_ui_primitives::{
@@ -327,6 +328,8 @@ impl ShellController {
         self.blur_started_at = None;
         self.awaiting_initial_focus = false;
         self.last_window_focused = true;
+        self.suppress_blur_until =
+            Some(Instant::now() + Duration::from_millis(ACTIVE_INPUT_PROMOTION_BLUR_SUPPRESS_MS));
 
         let mut is_pinned = false;
         let mut on_settings = false;
@@ -750,8 +753,43 @@ impl ShellController {
             schedule_hover_popup_restore_main_focus(&self.hover_op_gen, cx);
         }
 
-        // Dismiss transient popovers immediately whenever clicking outside the panel or losing focus.
-        if !in_capsule && (!now_focused || (mouse_just_pressed && cursor_over_opt == Some(false))) {
+        let in_open_blur_suppress_window =
+            self.suppress_blur_until.is_some_and(|until| now < until);
+        let clicked_outside = cursor_over_opt == Some(false) && !over_preview && mouse_just_pressed;
+        let passive_hook_supported = static_capabilities().supports_passive_overlay_key_hook();
+        let anchor_switch_grace_elapsed = self.panel_opened_at.is_none_or(|opened| {
+            now.duration_since(opened)
+                >= Duration::from_millis(PASSIVE_OVERLAY_ANCHOR_SWITCH_GRACE_MS)
+        });
+        let (has_anchor_target, anchor_still_foreground) = match self.passive_anchor_target {
+            Some(tok)
+                if !now_focused
+                    && self.panel_focus_mode == PanelFocusMode::PassiveOverlay
+                    && passive_hook_supported =>
+            {
+                (
+                    true,
+                    self.runtime.platform.window_focus.is_foreground_window(tok),
+                )
+            }
+            Some(_) => (true, true),
+            None => (false, true),
+        };
+
+        if should_dismiss_transient_popovers_on_poll(TransientPopoverPollInput {
+            in_capsule,
+            closing_to_idle: ws_closing_to_idle,
+            hover_expanded: ws_hover_expanded,
+            focus_mode: self.panel_focus_mode,
+            passive_hook_supported,
+            now_focused,
+            last_window_focused: self.last_window_focused,
+            in_open_blur_suppress_window,
+            clicked_outside,
+            has_anchor_target,
+            anchor_still_foreground,
+            anchor_switch_grace_elapsed,
+        }) {
             let _ = handle.update(cx, |_, _, cx| {
                 view.update(cx, |ws, cx| {
                     ws.dismiss_transient_popovers(cx);
@@ -821,14 +859,9 @@ impl ShellController {
                 }
             }
         } else {
-            let in_open_blur_suppress_window =
-                self.suppress_blur_until.is_some_and(|until| now < until);
-            let clicked_outside =
-                cursor_over_opt == Some(false) && !over_preview && mouse_just_pressed;
-
             if self.panel_focus_mode == PanelFocusMode::PassiveOverlay
                 && !in_capsule
-                && static_capabilities().supports_passive_overlay_key_hook()
+                && passive_hook_supported
             {
                 self.runtime
                     .platform
@@ -838,18 +871,6 @@ impl ShellController {
                     now.duration_since(opened)
                         >= Duration::from_millis(PASSIVE_OVERLAY_OUTSIDE_CLICK_GRACE_MS)
                 });
-                let anchor_switch_grace_elapsed = self.panel_opened_at.is_none_or(|opened| {
-                    now.duration_since(opened)
-                        >= Duration::from_millis(PASSIVE_OVERLAY_ANCHOR_SWITCH_GRACE_MS)
-                });
-                let (has_anchor_target, anchor_still_foreground) = match self.passive_anchor_target
-                {
-                    Some(tok) => (
-                        true,
-                        self.runtime.platform.window_focus.is_foreground_window(tok),
-                    ),
-                    None => (false, true),
-                };
                 let dismiss_input = PassiveOverlayDismissInput {
                     in_capsule,
                     closing_to_idle: ws_closing_to_idle,

@@ -540,28 +540,30 @@ impl HistoryPanel {
             || self.runtime.has_active_modal_dialog()
     }
 
-    /// Closes transient overlay popovers, clears multi-selection, and zeroizes any revealed vault secret
-    /// when the panel loses focus or hides.
+    /// Closes transient overlay popovers, clears multi-selection when the panel is unpinned, and
+    /// zeroizes any revealed vault secret when the panel loses focus or hides.
     pub fn dismiss_transient_popovers(&mut self, cx: &mut Context<'_, Self>) -> bool {
+        let clear_batch = !self.window_pinned;
         let stopped_lan_drop = self.stop_lan_drop_server();
         let had = stopped_lan_drop
             || self.group_popover_open
             || self.confirm_clear_open
-            || self.batch_manage_mode
+            || (clear_batch && (self.batch_manage_mode || !self.multi_selection.is_empty()))
             || self.batch_group_modal_open
             || self.color_picker.is_some()
             || self.context_menu.is_some()
-            || !self.multi_selection.is_empty()
             || self.revealed_vault_secret.is_some();
         self.group_popover_open = false;
         self.confirm_clear_open = false;
         self.scoped_clear_ids = None;
-        self.batch_manage_mode = false;
+        if clear_batch {
+            self.batch_manage_mode = false;
+            self.multi_selection.clear();
+        }
         self.batch_group_modal_open = false;
         self.color_picker = None;
         self.context_menu = None;
         self.external_context_anchor_row = None;
-        self.multi_selection.clear();
         self.revealed_vault_secret = None;
         self.vault_ui.reveal_password = false;
         if had {

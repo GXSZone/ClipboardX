@@ -351,6 +351,57 @@ pub const fn should_release_passive_overlay_key_on_external_activity(
         && !input.anchor_still_foreground
 }
 
+/// Grace period (milliseconds) suppressing transient blur-dismissal ticks while asynchronous OS
+/// foreground activation settles after promoting from [`PanelFocusMode::PassiveOverlay`] to
+/// [`PanelFocusMode::ActiveInput`].
+pub const ACTIVE_INPUT_PROMOTION_BLUR_SUPPRESS_MS: u64 = 260;
+
+/// Inputs deciding whether a periodic focus-poll tick should close transient popovers inside an
+/// expanded floating panel.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct TransientPopoverPollInput {
+    pub in_capsule: bool,
+    pub closing_to_idle: bool,
+    pub hover_expanded: bool,
+    pub focus_mode: PanelFocusMode,
+    pub passive_hook_supported: bool,
+    pub now_focused: bool,
+    pub last_window_focused: bool,
+    pub in_open_blur_suppress_window: bool,
+    pub clicked_outside: bool,
+    pub has_anchor_target: bool,
+    pub anchor_still_foreground: bool,
+    pub anchor_switch_grace_elapsed: bool,
+}
+
+/// Evaluates whether a periodic focus-poll tick must dismiss transient popovers.
+///
+/// In [`PanelFocusMode::PassiveOverlay`] and capsule hover-expanded states, `now_focused == false`
+/// is the expected non-activating steady state rather than a focus-loss event, so popovers and
+/// dual-pane batch controls must remain open until an explicit outside pointer press or external
+/// foreground window switch occurs.
+pub const fn should_dismiss_transient_popovers_on_poll(input: TransientPopoverPollInput) -> bool {
+    if input.in_capsule || input.closing_to_idle {
+        return false;
+    }
+    if input.clicked_outside {
+        return true;
+    }
+    if input.now_focused || input.in_open_blur_suppress_window {
+        return false;
+    }
+    if matches!(input.focus_mode, PanelFocusMode::PassiveOverlay) && input.passive_hook_supported {
+        return !input.hover_expanded
+            && input.has_anchor_target
+            && input.anchor_switch_grace_elapsed
+            && !input.anchor_still_foreground;
+    }
+    if input.hover_expanded {
+        return false;
+    }
+    input.last_window_focused
+}
+
 /// Trigger source requesting keyboard focus transfer inside the history panel.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub enum SearchFocusTrigger {
@@ -1114,6 +1165,108 @@ mod tests {
                 );
             } else {
                 assert_eq!(topmost, pinned);
+            }
+        }
+    }
+
+    #[test]
+    fn counterexample_passive_overlay_unfocused_tick_preserves_batch_mode_and_popovers() {
+        // Summoned dual-pane panel resting in PassiveOverlay has `now_focused == false` by design.
+        // Periodic 30ms focus polls must never dismiss batch mode or popovers while the user
+        // interacts inside the panel and the external anchor window has not changed.
+        let passive_steady = TransientPopoverPollInput {
+            in_capsule: false,
+            closing_to_idle: false,
+            hover_expanded: false,
+            focus_mode: PanelFocusMode::PassiveOverlay,
+            passive_hook_supported: true,
+            now_focused: false,
+            last_window_focused: false,
+            in_open_blur_suppress_window: false,
+            clicked_outside: false,
+            has_anchor_target: true,
+            anchor_still_foreground: true,
+            anchor_switch_grace_elapsed: true,
+        };
+        assert!(!should_dismiss_transient_popovers_on_poll(passive_steady));
+
+        // Clicking outside the panel immediately closes transient popovers.
+        assert!(should_dismiss_transient_popovers_on_poll(
+            TransientPopoverPollInput {
+                clicked_outside: true,
+                ..passive_steady
+            }
+        ));
+
+        // Switching to a different external foreground window closes transient popovers.
+        assert!(should_dismiss_transient_popovers_on_poll(
+            TransientPopoverPollInput {
+                anchor_still_foreground: false,
+                ..passive_steady
+            }
+        ));
+
+        // During asynchronous promotion from PassiveOverlay -> ActiveInput (`last_window_focused`
+        // armed while `now_focused` has not settled yet), the promotion blur-suppression window
+        // prevents premature dismissal of newly opened input modals (such as batch group creation).
+        assert!(!should_dismiss_transient_popovers_on_poll(
+            TransientPopoverPollInput {
+                focus_mode: PanelFocusMode::ActiveInput,
+                last_window_focused: true,
+                in_open_blur_suppress_window: true,
+                ..passive_steady
+            }
+        ));
+    }
+
+    #[test]
+    fn property_transient_popover_poll_dismissal_invariants() {
+        for mask in 0u16..(1u16 << 12) {
+            let input = TransientPopoverPollInput {
+                in_capsule: (mask & (1 << 0)) != 0,
+                closing_to_idle: (mask & (1 << 1)) != 0,
+                hover_expanded: (mask & (1 << 2)) != 0,
+                focus_mode: if (mask & (1 << 3)) != 0 {
+                    PanelFocusMode::ActiveInput
+                } else {
+                    PanelFocusMode::PassiveOverlay
+                },
+                passive_hook_supported: (mask & (1 << 4)) != 0,
+                now_focused: (mask & (1 << 5)) != 0,
+                last_window_focused: (mask & (1 << 6)) != 0,
+                in_open_blur_suppress_window: (mask & (1 << 7)) != 0,
+                clicked_outside: (mask & (1 << 8)) != 0,
+                has_anchor_target: (mask & (1 << 9)) != 0,
+                anchor_still_foreground: (mask & (1 << 10)) != 0,
+                anchor_switch_grace_elapsed: (mask & (1 << 11)) != 0,
+            };
+            let dismiss = should_dismiss_transient_popovers_on_poll(input);
+
+            if input.in_capsule || input.closing_to_idle {
+                assert!(!dismiss);
+                continue;
+            }
+            if input.clicked_outside {
+                assert!(dismiss);
+                continue;
+            }
+            if input.now_focused || input.in_open_blur_suppress_window {
+                assert!(!dismiss);
+                continue;
+            }
+            if input.hover_expanded {
+                assert!(!dismiss);
+                continue;
+            }
+            if matches!(input.focus_mode, PanelFocusMode::PassiveOverlay)
+                && input.passive_hook_supported
+            {
+                let expected = input.has_anchor_target
+                    && input.anchor_switch_grace_elapsed
+                    && !input.anchor_still_foreground;
+                assert_eq!(dismiss, expected);
+            } else {
+                assert_eq!(dismiss, input.last_window_focused);
             }
         }
     }
