@@ -339,6 +339,10 @@ pub fn lang_pill(
         } else {
             palette.text_muted
         })
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            reset_blind_drag_click_guard();
+            cx.stop_propagation();
+        })
         .on_click(move |ev, win, cx| {
             if !was_blind_drag_consumed() {
                 on_click(ev, win, cx);
@@ -396,6 +400,10 @@ pub fn clean_segment_bar(
                         } else {
                             palette.text_muted
                         })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            reset_blind_drag_click_guard();
+                            cx.stop_propagation();
+                        })
                         .on_click(move |ev, win, cx| {
                             if !was_blind_drag_consumed() {
                                 cb(ev, win, cx);
@@ -445,6 +453,10 @@ pub fn toggle_switch(
     toggle_track(enabled, palette)
         .id(id)
         .cursor_pointer()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            reset_blind_drag_click_guard();
+            cx.stop_propagation();
+        })
         .on_click(move |ev, win, cx| {
             if !was_blind_drag_consumed() {
                 on_click(ev, win, cx);
@@ -480,6 +492,10 @@ pub fn clean_toggle_row_stateful(
         .when(!disabled, |el| el.cursor_pointer())
         .when(disabled, |el| el.opacity(0.55))
         .w_full()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            reset_blind_drag_click_guard();
+            cx.stop_propagation();
+        })
         .on_click(move |ev, win, cx| {
             if !disabled && !was_blind_drag_consumed() {
                 on_click(ev, win, cx);

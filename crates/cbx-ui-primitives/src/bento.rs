@@ -8,12 +8,15 @@
 use cbx_model::{BadgeTone, LayoutSpec};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, Hsla, SharedString, Stateful, Styled,
-    Window, div, px,
+    AnyElement, App, ClickEvent, Div, ElementId, FontWeight, Hsla, MouseButton, SharedString,
+    Stateful, Styled, Window, div, px,
 };
 
 use crate::assets::{AppIcon, KitIcon, app_icon, kit_icon};
-use crate::controls::{SegmentClickHandler, scaled_toggle_track, spx, was_blind_drag_consumed};
+use crate::controls::{
+    SegmentClickHandler, reset_blind_drag_click_guard, scaled_toggle_track, spx,
+    was_blind_drag_consumed,
+};
 use crate::theme::{ThemePalette, inter_font_family};
 
 /// Section heading inside a `ContentIsland`, featuring a `3x10 r=1.5` accent vertical bar
@@ -109,6 +112,10 @@ pub fn bento_switch_card(
         .items_center()
         .justify_between()
         .gap(px(spx(ui_scale, 8.0)))
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            reset_blind_drag_click_guard();
+            cx.stop_propagation();
+        })
         .on_click(move |ev, win, cx| {
             if !disabled && !was_blind_drag_consumed() {
                 on_click(ev, win, cx);
@@ -245,6 +252,10 @@ pub fn segmented_track_bar(
                         } else {
                             palette.text_muted
                         })
+                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                            reset_blind_drag_click_guard();
+                            cx.stop_propagation();
+                        })
                         .on_click(move |ev, win, cx| {
                             if !was_blind_drag_consumed() {
                                 cb(ev, win, cx);
@@ -280,6 +291,10 @@ pub fn settings_close_button(
         .items_center()
         .justify_center()
         .flex_shrink_0()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            reset_blind_drag_click_guard();
+            cx.stop_propagation();
+        })
         .on_click(move |ev, win, cx| {
             if !was_blind_drag_consumed() {
                 on_click(ev, win, cx);
@@ -438,6 +453,10 @@ pub fn action_dock_primary_btn(
         .line_height(px(spx(ui_scale, 15.0)))
         .font_weight(bold_weight)
         .text_color(palette.accent_on_primary)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            reset_blind_drag_click_guard();
+            cx.stop_propagation();
+        })
         .on_click(move |ev, win, cx| {
             if !was_blind_drag_consumed() {
                 on_click(ev, win, cx);
@@ -482,6 +501,10 @@ pub fn action_dock_secondary_btn(
         .line_height(px(spx(ui_scale, 14.0)))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            reset_blind_drag_click_guard();
+            cx.stop_propagation();
+        })
         .on_click(move |ev, win, cx| {
             if !was_blind_drag_consumed() {
                 on_click(ev, win, cx);
@@ -520,6 +543,10 @@ pub fn action_dock_icon_btn(
         .items_center()
         .justify_center()
         .flex_shrink_0()
+        .on_mouse_down(MouseButton::Left, |_, _, cx| {
+            reset_blind_drag_click_guard();
+            cx.stop_propagation();
+        })
         .on_click(move |ev, win, cx| {
             if !was_blind_drag_consumed() {
                 on_click(ev, win, cx);

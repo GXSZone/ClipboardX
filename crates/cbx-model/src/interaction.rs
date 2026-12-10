@@ -241,6 +241,7 @@ impl WindowInputArbiter {
     ) -> BlindDragMoveDecision {
         if !left_button_pressed {
             self.pointer = PointerGesture::Idle;
+            self.last_drag_consumed = false;
             return BlindDragMoveDecision::Idle;
         }
 
@@ -377,5 +378,90 @@ mod tests {
         assert!(arbiter.was_blind_drag_consumed());
         arbiter.on_interactive_mouse_down();
         assert!(!arbiter.was_blind_drag_consumed());
+    }
+
+    #[test]
+    fn counterexample_stale_blind_drag_consumed_clears_on_post_release_pointer_move() {
+        let mut arbiter = WindowInputArbiter::new();
+        arbiter.on_shell_mouse_down(BlindDragOrigin {
+            window_x: 20.0,
+            window_y: 20.0,
+            screen_cursor: Some((200, 200)),
+            visual_origin: Some((180, 180)),
+            scale_factor: 1.0,
+        });
+        assert_eq!(
+            arbiter.on_pointer_move(true, 32.0, 20.0, Some((212, 200))),
+            BlindDragMoveDecision::MoveVisualTo { x: 192, y: 180 }
+        );
+        // Same-frame release keeps `was_blind_drag_consumed()` true so the synthetic click at
+        // drag-end is suppressed.
+        assert!(arbiter.on_pointer_up());
+        assert!(arbiter.was_blind_drag_consumed());
+
+        // Moving the released pointer toward another button or auxiliary popup must clear the
+        // stale drag-consumed latch so the next click is never swallowed.
+        assert_eq!(
+            arbiter.on_pointer_move(false, 48.0, 36.0, Some((228, 216))),
+            BlindDragMoveDecision::Idle
+        );
+        assert!(!arbiter.was_blind_drag_consumed());
+    }
+
+    #[test]
+    fn property_blind_drag_consumed_never_persists_across_released_hover_or_interactive_press() {
+        let mut seed: u64 = 0xCB50_2026_1210_0001;
+        let mut arbiter = WindowInputArbiter::new();
+
+        for _ in 0..512 {
+            seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1);
+            let action = (seed >> 32) % 6;
+            let dx = ((seed >> 16) & 0x1F) as i32;
+            let dy = (seed & 0x1F) as i32;
+
+            match action {
+                0 => {
+                    arbiter.on_shell_mouse_down(BlindDragOrigin {
+                        window_x: 10.0,
+                        window_y: 10.0,
+                        screen_cursor: Some((100, 100)),
+                        visual_origin: Some((90, 90)),
+                        scale_factor: 1.25,
+                    });
+                    assert!(!arbiter.was_blind_drag_consumed());
+                }
+                1 => {
+                    let _ = arbiter.on_pointer_move(
+                        true,
+                        10.0 + dx as f32,
+                        10.0 + dy as f32,
+                        Some((100 + dx, 100 + dy)),
+                    );
+                }
+                2 => {
+                    let _ = arbiter.on_pointer_up();
+                }
+                3 => {
+                    let _ = arbiter.on_pointer_move(
+                        false,
+                        10.0 + dx as f32,
+                        10.0 + dy as f32,
+                        Some((100 + dx, 100 + dy)),
+                    );
+                    assert!(!arbiter.was_blind_drag_consumed());
+                    assert!(!arbiter.is_blind_dragging());
+                }
+                4 => {
+                    arbiter.on_interactive_mouse_down();
+                    assert!(!arbiter.was_blind_drag_consumed());
+                    assert!(!arbiter.is_blind_dragging());
+                }
+                _ => {
+                    arbiter.on_text_input_mouse_down();
+                    assert!(!arbiter.was_blind_drag_consumed());
+                    assert!(!arbiter.is_blind_dragging());
+                }
+            }
+        }
     }
 }

@@ -16,6 +16,45 @@ impl WinWindowFocusBackend {
     }
 }
 
+/// Pure cross-platform predicate classifying whether a foreground window represents a true
+/// fullscreen session (exclusive D3D, presentation mode, or borderless fullscreen video/game)
+/// without misclassifying Windows Focus Assist (`QUNS_BUSY`), desktop wallpaper hosts, taskbars,
+/// or standard captioned maximized office windows.
+#[cfg(any(target_os = "windows", test))]
+fn is_true_fullscreen_foreground(
+    quns_d3d_or_presentation: bool,
+    is_own_or_shell_window: bool,
+    is_visible_and_not_iconic: bool,
+    has_caption_and_maximized: bool,
+    window_rect: ScreenRect,
+    monitor_rect: ScreenRect,
+) -> bool {
+    if quns_d3d_or_presentation {
+        return true;
+    }
+    if is_own_or_shell_window || !is_visible_and_not_iconic || has_caption_and_maximized {
+        return false;
+    }
+    if monitor_rect.2 <= monitor_rect.0 || monitor_rect.3 <= monitor_rect.1 {
+        return false;
+    }
+    window_rect.0 <= monitor_rect.0
+        && window_rect.1 <= monitor_rect.1
+        && window_rect.2 >= monitor_rect.2
+        && window_rect.3 >= monitor_rect.3
+}
+
+/// Returns `true` when `class_name` identifies a Windows desktop host or taskbar shell surface
+/// whose bounds span the monitor without constituting a user fullscreen application.
+#[cfg(any(target_os = "windows", test))]
+fn is_windows_desktop_or_shell_class(class_name: &str) -> bool {
+    let trimmed = class_name.trim();
+    trimmed.eq_ignore_ascii_case("Progman")
+        || trimmed.eq_ignore_ascii_case("WorkerW")
+        || trimmed.eq_ignore_ascii_case("Shell_TrayWnd")
+        || trimmed.eq_ignore_ascii_case("Shell_SecondaryTrayWnd")
+}
+
 #[cfg(target_os = "windows")]
 mod foreground {
     use std::collections::BTreeSet;
@@ -26,23 +65,26 @@ mod foreground {
         ActiveWindowInfo, ForegroundWindowToken, PlatformError, ScreenRect, WindowRole,
         global_window_roles,
     };
-    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, POINT};
-    use windows::Win32::Graphics::Gdi::ClientToScreen;
+    use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, POINT, RECT};
+    use windows::Win32::Graphics::Gdi::{
+        ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
+    };
     use windows::Win32::Security::{
         GetTokenInformation, TOKEN_ELEVATION, TOKEN_QUERY, TokenElevation,
     };
     use windows::Win32::System::Threading::{
-        GetCurrentProcess, GetCurrentThreadId, OpenProcess, OpenProcessToken, PROCESS_NAME_WIN32,
-        PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
+        GetCurrentProcess, GetCurrentProcessId, GetCurrentThreadId, OpenProcess, OpenProcessToken,
+        PROCESS_NAME_WIN32, PROCESS_QUERY_LIMITED_INFORMATION, QueryFullProcessImageNameW,
     };
     use windows::Win32::UI::Shell::{
-        QUERY_USER_NOTIFICATION_STATE, QUNS_BUSY, QUNS_PRESENTATION_MODE,
-        QUNS_RUNNING_D3D_FULL_SCREEN, SHQueryUserNotificationState,
+        QUERY_USER_NOTIFICATION_STATE, QUNS_PRESENTATION_MODE, QUNS_RUNNING_D3D_FULL_SCREEN,
+        SHQueryUserNotificationState,
     };
     use windows::Win32::UI::WindowsAndMessaging::{
-        BringWindowToTop, EnumWindows, GUITHREADINFO, GetForegroundWindow, GetGUIThreadInfo,
-        GetWindowTextLengthW, GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow,
-        IsWindowVisible, SW_RESTORE, SetForegroundWindow, ShowWindow,
+        BringWindowToTop, EnumWindows, GUITHREADINFO, GWL_STYLE, GetClassNameW,
+        GetForegroundWindow, GetGUIThreadInfo, GetWindowLongW, GetWindowRect, GetWindowTextLengthW,
+        GetWindowTextW, GetWindowThreadProcessId, IsIconic, IsWindow, IsWindowVisible, SW_RESTORE,
+        SetForegroundWindow, ShowWindow, WS_CAPTION, WS_MAXIMIZE,
     };
     use windows::core::{BOOL, PWSTR};
 
@@ -75,19 +117,96 @@ mod foreground {
         }
     }
 
-    fn is_fullscreen_notification_state(state: QUERY_USER_NOTIFICATION_STATE) -> bool {
-        state == QUNS_BUSY
-            || state == QUNS_RUNNING_D3D_FULL_SCREEN
-            || state == QUNS_PRESENTATION_MODE
+    fn is_exclusive_fullscreen_notification_state(state: QUERY_USER_NOTIFICATION_STATE) -> bool {
+        state == QUNS_RUNNING_D3D_FULL_SCREEN || state == QUNS_PRESENTATION_MODE
+    }
+
+    fn is_shell_or_own_foreground_hwnd(hwnd: HWND) -> bool {
+        if global_window_roles().role_of(hwnd.0 as usize).is_some() {
+            return true;
+        }
+        let mut fg_pid: u32 = 0;
+        // SAFETY: `GetWindowThreadProcessId` and `GetCurrentProcessId` are read-only Win32 queries.
+        let own_pid = unsafe {
+            GetWindowThreadProcessId(hwnd, Some(&mut fg_pid));
+            GetCurrentProcessId()
+        };
+        if fg_pid != 0 && fg_pid == own_pid {
+            return true;
+        }
+
+        let mut class_buf = [0u16; 64];
+        // SAFETY: `class_buf` provides space for 64 UTF-16 code units; `GetClassNameW` returns
+        // the number of characters copied excluding the terminating NUL.
+        let copied = unsafe { GetClassNameW(hwnd, &mut class_buf) };
+        if copied <= 0 {
+            return false;
+        }
+        let class_name = String::from_utf16_lossy(&class_buf[..(copied as usize).min(63)]);
+        super::is_windows_desktop_or_shell_class(&class_name)
     }
 
     pub(super) fn is_fullscreen_app_active() -> bool {
-        // SAFETY: `SHQueryUserNotificationState` is a read-only Windows Shell query returning
-        // whether a fullscreen D3D app, presentation, or busy fullscreen mode is active.
-        let Ok(state) = (unsafe { SHQueryUserNotificationState() }) else {
+        // SAFETY: `SHQueryUserNotificationState` is a read-only Windows Shell query. `QUNS_BUSY`
+        // is intentionally excluded because Windows 11 raises `QUNS_BUSY` for Focus Assist / DND
+        // and ordinary maximized windows, which previously caused the docked capsule to vanish.
+        let quns_exclusive = (unsafe { SHQueryUserNotificationState() })
+            .map(is_exclusive_fullscreen_notification_state)
+            .unwrap_or(false);
+        if quns_exclusive {
+            return true;
+        }
+
+        // SAFETY: `GetForegroundWindow` returns the current foreground HWND or null.
+        let fg = unsafe { GetForegroundWindow() };
+        if fg.0.is_null() {
             return false;
+        }
+
+        // SAFETY: Read-only window visibility, iconic state, style, and screen-rect queries on `fg`.
+        let (visible_not_iconic, has_caption_and_maximized, win_rect, mon_rect) = unsafe {
+            let visible = IsWindowVisible(fg).as_bool() && !IsIconic(fg).as_bool();
+            let style = GetWindowLongW(fg, GWL_STYLE) as u32;
+            let captioned_max =
+                (style & WS_CAPTION.0) == WS_CAPTION.0 && (style & WS_MAXIMIZE.0) != 0;
+
+            let mut wr = RECT::default();
+            if GetWindowRect(fg, &mut wr).is_err() {
+                return false;
+            }
+            let mon = MonitorFromWindow(fg, MONITOR_DEFAULTTONEAREST);
+            if mon.is_invalid() {
+                return false;
+            }
+            let mut mi = MONITORINFO {
+                cbSize: std::mem::size_of::<MONITORINFO>() as u32,
+                ..Default::default()
+            };
+            if !GetMonitorInfoW(mon, &mut mi).as_bool() {
+                return false;
+            }
+            (
+                visible,
+                captioned_max,
+                (wr.left, wr.top, wr.right, wr.bottom),
+                (
+                    mi.rcMonitor.left,
+                    mi.rcMonitor.top,
+                    mi.rcMonitor.right,
+                    mi.rcMonitor.bottom,
+                ),
+            )
         };
-        is_fullscreen_notification_state(state)
+
+        let is_own_or_shell = is_shell_or_own_foreground_hwnd(fg);
+        super::is_true_fullscreen_foreground(
+            false,
+            is_own_or_shell,
+            visible_not_iconic,
+            has_caption_and_maximized,
+            win_rect,
+            mon_rect,
+        )
     }
 
     pub(super) fn query_active_window_info() -> ActiveWindowInfo {
@@ -618,23 +737,27 @@ mod foreground {
         }
 
         #[test]
-        fn fullscreen_notification_state_matches_busy_d3d_and_presentation_only() {
+        fn exclusive_fullscreen_notification_state_excludes_quns_busy_focus_assist() {
             use windows::Win32::UI::Shell::{
-                QUNS_ACCEPTS_NOTIFICATIONS, QUNS_APP, QUNS_NOT_PRESENT, QUNS_QUIET_TIME,
+                QUNS_ACCEPTS_NOTIFICATIONS, QUNS_APP, QUNS_BUSY, QUNS_NOT_PRESENT, QUNS_QUIET_TIME,
             };
 
-            assert!(is_fullscreen_notification_state(QUNS_BUSY));
-            assert!(is_fullscreen_notification_state(
+            assert!(is_exclusive_fullscreen_notification_state(
                 QUNS_RUNNING_D3D_FULL_SCREEN
             ));
-            assert!(is_fullscreen_notification_state(QUNS_PRESENTATION_MODE));
+            assert!(is_exclusive_fullscreen_notification_state(
+                QUNS_PRESENTATION_MODE
+            ));
 
-            assert!(!is_fullscreen_notification_state(
+            assert!(!is_exclusive_fullscreen_notification_state(QUNS_BUSY));
+            assert!(!is_exclusive_fullscreen_notification_state(
                 QUNS_ACCEPTS_NOTIFICATIONS
             ));
-            assert!(!is_fullscreen_notification_state(QUNS_NOT_PRESENT));
-            assert!(!is_fullscreen_notification_state(QUNS_APP));
-            assert!(!is_fullscreen_notification_state(QUNS_QUIET_TIME));
+            assert!(!is_exclusive_fullscreen_notification_state(
+                QUNS_NOT_PRESENT
+            ));
+            assert!(!is_exclusive_fullscreen_notification_state(QUNS_APP));
+            assert!(!is_exclusive_fullscreen_notification_state(QUNS_QUIET_TIME));
         }
     }
 }
@@ -847,5 +970,100 @@ impl WindowFocusBackend for WinWindowFocusBackend {
 
     fn is_cursor_over_tray_menu(&self) -> Option<bool> {
         None
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counterexample_quns_busy_with_maximized_or_desktop_window_never_hides_capsule() {
+        let monitor: ScreenRect = (0, 0, 2560, 1440);
+
+        // Maximized office window above a standard 48px bottom taskbar (`rcWork` height 1392).
+        let maximized_with_taskbar: ScreenRect = (-8, -8, 2568, 1400);
+        assert!(!is_true_fullscreen_foreground(
+            false,
+            false,
+            true,
+            true,
+            maximized_with_taskbar,
+            monitor,
+        ));
+
+        // Maximized captioned window with auto-hidden taskbar (covers full monitor + 8px DWM frame).
+        let maximized_autohide_taskbar: ScreenRect = (-8, -8, 2568, 1448);
+        assert!(!is_true_fullscreen_foreground(
+            false,
+            false,
+            true,
+            true,
+            maximized_autohide_taskbar,
+            monitor,
+        ));
+
+        // Windows desktop (`Progman` / `WorkerW`) or taskbar covering the full monitor.
+        assert!(is_windows_desktop_or_shell_class("Progman"));
+        assert!(is_windows_desktop_or_shell_class("WorkerW"));
+        assert!(is_windows_desktop_or_shell_class("Shell_TrayWnd"));
+        assert!(!is_windows_desktop_or_shell_class("Chrome_WidgetWin_1"));
+        assert!(!is_true_fullscreen_foreground(
+            false, true, true, false, monitor, monitor,
+        ));
+
+        // True borderless fullscreen video / F11 browser / borderless game hides the capsule.
+        assert!(is_true_fullscreen_foreground(
+            false, false, true, false, monitor, monitor,
+        ));
+
+        // Exclusive D3D fullscreen or presentation mode hides the capsule immediately.
+        assert!(is_true_fullscreen_foreground(
+            true,
+            false,
+            false,
+            true,
+            (0, 0, 800, 600),
+            monitor,
+        ));
+    }
+
+    #[test]
+    fn property_true_fullscreen_detection_invariants() {
+        let monitor: ScreenRect = (0, 0, 1920, 1080);
+        let mut seed: u64 = 0x51A7_2026_1210_9981;
+
+        for _ in 0..512 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let quns_exclusive = (seed & 1) != 0;
+            let own_or_shell = ((seed >> 1) & 1) != 0;
+            let visible = ((seed >> 2) & 1) != 0;
+            let captioned_max = ((seed >> 3) & 1) != 0;
+            let dl = (((seed >> 8) & 0x3F) as i32) - 24;
+            let dt = (((seed >> 14) & 0x3F) as i32) - 24;
+            let dr = (((seed >> 20) & 0x3F) as i32) - 24;
+            let db = (((seed >> 26) & 0x3F) as i32) - 24;
+            let win: ScreenRect = (dl, dt, 1920 + dr, 1080 + db);
+
+            let detected = is_true_fullscreen_foreground(
+                quns_exclusive,
+                own_or_shell,
+                visible,
+                captioned_max,
+                win,
+                monitor,
+            );
+
+            if quns_exclusive {
+                assert!(detected);
+            } else if own_or_shell || !visible || captioned_max {
+                assert!(!detected);
+            } else {
+                let covers = win.0 <= 0 && win.1 <= 0 && win.2 >= 1920 && win.3 >= 1080;
+                assert_eq!(detected, covers);
+            }
+        }
     }
 }
