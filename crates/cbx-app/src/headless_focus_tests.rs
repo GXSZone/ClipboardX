@@ -666,7 +666,7 @@ fn counterexample_headless_brand_pin_slot_hovers_pins_unpins_and_resets_on_escap
         Rc::new(RefCell::new(None));
     let ws_capture = Rc::clone(&ws_slot);
     let rt = Rc::clone(&runtime);
-    let handle = cx.open_window(size(px(364.0), px(560.0)), move |window, cx| {
+    let handle = cx.open_window(size(px(820.0), px(860.0)), move |window, cx| {
         let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
         *ws_capture.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
@@ -750,6 +750,35 @@ fn counterexample_headless_brand_pin_slot_hovers_pins_unpins_and_resets_on_escap
         vcx.debug_bounds("win-blur-seg-2").is_none(),
         "permanent KeepOpen option must not appear in Settings"
     );
+
+    // 7. Settings -> General & Paste exposes opt-in copy & paste sound cue switches (off by default).
+    assert!(!runtime.snapshot_config().sound_on_copy);
+    assert!(!runtime.snapshot_config().sound_on_paste);
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.open_settings(Some(SettingsTab::GeneralPaste), window, cx);
+        });
+    });
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert!(vcx.debug_bounds("toggle-sound-on-copy").is_some());
+    assert!(vcx.debug_bounds("toggle-sound-on-paste").is_some());
+
+    click_debug_selector(&mut vcx, "toggle-sound-on-copy", Modifiers::none());
+    redraw_headless(&mut vcx);
+    assert!(runtime.snapshot_config().sound_on_copy);
+    assert!(!runtime.snapshot_config().sound_on_paste);
+
+    click_debug_selector(&mut vcx, "toggle-sound-on-paste", Modifiers::none());
+    redraw_headless(&mut vcx);
+    assert!(runtime.snapshot_config().sound_on_copy);
+    assert!(runtime.snapshot_config().sound_on_paste);
+
+    click_debug_selector(&mut vcx, "toggle-sound-on-copy", Modifiers::none());
+    click_debug_selector(&mut vcx, "toggle-sound-on-paste", Modifiers::none());
+    redraw_headless(&mut vcx);
+    assert!(!runtime.snapshot_config().sound_on_copy);
+    assert!(!runtime.snapshot_config().sound_on_paste);
 
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();

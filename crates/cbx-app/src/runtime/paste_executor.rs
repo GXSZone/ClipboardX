@@ -10,7 +10,7 @@ use cbx_engine::{CoreEngineActor, ImagePasteStaging};
 use cbx_model::{
     AppConfig, AppPasteFormatMode, ClipItemId, ClipboardPayload, ClipboardWriteBatch,
     ClipboardXError, ForegroundWindowToken, PasteActionMode, PlatformCapabilities, PlatformError,
-    VaultEntryId,
+    SoundCue, VaultEntryId,
 };
 use cbx_platform::{AutofillAction, PlatformBundle};
 
@@ -297,6 +297,7 @@ impl AppRuntime {
             self.notify_ui(UiEvent::HistoryUpdated);
         }
 
+        self.emit_paste_or_copy_sound_cue(&cfg, copy_only);
         self.handle_auto_paste_dispatch(copy_only, cfg.paste_mode, "auto-paste");
 
         Ok(())
@@ -311,7 +312,20 @@ impl AppRuntime {
             return;
         }
         let cfg = self.snapshot_config();
+        self.emit_paste_or_copy_sound_cue(&cfg, false);
         self.handle_auto_paste_dispatch(false, cfg.paste_mode, "raw text auto-paste");
+    }
+
+    fn emit_paste_or_copy_sound_cue(&self, cfg: &AppConfig, copy_only: bool) {
+        if copy_only || cfg.paste_mode == PasteActionMode::CopyOnly {
+            if cfg.sound_on_copy {
+                self.platform.system.play_sound_cue(SoundCue::CopyCaptured);
+            }
+        } else if cfg.sound_on_paste {
+            self.platform
+                .system
+                .play_sound_cue(SoundCue::PasteDispatched);
+        }
     }
 
     fn handle_auto_paste_dispatch(
@@ -359,6 +373,11 @@ impl AppRuntime {
     /// with RAII prior-clipboard snapshot restoration so plaintext passwords never reside in list state.
     pub fn execute_vault_autofill(&self, id: VaultEntryId, action: AutofillAction) {
         let cfg = self.snapshot_config();
+        if cfg.sound_on_paste {
+            self.platform
+                .system
+                .play_sound_cue(SoundCue::PasteDispatched);
+        }
         let restore = cfg.restore_clipboard_after_autofill;
         let token = self.current_foreground_target();
         self.paste_executor

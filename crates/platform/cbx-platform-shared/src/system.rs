@@ -8,7 +8,7 @@ use std::process::Command;
 use std::sync::{Arc, OnceLock};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::{OcrError, OcrOutput, OcrProvider, PlatformCapabilities, PlatformError};
+use cbx_model::{OcrError, OcrOutput, OcrProvider, PlatformCapabilities, PlatformError, SoundCue};
 
 /// Fallback no-op native OCR provider on platforms without built-in OS OCR APIs (e.g. Linux).
 #[derive(Debug, Default, Clone, Copy)]
@@ -77,6 +77,9 @@ pub trait SystemBackend: Send + Sync {
     /// Applies OS-specific flags to a short-lived background helper child command (e.g. suppressing
     /// transient console windows on Windows).
     fn configure_background_child_command(&self, _cmd: &mut Command) {}
+
+    /// Plays a non-blocking, short feedback sound cue when enabled by user preferences.
+    fn play_sound_cue(&self, _cue: SoundCue) {}
 }
 
 /// Validates that `url` is a safe `http://` or `https://` URL without control characters.

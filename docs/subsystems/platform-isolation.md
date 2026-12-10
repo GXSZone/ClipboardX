@@ -9,7 +9,7 @@
 
 1. **领域模型层（`crates/cbx-model`）**
    - `#![forbid(unsafe_code)]`，零内部依赖。
-   - 唯一定义 `ClipRowMeta` / `ColdClipDetail`、`VaultRowMeta` / `VaultSecretDetail`、`FilterTab`、`SmartSubtype`、`SettingsTab`、`ShortcutAction`、`ThemeTokens`、`ThemeSignature`、`AppConfig`、`PlatformCapabilities`、`CapabilityState`、`HoverPopupSurfaceStrategy`、`SecretStorePolicy`、`SelfUpdateStrategy`、`CocoaMultiDisplaySpace`、进程级 `global_window_roles()`、`wayland_window_app_id()`、`TrayMenuAction` 与领域错误。
+   - 唯一定义 `ClipRowMeta` / `ColdClipDetail`、`VaultRowMeta` / `VaultSecretDetail`、`FilterTab`、`SmartSubtype`、`SettingsTab`、`ShortcutAction`、`SoundCue`、`ThemeTokens`、`ThemeSignature`、`AppConfig`、`PlatformCapabilities`、`CapabilityState`、`HoverPopupSurfaceStrategy`、`SecretStorePolicy`、`SelfUpdateStrategy`、`CocoaMultiDisplaySpace`、进程级 `global_window_roles()`、`wayland_window_app_id()`、`TrayMenuAction` 与领域错误。
    - `tests/architecture_axioms.rs` 作为全仓编译与测试期架构护栏。
 2. **跨端共性契约与共享算法层（`crates/platform/cbx-platform-shared`）**
    - `#![forbid(unsafe_code)]`，仅依赖 `cbx-model`，统一承载 8 大正交能力契约与 100% 跨端无 OS API 共享算法：
@@ -20,7 +20,7 @@
      - `input`（零 `enigo` 粘贴与按键注入、物理键态查询、两态无抢焦覆盖层被动按键路由、全局热键槽位规划与交互感知触发状态机）
      - `drag`（跨应用原生拖出编解码、临时文件托管与 RAII 拖拽状态守卫）
      - `desktop`（系统托盘契约、开机自启路径转义与防 AppTranslocation/AppImage 陷阱、单实例锁与唤醒 IPC）
-     - `system`（能力探测契约、系统原生 OCR 契约、回滚安全原子目录交换、外部 URL 与文件定位安全校验）
+     - `system` & `audio_cue`（能力探测契约、工作集修剪、系统原生 OCR 契约、回滚安全原子目录交换、外部 URL 与文件定位安全校验、零依赖内存 RIFF/WAVE 微音效合成与 75ms 突发节流 `play_sound_cue`）
 3. **三端物理隔离单包层（`crates/platform/cbx-platform-{win,macos,linux}`）**
    - **全仓唯一允许 `unsafe_code` 的隔离区**，每块 `unsafe` 必附 `// SAFETY:`。
    - **三端互不依赖**，且同端内部严格划分为两层：

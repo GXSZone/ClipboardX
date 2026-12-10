@@ -7,14 +7,15 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use cbx_model::{
     CapturedNativeFormat, ClipboardPayload, ClipboardWriteBatch, CocoaMultiDisplaySpace,
     CocoaScreenMetrics, MAX_SINGLE_NATIVE_FORMAT_BYTES, MAX_TOTAL_NATIVE_BATCH_BYTES, OsKind,
-    PlatformError, ScreenPoint, ScreenRect, WindowRole, cocoa_rect_to_top_left,
+    PlatformError, ScreenPoint, ScreenRect, SoundCue, WindowRole, cocoa_rect_to_top_left,
     expand_visual_bounds_by_shadow_margin, global_window_chrome, global_window_roles,
     inset_visual_rect_by_shadow_margin, sanitize_backing_scale, select_work_area_for_point,
     top_left_to_cocoa_origin,
 };
 use cbx_platform_shared::{
     NativeFormatBudgetCollector, is_forbidden_native_raw_format,
-    normalize_html_for_clipboard_write, read_png_ihdr_dimensions,
+    normalize_html_for_clipboard_write, read_png_ihdr_dimensions, sound_cue_wav_bytes,
+    try_acquire_global_audio_cue_slot,
 };
 
 use super::ax_cg::{CGDisplayBounds, CGMainDisplayID};
@@ -1084,6 +1085,51 @@ pub(crate) fn write_pasteboard_batch(batch: &ClipboardWriteBatch) -> Result<(), 
         &batch.native_formats,
         &batch.staged_file_paths,
     )
+}
+
+/// Plays a cached in-memory RIFF/WAVE cue asynchronously via AppKit `NSSound` without spawning
+/// external subprocesses or holding open a persistent CoreAudio device stream.
+pub(crate) fn play_sound_cue_appkit(cue: SoundCue) {
+    static COPY_NS_SOUND: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+    static PASTE_NS_SOUND: std::sync::OnceLock<usize> = std::sync::OnceLock::new();
+
+    if !try_acquire_global_audio_cue_slot() {
+        return;
+    }
+
+    let _pool = AutoreleasePool::new();
+    let slot = match cue {
+        SoundCue::CopyCaptured => &COPY_NS_SOUND,
+        SoundCue::PasteDispatched => &PASTE_NS_SOUND,
+    };
+    let sound_addr = *slot.get_or_init(|| {
+        let wav = sound_cue_wav_bytes(cue);
+        // SAFETY: Allocates and retains a process-lifetime `NSSound*` initialized from valid
+        // in-memory RIFF/WAVE bytes wrapped in a temporary `NSData*`.
+        unsafe {
+            let Some(data) = slice_to_nsdata(wav) else {
+                return 0;
+            };
+            let raw = msg_ptr0(cls(c"NSSound"), sel(c"alloc"));
+            if raw.is_null() {
+                return 0;
+            }
+            let initialized = msg_ptr1_ptr(raw, sel(c"initWithData:"), data.cast_const());
+            initialized as usize
+        }
+    });
+    if sound_addr == 0 {
+        return;
+    }
+    let sound = sound_addr as *mut c_void;
+    // SAFETY: `sound` is a retained `NSSound*` initialized once for the lifetime of the process;
+    // stopping any overlapping playback before `[sound play]` restarts the short cue cleanly.
+    unsafe {
+        if msg_bool0(sound, sel(c"isPlaying")) {
+            msg_void0(sound, sel(c"stop"));
+        }
+        let _ = msg_bool0(sound, sel(c"play"));
+    }
 }
 
 #[cfg(test)]

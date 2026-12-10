@@ -14,7 +14,7 @@ use std::time::{Duration, Instant};
 
 use cbx_model::{
     ClipboardAccessPermission, OcrError, OcrOutput, OcrProvider, PlatformCapabilities,
-    PlatformError, SecretStorePolicy,
+    PlatformError, SecretStorePolicy, SoundCue,
 };
 use cbx_platform_shared::{
     SystemBackend, query_unix_utc_offset_seconds, swap_directories_with_rollback,
@@ -495,6 +495,17 @@ impl SystemBackend for MacosSystemBackend {
 
     fn native_ocr_provider(&self) -> Arc<dyn OcrProvider> {
         Arc::new(MacosNativeOcrProvider::new())
+    }
+
+    fn play_sound_cue(&self, cue: SoundCue) {
+        #[cfg(target_os = "macos")]
+        {
+            appkit::play_sound_cue_appkit(cue);
+        }
+        #[cfg(not(target_os = "macos"))]
+        {
+            let _ = cue;
+        }
     }
 }
 

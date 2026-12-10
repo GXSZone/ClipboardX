@@ -44,6 +44,14 @@ pub enum PasteActionMode {
     CopyOnly,
 }
 
+/// Discrete acoustic feedback cues emitted on clipboard capture or paste dispatch when opted in.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum SoundCue {
+    CopyCaptured,
+    PasteDispatched,
+}
+
 /// Behavior when the floating panel loses focus to another desktop window.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -352,6 +360,10 @@ pub struct AppConfig {
     pub paste_mode: PasteActionMode,
     #[serde(default)]
     pub paste_plain_text_by_default: bool,
+    #[serde(default)]
+    pub sound_on_copy: bool,
+    #[serde(default)]
+    pub sound_on_paste: bool,
     #[serde(default = "default_true")]
     pub dual_channel_image_paste: bool,
     #[serde(default)]
@@ -506,6 +518,8 @@ impl AppConfig {
             mouse_hold_threshold_ms: default_mouse_hold_threshold_ms(),
             paste_mode: PasteActionMode::AutoPaste,
             paste_plain_text_by_default: false,
+            sound_on_copy: false,
+            sound_on_paste: false,
             dual_channel_image_paste: true,
             external_editor_command: String::new(),
             app_paste_rules: Vec::new(),
@@ -1121,6 +1135,27 @@ mod tests {
                 }
                 assert_eq!(cfg.blur_behavior, configured);
             }
+        }
+    }
+
+    #[test]
+    fn sound_cues_default_to_disabled_across_all_platforms_and_legacy_toml() {
+        for os in [OsKind::Windows, OsKind::MacOs, OsKind::Linux] {
+            let cfg = AppConfig::default_for_os(os);
+            assert!(!cfg.sound_on_copy);
+            assert!(!cfg.sound_on_paste);
+        }
+        let mut serialized = toml::to_string(&AppConfig::default()).unwrap_or_default();
+        serialized = serialized
+            .lines()
+            .filter(|l| !l.starts_with("sound_on_"))
+            .collect::<Vec<_>>()
+            .join("\n");
+        let parsed: Option<AppConfig> = toml::from_str(&serialized).ok();
+        assert!(parsed.is_some());
+        if let Some(cfg) = parsed {
+            assert!(!cfg.sound_on_copy);
+            assert!(!cfg.sound_on_paste);
         }
     }
 }

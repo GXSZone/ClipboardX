@@ -17,7 +17,7 @@ use cbx_engine::{
 use cbx_model::UpdateClient;
 use cbx_model::{
     AppConfig, ClipItemId, ClipKind, ClipboardPayload, HotkeyEventKind, SingleInstanceWakeup,
-    UpdateChannel,
+    SoundCue, UpdateChannel,
 };
 use cbx_ocr::{ChildCommandConfigurator, resolve_active_provider_with_configurator};
 use cbx_platform::{
@@ -199,6 +199,11 @@ pub(super) fn start_background_clipboard_watcher(
             let is_image_event = event.payload.kind() == ClipKind::Image;
             match engine.ingest_event(event) {
                 Ok(Some(id)) => {
+                    if cfg_snap.sound_on_copy {
+                        platform_for_watch
+                            .system
+                            .play_sound_cue(SoundCue::CopyCaptured);
+                    }
                     let auto_enqueued = paste_queue
                         .lock()
                         .map(|mut q| q.on_captured_clip(id))

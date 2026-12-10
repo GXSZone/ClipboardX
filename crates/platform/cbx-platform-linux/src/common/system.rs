@@ -10,7 +10,9 @@
 use std::io;
 use std::path::Path;
 
-use cbx_model::{ClipboardWatchMode, PlatformCapabilities, PlatformError, SecretStorePolicy};
+use cbx_model::{
+    ClipboardWatchMode, PlatformCapabilities, PlatformError, SecretStorePolicy, SoundCue,
+};
 use cbx_platform_shared::{
     SystemBackend, query_unix_utc_offset_seconds, swap_directories_with_rollback,
     validate_external_http_url, validate_reveal_path,
@@ -226,6 +228,71 @@ mod linux_imp {
             .map_err(|err| PlatformError::Unsupported(format!("open browser failed: {err}")))?;
         Ok(())
     }
+
+    #[derive(Clone, Copy)]
+    enum LinuxCliAudioPlayer {
+        PipeWire,
+        PulseAudio,
+        Alsa,
+    }
+
+    impl LinuxCliAudioPlayer {
+        const fn binary_and_args(self) -> (&'static str, &'static [&'static str]) {
+            match self {
+                Self::PipeWire => ("pw-play", &["-"]),
+                Self::PulseAudio => ("paplay", &[]),
+                Self::Alsa => ("aplay", &["-q", "-"]),
+            }
+        }
+    }
+
+    fn detect_linux_cli_audio_player() -> Option<LinuxCliAudioPlayer> {
+        let path_var = std::env::var_os("PATH")?;
+        for candidate in [
+            LinuxCliAudioPlayer::PipeWire,
+            LinuxCliAudioPlayer::PulseAudio,
+            LinuxCliAudioPlayer::Alsa,
+        ] {
+            let (bin, _) = candidate.binary_and_args();
+            if std::env::split_paths(&path_var).any(|dir| dir.join(bin).is_file()) {
+                return Some(candidate);
+            }
+        }
+        None
+    }
+
+    pub(super) fn play_sound_cue_on_linux(cue: cbx_model::SoundCue) {
+        use std::io::Write;
+        use std::process::Stdio;
+        use std::sync::OnceLock;
+
+        static PLAYER: OnceLock<Option<LinuxCliAudioPlayer>> = OnceLock::new();
+        let Some(player) = *PLAYER.get_or_init(detect_linux_cli_audio_player) else {
+            return;
+        };
+        if !cbx_platform_shared::try_acquire_global_audio_cue_slot() {
+            return;
+        }
+        let wav_bytes = cbx_platform_shared::sound_cue_wav_bytes(cue);
+        let (bin, args) = player.binary_and_args();
+        let _ = std::thread::Builder::new()
+            .name("cbx-audio-cue".to_owned())
+            .spawn(move || {
+                let Ok(mut child) = Command::new(bin)
+                    .args(args)
+                    .stdin(Stdio::piped())
+                    .stdout(Stdio::null())
+                    .stderr(Stdio::null())
+                    .spawn()
+                else {
+                    return;
+                };
+                if let Some(mut stdin) = child.stdin.take() {
+                    let _ = stdin.write_all(wav_bytes);
+                }
+                let _ = child.wait();
+            });
+    }
 }
 
 impl SystemBackend for LinuxSystemBackend {
@@ -347,6 +414,17 @@ impl SystemBackend for LinuxSystemBackend {
             Err(PlatformError::Unsupported(
                 "Linux file manager reveal is unavailable on non-Linux target".to_owned(),
             ))
+        }
+    }
+
+    fn play_sound_cue(&self, cue: SoundCue) {
+        #[cfg(target_os = "linux")]
+        {
+            linux_imp::play_sound_cue_on_linux(cue);
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = cue;
         }
     }
 }

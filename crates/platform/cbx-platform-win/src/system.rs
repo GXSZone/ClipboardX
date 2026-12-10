@@ -9,7 +9,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::{OcrError, OcrOutput, OcrProvider, PlatformCapabilities, PlatformError};
+use cbx_model::{OcrError, OcrOutput, OcrProvider, PlatformCapabilities, PlatformError, SoundCue};
 use cbx_platform_shared::{SystemBackend, validate_external_http_url, validate_reveal_path};
 
 #[cfg(target_os = "windows")]
@@ -334,6 +334,28 @@ mod win_impl {
     pub(super) fn configure_background_child_command(cmd: &mut Command) {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+
+    pub(super) fn play_wav_bytes_async(wav_bytes: &'static [u8]) {
+        const WINMM_SND_ASYNC: u32 = 0x0001;
+        const WINMM_SND_NODEFAULT: u32 = 0x0002;
+        const WINMM_SND_MEMORY: u32 = 0x0004;
+
+        #[link(name = "winmm")]
+        unsafe extern "system" {
+            fn PlaySoundW(psz_sound: *const u8, hmod: *mut std::ffi::c_void, fdw_sound: u32)
+            -> i32;
+        }
+
+        // SAFETY: `wav_bytes` is backed by a `'static` `OnceLock<Vec<u8>>` buffer that remains
+        // immutable and valid for the lifetime of the process while WinMM streams it asynchronously.
+        unsafe {
+            let _ = PlaySoundW(
+                wav_bytes.as_ptr(),
+                std::ptr::null_mut(),
+                WINMM_SND_MEMORY | WINMM_SND_ASYNC | WINMM_SND_NODEFAULT,
+            );
+        }
+    }
 }
 
 #[cfg(target_os = "windows")]
@@ -546,6 +568,12 @@ impl SystemBackend for WinSystemBackend {
 
     fn configure_background_child_command(&self, cmd: &mut Command) {
         win_impl::configure_background_child_command(cmd);
+    }
+
+    fn play_sound_cue(&self, cue: SoundCue) {
+        if cbx_platform_shared::try_acquire_global_audio_cue_slot() {
+            win_impl::play_wav_bytes_async(cbx_platform_shared::sound_cue_wav_bytes(cue));
+        }
     }
 }
 

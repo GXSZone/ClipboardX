@@ -3,7 +3,7 @@
 
 use std::rc::Rc;
 
-use cbx_model::{AppConfig, CapabilityState, LayoutSpec, PasteActionMode};
+use cbx_model::{AppConfig, CapabilityState, LayoutSpec, PasteActionMode, SoundCue};
 use cbx_ui_primitives::ThemePalette;
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, div, px};
@@ -170,6 +170,69 @@ impl SettingsView {
             }),
         );
 
+        let rt_snd_copy = Rc::clone(&self.runtime);
+        let rt_snd_paste = Rc::clone(&self.runtime);
+        let sound_cues_row = two_col_row(
+            div()
+                .w_full()
+                .debug_selector(|| "toggle-sound-on-copy".to_owned())
+                .child(bento_switch_card(
+                    "toggle-sound-on-copy",
+                    &crate::t!("settings.general.sound_on_copy"),
+                    &crate::t!("settings.general.sound_on_copy_sub"),
+                    cfg.sound_on_copy,
+                    false,
+                    s,
+                    bold,
+                    palette,
+                    cx.listener(move |_, _, _, cx| {
+                        let mut enabled_now = false;
+                        rt_snd_copy.update_config(|c| {
+                            c.sound_on_copy = !c.sound_on_copy;
+                            enabled_now = c.sound_on_copy;
+                        });
+                        if enabled_now {
+                            rt_snd_copy
+                                .platform
+                                .system
+                                .play_sound_cue(SoundCue::CopyCaptured);
+                        }
+                        cx.notify();
+                    }),
+                ))
+                .into_any_element(),
+            div()
+                .w_full()
+                .debug_selector(|| "toggle-sound-on-paste".to_owned())
+                .child(bento_switch_card(
+                    "toggle-sound-on-paste",
+                    &crate::t!("settings.general.sound_on_paste"),
+                    &crate::t!("settings.general.sound_on_paste_sub"),
+                    cfg.sound_on_paste,
+                    false,
+                    s,
+                    bold,
+                    palette,
+                    cx.listener(move |_, _, _, cx| {
+                        let mut enabled_now = false;
+                        rt_snd_paste.update_config(|c| {
+                            c.sound_on_paste = !c.sound_on_paste;
+                            enabled_now = c.sound_on_paste;
+                        });
+                        if enabled_now {
+                            rt_snd_paste
+                                .platform
+                                .system
+                                .play_sound_cue(SoundCue::PasteDispatched);
+                        }
+                        cx.notify();
+                    }),
+                ))
+                .into_any_element(),
+            8.0,
+            s,
+        );
+
         let external_editor_card =
             bento_subcard(9.5, 13.0, 6.0, LayoutSpec::SETTINGS_CARD_RADIUS, s, palette)
                 .id("external-editor-card")
@@ -274,6 +337,7 @@ impl SettingsView {
             .child(row_a)
             .child(dual_image_card)
             .child(hide_fav_card)
+            .child(sound_cues_row)
             .child(external_editor_card)
             .child(sec_head(
                 &crate::t!("settings.general.tray_startup_section_title"),
