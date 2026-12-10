@@ -11,7 +11,8 @@ use std::time::{Duration, Instant};
 
 use cbx_model::{ClipboardPayload, HoverPopupPlacement};
 use cbx_ui_primitives::{
-    MotionSpec, ThemePalette, ThemeSignature, ease_out_expo_cubic, lerp_f32, sync_readonly_textarea,
+    MotionSpec, ThemePalette, ThemeSignature, ease_out_expo_cubic, lerp_f32,
+    reset_blind_drag_click_guard, sync_readonly_textarea,
 };
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
@@ -229,7 +230,7 @@ impl HoverPreviewPopupView {
         cx: &mut Context<'_, Self>,
     ) {
         let payload = ClipboardPayload::Text { plain: text };
-        let _ = self.runtime.platform.write_clipboard(&payload);
+        let _ = self.runtime.write_clipboard_with_copy_cue(&payload);
         let key_shared: SharedString = key.into();
         self.copied_feedback = Some((key_shared, Instant::now()));
         cx.notify();
@@ -305,6 +306,9 @@ impl Render for HoverPreviewPopupView {
             .size_full()
             .p(px(hover_popup_shadow_margin()))
             .bg(gpui_kit::transparent_black())
+            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                reset_blind_drag_click_guard();
+            })
             .flex()
             .items_center()
             .when(on_left, |d| d.justify_end())

@@ -32,6 +32,27 @@ pub(crate) enum AutoPasteDispatch {
     DegradeSilentUnsupported,
 }
 
+/// Resolves which [`SoundCue`], if any, should play for an explicit clipboard copy or paste
+/// invocation across keyboard shortcuts, mouse clicks, sequential queues, and drag-out actions.
+pub(crate) const fn resolve_sound_cue_for_action(
+    copy_only: bool,
+    paste_mode: PasteActionMode,
+    sound_on_copy: bool,
+    sound_on_paste: bool,
+) -> Option<SoundCue> {
+    if copy_only || matches!(paste_mode, PasteActionMode::CopyOnly) {
+        if sound_on_copy {
+            Some(SoundCue::CopyCaptured)
+        } else {
+            None
+        }
+    } else if sound_on_paste {
+        Some(SoundCue::PasteDispatched)
+    } else {
+        None
+    }
+}
+
 /// Classifies how Stage-2 auto-paste should proceed without hiding missing Accessibility trust.
 pub(crate) const fn classify_auto_paste_dispatch(
     copy_only: bool,
@@ -316,15 +337,38 @@ impl AppRuntime {
         self.handle_auto_paste_dispatch(false, cfg.paste_mode, "raw text auto-paste");
     }
 
-    fn emit_paste_or_copy_sound_cue(&self, cfg: &AppConfig, copy_only: bool) {
-        if copy_only || cfg.paste_mode == PasteActionMode::CopyOnly {
-            if cfg.sound_on_copy {
-                self.platform.system.play_sound_cue(SoundCue::CopyCaptured);
-            }
-        } else if cfg.sound_on_paste {
+    /// Writes `payload` to the OS clipboard with internal loop-guard marking and plays
+    /// [`SoundCue::CopyCaptured`] when `sound_on_copy` is enabled, unifying keyboard and mouse
+    /// copy feedback across all panels, popups, and utility controls.
+    pub fn write_clipboard_with_copy_cue(
+        &self,
+        payload: &ClipboardPayload,
+    ) -> Result<(), PlatformError> {
+        self.platform.write_clipboard(payload)?;
+        if self.snapshot_config().sound_on_copy {
+            self.platform.system.play_sound_cue(SoundCue::CopyCaptured);
+        }
+        Ok(())
+    }
+
+    /// Plays [`SoundCue::PasteDispatched`] when `sound_on_paste` is enabled (used for completed
+    /// native drag-and-drop paste operations).
+    pub fn emit_paste_sound_cue_if_enabled(&self) {
+        if self.snapshot_config().sound_on_paste {
             self.platform
                 .system
                 .play_sound_cue(SoundCue::PasteDispatched);
+        }
+    }
+
+    pub(super) fn emit_paste_or_copy_sound_cue(&self, cfg: &AppConfig, copy_only: bool) {
+        if let Some(cue) = resolve_sound_cue_for_action(
+            copy_only,
+            cfg.paste_mode,
+            cfg.sound_on_copy,
+            cfg.sound_on_paste,
+        ) {
+            self.platform.system.play_sound_cue(cue);
         }
     }
 
@@ -600,6 +644,50 @@ mod tests {
                         assert_eq!(outcome, AutoPasteDispatch::BlockedMissingAccessibility);
                     } else {
                         assert_eq!(outcome, AutoPasteDispatch::DegradeSilentUnsupported);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn counterexample_mouse_copy_only_and_paste_actions_emit_consistent_sound_cues() {
+        assert_eq!(
+            resolve_sound_cue_for_action(true, PasteActionMode::AutoPaste, true, false),
+            Some(SoundCue::CopyCaptured)
+        );
+        assert_eq!(
+            resolve_sound_cue_for_action(false, PasteActionMode::CopyOnly, true, true),
+            Some(SoundCue::CopyCaptured)
+        );
+        assert_eq!(
+            resolve_sound_cue_for_action(false, PasteActionMode::AutoPaste, false, true),
+            Some(SoundCue::PasteDispatched)
+        );
+        assert_eq!(
+            resolve_sound_cue_for_action(true, PasteActionMode::AutoPaste, false, true),
+            None
+        );
+    }
+
+    #[test]
+    fn property_sound_cue_resolution_is_total_and_respects_independent_toggles() {
+        for copy_only in [false, true] {
+            for paste_mode in [PasteActionMode::AutoPaste, PasteActionMode::CopyOnly] {
+                for sound_on_copy in [false, true] {
+                    for sound_on_paste in [false, true] {
+                        let cue = resolve_sound_cue_for_action(
+                            copy_only,
+                            paste_mode,
+                            sound_on_copy,
+                            sound_on_paste,
+                        );
+                        let is_copy_semantic = copy_only || paste_mode == PasteActionMode::CopyOnly;
+                        if is_copy_semantic {
+                            assert_eq!(cue, sound_on_copy.then_some(SoundCue::CopyCaptured));
+                        } else {
+                            assert_eq!(cue, sound_on_paste.then_some(SoundCue::PasteDispatched));
+                        }
                     }
                 }
             }

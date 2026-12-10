@@ -199,11 +199,6 @@ pub(super) fn start_background_clipboard_watcher(
             let is_image_event = event.payload.kind() == ClipKind::Image;
             match engine.ingest_event(event) {
                 Ok(Some(id)) => {
-                    if cfg_snap.sound_on_copy {
-                        platform_for_watch
-                            .system
-                            .play_sound_cue(SoundCue::CopyCaptured);
-                    }
                     let auto_enqueued = paste_queue
                         .lock()
                         .map(|mut q| q.on_captured_clip(id))
@@ -220,6 +215,11 @@ pub(super) fn start_background_clipboard_watcher(
                     }
                     if is_image_event {
                         platform_for_watch.system.trim_process_working_set();
+                    }
+                    if cfg_snap.sound_on_copy {
+                        platform_for_watch
+                            .system
+                            .play_sound_cue(SoundCue::CopyCaptured);
                     }
                 }
                 Ok(None) => {}

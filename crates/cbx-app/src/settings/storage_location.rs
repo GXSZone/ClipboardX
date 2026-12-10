@@ -428,7 +428,7 @@ impl SettingsView {
                         let payload = ClipboardPayload::Text {
                             plain: dir_for_copy.clone(),
                         };
-                        let _ = rt_copy.platform.write_clipboard(&payload);
+                        let _ = rt_copy.write_clipboard_with_copy_cue(&payload);
                         let msg = crate::t!("settings.storage.path_copied_msg").into_owned();
                         this.storage_status = Some((msg.clone(), false));
                         this.show_feedback_toast(msg, false, cx);

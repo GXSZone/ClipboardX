@@ -132,8 +132,7 @@ impl AppRuntime {
     /// suppression active so the report never pollutes clipboard history.
     pub fn copy_diagnostic_report_to_clipboard(&self) -> Result<(), ClipboardXError> {
         let plain = self.generate_diagnostic_markdown();
-        self.platform
-            .write_clipboard(&cbx_model::ClipboardPayload::Text { plain })
+        self.write_clipboard_with_copy_cue(&cbx_model::ClipboardPayload::Text { plain })
             .map_err(ClipboardXError::Platform)
     }
 

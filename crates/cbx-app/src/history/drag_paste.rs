@@ -6,7 +6,7 @@ use std::path::PathBuf;
 use std::sync::Arc;
 
 use cbx_model::{ClipItemId, ClipKind, RgbHex, SmartSubtype};
-use cbx_platform::{NativeDragData, write_temp_drag_png};
+use cbx_platform::{NativeDragData, NativeDragOutcome, write_temp_drag_png};
 use cbx_platform_shared::NativeDragBadgeVisual;
 use cbx_ui_primitives::{ThemePalette, extract_color_swatch_hsla};
 use gpui_kit::{Context, Hsla, MouseButton, MouseMoveEvent, MouseUpEvent, Rgba, Window};
@@ -421,13 +421,18 @@ impl HistoryPanel {
             return;
         };
         let drag_backend = Arc::clone(&self.runtime.platform.drag);
+        let runtime_for_drag = std::rc::Rc::clone(&self.runtime);
         cx.notify();
         // Defer modal OS native drag execution to the top-level foreground executor tick so it
         // runs outside GPUI's `AppCell`/`Entity` mutable borrow stack and prevents re-entrancy.
         cx.foreground_executor()
             .spawn(async move {
                 let _guard = guard;
-                let _ = drag_backend.start_native_drag_with_badge(&drag_data, Some(&badge));
+                if drag_backend.start_native_drag_with_badge(&drag_data, Some(&badge))
+                    == NativeDragOutcome::Dropped
+                {
+                    runtime_for_drag.emit_paste_sound_cue_if_enabled();
+                }
             })
             .detach();
     }

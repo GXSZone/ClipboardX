@@ -336,26 +336,267 @@ mod win_impl {
     pub(super) fn configure_background_child_command(cmd: &mut Command) {
         cmd.creation_flags(CREATE_NO_WINDOW);
     }
+}
 
-    pub(super) fn play_wav_bytes_async(wav_bytes: &'static [u8]) {
-        const WINMM_SND_ASYNC: u32 = 0x0001;
-        const WINMM_SND_NODEFAULT: u32 = 0x0002;
-        const WINMM_SND_MEMORY: u32 = 0x0004;
+/// Application-session WinMM `waveOutOpen` PCM cue player with lazy 60-second idle device lease.
+///
+/// Unlike legacy `PlaySoundW` (which routes through the Windows System Notification session and
+/// is suppressed under `QUNS_BUSY` / Focus Assist while reopening and closing the codec on every
+/// short cue), `waveOutOpen(WAVE_MAPPER)` opens a standard application audio stream on first use,
+/// reuses the warm `HWAVEOUT` handle across consecutive copy/paste operations, and automatically
+/// closes the handle after 60 seconds of silence so default or idle sessions hold zero audio handles.
+#[cfg(target_os = "windows")]
+mod win_audio {
+    use std::ffi::c_void;
+    use std::ptr;
+    use std::sync::OnceLock;
+    use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
+    use std::time::Duration;
 
-        #[link(name = "winmm")]
-        unsafe extern "system" {
-            fn PlaySoundW(psz_sound: *const u8, hmod: *mut std::ffi::c_void, fdw_sound: u32)
-            -> i32;
+    use cbx_model::SoundCue;
+    use cbx_platform_shared::{AUDIO_CUE_SAMPLE_RATE_HZ, sound_cue_pcm_bytes};
+    use windows::Win32::System::Threading::{CreateEventW, ResetEvent, WaitForSingleObject};
+
+    use crate::ffi::win32_hwnd::OwnedHandle;
+
+    const WAVE_MAPPER: u32 = u32::MAX;
+    const WAVE_FORMAT_PCM: u16 = 1;
+    const CALLBACK_EVENT: u32 = 0x0005_0000;
+    const WHDR_DONE: u32 = 0x0000_0001;
+    const WHDR_PREPARED: u32 = 0x0000_0002;
+    const MMSYSERR_NOERROR: u32 = 0;
+    const AUDIO_DEVICE_IDLE_LEASE: Duration = Duration::from_secs(60);
+
+    #[repr(C, packed)]
+    pub(super) struct WaveFormatEx {
+        w_format_tag: u16,
+        n_channels: u16,
+        n_samples_per_sec: u32,
+        n_avg_bytes_per_sec: u32,
+        n_block_align: u16,
+        w_bits_per_sample: u16,
+        cb_size: u16,
+    }
+
+    #[repr(C)]
+    pub(super) struct WaveHdr {
+        lp_data: *mut u8,
+        dw_buffer_length: u32,
+        dw_bytes_recorded: u32,
+        dw_user: usize,
+        dw_flags: u32,
+        dw_loops: u32,
+        lp_next: *mut WaveHdr,
+        reserved: usize,
+    }
+
+    #[link(name = "winmm")]
+    unsafe extern "system" {
+        fn waveOutOpen(
+            phwo: *mut *mut c_void,
+            u_device_id: u32,
+            pwfx: *const WaveFormatEx,
+            dw_callback: usize,
+            dw_instance: usize,
+            fdw_open: u32,
+        ) -> u32;
+        fn waveOutPrepareHeader(hwo: *mut c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+        fn waveOutWrite(hwo: *mut c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+        fn waveOutUnprepareHeader(hwo: *mut c_void, pwh: *mut WaveHdr, cbwh: u32) -> u32;
+        fn waveOutReset(hwo: *mut c_void) -> u32;
+        fn waveOutClose(hwo: *mut c_void) -> u32;
+    }
+
+    struct WaveOutLease {
+        hwo: *mut c_void,
+        done_event: OwnedHandle,
+        pcm_scratch: Vec<u8>,
+    }
+
+    impl WaveOutLease {
+        fn open_default() -> Option<Self> {
+            // SAFETY: Creates an unnamed auto-reset Win32 event closed automatically by `OwnedHandle`.
+            let raw_event = unsafe { CreateEventW(None, false, false, None).ok()? };
+            let done_event = OwnedHandle::from_raw(raw_event)?;
+
+            let sample_rate = AUDIO_CUE_SAMPLE_RATE_HZ;
+            let wfx = WaveFormatEx {
+                w_format_tag: WAVE_FORMAT_PCM,
+                n_channels: 1,
+                n_samples_per_sec: sample_rate,
+                n_avg_bytes_per_sec: sample_rate.saturating_mul(2),
+                n_block_align: 2,
+                w_bits_per_sample: 16,
+                cb_size: 0,
+            };
+
+            let mut hwo: *mut c_void = ptr::null_mut();
+            // SAFETY: `wfx` is a valid 18-byte `WAVE_FORMAT_PCM` descriptor and `done_event`
+            // outlives `hwo` because `Drop` closes `hwo` before `done_event` drops.
+            let rc = unsafe {
+                waveOutOpen(
+                    &mut hwo,
+                    WAVE_MAPPER,
+                    &wfx,
+                    done_event.as_raw().0 as usize,
+                    0,
+                    CALLBACK_EVENT,
+                )
+            };
+            if rc != MMSYSERR_NOERROR || hwo.is_null() {
+                return None;
+            }
+
+            Some(Self {
+                hwo,
+                done_event,
+                pcm_scratch: Vec::with_capacity(16_384),
+            })
         }
 
-        // SAFETY: `wav_bytes` is backed by a `'static` `OnceLock<Vec<u8>>` buffer that remains
-        // immutable and valid for the lifetime of the process while WinMM streams it asynchronously.
-        unsafe {
-            let _ = PlaySoundW(
-                wav_bytes.as_ptr(),
-                std::ptr::null_mut(),
-                WINMM_SND_MEMORY | WINMM_SND_ASYNC | WINMM_SND_NODEFAULT,
-            );
+        fn play_pcm_blocking(
+            &mut self,
+            pcm: &[u8],
+            rx: &mpsc::Receiver<SoundCue>,
+        ) -> Result<Option<SoundCue>, ()> {
+            if pcm.is_empty() {
+                return Ok(None);
+            }
+            self.pcm_scratch.clear();
+            self.pcm_scratch.extend_from_slice(pcm);
+
+            let Ok(buf_len) = u32::try_from(self.pcm_scratch.len()) else {
+                return Ok(None);
+            };
+            let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
+            let mut hdr = WaveHdr {
+                lp_data: self.pcm_scratch.as_mut_ptr(),
+                dw_buffer_length: buf_len,
+                dw_bytes_recorded: 0,
+                dw_user: 0,
+                dw_flags: 0,
+                dw_loops: 0,
+                lp_next: ptr::null_mut(),
+                reserved: 0,
+            };
+
+            // SAFETY: Resets any stale `WOM_OPEN` signal before preparing and queuing `hdr`.
+            // `self.pcm_scratch` and `hdr` remain pinned on this stack frame until `waveOutReset`
+            // / `WHDR_DONE` completes and `waveOutUnprepareHeader` returns.
+            unsafe {
+                let _ = ResetEvent(self.done_event.as_raw());
+                if waveOutPrepareHeader(self.hwo, &mut hdr, hdr_size) != MMSYSERR_NOERROR {
+                    return Err(());
+                }
+                let write_rc = waveOutWrite(self.hwo, &mut hdr, hdr_size);
+                if write_rc != MMSYSERR_NOERROR {
+                    let _ = waveOutUnprepareHeader(self.hwo, &mut hdr, hdr_size);
+                    return Err(());
+                }
+
+                let mut preempted_cue: Option<SoundCue> = None;
+                for _ in 0..16 {
+                    let flags = ptr::read_volatile(&hdr.dw_flags);
+                    if (flags & WHDR_DONE) != 0 {
+                        break;
+                    }
+                    if let Ok(mut newer) = rx.try_recv() {
+                        while let Ok(latest) = rx.try_recv() {
+                            newer = latest;
+                        }
+                        preempted_cue = Some(newer);
+                        let _ = waveOutReset(self.hwo);
+                        break;
+                    }
+                    let _ = WaitForSingleObject(self.done_event.as_raw(), 30);
+                }
+
+                if (ptr::read_volatile(&hdr.dw_flags) & WHDR_DONE) == 0 {
+                    let _ = waveOutReset(self.hwo);
+                }
+                if (ptr::read_volatile(&hdr.dw_flags) & WHDR_PREPARED) != 0 {
+                    let _ = waveOutUnprepareHeader(self.hwo, &mut hdr, hdr_size);
+                }
+                Ok(preempted_cue)
+            }
+        }
+    }
+
+    impl Drop for WaveOutLease {
+        fn drop(&mut self) {
+            if !self.hwo.is_null() {
+                // SAFETY: `self.hwo` was opened by `waveOutOpen` and has no prepared headers in flight.
+                unsafe {
+                    let _ = waveOutReset(self.hwo);
+                    let _ = waveOutClose(self.hwo);
+                }
+                self.hwo = ptr::null_mut();
+            }
+        }
+    }
+
+    fn audio_worker_loop(rx: mpsc::Receiver<SoundCue>) {
+        let mut lease: Option<WaveOutLease> = None;
+        let mut next_cue: Option<SoundCue> = None;
+
+        loop {
+            let mut cue = if let Some(pending) = next_cue.take() {
+                pending
+            } else if lease.is_some() {
+                match rx.recv_timeout(AUDIO_DEVICE_IDLE_LEASE) {
+                    Ok(c) => c,
+                    Err(RecvTimeoutError::Timeout) => {
+                        lease = None;
+                        continue;
+                    }
+                    Err(RecvTimeoutError::Disconnected) => break,
+                }
+            } else {
+                match rx.recv() {
+                    Ok(c) => c,
+                    Err(_) => break,
+                }
+            };
+
+            while let Ok(latest) = rx.try_recv() {
+                cue = latest;
+            }
+
+            if lease.is_none() {
+                lease = WaveOutLease::open_default();
+            }
+
+            let pcm = sound_cue_pcm_bytes(cue);
+            let mut retry_reopen = false;
+            if let Some(active) = lease.as_mut() {
+                match active.play_pcm_blocking(pcm, &rx) {
+                    Ok(preempted) => next_cue = preempted,
+                    Err(()) => retry_reopen = true,
+                }
+            }
+            if retry_reopen {
+                lease = WaveOutLease::open_default();
+                if let Some(active) = lease.as_mut()
+                    && let Ok(preempted) = active.play_pcm_blocking(pcm, &rx)
+                {
+                    next_cue = preempted;
+                }
+            }
+        }
+    }
+
+    pub(super) fn enqueue_sound_cue(cue: SoundCue) {
+        static AUDIO_TX: OnceLock<Option<SyncSender<SoundCue>>> = OnceLock::new();
+        let sender = AUDIO_TX.get_or_init(|| {
+            let (tx, rx) = mpsc::sync_channel::<SoundCue>(4);
+            std::thread::Builder::new()
+                .name("cbx-win-audio".to_owned())
+                .spawn(move || audio_worker_loop(rx))
+                .ok()
+                .map(|_| tx)
+        });
+        if let Some(tx) = sender {
+            let _ = tx.try_send(cue);
         }
     }
 }
@@ -574,7 +815,7 @@ impl SystemBackend for WinSystemBackend {
 
     fn play_sound_cue(&self, cue: SoundCue) {
         if cbx_platform_shared::try_acquire_global_audio_cue_slot() {
-            win_impl::play_wav_bytes_async(cbx_platform_shared::sound_cue_wav_bytes(cue));
+            win_audio::enqueue_sound_cue(cue);
         }
     }
 }
@@ -698,6 +939,20 @@ mod tests {
         assert!(backend.atomic_swap_directories(&dir_a, &missing).is_err());
 
         let _ = std::fs::remove_dir_all(&root);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn win_audio_mm_headers_match_exact_win32_abi_sizes() {
+        assert_eq!(std::mem::size_of::<win_audio::WaveFormatEx>(), 18);
+        assert_eq!(
+            std::mem::size_of::<win_audio::WaveHdr>(),
+            if cfg!(target_pointer_width = "64") {
+                48
+            } else {
+                32
+            }
+        );
     }
 
     #[cfg(target_os = "windows")]

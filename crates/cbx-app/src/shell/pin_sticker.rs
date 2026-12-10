@@ -582,7 +582,7 @@ impl PinStickerView {
 
     pub(super) fn copy_plain_snippet(&mut self, text: String, cx: &mut Context<'_, Self>) {
         let payload = ClipboardPayload::Text { plain: text };
-        if self.runtime.platform.write_clipboard(&payload).is_ok() {
+        if self.runtime.write_clipboard_with_copy_cue(&payload).is_ok() {
             self.set_copied_toast(t!("pin.copied").into_owned(), cx);
         }
     }

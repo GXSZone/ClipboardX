@@ -85,7 +85,7 @@ impl HistoryPanel {
             });
         if let Some(username) = username_opt.filter(|u| !u.is_empty()) {
             let payload = ClipboardPayload::Text { plain: username };
-            if self.runtime.platform.write_clipboard(&payload).is_ok() {
+            if self.runtime.write_clipboard_with_copy_cue(&payload).is_ok() {
                 self.show_toast(crate::t!("preview.copied").to_string(), cx);
             }
         }
@@ -102,7 +102,7 @@ impl HistoryPanel {
             let payload = ClipboardPayload::Text {
                 plain: secret.password.clone(),
             };
-            if self.runtime.platform.write_clipboard(&payload).is_ok() {
+            if self.runtime.write_clipboard_with_copy_cue(&payload).is_ok() {
                 self.show_toast(crate::t!("preview.copied").to_string(), cx);
             }
         }
@@ -113,7 +113,7 @@ impl HistoryPanel {
             && let Some(totp) = evaluate_totp_at(&secret.totp_secret, current_unix_seconds())
         {
             let payload = ClipboardPayload::Text { plain: totp.digits };
-            if self.runtime.platform.write_clipboard(&payload).is_ok() {
+            if self.runtime.write_clipboard_with_copy_cue(&payload).is_ok() {
                 self.show_toast(crate::t!("preview.copied").to_string(), cx);
             }
         }
@@ -294,7 +294,7 @@ impl HistoryPanel {
                     return;
                 }
                 let payload = ClipboardPayload::Text { plain: text };
-                let _ = runtime_snippet.platform.write_clipboard(&payload);
+                let _ = runtime_snippet.write_clipboard_with_copy_cue(&payload);
                 let _ = weak_snippet.update(cx, |panel, cx| {
                     panel.record_copied_feedback(key.to_string(), cx);
                 });

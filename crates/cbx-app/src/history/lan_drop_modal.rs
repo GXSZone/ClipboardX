@@ -337,8 +337,7 @@ impl HistoryPanel {
         };
         let _ = self
             .runtime
-            .platform
-            .write_clipboard(&ClipboardPayload::Text { plain: url });
+            .write_clipboard_with_copy_cue(&ClipboardPayload::Text { plain: url });
         if let Some(st) = self.lan_drop.as_mut() {
             st.url_copied_at = Some(Instant::now());
         }

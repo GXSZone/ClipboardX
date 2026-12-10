@@ -158,8 +158,7 @@ impl HistoryPanel {
         let hex = color.to_hex_uppercase();
         let _ = self
             .runtime
-            .platform
-            .write_clipboard(&ClipboardPayload::Text { plain: hex.clone() });
+            .write_clipboard_with_copy_cue(&ClipboardPayload::Text { plain: hex.clone() });
         let created_id = self
             .runtime
             .engine

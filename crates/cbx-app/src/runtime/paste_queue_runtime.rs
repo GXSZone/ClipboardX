@@ -178,6 +178,7 @@ impl AppRuntime {
                     let _ =
                         self.engine
                             .record_paste_usage(item_id, active_app, cfg.move_to_top_on_use);
+                    self.emit_paste_or_copy_sound_cue(&cfg, false);
                     let should_auto_paste = cfg.paste_mode == PasteActionMode::AutoPaste
                         && self.capabilities().auto_paste;
                     if should_auto_paste {

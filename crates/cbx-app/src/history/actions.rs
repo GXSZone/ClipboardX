@@ -208,7 +208,7 @@ impl HistoryPanel {
             }
             ContextMenuAction::ClipCopyOcr(ocr_text) => {
                 let payload = ClipboardPayload::Text { plain: ocr_text };
-                let _ = self.runtime.platform.write_clipboard(&payload);
+                let _ = self.runtime.write_clipboard_with_copy_cue(&payload);
                 self.record_copied_feedback("ocr".to_owned(), cx);
             }
             ContextMenuAction::ClipToggleFavorite(id) => {
@@ -741,7 +741,7 @@ impl HistoryPanel {
                     let payload = ClipboardPayload::Text {
                         plain: summary.ocr_text.trim().to_owned(),
                     };
-                    let _ = self.runtime.platform.write_clipboard(&payload);
+                    let _ = self.runtime.write_clipboard_with_copy_cue(&payload);
                     self.record_copied_feedback("ocr".to_owned(), cx);
                 }
                 true

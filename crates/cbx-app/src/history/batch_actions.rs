@@ -635,7 +635,7 @@ impl HistoryPanel {
             return;
         }
         let payload = ClipboardPayload::Text { plain: joined };
-        if let Err(err) = self.runtime.platform.write_clipboard(&payload) {
+        if let Err(err) = self.runtime.write_clipboard_with_copy_cue(&payload) {
             tracing::warn!(error = %err, "copy file paths to clipboard failed");
             return;
         }
