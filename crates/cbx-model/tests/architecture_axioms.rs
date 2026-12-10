@@ -1257,3 +1257,21 @@ fn linux_session_sandbox_provides_wl_seat_and_isolates_wayland_client_env() {
         "Wayland smoke sandbox must strip `DISPLAY` from the ClipboardX process so GPUI connects strictly over Wayland"
     );
 }
+
+#[test]
+fn windows_msvc_cargo_config_enforces_static_crt_for_portable_zero_dll_builds() {
+    let root = workspace_root();
+    let cfg_path = root.join(".cargo/config.toml");
+    let raw = fs::read_to_string(&cfg_path).unwrap_or_default();
+    assert!(
+        !raw.is_empty(),
+        "Windows static-CRT Cargo configuration must exist at {:?}",
+        cfg_path
+    );
+    assert!(
+        raw.contains("[target.x86_64-pc-windows-msvc]")
+            && raw.contains("[target.aarch64-pc-windows-msvc]")
+            && raw.contains("+crt-static"),
+        ".cargo/config.toml must enable `+crt-static` for Windows MSVC targets so portable binaries never require external VCRUNTIME140_1.dll"
+    );
+}

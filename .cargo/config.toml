@@ -1,0 +1,8 @@
+# Static Visual C++ runtime linkage for standalone Windows executables so portable builds run
+# out-of-the-box on locked-down enterprise VDI / cloud desktops without VCRUNTIME140_1.dll.
+
+[target.x86_64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]
+
+[target.aarch64-pc-windows-msvc]
+rustflags = ["-C", "target-feature=+crt-static"]

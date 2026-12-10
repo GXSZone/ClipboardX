@@ -67,6 +67,10 @@ jobs:
         shell: pwsh
         run: |
           New-Item -ItemType Directory -Force dist | Out-Null
+          $peAscii = [System.Text.Encoding]::ASCII.GetString([System.IO.File]::ReadAllBytes("target/release/${{ matrix.bin }}"))
+          if ($peAscii -match "VCRUNTIME140") {
+            throw "Windows release binary still dynamically imports VCRUNTIME140*.dll; verify +crt-static in .cargo/config.toml"
+          }
           Copy-Item target/release/${{ matrix.bin }} dist/ClipboardX.exe
           Compress-Archive -Path dist/ClipboardX.exe -DestinationPath dist/clipboardx-windows-x86_64-portable.zip
           Remove-Item dist/ClipboardX.exe
