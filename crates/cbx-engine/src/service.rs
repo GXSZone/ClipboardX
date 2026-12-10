@@ -49,6 +49,14 @@ pub struct ClipboardService {
     store: HistoryStore,
 }
 
+/// Memory and item-count budget bounding in-memory undo snapshot capture during bulk deletions.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct UndoCaptureBudget {
+    pub max_items: usize,
+    pub max_single_blob_bytes: usize,
+    pub max_total_blob_bytes: usize,
+}
+
 impl ClipboardService {
     pub fn new(store: HistoryStore) -> Self {
         Self { store }
@@ -739,6 +747,69 @@ impl ClipboardService {
         Ok(self.store.delete_item(id)?)
     }
 
+    pub fn delete_items_batch(&self, ids: &[ClipItemId]) -> Result<usize, ClipboardXError> {
+        Ok(self.store.delete_items_batch(ids)?)
+    }
+
+    /// Captures undo snapshots for `ids` only when `ids.len() <= budget.max_items`, enforcing both
+    /// per-blob (`max_single_blob_bytes`) and aggregate (`max_total_blob_bytes`) byte caps so large
+    /// multi-hundred-image clears never trigger unbounded disk reads or memory spikes.
+    pub fn capture_items_for_undo_bounded(
+        &self,
+        ids: &[ClipItemId],
+        budget: UndoCaptureBudget,
+    ) -> Vec<DeletedClipSnapshot> {
+        if ids.is_empty() || ids.len() > budget.max_items {
+            return Vec::new();
+        }
+        let blobs = self.store.blobs();
+        let mut seen = std::collections::BTreeSet::new();
+        let mut total_blob_bytes = 0usize;
+        let mut out = Vec::with_capacity(ids.len());
+        for &id in ids {
+            if !seen.insert(id.0) {
+                continue;
+            }
+            let Ok(item) = self.store.get_item(id) else {
+                continue;
+            };
+            let blob_bytes = item.blob_ref.as_deref().and_then(|hash| {
+                let len = blobs.blob_file_len(hash);
+                let next_total = total_blob_bytes.saturating_add(len as usize);
+                if len > 0
+                    && len <= budget.max_single_blob_bytes as u64
+                    && next_total <= budget.max_total_blob_bytes
+                {
+                    let bytes = blobs.get_bytes(hash).ok()?;
+                    total_blob_bytes = total_blob_bytes.saturating_add(bytes.len());
+                    Some(bytes)
+                } else {
+                    None
+                }
+            });
+            let thumb_bytes = item.summary.thumb_ref.as_deref().and_then(|hash| {
+                let len = blobs.blob_file_len(hash);
+                let next_total = total_blob_bytes.saturating_add(len as usize);
+                if len > 0
+                    && len <= budget.max_single_blob_bytes as u64
+                    && next_total <= budget.max_total_blob_bytes
+                {
+                    let bytes = blobs.get_bytes(hash).ok()?;
+                    total_blob_bytes = total_blob_bytes.saturating_add(bytes.len());
+                    Some(bytes)
+                } else {
+                    None
+                }
+            });
+            out.push(DeletedClipSnapshot {
+                item,
+                blob_bytes,
+                thumb_bytes,
+            });
+        }
+        out
+    }
+
     /// Captures a full [`ClipItem`] plus its CAS blob and thumbnail payloads (when within
     /// `max_blob_bytes`) immediately prior to deletion so an in-memory undo stack can restore it.
     pub fn capture_item_for_undo(
@@ -856,6 +927,14 @@ impl ClipboardService {
         group_id: Option<GroupId>,
     ) -> Result<(), ClipboardXError> {
         Ok(self.store.assign_group(item_id, group_id)?)
+    }
+
+    pub fn assign_group_batch(
+        &self,
+        ids: &[ClipItemId],
+        group_id: Option<GroupId>,
+    ) -> Result<usize, ClipboardXError> {
+        Ok(self.store.assign_group_batch(ids, group_id)?)
     }
 
     pub fn prune_retention(&self, policy: &RetentionPolicy) -> Result<usize, ClipboardXError> {

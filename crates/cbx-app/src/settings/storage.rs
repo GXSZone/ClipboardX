@@ -410,27 +410,41 @@ impl SettingsView {
                     s,
                     cx.listener({
                         let locale = cfg.locale;
-                        move |this, _, _, cx| match rt_prune.engine.prune_retention() {
-                            Ok(removed) => {
-                                let _ = rt_prune.engine.reclaim_disk_space();
-                                this.refresh_tab_metrics(SettingsTab::StorageBackup);
-                                let msg = format_prune_feedback_message(
-                                    locale,
-                                    removed,
-                                    this.cached_total_count,
-                                    this.cached_storage_usage.total_bytes(),
-                                );
-                                this.retention_action_status = Some((msg.clone(), false));
-                                this.storage_status = Some((msg.clone(), false));
-                                rt_prune.notify_ui(UiEvent::HistoryUpdated);
-                                this.show_feedback_toast(msg, false, cx);
-                            }
-                            Err(err) => {
-                                let msg = err.to_string();
-                                this.retention_action_status = Some((msg.clone(), true));
-                                this.storage_status = Some((msg.clone(), true));
-                                this.show_feedback_toast(msg, true, cx);
-                            }
+                        move |_, _, _, cx| {
+                            let rt_bg = Rc::clone(&rt_prune);
+                            let engine = rt_bg.engine.clone();
+                            cx.spawn(async move |this, cx| {
+                                let result = cx
+                                    .background_executor()
+                                    .spawn(async move {
+                                        let removed = engine.prune_retention()?;
+                                        let _ = engine.reclaim_disk_space();
+                                        Ok::<_, cbx_model::ClipboardXError>(removed)
+                                    })
+                                    .await;
+                                let _ = this.update(cx, |view, cx| match result {
+                                    Ok(removed) => {
+                                        view.refresh_tab_metrics(SettingsTab::StorageBackup);
+                                        let msg = format_prune_feedback_message(
+                                            locale,
+                                            removed,
+                                            view.cached_total_count,
+                                            view.cached_storage_usage.total_bytes(),
+                                        );
+                                        view.retention_action_status = Some((msg.clone(), false));
+                                        view.storage_status = Some((msg.clone(), false));
+                                        rt_bg.notify_ui(UiEvent::HistoryUpdated);
+                                        view.show_feedback_toast(msg, false, cx);
+                                    }
+                                    Err(err) => {
+                                        let msg = err.to_string();
+                                        view.retention_action_status = Some((msg.clone(), true));
+                                        view.storage_status = Some((msg.clone(), true));
+                                        view.show_feedback_toast(msg, true, cx);
+                                    }
+                                });
+                            })
+                            .detach();
                         }
                     }),
                 ))
@@ -449,32 +463,40 @@ impl SettingsView {
                     cx.listener({
                         let locale = cfg.locale;
                         move |this, _, _, cx| {
-                            let before_bytes = rt_reclaim.storage_breakdown().total_bytes();
-                            match rt_reclaim.engine.reclaim_disk_space() {
-                                Ok(()) => {
-                                    this.refresh_tab_metrics(SettingsTab::StorageBackup);
-                                    let after_bytes = this.cached_storage_usage.total_bytes();
-                                    let msg = format_reclaim_feedback_message(
-                                        locale,
-                                        before_bytes,
-                                        after_bytes,
-                                    );
-                                    this.retention_action_status = Some((msg.clone(), false));
-                                    this.storage_status = Some((msg.clone(), false));
-                                    this.show_feedback_toast(msg, false, cx);
-                                }
-                                Err(err) => {
-                                    let msg = crate::t!(
-                                        "settings.storage.reclaim_err_msg",
-                                        error = err.to_string()
-                                    )
-                                    .into_owned();
-                                    this.retention_action_status = Some((msg.clone(), true));
-                                    this.storage_status = Some((msg.clone(), true));
-                                    this.refresh_tab_metrics(SettingsTab::StorageBackup);
-                                    this.show_feedback_toast(msg, true, cx);
-                                }
-                            }
+                            let before_bytes = this.cached_storage_usage.total_bytes();
+                            let engine = rt_reclaim.engine.clone();
+                            cx.spawn(async move |this, cx| {
+                                let result = cx
+                                    .background_executor()
+                                    .spawn(async move { engine.reclaim_disk_space() })
+                                    .await;
+                                let _ = this.update(cx, |view, cx| match result {
+                                    Ok(()) => {
+                                        view.refresh_tab_metrics(SettingsTab::StorageBackup);
+                                        let after_bytes = view.cached_storage_usage.total_bytes();
+                                        let msg = format_reclaim_feedback_message(
+                                            locale,
+                                            before_bytes,
+                                            after_bytes,
+                                        );
+                                        view.retention_action_status = Some((msg.clone(), false));
+                                        view.storage_status = Some((msg.clone(), false));
+                                        view.show_feedback_toast(msg, false, cx);
+                                    }
+                                    Err(err) => {
+                                        let msg = crate::t!(
+                                            "settings.storage.reclaim_err_msg",
+                                            error = err.to_string()
+                                        )
+                                        .into_owned();
+                                        view.retention_action_status = Some((msg.clone(), true));
+                                        view.storage_status = Some((msg.clone(), true));
+                                        view.refresh_tab_metrics(SettingsTab::StorageBackup);
+                                        view.show_feedback_toast(msg, true, cx);
+                                    }
+                                });
+                            })
+                            .detach();
                         }
                     }),
                 ))
@@ -491,17 +513,29 @@ impl SettingsView {
                     false,
                     false,
                     s,
-                    cx.listener(move |this, _, _, cx| {
-                        let removed = rt_clear.engine.clear_unpinned().unwrap_or(0);
-                        let _ = rt_clear.engine.reclaim_disk_space();
-                        rt_clear.reconcile_paste_queue_against_snapshot();
-                        let msg = crate::t!("settings.storage.clear_unpinned_msg", count = removed)
-                            .into_owned();
-                        this.retention_action_status = Some((msg.clone(), false));
-                        this.storage_status = Some((msg.clone(), false));
-                        this.refresh_tab_metrics(SettingsTab::StorageBackup);
-                        rt_clear.notify_ui(UiEvent::HistoryUpdated);
-                        this.show_feedback_toast(msg, false, cx);
+                    cx.listener(move |_, _, _, cx| {
+                        let rt_bg = Rc::clone(&rt_clear);
+                        let engine = rt_bg.engine.clone();
+                        cx.spawn(async move |this, cx| {
+                            let removed = cx
+                                .background_executor()
+                                .spawn(async move { engine.clear_unpinned().unwrap_or(0) })
+                                .await;
+                            let _ = this.update(cx, |view, cx| {
+                                rt_bg.reconcile_paste_queue_against_snapshot();
+                                let msg = crate::t!(
+                                    "settings.storage.clear_unpinned_msg",
+                                    count = removed
+                                )
+                                .into_owned();
+                                view.retention_action_status = Some((msg.clone(), false));
+                                view.storage_status = Some((msg.clone(), false));
+                                view.refresh_tab_metrics(SettingsTab::StorageBackup);
+                                rt_bg.notify_ui(UiEvent::HistoryUpdated);
+                                view.show_feedback_toast(msg, false, cx);
+                            });
+                        })
+                        .detach();
                     }),
                 )),
         )

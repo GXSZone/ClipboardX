@@ -21,6 +21,9 @@ pub use crate::engine::{CoreEngine, DEFAULT_SNAPSHOT_QUERY_LIMIT, EngineWakeup, 
 use crate::service::DeletedClipSnapshot;
 use crate::snapshot::{RenderSnapshot, SnapshotReadHandle};
 
+pub type BatchDeleteOutcome = (usize, Vec<DeletedClipSnapshot>);
+pub type BatchRestoreOutcome = (usize, Option<ClipItemId>);
+
 /// Serialized command protocol processed sequentially by [`CoreEngineActor`].
 pub enum EngineCommand {
     IngestEvent {
@@ -99,6 +102,11 @@ pub enum EngineCommand {
         group_id: Option<GroupId>,
         reply: Option<Sender<Result<(), ClipboardXError>>>,
     },
+    AssignGroupBatch {
+        ids: Vec<ClipItemId>,
+        group_id: Option<GroupId>,
+        reply: Option<Sender<Result<usize, ClipboardXError>>>,
+    },
     AddItemTag {
         id: ClipItemId,
         tag: String,
@@ -118,9 +126,18 @@ pub enum EngineCommand {
         id: ClipItemId,
         reply: Option<Sender<Result<(), ClipboardXError>>>,
     },
+    DeleteItemsBatch {
+        ids: Vec<ClipItemId>,
+        undo_budget: Option<crate::service::UndoCaptureBudget>,
+        reply: Option<Sender<Result<BatchDeleteOutcome, ClipboardXError>>>,
+    },
     RestoreDeletedItem {
         snapshot: Box<DeletedClipSnapshot>,
         reply: Option<Sender<Result<Option<ClipItemId>, ClipboardXError>>>,
+    },
+    RestoreDeletedItemsBatch {
+        snapshots: Vec<DeletedClipSnapshot>,
+        reply: Option<Sender<Result<BatchRestoreOutcome, ClipboardXError>>>,
     },
     ClearUnpinned {
         reply: Option<Sender<Result<usize, ClipboardXError>>>,
@@ -486,6 +503,18 @@ impl CoreEngineActor {
         })
     }
 
+    pub fn assign_group_batch(
+        &self,
+        ids: Vec<ClipItemId>,
+        group_id: Option<GroupId>,
+    ) -> Result<usize, ClipboardXError> {
+        self.request(|reply| EngineCommand::AssignGroupBatch {
+            ids,
+            group_id,
+            reply: Some(reply),
+        })
+    }
+
     pub fn add_item_tag(
         &self,
         id: ClipItemId,
@@ -529,12 +558,34 @@ impl CoreEngineActor {
         })
     }
 
+    pub fn delete_items_batch(
+        &self,
+        ids: Vec<ClipItemId>,
+        undo_budget: Option<crate::service::UndoCaptureBudget>,
+    ) -> Result<(usize, Vec<DeletedClipSnapshot>), ClipboardXError> {
+        self.request(|reply| EngineCommand::DeleteItemsBatch {
+            ids,
+            undo_budget,
+            reply: Some(reply),
+        })
+    }
+
     pub fn restore_deleted_item(
         &self,
         snapshot: DeletedClipSnapshot,
     ) -> Result<Option<ClipItemId>, ClipboardXError> {
         self.request(|reply| EngineCommand::RestoreDeletedItem {
             snapshot: Box::new(snapshot),
+            reply: Some(reply),
+        })
+    }
+
+    pub fn restore_deleted_items_batch(
+        &self,
+        snapshots: Vec<DeletedClipSnapshot>,
+    ) -> Result<(usize, Option<ClipItemId>), ClipboardXError> {
+        self.request(|reply| EngineCommand::RestoreDeletedItemsBatch {
+            snapshots,
             reply: Some(reply),
         })
     }
@@ -984,6 +1035,14 @@ fn run_actor_loop(mut engine: CoreEngine, rx: Receiver<EngineCommand>) {
                 let res = engine.assign_group(item_id, group_id);
                 send_opt_reply(reply, res);
             }
+            EngineCommand::AssignGroupBatch {
+                ids,
+                group_id,
+                reply,
+            } => {
+                let res = engine.assign_group_batch(&ids, group_id);
+                send_opt_reply(reply, res);
+            }
             EngineCommand::AddItemTag { id, tag, reply } => {
                 let res = engine.add_item_tag(id, &tag);
                 send_opt_reply(reply, res);
@@ -1000,8 +1059,20 @@ fn run_actor_loop(mut engine: CoreEngine, rx: Receiver<EngineCommand>) {
                 let res = engine.delete_item(id);
                 send_opt_reply(reply, res);
             }
+            EngineCommand::DeleteItemsBatch {
+                ids,
+                undo_budget,
+                reply,
+            } => {
+                let res = engine.delete_items_batch(&ids, undo_budget);
+                send_opt_reply(reply, res);
+            }
             EngineCommand::RestoreDeletedItem { snapshot, reply } => {
                 let res = engine.restore_deleted_item(&snapshot);
+                send_opt_reply(reply, res);
+            }
+            EngineCommand::RestoreDeletedItemsBatch { snapshots, reply } => {
+                let res = engine.restore_deleted_items_batch(&snapshots);
                 send_opt_reply(reply, res);
             }
             EngineCommand::ClearUnpinned { reply } => {

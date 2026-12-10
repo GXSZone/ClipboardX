@@ -4,7 +4,7 @@
 
 use std::time::Instant;
 
-use cbx_engine::{ViewFilterState, apply_text_transform};
+use cbx_engine::{UndoCaptureBudget, ViewFilterState, apply_text_transform};
 use cbx_model::{
     ClipItemId, ClipKind, ClipboardPayload, FilterTab, GroupId, PinMoveDirection, TextTransformKind,
 };
@@ -36,9 +36,20 @@ pub(crate) const fn should_notify_moved_to_favorites(
 
 use super::{HistoryPanel, MAX_FETCH_LIMIT, PanelRequest, RowEntry};
 
-/// Maximum number of clips captured into the in-memory `UndoBatch` during a scoped clear so
-/// clearing dozens of filtered items remains undoable via `Ctrl/Cmd+Z` without unbounded memory spikes.
-const SCOPED_CLEAR_MAX_UNDO_ITEMS: usize = 64;
+/// Maximum number of clips captured into the in-memory `UndoBatch` during a bulk delete or scoped
+/// clear so small batches remain undoable via `Ctrl/Cmd+Z` without unbounded disk reads.
+const BATCH_UNDO_MAX_ITEMS: usize = 64;
+
+/// Aggregate CAS blob byte ceiling (`32 MiB`) across one `UndoBatch` capture.
+const BATCH_UNDO_MAX_TOTAL_BLOB_BYTES: usize = 32 * 1024 * 1024;
+
+const fn default_batch_undo_budget() -> UndoCaptureBudget {
+    UndoCaptureBudget {
+        max_items: BATCH_UNDO_MAX_ITEMS,
+        max_single_blob_bytes: UNDO_MAX_BLOB_BYTES,
+        max_total_blob_bytes: BATCH_UNDO_MAX_TOTAL_BLOB_BYTES,
+    }
+}
 
 impl HistoryPanel {
     /// Returns `true` when dual-pane history batch management mode is active.
@@ -199,56 +210,83 @@ impl HistoryPanel {
         self.refresh_items(cx);
     }
 
-    /// Deletes all multi-selected clips as a single atomic undo batch and clears checked items.
+    /// Deletes all multi-selected clips asynchronously inside a single atomic engine transaction
+    /// without blocking the GPUI UI thread, capturing bounded undo snapshots when within budget.
     pub(super) fn delete_multi_selected_with_undo(&mut self, cx: &mut Context<'_, Self>) {
         let ids: Vec<ClipItemId> = self.multi_selection.ordered_ids().to_vec();
         if ids.is_empty() {
             return;
         }
         self.batch_group_modal_open = false;
-        let mut snapshots = Vec::with_capacity(ids.len());
-        let mut deleted_count = 0usize;
-        for id in ids {
-            let snap = self
-                .runtime
-                .engine
-                .capture_undo_snapshot(id, UNDO_MAX_BLOB_BYTES)
-                .ok();
-            if self.runtime.engine.delete_item(id).is_ok() {
-                deleted_count += 1;
-                self.runtime.notify_clip_deleted_for_queue(id);
-                self.item_cache.remove(&id);
-                if let Some(s) = snap {
-                    snapshots.push(s);
-                }
-            }
-        }
         self.multi_selection.clear();
-        if !snapshots.is_empty() {
-            let now = Instant::now();
-            self.undo_stack.push_at(UndoBatch::new(snapshots, now), now);
-            let modifier = primary_shortcut_modifier_label();
-            let msg = if deleted_count == 1 {
-                crate::t!("toast.deleted_undo_single", modifier = modifier).to_string()
-            } else {
-                crate::t!(
-                    "toast.deleted_undo_batch",
-                    count = deleted_count,
-                    modifier = modifier
-                )
-                .to_string()
-            };
-            self.show_undo_toast(msg, cx);
-        }
-        self.refresh_items(cx);
-        if self.rows.is_empty() {
-            self.batch_manage_mode = false;
-        }
         cx.notify();
+
+        let engine = self.runtime.engine.clone();
+        let budget = default_batch_undo_budget();
+        let ids_for_cache = ids.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let out = engine.delete_items_batch(ids, Some(budget))?;
+                    if out.0 > 0 && out.1.is_empty() {
+                        let _ = engine.reclaim_disk_space();
+                    }
+                    Ok::<_, cbx_model::ClipboardXError>(out)
+                })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                match result {
+                    Ok((deleted_count, snapshots)) => {
+                        for id in &ids_for_cache {
+                            panel.item_cache.remove(id);
+                        }
+                        panel.runtime.reconcile_paste_queue_against_snapshot();
+                        panel.refresh_items(cx);
+                        if panel.rows.is_empty() {
+                            panel.batch_manage_mode = false;
+                        }
+                        if !snapshots.is_empty() {
+                            let now = Instant::now();
+                            panel
+                                .undo_stack
+                                .push_at(UndoBatch::new(snapshots, now), now);
+                            let modifier = primary_shortcut_modifier_label();
+                            let msg = if deleted_count == 1 {
+                                crate::t!("toast.deleted_undo_single", modifier = modifier)
+                                    .to_string()
+                            } else {
+                                crate::t!(
+                                    "toast.deleted_undo_batch",
+                                    count = deleted_count,
+                                    modifier = modifier
+                                )
+                                .to_string()
+                            };
+                            panel.show_undo_toast(msg, cx);
+                        } else if deleted_count > 0 {
+                            panel.show_toast(
+                                crate::t!(
+                                    "settings.storage.clear_unpinned_msg",
+                                    count = deleted_count as u64
+                                )
+                                .to_string(),
+                                cx,
+                            );
+                        }
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "batch delete multi-selected clips failed");
+                    }
+                }
+                cx.notify();
+            });
+        })
+        .detach();
     }
 
-    /// Restores the most recent non-expired deletion batch from the in-memory undo stack,
-    /// refreshes the history list, and selects the restored entry.
+    /// Restores the most recent non-expired deletion batch asynchronously in a single engine batch
+    /// command, refreshes the history list, and selects the restored entry.
     pub(super) fn undo_last_delete(&mut self, cx: &mut Context<'_, Self>) {
         let now = Instant::now();
         let Some(batch) = self.undo_stack.pop_valid_at(now) else {
@@ -256,35 +294,39 @@ impl HistoryPanel {
             cx.notify();
             return;
         };
-        let mut restored_first: Option<ClipItemId> = None;
-        let mut restored_count = 0usize;
-        for snap in batch.items.iter().rev() {
-            match self.runtime.engine.restore_deleted_item(snap.clone()) {
-                Ok(id_opt) => {
-                    restored_count += 1;
-                    if restored_first.is_none() {
-                        restored_first = id_opt;
+        self.toast_banner = None;
+        cx.notify();
+
+        let reversed_snapshots: Vec<_> = batch.items.into_iter().rev().collect();
+        let engine = self.runtime.engine.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { engine.restore_deleted_items_batch(reversed_snapshots) })
+                .await;
+            let _ = this.update(cx, |panel, cx| match result {
+                Ok((restored_count, restored_first)) => {
+                    panel.item_cache.clear();
+                    panel.refresh_items(cx);
+                    if let Some(restored_id) = restored_first {
+                        panel.select_clip_by_id(restored_id, cx);
+                    }
+                    if restored_count > 0 {
+                        let msg = if restored_count == 1 {
+                            crate::t!("toast.undo_restored_single").to_string()
+                        } else {
+                            crate::t!("toast.undo_restored_batch", count = restored_count)
+                                .to_string()
+                        };
+                        panel.show_toast(msg, cx);
                     }
                 }
                 Err(err) => {
-                    tracing::warn!(error = %err, "restore deleted clip item failed");
+                    tracing::warn!(error = %err, "restore deleted clip batch failed");
                 }
-            }
-        }
-        self.item_cache.clear();
-        self.toast_banner = None;
-        self.refresh_items(cx);
-        if let Some(restored_id) = restored_first {
-            self.select_clip_by_id(restored_id, cx);
-        }
-        if restored_count > 0 {
-            let msg = if restored_count == 1 {
-                crate::t!("toast.undo_restored_single").to_string()
-            } else {
-                crate::t!("toast.undo_restored_batch", count = restored_count).to_string()
-            };
-            self.show_toast(msg, cx);
-        }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn delete_selected(&mut self, cx: &mut Context<'_, Self>) {
@@ -402,30 +444,6 @@ impl HistoryPanel {
         if ids.is_empty() {
             return;
         }
-        let capture_undo = ids.len() <= SCOPED_CLEAR_MAX_UNDO_ITEMS;
-        let mut snapshots = Vec::new();
-        let mut deleted_count = 0usize;
-        for id in ids {
-            let snap = if capture_undo {
-                self.runtime
-                    .engine
-                    .capture_undo_snapshot(id, UNDO_MAX_BLOB_BYTES)
-                    .ok()
-            } else {
-                None
-            };
-            if self.runtime.engine.delete_item(id).is_ok() {
-                deleted_count += 1;
-                self.runtime.notify_clip_deleted_for_queue(id);
-                self.item_cache.remove(&id);
-                if let Some(s) = snap {
-                    snapshots.push(s);
-                }
-            }
-        }
-        if !capture_undo {
-            let _ = self.runtime.engine.reclaim_disk_space();
-        }
         self.multi_selection.clear();
         self.batch_manage_mode = false;
         self.focus_for_trigger(
@@ -433,32 +451,63 @@ impl HistoryPanel {
             window,
             cx,
         );
-        self.refresh_items_with_scroll(cx, true);
-        if !snapshots.is_empty() {
-            let now = Instant::now();
-            self.undo_stack.push_at(UndoBatch::new(snapshots, now), now);
-            let modifier = primary_shortcut_modifier_label();
-            let msg = if deleted_count == 1 {
-                crate::t!("toast.deleted_undo_single", modifier = modifier).to_string()
-            } else {
-                crate::t!(
-                    "toast.deleted_undo_batch",
-                    count = deleted_count,
-                    modifier = modifier
-                )
-                .to_string()
-            };
-            self.show_undo_toast(msg, cx);
-        } else {
-            self.show_toast(
-                crate::t!(
-                    "settings.storage.clear_unpinned_msg",
-                    count = deleted_count as u64
-                )
-                .to_string(),
-                cx,
-            );
-        }
+        cx.notify();
+
+        let engine = self.runtime.engine.clone();
+        let budget = default_batch_undo_budget();
+        let ids_for_cache = ids.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move {
+                    let out = engine.delete_items_batch(ids, Some(budget))?;
+                    if out.0 > 0 && out.1.is_empty() {
+                        let _ = engine.reclaim_disk_space();
+                    }
+                    Ok::<_, cbx_model::ClipboardXError>(out)
+                })
+                .await;
+            let _ = this.update(cx, |panel, cx| match result {
+                Ok((deleted_count, snapshots)) => {
+                    for id in &ids_for_cache {
+                        panel.item_cache.remove(id);
+                    }
+                    panel.runtime.reconcile_paste_queue_against_snapshot();
+                    panel.refresh_items_with_scroll(cx, true);
+                    if !snapshots.is_empty() {
+                        let now = Instant::now();
+                        panel
+                            .undo_stack
+                            .push_at(UndoBatch::new(snapshots, now), now);
+                        let modifier = primary_shortcut_modifier_label();
+                        let msg = if deleted_count == 1 {
+                            crate::t!("toast.deleted_undo_single", modifier = modifier).to_string()
+                        } else {
+                            crate::t!(
+                                "toast.deleted_undo_batch",
+                                count = deleted_count,
+                                modifier = modifier
+                            )
+                            .to_string()
+                        };
+                        panel.show_undo_toast(msg, cx);
+                    } else {
+                        panel.show_toast(
+                            crate::t!(
+                                "settings.storage.clear_unpinned_msg",
+                                count = deleted_count as u64
+                            )
+                            .to_string(),
+                            cx,
+                        );
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "scoped clear unpinned items failed");
+                }
+            });
+        })
+        .detach();
     }
 
     pub(super) fn open_batch_group_modal(
@@ -508,39 +557,55 @@ impl HistoryPanel {
             self.close_batch_group_modal(window, cx);
             return;
         }
-        let mut updated = 0usize;
-        for id in ids {
-            if self.runtime.engine.assign_group(id, group_id).is_ok() {
-                updated += 1;
-                self.item_cache.remove(&id);
-            }
-        }
         self.batch_group_modal_open = false;
         self.focus_for_trigger(
             cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
             window,
             cx,
         );
-        self.refresh_items(cx);
-        if updated > 0 {
-            let group_name = group_id.and_then(|gid| {
-                self.groups
-                    .iter()
-                    .find(|g| g.id == gid)
-                    .map(|g| g.name.clone())
+        cx.notify();
+
+        let engine = self.runtime.engine.clone();
+        let ids_for_cache = ids.clone();
+        cx.spawn(async move |this, cx| {
+            let result = cx
+                .background_executor()
+                .spawn(async move { engine.assign_group_batch(ids, group_id) })
+                .await;
+            let _ = this.update(cx, |panel, cx| match result {
+                Ok(updated) => {
+                    for id in &ids_for_cache {
+                        panel.item_cache.remove(id);
+                    }
+                    panel.refresh_items(cx);
+                    if updated > 0 {
+                        let group_name = group_id.and_then(|gid| {
+                            panel
+                                .groups
+                                .iter()
+                                .find(|g| g.id == gid)
+                                .map(|g| g.name.clone())
+                        });
+                        let msg = if let Some(gname) = group_name {
+                            crate::t!(
+                                "multi_select.assigned_group_toast",
+                                count = updated,
+                                group = gname
+                            )
+                            .to_string()
+                        } else {
+                            crate::t!("multi_select.removed_group_toast", count = updated)
+                                .to_string()
+                        };
+                        panel.show_toast(msg, cx);
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "batch assign group failed");
+                }
             });
-            let msg = if let Some(gname) = group_name {
-                crate::t!(
-                    "multi_select.assigned_group_toast",
-                    count = updated,
-                    group = gname
-                )
-                .to_string()
-            } else {
-                crate::t!("multi_select.removed_group_toast", count = updated).to_string()
-            };
-            self.show_toast(msg, cx);
-        }
+        })
+        .detach();
     }
 
     pub(super) fn commit_batch_group_create(

@@ -14,7 +14,8 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::thread;
 
 use cbx_engine::{
-    ClipboardService, CoreEngine, CoreEngineActor, HotIndex, VaultService, ViewFilterState,
+    ClipboardService, CoreEngine, CoreEngineActor, HotIndex, UndoCaptureBudget, VaultService,
+    ViewFilterState,
 };
 use cbx_model::{
     AppConfig, CapturedClipboardEvent, ClipItemId, ClipKind, ClipSummary, ClipboardPayload,
@@ -749,6 +750,170 @@ fn proptest_core_engine_hot_index_stays_100_percent_consistent_with_sqlite_ssot(
             Ok(())
         })
         .map_err(|err| std::io::Error::other(err.to_string()))?;
+
+    Ok(())
+}
+
+#[test]
+fn counterexample_engine_batch_delete_624_items_publishes_single_snapshot_and_refills_cold_overflow()
+-> TestResult {
+    let dir = TempDirGuard::new("batch_624_single_rev")?;
+    let (service, vault) = open_services(dir.path())?;
+    let mut engine = CoreEngine::with_options(service, vault, AppConfig::default(), 128, None)?;
+
+    let pin_id = engine
+        .ingest_event(CapturedClipboardEvent {
+            payload: ClipboardPayload::Text {
+                plain: "protected-top-pinned".to_owned(),
+            },
+            native_formats: Vec::new(),
+            source_app_name: Some("Notes".to_owned()),
+            source_app_id: None,
+            captured_at_ms: 1_000,
+        })?
+        .ok_or("expected pinned item id")?;
+    engine.pin_item(pin_id)?;
+
+    let fav_id = engine
+        .ingest_event(CapturedClipboardEvent {
+            payload: ClipboardPayload::Text {
+                plain: "protected-favorited".to_owned(),
+            },
+            native_formats: Vec::new(),
+            source_app_name: Some("Notes".to_owned()),
+            source_app_id: None,
+            captured_at_ms: 2_000,
+        })?
+        .ok_or("expected favorited item id")?;
+    let _ = engine.toggle_favorite(fav_id)?;
+
+    let mut clear_ids = Vec::with_capacity(624);
+    for idx in 0..624usize {
+        let id = engine
+            .ingest_event(CapturedClipboardEvent {
+                payload: ClipboardPayload::Text {
+                    plain: format!("ephemeral-batch-entry-{idx}"),
+                },
+                native_formats: Vec::new(),
+                source_app_name: Some("Capture".to_owned()),
+                source_app_id: None,
+                captured_at_ms: 3_000 + idx as i64,
+            })?
+            .ok_or("expected ephemeral item id")?;
+        clear_ids.push(id);
+    }
+
+    let rev_before = engine.snapshot_handle().load().revision;
+    let budget = UndoCaptureBudget {
+        max_items: 64,
+        max_single_blob_bytes: 16 * 1024 * 1024,
+        max_total_blob_bytes: 32 * 1024 * 1024,
+    };
+    let (deleted, snapshots) = engine.delete_items_batch(&clear_ids, Some(budget))?;
+    let snap_after = engine.snapshot_handle().load();
+
+    assert_eq!(deleted, 624);
+    assert!(
+        snapshots.is_empty(),
+        "batches exceeding max_items must skip in-memory undo snapshot capture"
+    );
+    assert_eq!(
+        snap_after.revision,
+        rev_before + 1,
+        "batch deleting 624 items must publish strictly one RenderSnapshot revision"
+    );
+    assert_eq!(snap_after.total_clip_count, 2);
+    engine.verify_hot_index_matches_sqlite()?;
+    Ok(())
+}
+
+#[test]
+fn property_undo_capture_budget_enforces_item_and_aggregate_byte_ceilings() -> TestResult {
+    let dir = TempDirGuard::new("prop_undo_budget")?;
+    let (service, vault) = open_services(dir.path())?;
+    let mut engine = CoreEngine::with_options(service, vault, AppConfig::default(), 64, None)?;
+
+    let mut ids = Vec::with_capacity(12);
+    for i in 0..12usize {
+        let mut payload = vec![b'A' + (i as u8 % 26); 2048];
+        payload[0] = i as u8;
+        let blob_hash = engine
+            .service()
+            .store()
+            .blobs()
+            .put_uncompressed_bytes(&payload)?;
+        let id = engine
+            .service()
+            .store()
+            .upsert_item(&cbx_storage::NewClipRecord {
+                content_hash: format!("img_budget_hash_{i}"),
+                kind: ClipKind::Image,
+                subtype: SmartSubtype::Plain,
+                detected_lang: None,
+                preview_text: format!("Image {i}"),
+                search_text: format!("Image {i}"),
+                pinyin_index: String::new(),
+                payload_inline: None,
+                blob_ref: Some(blob_hash),
+                thumb_ref: None,
+                meta_json: "{}".to_owned(),
+                source_app_name: Some("Shot".to_owned()),
+                source_app_id: None,
+                byte_size: payload.len() as u64,
+                timestamp_ms: 10_000 + i as i64,
+                formats: Vec::new(),
+            })?;
+        ids.push(id);
+    }
+    engine.reload_from_storage()?;
+
+    for max_items in [0usize, 4, 12, 20] {
+        for max_total in [0usize, 5_000, 12_000, 64_000] {
+            let budget = UndoCaptureBudget {
+                max_items,
+                max_single_blob_bytes: 4_096,
+                max_total_blob_bytes: max_total,
+            };
+            let captured = engine
+                .service()
+                .capture_items_for_undo_bounded(&ids, budget);
+            if ids.len() > max_items {
+                assert!(captured.is_empty());
+            } else {
+                assert_eq!(captured.len(), ids.len());
+                let total_bytes: usize = captured
+                    .iter()
+                    .map(|s| {
+                        s.blob_bytes.as_ref().map_or(0, Vec::len)
+                            + s.thumb_bytes.as_ref().map_or(0, Vec::len)
+                    })
+                    .sum();
+                assert!(
+                    total_bytes <= max_total,
+                    "captured {total_bytes} bytes exceeding aggregate cap {max_total}"
+                );
+            }
+        }
+    }
+
+    let full_budget = UndoCaptureBudget {
+        max_items: 16,
+        max_single_blob_bytes: 8_192,
+        max_total_blob_bytes: 65_536,
+    };
+    let rev0 = engine.snapshot_handle().load().revision;
+    let (del_n, snaps) = engine.delete_items_batch(&ids, Some(full_budget))?;
+    assert_eq!(del_n, 12);
+    assert_eq!(snaps.len(), 12);
+    let rev1 = engine.snapshot_handle().load().revision;
+    assert_eq!(rev1, rev0 + 1);
+
+    let (restored_n, first_id) = engine.restore_deleted_items_batch(&snaps)?;
+    assert_eq!(restored_n, 12);
+    assert!(first_id.is_some());
+    let rev2 = engine.snapshot_handle().load().revision;
+    assert_eq!(rev2, rev1 + 1);
+    engine.verify_hot_index_matches_sqlite()?;
 
     Ok(())
 }

@@ -472,6 +472,26 @@ impl CoreEngine {
         self.publish_snapshot()
     }
 
+    pub fn assign_group_batch(
+        &mut self,
+        ids: &[ClipItemId],
+        group_id: Option<GroupId>,
+    ) -> Result<usize, ClipboardXError> {
+        let updated = self.service.assign_group_batch(ids, group_id)?;
+        if updated > 0 {
+            for &item_id in ids {
+                if !self.hot_index.update_group(item_id, group_id)
+                    && group_id.is_some()
+                    && let Ok(cand) = self.service.load_hot_candidate_by_id(item_id)
+                {
+                    self.hot_index.upsert(cand);
+                }
+            }
+            self.publish_snapshot()?;
+        }
+        Ok(updated)
+    }
+
     pub fn add_item_tag(
         &mut self,
         id: ClipItemId,
@@ -552,6 +572,78 @@ impl CoreEngine {
             self.publish_snapshot()?;
         }
         Ok(restored)
+    }
+
+    /// Captures bounded undo snapshots (when `undo_budget` is provided and `ids.len()` fits),
+    /// deletes `ids` atomically in a single SQLite transaction, updates [`HotIndex`], and publishes
+    /// at most one [`RenderSnapshot`].
+    pub fn delete_items_batch(
+        &mut self,
+        ids: &[ClipItemId],
+        undo_budget: Option<crate::service::UndoCaptureBudget>,
+    ) -> Result<(usize, Vec<DeletedClipSnapshot>), ClipboardXError> {
+        if ids.is_empty() {
+            return Ok((0, Vec::new()));
+        }
+        let snapshots = undo_budget
+            .map(|b| self.service.capture_items_for_undo_bounded(ids, b))
+            .unwrap_or_default();
+        let was_complete = self.hot_index.is_complete_mirror();
+        let any_top_pinned = ids.iter().any(|&id| {
+            self.hot_index
+                .get_summary(id)
+                .is_some_and(|s| s.is_top_pinned())
+        }) || snapshots.iter().any(|s| s.item.summary.is_top_pinned());
+
+        let deleted = self.service.delete_items_batch(ids)?;
+        if deleted > 0 {
+            for &id in ids {
+                let _ = self.hot_index.remove(id);
+                self.borrow_tracker.forget_item(id);
+            }
+            if !was_complete && self.hot_index.len() < self.hot_index.soft_cap() {
+                self.reload_hot_index()?;
+            } else {
+                if any_top_pinned {
+                    self.refresh_pin_orders_in_hot_index()?;
+                }
+                self.hot_index
+                    .set_total_db_count(self.service.total_count()?);
+            }
+            self.refresh_tags_and_eviction_cache()?;
+            self.publish_snapshot()?;
+        }
+        Ok((deleted, snapshots))
+    }
+
+    /// Restores a batch of deleted clip snapshots and publishes a single [`RenderSnapshot`] update.
+    pub fn restore_deleted_items_batch(
+        &mut self,
+        snapshots: &[DeletedClipSnapshot],
+    ) -> Result<(usize, Option<ClipItemId>), ClipboardXError> {
+        let mut restored_first = None;
+        let mut restored_count = 0usize;
+        let mut any_top_pinned = false;
+        for snap in snapshots {
+            if let Some(id) = self.service.restore_deleted_item(snap)? {
+                restored_count += 1;
+                if restored_first.is_none() {
+                    restored_first = Some(id);
+                }
+                any_top_pinned |= snap.item.summary.pin_order.is_some();
+                self.upsert_hot_item_from_storage(id)?;
+            }
+        }
+        if restored_count > 0 {
+            if any_top_pinned {
+                self.refresh_pin_orders_in_hot_index()?;
+            }
+            self.hot_index
+                .set_total_db_count(self.service.total_count()?);
+            self.refresh_tags_and_eviction_cache()?;
+            self.publish_snapshot()?;
+        }
+        Ok((restored_count, restored_first))
     }
 
     pub fn clear_unpinned(&mut self) -> Result<usize, ClipboardXError> {

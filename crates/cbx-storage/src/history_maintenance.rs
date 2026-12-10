@@ -4,12 +4,21 @@
 
 use std::collections::BTreeSet;
 
-use cbx_model::{ClipItemId, Group, GroupId, PinMoveDirection, StorageError, SyncOpKind, UuidV7};
+use cbx_model::{
+    ClipItemId, ClipLifecycleState, Group, GroupId, PinMoveDirection, StorageError, SyncOpKind,
+    UuidV7,
+};
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
 use crate::history_formats::append_sync_oplog_tx;
 use crate::history_repo::{HistoryStore, current_unix_ms, tombstone_item_tx};
+
+pub(crate) const GC_BLOB_REFERENCED_EXISTS_SQL: &str = "
+    SELECT EXISTS(SELECT 1 FROM clip_items WHERE blob_ref = ?1 AND blob_ref IS NOT NULL)
+        OR EXISTS(SELECT 1 FROM clip_items WHERE thumb_ref = ?1 AND thumb_ref IS NOT NULL)
+        OR EXISTS(SELECT 1 FROM item_formats WHERE blob_hash = ?1 AND blob_hash IS NOT NULL)
+";
 
 pub(crate) const UNPROTECTED_ACTIVE_CLAUSE: &str = "
     lifecycle_state = 'active'
@@ -391,6 +400,150 @@ impl HistoryStore {
         Ok(())
     }
 
+    /// Assigns `group_id` to multiple active clip items inside a single `IMMEDIATE` transaction,
+    /// deduplicating input IDs and recording `Metadata` synchronization oplog entries atomically.
+    pub fn assign_group_batch(
+        &self,
+        ids: &[ClipItemId],
+        group_id: Option<GroupId>,
+    ) -> Result<usize, StorageError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let now_ms = current_unix_ms();
+        let raw_gid = group_id.map(|g| g.0);
+        let payload = json!({ "field": "group_id", "value": raw_gid }).to_string();
+        let mut seen = BTreeSet::new();
+        let mut updated = 0usize;
+
+        let mut conn = self.lock_conn()?;
+        let tx = conn
+            .transaction_with_behavior(TransactionBehavior::Immediate)
+            .map_err(|err| StorageError::Database(format!("assign_group_batch tx: {err}")))?;
+        {
+            let mut lookup_stmt = tx
+                .prepare_cached(
+                    "SELECT COALESCE(sync_uuid, '')
+                     FROM clip_items
+                     WHERE id = ?1 AND lifecycle_state = 'active'",
+                )
+                .map_err(|err| {
+                    StorageError::Database(format!("assign_group_batch prepare lookup: {err}"))
+                })?;
+            let mut update_stmt = tx
+                .prepare_cached(
+                    "UPDATE clip_items SET group_id = ?1, sync_uuid = ?2, hlc_clock = ?3 WHERE id = ?4",
+                )
+                .map_err(|err| {
+                    StorageError::Database(format!("assign_group_batch prepare update: {err}"))
+                })?;
+
+            for &item_id in ids {
+                if !seen.insert(item_id.0) {
+                    continue;
+                }
+                let cur_uuid: Option<String> = lookup_stmt
+                    .query_row(params![item_id.0], |r| r.get(0))
+                    .optional()
+                    .map_err(|err| {
+                        StorageError::Database(format!("assign_group_batch lookup: {err}"))
+                    })?;
+                let Some(cur_uuid) = cur_uuid else {
+                    continue;
+                };
+                let sync_uuid = ensure_uuid(cur_uuid, now_ms);
+                let hlc = self.next_hlc_sortable(now_ms);
+                update_stmt
+                    .execute(params![raw_gid, sync_uuid, hlc, item_id.0])
+                    .map_err(|err| {
+                        StorageError::Database(format!("assign_group_batch update: {err}"))
+                    })?;
+                append_sync_oplog_tx(
+                    &tx,
+                    &sync_uuid,
+                    SyncOpKind::Metadata,
+                    &hlc,
+                    &payload,
+                    now_ms,
+                )?;
+                updated += 1;
+            }
+        }
+        tx.commit()
+            .map_err(|err| StorageError::Database(format!("assign_group_batch commit: {err}")))?;
+        Ok(updated)
+    }
+
+    /// Tombstones a batch of clip items inside a single atomic `IMMEDIATE` transaction, compacting
+    /// remaining top-pin slots once at the end when needed and performing indexed batch blob GC
+    /// outside the database lock.
+    pub fn delete_items_batch(&self, ids: &[ClipItemId]) -> Result<usize, StorageError> {
+        if ids.is_empty() {
+            return Ok(0);
+        }
+        let now_ms = current_unix_ms();
+        let (orphaned, deleted) = {
+            let mut conn = self.lock_conn()?;
+            let tx = conn
+                .transaction_with_behavior(TransactionBehavior::Immediate)
+                .map_err(|err| StorageError::Database(format!("delete_items_batch tx: {err}")))?;
+            let mut seen = BTreeSet::new();
+            let mut blobs = BTreeSet::new();
+            let mut any_top_pinned = false;
+            let mut count = 0usize;
+
+            for &item_id in ids {
+                if !seen.insert(item_id.0) {
+                    continue;
+                }
+                let existing: Option<(String, Option<i64>, String)> = {
+                    let mut stmt = tx
+                        .prepare_cached(
+                            "SELECT COALESCE(sync_uuid, ''), pin_order, lifecycle_state
+                             FROM clip_items
+                             WHERE id = ?1",
+                        )
+                        .map_err(|err| {
+                            StorageError::Database(format!("delete_items_batch prepare: {err}"))
+                        })?;
+                    stmt.query_row(params![item_id.0], |r| {
+                        Ok((r.get(0)?, r.get(1)?, r.get(2)?))
+                    })
+                    .optional()
+                    .map_err(|err| {
+                        StorageError::Database(format!("delete_items_batch lookup: {err}"))
+                    })?
+                };
+                let Some((cur_uuid, pin_order, lifecycle_raw)) = existing else {
+                    continue;
+                };
+                if ClipLifecycleState::parse(&lifecycle_raw) == ClipLifecycleState::Tombstone {
+                    continue;
+                }
+                let sync_uuid = ensure_uuid(cur_uuid, now_ms);
+                let hlc = self.next_hlc_sortable(now_ms);
+                for hash in tombstone_item_tx(&tx, item_id.0, &sync_uuid, &hlc, now_ms)? {
+                    blobs.insert(hash);
+                }
+                any_top_pinned |= pin_order.is_some();
+                count += 1;
+            }
+
+            if any_top_pinned {
+                let remaining = load_pinned_ids_tx(&tx)?;
+                rewrite_pin_orders_tx(&tx, &remaining)?;
+            }
+
+            tx.commit().map_err(|err| {
+                StorageError::Database(format!("delete_items_batch commit: {err}"))
+            })?;
+            (blobs, count)
+        };
+
+        self.gc_blobs_if_unreferenced(orphaned)?;
+        Ok(deleted)
+    }
+
     /// Deletes a user group (items remain in history with `group_id = NULL`).
     pub fn delete_group(&self, id: GroupId) -> Result<(), StorageError> {
         let conn = self.lock_conn()?;
@@ -444,9 +597,7 @@ impl HistoryStore {
             (blobs, count)
         };
 
-        for hash in orphaned {
-            self.gc_blob_if_unreferenced(&hash)?;
-        }
+        self.gc_blobs_if_unreferenced(orphaned)?;
         if deleted > 0 {
             let _ = self.reclaim_disk_space();
         }
@@ -516,29 +667,50 @@ impl HistoryStore {
             blobs
         };
 
-        for hash in orphaned {
-            self.gc_blob_if_unreferenced(&hash)?;
-        }
+        self.gc_blobs_if_unreferenced(orphaned)?;
         let _ = self.reclaim_disk_space();
         Ok(deleted)
     }
 
     pub(crate) fn gc_blob_if_unreferenced(&self, hash: &str) -> Result<(), StorageError> {
-        let count: i64 = {
+        self.gc_blobs_if_unreferenced([hash])
+    }
+
+    /// Checks candidate CAS blob hashes against partial covering indexes inside a single connection
+    /// lock, releases the SQLite mutex immediately, and removes unreferenced `.blob` files on disk.
+    pub(crate) fn gc_blobs_if_unreferenced<I, S>(&self, hashes: I) -> Result<(), StorageError>
+    where
+        I: IntoIterator<Item = S>,
+        S: AsRef<str>,
+    {
+        let candidates: Vec<String> = hashes
+            .into_iter()
+            .map(|h| h.as_ref().to_owned())
+            .filter(|h| !h.is_empty())
+            .collect();
+        if candidates.is_empty() {
+            return Ok(());
+        }
+
+        let unreferenced = {
             let conn = self.lock_conn()?;
-            conn.query_row(
-                "SELECT (
-                    (SELECT count(*) FROM clip_items WHERE blob_ref = ?1 OR thumb_ref = ?1)
-                    +
-                    (SELECT count(*) FROM item_formats WHERE blob_hash = ?1)
-                 )",
-                params![hash],
-                |r| r.get(0),
-            )
-            .map_err(|err| StorageError::Database(format!("gc ref check failed: {err}")))?
+            let mut stmt = conn
+                .prepare_cached(GC_BLOB_REFERENCED_EXISTS_SQL)
+                .map_err(|err| StorageError::Database(format!("gc ref prepare failed: {err}")))?;
+            let mut dead = Vec::with_capacity(candidates.len());
+            for hash in candidates {
+                let referenced: bool = stmt
+                    .query_row(params![hash.as_str()], |r| r.get(0))
+                    .map_err(|err| StorageError::Database(format!("gc ref check failed: {err}")))?;
+                if !referenced {
+                    dead.push(hash);
+                }
+            }
+            dead
         };
-        if count == 0 {
-            self.blobs().remove_if_exists(hash)?;
+
+        for hash in unreferenced {
+            self.blobs().remove_if_exists(&hash)?;
         }
         Ok(())
     }
@@ -752,6 +924,200 @@ mod tests {
         ))?;
         assert_eq!(store.purge_expired_otp(2_000)?, 1);
         assert!(store.get_item(otp_grouped).is_ok());
+
+        Ok(())
+    }
+
+    #[test]
+    fn counterexample_batch_delete_624_images_uses_covering_indexes_without_table_scan()
+    -> TestResult {
+        let dir = TempDirGuard::new("batch_624_images")?;
+        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+        let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+
+        // Verify via EXPLAIN QUERY PLAN that blob reference GC hits all three covering partial
+        // indexes and performs zero full-table SCAN passes over `clip_items` or `item_formats`.
+        {
+            let conn = store.lock_conn()?;
+            let explain_sql = format!("EXPLAIN QUERY PLAN {GC_BLOB_REFERENCED_EXISTS_SQL}");
+            let mut stmt = conn.prepare(&explain_sql)?;
+            let details: Vec<String> = stmt
+                .query_map(params!["deadbeef"], |r| r.get::<_, String>(3))?
+                .collect::<Result<Vec<_>, _>>()?;
+            let joined = details.join("\n");
+            assert!(
+                !joined.contains("SCAN clip_items") && !joined.contains("SCAN item_formats"),
+                "blob GC query plan must not perform any table SCAN:\n{joined}"
+            );
+            assert!(joined.contains("idx_items_blob_ref"), "{joined}");
+            assert!(joined.contains("idx_items_thumb_ref"), "{joined}");
+            assert!(joined.contains("idx_item_formats_blob"), "{joined}");
+        }
+
+        let shared_blob = store.blobs().put_bytes(b"shared-protected-png")?;
+        let protected_pin_blob = store.blobs().put_bytes(b"pinned-only-png")?;
+
+        let fav_id = store.upsert_item(&NewClipRecord {
+            kind: ClipKind::Image,
+            thumb_ref: Some(shared_blob.clone()),
+            ..sample_rec(
+                "img_fav",
+                "Screenshot 100x100",
+                1_000,
+                Some(shared_blob.clone()),
+                "{}",
+            )
+        })?;
+        store.toggle_pin(fav_id)?;
+
+        let top_pin_id = store.upsert_item(&NewClipRecord {
+            kind: ClipKind::Image,
+            ..sample_rec(
+                "img_top_pin",
+                "Screenshot 200x200",
+                2_000,
+                Some(protected_pin_blob.clone()),
+                "{}",
+            )
+        })?;
+        store.pin_item(top_pin_id)?;
+
+        let mut target_ids = Vec::with_capacity(624);
+        let mut unique_blobs = Vec::with_capacity(624);
+        for idx in 0..624usize {
+            let b_hash = store
+                .blobs()
+                .put_bytes(format!("ephemeral-image-payload-{idx}").as_bytes())?;
+            let t_hash = if idx == 0 {
+                // First deleted image shares `shared_blob` with `fav_id`; GC must retain it.
+                shared_blob.clone()
+            } else {
+                store
+                    .blobs()
+                    .put_bytes(format!("ephemeral-thumb-payload-{idx}").as_bytes())?
+            };
+            let id = store.upsert_item(&NewClipRecord {
+                kind: ClipKind::Image,
+                thumb_ref: Some(t_hash),
+                ..sample_rec(
+                    &format!("img_unprotected_{idx}"),
+                    &format!("Screenshot {idx}"),
+                    3_000 + idx as i64,
+                    Some(b_hash.clone()),
+                    "{}",
+                )
+            })?;
+            target_ids.push(id);
+            unique_blobs.push(b_hash);
+        }
+
+        let deleted = store.delete_items_batch(&target_ids)?;
+        assert_eq!(deleted, 624);
+        assert_eq!(store.total_count()?, 2);
+        assert!(store.get_item(fav_id).is_ok());
+        assert!(store.get_item(top_pin_id).is_ok());
+        assert!(store.blobs().get_bytes(&shared_blob).is_ok());
+        assert!(store.blobs().get_bytes(&protected_pin_blob).is_ok());
+        for dead_hash in &unique_blobs {
+            assert!(store.blobs().get_bytes(dead_hash).is_err());
+        }
+
+        Ok(())
+    }
+
+    #[test]
+    fn property_batch_delete_and_group_assign_match_sequential_invariants() -> TestResult {
+        let dir = TempDirGuard::new("prop_batch_invariants")?;
+        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+        let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+        let grp = store.create_group("BatchGroup", 500)?;
+
+        let mut state = 0x9E37_79B9_7F4A_7C15u64;
+        let mut next_u64 = || {
+            state ^= state << 13;
+            state ^= state >> 7;
+            state ^= state << 17;
+            state
+        };
+
+        let blob_pool: Vec<String> = (0..12)
+            .map(|i| store.blobs().put_bytes(format!("pool-blob-{i}").as_bytes()))
+            .collect::<Result<Vec<_>, _>>()?;
+
+        let mut live_items: Vec<(ClipItemId, usize)> = Vec::new();
+        for i in 0..48usize {
+            let b_idx = (next_u64() as usize) % blob_pool.len();
+            let id = store.upsert_item(&sample_rec(
+                &format!("prop_h_{i}"),
+                &format!("prop_text_{i}"),
+                10_000 + i as i64,
+                Some(blob_pool[b_idx].clone()),
+                "{}",
+            ))?;
+            if next_u64() % 3 == 0 {
+                store.pin_item(id)?;
+            }
+            if next_u64() % 4 == 0 {
+                store.toggle_pin(id)?;
+            }
+            live_items.push((id, b_idx));
+        }
+
+        // Batch group assignment with duplicate and non-existent IDs updates only active unique rows.
+        let mut assign_batch = vec![live_items[0].0, live_items[0].0, ClipItemId(999_999)];
+        for &(id, _) in live_items.iter().step_by(5) {
+            assign_batch.push(id);
+        }
+        let expected_unique_assign: BTreeSet<ClipItemId> = assign_batch
+            .iter()
+            .copied()
+            .filter(|id| live_items.iter().any(|(lid, _)| lid == id))
+            .collect();
+        assert_eq!(
+            store.assign_group_batch(&assign_batch, Some(grp))?,
+            expected_unique_assign.len()
+        );
+        for &gid_item in &expected_unique_assign {
+            assert_eq!(store.get_item(gid_item)?.summary.group_id, Some(grp));
+        }
+
+        // Random batch deletions maintain contiguous 1..=K `pin_order` and exact blob reference GC.
+        for round in 0..4usize {
+            let mut to_delete = Vec::new();
+            for &(id, _) in &live_items {
+                if (next_u64() as usize + round).is_multiple_of(3) {
+                    to_delete.push(id);
+                    if next_u64().is_multiple_of(2) {
+                        to_delete.push(id);
+                    }
+                }
+            }
+            to_delete.push(ClipItemId(888_000 + round as i64));
+
+            let del_set: BTreeSet<ClipItemId> = to_delete
+                .iter()
+                .copied()
+                .filter(|id| live_items.iter().any(|(lid, _)| lid == id))
+                .collect();
+            let deleted = store.delete_items_batch(&to_delete)?;
+            assert_eq!(deleted, del_set.len());
+            live_items.retain(|(id, _)| !del_set.contains(id));
+
+            // Invariant 1: surviving top-pinned items retain contiguous 1..=K `pin_order`.
+            let pinned_ids = store.list_pinned_ids()?;
+            for (idx, pid) in pinned_ids.iter().enumerate() {
+                assert_eq!(
+                    store.get_item(*pid)?.summary.pin_order,
+                    Some((idx + 1) as i64)
+                );
+            }
+
+            // Invariant 2: blob exists on disk iff at least one surviving live item still references it.
+            for (b_idx, hash) in blob_pool.iter().enumerate() {
+                let still_used = live_items.iter().any(|(_, used_idx)| *used_idx == b_idx);
+                assert_eq!(store.blobs().get_bytes(hash).is_ok(), still_used);
+            }
+        }
 
         Ok(())
     }

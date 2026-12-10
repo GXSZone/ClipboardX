@@ -783,3 +783,127 @@ fn counterexample_headless_brand_pin_slot_hovers_pins_unpins_and_resets_on_escap
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();
 }
+
+#[gpui_kit::test]
+fn counterexample_headless_passive_overlay_batch_mode_never_flashes_away_and_clears_624_items_async(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("passive_batch_clear_624");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    runtime.update_config(|c| {
+        c.is_compact_mode = false;
+        c.smooth_collapse_animation = false;
+    });
+
+    ingest_text(&runtime, "keep-top-pinned", "Notes", 1_700_000_000_100);
+    ingest_text(&runtime, "keep-favorited", "Notes", 1_700_000_000_200);
+    let _ = runtime.engine.cas_thumb_bytes();
+    let init_snap = runtime.render_snapshot();
+    if let Some(pin_id) = init_snap
+        .clips
+        .iter()
+        .find(|c| c.preview_text.contains("keep-top-pinned"))
+        .map(|c| c.id)
+    {
+        let _ = runtime.engine.pin_item(pin_id);
+    }
+    if let Some(fav_id) = init_snap
+        .clips
+        .iter()
+        .find(|c| c.preview_text.contains("keep-favorited"))
+        .map(|c| c.id)
+    {
+        let _ = runtime.engine.toggle_favorite(fav_id);
+    }
+    for idx in 0..624usize {
+        ingest_text(
+            &runtime,
+            &format!("bulk-ephemeral-item-{idx}"),
+            "Capture",
+            1_700_000_001_000 + idx as i64,
+        );
+    }
+    let _ = runtime.engine.cas_thumb_bytes();
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(860.0), px(560.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+    let history = vcx.read(|cx| workspace.read(cx).test_history());
+
+    // 1. Clicking batch management while in PassiveOverlay (`now_focused == false`) must keep the
+    // batch strip and right dock visible across periodic focus-poll ticks without flashing away.
+    click_debug_selector(&mut vcx, "topbar-batch-manage-btn", Modifiers::none());
+    redraw_headless(&mut vcx);
+    assert!(vcx.read(|cx| history.read(cx).test_is_batch_manage_mode()));
+
+    let passive_poll = cbx_shell_fsm::TransientPopoverPollInput {
+        in_capsule: false,
+        closing_to_idle: false,
+        hover_expanded: false,
+        focus_mode: cbx_shell_fsm::PanelFocusMode::PassiveOverlay,
+        passive_hook_supported: true,
+        now_focused: false,
+        last_window_focused: false,
+        in_open_blur_suppress_window: false,
+        clicked_outside: false,
+        has_anchor_target: true,
+        anchor_still_foreground: true,
+        anchor_switch_grace_elapsed: true,
+    };
+    assert!(
+        !cbx_shell_fsm::should_dismiss_transient_popovers_on_poll(passive_poll),
+        "PassiveOverlay steady poll must not fire dismiss_transient_popovers"
+    );
+
+    // Pinning the window preserves `batch_manage_mode` even when transient popovers are dismissed.
+    click_debug_selector(&mut vcx, "topbar-brand-pin-btn", Modifiers::none());
+    redraw_headless(&mut vcx);
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            let _ = ws.dismiss_transient_popovers(cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(vcx.read(|cx| history.read(cx).test_is_batch_manage_mode()));
+    assert!(vcx.debug_bounds("batch-manage-header-strip").is_some());
+    assert!(vcx.debug_bounds("right-pane-batch-dock").is_some());
+
+    // 2. Scoped clear on the Text tab removes all 624 unprotected items asynchronously off the UI
+    // thread while dismissing the confirmation modal synchronously on the click frame.
+    click_debug_selector(&mut vcx, "tab-filter.text", Modifiers::none());
+    redraw_headless(&mut vcx);
+    assert!(vcx.read(|cx| history.read(cx).test_is_batch_manage_mode()));
+
+    click_debug_selector(&mut vcx, "batch-clear-unpinned-btn", Modifiers::none());
+    redraw_headless(&mut vcx);
+    assert!(vcx.debug_bounds("confirm-clear-submit-btn").is_some());
+
+    let rev_before = runtime.render_snapshot().revision;
+    click_debug_selector(&mut vcx, "confirm-clear-submit-btn", Modifiers::none());
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+
+    assert!(vcx.debug_bounds("confirm-clear-submit-btn").is_none());
+    assert!(!vcx.read(|cx| history.read(cx).test_is_batch_manage_mode()));
+    assert_eq!(vcx.read(|cx| history.read(cx).test_visible_clip_count()), 2);
+    assert!(runtime.render_snapshot().revision > rev_before);
+
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}

@@ -471,6 +471,10 @@ fn migrate_history_v3(conn: &Connection) -> Result<(), StorageError> {
         CREATE UNIQUE INDEX IF NOT EXISTS idx_items_sync_uuid ON clip_items(sync_uuid);
         CREATE INDEX IF NOT EXISTS idx_items_lifecycle_updated
             ON clip_items(lifecycle_state, is_pinned DESC, updated_at DESC);
+        CREATE INDEX IF NOT EXISTS idx_items_blob_ref
+            ON clip_items(blob_ref) WHERE blob_ref IS NOT NULL;
+        CREATE INDEX IF NOT EXISTS idx_items_thumb_ref
+            ON clip_items(thumb_ref) WHERE thumb_ref IS NOT NULL;
         INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('version', '3');
         "#,
     )

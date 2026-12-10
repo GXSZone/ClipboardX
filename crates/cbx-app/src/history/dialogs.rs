@@ -179,10 +179,6 @@ impl HistoryPanel {
             self.execute_scoped_clear_unpinned(scoped_ids, window, cx);
             return;
         }
-        let removed = self.runtime.engine.clear_unpinned().unwrap_or(0);
-        let _ = self.runtime.engine.reclaim_disk_space();
-        self.runtime.reconcile_paste_queue_against_snapshot();
-        self.item_cache.clear();
         self.multi_selection.clear();
         self.batch_manage_mode = false;
         self.focus_for_trigger(
@@ -190,11 +186,25 @@ impl HistoryPanel {
             window,
             cx,
         );
-        self.refresh_items_with_scroll(cx, true);
-        self.show_toast(
-            crate::t!("settings.storage.clear_unpinned_msg", count = removed).to_string(),
-            cx,
-        );
+        cx.notify();
+
+        let engine = self.runtime.engine.clone();
+        cx.spawn(async move |this, cx| {
+            let removed = cx
+                .background_executor()
+                .spawn(async move { engine.clear_unpinned().unwrap_or(0) })
+                .await;
+            let _ = this.update(cx, |panel, cx| {
+                panel.runtime.reconcile_paste_queue_against_snapshot();
+                panel.item_cache.clear();
+                panel.refresh_items_with_scroll(cx, true);
+                panel.show_toast(
+                    crate::t!("settings.storage.clear_unpinned_msg", count = removed).to_string(),
+                    cx,
+                );
+            });
+        })
+        .detach();
     }
 
     /// Opens the inline multi-line editor for editable text clip items.
@@ -841,6 +851,7 @@ impl HistoryPanel {
                     .child(
                         div()
                             .id("confirm-clear-cancel-btn")
+                            .debug_selector(|| "confirm-clear-cancel-btn".to_owned())
                             .cursor_pointer()
                             .h(px(spx(ui_scale, 27.0)))
                             .px(px(spx(ui_scale, 12.0)))
@@ -869,6 +880,7 @@ impl HistoryPanel {
                     .child(
                         div()
                             .id("confirm-clear-submit-btn")
+                            .debug_selector(|| "confirm-clear-submit-btn".to_owned())
                             .cursor_pointer()
                             .h(px(spx(ui_scale, 27.0)))
                             .px(px(spx(ui_scale, 13.0)))

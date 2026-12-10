@@ -660,6 +660,7 @@ impl HistoryPanel {
 
                         div()
                             .id(SharedString::from(format!("tab-{}", tab.i18n_key())))
+                            .debug_selector(move || format!("tab-{}", tab.i18n_key()))
                             .cursor_pointer()
                             .flex_1()
                             .h_full()

@@ -87,7 +87,7 @@ pub use semantic::{
     is_curl_command, is_email, is_ip_address, is_sql_statement, is_tracking_query_key,
     mask_sensitive_text, parse_cron_expression, shannon_entropy,
 };
-pub use service::{ClipboardService, DeletedClipSnapshot};
+pub use service::{ClipboardService, DeletedClipSnapshot, UndoCaptureBudget};
 pub use service_sync::LAN_QUICK_DROP_SOURCE_APP;
 pub use snapshot::{RenderSnapshot, SnapshotReadHandle};
 pub use storage_migration::{
