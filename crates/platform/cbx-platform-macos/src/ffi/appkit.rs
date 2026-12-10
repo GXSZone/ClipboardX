@@ -45,7 +45,27 @@ pub(crate) fn set_own_panel_holds_key(holds_key: bool) {
 }
 
 pub(crate) fn own_panel_holds_key() -> bool {
-    OWN_PANEL_HOLDS_KEY.load(Ordering::Acquire)
+    let _pool = AutoreleasePool::new();
+    // SAFETY: Only query AppKit windows on the main thread. The paste worker reads the cache.
+    let observed = unsafe {
+        if msg_bool0(cls(c"NSThread"), sel(c"isMainThread")) {
+            let app = shared_application();
+            let key = msg_ptr0(app, sel(c"keyWindow"));
+            Some(!key.is_null() && msg_bool0(key, sel(c"isKeyWindow")))
+        } else {
+            None
+        }
+    };
+    resolve_panel_key_focus(&OWN_PANEL_HOLDS_KEY, observed)
+}
+
+fn resolve_panel_key_focus(cache: &AtomicBool, observed: Option<bool>) -> bool {
+    if let Some(holds_key) = observed {
+        cache.store(holds_key, Ordering::Release);
+        holds_key
+    } else {
+        cache.load(Ordering::Acquire)
+    }
 }
 
 const NS_APPLICATION_ACTIVATION_POLICY_ACCESSORY: isize = 1;
@@ -151,6 +171,23 @@ unsafe fn register_role_window(role: WindowRole, win: *mut c_void) {
     }
 }
 
+// GPUI creates the ClipboardX main window as a nonactivating NSPanel.
+const NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL: usize = 1 << 7;
+
+fn is_main_panel_style(style: usize) -> bool {
+    style & NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL != 0
+}
+
+/// Tests unregistered AppKit windows before treating them as a ClipboardX window role.
+unsafe fn is_role_window_candidate(win: *mut c_void, role: WindowRole) -> bool {
+    if win.is_null() || global_window_roles().is_reserved_for_other_role(win as usize, role) {
+        return false;
+    }
+    // SAFETY: The caller obtained this live NSWindow from NSApplication. The style mask
+    // distinguishes the main panel from native status-item and utility windows.
+    role != WindowRole::Main || unsafe { is_main_panel_style(msg_usize0(win, sel(c"styleMask"))) }
+}
+
 pub(crate) unsafe fn resolve_role_window(role: WindowRole) -> Option<*mut c_void> {
     let roles = global_window_roles();
     let cached = roles.get(role) as *mut c_void;
@@ -165,7 +202,7 @@ pub(crate) unsafe fn resolve_role_window(role: WindowRole) -> Option<*mut c_void
     unsafe {
         let app = shared_application();
         let key = msg_ptr0(app, sel(c"keyWindow"));
-        if !key.is_null() && !roles.is_reserved_for_other_role(key as usize, role) {
+        if is_role_window_candidate(key, role) {
             register_role_window(role, key);
             return Some(key);
         }
@@ -175,10 +212,7 @@ pub(crate) unsafe fn resolve_role_window(role: WindowRole) -> Option<*mut c_void
         let is_visible = sel(c"isVisible");
         for i in 0..count {
             let win = msg_ptr1_usize(windows, obj_at, i);
-            if !win.is_null()
-                && !roles.is_reserved_for_other_role(win as usize, role)
-                && msg_bool0(win, is_visible)
-            {
+            if is_role_window_candidate(win, role) && msg_bool0(win, is_visible) {
                 register_role_window(role, win);
                 return Some(win);
             }
@@ -189,12 +223,11 @@ pub(crate) unsafe fn resolve_role_window(role: WindowRole) -> Option<*mut c_void
 
 pub(crate) fn capture_active_window_for_role(role: WindowRole) {
     let _pool = AutoreleasePool::new();
-    let roles = global_window_roles();
     // SAFETY: Captures the currently key or most recently added visible unreserved `NSWindow`.
     unsafe {
         let app = shared_application();
         let key = msg_ptr0(app, sel(c"keyWindow"));
-        if !key.is_null() && !roles.is_reserved_for_other_role(key as usize, role) {
+        if is_role_window_candidate(key, role) {
             register_role_window(role, key);
             return;
         }
@@ -204,10 +237,7 @@ pub(crate) fn capture_active_window_for_role(role: WindowRole) {
         let is_visible = sel(c"isVisible");
         for i in (0..count).rev() {
             let win = msg_ptr1_usize(windows, obj_at, i);
-            if !win.is_null()
-                && !roles.is_reserved_for_other_role(win as usize, role)
-                && msg_bool0(win, is_visible)
-            {
+            if is_role_window_candidate(win, role) && msg_bool0(win, is_visible) {
                 register_role_window(role, win);
                 return;
             }
@@ -531,16 +561,13 @@ unsafe fn resolve_live_main_nswindow_readonly() -> Option<*mut c_void> {
             }
         }
         let key = msg_ptr0(app, sel(c"keyWindow"));
-        if !key.is_null() && !roles.is_reserved_for_other_role(key as usize, WindowRole::Main) {
+        if is_role_window_candidate(key, WindowRole::Main) {
             return Some(key);
         }
         let is_vis = sel(c"isVisible");
         for i in 0..count {
             let win = msg_ptr1_usize(windows, obj_at, i);
-            if !win.is_null()
-                && !roles.is_reserved_for_other_role(win as usize, WindowRole::Main)
-                && msg_bool0(win, is_vis)
-            {
+            if is_role_window_candidate(win, WindowRole::Main) && msg_bool0(win, is_vis) {
                 return Some(win);
             }
         }
@@ -1029,4 +1056,34 @@ pub(crate) fn write_pasteboard_batch(batch: &ClipboardWriteBatch) -> Result<(), 
         &batch.native_formats,
         &batch.staged_file_paths,
     )
+}
+
+#[cfg(test)]
+mod tests {
+    use super::{
+        AtomicBool, NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL, is_main_panel_style,
+        resolve_panel_key_focus,
+    };
+
+    #[test]
+    fn ordinary_status_window_cannot_be_captured_as_the_main_panel() {
+        let borderless_style = 0;
+        assert!(!is_main_panel_style(borderless_style));
+        assert!(is_main_panel_style(
+            NS_WINDOW_STYLE_MASK_NONACTIVATING_PANEL
+        ));
+    }
+
+    #[test]
+    fn native_key_focus_overrides_stale_cache_after_external_focus_change() {
+        let cached = AtomicBool::new(true);
+
+        // A nonactivating panel can receive keystrokes while an external editor is foreground.
+        assert!(resolve_panel_key_focus(&cached, Some(true)));
+        assert!(resolve_panel_key_focus(&cached, None));
+
+        // After AppKit reports key loss, the old true value must not keep the panel open.
+        assert!(!resolve_panel_key_focus(&cached, Some(false)));
+        assert!(!resolve_panel_key_focus(&cached, None));
+    }
 }

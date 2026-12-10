@@ -142,9 +142,13 @@ mod macos_impl {
     impl WindowFrameBackend for MacosWindowFrameBackend {
         fn remember_main_window(&self) {
             let _pool = AutoreleasePool::new();
-            // SAFETY: Preserves menu-bar Accessory activation policy and registers active main `NSWindow*`.
+            // SAFETY: Preserves Accessory policy and validates the cached `NSWindow*` against AppKit.
             unsafe {
                 ensure_accessory_activation_policy();
+                let cached = global_window_roles().get(WindowRole::Main) as *mut c_void;
+                if is_nswindow_live(cached) {
+                    return;
+                }
             }
             capture_active_window_for_role(WindowRole::Main);
         }
@@ -281,7 +285,10 @@ mod macos_impl {
                     apply_collection_behavior_to_nswindow(win, true);
                     preserve_capture_protection_if_enabled(win);
                     set_window_becomes_key_only_if_needed(win, false);
-                    msg_void1_ptr(win, sel(c"makeKeyAndOrderFront:"), null_mut());
+                    // Raise within the current level without letting AppKit reorder behind
+                    // the foreground application's window when granting keyboard focus.
+                    msg_void0(win, sel(c"orderFrontRegardless"));
+                    msg_void0(win, sel(c"makeKeyWindow"));
                     set_own_panel_holds_key(true);
                 }
             }
