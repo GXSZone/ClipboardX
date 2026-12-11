@@ -4,6 +4,24 @@
 
 发版时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会优先提取本文件中对应版本标签（如 `## [v0.3.2]`）下的内容作为 GitHub Release 正文与应用内更新说明；若未手动编写，则自动基于两次标签之间的提交历史按类别生成变更列表。
 
+## [v0.8.6] - 2026-12-11
+
+### 🐛 紧急热修
+- **修复 Linux `v0.8.5` 启动 3~4 秒后触发工作集清理导致段错误退出的严重回归**：
+  - 将 Linux 工作集扫描从 `/proc/self/maps` 升级为 Fail-Closed 的 **`/proc/self/smaps`** 物理脏页校验，仅当内核明确报告 `Private_Dirty == 0`、`Anonymous == 0` 且 `Rss > 0` 的纯文件段（如 Mesa / `libLLVM.so` 干净代码段与字体缓存）才允许执行 `MADV_DONTNEED`；
+  - 对所有包含动态链接器重定位指针的 **ELF Full RELRO（`.data.rel.ro` `r--p` 私有脏页）** 与 `rw-p` 私有堆一律改走 100% 无损的 `MADV_PAGEOUT`，彻底杜绝抹除 GOT / vtable 重定位表导致的 `SIGSEGV`（#22，感谢 `@sxqsfun` 第一时间提供实测日志）；
+  - 将 `trim_process_working_set()` 直接接入原生启动烟雾测试（`--smoke-test`），在两次开窗渲染之间由 Linux CI 真实内核实弹验证，永久防止此类回归再次流出。
+- **修正 Linux Wayland Host Portal 注册接口名**：将 `xdg-desktop-portal` 非沙盒客户端注册接口由误写的 `org.freedesktop.portal.Registry` 更正为 Freedesktop 官方标准 **`org.freedesktop.host.portal.Registry`**，并提升注册日志可见性便于排查（#22）。
+
+---
+
+### 🐛 Hotfix (English)
+- **Fixed Linux Startup Crash 3–4s After Launch in `v0.8.5` (ELF Full RELRO Protection)**:
+  - Replaced `/proc/self/maps` permission-only checks with a fail-closed **`/proc/self/smaps`** scanner that issues `MADV_DONTNEED` strictly when the Linux kernel confirms `Private_Dirty == 0`, `Anonymous == 0`, and `Rss > 0`;
+  - Routed ELF Full RELRO `.data.rel.ro` (`r--p` copy-on-write GOT/vtable relocations) and private writable heaps exclusively through lossless `MADV_PAGEOUT`, eliminating post-trim `SIGSEGV` crashes (#22, thanks `@sxqsfun`);
+  - Wired `trim_process_working_set()` directly into the `--smoke-test` window reopen cycle so the Linux CI runner verifies live kernel working-set reclamation before every release.
+- **Fixed Wayland Host Portal Registry D-Bus Interface Name**: Corrected the unsandboxed portal app-ID registration interface to **`org.freedesktop.host.portal.Registry`** and surfaced registration outcomes at `info`/`warn` log levels (#22).
+
 ## [v0.8.5] - 2026-12-11
 
 ### 🐛 问题修复与性能优化
