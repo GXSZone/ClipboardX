@@ -415,6 +415,12 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
                 .timer(Duration::from_millis(160))
                 .await;
 
+            // Exercise the live OS working-set reclaim path (including Linux `/proc/self/smaps`
+            // `MADV_DONTNEED`/`MADV_PAGEOUT` and Windows `K32EmptyWorkingSet`) before reopening a
+            // second native window so any RELRO/GOT/heap corruption fails CI immediately.
+            rt_for_cycle.reclaim_storage_memory();
+            rt_for_cycle.platform.system.trim_process_working_set();
+
             let second_task = cx.update(|cx| {
                 let rt_second = Rc::clone(&rt_for_cycle);
                 let frame_second = Arc::clone(&rt_for_cycle.platform.window_frame);

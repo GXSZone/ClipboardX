@@ -119,6 +119,15 @@
 - **铁证**：重构分支全仓历史与竞品 Issue 防回归审查（2026-12-09）。
 - **Seen**：1（2026-12-09）
 
+### 16. Linux `MADV_DONTNEED` 严禁仅凭 `/proc/self/maps` 的 `r--p` 作用在 ELF Full RELRO 段，且 `--smoke-test` 必须实弹执行工作集回收
+- **规则**：
+  1. Linux 工作集回收必须读取 `/proc/self/smaps` 做 Fail-Closed 校验，仅当内核明确报告 `Private_Dirty == 0` 且 `Anonymous == 0` 且 `Rss > 0` 的干净磁盘文件段才允许下发 `MADV_DONTNEED`；任何含私有脏页的 ELF `r--p`（Full RELRO `.data.rel.ro` GOT/vtable）与 `rw-p` 堆一律走无损 `MADV_PAGEOUT`。
+  2. 原生启动烟雾测试（`--smoke-test`）必须在两次开窗之间真实执行 `trim_process_working_set()`，由 `ubuntu-latest` CI 真核实弹检验重定位表与后续动态库调用零崩溃。
+  3. 非沙盒应用向 `xdg-desktop-portal` 注册 `app_id` 的 D-Bus 接口是 `org.freedesktop.host.portal.Registry`（含 `host.` 命名空间），且失败不得静默吞进 `debug!` 日志。
+- **原因**：ELF Full RELRO 段在动态链接器写入 GOT/vtable 指针后通过 `mprotect` 变为 `r--p`；对其调用 `MADV_DONTNEED` 会把私有写时复制脏页抹回磁盘未重定位零值，导致进程下一次跨库调用瞬间 `SIGSEGV`；此前 `--smoke-test` 未触发工作集回收导致 CI 漏检。
+- **铁证**：Issue `#22`（`v0.8.5` Linux 打开 3 秒崩溃实测反馈，2026-12-11）。
+- **Seen**：1（2026-12-11）
+
 ---
 
 ## 已晋升至 `docs/code-standards.md` / `architecture_axioms.rs` 的规则索引
