@@ -7,15 +7,56 @@ on:
 
 permissions:
   contents: write
+  actions: read
 
 jobs:
-  verify:
-    name: Pre-Release 3-OS CI Gate
+  check_ci:
+    name: Check Existing 3-OS CI Gate
+    runs-on: ubuntu-latest
+    outputs:
+      ci_verified: ${{ steps.check.outputs.ci_verified }}
+    steps:
+      - name: Verify tagged commit already passed 3-OS CI
+        id: check
+        env:
+          GH_TOKEN: ${{ secrets.GITHUB_TOKEN }}
+        run: |
+          set -euo pipefail
+          REQUIRED=("ubuntu-latest" "windows-latest" "macos-15")
+          RUN_IDS=$(gh api "repos/${{ github.repository }}/actions/workflows/ci.yml/runs?head_sha=${{ github.sha }}&per_page=10" \
+            --jq '.workflow_runs[] | select(.status == "completed" and .conclusion == "success") | .id')
+          for run_id in $RUN_IDS; do
+            ALL_OK=true
+            JOBS_JSON=$(gh api "repos/${{ github.repository }}/actions/runs/${run_id}/jobs?filter=latest&per_page=30")
+            for req in "${REQUIRED[@]}"; do
+              CONC=$(echo "$JOBS_JSON" | jq -r --arg name "$req" '.jobs[] | select(.name == $name) | .conclusion' | head -n1)
+              if [[ "$CONC" != "success" ]]; then
+                ALL_OK=false
+                break
+              fi
+            done
+            if [[ "$ALL_OK" == "true" ]]; then
+              echo "Commit ${{ github.sha }} already passed full 3-OS CI in run #${run_id}; skipping duplicate CI run."
+              echo "ci_verified=true" >> "$GITHUB_OUTPUT"
+              exit 0
+            fi
+          done
+          echo "No completed all-green 3-OS CI run found for ${{ github.sha }}; running fallback Pre-Release 3-OS CI Gate."
+          echo "ci_verified=false" >> "$GITHUB_OUTPUT"
+
+  verify_fallback:
+    name: Pre-Release 3-OS CI Gate (Fallback)
+    needs: check_ci
+    if: needs.check_ci.outputs.ci_verified != 'true'
     uses: ./.github/workflows/ci.yml
 
   build:
     name: Build (${{ matrix.target }})
-    needs: verify
+    needs: [check_ci, verify_fallback]
+    if: >-
+      always()
+      && needs.check_ci.result == 'success'
+      && (needs.verify_fallback.result == 'success' || needs.verify_fallback.result == 'skipped')
     strategy:
       fail-fast: false
       matrix:
@@ -24,11 +65,7 @@ jobs:
             target: windows-x86_64
             bin: clipboardx.exe
           - os: macos-15
-            target: macos-aarch64
-            bin: clipboardx
-          - os: macos-15
-            target: macos-x86_64
-            rust_target: x86_64-apple-darwin
+            target: macos-universal
             bin: clipboardx
           - os: ubuntu-latest
             target: linux-x86_64
@@ -37,30 +74,34 @@ jobs:
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux system libraries
+      - name: Install Linux system libraries and mold linker
         if: runner.os == 'Linux'
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
+          sudo apt-get install -y --no-install-recommends \
             pkg-config libfontconfig1-dev libfreetype-dev \
             libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libwayland-dev libxtst-dev
+            libwayland-dev libxtst-dev mold
+          echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
+
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
-      - name: Install cross-compilation target
-        if: matrix.rust_target != ''
-        run: rustup target add ${{ matrix.rust_target }}
-
-      - name: Build release binary
-        run: |
-          if [ -n "${{ matrix.rust_target }}" ]; then
-            cargo build --release --target ${{ matrix.rust_target }} -p cbx-app --bin clipboardx
-          else
-            cargo build --release -p cbx-app --bin clipboardx
-          fi
+      - name: Build Windows or Linux release binary
+        if: runner.os != 'macOS'
+        run: cargo build --release -p cbx-app --bin clipboardx
         shell: bash
+
+      - name: Build macOS release binaries (aarch64 + x86_64 on single runner)
+        if: runner.os == 'macOS'
+        run: |
+          set -euo pipefail
+          rustup target add x86_64-apple-darwin
+          cargo build --release -p cbx-app --bin clipboardx
+          cargo build --release --target x86_64-apple-darwin -p cbx-app --bin clipboardx
 
       - name: Package Windows Portable ZIP & NSIS Setup Installer
         if: runner.os == 'Windows'
@@ -167,27 +208,29 @@ jobs:
           & $makensis /V2 installer.nsi
           if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 
-      - name: Package macOS App Bundle (with .icns) & DMG
+      - name: Package macOS App Bundles (aarch64 + x86_64) & DMGs
         if: runner.os == 'macOS'
         run: |
-          mkdir -p dist ClipboardX.app/Contents/MacOS ClipboardX.app/Contents/Resources ClipboardX.iconset
-          if [ -n "${{ matrix.rust_target }}" ]; then
-            BIN_PATH="target/${{ matrix.rust_target }}/release/${{ matrix.bin }}"
-          else
-            BIN_PATH="target/release/${{ matrix.bin }}"
-          fi
-          cp "$BIN_PATH" ClipboardX.app/Contents/MacOS/ClipboardX
-          chmod +x ClipboardX.app/Contents/MacOS/ClipboardX
-
+          set -euo pipefail
+          mkdir -p dist ClipboardX.iconset
           BASE_PNG="assets/brand/app_icon_1024.png"
           for sz in 16 32 128 256 512; do
             sips -z $sz $sz "$BASE_PNG" --out "ClipboardX.iconset/icon_${sz}x${sz}.png"
             sz2=$((sz * 2))
             sips -z $sz2 $sz2 "$BASE_PNG" --out "ClipboardX.iconset/icon_${sz}x${sz}@2x.png"
           done
-          iconutil -c icns ClipboardX.iconset -o ClipboardX.app/Contents/Resources/AppIcon.icns
+          iconutil -c icns ClipboardX.iconset -o AppIcon.icns
 
-          cat <<'EOF' > ClipboardX.app/Contents/Info.plist
+          package_macos_arch() {
+            local arch_tag="$1"
+            local bin_path="$2"
+            rm -rf ClipboardX.app dmg_root
+            mkdir -p ClipboardX.app/Contents/MacOS ClipboardX.app/Contents/Resources dmg_root
+            cp "$bin_path" ClipboardX.app/Contents/MacOS/ClipboardX
+            chmod +x ClipboardX.app/Contents/MacOS/ClipboardX
+            cp AppIcon.icns ClipboardX.app/Contents/Resources/AppIcon.icns
+
+            cat <<'EOF' > ClipboardX.app/Contents/Info.plist
           <?xml version="1.0" encoding="UTF-8"?>
           <!DOCTYPE plist PUBLIC "-//Apple//DTD PLIST 1.0//EN" "http://www.apple.com/DTDs/PropertyList-1.0.dtd">
           <plist version="1.0">
@@ -217,13 +260,16 @@ jobs:
           </dict>
           </plist>
           EOF
-          codesign --force --deep --sign - ClipboardX.app
-          codesign --verify --deep --strict ClipboardX.app
-          ditto -c -k --sequesterRsrc --keepParent ClipboardX.app dist/clipboardx-${{ matrix.target }}.zip
-          mkdir -p dmg_root
-          cp -R ClipboardX.app dmg_root/
-          ln -s /Applications dmg_root/Applications
-          hdiutil create -volname "ClipboardX" -srcfolder dmg_root -ov -format UDZO dist/clipboardx-${{ matrix.target }}.dmg
+            codesign --force --deep --sign - ClipboardX.app
+            codesign --verify --deep --strict ClipboardX.app
+            ditto -c -k --sequesterRsrc --keepParent ClipboardX.app "dist/clipboardx-${arch_tag}.zip"
+            cp -R ClipboardX.app dmg_root/
+            ln -s /Applications dmg_root/Applications
+            hdiutil create -volname "ClipboardX" -srcfolder dmg_root -ov -format UDZO "dist/clipboardx-${arch_tag}.dmg"
+          }
+
+          package_macos_arch "macos-aarch64" "target/release/${{ matrix.bin }}"
+          package_macos_arch "macos-x86_64" "target/x86_64-apple-darwin/release/${{ matrix.bin }}"
 
       - name: Package Linux Tarball & AppImage
         if: runner.os == 'Linux'
@@ -271,6 +317,9 @@ jobs:
   publish:
     needs: build
     runs-on: ubuntu-latest
+    env:
+      CARGO_INCREMENTAL: 0
+      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
         with:
@@ -295,16 +344,11 @@ jobs:
           cd artifacts
           sha256sum * > SHA256SUMS.txt
 
-      - name: Install Linux system libraries for manifest signer
-        run: |
-          sudo apt-get update
-          sudo apt-get install -y \
-            pkg-config libfontconfig1-dev libfreetype-dev \
-            libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libwayland-dev libxtst-dev
-
       - uses: dtolnay/rust-toolchain@stable
+
       - uses: Swatinem/rust-cache@v2
+        with:
+          cache-on-failure: true
 
       - name: Sign release update manifest
         env:
@@ -316,7 +360,7 @@ jobs:
           fi
           PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           MANIFEST_NOTES=$(cat manifest_notes.txt)
-          cargo run --release -p cbx-updater --example sign_manifest -- \
+          cargo run -p cbx-updater --example sign_manifest -- \
             "${{ github.ref_name }}" \
             "${{ github.repository }}" \
             "artifacts" \
