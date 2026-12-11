@@ -14,6 +14,7 @@ use cbx_model::{
 };
 use cbx_platform::{AutofillAction, PlatformBundle};
 
+use super::confidential_scrubber::ConfidentialClipboardScrubber;
 use super::config_persister::{push_toast_to_slot, toast_message_for_platform_error};
 use super::{AppRuntime, PendingToastSlot, UiEvent, UiWakeupSlot};
 
@@ -80,6 +81,7 @@ pub(crate) struct PasteExecutor {
 pub(super) struct VaultAutofillRequest {
     pub(super) engine: CoreEngineActor,
     pub(super) platform: Arc<PlatformBundle>,
+    pub(super) confidential_scrubber: ConfidentialClipboardScrubber,
     pub(super) id: VaultEntryId,
     pub(super) token: Option<ForegroundWindowToken>,
     pub(super) action: AutofillAction,
@@ -168,6 +170,7 @@ impl PasteExecutor {
         let VaultAutofillRequest {
             engine,
             platform,
+            confidential_scrubber,
             id,
             token,
             action,
@@ -186,12 +189,25 @@ impl PasteExecutor {
                     return;
                 }
             };
-            if let Err(err) = platform.autofill_secret(token, &secret, action, restore) {
-                tracing::warn!(error = %err, "vault autofill failed");
-                if let ClipboardXError::Platform(ref perr) = err
-                    && let Some(msg) = toast_message_for_platform_error(perr)
-                {
-                    push_toast_to_slot(&toast_slot, &ui_tx, &ui_wakeup, msg);
+            let degraded_password_copy = !platform.capabilities().auto_paste
+                && matches!(
+                    action,
+                    AutofillAction::FullSequence | AutofillAction::PasswordOnly
+                );
+            match platform.autofill_secret(token, &secret, action, restore) {
+                Ok(()) => {
+                    if degraded_password_copy {
+                        confidential_scrubber
+                            .arm(&secret.password, platform.clipboard.sequence_number());
+                    }
+                }
+                Err(err) => {
+                    tracing::warn!(error = %err, "vault autofill failed");
+                    if let ClipboardXError::Platform(ref perr) = err
+                        && let Some(msg) = toast_message_for_platform_error(perr)
+                    {
+                        push_toast_to_slot(&toast_slot, &ui_tx, &ui_wakeup, msg);
+                    }
                 }
             }
         });
@@ -337,6 +353,16 @@ impl AppRuntime {
         self.handle_auto_paste_dispatch(false, cfg.paste_mode, "raw text auto-paste");
     }
 
+    /// Atomically writes sensitive vault text (password or TOTP code) to the OS clipboard with
+    /// platform-standard confidential/history-exclusion markers, silent copy (no audio cue),
+    /// and a 30-second auto-clear scrub if the clipboard content remains unchanged.
+    pub fn write_vault_secret_to_clipboard(&self, secret: &str) -> Result<(), PlatformError> {
+        self.platform.write_confidential_text(secret)?;
+        let seq = self.platform.clipboard.sequence_number();
+        self.confidential_scrubber.arm(secret, seq);
+        Ok(())
+    }
+
     /// Writes `payload` to the OS clipboard with internal loop-guard marking and plays
     /// [`SoundCue::CopyCaptured`] when `sound_on_copy` is enabled, unifying keyboard and mouse
     /// copy feedback across all panels, popups, and utility controls.
@@ -428,6 +454,7 @@ impl AppRuntime {
             .enqueue_vault_autofill(VaultAutofillRequest {
                 engine: self.engine.clone(),
                 platform: Arc::clone(&self.platform),
+                confidential_scrubber: self.confidential_scrubber.clone(),
                 id,
                 token,
                 action,

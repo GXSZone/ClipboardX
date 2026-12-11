@@ -28,6 +28,7 @@ use cbx_platform::{
 use cbx_shell_fsm::SequentialPasteQueue;
 use cbx_updater::GitHubUpdateClient;
 
+use super::confidential_scrubber::ConfidentialClipboardScrubber;
 use super::config_persister::should_skip_captured_payload;
 use super::{UiEvent, UiWakeupSlot, UpdateStatus, trigger_ui_wakeup};
 
@@ -384,6 +385,7 @@ pub(super) fn spawn_background_maintenance(
     platform: Arc<PlatformBundle>,
     engine: CoreEngineActor,
     config: Arc<Mutex<AppConfig>>,
+    confidential_scrubber: ConfidentialClipboardScrubber,
     data_dir: PathBuf,
     ui_tx: Sender<UiEvent>,
     ui_wakeup: UiWakeupSlot,
@@ -396,12 +398,20 @@ pub(super) fn spawn_background_maintenance(
             loop {
                 thread::sleep(Duration::from_millis(280));
                 ticks = ticks.wrapping_add(1);
+                let _ = confidential_scrubber.poll_and_scrub_due(&platform);
                 if let Some(signal) = poll_single_instance_wakeup(&data_dir) {
                     let ev = match signal {
                         SingleInstanceWakeup::Toggle => UiEvent::TogglePanelFromCli,
                         SingleInstanceWakeup::Wake => UiEvent::ActivateExistingInstance,
                     };
                     let _ = ui_tx.send(ev);
+                    trigger_ui_wakeup(&ui_wakeup);
+                }
+                if ticks.is_multiple_of(7)
+                    && engine.snapshot_handle().load().vault_unlocked
+                    && let Ok(true) = engine.expire_vault_if_timed_out()
+                {
+                    let _ = ui_tx.send(UiEvent::HistoryUpdated);
                     trigger_ui_wakeup(&ui_wakeup);
                 }
                 if ticks.is_multiple_of(18) {

@@ -26,6 +26,9 @@ pub trait AutofillTargetDriver {
     fn capabilities(&self) -> PlatformCapabilities;
     fn read_clipboard_snapshot(&self) -> Result<Option<ClipboardPayload>, PlatformError>;
     fn write_clipboard(&self, payload: &ClipboardPayload) -> Result<(), PlatformError>;
+    /// Atomically writes sensitive credential text to the OS clipboard with OS-standard
+    /// confidential/history-exclusion markers so external history managers never capture it.
+    fn write_confidential_text(&self, secret: &str) -> Result<(), PlatformError>;
     fn clear_clipboard(&self) -> Result<(), PlatformError>;
     fn restore_and_verify_autofill_target(
         &self,
@@ -140,12 +143,17 @@ pub fn execute_secret_autofill(
 ) -> Result<(), ClipboardXError> {
     let caps = driver.capabilities();
     if !caps.auto_paste {
-        let text = match action {
-            AutofillAction::UsernameOnly => secret.username.clone(),
-            AutofillAction::FullSequence | AutofillAction::PasswordOnly => secret.password.clone(),
-        };
         suppressor.suppress_all_for(Duration::from_millis(800));
-        driver.write_clipboard(&ClipboardPayload::Text { plain: text })?;
+        match action {
+            AutofillAction::UsernameOnly => {
+                driver.write_clipboard(&ClipboardPayload::Text {
+                    plain: secret.username.clone(),
+                })?;
+            }
+            AutofillAction::FullSequence | AutofillAction::PasswordOnly => {
+                driver.write_confidential_text(&secret.password)?;
+            }
+        }
         return Ok(());
     }
 
@@ -168,26 +176,20 @@ pub fn execute_secret_autofill(
 
     match action {
         AutofillAction::UsernameOnly => {
-            driver.write_clipboard(&ClipboardPayload::Text {
-                plain: secret.username.clone(),
-            })?;
+            driver.write_confidential_text(&secret.username)?;
             thread::sleep(Duration::from_millis(35));
             verify_target_still_focused(driver, foreground, can_verify)?;
             driver.simulate_paste_for_foreground()?;
         }
         AutofillAction::PasswordOnly => {
             suppressor.suppress_all_for(Duration::from_millis(1200));
-            driver.write_clipboard(&ClipboardPayload::Text {
-                plain: secret.password.clone(),
-            })?;
+            driver.write_confidential_text(&secret.password)?;
             thread::sleep(Duration::from_millis(35));
             verify_target_still_focused(driver, foreground, can_verify)?;
             driver.simulate_paste_for_foreground()?;
         }
         AutofillAction::FullSequence => {
-            driver.write_clipboard(&ClipboardPayload::Text {
-                plain: secret.username.clone(),
-            })?;
+            driver.write_confidential_text(&secret.username)?;
             thread::sleep(Duration::from_millis(35));
             verify_target_still_focused(driver, foreground, can_verify)?;
             driver.simulate_paste_for_foreground()?;
@@ -198,9 +200,7 @@ pub fn execute_secret_autofill(
             thread::sleep(Duration::from_millis(65));
 
             suppressor.suppress_all_for(Duration::from_millis(1200));
-            driver.write_clipboard(&ClipboardPayload::Text {
-                plain: secret.password.clone(),
-            })?;
+            driver.write_confidential_text(&secret.password)?;
             thread::sleep(Duration::from_millis(35));
             verify_target_still_focused(driver, foreground, can_verify)?;
             driver.simulate_paste_for_foreground()?;
@@ -328,6 +328,18 @@ mod tests {
             Ok(())
         }
 
+        fn write_confidential_text(&self, secret: &str) -> Result<(), PlatformError> {
+            if let Ok(mut g) = self.clipboard.lock() {
+                *g = Some(ClipboardPayload::Text {
+                    plain: secret.to_owned(),
+                });
+            }
+            if let Ok(mut ops) = self.ops.lock() {
+                ops.push(format!("write_confidential:{secret}"));
+            }
+            Ok(())
+        }
+
         fn clear_clipboard(&self) -> Result<(), PlatformError> {
             if let Ok(mut g) = self.clipboard.lock() {
                 *g = None;
@@ -421,10 +433,10 @@ mod tests {
             ops,
             vec![
                 "focus",
-                "write:dev@clipboardx.io",
+                "write_confidential:dev@clipboardx.io",
                 "paste",
                 "key:Tab",
-                "write:s3cr3t-password",
+                "write_confidential:s3cr3t-password",
                 "paste",
                 "key:Enter",
                 "write:original clipboard text",
@@ -456,7 +468,7 @@ mod tests {
             ops,
             vec![
                 "focus",
-                "write:dev@clipboardx.io",
+                "write_confidential:dev@clipboardx.io",
                 "paste",
                 "write:safe-prior"
             ]
@@ -520,6 +532,49 @@ mod tests {
             .is_ok()
         );
         let ops = driver.ops.lock().map(|g| g.clone()).unwrap_or_default();
-        assert_eq!(ops, vec!["write:s3cr3t-password"]);
+        assert_eq!(ops, vec!["write_confidential:s3cr3t-password"]);
+    }
+
+    #[test]
+    fn autofill_never_writes_password_through_unmarked_standard_clipboard() {
+        for auto_paste in [true, false] {
+            for action in [AutofillAction::PasswordOnly, AutofillAction::FullSequence] {
+                let caps = if auto_paste {
+                    PlatformCapabilities::windows_desktop()
+                } else {
+                    PlatformCapabilities::linux_wayland(
+                        false,
+                        ClipboardWatchMode::WaylandDataControlPolling,
+                    )
+                };
+                let driver = FakeDriver::new(Some(ClipboardPayload::Text {
+                    plain: "ordinary-user-clip".to_owned(),
+                }))
+                .with_caps(caps);
+                let suppressor = SelfWriteSuppressor::new();
+                let entry = sample_entry(false);
+                assert!(
+                    execute_account_autofill(
+                        &driver,
+                        &suppressor,
+                        Some(ForegroundWindowToken(7)),
+                        &entry,
+                        action,
+                        true,
+                    )
+                    .is_ok()
+                );
+                let ops = driver.ops.lock().map(|g| g.clone()).unwrap_or_default();
+                assert!(
+                    ops.iter()
+                        .any(|op| op == "write_confidential:s3cr3t-password"),
+                    "password must always use confidential clipboard channel (auto_paste={auto_paste}, action={action:?}): {ops:?}"
+                );
+                assert!(
+                    !ops.iter().any(|op| op == "write:s3cr3t-password"),
+                    "password must never be written via standard unmarked clipboard (auto_paste={auto_paste}, action={action:?}): {ops:?}"
+                );
+            }
+        }
     }
 }

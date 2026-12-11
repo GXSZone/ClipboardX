@@ -11,16 +11,17 @@ use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
 use cbx_model::{
-    CapturedNativeFormat, ClipboardEventHandler, ClipboardPayload, ClipboardWatchMode,
-    ClipboardWriteBatch, MAX_SINGLE_NATIVE_FORMAT_BYTES, MAX_TOTAL_NATIVE_BATCH_BYTES, OsKind,
-    PlatformError,
+    CapturedNativeFormat, ClipboardEventHandler, ClipboardPayload, ClipboardSensitivity,
+    ClipboardWatchMode, ClipboardWriteBatch, MAX_SINGLE_NATIVE_FORMAT_BYTES,
+    MAX_TOTAL_NATIVE_BATCH_BYTES, OsKind, PlatformError,
 };
 use cbx_platform_shared::{
     CaptureGate, ClipboardBackend, ClipboardReadOutcome, ClipboardWatchSubscription,
     ForegroundWindowProbe, MAX_CLIP_TEXT_BYTES, NativeChangeProcessor, NativeClipboardProbe,
     RawClipboardData, SelfWriteSuppressor, classify_raw_clipboard_data, encode_uri_list_paths,
     is_forbidden_native_raw_format, is_linux_confidential_target_name,
-    normalize_html_for_clipboard_write, parse_uri_list_paths, sleep_interruptible,
+    linux_x11_emitted_confidential_markers, normalize_html_for_clipboard_write,
+    parse_uri_list_paths, sleep_interruptible,
 };
 
 use super::x11::{
@@ -577,6 +578,7 @@ fn build_x11_claim_target_map(
     payload: &ClipboardPayload,
     native_formats: &[CapturedNativeFormat],
     staged_file_paths: &[String],
+    sensitivity: ClipboardSensitivity,
 ) -> BTreeMap<String, Vec<u8>> {
     let mut map = BTreeMap::new();
     match payload {
@@ -654,6 +656,12 @@ fn build_x11_claim_target_map(
         total_written = next_total;
     }
 
+    if sensitivity.is_confidential() {
+        for marker in linux_x11_emitted_confidential_markers() {
+            map.insert(marker.format_name.to_owned(), marker.payload.to_vec());
+        }
+    }
+
     map
 }
 
@@ -661,8 +669,9 @@ fn write_x11_claim_transaction(
     payload: &ClipboardPayload,
     native_formats: &[CapturedNativeFormat],
     staged_file_paths: &[String],
+    sensitivity: ClipboardSensitivity,
 ) -> Result<(), PlatformError> {
-    let map = build_x11_claim_target_map(payload, native_formats, staged_file_paths);
+    let map = build_x11_claim_target_map(payload, native_formats, staged_file_paths, sensitivity);
 
     let sender_lock = selection_owner_sender()?;
     let tx = sender_lock
@@ -679,7 +688,7 @@ fn write_x11_claim_transaction(
 }
 
 pub(crate) fn write_payload(payload: &ClipboardPayload) -> Result<(), PlatformError> {
-    write_x11_claim_transaction(payload, &[], &[])
+    write_x11_claim_transaction(payload, &[], &[], ClipboardSensitivity::Standard)
 }
 
 pub(crate) fn write_batch(batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
@@ -687,6 +696,7 @@ pub(crate) fn write_batch(batch: &ClipboardWriteBatch) -> Result<(), PlatformErr
         &batch.primary,
         &batch.native_formats,
         &batch.staged_file_paths,
+        batch.sensitivity,
     )
 }
 
@@ -868,14 +878,20 @@ mod tests {
         };
 
         // Without staged paths, only `image/png` is advertised.
-        let image_only = build_x11_claim_target_map(&payload, &[], &[]);
+        let image_only =
+            build_x11_claim_target_map(&payload, &[], &[], ClipboardSensitivity::Standard);
         assert_eq!(image_only.len(), 1);
         assert_eq!(image_only.get("image/png"), Some(&png_bytes));
         assert!(!image_only.contains_key("text/uri-list"));
         assert!(!image_only.contains_key("x-special/gnome-copied-files"));
 
         // Blank staged paths must not emit empty URI targets.
-        let blank_staged = build_x11_claim_target_map(&payload, &[], &["   ".to_owned()]);
+        let blank_staged = build_x11_claim_target_map(
+            &payload,
+            &[],
+            &["   ".to_owned()],
+            ClipboardSensitivity::Standard,
+        );
         assert_eq!(blank_staged.len(), 1);
         assert_eq!(blank_staged.get("image/png"), Some(&png_bytes));
 
@@ -893,7 +909,12 @@ mod tests {
                 bytes: vec![0xCC],
             },
         ];
-        let dual_map = build_x11_claim_target_map(&payload, &custom_native, &staged);
+        let dual_map = build_x11_claim_target_map(
+            &payload,
+            &custom_native,
+            &staged,
+            ClipboardSensitivity::Standard,
+        );
         assert_eq!(dual_map.get("image/png"), Some(&png_bytes));
         assert_eq!(
             dual_map.get("text/uri-list"),
@@ -908,6 +929,34 @@ mod tests {
             Some(&vec![0xAA, 0xBB])
         );
         assert!(!dual_map.contains_key("Biff12"));
+        assert!(!dual_map.contains_key("x-kde-passwordManagerHint"));
+
+        // Confidential text claims must atomically include `x-kde-passwordManagerHint = "secret"`.
+        let secret_payload = ClipboardPayload::Text {
+            plain: "vault-secret-123".to_owned(),
+        };
+        let std_text =
+            build_x11_claim_target_map(&secret_payload, &[], &[], ClipboardSensitivity::Standard);
+        assert!(!std_text.contains_key("x-kde-passwordManagerHint"));
+        let conf_text = build_x11_claim_target_map(
+            &secret_payload,
+            &[],
+            &[],
+            ClipboardSensitivity::Confidential,
+        );
+        assert_eq!(
+            conf_text.get("UTF8_STRING"),
+            Some(&b"vault-secret-123".to_vec())
+        );
+        assert_eq!(
+            conf_text.get("x-kde-passwordManagerHint"),
+            Some(&b"secret".to_vec())
+        );
+        assert!(
+            conf_text
+                .keys()
+                .any(|k| is_linux_confidential_target_name(k))
+        );
 
         // Self-owner filter ignores our own Selection owner window while never suppressing
         // uninitialized (`0`) or external owner handles.

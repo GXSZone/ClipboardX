@@ -553,7 +553,16 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
     }
 
     fn has_confidential_marker(&self) -> bool {
-        false
+        #[cfg(target_os = "linux")]
+        {
+            list_wayland_formats()
+                .map(|formats| formats.iter().any(|f| is_linux_confidential_target_name(f)))
+                .unwrap_or(false)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            false
+        }
     }
 
     fn native_png_format_name(&self) -> &'static str {

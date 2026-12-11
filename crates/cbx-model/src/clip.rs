@@ -398,9 +398,32 @@ pub struct ClipFormatDescriptor {
     pub byte_size: u64,
 }
 
+/// Confidentiality level governing whether OS clipboard write transactions attach
+/// platform-standard privacy exclusion markers alongside the primary payload.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum ClipboardSensitivity {
+    /// Ordinary clipboard content eligible for standard OS clipboard behavior.
+    #[default]
+    Standard,
+    /// Sensitive credential material (vault passwords, TOTP codes, autofill secrets)
+    /// that must emit OS-standard concealed/history-exclusion markers atomically on write.
+    Confidential,
+}
+
+impl ClipboardSensitivity {
+    pub const fn is_standard(&self) -> bool {
+        matches!(self, Self::Standard)
+    }
+
+    pub const fn is_confidential(self) -> bool {
+        matches!(self, Self::Confidential)
+    }
+}
+
 /// Atomic single-lock OS clipboard write batch combining canonical formats with optional
-/// same-OS native raw formats and optional staged file paths (for dual-channel image paste)
-/// so paste triggers only one clipboard sequence increment.
+/// same-OS native raw formats, optional staged file paths (for dual-channel image paste),
+/// and confidentiality marking so paste triggers only one clipboard sequence increment.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipboardWriteBatch {
     pub primary: ClipboardPayload,
@@ -408,6 +431,8 @@ pub struct ClipboardWriteBatch {
     pub native_formats: Vec<CapturedNativeFormat>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub staged_file_paths: Vec<String>,
+    #[serde(default, skip_serializing_if = "ClipboardSensitivity::is_standard")]
+    pub sensitivity: ClipboardSensitivity,
 }
 
 impl ClipboardWriteBatch {
@@ -416,6 +441,18 @@ impl ClipboardWriteBatch {
             primary,
             native_formats: Vec::new(),
             staged_file_paths: Vec::new(),
+            sensitivity: ClipboardSensitivity::Standard,
+        }
+    }
+
+    pub fn confidential_text(secret: impl Into<String>) -> Self {
+        Self {
+            primary: ClipboardPayload::Text {
+                plain: secret.into(),
+            },
+            native_formats: Vec::new(),
+            staged_file_paths: Vec::new(),
+            sensitivity: ClipboardSensitivity::Confidential,
         }
     }
 
@@ -427,11 +464,17 @@ impl ClipboardWriteBatch {
             primary,
             native_formats,
             staged_file_paths: Vec::new(),
+            sensitivity: ClipboardSensitivity::Standard,
         }
     }
 
     pub fn with_staged_file_paths(mut self, staged_file_paths: Vec<String>) -> Self {
         self.staged_file_paths = staged_file_paths;
+        self
+    }
+
+    pub const fn with_sensitivity(mut self, sensitivity: ClipboardSensitivity) -> Self {
+        self.sensitivity = sensitivity;
         self
     }
 }

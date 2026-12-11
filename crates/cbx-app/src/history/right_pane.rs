@@ -98,24 +98,24 @@ impl HistoryPanel {
     ) {
         if let Ok(secret) = self.runtime.engine.load_vault_secret(id)
             && !secret.password.is_empty()
+            && self
+                .runtime
+                .write_vault_secret_to_clipboard(&secret.password)
+                .is_ok()
         {
-            let payload = ClipboardPayload::Text {
-                plain: secret.password.clone(),
-            };
-            if self.runtime.write_clipboard_with_copy_cue(&payload).is_ok() {
-                self.show_toast(crate::t!("preview.copied").to_string(), cx);
-            }
+            self.show_toast(crate::t!("preview.copied").to_string(), cx);
         }
     }
 
     pub(super) fn copy_vault_totp_by_id(&mut self, id: VaultEntryId, cx: &mut Context<'_, Self>) {
         if let Ok(secret) = self.runtime.engine.load_vault_secret(id)
             && let Some(totp) = evaluate_totp_at(&secret.totp_secret, current_unix_seconds())
+            && self
+                .runtime
+                .write_vault_secret_to_clipboard(&totp.digits)
+                .is_ok()
         {
-            let payload = ClipboardPayload::Text { plain: totp.digits };
-            if self.runtime.write_clipboard_with_copy_cue(&payload).is_ok() {
-                self.show_toast(crate::t!("preview.copied").to_string(), cx);
-            }
+            self.show_toast(crate::t!("preview.copied").to_string(), cx);
         }
     }
 
@@ -917,7 +917,7 @@ impl HistoryPanel {
                 .as_ref()
                 .filter(|v| v.has_totp)
                 .and_then(|sel| {
-                    let secret = self.runtime.engine.load_vault_secret(sel.id).ok()?;
+                    let secret = self.runtime.engine.load_vault_secret_passive(sel.id).ok()?;
                     evaluate_totp_at(&secret.totp_secret, current_unix_seconds())
                 })
         } else {

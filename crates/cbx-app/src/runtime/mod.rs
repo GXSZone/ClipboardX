@@ -3,6 +3,7 @@
 //! OCR plugins, background self-updater, and dual-layer GPU image LRU caches.
 
 mod background_workers;
+mod confidential_scrubber;
 pub mod config_persister;
 pub(crate) mod external_editor;
 mod paste_executor;
@@ -50,6 +51,7 @@ use self::background_workers::{
     spawn_background_maintenance, spawn_background_ocr_worker, spawn_periodic_update_check,
     start_background_clipboard_watcher,
 };
+use self::confidential_scrubber::ConfidentialClipboardScrubber;
 use self::config_persister::{
     ConfigPersister, PENDING_TOAST_TTL, push_toast_to_slot, take_fresh_toast_from_slot,
 };
@@ -237,6 +239,7 @@ pub struct AppRuntime {
     _watcher: Mutex<Option<Box<dyn ClipboardWatchSubscription>>>,
     _shutdown_hook_guard: ShutdownHookGuard,
     pub(super) paste_executor: PasteExecutor,
+    pub(super) confidential_scrubber: ConfidentialClipboardScrubber,
     ui_rx: Mutex<Receiver<UiEvent>>,
     pub(super) ui_tx: Sender<UiEvent>,
     pub(super) ui_wakeup: UiWakeupSlot,
@@ -400,6 +403,7 @@ impl AppRuntime {
         let ocr_download_status = Arc::new(Mutex::new(OcrDownloadStatus::Idle));
         let update_status = Arc::new(Mutex::new(UpdateStatus::Idle));
         let updates_dir = paths.updates_dir.clone();
+        let confidential_scrubber = ConfidentialClipboardScrubber::new();
 
         if start_background_workers {
             spawn_periodic_update_check(
@@ -414,6 +418,7 @@ impl AppRuntime {
                 Arc::clone(&platform),
                 engine.clone(),
                 Arc::clone(&shared_config),
+                confidential_scrubber.clone(),
                 paths.data_dir.clone(),
                 ui_tx.clone(),
                 Arc::clone(&ui_wakeup),
@@ -465,6 +470,7 @@ impl AppRuntime {
             _watcher: Mutex::new(watcher),
             _shutdown_hook_guard: shutdown_hook_guard,
             paste_executor: PasteExecutor::new(),
+            confidential_scrubber,
             ui_rx: Mutex::new(ui_rx),
             ui_tx,
             ui_wakeup,

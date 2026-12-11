@@ -46,8 +46,10 @@ pub use image_io::{
     single_image_file_path_from_payload,
 };
 pub use privacy_markers::{
-    CANONICAL_HANDLED_CLIPBOARD_FORMATS, HAZARDOUS_NATIVE_CLIPBOARD_FORMATS,
-    LINUX_CONFIDENTIAL_TARGET_NAMES, MACOS_CONFIDENTIAL_PASTEBOARD_TYPES,
+    CANONICAL_HANDLED_CLIPBOARD_FORMATS, EmittedConfidentialMarker,
+    HAZARDOUS_NATIVE_CLIPBOARD_FORMATS, LINUX_CONFIDENTIAL_TARGET_NAMES,
+    LINUX_KDE_PASSWORD_MANAGER_HINT_TARGET, LINUX_KDE_PASSWORD_MANAGER_HINT_VALUE,
+    MACOS_CONFIDENTIAL_PASTEBOARD_TYPES, MACOS_EMITTED_CONFIDENTIAL_PASTEBOARD_TYPES,
     NativeFormatBudgetCollector, WIN_FORMAT_CAN_INCLUDE_IN_HISTORY, WIN_FORMAT_CAN_UPLOAD_TO_CLOUD,
     WIN_FORMAT_CLIPBOARD_VIEWER_IGNORE, WIN_FORMAT_EXCLUDE_MONITOR,
     WINDOWS_DWORD_FLAG_CONFIDENTIAL_FORMATS, WINDOWS_PRESENCE_CONFIDENTIAL_FORMATS,
@@ -56,7 +58,8 @@ pub use privacy_markers::{
     is_linux_confidential_target_name, is_macos_confidential_pasteboard_type,
     is_private_browser_window_title, is_windows_confidential_format_value,
     is_windows_dword_flag_confidential_format, is_windows_presence_confidential_format,
-    windows_privacy_rule_kind,
+    linux_x11_emitted_confidential_markers, macos_emitted_confidential_markers,
+    windows_emitted_confidential_markers, windows_privacy_rule_kind,
 };
 
 pub const CLIPBOARD_LOCK_MAX_ATTEMPTS: usize = 6;
@@ -1090,15 +1093,12 @@ mod tests {
             return;
         };
         let staged_path = "/tmp/clipboardx_staging/clip_0042.png".to_owned();
-        let batch = ClipboardWriteBatch {
-            primary: ClipboardPayload::Image {
-                png_bytes: png_bytes.clone(),
-                width: w,
-                height: h,
-            },
-            native_formats: Vec::new(),
-            staged_file_paths: vec![staged_path.clone()],
-        };
+        let batch = ClipboardWriteBatch::primary_only(ClipboardPayload::Image {
+            png_bytes: png_bytes.clone(),
+            width: w,
+            height: h,
+        })
+        .with_staged_file_paths(vec![staged_path.clone()]);
         let suppressor = SelfWriteSuppressor::default();
         let backend = SequenceLessX11Mock;
 
@@ -1137,15 +1137,12 @@ mod tests {
         ];
 
         for (idx, &sample_path) in SAMPLE_PATHS.iter().enumerate() {
-            let batch = ClipboardWriteBatch {
-                primary: ClipboardPayload::Image {
-                    png_bytes: vec![0x89, b'P', b'N', b'G', idx as u8],
-                    width: 4,
-                    height: 4,
-                },
-                native_formats: Vec::new(),
-                staged_file_paths: vec![sample_path.to_owned()],
-            };
+            let batch = ClipboardWriteBatch::primary_only(ClipboardPayload::Image {
+                png_bytes: vec![0x89, b'P', b'N', b'G', idx as u8],
+                width: 4,
+                height: 4,
+            })
+            .with_staged_file_paths(vec![sample_path.to_owned()]);
             let fps = collect_batch_suppression_fingerprints(&batch);
             let primary_fp = payload_hash(&batch.primary);
             assert!(fps.contains(&primary_fp));

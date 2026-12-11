@@ -20,7 +20,11 @@ mod win_isolated_winsta {
     use std::thread;
 
     use cbx_model::{CapturedNativeFormat, ClipboardPayload, ClipboardWriteBatch, OsKind};
-    use cbx_platform_shared::{ClipboardBackend, SelfWriteSuppressor, encode_rgba8_to_png};
+    use cbx_platform_shared::{
+        ClipboardBackend, SelfWriteSuppressor, WIN_FORMAT_CAN_INCLUDE_IN_HISTORY,
+        WIN_FORMAT_CAN_UPLOAD_TO_CLOUD, WIN_FORMAT_CLIPBOARD_VIEWER_IGNORE,
+        WIN_FORMAT_EXCLUDE_MONITOR, encode_rgba8_to_png,
+    };
     use cbx_platform_win::WinClipboardBackend;
 
     const CHILD_ENV_KEY: &str = "CBX_ISOLATED_WINSTA_CHILD";
@@ -523,7 +527,117 @@ mod win_isolated_winsta {
             return Err("clipboard PNG payload mismatch in dual-channel write".to_owned());
         }
 
+        // Verify confidential text batch atomically writes CF_UNICODETEXT + all 4 Windows
+        // privacy/history-exclusion markers (with DWORD == 0 for History & Cloud flags) inside
+        // a single clipboard lock acquisition.
+        let Some(seq_before_conf) = backend.sequence_number() else {
+            return Err("expected sequence number before confidential write".to_owned());
+        };
+        let conf_suppressor = SelfWriteSuppressor::new();
+        let conf_batch = ClipboardWriteBatch::confidential_text("Vault$ecret#2026");
+        backend
+            .write_batch(&conf_batch, &conf_suppressor)
+            .map_err(|e| format!("confidential write_batch failed: {e}"))?;
+
+        let Some(seq_after_conf) = backend.sequence_number() else {
+            return Err("expected sequence number after confidential write".to_owned());
+        };
+        if seq_after_conf <= seq_before_conf || (seq_after_conf - seq_before_conf) > 8 {
+            return Err(format!(
+                "expected bounded single-transaction sequence advance on confidential write: before={seq_before_conf}, after={seq_after_conf}"
+            ));
+        }
+        if !backend.has_confidential_marker() {
+            return Err(
+                "WinClipboardBackend::has_confidential_marker() must return true after confidential write"
+                    .to_owned(),
+            );
+        }
+
+        for presence_name in [
+            WIN_FORMAT_EXCLUDE_MONITOR,
+            WIN_FORMAT_CLIPBOARD_VIEWER_IGNORE,
+        ] {
+            let fmt_id = register_format(presence_name);
+            if !is_format_present(fmt_id) {
+                return Err(format!(
+                    "expected presence privacy format `{presence_name}` on isolated clipboard"
+                ));
+            }
+        }
+        for dword_name in [
+            WIN_FORMAT_CAN_INCLUDE_IN_HISTORY,
+            WIN_FORMAT_CAN_UPLOAD_TO_CLOUD,
+        ] {
+            let fmt_id = register_format(dword_name);
+            if !is_format_present(fmt_id) {
+                return Err(format!(
+                    "expected DWORD privacy format `{dword_name}` on isolated clipboard"
+                ));
+            }
+            let dword_val = read_isolated_dword(fmt_id)?;
+            if dword_val != 0 {
+                return Err(format!(
+                    "expected DWORD privacy format `{dword_name}` == 0, got {dword_val}"
+                ));
+            }
+        }
+
+        // Ordinary write afterward must clear confidential markers completely.
+        let std_suppressor = SelfWriteSuppressor::new();
+        backend
+            .write_batch(
+                &ClipboardWriteBatch::primary_only(ClipboardPayload::Text {
+                    plain: "ordinary-text-after-secret".to_owned(),
+                }),
+                &std_suppressor,
+            )
+            .map_err(|e| format!("standard write_batch after confidential failed: {e}"))?;
+        if backend.has_confidential_marker() {
+            return Err(
+                "confidential privacy markers must not linger after a subsequent standard write"
+                    .to_owned(),
+            );
+        }
+
         Ok(())
+    }
+
+    fn read_isolated_dword(format_id: u32) -> Result<u32, String> {
+        // SAFETY: Opens the isolated Window Station clipboard on the dedicated worker thread.
+        if unsafe { OpenClipboard(null_mut()) } == 0 {
+            return Err("OpenClipboard failed while reading isolated DWORD format".to_owned());
+        }
+        let read_res = (|| -> Result<u32, String> {
+            // SAFETY: Clipboard is open on this thread.
+            let handle = unsafe { GetClipboardData(format_id) };
+            if handle.is_null() {
+                return Err(format!("GetClipboardData({format_id}) returned null"));
+            }
+            // SAFETY: `handle` is a live clipboard `HGLOBAL` while the clipboard is open.
+            let size = unsafe { GlobalSize(handle) };
+            if size < 4 {
+                return Err(format!("DWORD format {format_id} too small: {size} bytes"));
+            }
+            // SAFETY: Locks `handle` to read 4 little-endian bytes.
+            let ptr = unsafe { GlobalLock(handle) };
+            if ptr.is_null() {
+                return Err(format!("GlobalLock({format_id}) returned null"));
+            }
+            // SAFETY: `size >= 4` bytes are pinned until `GlobalUnlock`.
+            let bytes = unsafe { std::slice::from_raw_parts(ptr.cast::<u8>(), 4) };
+            let val = u32::from_le_bytes([bytes[0], bytes[1], bytes[2], bytes[3]]);
+            // SAFETY: Unlocks `handle` paired with `GlobalLock` above.
+            unsafe {
+                let _ = GlobalUnlock(handle);
+            }
+            Ok(val)
+        })();
+        // SAFETY: Paired unconditionally with `OpenClipboard` above.
+        unsafe {
+            let _ = CloseClipboard();
+        }
+        read_res
     }
 
     fn run_isolated_child() -> Result<(), String> {

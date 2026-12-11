@@ -123,8 +123,8 @@ mod win_native {
     use std::thread::{self, JoinHandle};
 
     use cbx_model::{
-        CapturedNativeFormat, ClipboardEventHandler, ClipboardPayload, ClipboardWriteBatch,
-        PlatformError,
+        CapturedNativeFormat, ClipboardEventHandler, ClipboardPayload, ClipboardSensitivity,
+        ClipboardWriteBatch, PlatformError,
     };
     use cbx_platform_shared::{
         AtomicClipboardTextSnapshot, AtomicTextSnapshotResult, CaptureGate, ClipboardBackend,
@@ -154,7 +154,7 @@ mod win_native {
         OwnedMessageWindow, cached_custom_formats, cached_privacy_formats,
         check_confidential_unlocked, enumerate_formats_and_native_raw_unlocked,
         read_clipboard_bytes_unlocked, read_clipboard_dword_unlocked, set_clipboard_bytes_unlocked,
-        write_registered_native_formats_unlocked,
+        write_confidential_markers_unlocked, write_registered_native_formats_unlocked,
     };
 
     const WIN32_COALESCE_DELAY_MS: u64 = 90;
@@ -488,6 +488,7 @@ mod win_native {
         payload: &ClipboardPayload,
         native_formats: &[CapturedNativeFormat],
         staged_file_paths: &[String],
+        sensitivity: ClipboardSensitivity,
     ) -> Result<(), PlatformError> {
         let precomputed_dib = match payload {
             ClipboardPayload::Image { png_bytes, .. } => encode_png_to_win32_dib(png_bytes).ok(),
@@ -572,12 +573,16 @@ mod win_native {
             if !native_formats.is_empty() {
                 write_registered_native_formats_unlocked(native_formats)?;
             }
+
+            if sensitivity.is_confidential() {
+                write_confidential_markers_unlocked()?;
+            }
         }
         Ok(())
     }
 
     pub(super) fn write_payload(payload: &ClipboardPayload) -> Result<(), PlatformError> {
-        write_clipboard_transaction(payload, &[], &[])
+        write_clipboard_transaction(payload, &[], &[], ClipboardSensitivity::Standard)
     }
 
     pub(super) fn write_batch(batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
@@ -585,6 +590,7 @@ mod win_native {
             &batch.primary,
             &batch.native_formats,
             &batch.staged_file_paths,
+            batch.sensitivity,
         )
     }
 

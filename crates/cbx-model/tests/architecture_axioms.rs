@@ -1288,3 +1288,66 @@ fn linux_appimage_release_workflow_packages_valid_png_diricon() {
         ".github/workflows/release.yml must package and verify a PNG AppDir/.DirIcon for AppImageHub compliance"
     );
 }
+
+#[test]
+fn vault_session_gate_is_sole_accessor_and_legacy_plaintext_apis_are_removed() {
+    let root = workspace_root();
+    let vault_src =
+        fs::read_to_string(root.join("crates/cbx-storage/src/vault.rs")).unwrap_or_default();
+    assert!(
+        vault_src.contains("struct VaultSessionGate"),
+        "VaultStore must enforce timeout validation through a private VaultSessionGate"
+    );
+    assert!(
+        !vault_src.contains("self.session.lock("),
+        "VaultStore must never touch a raw session mutex outside VaultSessionGate"
+    );
+    assert!(
+        !vault_src.contains("pub fn list_entries(") && !vault_src.contains("pub fn get_entry("),
+        "legacy plaintext VaultStore::list_entries/get_entry APIs must remain removed"
+    );
+
+    let service_src =
+        fs::read_to_string(root.join("crates/cbx-engine/src/vault_service.rs")).unwrap_or_default();
+    assert!(
+        !service_src.contains("pub fn list_entries(") && !service_src.contains("pub fn get_entry("),
+        "legacy plaintext VaultService::list_entries/get_entry APIs must remain removed"
+    );
+}
+
+#[test]
+fn vault_secret_clipboard_writes_and_totp_renders_use_guarded_channels() {
+    let root = workspace_root();
+    let right_pane = fs::read_to_string(root.join("crates/cbx-app/src/history/right_pane.rs"))
+        .unwrap_or_default();
+    assert!(
+        right_pane.contains("load_vault_secret_passive("),
+        "TOTP UI render path must use load_vault_secret_passive so countdown repaints never renew vault timeout"
+    );
+
+    for fn_name in ["fn copy_vault_password_by_id(", "fn copy_vault_totp_by_id("] {
+        let start_opt = right_pane.find(fn_name);
+        assert!(start_opt.is_some(), "expected `{fn_name}` in right_pane.rs");
+        if let Some(start) = start_opt {
+            let snippet = &right_pane[start..(start + 450).min(right_pane.len())];
+            assert!(
+                snippet.contains("write_vault_secret_to_clipboard("),
+                "`{fn_name}` must write secrets via write_vault_secret_to_clipboard"
+            );
+            assert!(
+                !snippet.contains("write_clipboard_with_copy_cue("),
+                "`{fn_name}` must never use unmarked standard write_clipboard_with_copy_cue"
+            );
+        }
+    }
+
+    let autofill = fs::read_to_string(
+        root.join("crates/platform/cbx-platform-shared/src/clipboard/autofill.rs"),
+    )
+    .unwrap_or_default();
+    assert!(
+        autofill.contains("fn write_confidential_text(")
+            && autofill.contains("driver.write_confidential_text(&secret.password)"),
+        "autofill password writes must route through AutofillTargetDriver::write_confidential_text"
+    );
+}

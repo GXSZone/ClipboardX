@@ -313,6 +313,14 @@ impl PlatformBundle {
         self.clipboard.write_batch(batch, &self.suppressor)
     }
 
+    /// Atomically writes sensitive credential text (vault passwords, TOTP codes, autofill secrets)
+    /// to the OS clipboard with platform-standard confidential/history-exclusion markers and
+    /// internal self-write loop suppression.
+    pub fn write_confidential_text(&self, secret: &str) -> Result<(), PlatformError> {
+        let batch = ClipboardWriteBatch::confidential_text(secret);
+        self.clipboard.write_batch(&batch, &self.suppressor)
+    }
+
     /// Clears the OS clipboard under self-write suppression.
     pub fn clear_clipboard(&self) -> Result<(), PlatformError> {
         self.clipboard.clear(&self.suppressor)
@@ -675,6 +683,10 @@ impl AutofillTargetDriver for PlatformBundle {
 
     fn write_clipboard(&self, payload: &ClipboardPayload) -> Result<(), PlatformError> {
         self.write_clipboard(payload)
+    }
+
+    fn write_confidential_text(&self, secret: &str) -> Result<(), PlatformError> {
+        self.write_confidential_text(secret)
     }
 
     fn clear_clipboard(&self) -> Result<(), PlatformError> {

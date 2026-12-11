@@ -14,7 +14,7 @@ use cbx_model::{
 use cbx_platform_shared::{
     NativeFormatBudgetCollector, WINDOWS_DWORD_FLAG_CONFIDENTIAL_FORMATS,
     WINDOWS_PRESENCE_CONFIDENTIAL_FORMATS, is_forbidden_native_raw_format,
-    is_windows_confidential_format_value,
+    is_windows_confidential_format_value, windows_emitted_confidential_markers,
 };
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::DataExchange::{
@@ -466,6 +466,37 @@ pub(crate) unsafe fn set_clipboard_bytes_unlocked(
         return Err(PlatformError::Clipboard(format!(
             "SetClipboardData({format_id}) failed: {err}"
         )));
+    }
+    Ok(())
+}
+
+/// Atomically writes all Windows standard confidential/history-exclusion clipboard formats
+/// (`ExcludeClipboardContentFromMonitorProcessing`, `Clipboard Viewer Ignore`,
+/// `CanIncludeInClipboardHistory = 0`, `CanUploadToCloudClipboard = 0`) inside an already-opened
+/// and emptied Win32 clipboard lock.
+///
+/// # Safety
+/// The calling thread must hold the Win32 clipboard open and own it via `EmptyClipboard`.
+pub(crate) unsafe fn write_confidential_markers_unlocked() -> Result<(), PlatformError> {
+    let cached = cached_privacy_formats();
+    for marker in windows_emitted_confidential_markers() {
+        let fmt_id = cached
+            .presence_only
+            .iter()
+            .chain(cached.dword_flags.iter())
+            .find(|&&(name, _)| name.eq_ignore_ascii_case(marker.format_name))
+            .map(|&(_, id)| id)
+            .unwrap_or_else(|| register_format_id(marker.format_name));
+        if fmt_id == 0 {
+            return Err(PlatformError::Clipboard(format!(
+                "register Win32 privacy format `{}` failed",
+                marker.format_name
+            )));
+        }
+        // SAFETY: Caller holds the emptied clipboard open on this thread.
+        unsafe {
+            set_clipboard_bytes_unlocked(fmt_id, marker.payload)?;
+        }
     }
     Ok(())
 }

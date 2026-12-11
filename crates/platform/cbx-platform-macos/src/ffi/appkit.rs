@@ -5,17 +5,17 @@ use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use cbx_model::{
-    CapturedNativeFormat, ClipboardPayload, ClipboardWriteBatch, CocoaMultiDisplaySpace,
-    CocoaScreenMetrics, MAX_SINGLE_NATIVE_FORMAT_BYTES, MAX_TOTAL_NATIVE_BATCH_BYTES, OsKind,
-    PlatformError, ScreenPoint, ScreenRect, SoundCue, WindowRole, cocoa_rect_to_top_left,
-    expand_visual_bounds_by_shadow_margin, global_window_chrome, global_window_roles,
-    inset_visual_rect_by_shadow_margin, sanitize_backing_scale, select_work_area_for_point,
-    top_left_to_cocoa_origin,
+    CapturedNativeFormat, ClipboardPayload, ClipboardSensitivity, ClipboardWriteBatch,
+    CocoaMultiDisplaySpace, CocoaScreenMetrics, MAX_SINGLE_NATIVE_FORMAT_BYTES,
+    MAX_TOTAL_NATIVE_BATCH_BYTES, OsKind, PlatformError, ScreenPoint, ScreenRect, SoundCue,
+    WindowRole, cocoa_rect_to_top_left, expand_visual_bounds_by_shadow_margin,
+    global_window_chrome, global_window_roles, inset_visual_rect_by_shadow_margin,
+    sanitize_backing_scale, select_work_area_for_point, top_left_to_cocoa_origin,
 };
 use cbx_platform_shared::{
     NativeFormatBudgetCollector, is_forbidden_native_raw_format,
-    normalize_html_for_clipboard_write, read_png_ihdr_dimensions, sound_cue_wav_bytes,
-    try_acquire_global_audio_cue_slot,
+    macos_emitted_confidential_markers, normalize_html_for_clipboard_write,
+    read_png_ihdr_dimensions, sound_cue_wav_bytes, try_acquire_global_audio_cue_slot,
 };
 
 use super::ax_cg::{CGDisplayBounds, CGMainDisplayID};
@@ -924,6 +924,7 @@ fn write_pasteboard_transaction(
     payload: &ClipboardPayload,
     native_formats: &[CapturedNativeFormat],
     staged_file_paths: &[String],
+    sensitivity: ClipboardSensitivity,
 ) -> Result<(), PlatformError> {
     let _pool = AutoreleasePool::new();
     // SAFETY: Clears `NSPasteboard.generalPasteboard` once and populates canonical UTI
@@ -1071,12 +1072,34 @@ fn write_pasteboard_transaction(
                 total_written = next_total;
             }
         }
+        if sensitivity.is_confidential() {
+            for marker in macos_emitted_confidential_markers() {
+                let ns_data = slice_to_nsdata(marker.payload).ok_or_else(|| {
+                    PlatformError::Clipboard(format!(
+                        "encode NSData for macOS privacy UTI `{}` failed",
+                        marker.format_name
+                    ))
+                })?;
+                let ns_uti = rust_to_nsstring(marker.format_name).ok_or_else(|| {
+                    PlatformError::Clipboard(format!(
+                        "encode macOS privacy UTI `{}` failed",
+                        marker.format_name
+                    ))
+                })?;
+                if !msg_bool2_ptr_ptr(pb, set_data, ns_data, ns_uti) {
+                    return Err(PlatformError::Clipboard(format!(
+                        "NSPasteboard setData:forType: `{}` failed",
+                        marker.format_name
+                    )));
+                }
+            }
+        }
     }
     Ok(())
 }
 
 pub(crate) fn write_pasteboard_payload(payload: &ClipboardPayload) -> Result<(), PlatformError> {
-    write_pasteboard_transaction(payload, &[], &[])
+    write_pasteboard_transaction(payload, &[], &[], ClipboardSensitivity::Standard)
 }
 
 pub(crate) fn write_pasteboard_batch(batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
@@ -1084,6 +1107,7 @@ pub(crate) fn write_pasteboard_batch(batch: &ClipboardWriteBatch) -> Result<(), 
         &batch.primary,
         &batch.native_formats,
         &batch.staged_file_paths,
+        batch.sensitivity,
     )
 }
 
