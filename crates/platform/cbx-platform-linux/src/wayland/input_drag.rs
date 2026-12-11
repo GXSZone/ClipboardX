@@ -505,6 +505,33 @@ mod tests {
         assert!(!is_valid_portal_app_id("dev.123.ClipboardX"));
         assert!(!is_valid_portal_app_id("dev.clipboardx."));
 
+        // Verify POSIX colon-delimited XDG_DATA_DIRS search path resolution independently of host
+        // filesystem drive letters (Windows CI runners host workspace on D:\ and TEMP on C:\).
+        assert_eq!(
+            desktop_entry_search_paths_from_env(
+                Some("/home/alice/.local/share"),
+                None,
+                Some("/opt/share:/usr/share"),
+            ),
+            vec![
+                PathBuf::from(
+                    "/home/alice/.local/share/applications/dev.clipboardx.ClipboardX.desktop"
+                ),
+                PathBuf::from("/opt/share/applications/dev.clipboardx.ClipboardX.desktop"),
+                PathBuf::from("/usr/share/applications/dev.clipboardx.ClipboardX.desktop"),
+            ]
+        );
+        assert_eq!(
+            desktop_entry_search_paths_from_env(None, Some("/home/alice"), None),
+            vec![
+                PathBuf::from(
+                    "/home/alice/.local/share/applications/dev.clipboardx.ClipboardX.desktop"
+                ),
+                PathBuf::from("/usr/local/share/applications/dev.clipboardx.ClipboardX.desktop"),
+                PathBuf::from("/usr/share/applications/dev.clipboardx.ClipboardX.desktop"),
+            ]
+        );
+
         let nanos = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .map(|d| d.as_nanos())
@@ -515,10 +542,12 @@ mod tests {
         ));
         let user_data = root.join("xdg_data_home");
         let sys_data = root.join("sys_share");
-        let search_paths =
-            desktop_entry_search_paths_from_env(user_data.to_str(), None, sys_data.to_str());
         let user_target =
             resolve_user_desktop_entry_path_from_env(user_data.to_str(), None).unwrap_or_default();
+        let sys_desktop = sys_data
+            .join("applications")
+            .join("dev.clipboardx.ClipboardX.desktop");
+        let search_paths = vec![user_target.clone(), sys_desktop.clone()];
 
         // Bare tarball extracted into a path containing spaces and `%` creates a hidden user entry.
         let exec = PathBuf::from("/home/alice/My Apps/ClipboardX 100%/clipboardx");
@@ -565,9 +594,6 @@ mod tests {
 
         // If a system package already installed the desktop file, user fallback creation is skipped.
         let _ = std::fs::remove_file(&user_target);
-        let sys_desktop = sys_data
-            .join("applications")
-            .join("dev.clipboardx.ClipboardX.desktop");
         std::fs::create_dir_all(sys_desktop.parent().unwrap_or(&sys_data))?;
         std::fs::write(&sys_desktop, "[Desktop Entry]\nName=System ClipboardX\n")?;
         assert!(!ensure_portal_desktop_entry_in(
