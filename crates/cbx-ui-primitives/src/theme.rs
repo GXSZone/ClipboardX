@@ -33,10 +33,15 @@ pub const UI_FONT_FAMILY_CANDIDATES: &[&str] = &[
     "Source Han Sans SC",
     "Source Han Sans CN",
     "PingFang SC",
+    "HarmonyOS Sans SC",
+    "MiSans",
+    "Sarasa UI SC",
+    "Sarasa Gothic SC",
     "Microsoft YaHei UI",
     "Microsoft YaHei",
     "WenQuanYi Micro Hei",
     "WenQuanYi Zen Hei",
+    "Droid Sans Fallback",
     "Inter",
 ];
 
