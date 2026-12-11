@@ -69,7 +69,7 @@
 | 验证等级 | 证据形态与环境边界 | 覆盖子系统与自动化测试锚点 |
 | :--- | :--- | :--- |
 | **L1 · 真机隔离系统内核测试** | 在真实 OS 内核上创建进程私有的系统资源（不污染宿主机剪贴板或用户注册表）执行端到端读写 | • Windows 隔离窗口站 (`CreateWindowStationW` + `CreateDesktopW`) 多格式与图片双通单锁剪贴板读写：`crates/platform/cbx-platform-win/tests/isolated_winsta_clipboard.rs`<br>• Windows 隔离临时注册表子键 `DisabledHotkeys` 非破坏性往返：`cbx-platform-win/src/desktop.rs`<br>• Windows 离屏/桌面 GDI `BitBlt` 连续采样零句柄泄漏：`cbx-platform-win/src/display.rs` |
-| **L2 · 真实合成器 / 会话沙箱 CI** | 在 Linux X11 (`Xvfb` + 窗口管理器 + D-Bus 会话总线) 与 Wayland (`weston`/`sway` 沙箱)、macOS 15 Runner、Windows Runner 上执行真实进程启动与托盘生命周期 | • 三端启动与托盘完整生命周期冒烟：`clipboardx --smoke-test`<br>• 零隐私脱敏环境与能力三态探针：`clipboardx --diagnose`<br>• Linux 纯 Rust `ksni` D-Bus 托盘与 `zbus` Portal 协议编解码单测 |
+| **L2 · 真实合成器 / 会话沙箱 CI** | 在 Linux X11 (`Xvfb` + 窗口管理器 + D-Bus 会话总线) 与 Wayland (`weston`/`sway` 沙箱)、macOS 15 Runner、Windows Runner 上执行真实进程启动与托盘生命周期 | • 三端启动与托盘完整生命周期冒烟（含 Linux `GPUI_IDLE_GPU_RELEASE_MS=50` 零窗口 `WgpuContext` 释放与二次开窗重建实弹验证，依赖外部 `[patch.crates-io]` `GXSZone/gpui-pre-patches` 直至上游 `gpui#375/#388` 合入）：`clipboardx --smoke-test`<br>• 零隐私脱敏环境与能力三态探针：`clipboardx --diagnose`<br>• Linux 纯 Rust `ksni` D-Bus 托盘与 `zbus` Portal 协议编解码单测 |
 | **L3 · GPUI 无头视图与规模基准门禁** | 在 GPUI 测试调度器中实例化完整 `AppWorkspaceView` / `HistoryPanel` / `SettingsView`，以及在真实 SQLite + `HotIndex` 上压测 50,000 条多格式数据集 | • 桌面应用全功能交互回归：`crates/cbx-app/src/headless_ui_tests.rs`<br>• 50,000 条多格式水合、五维 + `tag:` 检索延迟预算与一致性基准：`crates/cbx-engine/tests/scale_50k_benchmark.rs` |
 | **L4 · 纯函数状态机属性测试与反例守护** | `proptest` 随机操作序列模型检验 + `counterexample_*` 历史竞品故障显式反例回归测试 | • `cbx-shell-fsm`（面板显隐、焦点栈、顺序粘贴队列、鼠标长按呼出、斜向悬停走廊）<br>• `cbx-platform-shared`（热键四槽规划、`QuirkEngine` 应用规则、剪贴板防回环、像素网格步幅解码） |
 

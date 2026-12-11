@@ -213,3 +213,9 @@ opt-level = 3
 
 [profile.release.package.simd-adler32]
 opt-level = 3
+
+# Temporary upstream GPUI fixes tracked in zed-industries/gpui#375 and #388;
+# remove this section once `gpui-kit` / `gpui-pre` publishes both fixes.
+[patch.crates-io]
+gpui-pre-wgpu = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "30ff359ec5eb68eeb2bd582f6ca29e602f64e52d" }
+gpui-pre-linux = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "30ff359ec5eb68eeb2bd582f6ca29e602f64e52d" }

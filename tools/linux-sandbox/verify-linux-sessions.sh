@@ -21,6 +21,7 @@ echo "[1/2] Running X11 session smoke test (Xvfb + D-Bus + Lavapipe)..."
 X11_DATA="$WORK_ROOT/x11-data"
 dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" env \
   LIBGL_ALWAYS_SOFTWARE=1 \
+  GPUI_IDLE_GPU_RELEASE_MS=50 \
   WAYLAND_DISPLAY="" \
   XDG_SESSION_TYPE=x11 \
   "$BIN_PATH" --smoke-test --data-dir "$X11_DATA"
@@ -65,6 +66,7 @@ if command -v weston >/dev/null 2>&1; then
       WAYLAND_DISPLAY=cbx-wl-0 \
       XDG_SESSION_TYPE=wayland \
       LIBGL_ALWAYS_SOFTWARE=1 \
+      GPUI_IDLE_GPU_RELEASE_MS=50 \
       "$2" --smoke-test --data-dir "$3"; then
       echo "error: Wayland smoke test failed; weston compositor log:" >&2
       cat "$4" >&2 || true
