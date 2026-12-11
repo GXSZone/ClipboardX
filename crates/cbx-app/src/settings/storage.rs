@@ -413,12 +413,18 @@ impl SettingsView {
                         move |_, _, _, cx| {
                             let rt_bg = Rc::clone(&rt_prune);
                             let engine = rt_bg.engine.clone();
+                            let data_dir = rt_bg.data_dir().to_path_buf();
+                            let updates_dir = rt_bg.updates_dir().to_path_buf();
                             cx.spawn(async move |this, cx| {
                                 let result = cx
                                     .background_executor()
                                     .spawn(async move {
                                         let removed = engine.prune_retention()?;
                                         let _ = engine.reclaim_disk_space();
+                                        let _ = crate::runtime::prune_transient_disk_caches(
+                                            &data_dir,
+                                            &updates_dir,
+                                        );
                                         Ok::<_, cbx_model::ClipboardXError>(removed)
                                     })
                                     .await;
@@ -465,18 +471,28 @@ impl SettingsView {
                         move |this, _, _, cx| {
                             let before_bytes = this.cached_storage_usage.total_bytes();
                             let engine = rt_reclaim.engine.clone();
+                            let data_dir = rt_reclaim.data_dir().to_path_buf();
+                            let updates_dir = rt_reclaim.updates_dir().to_path_buf();
                             cx.spawn(async move |this, cx| {
                                 let result = cx
                                     .background_executor()
-                                    .spawn(async move { engine.reclaim_disk_space() })
+                                    .spawn(async move {
+                                        engine.reclaim_disk_space()?;
+                                        let transient_reclaimed =
+                                            crate::runtime::prune_transient_disk_caches(
+                                                &data_dir,
+                                                &updates_dir,
+                                            );
+                                        Ok::<u64, cbx_model::ClipboardXError>(transient_reclaimed)
+                                    })
                                     .await;
                                 let _ = this.update(cx, |view, cx| match result {
-                                    Ok(()) => {
+                                    Ok(transient_reclaimed) => {
                                         view.refresh_tab_metrics(SettingsTab::StorageBackup);
                                         let after_bytes = view.cached_storage_usage.total_bytes();
                                         let msg = format_reclaim_feedback_message(
                                             locale,
-                                            before_bytes,
+                                            before_bytes.saturating_add(transient_reclaimed),
                                             after_bytes,
                                         );
                                         view.retention_action_status = Some((msg.clone(), false));

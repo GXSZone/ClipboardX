@@ -1,5 +1,9 @@
-//! Zero-dependency daily-rotating, duplicate-coalescing, session-bounded file logger
+//! Zero-dependency daily-rotating, duplicate-coalescing, disk-budget-bounded file logger
 //! and privacy-sanitized crash panic hook.
+//!
+//! Enforces strict per-day file caps (`MAX_LOG_BYTES_PER_DAY`) across process restarts,
+//! a hard directory-wide byte cap (`MAX_TOTAL_LOG_BYTES`) covering daily logs, legacy
+//! undated logs, and crash logs, plus UTC day rotation with automatic budget reset.
 
 use std::fs::{self, File, OpenOptions};
 use std::io::Write;
@@ -12,12 +16,53 @@ use tracing_subscriber::EnvFilter;
 use tracing_subscriber::fmt::MakeWriter;
 use tracing_subscriber::prelude::*;
 
-pub const MAX_LOG_BYTES_PER_SESSION: usize = 16 * 1024 * 1024;
-const MAX_CRASH_LOG_BYTES: u64 = 1024 * 1024;
-const MAX_RETAINED_DAILY_LOGS: usize = 7;
+/// Hard per-day size ceiling for an individual daily log file (`8 MiB`), enforced across restarts.
+pub const MAX_LOG_BYTES_PER_DAY: u64 = 8 * 1024 * 1024;
+/// Hard aggregate byte ceiling across the entire `logs/` directory (`32 MiB`).
+pub const MAX_TOTAL_LOG_BYTES: u64 = 32 * 1024 * 1024;
+/// Hard size ceiling for `clipboardx-crash.log` (`1 MiB`).
+pub const MAX_CRASH_LOG_BYTES: u64 = 1024 * 1024;
+/// Maximum number of retained daily log files.
+pub const MAX_RETAINED_DAILY_LOGS: usize = 7;
+
 const LOG_FILENAME_PREFIX: &str = "clipboardx.log";
+const CRASH_LOG_FILENAME: &str = "clipboardx-crash.log";
 const LOG_TRUNCATED_NOTICE: &[u8] =
-    b"\n[ClipboardX] log size limit reached for this session; further log entries suppressed\n";
+    b"\n[ClipboardX] daily log size limit reached; further entries suppressed until next UTC day\n";
+const LOG_OVERSIZED_RESET_NOTICE: &[u8] =
+    b"[ClipboardX] previous oversized log file was reset to enforce disk budget\n";
+const CRASH_LOG_RESET_NOTICE: &[u8] =
+    b"[ClipboardX] previous oversized crash log was truncated to enforce disk budget\n";
+
+/// Configurable byte and retention ceilings enforced by [`DiskBoundedRollingLog`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct LogDiskBudget {
+    pub max_bytes_per_day: u64,
+    pub max_total_bytes: u64,
+    pub max_retained_days: usize,
+    pub max_crash_log_bytes: u64,
+}
+
+impl Default for LogDiskBudget {
+    fn default() -> Self {
+        Self {
+            max_bytes_per_day: MAX_LOG_BYTES_PER_DAY,
+            max_total_bytes: MAX_TOTAL_LOG_BYTES,
+            max_retained_days: MAX_RETAINED_DAILY_LOGS,
+            max_crash_log_bytes: MAX_CRASH_LOG_BYTES,
+        }
+    }
+}
+
+impl LogDiskBudget {
+    const fn effective_day_cap(self) -> u64 {
+        if self.max_bytes_per_day <= self.max_total_bytes {
+            self.max_bytes_per_day
+        } else {
+            self.max_total_bytes
+        }
+    }
+}
 
 /// Line-buffered `Write` adapter that strips OS user home directory prefixes (`/home/<user>`,
 /// `/Users/<user>`, `<Drive>:\Users\<user>`) into `<HOME>` before forwarding to the inner sink.
@@ -200,47 +245,6 @@ pub fn redact_home_paths(raw: &str) -> String {
     out
 }
 
-/// Session-bounded `Write` wrapper that stops emitting after `max_bytes` and writes a single
-/// truncation notice so runaway loops never exhaust user disk space.
-pub struct BoundedLogWriter<W: Write> {
-    pub(crate) inner: W,
-    written_bytes: usize,
-    max_bytes: usize,
-    truncated: bool,
-}
-
-impl<W: Write> BoundedLogWriter<W> {
-    pub fn new(inner: W, max_bytes: usize) -> Self {
-        Self {
-            inner,
-            written_bytes: 0,
-            max_bytes,
-            truncated: false,
-        }
-    }
-}
-
-impl<W: Write> Write for BoundedLogWriter<W> {
-    fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
-        if self.truncated {
-            return Ok(buf.len());
-        }
-        if self.written_bytes.saturating_add(buf.len()) > self.max_bytes {
-            self.truncated = true;
-            let _ = self.inner.write_all(LOG_TRUNCATED_NOTICE);
-            let _ = self.inner.flush();
-            return Ok(buf.len());
-        }
-        let n = self.inner.write(buf)?;
-        self.written_bytes = self.written_bytes.saturating_add(n);
-        Ok(n)
-    }
-
-    fn flush(&mut self) -> std::io::Result<()> {
-        self.inner.flush()
-    }
-}
-
 /// Deduplicating rate-limited writer that folds consecutive identical log lines
 /// (normalized past the leading RFC3339 timestamp token) into a single summary count.
 pub struct DeduplicatingLogWriter<W: Write> {
@@ -302,56 +306,296 @@ fn strip_leading_timestamp(line: &[u8]) -> &[u8] {
     trimmed.trim_ascii()
 }
 
-struct DailyRollingFile {
+type DayProvider = fn() -> (i64, String);
+
+/// Single-authority daily-rolling log sink enforcing per-day file caps across restarts,
+/// directory-wide byte ceilings, and UTC midnight rotation with automatic budget reset.
+pub struct DiskBoundedRollingLog {
     logs_dir: PathBuf,
+    budget: LogDiskBudget,
+    day_provider: DayProvider,
     current_day: i64,
     file: File,
+    written_bytes: u64,
+    day_truncated: bool,
 }
 
-impl DailyRollingFile {
-    fn open(logs_dir: &Path) -> Option<Self> {
+impl DiskBoundedRollingLog {
+    fn open(logs_dir: &Path, budget: LogDiskBudget, day_provider: DayProvider) -> Option<Self> {
         fs::create_dir_all(logs_dir).ok()?;
-        let (day, date_tag) = current_utc_day_and_tag();
-        prune_old_daily_logs(logs_dir, MAX_RETAINED_DAILY_LOGS.saturating_sub(1));
-        let path = logs_dir.join(format!("{LOG_FILENAME_PREFIX}.{date_tag}"));
-        let file = OpenOptions::new()
-            .create(true)
-            .append(true)
-            .open(path)
-            .ok()?;
+        let (day, date_tag) = day_provider();
+        let (file, written_bytes, day_truncated) =
+            open_bounded_day_file(logs_dir, &date_tag, budget)?;
         Some(Self {
             logs_dir: logs_dir.to_path_buf(),
+            budget,
+            day_provider,
             current_day: day,
             file,
+            written_bytes,
+            day_truncated,
         })
     }
 
     fn rotate_if_needed(&mut self) {
-        let (day, date_tag) = current_utc_day_and_tag();
+        let (day, date_tag) = (self.day_provider)();
         if day == self.current_day {
             return;
         }
-        let next_path = self
-            .logs_dir
-            .join(format!("{LOG_FILENAME_PREFIX}.{date_tag}"));
-        if let Ok(next_file) = OpenOptions::new().create(true).append(true).open(next_path) {
-            let _ = self.file.flush();
+        let _ = self.file.flush();
+        if let Some((next_file, next_written, next_truncated)) =
+            open_bounded_day_file(&self.logs_dir, &date_tag, self.budget)
+        {
             self.file = next_file;
             self.current_day = day;
-            prune_old_daily_logs(&self.logs_dir, MAX_RETAINED_DAILY_LOGS);
+            self.written_bytes = next_written;
+            self.day_truncated = next_truncated;
         }
     }
 }
 
-impl Write for DailyRollingFile {
+impl Write for DiskBoundedRollingLog {
     fn write(&mut self, buf: &[u8]) -> std::io::Result<usize> {
         self.rotate_if_needed();
-        self.file.write(buf)
+        if self.day_truncated {
+            return Ok(buf.len());
+        }
+        let day_cap = self.budget.effective_day_cap();
+        let incoming = buf.len() as u64;
+        if self.written_bytes.saturating_add(incoming) > day_cap {
+            self.day_truncated = true;
+            let _ = self.file.write_all(LOG_TRUNCATED_NOTICE);
+            let _ = self.file.flush();
+            self.written_bytes = self
+                .written_bytes
+                .saturating_add(LOG_TRUNCATED_NOTICE.len() as u64);
+            return Ok(buf.len());
+        }
+        let n = self.file.write(buf)?;
+        self.written_bytes = self.written_bytes.saturating_add(n as u64);
+        Ok(n)
     }
 
     fn flush(&mut self) -> std::io::Result<()> {
         self.file.flush()
     }
+}
+
+fn open_bounded_day_file(
+    logs_dir: &Path,
+    date_tag: &str,
+    budget: LogDiskBudget,
+) -> Option<(File, u64, bool)> {
+    let active_name = format!("{LOG_FILENAME_PREFIX}.{date_tag}");
+    let active_path = logs_dir.join(&active_name);
+    let day_cap = budget.effective_day_cap();
+    let max_tolerated_existing = day_cap.saturating_add(LOG_TRUNCATED_NOTICE.len() as u64);
+
+    // If an existing log for today already blew past the per-day cap (e.g. from an older
+    // unbounded release), reset it cleanly before opening so multi-gigabyte files never linger.
+    if let Ok(meta) = fs::symlink_metadata(&active_path)
+        && meta.is_file()
+        && meta.len() > max_tolerated_existing
+        && let Ok(mut reset_file) = OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(true)
+            .open(&active_path)
+    {
+        let _ = reset_file.write_all(LOG_OVERSIZED_RESET_NOTICE);
+        let _ = reset_file.flush();
+    }
+
+    let _ = enforce_logs_dir_budget(logs_dir, Some(&active_name), budget);
+
+    let file = OpenOptions::new()
+        .create(true)
+        .append(true)
+        .open(&active_path)
+        .ok()?;
+    let existing_len = file.metadata().map(|m| m.len()).unwrap_or(0);
+    let already_capped = existing_len >= day_cap;
+    Some((file, existing_len, already_capped))
+}
+
+fn is_managed_log_filename(name: &str) -> bool {
+    name == LOG_FILENAME_PREFIX
+        || name.starts_with("clipboardx.log.")
+        || name == CRASH_LOG_FILENAME
+        || name.ends_with(".log")
+}
+
+fn is_daily_log_filename(name: &str) -> bool {
+    name.starts_with("clipboardx.log.")
+}
+
+struct LogFileEntry {
+    name: String,
+    path: PathBuf,
+    size: u64,
+    is_daily: bool,
+    is_crash: bool,
+}
+
+/// Enforces all disk-space invariants under `logs_dir`:
+/// 1. Truncates `clipboardx-crash.log` if it exceeds `budget.max_crash_log_bytes`.
+/// 2. Deletes any inactive historical log file that individually exceeds `budget.max_bytes_per_day`
+///    (reclaiming legacy multi-gigabyte logs even when total file count is below `max_retained_days`).
+/// 3. Keeps at most `budget.max_retained_days` daily log files (reserving 1 slot for `active_name`).
+/// 4. Deletes oldest inactive logs until `inactive_bytes + reserved_active_bytes <= budget.max_total_bytes`.
+///
+/// Returns the total bytes reclaimed.
+pub fn enforce_logs_dir_budget(
+    logs_dir: &Path,
+    active_name: Option<&str>,
+    budget: LogDiskBudget,
+) -> u64 {
+    let Ok(entries) = fs::read_dir(logs_dir) else {
+        return 0;
+    };
+
+    let day_cap = budget.effective_day_cap();
+    let max_tolerated_daily = day_cap.saturating_add(LOG_TRUNCATED_NOTICE.len() as u64);
+    let mut reclaimed = 0u64;
+    let mut inactive: Vec<LogFileEntry> = Vec::new();
+    let mut active_existing_bytes = 0u64;
+
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !meta.is_file() {
+            continue;
+        }
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !is_managed_log_filename(&name) {
+            continue;
+        }
+        let size = meta.len();
+
+        if active_name.is_some_and(|active| active == name) {
+            active_existing_bytes = size;
+            continue;
+        }
+
+        if name == CRASH_LOG_FILENAME {
+            if size > budget.max_crash_log_bytes {
+                if let Ok(mut f) = OpenOptions::new().write(true).truncate(true).open(&path) {
+                    let _ = f.write_all(CRASH_LOG_RESET_NOTICE);
+                    let _ = f.flush();
+                }
+                let next_size = fs::metadata(&path).map(|m| m.len()).unwrap_or(0);
+                reclaimed = reclaimed.saturating_add(size.saturating_sub(next_size));
+                inactive.push(LogFileEntry {
+                    name,
+                    path,
+                    size: next_size,
+                    is_daily: false,
+                    is_crash: true,
+                });
+            } else {
+                inactive.push(LogFileEntry {
+                    name,
+                    path,
+                    size,
+                    is_daily: false,
+                    is_crash: true,
+                });
+            }
+            continue;
+        }
+
+        // Immediately evict any legacy or runaway historical file exceeding the per-day ceiling.
+        if size > max_tolerated_daily {
+            if fs::remove_file(&path).is_ok() {
+                reclaimed = reclaimed.saturating_add(size);
+            }
+            continue;
+        }
+
+        inactive.push(LogFileEntry {
+            is_daily: is_daily_log_filename(&name),
+            is_crash: false,
+            name,
+            path,
+            size,
+        });
+    }
+
+    // Sort oldest-first: non-daily legacy logs first, then daily logs ascending by YYYY-MM-DD,
+    // keeping crash log last so crash diagnostics survive unless total budget requires trimming.
+    inactive.sort_by(|a, b| {
+        let rank = |e: &LogFileEntry| -> u8 {
+            if e.is_crash {
+                2
+            } else if e.is_daily {
+                1
+            } else {
+                0
+            }
+        };
+        rank(a).cmp(&rank(b)).then_with(|| a.name.cmp(&b.name))
+    });
+
+    // Enforce maximum daily log file count (reserving one slot when an active file will exist).
+    let max_inactive_daily = if active_name.is_some() {
+        budget.max_retained_days.saturating_sub(1)
+    } else {
+        budget.max_retained_days
+    };
+    let current_inactive_daily = inactive.iter().filter(|e| e.is_daily).count();
+    let mut daily_to_drop = current_inactive_daily.saturating_sub(max_inactive_daily);
+    if daily_to_drop > 0 {
+        inactive.retain(|entry| {
+            if entry.is_daily && daily_to_drop > 0 {
+                daily_to_drop -= 1;
+                if fs::remove_file(&entry.path).is_ok() {
+                    reclaimed = reclaimed.saturating_add(entry.size);
+                    return false;
+                }
+            }
+            true
+        });
+    }
+
+    // Enforce aggregate directory byte ceiling. When opening/rotating an active daily file,
+    // reserve the full per-day allowance so subsequent writes today can never breach `max_total_bytes`.
+    let reserved_active = if active_name.is_some() {
+        day_cap
+            .max(active_existing_bytes)
+            .min(budget.max_total_bytes)
+    } else {
+        0
+    };
+    let mut total_bytes: u64 = reserved_active.saturating_add(
+        inactive
+            .iter()
+            .map(|e| e.size)
+            .fold(0u64, u64::saturating_add),
+    );
+
+    for entry in inactive {
+        if total_bytes <= budget.max_total_bytes {
+            break;
+        }
+        if fs::remove_file(&entry.path).is_ok() {
+            reclaimed = reclaimed.saturating_add(entry.size);
+            total_bytes = total_bytes.saturating_sub(entry.size);
+        }
+    }
+
+    reclaimed
+}
+
+/// Prunes inactive historical logs and oversized crash logs under `logs_dir` using the default
+/// [`LogDiskBudget`] without disturbing today's actively opened daily log handle.
+pub fn prune_inactive_logs_to_budget(logs_dir: &Path) -> u64 {
+    let (_, date_tag) = current_utc_day_and_tag();
+    let active_name = format!("{LOG_FILENAME_PREFIX}.{date_tag}");
+    enforce_logs_dir_budget(logs_dir, Some(&active_name), LogDiskBudget::default())
 }
 
 fn current_utc_day_and_tag() -> (i64, String) {
@@ -378,30 +622,7 @@ fn civil_date_from_days(days_since_epoch: i64) -> (i64, u32, u32) {
     (year, m as u32, d as u32)
 }
 
-fn prune_old_daily_logs(logs_dir: &Path, keep: usize) {
-    let Ok(entries) = fs::read_dir(logs_dir) else {
-        return;
-    };
-    let mut matching: Vec<PathBuf> = entries
-        .flatten()
-        .filter_map(|e| {
-            let name = e.file_name();
-            let s = name.to_str()?;
-            s.starts_with("clipboardx.log.").then(|| e.path())
-        })
-        .collect();
-    if matching.len() <= keep {
-        return;
-    }
-    matching.sort();
-    let remove_count = matching.len().saturating_sub(keep);
-    for stale in matching.into_iter().take(remove_count) {
-        let _ = fs::remove_file(stale);
-    }
-}
-
-type SharedSink =
-    Arc<Mutex<RedactingLogWriter<DeduplicatingLogWriter<BoundedLogWriter<DailyRollingFile>>>>>;
+type SharedSink = Arc<Mutex<RedactingLogWriter<DeduplicatingLogWriter<DiskBoundedRollingLog>>>>;
 
 #[derive(Clone)]
 struct SharedMakeWriter(SharedSink);
@@ -443,11 +664,11 @@ impl Drop for LogFlushGuard {
     }
 }
 
-/// Builds a daily rolling, home-path-redacted, rate-limited, 16MiB-bounded log sink under `logs_dir`.
+/// Builds a daily-rolling, home-path-redacted, deduplicating, disk-budget-bounded log sink under `logs_dir`.
 pub fn build_rolling_log_sink(logs_dir: &Path) -> Option<LogFlushGuard> {
-    let daily = DailyRollingFile::open(logs_dir)?;
-    let bounded = BoundedLogWriter::new(daily, MAX_LOG_BYTES_PER_SESSION);
-    let dedup = DeduplicatingLogWriter::new(bounded);
+    let rolling =
+        DiskBoundedRollingLog::open(logs_dir, LogDiskBudget::default(), current_utc_day_and_tag)?;
+    let dedup = DeduplicatingLogWriter::new(rolling);
     let redacting = RedactingLogWriter::new(dedup);
     Some(LogFlushGuard(Arc::new(Mutex::new(redacting))))
 }
@@ -557,26 +778,228 @@ pub fn install_sanitized_panic_hook(logs_dir: PathBuf) {
 
 #[cfg(test)]
 mod tests {
+    use std::cell::Cell;
+
     use super::*;
 
-    #[test]
-    fn bounded_log_writer_caps_session_output_and_emits_notice_once() {
-        let mut writer = BoundedLogWriter::new(Vec::<u8>::new(), 16);
-        assert_eq!(writer.write(b"12345678").ok(), Some(8));
-        assert_eq!(writer.write(b"abcdefgh").ok(), Some(8));
-        assert_eq!(writer.write(b"overflow").ok(), Some(8));
-        assert_eq!(writer.write(b"more-flood").ok(), Some(10));
-        assert!(writer.flush().is_ok());
+    thread_local! {
+        static TEST_DAY_OFFSET: Cell<i64> = const { Cell::new(20_430) };
+    }
 
-        let out = String::from_utf8_lossy(&writer.inner);
-        assert!(out.starts_with("12345678abcdefgh"));
-        assert!(!out.contains("overflow"));
-        assert!(!out.contains("more-flood"));
+    fn set_test_day(day: i64) {
+        TEST_DAY_OFFSET.with(|cell| cell.set(day));
+    }
+
+    fn fake_day_clock() -> (i64, String) {
+        let day = TEST_DAY_OFFSET.with(Cell::get);
+        let (y, m, d) = civil_date_from_days(day);
+        (day, format!("{y:04}-{m:02}-{d:02}"))
+    }
+
+    fn make_temp_logs_dir(label: &str) -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "cbx_log_{label}_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = fs::create_dir_all(&dir);
+        dir
+    }
+
+    fn total_dir_bytes(dir: &Path) -> u64 {
+        fs::read_dir(dir)
+            .ok()
+            .into_iter()
+            .flatten()
+            .flatten()
+            .filter_map(|e| fs::metadata(e.path()).ok())
+            .filter(|m| m.is_file())
+            .map(|m| m.len())
+            .fold(0u64, u64::saturating_add)
+    }
+
+    #[test]
+    fn counterexample_evicts_oversized_legacy_logs_even_when_file_count_is_below_seven() {
+        let dir = make_temp_logs_dir("legacy_oversized_under_seven");
+        let budget = LogDiskBudget {
+            max_bytes_per_day: 256,
+            max_total_bytes: 768,
+            max_retained_days: 7,
+            max_crash_log_bytes: 128,
+        };
+
+        // Reproduces the exact 6-file (< 7) failure shape: 3 runaway legacy daily logs plus 3 normal logs.
+        assert!(fs::write(dir.join("clipboardx.log.2026-12-06"), vec![b'A'; 4096]).is_ok());
+        assert!(fs::write(dir.join("clipboardx.log.2026-12-07"), vec![b'B'; 3072]).is_ok());
+        assert!(fs::write(dir.join("clipboardx.log.2026-12-08"), vec![b'C'; 2048]).is_ok());
+        assert!(fs::write(dir.join("clipboardx.log.2026-12-09"), b"INFO small-09\n").is_ok());
+        assert!(fs::write(dir.join("clipboardx.log.2026-12-10"), b"INFO small-10\n").is_ok());
+        assert!(fs::write(dir.join("clipboardx.log.2026-12-11"), b"INFO small-11\n").is_ok());
+        assert!(fs::write(dir.join("clipboardx-crash.log"), vec![b'X'; 512]).is_ok());
+
+        let reclaimed = enforce_logs_dir_budget(&dir, Some("clipboardx.log.2026-12-11"), budget);
+        assert!(reclaimed >= 4096 + 3072 + 2048);
+
+        assert!(!dir.join("clipboardx.log.2026-12-06").exists());
+        assert!(!dir.join("clipboardx.log.2026-12-07").exists());
+        assert!(!dir.join("clipboardx.log.2026-12-08").exists());
+        assert!(dir.join("clipboardx.log.2026-12-09").exists());
+        assert!(dir.join("clipboardx.log.2026-12-10").exists());
+        assert!(dir.join("clipboardx.log.2026-12-11").exists());
+        assert!(
+            fs::metadata(dir.join("clipboardx-crash.log"))
+                .map(|m| m.len() <= budget.max_crash_log_bytes)
+                .unwrap_or(false)
+        );
+        assert!(total_dir_bytes(&dir) <= budget.max_total_bytes);
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn disk_bounded_rolling_log_enforces_per_day_cap_across_restarts_and_resets_next_day() {
+        let dir = make_temp_logs_dir("restart_and_midnight");
+        let budget = LogDiskBudget {
+            max_bytes_per_day: 128,
+            max_total_bytes: 384,
+            max_retained_days: 3,
+            max_crash_log_bytes: 128,
+        };
+        let base_day = 20_432;
+        set_test_day(base_day);
+        let (_, day0_tag) = fake_day_clock();
+        let day0_path = dir.join(format!("clipboardx.log.{day0_tag}"));
+
+        // Pre-seed today's log with a runaway oversized file; opening must reset it cleanly.
+        assert!(fs::write(&day0_path, vec![b'Z'; 2048]).is_ok());
+
+        // Simulate 5 restarts on the same day, each attempting to flood 100 bytes.
+        for restart_idx in 0..5 {
+            let log_opt = DiskBoundedRollingLog::open(&dir, budget, fake_day_clock);
+            assert!(
+                log_opt.is_some(),
+                "expected DiskBoundedRollingLog::open to succeed"
+            );
+            if let Some(mut log) = log_opt {
+                let line =
+                    format!("restart-{restart_idx}-payload-012345678901234567890123456789\n");
+                for _ in 0..4 {
+                    assert!(log.write_all(line.as_bytes()).is_ok());
+                }
+                assert!(log.flush().is_ok());
+            }
+        }
+
+        let day0_len = fs::metadata(&day0_path)
+            .map(|m| m.len())
+            .unwrap_or(u64::MAX);
+        assert!(
+            day0_len <= budget.max_bytes_per_day + LOG_TRUNCATED_NOTICE.len() as u64,
+            "same-day restarts must never exceed per-day cap: len={day0_len}"
+        );
+        let day0_content = fs::read_to_string(&day0_path).unwrap_or_default();
+        assert!(day0_content.contains("previous oversized log file was reset"));
         assert_eq!(
-            out.matches("log size limit reached for this session")
-                .count(),
+            day0_content.matches("daily log size limit reached").count(),
             1
         );
+
+        // Advance clock across 5 UTC days on a single live writer: each new day resets its quota,
+        // and directory retention + total byte ceilings remain strictly satisfied.
+        let live_opt = DiskBoundedRollingLog::open(&dir, budget, fake_day_clock);
+        assert!(
+            live_opt.is_some(),
+            "expected live DiskBoundedRollingLog::open to succeed"
+        );
+        if let Some(mut live) = live_opt {
+            for offset in 1..=5 {
+                set_test_day(base_day + offset);
+                let msg = format!("INFO day-offset-{offset}\n");
+                assert!(live.write_all(msg.as_bytes()).is_ok());
+                assert!(live.flush().is_ok());
+
+                let daily_count = fs::read_dir(&dir)
+                    .ok()
+                    .into_iter()
+                    .flatten()
+                    .flatten()
+                    .filter(|e| e.file_name().to_str().is_some_and(is_daily_log_filename))
+                    .count();
+                assert!(
+                    daily_count <= budget.max_retained_days,
+                    "retained daily logs {daily_count} exceeded {}",
+                    budget.max_retained_days
+                );
+                assert!(
+                    total_dir_bytes(&dir)
+                        <= budget.max_total_bytes + LOG_TRUNCATED_NOTICE.len() as u64
+                );
+            }
+        }
+
+        let (_, last_tag) = fake_day_clock();
+        let last_content =
+            fs::read_to_string(dir.join(format!("clipboardx.log.{last_tag}"))).unwrap_or_default();
+        assert!(
+            last_content.contains("INFO day-offset-5"),
+            "crossing UTC midnight must restore logging after prior day truncation"
+        );
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn property_budget_invariants_hold_across_mixed_restarts_days_and_legacy_files() {
+        let dir = make_temp_logs_dir("property_budget");
+        let budgets = [
+            LogDiskBudget {
+                max_bytes_per_day: 200,
+                max_total_bytes: 500,
+                max_retained_days: 3,
+                max_crash_log_bytes: 120,
+            },
+            LogDiskBudget {
+                max_bytes_per_day: 300,
+                max_total_bytes: 300,
+                max_retained_days: 2,
+                max_crash_log_bytes: 100,
+            },
+        ];
+
+        for (case_idx, budget) in budgets.into_iter().enumerate() {
+            let sub = dir.join(format!("case_{case_idx}"));
+            assert!(fs::create_dir_all(&sub).is_ok());
+            // Seed legacy undated log and oversized historical daily log.
+            assert!(fs::write(sub.join("clipboardx.log"), vec![b'L'; 1024]).is_ok());
+            assert!(fs::write(sub.join("clipboardx.log.2025-01-01"), vec![b'H'; 4096]).is_ok());
+
+            let start_day = 20_500 + (case_idx as i64) * 20;
+            for step in 0..18 {
+                let day = start_day + (step / 3);
+                set_test_day(day);
+                let log_opt = DiskBoundedRollingLog::open(&sub, budget, fake_day_clock);
+                assert!(log_opt.is_some(), "open failed on step {step}");
+                if let Some(mut log) = log_opt {
+                    let chunk_len = ((step as usize * 37) % 140) + 20;
+                    let payload = vec![b'x'; chunk_len];
+                    assert!(log.write_all(&payload).is_ok());
+                    assert!(log.flush().is_ok());
+                }
+
+                let total = total_dir_bytes(&sub);
+                let notice_margin = LOG_TRUNCATED_NOTICE.len() as u64;
+                assert!(
+                    total <= budget.max_total_bytes + notice_margin,
+                    "case={case_idx} step={step}: total_bytes={total} exceeded max_total_bytes={}",
+                    budget.max_total_bytes
+                );
+            }
+        }
+
+        let _ = fs::remove_dir_all(&dir);
     }
 
     #[test]
