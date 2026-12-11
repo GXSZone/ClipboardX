@@ -1291,6 +1291,11 @@ fn linux_appimage_release_workflow_packages_valid_png_diricon() {
             && release_yml.contains("b'\\x89PNG\\r\\n\\x1a\\n'"),
         ".github/workflows/release.yml must package and verify a PNG AppDir/.DirIcon for AppImageHub compliance"
     );
+    assert!(
+        release_yml.contains("prerelease: ${{ contains(github.ref_name, '-') }}")
+            && release_yml.contains("make_latest: ${{ contains(github.ref_name, '-')"),
+        ".github/workflows/release.yml must mark hyphenated tags as prerelease without overriding Latest"
+    );
 }
 
 #[test]
