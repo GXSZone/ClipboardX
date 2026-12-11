@@ -536,12 +536,32 @@ mod tests {
             "unexpected desktop Exec line: {content}"
         );
 
-        // Subsequent calls must not overwrite an existing user entry.
+        // Subsequent calls with the same executable path are idempotent.
         assert!(!ensure_portal_desktop_entry_in(
             &search_paths,
             &user_target,
             &exec
         )?);
+
+        // Moving the portable binary or upgrading a versioned AppImage refreshes the managed Exec.
+        let moved_exec = PathBuf::from("/home/alice/Apps/ClipboardX-v0.8.5.AppImage");
+        assert!(ensure_portal_desktop_entry_in(
+            &search_paths,
+            &user_target,
+            &moved_exec
+        )?);
+        let refreshed = std::fs::read_to_string(&user_target)?;
+        assert!(refreshed.contains("Exec=/home/alice/Apps/ClipboardX-v0.8.5.AppImage\n"));
+
+        // A hand-authored user entry without the managed marker must never be overwritten.
+        let custom_entry = "[Desktop Entry]\nName=Custom ClipboardX\nExec=/custom/bin/cbx\n";
+        std::fs::write(&user_target, custom_entry)?;
+        assert!(!ensure_portal_desktop_entry_in(
+            &search_paths,
+            &user_target,
+            &exec
+        )?);
+        assert_eq!(std::fs::read_to_string(&user_target)?, custom_entry);
 
         // If a system package already installed the desktop file, user fallback creation is skipped.
         let _ = std::fs::remove_file(&user_target);

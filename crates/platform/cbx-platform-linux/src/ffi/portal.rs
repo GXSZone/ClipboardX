@@ -151,29 +151,45 @@ pub fn format_desktop_entry_exec_arg(exec_path: &Path) -> Option<String> {
     Some(out)
 }
 
+const PORTAL_MANAGED_DESKTOP_MARKER: &str = "# Managed by ClipboardX";
+
 /// Renders a hidden (`NoDisplay=true`) user-level Freedesktop `.desktop` file so bare tarballs and
 /// AppImages can register [`PORTAL_APP_ID`] with `org.freedesktop.portal.Registry` without
 /// polluting the desktop launcher menu.
 pub fn render_portal_desktop_entry(exec_path: &Path) -> Option<String> {
     let exec_arg = format_desktop_entry_exec_arg(exec_path)?;
     Some(format!(
-        "[Desktop Entry]\nType=Application\nName=ClipboardX\nComment=Offline-first clipboard manager\nExec={exec_arg}\nStartupWMClass=clipboardx\nNoDisplay=true\nCategories=Utility;\n"
+        "[Desktop Entry]\n{PORTAL_MANAGED_DESKTOP_MARKER}\nType=Application\nName=ClipboardX\nComment=Offline-first clipboard manager\nExec={exec_arg}\nStartupWMClass=clipboardx\nNoDisplay=true\nCategories=Utility;\n"
     ))
 }
 
-/// Ensures a `.desktop` entry for [`PORTAL_APP_ID`] exists in `search_paths`, atomically creating
-/// `user_target` only when no system or user entry already exists. Returns `Ok(true)` if created.
+/// Ensures a `.desktop` entry for [`PORTAL_APP_ID`] exists in `search_paths`.
+///
+/// - Never creates or modifies a user entry when a system-level entry already exists in another
+///   XDG data directory.
+/// - Never overwrites a hand-authored or externally managed `user_target` lacking the managed
+///   marker comment (fail-closed on unreadable files).
+/// - Atomically refreshes a ClipboardX-managed `user_target` when the executable path changes
+///   (e.g. moving a portable tarball or upgrading a versioned `.AppImage`).
 pub fn ensure_portal_desktop_entry_in(
     search_paths: &[PathBuf],
     user_target: &Path,
     exec_path: &Path,
 ) -> io::Result<bool> {
-    if search_paths.iter().any(|p| p.is_file()) || user_target.is_file() {
+    if search_paths.iter().any(|p| p != user_target && p.is_file()) {
         return Ok(false);
     }
     let Some(content) = render_portal_desktop_entry(exec_path) else {
         return Ok(false);
     };
+    if user_target.is_file() {
+        let Ok(existing) = fs::read_to_string(user_target) else {
+            return Ok(false);
+        };
+        if !existing.contains(PORTAL_MANAGED_DESKTOP_MARKER) || existing == content {
+            return Ok(false);
+        }
+    }
     if let Some(parent) = user_target.parent() {
         fs::create_dir_all(parent)?;
     }
