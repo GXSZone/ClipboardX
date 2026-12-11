@@ -319,7 +319,6 @@ jobs:
     runs-on: ubuntu-latest
     env:
       CARGO_INCREMENTAL: 0
-      CARGO_PROFILE_DEV_DEBUG: 0
     steps:
       - uses: actions/checkout@v4
         with:
@@ -360,7 +359,7 @@ jobs:
           fi
           PUBLISHED_AT=$(date -u +"%Y-%m-%dT%H:%M:%SZ")
           MANIFEST_NOTES=$(cat manifest_notes.txt)
-          cargo run -p cbx-updater --example sign_manifest -- \
+          cargo run --profile ci -p cbx-updater --example sign_manifest -- \
             "${{ github.ref_name }}" \
             "${{ github.repository }}" \
             "artifacts" \
