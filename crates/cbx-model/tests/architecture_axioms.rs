@@ -1275,3 +1275,16 @@ fn windows_msvc_cargo_config_enforces_static_crt_for_portable_zero_dll_builds() 
         ".cargo/config.toml must enable `+crt-static` for Windows MSVC targets so portable binaries never require external VCRUNTIME140_1.dll"
     );
 }
+
+#[test]
+fn linux_appimage_release_workflow_packages_valid_png_diricon() {
+    let root = workspace_root();
+    let release_yml =
+        fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap_or_default();
+    assert!(
+        release_yml.contains("AppDir/.DirIcon")
+            && release_yml.contains("AppDir/clipboardx.png")
+            && release_yml.contains("b'\\x89PNG\\r\\n\\x1a\\n'"),
+        ".github/workflows/release.yml must package and verify a PNG AppDir/.DirIcon for AppImageHub compliance"
+    );
+}

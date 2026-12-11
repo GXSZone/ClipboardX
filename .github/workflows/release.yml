@@ -228,15 +228,25 @@ jobs:
       - name: Package Linux Tarball & AppImage
         if: runner.os == 'Linux'
         run: |
-          mkdir -p dist AppDir/usr/bin AppDir/usr/share/icons/hicolor/scalable/apps
+          mkdir -p dist AppDir/usr/bin AppDir/usr/share/icons/hicolor/256x256/apps AppDir/usr/share/icons/hicolor/scalable/apps
           tar -C target/release -czf dist/clipboardx-linux-x86_64.tar.gz ${{ matrix.bin }}
           cp target/release/${{ matrix.bin }} AppDir/usr/bin/clipboardx
           chmod +x AppDir/usr/bin/clipboardx
-          cp assets/brand/app_icon.svg AppDir/clipboardx.svg
+          if python3 -c "from PIL import Image; Image.open('assets/brand/app_icon_1024.png').resize((256, 256), Image.Resampling.LANCZOS).save('AppDir/clipboardx.png', 'PNG')" 2>/dev/null; then
+            echo "Generated 256x256 AppImage PNG icon via Pillow"
+          elif command -v convert >/dev/null 2>&1; then
+            convert assets/brand/app_icon_1024.png -resize 256x256 AppDir/clipboardx.png
+          else
+            cp assets/brand/app_icon_1024.png AppDir/clipboardx.png
+          fi
+          cp AppDir/clipboardx.png AppDir/.DirIcon
+          cp AppDir/clipboardx.png AppDir/usr/share/icons/hicolor/256x256/apps/clipboardx.png
           cp assets/brand/app_icon.svg AppDir/usr/share/icons/hicolor/scalable/apps/clipboardx.svg
+          python3 -c "from pathlib import Path; b = Path('AppDir/.DirIcon').read_bytes(); assert b.startswith(b'\x89PNG\r\n\x1a\n'), 'AppDir/.DirIcon must be a valid PNG'"
           cat <<'EOF' > AppDir/clipboardx.desktop
           [Desktop Entry]
           Name=ClipboardX
+          Comment=Offline-first clipboard manager
           Exec=clipboardx
           StartupWMClass=clipboardx
           Icon=clipboardx
