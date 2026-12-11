@@ -47,6 +47,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          prefix-key: v2-ci-profile
+          key: ${{ hashFiles('Cargo.toml') }}
           cache-on-failure: true
 
       - name: Format gate

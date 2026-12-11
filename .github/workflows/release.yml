@@ -88,6 +88,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          prefix-key: v2-release-thin-lto
+          key: ${{ hashFiles('Cargo.toml') }}
           cache-on-failure: true
 
       - name: Build Windows or Linux release binary
@@ -347,6 +349,8 @@ jobs:
 
       - uses: Swatinem/rust-cache@v2
         with:
+          prefix-key: v2-publish-ci-profile
+          key: ${{ hashFiles('Cargo.toml') }}
           cache-on-failure: true
 
       - name: Sign release update manifest
