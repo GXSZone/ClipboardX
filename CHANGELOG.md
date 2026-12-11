@@ -4,6 +4,39 @@
 
 发版时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会优先提取本文件中对应版本标签（如 `## [v0.3.2]`）下的内容作为 GitHub Release 正文与应用内更新说明；若未手动编写，则自动基于两次标签之间的提交历史按类别生成变更列表。
 
+## [v0.8.8-beta.1] - 2026-12-11
+
+> **预览版说明 / Preview Release Notice**：本版本为面向尝鲜与问题验证的 **Beta 预览版**（不影响正式通道 `v0.8.7`）。重点验证 **Linux 零窗口空闲自动释放 `WgpuContext`（深度压降 Vulkan 待机内存）**、**修复上游 Linux 单色 Emoji 纹理越界报错**，以及 **全数据目录磁盘空间硬封顶与换盘迁移瞬态隔离重构**。
+
+### 🚀 Linux 渲染内存深度压降与上游 GPUI 双修复
+- **Linux 零窗口空闲自动释放共享 `WgpuContext`（#22，上游追踪 [zed-industries/gpui#375](https://github.com/zed-industries/gpui/issues/375)）**：
+  - 通过独立可审计外挂补丁仓 `GXSZone/gpui-pre-patches` 在 Linux Wayland 与 X11 后端落地代际防抖的零窗口 GPU 释放机制：最后一个窗口关闭后默认等待 **2 秒**（可通过环境变量 `GPUI_IDLE_GPU_RELEASE_MS` 自定义毫秒数，设为 `off`/`none`/`never` 禁用）即安全卸载共享 `WgpuContext`（彻底释放 Mesa RADV / Vulkan 驱动上下文与内存池），并在重新开窗时保留合成器 GPU 提示自动无感重建；
+  - 联动主窗隐藏后 **2.5 秒** 二次 `trim_process_working_set()`，在 GPU 上下文销毁后立刻将腾出的驱动堆页归还内核，无需等待 60 秒深度待机；同步在 Linux X11 / Wayland 双会话 CI 烟雾沙箱开启 `GPUI_IDLE_GPU_RELEASE_MS=50` 实弹检验「开窗 → 关窗销毁 GPU → 工作集回收 → 二次开窗重建渲染」完整闭环。
+- **修复 Linux `gpui_wgpu` 单色 Emoji 回退触发 `Queue::write_texture` 越界报错（#22，上游追踪 [zed-industries/gpui#388](https://github.com/zed-industries/gpui/issues/388)）**：
+  - 将彩色字体中回退至 `Source::Outline` 的 1 字节/像素 `Content::Mask` 字形正确展开为 4 字节/像素 straight-alpha BGRA，彻底消灭 `Copy at offset 0 for 396 bytes would end up overrunning the bounds of the Source buffer of size 99` 日志刷屏与丢帧，并将主动释放触发的 `DeviceLostReason::Destroyed` 回调降级为 `debug` 日志。
+
+### 💾 全数据目录磁盘硬封顶与换盘迁移彻底重构
+- **日志目录总字节硬封顶引擎 `DiskBoundedRollingLog`**：
+  - 破坏式移除按进程会话重置的旧限流器与仅按文件数（`> 7`）裁剪的逻辑，统一执行单日 `8 MiB`、全目录总计 `32 MiB`、崩溃日志 `1 MiB`、最多 `7` 天的硬预算；
+  - 启动打开当日日志时按真实磁盘长度初始化（封堵同日多次重启绕过上限），启动与跨午夜轮转立即淘汰任意单文件超标的历史巨型日志（彻底根治早期版本遗留 GB 级日志且总文件数 `< 7` 时永不清理的顽疾）。
+- **换盘迁移瞬态目录隔离、SQLite WAL 硬封顶与磁盘回收闭环**：
+  - 切换自定义存储目录时，体积预估与拷贝彻底跳过 `logs/` 与 `updates/`，且指针原子提交后自动清扫源目录遗留的瞬态缓存目录与信号文件，仅保留 `storage-location.toml`；
+  - 为 `history.db` 与 `vault.db` 统一设置 `PRAGMA journal_size_limit = 16 MiB` 硬封顶，并将 `-wal`/`-shm` 真实计入设置页存储分布统计；
+  - 新增 `cbx-updater` 过期暂存自清理 `prune_stale_updates_dir`，冷启动、周期维护与设置页「立即清理 / 释放磁盘空间」全面联动回收超标非活跃日志、`paste_staging` 与过期更新残留。
+
+---
+
+### 🚀 Linux Idle GPU Teardown, Upstream WGPU Fix & Storage Budget Refactor (English)
+- **Linux Zero-Window Idle `WgpuContext` Teardown (#22, tracked upstream in [zed-industries/gpui#375](https://github.com/zed-industries/gpui/issues/375))**:
+  - Applied an auditable `[patch.crates-io]` patchset (`GXSZone/gpui-pre-patches`) that tears down the shared `WgpuContext` on Linux Wayland/X11 after all windows remain closed for 2 seconds (`GPUI_IDLE_GPU_RELEASE_MS`, set `off`/`none`/`never` to disable) while preserving the compositor GPU hint for subsequent window reopens;
+  - Paired with a 2.5s post-hide `trim_process_working_set()` follow-up so freed Vulkan driver heap allocations return to the OS kernel immediately, verified in both X11 and Wayland Linux CI smoke sandboxes with `GPUI_IDLE_GPU_RELEASE_MS=50`.
+- **Fixed Linux Monochrome Emoji Fallback `Queue::write_texture` Overrun (#22, tracked upstream in [zed-industries/gpui#388](https://github.com/zed-industries/gpui/issues/388))**:
+  - Expanded 1-bpp `swash::scale::image::Content::Mask` outline fallbacks for `is_emoji == true` glyphs into 4-bpp straight-alpha BGRA before `Polychrome` atlas uploads, eliminating repeated validation errors (`396` vs `99` bytes) and downgrading intentional `DeviceLostReason::Destroyed` callbacks to `debug`.
+- **Data-Directory Disk Hard Caps & Transient-Free Storage Migration**:
+  - Replaced session-only log caps with `DiskBoundedRollingLog` + `LogDiskBudget` (`8 MiB`/day, `32 MiB` aggregate ceiling, `1 MiB` crash log, `7` days), immediately evicting oversized legacy logs even when file count `< 7` and tracking real on-disk bytes across same-day restarts;
+  - Excluded `logs/` and `updates/` from custom storage directory migration and swept retired source transient caches while preserving `storage-location.toml`;
+  - Enforced `PRAGMA journal_size_limit = 16 MiB` on both `history.db` and `vault.db`, included `-wal`/`-shm` in storage usage breakdown, added `prune_stale_updates_dir`, and unified startup, periodic maintenance, and Settings disk reclamation.
+
 ## [v0.8.7] - 2026-12-11
 
 ### 🔒 安全架构加固与密码保险箱重构
