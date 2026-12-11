@@ -5,7 +5,7 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::Duration;
+use std::time::{Duration, SystemTime};
 
 use cbx_model::{UpdateReleaseInfo, UpdaterError};
 use sha2::{Digest, Sha256};
@@ -295,6 +295,63 @@ pub fn cleanup_stale_backup(current_exe: &Path) {
     if backup.exists() {
         let _ = fs::remove_file(backup);
     }
+}
+
+fn is_updater_staging_entry(name: &str) -> bool {
+    (name.starts_with(".unverified-release-") && name.ends_with(".part"))
+        || (name.starts_with("verified-release-") && name.ends_with(".bin"))
+        || name.starts_with("staged-")
+        || name.starts_with(".clipboardx-update-probe-")
+}
+
+/// Removes abandoned updater staging files and subdirectories under `updates_dir` whose
+/// modification time is at least `min_age` old (or all managed staging entries when `min_age`
+/// is zero, such as during cold startup before any download starts).
+///
+/// Unrelated user files in `updates_dir` are never touched, and symlinks are never traversed.
+/// Returns the number of stale staging entries removed.
+pub fn prune_stale_updates_dir(updates_dir: &Path, min_age: Duration) -> usize {
+    prune_stale_updates_dir_at(updates_dir, min_age, SystemTime::now())
+}
+
+fn prune_stale_updates_dir_at(updates_dir: &Path, min_age: Duration, now: SystemTime) -> usize {
+    let Ok(entries) = fs::read_dir(updates_dir) else {
+        return 0;
+    };
+    let mut removed = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        let Some(name) = entry.file_name().to_str().map(str::to_owned) else {
+            continue;
+        };
+        if !is_updater_staging_entry(&name) {
+            continue;
+        }
+        let Ok(meta) = fs::symlink_metadata(&path) else {
+            continue;
+        };
+        if !min_age.is_zero() {
+            let expired = meta
+                .modified()
+                .ok()
+                .and_then(|mtime| now.duration_since(mtime).ok())
+                .is_some_and(|age| age >= min_age);
+            if !expired {
+                continue;
+            }
+        }
+        let ok = if meta.file_type().is_symlink() || meta.is_file() {
+            fs::remove_file(&path).is_ok()
+        } else if meta.is_dir() {
+            fs::remove_dir_all(&path).is_ok()
+        } else {
+            false
+        };
+        if ok {
+            removed = removed.saturating_add(1);
+        }
+    }
+    removed
 }
 
 /// Checks whether the installation directory permits in-app self-update.
@@ -907,5 +964,58 @@ mod tests {
         assert_ne!(tmp_a, tmp_b);
         assert!(tmp_a.to_string_lossy().contains(&pid_marker));
         assert!(tmp_b.to_string_lossy().contains(&pid_marker));
+    }
+
+    #[test]
+    fn prune_stale_updates_dir_evicts_expired_staging_and_preserves_fresh_or_unrelated_entries() {
+        let root = make_installer_test_dir("prune-staging");
+        let part = unique_part_path(&root, "0.8.4");
+        let verified = unique_verified_archive_path(&root, "0.8.4");
+        let staged_file = unique_staged_binary_path(&root, "0.8.4", "clipboardx.exe");
+        let staged_dir = root.join("staged-0.8.4-dir");
+        let probe = root.join(".clipboardx-update-probe-1-0");
+        let unrelated = root.join("keep-me.txt");
+
+        assert!(fs::write(&part, b"partial").is_ok());
+        assert!(fs::write(&verified, b"archive").is_ok());
+        assert!(fs::write(&staged_file, b"binary").is_ok());
+        assert!(fs::create_dir_all(&staged_dir).is_ok());
+        assert!(fs::write(staged_dir.join("inner.bin"), b"inner").is_ok());
+        assert!(fs::write(&probe, b"").is_ok());
+        assert!(fs::write(&unrelated, b"user-note").is_ok());
+
+        // Active download protection window: fresh entries must NOT be deleted.
+        let now = SystemTime::now();
+        assert_eq!(
+            prune_stale_updates_dir_at(&root, Duration::from_secs(3600), now),
+            0
+        );
+        assert!(part.exists());
+        assert!(verified.exists());
+        assert!(staged_file.exists());
+        assert!(staged_dir.exists());
+        assert!(probe.exists());
+        assert!(unrelated.exists());
+
+        // Once older than min_age, all 5 managed staging entries are pruned while unrelated files survive.
+        let future = now + Duration::from_secs(3700);
+        assert_eq!(
+            prune_stale_updates_dir_at(&root, Duration::from_secs(3600), future),
+            5
+        );
+        assert!(!part.exists());
+        assert!(!verified.exists());
+        assert!(!staged_file.exists());
+        assert!(!staged_dir.exists());
+        assert!(!probe.exists());
+        assert!(unrelated.is_file());
+
+        // Cold-startup zero-age sweep clears freshly written staging leftovers immediately.
+        assert!(fs::write(&part, b"interrupted").is_ok());
+        assert_eq!(prune_stale_updates_dir(&root, Duration::ZERO), 1);
+        assert!(!part.exists());
+        assert!(unrelated.is_file());
+
+        let _ = fs::remove_dir_all(&root);
     }
 }

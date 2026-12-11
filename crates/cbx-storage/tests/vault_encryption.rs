@@ -238,3 +238,45 @@ fn trusted_device_unlock_requires_initial_passphrase_and_persists_across_reopen(
 
     Ok(())
 }
+
+#[test]
+fn trusted_dek_keyring_failure_keeps_vault_locked_without_clobbering_db() -> TestResult {
+    struct DeniedTrustedDekStore;
+    impl SecretStore for DeniedTrustedDekStore {
+        fn get_or_create_master_key(&self) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+            Ok(Zeroizing::new(vec![0xCD; 32]))
+        }
+        fn save_vault_trusted_dek(&self, _dek: &[u8]) -> Result<(), StorageError> {
+            Err(StorageError::Keyring("unexpected write".to_owned()))
+        }
+        fn load_vault_trusted_dek(&self) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
+            Err(StorageError::Keyring("errSecAuthFailed".to_owned()))
+        }
+        fn clear_vault_trusted_dek(&self) -> Result<(), StorageError> {
+            Ok(())
+        }
+    }
+
+    let dir = TempDirGuard::new("trusted_dek_denied")?;
+    let store = VaultStore::new(dir.path().join("vault.db"));
+    store.set_lock_config(VaultUnlockPolicy::TrustedDeviceNoPrompt, 15);
+    let denied = DeniedTrustedDekStore;
+
+    assert!(matches!(
+        store.unlock_trusted(&denied),
+        Err(StorageError::VaultLocked)
+    ));
+    assert!(!store.is_unlocked());
+    assert!(!store.exists());
+
+    store.init_with_passphrase(b"1234", None)?;
+    store.lock();
+    assert!(matches!(
+        store.unlock_trusted(&denied),
+        Err(StorageError::Keyring(_))
+    ));
+    assert!(!store.is_unlocked());
+    store.unlock_with_passphrase(b"1234")?;
+    assert!(store.is_unlocked());
+    Ok(())
+}

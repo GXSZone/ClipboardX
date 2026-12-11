@@ -20,7 +20,8 @@ pub use github::GitHubUpdateClient;
 pub use installer::{
     MAX_EXTRACTED_BINARY_BYTES, MAX_UPDATE_ARCHIVE_BYTES, StagedUpdate,
     apply_atomic_binary_replacement, can_self_update_directory, cleanup_stale_backup,
-    download_and_verify_release, download_and_verify_release_with_progress, verify_staged_file,
+    download_and_verify_release, download_and_verify_release_with_progress,
+    prune_stale_updates_dir, verify_staged_file,
 };
 pub use lifecycle::{
     STARTUP_HEALTH_TIMEOUT, UpdateApplyOutcome, UpdateRecoveryNotice, UpdateStartupGuard,

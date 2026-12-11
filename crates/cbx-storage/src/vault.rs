@@ -807,8 +807,9 @@ impl VaultStore {
             })?;
         let dek_hex = Zeroizing::new(hex::encode(*dek));
         let pragma_sql = Zeroizing::new(format!(
-            "PRAGMA cipher = 'chacha20'; PRAGMA key = \"x'{}'\"; PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}; PRAGMA journal_mode = WAL; PRAGMA synchronous = FULL; PRAGMA cache_size = -512; PRAGMA temp_store = MEMORY;",
-            *dek_hex
+            "PRAGMA cipher = 'chacha20'; PRAGMA key = \"x'{}'\"; PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}; PRAGMA journal_mode = WAL; PRAGMA journal_size_limit = {}; PRAGMA synchronous = FULL; PRAGMA cache_size = -512; PRAGMA temp_store = MEMORY;",
+            *dek_hex,
+            crate::SQLITE_JOURNAL_SIZE_LIMIT_BYTES
         ));
         conn.execute_batch(&pragma_sql).map_err(|err| {
             StorageError::Crypto(format!("unlock encrypted vault.db failed: {err}"))
@@ -1042,48 +1043,6 @@ mod tests {
     }
 
     #[test]
-    fn trusted_dek_keyring_failure_keeps_vault_locked_without_clobbering_db() -> TestResult {
-        struct DeniedTrustedDekStore;
-        impl SecretStore for DeniedTrustedDekStore {
-            fn get_or_create_master_key(&self) -> Result<Zeroizing<Vec<u8>>, StorageError> {
-                Ok(Zeroizing::new(vec![0xCD; 32]))
-            }
-            fn save_vault_trusted_dek(&self, _dek: &[u8]) -> Result<(), StorageError> {
-                Err(StorageError::Keyring("unexpected write".to_owned()))
-            }
-            fn load_vault_trusted_dek(&self) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
-                Err(StorageError::Keyring("errSecAuthFailed".to_owned()))
-            }
-            fn clear_vault_trusted_dek(&self) -> Result<(), StorageError> {
-                Ok(())
-            }
-        }
-
-        let dir = TempDirGuard::new("trusted_dek_denied")?;
-        let store = VaultStore::new(dir.path().join("vault.db"));
-        store.set_lock_config(VaultUnlockPolicy::TrustedDeviceNoPrompt, 15);
-        let denied = DeniedTrustedDekStore;
-
-        assert!(matches!(
-            store.unlock_trusted(&denied),
-            Err(StorageError::VaultLocked)
-        ));
-        assert!(!store.is_unlocked());
-        assert!(!store.exists());
-
-        store.init_with_passphrase(b"1234", None)?;
-        store.lock();
-        assert!(matches!(
-            store.unlock_trusted(&denied),
-            Err(StorageError::Keyring(_))
-        ));
-        assert!(!store.is_unlocked());
-        store.unlock_with_passphrase(b"1234")?;
-        assert!(store.is_unlocked());
-        Ok(())
-    }
-
-    #[test]
     fn vault_db_sets_busy_timeout_and_waits_out_transient_write_lock() -> TestResult {
         let dir = TempDirGuard::new("busy_timeout")?;
         let db_path = dir.path().join("vault.db");
@@ -1091,14 +1050,21 @@ mod tests {
         let secrets = MemorySecretStore::default();
         store.init_with_passphrase(b"busy-master-pass", Some(&secrets))?;
 
-        let timeout_ms: i64 = store
-            .gate
-            .with_session(SessionAccessMode::PassiveRead, |sess| {
-                sess.conn
-                    .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
-                    .map_err(|e| StorageError::Database(e.to_string()))
-            })?;
-        assert_eq!(timeout_ms, 5_000);
+        let (timeout_ms, journal_limit): (i64, i64) =
+            store
+                .gate
+                .with_session(SessionAccessMode::PassiveRead, |s| {
+                    let b = s.conn.query_row("PRAGMA busy_timeout;", [], |r| r.get(0));
+                    let l = s
+                        .conn
+                        .query_row("PRAGMA journal_size_limit;", [], |r| r.get(0));
+                    b.and_then(|bv| l.map(|lv| (bv, lv)))
+                        .map_err(|e| StorageError::Database(e.to_string()))
+                })?;
+        assert_eq!(
+            (timeout_ms, journal_limit),
+            (5_000, crate::SQLITE_JOURNAL_SIZE_LIMIT_BYTES)
+        );
 
         let raw_dek = secrets
             .load_vault_trusted_dek()?

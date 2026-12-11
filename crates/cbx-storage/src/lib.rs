@@ -25,6 +25,10 @@ pub mod migrations;
 pub mod vault;
 mod vault_envelope;
 
+/// Maximum SQLite WAL file size retained after checkpointing (16 MiB) for both `history.db`
+/// and `vault.db`, preventing multi-hundred-megabyte WAL high-water retention on disk.
+pub const SQLITE_JOURNAL_SIZE_LIMIT_BYTES: i64 = 16 * 1024 * 1024;
+
 pub use compress::{compress_lz77, decompress_lz77, is_likely_precompressed};
 pub use crypto::{
     BlobStore, CryptoKeys, decrypt_legacy_cxb_bytes, generate_strong_password, sha256_hex,
