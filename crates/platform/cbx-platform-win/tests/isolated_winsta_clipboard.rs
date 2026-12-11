@@ -542,10 +542,20 @@ mod win_isolated_winsta {
         let Some(seq_after_conf) = backend.sequence_number() else {
             return Err("expected sequence number after confidential write".to_owned());
         };
-        if seq_after_conf <= seq_before_conf || (seq_after_conf - seq_before_conf) > 8 {
+        // EmptyClipboard (+1) + CF_UNICODETEXT (+1) + Win32 auto-synthesized CF_LOCALE/CF_TEXT/CF_OEMTEXT (+3)
+        // + 4 atomic privacy formats (+4) yields ~9 sequence steps inside a single OpenClipboard lock,
+        // well within SelfWriteSuppressor's MAX_SEQUENCE_SPAN (16).
+        if seq_after_conf <= seq_before_conf || (seq_after_conf - seq_before_conf) > 16 {
             return Err(format!(
                 "expected bounded single-transaction sequence advance on confidential write: before={seq_before_conf}, after={seq_after_conf}"
             ));
+        }
+        for transitioned_seq in (seq_before_conf + 1)..=seq_after_conf {
+            if !conf_suppressor.should_ignore_sequence(Some(transitioned_seq)) {
+                return Err(format!(
+                    "expected SelfWriteSuppressor to suppress confidential sequence {transitioned_seq}"
+                ));
+            }
         }
         if !backend.has_confidential_marker() {
             return Err(
