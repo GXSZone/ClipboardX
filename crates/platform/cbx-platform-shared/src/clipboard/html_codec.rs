@@ -732,32 +732,36 @@ pub fn parse_uri_list_paths(raw: &str) -> Vec<String> {
     paths
 }
 
-/// Returns `true` when `path` uses explicit Windows syntax (drive-letter prefix such as `C:\...`
-/// or `C:/...`, or a UNC prefix `\\server\share`). POSIX paths starting with `/` never match, so
-/// literal backslashes in Linux/macOS filenames are preserved and percent-encoded as `%5C`.
+/// Returns `true` when `path` uses explicit Windows syntax (drive-letter prefix such as `C:\...`,
+/// `C:/...`, or bare `C:`, or a UNC prefix `\\server\share`). POSIX paths starting with `/` or
+/// relative filenames containing colons (e.g. `a:b\c`) never match, so literal backslashes in
+/// Linux/macOS filenames are preserved and percent-encoded as `%5C`.
 pub fn is_windows_style_file_path(path: &str) -> bool {
     let bytes = path.as_bytes();
-    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+    (bytes.len() >= 2
+        && bytes[0].is_ascii_alphabetic()
+        && bytes[1] == b':'
+        && (bytes.len() == 2 || matches!(bytes[2], b'\\' | b'/')))
         || path.starts_with(r"\\")
 }
 
 /// Encodes a single local or UNC filesystem path into an RFC 8089 `file://` URI.
 ///
 /// Only explicit Windows drive/UNC paths normalize `\` to `/`; POSIX paths preserve literal `\`
-/// characters and percent-encode them as `%5C`.
+/// characters (as `%5C`) and significant leading/trailing filename spaces (as `%20`).
 pub fn encode_local_path_to_file_uri(raw: &str) -> Option<String> {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let trimmed = raw.trim();
-    if trimmed.is_empty() {
+    if raw.trim().is_empty() {
         return None;
     }
-    if trimmed.starts_with("file://") {
-        return Some(trimmed.to_owned());
+    let cleaned = raw.trim_matches(['\r', '\n']);
+    if cleaned.starts_with("file://") {
+        return Some(cleaned.to_owned());
     }
 
-    let mut out = String::with_capacity(trimmed.len() + 16);
-    if is_windows_style_file_path(trimmed) {
-        let normalized = trimmed.replace('\\', "/");
+    let mut out = String::with_capacity(cleaned.len() + 16);
+    if is_windows_style_file_path(cleaned) {
+        let normalized = cleaned.replace('\\', "/");
         if let Some(remote) = normalized.strip_prefix("//") {
             out.push_str("file://");
             percent_encode_uri_segment(remote, false, &mut out, HEX);
@@ -765,15 +769,15 @@ pub fn encode_local_path_to_file_uri(raw: &str) -> Option<String> {
             out.push_str("file:///");
             percent_encode_uri_segment(&normalized, true, &mut out, HEX);
         }
-    } else if let Some(remote) = trimmed.strip_prefix("//") {
+    } else if let Some(remote) = cleaned.strip_prefix("//") {
         out.push_str("file://");
         percent_encode_uri_segment(remote, false, &mut out, HEX);
-    } else if trimmed.starts_with('/') {
+    } else if cleaned.starts_with('/') {
         out.push_str("file://");
-        percent_encode_uri_segment(trimmed, false, &mut out, HEX);
+        percent_encode_uri_segment(cleaned, false, &mut out, HEX);
     } else {
         out.push_str("file:///");
-        percent_encode_uri_segment(trimmed, false, &mut out, HEX);
+        percent_encode_uri_segment(cleaned, false, &mut out, HEX);
     }
     Some(out)
 }
@@ -964,18 +968,26 @@ mod tests {
 
     #[test]
     fn counterexample_posix_literal_backslash_encodes_as_percent_5c_without_splitting_dirs() {
-        // Reproduces Linux filename `/tmp/a\b` being misencoded as `/tmp/a/b`.
+        // Reproduces Linux filename `/tmp/a\b` being misencoded as `/tmp/a/b`, plus significant
+        // trailing spaces and colon-prefixed relative names that must not trigger Windows rules.
         let posix_paths = vec![
             r"/tmp/a\b".to_owned(),
             r"/home/alice/dir/foo\bar baz.png".to_owned(),
             r"/c:literal\file".to_owned(),
+            "/tmp/trailing ".to_owned(),
         ];
         let encoded = encode_uri_list_paths(&posix_paths);
         assert_eq!(
             encoded,
-            "file:///tmp/a%5Cb\r\nfile:///home/alice/dir/foo%5Cbar%20baz.png\r\nfile:///c%3Aliteral%5Cfile\r\n"
+            "file:///tmp/a%5Cb\r\nfile:///home/alice/dir/foo%5Cbar%20baz.png\r\nfile:///c%3Aliteral%5Cfile\r\nfile:///tmp/trailing%20\r\n"
         );
         assert_eq!(parse_uri_list_paths(&encoded), posix_paths);
+
+        assert!(!is_windows_style_file_path(r"a:b\c"));
+        assert_eq!(
+            encode_local_path_to_file_uri(r"a:b\c"),
+            Some("file:///a%3Ab%5Cc".to_owned())
+        );
 
         // Windows drive and UNC paths still normalize directory separators to `/`.
         let win_paths = vec![
