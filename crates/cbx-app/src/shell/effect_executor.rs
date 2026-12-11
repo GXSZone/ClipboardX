@@ -345,15 +345,36 @@ pub(super) fn schedule_main_window_hide(
         if guard_cell.get() != token {
             return;
         }
-        cx.update(|_| {
+        let window_destroyed = cx.update(|_| {
             if let Some(ctrl) = weak_ctrl.upgrade() {
                 let shell = ctrl.borrow();
                 if shell.main_window_hidden || shell.active_window.is_none() {
                     shell.runtime.reclaim_storage_memory();
                     shell.runtime.platform.system.trim_process_working_set();
                 }
+                shell.active_window.is_none()
+            } else {
+                false
             }
         });
+        if window_destroyed {
+            // Follow up right after the 2s zero-window `WgpuContext` teardown on Linux so freshly
+            // freed Vulkan driver allocations return to the OS kernel without waiting 60s.
+            cx.background_executor()
+                .timer(Duration::from_millis(2_300))
+                .await;
+            if guard_cell.get() != token {
+                return;
+            }
+            cx.update(|_| {
+                if let Some(ctrl) = weak_ctrl.upgrade() {
+                    let shell = ctrl.borrow();
+                    if shell.active_window.is_none() {
+                        shell.runtime.platform.system.trim_process_working_set();
+                    }
+                }
+            });
+        }
     })
     .detach();
 }

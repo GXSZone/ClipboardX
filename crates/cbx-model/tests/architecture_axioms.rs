@@ -1256,6 +1256,10 @@ fn linux_session_sandbox_provides_wl_seat_and_isolates_wayland_client_env() {
         script.contains("env -u DISPLAY") && script.contains("WAYLAND_DISPLAY=cbx-wl-0"),
         "Wayland smoke sandbox must strip `DISPLAY` from the ClipboardX process so GPUI connects strictly over Wayland"
     );
+    assert!(
+        script.contains("GPUI_IDLE_GPU_RELEASE_MS="),
+        "Linux dual-session smoke sandbox must exercise zero-window WgpuContext teardown and recreation via GPUI_IDLE_GPU_RELEASE_MS"
+    );
 }
 
 #[test]
