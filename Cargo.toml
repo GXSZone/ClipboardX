@@ -158,13 +158,14 @@ debug = false
 [profile.test]
 debug = "line-tables-only"
 
+# Keep third-party test opt-level identical to `[profile.dev.package."*"]` so `cargo test`
+# and `cargo build` share 100% of compiled dependency rlibs instead of building them twice.
 [profile.test.package."*"]
-opt-level = 1
+opt-level = 2
 debug = false
 
 [profile.release]
-lto = "fat"
-codegen-units = 1
+lto = "thin"
 strip = "symbols"
 panic = "unwind"
 opt-level = "z"
