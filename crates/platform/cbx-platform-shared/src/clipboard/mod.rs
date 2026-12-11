@@ -417,25 +417,28 @@ where
     )
 }
 
-/// Collects all self-write suppression fingerprints that a [`ClipboardWriteBatch`] may surface on
-/// platforms without monotonic clipboard sequence numbers (such as Linux X11/Wayland), covering
-/// both `batch.primary` and any dual-channel `staged_file_paths` read back as file lists.
-pub fn collect_batch_suppression_fingerprints(batch: &ClipboardWriteBatch) -> Vec<String> {
-    let mut fps = Vec::with_capacity(4);
-    let primary = payload_hash(&batch.primary);
-    fps.push(primary);
-    if let Some(sec) = secondary_payload_fingerprint(&batch.primary)
+fn collect_payload_suppression_fingerprints(payload: &ClipboardPayload) -> Vec<String> {
+    let mut fps = Vec::with_capacity(2);
+    fps.push(payload_hash(payload));
+    if let Some(sec) = secondary_payload_fingerprint(payload)
         && !fps.contains(&sec)
     {
         fps.push(sec);
     }
+    fps
+}
+
+/// Collects all self-write suppression fingerprints that a [`ClipboardWriteBatch`] may surface on
+/// platforms without monotonic clipboard sequence numbers (such as Linux X11/Wayland), covering
+/// both `batch.primary` and any dual-channel `staged_file_paths` read back as file lists.
+pub fn collect_batch_suppression_fingerprints(batch: &ClipboardWriteBatch) -> Vec<String> {
+    let mut fps = collect_payload_suppression_fingerprints(&batch.primary);
     if !batch.staged_file_paths.is_empty() {
         let non_empty: Vec<String> = batch
             .staged_file_paths
             .iter()
-            .map(|p| p.trim())
-            .filter(|p| !p.is_empty())
-            .map(ToOwned::to_owned)
+            .filter(|p| !p.trim().is_empty())
+            .map(|p| p.trim_matches(['\r', '\n']).to_owned())
             .collect();
         if !non_empty.is_empty() {
             let raw_files_fp = payload_hash(&ClipboardPayload::Files {
@@ -459,64 +462,21 @@ pub fn collect_batch_suppression_fingerprints(batch: &ClipboardWriteBatch) -> Ve
     fps
 }
 
-/// Wraps a native OS clipboard write closure with sequence-range and dual-fingerprint
-/// self-write loop suppression.
-pub fn execute_suppressed_write<F>(
+fn execute_suppressed_write_with_fingerprints<F, MakeFps>(
     backend: &dyn ClipboardBackend,
-    payload: &ClipboardPayload,
     suppressor: &SelfWriteSuppressor,
+    make_fingerprints: MakeFps,
     mut write_once: F,
 ) -> Result<(), PlatformError>
 where
     F: FnMut() -> Result<(), PlatformError>,
+    MakeFps: FnOnce() -> Vec<String>,
 {
     let pre_seq = backend.sequence_number();
     let _write_guard = pre_seq.map(|_| suppressor.begin_write());
 
     let fallback_fingerprints = if pre_seq.is_none() {
-        let primary = payload_hash(payload);
-        let secondary = secondary_payload_fingerprint(payload);
-        suppressor.suppress_for(primary.clone(), FALLBACK_FINGERPRINT_TTL);
-        if let Some(ref sec) = secondary {
-            suppressor.suppress_for(sec.clone(), FALLBACK_FINGERPRINT_TTL);
-        }
-        Some((primary, secondary))
-    } else {
-        None
-    };
-
-    let result = retry_clipboard_op(&mut write_once);
-
-    if result.is_ok() {
-        if pre_seq.is_some() {
-            let post_seq = backend.sequence_number();
-            suppressor.suppress_sequence_range(pre_seq, post_seq, SEQUENCE_SUPPRESS_TTL);
-        } else if let Some((primary, secondary)) = fallback_fingerprints {
-            suppressor.suppress_for(primary, FALLBACK_FINGERPRINT_TTL);
-            if let Some(sec) = secondary {
-                suppressor.suppress_for(sec, FALLBACK_FINGERPRINT_TTL);
-            }
-        }
-    }
-    result
-}
-
-/// Wraps a native OS multi-format batch clipboard write closure with sequence-range and
-/// dual-channel (`primary` + `staged_file_paths`) self-write loop suppression.
-pub fn execute_suppressed_write_batch<F>(
-    backend: &dyn ClipboardBackend,
-    batch: &ClipboardWriteBatch,
-    suppressor: &SelfWriteSuppressor,
-    mut write_once: F,
-) -> Result<(), PlatformError>
-where
-    F: FnMut() -> Result<(), PlatformError>,
-{
-    let pre_seq = backend.sequence_number();
-    let _write_guard = pre_seq.map(|_| suppressor.begin_write());
-
-    let fallback_fingerprints = if pre_seq.is_none() {
-        let fps = collect_batch_suppression_fingerprints(batch);
+        let fps = make_fingerprints();
         for fp in &fps {
             suppressor.suppress_for(fp.clone(), FALLBACK_FINGERPRINT_TTL);
         }
@@ -538,6 +498,44 @@ where
         }
     }
     result
+}
+
+/// Wraps a native OS clipboard write closure with sequence-range and dual-fingerprint
+/// self-write loop suppression.
+pub fn execute_suppressed_write<F>(
+    backend: &dyn ClipboardBackend,
+    payload: &ClipboardPayload,
+    suppressor: &SelfWriteSuppressor,
+    write_once: F,
+) -> Result<(), PlatformError>
+where
+    F: FnMut() -> Result<(), PlatformError>,
+{
+    execute_suppressed_write_with_fingerprints(
+        backend,
+        suppressor,
+        || collect_payload_suppression_fingerprints(payload),
+        write_once,
+    )
+}
+
+/// Wraps a native OS multi-format batch clipboard write closure with sequence-range and
+/// dual-channel (`primary` + `staged_file_paths`) self-write loop suppression.
+pub fn execute_suppressed_write_batch<F>(
+    backend: &dyn ClipboardBackend,
+    batch: &ClipboardWriteBatch,
+    suppressor: &SelfWriteSuppressor,
+    write_once: F,
+) -> Result<(), PlatformError>
+where
+    F: FnMut() -> Result<(), PlatformError>,
+{
+    execute_suppressed_write_with_fingerprints(
+        backend,
+        suppressor,
+        || collect_batch_suppression_fingerprints(batch),
+        write_once,
+    )
 }
 
 /// Wraps a native OS clipboard clear closure with sequence-range self-write suppression.
