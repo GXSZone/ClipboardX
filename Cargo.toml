@@ -158,11 +158,29 @@ debug = false
 [profile.test]
 debug = "line-tables-only"
 
-# Keep third-party test opt-level identical to `[profile.dev.package."*"]` so `cargo test`
+# Keep third-party test opt-level identical to `[profile.dev.package."*"]` so local `cargo test`
 # and `cargo build` share 100% of compiled dependency rlibs instead of building them twice.
 [profile.test.package."*"]
 opt-level = 2
 debug = false
+
+# Fast unoptimized CI profile: skips LLVM optimization passes across third-party dependencies
+# on hosted runners while keeping Argon2 KDF fast enough for vault tests.
+[profile.ci]
+inherits = "dev"
+opt-level = 0
+debug = false
+incremental = false
+
+[profile.ci.package."*"]
+opt-level = 0
+debug = false
+
+[profile.ci.package.argon2]
+opt-level = 2
+
+[profile.ci.package.blake2]
+opt-level = 2
 
 [profile.release]
 lto = "thin"
