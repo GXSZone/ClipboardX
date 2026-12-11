@@ -732,40 +732,74 @@ pub fn parse_uri_list_paths(raw: &str) -> Vec<String> {
     paths
 }
 
-/// Encodes file paths into an RFC 2483 / RFC 8089 `text/uri-list` payload (`\r\n`-terminated).
-pub fn encode_uri_list_paths(paths: &[String]) -> String {
+/// Returns `true` when `path` uses explicit Windows syntax (drive-letter prefix such as `C:\...`
+/// or `C:/...`, or a UNC prefix `\\server\share`). POSIX paths starting with `/` never match, so
+/// literal backslashes in Linux/macOS filenames are preserved and percent-encoded as `%5C`.
+pub fn is_windows_style_file_path(path: &str) -> bool {
+    let bytes = path.as_bytes();
+    (bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':')
+        || path.starts_with(r"\\")
+}
+
+/// Encodes a single local or UNC filesystem path into an RFC 8089 `file://` URI.
+///
+/// Only explicit Windows drive/UNC paths normalize `\` to `/`; POSIX paths preserve literal `\`
+/// characters and percent-encode them as `%5C`.
+pub fn encode_local_path_to_file_uri(raw: &str) -> Option<String> {
     const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    let mut out = String::new();
-    for raw in paths {
-        let trimmed = raw.trim();
-        if trimmed.is_empty() {
-            continue;
-        }
-        if trimmed.starts_with("file://") {
-            out.push_str(trimmed);
-            out.push_str("\r\n");
-            continue;
-        }
+    let trimmed = raw.trim();
+    if trimmed.is_empty() {
+        return None;
+    }
+    if trimmed.starts_with("file://") {
+        return Some(trimmed.to_owned());
+    }
+
+    let mut out = String::with_capacity(trimmed.len() + 16);
+    if is_windows_style_file_path(trimmed) {
         let normalized = trimmed.replace('\\', "/");
         if let Some(remote) = normalized.strip_prefix("//") {
             out.push_str("file://");
-            percent_encode_uri_segment(remote, &mut out, HEX);
-        } else if normalized.starts_with('/') {
-            out.push_str("file://");
-            percent_encode_uri_segment(&normalized, &mut out, HEX);
+            percent_encode_uri_segment(remote, false, &mut out, HEX);
         } else {
             out.push_str("file:///");
-            percent_encode_uri_segment(&normalized, &mut out, HEX);
+            percent_encode_uri_segment(&normalized, true, &mut out, HEX);
         }
-        out.push_str("\r\n");
+    } else if let Some(remote) = trimmed.strip_prefix("//") {
+        out.push_str("file://");
+        percent_encode_uri_segment(remote, false, &mut out, HEX);
+    } else if trimmed.starts_with('/') {
+        out.push_str("file://");
+        percent_encode_uri_segment(trimmed, false, &mut out, HEX);
+    } else {
+        out.push_str("file:///");
+        percent_encode_uri_segment(trimmed, false, &mut out, HEX);
+    }
+    Some(out)
+}
+
+/// Encodes file paths into an RFC 2483 / RFC 8089 `text/uri-list` payload (`\r\n`-terminated).
+pub fn encode_uri_list_paths(paths: &[String]) -> String {
+    let mut out = String::new();
+    for raw in paths {
+        if let Some(uri) = encode_local_path_to_file_uri(raw) {
+            out.push_str(&uri);
+            out.push_str("\r\n");
+        }
     }
     out
 }
 
-fn percent_encode_uri_segment(normalized: &str, out: &mut String, hex: &[u8; 16]) {
-    for &b in normalized.as_bytes() {
-        let keep =
-            b.is_ascii_alphanumeric() || matches!(b, b'/' | b':' | b'-' | b'_' | b'.' | b'~');
+fn percent_encode_uri_segment(
+    segment: &str,
+    preserve_drive_colon: bool,
+    out: &mut String,
+    hex: &[u8; 16],
+) {
+    for (idx, &b) in segment.as_bytes().iter().enumerate() {
+        let keep = b.is_ascii_alphanumeric()
+            || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~')
+            || (preserve_drive_colon && idx == 1 && b == b':');
         if keep {
             out.push(char::from(b));
         } else {
@@ -926,5 +960,67 @@ mod tests {
         let encoded = encode_uri_list_paths(&paths);
         let parsed = parse_uri_list_paths(&format!("# comment\r\n{encoded}"));
         assert_eq!(parsed, paths);
+    }
+
+    #[test]
+    fn counterexample_posix_literal_backslash_encodes_as_percent_5c_without_splitting_dirs() {
+        // Reproduces Linux filename `/tmp/a\b` being misencoded as `/tmp/a/b`.
+        let posix_paths = vec![
+            r"/tmp/a\b".to_owned(),
+            r"/home/alice/dir/foo\bar baz.png".to_owned(),
+            r"/c:literal\file".to_owned(),
+        ];
+        let encoded = encode_uri_list_paths(&posix_paths);
+        assert_eq!(
+            encoded,
+            "file:///tmp/a%5Cb\r\nfile:///home/alice/dir/foo%5Cbar%20baz.png\r\nfile:///c%3Aliteral%5Cfile\r\n"
+        );
+        assert_eq!(parse_uri_list_paths(&encoded), posix_paths);
+
+        // Windows drive and UNC paths still normalize directory separators to `/`.
+        let win_paths = vec![
+            r"C:\Users\Alice\My Pic.png".to_owned(),
+            r"\\192.168.1.10\share\a b.txt".to_owned(),
+        ];
+        let win_encoded = encode_uri_list_paths(&win_paths);
+        assert_eq!(
+            win_encoded,
+            "file:///C:/Users/Alice/My%20Pic.png\r\nfile://192.168.1.10/share/a%20b.txt\r\n"
+        );
+    }
+
+    #[test]
+    fn property_posix_uri_list_roundtrip_preserves_backslashes_spaces_colons_and_unicode() {
+        const SEGMENTS: &[&str] = &[
+            "a\\b",
+            "back\\\\double",
+            "12:30",
+            "c:root",
+            "space name",
+            "100%real",
+            "截图_中文",
+            "a,b;c#d",
+        ];
+
+        let mut seed: u64 = 0x2026_1211_3030_5C5C;
+        for _ in 0..256 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let seg1 = SEGMENTS[(seed as usize) % SEGMENTS.len()];
+            let seg2 = SEGMENTS[((seed >> 8) as usize) % SEGMENTS.len()];
+            let path = format!("/{seg1}/{seg2}");
+            let encoded = encode_uri_list_paths(std::slice::from_ref(&path));
+            assert!(
+                !encoded.contains('\\'),
+                "raw backslash leaked into URI: {encoded}"
+            );
+            assert_eq!(
+                encoded.matches("%5C").count(),
+                path.matches('\\').count(),
+                "backslash count mismatch for {path} -> {encoded}"
+            );
+            assert_eq!(parse_uri_list_paths(&encoded), vec![path]);
+        }
     }
 }

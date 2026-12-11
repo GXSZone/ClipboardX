@@ -254,29 +254,7 @@ pub fn is_http_url(text: &str) -> bool {
 
 fn encode_file_uri(path: &Path) -> Option<String> {
     let raw = path.as_os_str().to_string_lossy();
-    if raw.is_empty() {
-        return None;
-    }
-    let normalized = raw.replace('\\', "/");
-    let mut uri = String::with_capacity(normalized.len() + 16);
-    if normalized.starts_with('/') {
-        uri.push_str("file://");
-    } else {
-        uri.push_str("file:///");
-    }
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    for &b in normalized.as_bytes() {
-        let keep =
-            b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~' | b':');
-        if keep {
-            uri.push(char::from(b));
-        } else {
-            uri.push('%');
-            uri.push(char::from(HEX[(b >> 4) as usize]));
-            uri.push(char::from(HEX[(b & 0x0F) as usize]));
-        }
-    }
-    Some(uri)
+    crate::clipboard::encode_local_path_to_file_uri(&raw)
 }
 
 /// Encodes local file paths into an RFC 2483 `text/uri-list` payload (`\r\n`-terminated `file://` URIs).
@@ -535,10 +513,13 @@ mod tests {
         );
         assert_eq!(&drop_buf[drop_buf.len() - 4..], &[0, 0, 0, 0]);
 
-        let uri = encode_uri_list(&[PathBuf::from("/tmp/my image.png")]);
+        let uri = encode_uri_list(&[
+            PathBuf::from("/tmp/my image.png"),
+            PathBuf::from(r"/tmp/a\b.png"),
+        ]);
         assert_eq!(
             String::from_utf8_lossy(&uri),
-            "file:///tmp/my%20image.png\r\n"
+            "file:///tmp/my%20image.png\r\nfile:///tmp/a%5Cb.png\r\n"
         );
 
         assert!(is_http_url("https://example.com/a"));

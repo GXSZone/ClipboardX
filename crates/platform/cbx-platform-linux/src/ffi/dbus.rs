@@ -94,33 +94,11 @@ pub fn parse_portal_global_shortcuts_version_reply(exit_ok: bool, stdout: &str) 
         .any(|pair| pair[0] == "uint32" && pair[1].parse::<u32>().is_ok_and(|ver| ver >= 1))
 }
 
-/// Encodes an absolute local path into an RFC 3986 `file://` URI suitable for D-Bus
-/// `org.freedesktop.FileManager1.ShowItems` (percent-encoding spaces, commas, and non-unreserved
-/// bytes).
+/// Encodes an absolute Linux local path into an RFC 3986 `file://` URI suitable for D-Bus
+/// `org.freedesktop.FileManager1.ShowItems`, preserving literal POSIX backslashes as `%5C`.
 pub fn encode_dbus_file_uri(path: &Path) -> Option<String> {
     let raw = path.as_os_str().to_string_lossy();
-    if raw.is_empty() {
-        return None;
-    }
-    let normalized = raw.replace('\\', "/");
-    let mut uri = String::with_capacity(normalized.len() + 16);
-    if normalized.starts_with('/') {
-        uri.push_str("file://");
-    } else {
-        uri.push_str("file:///");
-    }
-    const HEX: &[u8; 16] = b"0123456789ABCDEF";
-    for &b in normalized.as_bytes() {
-        let keep = b.is_ascii_alphanumeric() || matches!(b, b'/' | b'-' | b'_' | b'.' | b'~');
-        if keep {
-            uri.push(char::from(b));
-        } else {
-            uri.push('%');
-            uri.push(char::from(HEX[(b >> 4) as usize]));
-            uri.push(char::from(HEX[(b & 0x0F) as usize]));
-        }
-    }
-    Some(uri)
+    cbx_platform_shared::encode_local_path_to_file_uri(&raw)
 }
 
 #[cfg(target_os = "linux")]

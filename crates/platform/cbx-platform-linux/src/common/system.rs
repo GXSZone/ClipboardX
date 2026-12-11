@@ -577,5 +577,9 @@ mod tests {
             encode_dbus_file_uri(Path::new("/home/alice/My Photos/a,b 1.png")),
             Some("file:///home/alice/My%20Photos/a%2Cb%201.png".to_owned())
         );
+        assert_eq!(
+            encode_dbus_file_uri(Path::new(r"/tmp/a\b")),
+            Some("file:///tmp/a%5Cb".to_owned())
+        );
     }
 }
