@@ -58,6 +58,16 @@ impl RuntimeEventSink {
     }
 }
 
+fn sqlite_bundle_bytes(db_path: &Path) -> u64 {
+    let mut wal = db_path.as_os_str().to_os_string();
+    wal.push("-wal");
+    let mut shm = db_path.as_os_str().to_os_string();
+    shm.push("-shm");
+    file_len(db_path)
+        .saturating_add(file_len(Path::new(&wal)))
+        .saturating_add(file_len(Path::new(&shm)))
+}
+
 impl AppRuntime {
     /// Default directory under user data directory for `.cbx` offline backup dialogs.
     pub fn backup_dir(&self) -> PathBuf {
@@ -66,10 +76,11 @@ impl AppRuntime {
         dir
     }
 
-    /// Computes real local disk usage across encrypted databases, blobs, and thumbnails.
+    /// Computes real local disk usage across databases (including active WAL/SHM sidecars),
+    /// CAS blobs, and thumbnails.
     pub fn storage_breakdown(&self) -> StorageBreakdown {
-        let db_bytes =
-            file_len(&self.history_db_path).saturating_add(file_len(&self.vault_db_path));
+        let db_bytes = sqlite_bundle_bytes(&self.history_db_path)
+            .saturating_add(sqlite_bundle_bytes(&self.vault_db_path));
         let all_blobs = dir_size(&self.blobs_dir);
         let legacy_thumbs = dir_size(&self.thumbs_dir);
         let cas_thumbs = self.engine.cas_thumb_bytes();
@@ -92,6 +103,10 @@ impl AppRuntime {
 
     pub fn data_dir(&self) -> &Path {
         &self.data_dir
+    }
+
+    pub fn updates_dir(&self) -> &Path {
+        &self.updates_dir
     }
 
     pub fn bootstrap_dir(&self) -> &Path {

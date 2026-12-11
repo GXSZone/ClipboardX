@@ -145,11 +145,21 @@
 - **铁证**：Issue `#32`（2026-12-11；已固化为 `vault_secret_clipboard_writes_and_totp_renders_use_guarded_channels`）。
 - **Seen**：1（2026-12-11）
 
+### 19. 全数据目录瞬态文件必须实行硬字节封顶，且换盘迁移严禁搬运日志与更新缓存
+- **规则**：
+  1. 诊断日志引擎统一由 `DiskBoundedRollingLog` + `LogDiskBudget`（单日 `8 MiB`、目录总计 `32 MiB`、崩溃日志 `1 MiB`、最多 `7` 天）单点管控：打开当日日志时以真实磁盘长度初始化已写计数（封堵同日多次重启绕过上限），启动与跨午夜轮转时立即删除所有单文件超限历史日志（哪怕总文件数 `< 7`），并为当日活跃文件预留满额配额后按最旧优先淘汰直至总字节 `<= 32 MiB`；彻底移除按进程会话重置的 `BoundedLogWriter` / `MAX_LOG_BYTES_PER_SESSION`。
+  2. `storage_migration.rs` 必须将 `"logs"` 与 `"updates"` 纳入 `TRANSIENT_OR_BOOTSTRAP_ENTRIES`（体积估算与迁移拷贝一律跳过），且指针原子提交后无论源目录是否等于 `bootstrap_dir` 均主动清扫源目录的 `DISPOSABLE_SOURCE_DIRS`（`logs`、`updates`、`paste_staging`、`editor_scratch`）与瞬态信号文件，仅留 `storage-location.toml`。
+  3. `history.db` 与 `vault.db` 均通过统一常量 `SQLITE_JOURNAL_SIZE_LIMIT_BYTES`（`16 MiB`）设置 `PRAGMA journal_size_limit`，`storage_breakdown()` 必须计入 `-wal`/`-shm` 体积，且冷启动、周期维护及设置页「立即清理 / 释放磁盘空间」均联动清理超标历史日志、`paste_staging` 与 `updates/` 过期暂存残留。
+- **原因**：仅按文件数量（`> 7`）清理且按进程会话计数的旧日志器，在早期版本产生 3 个总计 `14.11 GB` 的巨型日志且总文件数仅 `6 < 7` 时永不清理；随后用户切换自定义存储目录时，迁移器又把这 `14.11 GB` 历史旧日志原封不动搬运到新盘并把源目录残骸留在旧盘。
+- **铁证**：社区实测目录膨胀 `14.2 GB` 排查记录（2026-12-11；已固化为 `disk_budget_log_cap_migration_exclusions_and_sqlite_wal_limit_enforced`）。
+- **Seen**：1（2026-12-11）
+
 ---
 
 ## 已晋升至 `docs/code-standards.md` / `architecture_axioms.rs` 的规则索引
 
 - **Vault `VaultSessionGate` 单点门禁、遗留明文 API 清除与机密剪贴板出口强约束** → `architecture_axioms.rs`
+- **全数据目录日志总字节硬封顶、迁移排除瞬态目录与 SQLite WAL `16 MiB` 封顶** → `architecture_axioms.rs`
 
 - **14-Crate 严格 DAG 与同包兄弟故障域单文件零横向互引** → `architecture_axioms.rs`
 - **全仓零 `enigo` / 零 `clipboard-rs` / 零 `tokio` / 零 `syntect` 依赖** → `architecture_axioms.rs`

@@ -381,6 +381,22 @@ pub(super) fn prune_paste_staging_dir(data_dir: &Path) -> usize {
     )
 }
 
+/// Reclaims stale transient disk caches under `data_dir` and `updates_dir`:
+/// - oversized or expired inactive diagnostic logs (via [`crate::logging::prune_inactive_logs_to_budget`]),
+/// - aged image paste staging files (`paste_staging/`),
+/// - stale update installer downloads/staging entries older than one hour (`updates/`).
+///
+/// Active daily log handles and in-flight downloads are never disturbed. Returns total bytes reclaimed.
+pub(crate) fn prune_transient_disk_caches(data_dir: &Path, updates_dir: &Path) -> u64 {
+    let staging_dir = data_dir.join("paste_staging");
+    let before_aux = super::dir_size(&staging_dir).saturating_add(super::dir_size(updates_dir));
+    let logs_reclaimed = crate::logging::prune_inactive_logs_to_budget(&data_dir.join("logs"));
+    let _ = prune_paste_staging_dir(data_dir);
+    let _ = cbx_updater::prune_stale_updates_dir(updates_dir, Duration::from_secs(60 * 60));
+    let after_aux = super::dir_size(&staging_dir).saturating_add(super::dir_size(updates_dir));
+    logs_reclaimed.saturating_add(before_aux.saturating_sub(after_aux))
+}
+
 pub(super) fn spawn_background_maintenance(
     platform: Arc<PlatformBundle>,
     engine: CoreEngineActor,
@@ -434,7 +450,7 @@ pub(super) fn spawn_background_maintenance(
                         let _ = ui_tx.send(UiEvent::HistoryUpdated);
                         trigger_ui_wakeup(&ui_wakeup);
                     }
-                    let _ = prune_paste_staging_dir(&data_dir);
+                    let _ = prune_transient_disk_caches(&data_dir, &data_dir.join("updates"));
                     platform.system.trim_allocator_caches();
                 }
             }
@@ -765,6 +781,36 @@ mod tests {
         if let Ok(path) = staged {
             assert!(path.is_file());
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn prune_transient_disk_caches_reclaims_oversized_legacy_logs_while_keeping_fresh_updates() {
+        let dir = std::env::temp_dir().join(format!(
+            "cbx_bg_transient_prune_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let logs_dir = dir.join("logs");
+        let updates_dir = dir.join("updates");
+        assert!(std::fs::create_dir_all(&logs_dir).is_ok());
+        assert!(std::fs::create_dir_all(&updates_dir).is_ok());
+
+        let oversized_log = logs_dir.join("clipboardx.log.2026-12-06");
+        let oversized_len = (crate::logging::MAX_LOG_BYTES_PER_DAY as usize) + 1024;
+        assert!(std::fs::write(&oversized_log, vec![b'E'; oversized_len]).is_ok());
+
+        let fresh_part = updates_dir.join(".unverified-release-0.8.7-1-0.part");
+        assert!(std::fs::write(&fresh_part, b"in-flight").is_ok());
+
+        let reclaimed = prune_transient_disk_caches(&dir, &updates_dir);
+        assert!(reclaimed >= oversized_len as u64);
+        assert!(!oversized_log.exists());
+        assert!(fresh_part.is_file());
+
         let _ = std::fs::remove_dir_all(&dir);
     }
 }

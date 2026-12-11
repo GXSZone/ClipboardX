@@ -1351,3 +1351,55 @@ fn vault_secret_clipboard_writes_and_totp_renders_use_guarded_channels() {
         "autofill password writes must route through AutofillTargetDriver::write_confidential_text"
     );
 }
+
+#[test]
+fn disk_budget_log_cap_migration_exclusions_and_sqlite_wal_limit_enforced() {
+    let root = workspace_root();
+
+    let logging_src =
+        fs::read_to_string(root.join("crates/cbx-app/src/logging.rs")).unwrap_or_default();
+    assert!(
+        logging_src.contains("struct DiskBoundedRollingLog")
+            && logging_src.contains("MAX_TOTAL_LOG_BYTES")
+            && logging_src.contains("fn enforce_logs_dir_budget("),
+        "logging.rs must enforce total-directory and per-day disk caps via DiskBoundedRollingLog"
+    );
+    assert!(
+        !logging_src.contains("MAX_LOG_BYTES_PER_SESSION")
+            && !logging_src.contains("struct BoundedLogWriter"),
+        "legacy session-only BoundedLogWriter/MAX_LOG_BYTES_PER_SESSION must remain removed"
+    );
+
+    let migration_src = fs::read_to_string(root.join("crates/cbx-engine/src/storage_migration.rs"))
+        .unwrap_or_default();
+    assert!(
+        migration_src.contains("\"logs\"")
+            && migration_src.contains("\"updates\"")
+            && migration_src.contains("DISPOSABLE_SOURCE_DIRS"),
+        "storage_migration.rs must exclude logs/updates from migration copies and sweep source transients"
+    );
+
+    for rel in [
+        "crates/cbx-storage/src/history_repo.rs",
+        "crates/cbx-storage/src/vault.rs",
+    ] {
+        let src = fs::read_to_string(root.join(rel)).unwrap_or_default();
+        assert!(
+            src.contains("PRAGMA journal_size_limit")
+                && src.contains("SQLITE_JOURNAL_SIZE_LIMIT_BYTES"),
+            "{rel} must bound WAL high-water size via PRAGMA journal_size_limit = SQLITE_JOURNAL_SIZE_LIMIT_BYTES"
+        );
+    }
+
+    let runtime_mod =
+        fs::read_to_string(root.join("crates/cbx-app/src/runtime/mod.rs")).unwrap_or_default();
+    let bg_workers =
+        fs::read_to_string(root.join("crates/cbx-app/src/runtime/background_workers.rs"))
+            .unwrap_or_default();
+    assert!(
+        runtime_mod.contains("prune_stale_updates_dir")
+            && bg_workers.contains("prune_stale_updates_dir")
+            && bg_workers.contains("prune_inactive_logs_to_budget"),
+        "runtime startup and maintenance workers must prune stale updates and inactive oversized logs"
+    );
+}

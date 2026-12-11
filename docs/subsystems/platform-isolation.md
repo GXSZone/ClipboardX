@@ -33,9 +33,9 @@
 4. **纯安全平台装配门面（`crates/platform/cbx-platform`）**
    - `#![forbid(unsafe_code)]`，全仓唯一通过 `[target.'cfg(target_os = "...")'.dependencies]` 条件链接并装配当前宿主机后端实现、编排跨能力粘贴/自动填充流程并输出 `PlatformBundle` 的模块。
 5. **纯安全持久化、业务与桌面端层**
-   - 存储与外围：`cbx-storage`（合并 SQLite + CAS Blob 持久化、密码保险箱私有单点门禁 `VaultSessionGate`（严分主动操作续期与被动刷新不续期 + 后台定时主动擦除过期 DEK）与 Ditto 流式迁移）、`cbx-ocr`、`cbx-updater`、`cbx-sync`（按需零常驻端口局域网扫码秒传 + 客户端 E2EE WebDAV 增量 `sync_oplog` 合并同步）；
-   - 引擎与状态机：`cbx-engine`（SoA `HotIndex` + 完整正则/拼音/FTS 混合检索 + 单写者 `CoreEngineActor` 发布 `ArcSwap<RenderSnapshot>`）、`cbx-shell-fsm`（纯函数 `ShellFsm` + `FocusStack` + 两态焦点模式 `PanelFocusMode` + 目标屏优先混合 DPI 物理几何求解器）；
-   - UI 与宿主：`cbx-ui-primitives`（瘦身 `gpui-kit 0.13.0`、精选本地 SVG、色阶缓存、统一 `UiScale`）、`cbx-app`（单 `FocusDriver`、单 `EffectExecutor`、常驻隐藏主窗口复用与前置焦点归还、设置页全量三态 `CapabilityState` 门控、输入法 `is_composing()` 防误触、单 `storage_worker` 写者、分层 `GpuImageRegistry`、零 `rusqlite`、零 `target_os`）。
+   - 存储与外围：`cbx-storage`（合并 SQLite + CAS Blob 持久化、统一 `PRAGMA journal_size_limit = 16 MiB` WAL 封顶、密码保险箱私有单点门禁 `VaultSessionGate`（严分主动操作续期与被动刷新不续期 + 后台定时主动擦除过期 DEK）与 Ditto 流式迁移）、`cbx-ocr`、`cbx-updater`（含 `prune_stale_updates_dir` 更新暂存自清理）、`cbx-sync`（按需零常驻端口局域网扫码秒传 + 客户端 E2EE WebDAV 增量 `sync_oplog` 合并同步）；
+   - 引擎与状态机：`cbx-engine`（SoA `HotIndex` + 完整正则/拼音/FTS 混合检索 + 单写者 `CoreEngineActor` 发布 `ArcSwap<RenderSnapshot>` + `storage_migration` 排除 `logs`/`updates` 等瞬态目录并自动清扫源目录残留）、`cbx-shell-fsm`（纯函数 `ShellFsm` + `FocusStack` + 两态焦点模式 `PanelFocusMode` + 目标屏优先混合 DPI 物理几何求解器）；
+   - UI 与宿主：`cbx-ui-primitives`（瘦身 `gpui-kit 0.13.0`、精选本地 SVG、色阶缓存、统一 `UiScale`）、`cbx-app`（单 `FocusDriver`、单 `EffectExecutor`、`DiskBoundedRollingLog` 全目录硬字节日志预算引擎、常驻隐藏主窗口复用与前置焦点归还、设置页全量三态 `CapabilityState` 门控与完整磁盘回收闭环、输入法 `is_composing()` 防误触、单 `storage_worker` 写者、分层 `GpuImageRegistry`、零 `rusqlite`、零 `target_os`）。
 
 ---
 

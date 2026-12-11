@@ -38,7 +38,7 @@ use cbx_platform::{
 };
 use cbx_platform_shared::{ShutdownFlushHook, ShutdownHookGuard};
 use cbx_shell_fsm::SequentialPasteQueue;
-use cbx_updater::StagedUpdate;
+use cbx_updater::{StagedUpdate, prune_stale_updates_dir};
 use gpui_kit::Image;
 
 use crate::image_registry::{
@@ -46,6 +46,7 @@ use crate::image_registry::{
     MAX_SHARED_IMAGE_CACHE,
 };
 
+pub(crate) use self::background_workers::prune_transient_disk_caches;
 use self::background_workers::{
     ClipboardWatcherDeps, OcrWorkerDeps, WorkerOwnedHotkeySubscription, prune_paste_staging_dir,
     spawn_background_maintenance, spawn_background_ocr_worker, spawn_periodic_update_check,
@@ -299,6 +300,7 @@ impl AppRuntime {
         if start_background_workers {
             let _ = cleanup_stale_temp_drag_pngs(Duration::from_secs(300));
             let _ = prune_paste_staging_dir(&paths.data_dir);
+            let _ = prune_stale_updates_dir(&paths.updates_dir, Duration::ZERO);
         }
 
         let config_store = ConfigStore::new(paths.config_path.clone());
