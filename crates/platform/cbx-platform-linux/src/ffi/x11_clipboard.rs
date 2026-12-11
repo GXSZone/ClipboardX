@@ -5,7 +5,7 @@
 use std::collections::BTreeMap;
 use std::ffi::{CStr, CString, c_int, c_long, c_uchar, c_ulong, c_void};
 use std::ptr::null_mut;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex, OnceLock, mpsc};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
@@ -34,6 +34,12 @@ const SELECTION_TIMEOUT: Duration = Duration::from_millis(600);
 const MAX_X11_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 const X11_COALESCE_MS: u64 = 45;
 const X11_FALLBACK_POLL_MS: u64 = 260;
+
+static SELF_SELECTION_OWNER_WINDOW: AtomicUsize = AtomicUsize::new(0);
+
+pub(crate) const fn is_self_selection_owner(owner: usize, self_owner: usize) -> bool {
+    self_owner != 0 && owner == self_owner
+}
 
 pub(crate) fn detect_watch_mode() -> ClipboardWatchMode {
     if !has_display_env() {
@@ -465,6 +471,7 @@ fn run_selection_owner_loop(rx: mpsc::Receiver<OwnerCommand>) {
     let Some(targets_atom) = sess.intern("TARGETS") else {
         return;
     };
+    SELF_SELECTION_OWNER_WINDOW.store(sess.win as usize, Ordering::Release);
 
     let mut active_map: BTreeMap<c_ulong, Vec<u8>> = BTreeMap::new();
     // SAFETY: Event loop servicing `OwnerCommand` updates and X11 `SelectionRequest` messages.
@@ -803,7 +810,13 @@ pub(crate) fn start_native_watcher(
                                 let mut ev = XEvent { pad: [0; 24] };
                                 let _ = (sess.api.next_event)(sess.dpy, &mut ev);
                             }
-                            processor.process_change(X11_COALESCE_MS, probe_x11_transaction);
+                            let owner = (sess.api.get_selection_owner)(sess.dpy, clip_atom);
+                            if !is_self_selection_owner(
+                                owner as usize,
+                                SELF_SELECTION_OWNER_WINDOW.load(Ordering::Acquire),
+                            ) {
+                                processor.process_change(X11_COALESCE_MS, probe_x11_transaction);
+                            }
                         }
                     }
                 }
@@ -818,7 +831,12 @@ pub(crate) fn start_native_watcher(
                         let owner = (sess.api.get_selection_owner)(sess.dpy, clip_atom);
                         if owner != last_owner {
                             last_owner = owner;
-                            if owner != 0 {
+                            if owner != 0
+                                && !is_self_selection_owner(
+                                    owner as usize,
+                                    SELF_SELECTION_OWNER_WINDOW.load(Ordering::Acquire),
+                                )
+                            {
                                 processor.process_change(0, probe_x11_transaction);
                             }
                         }
@@ -890,5 +908,12 @@ mod tests {
             Some(&vec![0xAA, 0xBB])
         );
         assert!(!dual_map.contains_key("Biff12"));
+
+        // Self-owner filter ignores our own Selection owner window while never suppressing
+        // uninitialized (`0`) or external owner handles.
+        assert!(!is_self_selection_owner(0, 0));
+        assert!(!is_self_selection_owner(0x420001, 0));
+        assert!(is_self_selection_owner(0x420001, 0x420001));
+        assert!(!is_self_selection_owner(0x420002, 0x420001));
     }
 }

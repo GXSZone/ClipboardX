@@ -21,7 +21,7 @@ use cbx_platform_shared::{
 use cbx_platform_shared::{
     ClipboardReadOutcome, MAX_CLIP_TEXT_BYTES, NativeChangeProcessor, NativeClipboardProbe,
     RawClipboardData, classify_raw_clipboard_data, execute_suppressed_clear,
-    execute_suppressed_write, sleep_interruptible,
+    execute_suppressed_write, execute_suppressed_write_batch, sleep_interruptible,
 };
 
 #[cfg(target_os = "macos")]
@@ -286,7 +286,7 @@ impl ClipboardBackend for MacosClipboardBackend {
     ) -> Result<(), PlatformError> {
         #[cfg(target_os = "macos")]
         {
-            execute_suppressed_write(self, &batch.primary, suppressor, || {
+            execute_suppressed_write_batch(self, batch, suppressor, || {
                 appkit::write_pasteboard_batch(batch)
             })
         }

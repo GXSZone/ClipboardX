@@ -18,6 +18,7 @@ use cbx_model::{
 #[cfg(target_os = "windows")]
 use cbx_platform_shared::{
     AtomicTextSnapshotResult, execute_suppressed_clear, execute_suppressed_write,
+    execute_suppressed_write_batch,
 };
 use cbx_platform_shared::{
     CaptureGate, ClipboardBackend, ClipboardWatchSubscription, ForegroundWindowProbe,
@@ -781,9 +782,7 @@ impl ClipboardBackend for WinClipboardBackend {
         batch: &ClipboardWriteBatch,
         suppressor: &SelfWriteSuppressor,
     ) -> Result<(), PlatformError> {
-        execute_suppressed_write(self, &batch.primary, suppressor, || {
-            win_native::write_batch(batch)
-        })
+        execute_suppressed_write_batch(self, batch, suppressor, || win_native::write_batch(batch))
     }
 
     fn clear(&self, suppressor: &SelfWriteSuppressor) -> Result<(), PlatformError> {

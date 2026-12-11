@@ -17,7 +17,9 @@ use cbx_platform_shared::{
     SelfWriteSuppressor,
 };
 #[cfg(target_os = "linux")]
-use cbx_platform_shared::{execute_suppressed_clear, execute_suppressed_write};
+use cbx_platform_shared::{
+    execute_suppressed_clear, execute_suppressed_write, execute_suppressed_write_batch,
+};
 
 /// Isolated Linux X11 clipboard reading, writing, and event-driven change monitoring backend.
 #[derive(Debug, Default, Clone, Copy)]
@@ -97,7 +99,7 @@ impl ClipboardBackend for LinuxX11ClipboardBackend {
     ) -> Result<(), PlatformError> {
         #[cfg(target_os = "linux")]
         {
-            execute_suppressed_write(self, &batch.primary, suppressor, || {
+            execute_suppressed_write_batch(self, batch, suppressor, || {
                 crate::ffi::x11_clipboard::write_batch(batch)
             })
         }
