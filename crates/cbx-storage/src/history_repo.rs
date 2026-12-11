@@ -98,7 +98,8 @@ impl HistoryStore {
             })?;
 
         let pragma_sql = format!(
-            "PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}; PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -1024; PRAGMA temp_store = MEMORY;"
+            "PRAGMA busy_timeout = {SQLITE_BUSY_TIMEOUT_MS}; PRAGMA auto_vacuum = INCREMENTAL; PRAGMA journal_mode = WAL; PRAGMA journal_size_limit = {}; PRAGMA synchronous = NORMAL; PRAGMA foreign_keys = ON; PRAGMA cache_size = -1024; PRAGMA temp_store = MEMORY;",
+            crate::SQLITE_JOURNAL_SIZE_LIMIT_BYTES
         );
         conn.execute_batch(&pragma_sql).map_err(|err| {
             StorageError::Database(format!(
@@ -1117,7 +1118,10 @@ mod tests {
         {
             let conn = store.lock_conn()?;
             let timeout_ms: i64 = conn.query_row("PRAGMA busy_timeout;", [], |r| r.get(0))?;
+            let journal_limit: i64 =
+                conn.query_row("PRAGMA journal_size_limit;", [], |r| r.get(0))?;
             assert_eq!(timeout_ms, 5_000);
+            assert_eq!(journal_limit, crate::SQLITE_JOURNAL_SIZE_LIMIT_BYTES);
         }
 
         let (tx, rx) = mpsc::channel();

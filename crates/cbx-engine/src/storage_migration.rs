@@ -16,15 +16,23 @@ use crate::paths::{AppPaths, STORAGE_LOCATION_POINTER_FILE};
 const POINTER_SCHEMA_VERSION: u32 = 1;
 const COPY_CHUNK_BYTES: usize = 128 * 1024;
 
-/// Transient or bootstrap-owned entries inside a data directory that must never be copied or
-/// deleted as part of a storage directory migration.
+/// Transient or bootstrap-owned entries inside a data directory that must never be copied
+/// as user payload during a storage directory migration.
 const TRANSIENT_OR_BOOTSTRAP_ENTRIES: &[&str] = &[
     STORAGE_LOCATION_POINTER_FILE,
+    "logs",
+    "updates",
     "paste_staging",
     "editor_scratch",
     "wakeup.signal",
     "update-session.lock",
 ];
+
+/// Disposable transient directories cleaned from `from_dir` once migration has committed cleanly.
+const DISPOSABLE_SOURCE_DIRS: &[&str] = &["logs", "updates", "paste_staging", "editor_scratch"];
+
+/// Disposable transient signal/lock files cleaned from `from_dir` once migration has committed.
+const DISPOSABLE_SOURCE_FILES: &[&str] = &["wakeup.signal", "update-session.lock"];
 
 /// Core marker files indicating that a directory already holds an initialized ClipboardX dataset.
 const EXISTING_DATASET_MARKERS: &[&str] = &[
@@ -568,16 +576,18 @@ fn cleanup_migrated_source_entries(
             let _ = fs::remove_file(path);
         }
     }
-    // Remove transient subdirectories inside retired custom directories if `from_dir` is now empty.
+    // Always reclaim disposable transient caches (including historical logs and update staging)
+    // from the retired source directory so migrating off the OS default drive never strands
+    // multi-gigabyte legacy logs behind `storage-location.toml`.
+    for transient in DISPOSABLE_SOURCE_DIRS {
+        let _ = fs::remove_dir_all(from_dir.join(transient));
+    }
+    for transient_file in DISPOSABLE_SOURCE_FILES {
+        let _ = fs::remove_file(from_dir.join(transient_file));
+    }
     let from_norm = normalize_for_comparison(from_dir);
     let bootstrap_norm = normalize_for_comparison(bootstrap_dir);
     if from_norm != bootstrap_norm {
-        for transient in ["paste_staging", "editor_scratch"] {
-            let _ = fs::remove_dir_all(from_dir.join(transient));
-        }
-        for transient_file in ["wakeup.signal", "update-session.lock"] {
-            let _ = fs::remove_file(from_dir.join(transient_file));
-        }
         let _ = fs::remove_dir(from_dir);
     }
 }
@@ -880,15 +890,19 @@ mod tests {
             fs::read(custom_d.join("plugins").join("ocr").join("plugin.json"))?,
             b"{}"
         );
-        // Transient entries were NOT copied.
+        // Transient entries (including diagnostic logs and update staging) were NOT copied.
+        assert!(!custom_d.join("logs").exists());
+        assert!(!custom_d.join("updates").exists());
         assert!(!custom_d.join("paste_staging").exists());
         assert!(!custom_d.join("wakeup.signal").exists());
 
-        // C drive old heavy files were cleaned, leaving only `storage-location.toml` (+ transient).
+        // C drive old heavy files and disposable transient caches were cleaned, leaving only `storage-location.toml`.
         assert!(storage_location_pointer_path(&bootstrap).is_file());
         assert!(!bootstrap.join("history.db").exists());
         assert!(!bootstrap.join("vault.db").exists());
         assert!(!bootstrap.join("blobs").exists());
+        assert!(!bootstrap.join("logs").exists());
+        assert!(!bootstrap.join("paste_staging").exists());
 
         // Consuming notice clears `last_notice` once.
         let taken = take_last_migration_notice(&bootstrap);
@@ -998,5 +1012,121 @@ mod tests {
         assert!(after.pending_migration.is_none());
         assert_eq!(fs::read(bootstrap.join("history.db"))?, b"PRECIOUS_DATA");
         Ok(())
+    }
+
+    #[test]
+    fn counterexample_migration_skips_oversized_logs_and_updates_and_cleans_source_transients()
+    -> TestResult {
+        let sandbox = unique_temp_dir("skip_oversized_logs_updates");
+        let _guard = TempCleanup(sandbox.clone());
+
+        let bootstrap = sandbox.join("c_drive");
+        let target_d = sandbox.join("d_drive");
+        fs::create_dir_all(bootstrap.join("logs"))?;
+        fs::create_dir_all(bootstrap.join("updates"))?;
+        fs::write(bootstrap.join("history.db"), b"USER_HISTORY_14MB")?;
+        fs::write(
+            bootstrap.join("logs").join("clipboardx.log.2026-12-06"),
+            vec![b'E'; 128 * 1024],
+        )?;
+        fs::write(
+            bootstrap
+                .join("updates")
+                .join(".unverified-release-0.8.4.part"),
+            vec![b'U'; 64 * 1024],
+        )?;
+
+        let paths = AppPaths::from_root_with_meta(
+            bootstrap.clone(),
+            bootstrap.clone(),
+            DataDirSource::OsDefault,
+        );
+        let plan = inspect_and_plan_storage_switch(&paths, &target_d)?;
+        assert_eq!(plan.mode, StorageSwitchMode::MigrateCurrent);
+        assert_eq!(
+            plan.estimated_bytes,
+            b"USER_HISTORY_14MB".len() as u64,
+            "estimated migration size must exclude diagnostic logs and update staging"
+        );
+
+        stage_pending_storage_switch(&bootstrap, &plan)?;
+        let notice = reconcile_pending_storage_migration_in(&bootstrap)?;
+        assert_eq!(
+            notice.as_ref().map(|n| n.kind),
+            Some(MigrationNoticeKind::Migrated)
+        );
+        assert_eq!(fs::read(target_d.join("history.db"))?, b"USER_HISTORY_14MB");
+        assert!(!target_d.join("logs").exists());
+        assert!(!target_d.join("updates").exists());
+        assert!(!bootstrap.join("logs").exists());
+        assert!(!bootstrap.join("updates").exists());
+        assert!(storage_location_pointer_path(&bootstrap).is_file());
+        Ok(())
+    }
+
+    proptest::proptest! {
+        #![proptest_config(proptest::prelude::ProptestConfig::with_cases(24))]
+
+        #[test]
+        fn property_migration_excludes_transients_and_matches_exact_persistent_bytes(
+            history_len in 1usize..4096,
+            blob_len in 1usize..2048,
+            log_len in 1usize..8192,
+            update_len in 1usize..8192,
+            staging_len in 1usize..4096,
+        ) {
+            let sandbox = unique_temp_dir("prop_transient_exclude");
+            let _guard = TempCleanup(sandbox.clone());
+
+            let bootstrap = sandbox.join("src_drive");
+            let target = sandbox.join("dst_drive");
+            proptest::prop_assert!(fs::create_dir_all(bootstrap.join("blobs")).is_ok());
+            proptest::prop_assert!(fs::create_dir_all(bootstrap.join("logs")).is_ok());
+            proptest::prop_assert!(fs::create_dir_all(bootstrap.join("updates")).is_ok());
+            proptest::prop_assert!(fs::create_dir_all(bootstrap.join("paste_staging")).is_ok());
+
+            let history_bytes = vec![b'H'; history_len];
+            let blob_bytes = vec![b'B'; blob_len];
+            proptest::prop_assert!(fs::write(bootstrap.join("history.db"), &history_bytes).is_ok());
+            proptest::prop_assert!(fs::write(bootstrap.join("blobs").join("item.bin"), &blob_bytes).is_ok());
+            proptest::prop_assert!(fs::write(bootstrap.join("logs").join("clipboardx.log.2026-12-06"), vec![b'L'; log_len]).is_ok());
+            proptest::prop_assert!(fs::write(bootstrap.join("updates").join("staged.bin"), vec![b'U'; update_len]).is_ok());
+            proptest::prop_assert!(fs::write(bootstrap.join("paste_staging").join("tmp.png"), vec![b'P'; staging_len]).is_ok());
+
+            let paths = AppPaths::from_root_with_meta(
+                bootstrap.clone(),
+                bootstrap.clone(),
+                DataDirSource::OsDefault,
+            );
+            let plan = inspect_and_plan_storage_switch(&paths, &target);
+            proptest::prop_assert!(plan.is_ok());
+            if let Ok(plan) = plan {
+                proptest::prop_assert_eq!(plan.mode, StorageSwitchMode::MigrateCurrent);
+                proptest::prop_assert_eq!(
+                    plan.estimated_bytes,
+                    (history_len + blob_len) as u64
+                );
+                proptest::prop_assert!(stage_pending_storage_switch(&bootstrap, &plan).is_ok());
+                let notice = reconcile_pending_storage_migration_in(&bootstrap);
+                proptest::prop_assert!(notice.is_ok());
+                let actual_history = fs::read(target.join("history.db")).ok();
+                proptest::prop_assert_eq!(
+                    actual_history.as_deref(),
+                    Some(history_bytes.as_slice())
+                );
+                let actual_blob = fs::read(target.join("blobs").join("item.bin")).ok();
+                proptest::prop_assert_eq!(
+                    actual_blob.as_deref(),
+                    Some(blob_bytes.as_slice())
+                );
+                proptest::prop_assert!(!target.join("logs").exists());
+                proptest::prop_assert!(!target.join("updates").exists());
+                proptest::prop_assert!(!target.join("paste_staging").exists());
+                proptest::prop_assert!(!bootstrap.join("logs").exists());
+                proptest::prop_assert!(!bootstrap.join("updates").exists());
+                proptest::prop_assert!(!bootstrap.join("paste_staging").exists());
+                proptest::prop_assert!(storage_location_pointer_path(&bootstrap).is_file());
+            }
+        }
     }
 }
