@@ -214,7 +214,7 @@ pub(super) fn start_background_clipboard_watcher(
                         let _ = ocr_tx.send(id);
                     }
                     if is_image_event {
-                        platform_for_watch.system.trim_process_working_set();
+                        platform_for_watch.system.trim_allocator_caches();
                     }
                     if cfg_snap.sound_on_copy {
                         platform_for_watch
@@ -361,7 +361,7 @@ pub(super) fn spawn_periodic_update_check(
                     }
                 };
 
-                platform.system.trim_process_working_set();
+                platform.system.trim_allocator_caches();
                 next_sleep = next_periodic_update_delay(is_first_attempt, failed);
                 is_first_attempt = false;
             }
@@ -425,7 +425,7 @@ pub(super) fn spawn_background_maintenance(
                         trigger_ui_wakeup(&ui_wakeup);
                     }
                     let _ = prune_paste_staging_dir(&data_dir);
-                    platform.system.trim_process_working_set();
+                    platform.system.trim_allocator_caches();
                 }
             }
         })
@@ -511,7 +511,7 @@ pub(super) fn spawn_background_ocr_worker(deps: OcrWorkerDeps, ocr_rx: Receiver<
                     let _ = ui_tx.send(UiEvent::HistoryUpdated);
                     trigger_ui_wakeup(&ui_wakeup);
                 }
-                platform.system.trim_process_working_set();
+                platform.system.trim_allocator_caches();
             }
         })
         .ok();

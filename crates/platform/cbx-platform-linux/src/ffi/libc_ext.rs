@@ -13,16 +13,12 @@ use std::ptr::null_mut;
 #[cfg(target_os = "linux")]
 use std::sync::OnceLock;
 #[cfg(target_os = "linux")]
-use std::sync::atomic::{AtomicBool, AtomicI32, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
 #[cfg(target_os = "linux")]
 use std::thread;
-#[cfg(target_os = "linux")]
-use std::time::Instant;
 
 const PAGE_ALIGN_BYTES: usize = 4_096;
 const MIN_RECLAIM_SPAN_BYTES: usize = 16 * 1_024;
-#[cfg(any(target_os = "linux", test))]
-const VMA_RECLAIM_COOLDOWN_MS: u64 = 1_500;
 
 /// Kernel `madvise(2)` action classified for a single `/proc/self/maps` VMA entry.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -108,15 +104,6 @@ pub(crate) const fn span_contains_any_addr(
         i += 1;
     }
     false
-}
-
-#[cfg(any(target_os = "linux", test))]
-pub(crate) const fn should_run_vma_reclaim(
-    last_reclaim_ms: u64,
-    now_ms: u64,
-    cooldown_ms: u64,
-) -> bool {
-    last_reclaim_ms == 0 || now_ms.saturating_sub(last_reclaim_ms) >= cooldown_ms
 }
 
 /// Parses a single `/proc/self/maps` record and classifies whether it is eligible for lossless
@@ -337,24 +324,6 @@ pub(crate) fn install_sigterm_flush_watcher(on_sigterm: fn()) {
     )
 ))]
 fn evict_cold_working_set_mappings() {
-    static RECLAIM_EPOCH: OnceLock<Instant> = OnceLock::new();
-    static LAST_RECLAIM_MS: AtomicU64 = AtomicU64::new(0);
-
-    let origin = RECLAIM_EPOCH.get_or_init(Instant::now);
-    let now_ms = u64::try_from(origin.elapsed().as_millis())
-        .unwrap_or(u64::MAX)
-        .max(1);
-    let prev_ms = LAST_RECLAIM_MS.load(Ordering::Acquire);
-    if !should_run_vma_reclaim(prev_ms, now_ms, VMA_RECLAIM_COOLDOWN_MS) {
-        return;
-    }
-    if LAST_RECLAIM_MS
-        .compare_exchange(prev_ms, now_ms, Ordering::AcqRel, Ordering::Acquire)
-        .is_err()
-    {
-        return;
-    }
-
     let stack_anchor: usize = 0;
     let stack_addr = (&stack_anchor as *const usize) as usize;
     let Ok(file) = std::fs::File::open("/proc/self/maps") else {
@@ -408,10 +377,10 @@ fn evict_cold_working_set_mappings() {
 ))]
 fn evict_cold_working_set_mappings() {}
 
-/// Reclaims unused memory pages from `mimalloc`, GNU `libc` (`malloc_trim(0)`), and cold file/code
-/// and idle private writable VMA mappings back to the Linux kernel during startup trim or standby.
+/// Releases unused heap arenas from `mimalloc` and GNU `libc` (`malloc_trim(0)`) without paging
+/// out active UI working-set mappings.
 #[cfg(target_os = "linux")]
-pub(crate) fn trim_glibc_working_set() {
+pub(crate) fn trim_allocator_only() {
     type MiCollectFn = unsafe extern "C" fn(bool);
     static MI_COLLECT: OnceLock<Option<MiCollectFn>> = OnceLock::new();
 
@@ -444,7 +413,13 @@ pub(crate) fn trim_glibc_working_set() {
             let _ = malloc_trim(0);
         }
     }
+}
 
+/// Reclaims unused allocator arenas and unconditionally evicts cold file/code and idle private
+/// writable VMA mappings back to the Linux kernel during startup trim or standby.
+#[cfg(target_os = "linux")]
+pub(crate) fn trim_glibc_working_set() {
+    trim_allocator_only();
     evict_cold_working_set_mappings();
 }
 
@@ -619,19 +594,6 @@ mod tests {
                 "unexpectedly reclaimed unsafe VMA: {rejected}"
             );
         }
-
-        // Cooldown gate always permits the first pass and throttles bursts inside the window.
-        assert!(should_run_vma_reclaim(0, 100, VMA_RECLAIM_COOLDOWN_MS));
-        assert!(!should_run_vma_reclaim(
-            1_000,
-            2_499,
-            VMA_RECLAIM_COOLDOWN_MS
-        ));
-        assert!(should_run_vma_reclaim(
-            1_000,
-            2_500,
-            VMA_RECLAIM_COOLDOWN_MS
-        ));
     }
 
     #[test]

@@ -345,6 +345,11 @@ impl SystemBackend for LinuxSystemBackend {
         crate::ffi::libc_ext::trim_glibc_working_set();
     }
 
+    fn trim_allocator_caches(&self) {
+        #[cfg(target_os = "linux")]
+        crate::ffi::libc_ext::trim_allocator_only();
+    }
+
     fn atomic_swap_directories(&self, a: &Path, b: &Path) -> io::Result<()> {
         if !a.exists() || !b.exists() {
             return Err(io::Error::new(

@@ -47,8 +47,15 @@ pub trait SystemBackend: Send + Sync {
     /// Returns the local timezone offset relative to UTC in seconds (e.g. `+28800` for `UTC+08:00`).
     fn local_utc_offset_seconds(&self) -> i32;
 
-    /// Hints the OS to trim idle working-set memory pages while ClipboardX is in standby.
+    /// Hints the OS to trim idle working-set memory pages while ClipboardX is hidden or in standby.
     fn trim_process_working_set(&self);
+
+    /// Releases unused allocator arenas during active background work (e.g. image capture, OCR, or
+    /// maintenance) without forcing aggressive standby working-set page-out while a UI window may
+    /// still be interactive.
+    fn trim_allocator_caches(&self) {
+        self.trim_process_working_set();
+    }
 
     /// Atomically exchanges two directories on the same filesystem/volume.
     fn atomic_swap_directories(&self, a: &Path, b: &Path) -> io::Result<()> {
