@@ -21,14 +21,14 @@ pub use crate::ffi::eis::{
     encode_eis_frame, read_eis_frame,
 };
 pub use crate::ffi::portal::{
-    PORTAL_APP_ID, PORTAL_SHORTCUT_ID_COMPACT, PORTAL_SHORTCUT_ID_PAUSE, PORTAL_SHORTCUT_ID_QUEUE,
-    PORTAL_SHORTCUT_ID_TOGGLE, default_portal_restore_token_path,
-    desktop_entry_search_paths_from_env, ensure_portal_desktop_entry_in,
-    evaluate_portal_bound_shortcuts, format_desktop_entry_exec_arg, is_private_portal_token_mode,
-    is_valid_portal_app_id, map_portal_shortcut_signal, read_portal_restore_token_at,
-    render_portal_desktop_entry, resolve_portal_restore_token_path_from_env,
-    resolve_user_desktop_entry_path_from_env, sanitize_dbus_sender_token,
-    to_xdg_portal_preferred_trigger, write_portal_restore_token_at,
+    PORTAL_APP_ID, PORTAL_HOST_REGISTRY_IFACE, PORTAL_SHORTCUT_ID_COMPACT,
+    PORTAL_SHORTCUT_ID_PAUSE, PORTAL_SHORTCUT_ID_QUEUE, PORTAL_SHORTCUT_ID_TOGGLE,
+    default_portal_restore_token_path, desktop_entry_search_paths_from_env,
+    ensure_portal_desktop_entry_in, evaluate_portal_bound_shortcuts, format_desktop_entry_exec_arg,
+    is_private_portal_token_mode, is_valid_portal_app_id, map_portal_shortcut_signal,
+    read_portal_restore_token_at, render_portal_desktop_entry,
+    resolve_portal_restore_token_path_from_env, resolve_user_desktop_entry_path_from_env,
+    sanitize_dbus_sender_token, to_xdg_portal_preferred_trigger, write_portal_restore_token_at,
 };
 
 const WAYLAND_HOTKEY_LIMITATION_REASON: &str = "Wayland compositor lacks GlobalShortcuts portal support; bind `clipboardx --toggle` in your desktop shortcut settings";
@@ -498,7 +498,12 @@ mod tests {
         use std::time::{SystemTime, UNIX_EPOCH};
 
         // Bare single-label names like `"clipboardx"` fail `g_dbus_is_name` in
-        // `xdg-desktop-portal` 1.18+; `PORTAL_APP_ID` must be a valid reverse-DNS ID.
+        // `xdg-desktop-portal` 1.18+; `PORTAL_APP_ID` must be a valid reverse-DNS ID and the
+        // host-portal D-Bus interface must include the `host.` namespace.
+        assert_eq!(
+            PORTAL_HOST_REGISTRY_IFACE,
+            "org.freedesktop.host.portal.Registry"
+        );
         assert!(is_valid_portal_app_id(PORTAL_APP_ID));
         assert!(!is_valid_portal_app_id("clipboardx"));
         assert!(!is_valid_portal_app_id(""));

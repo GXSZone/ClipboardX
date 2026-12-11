@@ -11,6 +11,7 @@ use cbx_platform_shared::{
 };
 
 pub const PORTAL_APP_ID: &str = "dev.clipboardx.ClipboardX";
+pub const PORTAL_HOST_REGISTRY_IFACE: &str = "org.freedesktop.host.portal.Registry";
 pub const PORTAL_SHORTCUT_ID_TOGGLE: &str = "toggle_panel";
 pub const PORTAL_SHORTCUT_ID_COMPACT: &str = "toggle_compact";
 pub const PORTAL_SHORTCUT_ID_PAUSE: &str = "toggle_pause";
@@ -528,17 +529,17 @@ mod linux_imp {
     use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
     use super::{
-        PORTAL_APP_ID, PORTAL_SHORTCUT_ID_COMPACT, PORTAL_SHORTCUT_ID_PAUSE,
-        PORTAL_SHORTCUT_ID_QUEUE, PORTAL_SHORTCUT_ID_TOGGLE, desktop_entry_search_paths_from_env,
-        ensure_portal_desktop_entry_in, evaluate_portal_bound_shortcuts,
-        map_portal_shortcut_signal, resolve_user_desktop_entry_path_from_env,
-        sanitize_dbus_sender_token, to_xdg_portal_preferred_trigger,
+        PORTAL_APP_ID, PORTAL_HOST_REGISTRY_IFACE, PORTAL_SHORTCUT_ID_COMPACT,
+        PORTAL_SHORTCUT_ID_PAUSE, PORTAL_SHORTCUT_ID_QUEUE, PORTAL_SHORTCUT_ID_TOGGLE,
+        desktop_entry_search_paths_from_env, ensure_portal_desktop_entry_in,
+        evaluate_portal_bound_shortcuts, map_portal_shortcut_signal,
+        resolve_user_desktop_entry_path_from_env, sanitize_dbus_sender_token,
+        to_xdg_portal_preferred_trigger,
     };
     use crate::ffi::dbus::has_live_dbus_session_bus;
 
     const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
     const PORTAL_OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
-    const PORTAL_REGISTRY_IFACE: &str = "org.freedesktop.portal.Registry";
     const PORTAL_GLOBAL_SHORTCUTS_IFACE: &str = "org.freedesktop.portal.GlobalShortcuts";
     const PORTAL_REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
     const PORTAL_SESSION_IFACE: &str = "org.freedesktop.portal.Session";
@@ -578,26 +579,31 @@ mod linux_imp {
         }
     }
 
-    /// Registers [`PORTAL_APP_ID`] with `org.freedesktop.portal.Registry` on `conn` before the
-    /// first portal method call so unsandboxed tarballs/AppImages satisfy `xdg-desktop-portal`
+    /// Registers [`PORTAL_APP_ID`] with `org.freedesktop.host.portal.Registry` on `conn` before
+    /// the first portal method call so unsandboxed tarballs/AppImages satisfy `xdg-desktop-portal`
     /// 1.18+ `GlobalShortcuts` / `RemoteDesktop` app-id checks.
     fn register_portal_app_id_best_effort(conn: &Connection) {
         ensure_default_portal_desktop_entry();
-        let Ok(registry_proxy) =
-            Proxy::new(conn, PORTAL_DEST, PORTAL_OBJECT_PATH, PORTAL_REGISTRY_IFACE)
-        else {
+        let Ok(registry_proxy) = Proxy::new(
+            conn,
+            PORTAL_DEST,
+            PORTAL_OBJECT_PATH,
+            PORTAL_HOST_REGISTRY_IFACE,
+        ) else {
             return;
         };
         let opts: HashMap<&str, Value<'_>> = HashMap::new();
         match registry_proxy.call::<_, _, ()>("Register", &(PORTAL_APP_ID, opts)) {
-            Ok(()) => tracing::debug!(
+            Ok(()) => tracing::info!(
                 app_id = PORTAL_APP_ID,
-                "registered application ID with org.freedesktop.portal.Registry"
+                interface = PORTAL_HOST_REGISTRY_IFACE,
+                "registered application ID with XDG Host Portal Registry"
             ),
-            Err(err) => tracing::debug!(
+            Err(err) => tracing::warn!(
                 app_id = PORTAL_APP_ID,
+                interface = PORTAL_HOST_REGISTRY_IFACE,
                 error = %err,
-                "org.freedesktop.portal.Registry.Register skipped or already bound"
+                "XDG Host Portal Registry.Register returned error"
             ),
         }
     }
