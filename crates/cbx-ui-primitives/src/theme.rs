@@ -2,6 +2,7 @@
 //! and easing curves derived strictly from `cbx_model::ThemeTokens`.
 
 use std::borrow::Cow;
+use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use cbx_model::{AppConfig, BadgeTone, RgbHex, ThemeId, ThemeMode, ThemeTokens};
@@ -20,7 +21,44 @@ const INTER_MEDIUM: &[u8] = include_bytes!("../../../assets/fonts/Inter-Medium.t
 const INTER_SEMIBOLD: &[u8] = include_bytes!("../../../assets/fonts/Inter-SemiBold.ttf");
 const INTER_BOLD: &[u8] = include_bytes!("../../../assets/fonts/Inter-Bold.ttf");
 
-/// Registers embedded font faces into the GPUI text system.
+/// Default fallback UI font family before runtime font enumeration completes.
+const DEFAULT_UI_FONT_FAMILY: &str = "Noto Sans SC";
+
+/// Ordered cross-platform UI font family preference list covering variable/static Noto Sans SC,
+/// Linux `noto-fonts-cjk` (`Noto Sans CJK SC`), Source Han Sans, macOS PingFang, Windows YaHei,
+/// WenQuanYi, and the embedded `Inter` fallback.
+pub const UI_FONT_FAMILY_CANDIDATES: &[&str] = &[
+    "Noto Sans SC",
+    "Noto Sans CJK SC",
+    "Source Han Sans SC",
+    "Source Han Sans CN",
+    "PingFang SC",
+    "Microsoft YaHei UI",
+    "Microsoft YaHei",
+    "WenQuanYi Micro Hei",
+    "WenQuanYi Zen Hei",
+    "Inter",
+];
+
+static RESOLVED_UI_FONT_FAMILY: OnceLock<&'static str> = OnceLock::new();
+
+/// Selects the highest-priority UI font family present in `installed_families` (ASCII
+/// case-insensitive), falling back to `Noto Sans SC` when no candidate is reported.
+pub fn select_ui_font_family<S: AsRef<str>>(installed_families: &[S]) -> &'static str {
+    for &candidate in UI_FONT_FAMILY_CANDIDATES {
+        if installed_families
+            .iter()
+            .any(|name| name.as_ref().trim().eq_ignore_ascii_case(candidate))
+        {
+            return candidate;
+        }
+    }
+    DEFAULT_UI_FONT_FAMILY
+}
+
+/// Registers embedded font faces into the GPUI text system and caches the best matching installed
+/// UI font family to avoid repeated missing-family fallback warnings (e.g. `Noto Sans SC` vs
+/// Linux `Noto Sans CJK SC`).
 pub fn register_embedded_fonts(cx: &App) {
     let fonts = vec![
         Cow::Borrowed(FIRA_CODE_REGULAR),
@@ -34,6 +72,10 @@ pub fn register_embedded_fonts(cx: &App) {
     if let Err(err) = cx.text_system().add_fonts(fonts) {
         tracing::warn!(error = %err, "failed to register embedded font faces");
     }
+    let installed = cx.text_system().all_font_names();
+    let chosen = select_ui_font_family(&installed);
+    let _ = RESOLVED_UI_FONT_FAMILY.set(chosen);
+    tracing::debug!(ui_font_family = chosen, "resolved primary UI font family");
 }
 
 /// Lazily registers embedded font faces once before the first production window opens so headless
@@ -45,9 +87,13 @@ pub fn ensure_embedded_fonts_registered(cx: &App) {
     }
 }
 
-/// Primary UI font family (`Noto Sans SC`).
-pub const fn ui_font_family() -> &'static str {
-    "Noto Sans SC"
+/// Primary UI font family resolved from installed system/embedded fonts (defaults to
+/// `Noto Sans SC`, automatically matching `Noto Sans CJK SC` on Arch/CachyOS/Ubuntu Linux).
+pub fn ui_font_family() -> &'static str {
+    RESOLVED_UI_FONT_FAMILY
+        .get()
+        .copied()
+        .unwrap_or(DEFAULT_UI_FONT_FAMILY)
 }
 
 /// Latin / numeric badge and keycap font family (`Inter`).
@@ -678,6 +724,72 @@ mod tests {
                     "shadow reach ({reach_x}, {reach_y}) exceeds margin {margin} for {theme_id:?}"
                 );
             }
+        }
+    }
+
+    #[test]
+    fn counterexample_arch_cachyos_noto_cjk_sc_resolves_without_missing_noto_sans_sc_warning() {
+        // Real CachyOS / Arch `noto-fonts-cjk` installation exposes `Noto Sans CJK SC`, not
+        // `Noto Sans SC`; selecting `Noto Sans CJK SC` prevents repeated GPUI missing-font warns.
+        let cachyos_fonts = [
+            "DejaVu Sans",
+            "Fira Code",
+            "Inter",
+            "Noto Sans CJK JP",
+            "Noto Sans CJK SC",
+            "Noto Serif CJK SC",
+        ];
+        assert_eq!(select_ui_font_family(&cachyos_fonts), "Noto Sans CJK SC");
+
+        // Hosts with exact `Noto Sans SC` keep highest priority.
+        let win_with_noto = ["Microsoft YaHei UI", "Noto Sans SC", "Inter"];
+        assert_eq!(select_ui_font_family(&win_with_noto), "Noto Sans SC");
+
+        // Minimal Linux with only embedded fonts resolves cleanly to `Inter`.
+        let minimal_embedded = ["Fira Code", "Inter"];
+        assert_eq!(select_ui_font_family(&minimal_embedded), "Inter");
+
+        // Empty list falls back to default constant.
+        let empty: [&str; 0] = [];
+        assert_eq!(select_ui_font_family(&empty), "Noto Sans SC");
+    }
+
+    #[test]
+    fn property_select_ui_font_family_is_order_independent_and_respects_priority() {
+        let mut seed: u64 = 0x2026_1211_F077_0001;
+        for _ in 0..256 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let mut installed: Vec<String> =
+                vec!["DejaVu Sans".to_owned(), "Liberation Sans".to_owned()];
+            let mut expected: Option<&'static str> = None;
+            for (idx, &cand) in UI_FONT_FAMILY_CANDIDATES.iter().enumerate() {
+                if ((seed >> (idx + 8)) & 1) != 0 {
+                    if expected.is_none() {
+                        expected = Some(cand);
+                    }
+                    // Mix ASCII case and surrounding whitespace to verify normalization.
+                    let variant = if ((seed >> (idx + 24)) & 1) != 0 {
+                        format!("  {}  ", cand.to_ascii_lowercase())
+                    } else {
+                        cand.to_owned()
+                    };
+                    installed.push(variant);
+                }
+            }
+            // Deterministic Fisher-Yates shuffle to prove permutation invariance.
+            for i in (1..installed.len()).rev() {
+                seed = seed
+                    .wrapping_mul(6364136223846793005)
+                    .wrapping_add(1442695040888963407);
+                let j = (seed as usize) % (i + 1);
+                installed.swap(i, j);
+            }
+            assert_eq!(
+                select_ui_font_family(&installed),
+                expected.unwrap_or(DEFAULT_UI_FONT_FAMILY)
+            );
         }
     }
 }
