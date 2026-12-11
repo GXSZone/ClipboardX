@@ -21,10 +21,13 @@ pub use crate::ffi::eis::{
     encode_eis_frame, read_eis_frame,
 };
 pub use crate::ffi::portal::{
-    PORTAL_SHORTCUT_ID_COMPACT, PORTAL_SHORTCUT_ID_PAUSE, PORTAL_SHORTCUT_ID_QUEUE,
-    PORTAL_SHORTCUT_ID_TOGGLE, default_portal_restore_token_path, evaluate_portal_bound_shortcuts,
-    is_private_portal_token_mode, map_portal_shortcut_signal, read_portal_restore_token_at,
-    resolve_portal_restore_token_path_from_env, sanitize_dbus_sender_token,
+    PORTAL_APP_ID, PORTAL_SHORTCUT_ID_COMPACT, PORTAL_SHORTCUT_ID_PAUSE, PORTAL_SHORTCUT_ID_QUEUE,
+    PORTAL_SHORTCUT_ID_TOGGLE, default_portal_restore_token_path,
+    desktop_entry_search_paths_from_env, ensure_portal_desktop_entry_in,
+    evaluate_portal_bound_shortcuts, format_desktop_entry_exec_arg, is_private_portal_token_mode,
+    is_valid_portal_app_id, map_portal_shortcut_signal, read_portal_restore_token_at,
+    render_portal_desktop_entry, resolve_portal_restore_token_path_from_env,
+    resolve_user_desktop_entry_path_from_env, sanitize_dbus_sender_token,
     to_xdg_portal_preferred_trigger, write_portal_restore_token_at,
 };
 
@@ -486,5 +489,125 @@ mod tests {
         assert!(!token_path.exists());
         let _ = std::fs::remove_dir_all(&dir);
         Ok(())
+    }
+
+    #[test]
+    fn counterexample_portal_registry_app_id_and_desktop_entry_self_heal_for_bare_tarball()
+    -> std::io::Result<()> {
+        use std::path::PathBuf;
+        use std::time::{SystemTime, UNIX_EPOCH};
+
+        // Bare single-label names like `"clipboardx"` fail `g_dbus_is_name` in
+        // `xdg-desktop-portal` 1.18+; `PORTAL_APP_ID` must be a valid reverse-DNS ID.
+        assert!(is_valid_portal_app_id(PORTAL_APP_ID));
+        assert!(!is_valid_portal_app_id("clipboardx"));
+        assert!(!is_valid_portal_app_id(""));
+        assert!(!is_valid_portal_app_id("dev.123.ClipboardX"));
+        assert!(!is_valid_portal_app_id("dev.clipboardx."));
+
+        let nanos = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_nanos())
+            .unwrap_or(0);
+        let root = std::env::temp_dir().join(format!(
+            "cbx-portal-desktop-test-{}-{nanos}",
+            std::process::id()
+        ));
+        let user_data = root.join("xdg_data_home");
+        let sys_data = root.join("sys_share");
+        let search_paths =
+            desktop_entry_search_paths_from_env(user_data.to_str(), None, sys_data.to_str());
+        let user_target =
+            resolve_user_desktop_entry_path_from_env(user_data.to_str(), None).unwrap_or_default();
+
+        // Bare tarball extracted into a path containing spaces and `%` creates a hidden user entry.
+        let exec = PathBuf::from("/home/alice/My Apps/ClipboardX 100%/clipboardx");
+        assert!(ensure_portal_desktop_entry_in(
+            &search_paths,
+            &user_target,
+            &exec
+        )?);
+        let content = std::fs::read_to_string(&user_target)?;
+        assert!(content.contains("Name=ClipboardX\n"));
+        assert!(content.contains("StartupWMClass=clipboardx\n"));
+        assert!(content.contains("NoDisplay=true\n"));
+        assert!(
+            content.contains("Exec=\"/home/alice/My Apps/ClipboardX 100%%/clipboardx\"\n"),
+            "unexpected desktop Exec line: {content}"
+        );
+
+        // Subsequent calls must not overwrite an existing user entry.
+        assert!(!ensure_portal_desktop_entry_in(
+            &search_paths,
+            &user_target,
+            &exec
+        )?);
+
+        // If a system package already installed the desktop file, user fallback creation is skipped.
+        let _ = std::fs::remove_file(&user_target);
+        let sys_desktop = sys_data
+            .join("applications")
+            .join("dev.clipboardx.ClipboardX.desktop");
+        std::fs::create_dir_all(sys_desktop.parent().unwrap_or(&sys_data))?;
+        std::fs::write(&sys_desktop, "[Desktop Entry]\nName=System ClipboardX\n")?;
+        assert!(!ensure_portal_desktop_entry_in(
+            &search_paths,
+            &user_target,
+            &exec
+        )?);
+        assert!(!user_target.exists());
+
+        let _ = std::fs::remove_dir_all(&root);
+        Ok(())
+    }
+
+    #[test]
+    fn property_desktop_entry_exec_formatter_forbids_control_injection_and_escapes_percent() {
+        use std::path::Path;
+
+        const FRAGMENTS: &[&str] = &[
+            "/opt/clipboardx/bin",
+            "My Apps",
+            "v1.0%test",
+            "quote\"here",
+            "back\\slash",
+            "dollar$var",
+            "tick`cmd`",
+            "plain-dir_01",
+        ];
+
+        let mut seed: u64 = 0x2026_1211_A099_1337;
+        for _ in 0..256 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            let a = FRAGMENTS[(seed as usize) % FRAGMENTS.len()];
+            let b = FRAGMENTS[((seed >> 8) as usize) % FRAGMENTS.len()];
+            let inject_ctrl = (seed & 0x10000) != 0;
+            let raw = if inject_ctrl {
+                format!("{a}/{b}\nExec=evil")
+            } else {
+                format!("{a}/{b}/clipboardx")
+            };
+            let formatted = format_desktop_entry_exec_arg(Path::new(&raw));
+            if inject_ctrl {
+                assert_eq!(formatted, None);
+                assert_eq!(render_portal_desktop_entry(Path::new(&raw)), None);
+            } else {
+                let exec_arg = formatted.as_deref().unwrap_or_default();
+                assert!(!exec_arg.is_empty());
+                assert!(!exec_arg.chars().any(char::is_control));
+                // Every literal `%` must be doubled to `%%` per Desktop Entry Specification.
+                assert_eq!(
+                    exec_arg.matches("%%").count(),
+                    raw.matches('%').count(),
+                    "unescaped percent in {exec_arg}"
+                );
+                let rendered = render_portal_desktop_entry(Path::new(&raw)).unwrap_or_default();
+                assert!(rendered.starts_with("[Desktop Entry]\n"));
+                assert!(rendered.contains("\nStartupWMClass=clipboardx\n"));
+                assert!(rendered.contains("\nNoDisplay=true\n"));
+            }
+        }
     }
 }

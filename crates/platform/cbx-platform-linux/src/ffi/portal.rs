@@ -10,10 +10,194 @@ use cbx_platform_shared::{
     CanonicalKey, HotkeyRegistrationIssue, is_reserved_system_hotkey, parse_hotkey_spec,
 };
 
+pub const PORTAL_APP_ID: &str = "dev.clipboardx.ClipboardX";
 pub const PORTAL_SHORTCUT_ID_TOGGLE: &str = "toggle_panel";
 pub const PORTAL_SHORTCUT_ID_COMPACT: &str = "toggle_compact";
 pub const PORTAL_SHORTCUT_ID_PAUSE: &str = "toggle_pause";
 pub const PORTAL_SHORTCUT_ID_QUEUE: &str = "clipboardx-queue-advance";
+
+const PORTAL_DESKTOP_FILENAME: &str = "dev.clipboardx.ClipboardX.desktop";
+const DEFAULT_XDG_DATA_DIRS: &str = "/usr/local/share:/usr/share";
+
+/// Validates that `app_id` satisfies Freedesktop / `xdg-desktop-portal` reverse-DNS application ID
+/// rules (at least two dot-separated segments, ASCII identifier characters, `<= 255` bytes).
+pub fn is_valid_portal_app_id(app_id: &str) -> bool {
+    if app_id.is_empty() || app_id.len() > 255 || !app_id.contains('.') {
+        return false;
+    }
+    let mut segments = 0usize;
+    for seg in app_id.split('.') {
+        let mut bytes = seg.bytes();
+        let Some(first) = bytes.next() else {
+            return false;
+        };
+        if !(first.is_ascii_alphabetic() || first == b'_') {
+            return false;
+        }
+        if !bytes.all(|b| b.is_ascii_alphanumeric() || b == b'_' || b == b'-') {
+            return false;
+        }
+        segments += 1;
+    }
+    segments >= 2
+}
+
+/// Resolves the user-level `.desktop` entry path for [`PORTAL_APP_ID`] under
+/// `$XDG_DATA_HOME/applications/` or `$HOME/.local/share/applications/`.
+pub fn resolve_user_desktop_entry_path_from_env(
+    xdg_data_home: Option<&str>,
+    home: Option<&str>,
+) -> Option<PathBuf> {
+    if let Some(xdg) = xdg_data_home.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(
+            PathBuf::from(xdg)
+                .join("applications")
+                .join(PORTAL_DESKTOP_FILENAME),
+        );
+    }
+    if let Some(h) = home.map(str::trim).filter(|s| !s.is_empty()) {
+        return Some(
+            PathBuf::from(h)
+                .join(".local")
+                .join("share")
+                .join("applications")
+                .join(PORTAL_DESKTOP_FILENAME),
+        );
+    }
+    None
+}
+
+/// Builds the ordered XDG desktop-entry search paths for [`PORTAL_APP_ID`] across user and system
+/// data directories.
+pub fn desktop_entry_search_paths_from_env(
+    xdg_data_home: Option<&str>,
+    home: Option<&str>,
+    xdg_data_dirs: Option<&str>,
+) -> Vec<PathBuf> {
+    let mut paths = Vec::new();
+    if let Some(user_path) = resolve_user_desktop_entry_path_from_env(xdg_data_home, home) {
+        paths.push(user_path);
+    }
+    let dirs = xdg_data_dirs
+        .map(str::trim)
+        .filter(|s| !s.is_empty())
+        .unwrap_or(DEFAULT_XDG_DATA_DIRS);
+    for dir in dirs.split(':') {
+        let trimmed = dir.trim();
+        if trimmed.is_empty() {
+            continue;
+        }
+        let candidate = PathBuf::from(trimmed)
+            .join("applications")
+            .join(PORTAL_DESKTOP_FILENAME);
+        if !paths.contains(&candidate) {
+            paths.push(candidate);
+        }
+    }
+    paths
+}
+
+/// Formats an executable path for a Freedesktop Desktop Entry `Exec=` value, rejecting control
+/// characters and applying Desktop Entry quoting and `%` escaping when needed.
+pub fn format_desktop_entry_exec_arg(exec_path: &Path) -> Option<String> {
+    let raw = exec_path.to_str()?;
+    if raw.is_empty() || raw.chars().any(char::is_control) {
+        return None;
+    }
+    let needs_quoting = raw.chars().any(|c| {
+        matches!(
+            c,
+            ' ' | '\t'
+                | '"'
+                | '\\'
+                | '$'
+                | '`'
+                | ';'
+                | '&'
+                | '|'
+                | '<'
+                | '>'
+                | '('
+                | ')'
+                | '\''
+                | '*'
+                | '?'
+                | '~'
+                | '#'
+                | '='
+                | '['
+                | ']'
+                | '{'
+                | '}'
+                | '!'
+        )
+    });
+    if !needs_quoting {
+        return Some(raw.replace('%', "%%"));
+    }
+    let mut out = String::with_capacity(raw.len() + 8);
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '"' | '`' | '$' | '\\' => {
+                out.push('\\');
+                out.push(ch);
+            }
+            '%' => out.push_str("%%"),
+            other => out.push(other),
+        }
+    }
+    out.push('"');
+    Some(out)
+}
+
+/// Renders a hidden (`NoDisplay=true`) user-level Freedesktop `.desktop` file so bare tarballs and
+/// AppImages can register [`PORTAL_APP_ID`] with `org.freedesktop.portal.Registry` without
+/// polluting the desktop launcher menu.
+pub fn render_portal_desktop_entry(exec_path: &Path) -> Option<String> {
+    let exec_arg = format_desktop_entry_exec_arg(exec_path)?;
+    Some(format!(
+        "[Desktop Entry]\nType=Application\nName=ClipboardX\nComment=Offline-first clipboard manager\nExec={exec_arg}\nStartupWMClass=clipboardx\nNoDisplay=true\nCategories=Utility;\n"
+    ))
+}
+
+/// Ensures a `.desktop` entry for [`PORTAL_APP_ID`] exists in `search_paths`, atomically creating
+/// `user_target` only when no system or user entry already exists. Returns `Ok(true)` if created.
+pub fn ensure_portal_desktop_entry_in(
+    search_paths: &[PathBuf],
+    user_target: &Path,
+    exec_path: &Path,
+) -> io::Result<bool> {
+    if search_paths.iter().any(|p| p.is_file()) || user_target.is_file() {
+        return Ok(false);
+    }
+    let Some(content) = render_portal_desktop_entry(exec_path) else {
+        return Ok(false);
+    };
+    if let Some(parent) = user_target.parent() {
+        fs::create_dir_all(parent)?;
+    }
+    let tmp_path = user_target.with_extension(format!("desktop.tmp.{}", std::process::id()));
+    let mut file = OpenOptions::new()
+        .write(true)
+        .create(true)
+        .truncate(true)
+        .open(&tmp_path)?;
+    if let Err(err) = file
+        .write_all(content.as_bytes())
+        .and_then(|()| file.sync_all())
+    {
+        drop(file);
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    drop(file);
+    if let Err(err) = fs::rename(&tmp_path, user_target) {
+        let _ = fs::remove_file(&tmp_path);
+        return Err(err);
+    }
+    Ok(true)
+}
 
 /// Sanitizes a D-Bus unique connection name (e.g. `":1.142"`) into the XDG Portal sender token
 /// format (`"1_142"`).
@@ -328,17 +512,79 @@ mod linux_imp {
     use zbus::zvariant::{OwnedObjectPath, OwnedValue, Value};
 
     use super::{
-        PORTAL_SHORTCUT_ID_COMPACT, PORTAL_SHORTCUT_ID_PAUSE, PORTAL_SHORTCUT_ID_QUEUE,
-        PORTAL_SHORTCUT_ID_TOGGLE, evaluate_portal_bound_shortcuts, map_portal_shortcut_signal,
+        PORTAL_APP_ID, PORTAL_SHORTCUT_ID_COMPACT, PORTAL_SHORTCUT_ID_PAUSE,
+        PORTAL_SHORTCUT_ID_QUEUE, PORTAL_SHORTCUT_ID_TOGGLE, desktop_entry_search_paths_from_env,
+        ensure_portal_desktop_entry_in, evaluate_portal_bound_shortcuts,
+        map_portal_shortcut_signal, resolve_user_desktop_entry_path_from_env,
         sanitize_dbus_sender_token, to_xdg_portal_preferred_trigger,
     };
     use crate::ffi::dbus::has_live_dbus_session_bus;
 
     const PORTAL_DEST: &str = "org.freedesktop.portal.Desktop";
     const PORTAL_OBJECT_PATH: &str = "/org/freedesktop/portal/desktop";
+    const PORTAL_REGISTRY_IFACE: &str = "org.freedesktop.portal.Registry";
     const PORTAL_GLOBAL_SHORTCUTS_IFACE: &str = "org.freedesktop.portal.GlobalShortcuts";
     const PORTAL_REQUEST_IFACE: &str = "org.freedesktop.portal.Request";
     const PORTAL_SESSION_IFACE: &str = "org.freedesktop.portal.Session";
+
+    fn ensure_default_portal_desktop_entry() {
+        let xdg_data_home = std::env::var("XDG_DATA_HOME").ok();
+        let home = std::env::var("HOME").ok();
+        let xdg_data_dirs = std::env::var("XDG_DATA_DIRS").ok();
+        let Some(user_target) =
+            resolve_user_desktop_entry_path_from_env(xdg_data_home.as_deref(), home.as_deref())
+        else {
+            return;
+        };
+        let search_paths = desktop_entry_search_paths_from_env(
+            xdg_data_home.as_deref(),
+            home.as_deref(),
+            xdg_data_dirs.as_deref(),
+        );
+        let exec_path = std::env::var_os("APPIMAGE")
+            .filter(|v| !v.is_empty())
+            .map(std::path::PathBuf::from)
+            .filter(|p| p.is_file())
+            .or_else(|| std::env::current_exe().ok());
+        let Some(exec_path) = exec_path else {
+            return;
+        };
+        match ensure_portal_desktop_entry_in(&search_paths, &user_target, &exec_path) {
+            Ok(true) => tracing::debug!(
+                app_id = PORTAL_APP_ID,
+                "created user-level desktop entry for XDG Portal app_id registration"
+            ),
+            Ok(false) => {}
+            Err(err) => tracing::debug!(
+                error = %err,
+                "skipped user-level desktop entry creation for XDG Portal"
+            ),
+        }
+    }
+
+    /// Registers [`PORTAL_APP_ID`] with `org.freedesktop.portal.Registry` on `conn` before the
+    /// first portal method call so unsandboxed tarballs/AppImages satisfy `xdg-desktop-portal`
+    /// 1.18+ `GlobalShortcuts` / `RemoteDesktop` app-id checks.
+    fn register_portal_app_id_best_effort(conn: &Connection) {
+        ensure_default_portal_desktop_entry();
+        let Ok(registry_proxy) =
+            Proxy::new(conn, PORTAL_DEST, PORTAL_OBJECT_PATH, PORTAL_REGISTRY_IFACE)
+        else {
+            return;
+        };
+        let opts: HashMap<&str, Value<'_>> = HashMap::new();
+        match registry_proxy.call::<_, _, ()>("Register", &(PORTAL_APP_ID, opts)) {
+            Ok(()) => tracing::debug!(
+                app_id = PORTAL_APP_ID,
+                "registered application ID with org.freedesktop.portal.Registry"
+            ),
+            Err(err) => tracing::debug!(
+                app_id = PORTAL_APP_ID,
+                error = %err,
+                "org.freedesktop.portal.Registry.Register skipped or already bound"
+            ),
+        }
+    }
 
     const CREATE_SESSION_TIMEOUT: Duration = Duration::from_secs(4);
     const BIND_SHORTCUTS_TIMEOUT: Duration = Duration::from_secs(30);
@@ -517,6 +763,7 @@ mod linux_imp {
         let conn = Connection::session().map_err(|err| {
             PlatformError::Unsupported(format!("D-Bus session unavailable: {err}"))
         })?;
+        register_portal_app_id_best_effort(&conn);
         let portal_proxy = Proxy::new(
             &conn,
             PORTAL_DEST,
@@ -954,6 +1201,7 @@ mod linux_imp {
         let conn = Connection::session().map_err(|err| {
             PlatformError::Unsupported(format!("D-Bus session unavailable: {err}"))
         })?;
+        register_portal_app_id_best_effort(&conn);
         let rd_proxy = Proxy::new(
             &conn,
             PORTAL_DEST,
