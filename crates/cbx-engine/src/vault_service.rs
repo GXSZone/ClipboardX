@@ -36,16 +36,20 @@ impl VaultService {
         self.store.has_passphrase_envelope()
     }
 
-    pub fn is_unlocked(&self, policy: VaultUnlockPolicy, timeout_minutes: u32) -> bool {
-        self.store.is_unlocked(policy, timeout_minutes)
+    pub fn set_lock_config(&self, policy: VaultUnlockPolicy, timeout_minutes: u32) -> bool {
+        self.store.set_lock_config(policy, timeout_minutes)
     }
 
-    pub fn remaining_unlock_seconds(
-        &self,
-        policy: VaultUnlockPolicy,
-        timeout_minutes: u32,
-    ) -> Option<u64> {
-        self.store.remaining_unlock_seconds(policy, timeout_minutes)
+    pub fn expire_if_timed_out(&self) -> bool {
+        self.store.expire_if_timed_out()
+    }
+
+    pub fn is_unlocked(&self) -> bool {
+        self.store.is_unlocked()
+    }
+
+    pub fn remaining_unlock_seconds(&self) -> Option<u64> {
+        self.store.remaining_unlock_seconds()
     }
 
     pub fn lock(&self) {
@@ -135,41 +139,31 @@ impl VaultService {
     }
 
     /// Lists password-free vault row metadata inside the unlocked vault without selecting
-    /// the `password` column, enforcing session timeout policy before querying.
-    pub fn list_row_metas(
-        &self,
-        query: &str,
-        policy: VaultUnlockPolicy,
-        timeout_minutes: u32,
-    ) -> Result<Vec<VaultRowMeta>, ClipboardXError> {
-        Ok(self.store.list_row_metas(query, policy, timeout_minutes)?)
+    /// the `password` column, passively enforcing session timeout without extending expiration.
+    pub fn list_row_metas(&self, query: &str) -> Result<Vec<VaultRowMeta>, ClipboardXError> {
+        Ok(self.store.list_row_metas(query)?)
     }
 
-    /// Fetches a single decrypted credential detail with zeroizing drop protection on demand,
-    /// enforcing session timeout policy before querying.
+    /// Fetches a single decrypted credential detail with zeroizing drop protection on demand
+    /// for an explicit user action, enforcing session timeout and renewing idle expiration.
     pub fn get_secret_detail(
         &self,
         id: VaultEntryId,
-        policy: VaultUnlockPolicy,
-        timeout_minutes: u32,
     ) -> Result<VaultSecretDetail, ClipboardXError> {
-        Ok(self.store.get_secret_detail(id, policy, timeout_minutes)?)
+        Ok(self.store.get_secret_detail(id)?)
     }
 
-    pub fn list_entries(
+    /// Fetches a single decrypted credential detail passively for UI TOTP countdown rendering,
+    /// enforcing session timeout strictly without extending idle expiration.
+    pub fn get_secret_detail_passive(
         &self,
-        query: &str,
-        limit: usize,
-    ) -> Result<Vec<VaultEntry>, ClipboardXError> {
-        Ok(self.store.list_entries(query, limit)?)
+        id: VaultEntryId,
+    ) -> Result<VaultSecretDetail, ClipboardXError> {
+        Ok(self.store.get_secret_detail_passive(id)?)
     }
 
     pub fn export_all_entries(&self) -> Result<Vec<VaultEntry>, ClipboardXError> {
         Ok(self.store.export_all_entries()?)
-    }
-
-    pub fn get_entry(&self, id: VaultEntryId) -> Result<VaultEntry, ClipboardXError> {
-        Ok(self.store.get_entry(id)?)
     }
 
     pub fn create_entry(&self, draft: &VaultEntryDraft) -> Result<VaultEntryId, ClipboardXError> {

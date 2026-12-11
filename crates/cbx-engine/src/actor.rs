@@ -173,6 +173,9 @@ pub enum EngineCommand {
         reply: Sender<Result<(), ClipboardXError>>,
     },
     LockVault,
+    ExpireVaultIfTimedOut {
+        reply: Sender<Result<bool, ClipboardXError>>,
+    },
     ResetVault {
         reply: Sender<Result<(), ClipboardXError>>,
     },
@@ -229,6 +232,10 @@ pub enum EngineCommand {
         reply: Sender<Result<DeletedClipSnapshot, ClipboardXError>>,
     },
     LoadVaultSecret {
+        id: VaultEntryId,
+        reply: Sender<Result<VaultSecretDetail, ClipboardXError>>,
+    },
+    LoadVaultSecretPassive {
         id: VaultEntryId,
         reply: Sender<Result<VaultSecretDetail, ClipboardXError>>,
     },
@@ -774,6 +781,17 @@ impl CoreEngineActor {
         self.request(|reply| EngineCommand::LoadVaultSecret { id, reply })
     }
 
+    pub fn load_vault_secret_passive(
+        &self,
+        id: VaultEntryId,
+    ) -> Result<VaultSecretDetail, ClipboardXError> {
+        self.request(|reply| EngineCommand::LoadVaultSecretPassive { id, reply })
+    }
+
+    pub fn expire_vault_if_timed_out(&self) -> Result<bool, ClipboardXError> {
+        self.request(|reply| EngineCommand::ExpireVaultIfTimedOut { reply })
+    }
+
     pub fn load_blob_png(&self, blob_ref: impl Into<String>) -> Result<Vec<u8>, ClipboardXError> {
         self.request(|reply| EngineCommand::LoadBlobPng {
             blob_ref: blob_ref.into(),
@@ -1129,6 +1147,9 @@ fn run_actor_loop(mut engine: CoreEngine, rx: Receiver<EngineCommand>) {
                     tracing::warn!(error = %err, "CoreEngineActor lock_vault failed");
                 }
             }
+            EngineCommand::ExpireVaultIfTimedOut { reply } => {
+                let _ = reply.send(engine.expire_vault_if_timed_out());
+            }
             EngineCommand::ResetVault { reply } => {
                 let _ = reply.send(engine.reset_vault());
             }
@@ -1187,6 +1208,9 @@ fn run_actor_loop(mut engine: CoreEngine, rx: Receiver<EngineCommand>) {
             }
             EngineCommand::LoadVaultSecret { id, reply } => {
                 let _ = reply.send(engine.load_vault_secret(id));
+            }
+            EngineCommand::LoadVaultSecretPassive { id, reply } => {
+                let _ = reply.send(engine.load_vault_secret_passive(id));
             }
             EngineCommand::LoadBlobPng { blob_ref, reply } => {
                 let _ = reply.send(engine.service().load_blob_png_bytes(&blob_ref));

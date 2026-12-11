@@ -91,12 +91,13 @@ fn vault_encrypts_at_rest_enforces_memory_temp_store_and_projects_password_free_
     let dir = TempDirGuard::new("envelope")?;
     let db_path = dir.path().join("vault.db");
     let store = VaultStore::new(db_path.clone());
+    store.set_lock_config(VaultUnlockPolicy::OncePerSession, 10);
 
     let secret_user = "devops_root@internal.example";
     let secret_pass = "UltraSecretPass!9876";
 
     store.init_with_passphrase(b"correct-horse-battery", None)?;
-    assert!(store.is_unlocked(VaultUnlockPolicy::OncePerSession, 10));
+    assert!(store.is_unlocked());
     assert_eq!(store.pragma_temp_store()?, 2);
 
     let entry_id = store.create_entry(
@@ -112,37 +113,37 @@ fn vault_encrypts_at_rest_enforces_memory_temp_store_and_projects_password_free_
     )?;
 
     // Verify password-free list_row_metas and on-demand get_secret_detail while unlocked.
-    let metas = store.list_row_metas("shengchan", VaultUnlockPolicy::OncePerSession, 10)?;
+    let metas = store.list_row_metas("shengchan")?;
     assert_eq!(metas.len(), 1);
     assert_eq!(metas[0].id, entry_id);
     assert_eq!(metas[0].title, "Production Bastion");
     assert_eq!(metas[0].username, secret_user);
     assert!(metas[0].auto_submit);
 
-    let secret_detail = store.get_secret_detail(entry_id, VaultUnlockPolicy::OncePerSession, 10)?;
+    let secret_detail = store.get_secret_detail(entry_id)?;
     assert_eq!(secret_detail.id, entry_id);
     assert_eq!(secret_detail.username, secret_user);
     assert_eq!(secret_detail.password, secret_pass);
     assert_eq!(secret_detail.note, "SSH gateway");
     assert!(matches!(
-        store.get_secret_detail(VaultEntryId(9_999), VaultUnlockPolicy::OncePerSession, 10),
+        store.get_secret_detail(VaultEntryId(9_999)),
         Err(StorageError::NotFound(_))
     ));
 
     // Flush WAL and lock vault cleanly; queries must fail until unlocked again.
     store.checkpoint_wal_passive();
     store.lock();
-    assert!(!store.is_unlocked(VaultUnlockPolicy::OncePerSession, 10));
+    assert!(!store.is_unlocked());
     assert!(matches!(
         store.pragma_temp_store(),
         Err(StorageError::VaultLocked)
     ));
     assert!(matches!(
-        store.list_row_metas("", VaultUnlockPolicy::OncePerSession, 10),
+        store.list_row_metas(""),
         Err(StorageError::VaultLocked)
     ));
     assert!(matches!(
-        store.get_secret_detail(entry_id, VaultUnlockPolicy::OncePerSession, 10),
+        store.get_secret_detail(entry_id),
         Err(StorageError::VaultLocked)
     ));
 
@@ -165,7 +166,7 @@ fn vault_encrypts_at_rest_enforces_memory_temp_store_and_projects_password_free_
     // Correct passphrase unlocks and restores entry; passphrase rotation invalidates old key.
     store.unlock_with_passphrase(b"correct-horse-battery")?;
     assert_eq!(store.pragma_temp_store()?, 2);
-    let fetched = store.get_entry(entry_id)?;
+    let fetched = store.get_secret_detail(entry_id)?;
     assert_eq!(fetched.username, secret_user);
     assert_eq!(fetched.password, secret_pass);
 
@@ -177,12 +178,7 @@ fn vault_encrypts_at_rest_enforces_memory_temp_store_and_projects_password_free_
             .is_err()
     );
     store.unlock_with_passphrase(b"rotated-pass-2026")?;
-    assert_eq!(
-        store
-            .get_secret_detail(entry_id, VaultUnlockPolicy::OncePerSession, 10)?
-            .password,
-        secret_pass
-    );
+    assert_eq!(store.get_secret_detail(entry_id)?.password, secret_pass);
 
     Ok(())
 }
@@ -218,14 +214,15 @@ fn trusted_device_unlock_requires_initial_passphrase_and_persists_across_reopen(
     )?;
 
     let reopened = VaultStore::new(db_path);
+    reopened.set_lock_config(VaultUnlockPolicy::TrustedDeviceNoPrompt, 15);
     reopened.unlock_trusted(&keyring)?;
-    let metas = reopened.list_row_metas("dev", VaultUnlockPolicy::TrustedDeviceNoPrompt, 15)?;
+    let metas = reopened.list_row_metas("dev")?;
     assert_eq!(metas.len(), 1);
     assert_eq!(metas[0].id, id);
     assert_eq!(metas[0].title, "GitHub");
     assert!(!metas[0].auto_submit);
 
-    let detail = reopened.get_secret_detail(id, VaultUnlockPolicy::TrustedDeviceNoPrompt, 15)?;
+    let detail = reopened.get_secret_detail(id)?;
     assert_eq!(detail.password, "ghp_secret_value");
 
     // Even if the OS keyring cache is cleared, the master passphrase fallback always recovers the vault.
@@ -235,13 +232,9 @@ fn trusted_device_unlock_requires_initial_passphrase_and_persists_across_reopen(
         reopened.unlock_trusted(&keyring),
         Err(StorageError::VaultLocked)
     ));
+    reopened.set_lock_config(VaultUnlockPolicy::OncePerSession, 15);
     reopened.unlock_with_passphrase(b"mandatory-master-passphrase")?;
-    assert_eq!(
-        reopened
-            .get_secret_detail(id, VaultUnlockPolicy::OncePerSession, 15)?
-            .password,
-        "ghp_secret_value"
-    );
+    assert_eq!(reopened.get_secret_detail(id)?.password, "ghp_secret_value");
 
     Ok(())
 }

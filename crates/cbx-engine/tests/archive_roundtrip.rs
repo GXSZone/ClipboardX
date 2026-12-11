@@ -151,9 +151,10 @@ fn encrypted_cbx_archive_roundtrip_preserves_history_groups_and_vault_without_pl
     assert_eq!(imported_items[0].alias, "Brand Color");
     assert!(imported_items[0].group_id.is_some());
 
-    let imported_vault = dst_vault.list_entries("GitLab", 10)?;
+    let imported_vault = dst_vault.list_row_metas("GitLab")?;
     assert_eq!(imported_vault.len(), 1);
-    assert_eq!(imported_vault[0].password, vault_secret);
+    let imported_detail = dst_vault.get_secret_detail(imported_vault[0].id)?;
+    assert_eq!(imported_detail.password, vault_secret);
 
     // Re-importing the same package skips duplicates cleanly.
     let second_import = CbxArchive::import_from_path(

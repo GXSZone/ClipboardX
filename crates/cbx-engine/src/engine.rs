@@ -83,6 +83,7 @@ impl CoreEngine {
         hot_soft_cap: usize,
         wakeup: Option<EngineWakeup>,
     ) -> Result<Self, ClipboardXError> {
+        vault.set_lock_config(config.vault_unlock_policy, config.vault_timeout_minutes);
         if config.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt {
             let _ = vault.try_unlock_trusted(config.vault_unlock_policy);
         }
@@ -666,6 +667,10 @@ impl CoreEngine {
     pub fn update_config(&mut self, config: AppConfig) -> Result<(), ClipboardXError> {
         let prev_policy = self.config.vault_unlock_policy;
         self.config = config;
+        let _ = self.vault.set_lock_config(
+            self.config.vault_unlock_policy,
+            self.config.vault_timeout_minutes,
+        );
         if self.config.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt
             && prev_policy != VaultUnlockPolicy::TrustedDeviceNoPrompt
         {
@@ -674,6 +679,17 @@ impl CoreEngine {
                 .try_unlock_trusted(self.config.vault_unlock_policy);
         }
         self.publish_snapshot()
+    }
+
+    /// Passively checks whether the active vault session has timed out, zeroing its DEK and
+    /// publishing a locked snapshot immediately when an unlocked session transitions to locked.
+    pub fn expire_vault_if_timed_out(&mut self) -> Result<bool, ClipboardXError> {
+        let expired = self.vault.expire_if_timed_out();
+        if expired || (self.snapshot_cell.load().vault_unlocked && !self.vault.is_unlocked()) {
+            self.publish_snapshot()?;
+            return Ok(true);
+        }
+        Ok(false)
     }
 
     pub fn purge_expired_otp(&mut self) -> Result<usize, ClipboardXError> {
@@ -775,16 +791,30 @@ impl CoreEngine {
         self.publish_snapshot()
     }
 
+    fn sync_snapshot_if_vault_locked<T>(&mut self, res: &Result<T, ClipboardXError>) {
+        if matches!(
+            res,
+            Err(ClipboardXError::Storage(StorageError::VaultLocked))
+        ) && self.snapshot_cell.load().vault_unlocked
+        {
+            let _ = self.publish_snapshot();
+        }
+    }
+
     pub fn attach_vault_passphrase_while_unlocked(
         &mut self,
         next: &[u8],
     ) -> Result<(), ClipboardXError> {
-        self.vault.attach_passphrase_while_unlocked(next)?;
+        let res = self.vault.attach_passphrase_while_unlocked(next);
+        self.sync_snapshot_if_vault_locked(&res);
+        res?;
         self.publish_snapshot()
     }
 
     pub fn enable_vault_trusted_while_unlocked(&mut self) -> Result<(), ClipboardXError> {
-        self.vault.enable_trusted_while_unlocked()
+        let res = self.vault.enable_trusted_while_unlocked();
+        self.sync_snapshot_if_vault_locked(&res);
+        res
     }
 
     pub fn clear_vault_trusted_cache(&mut self) -> Result<(), ClipboardXError> {
@@ -795,7 +825,9 @@ impl CoreEngine {
         &mut self,
         draft: &VaultEntryDraft,
     ) -> Result<VaultEntryId, ClipboardXError> {
-        let id = self.vault.create_entry(draft)?;
+        let res = self.vault.create_entry(draft);
+        self.sync_snapshot_if_vault_locked(&res);
+        let id = res?;
         self.publish_snapshot()?;
         Ok(id)
     }
@@ -805,18 +837,24 @@ impl CoreEngine {
         id: VaultEntryId,
         draft: &VaultEntryDraft,
     ) -> Result<(), ClipboardXError> {
-        self.vault.update_entry(id, draft)?;
+        let res = self.vault.update_entry(id, draft);
+        self.sync_snapshot_if_vault_locked(&res);
+        res?;
         self.publish_snapshot()
     }
 
     pub fn toggle_vault_auto_submit(&mut self, id: VaultEntryId) -> Result<bool, ClipboardXError> {
-        let next = self.vault.toggle_auto_submit(id)?;
+        let res = self.vault.toggle_auto_submit(id);
+        self.sync_snapshot_if_vault_locked(&res);
+        let next = res?;
         self.publish_snapshot()?;
         Ok(next)
     }
 
     pub fn delete_vault_entry(&mut self, id: VaultEntryId) -> Result<(), ClipboardXError> {
-        self.vault.delete_entry(id)?;
+        let res = self.vault.delete_entry(id);
+        self.sync_snapshot_if_vault_locked(&res);
+        res?;
         self.publish_snapshot()
     }
 
@@ -922,18 +960,19 @@ impl CoreEngine {
         &mut self,
         id: VaultEntryId,
     ) -> Result<VaultSecretDetail, ClipboardXError> {
-        let res = self.vault.get_secret_detail(
-            id,
-            self.config.vault_unlock_policy,
-            self.config.vault_timeout_minutes,
-        );
-        if matches!(
-            res,
-            Err(ClipboardXError::Storage(StorageError::VaultLocked))
-        ) && self.snapshot_cell.load().vault_unlocked
-        {
-            let _ = self.publish_snapshot();
-        }
+        let res = self.vault.get_secret_detail(id);
+        self.sync_snapshot_if_vault_locked(&res);
+        res
+    }
+
+    /// Passively loads a single decrypted vault entry for UI TOTP countdown rendering without
+    /// renewing the session idle timer, immediately syncing a locked snapshot on timeout.
+    pub fn load_vault_secret_passive(
+        &mut self,
+        id: VaultEntryId,
+    ) -> Result<VaultSecretDetail, ClipboardXError> {
+        let res = self.vault.get_secret_detail_passive(id);
+        self.sync_snapshot_if_vault_locked(&res);
         res
     }
 
@@ -966,13 +1005,7 @@ impl CoreEngine {
         path: &std::path::Path,
         passphrase: Option<&[u8]>,
     ) -> Result<crate::archive::CbxExportStats, ClipboardXError> {
-        let vault_opt = self
-            .vault
-            .is_unlocked(
-                self.config.vault_unlock_policy,
-                self.config.vault_timeout_minutes,
-            )
-            .then_some(&self.vault);
+        let vault_opt = self.vault.is_unlocked().then_some(&self.vault);
         crate::archive::CbxArchive::export_to_path_with_config(
             path,
             self.service.store(),
@@ -987,13 +1020,7 @@ impl CoreEngine {
         path: &std::path::Path,
         passphrase: Option<&[u8]>,
     ) -> Result<(crate::archive::CbxImportStats, Option<AppConfig>), ClipboardXError> {
-        let vault_opt = self
-            .vault
-            .is_unlocked(
-                self.config.vault_unlock_policy,
-                self.config.vault_timeout_minutes,
-            )
-            .then_some(&self.vault);
+        let vault_opt = self.vault.is_unlocked().then_some(&self.vault);
         let outcome = crate::archive::CbxArchive::import_from_path_with_config(
             path,
             self.service.store(),
@@ -1052,10 +1079,7 @@ impl CoreEngine {
 
         let vault_exists = self.vault.exists();
         let vault_has_passphrase = self.vault.has_passphrase_envelope();
-        let mut vault_unlocked = self.vault.is_unlocked(
-            self.config.vault_unlock_policy,
-            self.config.vault_timeout_minutes,
-        );
+        let mut vault_unlocked = self.vault.is_unlocked();
 
         let vault_rows: Vec<VaultRowMeta> = if vault_unlocked {
             let parsed = parse_query(&self.view_filter.search_query);
@@ -1070,11 +1094,7 @@ impl CoreEngine {
             } else {
                 ""
             };
-            match self.vault.list_row_metas(
-                vault_query,
-                self.config.vault_unlock_policy,
-                self.config.vault_timeout_minutes,
-            ) {
+            match self.vault.list_row_metas(vault_query) {
                 Ok(rows) => rows,
                 Err(ClipboardXError::Storage(StorageError::VaultLocked)) => {
                     vault_unlocked = false;

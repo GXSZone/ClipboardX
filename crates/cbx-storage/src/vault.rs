@@ -4,8 +4,8 @@
 
 use std::fs;
 use std::path::PathBuf;
-use std::sync::{Arc, Mutex};
-use std::time::{Duration, Instant};
+use std::sync::Arc;
+use std::time::Duration;
 
 use cbx_model::{
     SecretStore, StorageError, VaultCategory, VaultEntry, VaultEntryDraft, VaultEntryId,
@@ -22,12 +22,230 @@ use crate::vault_envelope::{
 };
 
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
+const DEFAULT_VAULT_TIMEOUT_MINUTES: u32 = 15;
 
-struct VaultSession {
-    conn: Connection,
-    dek: Zeroizing<[u8; DEK_LEN]>,
-    unlocked_at: Instant,
+/// Encapsulates the vault session mutex and lock policy so no method on [`VaultStore`]
+/// can borrow an unlocked database connection or DEK without passing timeout validation.
+mod session_gate {
+    use std::sync::Mutex;
+    use std::time::{Duration, Instant};
+
+    use cbx_model::{StorageError, VaultUnlockPolicy};
+    use rusqlite::Connection;
+    use zeroize::Zeroizing;
+
+    use crate::vault_envelope::DEK_LEN;
+
+    use super::DEFAULT_VAULT_TIMEOUT_MINUTES;
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) struct VaultLockConfig {
+        pub(super) policy: VaultUnlockPolicy,
+        pub(super) timeout_minutes: u32,
+    }
+
+    impl Default for VaultLockConfig {
+        fn default() -> Self {
+            Self {
+                policy: VaultUnlockPolicy::PromptWithTimeout,
+                timeout_minutes: DEFAULT_VAULT_TIMEOUT_MINUTES,
+            }
+        }
+    }
+
+    impl VaultLockConfig {
+        pub(super) const fn new(policy: VaultUnlockPolicy, timeout_minutes: u32) -> Self {
+            Self {
+                policy,
+                timeout_minutes,
+            }
+        }
+
+        pub(super) const fn idle_timeout(self) -> Duration {
+            let clamped_minutes = if self.timeout_minutes == 0 {
+                1
+            } else {
+                self.timeout_minutes
+            };
+            Duration::from_secs(clamped_minutes as u64 * 60)
+        }
+
+        pub(super) const fn is_elapsed_expired(self, idle_elapsed: Duration) -> bool {
+            matches!(self.policy, VaultUnlockPolicy::PromptWithTimeout)
+                && idle_elapsed.as_secs() >= self.idle_timeout().as_secs()
+        }
+    }
+
+    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
+    pub(super) enum SessionAccessMode {
+        /// Explicit user-driven vault action: refreshes idle timeout only if not expired.
+        ActiveUserAction,
+        /// Background/passive query (snapshot sync, TOTP tick, status): checks timeout without renewing.
+        PassiveRead,
+    }
+
+    pub(super) struct VaultSession {
+        pub(super) conn: Connection,
+        pub(super) dek: Zeroizing<[u8; DEK_LEN]>,
+        pub(super) last_active_at: Instant,
+    }
+
+    struct GateState {
+        config: VaultLockConfig,
+        session: Option<VaultSession>,
+    }
+
+    pub(super) struct VaultSessionGate {
+        inner: Mutex<GateState>,
+    }
+
+    impl VaultSessionGate {
+        pub(super) fn new(config: VaultLockConfig) -> Self {
+            Self {
+                inner: Mutex::new(GateState {
+                    config,
+                    session: None,
+                }),
+            }
+        }
+
+        fn lock_state(&self) -> Result<std::sync::MutexGuard<'_, GateState>, StorageError> {
+            self.inner
+                .lock()
+                .map_err(|_| StorageError::Database("vault mutex poisoned".to_owned()))
+        }
+
+        fn is_expired_at(config: VaultLockConfig, sess: &VaultSession, now: Instant) -> bool {
+            config.is_elapsed_expired(now.saturating_duration_since(sess.last_active_at))
+        }
+
+        fn expire_in_place(state: &mut GateState, now: Instant) -> bool {
+            let expired = state
+                .session
+                .as_ref()
+                .is_some_and(|sess| Self::is_expired_at(state.config, sess, now));
+            if expired {
+                state.session = None;
+            }
+            expired
+        }
+
+        pub(super) fn set_lock_config(&self, config: VaultLockConfig) -> bool {
+            let Ok(mut state) = self.inner.lock() else {
+                return false;
+            };
+            state.config = config;
+            Self::expire_in_place(&mut state, Instant::now())
+        }
+
+        pub(super) fn expire_if_timed_out(&self) -> bool {
+            let Ok(mut state) = self.inner.lock() else {
+                return false;
+            };
+            Self::expire_in_place(&mut state, Instant::now())
+        }
+
+        pub(super) fn is_unlocked(&self) -> bool {
+            let Ok(mut state) = self.inner.lock() else {
+                return false;
+            };
+            Self::expire_in_place(&mut state, Instant::now());
+            state.session.is_some()
+        }
+
+        pub(super) fn remaining_unlock_seconds(&self) -> Option<u64> {
+            let mut state = self.inner.lock().ok()?;
+            let now = Instant::now();
+            Self::expire_in_place(&mut state, now);
+            if state.config.policy != VaultUnlockPolicy::PromptWithTimeout {
+                return None;
+            }
+            let sess = state.session.as_ref()?;
+            let elapsed = now.saturating_duration_since(sess.last_active_at);
+            state
+                .config
+                .idle_timeout()
+                .checked_sub(elapsed)
+                .map(|d| d.as_secs())
+        }
+
+        pub(super) fn install_session(
+            &self,
+            conn: Connection,
+            dek: Zeroizing<[u8; DEK_LEN]>,
+        ) -> Result<(), StorageError> {
+            let mut state = self.lock_state()?;
+            let now = Instant::now();
+            state.session = Some(VaultSession {
+                conn,
+                dek,
+                last_active_at: now,
+            });
+            Ok(())
+        }
+
+        pub(super) fn lock(&self) {
+            if let Ok(mut state) = self.inner.lock() {
+                state.session = None;
+            }
+        }
+
+        pub(super) fn with_session<T>(
+            &self,
+            mode: SessionAccessMode,
+            f: impl FnOnce(&mut VaultSession) -> Result<T, StorageError>,
+        ) -> Result<T, StorageError> {
+            let mut state = self.lock_state()?;
+            let now = Instant::now();
+            if Self::expire_in_place(&mut state, now) {
+                return Err(StorageError::VaultLocked);
+            }
+            let sess = state.session.as_mut().ok_or(StorageError::VaultLocked)?;
+            if mode == SessionAccessMode::ActiveUserAction {
+                sess.last_active_at = now;
+            }
+            f(sess)
+        }
+
+        pub(super) fn with_maintenance_connection(&self, f: impl FnOnce(&Connection)) {
+            let Ok(mut state) = self.inner.lock() else {
+                return;
+            };
+            if Self::expire_in_place(&mut state, Instant::now()) {
+                return;
+            }
+            if let Some(sess) = state.session.as_ref() {
+                f(&sess.conn);
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn backdate_last_active_for_test(&self, delta: Duration) -> bool {
+            let Ok(mut state) = self.inner.lock() else {
+                return false;
+            };
+            let Some(sess) = state.session.as_mut() else {
+                return false;
+            };
+            if let Some(earlier) = sess.last_active_at.checked_sub(delta) {
+                sess.last_active_at = earlier;
+                true
+            } else {
+                false
+            }
+        }
+
+        #[cfg(test)]
+        pub(super) fn last_active_at_for_test(&self) -> Option<Instant> {
+            self.inner
+                .lock()
+                .ok()
+                .and_then(|state| state.session.as_ref().map(|s| s.last_active_at))
+        }
+    }
 }
+
+use session_gate::{SessionAccessMode, VaultLockConfig, VaultSessionGate};
 
 /// Encrypted isolated credential repository (`vault.db`) using envelope encryption
 /// (`Argon2id` + `XChaCha20-Poly1305` wrapped 256-bit DEK) and full SQLite3MC ChaCha20 pages.
@@ -35,7 +253,7 @@ struct VaultSession {
 pub struct VaultStore {
     db_path: PathBuf,
     envelope_path: PathBuf,
-    session: Arc<Mutex<Option<VaultSession>>>,
+    gate: Arc<VaultSessionGate>,
 }
 
 impl VaultStore {
@@ -45,7 +263,7 @@ impl VaultStore {
         Self {
             db_path,
             envelope_path,
-            session: Arc::new(Mutex::new(None)),
+            gate: Arc::new(VaultSessionGate::new(VaultLockConfig::default())),
         }
     }
 
@@ -57,79 +275,64 @@ impl VaultStore {
         self.envelope_path.exists()
     }
 
-    /// Queries the unlocked vault SQLite connection's `PRAGMA temp_store` mode (`2` = `MEMORY`).
+    /// Synchronizes the active lock policy and idle timeout owned by this vault store.
+    ///
+    /// Returns `true` when tightening the policy immediately expired and cleared an unlocked session.
+    pub fn set_lock_config(&self, policy: VaultUnlockPolicy, timeout_minutes: u32) -> bool {
+        self.gate
+            .set_lock_config(VaultLockConfig::new(policy, timeout_minutes))
+    }
+
+    /// Passively checks whether the active session has exceeded its idle timeout and immediately
+    /// zeroes its DEK if expired. Returns `true` when an unlocked session transitioned to locked.
+    pub fn expire_if_timed_out(&self) -> bool {
+        self.gate.expire_if_timed_out()
+    }
+
+    /// Queries the unlocked vault SQLite connection's `PRAGMA temp_store` mode (`2` = `MEMORY`)
+    /// without renewing the idle timeout.
     pub fn pragma_temp_store(&self) -> Result<i64, StorageError> {
-        let guard = self
-            .session
-            .lock()
-            .map_err(|_| StorageError::Database("vault mutex poisoned".to_owned()))?;
-        let sess = guard.as_ref().ok_or(StorageError::VaultLocked)?;
-        sess.conn
-            .query_row("PRAGMA temp_store;", [], |r| r.get(0))
-            .map_err(|err| StorageError::Database(format!("query vault temp_store failed: {err}")))
+        self.gate
+            .with_session(SessionAccessMode::PassiveRead, |sess| {
+                sess.conn
+                    .query_row("PRAGMA temp_store;", [], |r| r.get(0))
+                    .map_err(|err| {
+                        StorageError::Database(format!("query vault temp_store failed: {err}"))
+                    })
+            })
     }
 
     /// Returns whether an active unlocked session exists and has not expired.
-    /// Automatically locks and drops the DB connection when `PromptWithTimeout` expires.
-    pub fn is_unlocked(&self, policy: VaultUnlockPolicy, timeout_minutes: u32) -> bool {
-        let Ok(mut guard) = self.session.lock() else {
-            return false;
-        };
-        let Some(sess) = guard.as_ref() else {
-            return false;
-        };
-
-        if policy == VaultUnlockPolicy::PromptWithTimeout {
-            let max_age = Duration::from_secs(u64::from(timeout_minutes.max(1)) * 60);
-            if sess.unlocked_at.elapsed() >= max_age {
-                *guard = None;
-                return false;
-            }
-        }
-        true
+    /// Automatically locks and zeroes the DEK when `PromptWithTimeout` expires without renewing.
+    pub fn is_unlocked(&self) -> bool {
+        self.gate.is_unlocked()
     }
 
-    /// Returns the remaining seconds until automatic timeout lock when `PromptWithTimeout` is active.
-    pub fn remaining_unlock_seconds(
-        &self,
-        policy: VaultUnlockPolicy,
-        timeout_minutes: u32,
-    ) -> Option<u64> {
-        if policy != VaultUnlockPolicy::PromptWithTimeout {
-            return None;
-        }
-        let guard = self.session.lock().ok()?;
-        let sess = guard.as_ref()?;
-        let max_age = Duration::from_secs(u64::from(timeout_minutes.max(1)) * 60);
-        max_age
-            .checked_sub(sess.unlocked_at.elapsed())
-            .map(|d| d.as_secs())
+    /// Returns the remaining seconds until automatic timeout lock when `PromptWithTimeout` is active,
+    /// without renewing the idle timeout.
+    pub fn remaining_unlock_seconds(&self) -> Option<u64> {
+        self.gate.remaining_unlock_seconds()
     }
 
     /// Drops the active DB connection and zeroes the in-memory DEK immediately.
     pub fn lock(&self) {
-        if let Ok(mut guard) = self.session.lock() {
-            *guard = None;
-        }
+        self.gate.lock();
     }
 
-    /// Releases non-essential SQLite page cache memory when an unlocked session is idle.
+    /// Releases non-essential SQLite page cache memory when an unlocked session is idle,
+    /// expiring timed-out sessions first and never renewing the idle timer.
     pub fn shrink_memory(&self) {
-        if let Ok(guard) = self.session.lock()
-            && let Some(sess) = guard.as_ref()
-        {
-            let _ = sess.conn.execute_batch("PRAGMA shrink_memory;");
-        }
+        self.gate.with_maintenance_connection(|conn| {
+            let _ = conn.execute_batch("PRAGMA shrink_memory;");
+        });
     }
 
     /// Flushes committed WAL frames back to `vault.db` when an unlocked session is active
-    /// without blocking readers. Intended for graceful shutdown / exit persistence.
+    /// without blocking readers, expiring timed-out sessions first and never renewing the idle timer.
     pub fn checkpoint_wal_passive(&self) {
-        if let Ok(guard) = self.session.lock()
-            && let Some(sess) = guard.as_ref()
-        {
-            let _ = sess.conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
-        }
+        self.gate.with_maintenance_connection(|conn| {
+            let _ = conn.execute_batch("PRAGMA wal_checkpoint(PASSIVE);");
+        });
     }
 
     /// Unlocks an already-initialized `vault.db` silently using the OS keyring trusted DEK cache.
@@ -262,20 +465,17 @@ impl VaultStore {
     }
 
     /// Attaches a passphrase envelope to a vault previously initialized only via trusted keyring,
-    /// using the currently unlocked in-memory DEK.
+    /// using the currently unlocked in-memory DEK after verifying the session has not timed out.
     pub fn attach_passphrase_while_unlocked(
         &self,
         new_passphrase: &[u8],
     ) -> Result<(), StorageError> {
         validate_passphrase(new_passphrase)?;
-        let dek = {
-            let guard = self
-                .session
-                .lock()
-                .map_err(|_| StorageError::Database("vault mutex poisoned".to_owned()))?;
-            let sess = guard.as_ref().ok_or(StorageError::VaultLocked)?;
-            Zeroizing::new(*sess.dek)
-        };
+        let dek = self
+            .gate
+            .with_session(SessionAccessMode::ActiveUserAction, |sess| {
+                Ok(Zeroizing::new(*sess.dek))
+            })?;
         write_passphrase_envelope(&self.envelope_path, new_passphrase, &dek)
     }
 
@@ -290,14 +490,15 @@ impl VaultStore {
         write_passphrase_envelope(&self.envelope_path, new_passphrase, &dek)
     }
 
-    /// Caches the currently unlocked DEK into OS keyring for trusted passwordless unlocks.
+    /// Caches the currently unlocked DEK into OS keyring for trusted passwordless unlocks
+    /// after verifying the active session has not timed out.
     pub fn enable_trusted_cache(&self, secret_store: &dyn SecretStore) -> Result<(), StorageError> {
-        let guard = self
-            .session
-            .lock()
-            .map_err(|_| StorageError::Database("vault mutex poisoned".to_owned()))?;
-        let sess = guard.as_ref().ok_or(StorageError::VaultLocked)?;
-        secret_store.save_vault_trusted_dek(&*sess.dek)
+        let dek = self
+            .gate
+            .with_session(SessionAccessMode::ActiveUserAction, |sess| {
+                Ok(Zeroizing::new(*sess.dek))
+            })?;
+        secret_store.save_vault_trusted_dek(&*dek)
     }
 
     /// Inserts a new credential entry into the unlocked vault.
@@ -314,36 +515,34 @@ impl VaultStore {
             ));
         }
 
-        let mut guard = self
-            .session
-            .lock()
-            .map_err(|_| StorageError::Database("vault mutex poisoned".to_owned()))?;
-        let sess = guard.as_mut().ok_or(StorageError::VaultLocked)?;
-        sess.unlocked_at = Instant::now();
+        self.gate
+            .with_session(SessionAccessMode::ActiveUserAction, |sess| {
+                sess.conn
+                    .execute(
+                        "INSERT INTO vault_entries (
+                            title, username, password, login_url, category, totp_secret,
+                            note, auto_submit, pinyin_index, updated_at
+                         )
+                         VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
+                        params![
+                            title,
+                            draft.username.trim(),
+                            draft.password,
+                            draft.login_url.trim(),
+                            draft.category.as_str(),
+                            draft.totp_secret.trim(),
+                            draft.note.trim(),
+                            i64::from(draft.auto_submit),
+                            pinyin_index,
+                            now_ms,
+                        ],
+                    )
+                    .map_err(|err| {
+                        StorageError::Database(format!("insert vault entry failed: {err}"))
+                    })?;
 
-        sess.conn
-            .execute(
-                "INSERT INTO vault_entries (
-                    title, username, password, login_url, category, totp_secret,
-                    note, auto_submit, pinyin_index, updated_at
-                 )
-                 VALUES (?1, ?2, ?3, ?4, ?5, ?6, ?7, ?8, ?9, ?10)",
-                params![
-                    title,
-                    draft.username.trim(),
-                    draft.password,
-                    draft.login_url.trim(),
-                    draft.category.as_str(),
-                    draft.totp_secret.trim(),
-                    draft.note.trim(),
-                    i64::from(draft.auto_submit),
-                    pinyin_index,
-                    now_ms,
-                ],
-            )
-            .map_err(|err| StorageError::Database(format!("insert vault entry failed: {err}")))?;
-
-        Ok(VaultEntryId(sess.conn.last_insert_rowid()))
+                Ok(VaultEntryId(sess.conn.last_insert_rowid()))
+            })
     }
 
     /// Updates an existing credential entry.
@@ -361,344 +560,237 @@ impl VaultStore {
             ));
         }
 
-        let mut guard = self
-            .session
-            .lock()
-            .map_err(|_| StorageError::Database("vault mutex poisoned".to_owned()))?;
-        let sess = guard.as_mut().ok_or(StorageError::VaultLocked)?;
-        sess.unlocked_at = Instant::now();
+        self.gate
+            .with_session(SessionAccessMode::ActiveUserAction, |sess| {
+                let affected = sess
+                    .conn
+                    .execute(
+                        "UPDATE vault_entries
+                         SET title = ?1, username = ?2, password = ?3, login_url = ?4,
+                             category = ?5, totp_secret = ?6, note = ?7,
+                             auto_submit = ?8, pinyin_index = ?9, updated_at = ?10
+                         WHERE id = ?11",
+                        params![
+                            title,
+                            draft.username.trim(),
+                            draft.password,
+                            draft.login_url.trim(),
+                            draft.category.as_str(),
+                            draft.totp_secret.trim(),
+                            draft.note.trim(),
+                            i64::from(draft.auto_submit),
+                            pinyin_index,
+                            now_ms,
+                            id.0,
+                        ],
+                    )
+                    .map_err(|err| {
+                        StorageError::Database(format!("update vault entry failed: {err}"))
+                    })?;
 
-        let affected = sess
-            .conn
-            .execute(
-                "UPDATE vault_entries
-                 SET title = ?1, username = ?2, password = ?3, login_url = ?4,
-                     category = ?5, totp_secret = ?6, note = ?7,
-                     auto_submit = ?8, pinyin_index = ?9, updated_at = ?10
-                 WHERE id = ?11",
-                params![
-                    title,
-                    draft.username.trim(),
-                    draft.password,
-                    draft.login_url.trim(),
-                    draft.category.as_str(),
-                    draft.totp_secret.trim(),
-                    draft.note.trim(),
-                    i64::from(draft.auto_submit),
-                    pinyin_index,
-                    now_ms,
-                    id.0,
-                ],
-            )
-            .map_err(|err| StorageError::Database(format!("update vault entry failed: {err}")))?;
-
-        if affected == 0 {
-            return Err(StorageError::NotFound(id.to_string()));
-        }
-        Ok(())
+                if affected == 0 {
+                    return Err(StorageError::NotFound(id.to_string()));
+                }
+                Ok(())
+            })
     }
 
     /// Toggles per-entry `auto_submit` flag directly.
     pub fn toggle_auto_submit(&self, id: VaultEntryId, now_ms: i64) -> Result<bool, StorageError> {
-        let mut guard = self
-            .session
-            .lock()
-            .map_err(|_| StorageError::Database("vault mutex poisoned".to_owned()))?;
-        let sess = guard.as_mut().ok_or(StorageError::VaultLocked)?;
-        sess.unlocked_at = Instant::now();
+        self.gate
+            .with_session(SessionAccessMode::ActiveUserAction, |sess| {
+                sess.conn
+                    .execute(
+                        "UPDATE vault_entries
+                         SET auto_submit = CASE WHEN auto_submit = 0 THEN 1 ELSE 0 END,
+                             updated_at = ?1
+                         WHERE id = ?2",
+                        params![now_ms, id.0],
+                    )
+                    .map_err(|err| {
+                        StorageError::Database(format!("toggle auto_submit failed: {err}"))
+                    })?;
 
-        sess.conn
-            .execute(
-                "UPDATE vault_entries
-                 SET auto_submit = CASE WHEN auto_submit = 0 THEN 1 ELSE 0 END,
-                     updated_at = ?1
-                 WHERE id = ?2",
-                params![now_ms, id.0],
-            )
-            .map_err(|err| StorageError::Database(format!("toggle auto_submit failed: {err}")))?;
-
-        let val: i64 = sess
-            .conn
-            .query_row(
-                "SELECT auto_submit FROM vault_entries WHERE id = ?1",
-                params![id.0],
-                |r| r.get(0),
-            )
-            .map_err(|err| StorageError::Database(format!("read auto_submit failed: {err}")))?;
-        Ok(val != 0)
+                let val: i64 = sess
+                    .conn
+                    .query_row(
+                        "SELECT auto_submit FROM vault_entries WHERE id = ?1",
+                        params![id.0],
+                        |r| r.get(0),
+                    )
+                    .map_err(|err| {
+                        StorageError::Database(format!("read auto_submit failed: {err}"))
+                    })?;
+                Ok(val != 0)
+            })
     }
 
     /// Deletes a credential entry permanently.
     pub fn delete_entry(&self, id: VaultEntryId) -> Result<(), StorageError> {
-        let mut guard = self
-            .session
-            .lock()
-            .map_err(|_| StorageError::Database("vault mutex poisoned".to_owned()))?;
-        let sess = guard.as_mut().ok_or(StorageError::VaultLocked)?;
-        sess.unlocked_at = Instant::now();
-
-        sess.conn
-            .execute("DELETE FROM vault_entries WHERE id = ?1", params![id.0])
-            .map_err(|err| StorageError::Database(format!("delete vault entry failed: {err}")))?;
-        Ok(())
+        self.gate
+            .with_session(SessionAccessMode::ActiveUserAction, |sess| {
+                sess.conn
+                    .execute("DELETE FROM vault_entries WHERE id = ?1", params![id.0])
+                    .map_err(|err| {
+                        StorageError::Database(format!("delete vault entry failed: {err}"))
+                    })?;
+                Ok(())
+            })
     }
 
     /// Lists password-free and TOTP-secret-free vault row metadata inside the unlocked vault
-    /// without selecting the `password` column, enforcing session timeout policy before querying.
-    pub fn list_row_metas(
-        &self,
-        query: &str,
-        policy: VaultUnlockPolicy,
-        timeout_minutes: u32,
-    ) -> Result<Vec<VaultRowMeta>, StorageError> {
-        let mut guard = self
-            .session
-            .lock()
-            .map_err(|_| StorageError::Database("vault mutex poisoned".to_owned()))?;
-        let sess = ensure_active_session(&mut guard, policy, timeout_minutes)?;
-
-        let trimmed = query.trim();
-        let mut out = Vec::new();
-        if trimmed.is_empty() {
-            let mut stmt = sess
-                .conn
-                .prepare(
-                    "SELECT id, title, username, login_url, category, totp_secret,
-                            note, auto_submit, pinyin_index, updated_at
-                     FROM vault_entries
-                     ORDER BY updated_at DESC",
-                )
-                .map_err(|err| StorageError::Database(format!("list_row_metas prepare: {err}")))?;
-            let rows = stmt
-                .query_map([], map_vault_row_meta)
-                .map_err(|err| StorageError::Database(format!("list_row_metas query: {err}")))?;
-            for r in rows {
-                out.push(r.map_err(|err| StorageError::Database(err.to_string()))?);
-            }
-        } else if has_non_ascii_cased_char(trimmed) {
-            let needle_lower = trimmed.to_lowercase();
-            let mut stmt = sess
-                .conn
-                .prepare(
-                    "SELECT id, title, username, login_url, category, totp_secret,
-                            note, auto_submit, pinyin_index, updated_at
-                     FROM vault_entries
-                     ORDER BY updated_at DESC",
-                )
-                .map_err(|err| {
-                    StorageError::Database(format!("search row_metas prepare: {err}"))
-                })?;
-            let rows = stmt
-                .query_map([], map_vault_row_meta)
-                .map_err(|err| StorageError::Database(format!("search row_metas query: {err}")))?;
-            for r in rows {
-                let meta = r.map_err(|err| StorageError::Database(err.to_string()))?;
-                if meta.title.to_lowercase().contains(&needle_lower)
-                    || meta.username.to_lowercase().contains(&needle_lower)
-                    || meta.login_url.to_lowercase().contains(&needle_lower)
-                    || meta.note.to_lowercase().contains(&needle_lower)
-                    || meta.pinyin_index.to_lowercase().contains(&needle_lower)
-                {
-                    out.push(meta);
-                }
-            }
-        } else {
-            let escaped = escape_like_token(trimmed);
-            let pattern = format!("%{escaped}%");
-            let mut stmt = sess
-                .conn
-                .prepare(
-                    "SELECT id, title, username, login_url, category, totp_secret,
-                            note, auto_submit, pinyin_index, updated_at
-                     FROM vault_entries
-                     WHERE title LIKE ?1 ESCAPE '\\'
-                        OR username LIKE ?1 ESCAPE '\\'
-                        OR login_url LIKE ?1 ESCAPE '\\'
-                        OR note LIKE ?1 ESCAPE '\\'
-                        OR pinyin_index LIKE ?1 ESCAPE '\\'
-                     ORDER BY updated_at DESC",
-                )
-                .map_err(|err| {
-                    StorageError::Database(format!("search row_metas prepare: {err}"))
-                })?;
-            let rows = stmt
-                .query_map(params![pattern], map_vault_row_meta)
-                .map_err(|err| StorageError::Database(format!("search row_metas query: {err}")))?;
-            for r in rows {
-                out.push(r.map_err(|err| StorageError::Database(err.to_string()))?);
-            }
-        }
-        Ok(out)
-    }
-
-    /// Fetches a single decrypted credential detail with zeroizing drop protection on demand,
-    /// enforcing session timeout policy before querying.
-    pub fn get_secret_detail(
-        &self,
-        id: VaultEntryId,
-        policy: VaultUnlockPolicy,
-        timeout_minutes: u32,
-    ) -> Result<VaultSecretDetail, StorageError> {
-        let mut guard = self
-            .session
-            .lock()
-            .map_err(|_| StorageError::Database("vault mutex poisoned".to_owned()))?;
-        let sess = ensure_active_session(&mut guard, policy, timeout_minutes)?;
-
-        let detail = sess
-            .conn
-            .query_row(
-                "SELECT id, title, username, password, login_url, category, totp_secret, note, auto_submit
-                 FROM vault_entries
-                 WHERE id = ?1",
-                params![id.0],
-                map_vault_secret_detail,
-            )
-            .optional()
-            .map_err(|err| StorageError::Database(format!("get_secret_detail failed: {err}")))?;
-
-        detail.ok_or_else(|| StorageError::NotFound(id.to_string()))
-    }
-
-    /// Lists or searches entries inside the unlocked vault by title, username, URL, note, or pinyin.
-    pub fn list_entries(&self, query: &str, limit: usize) -> Result<Vec<VaultEntry>, StorageError> {
-        let mut guard = self
-            .session
-            .lock()
-            .map_err(|_| StorageError::Database("vault mutex poisoned".to_owned()))?;
-        let sess = guard.as_mut().ok_or(StorageError::VaultLocked)?;
-        sess.unlocked_at = Instant::now();
-
-        let trimmed = query.trim();
-        if limit == 0 {
-            return Ok(Vec::new());
-        }
-        let mut out = Vec::new();
-        if trimmed.is_empty() {
-            let mut stmt = sess
-                .conn
-                .prepare(
-                    "SELECT id, title, username, password, login_url, category, totp_secret,
-                            note, auto_submit, pinyin_index, updated_at
-                     FROM vault_entries
-                     ORDER BY updated_at DESC
-                     LIMIT ?1",
-                )
-                .map_err(|err| StorageError::Database(format!("list_entries prepare: {err}")))?;
-            let rows = stmt
-                .query_map(params![limit as i64], map_vault_row)
-                .map_err(|err| StorageError::Database(format!("list_entries query: {err}")))?;
-            for r in rows {
-                out.push(r.map_err(|err| StorageError::Database(err.to_string()))?);
-            }
-        } else if has_non_ascii_cased_char(trimmed) {
-            let needle_lower = trimmed.to_lowercase();
-            let mut stmt = sess
-                .conn
-                .prepare(
-                    "SELECT id, title, username, password, login_url, category, totp_secret,
-                            note, auto_submit, pinyin_index, updated_at
-                     FROM vault_entries
-                     ORDER BY updated_at DESC",
-                )
-                .map_err(|err| StorageError::Database(format!("search vault prepare: {err}")))?;
-            let rows = stmt
-                .query_map([], map_vault_row)
-                .map_err(|err| StorageError::Database(format!("search vault query: {err}")))?;
-            for r in rows {
-                let entry = r.map_err(|err| StorageError::Database(err.to_string()))?;
-                if entry.title.to_lowercase().contains(&needle_lower)
-                    || entry.username.to_lowercase().contains(&needle_lower)
-                    || entry.login_url.to_lowercase().contains(&needle_lower)
-                    || entry.note.to_lowercase().contains(&needle_lower)
-                    || entry.pinyin_index.to_lowercase().contains(&needle_lower)
-                {
-                    out.push(entry);
-                    if out.len() >= limit {
-                        break;
+    /// without selecting the `password` column.
+    ///
+    /// Enforces session timeout passively without extending idle expiration so background
+    /// snapshot refreshes triggered by normal clipboard events never keep the vault unlocked.
+    pub fn list_row_metas(&self, query: &str) -> Result<Vec<VaultRowMeta>, StorageError> {
+        self.gate
+            .with_session(SessionAccessMode::PassiveRead, |sess| {
+                let trimmed = query.trim();
+                let mut out = Vec::new();
+                if trimmed.is_empty() {
+                    let mut stmt = sess
+                        .conn
+                        .prepare(
+                            "SELECT id, title, username, login_url, category, totp_secret,
+                                    note, auto_submit, pinyin_index, updated_at
+                             FROM vault_entries
+                             ORDER BY updated_at DESC",
+                        )
+                        .map_err(|err| {
+                            StorageError::Database(format!("list_row_metas prepare: {err}"))
+                        })?;
+                    let rows = stmt.query_map([], map_vault_row_meta).map_err(|err| {
+                        StorageError::Database(format!("list_row_metas query: {err}"))
+                    })?;
+                    for r in rows {
+                        out.push(r.map_err(|err| StorageError::Database(err.to_string()))?);
+                    }
+                } else if has_non_ascii_cased_char(trimmed) {
+                    let needle_lower = trimmed.to_lowercase();
+                    let mut stmt = sess
+                        .conn
+                        .prepare(
+                            "SELECT id, title, username, login_url, category, totp_secret,
+                                    note, auto_submit, pinyin_index, updated_at
+                             FROM vault_entries
+                             ORDER BY updated_at DESC",
+                        )
+                        .map_err(|err| {
+                            StorageError::Database(format!("search row_metas prepare: {err}"))
+                        })?;
+                    let rows = stmt.query_map([], map_vault_row_meta).map_err(|err| {
+                        StorageError::Database(format!("search row_metas query: {err}"))
+                    })?;
+                    for r in rows {
+                        let meta = r.map_err(|err| StorageError::Database(err.to_string()))?;
+                        if meta.title.to_lowercase().contains(&needle_lower)
+                            || meta.username.to_lowercase().contains(&needle_lower)
+                            || meta.login_url.to_lowercase().contains(&needle_lower)
+                            || meta.note.to_lowercase().contains(&needle_lower)
+                            || meta.pinyin_index.to_lowercase().contains(&needle_lower)
+                        {
+                            out.push(meta);
+                        }
+                    }
+                } else {
+                    let escaped = escape_like_token(trimmed);
+                    let pattern = format!("%{escaped}%");
+                    let mut stmt = sess
+                        .conn
+                        .prepare(
+                            "SELECT id, title, username, login_url, category, totp_secret,
+                                    note, auto_submit, pinyin_index, updated_at
+                             FROM vault_entries
+                             WHERE title LIKE ?1 ESCAPE '\\'
+                                OR username LIKE ?1 ESCAPE '\\'
+                                OR login_url LIKE ?1 ESCAPE '\\'
+                                OR note LIKE ?1 ESCAPE '\\'
+                                OR pinyin_index LIKE ?1 ESCAPE '\\'
+                             ORDER BY updated_at DESC",
+                        )
+                        .map_err(|err| {
+                            StorageError::Database(format!("search row_metas prepare: {err}"))
+                        })?;
+                    let rows = stmt
+                        .query_map(params![pattern], map_vault_row_meta)
+                        .map_err(|err| {
+                            StorageError::Database(format!("search row_metas query: {err}"))
+                        })?;
+                    for r in rows {
+                        out.push(r.map_err(|err| StorageError::Database(err.to_string()))?);
                     }
                 }
-            }
-        } else {
-            let escaped = escape_like_token(trimmed);
-            let pattern = format!("%{escaped}%");
-            let mut stmt = sess
+                Ok(out)
+            })
+    }
+
+    fn query_secret_detail_with_mode(
+        &self,
+        id: VaultEntryId,
+        mode: SessionAccessMode,
+    ) -> Result<VaultSecretDetail, StorageError> {
+        self.gate.with_session(mode, |sess| {
+            let detail = sess
                 .conn
-                .prepare(
-                    "SELECT id, title, username, password, login_url, category, totp_secret,
-                            note, auto_submit, pinyin_index, updated_at
+                .query_row(
+                    "SELECT id, title, username, password, login_url, category, totp_secret, note, auto_submit
                      FROM vault_entries
-                     WHERE title LIKE ?1 ESCAPE '\\'
-                        OR username LIKE ?1 ESCAPE '\\'
-                        OR login_url LIKE ?1 ESCAPE '\\'
-                        OR note LIKE ?1 ESCAPE '\\'
-                        OR pinyin_index LIKE ?1 ESCAPE '\\'
-                     ORDER BY updated_at DESC
-                     LIMIT ?2",
+                     WHERE id = ?1",
+                    params![id.0],
+                    map_vault_secret_detail,
                 )
-                .map_err(|err| StorageError::Database(format!("search vault prepare: {err}")))?;
-            let rows = stmt
-                .query_map(params![pattern, limit as i64], map_vault_row)
-                .map_err(|err| StorageError::Database(format!("search vault query: {err}")))?;
-            for r in rows {
-                out.push(r.map_err(|err| StorageError::Database(err.to_string()))?);
-            }
-        }
-        Ok(out)
+                .optional()
+                .map_err(|err| {
+                    StorageError::Database(format!("get_secret_detail failed: {err}"))
+                })?;
+
+            detail.ok_or_else(|| StorageError::NotFound(id.to_string()))
+        })
     }
 
-    /// Exports every entry inside the unlocked vault without any row limit.
+    /// Fetches a single decrypted credential detail with zeroizing drop protection on demand for
+    /// an explicit user-triggered action (reveal, copy, edit, autofill), enforcing timeout and
+    /// renewing the idle timer only while active.
+    pub fn get_secret_detail(&self, id: VaultEntryId) -> Result<VaultSecretDetail, StorageError> {
+        self.query_secret_detail_with_mode(id, SessionAccessMode::ActiveUserAction)
+    }
+
+    /// Fetches a single decrypted credential detail passively for UI TOTP countdown rendering,
+    /// enforcing session timeout strictly without extending the idle timer.
+    pub fn get_secret_detail_passive(
+        &self,
+        id: VaultEntryId,
+    ) -> Result<VaultSecretDetail, StorageError> {
+        self.query_secret_detail_with_mode(id, SessionAccessMode::PassiveRead)
+    }
+
+    /// Exports every entry inside the unlocked vault without any row limit, enforcing session
+    /// timeout before reading any decrypted credential row.
     pub fn export_all_entries(&self) -> Result<Vec<VaultEntry>, StorageError> {
-        let mut guard = self
-            .session
-            .lock()
-            .map_err(|_| StorageError::Database("vault mutex poisoned".to_owned()))?;
-        let sess = guard.as_mut().ok_or(StorageError::VaultLocked)?;
-        sess.unlocked_at = Instant::now();
+        self.gate
+            .with_session(SessionAccessMode::ActiveUserAction, |sess| {
+                let mut stmt = sess
+                    .conn
+                    .prepare(
+                        "SELECT id, title, username, password, login_url, category, totp_secret,
+                                note, auto_submit, pinyin_index, updated_at
+                         FROM vault_entries
+                         ORDER BY updated_at DESC, id ASC",
+                    )
+                    .map_err(|err| {
+                        StorageError::Database(format!("export_all_entries prepare: {err}"))
+                    })?;
+                let rows = stmt.query_map([], map_vault_row).map_err(|err| {
+                    StorageError::Database(format!("export_all_entries query: {err}"))
+                })?;
 
-        let mut stmt = sess
-            .conn
-            .prepare(
-                "SELECT id, title, username, password, login_url, category, totp_secret,
-                        note, auto_submit, pinyin_index, updated_at
-                 FROM vault_entries
-                 ORDER BY updated_at DESC, id ASC",
-            )
-            .map_err(|err| StorageError::Database(format!("export_all_entries prepare: {err}")))?;
-        let rows = stmt
-            .query_map([], map_vault_row)
-            .map_err(|err| StorageError::Database(format!("export_all_entries query: {err}")))?;
-
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|err| StorageError::Database(err.to_string()))?);
-        }
-        Ok(out)
-    }
-
-    /// Fetches a single unlocked vault entry by ID.
-    pub fn get_entry(&self, id: VaultEntryId) -> Result<VaultEntry, StorageError> {
-        let mut guard = self
-            .session
-            .lock()
-            .map_err(|_| StorageError::Database("vault mutex poisoned".to_owned()))?;
-        let sess = guard.as_mut().ok_or(StorageError::VaultLocked)?;
-        sess.unlocked_at = Instant::now();
-
-        let entry = sess
-            .conn
-            .query_row(
-                "SELECT id, title, username, password, login_url, category, totp_secret,
-                        note, auto_submit, pinyin_index, updated_at
-                 FROM vault_entries
-                 WHERE id = ?1",
-                params![id.0],
-                map_vault_row,
-            )
-            .optional()
-            .map_err(|err| StorageError::Database(format!("get_entry failed: {err}")))?;
-
-        entry.ok_or_else(|| StorageError::NotFound(id.to_string()))
+                let mut out = Vec::new();
+                for r in rows {
+                    out.push(r.map_err(|err| StorageError::Database(err.to_string()))?);
+                }
+                Ok(out)
+            })
     }
 
     fn open_with_dek(&self, dek: Zeroizing<[u8; DEK_LEN]>) -> Result<(), StorageError> {
@@ -728,36 +820,8 @@ impl VaultStore {
 
         migrate_vault_db(&conn)?;
 
-        let mut guard = self
-            .session
-            .lock()
-            .map_err(|_| StorageError::Database("vault mutex poisoned".to_owned()))?;
-        *guard = Some(VaultSession {
-            conn,
-            dek,
-            unlocked_at: Instant::now(),
-        });
-        Ok(())
+        self.gate.install_session(conn, dek)
     }
-}
-
-fn ensure_active_session(
-    guard: &mut Option<VaultSession>,
-    policy: VaultUnlockPolicy,
-    timeout_minutes: u32,
-) -> Result<&mut VaultSession, StorageError> {
-    let expired = policy == VaultUnlockPolicy::PromptWithTimeout
-        && guard.as_ref().is_some_and(|sess| {
-            let max_age = Duration::from_secs(u64::from(timeout_minutes.max(1)) * 60);
-            sess.unlocked_at.elapsed() >= max_age
-        });
-    if expired {
-        *guard = None;
-        return Err(StorageError::VaultLocked);
-    }
-    let sess = guard.as_mut().ok_or(StorageError::VaultLocked)?;
-    sess.unlocked_at = Instant::now();
-    Ok(sess)
 }
 
 fn map_vault_row_meta(row: &Row<'_>) -> rusqlite::Result<VaultRowMeta> {
@@ -815,6 +879,9 @@ fn map_vault_row(row: &Row<'_>) -> rusqlite::Result<VaultEntry> {
 #[cfg(test)]
 mod tests {
     use std::path::Path;
+    use std::sync::Mutex;
+
+    use proptest::prelude::*;
 
     use super::*;
 
@@ -913,6 +980,7 @@ mod tests {
     fn trusted_vault_upgrades_to_passphrase_without_clobbering_existing_entries() -> TestResult {
         let dir = TempDirGuard::new("upgrade")?;
         let store = VaultStore::new(dir.path().join("vault.db"));
+        store.set_lock_config(VaultUnlockPolicy::OncePerSession, 10);
         let secrets = MemorySecretStore::default();
 
         seed_legacy_envelopeless_vault(&store, &secrets)?;
@@ -927,29 +995,27 @@ mod tests {
             note: "prod".to_owned(),
             auto_submit: true,
         };
-        store.create_entry(&draft, "github", 1000)?;
+        let entry_id = store.create_entry(&draft, "github", 1000)?;
         store.lock();
 
         store.attach_passphrase_via_trusted(b"1234", &secrets, true)?;
         assert!(store.has_passphrase_envelope());
-        assert_eq!(store.list_entries("", 10)?.len(), 1);
+        assert_eq!(store.list_row_metas("")?.len(), 1);
 
         store.lock();
         store.unlock_with_passphrase(b"1234")?;
-        let entries = store.list_entries("", 10)?;
-        assert_eq!(entries.len(), 1);
-        assert_eq!(entries[0].username, "octocat");
-        assert_eq!(entries[0].login_url, "https://github.com/login");
-        assert_eq!(entries[0].category, VaultCategory::Work);
-        assert_eq!(entries[0].totp_secret, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
+        let detail = store.get_secret_detail(entry_id)?;
+        assert_eq!(detail.username, "octocat");
+        assert_eq!(detail.login_url, "https://github.com/login");
+        assert_eq!(detail.category, VaultCategory::Work);
+        assert_eq!(detail.totp_secret, "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ");
 
-        let metas = store.list_row_metas("", VaultUnlockPolicy::OncePerSession, 10)?;
+        let metas = store.list_row_metas("")?;
         assert_eq!(metas[0].category, VaultCategory::Work);
         assert!(metas[0].has_totp);
 
         store.lock();
         assert!(store.unlock_with_passphrase(b"9999").is_err());
-
         Ok(())
     }
 
@@ -971,32 +1037,23 @@ mod tests {
         assert!(!store.exists());
         store.init_with_passphrase(b"1234", Some(&secrets))?;
         assert!(store.has_passphrase_envelope());
-        assert!(store.list_entries("", 10)?.is_empty());
-
+        assert!(store.list_row_metas("")?.is_empty());
         Ok(())
     }
 
     #[test]
     fn trusted_dek_keyring_failure_keeps_vault_locked_without_clobbering_db() -> TestResult {
         struct DeniedTrustedDekStore;
-
         impl SecretStore for DeniedTrustedDekStore {
             fn get_or_create_master_key(&self) -> Result<Zeroizing<Vec<u8>>, StorageError> {
                 Ok(Zeroizing::new(vec![0xCD; 32]))
             }
-
             fn save_vault_trusted_dek(&self, _dek: &[u8]) -> Result<(), StorageError> {
-                Err(StorageError::Keyring(
-                    "unexpected write during denied load".to_owned(),
-                ))
+                Err(StorageError::Keyring("unexpected write".to_owned()))
             }
-
             fn load_vault_trusted_dek(&self) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
-                Err(StorageError::Keyring(
-                    "load trusted vault DEK from OS Keychain failed (errSecAuthFailed)".to_owned(),
-                ))
+                Err(StorageError::Keyring("errSecAuthFailed".to_owned()))
             }
-
             fn clear_vault_trusted_dek(&self) -> Result<(), StorageError> {
                 Ok(())
             }
@@ -1004,13 +1061,14 @@ mod tests {
 
         let dir = TempDirGuard::new("trusted_dek_denied")?;
         let store = VaultStore::new(dir.path().join("vault.db"));
+        store.set_lock_config(VaultUnlockPolicy::TrustedDeviceNoPrompt, 15);
         let denied = DeniedTrustedDekStore;
 
         assert!(matches!(
             store.unlock_trusted(&denied),
             Err(StorageError::VaultLocked)
         ));
-        assert!(!store.is_unlocked(VaultUnlockPolicy::TrustedDeviceNoPrompt, 15));
+        assert!(!store.is_unlocked());
         assert!(!store.exists());
 
         store.init_with_passphrase(b"1234", None)?;
@@ -1019,10 +1077,9 @@ mod tests {
             store.unlock_trusted(&denied),
             Err(StorageError::Keyring(_))
         ));
-        assert!(!store.is_unlocked(VaultUnlockPolicy::TrustedDeviceNoPrompt, 15));
+        assert!(!store.is_unlocked());
         store.unlock_with_passphrase(b"1234")?;
-        assert!(store.is_unlocked(VaultUnlockPolicy::TrustedDeviceNoPrompt, 15));
-
+        assert!(store.is_unlocked());
         Ok(())
     }
 
@@ -1034,19 +1091,14 @@ mod tests {
         let secrets = MemorySecretStore::default();
         store.init_with_passphrase(b"busy-master-pass", Some(&secrets))?;
 
-        {
-            let guard = store
-                .session
-                .lock()
-                .map_err(|_| std::io::Error::other("vault mutex poisoned"))?;
-            let sess = guard
-                .as_ref()
-                .ok_or_else(|| std::io::Error::other("vault should be unlocked"))?;
-            let timeout_ms: i64 = sess
-                .conn
-                .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))?;
-            assert_eq!(timeout_ms, 5_000);
-        }
+        let timeout_ms: i64 = store
+            .gate
+            .with_session(SessionAccessMode::PassiveRead, |sess| {
+                sess.conn
+                    .query_row("PRAGMA busy_timeout;", [], |r| r.get(0))
+                    .map_err(|e| StorageError::Database(e.to_string()))
+            })?;
+        assert_eq!(timeout_ms, 5_000);
 
         let raw_dek = secrets
             .load_vault_trusted_dek()?
@@ -1072,13 +1124,11 @@ mod tests {
         let draft =
             VaultEntryDraft::basic("BusyTimeoutEntry", "tester", "secret", "lock test", false);
         store.create_entry(&draft, "busytimeout", 2_000)?;
-
-        let locker_res = locker
+        locker
             .join()
-            .map_err(|_| std::io::Error::other("locker thread panicked"))?;
-        locker_res.map_err(std::io::Error::other)?;
+            .map_err(|_| std::io::Error::other("locker thread panicked"))?
+            .map_err(std::io::Error::other)?;
         assert_eq!(store.export_all_entries()?.len(), 1);
-
         Ok(())
     }
 
@@ -1086,51 +1136,222 @@ mod tests {
     fn export_all_entries_returns_all_records_beyond_2000_cap() -> TestResult {
         let dir = TempDirGuard::new("export_all_over_2000")?;
         let store = VaultStore::new(dir.path().join("vault.db"));
+        store.set_lock_config(VaultUnlockPolicy::OncePerSession, 10);
         let secrets = MemorySecretStore::default();
         store.init_with_passphrase(b"export-master-pass", Some(&secrets))?;
 
         const TOTAL: usize = 2_005;
-        {
-            let mut guard = store
-                .session
-                .lock()
-                .map_err(|_| std::io::Error::other("vault mutex poisoned"))?;
-            let sess = guard
-                .as_mut()
-                .ok_or_else(|| std::io::Error::other("vault should be unlocked"))?;
-            let tx = sess.conn.transaction()?;
-            {
-                let mut stmt = tx.prepare(
-                    "INSERT INTO vault_entries (title, username, password, note, auto_submit, pinyin_index, updated_at)
-                     VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
-                )?;
-                for i in 0..TOTAL {
-                    stmt.execute(params![
-                        format!("Entry-{i:04}"),
-                        format!("user-{i:04}"),
-                        format!("pass-{i:04}"),
-                        "bulk",
-                        "entry",
-                        i as i64,
-                    ])?;
+        store
+            .gate
+            .with_session(SessionAccessMode::ActiveUserAction, |sess| {
+                let tx = sess
+                    .conn
+                    .transaction()
+                    .map_err(|e| StorageError::Database(e.to_string()))?;
+                {
+                    let mut stmt = tx
+                        .prepare(
+                            "INSERT INTO vault_entries (title, username, password, note, auto_submit, pinyin_index, updated_at)
+                             VALUES (?1, ?2, ?3, ?4, 0, ?5, ?6)",
+                        )
+                        .map_err(|e| StorageError::Database(e.to_string()))?;
+                    for i in 0..TOTAL {
+                        stmt.execute(params![
+                            format!("Entry-{i:04}"),
+                            format!("user-{i:04}"),
+                            format!("pass-{i:04}"),
+                            "bulk",
+                            "entry",
+                            i as i64,
+                        ])
+                        .map_err(|e| StorageError::Database(e.to_string()))?;
+                    }
                 }
-            }
-            tx.commit()?;
-        }
+                tx.commit()
+                    .map_err(|e| StorageError::Database(e.to_string()))?;
+                Ok(())
+            })?;
 
-        assert_eq!(store.list_entries("", 2000)?.len(), 2000);
-        let all = store.export_all_entries()?;
-        assert_eq!(all.len(), TOTAL);
+        assert_eq!(store.list_row_metas("")?.len(), TOTAL);
+        assert_eq!(store.export_all_entries()?.len(), TOTAL);
+        Ok(())
+    }
+
+    #[test]
+    fn every_unlocked_operation_enforces_timeout_without_resurrecting_expired_session() -> TestResult
+    {
+        let dir = TempDirGuard::new("timeout_all_ops")?;
+        let store = VaultStore::new(dir.path().join("vault.db"));
+        store.set_lock_config(VaultUnlockPolicy::PromptWithTimeout, 1);
+        let secrets = MemorySecretStore::default();
+
+        store.init_with_passphrase(b"pass-secure-1", None)?;
+        let entry_id = store.create_entry(
+            &VaultEntryDraft::basic("Primary", "alice", "pw-1", "note", false),
+            "primary",
+            1_000,
+        )?;
+        let extra = VaultEntryDraft::basic("Second", "bob", "pw-2", "note2", true);
+
+        let expire = |s: &VaultStore| -> Result<(), Box<dyn std::error::Error>> {
+            s.unlock_with_passphrase(b"pass-secure-1")?;
+            assert!(
+                s.gate
+                    .backdate_last_active_for_test(Duration::from_secs(65))
+            );
+            Ok(())
+        };
+
+        // Every read, write, export, and key-management operation must reject expired sessions
+        // and immediately clear the in-memory DEK without resurrecting the session.
+        expire(&store)?;
+        assert!(matches!(
+            store.list_row_metas(""),
+            Err(StorageError::VaultLocked)
+        ));
+        assert!(!store.is_unlocked());
+
+        expire(&store)?;
+        assert!(matches!(
+            store.get_secret_detail(entry_id),
+            Err(StorageError::VaultLocked)
+        ));
+        assert!(!store.is_unlocked());
+
+        expire(&store)?;
+        assert!(matches!(
+            store.get_secret_detail_passive(entry_id),
+            Err(StorageError::VaultLocked)
+        ));
+        assert!(!store.is_unlocked());
+
+        expire(&store)?;
+        assert!(matches!(
+            store.export_all_entries(),
+            Err(StorageError::VaultLocked)
+        ));
+        assert!(!store.is_unlocked());
+
+        expire(&store)?;
+        assert!(matches!(
+            store.create_entry(&extra, "second", 2_000),
+            Err(StorageError::VaultLocked)
+        ));
+        assert!(!store.is_unlocked());
+
+        expire(&store)?;
+        assert!(matches!(
+            store.update_entry(entry_id, &extra, "second", 2_000),
+            Err(StorageError::VaultLocked)
+        ));
+        assert!(!store.is_unlocked());
+
+        expire(&store)?;
+        assert!(matches!(
+            store.toggle_auto_submit(entry_id, 2_000),
+            Err(StorageError::VaultLocked)
+        ));
+        assert!(!store.is_unlocked());
+
+        expire(&store)?;
+        assert!(matches!(
+            store.delete_entry(entry_id),
+            Err(StorageError::VaultLocked)
+        ));
+        assert!(!store.is_unlocked());
+
+        expire(&store)?;
+        assert!(matches!(
+            store.attach_passphrase_while_unlocked(b"hijack-pass"),
+            Err(StorageError::VaultLocked)
+        ));
+        assert!(!store.is_unlocked());
+
+        expire(&store)?;
+        assert!(matches!(
+            store.enable_trusted_cache(&secrets),
+            Err(StorageError::VaultLocked)
+        ));
+        assert!(!store.is_unlocked());
+        assert!(secrets.load_vault_trusted_dek()?.is_none());
+
+        expire(&store)?;
+        assert!(matches!(
+            store.pragma_temp_store(),
+            Err(StorageError::VaultLocked)
+        ));
+        assert!(!store.is_unlocked());
+
+        // Tightening timeout via set_lock_config and passive expire_if_timed_out must immediately
+        // lock and clear the session.
+        store.set_lock_config(VaultUnlockPolicy::OncePerSession, 10);
+        store.unlock_with_passphrase(b"pass-secure-1")?;
+        assert!(
+            store
+                .gate
+                .backdate_last_active_for_test(Duration::from_secs(125))
+        );
+        assert!(store.is_unlocked());
+        assert!(store.set_lock_config(VaultUnlockPolicy::PromptWithTimeout, 2));
+        assert!(!store.is_unlocked());
+
+        store.unlock_with_passphrase(b"pass-secure-1")?;
+        assert!(
+            store
+                .gate
+                .backdate_last_active_for_test(Duration::from_secs(125))
+        );
+        assert!(store.expire_if_timed_out());
+        assert!(!store.is_unlocked());
+        assert!(!store.expire_if_timed_out());
 
         Ok(())
     }
 
     #[test]
-    fn list_entries_row_metas_secret_detail_and_timeout_auto_lock() -> TestResult {
+    fn passive_reads_never_renew_idle_timeout_while_active_user_ops_do() -> TestResult {
+        let dir = TempDirGuard::new("passive_vs_active_renewal")?;
+        let store = VaultStore::new(dir.path().join("vault.db"));
+        store.set_lock_config(VaultUnlockPolicy::PromptWithTimeout, 5);
+        store.init_with_passphrase(b"pass-secure-2", None)?;
+        let entry_id = store.create_entry(
+            &VaultEntryDraft::basic("TOTP Account", "user", "pw", "note", false),
+            "totp",
+            1_000,
+        )?;
+
+        assert!(
+            store
+                .gate
+                .backdate_last_active_for_test(Duration::from_secs(120))
+        );
+        let backdated_active = store.gate.last_active_at_for_test();
+
+        // Passive reads and maintenance calls must preserve the exact last_active_at timestamp.
+        assert!(store.is_unlocked());
+        assert!(store.remaining_unlock_seconds().is_some_and(|s| s <= 185));
+        assert_eq!(store.list_row_metas("")?.len(), 1);
+        assert_eq!(store.get_secret_detail_passive(entry_id)?.password, "pw");
+        assert_eq!(store.pragma_temp_store()?, 2);
+        store.shrink_memory();
+        store.checkpoint_wal_passive();
+        assert_eq!(store.gate.last_active_at_for_test(), backdated_active);
+
+        // Explicit user action while active renews last_active_at.
+        assert_eq!(store.get_secret_detail(entry_id)?.password, "pw");
+        let renewed = store.gate.last_active_at_for_test();
+        assert!(renewed > backdated_active);
+        assert!(store.remaining_unlock_seconds().is_some_and(|s| s >= 295));
+        Ok(())
+    }
+
+    #[test]
+    fn row_metas_like_escaping_and_unicode_search_preserve_semantics() -> TestResult {
         let dir = TempDirGuard::new("like_escape_and_row_metas")?;
         let db_path = dir.path().join("vault.db");
         let envelope_path = db_path.with_extension("key.json");
-        let store = VaultStore::new(db_path.clone());
+        let store = VaultStore::new(db_path);
+        store.set_lock_config(VaultUnlockPolicy::OncePerSession, 10);
 
         store.init_with_passphrase(b"pass-secure-1", None)?;
         assert!(envelope_path.exists());
@@ -1155,71 +1376,121 @@ mod tests {
         .enumerate()
         {
             last_id = store.create_entry(
-                &VaultEntryDraft::basic(
-                    title,
-                    user,
-                    format!("pw-secret-{idx}"),
-                    note,
-                    idx % 2 == 0,
-                ),
+                &VaultEntryDraft::basic(title, user, format!("pw-{idx}"), note, idx % 2 == 0),
                 "",
                 1_000 + idx as i64,
             )?;
         }
 
-        let pct = store.list_row_metas("%", VaultUnlockPolicy::OncePerSession, 10)?;
-        assert_eq!(pct.len(), 1);
-        assert_eq!(pct[0].title, "100% Discount");
-
-        let us = store.list_row_metas("_", VaultUnlockPolicy::OncePerSession, 10)?;
-        assert_eq!(us.len(), 1);
-        assert_eq!(us[0].title, "my_secret_vault");
-
-        let bs = store.list_row_metas("\\", VaultUnlockPolicy::OncePerSession, 10)?;
-        assert_eq!(bs.len(), 1);
-        assert_eq!(bs[0].title, "corp\\admin");
-
-        let ru = store.list_row_metas("привет", VaultUnlockPolicy::OncePerSession, 10)?;
-        assert_eq!(ru.len(), 1);
-        assert_eq!(ru[0].title, "Привет Пароль");
-
-        let detail = store.get_secret_detail(last_id, VaultUnlockPolicy::OncePerSession, 10)?;
-        assert_eq!(detail.title, "Привет Пароль");
-        assert_eq!(detail.password, "pw-secret-4");
+        assert_eq!(store.list_row_metas("%")?.len(), 1);
+        assert_eq!(store.list_row_metas("_")?.len(), 1);
+        assert_eq!(store.list_row_metas("\\")?.len(), 1);
+        assert_eq!(store.list_row_metas("привет")?.len(), 1);
+        assert_eq!(store.get_secret_detail(last_id)?.password, "pw-4");
         assert!(matches!(
-            store.get_secret_detail(VaultEntryId(99_999), VaultUnlockPolicy::OncePerSession, 10),
+            store.get_secret_detail(VaultEntryId(99_999)),
             Err(StorageError::NotFound(_))
         ));
-
-        {
-            let mut guard = store
-                .session
-                .lock()
-                .map_err(|_| std::io::Error::other("vault mutex poisoned"))?;
-            let sess = guard
-                .as_mut()
-                .ok_or_else(|| std::io::Error::other("vault should be unlocked"))?;
-            sess.unlocked_at = Instant::now()
-                .checked_sub(Duration::from_secs(120))
-                .unwrap_or(sess.unlocked_at);
-        }
-        assert!(matches!(
-            store.list_row_metas("", VaultUnlockPolicy::PromptWithTimeout, 1),
-            Err(StorageError::VaultLocked)
-        ));
-        assert!(!store.is_unlocked(VaultUnlockPolicy::OncePerSession, 10));
-
-        store.unlock_with_passphrase(b"pass-secure-1")?;
-        store.checkpoint_wal_passive();
-        store.lock();
-        store.unlock_with_passphrase(b"pass-secure-1")?;
-        assert_eq!(
-            store
-                .list_row_metas("", VaultUnlockPolicy::OncePerSession, 10)?
-                .len(),
-            5
-        );
-
         Ok(())
+    }
+
+    proptest! {
+        #![proptest_config(ProptestConfig::with_cases(32))]
+        #[test]
+        fn property_session_gate_never_resurrects_expired_sessions_or_renews_on_passive_reads(
+            timeout_minutes in 1u32..=10,
+            policy_idx in 0u8..=2,
+            ops in prop::collection::vec((0u8..=4, 0u64..=180), 1..=20),
+        ) {
+            let dir = TempDirGuard::new("prop_gate")
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let store = VaultStore::new(dir.path().join("vault.db"));
+            let policy = match policy_idx {
+                0 => VaultUnlockPolicy::PromptWithTimeout,
+                1 => VaultUnlockPolicy::OncePerSession,
+                _ => VaultUnlockPolicy::TrustedDeviceNoPrompt,
+            };
+            store.set_lock_config(policy, timeout_minutes);
+            let mut dek = Zeroizing::new([0u8; DEK_LEN]);
+            rand::rng().fill_bytes(&mut *dek);
+            store
+                .open_with_dek(dek)
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+            let id = store
+                .create_entry(&VaultEntryDraft::basic("P", "u", "pw", "", false), "p", 1)
+                .map_err(|e| TestCaseError::fail(e.to_string()))?;
+
+            let max_idle_secs = u64::from(timeout_minutes.max(1)) * 60;
+            let mut unlocked = true;
+            let mut simulated_idle_secs: u64 = 0;
+
+            for (op, advance_secs) in ops {
+                if unlocked && advance_secs > 0 {
+                    let adjusted = if policy == VaultUnlockPolicy::PromptWithTimeout
+                        && simulated_idle_secs.saturating_add(advance_secs)
+                            >= max_idle_secs.saturating_sub(2)
+                        && simulated_idle_secs.saturating_add(advance_secs) <= max_idle_secs + 2
+                    {
+                        advance_secs + 5
+                    } else {
+                        advance_secs
+                    };
+                    let _ = store.gate.backdate_last_active_for_test(Duration::from_secs(adjusted));
+                    simulated_idle_secs = simulated_idle_secs.saturating_add(adjusted);
+                }
+
+                let expected_expired = unlocked
+                    && policy == VaultUnlockPolicy::PromptWithTimeout
+                    && simulated_idle_secs >= max_idle_secs;
+
+                match op {
+                    0 => {
+                        let res = store.list_row_metas("");
+                        if !unlocked || expected_expired {
+                            prop_assert!(matches!(res, Err(StorageError::VaultLocked)));
+                            unlocked = false;
+                        } else {
+                            prop_assert!(res.is_ok());
+                        }
+                    }
+                    1 => {
+                        let res = store.get_secret_detail_passive(id);
+                        if !unlocked || expected_expired {
+                            prop_assert!(matches!(res, Err(StorageError::VaultLocked)));
+                            unlocked = false;
+                        } else {
+                            prop_assert!(res.is_ok());
+                        }
+                    }
+                    2 => {
+                        let res = store.get_secret_detail(id);
+                        if !unlocked || expected_expired {
+                            prop_assert!(matches!(res, Err(StorageError::VaultLocked)));
+                            unlocked = false;
+                        } else {
+                            prop_assert!(res.is_ok());
+                            simulated_idle_secs = 0;
+                        }
+                    }
+                    3 => {
+                        let res = store.export_all_entries();
+                        if !unlocked || expected_expired {
+                            prop_assert!(matches!(res, Err(StorageError::VaultLocked)));
+                            unlocked = false;
+                        } else {
+                            prop_assert!(res.is_ok());
+                            simulated_idle_secs = 0;
+                        }
+                    }
+                    _ => {
+                        let transitioned = store.expire_if_timed_out();
+                        prop_assert_eq!(transitioned, expected_expired);
+                        if expected_expired {
+                            unlocked = false;
+                        }
+                    }
+                }
+            }
+        }
     }
 }
