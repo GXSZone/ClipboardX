@@ -328,7 +328,12 @@ jobs:
           path: dist/*
 
   publish:
-    needs: build
+    needs: [check_ci, verify_fallback, build]
+    if: >-
+      always()
+      && needs.check_ci.result == 'success'
+      && (needs.verify_fallback.result == 'success' || needs.verify_fallback.result == 'skipped')
+      && needs.build.result == 'success'
     runs-on: ubuntu-latest
     env:
       CARGO_INCREMENTAL: 0
