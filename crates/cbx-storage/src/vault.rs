@@ -464,6 +464,25 @@ impl VaultStore {
         self.open_with_dek(dek)
     }
 
+    /// Exports a zeroizing copy of the active in-memory DEK without renewing idle timeout,
+    /// returning `None` if the vault is locked or has already timed out.
+    pub fn export_unlocked_dek(&self) -> Option<Zeroizing<[u8; DEK_LEN]>> {
+        self.gate
+            .with_session(SessionAccessMode::PassiveRead, |sess| {
+                Ok(Zeroizing::new(*sess.dek))
+            })
+            .ok()
+    }
+
+    /// Restores an unlocked session directly from an in-memory DEK (used across daemon/UI IPC
+    /// boundaries so ephemeral UI workers resume an active session without re-running Argon2id).
+    pub fn restore_unlocked_session_with_dek(
+        &self,
+        dek: Zeroizing<[u8; DEK_LEN]>,
+    ) -> Result<(), StorageError> {
+        self.open_with_dek(dek)
+    }
+
     /// Attaches a passphrase envelope to a vault previously initialized only via trusted keyring,
     /// using the currently unlocked in-memory DEK after verifying the session has not timed out.
     pub fn attach_passphrase_while_unlocked(

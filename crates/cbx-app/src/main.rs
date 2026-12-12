@@ -8,6 +8,7 @@
 #[global_allocator]
 static GLOBAL_ALLOCATOR: mimalloc::MiMalloc = mimalloc::MiMalloc;
 
+pub mod daemon;
 pub mod diagnose;
 pub mod focus_driver;
 #[cfg(test)]
@@ -498,8 +499,16 @@ fn should_preinit_logging_for_cli(args: &[String]) -> bool {
             || arg == "--toggle"
             || arg == "--diagnose"
             || arg == "--smoke-test"
+            || arg == daemon::UI_WORKER_CLI_FLAG
+            || arg == daemon::DAEMON_SMOKE_CLI_FLAG
+            || arg == daemon::ISOLATED_SECRET_CLI_FLAG
             || arg.starts_with("--data-dir=")
+            || arg.starts_with("--open-settings=")
         {
+            continue;
+        }
+        if arg == daemon::OPEN_SETTINGS_CLI_FLAG {
+            let _ = iter.next();
             continue;
         }
         return true;
@@ -565,6 +574,91 @@ fn build_gpui_application() -> gpui_kit::Application {
     }
 }
 
+fn run_daemon_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
+    let (data_dir, _cleanup_guard) = match data_dir_override {
+        Some(dir) => (dir, TempSmokeDirGuard(None)),
+        None => {
+            let nanos = SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0);
+            let dir = std::env::temp_dir().join(format!(
+                "clipboardx_daemon_smoke_{}_{nanos}",
+                std::process::id()
+            ));
+            (dir.clone(), TempSmokeDirGuard(Some(dir)))
+        }
+    };
+
+    let completed = Arc::new(AtomicBool::new(false));
+    let watchdog_done = Arc::clone(&completed);
+    let _ = std::thread::Builder::new()
+        .name("clipboardx-daemon-smoke-watchdog".to_owned())
+        .spawn(move || {
+            std::thread::sleep(Duration::from_secs(30));
+            if !watchdog_done.load(Ordering::Acquire) {
+                let _ = writeln!(
+                    std::io::stderr(),
+                    "CLIPBOARDX_DAEMON_SMOKE_TIMEOUT: thin daemon smoke test did not finish within 30s"
+                );
+                std::process::exit(2);
+            }
+        });
+
+    let paths = AppPaths::from_root(data_dir.clone());
+    let _log_guard = logging::init_logging_at(&paths.logs_dir);
+    let outcome =
+        daemon::host::run_thin_daemon(paths, Some(&data_dir), true, true, || Ok(()), || {});
+    completed.store(true, Ordering::Release);
+    match outcome {
+        Ok(code) => {
+            let _ = writeln!(std::io::stdout(), "CLIPBOARDX_DAEMON_SMOKE_OK");
+            code
+        }
+        Err(err) => {
+            let _ = writeln!(std::io::stderr(), "CLIPBOARDX_DAEMON_SMOKE_ERR: {err}");
+            ExitCode::FAILURE
+        }
+    }
+}
+
+fn run_ephemeral_ui_worker(worker_args: daemon::UiWorkerLaunchArgs) -> ExitCode {
+    let paths = match AppPaths::resolve_default() {
+        Ok(p) => p,
+        Err(err) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "ClipboardX UI worker failed to resolve data directory: {err}"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+    let log_guard = logging::init_logging_at(&paths.logs_dir);
+    let runtime = match AppRuntime::bootstrap_ui_worker(paths, worker_args.isolated_local_secret) {
+        Ok(rt) => rt,
+        Err(err) => {
+            tracing::error!(error = %err, "ClipboardX ephemeral UI worker bootstrap failed");
+            let _ = writeln!(
+                std::io::stderr(),
+                "ClipboardX UI worker failed to initialize: {err}"
+            );
+            return ExitCode::FAILURE;
+        }
+    };
+
+    let initial_settings = worker_args.initial_settings_tab;
+    build_gpui_application().run(move |cx| {
+        gpui_kit::init(cx);
+        if should_remember_window_on_launch() {
+            runtime.platform.window_frame.remember_main_window();
+        }
+        runtime.emit_startup_migration_toast_if_any();
+        ShellController::start_with_initial_settings(runtime, false, initial_settings, cx);
+    });
+    drop(log_guard);
+    ExitCode::SUCCESS
+}
+
 fn main() -> ExitCode {
     if std::env::args_os().nth(1).as_deref() == Some(std::ffi::OsStr::new("--native-ocr-worker")) {
         run_native_ocr_worker_and_exit();
@@ -580,11 +674,19 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     }
 
+    let worker_args = daemon::parse_ui_worker_args(&cli_args);
+    if worker_args.is_ui_worker {
+        return run_ephemeral_ui_worker(worker_args);
+    }
+
     let smoke_cfg = parse_smoke_launch_config(
         &cli_args,
         std::env::var("CLIPBOARDX_SMOKE_TEST").ok().as_deref(),
         std::env::var("CLIPBOARDX_DATA_DIR").ok().as_deref(),
     );
+    if daemon::is_daemon_smoke_requested(&cli_args) {
+        return run_daemon_smoke_test(smoke_cfg.data_dir);
+    }
     if smoke_cfg.enabled {
         return run_smoke_test(smoke_cfg.data_dir);
     }
@@ -608,8 +710,10 @@ fn main() -> ExitCode {
 
     let Some(instance_guard) = platform.desktop.try_acquire_single_instance() else {
         if let Ok(paths) = AppPaths::resolve_default() {
-            let _ =
-                send_single_instance_wakeup(&paths.data_dir, wakeup_signal_kind(toggle_requested));
+            let sig = wakeup_signal_kind(toggle_requested);
+            if !platform.desktop.send_wakeup_fast(&paths.data_dir, sig) {
+                let _ = send_single_instance_wakeup(&paths.data_dir, sig);
+            }
         }
         return ExitCode::SUCCESS;
     };
@@ -640,6 +744,57 @@ fn main() -> ExitCode {
     if startup_guard.should_abort_startup() {
         tracing::error!("invalid ClipboardX update startup request");
         return ExitCode::FAILURE;
+    }
+
+    let use_thin_daemon = daemon::should_use_ephemeral_ui_worker(
+        &platform.capabilities(),
+        std::env::var(daemon::SINGLE_PROCESS_ENV_VAR)
+            .ok()
+            .as_deref(),
+    );
+    if use_thin_daemon {
+        let cli_data_dir = cbx_engine::extract_cli_data_dir_arg(&cli_args);
+        let recovery_notice = startup_guard.take_recovery_notice();
+        let startup_guard_cell = std::cell::RefCell::new(startup_guard);
+        let daemon_result = daemon::host::run_thin_daemon(
+            paths.clone(),
+            cli_data_dir.as_deref(),
+            start_minimized,
+            false,
+            || {
+                startup_guard_cell
+                    .borrow_mut()
+                    .mark_opening_data()
+                    .map_err(cbx_model::ClipboardXError::from)
+            },
+            || {
+                startup_guard_cell.borrow_mut().confirm_startup_ready();
+                if let Some(notice) = recovery_notice {
+                    std::thread::spawn(move || present_update_recovery_notice(&notice));
+                }
+            },
+        );
+        let exit_code = match daemon_result {
+            Ok(code) => code,
+            Err(err) => {
+                let err_text = err.to_string();
+                startup_guard_cell
+                    .borrow_mut()
+                    .mark_startup_failed(&err_text);
+                tracing::error!(error = %err, "ClipboardX thin daemon bootstrap failed");
+                let _ = writeln!(std::io::stderr(), "ClipboardX failed to initialize: {err}");
+                if !is_update_handoff_launch(&cli_args) {
+                    present_bootstrap_failure_dialog(&paths, &err_text);
+                }
+                return ExitCode::FAILURE;
+            }
+        };
+        drop(log_guard);
+        drop(instance_guard);
+        if runtime::take_relaunch_on_exit() {
+            spawn_relaunch_after_lock_release(&cli_args);
+        }
+        return exit_code;
     }
 
     let runtime = match AppRuntime::bootstrap_with_paths(paths.clone(), || {

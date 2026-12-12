@@ -11,8 +11,7 @@ use std::thread;
 use std::time::Duration;
 
 use cbx_engine::{
-    AppPaths, ClipboardService, CoreEngine, CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP,
-    EngineWakeup, VaultService,
+    AppPaths, ClipboardService, CoreEngine, CoreEngineActor, EngineWakeup, VaultService,
 };
 use cbx_model::{
     AppConfig, ClipboardXError, PlatformCapabilities, SecretStorePolicy, StorageError,
@@ -88,14 +87,23 @@ impl Drop for StorageInitWatchdog {
     }
 }
 
-/// Opens keyless CAS blobs, standard plaintext `history.db` (performing one-time automatic shadow
-/// decryption only when a legacy `v0.7.x` encrypted header is detected), and mandatory-encrypted
-/// `vault.db`, then spawns the dedicated single-writer [`CoreEngineActor`] thread.
-pub(super) fn spawn_isolated_engine_actor(
+/// Engine hydration strategy balancing ultra-fast interactive startup against zero-RAM thin-daemon standby.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum EngineBootstrapMode {
+    /// Interactive UI mode hydrating up to `initial_hot_soft_cap` entries before publishing the first snapshot.
+    Interactive { initial_hot_soft_cap: usize },
+    /// Thin background daemon mode skipping hot-index preloading and snapshot materialization altogether.
+    DaemonHeadless,
+}
+
+/// Opens storage repositories under the sole storage boundary and spawns a [`CoreEngineActor`]
+/// configured with the requested [`EngineBootstrapMode`].
+pub(crate) fn spawn_isolated_engine_actor_with_mode(
     paths: &AppPaths,
     config: AppConfig,
     caps: &PlatformCapabilities,
     isolated_local_secret: bool,
+    mode: EngineBootstrapMode,
     wakeup: Option<EngineWakeup>,
     before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
 ) -> Result<(CoreEngineActor, SyncCredentialsStore), ClipboardXError> {
@@ -137,16 +145,24 @@ pub(super) fn spawn_isolated_engine_actor(
     let sync_credentials = SyncCredentialsStore(Arc::clone(&secret_store));
     let vault_store = VaultStore::new(paths.vault_db_path.clone());
     let vault = VaultService::new(vault_store, secret_store);
-    if !isolated_local_secret
-        && caps.secret_store_state().is_supported()
-        && vault.exists()
-        && let Err(err) = vault.try_unlock_trusted(config.vault_unlock_policy)
-    {
-        tracing::warn!(error = %err, "trusted vault unlock skipped during bootstrap");
-    }
 
-    let engine =
-        CoreEngine::with_options(service, vault, config, DEFAULT_HOT_INDEX_SOFT_CAP, wakeup)?;
+    let engine = match mode {
+        EngineBootstrapMode::Interactive {
+            initial_hot_soft_cap,
+        } => {
+            if !isolated_local_secret
+                && caps.secret_store_state().is_supported()
+                && vault.exists()
+                && let Err(err) = vault.try_unlock_trusted(config.vault_unlock_policy)
+            {
+                tracing::warn!(error = %err, "trusted vault unlock skipped during bootstrap");
+            }
+            CoreEngine::with_options(service, vault, config, initial_hot_soft_cap, wakeup)?
+        }
+        EngineBootstrapMode::DaemonHeadless => {
+            CoreEngine::daemon_headless(service, vault, config, wakeup)?
+        }
+    };
     let actor = CoreEngineActor::spawn(engine)?;
     Ok((actor, sync_credentials))
 }

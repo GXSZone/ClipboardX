@@ -176,7 +176,7 @@ impl ListItemStyle {
 }
 
 /// Nine-page borderless settings center navigation sections organized into three semantic groups.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 pub enum SettingsTab {
     #[default]
     GeneralPaste,

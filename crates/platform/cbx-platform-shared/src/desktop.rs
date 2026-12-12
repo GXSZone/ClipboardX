@@ -183,6 +183,22 @@ pub trait DesktopBackend: Send + Sync {
     /// process lifetime, or `None` if another ClipboardX instance is already running.
     fn try_acquire_single_instance(&self) -> Option<Box<dyn Send>>;
 
+    /// Delivers a sub-millisecond secondary-instance wakeup directly to a running instance over
+    /// an OS-native local socket when supported; returns `false` so callers fall back to file signals.
+    fn send_wakeup_fast(&self, _data_dir: &Path, _signal: SingleInstanceWakeup) -> bool {
+        false
+    }
+
+    /// Starts an event-driven zero-idle-CPU local wakeup listener for secondary CLI launches
+    /// (`clipboardx --toggle` / `clipboardx`), returning an RAII stop guard when supported.
+    fn start_wakeup_listener(
+        &self,
+        _data_dir: &Path,
+        _on_wakeup: Arc<dyn Fn(SingleInstanceWakeup) + Send + Sync>,
+    ) -> Option<Box<dyn Send>> {
+        None
+    }
+
     /// Synchronizes OS launch-at-startup registration for the current executable.
     fn sync_launch_at_startup(&self, enabled: bool) -> Result<(), PlatformError>;
 

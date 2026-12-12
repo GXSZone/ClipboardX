@@ -4,9 +4,11 @@
 //! synchronization, and a pure-Rust D-Bus StatusNotifierItem system tray powered by `ksni`
 //! (`assume_sni_available(true)`) with zero GTK, `libappindicator`, or `tray-icon` dependency.
 
+use std::path::{Path, PathBuf};
+use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cbx_model::{NativeTrayLabels, OsKind, PlatformError, TrayAction};
+use cbx_model::{NativeTrayLabels, OsKind, PlatformError, SingleInstanceWakeup, TrayAction};
 use cbx_platform_shared::{
     BRAND_TRAY_ICON_PNG, DesktopBackend, FileSingleInstanceLock, ShutdownFlushHook,
     ShutdownFlushSlot, ShutdownHookGuard, TrayCallbackDispatchSlot, TrayController,
@@ -266,9 +268,172 @@ mod ksni_imp {
     }
 }
 
+/// Computes the per-user Unix domain socket path for sub-millisecond CLI wakeup delivery.
+pub fn wakeup_socket_path_for(base_dir: &Path, user_tag: &str) -> PathBuf {
+    let safe_user: String = user_tag
+        .chars()
+        .filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_')
+        .take(32)
+        .collect();
+    let suffix = if safe_user.is_empty() {
+        "user"
+    } else {
+        safe_user.as_str()
+    };
+    base_dir.join(format!("clipboardx-wakeup-{suffix}.sock"))
+}
+
+/// Encodes a [`SingleInstanceWakeup`] into its 1-byte Unix socket wire opcode.
+pub const fn encode_wakeup_byte(signal: SingleInstanceWakeup) -> u8 {
+    match signal {
+        SingleInstanceWakeup::Toggle => b'T',
+        SingleInstanceWakeup::Wake => b'W',
+    }
+}
+
+/// Decodes a 1-byte Unix socket wakeup opcode into [`SingleInstanceWakeup`].
+pub const fn decode_wakeup_byte(byte: u8) -> Option<SingleInstanceWakeup> {
+    match byte {
+        b'T' | b't' => Some(SingleInstanceWakeup::Toggle),
+        b'W' | b'w' => Some(SingleInstanceWakeup::Wake),
+        _ => None,
+    }
+}
+
+#[cfg(target_os = "linux")]
+mod unix_wakeup {
+    use std::fs;
+    use std::io::{Read, Write};
+    use std::os::unix::fs::PermissionsExt;
+    use std::os::unix::net::{UnixListener, UnixStream};
+    use std::path::PathBuf;
+    use std::sync::Arc;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    use cbx_model::SingleInstanceWakeup;
+
+    use super::{decode_wakeup_byte, encode_wakeup_byte, wakeup_socket_path_for};
+
+    const STOP_OPCODE: u8 = b'Q';
+
+    fn default_wakeup_socket_path() -> PathBuf {
+        let base = std::env::var_os("XDG_RUNTIME_DIR")
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+            .unwrap_or_else(std::env::temp_dir);
+        let user_tag = std::env::var("USER")
+            .or_else(|_| std::env::var("USERNAME"))
+            .unwrap_or_else(|_| "user".to_owned());
+        wakeup_socket_path_for(&base, &user_tag)
+    }
+
+    pub(super) fn send_fast(signal: SingleInstanceWakeup) -> bool {
+        let path = default_wakeup_socket_path();
+        let Ok(mut stream) = UnixStream::connect(&path) else {
+            return false;
+        };
+        let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
+        stream.write_all(&[encode_wakeup_byte(signal)]).is_ok()
+    }
+
+    struct UnixWakeupListenerGuard {
+        path: PathBuf,
+        stop: Arc<AtomicBool>,
+        handle: Option<JoinHandle<()>>,
+    }
+
+    impl Drop for UnixWakeupListenerGuard {
+        fn drop(&mut self) {
+            self.stop.store(true, Ordering::Release);
+            if let Ok(mut stream) = UnixStream::connect(&self.path) {
+                let _ = stream.set_write_timeout(Some(Duration::from_millis(100)));
+                let _ = stream.write_all(&[STOP_OPCODE]);
+            }
+            if let Some(handle) = self.handle.take() {
+                let _ = handle.join();
+            }
+            let _ = fs::remove_file(&self.path);
+        }
+    }
+
+    pub(super) fn start_listener(
+        on_wakeup: Arc<dyn Fn(SingleInstanceWakeup) + Send + Sync>,
+    ) -> Option<Box<dyn Send>> {
+        let path = default_wakeup_socket_path();
+        if let Some(parent) = path.parent() {
+            let _ = fs::create_dir_all(parent);
+        }
+        let _ = fs::remove_file(&path);
+        let listener = UnixListener::bind(&path).ok()?;
+        let _ = fs::set_permissions(&path, fs::Permissions::from_mode(0o600));
+
+        let stop = Arc::new(AtomicBool::new(false));
+        let stop_flag = Arc::clone(&stop);
+        let handle = thread::Builder::new()
+            .name("clipboardx-wakeup-sock".to_owned())
+            .spawn(move || {
+                for incoming in listener.incoming() {
+                    if stop_flag.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(mut stream) = incoming else {
+                        continue;
+                    };
+                    let _ = stream.set_read_timeout(Some(Duration::from_millis(200)));
+                    let mut buf = [0u8; 1];
+                    if stream.read_exact(&mut buf).is_ok() {
+                        if buf[0] == STOP_OPCODE || stop_flag.load(Ordering::Acquire) {
+                            break;
+                        }
+                        if let Some(signal) = decode_wakeup_byte(buf[0]) {
+                            on_wakeup(signal);
+                        }
+                    }
+                }
+            })
+            .ok()?;
+
+        Some(Box::new(UnixWakeupListenerGuard {
+            path,
+            stop,
+            handle: Some(handle),
+        }))
+    }
+}
+
 impl DesktopBackend for LinuxDesktopBackend {
     fn try_acquire_single_instance(&self) -> Option<Box<dyn Send>> {
         FileSingleInstanceLock::try_acquire_default().map(|lock| Box::new(lock) as Box<dyn Send>)
+    }
+
+    fn send_wakeup_fast(&self, _data_dir: &Path, signal: SingleInstanceWakeup) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            unix_wakeup::send_fast(signal)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = signal;
+            false
+        }
+    }
+
+    fn start_wakeup_listener(
+        &self,
+        _data_dir: &Path,
+        on_wakeup: Arc<dyn Fn(SingleInstanceWakeup) + Send + Sync>,
+    ) -> Option<Box<dyn Send>> {
+        #[cfg(target_os = "linux")]
+        {
+            unix_wakeup::start_listener(on_wakeup)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = on_wakeup;
+            None
+        }
     }
 
     fn sync_launch_at_startup(&self, enabled: bool) -> Result<(), PlatformError> {
@@ -450,5 +615,23 @@ mod tests {
         drop(guard);
         TEST_SLOT.invoke_lock_free();
         assert_eq!(hits.load(Ordering::Acquire), 1);
+    }
+
+    #[test]
+    fn unix_wakeup_socket_path_and_opcodes_roundtrip_safely() {
+        let path = wakeup_socket_path_for(Path::new("/run/user/1000"), "alice/../../bad");
+        assert_eq!(
+            path,
+            PathBuf::from("/run/user/1000/clipboardx-wakeup-alicebad.sock")
+        );
+        assert_eq!(
+            decode_wakeup_byte(encode_wakeup_byte(SingleInstanceWakeup::Toggle)),
+            Some(SingleInstanceWakeup::Toggle)
+        );
+        assert_eq!(
+            decode_wakeup_byte(encode_wakeup_byte(SingleInstanceWakeup::Wake)),
+            Some(SingleInstanceWakeup::Wake)
+        );
+        assert_eq!(decode_wakeup_byte(b'Q'), None);
     }
 }

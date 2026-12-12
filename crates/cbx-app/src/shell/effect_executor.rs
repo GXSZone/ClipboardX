@@ -302,6 +302,70 @@ pub(super) fn schedule_main_window_placement(
     .detach();
 }
 
+/// Returns `true` when an ephemeral `--ui-worker` has no visible panel, desktop pin stickers,
+/// modal dialogs, color loupe, or active background downloads and can safely exit to reclaim 100%
+/// of GPU/font/allocator RAM back to the OS kernel.
+pub(super) fn can_exit_ephemeral_ui_worker(shell: &ShellController) -> bool {
+    shell.runtime.is_ephemeral_ui_worker()
+        && (shell.active_window.is_none() || shell.main_window_hidden)
+        && !shell.main_window_opening
+        && shell.pin_stickers.is_empty()
+        && shell.color_loupe_window.is_none()
+        && !shell.color_loupe_opening
+        && !shell.runtime.has_active_modal_dialog()
+        && !matches!(
+            shell.runtime.update_status(),
+            crate::runtime::UpdateStatus::Downloading(_)
+        )
+        && !matches!(
+            shell.runtime.ocr_download_status(),
+            crate::runtime::OcrDownloadStatus::Downloading { .. }
+        )
+}
+
+/// Applies daemon-pushed IPC events inside an ephemeral `--ui-worker`, returning `true` if
+/// local history/status chrome should refresh.
+pub(super) fn handle_worker_ui_events(
+    shell: &mut ShellController,
+    updates: &[crate::runtime::UiEvent],
+    cx: &mut App,
+) -> bool {
+    use crate::runtime::UiEvent;
+    let mut state_changed = false;
+    for ev in updates {
+        match *ev {
+            UiEvent::WorkerHistoryReload => {
+                let _ = shell.runtime.engine.reload_from_storage();
+            }
+            UiEvent::WorkerPausedChanged(paused) => {
+                shell.runtime.sync_remote_paused_state(paused);
+                state_changed = true;
+            }
+            UiEvent::WorkerIgnoreNextCopyChanged(armed) => {
+                shell.runtime.sync_remote_ignore_next_copy(armed);
+                state_changed = true;
+            }
+            UiEvent::WorkerOpenSettings(tab) => {
+                if let Some(t) = tab {
+                    shell.show_settings_tab_inline(t, cx);
+                } else {
+                    shell.show_settings_inline(cx);
+                }
+            }
+            UiEvent::WorkerTogglePanel => {
+                if shell.is_full_panel_visible(cx) {
+                    shell.dismiss_panel_explicitly(360, cx);
+                } else {
+                    shell.show_panel(cx);
+                }
+            }
+            UiEvent::WorkerShowPanel => shell.show_panel(cx),
+            _ => {}
+        }
+    }
+    state_changed
+}
+
 /// Defers resident main-window native hiding outside active GPUI `App` borrows, falling back to
 /// `window.remove_window()` only on compositors (such as native Wayland) where client-driven
 /// unmap/remap is unsupported.
@@ -337,44 +401,54 @@ pub(super) fn schedule_main_window_hide(
                 }
             });
         }
-        // Give the GPU driver (e.g. Mesa Vulkan on Wayland) a short grace window to finalize
-        // asynchronous swapchain / buffer destruction, then purge allocator segments immediately.
+
+        // In Linux dual-process mode, exit the ephemeral UI worker shortly after panel dismissal
+        // so the kernel physically reclaims 100% of Vulkan/Mesa/Fontconfig pages while the thin
+        // daemon continues serving clipboard, hotkeys, and tray in 3-8 MiB RSS.
+        let is_ephemeral = cx.update(|_| {
+            weak_ctrl
+                .upgrade()
+                .is_some_and(|ctrl| ctrl.borrow().runtime.is_ephemeral_ui_worker())
+        });
+        if is_ephemeral {
+            cx.background_executor()
+                .timer(Duration::from_millis(50))
+                .await;
+            if guard_cell.get() != token {
+                return;
+            }
+            let exited = cx.update(|cx| {
+                if let Some(ctrl) = weak_ctrl.upgrade() {
+                    let mut shell = ctrl.borrow_mut();
+                    if can_exit_ephemeral_ui_worker(&shell) {
+                        shell.shutdown_and_quit(cx);
+                        return true;
+                    }
+                }
+                false
+            });
+            if exited {
+                return;
+            }
+        }
+
+        // Give the GPU driver a short grace window to finalize swapchain destruction before
+        // returning idle storage and allocator pages to the OS in resident mode.
         cx.background_executor()
             .timer(Duration::from_millis(200))
             .await;
         if guard_cell.get() != token {
             return;
         }
-        let window_destroyed = cx.update(|_| {
+        cx.update(|_| {
             if let Some(ctrl) = weak_ctrl.upgrade() {
                 let shell = ctrl.borrow();
                 if shell.main_window_hidden || shell.active_window.is_none() {
                     shell.runtime.reclaim_storage_memory();
                     shell.runtime.platform.system.trim_process_working_set();
                 }
-                shell.active_window.is_none()
-            } else {
-                false
             }
         });
-        if window_destroyed {
-            // Follow up right after the 2s zero-window `WgpuContext` teardown on Linux so freshly
-            // freed Vulkan driver allocations return to the OS kernel without waiting 60s.
-            cx.background_executor()
-                .timer(Duration::from_millis(2_300))
-                .await;
-            if guard_cell.get() != token {
-                return;
-            }
-            cx.update(|_| {
-                if let Some(ctrl) = weak_ctrl.upgrade() {
-                    let shell = ctrl.borrow();
-                    if shell.active_window.is_none() {
-                        shell.runtime.platform.system.trim_process_working_set();
-                    }
-                }
-            });
-        }
     })
     .detach();
 }

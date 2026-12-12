@@ -258,6 +258,7 @@ impl ShellController {
                 self.show_settings_inline(cx);
             }
             TrayAction::Quit => {
+                self.runtime.request_daemon_quit();
                 self.shutdown_and_quit(cx);
             }
         }

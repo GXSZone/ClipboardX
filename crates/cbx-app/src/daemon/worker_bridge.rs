@@ -1,0 +1,292 @@
+//! Ephemeral UI worker client side of the anonymous stdio pipe RPC channel.
+//!
+//! Sends clipboard writes, confidential scrubs, auto-paste commands, vault session handoffs,
+//! and config reloads to the resident thin daemon while receiving live push events (`ShowPanel`,
+//! `TogglePanel`, `OpenSettings`, `HistoryUpdated`, `Shutdown`) on a dedicated reader thread.
+
+use std::collections::HashMap;
+use std::io::{self, BufRead, BufReader, Write};
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::mpsc::{self, SyncSender};
+use std::sync::{Arc, Mutex};
+use std::thread;
+use std::time::Duration;
+
+use cbx_model::{
+    ClipboardPayload, ClipboardWriteBatch, ForegroundWindowToken, PlatformError, SettingsTab,
+    VaultSecretDetail,
+};
+use cbx_platform::AutofillAction;
+use zeroize::Zeroizing;
+
+use super::ipc::{
+    DaemonToWorkerMsg, WorkerToDaemonMsg, decode_dek_hex, decode_ipc_frame, encode_autofill_action,
+    encode_dek_hex, encode_ipc_frame,
+};
+
+const RPC_ACK_TIMEOUT: Duration = Duration::from_millis(2_000);
+
+/// Push notifications received from the parent thin daemon over `stdin`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum WorkerPushEvent {
+    ShowPanel,
+    TogglePanel,
+    OpenSettings(Option<SettingsTab>),
+    HistoryUpdated,
+    PausedChanged(bool),
+    IgnoreNextCopyChanged(bool),
+    Shutdown,
+    ParentDisconnected,
+}
+
+enum PendingReply {
+    Ack(Result<(), PlatformError>),
+    VaultDek(Option<Zeroizing<[u8; 32]>>),
+}
+
+/// Thread-safe RPC client owned by an ephemeral `--ui-worker` process.
+pub struct WorkerIpcClient {
+    writer: Mutex<io::Stdout>,
+    next_req_id: AtomicU64,
+    pending: Arc<Mutex<HashMap<u64, SyncSender<PendingReply>>>>,
+}
+
+impl WorkerIpcClient {
+    /// Connects to parent daemon `stdin`/`stdout` pipes and starts the background reader thread
+    /// dispatching push events through `on_push`.
+    pub fn connect(on_push: Arc<dyn Fn(WorkerPushEvent) + Send + Sync + 'static>) -> Arc<Self> {
+        let pending: Arc<Mutex<HashMap<u64, SyncSender<PendingReply>>>> =
+            Arc::new(Mutex::new(HashMap::new()));
+        let pending_reader = Arc::clone(&pending);
+
+        let _ = thread::Builder::new()
+            .name("clipboardx-worker-ipc-rx".to_owned())
+            .spawn(move || {
+                let stdin = io::stdin();
+                let mut reader = BufReader::new(stdin.lock());
+                let mut line = String::new();
+                loop {
+                    line.clear();
+                    match reader.read_line(&mut line) {
+                        Ok(0) => {
+                            on_push(WorkerPushEvent::ParentDisconnected);
+                            break;
+                        }
+                        Ok(_) => {
+                            let Some(msg) = decode_ipc_frame::<DaemonToWorkerMsg>(&line) else {
+                                continue;
+                            };
+                            match msg {
+                                DaemonToWorkerMsg::Ack { req_id, ok, error } => {
+                                    let reply = if ok {
+                                        Ok(())
+                                    } else {
+                                        Err(PlatformError::Clipboard(error.unwrap_or_else(|| {
+                                            "daemon clipboard operation failed".to_owned()
+                                        })))
+                                    };
+                                    if let Ok(mut map) = pending_reader.lock()
+                                        && let Some(tx) = map.remove(&req_id)
+                                    {
+                                        let _ = tx.send(PendingReply::Ack(reply));
+                                    }
+                                }
+                                DaemonToWorkerMsg::VaultDekReply { req_id, dek_hex } => {
+                                    let decoded = dek_hex.as_deref().and_then(decode_dek_hex);
+                                    if let Ok(mut map) = pending_reader.lock()
+                                        && let Some(tx) = map.remove(&req_id)
+                                    {
+                                        let _ = tx.send(PendingReply::VaultDek(decoded));
+                                    }
+                                }
+                                DaemonToWorkerMsg::ShowPanel => {
+                                    on_push(WorkerPushEvent::ShowPanel);
+                                }
+                                DaemonToWorkerMsg::TogglePanel => {
+                                    on_push(WorkerPushEvent::TogglePanel);
+                                }
+                                DaemonToWorkerMsg::OpenSettings { tab } => {
+                                    on_push(WorkerPushEvent::OpenSettings(tab));
+                                }
+                                DaemonToWorkerMsg::HistoryUpdated => {
+                                    on_push(WorkerPushEvent::HistoryUpdated);
+                                }
+                                DaemonToWorkerMsg::PausedChanged { paused } => {
+                                    on_push(WorkerPushEvent::PausedChanged(paused));
+                                }
+                                DaemonToWorkerMsg::IgnoreNextCopyChanged { armed } => {
+                                    on_push(WorkerPushEvent::IgnoreNextCopyChanged(armed));
+                                }
+                                DaemonToWorkerMsg::Shutdown => {
+                                    on_push(WorkerPushEvent::Shutdown);
+                                    break;
+                                }
+                            }
+                        }
+                        Err(_) => {
+                            on_push(WorkerPushEvent::ParentDisconnected);
+                            break;
+                        }
+                    }
+                }
+            });
+
+        Arc::new(Self {
+            writer: Mutex::new(io::stdout()),
+            next_req_id: AtomicU64::new(1),
+            pending,
+        })
+    }
+
+    fn send_msg(&self, msg: &WorkerToDaemonMsg) -> Result<(), PlatformError> {
+        let frame = encode_ipc_frame(msg)
+            .map_err(|err| PlatformError::Clipboard(format!("encode IPC frame failed: {err}")))?;
+        let mut out = self
+            .writer
+            .lock()
+            .map_err(|_| PlatformError::Clipboard("worker IPC writer lock poisoned".to_owned()))?;
+        out.write_all(frame.as_bytes())
+            .and_then(|()| out.flush())
+            .map_err(|err| PlatformError::Clipboard(format!("write worker IPC failed: {err}")))
+    }
+
+    fn request_ack(
+        &self,
+        build: impl FnOnce(u64) -> WorkerToDaemonMsg,
+    ) -> Result<(), PlatformError> {
+        let req_id = self.next_req_id.fetch_add(1, Ordering::AcqRel);
+        let (tx, rx) = mpsc::sync_channel::<PendingReply>(1);
+        if let Ok(mut map) = self.pending.lock() {
+            map.insert(req_id, tx);
+        }
+        let msg = build(req_id);
+        if let Err(err) = self.send_msg(&msg) {
+            if let Ok(mut map) = self.pending.lock() {
+                map.remove(&req_id);
+            }
+            return Err(err);
+        }
+        match rx.recv_timeout(RPC_ACK_TIMEOUT) {
+            Ok(PendingReply::Ack(res)) => res,
+            Ok(PendingReply::VaultDek(_)) => Err(PlatformError::Clipboard(
+                "unexpected IPC reply type".to_owned(),
+            )),
+            Err(_) => {
+                if let Ok(mut map) = self.pending.lock() {
+                    map.remove(&req_id);
+                }
+                Err(PlatformError::Clipboard(
+                    "timed out waiting for daemon clipboard acknowledgement".to_owned(),
+                ))
+            }
+        }
+    }
+
+    pub fn send_ready(&self) {
+        let _ = self.send_msg(&WorkerToDaemonMsg::Ready);
+    }
+
+    pub fn write_clipboard_batch(&self, batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
+        self.request_ack(|req_id| WorkerToDaemonMsg::WriteClipboardBatch {
+            req_id,
+            batch: batch.clone(),
+        })
+    }
+
+    pub fn write_clipboard_payload(&self, payload: &ClipboardPayload) -> Result<(), PlatformError> {
+        self.request_ack(|req_id| WorkerToDaemonMsg::WriteClipboardPayload {
+            req_id,
+            payload: payload.clone(),
+        })
+    }
+
+    pub fn write_confidential_text(&self, secret: &str) -> Result<(), PlatformError> {
+        self.request_ack(|req_id| WorkerToDaemonMsg::WriteConfidentialText {
+            req_id,
+            secret: secret.to_owned(),
+        })
+    }
+
+    pub fn auto_paste(&self, target: Option<ForegroundWindowToken>, label: &str) {
+        let _ = self.send_msg(&WorkerToDaemonMsg::AutoPaste {
+            target,
+            label: label.to_owned(),
+        });
+    }
+
+    pub fn vault_autofill(
+        &self,
+        target: Option<ForegroundWindowToken>,
+        secret: &VaultSecretDetail,
+        action: AutofillAction,
+        restore_clipboard: bool,
+    ) {
+        let totp_code = (!secret.totp_secret.is_empty()).then(|| secret.totp_secret.clone());
+        let _ = self.send_msg(&WorkerToDaemonMsg::VaultAutofill {
+            target,
+            username: secret.username.clone(),
+            password: secret.password.clone(),
+            totp_code,
+            auto_submit: secret.auto_submit,
+            action_code: encode_autofill_action(action),
+            restore_clipboard,
+        });
+    }
+
+    pub fn cache_vault_dek(&self, dek: &[u8; 32]) {
+        let hex = encode_dek_hex(dek);
+        let _ = self.send_msg(&WorkerToDaemonMsg::CacheVaultDek {
+            dek_hex: (*hex).clone(),
+        });
+    }
+
+    pub fn query_vault_dek(&self) -> Option<Zeroizing<[u8; 32]>> {
+        let req_id = self.next_req_id.fetch_add(1, Ordering::AcqRel);
+        let (tx, rx) = mpsc::sync_channel::<PendingReply>(1);
+        if let Ok(mut map) = self.pending.lock() {
+            map.insert(req_id, tx);
+        }
+        if self
+            .send_msg(&WorkerToDaemonMsg::QueryVaultDek { req_id })
+            .is_err()
+        {
+            if let Ok(mut map) = self.pending.lock() {
+                map.remove(&req_id);
+            }
+            return None;
+        }
+        match rx.recv_timeout(Duration::from_millis(500)) {
+            Ok(PendingReply::VaultDek(dek)) => dek,
+            _ => {
+                if let Ok(mut map) = self.pending.lock() {
+                    map.remove(&req_id);
+                }
+                None
+            }
+        }
+    }
+
+    pub fn lock_vault_session(&self) {
+        let _ = self.send_msg(&WorkerToDaemonMsg::LockVaultSession);
+    }
+
+    pub fn reload_config(&self) {
+        let _ = self.send_msg(&WorkerToDaemonMsg::ReloadConfig);
+    }
+
+    pub fn set_paused(&self, paused: bool) {
+        let _ = self.send_msg(&WorkerToDaemonMsg::SetPaused { paused });
+    }
+
+    pub fn arm_ignore_next_copy(&self) {
+        let _ = self.send_msg(&WorkerToDaemonMsg::ArmIgnoreNextCopy);
+    }
+
+    pub fn quit_daemon(&self) {
+        let _ = self.send_msg(&WorkerToDaemonMsg::QuitDaemon);
+    }
+
+    pub fn relaunch_daemon(&self) {
+        let _ = self.send_msg(&WorkerToDaemonMsg::RelaunchDaemon);
+    }
+}

@@ -366,6 +366,7 @@ pub struct PlatformCapabilities {
     pub remember_window_on_launch: bool,
     pub primary_modifier_is_command: bool,
     pub uses_native_tray_menu: bool,
+    pub prefer_ephemeral_ui_worker: bool,
     pub secret_store_policy: SecretStorePolicy,
 }
 
@@ -399,6 +400,7 @@ impl PlatformCapabilities {
             remember_window_on_launch: false,
             primary_modifier_is_command: false,
             uses_native_tray_menu: false,
+            prefer_ephemeral_ui_worker: false,
             secret_store_policy: SecretStorePolicy::OsKeyring,
         }
     }
@@ -432,6 +434,7 @@ impl PlatformCapabilities {
             remember_window_on_launch: true,
             primary_modifier_is_command: true,
             uses_native_tray_menu: false,
+            prefer_ephemeral_ui_worker: false,
             secret_store_policy: SecretStorePolicy::LocalProtectedFileWithKeyringMigration,
         }
     }
@@ -465,6 +468,7 @@ impl PlatformCapabilities {
             remember_window_on_launch: false,
             primary_modifier_is_command: false,
             uses_native_tray_menu: true,
+            prefer_ephemeral_ui_worker: true,
             secret_store_policy: SecretStorePolicy::OsKeyring,
         }
     }
@@ -505,6 +509,7 @@ impl PlatformCapabilities {
             remember_window_on_launch: false,
             primary_modifier_is_command: false,
             uses_native_tray_menu: true,
+            prefer_ephemeral_ui_worker: true,
             secret_store_policy: SecretStorePolicy::OsKeyring,
         }
     }
@@ -572,6 +577,12 @@ impl PlatformCapabilities {
 
     pub const fn supports_passive_overlay_key_hook(&self) -> bool {
         self.passive_overlay_key_hook
+    }
+
+    /// Returns whether this platform should run a thin background daemon with zero GPU/UI
+    /// dependencies and spawn an ephemeral GPUI UI worker process on demand.
+    pub const fn prefers_ephemeral_ui_worker(&self) -> bool {
+        self.prefer_ephemeral_ui_worker
     }
 
     /// Returns whether the history panel can be opened and summoned without claiming OS foreground

@@ -167,7 +167,7 @@ impl AppRuntime {
                     effective_plain,
                     &self.data_dir.join("paste_staging"),
                 );
-                if let Err(err) = self.platform.write_clipboard_batch(&batch) {
+                if let Err(err) = self.write_clipboard_batch_checked(&batch) {
                     tracing::warn!(
                         error = %err,
                         item_id = item_id.0,
@@ -182,14 +182,18 @@ impl AppRuntime {
                     let should_auto_paste = cfg.paste_mode == PasteActionMode::AutoPaste
                         && self.capabilities().auto_paste;
                     if should_auto_paste {
-                        self.paste_executor.enqueue_verify_and_paste(
-                            Arc::clone(&self.platform),
-                            token,
-                            "sequential-queue-paste",
-                            Arc::clone(&self.pending_toast),
-                            self.ui_tx.clone(),
-                            Arc::clone(&self.ui_wakeup),
-                        );
+                        if let Some(ipc) = self.worker_ipc.as_ref() {
+                            ipc.auto_paste(token, "sequential-queue-paste");
+                        } else {
+                            self.paste_executor.enqueue_verify_and_paste(
+                                Arc::clone(&self.platform),
+                                token,
+                                "sequential-queue-paste",
+                                Arc::clone(&self.pending_toast),
+                                self.ui_tx.clone(),
+                                Arc::clone(&self.ui_wakeup),
+                            );
+                        }
                     }
                 }
             }

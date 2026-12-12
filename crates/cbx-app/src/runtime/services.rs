@@ -8,13 +8,13 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use cbx_engine::{
-    AppPaths, CbxExportStats, CbxImportStats, DataDirSource, DittoImportStats, MigrationNoticeKind,
-    PlannedStorageSwitch, merge_imported_config_for_os, stage_pending_storage_switch,
-    take_last_migration_notice,
+    AppPaths, CbxExportStats, CbxImportStats, DEFAULT_HOT_INDEX_SOFT_CAP, DataDirSource,
+    DittoImportStats, MigrationNoticeKind, PlannedStorageSwitch, merge_imported_config_for_os,
+    stage_pending_storage_switch, take_last_migration_notice,
 };
 use cbx_model::{
-    ClipItemId, ClipboardXError, PlatformCapabilities, SelfUpdateStrategy, StorageError,
-    UpdateReleaseInfo,
+    ClipItemId, ClipboardPayload, ClipboardWriteBatch, ClipboardXError, PlatformCapabilities,
+    PlatformError, SelfUpdateStrategy, StorageError, UpdateReleaseInfo,
 };
 use cbx_ocr::{
     ChildCommandConfigurator, InstalledOcrPlugin, resolve_active_provider_with_configurator,
@@ -168,9 +168,111 @@ impl AppRuntime {
         plan: &PlannedStorageSwitch,
     ) -> Result<(), ClipboardXError> {
         stage_pending_storage_switch(&self.bootstrap_dir, plan)?;
-        request_relaunch_on_exit();
+        if let Some(ipc) = self.worker_ipc.as_ref() {
+            ipc.relaunch_daemon();
+        } else {
+            request_relaunch_on_exit();
+        }
         self.notify_ui(UiEvent::ShutdownAndRelaunch);
         Ok(())
+    }
+
+    /// Returns `true` when this process is an ephemeral `--ui-worker` managed by the thin daemon.
+    pub fn is_ephemeral_ui_worker(&self) -> bool {
+        self.worker_ipc.is_some()
+    }
+
+    /// Signals `Ready` to the parent thin daemon once the initial GPUI window has been created.
+    pub fn signal_worker_ready_once(&self) {
+        if let Some(ipc) = self.worker_ipc.as_ref()
+            && !self.worker_ready_sent.swap(true, Ordering::AcqRel)
+        {
+            ipc.send_ready();
+        }
+    }
+
+    /// Expands the UI worker's initial 200-item fast-start hot index to the full soft cap after
+    /// the first frame is visible.
+    pub fn expand_hot_index_if_needed(&self) {
+        if !self.hot_index_expanded.swap(true, Ordering::AcqRel) {
+            let _ = self.engine.expand_hot_index(DEFAULT_HOT_INDEX_SOFT_CAP);
+        }
+    }
+
+    /// Applies a daemon-originated pause state change locally without echoing back over IPC.
+    pub fn sync_remote_paused_state(&self, paused: bool) {
+        if paused {
+            self.capture_gate.pause_indefinitely();
+            self.paused.store(true, Ordering::Release);
+        } else {
+            if self.worker_ipc.is_none() {
+                self.platform.resume_capture(&self.capture_gate);
+            } else {
+                self.capture_gate.resume();
+            }
+            self.paused.store(false, Ordering::Release);
+        }
+        self.sync_tray_labels();
+    }
+
+    /// Applies a daemon-originated one-shot privacy bypass state locally without echoing over IPC.
+    pub fn sync_remote_ignore_next_copy(&self, armed: bool) {
+        if armed {
+            self.capture_gate.ignore_next_once();
+        }
+        self.sync_tray_labels();
+    }
+
+    /// Writes a multi-format clipboard batch via the parent thin daemon when running as an
+    /// ephemeral UI worker (preserving X11 selection ownership and same-process self-write
+    /// suppression), or directly through `PlatformBundle` in single-process mode.
+    pub fn write_clipboard_batch_checked(
+        &self,
+        batch: &ClipboardWriteBatch,
+    ) -> Result<(), PlatformError> {
+        if let Some(ipc) = self.worker_ipc.as_ref() {
+            ipc.write_clipboard_batch(batch)
+        } else {
+            self.platform.write_clipboard_batch(batch)
+        }
+    }
+
+    /// Writes a single clipboard payload via the parent thin daemon in UI-worker mode or directly
+    /// via `PlatformBundle` in single-process mode.
+    pub fn write_clipboard_payload_checked(
+        &self,
+        payload: &ClipboardPayload,
+    ) -> Result<(), PlatformError> {
+        if let Some(ipc) = self.worker_ipc.as_ref() {
+            ipc.write_clipboard_payload(payload)
+        } else {
+            self.platform.write_clipboard(payload)
+        }
+    }
+
+    /// Exports the freshly unlocked vault DEK to the parent thin daemon's zeroizing handoff cache
+    /// so subsequent ephemeral UI workers resume the session until timeout or manual lock.
+    pub fn sync_daemon_vault_dek_after_unlock(&self) {
+        let Some(ipc) = self.worker_ipc.as_ref() else {
+            return;
+        };
+        if let Ok(Some(dek)) = self.engine.export_vault_dek() {
+            ipc.cache_vault_dek(&dek);
+        }
+    }
+
+    /// Clears the parent thin daemon's cached vault DEK immediately on manual lock or vault reset.
+    pub fn notify_daemon_vault_locked(&self) {
+        if let Some(ipc) = self.worker_ipc.as_ref() {
+            ipc.lock_vault_session();
+        }
+    }
+
+    /// Asks the parent thin daemon to terminate the entire resident application.
+    pub fn request_daemon_quit(&self) {
+        if let Some(ipc) = self.worker_ipc.as_ref() {
+            ipc.quit_daemon();
+        }
     }
 
     /// Consumes any one-shot startup migration outcome and enqueues a localized UI Toast.

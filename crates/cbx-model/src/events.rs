@@ -1,11 +1,12 @@
 //! Cross-subsystem events, port traits, tray actions, and release metadata contracts.
 
+use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
 use crate::{CapturedClipboardEvent, OcrError, StorageError, UpdateChannel, UpdaterError};
 
 /// Opaque handle representing a previously focused external OS window.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct ForegroundWindowToken(pub isize);
 
 /// Global hotkey events dispatched from OS hotkey listeners and low-level hooks.
