@@ -82,6 +82,11 @@ pub enum WorkerToDaemonMsg {
         paused: bool,
     },
     ArmIgnoreNextCopy,
+    /// Synchronous FIFO flush barrier acknowledged only after the daemon has processed all
+    /// preceding frames from this worker (including fire-and-forget paste/autofill/config ops).
+    SyncBarrier {
+        req_id: u64,
+    },
     QuitDaemon,
     RelaunchDaemon,
 }

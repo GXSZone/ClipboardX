@@ -81,7 +81,8 @@ jobs:
           sudo apt-get install -y --no-install-recommends \
             pkg-config libfontconfig1-dev libfreetype-dev \
             libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libwayland-dev libxtst-dev mold
+            libwayland-dev libxtst-dev mold \
+            xvfb dbus-x11 weston mesa-vulkan-drivers libgl1-mesa-dri
           echo "CARGO_TARGET_X86_64_UNKNOWN_LINUX_GNU_RUSTFLAGS=-C link-arg=-fuse-ld=mold" >> "$GITHUB_ENV"
 
       - uses: dtolnay/rust-toolchain@stable
@@ -276,6 +277,11 @@ jobs:
 
           package_macos_arch "macos-aarch64" "target/release/${{ matrix.bin }}"
           package_macos_arch "macos-x86_64" "target/x86_64-apple-darwin/release/${{ matrix.bin }}"
+
+      - name: Verify Linux Release thin daemon standby RSS <= 10 MiB & zero GPU mapping
+        if: runner.os == 'Linux'
+        run: |
+          CBX_MAX_ANON_KB=4096 CBX_MAX_RSS_KB=10240 bash tools/linux-sandbox/verify-linux-sessions.sh ./target/release/${{ matrix.bin }}
 
       - name: Package Linux Tarball & AppImage
         if: runner.os == 'Linux'

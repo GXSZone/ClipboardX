@@ -56,6 +56,7 @@ pub struct CoreEngine {
     hot_index: HotIndex,
     hot_soft_cap: usize,
     daemon_headless: bool,
+    last_observed_data_version: i64,
     borrow_tracker: TransientBorrowTracker,
     view_filter: ViewFilterState,
     config: AppConfig,
@@ -94,6 +95,7 @@ impl CoreEngine {
         let tags_cache: Arc<[TagSummary]> = Arc::from(service.list_all_tags()?);
         let pending_eviction_cache = service.pending_eviction_stats()?;
         let hot_index = hydrate_hot_index_from_service(&service, hot_soft_cap)?;
+        let last_observed_data_version = service.store().data_version().unwrap_or(0);
         let mut borrow_tracker = TransientBorrowTracker::new();
         seed_borrow_tracker_from_hot_index(&mut borrow_tracker, &hot_index);
         let snapshot_cell = Arc::new(ArcSwap::from_pointee(RenderSnapshot::empty()));
@@ -104,6 +106,7 @@ impl CoreEngine {
             hot_index,
             hot_soft_cap,
             daemon_headless: false,
+            last_observed_data_version,
             borrow_tracker,
             view_filter: ViewFilterState::default(),
             config,
@@ -127,6 +130,7 @@ impl CoreEngine {
         wakeup: Option<EngineWakeup>,
     ) -> Result<Self, ClipboardXError> {
         vault.set_lock_config(config.vault_unlock_policy, config.vault_timeout_minutes);
+        let last_observed_data_version = service.store().data_version().unwrap_or(0);
         let snapshot_cell = Arc::new(ArcSwap::from_pointee(RenderSnapshot::empty()));
         service.shrink_memory();
         Ok(Self {
@@ -135,6 +139,7 @@ impl CoreEngine {
             hot_index: HotIndex::new(0),
             hot_soft_cap: 0,
             daemon_headless: true,
+            last_observed_data_version,
             borrow_tracker: TransientBorrowTracker::new(),
             view_filter: ViewFilterState::default(),
             config,
@@ -820,7 +825,20 @@ impl CoreEngine {
         self.groups_cache = Arc::from(self.service.list_groups()?);
         self.refresh_tags_and_eviction_cache()?;
         self.reload_hot_index()?;
+        self.last_observed_data_version = self.service.store().data_version().unwrap_or(0);
         self.publish_snapshot()
+    }
+
+    /// Reloads hot state from SQLite only when another connection has committed changes since
+    /// the last observed `PRAGMA data_version`, avoiding redundant full-table reloads on bursty
+    /// cross-process `HistoryUpdated` notifications.
+    pub fn reload_if_externally_modified(&mut self) -> Result<bool, ClipboardXError> {
+        let current = self.service.store().data_version()?;
+        if current == self.last_observed_data_version {
+            return Ok(false);
+        }
+        self.reload_from_storage()?;
+        Ok(true)
     }
 
     pub fn try_unlock_vault_trusted(&mut self) -> Result<bool, ClipboardXError> {

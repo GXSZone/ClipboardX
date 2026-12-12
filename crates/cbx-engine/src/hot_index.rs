@@ -27,7 +27,7 @@ struct HotQuerySpec<'a> {
     limit: usize,
 }
 
-const ALL_ASCII_ALPHA_MASK: u64 = (1u64 << 26) - 1;
+const ALL_ASCII_ALNUM_MASK: u64 = (1u64 << 36) - 1;
 
 fn accumulate_str_char_mask(s: &str, mut mask: u64) -> u64 {
     for &b in s.as_bytes() {
@@ -35,7 +35,7 @@ fn accumulate_str_char_mask(s: &str, mut mask: u64) -> u64 {
             b'a'..=b'z' => mask |= 1u64 << (b - b'a'),
             b'A'..=b'Z' => mask |= 1u64 << (b - b'A'),
             b'0'..=b'9' => mask |= 1u64 << (26 + (b - b'0')),
-            0x80..=0xFF => mask |= ALL_ASCII_ALPHA_MASK,
+            0x80..=0xFF => mask |= ALL_ASCII_ALNUM_MASK,
             _ => {}
         }
     }
@@ -46,9 +46,10 @@ fn accumulate_str_char_mask(s: &str, mut mask: u64) -> u64 {
 /// and `source_app_name` into a 36-bit ASCII alphanumeric presence bitmask (`'a'..='z'` in bits
 /// `0..26`, `'0'..='9'` in bits `26..36`).
 ///
-/// Whenever any non-ASCII byte (`>= 0x80`) appears in any searchable column, bits `0..26` are
-/// saturated (`(1u64 << 26) - 1`) so `nucleo` diacritic folding (e.g. `Éclair` matching `eclair`)
-/// and Unicode lowercase folding (`İ` -> `i`) achieve strict zero false negatives.
+/// Whenever any non-ASCII byte (`>= 0x80`) appears in any searchable column, all 36 alphanumeric
+/// bits are saturated (`(1u64 << 36) - 1`) so `nucleo` diacritic folding (`Éclair` -> `eclair`),
+/// Unicode lowercase folding (`İ` -> `i`), and fullwidth/superscript digit folding (`０..９`, `²`
+/// -> `0..9`, `2`) achieve strict zero false negatives.
 pub fn compute_haystack_char_mask(cand: &SearchCandidate) -> u64 {
     let mut mask = 0u64;
     mask = accumulate_str_char_mask(&cand.summary.alias, mask);
@@ -847,7 +848,7 @@ mod tests {
     fn char_mask_saturates_alpha_bits_for_non_ascii_diacritics_and_handles_negation_or_syntax() {
         let eclair = make_candidate(1, "Éclair Café 2026", 100);
         let mask = compute_haystack_char_mask(&eclair);
-        assert_eq!(mask & ALL_ASCII_ALPHA_MASK, ALL_ASCII_ALPHA_MASK);
+        assert_eq!(mask & ALL_ASCII_ALNUM_MASK, ALL_ASCII_ALNUM_MASK);
         let req = compute_query_required_mask("eclair 2026");
         assert_eq!(mask & req, req);
 
