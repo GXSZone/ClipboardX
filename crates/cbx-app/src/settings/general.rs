@@ -266,6 +266,22 @@ impl SettingsView {
                 palette,
             ))
             .child(row_b)
+            .when(
+                cfg.launch_at_startup && self.cached_capabilities.session.is_wayland(),
+                |el| {
+                    el.child(
+                        status_banner(
+                            crate::t!("settings.general.wayland_autostart_hint").into_owned(),
+                            palette.accent_blue_soft,
+                            palette.accent_blue,
+                            s,
+                            false,
+                        )
+                        .id("wayland-autostart-hint")
+                        .debug_selector(|| "wayland-autostart-hint".to_owned()),
+                    )
+                },
+            )
             .when(!cfg.show_tray_icon, |el| {
                 el.child(status_banner(
                     crate::t!(
