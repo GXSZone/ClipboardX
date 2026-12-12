@@ -6,7 +6,7 @@
 
 ## [v0.8.8-beta.2] - 2026-12-12
 
-> **预览版说明 / Preview Release Notice**：本版本为面向 Linux 极致低占用与秒级瞬时唤醒验证的 **Beta 预览版**（不影响正式通道 `v0.8.7`）。重点落地 **Linux 零 GPU 极简常驻守护进程 + 短命 UI-Worker 双进程物理隔离架构**、**Vulkan 优先跳过 Mesa EGL/GL 2.6 秒冷探测**，以及 **0.1ms Unix Domain Socket 即时唤醒通道**。
+> **预览版说明 / Preview Release Notice**：本版本为面向 Linux 极致低占用、瞬时唤醒与核心引擎深度提速加固验证的 **Beta 预览版**（不影响正式通道 `v0.8.7`）。重点落地 **Linux 零 GPU 极简常驻守护进程 + 短命 UI-Worker 双进程物理隔离架构**、**Vulkan 优先跳过 Mesa EGL/GL 2.6 秒冷探测**、**0.1ms Unix Domain Socket 即时唤醒**，以及 **引擎热路径全面提速、形式化不变量验证与历史缺陷属性测试防线**。
 
 ### ⚡ Linux 极简双进程常驻与瞬时唤醒彻底重构（#22）
 - **独立零 GPU 守护二进制 `clipboardx-daemon` + 按需短命 `clipboardx --ui-worker` 双进程物理隔离**：
@@ -18,7 +18,23 @@
 - **0.1ms Unix Domain Socket 即时唤醒通道**：
   - 在 Linux 平台落地纯安全零轮询 Unix Domain Socket（`$XDG_RUNTIME_DIR/clipboardx-wakeup-<user>.sock`，`0600` 权限，RAII 自动清理），彻底消除原先 `clipboardx --toggle` 依赖文件信号轮询引入的最高 280ms 隐形唤醒延迟与空转唤醒。
 - **Linux 双会话 + 零 GPU 守护进程物理内存红线 CI 门禁**：
-  - Linux CI 新增真实 Weston Wayland 下的 `clipboardx-daemon --daemon-smoke-test` 全周期实弹校验：自动采样 UI 子进程退出后的 `/proc/<pid>/status` 实测 `VmRSS` / `RssAnon` / `Pss`，并硬断言常驻守护进程 `/proc/<pid>/maps` 零映射 `libvulkan` / `libEGL` / `libGL.so` / `libLLVM` / `libfontconfig` / `libfreetype` / `libwayland` / `libxkbcommon`。
+  - Linux CI 新增真实 Weston Wayland 下的 `clipboardx-daemon --daemon-smoke-test` 全周期实弹校验：自动采样 UI 子进程退出后的 `/proc/<pid>/status` 实测 `VmRSS` / `RssAnon` / `Pss`，并硬断言常驻守护进程 `/proc/<pid>/maps` 零映射 `libvulkan` / `libEGL` / `libGL.so` / `libLLVM` / `libfontconfig` / `libfreetype` / `libwayland` / `libxkbcommon`，Release 构建强制校核 `RssAnon <= 4 MiB`、`VmRSS <= 10 MiB`。
+
+### 🚀 核心引擎热路径提速与无损代码瘦身
+- **零拷贝 Top-K 检索与预排序热索引**：
+  - 将 `cbx-engine` 搜索热路径重构为无堆分配 Top-K 有界堆与预排序热索引，配合 `cbx-app` 无锁 `ArcSwap<AppConfig>` 热读取、隐藏态惰性快照物化、保险箱行缓存与虚拟列表行回调外提（消除每可见行每帧 8 次 `Rc::new` 堆分配）；
+  - 5,000 条历史记录 `--release` 基准实测：高频词搜索提速 **4.83×**（`7,897 µs → 1,636 µs`）、稀缺词搜索提速 **3.88×**（`493 µs → 127 µs`）、空查询浏览提速 **2.0×**（`101 µs → 51 µs`）、配置并发读取提速 **14.6×**（`205 ns → 14 ns`）、隐藏态后台写入快照物化降至 **`0 µs`**。
+- **跨模块高复用原语提炼（净精简 1,804 行冗余生产代码）**：
+  - 在严格保持 14-Crate 架构与全量测试不变的前提下，将引擎 Actor 75 变体命令枚举重构为闭包派发通道，提炼设置页声明式控件原语并复用 `cbx-ocr` 标准 SHA-256，收敛历史面板共享模态框/遮罩与守护进程/SQLite 重复查询维护样板。
+
+### 🛡️ 隐式不变量形式化验证、历史缺陷属性防线与反例根治
+- **4 项形式化与属性测试直接捕获的真实边缘缺陷根治**：
+  - 修复双进程 IPC 关闭窗口的尾帧截断竞态（新增 `SyncBarrier` 协议握手与双工内存流测试）；
+  - 引入 SQLite `PRAGMA data_version` 检测，消除跨进程轮询无变更时的无效热索引重载；
+  - 修复全角数字与扩展 Unicode 字符在序列掩码中的 36 位饱和溢出；
+  - 修复托盘瞬态弹窗靠近屏幕底部向上翻转越界时的工作区纵向夹紧缺失。
+- **全仓形式化模型检验与历史缺陷 Shrinking 属性测试套件**：
+  - 新增引擎索引不变量、窗口外壳 FSM 穷举状态模型检验、加密保险箱/CAS 引用计数不变量、E2EE 同步收敛证明，以及覆盖 `cbx-model` / `cbx-platform-shared` / `cbx-storage` / `cbx-updater` 历史缺陷族的 `proptest` 属性与显式反例回归测试。
 
 ---
 
@@ -32,7 +48,14 @@
 - **Sub-Millisecond Unix Domain Socket Wakeup**:
   - Added a pure-safe `$XDG_RUNTIME_DIR/clipboardx-wakeup-<user>.sock` (`0600`, RAII cleanup) wakeup listener for Linux, removing up to 280ms of polling latency when invoking `clipboardx --toggle` via compositor bindings.
 - **Linux Dual-Process RSS & Zero-GPU-Load CI Gate**:
-  - Extended `tools/linux-sandbox/verify-linux-sessions.sh` with `--daemon-smoke-test` under headless Weston Wayland, asserting post-UI-worker-exit `/proc/<pid>/status` memory bounds and verifying zero `libvulkan`/`libEGL`/`libGL.so`/`libLLVM` mappings in the resident thin daemon.
+  - Extended `tools/linux-sandbox/verify-linux-sessions.sh` with `--daemon-smoke-test` under headless Weston Wayland, asserting post-UI-worker-exit `/proc/<pid>/status` memory bounds (`RssAnon <= 4 MiB` and Release `VmRSS <= 10 MiB`) and verifying zero `libvulkan`/`libEGL`/`libGL.so`/`libLLVM` mappings in the resident thin daemon.
+- **Core Engine Hot-Path Speedups & Lossless Codebase Streamlining**:
+  - Replaced full-sort allocation in `cbx-engine` search with zero-copy Top-K ranking and pre-sorted hot indices, switched hot `AppConfig` reads to lock-free `ArcSwap`, deferred hidden-panel snapshot materialization, added vault row caching, and hoisted `list_view.rs` per-row closures out of the virtual list render loop (eliminating 8 `Rc::new` heap allocations per visible row per frame);
+  - Release benchmarks over 5,000 items: common-term search **4.83× faster** (`7,897 µs → 1,636 µs`), rare-term search **3.88× faster** (`493 µs → 127 µs`), empty browse **2.0× faster** (`101 µs → 51 µs`), config reads **14.6× faster** (`205 ns → 14 ns`), and background writes while hidden **`0 µs`** snapshot materialization;
+  - Consolidated duplicated actor dispatch, declarative settings controls, `cbx-ocr` SHA-256 verification, history modals, daemon dispatch loops, and SQLite query/maintenance plumbing for a net reduction of **1,804 lines** of production code without altering the 14-crate architecture or removing any test/feature.
+- **Formal Invariant Proofs, Shrinking Property Regression Suites & 4 Counterexample Fixes**:
+  - Fixed four edge-case bugs uncovered by formal checks and property shrinking: dual-process IPC shutdown tail-frame truncation (`SyncBarrier`), redundant cross-process hot-index reloads (`PRAGMA data_version`), full-width digit Unicode mask saturation, and upward-flipped tray popup work-area vertical clamping;
+  - Added exhaustive FSM model checking, engine/storage/CAS/vault formal invariant suites, E2EE sync convergence proofs, and shrinking property regression suites covering historical bug families across `cbx-model`, `cbx-platform-shared`, `cbx-storage`, and `cbx-updater`.
 
 ## [v0.8.8-beta.1] - 2026-12-11
 
