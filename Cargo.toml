@@ -25,7 +25,7 @@ members = [
 ]
 
 [workspace.package]
-version = "0.8.8-beta.3"
+version = "0.8.8-beta.4"
 edition = "2024"
 rust-version = "1.94"
 license = "MIT OR Apache-2.0"
@@ -236,5 +236,5 @@ opt-level = 3
 # Temporary upstream GPUI fixes tracked in zed-industries/gpui#375 and #388;
 # remove this section once `gpui-kit` / `gpui-pre` publishes both fixes.
 [patch.crates-io]
-gpui-pre-wgpu = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "9558e8fb46ba8af31dfc427a36584eec95c1c3ed" }
-gpui-pre-linux = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "9558e8fb46ba8af31dfc427a36584eec95c1c3ed" }
+gpui-pre-wgpu = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "d5aba7e4cde9211263ccd30c3e89a02b6c4af825" }
+gpui-pre-linux = { git = "https://github.com/GXSZone/gpui-pre-patches", rev = "d5aba7e4cde9211263ccd30c3e89a02b6c4af825" }

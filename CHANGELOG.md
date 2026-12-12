@@ -4,6 +4,34 @@
 
 发版时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会优先提取本文件中对应版本标签（如 `## [v0.3.2]`）下的内容作为 GitHub Release 正文与应用内更新说明；若未手动编写，则自动基于两次标签之间的提交历史按类别生成变更列表。
 
+## [v0.8.8-beta.4] - 2026-12-12
+
+> **预览版说明 / Preview Release Notice**：本版本为面向 Linux 原生纯 2D 共享内存极速渲染验证的 **Beta 预览版**（不影响正式通道 `v0.8.7`）。在保持 ClipboardX 原有 UI 视觉设计 **100% 零改动**（Windows DirectX 11 与 macOS Metal 完全不受影响）及守护进程 **`2 ~ 8 MiB`** 超低常驻待机内存的基础上，将 Linux 默认渲染引擎彻底切换为原生纯 2D 共享内存渲染后端（Wayland `wl_shm` + X11 `MIT-SHM`），从物理根源上彻底告别 Vulkan 显卡驱动与休眠/VFIO 直通独显唤醒卡顿。
+
+### ⚡ Linux 原生纯 2D 共享内存渲染引擎（零 Vulkan、开箱即用瞬时唤醒）（#22）
+- **默认启用 Wayland `wl_shm` / X11 `MIT-SHM` 原生纯 2D 共享内存渲染后端（上游 `gpui-pre-patches` 深度升级）**：
+  - 针对混合显卡笔记本（尤其是闭源 NVIDIA 驱动未开启 `nvidia_drm.modeset=1` 或独显配置了 VFIO 虚拟机直通时，未在 `/sys/class/drm` 暴露 `cardN` 节点但 Vulkan Loader 仍通过 `nvidia_icd.json` 直连 `/dev/nvidiactl` 引发 `2.6s+` 硬件唤醒阻塞）及无 Vulkan/远程桌面/容器环境，在 `gpui-pre-linux` 中完整实现纯 2D 共享内存渲染器并设为默认（`GPUI_LINUX_RENDERER=shm`）：
+    - **Wayland 端（`WaylandShmRenderer`）**：基于 Linux `memfd_create`（`F_SEAL_SHRINK`）匿名共享内存池与 `wl_shm::Format::Argb8888` / `Xrgb8888` 多缓冲槽位复用（精准监听合成器 `WlBuffer::Release` 防撕裂，完整适配分数缩放 `wp_viewport` 与透明圆角阴影无黑边）；
+    - **X11 端（`X11ShmRenderer`）**：优先采用 MIT-SHM 1.2（`AttachFd`）零拷贝共享内存帧提交，并在远程 SSH X11 或受限容器环境下自动无缝降级为分条带 `PutImage`（永不触发 `BadLength`）。
+  - **100% 零 Vulkan / 零 Mesa / 零 DRM 接触**：默认 `shm` 模式下，`clipboardx --ui-worker` 完全不初始化 `WgpuContext`、`libvulkan`、Mesa/LLVM、OpenGL 或任何 `/dev/dri/*` / `/dev/nvidiactl` 设备节点，免除一切环境变量手工配置，开箱即享毫秒级瞬时面板呼出。
+- **像素级 UI 视觉完整还原（0 行 UI 业务代码改动）**：
+  - 严格对齐原版 GPUI 着色器数学公式实现全套 2D 场景光栅化引擎（`SceneRasterizer` + `ShmAtlas`）：完整支持抗锯齿圆角卡片/边框/虚线框、sRGB 与 Oklab 线性渐变（含 Bayer 4×4 防色带抖动）、Raph Levien 解析高斯积分圆角阴影、Slug 双射线解析矢量路径、直/波浪下划线、Gamma 与对比度增强的灰度/LCD 亚像素文字渲染，以及支持圆角裁剪与自适应多点盒式超采样的清晰图片缩略图预览。
+- **保留硬件 GPU 渲染可选开关**：
+  - 如需显式切回 Vulkan / OpenGL 硬件渲染后端，可设置环境变量 `GPUI_LINUX_RENDERER=wgpu`（启用时 `v0.8.8-beta.3` 的跨发行版休眠副卡自动排除策略继续生效；VFIO 直通用户全局亦可通过 `VK_LOADER_DRIVERS_DISABLE=nvidia*` 加速系统内其他 Vulkan 应用）。
+
+---
+
+### ⚡ Linux Native 2D Shared-Memory Renderer (`wl_shm` / X11 `MIT-SHM`, Zero Vulkan) (English)
+- **Default Zero-GPU 2D Shared-Memory Rendering Backend on Linux (#22)**:
+  - Eliminates the root cause of 2.6s+ window-open stalls across all Linux hybrid-GPU, VFIO passthrough, proprietary NVIDIA (even without `nvidia_drm.modeset=1` `/sys/class/drm` nodes where Vulkan ICDs probe `/dev/nvidiactl` directly), VM, container, and remote X11 setups by defaulting `gpui-pre-linux` to a native 2D shared-memory software renderer (`GPUI_LINUX_RENDERER=shm`):
+    - **Wayland (`WaylandShmRenderer`)**: `memfd_create` (`F_SEAL_SHRINK`) anonymous shared-memory buffers using premultiplied `wl_shm::Format::Argb8888` / `Xrgb8888` with `WlBuffer::Release` swapchain slot tracking and `wp_viewport` fractional HiDPI support;
+    - **X11 (`X11ShmRenderer`)**: zero-copy MIT-SHM 1.2 (`AttachFd`) presentation with automatic stripe-chunked `xproto::put_image` fallback.
+  - **Zero Vulkan / Mesa / DRM Initialization**: under the default `shm` backend, `clipboardx --ui-worker` never initializes `WgpuContext`, `libvulkan`, Mesa/LLVM, EGL/GL, `/dev/dri/*`, or `/dev/nvidiactl`, delivering instant out-of-the-box wakeup with zero manual environment configuration while keeping resident `clipboardx-daemon` standby RAM at `2 ~ 8 MiB`.
+- **Full Pixel-Accurate 2D GPUI Scene Rasterization (Zero UI Code Changes)**:
+  - Implements `SceneRasterizer` and `ShmAtlas` matching GPUI's native shader mathematics across rounded/bordered/dashed quads, sRGB & Oklab dithered linear gradients, analytic Gaussian drop/inset shadows, Slug dual-ray vector paths, straight/wavy underlines, gamma-corrected grayscale & LCD subpixel text, and rounded polychrome images with adaptive multi-tap box downsampling—leaving Windows (DirectX 11), macOS (Metal), and all ClipboardX UI code 100% untouched.
+- **Opt-In Hardware GPU Escape Hatch**:
+  - Set `GPUI_LINUX_RENDERER=wgpu` to opt back into hardware Vulkan/GL rendering (with `v0.8.8-beta.3` suspended-GPU ICD shielding automatically active only when `wgpu` is requested).
+
 ## [v0.8.8-beta.3] - 2026-12-12
 
 > **预览版说明 / Preview Release Notice**：本版本为面向 Linux 混合显卡瞬间唤醒加速验证的 **Beta 预览版**（不影响正式通道 `v0.8.7`）。在 `v0.8.8-beta.2` 已将常驻守护进程待机内存实测压至 **`2 ~ 8 MiB`** 的基础上，彻底根治多显卡 / 混合显卡笔记本每次唤起面板触发休眠独显 PCIe 上电卡顿 `2.6s+` 的问题。

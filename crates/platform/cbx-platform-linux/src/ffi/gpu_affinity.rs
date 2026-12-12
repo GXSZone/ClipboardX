@@ -624,9 +624,26 @@ pub fn detect_gpu_env_overrides_at(
     plan_linux_gpu_affinity_overrides(&gpus, &icds, &layers, existing_env, target_arch)
 }
 
+/// Returns `true` only when `GPUI_LINUX_RENDERER` explicitly opts into the hardware `wgpu`
+/// backend (`wgpu`, `vulkan`, `gpu`, or `gl`). When unset or `shm`, the native 2D shared-memory
+/// renderer is used and no Vulkan loader or DRM sysfs scan is needed.
+pub fn is_wgpu_renderer_explicitly_requested(raw: Option<&str>) -> bool {
+    let Some(trimmed) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return false;
+    };
+    trimmed.eq_ignore_ascii_case("wgpu")
+        || trimmed.eq_ignore_ascii_case("vulkan")
+        || trimmed.eq_ignore_ascii_case("gpu")
+        || trimmed.eq_ignore_ascii_case("gl")
+}
+
 /// Live Linux probe called right before spawning `clipboardx --ui-worker`.
 #[cfg(target_os = "linux")]
 pub fn detect_linux_ui_worker_gpu_env_overrides() -> Vec<(String, String)> {
+    if !is_wgpu_renderer_explicitly_requested(std::env::var("GPUI_LINUX_RENDERER").ok().as_deref())
+    {
+        return Vec::new();
+    }
     let mut existing = ExistingGpuEnv::from_std_env();
     for (k, v) in std::env::vars() {
         if !v.trim().is_empty() {
@@ -1250,5 +1267,21 @@ mod tests {
         );
 
         let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn vulkan_affinity_probe_is_gated_strictly_on_explicit_wgpu_renderer_opt_in() {
+        assert!(!is_wgpu_renderer_explicitly_requested(None));
+        assert!(!is_wgpu_renderer_explicitly_requested(Some("")));
+        assert!(!is_wgpu_renderer_explicitly_requested(Some("  ")));
+        assert!(!is_wgpu_renderer_explicitly_requested(Some("shm")));
+        assert!(!is_wgpu_renderer_explicitly_requested(Some("SHM")));
+        assert!(!is_wgpu_renderer_explicitly_requested(Some("cpu")));
+        assert!(!is_wgpu_renderer_explicitly_requested(Some("2d")));
+        assert!(is_wgpu_renderer_explicitly_requested(Some("wgpu")));
+        assert!(is_wgpu_renderer_explicitly_requested(Some("WGPU")));
+        assert!(is_wgpu_renderer_explicitly_requested(Some("vulkan")));
+        assert!(is_wgpu_renderer_explicitly_requested(Some("gpu")));
+        assert!(is_wgpu_renderer_explicitly_requested(Some("gl")));
     }
 }
