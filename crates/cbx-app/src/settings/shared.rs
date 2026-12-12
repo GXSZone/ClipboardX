@@ -6,17 +6,22 @@ pub(super) use cbx_ui_primitives::{
     next_cycle, sec_head, segmented_track_bar, spx,
 };
 
-use cbx_model::{LayoutSpec, Locale};
+use std::path::PathBuf;
+use std::rc::Rc;
+
+use cbx_model::{AppConfig, LayoutSpec, Locale};
 use cbx_ui_primitives::{
     ThemePalette, input_shield, inter_font_family, mono_font_family, reset_blind_drag_click_guard,
     was_blind_drag_consumed,
 };
-use gpui_kit::component::input::{Input, InputState};
+use gpui_kit::component::input::{Input, InputEvent, InputState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Div, ElementId, Entity, FontWeight, Hsla, MouseButton,
-    SharedString, Window, div, px,
+    AnyElement, App, ClickEvent, Context, Div, ElementId, Entity, FontWeight, Hsla, MouseButton,
+    PathPromptOptions, SharedString, Subscription, Window, div, px,
 };
+
+use super::SettingsView;
 
 /// Selects a concise localized string literal matching `locale` when a micro-label does not
 /// carry a dedicated catalog entry.
@@ -289,6 +294,254 @@ pub(super) fn recessed_input_slot(
         .when_some(trailing, |el, node| {
             el.child(div().flex_shrink_0().child(node))
         })
+}
+
+/// Compact rounded badge pill used for status indicators, tags, and version metadata.
+pub(super) fn tone_badge(
+    label: impl Into<String>,
+    bg: Hsla,
+    fg: Hsla,
+    font_px: f32,
+    weight: FontWeight,
+    ui_scale: f32,
+) -> Div {
+    div()
+        .flex_shrink_0()
+        .rounded(px(spx(ui_scale, 5.0)))
+        .bg(bg)
+        .py(px(spx(ui_scale, 2.0)))
+        .px(px(spx(ui_scale, 6.5)))
+        .text_size(px(spx(ui_scale, font_px)))
+        .line_height(px(spx(ui_scale, font_px + 3.2)))
+        .font_weight(weight)
+        .text_color(fg)
+        .child(label.into())
+}
+
+/// Full-width tonal notification banner rendered inline inside a settings page.
+pub(super) fn status_banner(
+    msg: impl Into<String>,
+    bg: Hsla,
+    fg: Hsla,
+    ui_scale: f32,
+    truncate: bool,
+) -> Div {
+    div()
+        .w_full()
+        .rounded(px(spx(ui_scale, 8.0)))
+        .bg(bg)
+        .py(px(spx(ui_scale, 6.0)))
+        .px(px(spx(ui_scale, 10.0)))
+        .text_size(px(spx(ui_scale, 9.2)))
+        .line_height(px(spx(ui_scale, 12.5)))
+        .text_color(fg)
+        .when(truncate, |el| el.truncate())
+        .child(msg.into())
+}
+
+/// Reusable title and optional muted subtitle vertical stack for Bento card headers.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "title/subtitle stack binds copy, font sizing, weight, truncation policy, scale, and palette"
+)]
+pub(super) fn title_subtitle_stack(
+    title: impl Into<String>,
+    subtitle: Option<String>,
+    title_px: f32,
+    sub_px: f32,
+    bold_weight: FontWeight,
+    truncate_sub: bool,
+    ui_scale: f32,
+    palette: &ThemePalette,
+) -> Div {
+    div()
+        .flex_1()
+        .min_w_0()
+        .flex()
+        .flex_col()
+        .gap(px(spx(ui_scale, 1.5)))
+        .child(
+            div()
+                .text_size(px(spx(ui_scale, title_px)))
+                .line_height(px(spx(ui_scale, title_px + 3.5)))
+                .font_weight(bold_weight)
+                .text_color(palette.text_primary)
+                .truncate()
+                .child(title.into()),
+        )
+        .when_some(subtitle.filter(|s| !s.is_empty()), |el, sub| {
+            el.child(
+                div()
+                    .text_size(px(spx(ui_scale, sub_px)))
+                    .line_height(px(spx(ui_scale, sub_px + 3.5)))
+                    .text_color(palette.text_muted)
+                    .when(truncate_sub, |d| d.truncate())
+                    .child(sub),
+            )
+        })
+}
+
+/// Vertical Bento subcard stacking a compact title above a full-width segmented control.
+pub(super) fn vertical_seg_subcard(
+    title: &str,
+    track: AnyElement,
+    ui_scale: f32,
+    bold_weight: FontWeight,
+    palette: &ThemePalette,
+) -> AnyElement {
+    div()
+        .w_full()
+        .rounded(px(spx(ui_scale, LayoutSpec::SETTINGS_CARD_RADIUS)))
+        .bg(palette.bg_subcard)
+        .pt(px(spx(ui_scale, 8.0)))
+        .pb(px(spx(ui_scale, 9.0)))
+        .px(px(spx(ui_scale, 11.0)))
+        .flex()
+        .flex_col()
+        .gap(px(spx(ui_scale, 6.0)))
+        .child(
+            div()
+                .text_size(px(spx(ui_scale, 10.0)))
+                .line_height(px(spx(ui_scale, 13.0)))
+                .font_weight(bold_weight)
+                .text_color(palette.text_primary)
+                .truncate()
+                .child(title.to_owned()),
+        )
+        .child(track)
+        .into_any_element()
+}
+
+/// Updates the localized placeholder text on a single `InputState` entity.
+pub(super) fn set_input_placeholder(
+    input: &Entity<InputState>,
+    placeholder: impl Into<SharedString>,
+    window: &mut Window,
+    cx: &mut Context<'_, SettingsView>,
+) {
+    let text = placeholder.into();
+    input.update(cx, |state, cx| state.set_placeholder(text, window, cx));
+}
+
+/// Subscribes to `InputEvent::PressEnter` outside active IME composition and invokes `on_submit`.
+pub(super) fn subscribe_enter_submit(
+    input: &Entity<InputState>,
+    window: &mut Window,
+    cx: &mut Context<'_, SettingsView>,
+    on_submit: impl Fn(
+        &mut SettingsView,
+        &Entity<InputState>,
+        &mut Window,
+        &mut Context<'_, SettingsView>,
+    ) + 'static,
+) -> Subscription {
+    cx.subscribe_in(input, window, move |this, state, ev, win, cx| {
+        if matches!(ev, InputEvent::PressEnter { .. }) && !state.read(cx).is_composing() {
+            on_submit(this, state, win, cx);
+        }
+    })
+}
+
+impl SettingsView {
+    /// Renders a Bento switch card bound directly to a single `AppConfig` mutation.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "switch helper binds id, localized copy, toggle state, scale, palette, context, and config mutator"
+    )]
+    pub(super) fn config_switch_card(
+        &self,
+        id: &'static str,
+        title: &str,
+        subtitle: &str,
+        checked: bool,
+        disabled: bool,
+        ui_scale: f32,
+        bold_weight: FontWeight,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+        mutate: impl Fn(&mut AppConfig) + 'static,
+    ) -> AnyElement {
+        let rt = Rc::clone(&self.runtime);
+        div()
+            .w_full()
+            .debug_selector(move || id.to_owned())
+            .child(bento_switch_card(
+                id,
+                title,
+                subtitle,
+                checked,
+                disabled,
+                ui_scale,
+                bold_weight,
+                palette,
+                cx.listener(move |_, _, _, cx| {
+                    if !disabled {
+                        rt.update_config(&mutate);
+                        cx.notify();
+                    }
+                }),
+            ))
+            .into_any_element()
+    }
+
+    /// Renders a segmented track bar bound directly to a typed `AppConfig` selector field.
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "segmented config helper binds id, track spec, weight, palette, options, setter, and context"
+    )]
+    pub(super) fn config_enum_segmented<T: Copy + PartialEq + 'static>(
+        &self,
+        id: &'static str,
+        spec: SegmentedTrackSpec,
+        bold_weight: FontWeight,
+        palette: &ThemePalette,
+        current: T,
+        options: impl IntoIterator<Item = (String, T)>,
+        setter: impl Fn(&mut AppConfig, T) + Copy + 'static,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let items: Vec<(String, bool, SegmentClickHandler)> = options
+            .into_iter()
+            .map(|(label, val)| {
+                let rt = Rc::clone(&self.runtime);
+                let handler: SegmentClickHandler = Rc::new(cx.listener(move |_, _, _, cx| {
+                    rt.update_config(|c| setter(c, val));
+                    cx.notify();
+                }));
+                (label, current == val, handler)
+            })
+            .collect();
+        segmented_track_bar(id, spec, bold_weight, items, palette)
+    }
+
+    /// Opens a modal-guarded single-path OS picker and runs `on_selected` on the UI thread if confirmed.
+    pub(super) fn prompt_single_path(
+        &mut self,
+        files: bool,
+        directories: bool,
+        prompt: String,
+        cx: &mut Context<'_, Self>,
+        on_selected: impl FnOnce(&mut Self, PathBuf, &mut Context<'_, Self>) + 'static,
+    ) {
+        let modal_guard = self.runtime.enter_modal_dialog();
+        let rx = cx.prompt_for_paths(PathPromptOptions {
+            files,
+            directories,
+            multiple: false,
+            prompt: Some(SharedString::from(prompt)),
+        });
+        cx.spawn(async move |this, cx| {
+            let _modal_guard = modal_guard;
+            if let Ok(Ok(Some(paths))) = rx.await
+                && let Some(path) = paths.into_iter().next()
+            {
+                let _ = this.update(cx, |view, cx| {
+                    on_selected(view, path, cx);
+                });
+            }
+        })
+        .detach();
+    }
 }
 
 #[cfg(test)]

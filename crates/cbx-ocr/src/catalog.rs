@@ -219,7 +219,8 @@ pub(crate) fn read_file_with_limit(path: &Path, max_bytes: u64) -> Result<Vec<u8
     Ok(raw)
 }
 
-pub(crate) fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(), OcrError> {
+/// Streams `path` through SHA-256 and returns the lowercase hexadecimal digest.
+pub fn compute_file_sha256_hex(path: &Path) -> Result<String, OcrError> {
     let mut file = File::open(path)
         .map_err(|err| OcrError::PluginInvalid(format!("open file for sha256 failed: {err}")))?;
     let mut hasher = Sha256::new();
@@ -233,7 +234,11 @@ pub(crate) fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(), 
         }
         hasher.update(&buf[..n]);
     }
-    let actual = hex::encode(hasher.finalize());
+    Ok(hex::encode(hasher.finalize()))
+}
+
+pub(crate) fn verify_file_sha256(path: &Path, expected_hex: &str) -> Result<(), OcrError> {
+    let actual = compute_file_sha256_hex(path)?;
     if !actual.eq_ignore_ascii_case(expected_hex.trim()) {
         return Err(OcrError::PluginInvalid(format!(
             "SHA-256 mismatch: expected {}, got {actual}",

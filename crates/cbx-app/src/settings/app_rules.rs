@@ -6,7 +6,9 @@ use std::rc::Rc;
 use cbx_model::{AppConfig, AppPasteFormatMode, AppPasteRule, AppPasteShortcutMode, LayoutSpec};
 use cbx_ui_primitives::{ThemePalette, mono_font_family, was_blind_drag_consumed};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, FontWeight, SharedString, Window, div, px};
+use gpui_kit::{
+    AnyElement, App, ClickEvent, Context, FontWeight, Hsla, SharedString, Window, div, px,
+};
 
 use crate::focus_driver::focus_text_input;
 use crate::platform_bridge::ui_weight_bold;
@@ -267,11 +269,6 @@ impl SettingsView {
         let rt_delay = Rc::clone(&self.runtime);
         let rt_del = Rc::clone(&self.runtime);
 
-        let fmt_id = format!("app-rule-fmt-{idx}");
-        let key_id = format!("app-rule-key-{idx}");
-        let delay_id = format!("app-rule-delay-{idx}");
-        let del_id = format!("app-rule-del-{idx}");
-
         div()
             .id(SharedString::from(format!("app-rule-row-{idx}")))
             .w_full()
@@ -333,116 +330,119 @@ impl SettingsView {
                     .flex()
                     .items_center()
                     .gap(px(spx(s, 4.0)))
-                    .child(
-                        div()
-                            .id(SharedString::from(fmt_id.clone()))
-                            .debug_selector(move || fmt_id.clone())
-                            .cursor_pointer()
-                            .rounded(px(spx(s, 5.0)))
-                            .bg(fmt_bg)
-                            .hover(|st| st.opacity(0.86))
-                            .py(px(spx(s, 2.0)))
-                            .px(px(spx(s, 6.0)))
-                            .text_size(px(spx(s, 8.5)))
-                            .line_height(px(spx(s, 11.5)))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(fmt_fg)
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                if !was_blind_drag_consumed() {
-                                    rt_fmt.mutate_app_paste_rules(|rules| {
-                                        if let Some(r) = rules.get_mut(idx) {
-                                            r.format_mode = next_format_mode(r.format_mode);
-                                        }
-                                    });
-                                    cx.notify();
+                    .child(rule_pill_btn(
+                        format!("app-rule-fmt-{idx}"),
+                        crate::i18n::translate(fmt_mode.i18n_key()).into_owned(),
+                        fmt_bg,
+                        fmt_fg,
+                        8.5,
+                        FontWeight::MEDIUM,
+                        false,
+                        s,
+                        cx.listener(move |_, _, _, cx| {
+                            rt_fmt.mutate_app_paste_rules(|rules| {
+                                if let Some(r) = rules.get_mut(idx) {
+                                    r.format_mode = next_format_mode(r.format_mode);
                                 }
-                            }))
-                            .child(crate::i18n::translate(fmt_mode.i18n_key()).into_owned()),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(key_id.clone()))
-                            .debug_selector(move || key_id.clone())
-                            .cursor_pointer()
-                            .rounded(px(spx(s, 5.0)))
-                            .bg(key_bg)
-                            .hover(|st| st.opacity(0.86))
-                            .py(px(spx(s, 2.0)))
-                            .px(px(spx(s, 6.0)))
-                            .text_size(px(spx(s, 8.5)))
-                            .line_height(px(spx(s, 11.5)))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(key_fg)
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                if !was_blind_drag_consumed() {
-                                    rt_key.mutate_app_paste_rules(|rules| {
-                                        if let Some(r) = rules.get_mut(idx) {
-                                            r.shortcut_mode = next_shortcut_mode(r.shortcut_mode);
-                                        }
-                                    });
-                                    cx.notify();
+                            });
+                            cx.notify();
+                        }),
+                    ))
+                    .child(rule_pill_btn(
+                        format!("app-rule-key-{idx}"),
+                        crate::i18n::translate(key_mode.i18n_key()).into_owned(),
+                        key_bg,
+                        key_fg,
+                        8.5,
+                        FontWeight::MEDIUM,
+                        false,
+                        s,
+                        cx.listener(move |_, _, _, cx| {
+                            rt_key.mutate_app_paste_rules(|rules| {
+                                if let Some(r) = rules.get_mut(idx) {
+                                    r.shortcut_mode = next_shortcut_mode(r.shortcut_mode);
                                 }
-                            }))
-                            .child(crate::i18n::translate(key_mode.i18n_key()).into_owned()),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(delay_id.clone()))
-                            .debug_selector(move || delay_id.clone())
-                            .cursor_pointer()
-                            .rounded(px(spx(s, 5.0)))
-                            .bg(palette.bg_control_secondary)
-                            .hover(|st| st.opacity(0.86))
-                            .py(px(spx(s, 2.0)))
-                            .px(px(spx(s, 5.5)))
-                            .font_family(mono_font_family())
-                            .text_size(px(spx(s, 8.3)))
-                            .line_height(px(spx(s, 11.5)))
-                            .text_color(palette.text_muted)
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                if !was_blind_drag_consumed() {
-                                    rt_delay.mutate_app_paste_rules(|rules| {
-                                        if let Some(r) = rules.get_mut(idx) {
-                                            r.extra_delay_ms = next_delay_preset(r.extra_delay_ms);
-                                        }
-                                    });
-                                    cx.notify();
+                            });
+                            cx.notify();
+                        }),
+                    ))
+                    .child(rule_pill_btn(
+                        format!("app-rule-delay-{idx}"),
+                        crate::t!("settings.app_rules.delay_label", ms = delay_ms).into_owned(),
+                        palette.bg_control_secondary,
+                        palette.text_muted,
+                        8.3,
+                        FontWeight::MEDIUM,
+                        true,
+                        s,
+                        cx.listener(move |_, _, _, cx| {
+                            rt_delay.mutate_app_paste_rules(|rules| {
+                                if let Some(r) = rules.get_mut(idx) {
+                                    r.extra_delay_ms = next_delay_preset(r.extra_delay_ms);
                                 }
-                            }))
-                            .child(
-                                crate::t!("settings.app_rules.delay_label", ms = delay_ms)
-                                    .into_owned(),
-                            ),
-                    )
-                    .child(
-                        div()
-                            .id(SharedString::from(del_id.clone()))
-                            .debug_selector(move || del_id.clone())
-                            .cursor_pointer()
-                            .rounded(px(spx(s, 5.0)))
-                            .bg(palette.accent_red_soft)
-                            .hover(|st| st.opacity(0.86))
-                            .py(px(spx(s, 2.0)))
-                            .px(px(spx(s, 5.5)))
-                            .text_size(px(spx(s, 8.5)))
-                            .line_height(px(spx(s, 11.5)))
-                            .font_weight(FontWeight::BOLD)
-                            .text_color(palette.accent_red)
-                            .on_click(cx.listener(move |_, _, _, cx| {
-                                if !was_blind_drag_consumed() {
-                                    rt_del.mutate_app_paste_rules(|rules| {
-                                        if idx < rules.len() {
-                                            let _ = rules.remove(idx);
-                                        }
-                                    });
-                                    cx.notify();
+                            });
+                            cx.notify();
+                        }),
+                    ))
+                    .child(rule_pill_btn(
+                        format!("app-rule-del-{idx}"),
+                        "×".to_owned(),
+                        palette.accent_red_soft,
+                        palette.accent_red,
+                        8.5,
+                        FontWeight::BOLD,
+                        false,
+                        s,
+                        cx.listener(move |_, _, _, cx| {
+                            rt_del.mutate_app_paste_rules(|rules| {
+                                if idx < rules.len() {
+                                    let _ = rules.remove(idx);
                                 }
-                            }))
-                            .child("×"),
-                    ),
+                            });
+                            cx.notify();
+                        }),
+                    )),
             )
             .into_any_element()
     }
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "rule pill helper binds id, label, colors, typography, scale, and click callback"
+)]
+fn rule_pill_btn(
+    id: String,
+    label: String,
+    bg: Hsla,
+    fg: Hsla,
+    font_px: f32,
+    weight: FontWeight,
+    mono: bool,
+    ui_scale: f32,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(SharedString::from(id.clone()))
+        .debug_selector(move || id.clone())
+        .cursor_pointer()
+        .rounded(px(spx(ui_scale, 5.0)))
+        .bg(bg)
+        .hover(|st| st.opacity(0.86))
+        .py(px(spx(ui_scale, 2.0)))
+        .px(px(spx(ui_scale, 5.5)))
+        .when(mono, |el| el.font_family(mono_font_family()))
+        .text_size(px(spx(ui_scale, font_px)))
+        .line_height(px(spx(ui_scale, 11.5)))
+        .font_weight(weight)
+        .text_color(fg)
+        .on_click(move |ev, win, cx| {
+            if !was_blind_drag_consumed() {
+                on_click(ev, win, cx);
+            }
+        })
+        .child(label)
+        .into_any_element()
 }
 
 #[cfg(test)]

@@ -4,10 +4,10 @@
 
 use std::rc::Rc;
 
-use cbx_model::{AppConfig, CapabilityState, LayoutSpec};
+use cbx_model::{AppConfig, LayoutSpec};
 use cbx_ui_primitives::{ThemePalette, was_blind_drag_consumed};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, FontWeight, PathPromptOptions, SharedString, Window, div, px};
+use gpui_kit::{AnyElement, Context, FontWeight, SharedString, Window, div, px};
 
 use crate::focus_driver::focus_text_input;
 use crate::platform_bridge::ui_weight_bold;
@@ -15,9 +15,9 @@ use crate::runtime::UiEvent;
 
 use super::SettingsView;
 use super::shared::{
-    SegmentClickHandler, SegmentedTrackSpec, bento_horizontal_card, bento_subcard,
-    bento_switch_card, bi, card_action_btn, colored_removable_chip, recessed_input_slot, sec_head,
-    sec_pill_btn, segmented_track_bar, spx, two_col_row,
+    SegmentedTrackSpec, bento_horizontal_card, bento_subcard, bento_switch_card, bi,
+    card_action_btn, colored_removable_chip, recessed_input_slot, sec_head, sec_pill_btn, spx,
+    two_col_row,
 };
 
 const MAX_IGNORE_REGEX_PATTERN_BYTES: usize = 512;
@@ -64,34 +64,24 @@ impl SettingsView {
     }
 
     pub(super) fn open_blacklist_app_picker(&mut self, cx: &mut Context<'_, Self>) {
-        let modal_guard = self.runtime.enter_modal_dialog();
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(SharedString::from(
-                crate::t!("settings.vault_privacy.blacklist_browse_prompt").into_owned(),
-            )),
-        });
-        cx.spawn(async move |this, cx| {
-            let _modal_guard = modal_guard;
-            if let Ok(Ok(Some(paths))) = rx.await
-                && let Some(path) = paths.into_iter().next()
-                && let Some(stem) = path.file_stem().and_then(|s| s.to_str())
-            {
-                let name = stem.trim().to_owned();
-                if !name.is_empty() {
-                    let _ = this.update(cx, |view, cx| {
+        self.prompt_single_path(
+            true,
+            false,
+            crate::t!("settings.vault_privacy.blacklist_browse_prompt").into_owned(),
+            cx,
+            |view, path, cx| {
+                if let Some(stem) = path.file_stem().and_then(|s| s.to_str()) {
+                    let name = stem.trim().to_owned();
+                    if !name.is_empty() {
                         view.runtime.update_config(|cfg| {
-                            push_unique_blacklist_app(&mut cfg.app_blacklist, name.clone());
+                            push_unique_blacklist_app(&mut cfg.app_blacklist, name);
                         });
                         view.blacklist_adding = false;
                         cx.notify();
-                    });
+                    }
                 }
-            }
-        })
-        .detach();
+            },
+        );
     }
 
     /// Renders the Privacy & Filter settings page.
@@ -106,23 +96,19 @@ impl SettingsView {
 
         let capture_state = self.cached_capabilities.capture_protection_state();
         let supports_capture = capture_state.is_supported();
-        let capture_sub = match capture_state {
-            CapabilityState::Supported => bi(
-                cfg.locale,
-                "共享桌面时自动隐身",
-                "Hide panel during screen share",
-            )
-            .to_owned(),
-            CapabilityState::Degraded { reason } => {
-                crate::i18n::translate(reason.locale_key()).into_owned()
-            }
-            CapabilityState::Unsupported { reason } => {
-                crate::i18n::translate(reason.locale_key()).into_owned()
-            }
-        };
+        let capture_sub = capture_state
+            .reason_locale_key()
+            .map(|k| crate::i18n::translate(k).into_owned())
+            .unwrap_or_else(|| {
+                bi(
+                    cfg.locale,
+                    "共享桌面时自动隐身",
+                    "Hide panel during screen share",
+                )
+                .to_owned()
+            });
 
         let rt_capture = Rc::clone(&self.runtime);
-        let rt_secrets = Rc::clone(&self.runtime);
         let sw_row_1 = two_col_row(
             bento_switch_card(
                 "toggle-hide-screen-capture",
@@ -151,7 +137,7 @@ impl SettingsView {
                     cx.notify();
                 }),
             ),
-            bento_switch_card(
+            self.config_switch_card(
                 "toggle-filter-sensitive-secrets",
                 bi(cfg.locale, "跳过高危密钥与私钥", "Skip High-Risk Secrets"),
                 bi(
@@ -164,21 +150,15 @@ impl SettingsView {
                 s,
                 bold,
                 palette,
-                cx.listener(move |_, _, _, cx| {
-                    rt_secrets.update_config(|c| {
-                        c.filter_sensitive_secrets = !c.filter_sensitive_secrets;
-                    });
-                    cx.notify();
-                }),
+                cx,
+                |c| c.filter_sensitive_secrets = !c.filter_sensitive_secrets,
             ),
             8.0,
             s,
         );
 
-        let rt_conf = Rc::clone(&self.runtime);
-        let rt_priv = Rc::clone(&self.runtime);
         let sw_row_2 = two_col_row(
-            bento_switch_card(
+            self.config_switch_card(
                 "toggle-ignore-confidential",
                 bi(cfg.locale, "忽略密码管理器协议", "Honor Confidential Flag"),
                 bi(
@@ -191,14 +171,10 @@ impl SettingsView {
                 s,
                 bold,
                 palette,
-                cx.listener(move |_, _, _, cx| {
-                    rt_conf.update_config(|c| {
-                        c.ignore_confidential_clipboard = !c.ignore_confidential_clipboard;
-                    });
-                    cx.notify();
-                }),
+                cx,
+                |c| c.ignore_confidential_clipboard = !c.ignore_confidential_clipboard,
             ),
-            bento_switch_card(
+            self.config_switch_card(
                 "toggle-ignore-private-browsing",
                 bi(cfg.locale, "忽略浏览器无痕窗口", "Ignore Private Browsing"),
                 bi(
@@ -211,19 +187,14 @@ impl SettingsView {
                 s,
                 bold,
                 palette,
-                cx.listener(move |_, _, _, cx| {
-                    rt_priv.update_config(|c| {
-                        c.ignore_private_browsing = !c.ignore_private_browsing;
-                    });
-                    cx.notify();
-                }),
+                cx,
+                |c| c.ignore_private_browsing = !c.ignore_private_browsing,
             ),
             8.0,
             s,
         );
 
         let rt_mask = Rc::clone(&self.runtime);
-        let rt_files = Rc::clone(&self.runtime);
         let sw_row_3 = two_col_row(
             bento_switch_card(
                 "toggle-mask-sensitive-preview",
@@ -242,7 +213,7 @@ impl SettingsView {
                     cx.notify();
                 }),
             ),
-            bento_switch_card(
+            self.config_switch_card(
                 "toggle-capture-file-manager-files",
                 &crate::t!("settings.vault_privacy.capture_file_manager_files"),
                 &crate::t!("settings.vault_privacy.capture_file_manager_files_sub"),
@@ -251,12 +222,8 @@ impl SettingsView {
                 s,
                 bold,
                 palette,
-                cx.listener(move |_, _, _, cx| {
-                    rt_files.update_config(|c| {
-                        c.capture_file_manager_files = !c.capture_file_manager_files;
-                    });
-                    cx.notify();
-                }),
+                cx,
+                |c| c.capture_file_manager_files = !c.capture_file_manager_files,
             ),
             8.0,
             s,
@@ -267,26 +234,23 @@ impl SettingsView {
             pill_pad_x: 7.0,
             ..SegmentedTrackSpec::settings_compact(s)
         };
-        let otp_items: Vec<(String, bool, SegmentClickHandler)> = OTP_EXPIRE_OPTIONS
-            .iter()
-            .copied()
-            .map(|(secs, key)| {
-                let rt = Rc::clone(&self.runtime);
-                (
-                    crate::t!(key).into_owned(),
-                    cfg.auto_expire_otp_seconds == secs,
-                    Rc::new(cx.listener(move |_, _, _, cx| {
-                        rt.update_config(|c| c.auto_expire_otp_seconds = secs);
-                        cx.notify();
-                    })) as SegmentClickHandler,
-                )
-            })
-            .collect();
         let otp_card = bento_horizontal_card(
             &crate::t!("settings.vault_privacy.otp_expire_title"),
             None,
             Some(&crate::t!("settings.vault_privacy.otp_expire_sub")),
-            segmented_track_bar("otp-expire-seg", otp_spec, bold, otp_items, palette),
+            self.config_enum_segmented(
+                "otp-expire-seg",
+                otp_spec,
+                bold,
+                palette,
+                cfg.auto_expire_otp_seconds,
+                OTP_EXPIRE_OPTIONS
+                    .iter()
+                    .copied()
+                    .map(|(secs, key)| (crate::t!(key).into_owned(), secs)),
+                |c, secs| c.auto_expire_otp_seconds = secs,
+                cx,
+            ),
             8.0,
             12.0,
             11.0,
@@ -432,40 +396,26 @@ impl SettingsView {
                                 }),
                             )
                         }))
-                        .child(
-                            div()
-                                .id("bl-toggle-add-btn")
-                                .cursor_pointer()
-                                .rounded(px(spx(s, 5.0)))
-                                .bg(palette.bg_selected)
-                                .hover(|st| st.opacity(0.86))
-                                .py(px(spx(s, 3.0)))
-                                .px(px(spx(s, 7.0)))
-                                .text_size(px(spx(s, 9.0)))
-                                .line_height(px(spx(s, 12.0)))
-                                .font_weight(bold)
-                                .text_color(palette.accent_blue)
-                                .on_click(cx.listener(|this, _, window, cx| {
-                                    if !was_blind_drag_consumed() {
-                                        this.blacklist_adding = !this.blacklist_adding;
-                                        if this.blacklist_adding {
-                                            this.running_apps = this
-                                                .runtime
-                                                .platform
-                                                .window_focus
-                                                .list_running_desktop_apps();
-                                            focus_text_input(
-                                                &this.blacklist_input,
-                                                None,
-                                                window,
-                                                cx,
-                                            );
-                                        }
-                                        cx.notify();
-                                    }
-                                }))
-                                .child(crate::t!("settings.vault_privacy.add_btn").into_owned()),
-                        ),
+                        .child(sec_pill_btn(
+                            "bl-toggle-add-btn",
+                            &crate::t!("settings.vault_privacy.add_btn"),
+                            palette.bg_selected,
+                            palette.accent_blue,
+                            Some(bold),
+                            s,
+                            cx.listener(|this, _, window, cx| {
+                                this.blacklist_adding = !this.blacklist_adding;
+                                if this.blacklist_adding {
+                                    this.running_apps = this
+                                        .runtime
+                                        .platform
+                                        .window_focus
+                                        .list_running_desktop_apps();
+                                    focus_text_input(&this.blacklist_input, None, window, cx);
+                                }
+                                cx.notify();
+                            }),
+                        )),
                 )
                 .when(self.blacklist_adding, |el| {
                     let rt_submit = Rc::clone(&self.runtime);

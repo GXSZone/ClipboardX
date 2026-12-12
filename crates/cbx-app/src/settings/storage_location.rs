@@ -15,7 +15,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, FontWeight, Hsla, PathPromptOptions, SharedString, div, px};
 
 use super::SettingsView;
-use super::shared::{bento_subcard, bi, card_action_btn, spx};
+use super::shared::{bento_subcard, bi, card_action_btn, spx, tone_badge};
 use super::storage::format_storage_bytes;
 
 pub(super) fn localized_source_badge(
@@ -204,9 +204,7 @@ impl SettingsView {
             Err(err) => {
                 let msg = format_validation_error(&err);
                 let _ = this.update(cx, |view, cx| {
-                    view.storage_status = Some((msg.clone(), true));
-                    view.show_feedback_toast(msg, true, cx);
-                    cx.notify();
+                    view.set_storage_feedback(msg, true, false, cx);
                 });
                 return;
             }
@@ -224,20 +222,14 @@ impl SettingsView {
             Ok(true) => {
                 let _ = this.update(cx, |view, cx| {
                     if let Err(err) = view.runtime.stage_storage_switch_and_relaunch(&plan) {
-                        let msg = err.to_string();
-                        view.storage_status = Some((msg.clone(), true));
-                        view.show_feedback_toast(msg, true, cx);
-                        cx.notify();
+                        view.set_storage_feedback(err.to_string(), true, false, cx);
                     }
                 });
             }
             Ok(false) => {}
             Err(err) => {
-                let msg = err.to_string();
                 let _ = this.update(cx, |view, cx| {
-                    view.storage_status = Some((msg.clone(), true));
-                    view.show_feedback_toast(msg, true, cx);
-                    cx.notify();
+                    view.set_storage_feedback(err.to_string(), true, false, cx);
                 });
             }
         }
@@ -306,19 +298,9 @@ impl SettingsView {
                         ),
                 )
                 .child(
-                    div()
+                    tone_badge(badge_label, badge_bg, badge_fg, 8.8, bold_weight, s)
                         .id("settings-data-dir-source-badge")
-                        .debug_selector(|| "settings-data-dir-source-badge".to_owned())
-                        .flex_shrink_0()
-                        .rounded(px(spx(s, 6.0)))
-                        .bg(badge_bg)
-                        .px(px(spx(s, 7.5)))
-                        .py(px(spx(s, 2.0)))
-                        .text_size(px(spx(s, 8.8)))
-                        .line_height(px(spx(s, 12.5)))
-                        .font_weight(bold_weight)
-                        .text_color(badge_fg)
-                        .child(badge_label),
+                        .debug_selector(|| "settings-data-dir-source-badge".to_owned()),
                 ),
         )
         .child(
@@ -406,8 +388,7 @@ impl SettingsView {
                                     error = err.to_string()
                                 )
                                 .into_owned();
-                                this.storage_status = Some((msg.clone(), true));
-                                this.show_feedback_toast(msg, true, cx);
+                                this.set_storage_feedback(msg, true, false, cx);
                             }
                         }
                     }),
@@ -430,8 +411,7 @@ impl SettingsView {
                         };
                         let _ = rt_copy.write_clipboard_with_copy_cue(&payload);
                         let msg = crate::t!("settings.storage.path_copied_msg").into_owned();
-                        this.storage_status = Some((msg.clone(), false));
-                        this.show_feedback_toast(msg, false, cx);
+                        this.set_storage_feedback(msg, false, false, cx);
                     }),
                 )),
         )
