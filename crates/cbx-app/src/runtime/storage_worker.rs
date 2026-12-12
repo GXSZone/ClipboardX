@@ -13,39 +13,22 @@ use std::time::Duration;
 use cbx_engine::{
     AppPaths, ClipboardService, CoreEngine, CoreEngineActor, EngineWakeup, VaultService,
 };
-use cbx_model::{
-    AppConfig, ClipboardXError, PlatformCapabilities, SecretStorePolicy, StorageError,
-};
+use cbx_model::{AppConfig, ClipboardXError, PlatformCapabilities, SecretStorePolicy};
 use cbx_storage::{BlobStore, CryptoKeys, HistoryStore, OsSecretStore, VaultStore};
-use zeroize::Zeroizing;
 
 use crate::logging::redact_home_paths;
 
 const STORAGE_INIT_WATCHDOG_TIMEOUT: Duration = Duration::from_secs(8);
 
-/// Decrypted `(webdav_password, e2ee_master_passphrase)` pair loaded from the active secret store.
-pub type LoadedSyncCredentials = (Zeroizing<String>, Zeroizing<Vec<u8>>);
-
 /// Thread-safe handle for persisting and loading encrypted WebDAV and E2EE sync credentials
 /// without exposing the underlying secret store constructor outside this storage boundary module.
 #[derive(Clone, Debug)]
-pub struct SyncCredentialsStore(Arc<OsSecretStore>);
+pub struct SyncCredentialsStore(pub(crate) Arc<OsSecretStore>);
 
 impl SyncCredentialsStore {
-    /// Persists the WebDAV application password and E2EE master passphrase into the active secret store.
-    pub fn save(&self, webdav_password: &str, e2ee_passphrase: &[u8]) -> Result<(), StorageError> {
-        self.0
-            .save_sync_credentials(webdav_password, e2ee_passphrase)
-    }
-
-    /// Loads previously saved `(webdav_password, e2ee_passphrase)` from the active secret store.
-    pub fn load(&self) -> Result<Option<LoadedSyncCredentials>, StorageError> {
-        self.0.load_sync_credentials()
-    }
-
-    /// Removes stored WebDAV and E2EE sync credentials from the active secret store.
-    pub fn clear(&self) -> Result<(), StorageError> {
-        self.0.clear_sync_credentials()
+    /// Returns the number of live strong references sharing the underlying secret store handle.
+    pub(crate) fn ref_count(&self) -> usize {
+        Arc::strong_count(&self.0)
     }
 }
 
@@ -87,23 +70,16 @@ impl Drop for StorageInitWatchdog {
     }
 }
 
-/// Engine hydration strategy balancing ultra-fast interactive startup against zero-RAM thin-daemon standby.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum EngineBootstrapMode {
-    /// Interactive UI mode hydrating up to `initial_hot_soft_cap` entries before publishing the first snapshot.
-    Interactive { initial_hot_soft_cap: usize },
-    /// Thin background daemon mode skipping hot-index preloading and snapshot materialization altogether.
-    DaemonHeadless,
-}
-
-/// Opens storage repositories under the sole storage boundary and spawns a [`CoreEngineActor`]
-/// configured with the requested [`EngineBootstrapMode`].
-pub(crate) fn spawn_isolated_engine_actor_with_mode(
+/// Opens storage repositories under the sole storage boundary and spawns a [`CoreEngineActor`].
+///
+/// Pass `Some(cap)` for interactive UI hydration (up to `cap` hot-index entries before first paint)
+/// or `None` for zero-RAM thin-daemon headless mode.
+pub(crate) fn spawn_isolated_engine_actor_with_cap(
     paths: &AppPaths,
     config: AppConfig,
     caps: &PlatformCapabilities,
     isolated_local_secret: bool,
-    mode: EngineBootstrapMode,
+    initial_hot_soft_cap: Option<usize>,
     wakeup: Option<EngineWakeup>,
     before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
 ) -> Result<(CoreEngineActor, SyncCredentialsStore), ClipboardXError> {
@@ -146,10 +122,8 @@ pub(crate) fn spawn_isolated_engine_actor_with_mode(
     let vault_store = VaultStore::new(paths.vault_db_path.clone());
     let vault = VaultService::new(vault_store, secret_store);
 
-    let engine = match mode {
-        EngineBootstrapMode::Interactive {
-            initial_hot_soft_cap,
-        } => {
+    let engine = match initial_hot_soft_cap {
+        Some(soft_cap) => {
             if !isolated_local_secret
                 && caps.secret_store_state().is_supported()
                 && vault.exists()
@@ -157,11 +131,9 @@ pub(crate) fn spawn_isolated_engine_actor_with_mode(
             {
                 tracing::warn!(error = %err, "trusted vault unlock skipped during bootstrap");
             }
-            CoreEngine::with_options(service, vault, config, initial_hot_soft_cap, wakeup)?
+            CoreEngine::with_options(service, vault, config, soft_cap, wakeup)?
         }
-        EngineBootstrapMode::DaemonHeadless => {
-            CoreEngine::daemon_headless(service, vault, config, wakeup)?
-        }
+        None => CoreEngine::daemon_headless(service, vault, config, wakeup)?,
     };
     let actor = CoreEngineActor::spawn(engine)?;
     Ok((actor, sync_credentials))

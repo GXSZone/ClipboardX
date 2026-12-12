@@ -8,12 +8,166 @@ use std::thread;
 use std::time::Duration;
 
 use cbx_engine::CoreEngineActor;
-use cbx_model::{AppConfig, UpdateChannel, UpdateClient, UpdateReleaseInfo};
+use cbx_model::{AppConfig, SingleInstanceWakeup, UpdateChannel, UpdateClient, UpdateReleaseInfo};
 use cbx_ocr::{InstalledOcrPlugin, OcrPluginManager};
+use cbx_platform::{
+    PlatformBundle, clear_stale_single_instance_wakeup, poll_single_instance_wakeup,
+};
 use cbx_updater::{GitHubUpdateClient, current_platform_key, download_and_verify_release};
 
+use super::background_workers::prune_transient_disk_caches;
+use super::confidential_scrubber::ConfidentialClipboardScrubber;
 use super::config_persister::ConfigPersister;
 use super::{OcrDownloadStatus, UiEvent, UiWakeupSlot, UpdateStatus, trigger_ui_wakeup};
+
+const UPDATE_CHECK_STARTUP_DELAY: Duration = Duration::from_secs(15);
+const UPDATE_CHECK_RETRY_DELAY: Duration = Duration::from_secs(180);
+const UPDATE_CHECK_PERIODIC_INTERVAL: Duration = Duration::from_secs(6 * 60 * 60);
+
+fn next_periodic_update_delay(is_first_attempt: bool, failed: bool) -> Duration {
+    if is_first_attempt && failed {
+        UPDATE_CHECK_RETRY_DELAY
+    } else {
+        UPDATE_CHECK_PERIODIC_INTERVAL
+    }
+}
+
+pub(super) fn spawn_periodic_update_check(
+    platform: Arc<PlatformBundle>,
+    config: Arc<Mutex<AppConfig>>,
+    status_arc: Arc<Mutex<UpdateStatus>>,
+    ui_tx: Sender<UiEvent>,
+    ui_wakeup: UiWakeupSlot,
+) {
+    thread::Builder::new()
+        .name("clipboardx-periodic-update".to_owned())
+        .spawn(move || {
+            let mut next_sleep = UPDATE_CHECK_STARTUP_DELAY;
+            let mut is_first_attempt = true;
+
+            loop {
+                thread::sleep(next_sleep);
+
+                let (enabled, channel, ignored_version) = config
+                    .lock()
+                    .map(|c| {
+                        (
+                            c.background_auto_update,
+                            c.update_channel,
+                            c.ignored_update_version.clone(),
+                        )
+                    })
+                    .unwrap_or((false, UpdateChannel::Stable, None));
+
+                let already_actionable = status_arc.lock().is_ok_and(|s| {
+                    matches!(
+                        *s,
+                        UpdateStatus::Checking
+                            | UpdateStatus::Available(_)
+                            | UpdateStatus::Downloading(_)
+                            | UpdateStatus::ReadyToRestart { .. }
+                    )
+                });
+
+                if !enabled || already_actionable {
+                    is_first_attempt = false;
+                    next_sleep = UPDATE_CHECK_PERIODIC_INTERVAL;
+                    continue;
+                }
+
+                let client = GitHubUpdateClient::new(env!("CARGO_PKG_VERSION"));
+                let failed = match client.check_latest(channel) {
+                    Ok(Some(info)) => {
+                        let clean_found = info.version.trim().trim_start_matches(['v', 'V']);
+                        let is_ignored = ignored_version.as_deref().is_some_and(|ign| {
+                            ign.trim()
+                                .trim_start_matches(['v', 'V'])
+                                .eq_ignore_ascii_case(clean_found)
+                        });
+                        if !is_ignored {
+                            if let Ok(mut s) = status_arc.lock() {
+                                *s = UpdateStatus::Available(info);
+                            }
+                            let _ = ui_tx.send(UiEvent::UpdateStateChanged);
+                            trigger_ui_wakeup(&ui_wakeup);
+                        }
+                        false
+                    }
+                    Ok(None) => false,
+                    Err(err) => {
+                        tracing::debug!(error = %err, "background update check skipped");
+                        true
+                    }
+                };
+
+                platform.system.trim_allocator_caches();
+                next_sleep = next_periodic_update_delay(is_first_attempt, failed);
+                is_first_attempt = false;
+            }
+        })
+        .ok();
+}
+
+pub(super) fn spawn_background_maintenance(
+    platform: Arc<PlatformBundle>,
+    engine: CoreEngineActor,
+    config: Arc<Mutex<AppConfig>>,
+    confidential_scrubber: ConfidentialClipboardScrubber,
+    data_dir: PathBuf,
+    ui_tx: Sender<UiEvent>,
+    ui_wakeup: UiWakeupSlot,
+) {
+    clear_stale_single_instance_wakeup(&data_dir);
+    thread::Builder::new()
+        .name("clipboardx-maintenance".to_owned())
+        .spawn(move || {
+            let mut ticks: u64 = 0;
+            loop {
+                thread::sleep(Duration::from_millis(280));
+                ticks = ticks.wrapping_add(1);
+                let _ = confidential_scrubber.poll_and_scrub_due(&platform);
+                if let Some(signal) = poll_single_instance_wakeup(&data_dir) {
+                    let ev = match signal {
+                        SingleInstanceWakeup::Toggle => UiEvent::TogglePanelFromCli,
+                        SingleInstanceWakeup::Wake => UiEvent::ActivateExistingInstance,
+                    };
+                    let _ = ui_tx.send(ev);
+                    trigger_ui_wakeup(&ui_wakeup);
+                }
+                if ticks.is_multiple_of(7)
+                    && engine.snapshot_handle().load().vault_unlocked
+                    && let Ok(true) = engine.expire_vault_if_timed_out()
+                {
+                    let _ = ui_tx.send(UiEvent::HistoryUpdated);
+                    trigger_ui_wakeup(&ui_wakeup);
+                }
+                if ticks.is_multiple_of(18) {
+                    let otp_ttl = config
+                        .lock()
+                        .map(|c| c.auto_expire_otp_seconds)
+                        .unwrap_or(0);
+                    if otp_ttl > 0
+                        && let Ok(burned) = engine.purge_expired_otp()
+                        && burned > 0
+                    {
+                        let _ = ui_tx.send(UiEvent::HistoryUpdated);
+                        trigger_ui_wakeup(&ui_wakeup);
+                    }
+                }
+                if ticks == 30 || ticks.is_multiple_of(6400) {
+                    if let Ok(pruned) = engine.prune_retention()
+                        && pruned > 0
+                    {
+                        let _ = ui_tx.send(UiEvent::HistoryUpdated);
+                        trigger_ui_wakeup(&ui_wakeup);
+                    }
+                    let _ = prune_transient_disk_caches(&data_dir, &data_dir.join("updates"));
+                    platform.system.trim_allocator_caches();
+                }
+            }
+        })
+        .ok();
+}
 
 pub(super) fn spawn_rapidocr_download(
     manager: OcrPluginManager,
@@ -147,4 +301,30 @@ fn download_rapidocr_manifest_and_install(
             }
         })
         .map_err(|err| err.to_string())
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn periodic_update_check_delay_policy_retries_startup_failure_then_runs_every_six_hours() {
+        assert_eq!(UPDATE_CHECK_STARTUP_DELAY, Duration::from_secs(15));
+        assert_eq!(
+            next_periodic_update_delay(true, true),
+            Duration::from_secs(180)
+        );
+        assert_eq!(
+            next_periodic_update_delay(true, false),
+            Duration::from_secs(6 * 60 * 60)
+        );
+        assert_eq!(
+            next_periodic_update_delay(false, true),
+            Duration::from_secs(6 * 60 * 60)
+        );
+        assert_eq!(
+            next_periodic_update_delay(false, false),
+            Duration::from_secs(6 * 60 * 60)
+        );
+    }
 }

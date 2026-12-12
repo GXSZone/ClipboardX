@@ -1258,18 +1258,29 @@ fn linux_session_sandbox_provides_wl_seat_and_isolates_wayland_client_env() {
     );
     assert!(
         script.contains("--daemon-smoke-test")
+            && script.contains("clipboardx-daemon")
             && script.contains("CLIPBOARDX_DAEMON_SMOKE_IDLE pid=")
-            && script.contains("libvulkan|libEGL|libGL\\.so|libLLVM"),
-        "Linux session sandbox must verify dual-process thin daemon RSS and zero GPU driver library loading"
+            && script.contains(
+                "libvulkan|libEGL|libGL\\.so|libLLVM|libfontconfig|libfreetype|libwayland|libxkbcommon"
+            ),
+        "Linux session sandbox must verify zero-GPU clipboardx-daemon RSS and zero GPU/display/font library mappings"
     );
 }
 
 #[test]
 fn thin_daemon_host_forbids_gpu_and_ui_toolkit_imports() {
     let root = workspace_root();
+    let app_cargo = fs::read_to_string(root.join("crates/cbx-app/Cargo.toml")).unwrap_or_default();
+    assert!(
+        app_cargo.contains("name = \"clipboardx-daemon\"")
+            && app_cargo.contains("path = \"src/daemon_main.rs\""),
+        "cbx-app/Cargo.toml must declare the zero-GPU `clipboardx-daemon` binary target"
+    );
+
     let daemon_dir = root.join("crates/cbx-app/src/daemon");
     let mut files = Vec::new();
     collect_rs_files(&daemon_dir, &mut files);
+    files.push(root.join("crates/cbx-app/src/daemon_main.rs"));
     assert!(
         !files.is_empty(),
         "expected thin daemon source files under {:?}",
@@ -1278,8 +1289,10 @@ fn thin_daemon_host_forbids_gpu_and_ui_toolkit_imports() {
     for file in files {
         let code = strip_rust_comments_for_scan(&fs::read_to_string(&file).unwrap_or_default());
         assert!(
-            !code.contains("gpui_kit") && !code.contains("cbx_ui_primitives"),
-            "thin daemon file {:?} must never import gpui_kit or cbx_ui_primitives",
+            !code.contains("gpui_kit")
+                && !code.contains("cbx_ui_primitives")
+                && !code.contains("mimalloc"),
+            "thin daemon file {:?} must never import gpui_kit, cbx_ui_primitives, or mimalloc",
             file
         );
     }

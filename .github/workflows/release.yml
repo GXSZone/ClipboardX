@@ -94,7 +94,11 @@ jobs:
 
       - name: Build Windows or Linux release binary
         if: runner.os != 'macOS'
-        run: cargo build --release -p cbx-app --bin clipboardx
+        run: |
+          cargo build --release -p cbx-app --bin clipboardx
+          if [ "${{ runner.os }}" = "Linux" ]; then
+            cargo build --release -p cbx-app --bin clipboardx-daemon --no-default-features
+          fi
         shell: bash
 
       - name: Build macOS release binaries (aarch64 + x86_64 on single runner)
@@ -277,9 +281,10 @@ jobs:
         if: runner.os == 'Linux'
         run: |
           mkdir -p dist AppDir/usr/bin AppDir/usr/share/icons/hicolor/256x256/apps AppDir/usr/share/icons/hicolor/scalable/apps
-          tar -C target/release -czf dist/clipboardx-linux-x86_64.tar.gz ${{ matrix.bin }}
+          tar -C target/release -czf dist/clipboardx-linux-x86_64.tar.gz ${{ matrix.bin }} clipboardx-daemon
           cp target/release/${{ matrix.bin }} AppDir/usr/bin/clipboardx
-          chmod +x AppDir/usr/bin/clipboardx
+          cp target/release/clipboardx-daemon AppDir/usr/bin/clipboardx-daemon
+          chmod +x AppDir/usr/bin/clipboardx AppDir/usr/bin/clipboardx-daemon
           if python3 -c "from PIL import Image; Image.open('assets/brand/app_icon_1024.png').resize((256, 256), Image.Resampling.LANCZOS).save('AppDir/clipboardx.png', 'PNG')" 2>/dev/null; then
             echo "Generated 256x256 AppImage PNG icon via Pillow"
           elif command -v convert >/dev/null 2>&1; then
@@ -304,7 +309,7 @@ jobs:
           cat <<'EOF' > AppDir/AppRun
           #!/bin/sh
           HERE="$(dirname "$(readlink -f "$0")")"
-          exec "$HERE/usr/bin/clipboardx" "$@"
+          exec "$HERE/usr/bin/clipboardx-daemon" "$@"
           EOF
           chmod +x AppDir/AppRun
           curl -f -L -o appimagetool https://github.com/AppImage/appimagetool/releases/download/continuous/appimagetool-x86_64.AppImage

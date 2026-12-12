@@ -57,11 +57,19 @@ jobs:
       - name: Clippy zero-warning and all-targets compile gate
         run: cargo clippy --workspace --all-targets --profile ci -- -D warnings
 
+      - name: Clippy zero-GPU thin daemon binary gate (Linux)
+        if: runner.os == 'Linux'
+        run: cargo clippy -p cbx-app --bin clipboardx-daemon --no-default-features --profile ci -- -D warnings
+
       - name: Full workspace test suite (axioms, invariants, and headless GPUI UI tests)
         run: cargo test --workspace --profile ci
 
       - name: Build binary for native startup smoke test
         run: cargo build -p cbx-app --bin clipboardx --profile ci
+
+      - name: Build zero-GPU thin daemon binary for Linux dual-process RSS gate
+        if: runner.os == 'Linux'
+        run: cargo build -p cbx-app --bin clipboardx-daemon --no-default-features --profile ci
 
       - name: Native startup smoke test (Windows)
         if: runner.os == 'Windows'

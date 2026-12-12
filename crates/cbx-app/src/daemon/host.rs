@@ -35,16 +35,18 @@ use super::ipc::{
     decode_dek_hex, decode_ipc_frame, encode_dek_hex, encode_ipc_frame,
 };
 use super::{
-    ISOLATED_SECRET_CLI_FLAG, OPEN_SETTINGS_CLI_FLAG, UI_WORKER_CLI_FLAG, settings_tab_cli_token,
+    ISOLATED_SECRET_CLI_FLAG, OPEN_SETTINGS_CLI_FLAG, UI_WORKER_CLI_FLAG,
+    resolve_sibling_ui_binary, settings_tab_cli_token,
 };
+use crate::daemon::paste_worker::PasteExecutor;
+use crate::daemon::shared::{ensure_runtime_dirs, request_relaunch_on_exit};
+use crate::runtime::UiEvent;
 use crate::runtime::background_workers::{
     ClipboardWatcherDeps, OcrWorkerDeps, WorkerOwnedHotkeySubscription,
     prune_transient_disk_caches, spawn_background_ocr_worker, start_background_clipboard_watcher,
 };
 use crate::runtime::confidential_scrubber::ConfidentialClipboardScrubber;
-use crate::runtime::paste_executor::PasteExecutor;
-use crate::runtime::storage_worker::{EngineBootstrapMode, spawn_isolated_engine_actor_with_mode};
-use crate::runtime::{UiEvent, ensure_runtime_dirs, request_relaunch_on_exit};
+use crate::runtime::storage_worker::spawn_isolated_engine_actor_with_cap;
 
 const DAEMON_LOOP_POLL_INTERVAL: Duration = Duration::from_millis(60);
 const WORKER_SHUTDOWN_GRACE: Duration = Duration::from_millis(1_500);
@@ -153,7 +155,7 @@ fn spawn_ui_worker_process(
     event_tx: Sender<DaemonEvent>,
 ) -> Option<ActiveUiWorker> {
     let exe = match std::env::current_exe() {
-        Ok(path) => path,
+        Ok(path) => resolve_sibling_ui_binary(&path),
         Err(err) => {
             tracing::error!(error = %err, "thin daemon could not resolve current executable");
             return None;
@@ -316,15 +318,16 @@ pub fn run_thin_daemon(
         let _ = engine_tx.send(DaemonEvent::HistoryMutated);
     });
 
-    let (engine, _sync_creds) = spawn_isolated_engine_actor_with_mode(
+    let (engine, sync_creds) = spawn_isolated_engine_actor_with_cap(
         &paths,
         initial_config.clone(),
         &caps,
         smoke_mode,
-        EngineBootstrapMode::DaemonHeadless,
+        None,
         Some(engine_wakeup),
         before_opening_data,
     )?;
+    let _secret_store_refs = sync_creds.ref_count();
 
     let shared_config = Arc::new(Mutex::new(initial_config.clone()));
     let paused = Arc::new(AtomicBool::new(false));

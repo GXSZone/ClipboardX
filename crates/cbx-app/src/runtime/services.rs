@@ -21,8 +21,9 @@ use cbx_ocr::{
     supports_automatic_rapidocr_download,
 };
 use cbx_updater::{UpdateApplyOutcome, detect_self_update_strategy};
+use zeroize::Zeroizing;
 
-use super::storage_worker::{LoadedSyncCredentials, SyncCredentialsStore};
+use super::storage_worker::SyncCredentialsStore;
 use super::updater_worker::{
     spawn_manual_update_check, spawn_rapidocr_download, spawn_update_download,
 };
@@ -30,6 +31,27 @@ use super::{
     AppRuntime, OcrDownloadStatus, PendingToastSlot, StorageBreakdown, UiEvent, UiWakeupSlot,
     UpdateStatus, dir_size, file_len, request_relaunch_on_exit, trigger_ui_wakeup,
 };
+
+/// Decrypted `(webdav_password, e2ee_master_passphrase)` pair loaded from the active secret store.
+pub type LoadedSyncCredentials = (Zeroizing<String>, Zeroizing<Vec<u8>>);
+
+impl SyncCredentialsStore {
+    /// Persists the WebDAV application password and E2EE master passphrase into the active secret store.
+    pub fn save(&self, webdav_password: &str, e2ee_passphrase: &[u8]) -> Result<(), StorageError> {
+        self.0
+            .save_sync_credentials(webdav_password, e2ee_passphrase)
+    }
+
+    /// Loads previously saved `(webdav_password, e2ee_passphrase)` from the active secret store.
+    pub fn load(&self) -> Result<Option<LoadedSyncCredentials>, StorageError> {
+        self.0.load_sync_credentials()
+    }
+
+    /// Clears stored WebDAV and E2EE sync credentials from the active secret store.
+    pub fn clear(&self) -> Result<(), StorageError> {
+        self.0.clear_sync_credentials()
+    }
+}
 
 /// `Send + Sync` event sink allowing background HTTP or sync workers to enqueue Toast banners
 /// and `UiEvent` wakeups without holding the UI-thread `Rc<AppRuntime>`.
