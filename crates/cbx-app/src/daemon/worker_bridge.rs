@@ -44,11 +44,17 @@ enum PendingReply {
     VaultDek(Option<Zeroizing<[u8; 32]>>),
 }
 
+#[derive(Default)]
+struct PendingState {
+    disconnected: bool,
+    waiters: HashMap<u64, SyncSender<PendingReply>>,
+}
+
 /// Thread-safe RPC client owned by an ephemeral `--ui-worker` process.
 pub struct WorkerIpcClient {
     writer: Mutex<Box<dyn Write + Send>>,
     next_req_id: AtomicU64,
-    pending: Arc<Mutex<HashMap<u64, SyncSender<PendingReply>>>>,
+    pending: Arc<Mutex<PendingState>>,
 }
 
 impl WorkerIpcClient {
@@ -70,8 +76,7 @@ impl WorkerIpcClient {
         R: BufRead + Send + 'static,
         W: Write + Send + 'static,
     {
-        let pending: Arc<Mutex<HashMap<u64, SyncSender<PendingReply>>>> =
-            Arc::new(Mutex::new(HashMap::new()));
+        let pending: Arc<Mutex<PendingState>> = Arc::new(Mutex::new(PendingState::default()));
         let pending_reader = Arc::clone(&pending);
 
         let _ = thread::Builder::new()
@@ -82,10 +87,11 @@ impl WorkerIpcClient {
                     line.clear();
                     match reader.read_line(&mut line) {
                         Ok(0) => {
-                            if let Ok(mut map) = pending_reader.lock() {
-                                map.clear();
-                            }
                             on_push(WorkerPushEvent::ParentDisconnected);
+                            if let Ok(mut state) = pending_reader.lock() {
+                                state.disconnected = true;
+                                state.waiters.clear();
+                            }
                             break;
                         }
                         Ok(_) => {
@@ -101,16 +107,16 @@ impl WorkerIpcClient {
                                             "daemon clipboard operation failed".to_owned()
                                         })))
                                     };
-                                    if let Ok(mut map) = pending_reader.lock()
-                                        && let Some(tx) = map.remove(&req_id)
+                                    if let Ok(mut state) = pending_reader.lock()
+                                        && let Some(tx) = state.waiters.remove(&req_id)
                                     {
                                         let _ = tx.send(PendingReply::Ack(reply));
                                     }
                                 }
                                 DaemonToWorkerMsg::VaultDekReply { req_id, dek_hex } => {
                                     let decoded = dek_hex.as_deref().and_then(decode_dek_hex);
-                                    if let Ok(mut map) = pending_reader.lock()
-                                        && let Some(tx) = map.remove(&req_id)
+                                    if let Ok(mut state) = pending_reader.lock()
+                                        && let Some(tx) = state.waiters.remove(&req_id)
                                     {
                                         let _ = tx.send(PendingReply::VaultDek(decoded));
                                     }
@@ -134,19 +140,21 @@ impl WorkerIpcClient {
                                     on_push(WorkerPushEvent::IgnoreNextCopyChanged(armed));
                                 }
                                 DaemonToWorkerMsg::Shutdown => {
-                                    if let Ok(mut map) = pending_reader.lock() {
-                                        map.clear();
-                                    }
                                     on_push(WorkerPushEvent::Shutdown);
+                                    if let Ok(mut state) = pending_reader.lock() {
+                                        state.disconnected = true;
+                                        state.waiters.clear();
+                                    }
                                     break;
                                 }
                             }
                         }
                         Err(_) => {
-                            if let Ok(mut map) = pending_reader.lock() {
-                                map.clear();
-                            }
                             on_push(WorkerPushEvent::ParentDisconnected);
+                            if let Ok(mut state) = pending_reader.lock() {
+                                state.disconnected = true;
+                                state.waiters.clear();
+                            }
                             break;
                         }
                     }
@@ -178,13 +186,21 @@ impl WorkerIpcClient {
     ) -> Result<(), PlatformError> {
         let req_id = self.next_req_id.fetch_add(1, Ordering::AcqRel);
         let (tx, rx) = mpsc::sync_channel::<PendingReply>(1);
-        if let Ok(mut map) = self.pending.lock() {
-            map.insert(req_id, tx);
+        {
+            let mut state = self.pending.lock().map_err(|_| {
+                PlatformError::Clipboard("worker IPC pending lock poisoned".to_owned())
+            })?;
+            if state.disconnected {
+                return Err(PlatformError::Clipboard(
+                    "parent daemon IPC channel disconnected".to_owned(),
+                ));
+            }
+            state.waiters.insert(req_id, tx);
         }
         let msg = build(req_id);
         if let Err(err) = self.send_msg(&msg) {
-            if let Ok(mut map) = self.pending.lock() {
-                map.remove(&req_id);
+            if let Ok(mut state) = self.pending.lock() {
+                state.waiters.remove(&req_id);
             }
             return Err(err);
         }
@@ -194,8 +210,8 @@ impl WorkerIpcClient {
                 "unexpected IPC reply type".to_owned(),
             )),
             Err(_) => {
-                if let Ok(mut map) = self.pending.lock() {
-                    map.remove(&req_id);
+                if let Ok(mut state) = self.pending.lock() {
+                    state.waiters.remove(&req_id);
                 }
                 Err(PlatformError::Clipboard(
                     "timed out waiting for daemon clipboard acknowledgement".to_owned(),
@@ -265,23 +281,27 @@ impl WorkerIpcClient {
     pub fn query_vault_dek(&self) -> Option<Zeroizing<[u8; 32]>> {
         let req_id = self.next_req_id.fetch_add(1, Ordering::AcqRel);
         let (tx, rx) = mpsc::sync_channel::<PendingReply>(1);
-        if let Ok(mut map) = self.pending.lock() {
-            map.insert(req_id, tx);
+        {
+            let mut state = self.pending.lock().ok()?;
+            if state.disconnected {
+                return None;
+            }
+            state.waiters.insert(req_id, tx);
         }
         if self
             .send_msg(&WorkerToDaemonMsg::QueryVaultDek { req_id })
             .is_err()
         {
-            if let Ok(mut map) = self.pending.lock() {
-                map.remove(&req_id);
+            if let Ok(mut state) = self.pending.lock() {
+                state.waiters.remove(&req_id);
             }
             return None;
         }
         match rx.recv_timeout(Duration::from_millis(500)) {
             Ok(PendingReply::VaultDek(dek)) => dek,
             _ => {
-                if let Ok(mut map) = self.pending.lock() {
-                    map.remove(&req_id);
+                if let Ok(mut state) = self.pending.lock() {
+                    state.waiters.remove(&req_id);
                 }
                 None
             }
