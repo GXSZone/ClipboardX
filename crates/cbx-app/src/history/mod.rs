@@ -49,6 +49,7 @@ use crate::history::color_picker::ColorPickerOverlayState;
 use crate::history::drag_paste::MultiSelection;
 use crate::history::lan_drop_modal::LanDropModalState;
 use crate::history::preview::{PreparedPreview, clamp_textarea_preview_text};
+use crate::history::preview_loader::search_placeholder_for_tab;
 use crate::history::undo::DeletedClipUndoStack;
 use crate::platform_bridge::window_shadow_margin;
 use crate::runtime::AppRuntime;
@@ -261,6 +262,7 @@ pub struct HistoryPanel {
     pub(super) brand_pin_hovered: bool,
 
     pub(super) active_tab: FilterTab,
+    pub(super) last_search_placeholder_is_accounts: Option<bool>,
     pub(super) tab_spring: SpringState,
     pub(super) tab_spring_last_tick: Option<Instant>,
     pub(super) tab_anim_scheduled: bool,
@@ -421,6 +423,7 @@ impl HistoryPanel {
             window_pinned: false,
             brand_pin_hovered: false,
             active_tab: FilterTab::All,
+            last_search_placeholder_is_accounts: Some(false),
             tab_spring: SpringState::new(0.0, 0.0, FILTER_TAB_SPRING_CONFIG),
             tab_spring_last_tick: None,
             tab_anim_scheduled: false,
@@ -655,15 +658,27 @@ impl HistoryPanel {
         cx.notify();
     }
 
-    /// Updates localized input placeholders after settings/locale changes without disrupting theme fades.
-    pub fn refresh_locale_placeholders(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let placeholder = if self.active_tab == FilterTab::Accounts {
-            crate::t!("vault.search_placeholder").to_string()
-        } else {
-            crate::t!("search.placeholder_slim").to_string()
-        };
+    /// Synchronizes the top search-box placeholder with the active tab (`Accounts` vs history tabs),
+    /// updating the underlying `InputState` only when the tab category changes or `force` is set.
+    fn sync_search_placeholder_for_tab(
+        &mut self,
+        force: bool,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        let is_accounts = self.active_tab == FilterTab::Accounts;
+        if !force && self.last_search_placeholder_is_accounts == Some(is_accounts) {
+            return;
+        }
+        self.last_search_placeholder_is_accounts = Some(is_accounts);
+        let placeholder = search_placeholder_for_tab(self.active_tab);
         self.search_input
             .update(cx, |s, cx| s.set_placeholder(placeholder, window, cx));
+    }
+
+    /// Updates localized input placeholders after settings/locale changes without disrupting theme fades.
+    pub fn refresh_locale_placeholders(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.sync_search_placeholder_for_tab(true, window, cx);
         self.alias_input.update(cx, |s, cx| {
             s.set_placeholder(
                 crate::t!("preview.alias_placeholder").to_string(),
@@ -716,15 +731,7 @@ impl HistoryPanel {
         if !target_slim {
             self.load_preview_entry();
         }
-
-        let placeholder = if self.active_tab == FilterTab::Accounts {
-            crate::t!("vault.search_placeholder").to_string()
-        } else {
-            crate::t!("search.placeholder_slim").to_string()
-        };
-        self.search_input.update(cx, |state, cx| {
-            state.set_placeholder(placeholder, window, cx);
-        });
+        self.sync_search_placeholder_for_tab(true, window, cx);
         cx.notify();
     }
 
@@ -970,6 +977,7 @@ impl Render for HistoryPanel {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         self.runtime.flush_evicted_gpu_images(Some(window), cx);
         self.step_tab_spring_frame(window, cx);
+        self.sync_search_placeholder_for_tab(false, window, cx);
 
         let palette = self.palette.clone();
         let cfg = self.runtime.snapshot_config();

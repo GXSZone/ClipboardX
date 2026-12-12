@@ -178,7 +178,11 @@ impl ShellController {
                     let _ = platform
                         .window_frame
                         .set_main_window_capture_protection(hide_capture);
+                    let was_hidden = self.main_window_hidden;
                     capsule_bounds = view.update(cx, |ws, cx| {
+                        if was_hidden {
+                            ws.history_snapshot_dirty = true;
+                        }
                         ws.prepare_silent_capsule_restore(cursor_pos, window, cx)
                     });
                 })

@@ -653,6 +653,7 @@ impl AppWorkspaceView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        self.runtime.engine.set_ui_visible(true);
         let now = Instant::now();
         if !from_hover {
             self.is_focused = true;
