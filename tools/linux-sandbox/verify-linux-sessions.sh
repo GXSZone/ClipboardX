@@ -2,13 +2,19 @@
 # Verifies ClipboardX native startup, encrypted database bootstrap, KSNI D-Bus tray
 # initialization, full window close/reopen lifecycle across isolated X11 (Xvfb) and
 # headless Wayland (Weston X11-nested software compositor with wl_seat) sessions, and
-# the zero-GPU thin daemon dual-process RSS & zero-driver-load guarantees.
+# the zero-GPU thin daemon (`clipboardx-daemon`) dual-process RSS & zero-driver-load guarantees.
 
 set -euo pipefail
 
 BIN_PATH="${1:-./target/debug/clipboardx}"
 if [[ ! -x "$BIN_PATH" ]]; then
   echo "error: executable not found at $BIN_PATH" >&2
+  exit 1
+fi
+
+DAEMON_BIN="$(dirname "$BIN_PATH")/clipboardx-daemon"
+if [[ ! -x "$DAEMON_BIN" ]]; then
+  echo "error: zero-GPU thin daemon executable not found at $DAEMON_BIN" >&2
   exit 1
 fi
 
@@ -30,7 +36,7 @@ test -f "$X11_DATA/history.db"
 echo "X11 smoke test passed."
 
 if command -v weston >/dev/null 2>&1; then
-  echo "[2/3] Running headless Wayland single-process + dual-process thin-daemon smoke tests (Weston + wl_seat + D-Bus)..."
+  echo "[2/3] Running headless Wayland single-process + zero-GPU thin-daemon smoke tests (Weston + wl_seat + D-Bus)..."
   WL_RUNTIME="$WORK_ROOT/xdg-runtime"
   WL_DATA="$WORK_ROOT/wayland-data"
   DAEMON_DATA="$WORK_ROOT/daemon-data"
@@ -47,10 +53,11 @@ if command -v weston >/dev/null 2>&1; then
     set -euo pipefail
     export XDG_RUNTIME_DIR="$1"
     BIN="$2"
-    WL_DATA="$3"
-    WL_LOG="$4"
-    DAEMON_DATA="$5"
-    DAEMON_ERR="$6"
+    DAEMON_BIN="$3"
+    WL_DATA="$4"
+    WL_LOG="$5"
+    DAEMON_DATA="$6"
+    DAEMON_ERR="$7"
 
     weston --no-config --backend=x11-backend.so --use-pixman --socket=cbx-wl-0 --idle-time=0 >"$WL_LOG" 2>&1 &
     WESTON_PID=$!
@@ -85,14 +92,14 @@ if command -v weston >/dev/null 2>&1; then
     test -f "$WL_DATA/history.db"
     echo "Wayland single-process smoke test passed."
 
-    echo "[3/3] Running Wayland dual-process thin-daemon smoke & RSS gate..."
+    echo "[3/3] Running Wayland zero-GPU thin-daemon (`clipboardx-daemon`) smoke & RSS gate..."
     : >"$DAEMON_ERR"
     env -u DISPLAY \
       WAYLAND_DISPLAY=cbx-wl-0 \
       XDG_SESSION_TYPE=wayland \
       LIBGL_ALWAYS_SOFTWARE=1 \
       CLIPBOARDX_DAEMON_SMOKE_HOLD_MS=2500 \
-      "$BIN" --daemon-smoke-test --data-dir "$DAEMON_DATA" 2>"$DAEMON_ERR" &
+      "$DAEMON_BIN" --daemon-smoke-test --data-dir "$DAEMON_DATA" 2>"$DAEMON_ERR" &
     DAEMON_PID=$!
 
     IDLE_SEEN=0
@@ -116,30 +123,30 @@ if command -v weston >/dev/null 2>&1; then
     fi
 
     if [[ -r "/proc/$DAEMON_PID/status" ]]; then
-      echo "--- Thin daemon post-UI-worker-exit /proc/$DAEMON_PID/status ---"
+      echo "--- Zero-GPU thin daemon post-UI-worker-exit /proc/$DAEMON_PID/status ---"
       grep -E "^(VmRSS|RssAnon|RssFile|RssShmem|VmSwap|Threads):" "/proc/$DAEMON_PID/status" || true
       if [[ -r "/proc/$DAEMON_PID/smaps_rollup" ]]; then
         grep -E "^(Pss|Private_Dirty|Private_Clean):" "/proc/$DAEMON_PID/smaps_rollup" || true
       fi
       RSS_KB="$(awk "/^VmRSS:/ {print \$2}" "/proc/$DAEMON_PID/status" || echo 0)"
       ANON_KB="$(awk "/^RssAnon:/ {print \$2}" "/proc/$DAEMON_PID/status" || echo 0)"
-      echo "Measured thin daemon standby: VmRSS=${RSS_KB} kB, RssAnon=${ANON_KB} kB"
-      # Guard against accidentally dlopen-ing Vulkan, Mesa EGL/GL, or LLVM shader compilers inside the thin daemon.
+      echo "Measured zero-GPU thin daemon standby: VmRSS=${RSS_KB} kB, RssAnon=${ANON_KB} kB"
+      # Guard against linking or dlopen-ing GPU, display-toolkit, or font libraries in clipboardx-daemon.
       if [[ -r "/proc/$DAEMON_PID/maps" ]]; then
-        if grep -E "libvulkan|libEGL|libGL\.so|libLLVM" "/proc/$DAEMON_PID/maps" >/dev/null 2>&1; then
-          echo "error: resident thin daemon unexpectedly loaded GPU/driver libraries:" >&2
-          grep -E "libvulkan|libEGL|libGL\.so|libLLVM" "/proc/$DAEMON_PID/maps" >&2 || true
+        if grep -E "libvulkan|libEGL|libGL\.so|libLLVM|libfontconfig|libfreetype|libwayland|libxkbcommon" "/proc/$DAEMON_PID/maps" >/dev/null 2>&1; then
+          echo "error: zero-GPU thin daemon unexpectedly mapped GPU/display/font libraries:" >&2
+          grep -E "libvulkan|libEGL|libGL\.so|libLLVM|libfontconfig|libfreetype|libwayland|libxkbcommon" "/proc/$DAEMON_PID/maps" >&2 || true
           wait "$DAEMON_PID" || true
           exit 1
         fi
       fi
-      if [[ "$ANON_KB" -gt 12288 ]]; then
-        echo "error: thin daemon RssAnon ${ANON_KB} kB exceeded 12288 kB gate" >&2
+      if [[ "$ANON_KB" -gt 10240 ]]; then
+        echo "error: thin daemon RssAnon ${ANON_KB} kB exceeded 10240 kB gate" >&2
         wait "$DAEMON_PID" || true
         exit 1
       fi
-      if [[ "$RSS_KB" -gt 32768 ]]; then
-        echo "error: thin daemon VmRSS ${RSS_KB} kB exceeded 32768 kB debug-binary gate" >&2
+      if [[ "$RSS_KB" -gt 20480 ]]; then
+        echo "error: thin daemon VmRSS ${RSS_KB} kB exceeded 20480 kB ci-debug gate" >&2
         wait "$DAEMON_PID" || true
         exit 1
       fi
@@ -153,8 +160,8 @@ if command -v weston >/dev/null 2>&1; then
     test -f "$DAEMON_DATA/history.db"
     echo "--- UI worker WgpuRenderer timing logs ---"
     grep -hE "WgpuContext|WgpuRenderer|thin daemon initialized" "$DAEMON_DATA"/logs/*.log 2>/dev/null || true
-    echo "Thin daemon dual-process smoke & zero-GPU RSS gate passed."
-  ' _ "$WL_RUNTIME" "$BIN_PATH" "$WL_DATA" "$WL_LOG" "$DAEMON_DATA" "$DAEMON_ERR"
+    echo "Zero-GPU thin daemon dual-process smoke & RSS gate passed."
+  ' _ "$WL_RUNTIME" "$BIN_PATH" "$DAEMON_BIN" "$WL_DATA" "$WL_LOG" "$DAEMON_DATA" "$DAEMON_ERR"
 else
   echo "[2/3] Weston not installed; skipping headless Wayland & thin-daemon session checks."
 fi

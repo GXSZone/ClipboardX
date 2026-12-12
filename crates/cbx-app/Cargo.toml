@@ -7,9 +7,18 @@ license.workspace = true
 authors.workspace = true
 repository.workspace = true
 
+[features]
+default = ["gui"]
+gui = ["dep:gpui-kit", "dep:cbx-ui-primitives", "dep:mimalloc"]
+
 [[bin]]
 name = "clipboardx"
 path = "src/main.rs"
+required-features = ["gui"]
+
+[[bin]]
+name = "clipboardx-daemon"
+path = "src/daemon_main.rs"
 
 [lints]
 workspace = true
@@ -24,11 +33,11 @@ cbx-updater.workspace = true
 cbx-sync.workspace = true
 cbx-engine.workspace = true
 cbx-shell-fsm.workspace = true
-cbx-ui-primitives.workspace = true
+cbx-ui-primitives = { workspace = true, optional = true }
 arc-swap.workspace = true
 crossbeam-channel.workspace = true
-gpui-kit.workspace = true
-mimalloc.workspace = true
+gpui-kit = { workspace = true, optional = true }
+mimalloc = { workspace = true, optional = true }
 tracing.workspace = true
 tracing-subscriber.workspace = true
 serde.workspace = true

@@ -6,8 +6,10 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cbx_engine::{ConfigStore, is_high_confidence_secret_text, matches_any_ignore_regex};
-use cbx_model::{AppConfig, ClipboardPayload, PlatformError};
+use cbx_engine::ConfigStore;
+use cbx_model::{AppConfig, PlatformError};
+
+pub use crate::daemon::shared::should_skip_captured_payload;
 
 use super::{PendingToastSlot, UiEvent, UiWakeupSlot, trigger_ui_wakeup};
 
@@ -99,28 +101,6 @@ impl ConfigPersister {
     }
 }
 
-/// Evaluates whether a newly captured clipboard payload must be dropped before database
-/// ingestion according to high-confidence secret filtering and user-defined ignore regex rules.
-pub fn should_skip_captured_payload(payload: &ClipboardPayload, cfg: &AppConfig) -> bool {
-    let text = match payload {
-        ClipboardPayload::Text { plain } | ClipboardPayload::RichText { plain, .. } => {
-            plain.as_str()
-        }
-        ClipboardPayload::Image { .. } | ClipboardPayload::Files { .. } => return false,
-    };
-    if text.is_empty() {
-        return false;
-    }
-    if cfg.filter_sensitive_secrets && is_high_confidence_secret_text(text) {
-        return true;
-    }
-    if !cfg.ignore_regex_rules.is_empty() && matches_any_ignore_regex(text, &cfg.ignore_regex_rules)
-    {
-        return true;
-    }
-    false
-}
-
 /// Maps actionable cross-platform paste / autofill restriction errors to localized Toast copy.
 pub fn toast_message_for_platform_error(err: &PlatformError) -> Option<String> {
     match err {
@@ -168,6 +148,7 @@ pub(super) fn take_fresh_toast_from_slot(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cbx_model::ClipboardPayload;
 
     #[test]
     fn serial_config_persister_always_writes_latest_snapshot_in_order() {

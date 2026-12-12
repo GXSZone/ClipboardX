@@ -2,9 +2,8 @@
 //! interleaving races across rapid consecutive paste triggers.
 
 use std::path::Path;
-use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
-use std::thread;
+use std::sync::Arc;
+use std::sync::mpsc::Sender;
 
 use cbx_engine::{CoreEngineActor, ImagePasteStaging};
 use cbx_model::{
@@ -14,11 +13,11 @@ use cbx_model::{
 };
 use cbx_platform::{AutofillAction, PlatformBundle};
 
+pub(crate) use crate::daemon::paste_worker::PasteExecutor;
+
 use super::confidential_scrubber::ConfidentialClipboardScrubber;
 use super::config_persister::{push_toast_to_slot, toast_message_for_platform_error};
 use super::{AppRuntime, PendingToastSlot, UiEvent, UiWakeupSlot};
-
-type BoxedPasteTask = Box<dyn FnOnce() + Send + 'static>;
 
 /// Pure dispatch decision for Stage-2 synthetic auto-paste after Stage-1 clipboard write succeeds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -71,13 +70,6 @@ pub(crate) const fn classify_auto_paste_dispatch(
     }
 }
 
-/// On-demand single-queue serial worker executing OS focus verification, synthetic paste
-/// chords, and vault autofill sequences strictly one after another in FIFO order.
-#[derive(Clone, Default)]
-pub(crate) struct PasteExecutor {
-    tx: Arc<Mutex<Option<Sender<BoxedPasteTask>>>>,
-}
-
 pub(super) struct VaultAutofillRequest {
     pub(super) engine: CoreEngineActor,
     pub(super) platform: Arc<PlatformBundle>,
@@ -92,47 +84,6 @@ pub(super) struct VaultAutofillRequest {
 }
 
 impl PasteExecutor {
-    pub(crate) fn new() -> Self {
-        Self::default()
-    }
-
-    /// Enqueues a focus-sensitive paste or autofill closure onto the single-consumer worker thread,
-    /// lazily spawning the worker on first use and respawning if the channel ever disconnected.
-    pub(crate) fn enqueue(&self, task: impl FnOnce() + Send + 'static) {
-        let mut boxed: Option<BoxedPasteTask> = Some(Box::new(task));
-        let Ok(mut slot) = self.tx.lock() else {
-            return;
-        };
-
-        if let Some(existing_tx) = slot.as_ref()
-            && let Some(job) = boxed.take()
-        {
-            match existing_tx.send(job) {
-                Ok(()) => return,
-                Err(rejected) => {
-                    boxed = Some(rejected.0);
-                    *slot = None;
-                }
-            }
-        }
-
-        let Some(job) = boxed.take() else {
-            return;
-        };
-        let (tx, rx) = mpsc::channel::<BoxedPasteTask>();
-        let spawned = thread::Builder::new()
-            .name("clipboardx-paste-executor".to_owned())
-            .spawn(move || {
-                while let Ok(next_task) = rx.recv() {
-                    next_task();
-                }
-            });
-        if spawned.is_ok() {
-            let _ = tx.send(job);
-            *slot = Some(tx);
-        }
-    }
-
     /// Enqueues a Stage-2 foreground focus verification and native paste shortcut emission.
     pub(super) fn enqueue_verify_and_paste(
         &self,
@@ -517,7 +468,10 @@ pub(super) fn attach_dual_channel_staged_image(
 
 #[cfg(test)]
 mod tests {
+    use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
+    use std::sync::mpsc;
+    use std::thread;
     use std::time::Duration;
 
     use super::*;

@@ -3,7 +3,12 @@
 
 pub mod host;
 pub mod ipc;
+pub(crate) mod paste_worker;
+pub(crate) mod shared;
+#[cfg(feature = "gui")]
 pub mod worker_bridge;
+
+use std::path::{Path, PathBuf};
 
 use cbx_model::{PlatformCapabilities, SettingsTab};
 
@@ -74,6 +79,43 @@ pub fn should_use_ephemeral_ui_worker(
             || trimmed.eq_ignore_ascii_case("yes")
     });
     !forced_single
+}
+
+/// Resolves the sibling `clipboardx` GUI executable when invoked from `clipboardx-daemon`,
+/// falling back to `current_exe` for single-binary installations.
+pub fn resolve_sibling_ui_binary(current_exe: &Path) -> PathBuf {
+    let Some(file_name) = current_exe.file_name().and_then(|n| n.to_str()) else {
+        return current_exe.to_path_buf();
+    };
+    let candidate_name = if let Some(prefix) = file_name.strip_suffix("-daemon") {
+        prefix.to_owned()
+    } else if let Some(prefix) = file_name.strip_suffix("-daemon.exe") {
+        format!("{prefix}.exe")
+    } else {
+        return current_exe.to_path_buf();
+    };
+    let candidate = current_exe.with_file_name(candidate_name);
+    if candidate.is_file() {
+        candidate
+    } else {
+        current_exe.to_path_buf()
+    }
+}
+
+/// Resolves the sibling zero-GPU `clipboardx-daemon` executable when invoked from `clipboardx`,
+/// returning `None` when running in single-binary distributions.
+pub fn resolve_sibling_daemon_binary(current_exe: &Path) -> Option<PathBuf> {
+    let file_name = current_exe.file_name()?.to_str()?;
+    if file_name.contains("-daemon") {
+        return None;
+    }
+    let candidate_name = if let Some(stem) = file_name.strip_suffix(".exe") {
+        format!("{stem}-daemon.exe")
+    } else {
+        format!("{file_name}-daemon")
+    };
+    let candidate = current_exe.with_file_name(candidate_name);
+    candidate.is_file().then_some(candidate)
 }
 
 /// Serializes a [`SettingsTab`] into a stable lowercase CLI token.
@@ -155,5 +197,21 @@ mod tests {
                 Some(tab)
             );
         }
+    }
+
+    #[test]
+    fn sibling_daemon_and_ui_binary_resolution_handles_unix_and_windows_names() {
+        let dir = std::env::temp_dir().join(format!("cbx_sibling_bin_test_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let ui = dir.join("clipboardx");
+        let daemon = dir.join("clipboardx-daemon");
+        let _ = std::fs::write(&ui, b"");
+        let _ = std::fs::write(&daemon, b"");
+
+        assert_eq!(resolve_sibling_ui_binary(&daemon), ui);
+        assert_eq!(resolve_sibling_daemon_binary(&ui), Some(daemon.clone()));
+        assert_eq!(resolve_sibling_daemon_binary(&daemon), None);
+
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

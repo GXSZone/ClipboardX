@@ -41,6 +41,10 @@ use cbx_shell_fsm::SequentialPasteQueue;
 use cbx_updater::{StagedUpdate, prune_stale_updates_dir};
 use gpui_kit::Image;
 
+pub(crate) use crate::daemon::shared::{
+    UiWakeupSlot, dir_size, ensure_runtime_dirs, trigger_ui_wakeup,
+};
+pub use crate::daemon::shared::{request_relaunch_on_exit, take_relaunch_on_exit};
 use crate::daemon::worker_bridge::{WorkerIpcClient, WorkerPushEvent};
 use crate::image_registry::{
     BoundedImageLruCache, MAX_FULL_IMAGE_BYTES, MAX_FULL_IMAGE_CACHE, MAX_SHARED_IMAGE_BYTES,
@@ -50,30 +54,17 @@ use crate::image_registry::{
 pub(crate) use self::background_workers::prune_transient_disk_caches;
 use self::background_workers::{
     ClipboardWatcherDeps, OcrWorkerDeps, WorkerOwnedHotkeySubscription, prune_paste_staging_dir,
-    spawn_background_maintenance, spawn_background_ocr_worker, spawn_periodic_update_check,
-    start_background_clipboard_watcher,
+    spawn_background_ocr_worker, start_background_clipboard_watcher,
 };
 use self::confidential_scrubber::ConfidentialClipboardScrubber;
 use self::config_persister::{
     ConfigPersister, PENDING_TOAST_TTL, push_toast_to_slot, take_fresh_toast_from_slot,
 };
 use self::paste_executor::PasteExecutor;
-pub use self::services::RuntimeEventSink;
-use self::storage_worker::{EngineBootstrapMode, spawn_isolated_engine_actor_with_mode};
-pub use self::storage_worker::{LoadedSyncCredentials, SyncCredentialsStore};
-
-static RELAUNCH_ON_EXIT: AtomicBool = AtomicBool::new(false);
-
-/// Arms a clean process relaunch to execute after the GPUI loop exits and both rolling-log and
-/// single-instance handles have been dropped.
-pub fn request_relaunch_on_exit() {
-    RELAUNCH_ON_EXIT.store(true, Ordering::Release);
-}
-
-/// Atomically consumes the pending exit-relaunch flag.
-pub fn take_relaunch_on_exit() -> bool {
-    RELAUNCH_ON_EXIT.swap(false, Ordering::AcqRel)
-}
+pub use self::services::{LoadedSyncCredentials, RuntimeEventSink};
+pub use self::storage_worker::SyncCredentialsStore;
+use self::storage_worker::spawn_isolated_engine_actor_with_cap;
+use self::updater_worker::{spawn_background_maintenance, spawn_periodic_update_check};
 
 /// Events sent from background listeners, engine snapshots, or settings to the GPUI UI loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -169,16 +160,7 @@ impl StorageBreakdown {
     }
 }
 
-type UiWakeupCallback = Arc<dyn Fn() + Send + Sync>;
-pub(crate) type UiWakeupSlot = Arc<Mutex<Option<UiWakeupCallback>>>;
 pub(crate) type PendingToastSlot = Arc<Mutex<Option<(String, Instant)>>>;
-
-pub(crate) fn trigger_ui_wakeup(slot: &UiWakeupSlot) {
-    let cb = slot.lock().ok().and_then(|g| g.clone());
-    if let Some(cb) = cb {
-        cb();
-    }
-}
 
 /// RAII scope guard incremented while an OS native modal file dialog is open so focus-blur
 /// auto-hide or capsule collapse never dismisses the floating panel mid-dialog.
@@ -280,9 +262,7 @@ impl AppRuntime {
             false,
             true,
             true,
-            EngineBootstrapMode::Interactive {
-                initial_hot_soft_cap: DEFAULT_HOT_INDEX_SOFT_CAP,
-            },
+            DEFAULT_HOT_INDEX_SOFT_CAP,
             false,
             before_opening_data,
         )
@@ -299,9 +279,7 @@ impl AppRuntime {
             isolated_local_secret,
             false,
             false,
-            EngineBootstrapMode::Interactive {
-                initial_hot_soft_cap: 200,
-            },
+            200,
             true,
             || Ok(()),
         )
@@ -316,9 +294,7 @@ impl AppRuntime {
             true,
             false,
             false,
-            EngineBootstrapMode::Interactive {
-                initial_hot_soft_cap: DEFAULT_HOT_INDEX_SOFT_CAP,
-            },
+            DEFAULT_HOT_INDEX_SOFT_CAP,
             false,
             || Ok(()),
         )
@@ -340,9 +316,7 @@ impl AppRuntime {
             true,
             false,
             false,
-            EngineBootstrapMode::Interactive {
-                initial_hot_soft_cap: DEFAULT_HOT_INDEX_SOFT_CAP,
-            },
+            DEFAULT_HOT_INDEX_SOFT_CAP,
             false,
             || Ok(()),
         )
@@ -353,7 +327,7 @@ impl AppRuntime {
         isolated_local_secret: bool,
         start_background_workers: bool,
         sync_os_autostart: bool,
-        engine_mode: EngineBootstrapMode,
+        initial_hot_soft_cap: usize,
         ephemeral_ui_worker: bool,
         before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
     ) -> Result<Rc<Self>, ClipboardXError> {
@@ -386,12 +360,12 @@ impl AppRuntime {
             trigger_ui_wakeup(&engine_wakeup_slot);
         });
 
-        let (engine, sync_credentials) = spawn_isolated_engine_actor_with_mode(
+        let (engine, sync_credentials) = spawn_isolated_engine_actor_with_cap(
             &paths,
             config.clone(),
             &caps,
             isolated_local_secret,
-            engine_mode,
+            Some(initial_hot_soft_cap),
             Some(engine_wakeup),
             before_opening_data,
         )?;
@@ -1281,45 +1255,8 @@ pub fn sync_trigger_visibility(sm: &mut HotkeyTriggerStateMachine, panel_actuall
     }
 }
 
-pub(crate) fn ensure_runtime_dirs(paths: &AppPaths) -> Result<(), ClipboardXError> {
-    if let Some(cfg_parent) = paths.config_path.parent() {
-        std::fs::create_dir_all(cfg_parent).map_err(|err| {
-            ClipboardXError::Storage(cbx_model::StorageError::BlobIo(err.to_string()))
-        })?;
-    }
-    for dir in [
-        &paths.data_dir,
-        &paths.blobs_dir,
-        &paths.plugins_dir,
-        &paths.logs_dir,
-        &paths.updates_dir,
-    ] {
-        std::fs::create_dir_all(dir).map_err(|err| {
-            ClipboardXError::Storage(cbx_model::StorageError::BlobIo(err.to_string()))
-        })?;
-    }
-    Ok(())
-}
-
 fn file_len(path: &Path) -> u64 {
     std::fs::metadata(path).map(|m| m.len()).unwrap_or(0)
-}
-
-fn dir_size(dir: &Path) -> u64 {
-    let Ok(entries) = std::fs::read_dir(dir) else {
-        return 0;
-    };
-    let mut total: u64 = 0;
-    for entry in entries.flatten() {
-        if let Ok(meta) = entry.metadata() {
-            if meta.is_file() {
-                total = total.saturating_add(meta.len());
-            } else if meta.is_dir() {
-                total = total.saturating_add(dir_size(&entry.path()));
-            }
-        }
-    }
-    total
 }
 
 /// Decides whether `remember_foreground_window` must query active-window metadata IPC
@@ -1345,16 +1282,13 @@ mod tests {
     fn hotkey_trigger_syncs_after_external_focus_blur_hide() {
         let mut sm = HotkeyTriggerStateMachine::new();
         let t0 = Instant::now();
-
         assert_eq!(
             sm.on_hotkey_pressed(HotkeyTriggerMode::Toggle, t0),
             TriggerOutcome::Show
         );
         assert!(sm.is_visible());
-
         sync_trigger_visibility(&mut sm, false);
         assert!(!sm.is_visible());
-
         assert_eq!(
             sm.on_hotkey_pressed(HotkeyTriggerMode::Toggle, t0),
             TriggerOutcome::Show
@@ -1433,24 +1367,17 @@ mod tests {
     }
 
     #[test]
-    fn counterexample_standby_external_app_switch_refreshes_metadata_while_same_token_skips_ipc() {
+    fn counterexample_and_property_foreground_metadata_refresh_invariants() {
         let browser = Some(ForegroundWindowToken(101));
         let editor = Some(ForegroundWindowToken(202));
-
-        // Initial capture without cached app name must query metadata.
         assert!(should_refresh_foreground_app_metadata(None, browser, false));
-        // Repeated standby ticks on the exact same external app/window skip redundant AX/IPC calls.
         assert!(!should_refresh_foreground_app_metadata(
             browser, browser, true
         ));
-        // Switching to a different external app during quiet standby immediately refreshes metadata.
         assert!(should_refresh_foreground_app_metadata(
             browser, editor, true
         ));
-    }
 
-    #[test]
-    fn property_foreground_metadata_refresh_only_triggers_on_token_change_or_missing_app() {
         let tokens = [
             None,
             Some(ForegroundWindowToken(1)),
@@ -1460,13 +1387,14 @@ mod tests {
         for prev in tokens {
             for next in tokens {
                 for has_cached_app in [false, true] {
-                    let refresh =
-                        should_refresh_foreground_app_metadata(prev, next, has_cached_app);
                     let expected = match next {
                         Some(n) => prev != Some(n) || !has_cached_app,
                         None => !has_cached_app,
                     };
-                    assert_eq!(refresh, expected);
+                    assert_eq!(
+                        should_refresh_foreground_app_metadata(prev, next, has_cached_app),
+                        expected
+                    );
                 }
             }
         }
