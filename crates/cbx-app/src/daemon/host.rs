@@ -85,6 +85,81 @@ impl ActiveUiWorker {
             .and_then(|()| self.stdin.flush())
             .is_ok()
     }
+
+    fn send_ack<E: std::fmt::Display>(&mut self, req_id: u64, res: Result<(), E>) {
+        let _ = self.send(&DaemonToWorkerMsg::Ack {
+            req_id,
+            ok: res.is_ok(),
+            error: res.err().map(|e| e.to_string()),
+        });
+    }
+}
+
+fn sync_daemon_tray_labels(
+    tray: &Option<Box<dyn TrayController>>,
+    paused: bool,
+    ignore_next_armed: bool,
+) {
+    if let Some(t) = tray.as_ref() {
+        t.sync_labels(&build_daemon_tray_labels(paused, ignore_next_armed));
+    }
+}
+
+fn apply_daemon_paused(
+    platform: &PlatformBundle,
+    gate: &CaptureGate,
+    paused: &AtomicBool,
+    tray: &Option<Box<dyn TrayController>>,
+    active_worker: Option<&mut ActiveUiWorker>,
+    next: bool,
+) {
+    if next {
+        gate.pause_indefinitely();
+        paused.store(true, Ordering::Release);
+    } else {
+        platform.resume_capture(gate);
+        paused.store(false, Ordering::Release);
+    }
+    sync_daemon_tray_labels(tray, next, gate.is_ignore_next_once_armed());
+    if let Some(worker) = active_worker {
+        let _ = worker.send(&DaemonToWorkerMsg::PausedChanged { paused: next });
+    }
+}
+
+fn spawn_next_ui_worker(
+    next_worker_id: &mut u64,
+    cli_data_dir: Option<&Path>,
+    initial_settings_tab: Option<SettingsTab>,
+    event_tx: &Sender<DaemonEvent>,
+) -> Option<ActiveUiWorker> {
+    let wid = *next_worker_id;
+    *next_worker_id = next_worker_id.wrapping_add(1);
+    spawn_ui_worker_process(
+        wid,
+        cli_data_dir,
+        false,
+        initial_settings_tab,
+        event_tx.clone(),
+    )
+}
+
+fn dispatch_or_spawn_worker(
+    active_worker: &mut Option<ActiveUiWorker>,
+    next_worker_id: &mut u64,
+    cli_data_dir: Option<&Path>,
+    event_tx: &Sender<DaemonEvent>,
+    msg: &DaemonToWorkerMsg,
+    initial_settings_tab: Option<SettingsTab>,
+) {
+    if let Some(worker) = active_worker.as_mut() {
+        if !worker.send(msg) {
+            shutdown_worker_gracefully(worker);
+            *active_worker = None;
+        }
+    } else {
+        *active_worker =
+            spawn_next_ui_worker(next_worker_id, cli_data_dir, initial_settings_tab, event_tx);
+    }
 }
 
 /// Bounded in-memory zeroizing DEK cache allowing ephemeral UI workers to resume a
@@ -478,9 +553,7 @@ pub fn run_thin_daemon(
     }
 
     if !start_minimized {
-        let wid = next_worker_id;
-        next_worker_id = next_worker_id.wrapping_add(1);
-        active_worker = spawn_ui_worker_process(wid, cli_data_dir, false, None, event_tx.clone());
+        active_worker = spawn_next_ui_worker(&mut next_worker_id, cli_data_dir, None, &event_tx);
     }
 
     let mut last_otp_sweep = Instant::now();
@@ -498,26 +571,18 @@ pub fn run_thin_daemon(
         if let Some(ev) = ev {
             match ev {
                 DaemonEvent::WakeupSignal(sig) => {
-                    if let Some(worker) = active_worker.as_mut() {
-                        let msg = match sig {
-                            SingleInstanceWakeup::Toggle => DaemonToWorkerMsg::TogglePanel,
-                            SingleInstanceWakeup::Wake => DaemonToWorkerMsg::ShowPanel,
-                        };
-                        if !worker.send(&msg) {
-                            shutdown_worker_gracefully(worker);
-                            active_worker = None;
-                        }
-                    } else {
-                        let wid = next_worker_id;
-                        next_worker_id = next_worker_id.wrapping_add(1);
-                        active_worker = spawn_ui_worker_process(
-                            wid,
-                            cli_data_dir,
-                            false,
-                            None,
-                            event_tx.clone(),
-                        );
-                    }
+                    let msg = match sig {
+                        SingleInstanceWakeup::Toggle => DaemonToWorkerMsg::TogglePanel,
+                        SingleInstanceWakeup::Wake => DaemonToWorkerMsg::ShowPanel,
+                    };
+                    dispatch_or_spawn_worker(
+                        &mut active_worker,
+                        &mut next_worker_id,
+                        cli_data_dir,
+                        &event_tx,
+                        &msg,
+                        None,
+                    );
                 }
                 DaemonEvent::HistoryMutated => {
                     if let Some(worker) = active_worker.as_mut() {
@@ -551,21 +616,13 @@ pub fn run_thin_daemon(
                         WorkerToDaemonMsg::WriteClipboardBatch { req_id, batch } => {
                             let res = platform.write_clipboard_batch(&batch);
                             if is_current && let Some(worker) = active_worker.as_mut() {
-                                let _ = worker.send(&DaemonToWorkerMsg::Ack {
-                                    req_id,
-                                    ok: res.is_ok(),
-                                    error: res.err().map(|e| e.to_string()),
-                                });
+                                worker.send_ack(req_id, res);
                             }
                         }
                         WorkerToDaemonMsg::WriteClipboardPayload { req_id, payload } => {
                             let res = platform.write_clipboard(&payload);
                             if is_current && let Some(worker) = active_worker.as_mut() {
-                                let _ = worker.send(&DaemonToWorkerMsg::Ack {
-                                    req_id,
-                                    ok: res.is_ok(),
-                                    error: res.err().map(|e| e.to_string()),
-                                });
+                                worker.send_ack(req_id, res);
                             }
                         }
                         WorkerToDaemonMsg::WriteConfidentialText { req_id, secret } => {
@@ -576,11 +633,7 @@ pub fn run_thin_daemon(
                                 confidential_scrubber.arm(&secret, seq);
                             }
                             if is_current && let Some(worker) = active_worker.as_mut() {
-                                let _ = worker.send(&DaemonToWorkerMsg::Ack {
-                                    req_id,
-                                    ok: res.is_ok(),
-                                    error: res.err().map(|e| e.to_string()),
-                                });
+                                worker.send_ack(req_id, res);
                             }
                         }
                         WorkerToDaemonMsg::AutoPaste { target, label } => {
@@ -691,36 +744,19 @@ pub fn run_thin_daemon(
                             }
                         }
                         WorkerToDaemonMsg::SetPaused { paused: next } => {
-                            if next {
-                                gate.pause_indefinitely();
-                                paused.store(true, Ordering::Release);
-                            } else {
-                                platform.resume_capture(&gate);
-                                paused.store(false, Ordering::Release);
-                            }
-                            if let Some(t) = tray.as_ref() {
-                                t.sync_labels(&build_daemon_tray_labels(
-                                    next,
-                                    gate.is_ignore_next_once_armed(),
-                                ));
-                            }
+                            apply_daemon_paused(&platform, &gate, &paused, &tray, None, next);
                         }
                         WorkerToDaemonMsg::ArmIgnoreNextCopy => {
                             gate.ignore_next_once();
-                            if let Some(t) = tray.as_ref() {
-                                t.sync_labels(&build_daemon_tray_labels(
-                                    paused.load(Ordering::Acquire),
-                                    gate.is_ignore_next_once_armed(),
-                                ));
-                            }
+                            sync_daemon_tray_labels(
+                                &tray,
+                                paused.load(Ordering::Acquire),
+                                gate.is_ignore_next_once_armed(),
+                            );
                         }
                         WorkerToDaemonMsg::SyncBarrier { req_id } => {
                             if is_current && let Some(worker) = active_worker.as_mut() {
-                                let _ = worker.send(&DaemonToWorkerMsg::Ack {
-                                    req_id,
-                                    ok: true,
-                                    error: None,
-                                });
+                                worker.send_ack(req_id, Ok::<(), &str>(()));
                             }
                         }
                         WorkerToDaemonMsg::QuitDaemon => {
@@ -743,55 +779,33 @@ pub fn run_thin_daemon(
                 }
                 TrayAction::TogglePause => {
                     let next = !paused.load(Ordering::Acquire);
-                    if next {
-                        gate.pause_indefinitely();
-                        paused.store(true, Ordering::Release);
-                    } else {
-                        platform.resume_capture(&gate);
-                        paused.store(false, Ordering::Release);
-                    }
-                    if let Some(t) = tray.as_ref() {
-                        t.sync_labels(&build_daemon_tray_labels(
-                            next,
-                            gate.is_ignore_next_once_armed(),
-                        ));
-                    }
-                    if let Some(worker) = active_worker.as_mut() {
-                        let _ = worker.send(&DaemonToWorkerMsg::PausedChanged { paused: next });
-                    }
+                    apply_daemon_paused(
+                        &platform,
+                        &gate,
+                        &paused,
+                        &tray,
+                        active_worker.as_mut(),
+                        next,
+                    );
                 }
                 TrayAction::IgnoreNextCopy => {
                     gate.ignore_next_once();
                     let armed = gate.is_ignore_next_once_armed();
-                    if let Some(t) = tray.as_ref() {
-                        t.sync_labels(&build_daemon_tray_labels(
-                            paused.load(Ordering::Acquire),
-                            armed,
-                        ));
-                    }
+                    sync_daemon_tray_labels(&tray, paused.load(Ordering::Acquire), armed);
                     if let Some(worker) = active_worker.as_mut() {
                         let _ = worker.send(&DaemonToWorkerMsg::IgnoreNextCopyChanged { armed });
                     }
                 }
                 TrayAction::OpenSettings => {
-                    if let Some(worker) = active_worker.as_mut() {
-                        if !worker.send(&DaemonToWorkerMsg::OpenSettings {
-                            tab: Some(SettingsTab::GeneralPaste),
-                        }) {
-                            shutdown_worker_gracefully(worker);
-                            active_worker = None;
-                        }
-                    } else {
-                        let wid = next_worker_id;
-                        next_worker_id = next_worker_id.wrapping_add(1);
-                        active_worker = spawn_ui_worker_process(
-                            wid,
-                            cli_data_dir,
-                            false,
-                            Some(SettingsTab::GeneralPaste),
-                            event_tx.clone(),
-                        );
-                    }
+                    let tab = Some(SettingsTab::GeneralPaste);
+                    dispatch_or_spawn_worker(
+                        &mut active_worker,
+                        &mut next_worker_id,
+                        cli_data_dir,
+                        &event_tx,
+                        &DaemonToWorkerMsg::OpenSettings { tab },
+                        tab,
+                    );
                 }
                 TrayAction::OpenMenu { .. } => {
                     let _ = event_tx.send(DaemonEvent::WakeupSignal(SingleInstanceWakeup::Wake));
@@ -809,22 +823,14 @@ pub fn run_thin_daemon(
                 }
                 HotkeyEventKind::TogglePausePressed => {
                     let next = !paused.load(Ordering::Acquire);
-                    if next {
-                        gate.pause_indefinitely();
-                        paused.store(true, Ordering::Release);
-                    } else {
-                        platform.resume_capture(&gate);
-                        paused.store(false, Ordering::Release);
-                    }
-                    if let Some(t) = tray.as_ref() {
-                        t.sync_labels(&build_daemon_tray_labels(
-                            next,
-                            gate.is_ignore_next_once_armed(),
-                        ));
-                    }
-                    if let Some(worker) = active_worker.as_mut() {
-                        let _ = worker.send(&DaemonToWorkerMsg::PausedChanged { paused: next });
-                    }
+                    apply_daemon_paused(
+                        &platform,
+                        &gate,
+                        &paused,
+                        &tray,
+                        active_worker.as_mut(),
+                        next,
+                    );
                 }
                 HotkeyEventKind::ToggleCompactPressed
                 | HotkeyEventKind::TogglePanelReleased

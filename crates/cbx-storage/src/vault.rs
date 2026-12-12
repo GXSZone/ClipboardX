@@ -15,7 +15,7 @@ use rand::Rng;
 use rusqlite::{Connection, OptionalExtension, Row, params};
 use zeroize::Zeroizing;
 
-use crate::history_queries::{escape_like_token, has_non_ascii_cased_char};
+use crate::history_queries::{collect_mapped_rows, escape_like_token, has_non_ascii_cased_char};
 use crate::migrations::migrate_vault_db;
 use crate::vault_envelope::{
     DEK_LEN, unwrap_passphrase_envelope, validate_passphrase, write_passphrase_envelope,
@@ -23,6 +23,18 @@ use crate::vault_envelope::{
 
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
 const DEFAULT_VAULT_TIMEOUT_MINUTES: u32 = 15;
+const VAULT_META_SELECT_COLUMNS: &str = "id, title, username, login_url, category, totp_secret, note, auto_submit, pinyin_index, updated_at";
+
+fn decode_trusted_dek(bytes: &[u8]) -> Result<Zeroizing<[u8; DEK_LEN]>, StorageError> {
+    if bytes.len() != DEK_LEN {
+        return Err(StorageError::Keyring(
+            "stored trusted vault DEK has unexpected length".to_owned(),
+        ));
+    }
+    let mut arr = Zeroizing::new([0u8; DEK_LEN]);
+    arr.copy_from_slice(bytes);
+    Ok(arr)
+}
 
 /// Encapsulates the vault session mutex and lock policy so no method on [`VaultStore`]
 /// can borrow an unlocked database connection or DEK without passing timeout validation.
@@ -344,20 +356,10 @@ impl VaultStore {
         if !self.db_path.exists() {
             return Err(StorageError::VaultLocked);
         }
-        let dek = match secret_store.load_vault_trusted_dek()? {
-            Some(bytes) if bytes.len() == DEK_LEN => {
-                let mut arr = Zeroizing::new([0u8; DEK_LEN]);
-                arr.copy_from_slice(&bytes);
-                arr
-            }
-            Some(_) => {
-                return Err(StorageError::Keyring(
-                    "stored trusted vault DEK has unexpected length".to_owned(),
-                ));
-            }
-            None => return Err(StorageError::VaultLocked),
-        };
-
+        let raw_dek = secret_store
+            .load_vault_trusted_dek()?
+            .ok_or(StorageError::VaultLocked)?;
+        let dek = decode_trusted_dek(&raw_dek)?;
         self.open_with_dek(dek)
     }
 
@@ -421,13 +423,7 @@ impl VaultStore {
                     .to_owned(),
             )
         })?;
-        if raw_dek.len() != DEK_LEN {
-            return Err(StorageError::Keyring(
-                "stored trusted vault DEK has unexpected length".to_owned(),
-            ));
-        }
-        let mut dek = Zeroizing::new([0u8; DEK_LEN]);
-        dek.copy_from_slice(&raw_dek);
+        let dek = decode_trusted_dek(&raw_dek)?;
         let dek_copy = Zeroizing::new(*dek);
 
         self.open_with_dek(dek)?;
@@ -666,81 +662,62 @@ impl VaultStore {
         self.gate
             .with_session(SessionAccessMode::PassiveRead, |sess| {
                 let trimmed = query.trim();
-                let mut out = Vec::new();
+                let base_sql = format!(
+                    "SELECT {VAULT_META_SELECT_COLUMNS}
+                     FROM vault_entries
+                     ORDER BY updated_at DESC"
+                );
                 if trimmed.is_empty() {
-                    let mut stmt = sess
-                        .conn
-                        .prepare(
-                            "SELECT id, title, username, login_url, category, totp_secret,
-                                    note, auto_submit, pinyin_index, updated_at
-                             FROM vault_entries
-                             ORDER BY updated_at DESC",
-                        )
-                        .map_err(|err| {
-                            StorageError::Database(format!("list_row_metas prepare: {err}"))
-                        })?;
-                    let rows = stmt.query_map([], map_vault_row_meta).map_err(|err| {
-                        StorageError::Database(format!("list_row_metas query: {err}"))
-                    })?;
-                    for r in rows {
-                        out.push(r.map_err(|err| StorageError::Database(err.to_string()))?);
-                    }
-                } else if has_non_ascii_cased_char(trimmed) {
-                    let needle_lower = trimmed.to_lowercase();
-                    let mut stmt = sess
-                        .conn
-                        .prepare(
-                            "SELECT id, title, username, login_url, category, totp_secret,
-                                    note, auto_submit, pinyin_index, updated_at
-                             FROM vault_entries
-                             ORDER BY updated_at DESC",
-                        )
-                        .map_err(|err| {
-                            StorageError::Database(format!("search row_metas prepare: {err}"))
-                        })?;
-                    let rows = stmt.query_map([], map_vault_row_meta).map_err(|err| {
-                        StorageError::Database(format!("search row_metas query: {err}"))
-                    })?;
-                    for r in rows {
-                        let meta = r.map_err(|err| StorageError::Database(err.to_string()))?;
-                        if meta.title.to_lowercase().contains(&needle_lower)
-                            || meta.username.to_lowercase().contains(&needle_lower)
-                            || meta.login_url.to_lowercase().contains(&needle_lower)
-                            || meta.note.to_lowercase().contains(&needle_lower)
-                            || meta.pinyin_index.to_lowercase().contains(&needle_lower)
-                        {
-                            out.push(meta);
-                        }
-                    }
-                } else {
-                    let escaped = escape_like_token(trimmed);
-                    let pattern = format!("%{escaped}%");
-                    let mut stmt = sess
-                        .conn
-                        .prepare(
-                            "SELECT id, title, username, login_url, category, totp_secret,
-                                    note, auto_submit, pinyin_index, updated_at
-                             FROM vault_entries
-                             WHERE title LIKE ?1 ESCAPE '\\'
-                                OR username LIKE ?1 ESCAPE '\\'
-                                OR login_url LIKE ?1 ESCAPE '\\'
-                                OR note LIKE ?1 ESCAPE '\\'
-                                OR pinyin_index LIKE ?1 ESCAPE '\\'
-                             ORDER BY updated_at DESC",
-                        )
-                        .map_err(|err| {
-                            StorageError::Database(format!("search row_metas prepare: {err}"))
-                        })?;
-                    let rows = stmt
-                        .query_map(params![pattern], map_vault_row_meta)
-                        .map_err(|err| {
-                            StorageError::Database(format!("search row_metas query: {err}"))
-                        })?;
-                    for r in rows {
-                        out.push(r.map_err(|err| StorageError::Database(err.to_string()))?);
-                    }
+                    return collect_mapped_rows(
+                        &sess.conn,
+                        &base_sql,
+                        [],
+                        "list_row_metas",
+                        0,
+                        map_vault_row_meta,
+                    );
                 }
-                Ok(out)
+                if has_non_ascii_cased_char(trimmed) {
+                    let needle_lower = trimmed.to_lowercase();
+                    let all = collect_mapped_rows(
+                        &sess.conn,
+                        &base_sql,
+                        [],
+                        "search row_metas",
+                        0,
+                        map_vault_row_meta,
+                    )?;
+                    return Ok(all
+                        .into_iter()
+                        .filter(|meta| {
+                            meta.title.to_lowercase().contains(&needle_lower)
+                                || meta.username.to_lowercase().contains(&needle_lower)
+                                || meta.login_url.to_lowercase().contains(&needle_lower)
+                                || meta.note.to_lowercase().contains(&needle_lower)
+                                || meta.pinyin_index.to_lowercase().contains(&needle_lower)
+                        })
+                        .collect());
+                }
+                let escaped = escape_like_token(trimmed);
+                let pattern = format!("%{escaped}%");
+                let sql = format!(
+                    "SELECT {VAULT_META_SELECT_COLUMNS}
+                     FROM vault_entries
+                     WHERE title LIKE ?1 ESCAPE '\\'
+                        OR username LIKE ?1 ESCAPE '\\'
+                        OR login_url LIKE ?1 ESCAPE '\\'
+                        OR note LIKE ?1 ESCAPE '\\'
+                        OR pinyin_index LIKE ?1 ESCAPE '\\'
+                     ORDER BY updated_at DESC"
+                );
+                collect_mapped_rows(
+                    &sess.conn,
+                    &sql,
+                    params![pattern],
+                    "search row_metas",
+                    0,
+                    map_vault_row_meta,
+                )
             })
     }
 
@@ -789,26 +766,17 @@ impl VaultStore {
     pub fn export_all_entries(&self) -> Result<Vec<VaultEntry>, StorageError> {
         self.gate
             .with_session(SessionAccessMode::ActiveUserAction, |sess| {
-                let mut stmt = sess
-                    .conn
-                    .prepare(
-                        "SELECT id, title, username, password, login_url, category, totp_secret,
-                                note, auto_submit, pinyin_index, updated_at
-                         FROM vault_entries
-                         ORDER BY updated_at DESC, id ASC",
-                    )
-                    .map_err(|err| {
-                        StorageError::Database(format!("export_all_entries prepare: {err}"))
-                    })?;
-                let rows = stmt.query_map([], map_vault_row).map_err(|err| {
-                    StorageError::Database(format!("export_all_entries query: {err}"))
-                })?;
-
-                let mut out = Vec::new();
-                for r in rows {
-                    out.push(r.map_err(|err| StorageError::Database(err.to_string()))?);
-                }
-                Ok(out)
+                collect_mapped_rows(
+                    &sess.conn,
+                    "SELECT id, title, username, password, login_url, category, totp_secret,
+                            note, auto_submit, pinyin_index, updated_at
+                     FROM vault_entries
+                     ORDER BY updated_at DESC, id ASC",
+                    [],
+                    "export_all_entries",
+                    0,
+                    map_vault_row,
+                )
             })
     }
 
