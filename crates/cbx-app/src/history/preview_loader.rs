@@ -147,6 +147,15 @@ pub(crate) fn load_data_uri_image(raw: &str) -> Option<Arc<Image>> {
     Some(Arc::new(Image::from_bytes(fmt, bytes)))
 }
 
+/// Returns the localized top search input placeholder string matching `tab`.
+pub(super) fn search_placeholder_for_tab(tab: FilterTab) -> String {
+    if matches!(tab, FilterTab::Accounts) {
+        crate::t!("vault.search_placeholder").to_string()
+    } else {
+        crate::t!("search.placeholder_slim").to_string()
+    }
+}
+
 impl HistoryPanel {
     /// Shows a standard transient toast message (`2.8s`).
     pub(super) fn show_toast(&mut self, msg: String, cx: &mut Context<'_, Self>) {
@@ -875,5 +884,25 @@ mod tests {
             filter_vault_rows_for_accounts_tab(&rows, VaultFilterTab::Server, "dev1", 200).len(),
             1
         );
+    }
+
+    #[test]
+    fn counterexample_search_placeholder_syncs_across_accounts_and_history_tabs() {
+        // Switching away from Accounts back to All/Text must restore the clipboard history
+        // placeholder rather than leaving the vault search placeholder stuck in the search bar.
+        let vault_ph = crate::t!("vault.search_placeholder").to_string();
+        let history_ph = crate::t!("search.placeholder_slim").to_string();
+        assert_ne!(vault_ph, history_ph);
+        assert_eq!(search_placeholder_for_tab(FilterTab::Accounts), vault_ph);
+        assert_eq!(search_placeholder_for_tab(FilterTab::All), history_ph);
+        assert_eq!(search_placeholder_for_tab(FilterTab::Text), history_ph);
+        for &tab in FilterTab::ALL_FULL {
+            let expected = if tab == FilterTab::Accounts {
+                vault_ph.as_str()
+            } else {
+                history_ph.as_str()
+            };
+            assert_eq!(search_placeholder_for_tab(tab), expected);
+        }
     }
 }

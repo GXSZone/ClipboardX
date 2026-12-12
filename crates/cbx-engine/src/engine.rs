@@ -170,12 +170,15 @@ impl CoreEngine {
     /// snapshot dirty in `O(1)` without sorting 200+ summaries or scanning `vault.db`; transitioning
     /// back to `visible == true` immediately materializes the latest snapshot once.
     pub fn set_ui_visible(&mut self, visible: bool) -> Result<(), ClipboardXError> {
-        if self.daemon_headless || self.ui_visible == visible {
+        if self.daemon_headless {
             return Ok(());
         }
+        let changed = self.ui_visible != visible;
         self.ui_visible = visible;
         if visible && self.snapshot_dirty {
             self.publish_snapshot()?;
+        } else if !changed {
+            return Ok(());
         }
         Ok(())
     }
@@ -313,7 +316,12 @@ impl CoreEngine {
     }
 
     pub fn set_filter(&mut self, next: ViewFilterState) -> Result<(), ClipboardXError> {
-        if self.view_filter == next {
+        // Explicit UI view-filter queries always prove a live foreground panel is reading snapshots,
+        // so self-heal `ui_visible` and flush any deferred background mutations even when the
+        // requested filter matches the last hidden filter.
+        let was_dirty = self.snapshot_dirty;
+        self.ui_visible = true;
+        if self.view_filter == next && !was_dirty {
             return Ok(());
         }
         self.view_filter = next;
@@ -321,7 +329,9 @@ impl CoreEngine {
     }
 
     pub fn set_active_tab(&mut self, tab: FilterTab) -> Result<(), ClipboardXError> {
-        if self.view_filter.active_tab == tab {
+        let was_dirty = self.snapshot_dirty;
+        self.ui_visible = true;
+        if self.view_filter.active_tab == tab && !was_dirty {
             return Ok(());
         }
         self.view_filter.active_tab = tab;
@@ -329,7 +339,9 @@ impl CoreEngine {
     }
 
     pub fn set_active_group(&mut self, group_id: Option<GroupId>) -> Result<(), ClipboardXError> {
-        if self.view_filter.active_group_id == group_id {
+        let was_dirty = self.snapshot_dirty;
+        self.ui_visible = true;
+        if self.view_filter.active_group_id == group_id && !was_dirty {
             return Ok(());
         }
         self.view_filter.active_group_id = group_id;
@@ -338,7 +350,9 @@ impl CoreEngine {
 
     pub fn set_search_query(&mut self, query: impl Into<String>) -> Result<(), ClipboardXError> {
         let query = query.into();
-        if self.view_filter.search_query == query {
+        let was_dirty = self.snapshot_dirty;
+        self.ui_visible = true;
+        if self.view_filter.search_query == query && !was_dirty {
             return Ok(());
         }
         self.view_filter.search_query = query;
@@ -346,7 +360,9 @@ impl CoreEngine {
     }
 
     pub fn set_active_app(&mut self, app: Option<String>) -> Result<(), ClipboardXError> {
-        if self.view_filter.active_app == app {
+        let was_dirty = self.snapshot_dirty;
+        self.ui_visible = true;
+        if self.view_filter.active_app == app && !was_dirty {
             return Ok(());
         }
         self.view_filter.active_app = app;
@@ -391,7 +407,7 @@ impl CoreEngine {
         self.hot_index
             .set_total_db_count(self.service.total_count()?);
         self.refresh_tags_and_eviction_cache()?;
-        self.publish_snapshot()?;
+        self.publish_background_snapshot()?;
         Ok(Some(id))
     }
 
@@ -547,7 +563,7 @@ impl CoreEngine {
             return Ok(());
         }
         let _ = self.hot_index.update_ocr_text(id, ocr_text);
-        self.publish_snapshot()
+        self.publish_background_snapshot()
     }
 
     pub fn create_group(&mut self, name: &str) -> Result<GroupId, ClipboardXError> {
@@ -810,7 +826,7 @@ impl CoreEngine {
             } else {
                 self.reload_hot_index()?;
                 self.refresh_tags_and_eviction_cache()?;
-                self.publish_snapshot()?;
+                self.publish_background_snapshot()?;
             }
         }
         Ok(deleted)
@@ -825,7 +841,7 @@ impl CoreEngine {
             } else {
                 self.reload_hot_index()?;
                 self.refresh_tags_and_eviction_cache()?;
-                self.publish_snapshot()?;
+                self.publish_background_snapshot()?;
             }
         }
         Ok(deleted)
@@ -1218,12 +1234,24 @@ impl CoreEngine {
         }
     }
 
-    fn publish_snapshot(&mut self) -> Result<(), ClipboardXError> {
+    /// Defers snapshot materialization while the panel is hidden so passive background captures,
+    /// OCR completions, and maintenance purges avoid redundant hot-index sorting and `vault.db`
+    /// scans, while notifying subscribers so the UI refreshes on next reveal.
+    fn publish_background_snapshot(&mut self) -> Result<(), ClipboardXError> {
         if !self.ui_visible {
             self.snapshot_dirty = true;
             self.notify_daemon_mutation();
             return Ok(());
         }
+        self.publish_snapshot()
+    }
+
+    /// Materializes and publishes an up-to-date [`RenderSnapshot`] immediately.
+    ///
+    /// Interactive view-filter queries, vault mutations/locks, and user-driven history edits always
+    /// call this path directly so stale visibility flags can never freeze tab switches or hide
+    /// newly created vault accounts.
+    fn publish_snapshot(&mut self) -> Result<(), ClipboardXError> {
         self.snapshot_dirty = false;
 
         let clips = self.query_summaries_hybrid(

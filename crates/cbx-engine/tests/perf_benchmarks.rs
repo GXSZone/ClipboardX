@@ -200,12 +200,24 @@ fn perf_lazy_hidden_snapshot_materializes_on_wakeup_and_cuts_background_write_ov
     }
     let vis_us_per_write = t_vis.elapsed().as_micros() / 40;
 
-    // Measure 40 hidden writes (lazy snapshot dirty mark + single wakeup materialization).
+    // Measure 40 hidden background captures (lazy snapshot dirty mark + single wakeup materialization).
     assert!(engine.set_ui_visible(false).is_ok());
     let rev_before = engine.snapshot_handle().load().revision;
+    let base_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map_or(1_800_000_000_000, |d| d.as_millis() as i64)
+        + 10_000;
     let t_hid = Instant::now();
     for i in 0..40 {
-        let _ = engine.create_text_item(&format!("hidden-write-{i}"), "", None);
+        let _ = engine.ingest_event(cbx_model::CapturedClipboardEvent {
+            payload: cbx_model::ClipboardPayload::Text {
+                plain: format!("hidden-write-{i}"),
+            },
+            native_formats: Vec::new(),
+            source_app_name: Some("BenchApp".to_owned()),
+            source_app_id: None,
+            captured_at_ms: base_ms + i as i64,
+        });
     }
     let hid_us_per_write = t_hid.elapsed().as_micros() / 40;
     // Snapshot was not needlessly rebuilt while hidden.
