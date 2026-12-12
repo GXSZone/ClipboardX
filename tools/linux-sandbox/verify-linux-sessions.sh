@@ -92,7 +92,10 @@ if command -v weston >/dev/null 2>&1; then
     test -f "$WL_DATA/history.db"
     echo "Wayland single-process smoke test passed."
 
-    echo "[3/3] Running Wayland zero-GPU thin-daemon (`clipboardx-daemon`) smoke & RSS gate..."
+    echo "[3/3] Running Wayland zero-GPU thin-daemon (clipboardx-daemon) smoke & RSS gate..."
+    # Flush newly compiled binaries out of kernel dirty page cache so smaps reflects an installed
+    # on-disk executable (zero PageDirty) rather than an unflushed build artifact.
+    sync "$DAEMON_BIN" "$BIN" 2>/dev/null || sync || true
     : >"$DAEMON_ERR"
     env -u DISPLAY \
       WAYLAND_DISPLAY=cbx-wl-0 \
@@ -157,6 +160,10 @@ if command -v weston >/dev/null 2>&1; then
       fi
       if [[ "$RSS_KB" -gt "$CBX_MAX_RSS_KB" ]]; then
         echo "error: thin daemon VmRSS ${RSS_KB} kB exceeded ${CBX_MAX_RSS_KB} kB gate" >&2
+        if [[ -r "/proc/$DAEMON_PID/smaps" ]]; then
+          echo "--- Top resident VMAs in /proc/$DAEMON_PID/smaps ---" >&2
+          awk '/^[0-9a-f]+-[0-9a-f]+ / {hdr=$0; rss=0; pd=0; an=0} /^Rss:/ {rss=$2} /^Private_Dirty:/ {pd=$2} /^Anonymous:/ {an=$2} /^VmFlags:/ {if (rss >= 128) printf "%8d kB (pd=%d an=%d) %s\n", rss, pd, an, hdr}' "/proc/$DAEMON_PID/smaps" | sort -nr | head -n 20 >&2 || true
+        fi
         wait "$DAEMON_PID" || true
         exit 1
       fi
