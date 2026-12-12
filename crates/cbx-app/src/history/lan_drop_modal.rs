@@ -27,6 +27,7 @@ use crate::image_registry::png_dimensions;
 use crate::platform_bridge::ui_weight_bold;
 use crate::runtime::UiEvent;
 
+use super::shared_ui::{centered_modal_overlay, floating_modal_card};
 use super::{HistoryPanel, RowEntry};
 
 const LAN_DROP_TICK_INTERVAL_MS: u64 = 250;
@@ -465,21 +466,7 @@ impl HistoryPanel {
 
         let qr_size_px = spx(ui_scale, if self.is_slim { 132.0 } else { 152.0 });
 
-        let card = div()
-            .id("lan-drop-modal")
-            .debug_selector(|| "lan-drop-modal".to_owned())
-            .occlude()
-            .w(px(spx(ui_scale, 356.0)))
-            .max_w_full()
-            .rounded(px(spx(ui_scale, 14.0)))
-            .bg(palette.bg_window)
-            .shadow(palette.modal_menu_shadows())
-            .py(px(spx(ui_scale, 13.0)))
-            .px(px(spx(ui_scale, 15.0)))
-            .flex()
-            .flex_col()
-            .gap(px(spx(ui_scale, 9.0)))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
+        let card = floating_modal_card("lan-drop-modal", 356.0, 13.0, 15.0, 9.0, ui_scale, palette)
             .child(
                 div()
                     .w_full()
@@ -688,25 +675,15 @@ impl HistoryPanel {
                     )),
             );
 
-        Some(
-            div()
-                .id("lan-drop-backdrop")
-                .occlude()
-                .absolute()
-                .inset_0()
-                .px(px(spx(ui_scale, 10.0)))
-                .flex()
-                .items_center()
-                .justify_center()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, win, cx| {
-                        this.close_lan_drop_modal(win, cx);
-                    }),
-                )
-                .child(card)
-                .into_any_element(),
-        )
+        Some(centered_modal_overlay(
+            "lan-drop-backdrop",
+            10.0,
+            card,
+            ui_scale,
+            cx.listener(|this, _, win, cx| {
+                this.close_lan_drop_modal(win, cx);
+            }),
+        ))
     }
 
     #[cfg(test)]

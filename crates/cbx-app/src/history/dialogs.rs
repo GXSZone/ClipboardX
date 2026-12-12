@@ -9,18 +9,95 @@ use cbx_ui_primitives::{
 use gpui_kit::component::input::{Input, Textarea};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, Context, FontWeight, MouseButton, SharedString, Window, div, px, relative,
+    AnyElement, App, ClickEvent, Context, FontWeight, Hsla, MouseButton, SharedString, Window, div,
+    px, relative,
 };
 
 use crate::focus_driver::{focus_text_input, focus_textarea};
 use crate::platform_bridge::ui_weight_bold;
 
+use super::shared_ui::{centered_modal_overlay, floating_modal_card, modal_action_btn};
 use super::{HistoryPanel, PanelRequest, RowEntry};
 
 fn is_zh_locale() -> bool {
     crate::i18n::current_locale()
         .to_ascii_lowercase()
         .starts_with("zh")
+}
+
+fn editor_toolbar_pill(
+    id: &'static str,
+    label: String,
+    bg: Hsla,
+    fg: Hsla,
+    ui_scale: f32,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> AnyElement {
+    div()
+        .id(id)
+        .debug_selector(move || id.to_owned())
+        .cursor_pointer()
+        .px(px(spx(ui_scale, 8.0)))
+        .py(px(spx(ui_scale, 3.0)))
+        .rounded(px(spx(ui_scale, 6.0)))
+        .bg(bg)
+        .hover(|s| s.opacity(0.86))
+        .text_size(px(spx(ui_scale, 9.5)))
+        .line_height(px(spx(ui_scale, 13.0)))
+        .font_weight(FontWeight::MEDIUM)
+        .text_color(fg)
+        .on_click(move |ev, win, cx| {
+            if !was_blind_drag_consumed() {
+                on_click(ev, win, cx);
+            }
+        })
+        .child(label)
+        .into_any_element()
+}
+
+fn modal_group_chip(
+    id: SharedString,
+    label: String,
+    active: bool,
+    ui_scale: f32,
+    palette: &ThemePalette,
+    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
+) -> gpui_kit::Stateful<gpui_kit::Div> {
+    let display = if active {
+        format!("● {label}")
+    } else {
+        label
+    };
+    div()
+        .id(id)
+        .cursor_pointer()
+        .px(px(spx(ui_scale, 8.0)))
+        .py(px(spx(ui_scale, 3.5)))
+        .rounded(px(spx(ui_scale, 6.0)))
+        .bg(if active {
+            palette.accent_blue_soft
+        } else {
+            palette.bg_surface
+        })
+        .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
+        .text_size(px(spx(ui_scale, 9.5)))
+        .line_height(px(spx(ui_scale, 13.0)))
+        .font_weight(if active {
+            FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
+        })
+        .text_color(if active {
+            palette.accent_blue
+        } else {
+            palette.text_secondary
+        })
+        .on_click(move |ev, win, cx| {
+            if !was_blind_drag_consumed() {
+                on_click(ev, win, cx);
+            }
+        })
+        .child(display)
 }
 
 impl HistoryPanel {
@@ -422,25 +499,20 @@ impl HistoryPanel {
                 })
             });
 
-        let modal_title = if zh {
-            "备注 · 分组 · #标签"
+        let (modal_title, alias_label, group_label, save_label) = if zh {
+            (
+                "备注 · 分组 · #标签",
+                "备注别名（支持搜索与拼音匹配）",
+                "所属分组（右键标签可删除自定义分组）",
+                "保存备注 ↵",
+            )
         } else {
-            "Note, Group & #Tags"
-        };
-        let alias_label = if zh {
-            "备注别名（支持搜索与拼音匹配）"
-        } else {
-            "Note / Alias (searchable)"
-        };
-        let group_label = if zh {
-            "所属分组（右键标签可删除自定义分组）"
-        } else {
-            "Assigned Group (right-click to delete)"
-        };
-        let save_label = if zh {
-            "保存备注 ↵"
-        } else {
-            "Save Note ↵"
+            (
+                "Note, Group & #Tags",
+                "Note / Alias (searchable)",
+                "Assigned Group (right-click to delete)",
+                "Save Note ↵",
+            )
         };
 
         let mut group_chips = div()
@@ -449,311 +521,224 @@ impl HistoryPanel {
             .flex_wrap()
             .items_center()
             .gap(px(spx(ui_scale, 6.0)))
-            .child({
-                let active = current_gid.is_none();
-                let label = if active {
-                    format!("● {}", crate::t!("groups.ungrouped"))
-                } else {
-                    crate::t!("groups.ungrouped").to_string()
-                };
-                div()
-                    .id("group-chip-none")
-                    .cursor_pointer()
-                    .px(px(spx(ui_scale, 8.0)))
-                    .py(px(spx(ui_scale, 3.5)))
-                    .rounded(px(spx(ui_scale, 6.0)))
-                    .bg(if active {
-                        palette.accent_blue_soft
-                    } else {
-                        palette.bg_surface
-                    })
-                    .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
-                    .text_size(px(spx(ui_scale, 9.5)))
-                    .line_height(px(spx(ui_scale, 13.0)))
-                    .font_weight(if active {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if active {
-                        palette.accent_blue
-                    } else {
-                        palette.text_secondary
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !was_blind_drag_consumed() {
-                            this.assign_item_group(target_item_id, None, cx);
-                        }
-                    }))
-                    .child(label)
-            });
+            .child(modal_group_chip(
+                "group-chip-none".into(),
+                crate::t!("groups.ungrouped").to_string(),
+                current_gid.is_none(),
+                ui_scale,
+                palette,
+                cx.listener(move |this, _, _, cx| {
+                    this.assign_item_group(target_item_id, None, cx);
+                }),
+            ));
 
         for g in &self.groups {
             let gid = g.id;
-            let active = current_gid == Some(gid);
-            let label = if active {
-                format!("● {}", g.name)
-            } else {
-                g.name.clone()
-            };
             group_chips = group_chips.child(
-                div()
-                    .id(SharedString::from(format!("group-chip-{}", gid.0)))
-                    .cursor_pointer()
-                    .px(px(spx(ui_scale, 8.0)))
-                    .py(px(spx(ui_scale, 3.5)))
-                    .rounded(px(spx(ui_scale, 6.0)))
-                    .bg(if active {
-                        palette.accent_blue_soft
-                    } else {
-                        palette.bg_surface
-                    })
-                    .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
-                    .text_size(px(spx(ui_scale, 9.5)))
-                    .line_height(px(spx(ui_scale, 13.0)))
-                    .font_weight(if active {
-                        FontWeight::MEDIUM
-                    } else {
-                        FontWeight::NORMAL
-                    })
-                    .text_color(if active {
-                        palette.accent_blue
-                    } else {
-                        palette.text_secondary
-                    })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if !was_blind_drag_consumed() {
-                            this.assign_item_group(target_item_id, Some(gid), cx);
-                        }
-                    }))
-                    .on_mouse_down(
-                        MouseButton::Right,
-                        cx.listener(move |this, _, _, cx| {
-                            cx.stop_propagation();
-                            this.delete_custom_group(gid, cx);
-                        }),
-                    )
-                    .child(label),
+                modal_group_chip(
+                    SharedString::from(format!("group-chip-{}", gid.0)),
+                    g.name.clone(),
+                    current_gid == Some(gid),
+                    ui_scale,
+                    palette,
+                    cx.listener(move |this, _, _, cx| {
+                        this.assign_item_group(target_item_id, Some(gid), cx);
+                    }),
+                )
+                .on_mouse_down(
+                    MouseButton::Right,
+                    cx.listener(move |this, _, _, cx| {
+                        cx.stop_propagation();
+                        this.delete_custom_group(gid, cx);
+                    }),
+                ),
             );
         }
 
-        let card = div()
-            .id("note-group-modal-card")
-            .occlude()
-            .w(px(spx(ui_scale, 404.0)))
-            .max_w_full()
-            .rounded(px(spx(ui_scale, 14.0)))
-            .bg(palette.bg_window)
-            .shadow(palette.modal_menu_shadows())
-            .py(px(spx(ui_scale, 14.0)))
-            .px(px(spx(ui_scale, 16.0)))
-            .flex()
-            .flex_col()
-            .gap(px(spx(ui_scale, 9.0)))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(spx(ui_scale, 8.0)))
-                    .child(
-                        div()
-                            .text_size(px(spx(ui_scale, 13.0)))
-                            .line_height(px(spx(ui_scale, 18.0)))
-                            .font_weight(ui_weight_bold())
-                            .text_color(palette.text_primary)
-                            .child(modal_title),
-                    )
-                    .child(settings_close_button(
-                        "note-group-close-btn",
-                        ui_scale,
-                        false,
-                        palette,
-                        cx.listener(|this, _, win, cx| {
-                            this.close_note_and_group_editor(win, cx);
-                        }),
-                    )),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(spx(ui_scale, 5.0)))
-                    .child(
-                        div()
-                            .text_size(px(spx(ui_scale, 10.0)))
-                            .line_height(px(spx(ui_scale, 14.0)))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.text_muted)
-                            .child(alias_label),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(spx(ui_scale, 30.0)))
-                            .rounded(px(spx(ui_scale, 8.0)))
-                            .bg(palette.bg_surface)
-                            .px(px(spx(ui_scale, 10.0)))
-                            .flex()
-                            .items_center()
-                            .child(
-                                div().flex_1().min_w_0().child(input_shield(
-                                    "alias-input-shield",
-                                    Input::new(&self.alias_input)
-                                        .appearance(false)
-                                        .bordered(false)
-                                        .focus_bordered(false)
-                                        .cleanable(true)
-                                        .text_size(px(spx(ui_scale, 11.0)))
-                                        .into_any_element(),
-                                )),
-                            ),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .flex_col()
-                    .gap(px(spx(ui_scale, 6.0)))
-                    .child(
-                        div()
-                            .text_size(px(spx(ui_scale, 10.0)))
-                            .line_height(px(spx(ui_scale, 14.0)))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.text_muted)
-                            .child(group_label),
-                    )
-                    .child(
-                        div()
-                            .id("group-chips-scroll")
-                            .max_h(px(spx(ui_scale, 76.0)))
-                            .overflow_y_scroll()
-                            .child(group_chips),
-                    )
-                    .child(
-                        div()
-                            .w_full()
-                            .h(px(spx(ui_scale, 28.0)))
-                            .rounded(px(spx(ui_scale, 8.0)))
-                            .bg(palette.bg_surface)
-                            .pl(px(spx(ui_scale, 10.0)))
-                            .pr(px(spx(ui_scale, 5.0)))
-                            .flex()
-                            .items_center()
-                            .gap(px(spx(ui_scale, 6.0)))
-                            .child(
-                                div().flex_1().min_w_0().child(input_shield(
-                                    "group-input-shield",
-                                    Input::new(&self.group_input)
-                                        .appearance(false)
-                                        .bordered(false)
-                                        .focus_bordered(false)
-                                        .text_size(px(spx(ui_scale, 10.5)))
-                                        .into_any_element(),
-                                )),
-                            )
-                            .child(
-                                div()
-                                    .id("group-create-btn")
-                                    .cursor_pointer()
-                                    .flex_shrink_0()
-                                    .px(px(spx(ui_scale, 8.0)))
-                                    .py(px(spx(ui_scale, 3.0)))
-                                    .rounded(px(spx(ui_scale, 6.0)))
-                                    .bg(palette.bg_subcard)
-                                    .hover(|s| s.bg(palette.accent_blue_soft))
-                                    .text_size(px(spx(ui_scale, 9.5)))
-                                    .line_height(px(spx(ui_scale, 13.0)))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.accent_blue)
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        if !was_blind_drag_consumed() {
-                                            this.commit_group_create(win, cx);
-                                        }
-                                    }))
-                                    .child(crate::t!("groups.new_btn").to_string()),
-                            ),
-                    ),
-            )
-            .child(self.render_modal_tag_editor_section(target_item_id, ui_scale, palette, cx))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(spx(ui_scale, 7.0)))
-                    .child(
-                        div()
-                            .id("alias-cancel-btn")
-                            .cursor_pointer()
-                            .h(px(spx(ui_scale, 27.0)))
-                            .px(px(spx(ui_scale, 12.0)))
-                            .rounded(px(spx(ui_scale, 8.0)))
-                            .bg(palette.bg_surface)
-                            .hover(|s| s.bg(palette.bg_hover))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(spx(ui_scale, 10.5)))
-                            .line_height(px(spx(ui_scale, 14.0)))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.text_secondary)
-                            .on_click(cx.listener(|this, _, win, cx| {
-                                if !was_blind_drag_consumed() {
-                                    this.close_note_and_group_editor(win, cx);
-                                }
-                            }))
-                            .child(crate::t!("vault.cancel_btn").to_string()),
-                    )
-                    .child(
-                        div()
-                            .id("alias-save-btn")
-                            .cursor_pointer()
-                            .h(px(spx(ui_scale, 27.0)))
-                            .px(px(spx(ui_scale, 13.0)))
-                            .rounded(px(spx(ui_scale, 8.0)))
-                            .bg(palette.accent_blue)
-                            .hover(|s| s.opacity(0.92))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(spx(ui_scale, 10.5)))
-                            .line_height(px(spx(ui_scale, 14.0)))
-                            .font_weight(ui_weight_bold())
-                            .text_color(palette.accent_on_primary)
-                            .on_click(cx.listener(|this, _, win, cx| {
-                                if !was_blind_drag_consumed() {
-                                    this.commit_alias_edit(win, cx);
-                                }
-                            }))
-                            .child(save_label),
-                    ),
-            );
-
-        Some(
+        let card = floating_modal_card(
+            "note-group-modal-card",
+            404.0,
+            14.0,
+            16.0,
+            9.0,
+            ui_scale,
+            palette,
+        )
+        .child(
             div()
-                .id("note-group-modal-backdrop")
-                .occlude()
-                .absolute()
-                .inset_0()
-                .px(px(spx(ui_scale, 12.0)))
+                .w_full()
                 .flex()
                 .items_center()
-                .justify_center()
-                .on_mouse_down(
-                    MouseButton::Left,
+                .justify_between()
+                .gap(px(spx(ui_scale, 8.0)))
+                .child(
+                    div()
+                        .text_size(px(spx(ui_scale, 13.0)))
+                        .line_height(px(spx(ui_scale, 18.0)))
+                        .font_weight(ui_weight_bold())
+                        .text_color(palette.text_primary)
+                        .child(modal_title),
+                )
+                .child(settings_close_button(
+                    "note-group-close-btn",
+                    ui_scale,
+                    false,
+                    palette,
                     cx.listener(|this, _, win, cx| {
                         this.close_note_and_group_editor(win, cx);
                     }),
-                )
-                .child(card)
-                .into_any_element(),
+                )),
         )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(spx(ui_scale, 5.0)))
+                .child(
+                    div()
+                        .text_size(px(spx(ui_scale, 10.0)))
+                        .line_height(px(spx(ui_scale, 14.0)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_muted)
+                        .child(alias_label),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(spx(ui_scale, 30.0)))
+                        .rounded(px(spx(ui_scale, 8.0)))
+                        .bg(palette.bg_surface)
+                        .px(px(spx(ui_scale, 10.0)))
+                        .flex()
+                        .items_center()
+                        .child(
+                            div().flex_1().min_w_0().child(input_shield(
+                                "alias-input-shield",
+                                Input::new(&self.alias_input)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .focus_bordered(false)
+                                    .cleanable(true)
+                                    .text_size(px(spx(ui_scale, 11.0)))
+                                    .into_any_element(),
+                            )),
+                        ),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .flex_col()
+                .gap(px(spx(ui_scale, 6.0)))
+                .child(
+                    div()
+                        .text_size(px(spx(ui_scale, 10.0)))
+                        .line_height(px(spx(ui_scale, 14.0)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_muted)
+                        .child(group_label),
+                )
+                .child(
+                    div()
+                        .id("group-chips-scroll")
+                        .max_h(px(spx(ui_scale, 76.0)))
+                        .overflow_y_scroll()
+                        .child(group_chips),
+                )
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(spx(ui_scale, 28.0)))
+                        .rounded(px(spx(ui_scale, 8.0)))
+                        .bg(palette.bg_surface)
+                        .pl(px(spx(ui_scale, 10.0)))
+                        .pr(px(spx(ui_scale, 5.0)))
+                        .flex()
+                        .items_center()
+                        .gap(px(spx(ui_scale, 6.0)))
+                        .child(
+                            div().flex_1().min_w_0().child(input_shield(
+                                "group-input-shield",
+                                Input::new(&self.group_input)
+                                    .appearance(false)
+                                    .bordered(false)
+                                    .focus_bordered(false)
+                                    .text_size(px(spx(ui_scale, 10.5)))
+                                    .into_any_element(),
+                            )),
+                        )
+                        .child(editor_toolbar_pill(
+                            "group-create-btn",
+                            crate::t!("groups.new_btn").to_string(),
+                            palette.bg_subcard,
+                            palette.accent_blue,
+                            ui_scale,
+                            cx.listener(|this, _, win, cx| {
+                                this.commit_group_create(win, cx);
+                            }),
+                        )),
+                ),
+        )
+        .child(self.render_modal_tag_editor_section(target_item_id, ui_scale, palette, cx))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(spx(ui_scale, 7.0)))
+                .child(modal_action_btn(
+                    "alias-cancel-btn",
+                    crate::t!("vault.cancel_btn").to_string(),
+                    27.0,
+                    12.0,
+                    10.5,
+                    palette.bg_surface,
+                    palette.text_secondary,
+                    FontWeight::MEDIUM,
+                    ui_scale,
+                    cx.listener(|this, _, win, cx| {
+                        this.close_note_and_group_editor(win, cx);
+                    }),
+                ))
+                .child(modal_action_btn(
+                    "alias-save-btn",
+                    save_label,
+                    27.0,
+                    13.0,
+                    10.5,
+                    palette.accent_blue,
+                    palette.accent_on_primary,
+                    ui_weight_bold(),
+                    ui_scale,
+                    cx.listener(|this, _, win, cx| {
+                        this.commit_alias_edit(win, cx);
+                    }),
+                )),
+        );
+
+        Some(centered_modal_overlay(
+            "note-group-modal-backdrop",
+            12.0,
+            card,
+            ui_scale,
+            cx.listener(|this, _, win, cx| {
+                this.close_note_and_group_editor(win, cx);
+            }),
+        ))
+    }
+
+    fn dismiss_confirm_clear_modal(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.confirm_clear_open = false;
+        self.scoped_clear_ids = None;
+        self.focus_for_trigger(
+            cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
+            window,
+            cx,
+        );
+        cx.notify();
     }
 
     /// Renders the zero-border floating confirmation modal for clearing unpinned history
@@ -787,148 +772,97 @@ impl HistoryPanel {
         let cancel_str = if zh { "取消 (Esc)" } else { "Cancel (Esc)" };
         let confirm_str = if zh { "确认清除" } else { "Clear History" };
 
-        let card = div()
-            .id("confirm-clear-modal-card")
-            .occlude()
-            .w(px(spx(ui_scale, 404.0)))
-            .max_w_full()
-            .rounded(px(spx(ui_scale, 14.0)))
-            .bg(palette.bg_window)
-            .shadow(palette.modal_menu_shadows())
-            .py(px(spx(ui_scale, 14.0)))
-            .px(px(spx(ui_scale, 16.0)))
-            .flex()
-            .flex_col()
-            .gap(px(spx(ui_scale, 9.0)))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(spx(ui_scale, 10.0)))
-                    .child(
-                        div()
-                            .size(px(spx(ui_scale, 28.0)))
-                            .rounded(px(spx(ui_scale, 8.0)))
-                            .bg(palette.accent_red_soft)
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .child(kit_icon(
-                                KitIcon::Trash,
-                                spx(ui_scale, 14.0),
-                                palette.accent_red,
-                            )),
-                    )
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(spx(ui_scale, 13.0)))
-                            .line_height(px(spx(ui_scale, 18.0)))
-                            .font_weight(ui_weight_bold())
-                            .text_color(palette.text_primary)
-                            .child(title_str),
-                    ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .text_size(px(spx(ui_scale, 10.5)))
-                    .line_height(px(spx(ui_scale, 16.0)))
-                    .text_color(palette.text_muted)
-                    .child(desc_str),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_end()
-                    .gap(px(spx(ui_scale, 7.0)))
-                    .child(
-                        div()
-                            .id("confirm-clear-cancel-btn")
-                            .debug_selector(|| "confirm-clear-cancel-btn".to_owned())
-                            .cursor_pointer()
-                            .h(px(spx(ui_scale, 27.0)))
-                            .px(px(spx(ui_scale, 12.0)))
-                            .rounded(px(spx(ui_scale, 8.0)))
-                            .bg(palette.bg_surface)
-                            .hover(|s| s.bg(palette.bg_hover))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(spx(ui_scale, 10.5)))
-                            .line_height(px(spx(ui_scale, 14.0)))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.text_secondary)
-                            .on_click(cx.listener(|this, _, win, cx| {
-                                this.confirm_clear_open = false;
-                                this.scoped_clear_ids = None;
-                                this.focus_for_trigger(
-                                    cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
-                                    win,
-                                    cx,
-                                );
-                                cx.notify();
-                            }))
-                            .child(cancel_str),
-                    )
-                    .child(
-                        div()
-                            .id("confirm-clear-submit-btn")
-                            .debug_selector(|| "confirm-clear-submit-btn".to_owned())
-                            .cursor_pointer()
-                            .h(px(spx(ui_scale, 27.0)))
-                            .px(px(spx(ui_scale, 13.0)))
-                            .rounded(px(spx(ui_scale, 8.0)))
-                            .bg(palette.accent_red)
-                            .hover(|s| s.opacity(0.92))
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(spx(ui_scale, 10.5)))
-                            .line_height(px(spx(ui_scale, 14.0)))
-                            .font_weight(ui_weight_bold())
-                            .text_color(palette.accent_on_primary)
-                            .on_click(cx.listener(|this, _, win, cx| {
-                                if !was_blind_drag_consumed() {
-                                    this.confirm_clear_unpinned_history(win, cx);
-                                }
-                            }))
-                            .child(confirm_str),
-                    ),
-            );
-
-        Some(
+        let card = floating_modal_card(
+            "confirm-clear-modal-card",
+            404.0,
+            14.0,
+            16.0,
+            9.0,
+            ui_scale,
+            palette,
+        )
+        .child(
             div()
-                .id("confirm-clear-modal-backdrop")
-                .occlude()
-                .absolute()
-                .inset_0()
-                .px(px(spx(ui_scale, 12.0)))
+                .w_full()
                 .flex()
                 .items_center()
-                .justify_center()
-                .on_mouse_down(
-                    MouseButton::Left,
-                    cx.listener(|this, _, win, cx| {
-                        this.confirm_clear_open = false;
-                        this.scoped_clear_ids = None;
-                        this.focus_for_trigger(
-                            cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
-                            win,
-                            cx,
-                        );
-                        cx.notify();
-                    }),
+                .gap(px(spx(ui_scale, 10.0)))
+                .child(
+                    div()
+                        .size(px(spx(ui_scale, 28.0)))
+                        .rounded(px(spx(ui_scale, 8.0)))
+                        .bg(palette.accent_red_soft)
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .child(kit_icon(
+                            KitIcon::Trash,
+                            spx(ui_scale, 14.0),
+                            palette.accent_red,
+                        )),
                 )
-                .child(card)
-                .into_any_element(),
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(spx(ui_scale, 13.0)))
+                        .line_height(px(spx(ui_scale, 18.0)))
+                        .font_weight(ui_weight_bold())
+                        .text_color(palette.text_primary)
+                        .child(title_str),
+                ),
         )
+        .child(
+            div()
+                .w_full()
+                .text_size(px(spx(ui_scale, 10.5)))
+                .line_height(px(spx(ui_scale, 16.0)))
+                .text_color(palette.text_muted)
+                .child(desc_str),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_end()
+                .gap(px(spx(ui_scale, 7.0)))
+                .child(modal_action_btn(
+                    "confirm-clear-cancel-btn",
+                    cancel_str,
+                    27.0,
+                    12.0,
+                    10.5,
+                    palette.bg_surface,
+                    palette.text_secondary,
+                    FontWeight::MEDIUM,
+                    ui_scale,
+                    cx.listener(|this, _, win, cx| this.dismiss_confirm_clear_modal(win, cx)),
+                ))
+                .child(modal_action_btn(
+                    "confirm-clear-submit-btn",
+                    confirm_str,
+                    27.0,
+                    13.0,
+                    10.5,
+                    palette.accent_red,
+                    palette.accent_on_primary,
+                    ui_weight_bold(),
+                    ui_scale,
+                    cx.listener(|this, _, win, cx| {
+                        this.confirm_clear_unpinned_history(win, cx);
+                    }),
+                )),
+        );
+
+        Some(centered_modal_overlay(
+            "confirm-clear-modal-backdrop",
+            12.0,
+            card,
+            ui_scale,
+            cx.listener(|this, _, win, cx| this.dismiss_confirm_clear_modal(win, cx)),
+        ))
     }
 
     /// Renders the inline multi-line text/code content editor inside the right-pane preview surface.
@@ -1034,91 +968,49 @@ impl HistoryPanel {
                             .items_center()
                             .gap(px(spx(ui_scale, 5.0)))
                             .when_some(editing_id.filter(|_| has_derived), |el, eid| {
-                                el.child(
-                                    div()
-                                        .id("content-edit-restore-btn")
-                                        .debug_selector(|| "content-edit-restore-btn".to_owned())
-                                        .cursor_pointer()
-                                        .px(px(spx(ui_scale, 8.0)))
-                                        .py(px(spx(ui_scale, 3.0)))
-                                        .rounded(px(spx(ui_scale, 6.0)))
-                                        .bg(palette.accent_amber_soft)
-                                        .hover(|s| s.opacity(0.86))
-                                        .text_size(px(spx(ui_scale, 9.5)))
-                                        .line_height(px(spx(ui_scale, 13.0)))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(palette.accent_amber_ink)
-                                        .on_click(cx.listener(move |this, _, win, cx| {
-                                            if !was_blind_drag_consumed() {
-                                                this.restore_original_content(eid, win, cx);
-                                            }
-                                        }))
-                                        .child(crate::t!("editor.restore_original").to_string()),
-                                )
+                                el.child(editor_toolbar_pill(
+                                    "content-edit-restore-btn",
+                                    crate::t!("editor.restore_original").to_string(),
+                                    palette.accent_amber_soft,
+                                    palette.accent_amber_ink,
+                                    ui_scale,
+                                    cx.listener(move |this, _, win, cx| {
+                                        this.restore_original_content(eid, win, cx);
+                                    }),
+                                ))
                             })
                             .when_some(editing_id, |el, eid| {
-                                el.child(
-                                    div()
-                                        .id("content-edit-external-btn")
-                                        .debug_selector(|| "content-edit-external-btn".to_owned())
-                                        .cursor_pointer()
-                                        .px(px(spx(ui_scale, 8.0)))
-                                        .py(px(spx(ui_scale, 3.0)))
-                                        .rounded(px(spx(ui_scale, 6.0)))
-                                        .bg(palette.bg_control_secondary)
-                                        .hover(|s| s.opacity(0.86))
-                                        .text_size(px(spx(ui_scale, 9.5)))
-                                        .line_height(px(spx(ui_scale, 13.0)))
-                                        .font_weight(FontWeight::MEDIUM)
-                                        .text_color(palette.text_secondary)
-                                        .on_click(cx.listener(move |this, _, win, cx| {
-                                            if !was_blind_drag_consumed() {
-                                                this.open_clip_in_external_editor(eid, win, cx);
-                                            }
-                                        }))
-                                        .child(crate::t!("editor.open_external").to_string()),
-                                )
+                                el.child(editor_toolbar_pill(
+                                    "content-edit-external-btn",
+                                    crate::t!("editor.open_external").to_string(),
+                                    palette.bg_control_secondary,
+                                    palette.text_secondary,
+                                    ui_scale,
+                                    cx.listener(move |this, _, win, cx| {
+                                        this.open_clip_in_external_editor(eid, win, cx);
+                                    }),
+                                ))
                             })
-                            .child(
-                                div()
-                                    .id("content-edit-format-btn")
-                                    .cursor_pointer()
-                                    .px(px(spx(ui_scale, 8.0)))
-                                    .py(px(spx(ui_scale, 3.0)))
-                                    .rounded(px(spx(ui_scale, 6.0)))
-                                    .bg(palette.bg_control_secondary)
-                                    .hover(|s| s.opacity(0.86))
-                                    .text_size(px(spx(ui_scale, 9.5)))
-                                    .line_height(px(spx(ui_scale, 13.0)))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text_secondary)
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        if !was_blind_drag_consumed() {
-                                            this.format_content_editor(win, cx);
-                                        }
-                                    }))
-                                    .child(crate::t!("editor.format").to_string()),
-                            )
-                            .child(
-                                div()
-                                    .id("content-edit-trim-btn")
-                                    .cursor_pointer()
-                                    .px(px(spx(ui_scale, 8.0)))
-                                    .py(px(spx(ui_scale, 3.0)))
-                                    .rounded(px(spx(ui_scale, 6.0)))
-                                    .bg(palette.bg_control_secondary)
-                                    .hover(|s| s.opacity(0.86))
-                                    .text_size(px(spx(ui_scale, 9.5)))
-                                    .line_height(px(spx(ui_scale, 13.0)))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text_secondary)
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        if !was_blind_drag_consumed() {
-                                            this.trim_content_editor(win, cx);
-                                        }
-                                    }))
-                                    .child(crate::t!("editor.trim").to_string()),
-                            ),
+                            .child(editor_toolbar_pill(
+                                "content-edit-format-btn",
+                                crate::t!("editor.format").to_string(),
+                                palette.bg_control_secondary,
+                                palette.text_secondary,
+                                ui_scale,
+                                cx.listener(|this, _, win, cx| {
+                                    this.format_content_editor(win, cx);
+                                }),
+                            ))
+                            .child(editor_toolbar_pill(
+                                "content-edit-trim-btn",
+                                crate::t!("editor.trim").to_string(),
+                                palette.bg_control_secondary,
+                                palette.text_secondary,
+                                ui_scale,
+                                cx.listener(|this, _, win, cx| {
+                                    this.trim_content_editor(win, cx);
+                                }),
+                            )),
                     ),
             )
             .child(
@@ -1181,105 +1073,68 @@ impl HistoryPanel {
                             .flex()
                             .items_center()
                             .gap(px(spx(ui_scale, 6.0)))
-                            .child(
-                                div()
-                                    .id("content-edit-cancel")
-                                    .cursor_pointer()
-                                    .h(px(spx(ui_scale, 30.0)))
-                                    .px(px(spx(ui_scale, 11.0)))
-                                    .rounded(px(spx(ui_scale, 8.0)))
-                                    .bg(palette.bg_control_secondary)
-                                    .hover(|s| s.opacity(0.86))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(spx(ui_scale, 10.5)))
-                                    .line_height(px(spx(ui_scale, 14.0)))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text_secondary)
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        if !was_blind_drag_consumed() {
-                                            this.close_content_editor(win, cx);
-                                        }
-                                    }))
-                                    .child(crate::t!("vault.cancel_btn").to_string()),
-                            )
-                            .child(
-                                div()
-                                    .id("content-edit-save-new")
-                                    .cursor_pointer()
-                                    .h(px(spx(ui_scale, 30.0)))
-                                    .px(px(spx(ui_scale, 11.0)))
-                                    .rounded(px(spx(ui_scale, 8.0)))
-                                    .bg(palette.bg_control_secondary)
-                                    .hover(|s| s.opacity(0.86))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(spx(ui_scale, 10.5)))
-                                    .line_height(px(spx(ui_scale, 14.0)))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text_secondary)
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        if !was_blind_drag_consumed() {
-                                            this.save_content_edit(true, false, win, cx);
-                                        }
-                                    }))
-                                    .child(crate::t!("preview.save_as_new").to_string()),
-                            ),
+                            .child(modal_action_btn(
+                                "content-edit-cancel",
+                                crate::t!("vault.cancel_btn").to_string(),
+                                30.0,
+                                11.0,
+                                10.5,
+                                palette.bg_control_secondary,
+                                palette.text_secondary,
+                                FontWeight::MEDIUM,
+                                ui_scale,
+                                cx.listener(|this, _, win, cx| {
+                                    this.close_content_editor(win, cx);
+                                }),
+                            ))
+                            .child(modal_action_btn(
+                                "content-edit-save-new",
+                                crate::t!("preview.save_as_new").to_string(),
+                                30.0,
+                                11.0,
+                                10.5,
+                                palette.bg_control_secondary,
+                                palette.text_secondary,
+                                FontWeight::MEDIUM,
+                                ui_scale,
+                                cx.listener(|this, _, win, cx| {
+                                    this.save_content_edit(true, false, win, cx);
+                                }),
+                            )),
                     )
                     .child(
                         div()
                             .flex()
                             .items_center()
                             .gap(px(spx(ui_scale, 6.0)))
-                            .child(
-                                div()
-                                    .id("content-edit-save-in-place")
-                                    .debug_selector(|| "content-edit-save-in-place".to_owned())
-                                    .cursor_pointer()
-                                    .h(px(spx(ui_scale, 30.0)))
-                                    .px(px(spx(ui_scale, 12.0)))
-                                    .rounded(px(spx(ui_scale, 8.0)))
-                                    .bg(palette.accent_blue_soft)
-                                    .hover(|s| s.opacity(0.88))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(spx(ui_scale, 10.5)))
-                                    .line_height(px(spx(ui_scale, 14.0)))
-                                    .font_weight(ui_weight_bold())
-                                    .text_color(palette.accent_blue)
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        if !was_blind_drag_consumed() {
-                                            this.save_content_edit(false, false, win, cx);
-                                        }
-                                    }))
-                                    .child(crate::t!("editor.save_in_place").to_string()),
-                            )
-                            .child(
-                                div()
-                                    .id("content-edit-save-paste")
-                                    .cursor_pointer()
-                                    .h(px(spx(ui_scale, 30.0)))
-                                    .px(px(spx(ui_scale, 13.0)))
-                                    .rounded(px(spx(ui_scale, 8.0)))
-                                    .bg(palette.accent_blue)
-                                    .hover(|s| s.opacity(0.92))
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .text_size(px(spx(ui_scale, 11.0)))
-                                    .line_height(px(spx(ui_scale, 15.0)))
-                                    .font_weight(ui_weight_bold())
-                                    .text_color(palette.accent_on_primary)
-                                    .on_click(cx.listener(|this, _, win, cx| {
-                                        if !was_blind_drag_consumed() {
-                                            this.save_content_edit(false, true, win, cx);
-                                        }
-                                    }))
-                                    .child(crate::t!("preview.save_and_paste").to_string()),
-                            ),
+                            .child(modal_action_btn(
+                                "content-edit-save-in-place",
+                                crate::t!("editor.save_in_place").to_string(),
+                                30.0,
+                                12.0,
+                                10.5,
+                                palette.accent_blue_soft,
+                                palette.accent_blue,
+                                ui_weight_bold(),
+                                ui_scale,
+                                cx.listener(|this, _, win, cx| {
+                                    this.save_content_edit(false, false, win, cx);
+                                }),
+                            ))
+                            .child(modal_action_btn(
+                                "content-edit-save-paste",
+                                crate::t!("preview.save_and_paste").to_string(),
+                                30.0,
+                                13.0,
+                                11.0,
+                                palette.accent_blue,
+                                palette.accent_on_primary,
+                                ui_weight_bold(),
+                                ui_scale,
+                                cx.listener(|this, _, win, cx| {
+                                    this.save_content_edit(false, true, win, cx);
+                                }),
+                            )),
                     ),
             )
             .into_any_element()

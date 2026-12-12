@@ -40,6 +40,33 @@ pub(super) struct PanelChromeCtx<'a> {
     pub(super) ui_scale: f32,
 }
 
+fn wrap_drawer_reveal_slot(
+    child: impl IntoElement,
+    width_px: f32,
+    height_px: Option<f32>,
+    in_transition: bool,
+    drawer_open: f32,
+    extra_opacity: f32,
+) -> AnyElement {
+    if in_transition {
+        let slot = div()
+            .w(px(width_px * drawer_open))
+            .flex_shrink_0()
+            .overflow_hidden()
+            .opacity(extra_opacity)
+            .flex()
+            .items_center()
+            .justify_end();
+        let slot = match height_px {
+            Some(h) => slot.h(px(h)),
+            None => slot.h_full(),
+        };
+        slot.child(child).into_any_element()
+    } else {
+        child.into_any_element()
+    }
+}
+
 impl HistoryPanel {
     pub(super) fn render_top_bar(
         &self,
@@ -237,24 +264,15 @@ impl HistoryPanel {
                             }
                         }),
                     ));
-                if in_transition {
-                    let est_w = spx(ui_scale, if has_color_picker { 226.5 } else { 196.0 });
-                    Some(
-                        div()
-                            .w(px(est_w * drawer_open))
-                            .h(px(ctrl_box_sz))
-                            .flex_shrink_0()
-                            .overflow_hidden()
-                            .opacity(extra_opacity)
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .child(cluster)
-                            .into_any_element(),
-                    )
-                } else {
-                    Some(cluster.into_any_element())
-                }
+                let est_w = spx(ui_scale, if has_color_picker { 226.5 } else { 196.0 });
+                Some(wrap_drawer_reveal_slot(
+                    cluster,
+                    est_w,
+                    Some(ctrl_box_sz),
+                    in_transition,
+                    drawer_open,
+                    extra_opacity,
+                ))
             } else {
                 let (pill_bg, pill_fg, status_text) = if vault_unlocked {
                     (
@@ -349,30 +367,20 @@ impl HistoryPanel {
                                     .child(crate::t!("topbar.new_account").to_string()),
                             ),
                     );
-                if in_transition {
-                    let est_w = spx(ui_scale, 168.0);
-                    Some(
-                        div()
-                            .w(px(est_w * drawer_open))
-                            .h(px(ctrl_box_sz))
-                            .flex_shrink_0()
-                            .overflow_hidden()
-                            .opacity(extra_opacity)
-                            .flex()
-                            .items_center()
-                            .justify_end()
-                            .child(cluster)
-                            .into_any_element(),
-                    )
-                } else {
-                    Some(cluster.into_any_element())
-                }
+                Some(wrap_drawer_reveal_slot(
+                    cluster,
+                    spx(ui_scale, 168.0),
+                    Some(ctrl_box_sz),
+                    in_transition,
+                    drawer_open,
+                    extra_opacity,
+                ))
             }
         } else {
             None
         };
 
-        let dual_close_slot: Option<AnyElement> = if show_dual_extras {
+        let dual_close_slot: Option<AnyElement> = show_dual_extras.then(|| {
             let close_btn = recessed_topbar_btn(
                 "btn-close",
                 ctrl_box_sz,
@@ -384,26 +392,15 @@ impl HistoryPanel {
                     this.request_hide_window(cx);
                 }),
             );
-            if in_transition {
-                Some(
-                    div()
-                        .w(px(ctrl_box_sz * drawer_open))
-                        .h(px(ctrl_box_sz))
-                        .flex_shrink_0()
-                        .overflow_hidden()
-                        .opacity(extra_opacity)
-                        .flex()
-                        .items_center()
-                        .justify_end()
-                        .child(close_btn)
-                        .into_any_element(),
-                )
-            } else {
-                Some(close_btn)
-            }
-        } else {
-            None
-        };
+            wrap_drawer_reveal_slot(
+                close_btn,
+                ctrl_box_sz,
+                Some(ctrl_box_sz),
+                in_transition,
+                drawer_open,
+                extra_opacity,
+            )
+        });
 
         let pinned = self.window_pinned;
         let brand_hovered = self.brand_pin_hovered;
@@ -1094,23 +1091,14 @@ impl HistoryPanel {
                                 ui_scale,
                                 palette,
                             ));
-                        if ctx.in_drawer_transition {
-                            let est_w = spx(ui_scale, 182.0) * ctx.drawer_open;
-                            el.child(
-                                div()
-                                    .w(px(est_w))
-                                    .h_full()
-                                    .flex_shrink_0()
-                                    .overflow_hidden()
-                                    .opacity(ctx.extra_chrome_opacity)
-                                    .flex()
-                                    .items_center()
-                                    .justify_end()
-                                    .child(dual_keys),
-                            )
-                        } else {
-                            el.child(dual_keys)
-                        }
+                        el.child(wrap_drawer_reveal_slot(
+                            dual_keys,
+                            spx(ui_scale, 182.0),
+                            None,
+                            ctx.in_drawer_transition,
+                            ctx.drawer_open,
+                            ctx.extra_chrome_opacity,
+                        ))
                     })
                     .child(
                         div()

@@ -14,6 +14,7 @@ pub(crate) mod overlays;
 pub mod preview;
 mod preview_loader;
 mod right_pane;
+mod shared_ui;
 mod tag_editor;
 mod undo;
 

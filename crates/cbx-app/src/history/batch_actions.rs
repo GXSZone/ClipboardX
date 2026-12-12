@@ -34,6 +34,7 @@ pub(crate) const fn should_notify_moved_to_favorites(
     now_favorited && hide_favorites_in_all && !still_visible_in_rows
 }
 
+use super::shared_ui::{centered_modal_overlay, floating_modal_card, modal_action_btn};
 use super::{HistoryPanel, MAX_FETCH_LIMIT, PanelRequest, RowEntry};
 
 /// Maximum number of clips captured into the in-memory `UndoBatch` during a bulk delete or scoped
@@ -210,17 +211,16 @@ impl HistoryPanel {
         self.refresh_items(cx);
     }
 
-    /// Deletes all multi-selected clips asynchronously inside a single atomic engine transaction
-    /// without blocking the GPUI UI thread, capturing bounded undo snapshots when within budget.
-    pub(super) fn delete_multi_selected_with_undo(&mut self, cx: &mut Context<'_, Self>) {
-        let ids: Vec<ClipItemId> = self.multi_selection.ordered_ids().to_vec();
-        if ids.is_empty() {
-            return;
-        }
-        self.batch_group_modal_open = false;
-        self.multi_selection.clear();
-        cx.notify();
-
+    /// Executes an asynchronous atomic batch delete with bounded undo snapshot capture, shared
+    /// between multi-select bulk deletion and scoped filter clearing.
+    fn spawn_batch_delete_with_undo(
+        &mut self,
+        ids: Vec<ClipItemId>,
+        reset_scroll: bool,
+        exit_batch_if_empty: bool,
+        log_context: &'static str,
+        cx: &mut Context<'_, Self>,
+    ) {
         let engine = self.runtime.engine.clone();
         let budget = default_batch_undo_budget();
         let ids_for_cache = ids.clone();
@@ -242,8 +242,12 @@ impl HistoryPanel {
                             panel.item_cache.remove(id);
                         }
                         panel.runtime.reconcile_paste_queue_against_snapshot();
-                        panel.refresh_items(cx);
-                        if panel.rows.is_empty() {
+                        if reset_scroll {
+                            panel.refresh_items_with_scroll(cx, true);
+                        } else {
+                            panel.refresh_items(cx);
+                        }
+                        if exit_batch_if_empty && panel.rows.is_empty() {
                             panel.batch_manage_mode = false;
                         }
                         if !snapshots.is_empty() {
@@ -264,7 +268,7 @@ impl HistoryPanel {
                                 .to_string()
                             };
                             panel.show_undo_toast(msg, cx);
-                        } else if deleted_count > 0 {
+                        } else if deleted_count > 0 || reset_scroll {
                             panel.show_toast(
                                 crate::t!(
                                     "settings.storage.clear_unpinned_msg",
@@ -276,13 +280,32 @@ impl HistoryPanel {
                         }
                     }
                     Err(err) => {
-                        tracing::warn!(error = %err, "batch delete multi-selected clips failed");
+                        tracing::warn!(error = %err, "{log_context}");
                     }
                 }
                 cx.notify();
             });
         })
         .detach();
+    }
+
+    /// Deletes all multi-selected clips asynchronously inside a single atomic engine transaction
+    /// without blocking the GPUI UI thread, capturing bounded undo snapshots when within budget.
+    pub(super) fn delete_multi_selected_with_undo(&mut self, cx: &mut Context<'_, Self>) {
+        let ids: Vec<ClipItemId> = self.multi_selection.ordered_ids().to_vec();
+        if ids.is_empty() {
+            return;
+        }
+        self.batch_group_modal_open = false;
+        self.multi_selection.clear();
+        cx.notify();
+        self.spawn_batch_delete_with_undo(
+            ids,
+            false,
+            true,
+            "batch delete multi-selected clips failed",
+            cx,
+        );
     }
 
     /// Restores the most recent non-expired deletion batch asynchronously in a single engine batch
@@ -452,62 +475,13 @@ impl HistoryPanel {
             cx,
         );
         cx.notify();
-
-        let engine = self.runtime.engine.clone();
-        let budget = default_batch_undo_budget();
-        let ids_for_cache = ids.clone();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move {
-                    let out = engine.delete_items_batch(ids, Some(budget))?;
-                    if out.0 > 0 && out.1.is_empty() {
-                        let _ = engine.reclaim_disk_space();
-                    }
-                    Ok::<_, cbx_model::ClipboardXError>(out)
-                })
-                .await;
-            let _ = this.update(cx, |panel, cx| match result {
-                Ok((deleted_count, snapshots)) => {
-                    for id in &ids_for_cache {
-                        panel.item_cache.remove(id);
-                    }
-                    panel.runtime.reconcile_paste_queue_against_snapshot();
-                    panel.refresh_items_with_scroll(cx, true);
-                    if !snapshots.is_empty() {
-                        let now = Instant::now();
-                        panel
-                            .undo_stack
-                            .push_at(UndoBatch::new(snapshots, now), now);
-                        let modifier = primary_shortcut_modifier_label();
-                        let msg = if deleted_count == 1 {
-                            crate::t!("toast.deleted_undo_single", modifier = modifier).to_string()
-                        } else {
-                            crate::t!(
-                                "toast.deleted_undo_batch",
-                                count = deleted_count,
-                                modifier = modifier
-                            )
-                            .to_string()
-                        };
-                        panel.show_undo_toast(msg, cx);
-                    } else {
-                        panel.show_toast(
-                            crate::t!(
-                                "settings.storage.clear_unpinned_msg",
-                                count = deleted_count as u64
-                            )
-                            .to_string(),
-                            cx,
-                        );
-                    }
-                }
-                Err(err) => {
-                    tracing::warn!(error = %err, "scoped clear unpinned items failed");
-                }
-            });
-        })
-        .detach();
+        self.spawn_batch_delete_with_undo(
+            ids,
+            true,
+            false,
+            "scoped clear unpinned items failed",
+            cx,
+        );
     }
 
     pub(super) fn open_batch_group_modal(
@@ -1019,117 +993,91 @@ impl HistoryPanel {
             );
         }
 
-        let card = div()
-            .id("batch-group-modal-card")
-            .debug_selector(|| "batch-group-modal-card".to_owned())
-            .occlude()
-            .w(px(spx(ui_scale, 384.0)))
-            .max_w_full()
-            .rounded(px(spx(ui_scale, 14.0)))
-            .bg(palette.bg_window)
-            .shadow(palette.modal_menu_shadows())
-            .py(px(spx(ui_scale, 13.0)))
-            .px(px(spx(ui_scale, 15.0)))
-            .flex()
-            .flex_col()
-            .gap(px(spx(ui_scale, 10.0)))
-            .on_mouse_down(MouseButton::Left, |_, _, cx| cx.stop_propagation())
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(spx(ui_scale, 8.0)))
-                    .child(
-                        div()
-                            .text_size(px(spx(ui_scale, 12.5)))
-                            .line_height(px(spx(ui_scale, 17.0)))
-                            .font_weight(ui_weight_bold())
-                            .text_color(palette.text_primary)
-                            .child(title_str),
-                    )
-                    .child(settings_close_button(
-                        "batch-group-modal-close",
-                        ui_scale,
-                        false,
-                        palette,
-                        cx.listener(|this, _, win, cx| {
-                            this.close_batch_group_modal(win, cx);
-                        }),
-                    )),
-            )
-            .child(chips)
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(spx(ui_scale, 6.0)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .h(px(spx(ui_scale, 28.0)))
-                            .px(px(spx(ui_scale, 8.5)))
-                            .rounded(px(spx(ui_scale, 7.5)))
-                            .bg(palette.bg_recessed)
-                            .flex()
-                            .items_center()
-                            .child(input_shield(
-                                "batch-group-input-shield",
-                                Input::new(&self.group_input)
-                                    .appearance(false)
-                                    .cleanable(false)
-                                    .text_size(px(spx(ui_scale, 11.0)))
-                                    .into_any_element(),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("batch-group-create-submit")
-                            .cursor_pointer()
-                            .h(px(spx(ui_scale, 28.0)))
-                            .px(px(spx(ui_scale, 11.0)))
-                            .rounded(px(spx(ui_scale, 7.5)))
-                            .bg(palette.accent_blue)
-                            .hover(|s| s.opacity(0.9))
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .justify_center()
-                            .text_size(px(spx(ui_scale, 10.5)))
-                            .line_height(px(spx(ui_scale, 14.0)))
-                            .font_weight(ui_weight_bold())
-                            .text_color(palette.accent_on_primary)
-                            .on_click(cx.listener(|this, _, win, cx| {
-                                if !was_blind_drag_consumed() {
-                                    this.commit_batch_group_create(win, cx);
-                                }
-                            }))
-                            .child(crate::t!("multi_select.create_and_assign").to_string()),
-                    ),
-            );
-
-        Some(
+        let card = floating_modal_card(
+            "batch-group-modal-card",
+            384.0,
+            13.0,
+            15.0,
+            10.0,
+            ui_scale,
+            palette,
+        )
+        .child(
             div()
-                .id("batch-group-modal-backdrop")
-                .occlude()
-                .absolute()
-                .inset_0()
-                .px(px(spx(ui_scale, 12.0)))
+                .w_full()
                 .flex()
                 .items_center()
-                .justify_center()
-                .on_mouse_down(
-                    MouseButton::Left,
+                .justify_between()
+                .gap(px(spx(ui_scale, 8.0)))
+                .child(
+                    div()
+                        .text_size(px(spx(ui_scale, 12.5)))
+                        .line_height(px(spx(ui_scale, 17.0)))
+                        .font_weight(ui_weight_bold())
+                        .text_color(palette.text_primary)
+                        .child(title_str),
+                )
+                .child(settings_close_button(
+                    "batch-group-modal-close",
+                    ui_scale,
+                    false,
+                    palette,
                     cx.listener(|this, _, win, cx| {
                         this.close_batch_group_modal(win, cx);
                     }),
-                )
-                .child(card)
-                .into_any_element(),
+                )),
         )
+        .child(chips)
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(spx(ui_scale, 6.0)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .h(px(spx(ui_scale, 28.0)))
+                        .px(px(spx(ui_scale, 8.5)))
+                        .rounded(px(spx(ui_scale, 7.5)))
+                        .bg(palette.bg_recessed)
+                        .flex()
+                        .items_center()
+                        .child(input_shield(
+                            "batch-group-input-shield",
+                            Input::new(&self.group_input)
+                                .appearance(false)
+                                .cleanable(false)
+                                .text_size(px(spx(ui_scale, 11.0)))
+                                .into_any_element(),
+                        )),
+                )
+                .child(modal_action_btn(
+                    "batch-group-create-submit",
+                    crate::t!("multi_select.create_and_assign").to_string(),
+                    28.0,
+                    11.0,
+                    10.5,
+                    palette.accent_blue,
+                    palette.accent_on_primary,
+                    ui_weight_bold(),
+                    ui_scale,
+                    cx.listener(|this, _, win, cx| {
+                        this.commit_batch_group_create(win, cx);
+                    }),
+                )),
+        );
+
+        Some(centered_modal_overlay(
+            "batch-group-modal-backdrop",
+            12.0,
+            card,
+            ui_scale,
+            cx.listener(|this, _, win, cx| {
+                this.close_batch_group_modal(win, cx);
+            }),
+        ))
     }
 }
 
