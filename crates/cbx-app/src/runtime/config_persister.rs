@@ -1,11 +1,12 @@
 //! Serial `config.toml` persistence worker, pre-ingestion payload privacy filtering,
 //! and localized Toast notification slots.
 
+use std::sync::Arc;
 use std::sync::mpsc::{self, Sender};
-use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use cbx_engine::ConfigStore;
 use cbx_model::{AppConfig, PlatformError};
 
@@ -32,7 +33,7 @@ pub(crate) struct ConfigPersister {
 impl ConfigPersister {
     pub(crate) fn spawn(
         config_store: ConfigStore,
-        config: Arc<Mutex<AppConfig>>,
+        config: Arc<ArcSwap<AppConfig>>,
         startup_sync: Arc<dyn Fn(bool) + Send + Sync>,
     ) -> Self {
         let (tx, rx) = mpsc::channel::<ConfigPersistMsg>();
@@ -61,10 +62,7 @@ impl ConfigPersister {
                     }
 
                     if should_save {
-                        let latest = config
-                            .lock()
-                            .map(|c| c.clone())
-                            .unwrap_or_else(|_| AppConfig::default());
+                        let latest = config.load();
                         if let Err(err) = config_store.save(&latest) {
                             tracing::warn!(error = %err, "serial config.toml persistence failed");
                         }
@@ -163,15 +161,15 @@ mod tests {
         let _ = std::fs::create_dir_all(&dir);
         let cfg_path = dir.join("config.toml");
         let store = ConfigStore::new(cfg_path);
-        let shared = Arc::new(Mutex::new(AppConfig::default()));
+        let shared = Arc::new(ArcSwap::from_pointee(AppConfig::default()));
         let persister =
             ConfigPersister::spawn(store.clone(), Arc::clone(&shared), Arc::new(|_| {}));
 
         for step in 1..=25u32 {
-            if let Ok(mut cfg) = shared.lock() {
-                cfg.vault_timeout_minutes = step;
-                cfg.show_tray_icon = step % 2 == 1;
-            }
+            let mut next = (**shared.load()).clone();
+            next.vault_timeout_minutes = step;
+            next.show_tray_icon = step % 2 == 1;
+            shared.store(Arc::new(next));
             persister.schedule_save(None);
         }
         persister.flush_now();
@@ -240,7 +238,7 @@ mod tests {
 
     #[test]
     fn pending_toast_slot_expires_stale_messages_after_ttl() {
-        let slot: PendingToastSlot = Arc::new(Mutex::new(None));
+        let slot: PendingToastSlot = Arc::new(std::sync::Mutex::new(None));
         let t0 = Instant::now();
         if let Ok(mut g) = slot.lock() {
             *g = Some(("fresh".to_owned(), t0));

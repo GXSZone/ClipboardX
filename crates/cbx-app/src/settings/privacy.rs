@@ -45,7 +45,7 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) {
         let raw = self.ignore_regex_input.read(cx).value().to_string();
-        let mut candidate_list = self.runtime.snapshot_config().ignore_regex_rules;
+        let mut candidate_list = self.runtime.snapshot_config().ignore_regex_rules.clone();
         match validate_and_push_ignore_regex(&mut candidate_list, &raw) {
             Ok(added) => {
                 self.runtime.update_config(|cfg| {

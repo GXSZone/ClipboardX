@@ -25,6 +25,7 @@ pub mod parsers;
 pub mod paths;
 pub mod pinyin_index;
 pub mod search;
+mod search_match;
 pub mod semantic;
 pub mod service;
 pub mod service_sync;

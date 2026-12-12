@@ -16,6 +16,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use cbx_engine::{AppPaths, ConfigStore, EngineWakeup};
 use cbx_model::{
     AppConfig, ClipItemId, ClipboardXError, HotkeyEventKind, NativeTrayLabels, SettingsTab,
@@ -329,7 +330,7 @@ pub fn run_thin_daemon(
     )?;
     let _secret_store_refs = sync_creds.ref_count();
 
-    let shared_config = Arc::new(Mutex::new(initial_config.clone()));
+    let shared_config = Arc::new(ArcSwap::from_pointee(initial_config.clone()));
     let paused = Arc::new(AtomicBool::new(false));
     let gate = CaptureGate::from_config(&initial_config);
     let paste_queue = Arc::new(Mutex::new(SequentialPasteQueue::new()));
@@ -632,17 +633,15 @@ pub fn run_thin_daemon(
                             });
                         }
                         WorkerToDaemonMsg::CacheVaultDek { dek_hex } => {
-                            if let Some(dek) = decode_dek_hex(&dek_hex)
-                                && let Ok(cfg) = shared_config.lock()
-                            {
+                            if let Some(dek) = decode_dek_hex(&dek_hex) {
+                                let cfg = shared_config.load();
                                 vault_dek_cache.put(dek, &cfg);
                             }
                         }
                         WorkerToDaemonMsg::QueryVaultDek { req_id } => {
-                            let dek_hex = shared_config
-                                .lock()
-                                .ok()
-                                .and_then(|cfg| vault_dek_cache.take_if_valid(&cfg))
+                            let cfg = shared_config.load();
+                            let dek_hex = vault_dek_cache
+                                .take_if_valid(&cfg)
                                 .map(|dek| (*encode_dek_hex(&dek)).clone());
                             if is_current && let Some(worker) = active_worker.as_mut() {
                                 let _ = worker
@@ -654,7 +653,7 @@ pub fn run_thin_daemon(
                         }
                         WorkerToDaemonMsg::ReloadConfig => {
                             if let Ok(reloaded) = config_store.load_or_default() {
-                                let prev = shared_config.lock().ok().map(|g| g.clone());
+                                let prev = shared_config.load();
                                 crate::i18n::set_locale(reloaded.locale.code());
                                 gate.update_from_config(&reloaded);
                                 platform.sync_user_app_paste_rules(
@@ -664,12 +663,10 @@ pub fn run_thin_daemon(
                                 let _ = engine.update_config(reloaded.clone());
                                 vault_dek_cache.expire_if_due(&reloaded);
 
-                                let hotkeys_changed = prev.as_ref().is_none_or(|p| {
-                                    p.toggle_hotkey != reloaded.toggle_hotkey
-                                        || p.compact_hotkey != reloaded.compact_hotkey
-                                        || p.pause_hotkey != reloaded.pause_hotkey
-                                        || p.queue_paste_hotkey != reloaded.queue_paste_hotkey
-                                });
+                                let hotkeys_changed = prev.toggle_hotkey != reloaded.toggle_hotkey
+                                    || prev.compact_hotkey != reloaded.compact_hotkey
+                                    || prev.pause_hotkey != reloaded.pause_hotkey
+                                    || prev.queue_paste_hotkey != reloaded.queue_paste_hotkey;
                                 if hotkeys_changed {
                                     hotkey_sub = register_daemon_hotkeys(
                                         &platform,
@@ -690,9 +687,7 @@ pub fn run_thin_daemon(
                                 } else {
                                     tray = None;
                                 }
-                                if let Ok(mut guard) = shared_config.lock() {
-                                    *guard = reloaded;
-                                }
+                                shared_config.store(Arc::new(reloaded));
                             }
                         }
                         WorkerToDaemonMsg::SetPaused { paused: next } => {
@@ -846,16 +841,12 @@ pub fn run_thin_daemon(
         let now = Instant::now();
         if now.saturating_duration_since(last_vault_sweep) >= VAULT_DEK_SWEEP_INTERVAL {
             last_vault_sweep = now;
-            if let Ok(cfg) = shared_config.lock() {
-                vault_dek_cache.expire_if_due(&cfg);
-            }
+            let cfg = shared_config.load();
+            vault_dek_cache.expire_if_due(&cfg);
         }
         if now.saturating_duration_since(last_otp_sweep) >= OTP_PURGE_INTERVAL {
             last_otp_sweep = now;
-            let otp_ttl = shared_config
-                .lock()
-                .map(|c| c.auto_expire_otp_seconds)
-                .unwrap_or(0);
+            let otp_ttl = shared_config.load().auto_expire_otp_seconds;
             if otp_ttl > 0 {
                 let _ = engine.purge_expired_otp();
             }

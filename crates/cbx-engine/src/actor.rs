@@ -157,6 +157,10 @@ pub enum EngineCommand {
     },
     ShrinkMemory,
     ExpandHotIndex(usize),
+    SetUiVisible {
+        visible: bool,
+        reply: Option<Sender<Result<(), ClipboardXError>>>,
+    },
     ReloadFromStorage {
         reply: Option<Sender<Result<(), ClipboardXError>>>,
     },
@@ -638,6 +642,22 @@ impl CoreEngineActor {
 
     pub fn expand_hot_index(&self, soft_cap: usize) -> Result<(), ClipboardXError> {
         self.send(EngineCommand::ExpandHotIndex(soft_cap))
+    }
+
+    /// Updates UI panel visibility so background captures skip snapshot materialization while
+    /// hidden and materialize synchronously once when the panel opens.
+    pub fn set_ui_visible(&self, visible: bool) {
+        if visible {
+            let _ = self.request(|reply| EngineCommand::SetUiVisible {
+                visible: true,
+                reply: Some(reply),
+            });
+        } else {
+            let _ = self.send(EngineCommand::SetUiVisible {
+                visible: false,
+                reply: None,
+            });
+        }
     }
 
     pub fn export_vault_dek(&self) -> Result<Option<Zeroizing<[u8; 32]>>, ClipboardXError> {
@@ -1159,6 +1179,10 @@ fn run_actor_loop(mut engine: CoreEngine, rx: Receiver<EngineCommand>) {
                 if let Err(err) = engine.expand_hot_index(cap) {
                     tracing::warn!(error = %err, "CoreEngineActor expand_hot_index failed");
                 }
+            }
+            EngineCommand::SetUiVisible { visible, reply } => {
+                let res = engine.set_ui_visible(visible);
+                send_opt_reply(reply, res);
             }
             EngineCommand::ReloadFromStorage { reply } => {
                 let res = engine.reload_from_storage();

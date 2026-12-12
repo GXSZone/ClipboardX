@@ -10,7 +10,7 @@ use cbx_model::{ClipItemId, ClipKind, ClipSummary, FilterTab, GroupId, SmartSubt
 use cbx_storage::SearchCandidate;
 
 use crate::search::{
-    SearchContext, columns_match_filter_tab, filter_and_rank_candidates_with_context, parse_query,
+    SearchContext, columns_match_filter_tab, filter_and_rank_candidate_refs_top_k, parse_query,
     tags_match_filter_groups,
 };
 
@@ -29,44 +29,111 @@ struct HotQuerySpec<'a> {
 
 const ALL_ASCII_ALNUM_MASK: u64 = (1u64 << 36) - 1;
 
-fn accumulate_str_char_mask(s: &str, mut mask: u64) -> u64 {
-    for &b in s.as_bytes() {
-        match b {
-            b'a'..=b'z' => mask |= 1u64 << (b - b'a'),
-            b'A'..=b'Z' => mask |= 1u64 << (b - b'A'),
-            b'0'..=b'9' => mask |= 1u64 << (26 + (b - b'0')),
-            0x80..=0xFF => mask |= ALL_ASCII_ALNUM_MASK,
-            _ => {}
-        }
+#[inline]
+const fn ascii_alnum_index(b: u8) -> Option<usize> {
+    match b {
+        b'a'..=b'z' => Some((b - b'a') as usize),
+        b'A'..=b'Z' => Some((b - b'A') as usize),
+        b'0'..=b'9' => Some(26 + (b - b'0') as usize),
+        _ => None,
     }
-    mask
 }
 
-/// Encodes `alias`, `preview_text`, `search_text`, `pinyin_index`, `ocr_text`, `derived_text`,
-/// and `source_app_name` into a 36-bit ASCII alphanumeric presence bitmask (`'a'..='z'` in bits
-/// `0..26`, `'0'..='9'` in bits `26..36`).
-///
-/// Whenever any non-ASCII byte (`>= 0x80`) appears in any searchable column, all 36 alphanumeric
-/// bits are saturated (`(1u64 << 36) - 1`) so `nucleo` diacritic folding (`Éclair` -> `eclair`),
-/// Unicode lowercase folding (`İ` -> `i`), and fullwidth/superscript digit folding (`０..９`, `²`
-/// -> `0..9`, `2`) achieve strict zero false negatives.
-pub fn compute_haystack_char_mask(cand: &SearchCandidate) -> u64 {
-    let mut mask = 0u64;
-    mask = accumulate_str_char_mask(&cand.summary.alias, mask);
-    mask = accumulate_str_char_mask(&cand.summary.preview_text, mask);
-    mask = accumulate_str_char_mask(&cand.search_text, mask);
-    mask = accumulate_str_char_mask(&cand.pinyin_index, mask);
-    mask = accumulate_str_char_mask(&cand.summary.ocr_text, mask);
-    if let Some(ref dt) = cand.summary.derived_text {
-        mask = accumulate_str_char_mask(dt, mask);
+#[inline]
+const fn ordered_pair_bit(prev_idx: usize, next_idx: usize) -> u64 {
+    1u64 << (((prev_idx * 37 + next_idx) * 17) & 63)
+}
+
+#[inline]
+fn accumulate_str_masks(
+    s: &str,
+    char_mask: &mut u64,
+    seen_before: &mut [u64; 36],
+    has_non_ascii: &mut bool,
+) {
+    let mut seen = *char_mask & ALL_ASCII_ALNUM_MASK;
+    for &b in s.as_bytes() {
+        if let Some(idx) = ascii_alnum_index(b) {
+            seen_before[idx] |= seen;
+            seen |= 1u64 << idx;
+        } else if b >= 0x80 {
+            *has_non_ascii = true;
+        }
     }
+    *char_mask |= seen;
+}
+
+/// Computes both the 36-bit ASCII alphanumeric presence bitmask (`char_mask`) and the 64-bit
+/// order-preserving subsequence-pair bitmask (`subseq_pair_mask`) in a single linear pass.
+///
+/// Whenever any non-ASCII byte (`>= 0x80`) appears in any searchable field, both masks saturate
+/// (`ALL_ASCII_ALNUM_MASK`, `u64::MAX`) so `nucleo` diacritic/fullwidth/case folding preserves
+/// strictly zero false negatives.
+pub fn compute_haystack_masks(cand: &SearchCandidate) -> (u64, u64) {
+    let mut char_mask = 0u64;
+    let mut seen_before = [0u64; 36];
+    let mut has_non_ascii = false;
+
+    accumulate_str_masks(
+        &cand.summary.alias,
+        &mut char_mask,
+        &mut seen_before,
+        &mut has_non_ascii,
+    );
+    accumulate_str_masks(
+        &cand.summary.preview_text,
+        &mut char_mask,
+        &mut seen_before,
+        &mut has_non_ascii,
+    );
+    accumulate_str_masks(
+        &cand.search_text,
+        &mut char_mask,
+        &mut seen_before,
+        &mut has_non_ascii,
+    );
+    if let Some(ref dt) = cand.summary.derived_text {
+        accumulate_str_masks(dt, &mut char_mask, &mut seen_before, &mut has_non_ascii);
+    }
+    accumulate_str_masks(
+        &cand.pinyin_index,
+        &mut char_mask,
+        &mut seen_before,
+        &mut has_non_ascii,
+    );
+    accumulate_str_masks(
+        &cand.summary.ocr_text,
+        &mut char_mask,
+        &mut seen_before,
+        &mut has_non_ascii,
+    );
     if let Some(ref app) = cand.summary.source_app_name {
-        mask = accumulate_str_char_mask(app, mask);
+        accumulate_str_masks(app, &mut char_mask, &mut seen_before, &mut has_non_ascii);
     }
     for tag in &cand.summary.tags {
-        mask = accumulate_str_char_mask(tag, mask);
+        accumulate_str_masks(tag, &mut char_mask, &mut seen_before, &mut has_non_ascii);
     }
-    mask
+
+    if has_non_ascii {
+        return (char_mask | ALL_ASCII_ALNUM_MASK, u64::MAX);
+    }
+
+    let mut pair_mask = 0u64;
+    for (next_idx, &prev_bits) in seen_before.iter().enumerate() {
+        let mut bits = prev_bits;
+        while bits != 0 {
+            let prev_idx = bits.trailing_zeros() as usize;
+            pair_mask |= ordered_pair_bit(prev_idx, next_idx);
+            bits &= bits - 1;
+        }
+    }
+    (char_mask, pair_mask)
+}
+
+/// Encodes searchable fields into the 36-bit ASCII alphanumeric presence bitmask (`'a'..='z'` in
+/// bits `0..26`, `'0'..='9'` in bits `26..36`).
+pub fn compute_haystack_char_mask(cand: &SearchCandidate) -> u64 {
+    compute_haystack_masks(cand).0
 }
 
 /// Extracts required ASCII alphanumeric presence bits (`'a'..='z'` in `0..26`, `'0'..='9'` in
@@ -75,24 +142,39 @@ pub fn compute_haystack_char_mask(cand: &SearchCandidate) -> u64 {
 /// Conservatively returns `0` when an OR operator (`|`) is present and skips tokens containing
 /// negation or escape syntax (`!`, `\`) so bitmask pre-filtering never drops valid matches.
 pub fn compute_query_required_mask(free_text: &str) -> u64 {
+    compute_query_required_masks(free_text).0
+}
+
+/// Extracts both `(required_char_mask, required_subseq_pair_mask)` from `free_text`.
+///
+/// Ordered pairs are accumulated strictly *within* each whitespace-separated positive token so
+/// multi-token queries whose tokens match in reverse field order still guarantee zero false
+/// negatives for both direct substring matching and `nucleo` subsequence fuzzy matching.
+pub fn compute_query_required_masks(free_text: &str) -> (u64, u64) {
     if free_text.contains('|') {
-        return 0;
+        return (0, 0);
     }
-    let mut mask = 0u64;
+    let mut char_mask = 0u64;
+    let mut pair_mask = 0u64;
     for token in free_text.split_whitespace() {
         if token.is_empty() || token.contains('!') || token.contains('\\') {
             continue;
         }
+        let mut token_seen = 0u64;
         for &b in token.as_bytes() {
-            match b {
-                b'a'..=b'z' => mask |= 1u64 << (b - b'a'),
-                b'A'..=b'Z' => mask |= 1u64 << (b - b'A'),
-                b'0'..=b'9' => mask |= 1u64 << (26 + (b - b'0')),
-                _ => {}
+            if let Some(idx) = ascii_alnum_index(b) {
+                let mut prev_bits = token_seen;
+                while prev_bits != 0 {
+                    let prev_idx = prev_bits.trailing_zeros() as usize;
+                    pair_mask |= ordered_pair_bit(prev_idx, idx);
+                    prev_bits &= prev_bits - 1;
+                }
+                token_seen |= 1u64 << idx;
+                char_mask |= 1u64 << idx;
             }
         }
     }
-    mask
+    (char_mask, pair_mask)
 }
 
 /// Structure-of-Arrays (SoA) hot resident index accelerating tab/group filtering and search
@@ -107,8 +189,12 @@ pub struct HotIndex {
     group_ids: Vec<Option<GroupId>>,
     updated_at_ms: Vec<i64>,
     char_masks: Vec<u64>,
+    subseq_pair_masks: Vec<u64>,
     candidates: Vec<SearchCandidate>,
     id_to_slot: HashMap<ClipItemId, usize>,
+    /// Slot indices kept strictly sorted by `(pin_order.is_none(), pin_order, Reverse(updated_at_ms), Reverse(id))`
+    /// so empty-keyword browsing stops after collecting `limit` rows with zero per-query sorting.
+    sorted_slots: Vec<usize>,
     total_db_count: u64,
     soft_cap: usize,
 }
@@ -125,8 +211,10 @@ impl HotIndex {
             group_ids: Vec::new(),
             updated_at_ms: Vec::new(),
             char_masks: Vec::new(),
+            subseq_pair_masks: Vec::new(),
             candidates: Vec::new(),
             id_to_slot: HashMap::new(),
+            sorted_slots: Vec::new(),
             total_db_count: 0,
             soft_cap,
         }
@@ -149,8 +237,10 @@ impl HotIndex {
             group_ids: Vec::with_capacity(cap_hint),
             updated_at_ms: Vec::with_capacity(cap_hint),
             char_masks: Vec::with_capacity(cap_hint),
+            subseq_pair_masks: Vec::with_capacity(cap_hint),
             candidates: Vec::with_capacity(cap_hint),
             id_to_slot: HashMap::with_capacity(cap_hint),
+            sorted_slots: Vec::with_capacity(cap_hint),
             total_db_count,
             soft_cap,
         };
@@ -158,6 +248,7 @@ impl HotIndex {
             index.push_or_replace_without_evict(cand);
         }
         index.evict_to_soft_cap();
+        index.rebuild_sorted_slots();
         index
     }
 
@@ -166,6 +257,7 @@ impl HotIndex {
         candidate.summary.match_snippet = None;
         self.push_or_replace_without_evict(candidate);
         self.evict_to_soft_cap();
+        self.rebuild_sorted_slots();
     }
 
     /// Removes `id` from all SoA columns via `swap_remove`, keeping `id_to_slot` synchronized.
@@ -174,6 +266,7 @@ impl HotIndex {
             return false;
         };
         self.swap_remove_slot(slot);
+        self.rebuild_sorted_slots();
         true
     }
 
@@ -186,6 +279,7 @@ impl HotIndex {
                 self.swap_remove_slot(i);
             }
         }
+        self.rebuild_sorted_slots();
     }
 
     pub fn len(&self) -> usize {
@@ -240,7 +334,11 @@ impl HotIndex {
         self.is_pinned[slot] = pinned;
         self.candidates[slot].summary.is_pinned = pinned;
         if !pinned {
+            let before = self.ids.len();
             self.evict_to_soft_cap();
+            if self.ids.len() != before {
+                self.rebuild_sorted_slots();
+            }
         }
         true
     }
@@ -253,7 +351,11 @@ impl HotIndex {
         self.group_ids[slot] = group_id;
         self.candidates[slot].summary.group_id = group_id;
         if group_id.is_none() {
+            let before = self.ids.len();
             self.evict_to_soft_cap();
+            if self.ids.len() != before {
+                self.rebuild_sorted_slots();
+            }
         }
         true
     }
@@ -269,31 +371,39 @@ impl HotIndex {
             }
         }
         if cleared_any {
+            let before = self.ids.len();
             self.evict_to_soft_cap();
+            if self.ids.len() != before {
+                self.rebuild_sorted_slots();
+            }
         }
     }
 
-    /// Updates the searchable alias of a resident item in place and refreshes its `char_mask`.
+    /// Updates the searchable alias of a resident item in place and refreshes its search masks.
     pub fn update_alias(&mut self, id: ClipItemId, alias: &str) -> bool {
         let Some(&slot) = self.id_to_slot.get(&id) else {
             return false;
         };
         self.candidates[slot].summary.alias = alias.trim().to_owned();
-        self.char_masks[slot] = compute_haystack_char_mask(&self.candidates[slot]);
+        let (char_mask, pair_mask) = compute_haystack_masks(&self.candidates[slot]);
+        self.char_masks[slot] = char_mask;
+        self.subseq_pair_masks[slot] = pair_mask;
         true
     }
 
-    /// Updates the recognized OCR text of a resident item in place and refreshes its `char_mask`.
+    /// Updates the recognized OCR text of a resident item in place and refreshes its search masks.
     pub fn update_ocr_text(&mut self, id: ClipItemId, ocr_text: &str) -> bool {
         let Some(&slot) = self.id_to_slot.get(&id) else {
             return false;
         };
         self.candidates[slot].summary.ocr_text = ocr_text.trim().to_owned();
-        self.char_masks[slot] = compute_haystack_char_mask(&self.candidates[slot]);
+        let (char_mask, pair_mask) = compute_haystack_masks(&self.candidates[slot]);
+        self.char_masks[slot] = char_mask;
+        self.subseq_pair_masks[slot] = pair_mask;
         true
     }
 
-    /// Updates the sorted `#tag` set of a resident item in place, refreshes its `char_mask`,
+    /// Updates the sorted `#tag` set of a resident item in place, refreshes its search masks,
     /// and enforces the soft-cap eviction invariant when the item loses its last protecting tag.
     pub fn update_tags(&mut self, id: ClipItemId, mut tags: Vec<String>) -> bool {
         let Some(&slot) = self.id_to_slot.get(&id) else {
@@ -302,9 +412,15 @@ impl HotIndex {
         tags.sort();
         tags.dedup();
         self.candidates[slot].summary.tags = tags;
-        self.char_masks[slot] = compute_haystack_char_mask(&self.candidates[slot]);
+        let (char_mask, pair_mask) = compute_haystack_masks(&self.candidates[slot]);
+        self.char_masks[slot] = char_mask;
+        self.subseq_pair_masks[slot] = pair_mask;
         if self.candidates[slot].summary.tags.is_empty() {
+            let before = self.ids.len();
             self.evict_to_soft_cap();
+            if self.ids.len() != before {
+                self.rebuild_sorted_slots();
+            }
         }
         true
     }
@@ -329,6 +445,7 @@ impl HotIndex {
         }
 
         self.evict_to_soft_cap();
+        self.rebuild_sorted_slots();
         missing
     }
 
@@ -342,8 +459,10 @@ impl HotIndex {
         self.group_ids.shrink_to_fit();
         self.updated_at_ms.shrink_to_fit();
         self.char_masks.shrink_to_fit();
+        self.subseq_pair_masks.shrink_to_fit();
         self.candidates.shrink_to_fit();
         self.id_to_slot.shrink_to_fit();
+        self.sorted_slots.shrink_to_fit();
     }
 
     /// Executes an in-memory filtered and ranked query over SoA columns.
@@ -410,8 +529,8 @@ impl HotIndex {
             || parsed.app_filter.is_some();
 
         if !has_text_or_regex_or_app {
-            let mut matched_slots = Vec::new();
-            for slot in 0..self.ids.len() {
+            let mut results = Vec::with_capacity(limit.min(self.sorted_slots.len()));
+            for &slot in &self.sorted_slots {
                 if exclude_favorites && self.is_pinned[slot] {
                     continue;
                 }
@@ -447,41 +566,28 @@ impl HotIndex {
                 {
                     continue;
                 }
-                matched_slots.push(slot);
+                let mut summary = self.candidates[slot].summary.clone();
+                summary.match_snippet = None;
+                results.push(summary);
+                if results.len() >= limit {
+                    break;
+                }
             }
-
-            matched_slots.sort_by_key(|&slot| {
-                (
-                    self.pin_orders[slot].is_none(),
-                    self.pin_orders[slot],
-                    Reverse(self.updated_at_ms[slot]),
-                    Reverse(self.ids[slot].0),
-                )
-            });
-
-            return matched_slots
-                .into_iter()
-                .take(limit)
-                .map(|slot| {
-                    let mut summary = self.candidates[slot].summary.clone();
-                    summary.match_snippet = None;
-                    summary
-                })
-                .collect();
+            return results;
         }
 
-        let required_mask = if use_char_mask_prefilter
+        let (required_char_mask, required_pair_mask) = if use_char_mask_prefilter
             && parsed.regex_pattern.is_none()
             && !parsed.free_text.is_empty()
         {
-            compute_query_required_mask(&parsed.free_text)
+            compute_query_required_masks(&parsed.free_text)
         } else {
-            0
+            (0, 0)
         };
 
-        let mut matched_candidates = Vec::new();
+        let mut matched_refs: Vec<&SearchCandidate> = Vec::with_capacity(self.ids.len().min(256));
         let mut max_cand_ts = ctx.now_ms;
-        for slot in 0..self.ids.len() {
+        for &slot in &self.sorted_slots {
             if exclude_favorites && self.is_pinned[slot] {
                 continue;
             }
@@ -517,7 +623,14 @@ impl HotIndex {
             {
                 continue;
             }
-            if required_mask != 0 && (self.char_masks[slot] & required_mask) != required_mask {
+            if required_char_mask != 0
+                && (self.char_masks[slot] & required_char_mask) != required_char_mask
+            {
+                continue;
+            }
+            if required_pair_mask != 0
+                && (self.subseq_pair_masks[slot] & required_pair_mask) != required_pair_mask
+            {
                 continue;
             }
 
@@ -529,7 +642,7 @@ impl HotIndex {
             if cand_ts > max_cand_ts {
                 max_cand_ts = cand_ts;
             }
-            matched_candidates.push(cand.clone());
+            matched_refs.push(cand);
         }
 
         let sys_now_ms = if ctx.now_ms > 0 {
@@ -545,14 +658,11 @@ impl HotIndex {
             now_ms: sys_now_ms.max(max_cand_ts),
         };
 
-        filter_and_rank_candidates_with_context(matched_candidates, &parsed, effective_ctx)
-            .into_iter()
-            .take(limit)
-            .collect()
+        filter_and_rank_candidate_refs_top_k(&matched_refs, &parsed, effective_ctx, limit)
     }
 
-    /// Verifies structural SoA invariants, `char_masks` synchronization, `id_to_slot` bijection,
-    /// and soft-cap eviction rules.
+    /// Verifies structural SoA invariants, `char_masks` and `subseq_pair_masks` synchronization,
+    /// `id_to_slot` bijection, `sorted_slots` ordering, and soft-cap eviction rules.
     pub fn validate_invariants(&self) -> Result<(), String> {
         let n = self.ids.len();
         if self.kinds.len() != n
@@ -562,11 +672,13 @@ impl HotIndex {
             || self.group_ids.len() != n
             || self.updated_at_ms.len() != n
             || self.char_masks.len() != n
+            || self.subseq_pair_masks.len() != n
             || self.candidates.len() != n
             || self.id_to_slot.len() != n
+            || self.sorted_slots.len() != n
         {
             return Err(format!(
-                "SoA column length mismatch: ids={n}, kinds={}, subtypes={}, is_pinned={}, pin_orders={}, group_ids={}, updated_at_ms={}, char_masks={}, candidates={}, map={}",
+                "SoA column length mismatch: ids={n}, kinds={}, subtypes={}, is_pinned={}, pin_orders={}, group_ids={}, updated_at_ms={}, char_masks={}, pair_masks={}, candidates={}, map={}, sorted={}",
                 self.kinds.len(),
                 self.subtypes.len(),
                 self.is_pinned.len(),
@@ -574,8 +686,10 @@ impl HotIndex {
                 self.group_ids.len(),
                 self.updated_at_ms.len(),
                 self.char_masks.len(),
+                self.subseq_pair_masks.len(),
                 self.candidates.len(),
                 self.id_to_slot.len(),
+                self.sorted_slots.len(),
             ));
         }
 
@@ -588,7 +702,8 @@ impl HotIndex {
                 ));
             }
             let sum = &self.candidates[slot].summary;
-            let expected_mask = compute_haystack_char_mask(&self.candidates[slot]);
+            let (expected_mask, expected_pair_mask) =
+                compute_haystack_masks(&self.candidates[slot]);
             if sum.id != id
                 || sum.kind != self.kinds[slot]
                 || sum.subtype != self.subtypes[slot]
@@ -597,9 +712,19 @@ impl HotIndex {
                 || sum.group_id != self.group_ids[slot]
                 || sum.updated_at_ms != self.updated_at_ms[slot]
                 || expected_mask != self.char_masks[slot]
+                || expected_pair_mask != self.subseq_pair_masks[slot]
             {
                 return Err(format!(
                     "SoA column value out of sync with candidate summary at slot {slot} ({id:?})"
+                ));
+            }
+        }
+
+        for pair in self.sorted_slots.windows(2) {
+            if self.slot_sort_key(pair[0]) > self.slot_sort_key(pair[1]) {
+                return Err(format!(
+                    "sorted_slots out of order between slots {} and {}",
+                    pair[0], pair[1]
                 ));
             }
         }
@@ -618,10 +743,36 @@ impl HotIndex {
         Ok(())
     }
 
+    #[inline]
+    fn slot_sort_key(&self, slot: usize) -> (bool, Option<i64>, Reverse<i64>, Reverse<i64>) {
+        (
+            self.pin_orders[slot].is_none(),
+            self.pin_orders[slot],
+            Reverse(self.updated_at_ms[slot]),
+            Reverse(self.ids[slot].0),
+        )
+    }
+
+    fn rebuild_sorted_slots(&mut self) {
+        self.sorted_slots.clear();
+        self.sorted_slots.extend(0..self.ids.len());
+        let pin_orders = &self.pin_orders;
+        let updated_at_ms = &self.updated_at_ms;
+        let ids = &self.ids;
+        self.sorted_slots.sort_unstable_by_key(|&slot| {
+            (
+                pin_orders[slot].is_none(),
+                pin_orders[slot],
+                Reverse(updated_at_ms[slot]),
+                Reverse(ids[slot].0),
+            )
+        });
+    }
+
     fn push_or_replace_without_evict(&mut self, mut candidate: SearchCandidate) {
         candidate.summary.match_snippet = None;
         let id = candidate.summary.id;
-        let mask = compute_haystack_char_mask(&candidate);
+        let (char_mask, pair_mask) = compute_haystack_masks(&candidate);
         if let Some(&slot) = self.id_to_slot.get(&id) {
             self.kinds[slot] = candidate.summary.kind;
             self.subtypes[slot] = candidate.summary.subtype;
@@ -629,7 +780,8 @@ impl HotIndex {
             self.pin_orders[slot] = candidate.summary.pin_order;
             self.group_ids[slot] = candidate.summary.group_id;
             self.updated_at_ms[slot] = candidate.summary.updated_at_ms;
-            self.char_masks[slot] = mask;
+            self.char_masks[slot] = char_mask;
+            self.subseq_pair_masks[slot] = pair_mask;
             self.candidates[slot] = candidate;
             return;
         }
@@ -642,7 +794,8 @@ impl HotIndex {
         self.pin_orders.push(candidate.summary.pin_order);
         self.group_ids.push(candidate.summary.group_id);
         self.updated_at_ms.push(candidate.summary.updated_at_ms);
-        self.char_masks.push(mask);
+        self.char_masks.push(char_mask);
+        self.subseq_pair_masks.push(pair_mask);
         self.candidates.push(candidate);
         self.id_to_slot.insert(id, slot);
     }
@@ -686,6 +839,7 @@ impl HotIndex {
         let _ = self.group_ids.swap_remove(slot);
         let _ = self.updated_at_ms.swap_remove(slot);
         let _ = self.char_masks.swap_remove(slot);
+        let _ = self.subseq_pair_masks.swap_remove(slot);
         let _ = self.candidates.swap_remove(slot);
         self.id_to_slot.remove(&removed_id);
 

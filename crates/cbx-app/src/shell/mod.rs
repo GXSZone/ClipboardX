@@ -560,6 +560,7 @@ impl ShellController {
                     self.awaiting_initial_focus = !focused_now;
                 }
                 self.panel_opened_at = Some(Instant::now());
+                self.runtime.engine.set_ui_visible(true);
                 if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
                     sm.mark_shown();
                 }
@@ -1012,6 +1013,7 @@ impl ShellController {
         self.awaiting_initial_focus = false;
         self.panel_opened_at = None;
         self.blur_started_at = None;
+        self.runtime.engine.set_ui_visible(false);
         if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
             sm.mark_hidden();
         }

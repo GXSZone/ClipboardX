@@ -14,8 +14,8 @@ use nucleo_matcher::{Config, Matcher, Utf32Str};
 
 use crate::hot_index::{compute_haystack_char_mask, compute_query_required_mask};
 use crate::search::{
-    SearchContext, build_fuzzy_haystack, compile_safe_regex,
-    filter_and_rank_candidates_with_context, parse_query, regex_matches_candidate,
+    SearchContext, compile_safe_regex, filter_and_rank_candidate_refs_top_k, parse_query,
+    regex_matches_candidate, write_fuzzy_haystack_into,
 };
 use crate::service::ClipboardService;
 
@@ -201,6 +201,7 @@ impl ClipboardService {
                 AtomKind::Fuzzy,
             );
             let mut utf32_buf = Vec::new();
+            let mut haystack_buf = String::with_capacity(512);
 
             self.store().scan_search_candidates_matching(
                 ColdSearchQuery {
@@ -218,9 +219,9 @@ impl ClipboardService {
                     {
                         return false;
                     }
-                    let haystack = build_fuzzy_haystack(cand);
+                    write_fuzzy_haystack_into(cand, &mut haystack_buf);
                     pattern
-                        .score(Utf32Str::new(&haystack, &mut utf32_buf), &mut matcher)
+                        .score(Utf32Str::new(&haystack_buf, &mut utf32_buf), &mut matcher)
                         .is_some_and(|score| i64::from(score) >= min_fuzzy_score)
                 },
             )?
@@ -257,10 +258,8 @@ fn rank_cold_candidates(
         active_app: ctx.active_app,
         now_ms: base_now_ms.max(max_cand_ts),
     };
-    filter_and_rank_candidates_with_context(candidates, parsed, effective_ctx)
-        .into_iter()
-        .take(limit)
-        .collect()
+    let refs: Vec<&SearchCandidate> = candidates.iter().collect();
+    filter_and_rank_candidate_refs_top_k(&refs, parsed, effective_ctx, limit)
 }
 
 #[cfg(test)]
