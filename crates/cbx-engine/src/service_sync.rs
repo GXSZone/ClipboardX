@@ -9,7 +9,7 @@ use cbx_sync::{
 };
 use zeroize::Zeroizing;
 
-use crate::actor::{CoreEngineActor, EngineCommand};
+use crate::actor::CoreEngineActor;
 use crate::engine::CoreEngine;
 
 /// Source application label assigned to mobile text and image items ingested via LAN Quick Drop.
@@ -109,12 +109,8 @@ impl CoreEngineActor {
         password: Zeroizing<String>,
         remote_dir: String,
     ) -> Result<(), ClipboardXError> {
-        self.request(|reply| EngineCommand::TestWebDavConnection {
-            endpoint_url,
-            username,
-            password,
-            remote_dir,
-            reply,
+        self.exec(move |e| {
+            e.test_webdav_connection(&endpoint_url, &username, password, &remote_dir)
         })
     }
 
@@ -128,13 +124,14 @@ impl CoreEngineActor {
         remote_dir: String,
         e2ee_passphrase: Zeroizing<Vec<u8>>,
     ) -> Result<SyncRunReport, ClipboardXError> {
-        self.request(|reply| EngineCommand::SyncWebDavNow {
-            endpoint_url,
-            username,
-            password,
-            remote_dir,
-            e2ee_passphrase,
-            reply,
+        self.exec(move |e| {
+            e.sync_webdav_now(
+                &endpoint_url,
+                &username,
+                password,
+                &remote_dir,
+                &e2ee_passphrase,
+            )
         })
     }
 
@@ -144,7 +141,7 @@ impl CoreEngineActor {
         &self,
         item: LanReceivedItem,
     ) -> Result<Option<ClipItemId>, ClipboardXError> {
-        self.request(|reply| EngineCommand::IngestLanDropItem { item, reply })
+        self.exec(move |e| e.ingest_lan_drop_item(item))
     }
 }
 
