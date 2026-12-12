@@ -287,7 +287,7 @@ pub fn compute_transient_popup_origin(
     let max_y = (wb - visual_h - margin).max(min_y);
     let x = (anchor_x - visual_w / 2).clamp(min_x, max_x);
     let y = if anchor_y - visual_h - margin >= min_y {
-        anchor_y - visual_h - margin
+        (anchor_y - visual_h - margin).clamp(min_y, max_y)
     } else {
         (anchor_y + margin).clamp(min_y, max_y)
     };
