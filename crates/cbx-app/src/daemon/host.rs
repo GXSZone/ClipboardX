@@ -73,6 +73,23 @@ struct ActiveUiWorker {
     child: Child,
     stdin: ChildStdin,
     ready: bool,
+    used_gpu_affinity_overrides: bool,
+    initial_settings_tab: Option<SettingsTab>,
+}
+
+const fn should_retry_without_gpu_affinity(
+    worker_ready: bool,
+    used_gpu_affinity_overrides: bool,
+    gpu_affinity_disabled: bool,
+) -> bool {
+    !worker_ready && used_gpu_affinity_overrides && !gpu_affinity_disabled
+}
+
+struct WorkerSpawnContext<'a> {
+    platform: &'a PlatformBundle,
+    cli_data_dir: Option<&'a Path>,
+    event_tx: &'a Sender<DaemonEvent>,
+    gpu_affinity_disabled: bool,
 }
 
 impl ActiveUiWorker {
@@ -126,28 +143,39 @@ fn apply_daemon_paused(
     }
 }
 
+fn resolve_worker_env_overrides(
+    platform: &PlatformBundle,
+    gpu_affinity_disabled: bool,
+) -> Vec<(String, String)> {
+    if gpu_affinity_disabled {
+        return Vec::new();
+    }
+    platform.system.ui_worker_launch_env_overrides()
+}
+
 fn spawn_next_ui_worker(
     next_worker_id: &mut u64,
-    cli_data_dir: Option<&Path>,
+    spawn_ctx: &WorkerSpawnContext<'_>,
     initial_settings_tab: Option<SettingsTab>,
-    event_tx: &Sender<DaemonEvent>,
 ) -> Option<ActiveUiWorker> {
     let wid = *next_worker_id;
     *next_worker_id = next_worker_id.wrapping_add(1);
+    let env_overrides =
+        resolve_worker_env_overrides(spawn_ctx.platform, spawn_ctx.gpu_affinity_disabled);
     spawn_ui_worker_process(
         wid,
-        cli_data_dir,
+        spawn_ctx.cli_data_dir,
         false,
         initial_settings_tab,
-        event_tx.clone(),
+        &env_overrides,
+        spawn_ctx.event_tx.clone(),
     )
 }
 
 fn dispatch_or_spawn_worker(
     active_worker: &mut Option<ActiveUiWorker>,
     next_worker_id: &mut u64,
-    cli_data_dir: Option<&Path>,
-    event_tx: &Sender<DaemonEvent>,
+    spawn_ctx: &WorkerSpawnContext<'_>,
     msg: &DaemonToWorkerMsg,
     initial_settings_tab: Option<SettingsTab>,
 ) {
@@ -157,8 +185,7 @@ fn dispatch_or_spawn_worker(
             *active_worker = None;
         }
     } else {
-        *active_worker =
-            spawn_next_ui_worker(next_worker_id, cli_data_dir, initial_settings_tab, event_tx);
+        *active_worker = spawn_next_ui_worker(next_worker_id, spawn_ctx, initial_settings_tab);
     }
 }
 
@@ -228,6 +255,7 @@ fn spawn_ui_worker_process(
     data_dir_override: Option<&Path>,
     isolated_secret: bool,
     initial_settings_tab: Option<SettingsTab>,
+    env_overrides: &[(String, String)],
     event_tx: Sender<DaemonEvent>,
 ) -> Option<ActiveUiWorker> {
     let exe = match std::env::current_exe() {
@@ -248,6 +276,18 @@ fn spawn_ui_worker_process(
     if let Some(tab) = initial_settings_tab {
         cmd.arg(OPEN_SETTINGS_CLI_FLAG)
             .arg(settings_tab_cli_token(tab));
+    }
+    if !env_overrides.is_empty() {
+        for (k, v) in env_overrides {
+            cmd.env(k, v);
+        }
+        let applied_keys: Vec<&str> = env_overrides.iter().map(|(k, _)| k.as_str()).collect();
+        tracing::info!(
+            worker_id,
+            override_count = env_overrides.len(),
+            keys = %applied_keys.join(","),
+            "applied GPU affinity environment overrides to ephemeral UI worker"
+        );
     }
     cmd.stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -295,6 +335,8 @@ fn spawn_ui_worker_process(
         child,
         stdin,
         ready: false,
+        used_gpu_affinity_overrides: !env_overrides.is_empty(),
+        initial_settings_tab,
     })
 }
 
@@ -491,16 +533,19 @@ pub fn run_thin_daemon(
 
     let mut next_worker_id: u64 = 1;
     let mut active_worker: Option<ActiveUiWorker> = None;
+    let mut gpu_affinity_disabled = false;
 
     if smoke_mode {
         // Verify storage write, ephemeral UI worker full launch+teardown cycle, and post-exit RSS.
         let _ = engine.create_text_item("ClipboardX thin daemon smoke item", "", None)?;
         let smoke_worker_id = next_worker_id;
+        let smoke_env_overrides = resolve_worker_env_overrides(&platform, false);
         let mut worker = spawn_ui_worker_process(
             smoke_worker_id,
             Some(&paths.data_dir),
             true,
             None,
+            &smoke_env_overrides,
             event_tx.clone(),
         )
         .ok_or_else(|| {
@@ -553,7 +598,13 @@ pub fn run_thin_daemon(
     }
 
     if !start_minimized {
-        active_worker = spawn_next_ui_worker(&mut next_worker_id, cli_data_dir, None, &event_tx);
+        let spawn_ctx = WorkerSpawnContext {
+            platform: &platform,
+            cli_data_dir,
+            event_tx: &event_tx,
+            gpu_affinity_disabled,
+        };
+        active_worker = spawn_next_ui_worker(&mut next_worker_id, &spawn_ctx, None);
     }
 
     let mut last_otp_sweep = Instant::now();
@@ -575,11 +626,16 @@ pub fn run_thin_daemon(
                         SingleInstanceWakeup::Toggle => DaemonToWorkerMsg::TogglePanel,
                         SingleInstanceWakeup::Wake => DaemonToWorkerMsg::ShowPanel,
                     };
+                    let spawn_ctx = WorkerSpawnContext {
+                        platform: &platform,
+                        cli_data_dir,
+                        event_tx: &event_tx,
+                        gpu_affinity_disabled,
+                    };
                     dispatch_or_spawn_worker(
                         &mut active_worker,
                         &mut next_worker_id,
-                        cli_data_dir,
-                        &event_tx,
+                        &spawn_ctx,
                         &msg,
                         None,
                     );
@@ -591,11 +647,40 @@ pub fn run_thin_daemon(
                 }
                 DaemonEvent::WorkerExited { worker_id } => {
                     if active_worker.as_ref().is_some_and(|w| w.id == worker_id) {
+                        let mut retry_settings_tab = None;
+                        let mut should_retry = false;
                         if let Some(mut worker) = active_worker.take() {
                             let _ = worker.child.wait();
+                            if should_retry_without_gpu_affinity(
+                                worker.ready,
+                                worker.used_gpu_affinity_overrides,
+                                gpu_affinity_disabled,
+                            ) {
+                                tracing::warn!(
+                                    worker_id,
+                                    "UI worker exited before Ready with GPU affinity overrides; retrying with default environment"
+                                );
+                                gpu_affinity_disabled = true;
+                                retry_settings_tab = worker.initial_settings_tab;
+                                should_retry = true;
+                            }
                         }
-                        let _ = engine.shrink_memory();
-                        platform.system.trim_process_working_set();
+                        if should_retry {
+                            let spawn_ctx = WorkerSpawnContext {
+                                platform: &platform,
+                                cli_data_dir,
+                                event_tx: &event_tx,
+                                gpu_affinity_disabled,
+                            };
+                            active_worker = spawn_next_ui_worker(
+                                &mut next_worker_id,
+                                &spawn_ctx,
+                                retry_settings_tab,
+                            );
+                        } else {
+                            let _ = engine.shrink_memory();
+                            platform.system.trim_process_working_set();
+                        }
                     }
                 }
                 DaemonEvent::ShutdownSignal => {
@@ -798,11 +883,16 @@ pub fn run_thin_daemon(
                 }
                 TrayAction::OpenSettings => {
                     let tab = Some(SettingsTab::GeneralPaste);
+                    let spawn_ctx = WorkerSpawnContext {
+                        platform: &platform,
+                        cli_data_dir,
+                        event_tx: &event_tx,
+                        gpu_affinity_disabled,
+                    };
                     dispatch_or_spawn_worker(
                         &mut active_worker,
                         &mut next_worker_id,
-                        cli_data_dir,
-                        &event_tx,
+                        &spawn_ctx,
                         &DaemonToWorkerMsg::OpenSettings { tab },
                         tab,
                     );
@@ -896,5 +986,13 @@ mod tests {
         assert_eq!(cache.take_if_valid(&cfg).as_deref(), Some(&[0xCD; 32]));
         cache.clear();
         assert!(cache.take_if_valid(&cfg).is_none());
+    }
+
+    #[test]
+    fn gpu_affinity_fail_open_retries_only_when_unready_with_active_overrides() {
+        assert!(should_retry_without_gpu_affinity(false, true, false));
+        assert!(!should_retry_without_gpu_affinity(true, true, false));
+        assert!(!should_retry_without_gpu_affinity(false, false, false));
+        assert!(!should_retry_without_gpu_affinity(false, true, true));
     }
 }

@@ -23,6 +23,14 @@ pub use crate::ffi::dbus::{
     is_portal_remote_desktop_supported, is_secret_collection_unlocked,
     parse_portal_global_shortcuts_version_reply, parse_secret_collection_unlocked_reply,
 };
+pub use crate::ffi::gpu_affinity::{
+    DrmGpuDevice, DrmRuntimeStatus, ExistingGpuEnv, GpuVendorClass, PCI_VENDOR_AMD,
+    PCI_VENDOR_INTEL, PCI_VENDOR_NVIDIA, VulkanIcdEntry, VulkanImplicitLayerEntry,
+    arch_hint_matches_target, classify_vulkan_artifact_vendor, detect_gpu_env_overrides_at,
+    infer_vulkan_arch_hint, is_pure_suspended_idle_gpu, parse_drm_hex_id, parse_drm_runtime_status,
+    plan_linux_gpu_affinity_overrides, scan_drm_gpus_in, scan_vulkan_icds_in,
+    scan_vulkan_implicit_layers_in, vulkan_search_dirs_from_env,
+};
 
 /// Isolated Linux system capability probe, shell integration, and working-set backend.
 #[derive(Debug, Default, Clone, Copy)]
@@ -430,6 +438,17 @@ impl SystemBackend for LinuxSystemBackend {
         #[cfg(not(target_os = "linux"))]
         {
             let _ = cue;
+        }
+    }
+
+    fn ui_worker_launch_env_overrides(&self) -> Vec<(String, String)> {
+        #[cfg(target_os = "linux")]
+        {
+            crate::ffi::gpu_affinity::detect_linux_ui_worker_gpu_env_overrides()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Vec::new()
         }
     }
 }
