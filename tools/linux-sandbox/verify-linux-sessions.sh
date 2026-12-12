@@ -162,7 +162,7 @@ if command -v weston >/dev/null 2>&1; then
         echo "error: thin daemon VmRSS ${RSS_KB} kB exceeded ${CBX_MAX_RSS_KB} kB gate" >&2
         if [[ -r "/proc/$DAEMON_PID/smaps" ]]; then
           echo "--- Top resident VMAs in /proc/$DAEMON_PID/smaps ---" >&2
-          awk '/^[0-9a-f]+-[0-9a-f]+ / {hdr=$0; rss=0; pd=0; an=0} /^Rss:/ {rss=$2} /^Private_Dirty:/ {pd=$2} /^Anonymous:/ {an=$2} /^VmFlags:/ {if (rss >= 128) printf "%8d kB (pd=%d an=%d) %s\n", rss, pd, an, hdr}' "/proc/$DAEMON_PID/smaps" | sort -nr | head -n 20 >&2 || true
+          awk "/^[0-9a-f]+-[0-9a-f]+ / {hdr=\$0; rss=0; pd=0; an=0} /^Rss:/ {rss=\$2} /^Private_Dirty:/ {pd=\$2} /^Anonymous:/ {an=\$2} /^VmFlags:/ {if (rss >= 128) printf \"%8d kB (pd=%d an=%d) %s\\n\", rss, pd, an, hdr}" "/proc/$DAEMON_PID/smaps" | sort -nr | head -n 20 >&2 || true
         fi
         wait "$DAEMON_PID" || true
         exit 1
