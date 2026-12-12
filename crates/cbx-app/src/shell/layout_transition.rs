@@ -595,6 +595,8 @@ impl AppWorkspaceView {
                     } else {
                         None
                     };
+                    let has_active_curtain =
+                        transition_guard.as_ref().is_some_and(|g| g.is_active());
                     let mut post_resize_baseline = 0u64;
                     let _ = win_handle.update(cx, |_, window, cx| {
                         let _ = this.update(cx, |ws, cx| {
@@ -603,7 +605,9 @@ impl AppWorkspaceView {
                                 cx.notify();
                             }
                         });
-                        window.refresh();
+                        if has_active_curtain {
+                            window.refresh();
+                        }
                     });
                     if !place_panel_and_wait(
                         &this,

@@ -1,8 +1,9 @@
 //! macOS AppKit `NSWindow` framing, menu-bar Accessory activation policy, multi-Space floating
 //! z-order, screen-capture exclusion, pin-sticker chrome, and multi-monitor visual bounds clamping.
 
+use cbx_model::WindowResizeEdge;
 #[cfg(not(target_os = "macos"))]
-use cbx_model::{ScreenPoint, ScreenRect, WindowResizeEdge};
+use cbx_model::{ScreenPoint, ScreenRect};
 #[cfg(any(not(target_os = "macos"), test))]
 use cbx_platform_shared::WindowFrameBackend;
 
@@ -85,6 +86,165 @@ pub fn content_min_size_points(
     ((w + pad).max(24.0), (h + pad).max(24.0))
 }
 
+/// Computes the interactive outer maximum size `(outer_max_w_pt, outer_max_h_pt)` in AppKit logical
+/// points by expanding the stage's maximum visual dimensions by both sides of the shadow margin.
+pub fn content_max_size_points(
+    max_logical_w: f32,
+    max_logical_h: f32,
+    shadow_margin_pt: f32,
+) -> (f64, f64) {
+    let w = if max_logical_w.is_finite() {
+        f64::from(max_logical_w.clamp(24.0, 8192.0))
+    } else {
+        1280.0
+    };
+    let h = if max_logical_h.is_finite() {
+        f64::from(max_logical_h.clamp(24.0, 8192.0))
+    } else {
+        1400.0
+    };
+    let pad = if shadow_margin_pt.is_finite() {
+        f64::from(shadow_margin_pt.max(0.0)) * 2.0
+    } else {
+        0.0
+    };
+    ((w + pad).max(24.0), (h + pad).max(24.0))
+}
+
+/// AppKit Cocoa-space window frame in logical points (origin at bottom-left, +Y upward).
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct CocoaFrameRect {
+    pub x: f64,
+    pub y: f64,
+    pub width: f64,
+    pub height: f64,
+}
+
+fn sanitize_bound_pt(val: f64, fallback: f64) -> f64 {
+    if val.is_finite() && val >= 24.0 {
+        val
+    } else {
+        fallback.max(24.0)
+    }
+}
+
+/// Computes the next Cocoa window frame for an interactive borderless 8-edge resize drag.
+///
+/// Cocoa screen coordinates place `+X` right and `+Y` upward, so `frame.y` is the bottom edge
+/// and `frame.y + frame.height` is the top edge. The edge opposite the dragged handle stays
+/// strictly pinned while the dragged dimension clamps to `[min_outer, max_outer]`.
+pub fn compute_cocoa_resize_frame(
+    start: CocoaFrameRect,
+    start_mouse: (f64, f64),
+    current_mouse: (f64, f64),
+    edge: WindowResizeEdge,
+    min_outer: (f64, f64),
+    max_outer: (f64, f64),
+) -> CocoaFrameRect {
+    if !start.x.is_finite()
+        || !start.y.is_finite()
+        || !start.width.is_finite()
+        || !start.height.is_finite()
+        || !start_mouse.0.is_finite()
+        || !start_mouse.1.is_finite()
+        || !current_mouse.0.is_finite()
+        || !current_mouse.1.is_finite()
+    {
+        return start;
+    }
+
+    let min_w = sanitize_bound_pt(min_outer.0, 24.0);
+    let min_h = sanitize_bound_pt(min_outer.1, 24.0);
+    let max_w = sanitize_bound_pt(max_outer.0, min_w).max(min_w);
+    let max_h = sanitize_bound_pt(max_outer.1, min_h).max(min_h);
+
+    let dx = current_mouse.0 - start_mouse.0;
+    let dy = current_mouse.1 - start_mouse.1;
+
+    let anchor_left = start.x;
+    let anchor_right = start.x + start.width;
+    let anchor_bottom = start.y;
+    let anchor_top = start.y + start.height;
+
+    let (new_x, new_w) = match edge {
+        WindowResizeEdge::Right | WindowResizeEdge::TopRight | WindowResizeEdge::BottomRight
+            if dx.abs() > f64::EPSILON =>
+        {
+            let w = (start.width + dx).clamp(min_w, max_w);
+            (anchor_left, w)
+        }
+        WindowResizeEdge::Left | WindowResizeEdge::TopLeft | WindowResizeEdge::BottomLeft
+            if dx.abs() > f64::EPSILON =>
+        {
+            let w = (start.width - dx).clamp(min_w, max_w);
+            (anchor_right - w, w)
+        }
+        _ => (start.x, start.width),
+    };
+
+    let (new_y, new_h) = match edge {
+        // Cocoa +Y points upward: dragging the top edge up (+dy) grows height with bottom pinned.
+        WindowResizeEdge::Top | WindowResizeEdge::TopLeft | WindowResizeEdge::TopRight
+            if dy.abs() > f64::EPSILON =>
+        {
+            let h = (start.height + dy).clamp(min_h, max_h);
+            (anchor_bottom, h)
+        }
+        // Dragging the bottom edge down (-dy) grows height with top pinned at `anchor_top`.
+        WindowResizeEdge::Bottom | WindowResizeEdge::BottomLeft | WindowResizeEdge::BottomRight
+            if dy.abs() > f64::EPSILON =>
+        {
+            let h = (start.height - dy).clamp(min_h, max_h);
+            (anchor_top - h, h)
+        }
+        _ => (start.y, start.height),
+    };
+
+    CocoaFrameRect {
+        x: new_x,
+        y: new_y,
+        width: new_w,
+        height: new_h,
+    }
+}
+
+/// Returns `true` when two Cocoa frames differ by at least `0.25pt` on any edge.
+pub fn cocoa_frames_differ(a: CocoaFrameRect, b: CocoaFrameRect) -> bool {
+    (a.x - b.x).abs() >= 0.25
+        || (a.y - b.y).abs() >= 0.25
+        || (a.width - b.width).abs() >= 0.25
+        || (a.height - b.height).abs() >= 0.25
+}
+
+/// Encodes [`WindowResizeEdge`] into a non-zero integer token for pointer-sized FFI dispatch.
+pub const fn encode_resize_edge(edge: WindowResizeEdge) -> usize {
+    match edge {
+        WindowResizeEdge::Top => 1,
+        WindowResizeEdge::TopRight => 2,
+        WindowResizeEdge::Right => 3,
+        WindowResizeEdge::BottomRight => 4,
+        WindowResizeEdge::Bottom => 5,
+        WindowResizeEdge::BottomLeft => 6,
+        WindowResizeEdge::Left => 7,
+        WindowResizeEdge::TopLeft => 8,
+    }
+}
+
+/// Decodes a non-zero integer token produced by [`encode_resize_edge`] back into [`WindowResizeEdge`].
+pub const fn decode_resize_edge(raw: usize) -> Option<WindowResizeEdge> {
+    match raw {
+        1 => Some(WindowResizeEdge::Top),
+        2 => Some(WindowResizeEdge::TopRight),
+        3 => Some(WindowResizeEdge::Right),
+        4 => Some(WindowResizeEdge::BottomRight),
+        5 => Some(WindowResizeEdge::Bottom),
+        6 => Some(WindowResizeEdge::BottomLeft),
+        7 => Some(WindowResizeEdge::Left),
+        8 => Some(WindowResizeEdge::TopLeft),
+        _ => None,
+    }
+}
+
 /// macOS AppKit backend implementing [`WindowFrameBackend`] for the main panel and pin stickers.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct MacosWindowFrameBackend;
@@ -99,6 +259,7 @@ impl MacosWindowFrameBackend {
 mod macos_impl {
     use std::ffi::c_void;
     use std::ptr::null_mut;
+    use std::sync::atomic::{AtomicBool, Ordering};
 
     use cbx_model::{
         BASE_DPI, CUSTOM_SHADOW_MARGIN_LOGICAL, ScreenPoint, ScreenRect, WindowResizeEdge,
@@ -107,22 +268,213 @@ mod macos_impl {
     use cbx_platform_shared::WindowFrameBackend;
 
     use super::{
-        MAIN_WINDOW_VISIBLE_COLLECTION_BEHAVIOR, MacosWindowFrameBackend, content_min_size_points,
+        CocoaFrameRect, MAIN_WINDOW_VISIBLE_COLLECTION_BEHAVIOR, MacosWindowFrameBackend,
+        cocoa_frames_differ, compute_cocoa_resize_frame, content_max_size_points,
+        content_min_size_points, decode_resize_edge, encode_resize_edge,
         main_window_collection_behavior, sharing_type_for_capture_protection,
     };
     use crate::ffi::appkit::{
-        NS_FLOATING_WINDOW_LEVEL, NS_NORMAL_WINDOW_LEVEL, apply_transparent_custom_shadow_chrome,
-        apply_window_min_content_size_pts, apply_window_sharing_type,
-        capture_active_window_for_role, cursor_screen_pos_phys, ensure_accessory_activation_policy,
+        NS_FLOATING_WINDOW_LEVEL, NS_NORMAL_WINDOW_LEVEL, apply_cocoa_frame_in_ca_transaction,
+        apply_transparent_custom_shadow_chrome, apply_window_min_content_size_pts,
+        apply_window_sharing_type, capture_active_window_for_role, cursor_screen_pos_phys,
+        dispatch_main_async, ensure_accessory_activation_policy, flush_ca_transaction,
         is_nswindow_live, main_window_visual_rect_phys, monitor_work_area_at_phys, nswindow_dpi,
         order_panel_front_and_make_key, preserve_capture_protection_if_enabled,
         resolve_role_window, set_main_window_visual_bounds_phys, set_own_panel_holds_key,
         set_window_becomes_key_only_if_needed, shared_application,
     };
+    use crate::ffi::ax_cg::{CGEventSourceButtonState, K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION};
     use crate::ffi::objc::{
-        AutoreleasePool, msg_ptr0, msg_void0, msg_void1_bool, msg_void1_isize, msg_void1_ptr,
-        msg_void1_usize, sel,
+        AutoreleasePool, CgPoint, CgRect, CgSize, NSEventTrackingRunLoopMode, cls, msg_bool0,
+        msg_next_event_matching_mask, msg_point0, msg_ptr0, msg_ptr1_f64, msg_rect0, msg_u16_0,
+        msg_usize0, msg_void0, msg_void1_bool, msg_void1_isize, msg_void1_ptr, msg_void1_usize,
+        sel,
     };
+
+    const NS_EVENT_TYPE_LEFT_MOUSE_UP: usize = 2;
+    const NS_EVENT_TYPE_RIGHT_MOUSE_DOWN: usize = 3;
+    const NS_EVENT_TYPE_LEFT_MOUSE_DRAGGED: usize = 6;
+    const NS_EVENT_TYPE_KEY_DOWN: usize = 10;
+    const NS_EVENT_MASK_RESIZE_TRACKING: usize = (1 << NS_EVENT_TYPE_LEFT_MOUSE_UP)
+        | (1 << NS_EVENT_TYPE_RIGHT_MOUSE_DOWN)
+        | (1 << NS_EVENT_TYPE_LEFT_MOUSE_DRAGGED)
+        | (1 << NS_EVENT_TYPE_KEY_DOWN);
+    const MAC_VK_ESCAPE: u16 = 53;
+
+    static RESIZE_SESSION_ACTIVE: AtomicBool = AtomicBool::new(false);
+
+    struct ResizeSessionGuard;
+
+    impl Drop for ResizeSessionGuard {
+        fn drop(&mut self) {
+            RESIZE_SESSION_ACTIVE.store(false, Ordering::Release);
+        }
+    }
+
+    fn cg_rect_to_cocoa(rect: CgRect) -> CocoaFrameRect {
+        CocoaFrameRect {
+            x: rect.origin.x,
+            y: rect.origin.y,
+            width: rect.size.width,
+            height: rect.size.height,
+        }
+    }
+
+    fn cocoa_to_cg_rect(rect: CocoaFrameRect) -> CgRect {
+        CgRect {
+            origin: CgPoint {
+                x: rect.x,
+                y: rect.y,
+            },
+            size: CgSize {
+                width: rect.width,
+                height: rect.height,
+            },
+        }
+    }
+
+    /// Runs a non-reentrant AppKit `NSEventTrackingRunLoopMode` loop on the main queue after GPUI
+    /// releases its `App` borrow, tracking global `[NSEvent mouseLocation]` across displays and
+    /// committing each frame change synchronously via `CATransaction`.
+    unsafe extern "C" fn run_interactive_resize_session(context: *mut c_void) {
+        let Some(edge) = decode_resize_edge(context as usize) else {
+            return;
+        };
+        if RESIZE_SESSION_ACTIVE.swap(true, Ordering::AcqRel) {
+            return;
+        }
+        let _guard = ResizeSessionGuard;
+        let _outer_pool = AutoreleasePool::new();
+
+        // SAFETY: Dispatched onto `_dispatch_main_q` outside any GPUI `App` borrow. Validates
+        // hardware left-button state and live `NSWindow*` before entering `NSEventTrackingRunLoopMode`.
+        unsafe {
+            if !CGEventSourceButtonState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, 0) {
+                return;
+            }
+            let Some(win) = resolve_role_window(WindowRole::Main) else {
+                return;
+            };
+            if !is_nswindow_live(win) || !msg_bool0(win, sel(c"isVisible")) {
+                return;
+            }
+
+            let app = shared_application();
+            if app.is_null() {
+                return;
+            }
+            let tracking_mode = NSEventTrackingRunLoopMode;
+            if tracking_mode.is_null() {
+                return;
+            }
+
+            let start_frame = cg_rect_to_cocoa(msg_rect0(win, sel(c"frame")));
+            let start_loc = msg_point0(cls(c"NSEvent"), sel(c"mouseLocation"));
+            let start_mouse = (start_loc.x, start_loc.y);
+            let (min_vis_w, min_vis_h) = global_window_chrome().main_min_visual_size_logical();
+            let (max_vis_w, max_vis_h) = global_window_chrome().main_max_visual_size_logical();
+            let min_outer =
+                content_min_size_points(min_vis_w, min_vis_h, CUSTOM_SHADOW_MARGIN_LOGICAL);
+            let max_outer =
+                content_max_size_points(max_vis_w, max_vis_h, CUSTOM_SHADOW_MARGIN_LOGICAL);
+
+            let mut last_frame = start_frame;
+            let ns_date_cls = cls(c"NSDate");
+            let ns_event_cls = cls(c"NSEvent");
+            let date_sel = sel(c"dateWithTimeIntervalSinceNow:");
+            let mouse_loc_sel = sel(c"mouseLocation");
+            let event_type_sel = sel(c"type");
+            let key_code_sel = sel(c"keyCode");
+            let is_visible_sel = sel(c"isVisible");
+            let send_event_sel = sel(c"sendEvent:");
+
+            loop {
+                let _iter_pool = AutoreleasePool::new();
+                if !is_nswindow_live(win) || !msg_bool0(win, is_visible_sel) {
+                    break;
+                }
+                let deadline = msg_ptr1_f64(ns_date_cls, date_sel, 0.05);
+                let event = msg_next_event_matching_mask(
+                    app,
+                    NS_EVENT_MASK_RESIZE_TRACKING,
+                    deadline,
+                    tracking_mode,
+                    true,
+                );
+                if event.is_null() {
+                    if !CGEventSourceButtonState(K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, 0) {
+                        break;
+                    }
+                    let loc = msg_point0(ns_event_cls, mouse_loc_sel);
+                    let next = compute_cocoa_resize_frame(
+                        start_frame,
+                        start_mouse,
+                        (loc.x, loc.y),
+                        edge,
+                        min_outer,
+                        max_outer,
+                    );
+                    if cocoa_frames_differ(last_frame, next) {
+                        apply_cocoa_frame_in_ca_transaction(win, cocoa_to_cg_rect(next));
+                        last_frame = next;
+                    }
+                    continue;
+                }
+
+                match msg_usize0(event, event_type_sel) {
+                    NS_EVENT_TYPE_LEFT_MOUSE_DRAGGED => {
+                        let loc = msg_point0(ns_event_cls, mouse_loc_sel);
+                        let next = compute_cocoa_resize_frame(
+                            start_frame,
+                            start_mouse,
+                            (loc.x, loc.y),
+                            edge,
+                            min_outer,
+                            max_outer,
+                        );
+                        if cocoa_frames_differ(last_frame, next) {
+                            apply_cocoa_frame_in_ca_transaction(win, cocoa_to_cg_rect(next));
+                            last_frame = next;
+                        }
+                    }
+                    NS_EVENT_TYPE_LEFT_MOUSE_UP => {
+                        let loc = msg_point0(ns_event_cls, mouse_loc_sel);
+                        let next = compute_cocoa_resize_frame(
+                            start_frame,
+                            start_mouse,
+                            (loc.x, loc.y),
+                            edge,
+                            min_outer,
+                            max_outer,
+                        );
+                        if cocoa_frames_differ(last_frame, next) {
+                            apply_cocoa_frame_in_ca_transaction(win, cocoa_to_cg_rect(next));
+                        }
+                        // Forward `LeftMouseUp` back to `NSApplication` so GPUI clears its
+                        // retained `last_left_mouse_down_event` and pressed-drag state cleanly.
+                        msg_void1_ptr(app, send_event_sel, event);
+                        break;
+                    }
+                    NS_EVENT_TYPE_KEY_DOWN => {
+                        if msg_u16_0(event, key_code_sel) == MAC_VK_ESCAPE {
+                            if cocoa_frames_differ(last_frame, start_frame) {
+                                apply_cocoa_frame_in_ca_transaction(
+                                    win,
+                                    cocoa_to_cg_rect(start_frame),
+                                );
+                            }
+                            break;
+                        }
+                    }
+                    NS_EVENT_TYPE_RIGHT_MOUSE_DOWN => {
+                        break;
+                    }
+                    _ => {}
+                }
+            }
+            flush_ca_transaction();
+        }
+    }
 
     unsafe fn apply_collection_behavior_to_nswindow(win: *mut c_void, visible: bool) {
         if win.is_null() {
@@ -378,7 +730,10 @@ mod macos_impl {
         }
 
         fn begin_native_window_resize(&self, edge: WindowResizeEdge) {
-            let _ = edge;
+            dispatch_main_async(
+                encode_resize_edge(edge) as *mut c_void,
+                run_interactive_resize_session,
+            );
         }
 
         fn main_window_visual_rect(&self) -> Option<ScreenRect> {
@@ -486,7 +841,9 @@ mod macos_impl {
             }
         }
 
-        fn flush_main_window_paint(&self) {}
+        fn flush_main_window_paint(&self) {
+            flush_ca_transaction();
+        }
 
         fn begin_atomic_window_transition(
             &self,
@@ -673,5 +1030,190 @@ mod tests {
         assert_eq!(content_min_size_points(280.0, 320.0, 14.0), (308.0, 348.0));
         assert_eq!(content_min_size_points(560.0, 320.0, 14.0), (588.0, 348.0));
         assert_eq!(content_min_size_points(f32::NAN, -10.0, -5.0), (38.0, 24.0));
+        assert_eq!(
+            content_max_size_points(640.0, 1400.0, 14.0),
+            (668.0, 1428.0)
+        );
+        assert_eq!(
+            content_max_size_points(f32::NAN, f32::INFINITY, -2.0),
+            (1280.0, 1400.0)
+        );
+    }
+
+    #[test]
+    fn counterexample_cocoa_y_up_top_and_bottom_resize_edges_do_not_invert() {
+        let start = CocoaFrameRect {
+            x: 200.0,
+            y: 300.0,
+            width: 728.0,
+            height: 468.0,
+        };
+        let min_outer = (588.0, 368.0);
+        let max_outer = (1308.0, 1428.0);
+
+        // Cocoa +Y points upward: dragging Top upward (+80) expands height while bottom stays 300.
+        let top_grown = compute_cocoa_resize_frame(
+            start,
+            (500.0, 768.0),
+            (500.0, 848.0),
+            WindowResizeEdge::Top,
+            min_outer,
+            max_outer,
+        );
+        assert_eq!(top_grown.x, start.x);
+        assert_eq!(top_grown.width, start.width);
+        assert_eq!(top_grown.y, 300.0);
+        assert_eq!(top_grown.height, 548.0);
+
+        // Dragging Bottom downward (-80) expands height while top edge (300 + 468 = 768) stays fixed.
+        let bottom_grown = compute_cocoa_resize_frame(
+            start,
+            (500.0, 300.0),
+            (500.0, 220.0),
+            WindowResizeEdge::Bottom,
+            min_outer,
+            max_outer,
+        );
+        assert_eq!(bottom_grown.x, start.x);
+        assert_eq!(bottom_grown.width, start.width);
+        assert_eq!(bottom_grown.y, 220.0);
+        assert_eq!(bottom_grown.height, 548.0);
+        assert_eq!(bottom_grown.y + bottom_grown.height, start.y + start.height);
+
+        // Dragging Left far past minimum width must clamp without pushing the pinned right edge.
+        let left_clamped = compute_cocoa_resize_frame(
+            start,
+            (200.0, 500.0),
+            (900.0, 500.0),
+            WindowResizeEdge::Left,
+            min_outer,
+            max_outer,
+        );
+        assert_eq!(left_clamped.width, min_outer.0);
+        assert_eq!(left_clamped.x + left_clamped.width, start.x + start.width);
+        assert_eq!(left_clamped.y, start.y);
+        assert_eq!(left_clamped.height, start.height);
+
+        // Non-finite pointer samples must fail closed and leave the frame unchanged.
+        let invalid = compute_cocoa_resize_frame(
+            start,
+            (200.0, 500.0),
+            (f64::NAN, f64::INFINITY),
+            WindowResizeEdge::TopLeft,
+            min_outer,
+            max_outer,
+        );
+        assert_eq!(invalid, start);
+    }
+
+    #[test]
+    fn prop_cocoa_resize_preserves_anchor_edges_and_size_bounds() {
+        let edges = [
+            WindowResizeEdge::Top,
+            WindowResizeEdge::TopRight,
+            WindowResizeEdge::Right,
+            WindowResizeEdge::BottomRight,
+            WindowResizeEdge::Bottom,
+            WindowResizeEdge::BottomLeft,
+            WindowResizeEdge::Left,
+            WindowResizeEdge::TopLeft,
+        ];
+        for edge in edges {
+            let encoded = encode_resize_edge(edge);
+            assert_eq!(decode_resize_edge(encoded), Some(edge));
+        }
+        assert_eq!(decode_resize_edge(0), None);
+        assert_eq!(decode_resize_edge(9), None);
+
+        let mut seed: u64 = 0x5EED_C0CA_2026_1213;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed
+        };
+        let mut next_range = |lo: f64, hi: f64| -> f64 {
+            let unit = (next_u64() >> 11) as f64 / ((1u64 << 53) as f64);
+            lo + (hi - lo) * unit
+        };
+
+        for _ in 0..600 {
+            let min_w = next_range(280.0, 620.0);
+            let min_h = next_range(340.0, 520.0);
+            let max_w = min_w + next_range(0.0, 900.0);
+            let max_h = min_h + next_range(0.0, 900.0);
+            let start = CocoaFrameRect {
+                x: next_range(-1920.0, 3840.0),
+                y: next_range(-1080.0, 2160.0),
+                width: next_range(min_w, max_w),
+                height: next_range(min_h, max_h),
+            };
+            let start_mouse = (next_range(-1920.0, 3840.0), next_range(-1080.0, 2160.0));
+            let dx = next_range(-1600.0, 1600.0);
+            let dy = next_range(-1600.0, 1600.0);
+            let cur_mouse = (start_mouse.0 + dx, start_mouse.1 + dy);
+
+            for edge in edges {
+                // Zero-delta invariant: initial click never snaps or shifts the window.
+                let zero = compute_cocoa_resize_frame(
+                    start,
+                    start_mouse,
+                    start_mouse,
+                    edge,
+                    (min_w, min_h),
+                    (max_w, max_h),
+                );
+                assert_eq!(zero, start);
+
+                let next = compute_cocoa_resize_frame(
+                    start,
+                    start_mouse,
+                    cur_mouse,
+                    edge,
+                    (min_w, min_h),
+                    (max_w, max_h),
+                );
+                assert!(next.width >= min_w - 1e-6 && next.width <= max_w + 1e-6);
+                assert!(next.height >= min_h - 1e-6 && next.height <= max_h + 1e-6);
+
+                match edge {
+                    WindowResizeEdge::Right
+                    | WindowResizeEdge::TopRight
+                    | WindowResizeEdge::BottomRight => {
+                        assert!((next.x - start.x).abs() < 1e-6);
+                    }
+                    WindowResizeEdge::Left
+                    | WindowResizeEdge::TopLeft
+                    | WindowResizeEdge::BottomLeft => {
+                        let start_right = start.x + start.width;
+                        let next_right = next.x + next.width;
+                        assert!((next_right - start_right).abs() < 1e-6);
+                    }
+                    WindowResizeEdge::Top | WindowResizeEdge::Bottom => {
+                        assert_eq!(next.x, start.x);
+                        assert_eq!(next.width, start.width);
+                    }
+                }
+
+                match edge {
+                    WindowResizeEdge::Top
+                    | WindowResizeEdge::TopLeft
+                    | WindowResizeEdge::TopRight => {
+                        assert!((next.y - start.y).abs() < 1e-6);
+                    }
+                    WindowResizeEdge::Bottom
+                    | WindowResizeEdge::BottomLeft
+                    | WindowResizeEdge::BottomRight => {
+                        let start_top = start.y + start.height;
+                        let next_top = next.y + next.height;
+                        assert!((next_top - start_top).abs() < 1e-6);
+                    }
+                    WindowResizeEdge::Left | WindowResizeEdge::Right => {
+                        assert_eq!(next.y, start.y);
+                        assert_eq!(next.height, start.height);
+                    }
+                }
+            }
+        }
     }
 }

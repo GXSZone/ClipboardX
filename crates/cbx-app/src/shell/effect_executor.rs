@@ -676,16 +676,18 @@ impl AppWorkspaceView {
         let needs_curtain = morph.to_x.abs() > 0.5 || morph.to_y.abs() > 0.5;
         let platform = Arc::clone(&self.runtime.platform);
 
+        let uses_atomic_curtain = static_capabilities().atomic_window_transition;
         self.window_geom_task = Some(cx.spawn(async move |this, cx| {
-            if !wait_for_render_advance(
-                &this,
-                win_handle,
-                geom_token,
-                pre_handoff_render,
-                false,
-                cx,
-            )
-            .await
+            if uses_atomic_curtain
+                && !wait_for_render_advance(
+                    &this,
+                    win_handle,
+                    geom_token,
+                    pre_handoff_render,
+                    false,
+                    cx,
+                )
+                .await
             {
                 return;
             }
@@ -696,6 +698,7 @@ impl AppWorkspaceView {
             } else {
                 None
             };
+            let has_active_curtain = transition_guard.as_ref().is_some_and(|g| g.is_active());
             let mut post_resize_baseline = 0u64;
             let mut still_valid = false;
             let _ = win_handle.update(cx, |_, window, cx| {
@@ -709,7 +712,9 @@ impl AppWorkspaceView {
                     post_resize_baseline = ws.render_count;
                     cx.notify();
                 });
-                window.refresh();
+                if has_active_curtain {
+                    window.refresh();
+                }
             });
             if !still_valid {
                 return;
@@ -948,7 +953,9 @@ impl AppWorkspaceView {
                     post_resize_baseline = ws.render_count;
                     cx.notify();
                 });
-                window.refresh();
+                if hold_at_start {
+                    window.refresh();
+                }
             });
 
             if !place_panel_and_wait(

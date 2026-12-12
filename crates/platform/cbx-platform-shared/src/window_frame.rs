@@ -56,6 +56,13 @@ pub trait WindowFrameBackend: Send + Sync {
             .set_main_min_visual_size_logical(min_logical_w, min_logical_h);
     }
 
+    /// Updates the stage-aware maximum logical visual dimensions `(max_logical_w, max_logical_h)`
+    /// enforced during interactive borderless resizing.
+    fn set_main_window_max_visual_size(&self, max_logical_w: f32, max_logical_h: f32) {
+        cbx_model::global_window_chrome()
+            .set_main_max_visual_size_logical(max_logical_w, max_logical_h);
+    }
+
     /// Configures an active desktop pin-sticker window without touching other window roles.
     fn configure_pin_sticker_window(&self);
 
