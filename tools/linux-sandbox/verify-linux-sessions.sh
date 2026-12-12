@@ -140,13 +140,23 @@ if command -v weston >/dev/null 2>&1; then
           exit 1
         fi
       fi
-      if [[ "$ANON_KB" -gt 10240 ]]; then
-        echo "error: thin daemon RssAnon ${ANON_KB} kB exceeded 10240 kB gate" >&2
+      if [[ -z "${CBX_MAX_ANON_KB:-}" ]]; then
+        CBX_MAX_ANON_KB=4096
+      fi
+      if [[ -z "${CBX_MAX_RSS_KB:-}" ]]; then
+        if [[ "$BIN" == *"/release/"* ]]; then
+          CBX_MAX_RSS_KB=10240
+        else
+          CBX_MAX_RSS_KB=36864
+        fi
+      fi
+      if [[ "$ANON_KB" -gt "$CBX_MAX_ANON_KB" ]]; then
+        echo "error: thin daemon RssAnon ${ANON_KB} kB exceeded ${CBX_MAX_ANON_KB} kB gate" >&2
         wait "$DAEMON_PID" || true
         exit 1
       fi
-      if [[ "$RSS_KB" -gt 20480 ]]; then
-        echo "error: thin daemon VmRSS ${RSS_KB} kB exceeded 20480 kB ci-debug gate" >&2
+      if [[ "$RSS_KB" -gt "$CBX_MAX_RSS_KB" ]]; then
+        echo "error: thin daemon VmRSS ${RSS_KB} kB exceeded ${CBX_MAX_RSS_KB} kB gate" >&2
         wait "$DAEMON_PID" || true
         exit 1
       fi

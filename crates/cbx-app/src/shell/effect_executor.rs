@@ -335,7 +335,7 @@ pub(super) fn handle_worker_ui_events(
     for ev in updates {
         match *ev {
             UiEvent::WorkerHistoryReload => {
-                let _ = shell.runtime.engine.reload_from_storage();
+                let _ = shell.runtime.engine.reload_from_storage_if_changed();
             }
             UiEvent::WorkerPausedChanged(paused) => {
                 shell.runtime.sync_remote_paused_state(paused);

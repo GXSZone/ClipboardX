@@ -719,6 +719,15 @@ pub fn run_thin_daemon(
                                 ));
                             }
                         }
+                        WorkerToDaemonMsg::SyncBarrier { req_id } => {
+                            if is_current && let Some(worker) = active_worker.as_mut() {
+                                let _ = worker.send(&DaemonToWorkerMsg::Ack {
+                                    req_id,
+                                    ok: true,
+                                    error: None,
+                                });
+                            }
+                        }
                         WorkerToDaemonMsg::QuitDaemon => {
                             running = false;
                         }

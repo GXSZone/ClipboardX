@@ -159,6 +159,17 @@ impl HistoryStore {
         &self.blobs
     }
 
+    /// Queries SQLite's `PRAGMA data_version`, which increments whenever any *other* database
+    /// connection (e.g. the thin background daemon or sibling worker) commits changes to
+    /// `history.db`, enabling `O(1)` skip of redundant full hot-index reloads.
+    pub fn data_version(&self) -> Result<i64, StorageError> {
+        let conn = self.lock_conn()?;
+        conn.query_row("PRAGMA data_version", [], |row| row.get(0))
+            .map_err(|err| {
+                StorageError::Database(format!("query PRAGMA data_version failed: {err}"))
+            })
+    }
+
     /// Returns the monotonic Hybrid Logical Clock instance owned by this store.
     pub fn hlc_clock(&self) -> &Arc<HlcClock> {
         &self.hlc

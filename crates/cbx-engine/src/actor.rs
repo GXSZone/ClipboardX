@@ -160,6 +160,9 @@ pub enum EngineCommand {
     ReloadFromStorage {
         reply: Option<Sender<Result<(), ClipboardXError>>>,
     },
+    ReloadFromStorageIfChanged {
+        reply: Option<Sender<Result<bool, ClipboardXError>>>,
+    },
     ExportVaultDek {
         reply: Sender<Option<Zeroizing<[u8; 32]>>>,
     },
@@ -653,6 +656,11 @@ impl CoreEngineActor {
 
     pub fn reload_from_storage(&self) -> Result<(), ClipboardXError> {
         self.request(|reply| EngineCommand::ReloadFromStorage { reply: Some(reply) })
+    }
+
+    /// Reloads hot state only when `PRAGMA data_version` changed due to an external connection.
+    pub fn reload_from_storage_if_changed(&self) -> Result<bool, ClipboardXError> {
+        self.request(|reply| EngineCommand::ReloadFromStorageIfChanged { reply: Some(reply) })
     }
 
     pub fn try_unlock_vault_trusted(&self) -> Result<bool, ClipboardXError> {
@@ -1154,6 +1162,10 @@ fn run_actor_loop(mut engine: CoreEngine, rx: Receiver<EngineCommand>) {
             }
             EngineCommand::ReloadFromStorage { reply } => {
                 let res = engine.reload_from_storage();
+                send_opt_reply(reply, res);
+            }
+            EngineCommand::ReloadFromStorageIfChanged { reply } => {
+                let res = engine.reload_if_externally_modified();
                 send_opt_reply(reply, res);
             }
             EngineCommand::ExportVaultDek { reply } => {

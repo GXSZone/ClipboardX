@@ -769,7 +769,9 @@ impl AppRuntime {
     /// single-writer actor, and drops global OS hotkey and tray registrations before process exit.
     pub fn shutdown_gracefully(&self) {
         self.config_persister.flush_now();
-        if self.worker_ipc.is_none() {
+        if let Some(ipc) = self.worker_ipc.as_ref() {
+            let _ = ipc.sync_barrier();
+        } else {
             self.engine.checkpoint_wal_truncate();
         }
         if let Ok(mut guard) = self.hotkey_sub.lock() {
