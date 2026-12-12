@@ -21,12 +21,13 @@ use std::sync::mpsc::{self, Receiver, Sender};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
+use arc_swap::ArcSwap;
 use cbx_engine::{
     AppPaths, ConfigStore, CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP, DataDirSource,
     EngineWakeup, RenderSnapshot, SnapshotReadHandle,
 };
 use cbx_model::{
-    AppConfig, ClipItemId, ClipboardXError, ForegroundWindowToken, HotkeyEventKind, Locale,
+    AppConfig, ClipItemId, ClipboardXError, ForegroundWindowToken, HotkeyEventKind,
     NativeTrayLabels, PlatformCapabilities, SettingsTab, TrayAction, UpdateReleaseInfo,
 };
 use cbx_ocr::OcrPluginManager;
@@ -201,7 +202,8 @@ pub struct AppRuntime {
     thumbs_dir: PathBuf,
     updates_dir: PathBuf,
     config_persister: ConfigPersister,
-    pub config: Arc<Mutex<AppConfig>>,
+    pub config: Arc<ArcSwap<AppConfig>>,
+    config_write_lock: Mutex<()>,
     pub engine: CoreEngineActor,
     pub(super) sync_credentials: SyncCredentialsStore,
     snapshot: SnapshotReadHandle,
@@ -400,7 +402,7 @@ impl AppRuntime {
 
         let gate = CaptureGate::from_config(&config);
         let paused = Arc::new(AtomicBool::new(false));
-        let shared_config = Arc::new(Mutex::new(config));
+        let shared_config = Arc::new(ArcSwap::from_pointee(config));
         let desktop_for_autostart = Arc::clone(&platform.desktop);
         let config_persister = ConfigPersister::spawn(
             config_store,
@@ -505,6 +507,7 @@ impl AppRuntime {
             updates_dir,
             config_persister,
             config: shared_config,
+            config_write_lock: Mutex::new(()),
             engine,
             sync_credentials,
             snapshot,
@@ -854,26 +857,32 @@ impl AppRuntime {
         next
     }
 
-    pub fn snapshot_config(&self) -> AppConfig {
-        self.config
-            .lock()
-            .map(|c| c.clone())
-            .unwrap_or_else(|_| AppConfig::default())
+    /// Lock-free wait-free atomic load of the latest [`AppConfig`] snapshot (`O(1)`, zero deep clone).
+    pub fn snapshot_config(&self) -> Arc<AppConfig> {
+        self.config.load_full()
+    }
+
+    fn mutate_config_locked<R>(
+        &self,
+        mutator: impl FnOnce(&mut AppConfig) -> R,
+    ) -> (Arc<AppConfig>, R) {
+        let _write_guard = self.config_write_lock.lock();
+        let mut next = (**self.config.load()).clone();
+        let outcome = mutator(&mut next);
+        let next_arc = Arc::new(next);
+        self.config.store(Arc::clone(&next_arc));
+        (next_arc, outcome)
     }
 
     /// Mutates persistent settings atomically, updates runtime locale/autostart/engine config,
     /// schedules a serial `config.toml` save off the UI thread, and notifies open UI windows.
     pub fn update_config(&self, mutator: impl FnOnce(&mut AppConfig)) -> AppConfig {
-        let mut prev_locale = Locale::ZhCn;
-        let mut prev_startup = false;
-        let snapshot = if let Ok(mut cfg) = self.config.lock() {
-            prev_locale = cfg.locale;
-            prev_startup = cfg.launch_at_startup;
-            mutator(&mut cfg);
-            cfg.clone()
-        } else {
-            AppConfig::default()
-        };
+        let (snapshot_arc, (prev_locale, prev_startup)) = self.mutate_config_locked(|cfg| {
+            let prev = (cfg.locale, cfg.launch_at_startup);
+            mutator(cfg);
+            prev
+        });
+        let snapshot = (*snapshot_arc).clone();
 
         if snapshot.locale != prev_locale {
             crate::i18n::set_locale(snapshot.locale.code());
@@ -902,20 +911,14 @@ impl AppRuntime {
     }
 
     pub fn set_compact_mode(&self, compact: bool) {
-        let mut updated_for_engine = None;
-        let should_save = if let Ok(mut cfg) = self.config.lock() {
-            if cfg.is_compact_mode == compact {
-                return;
-            }
-            cfg.is_compact_mode = compact;
-            updated_for_engine = Some(cfg.clone());
-            cfg.remember_compact_mode
-        } else {
-            false
-        };
-        if let Some(cfg) = updated_for_engine {
-            let _ = self.engine.update_config(cfg);
+        if self.config.load().is_compact_mode == compact {
+            return;
         }
+        let (next_arc, should_save) = self.mutate_config_locked(|cfg| {
+            cfg.is_compact_mode = compact;
+            cfg.remember_compact_mode
+        });
+        let _ = self.engine.update_config((*next_arc).clone());
         if should_save {
             self.config_persister.schedule_save(None);
         }
@@ -923,18 +926,13 @@ impl AppRuntime {
 
     /// Silently persists the last manually dragged panel origin without broadcasting `ConfigUpdated`.
     pub fn persist_window_origin(&self, origin: (i32, i32)) {
-        let changed = if let Ok(mut cfg) = self.config.lock() {
-            if cfg.remembered_window_origin == Some(origin) {
-                return;
-            }
-            cfg.remembered_window_origin = Some(origin);
-            true
-        } else {
-            false
-        };
-        if changed {
-            self.config_persister.schedule_save(None);
+        if self.config.load().remembered_window_origin == Some(origin) {
+            return;
         }
+        let _ = self.mutate_config_locked(|cfg| {
+            cfg.remembered_window_origin = Some(origin);
+        });
+        self.config_persister.schedule_save(None);
     }
 
     /// Silently persists the user's custom logical panel height without broadcasting `ConfigUpdated`.
@@ -942,23 +940,18 @@ impl AppRuntime {
         let normalized = height
             .filter(|h| h.is_finite())
             .map(AppConfig::clamp_window_height);
-        let changed = if let Ok(mut cfg) = self.config.lock() {
-            let unchanged = match (cfg.remembered_window_height, normalized) {
-                (None, None) => true,
-                (Some(a), Some(b)) => (a - b).abs() < 0.5,
-                _ => false,
-            };
-            if unchanged {
-                return;
-            }
-            cfg.remembered_window_height = normalized;
-            true
-        } else {
-            false
+        let unchanged = match (self.config.load().remembered_window_height, normalized) {
+            (None, None) => true,
+            (Some(a), Some(b)) => (a - b).abs() < 0.5,
+            _ => false,
         };
-        if changed {
-            self.config_persister.schedule_save(None);
+        if unchanged {
+            return;
         }
+        let _ = self.mutate_config_locked(|cfg| {
+            cfg.remembered_window_height = normalized;
+        });
+        self.config_persister.schedule_save(None);
     }
 
     /// Silently persists the user's custom logical panel width for slim or dual mode independently.
@@ -970,28 +963,28 @@ impl AppRuntime {
                 AppConfig::clamp_dual_width(w)
             }
         });
-        let changed = if let Ok(mut cfg) = self.config.lock() {
-            let slot = if is_slim {
-                &mut cfg.remembered_slim_width
-            } else {
-                &mut cfg.remembered_dual_width
-            };
-            let unchanged = match (*slot, normalized) {
-                (None, None) => true,
-                (Some(a), Some(b)) => (a - b).abs() < 0.5,
-                _ => false,
-            };
-            if unchanged {
-                return;
-            }
-            *slot = normalized;
-            true
+        let current = self.config.load();
+        let existing = if is_slim {
+            current.remembered_slim_width
         } else {
-            false
+            current.remembered_dual_width
         };
-        if changed {
-            self.config_persister.schedule_save(None);
+        let unchanged = match (existing, normalized) {
+            (None, None) => true,
+            (Some(a), Some(b)) => (a - b).abs() < 0.5,
+            _ => false,
+        };
+        if unchanged {
+            return;
         }
+        let _ = self.mutate_config_locked(|cfg| {
+            if is_slim {
+                cfg.remembered_slim_width = normalized;
+            } else {
+                cfg.remembered_dual_width = normalized;
+            }
+        });
+        self.config_persister.schedule_save(None);
     }
 
     /// Silently persists the user's preferred hover preview card height without broadcasting `ConfigUpdated`.
@@ -999,23 +992,18 @@ impl AppRuntime {
         let normalized = height
             .filter(|h| h.is_finite())
             .map(AppConfig::clamp_hover_preview_height);
-        let changed = if let Ok(mut cfg) = self.config.lock() {
-            let unchanged = match (cfg.hover_preview_height, normalized) {
-                (None, None) => true,
-                (Some(a), Some(b)) => (a - b).abs() < 0.5,
-                _ => false,
-            };
-            if unchanged {
-                return;
-            }
-            cfg.hover_preview_height = normalized;
-            true
-        } else {
-            false
+        let unchanged = match (self.config.load().hover_preview_height, normalized) {
+            (None, None) => true,
+            (Some(a), Some(b)) => (a - b).abs() < 0.5,
+            _ => false,
         };
-        if changed {
-            self.config_persister.schedule_save(None);
+        if unchanged {
+            return;
         }
+        let _ = self.mutate_config_locked(|cfg| {
+            cfg.hover_preview_height = normalized;
+        });
+        self.config_persister.schedule_save(None);
     }
 
     /// Acquires a RAII guard indicating an OS modal dialog (open/save file picker) is active.

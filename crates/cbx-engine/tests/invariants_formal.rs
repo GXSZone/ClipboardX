@@ -4,7 +4,10 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_engine::hot_index::{HotIndex, compute_haystack_char_mask, compute_query_required_mask};
+use cbx_engine::hot_index::{
+    HotIndex, compute_haystack_char_mask, compute_haystack_masks, compute_query_required_mask,
+    compute_query_required_masks,
+};
 use cbx_engine::search::{SearchContext, filter_and_rank_candidates_with_context, parse_query};
 use cbx_engine::service::ClipboardService;
 use cbx_model::{
@@ -133,9 +136,10 @@ proptest! {
         };
         let ranked = filter_and_rank_candidates_with_context(vec![cand.clone()], &parsed, ctx);
         if !ranked.is_empty() {
-            let hay_mask = compute_haystack_char_mask(&cand);
-            let req_mask = compute_query_required_mask(&parsed.free_text);
+            let (hay_mask, hay_pair_mask) = compute_haystack_masks(&cand);
+            let (req_mask, req_pair_mask) = compute_query_required_masks(&parsed.free_text);
             prop_assert_eq!(hay_mask & req_mask, req_mask);
+            prop_assert_eq!(hay_pair_mask & req_pair_mask, req_pair_mask);
         }
     }
 

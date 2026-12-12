@@ -7,6 +7,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use cbx_engine::CoreEngineActor;
 use cbx_model::{AppConfig, SingleInstanceWakeup, UpdateChannel, UpdateClient, UpdateReleaseInfo};
 use cbx_ocr::{InstalledOcrPlugin, OcrPluginManager};
@@ -34,7 +35,7 @@ fn next_periodic_update_delay(is_first_attempt: bool, failed: bool) -> Duration 
 
 pub(super) fn spawn_periodic_update_check(
     platform: Arc<PlatformBundle>,
-    config: Arc<Mutex<AppConfig>>,
+    config: Arc<ArcSwap<AppConfig>>,
     status_arc: Arc<Mutex<UpdateStatus>>,
     ui_tx: Sender<UiEvent>,
     ui_wakeup: UiWakeupSlot,
@@ -48,16 +49,12 @@ pub(super) fn spawn_periodic_update_check(
             loop {
                 thread::sleep(next_sleep);
 
-                let (enabled, channel, ignored_version) = config
-                    .lock()
-                    .map(|c| {
-                        (
-                            c.background_auto_update,
-                            c.update_channel,
-                            c.ignored_update_version.clone(),
-                        )
-                    })
-                    .unwrap_or((false, UpdateChannel::Stable, None));
+                let cfg = config.load();
+                let (enabled, channel, ignored_version) = (
+                    cfg.background_auto_update,
+                    cfg.update_channel,
+                    cfg.ignored_update_version.clone(),
+                );
 
                 let already_actionable = status_arc.lock().is_ok_and(|s| {
                     matches!(
@@ -111,7 +108,7 @@ pub(super) fn spawn_periodic_update_check(
 pub(super) fn spawn_background_maintenance(
     platform: Arc<PlatformBundle>,
     engine: CoreEngineActor,
-    config: Arc<Mutex<AppConfig>>,
+    config: Arc<ArcSwap<AppConfig>>,
     confidential_scrubber: ConfidentialClipboardScrubber,
     data_dir: PathBuf,
     ui_tx: Sender<UiEvent>,
@@ -142,10 +139,7 @@ pub(super) fn spawn_background_maintenance(
                     trigger_ui_wakeup(&ui_wakeup);
                 }
                 if ticks.is_multiple_of(18) {
-                    let otp_ttl = config
-                        .lock()
-                        .map(|c| c.auto_expire_otp_seconds)
-                        .unwrap_or(0);
+                    let otp_ttl = config.load().auto_expire_otp_seconds;
                     if otp_ttl > 0
                         && let Ok(burned) = engine.purge_expired_otp()
                         && burned > 0
@@ -172,7 +166,7 @@ pub(super) fn spawn_background_maintenance(
 pub(super) fn spawn_rapidocr_download(
     manager: OcrPluginManager,
     status_arc: Arc<Mutex<OcrDownloadStatus>>,
-    config_arc: Arc<Mutex<AppConfig>>,
+    config_arc: Arc<ArcSwap<AppConfig>>,
     engine: CoreEngineActor,
     config_persister: ConfigPersister,
     ui_tx: Sender<UiEvent>,
@@ -186,14 +180,10 @@ pub(super) fn spawn_rapidocr_download(
             match result {
                 Ok(installed) => {
                     let plugin_id = installed.manifest.id;
-                    let mut next_cfg = None;
-                    if let Ok(mut cfg) = config_arc.lock() {
-                        cfg.active_ocr_plugin = Some(plugin_id);
-                        next_cfg = Some(cfg.clone());
-                    }
-                    if let Some(cfg) = next_cfg {
-                        let _ = engine.update_config(cfg);
-                    }
+                    let mut updated = (**config_arc.load()).clone();
+                    updated.active_ocr_plugin = Some(plugin_id);
+                    config_arc.store(Arc::new(updated.clone()));
+                    let _ = engine.update_config(updated);
                     config_persister.schedule_save(None);
                     if let Ok(mut s) = status_arc.lock() {
                         *s = OcrDownloadStatus::Idle;

@@ -31,7 +31,7 @@ impl AppRuntime {
             .map(|mut q| q.load_batch(ordered_ids))
             .unwrap_or(0);
         if total > 0 {
-            let hotkey = self.snapshot_config().queue_paste_hotkey;
+            let hotkey = self.snapshot_config().queue_paste_hotkey.clone();
             self.push_toast(
                 crate::t!("queue.enqueued_toast", total = total, hotkey = hotkey).into_owned(),
             );

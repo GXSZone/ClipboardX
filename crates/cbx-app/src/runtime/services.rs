@@ -411,7 +411,7 @@ impl AppRuntime {
 
     /// Returns whether either the selected OCR plugin or the OS native OCR engine is available.
     pub fn has_available_ocr_engine(&self) -> bool {
-        let active_plugin = self.snapshot_config().active_ocr_plugin;
+        let active_plugin = self.snapshot_config().active_ocr_plugin.clone();
         let system_for_hook = Arc::clone(&self.platform.system);
         let hook: ChildCommandConfigurator = Arc::new(move |cmd| {
             system_for_hook.configure_background_child_command(cmd);
@@ -445,7 +445,7 @@ impl AppRuntime {
 
     /// Short label for whichever OCR engine is currently active (plugin or native).
     pub fn active_ocr_short_name(&self) -> String {
-        if let Some(plugin_id) = self.snapshot_config().active_ocr_plugin {
+        if let Some(plugin_id) = self.snapshot_config().active_ocr_plugin.clone() {
             if plugin_id.to_ascii_lowercase().contains("rapidocr") {
                 return "RapidOCR".to_owned();
             }

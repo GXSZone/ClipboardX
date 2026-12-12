@@ -10,6 +10,7 @@ use std::sync::{Arc, Mutex};
 use std::thread;
 use std::time::Duration;
 
+use arc_swap::ArcSwap;
 use cbx_engine::{
     ClipboardCoalescer, CoalesceDecision, CoreEngineActor, DEFAULT_IMAGE_STAGING_MAX_BYTES,
     DEFAULT_IMAGE_STAGING_MAX_FILES, DEFAULT_IMAGE_STAGING_MIN_AGE_SECS, ImagePasteStaging,
@@ -131,7 +132,7 @@ pub(crate) struct ClipboardWatcherDeps {
     pub(crate) platform: Arc<PlatformBundle>,
     pub(crate) gate: CaptureGate,
     pub(crate) engine: CoreEngineActor,
-    pub(crate) config: Arc<Mutex<AppConfig>>,
+    pub(crate) config: Arc<ArcSwap<AppConfig>>,
     pub(crate) paused: Arc<AtomicBool>,
     pub(crate) ocr_tx: Sender<ClipItemId>,
     pub(crate) ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
@@ -180,10 +181,7 @@ pub(crate) fn start_background_clipboard_watcher(
             {
                 return;
             }
-            let cfg_snap = config
-                .lock()
-                .map(|c| c.clone())
-                .unwrap_or_else(|_| AppConfig::default());
+            let cfg_snap = config.load();
             if should_skip_captured_payload(&event.payload, &cfg_snap) {
                 return;
             }
@@ -306,7 +304,7 @@ pub(crate) fn prune_transient_disk_caches(data_dir: &Path, updates_dir: &Path) -
 pub(crate) struct OcrWorkerDeps {
     pub(crate) platform: Arc<PlatformBundle>,
     pub(crate) engine: CoreEngineActor,
-    pub(crate) config: Arc<Mutex<AppConfig>>,
+    pub(crate) config: Arc<ArcSwap<AppConfig>>,
     pub(crate) plugins_dir: PathBuf,
     pub(crate) ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
     pub(crate) ui_tx: Sender<UiEvent>,
@@ -340,8 +338,7 @@ pub(crate) fn spawn_background_ocr_worker(deps: OcrWorkerDeps, ocr_rx: Receiver<
                         Err(_) => None,
                     };
                     let recognized = if let Some(png_bytes) = ocr_png_bytes {
-                        let active_plugin =
-                            config.lock().ok().and_then(|c| c.active_ocr_plugin.clone());
+                        let active_plugin = config.load().active_ocr_plugin.clone();
                         if active_plugin.is_none() && platform.capabilities().os_kind().is_windows()
                         {
                             run_isolated_native_ocr(&platform, &png_bytes)

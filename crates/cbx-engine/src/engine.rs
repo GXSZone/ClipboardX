@@ -56,6 +56,10 @@ pub struct CoreEngine {
     hot_index: HotIndex,
     hot_soft_cap: usize,
     daemon_headless: bool,
+    ui_visible: bool,
+    snapshot_dirty: bool,
+    vault_rows_cache: Arc<[VaultRowMeta]>,
+    vault_cache_query: Option<String>,
     last_observed_data_version: i64,
     borrow_tracker: TransientBorrowTracker,
     view_filter: ViewFilterState,
@@ -106,6 +110,10 @@ impl CoreEngine {
             hot_index,
             hot_soft_cap,
             daemon_headless: false,
+            ui_visible: true,
+            snapshot_dirty: false,
+            vault_rows_cache: Arc::from([]),
+            vault_cache_query: None,
             last_observed_data_version,
             borrow_tracker,
             view_filter: ViewFilterState::default(),
@@ -139,6 +147,10 @@ impl CoreEngine {
             hot_index: HotIndex::new(0),
             hot_soft_cap: 0,
             daemon_headless: true,
+            ui_visible: false,
+            snapshot_dirty: false,
+            vault_rows_cache: Arc::from([]),
+            vault_cache_query: None,
             last_observed_data_version,
             borrow_tracker: TransientBorrowTracker::new(),
             view_filter: ViewFilterState::default(),
@@ -150,6 +162,26 @@ impl CoreEngine {
             revision: 0,
             wakeup,
         })
+    }
+
+    /// Controls whether the main UI panel is currently visible.
+    ///
+    /// While `visible == false`, background clipboard captures update [`HotIndex`] and mark the
+    /// snapshot dirty in `O(1)` without sorting 200+ summaries or scanning `vault.db`; transitioning
+    /// back to `visible == true` immediately materializes the latest snapshot once.
+    pub fn set_ui_visible(&mut self, visible: bool) -> Result<(), ClipboardXError> {
+        if self.daemon_headless || self.ui_visible == visible {
+            return Ok(());
+        }
+        self.ui_visible = visible;
+        if visible && self.snapshot_dirty {
+            self.publish_snapshot()?;
+        }
+        Ok(())
+    }
+
+    fn invalidate_vault_cache(&mut self) {
+        self.vault_cache_query = None;
     }
 
     /// Expands the resident [`HotIndex`] capacity asynchronously after an ultra-fast initial
@@ -171,6 +203,7 @@ impl CoreEngine {
     /// Restores an unlocked vault session from a zeroizing DEK handed over by the thin daemon.
     pub fn restore_vault_dek(&mut self, dek: Zeroizing<[u8; 32]>) -> Result<(), ClipboardXError> {
         self.vault.restore_unlocked_session_with_dek(dek)?;
+        self.invalidate_vault_cache();
         if !self.daemon_headless {
             self.publish_snapshot()?;
         }
@@ -759,6 +792,7 @@ impl CoreEngine {
     pub fn expire_vault_if_timed_out(&mut self) -> Result<bool, ClipboardXError> {
         let expired = self.vault.expire_if_timed_out();
         if expired || (self.snapshot_cell.load().vault_unlocked && !self.vault.is_unlocked()) {
+            self.invalidate_vault_cache();
             self.publish_snapshot()?;
             return Ok(true);
         }
@@ -825,6 +859,7 @@ impl CoreEngine {
         self.groups_cache = Arc::from(self.service.list_groups()?);
         self.refresh_tags_and_eviction_cache()?;
         self.reload_hot_index()?;
+        self.invalidate_vault_cache();
         self.last_observed_data_version = self.service.store().data_version().unwrap_or(0);
         self.publish_snapshot()
     }
@@ -845,6 +880,7 @@ impl CoreEngine {
         let unlocked = self
             .vault
             .try_unlock_trusted(self.config.vault_unlock_policy)?;
+        self.invalidate_vault_cache();
         self.publish_snapshot()?;
         Ok(unlocked)
     }
@@ -855,6 +891,7 @@ impl CoreEngine {
         cache_trusted: bool,
     ) -> Result<(), ClipboardXError> {
         self.vault.init_with_passphrase(passphrase, cache_trusted)?;
+        self.invalidate_vault_cache();
         self.publish_snapshot()
     }
 
@@ -865,16 +902,19 @@ impl CoreEngine {
     ) -> Result<(), ClipboardXError> {
         self.vault
             .unlock_with_passphrase(passphrase, cache_trusted)?;
+        self.invalidate_vault_cache();
         self.publish_snapshot()
     }
 
     pub fn lock_vault(&mut self) -> Result<(), ClipboardXError> {
         self.vault.lock();
+        self.invalidate_vault_cache();
         self.publish_snapshot()
     }
 
     pub fn reset_vault(&mut self) -> Result<(), ClipboardXError> {
         self.vault.reset_vault()?;
+        self.invalidate_vault_cache();
         self.publish_snapshot()
     }
 
@@ -884,6 +924,7 @@ impl CoreEngine {
         next: &[u8],
     ) -> Result<(), ClipboardXError> {
         self.vault.change_passphrase(current, next)?;
+        self.invalidate_vault_cache();
         self.publish_snapshot()
     }
 
@@ -893,6 +934,7 @@ impl CoreEngine {
             Err(ClipboardXError::Storage(StorageError::VaultLocked))
         ) && self.snapshot_cell.load().vault_unlocked
         {
+            self.invalidate_vault_cache();
             let _ = self.publish_snapshot();
         }
     }
@@ -904,6 +946,7 @@ impl CoreEngine {
         let res = self.vault.attach_passphrase_while_unlocked(next);
         self.sync_snapshot_if_vault_locked(&res);
         res?;
+        self.invalidate_vault_cache();
         self.publish_snapshot()
     }
 
@@ -924,6 +967,7 @@ impl CoreEngine {
         let res = self.vault.create_entry(draft);
         self.sync_snapshot_if_vault_locked(&res);
         let id = res?;
+        self.invalidate_vault_cache();
         self.publish_snapshot()?;
         Ok(id)
     }
@@ -936,6 +980,7 @@ impl CoreEngine {
         let res = self.vault.update_entry(id, draft);
         self.sync_snapshot_if_vault_locked(&res);
         res?;
+        self.invalidate_vault_cache();
         self.publish_snapshot()
     }
 
@@ -943,6 +988,7 @@ impl CoreEngine {
         let res = self.vault.toggle_auto_submit(id);
         self.sync_snapshot_if_vault_locked(&res);
         let next = res?;
+        self.invalidate_vault_cache();
         self.publish_snapshot()?;
         Ok(next)
     }
@@ -951,6 +997,7 @@ impl CoreEngine {
         let res = self.vault.delete_entry(id);
         self.sync_snapshot_if_vault_locked(&res);
         res?;
+        self.invalidate_vault_cache();
         self.publish_snapshot()
     }
 
@@ -1172,6 +1219,13 @@ impl CoreEngine {
     }
 
     fn publish_snapshot(&mut self) -> Result<(), ClipboardXError> {
+        if !self.ui_visible {
+            self.snapshot_dirty = true;
+            self.notify_daemon_mutation();
+            return Ok(());
+        }
+        self.snapshot_dirty = false;
+
         let clips = self.query_summaries_hybrid(
             self.view_filter.active_tab,
             self.view_filter.active_group_id,
@@ -1184,7 +1238,7 @@ impl CoreEngine {
         let vault_has_passphrase = self.vault.has_passphrase_envelope();
         let mut vault_unlocked = self.vault.is_unlocked();
 
-        let vault_rows: Vec<VaultRowMeta> = if vault_unlocked {
+        let vault_rows: Arc<[VaultRowMeta]> = if vault_unlocked {
             let parsed = parse_query(&self.view_filter.search_query);
             let vault_query = if self.view_filter.active_tab == FilterTab::Accounts
                 || parsed.type_filter == Some(FilterTab::Accounts)
@@ -1197,16 +1251,27 @@ impl CoreEngine {
             } else {
                 ""
             };
-            match self.vault.list_row_metas(vault_query) {
-                Ok(rows) => rows,
-                Err(ClipboardXError::Storage(StorageError::VaultLocked)) => {
-                    vault_unlocked = false;
-                    Vec::new()
+            if self.vault_cache_query.as_deref() != Some(vault_query) {
+                match self.vault.list_row_metas(vault_query) {
+                    Ok(rows) => {
+                        self.vault_rows_cache = Arc::from(rows);
+                        self.vault_cache_query = Some(vault_query.to_owned());
+                    }
+                    Err(ClipboardXError::Storage(StorageError::VaultLocked)) => {
+                        vault_unlocked = false;
+                        self.vault_rows_cache = Arc::from([]);
+                        self.vault_cache_query = None;
+                    }
+                    Err(err) => return Err(err),
                 }
-                Err(err) => return Err(err),
             }
+            Arc::clone(&self.vault_rows_cache)
         } else {
-            Vec::new()
+            if !self.vault_rows_cache.is_empty() || self.vault_cache_query.is_some() {
+                self.vault_rows_cache = Arc::from([]);
+                self.vault_cache_query = None;
+            }
+            Arc::clone(&self.vault_rows_cache)
         };
 
         self.revision = self.revision.saturating_add(1);
@@ -1221,7 +1286,7 @@ impl CoreEngine {
             groups: Arc::clone(&self.groups_cache),
             all_tags: Arc::clone(&self.tags_cache),
             pending_eviction: self.pending_eviction_cache,
-            vault_rows: Arc::from(vault_rows),
+            vault_rows,
             vault_exists,
             vault_has_passphrase,
             vault_unlocked,
