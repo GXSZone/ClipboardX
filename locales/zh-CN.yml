@@ -406,6 +406,7 @@ settings:
     hotkey_hint: "主热键 %{hotkey} · 智能混合：短按(<%{ms}ms)常驻，长按松开修饰键即隐"
     launch_startup: "开机自动静默启动至系统托盘"
     launch_startup_sub: "后台常驻低内存占用 (< 35 MB)，不弹出主窗口"
+    wayland_autostart_hint: "已写入 XDG 自启动项（--minimized）；若使用 Niri / Hyprland 等独立 Wayland 合成器，亦可在合成器配置中添加 clipboardx-daemon --minimized"
     move_to_top_on_use: "粘贴或复制后移至列表顶部"
     move_to_top_on_use_sub: "使用历史记录时自动移至非置顶列表顶部，保持置顶项顺序不变"
     remember_compact: "记住上次简洁模式 / 双栏展开状态"

@@ -406,6 +406,7 @@ settings:
     hotkey_hint: "Hotkey %{hotkey} · Smart Hybrid: <%{ms}ms toggles sticky; hold hides on release"
     launch_startup: "Launch silently to tray at startup"
     launch_startup_sub: "Low background footprint (< 35 MB), no startup popup"
+    wayland_autostart_hint: "XDG autostart entry (--minimized) is active; standalone Wayland compositors (Niri / Hyprland, etc.) can also autostart clipboardx-daemon --minimized"
     move_to_top_on_use: "Move item to top after paste or copy"
     move_to_top_on_use_sub: "Promotes used history entries to the top of unpinned items while preserving pinned order"
     remember_compact: "Remember slim / dual-pane collapse state"

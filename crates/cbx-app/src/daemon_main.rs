@@ -217,6 +217,20 @@ fn main() -> ExitCode {
     }
 
     let cli_args: Vec<String> = std::env::args().collect();
+    if let Some(early) = daemon::detect_early_cli_action(&cli_args) {
+        let bin_name = daemon::cli_binary_display_name(&cli_args, "clipboardx-daemon");
+        let text = match early {
+            daemon::EarlyCliAction::Help => {
+                daemon::format_cli_help(&bin_name, env!("CARGO_PKG_VERSION"))
+            }
+            daemon::EarlyCliAction::Version => {
+                daemon::format_cli_version(&bin_name, env!("CARGO_PKG_VERSION"))
+            }
+        };
+        let _ = writeln!(std::io::stdout(), "{text}");
+        let _ = std::io::stdout().flush();
+        return ExitCode::SUCCESS;
+    }
     if cli_args.iter().skip(1).any(|arg| arg == "--diagnose") {
         let paths = AppPaths::resolve_default().ok();
         let platform = PlatformBundle::detect();
@@ -257,11 +271,7 @@ fn main() -> ExitCode {
     }
 
     let toggle_requested = cli_args.iter().skip(1).any(|arg| arg == "--toggle");
-    let start_minimized = !toggle_requested
-        && cli_args
-            .iter()
-            .skip(1)
-            .any(|arg| arg == "--minimized" || arg == "--silent");
+    let start_minimized = daemon::is_start_minimized_requested(&cli_args, toggle_requested);
 
     let Some(instance_guard) = platform.desktop.try_acquire_single_instance() else {
         if let Ok(paths) = AppPaths::resolve_default() {

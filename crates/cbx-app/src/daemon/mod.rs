@@ -149,6 +149,99 @@ pub fn parse_settings_tab_arg(raw: &str) -> Option<SettingsTab> {
     }
 }
 
+/// Immediate read-only CLI query handled before single-instance locking or GUI initialization.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EarlyCliAction {
+    Help,
+    Version,
+}
+
+fn option_consumes_separate_value(arg: &str) -> bool {
+    matches!(arg, "--data-dir" | OPEN_SETTINGS_CLI_FLAG)
+}
+
+/// Detects `-h` / `--help` or `-V` / `--version` across command-line arguments while skipping
+/// values attached to `--data-dir <PATH>` or `--open-settings <TAB>` and stopping at `--`.
+pub fn detect_early_cli_action(args: &[String]) -> Option<EarlyCliAction> {
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if option_consumes_separate_value(arg) {
+            let _ = iter.next();
+            continue;
+        }
+        match arg.as_str() {
+            "-h" | "--help" => return Some(EarlyCliAction::Help),
+            "-V" | "--version" => return Some(EarlyCliAction::Version),
+            _ => {}
+        }
+    }
+    None
+}
+
+/// Returns `true` when background silent launch (`--minimized`, `--silent`, or `--background`)
+/// was requested and `--toggle` did not override it.
+pub fn is_start_minimized_requested(args: &[String], toggle_requested: bool) -> bool {
+    if toggle_requested {
+        return false;
+    }
+    let mut iter = args.iter().skip(1);
+    while let Some(arg) = iter.next() {
+        if arg == "--" {
+            break;
+        }
+        if option_consumes_separate_value(arg) {
+            let _ = iter.next();
+            continue;
+        }
+        if matches!(arg.as_str(), "--minimized" | "--silent" | "--background") {
+            return true;
+        }
+    }
+    false
+}
+
+/// Extracts a clean executable basename from `args[0]`, falling back to `default_name`.
+pub fn cli_binary_display_name(args: &[String], default_name: &'static str) -> String {
+    args.first()
+        .and_then(|raw| Path::new(raw).file_name())
+        .and_then(|name| name.to_str())
+        .filter(|name| !name.trim().is_empty())
+        .unwrap_or(default_name)
+        .to_owned()
+}
+
+/// Formats the single-line `--version` output string.
+pub fn format_cli_version(bin_name: &str, version: &str) -> String {
+    format!("{bin_name} {version}")
+}
+
+/// Formats the user-facing `--help` reference shared by `clipboardx` and `clipboardx-daemon`.
+pub fn format_cli_help(bin_name: &str, version: &str) -> String {
+    format!(
+        "ClipboardX {version} — Offline-first cross-platform clipboard manager & encrypted vault\n\
+         \n\
+         USAGE:\n\
+         \x20   {bin_name} [OPTIONS]\n\
+         \n\
+         OPTIONS:\n\
+         \x20   -h, --help                Print this command-line usage guide and exit\n\
+         \x20   -V, --version             Print version information and exit\n\
+         \x20       --minimized           Start silently in the background without opening the main window\n\
+         \x20       --silent, --background\n\
+         \x20                             Aliases for `--minimized`\n\
+         \x20       --toggle              Toggle the main panel of an already-running instance\n\
+         \x20       --diagnose            Print a privacy-redacted Markdown environment diagnostic report and exit\n\
+         \x20       --data-dir <PATH>     Override the active data directory (or set `CLIPBOARDX_DATA_DIR`)\n\
+         \n\
+         EXAMPLES:\n\
+         \x20   # Autostart silently on standalone Wayland compositors (Niri / Hyprland / Sway):\n\
+         \x20   {bin_name} --minimized"
+    )
+}
+
 #[cfg(test)]
 mod tests {
     use cbx_model::ClipboardWatchMode;
@@ -213,5 +306,148 @@ mod tests {
         assert_eq!(resolve_sibling_daemon_binary(&daemon), None);
 
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn counterexample_help_and_version_flags_short_circuit_before_window_launch() {
+        for flag in ["--help", "-h"] {
+            let args = vec!["clipboardx".to_owned(), flag.to_owned()];
+            assert_eq!(detect_early_cli_action(&args), Some(EarlyCliAction::Help));
+        }
+        for flag in ["--version", "-V"] {
+            let args = vec!["clipboardx-daemon".to_owned(), flag.to_owned()];
+            assert_eq!(
+                detect_early_cli_action(&args),
+                Some(EarlyCliAction::Version)
+            );
+        }
+
+        // Values bound to `--data-dir` or placed after `--` must never be mistaken for flags.
+        assert_eq!(
+            detect_early_cli_action(&[
+                "clipboardx".to_owned(),
+                "--data-dir".to_owned(),
+                "--help".to_owned(),
+            ]),
+            None
+        );
+        assert_eq!(
+            detect_early_cli_action(&[
+                "clipboardx".to_owned(),
+                "--".to_owned(),
+                "--version".to_owned(),
+            ]),
+            None
+        );
+
+        let help = format_cli_help("clipboardx-daemon", "0.8.8");
+        for expected in [
+            "--help",
+            "--version",
+            "--minimized",
+            "--silent",
+            "--background",
+            "--toggle",
+            "--diagnose",
+            "--data-dir <PATH>",
+            "clipboardx-daemon --minimized",
+        ] {
+            assert!(
+                help.contains(expected),
+                "help output missing `{expected}`:\n{help}"
+            );
+        }
+        assert_eq!(
+            format_cli_version("clipboardx", "0.8.8"),
+            "clipboardx 0.8.8"
+        );
+    }
+
+    #[test]
+    fn property_early_cli_and_minimized_parser_invariants_hold_across_arg_permutations() {
+        let mut seed: u64 = 0xCB10_0034_5EED_CAFE;
+        let mut next_u64 = || -> u64 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            seed
+        };
+
+        let silent_flags = ["--minimized", "--silent", "--background"];
+        let early_tokens = [
+            ("-h", EarlyCliAction::Help),
+            ("--help", EarlyCliAction::Help),
+            ("-V", EarlyCliAction::Version),
+            ("--version", EarlyCliAction::Version),
+        ];
+
+        for _ in 0..256 {
+            let mut args = vec!["/usr/bin/clipboardx-daemon".to_owned()];
+            let mut expected_early: Option<EarlyCliAction> = None;
+            let mut saw_silent = false;
+            let mut saw_terminator = false;
+            let len = (next_u64() % 7) as usize;
+
+            for _ in 0..len {
+                match next_u64() % 7 {
+                    0 => {
+                        args.push("--data-dir".to_owned());
+                        let val = if next_u64().is_multiple_of(2) {
+                            "--help"
+                        } else {
+                            "--minimized"
+                        };
+                        args.push(val.to_owned());
+                    }
+                    1 => {
+                        args.push(OPEN_SETTINGS_CLI_FLAG.to_owned());
+                        args.push("-V".to_owned());
+                    }
+                    2 => {
+                        let flag = silent_flags[(next_u64() as usize) % silent_flags.len()];
+                        args.push(flag.to_owned());
+                        if !saw_terminator {
+                            saw_silent = true;
+                        }
+                    }
+                    3 => {
+                        let (tok, act) = early_tokens[(next_u64() as usize) % early_tokens.len()];
+                        args.push(tok.to_owned());
+                        if !saw_terminator && expected_early.is_none() {
+                            expected_early = Some(act);
+                        }
+                    }
+                    4 => {
+                        args.push("--".to_owned());
+                        saw_terminator = true;
+                    }
+                    5 => {
+                        args.push("--toggle".to_owned());
+                    }
+                    _ => {
+                        args.push("--unknown-extra-flag".to_owned());
+                    }
+                }
+            }
+
+            assert_eq!(
+                detect_early_cli_action(&args),
+                expected_early,
+                "early action mismatch for args={args:?}"
+            );
+            assert_eq!(
+                is_start_minimized_requested(&args, false),
+                saw_silent,
+                "minimized detection mismatch when toggle=false for args={args:?}"
+            );
+            assert!(
+                !is_start_minimized_requested(&args, true),
+                "`--toggle` must always override minimized startup for args={args:?}"
+            );
+            assert_eq!(
+                cli_binary_display_name(&args, "clipboardx"),
+                "clipboardx-daemon"
+            );
+        }
     }
 }
