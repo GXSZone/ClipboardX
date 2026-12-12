@@ -4,6 +4,36 @@
 
 发版时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会优先提取本文件中对应版本标签（如 `## [v0.3.2]`）下的内容作为 GitHub Release 正文与应用内更新说明；若未手动编写，则自动基于两次标签之间的提交历史按类别生成变更列表。
 
+## [v0.8.8-beta.2] - 2026-12-12
+
+> **预览版说明 / Preview Release Notice**：本版本为面向 Linux 极致低占用与秒级瞬时唤醒验证的 **Beta 预览版**（不影响正式通道 `v0.8.7`）。重点落地 **Linux 零 GPU 极简常驻守护进程 + 短命 UI-Worker 双进程物理隔离架构**、**Vulkan 优先跳过 Mesa EGL/GL 2.6 秒冷探测**，以及 **0.1ms Unix Domain Socket 即时唤醒通道**。
+
+### ⚡ Linux 极简双进程常驻与瞬时唤醒彻底重构（#22）
+- **零 GPU 极简常驻守护进程 + 按需短命 UI-Worker 双进程物理隔离**：
+  - 彻底突破单进程下 `libvulkan_radeon` / `libLLVM` / Mesa / 字体缓存卸载后仍常驻 70+ MB 匿名内存的物理天花板：Linux 常驻主进程不再初始化任何 GPUI、Vulkan、EGL、Mesa 或字体管线，仅运行无热索引的极简存储引擎、剪贴板监听与 X11 选区所有权守护、KSNI D-Bus 系统托盘、全局热键、30 秒机密剪贴板自毁器与串行自动粘贴/自动填充执行器；
+  - 呼出面板或打开设置时通过匿名管道即时拉起短命 `--ui-worker` 子进程（首屏仅预热前 200 条实现 `< 3ms` 数据就绪，首帧渲染后 120ms 后台无感扩充至完整 5,000 条热索引）；隐藏面板且无活跃桌面贴纸/模态弹窗/后台下载时，UI 子进程优雅退出，由 Linux 内核物理回收 100% GPU、驱动与字体内存；
+  - 完整保留密码保险箱跨开窗会话连续性（通过 `Zeroizing` 内存 DEK 短时接力并严格遵守超时/手动锁定/一次会话策略）、X11 选区持久化、防回环写入、机密自毁与设置热重载；可通过 `CLIPBOARDX_SINGLE_PROCESS=1` 一键回切单进程诊断模式。
+- **消除每次开窗 2.6 秒卡顿：Vulkan 优先分阶段初始化（上游补丁更新）**：
+  - 根因定位 `wgpu-core` 并发探测 `Backends::VULKAN | Backends::GL` 触发同步 Mesa EGL/OpenGL (`radeonsi`) 上下文冷初始化耗时 ~2.6 秒；改造 `gpui-pre-wgpu` 为 **Vulkan 优先、仅在 Vulkan 不可用时惰性回退 OpenGL**（支持 `GPUI_WGPU_BACKENDS=vulkan|gl|all`），并输出精确毫秒级分阶段 GPU 初始化日志（`instance` / `surface` / `enumerate` / `device` / `pipelines`），同时取消单进程默认 2 秒主动卸载 GPU 上下文。
+- **0.1ms Unix Domain Socket 即时唤醒通道**：
+  - 在 Linux 平台落地纯安全零轮询 Unix Domain Socket（`$XDG_RUNTIME_DIR/clipboardx-wakeup-<user>.sock`，`0600` 权限，RAII 自动清理），彻底消除原先 `clipboardx --toggle` 依赖文件信号轮询引入的最高 280ms 隐形唤醒延迟与空转唤醒。
+- **Linux 双会话 + 双进程物理内存红线 CI 门禁**：
+  - Linux CI 新增真实 Weston Wayland 下的 `--daemon-smoke-test` 全周期实弹校验：自动采样 UI 子进程退出后的 `/proc/<pid>/status` 实测 `VmRSS` / `RssAnon` / `Pss`，并硬断言常驻守护进程 `/proc/<pid>/maps` 零加载 `libvulkan` / `libEGL` / `libGL.so` / `libLLVM`。
+
+---
+
+### ⚡ Linux Zero-GPU Thin Daemon, Instant Vulkan-First Wakeup & Sub-ms Socket IPC (English)
+- **Linux Dual-Process Zero-GPU Thin Daemon + Ephemeral UI-Worker (#22)**:
+  - Splits the Linux runtime into a resident zero-GPU thin daemon (owning headless SQLite persistence without preloaded hot-index bloat, clipboard watching & X11 selection ownership, KSNI D-Bus tray, global hotkeys, 30s confidential scrubber, and serial paste/autofill executor) and an on-demand `--ui-worker` GPUI child process communicating over framed anonymous stdio pipes;
+  - UI workers hydrate only the top 200 items before first paint (`< 3ms` data readiness) and asynchronously expand to the full 5,000-item hot index 120ms later, then exit cleanly upon panel dismissal (when no pin stickers, modal dialogs, color loupe, or active downloads remain) so the Linux kernel physically reclaims 100% of Vulkan/Mesa/font pages;
+  - Preserves vault timeout/session continuity via a zeroizing in-memory DEK handoff cache, full X11 selection ownership, self-write suppression, and live settings reload (`CLIPBOARDX_SINGLE_PROCESS=1` available for single-process diagnostics).
+- **Eliminated 2.6s Window-Open Stall via Staged Vulkan-First WGPU Initialization**:
+  - Updated `GXSZone/gpui-pre-patches` so `WgpuRenderer` probes `Backends::VULKAN` first and falls back to `Backends::GL` lazily only if Vulkan fails (`GPUI_WGPU_BACKENDS=vulkan|gl|all`), skipping expensive synchronous Mesa EGL/OpenGL cold probes and emitting per-stage millisecond timing logs while making single-process idle `WgpuContext` teardown opt-in.
+- **Sub-Millisecond Unix Domain Socket Wakeup**:
+  - Added a pure-safe `$XDG_RUNTIME_DIR/clipboardx-wakeup-<user>.sock` (`0600`, RAII cleanup) wakeup listener for Linux, removing up to 280ms of polling latency when invoking `clipboardx --toggle` via compositor bindings.
+- **Linux Dual-Process RSS & Zero-GPU-Load CI Gate**:
+  - Extended `tools/linux-sandbox/verify-linux-sessions.sh` with `--daemon-smoke-test` under headless Weston Wayland, asserting post-UI-worker-exit `/proc/<pid>/status` memory bounds and verifying zero `libvulkan`/`libEGL`/`libGL.so`/`libLLVM` mappings in the resident thin daemon.
+
 ## [v0.8.8-beta.1] - 2026-12-11
 
 > **预览版说明 / Preview Release Notice**：本版本为面向尝鲜与问题验证的 **Beta 预览版**（不影响正式通道 `v0.8.7`）。重点验证 **Linux 零窗口空闲自动释放 `WgpuContext`（深度压降 Vulkan 待机内存）**、**修复上游 Linux 单色 Emoji 纹理越界报错**，以及 **全数据目录磁盘空间硬封顶与换盘迁移瞬态隔离重构**。

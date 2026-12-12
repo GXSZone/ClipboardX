@@ -11,6 +11,7 @@ use cbx_model::{
     PendingEvictionStats, PinMoveDirection, StorageError, TagSummary, VaultEntryDraft,
     VaultEntryId, VaultRowMeta, VaultSecretDetail, VaultUnlockPolicy,
 };
+use zeroize::Zeroizing;
 
 use crate::hot_index::{DEFAULT_HOT_INDEX_SOFT_CAP, HotIndex};
 use crate::ingest_coalesce::{TransientBorrowTracker, is_safe_to_retract_transient};
@@ -54,6 +55,7 @@ pub struct CoreEngine {
     vault: VaultService,
     hot_index: HotIndex,
     hot_soft_cap: usize,
+    daemon_headless: bool,
     borrow_tracker: TransientBorrowTracker,
     view_filter: ViewFilterState,
     config: AppConfig,
@@ -101,6 +103,7 @@ impl CoreEngine {
             vault,
             hot_index,
             hot_soft_cap,
+            daemon_headless: false,
             borrow_tracker,
             view_filter: ViewFilterState::default(),
             config,
@@ -113,6 +116,60 @@ impl CoreEngine {
         };
         engine.publish_snapshot()?;
         Ok(engine)
+    }
+
+    /// Bootstraps a minimal headless [`CoreEngine`] for a thin background daemon with zero
+    /// resident [`HotIndex`] preloading and zero snapshot materialization overhead.
+    pub fn daemon_headless(
+        service: ClipboardService,
+        vault: VaultService,
+        config: AppConfig,
+        wakeup: Option<EngineWakeup>,
+    ) -> Result<Self, ClipboardXError> {
+        vault.set_lock_config(config.vault_unlock_policy, config.vault_timeout_minutes);
+        let snapshot_cell = Arc::new(ArcSwap::from_pointee(RenderSnapshot::empty()));
+        service.shrink_memory();
+        Ok(Self {
+            service,
+            vault,
+            hot_index: HotIndex::new(0),
+            hot_soft_cap: 0,
+            daemon_headless: true,
+            borrow_tracker: TransientBorrowTracker::new(),
+            view_filter: ViewFilterState::default(),
+            config,
+            groups_cache: Arc::from([]),
+            tags_cache: Arc::from([]),
+            pending_eviction_cache: PendingEvictionStats::default(),
+            snapshot_cell,
+            revision: 0,
+            wakeup,
+        })
+    }
+
+    /// Expands the resident [`HotIndex`] capacity asynchronously after an ultra-fast initial
+    /// first-screen hydration so startup stays instant while subsequent searches hit warm RAM.
+    pub fn expand_hot_index(&mut self, new_soft_cap: usize) -> Result<(), ClipboardXError> {
+        if self.daemon_headless || new_soft_cap <= self.hot_soft_cap {
+            return Ok(());
+        }
+        self.hot_soft_cap = new_soft_cap;
+        self.reload_hot_index()?;
+        self.publish_snapshot()
+    }
+
+    /// Exports a zeroizing copy of the unlocked vault DEK without renewing idle expiration.
+    pub fn export_vault_dek(&self) -> Option<Zeroizing<[u8; 32]>> {
+        self.vault.export_unlocked_dek()
+    }
+
+    /// Restores an unlocked vault session from a zeroizing DEK handed over by the thin daemon.
+    pub fn restore_vault_dek(&mut self, dek: Zeroizing<[u8; 32]>) -> Result<(), ClipboardXError> {
+        self.vault.restore_unlocked_session_with_dek(dek)?;
+        if !self.daemon_headless {
+            self.publish_snapshot()?;
+        }
+        Ok(())
     }
 
     /// Returns a lock-free [`SnapshotReadHandle`] for UI consumers.
@@ -286,6 +343,12 @@ impl CoreEngine {
             let _ = self.hot_index.remove(transient_id);
         }
 
+        if self.daemon_headless {
+            self.service.shrink_memory();
+            self.notify_daemon_mutation();
+            return Ok(Some(id));
+        }
+
         self.upsert_hot_item_from_storage(id)?;
         self.hot_index
             .set_total_db_count(self.service.total_count()?);
@@ -440,6 +503,11 @@ impl CoreEngine {
         ocr_text: &str,
     ) -> Result<(), ClipboardXError> {
         self.service.update_ocr_text(id, ocr_text)?;
+        if self.daemon_headless {
+            self.service.shrink_memory();
+            self.notify_daemon_mutation();
+            return Ok(());
+        }
         let _ = self.hot_index.update_ocr_text(id, ocr_text);
         self.publish_snapshot()
     }
@@ -697,9 +765,14 @@ impl CoreEngine {
             .service
             .purge_expired_otp(self.config.auto_expire_otp_seconds)?;
         if deleted > 0 {
-            self.reload_hot_index()?;
-            self.refresh_tags_and_eviction_cache()?;
-            self.publish_snapshot()?;
+            if self.daemon_headless {
+                self.service.shrink_memory();
+                self.notify_daemon_mutation();
+            } else {
+                self.reload_hot_index()?;
+                self.refresh_tags_and_eviction_cache()?;
+                self.publish_snapshot()?;
+            }
         }
         Ok(deleted)
     }
@@ -707,9 +780,14 @@ impl CoreEngine {
     pub fn prune_retention(&mut self) -> Result<usize, ClipboardXError> {
         let deleted = self.service.prune_retention(&self.config.retention)?;
         if deleted > 0 {
-            self.reload_hot_index()?;
-            self.refresh_tags_and_eviction_cache()?;
-            self.publish_snapshot()?;
+            if self.daemon_headless {
+                self.service.shrink_memory();
+                self.notify_daemon_mutation();
+            } else {
+                self.reload_hot_index()?;
+                self.refresh_tags_and_eviction_cache()?;
+                self.publish_snapshot()?;
+            }
         }
         Ok(deleted)
     }
@@ -1066,6 +1144,13 @@ impl CoreEngine {
         let candidate = self.service.load_hot_candidate_by_id(id)?;
         self.hot_index.upsert(candidate);
         Ok(())
+    }
+
+    fn notify_daemon_mutation(&mut self) {
+        self.revision = self.revision.saturating_add(1);
+        if let Some(cb) = &self.wakeup {
+            cb(self.revision);
+        }
     }
 
     fn publish_snapshot(&mut self) -> Result<(), ClipboardXError> {

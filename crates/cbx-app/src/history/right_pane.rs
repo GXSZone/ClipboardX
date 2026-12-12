@@ -53,6 +53,7 @@ impl HistoryPanel {
 
     pub(super) fn lock_vault_now(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         let _ = self.runtime.engine.lock_vault();
+        self.runtime.notify_daemon_vault_locked();
         let _ = self.runtime.engine.cas_thumb_bytes();
         self.selected_vault = None;
         self.revealed_vault_secret = None;
@@ -155,6 +156,7 @@ impl HistoryPanel {
 
         match res {
             Ok(()) => {
+                self.runtime.sync_daemon_vault_dek_after_unlock();
                 self.vault_ui.unlock_error = None;
                 self.vault_ui.unlock_key_mismatch = false;
                 self.vault_ui
@@ -629,6 +631,7 @@ impl HistoryPanel {
                     });
                     match p.runtime.engine.try_unlock_vault_trusted() {
                         Ok(true) => {
+                            p.runtime.sync_daemon_vault_dek_after_unlock();
                             p.vault_ui.unlock_error = None;
                             p.vault_ui.unlock_key_mismatch = false;
                             p.focus_for_trigger(
@@ -677,6 +680,7 @@ impl HistoryPanel {
                         cx.notify();
                         return;
                     }
+                    p.runtime.notify_daemon_vault_locked();
                     p.revealed_vault_secret = None;
                     p.vault_ui.unlock_error = None;
                     p.vault_ui.unlock_key_mismatch = false;

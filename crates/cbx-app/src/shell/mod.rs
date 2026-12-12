@@ -53,8 +53,8 @@ use crate::platform_bridge::{
 use crate::runtime::{AppRuntime, UiEvent};
 use crate::shell::capsule::CAPSULE_IDLE_WIDTH;
 use crate::shell::effect_executor::{
-    MainWindowPlacement, MainWindowShowAction, bump_effect_gen,
-    compute_initial_popup_window_bounds, passive_panel_show_action,
+    MainWindowPlacement, MainWindowShowAction, bump_effect_gen, can_exit_ephemeral_ui_worker,
+    compute_initial_popup_window_bounds, handle_worker_ui_events, passive_panel_show_action,
     resolve_panel_placement_with_platform, schedule_main_window_hide,
     schedule_main_window_placement, sync_native_shadow_region,
 };
@@ -172,6 +172,17 @@ impl ShellController {
     /// Launches the background adaptive event pump and opens the initial floating panel
     /// (or parks quietly in capsule/tray standby when `--minimized` is requested at OS login).
     pub fn start(runtime: Rc<AppRuntime>, start_minimized: bool, cx: &mut App) {
+        Self::start_with_initial_settings(runtime, start_minimized, None, cx);
+    }
+
+    /// Launches the shell controller, optionally opening directly into a specific settings tab
+    /// (used by ephemeral `--ui-worker --open-settings <tab>` spawns from the thin daemon).
+    pub fn start_with_initial_settings(
+        runtime: Rc<AppRuntime>,
+        start_minimized: bool,
+        initial_settings_tab: Option<SettingsTab>,
+        cx: &mut App,
+    ) {
         let (action_tx, action_rx) = mpsc::channel();
         let (tray_menu_tx, tray_menu_rx) = mpsc::channel();
         let (pin_close_tx, pin_close_rx) = mpsc::channel();
@@ -296,7 +307,9 @@ impl ShellController {
         .detach();
         controller.borrow_mut().weak_self = Rc::downgrade(&controller);
 
-        if start_minimized {
+        if let Some(tab) = initial_settings_tab {
+            controller.borrow_mut().show_settings_tab_inline(tab, cx);
+        } else if start_minimized {
             let blur_mode = effective_blur_behavior(&controller.borrow().runtime.snapshot_config());
             if blur_mode == WindowBlurBehavior::DockRightCapsule {
                 controller.borrow_mut().park_initial_capsule_standby(cx);
@@ -828,6 +841,17 @@ impl ShellController {
                         if let Ok(mut sm) = shell.runtime.trigger_sm.lock() {
                             sm.mark_shown();
                         }
+                        if shell.runtime.is_ephemeral_ui_worker() {
+                            shell.runtime.signal_worker_ready_once();
+                            let rt_expand = Rc::clone(&shell.runtime);
+                            cx.spawn(async move |cx| {
+                                cx.background_executor()
+                                    .timer(Duration::from_millis(120))
+                                    .await;
+                                rt_expand.expand_hot_index_if_needed();
+                            })
+                            .detach();
+                        }
                     }
                     (Err(err), _) => {
                         tracing::error!(error = %err, "failed to open ClipboardX floating panel");
@@ -1174,7 +1198,9 @@ impl ShellController {
 
         let now = Instant::now();
         let cfg = self.runtime.snapshot_config();
-        self.sync_tray_visibility_and_retry(cfg.show_tray_icon, now, cx);
+        if !self.runtime.is_ephemeral_ui_worker() {
+            self.sync_tray_visibility_and_retry(cfg.show_tray_icon, now, cx);
+        }
         self.sync_fullscreen_capsule_visibility(&cfg, now, cx);
         self.poll_mouse_hold_trigger(&cfg, now, cx);
 
@@ -1304,10 +1330,13 @@ impl ShellController {
 
         let updates = self.runtime.drain_ui_events();
         if !updates.is_empty() {
-            if updates.contains(&UiEvent::ShutdownAndRelaunch) {
+            if updates.contains(&UiEvent::ShutdownAndRelaunch)
+                || updates.contains(&UiEvent::WorkerShutdown)
+            {
                 self.shutdown_and_quit(cx);
                 return;
             }
+            let worker_state_changed = handle_worker_ui_events(self, &updates, cx);
             if updates.contains(&UiEvent::TogglePanelFromCli) {
                 if self.is_full_panel_visible(cx) {
                     self.dismiss_panel_explicitly(360, cx);
@@ -1318,7 +1347,8 @@ impl ShellController {
                 self.show_panel(cx);
             }
             let config_changed = updates.contains(&UiEvent::ConfigUpdated);
-            let history_changed = updates.contains(&UiEvent::HistoryUpdated);
+            let history_changed =
+                updates.contains(&UiEvent::HistoryUpdated) || worker_state_changed;
             let update_changed = updates.contains(&UiEvent::UpdateStateChanged);
             let toast_changed = updates.contains(&UiEvent::ToastUpdated);
             if config_changed {
@@ -1351,7 +1381,13 @@ impl ShellController {
                     .platform
                     .window_frame
                     .set_main_window_capture_protection(latest_cfg.hide_from_screen_capture);
-                self.sync_tray_visibility_and_retry(latest_cfg.show_tray_icon, Instant::now(), cx);
+                if !self.runtime.is_ephemeral_ui_worker() {
+                    self.sync_tray_visibility_and_retry(
+                        latest_cfg.show_tray_icon,
+                        Instant::now(),
+                        cx,
+                    );
+                }
                 self.sync_pin_stickers_theme(cx);
             }
             if let Some((handle, view)) = &self.active_window {
@@ -1423,6 +1459,10 @@ impl ShellController {
         } else {
             self.quiet_idle_since = None;
             self.idle_reclaim_tier = IdleReclaimTier::Active;
+        }
+
+        if self.runtime.is_ephemeral_ui_worker() && can_exit_ephemeral_ui_worker(self) {
+            self.shutdown_and_quit(cx);
         }
     }
 }

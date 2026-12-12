@@ -156,8 +156,16 @@ pub enum EngineCommand {
         reply: Option<Sender<Result<usize, ClipboardXError>>>,
     },
     ShrinkMemory,
+    ExpandHotIndex(usize),
     ReloadFromStorage {
         reply: Option<Sender<Result<(), ClipboardXError>>>,
+    },
+    ExportVaultDek {
+        reply: Sender<Option<Zeroizing<[u8; 32]>>>,
+    },
+    RestoreVaultDek {
+        dek: Zeroizing<[u8; 32]>,
+        reply: Sender<Result<(), ClipboardXError>>,
     },
     TryUnlockVaultTrusted {
         reply: Sender<Result<bool, ClipboardXError>>,
@@ -623,6 +631,24 @@ impl CoreEngineActor {
 
     pub fn shrink_memory(&self) -> Result<(), ClipboardXError> {
         self.send(EngineCommand::ShrinkMemory)
+    }
+
+    pub fn expand_hot_index(&self, soft_cap: usize) -> Result<(), ClipboardXError> {
+        self.send(EngineCommand::ExpandHotIndex(soft_cap))
+    }
+
+    pub fn export_vault_dek(&self) -> Result<Option<Zeroizing<[u8; 32]>>, ClipboardXError> {
+        let (tx, rx) = crossbeam_channel::bounded(1);
+        self.send(EngineCommand::ExportVaultDek { reply: tx })?;
+        rx.recv().map_err(|_| {
+            ClipboardXError::Storage(StorageError::Database(
+                "engine actor disconnected".to_owned(),
+            ))
+        })
+    }
+
+    pub fn restore_vault_dek(&self, dek: Zeroizing<[u8; 32]>) -> Result<(), ClipboardXError> {
+        self.request(|reply| EngineCommand::RestoreVaultDek { dek, reply })
     }
 
     pub fn reload_from_storage(&self) -> Result<(), ClipboardXError> {
@@ -1121,9 +1147,20 @@ fn run_actor_loop(mut engine: CoreEngine, rx: Receiver<EngineCommand>) {
             EngineCommand::ShrinkMemory => {
                 engine.shrink_memory();
             }
+            EngineCommand::ExpandHotIndex(cap) => {
+                if let Err(err) = engine.expand_hot_index(cap) {
+                    tracing::warn!(error = %err, "CoreEngineActor expand_hot_index failed");
+                }
+            }
             EngineCommand::ReloadFromStorage { reply } => {
                 let res = engine.reload_from_storage();
                 send_opt_reply(reply, res);
+            }
+            EngineCommand::ExportVaultDek { reply } => {
+                let _ = reply.send(engine.export_vault_dek());
+            }
+            EngineCommand::RestoreVaultDek { dek, reply } => {
+                let _ = reply.send(engine.restore_vault_dek(dek));
             }
             EngineCommand::TryUnlockVaultTrusted { reply } => {
                 let _ = reply.send(engine.try_unlock_vault_trusted());

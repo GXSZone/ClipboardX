@@ -45,14 +45,14 @@ enum WorkerHotkeyCommand {
 /// Pure-safe [`HotkeySubscription`] proxy keeping a potentially `!Send` OS subscription handle
 /// on the background worker thread that performed blocking XDG Desktop Portal D-Bus shortcut
 /// registration, preventing cold-start UI freezes on Wayland sessions.
-pub(super) struct WorkerOwnedHotkeySubscription {
+pub(crate) struct WorkerOwnedHotkeySubscription {
     ready: Arc<AtomicBool>,
     hook_active: Arc<AtomicBool>,
     cmd_tx: Mutex<Sender<WorkerHotkeyCommand>>,
 }
 
 impl WorkerOwnedHotkeySubscription {
-    pub(super) fn spawn<F>(register_fn: F, on_ready: impl FnOnce() + Send + 'static) -> Self
+    pub(crate) fn spawn<F>(register_fn: F, on_ready: impl FnOnce() + Send + 'static) -> Self
     where
         F: FnOnce() -> Result<Box<dyn HotkeySubscription>, cbx_model::PlatformError>
             + Send
@@ -137,23 +137,23 @@ impl Drop for WorkerOwnedHotkeySubscription {
     }
 }
 
-pub(super) struct ClipboardWatcherDeps {
-    pub(super) platform: Arc<PlatformBundle>,
-    pub(super) gate: CaptureGate,
-    pub(super) engine: CoreEngineActor,
-    pub(super) config: Arc<Mutex<AppConfig>>,
-    pub(super) paused: Arc<AtomicBool>,
-    pub(super) ocr_tx: Sender<ClipItemId>,
-    pub(super) ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
-    pub(super) paste_queue: Arc<Mutex<SequentialPasteQueue>>,
-    pub(super) ui_tx: Sender<UiEvent>,
-    pub(super) ui_wakeup: UiWakeupSlot,
+pub(crate) struct ClipboardWatcherDeps {
+    pub(crate) platform: Arc<PlatformBundle>,
+    pub(crate) gate: CaptureGate,
+    pub(crate) engine: CoreEngineActor,
+    pub(crate) config: Arc<Mutex<AppConfig>>,
+    pub(crate) paused: Arc<AtomicBool>,
+    pub(crate) ocr_tx: Sender<ClipItemId>,
+    pub(crate) ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
+    pub(crate) paste_queue: Arc<Mutex<SequentialPasteQueue>>,
+    pub(crate) ui_tx: Sender<UiEvent>,
+    pub(crate) ui_wakeup: UiWakeupSlot,
 }
 
 /// Starts the background OS clipboard watcher with duplicate-burst coalescing, sensitive/regex
 /// skip evaluation, continuous paste-queue recording, automatic image OCR queueing, and post-image
 /// working-set trimming.
-pub(super) fn start_background_clipboard_watcher(
+pub(crate) fn start_background_clipboard_watcher(
     deps: ClipboardWatcherDeps,
 ) -> Option<Box<dyn ClipboardWatchSubscription>> {
     let ClipboardWatcherDeps {
@@ -458,17 +458,17 @@ pub(super) fn spawn_background_maintenance(
         .ok();
 }
 
-pub(super) struct OcrWorkerDeps {
-    pub(super) platform: Arc<PlatformBundle>,
-    pub(super) engine: CoreEngineActor,
-    pub(super) config: Arc<Mutex<AppConfig>>,
-    pub(super) plugins_dir: PathBuf,
-    pub(super) ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
-    pub(super) ui_tx: Sender<UiEvent>,
-    pub(super) ui_wakeup: UiWakeupSlot,
+pub(crate) struct OcrWorkerDeps {
+    pub(crate) platform: Arc<PlatformBundle>,
+    pub(crate) engine: CoreEngineActor,
+    pub(crate) config: Arc<Mutex<AppConfig>>,
+    pub(crate) plugins_dir: PathBuf,
+    pub(crate) ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
+    pub(crate) ui_tx: Sender<UiEvent>,
+    pub(crate) ui_wakeup: UiWakeupSlot,
 }
 
-pub(super) fn spawn_background_ocr_worker(deps: OcrWorkerDeps, ocr_rx: Receiver<ClipItemId>) {
+pub(crate) fn spawn_background_ocr_worker(deps: OcrWorkerDeps, ocr_rx: Receiver<ClipItemId>) {
     let OcrWorkerDeps {
         platform,
         engine,

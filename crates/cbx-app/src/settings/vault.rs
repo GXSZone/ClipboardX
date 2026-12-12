@@ -61,6 +61,7 @@ impl SettingsView {
 
         match res {
             Ok(()) => {
+                self.runtime.sync_daemon_vault_dek_after_unlock();
                 self.vault_old_pass_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
                 self.vault_new_pass_input
@@ -225,6 +226,7 @@ impl SettingsView {
                             let locale = cfg.locale;
                             move |this, _, _, cx| {
                                 let _ = rt_lock.engine.lock_vault();
+                                rt_lock.notify_daemon_vault_locked();
                                 rt_lock.notify_ui(UiEvent::HistoryUpdated);
                                 let msg = bi(
                                     locale,
@@ -280,8 +282,10 @@ impl SettingsView {
                     let cur_snap = rt_pol_1.render_snapshot();
                     if cur_snap.vault_unlocked {
                         let _ = rt_pol_1.engine.enable_vault_trusted_while_unlocked();
-                    } else if cur_snap.vault_exists {
-                        let _ = rt_pol_1.engine.try_unlock_vault_trusted();
+                    } else if cur_snap.vault_exists
+                        && rt_pol_1.engine.try_unlock_vault_trusted().unwrap_or(false)
+                    {
+                        rt_pol_1.sync_daemon_vault_dek_after_unlock();
                     }
                     rt_pol_1.update_config(|c| {
                         c.vault_unlock_policy = VaultUnlockPolicy::TrustedDeviceNoPrompt;

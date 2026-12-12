@@ -9,6 +9,7 @@ use cbx_model::{
     VaultRowMeta, VaultSecretDetail, VaultUnlockPolicy,
 };
 use cbx_storage::VaultStore;
+use zeroize::Zeroizing;
 
 use crate::pinyin_index::build_pinyin_index;
 
@@ -113,6 +114,20 @@ impl VaultService {
         if cache_trusted {
             self.store.enable_trusted_cache(&*self.secret_store)?;
         }
+        Ok(())
+    }
+
+    /// Exports a zeroizing copy of the currently active in-memory DEK without renewing timeout.
+    pub fn export_unlocked_dek(&self) -> Option<Zeroizing<[u8; 32]>> {
+        self.store.export_unlocked_dek()
+    }
+
+    /// Restores an unlocked session directly from a zeroizing DEK handed over via daemon IPC.
+    pub fn restore_unlocked_session_with_dek(
+        &self,
+        dek: Zeroizing<[u8; 32]>,
+    ) -> Result<(), ClipboardXError> {
+        self.store.restore_unlocked_session_with_dek(dek)?;
         Ok(())
     }
 

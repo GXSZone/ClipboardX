@@ -1,0 +1,237 @@
+//! Magic-prefixed line-delimited JSON-RPC framing over anonymous parent/child stdio pipes
+//! coordinating the zero-GPU thin background daemon and ephemeral GPUI UI worker process.
+
+use cbx_model::{
+    ClipboardPayload, ClipboardWriteBatch, ForegroundWindowToken, SettingsTab, VaultCategory,
+    VaultSecretDetail,
+};
+use cbx_platform::AutofillAction;
+use serde::{Deserialize, Serialize};
+use zeroize::Zeroizing;
+
+/// Magic frame prefix ensuring stray C-library or GPU driver stdout noise is safely ignored.
+pub const IPC_FRAME_PREFIX: &str = "CBX_IPC_V1:";
+
+/// Messages sent from the resident thin daemon to the ephemeral UI worker via child `stdin`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum DaemonToWorkerMsg {
+    Ack {
+        req_id: u64,
+        ok: bool,
+        error: Option<String>,
+    },
+    VaultDekReply {
+        req_id: u64,
+        dek_hex: Option<String>,
+    },
+    ShowPanel,
+    TogglePanel,
+    OpenSettings {
+        tab: Option<SettingsTab>,
+    },
+    HistoryUpdated,
+    PausedChanged {
+        paused: bool,
+    },
+    IgnoreNextCopyChanged {
+        armed: bool,
+    },
+    Shutdown,
+}
+
+/// Messages sent from the ephemeral UI worker to the resident thin daemon via child `stdout`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkerToDaemonMsg {
+    Ready,
+    WriteClipboardBatch {
+        req_id: u64,
+        batch: ClipboardWriteBatch,
+    },
+    WriteClipboardPayload {
+        req_id: u64,
+        payload: ClipboardPayload,
+    },
+    WriteConfidentialText {
+        req_id: u64,
+        secret: String,
+    },
+    AutoPaste {
+        target: Option<ForegroundWindowToken>,
+        label: String,
+    },
+    VaultAutofill {
+        target: Option<ForegroundWindowToken>,
+        username: String,
+        password: String,
+        totp_code: Option<String>,
+        auto_submit: bool,
+        action_code: u8,
+        restore_clipboard: bool,
+    },
+    CacheVaultDek {
+        dek_hex: String,
+    },
+    QueryVaultDek {
+        req_id: u64,
+    },
+    LockVaultSession,
+    ReloadConfig,
+    SetPaused {
+        paused: bool,
+    },
+    ArmIgnoreNextCopy,
+    QuitDaemon,
+    RelaunchDaemon,
+}
+
+/// Encodes an IPC message into a single newline-terminated magic-prefixed frame.
+pub fn encode_ipc_frame<T: Serialize>(msg: &T) -> Result<String, serde_json::Error> {
+    let json = serde_json::to_string(msg)?;
+    Ok(format!("{IPC_FRAME_PREFIX}{json}\n"))
+}
+
+/// Decodes a line from an IPC pipe, returning `None` for non-framed noise lines.
+pub fn decode_ipc_frame<T: for<'de> Deserialize<'de>>(line: &str) -> Option<T> {
+    let trimmed = line.trim_end_matches(['\r', '\n']);
+    let payload = trimmed.strip_prefix(IPC_FRAME_PREFIX)?;
+    serde_json::from_str(payload).ok()
+}
+
+/// Encodes a 32-byte vault DEK into a zeroizing 64-character lowercase hex string.
+pub fn encode_dek_hex(dek: &[u8; 32]) -> Zeroizing<String> {
+    const HEX: &[u8; 16] = b"0123456789abcdef";
+    let mut out = Zeroizing::new(String::with_capacity(64));
+    for &b in dek {
+        out.push(HEX[(b >> 4) as usize] as char);
+        out.push(HEX[(b & 0x0f) as usize] as char);
+    }
+    out
+}
+
+/// Decodes a 64-character hex string into a zeroizing 32-byte vault DEK.
+pub fn decode_dek_hex(raw: &str) -> Option<Zeroizing<[u8; 32]>> {
+    let bytes = raw.trim().as_bytes();
+    if bytes.len() != 64 {
+        return None;
+    }
+    let mut dek = Zeroizing::new([0u8; 32]);
+    let hex_val = |b: u8| -> Option<u8> {
+        match b {
+            b'0'..=b'9' => Some(b - b'0'),
+            b'a'..=b'f' => Some(b - b'a' + 10),
+            b'A'..=b'F' => Some(b - b'A' + 10),
+            _ => None,
+        }
+    };
+    for (idx, chunk) in bytes.as_chunks::<2>().0.iter().enumerate() {
+        let hi = hex_val(chunk[0])?;
+        let lo = hex_val(chunk[1])?;
+        dek[idx] = (hi << 4) | lo;
+    }
+    Some(dek)
+}
+
+/// Encodes an [`AutofillAction`] variant into a compact wire opcode.
+pub const fn encode_autofill_action(action: AutofillAction) -> u8 {
+    match action {
+        AutofillAction::FullSequence => 0,
+        AutofillAction::UsernameOnly => 1,
+        AutofillAction::PasswordOnly => 2,
+    }
+}
+
+/// Decodes a wire opcode back into [`AutofillAction`].
+pub const fn decode_autofill_action(code: u8) -> AutofillAction {
+    match code {
+        1 => AutofillAction::UsernameOnly,
+        2 => AutofillAction::PasswordOnly,
+        _ => AutofillAction::FullSequence,
+    }
+}
+
+/// Builds a transient [`VaultSecretDetail`] for daemon-side serial autofill execution.
+pub fn build_transient_autofill_secret(
+    username: String,
+    password: String,
+    totp_secret: Option<String>,
+    auto_submit: bool,
+) -> VaultSecretDetail {
+    VaultSecretDetail {
+        id: cbx_model::VaultEntryId(0),
+        title: String::new(),
+        username,
+        password,
+        login_url: String::new(),
+        category: VaultCategory::Common,
+        totp_secret: totp_secret.unwrap_or_default(),
+        note: String::new(),
+        auto_submit,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn frame_codec_roundtrips_messages_and_ignores_driver_stdout_noise() {
+        let msg = WorkerToDaemonMsg::WriteConfidentialText {
+            req_id: 42,
+            secret: "top-secret".to_owned(),
+        };
+        let encoded = encode_ipc_frame(&msg).unwrap_or_default();
+        assert!(encoded.starts_with(IPC_FRAME_PREFIX));
+        assert!(encoded.ends_with('\n'));
+        assert_eq!(decode_ipc_frame::<WorkerToDaemonMsg>(&encoded), Some(msg));
+
+        // Stray Vulkan/Mesa driver lines without the magic prefix are safely dropped.
+        assert_eq!(
+            decode_ipc_frame::<WorkerToDaemonMsg>("MESA-INTEL: warning: something\n"),
+            None
+        );
+        assert_eq!(
+            decode_ipc_frame::<DaemonToWorkerMsg>("CBX_IPC_V1:{invalid json}\n"),
+            None
+        );
+    }
+
+    #[test]
+    fn autofill_action_opcodes_roundtrip_all_variants() {
+        for action in [
+            AutofillAction::FullSequence,
+            AutofillAction::UsernameOnly,
+            AutofillAction::PasswordOnly,
+        ] {
+            assert_eq!(
+                decode_autofill_action(encode_autofill_action(action)),
+                action
+            );
+        }
+    }
+
+    #[test]
+    fn property_dek_hex_roundtrips_all_byte_patterns_and_rejects_malformed_inputs() {
+        for seed in 0u8..=255 {
+            let mut raw = [0u8; 32];
+            for (idx, slot) in raw.iter_mut().enumerate() {
+                *slot = seed.wrapping_mul(37).wrapping_add(idx as u8);
+            }
+            let hex = encode_dek_hex(&raw);
+            assert_eq!(hex.len(), 64);
+            let decoded = decode_dek_hex(&hex);
+            assert_eq!(decoded.as_deref(), Some(&raw));
+        }
+
+        for bad in [
+            "",
+            "abcd",
+            &"zz".repeat(32),
+            &"00".repeat(31),
+            &"00".repeat(33),
+        ] {
+            assert!(decode_dek_hex(bad).is_none());
+        }
+    }
+}

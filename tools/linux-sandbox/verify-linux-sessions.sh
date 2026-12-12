@@ -1,7 +1,8 @@
 #!/usr/bin/env bash
 # Verifies ClipboardX native startup, encrypted database bootstrap, KSNI D-Bus tray
-# initialization, and full window close/reopen lifecycle across isolated X11 (Xvfb)
-# and headless Wayland (Weston X11-nested software compositor with wl_seat) sessions.
+# initialization, full window close/reopen lifecycle across isolated X11 (Xvfb) and
+# headless Wayland (Weston X11-nested software compositor with wl_seat) sessions, and
+# the zero-GPU thin daemon dual-process RSS & zero-driver-load guarantees.
 
 set -euo pipefail
 
@@ -17,11 +18,11 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "[1/2] Running X11 session smoke test (Xvfb + D-Bus + Lavapipe)..."
+echo "[1/3] Running X11 single-process smoke test (Xvfb + D-Bus + Lavapipe)..."
 X11_DATA="$WORK_ROOT/x11-data"
 dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" env \
   LIBGL_ALWAYS_SOFTWARE=1 \
-  GPUI_IDLE_GPU_RELEASE_MS=50 \
+  CLIPBOARDX_SINGLE_PROCESS=1 \
   WAYLAND_DISPLAY="" \
   XDG_SESSION_TYPE=x11 \
   "$BIN_PATH" --smoke-test --data-dir "$X11_DATA"
@@ -29,10 +30,12 @@ test -f "$X11_DATA/history.db"
 echo "X11 smoke test passed."
 
 if command -v weston >/dev/null 2>&1; then
-  echo "[2/2] Running headless Wayland session smoke test (Weston + wl_seat + D-Bus + Lavapipe)..."
+  echo "[2/3] Running headless Wayland single-process + dual-process thin-daemon smoke tests (Weston + wl_seat + D-Bus)..."
   WL_RUNTIME="$WORK_ROOT/xdg-runtime"
   WL_DATA="$WORK_ROOT/wayland-data"
+  DAEMON_DATA="$WORK_ROOT/daemon-data"
   WL_LOG="$WORK_ROOT/weston.log"
+  DAEMON_ERR="$WORK_ROOT/daemon-smoke.stderr"
   mkdir -p "$WL_RUNTIME"
   chmod 0700 "$WL_RUNTIME"
 
@@ -43,7 +46,13 @@ if command -v weston >/dev/null 2>&1; then
   dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" bash -c '
     set -euo pipefail
     export XDG_RUNTIME_DIR="$1"
-    weston --no-config --backend=x11-backend.so --use-pixman --socket=cbx-wl-0 --idle-time=0 >"$4" 2>&1 &
+    BIN="$2"
+    WL_DATA="$3"
+    WL_LOG="$4"
+    DAEMON_DATA="$5"
+    DAEMON_ERR="$6"
+
+    weston --no-config --backend=x11-backend.so --use-pixman --socket=cbx-wl-0 --idle-time=0 >"$WL_LOG" 2>&1 &
     WESTON_PID=$!
     trap "kill $WESTON_PID >/dev/null 2>&1 || true" EXIT
     for _ in $(seq 1 50); do
@@ -52,29 +61,100 @@ if command -v weston >/dev/null 2>&1; then
       fi
       if ! kill -0 "$WESTON_PID" >/dev/null 2>&1; then
         echo "error: weston exited prematurely before creating Wayland socket:" >&2
-        cat "$4" >&2 || true
+        cat "$WL_LOG" >&2 || true
         exit 1
       fi
       sleep 0.1
     done
     if [[ ! -S "$XDG_RUNTIME_DIR/cbx-wl-0" ]]; then
       echo "error: timed out waiting for Wayland socket $XDG_RUNTIME_DIR/cbx-wl-0:" >&2
-      cat "$4" >&2 || true
+      cat "$WL_LOG" >&2 || true
       exit 1
     fi
+
     if ! env -u DISPLAY \
       WAYLAND_DISPLAY=cbx-wl-0 \
       XDG_SESSION_TYPE=wayland \
       LIBGL_ALWAYS_SOFTWARE=1 \
-      GPUI_IDLE_GPU_RELEASE_MS=50 \
-      "$2" --smoke-test --data-dir "$3"; then
-      echo "error: Wayland smoke test failed; weston compositor log:" >&2
-      cat "$4" >&2 || true
+      CLIPBOARDX_SINGLE_PROCESS=1 \
+      "$BIN" --smoke-test --data-dir "$WL_DATA"; then
+      echo "error: Wayland single-process smoke test failed; weston compositor log:" >&2
+      cat "$WL_LOG" >&2 || true
       exit 1
     fi
-    test -f "$3/history.db"
-  ' _ "$WL_RUNTIME" "$BIN_PATH" "$WL_DATA" "$WL_LOG"
-  echo "Wayland smoke test passed."
+    test -f "$WL_DATA/history.db"
+    echo "Wayland single-process smoke test passed."
+
+    echo "[3/3] Running Wayland dual-process thin-daemon smoke & RSS gate..."
+    : >"$DAEMON_ERR"
+    env -u DISPLAY \
+      WAYLAND_DISPLAY=cbx-wl-0 \
+      XDG_SESSION_TYPE=wayland \
+      LIBGL_ALWAYS_SOFTWARE=1 \
+      CLIPBOARDX_DAEMON_SMOKE_HOLD_MS=2500 \
+      "$BIN" --daemon-smoke-test --data-dir "$DAEMON_DATA" 2>"$DAEMON_ERR" &
+    DAEMON_PID=$!
+
+    IDLE_SEEN=0
+    for _ in $(seq 1 200); do
+      if grep -q "CLIPBOARDX_DAEMON_SMOKE_IDLE pid=" "$DAEMON_ERR" 2>/dev/null; then
+        IDLE_SEEN=1
+        break
+      fi
+      if ! kill -0 "$DAEMON_PID" >/dev/null 2>&1; then
+        break
+      fi
+      sleep 0.1
+    done
+
+    if [[ "$IDLE_SEEN" -ne 1 ]]; then
+      echo "error: thin daemon never reached idle marker during smoke test:" >&2
+      cat "$DAEMON_ERR" >&2 || true
+      cat "$WL_LOG" >&2 || true
+      wait "$DAEMON_PID" || true
+      exit 1
+    fi
+
+    if [[ -r "/proc/$DAEMON_PID/status" ]]; then
+      echo "--- Thin daemon post-UI-worker-exit /proc/$DAEMON_PID/status ---"
+      grep -E "^(VmRSS|RssAnon|RssFile|RssShmem|VmSwap|Threads):" "/proc/$DAEMON_PID/status" || true
+      if [[ -r "/proc/$DAEMON_PID/smaps_rollup" ]]; then
+        grep -E "^(Pss|Private_Dirty|Private_Clean):" "/proc/$DAEMON_PID/smaps_rollup" || true
+      fi
+      RSS_KB="$(awk "/^VmRSS:/ {print \$2}" "/proc/$DAEMON_PID/status" || echo 0)"
+      ANON_KB="$(awk "/^RssAnon:/ {print \$2}" "/proc/$DAEMON_PID/status" || echo 0)"
+      echo "Measured thin daemon standby: VmRSS=${RSS_KB} kB, RssAnon=${ANON_KB} kB"
+      # Guard against accidentally dlopen-ing Vulkan, Mesa EGL/GL, or LLVM shader compilers inside the thin daemon.
+      if [[ -r "/proc/$DAEMON_PID/maps" ]]; then
+        if grep -E "libvulkan|libEGL|libGL\.so|libLLVM" "/proc/$DAEMON_PID/maps" >/dev/null 2>&1; then
+          echo "error: resident thin daemon unexpectedly loaded GPU/driver libraries:" >&2
+          grep -E "libvulkan|libEGL|libGL\.so|libLLVM" "/proc/$DAEMON_PID/maps" >&2 || true
+          wait "$DAEMON_PID" || true
+          exit 1
+        fi
+      fi
+      if [[ "$ANON_KB" -gt 12288 ]]; then
+        echo "error: thin daemon RssAnon ${ANON_KB} kB exceeded 12288 kB gate" >&2
+        wait "$DAEMON_PID" || true
+        exit 1
+      fi
+      if [[ "$RSS_KB" -gt 32768 ]]; then
+        echo "error: thin daemon VmRSS ${RSS_KB} kB exceeded 32768 kB debug-binary gate" >&2
+        wait "$DAEMON_PID" || true
+        exit 1
+      fi
+    fi
+
+    if ! wait "$DAEMON_PID"; then
+      echo "error: thin daemon smoke test exited with failure:" >&2
+      cat "$DAEMON_ERR" >&2 || true
+      exit 1
+    fi
+    test -f "$DAEMON_DATA/history.db"
+    echo "--- UI worker WgpuRenderer timing logs ---"
+    grep -hE "WgpuContext|WgpuRenderer|thin daemon initialized" "$DAEMON_DATA"/logs/*.log 2>/dev/null || true
+    echo "Thin daemon dual-process smoke & zero-GPU RSS gate passed."
+  ' _ "$WL_RUNTIME" "$BIN_PATH" "$WL_DATA" "$WL_LOG" "$DAEMON_DATA" "$DAEMON_ERR"
 else
-  echo "[2/2] Weston not installed; skipping headless Wayland session check."
+  echo "[2/3] Weston not installed; skipping headless Wayland & thin-daemon session checks."
 fi

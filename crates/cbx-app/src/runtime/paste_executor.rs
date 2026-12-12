@@ -236,6 +236,10 @@ impl AppRuntime {
             .ok()
             .and_then(|mut guard| guard.take());
         if let Some((token, label)) = pending {
+            if let Some(ipc) = self.worker_ipc.as_ref() {
+                ipc.auto_paste(token, label);
+                return;
+            }
             self.paste_executor.enqueue_verify_and_paste(
                 Arc::clone(&self.platform),
                 token,
@@ -323,7 +327,7 @@ impl AppRuntime {
             effective_plain,
             &self.data_dir.join("paste_staging"),
         );
-        self.platform.write_clipboard_batch(&batch)?;
+        self.write_clipboard_batch_checked(&batch)?;
 
         let active_app = self.last_foreground_app_name();
         if self
@@ -344,7 +348,7 @@ impl AppRuntime {
     /// text) to the OS clipboard and queues Stage-2 verification + paste when `AutoPaste` is enabled.
     pub fn execute_raw_text_paste(&self, plain: String) {
         let payload = ClipboardPayload::Text { plain };
-        if let Err(err) = self.platform.write_clipboard(&payload) {
+        if let Err(err) = self.write_clipboard_payload_checked(&payload) {
             tracing::warn!(error = %err, "write raw text payload failed");
             return;
         }
@@ -357,6 +361,9 @@ impl AppRuntime {
     /// platform-standard confidential/history-exclusion markers, silent copy (no audio cue),
     /// and a 30-second auto-clear scrub if the clipboard content remains unchanged.
     pub fn write_vault_secret_to_clipboard(&self, secret: &str) -> Result<(), PlatformError> {
+        if let Some(ipc) = self.worker_ipc.as_ref() {
+            return ipc.write_confidential_text(secret);
+        }
         self.platform.write_confidential_text(secret)?;
         let seq = self.platform.clipboard.sequence_number();
         self.confidential_scrubber.arm(secret, seq);
@@ -370,7 +377,7 @@ impl AppRuntime {
         &self,
         payload: &ClipboardPayload,
     ) -> Result<(), PlatformError> {
-        self.platform.write_clipboard(payload)?;
+        self.write_clipboard_payload_checked(payload)?;
         if self.snapshot_config().sound_on_copy {
             self.platform.system.play_sound_cue(SoundCue::CopyCaptured);
         }
@@ -450,6 +457,21 @@ impl AppRuntime {
         }
         let restore = cfg.restore_clipboard_after_autofill;
         let token = self.current_foreground_target();
+        if let Some(ipc) = self.worker_ipc.as_ref().cloned() {
+            let engine = self.engine.clone();
+            let ui_tx = self.ui_tx.clone();
+            let ui_wakeup = Arc::clone(&self.ui_wakeup);
+            self.paste_executor
+                .enqueue(move || match engine.load_vault_secret(id) {
+                    Ok(secret) => ipc.vault_autofill(token, &secret, action, restore),
+                    Err(err) => {
+                        tracing::warn!(error = %err, "vault secret on-demand lookup failed");
+                        let _ = ui_tx.send(UiEvent::HistoryUpdated);
+                        super::trigger_ui_wakeup(&ui_wakeup);
+                    }
+                });
+            return;
+        }
         self.paste_executor
             .enqueue_vault_autofill(VaultAutofillRequest {
                 engine: self.engine.clone(),

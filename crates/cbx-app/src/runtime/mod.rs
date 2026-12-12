@@ -2,14 +2,14 @@
 //! wait-free [`RenderSnapshot`] read handle, OS capability bundle, global hotkeys, system tray,
 //! OCR plugins, background self-updater, and dual-layer GPU image LRU caches.
 
-mod background_workers;
-mod confidential_scrubber;
+pub(crate) mod background_workers;
+pub(crate) mod confidential_scrubber;
 pub mod config_persister;
 pub(crate) mod external_editor;
-mod paste_executor;
+pub(crate) mod paste_executor;
 mod paste_queue_runtime;
 mod services;
-mod storage_worker;
+pub(crate) mod storage_worker;
 mod updater_worker;
 
 use std::cell::RefCell;
@@ -22,12 +22,12 @@ use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant};
 
 use cbx_engine::{
-    AppPaths, ConfigStore, CoreEngineActor, DataDirSource, EngineWakeup, RenderSnapshot,
-    SnapshotReadHandle,
+    AppPaths, ConfigStore, CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP, DataDirSource,
+    EngineWakeup, RenderSnapshot, SnapshotReadHandle,
 };
 use cbx_model::{
     AppConfig, ClipItemId, ClipboardXError, ForegroundWindowToken, HotkeyEventKind, Locale,
-    NativeTrayLabels, PlatformCapabilities, TrayAction, UpdateReleaseInfo,
+    NativeTrayLabels, PlatformCapabilities, SettingsTab, TrayAction, UpdateReleaseInfo,
 };
 use cbx_ocr::OcrPluginManager;
 use cbx_platform::{
@@ -41,6 +41,7 @@ use cbx_shell_fsm::SequentialPasteQueue;
 use cbx_updater::{StagedUpdate, prune_stale_updates_dir};
 use gpui_kit::Image;
 
+use crate::daemon::worker_bridge::{WorkerIpcClient, WorkerPushEvent};
 use crate::image_registry::{
     BoundedImageLruCache, MAX_FULL_IMAGE_BYTES, MAX_FULL_IMAGE_CACHE, MAX_SHARED_IMAGE_BYTES,
     MAX_SHARED_IMAGE_CACHE,
@@ -58,7 +59,7 @@ use self::config_persister::{
 };
 use self::paste_executor::PasteExecutor;
 pub use self::services::RuntimeEventSink;
-use self::storage_worker::spawn_isolated_engine_actor;
+use self::storage_worker::{EngineBootstrapMode, spawn_isolated_engine_actor_with_mode};
 pub use self::storage_worker::{LoadedSyncCredentials, SyncCredentialsStore};
 
 static RELAUNCH_ON_EXIT: AtomicBool = AtomicBool::new(false);
@@ -84,6 +85,13 @@ pub enum UiEvent {
     ActivateExistingInstance,
     TogglePanelFromCli,
     ShutdownAndRelaunch,
+    WorkerShowPanel,
+    WorkerTogglePanel,
+    WorkerOpenSettings(Option<SettingsTab>),
+    WorkerHistoryReload,
+    WorkerPausedChanged(bool),
+    WorkerIgnoreNextCopyChanged(bool),
+    WorkerShutdown,
 }
 
 /// Identifies one of the four configurable global shortcut bindings.
@@ -247,6 +255,9 @@ pub struct AppRuntime {
     pub(super) pending_toast: PendingToastSlot,
     pub(super) pending_auto_paste: Mutex<Option<(Option<ForegroundWindowToken>, &'static str)>>,
     pub(super) paste_queue: Arc<Mutex<SequentialPasteQueue>>,
+    pub(crate) worker_ipc: Option<Arc<WorkerIpcClient>>,
+    pub(super) worker_ready_sent: AtomicBool,
+    pub(super) hot_index_expanded: AtomicBool,
 }
 
 impl AppRuntime {
@@ -264,14 +275,53 @@ impl AppRuntime {
         paths: AppPaths,
         before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
     ) -> Result<Rc<Self>, ClipboardXError> {
-        Self::bootstrap_with_options(paths, false, true, true, before_opening_data)
+        Self::bootstrap_with_options(
+            paths,
+            false,
+            true,
+            true,
+            EngineBootstrapMode::Interactive {
+                initial_hot_soft_cap: DEFAULT_HOT_INDEX_SOFT_CAP,
+            },
+            false,
+            before_opening_data,
+        )
+    }
+
+    /// Initializes a fast-boot ephemeral `--ui-worker` runtime connected to the parent thin daemon
+    /// over anonymous stdio pipes, hydrating only the first 200 items before first paint.
+    pub fn bootstrap_ui_worker(
+        paths: AppPaths,
+        isolated_local_secret: bool,
+    ) -> Result<Rc<Self>, ClipboardXError> {
+        Self::bootstrap_with_options(
+            paths,
+            isolated_local_secret,
+            false,
+            false,
+            EngineBootstrapMode::Interactive {
+                initial_hot_soft_cap: 200,
+            },
+            true,
+            || Ok(()),
+        )
     }
 
     /// Initializes an isolated encrypted runtime for native `--smoke-test` startup verification
     /// without touching the user's real data directory, OS keyring, autostart entries, or
     /// background clipboard/update watchers.
     pub fn bootstrap_smoke(paths: AppPaths) -> Result<Rc<Self>, ClipboardXError> {
-        Self::bootstrap_with_options(paths, true, false, false, || Ok(()))
+        Self::bootstrap_with_options(
+            paths,
+            true,
+            false,
+            false,
+            EngineBootstrapMode::Interactive {
+                initial_hot_soft_cap: DEFAULT_HOT_INDEX_SOFT_CAP,
+            },
+            false,
+            || Ok(()),
+        )
     }
 
     /// Initializes a deterministic, fully encrypted isolated runtime for headless GPUI UI tests.
@@ -285,7 +335,17 @@ impl AppRuntime {
     pub fn new_for_headless_ui_test_with_paths(
         paths: AppPaths,
     ) -> Result<Rc<Self>, ClipboardXError> {
-        Self::bootstrap_with_options(paths, true, false, false, || Ok(()))
+        Self::bootstrap_with_options(
+            paths,
+            true,
+            false,
+            false,
+            EngineBootstrapMode::Interactive {
+                initial_hot_soft_cap: DEFAULT_HOT_INDEX_SOFT_CAP,
+            },
+            false,
+            || Ok(()),
+        )
     }
 
     fn bootstrap_with_options(
@@ -293,6 +353,8 @@ impl AppRuntime {
         isolated_local_secret: bool,
         start_background_workers: bool,
         sync_os_autostart: bool,
+        engine_mode: EngineBootstrapMode,
+        ephemeral_ui_worker: bool,
         before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
     ) -> Result<Rc<Self>, ClipboardXError> {
         ensure_runtime_dirs(&paths)?;
@@ -324,14 +386,42 @@ impl AppRuntime {
             trigger_ui_wakeup(&engine_wakeup_slot);
         });
 
-        let (engine, sync_credentials) = spawn_isolated_engine_actor(
+        let (engine, sync_credentials) = spawn_isolated_engine_actor_with_mode(
             &paths,
             config.clone(),
             &caps,
             isolated_local_secret,
+            engine_mode,
             Some(engine_wakeup),
             before_opening_data,
         )?;
+        let worker_ipc = if ephemeral_ui_worker {
+            let ipc_tx = ui_tx.clone();
+            let ipc_wakeup = Arc::clone(&ui_wakeup);
+            let client = WorkerIpcClient::connect(Arc::new(move |ev| {
+                let mapped = match ev {
+                    WorkerPushEvent::ShowPanel => UiEvent::WorkerShowPanel,
+                    WorkerPushEvent::TogglePanel => UiEvent::WorkerTogglePanel,
+                    WorkerPushEvent::OpenSettings(tab) => UiEvent::WorkerOpenSettings(tab),
+                    WorkerPushEvent::HistoryUpdated => UiEvent::WorkerHistoryReload,
+                    WorkerPushEvent::PausedChanged(p) => UiEvent::WorkerPausedChanged(p),
+                    WorkerPushEvent::IgnoreNextCopyChanged(a) => {
+                        UiEvent::WorkerIgnoreNextCopyChanged(a)
+                    }
+                    WorkerPushEvent::Shutdown | WorkerPushEvent::ParentDisconnected => {
+                        UiEvent::WorkerShutdown
+                    }
+                };
+                let _ = ipc_tx.send(mapped);
+                trigger_ui_wakeup(&ipc_wakeup);
+            }));
+            if let Some(dek) = client.query_vault_dek() {
+                let _ = engine.restore_vault_dek(dek);
+            }
+            Some(client)
+        } else {
+            None
+        };
         let snapshot = engine.snapshot_handle();
 
         let gate = CaptureGate::from_config(&config);
@@ -354,7 +444,9 @@ impl AppRuntime {
         let shutdown_engine = engine.clone();
         let shutdown_flush_hook: ShutdownFlushHook = Arc::new(move || {
             shutdown_persister.flush_now();
-            shutdown_engine.checkpoint_wal_truncate();
+            if !ephemeral_ui_worker {
+                shutdown_engine.checkpoint_wal_truncate();
+            }
         });
         let shutdown_hook_guard = platform
             .desktop
@@ -479,6 +571,9 @@ impl AppRuntime {
             pending_toast: Arc::new(Mutex::new(None)),
             pending_auto_paste: Mutex::new(None),
             paste_queue,
+            worker_ipc,
+            worker_ready_sent: AtomicBool::new(false),
+            hot_index_expanded: AtomicBool::new(!ephemeral_ui_worker),
             last_hotkey_issue: Arc::new(Mutex::new(None)),
         }))
     }
@@ -700,7 +795,9 @@ impl AppRuntime {
     /// single-writer actor, and drops global OS hotkey and tray registrations before process exit.
     pub fn shutdown_gracefully(&self) {
         self.config_persister.flush_now();
-        self.engine.checkpoint_wal_truncate();
+        if self.worker_ipc.is_none() {
+            self.engine.checkpoint_wal_truncate();
+        }
         if let Ok(mut guard) = self.hotkey_sub.lock() {
             *guard = None;
         }
@@ -761,6 +858,9 @@ impl AppRuntime {
     /// Arms a one-shot privacy bypass that skips the next external clipboard copy.
     pub fn ignore_next_copy(&self) {
         self.capture_gate.ignore_next_once();
+        if let Some(ipc) = self.worker_ipc.as_ref() {
+            ipc.arm_ignore_next_copy();
+        }
         self.sync_tray_labels();
     }
 
@@ -771,14 +871,10 @@ impl AppRuntime {
 
     pub fn toggle_pause(&self) -> bool {
         let next = !self.paused.load(Ordering::Acquire);
-        if next {
-            self.capture_gate.pause_indefinitely();
-            self.paused.store(true, Ordering::Release);
-        } else {
-            self.platform.resume_capture(&self.capture_gate);
-            self.paused.store(false, Ordering::Release);
+        self.sync_remote_paused_state(next);
+        if let Some(ipc) = self.worker_ipc.as_ref() {
+            ipc.set_paused(next);
         }
-        self.sync_tray_labels();
         next
     }
 
@@ -816,6 +912,10 @@ impl AppRuntime {
         let sync_startup =
             (snapshot.launch_at_startup != prev_startup).then_some(snapshot.launch_at_startup);
         self.config_persister.schedule_save(sync_startup);
+        if let Some(ipc) = self.worker_ipc.as_ref() {
+            self.config_persister.flush_now();
+            ipc.reload_config();
+        }
         snapshot
     }
 
@@ -1082,7 +1182,7 @@ impl AppRuntime {
             ),
         };
 
-        {
+        if self.worker_ipc.is_none() {
             let mut guard = self
                 .hotkey_sub
                 .lock()
@@ -1132,7 +1232,7 @@ impl AppRuntime {
     pub fn reset_default_hotkeys(&self) -> Result<(), String> {
         let defaults = AppConfig::default_for_capabilities(&self.capabilities());
         let prev = self.snapshot_config();
-        {
+        if self.worker_ipc.is_none() {
             let mut guard = self
                 .hotkey_sub
                 .lock()
@@ -1181,7 +1281,7 @@ pub fn sync_trigger_visibility(sm: &mut HotkeyTriggerStateMachine, panel_actuall
     }
 }
 
-fn ensure_runtime_dirs(paths: &AppPaths) -> Result<(), ClipboardXError> {
+pub(crate) fn ensure_runtime_dirs(paths: &AppPaths) -> Result<(), ClipboardXError> {
     if let Some(cfg_parent) = paths.config_path.parent() {
         std::fs::create_dir_all(cfg_parent).map_err(|err| {
             ClipboardXError::Storage(cbx_model::StorageError::BlobIo(err.to_string()))
