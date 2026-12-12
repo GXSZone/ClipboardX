@@ -6,6 +6,7 @@
 
 pub(crate) mod dbus;
 pub(crate) mod eis;
+pub(crate) mod gpu_affinity;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod libc_ext;
 pub(crate) mod portal;

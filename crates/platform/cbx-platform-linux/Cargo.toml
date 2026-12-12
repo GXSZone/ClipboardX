@@ -19,3 +19,6 @@ global-hotkey.workspace = true
 ksni.workspace = true
 tracing.workspace = true
 zbus.workspace = true
+
+[dev-dependencies]
+proptest.workspace = true

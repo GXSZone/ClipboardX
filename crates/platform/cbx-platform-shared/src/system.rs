@@ -87,6 +87,13 @@ pub trait SystemBackend: Send + Sync {
 
     /// Plays a non-blocking, short feedback sound cue when enabled by user preferences.
     fn play_sound_cue(&self, _cue: SoundCue) {}
+
+    /// Returns optional platform-specific environment overrides applied strictly to ephemeral UI
+    /// worker subprocesses (for example, Linux hybrid-GPU Vulkan ICD/device affinity shielding so
+    /// suspended discrete GPUs are not woken by Vulkan loader enumeration).
+    fn ui_worker_launch_env_overrides(&self) -> Vec<(String, String)> {
+        Vec::new()
+    }
 }
 
 /// Validates that `url` is a safe `http://` or `https://` URL without control characters.

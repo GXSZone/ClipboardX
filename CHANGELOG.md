@@ -4,6 +4,32 @@
 
 发版时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会优先提取本文件中对应版本标签（如 `## [v0.3.2]`）下的内容作为 GitHub Release 正文与应用内更新说明；若未手动编写，则自动基于两次标签之间的提交历史按类别生成变更列表。
 
+## [v0.8.8-beta.3] - 2026-12-12
+
+> **预览版说明 / Preview Release Notice**：本版本为面向 Linux 混合显卡瞬间唤醒加速验证的 **Beta 预览版**（不影响正式通道 `v0.8.7`）。在 `v0.8.8-beta.2` 已将常驻守护进程待机内存实测压至 **`2 ~ 8 MiB`** 的基础上，彻底根治多显卡 / 混合显卡笔记本每次唤起面板触发休眠独显 PCIe 上电卡顿 `2.6s+` 的问题。
+
+### ⚡ Linux 全拓扑混合显卡防唤醒加速与零黑屏自愈（#22）
+- **零唤醒 `/sys/class/drm` 实时活跃卡探测（`< 0.3 ms`，不打开 `/dev/dri/*`）**：
+  - 每次 `clipboardx-daemon` 拉起 `clipboardx --ui-worker` 前，纯只读读取内核 sysfs 的 `vendor`、`device`、`boot_vga`、`power/runtime_status` 与各物理显示接口 `status`，自动适应笔记本外接显示器热插拔与独显动态休眠/唤醒；
+  - 单卡、纯独显台式机、外接屏直连独显激活状态以及虚拟机/无头环境保持 **零干预**，绝不误伤。
+- **跨发行版全拓扑休眠副卡精准排除（零文件名硬编码）**：
+  - **异构双卡且副卡休眠**（如 AMD/Intel 核显 + 休眠 NVIDIA 独显，或反转 MUX 独显直连 + 核显休眠）：按 Khronos 标准顺序动态扫描 `/etc/vulkan/icd.d`、`$XDG_DATA_DIRS/vulkan/icd.d`、`$HOME/.local/share/vulkan/icd.d`、`/run/opengl-driver/share/vulkan/icd.d`（NixOS）与 Flatpak Runtime 路径，解析真实 JSON 与当前 CPU 架构（兼容 `x86_64` / `aarch64` / `riscv64` / `loongarch64` 及 32/64 位 multilib 共存、Arch `radeon_icd.json` 与 Ubuntu/Fedora `*.x86_64.json`），仅将纯休眠厂商 ICD 排除于 `VK_DRIVER_FILES` / `VK_ICD_FILENAMES` 之外；并动态读取其 `implicit_layer.d/*.json` 精准禁用休眠卡隐式层，完好保留 `VkLayer_MESA_device_select` 等其他正常系统层；
+  - **同厂商双卡且副卡休眠**（如 AMD 核显 + 休眠 AMD 独显、Intel 核显 + 休眠 Intel Arc 独显）：自动为活跃主卡注入 `MESA_VK_DEVICE_SELECT=<vendor>:<device>!` 与 `DRI_PRIME=0`，避免枚举唤醒休眠副卡。
+- **尊重用户显式配置 + Fail-Open 自动自愈兜底**：
+  - 检测到用户已设置 `VK_DRIVER_FILES` / `VK_ICD_FILENAMES` / `MESA_VK_DEVICE_SELECT` 或 `CLIPBOARDX_DISABLE_ICD_AFFINITY=1` 时自动跳过；
+  - 若携带亲和环境变量的 UI 子进程在发出 `Ready` 前异常退出，`clipboardx-daemon` 自动记录告警、关闭亲和覆盖并立刻以系统默认环境无感重试，确保零黑屏风险。
+
+---
+
+### ⚡ Linux Cross-Distro Hybrid-GPU Suspended-dGPU Wakeup Shield & Fail-Open Recovery (English)
+- **Zero-Wakeup `/sys/class/drm` Live GPU Topology Detection (`< 0.3 ms`, never opens `/dev/dri/*`)**:
+  - Before spawning `clipboardx --ui-worker`, `clipboardx-daemon` inspects sysfs `vendor`, `device`, `boot_vga`, `power/runtime_status`, and connector `status` files to dynamically detect active vs. runtime-suspended idle GPUs—automatically adapting to hot-plugged external monitors and dGPU power state transitions while leaving single-GPU, desktop dGPU, active external-dGPU, VM, and headless systems untouched.
+- **Exclusion-Based Cross-Distro & Cross-Architecture Vulkan ICD / Mesa Device Shielding (#22)**:
+  - **Heterogeneous hybrid GPUs with a suspended idle vendor** (e.g., AMD/Intel iGPU + suspended NVIDIA dGPU, or reversed MUX dGPU + suspended iGPU): scans standard FHS, `$XDG_DATA_DIRS`, `$HOME/.local/share`, NixOS (`/run/opengl-driver`), and Flatpak Vulkan manifest roots, parses `ICD.library_path` and target CPU architecture (`x86_64`, `aarch64`, `riscv64`, `loongarch64`, filtering 32-bit multilib JSONs while supporting Arch's suffix-free `radeon_icd.json` and Debian/Fedora `*.x86_64.json`), excludes only runtime-suspended idle vendor ICDs via `VK_DRIVER_FILES` + `VK_ICD_FILENAMES`, and disables only suspended-vendor implicit layers using their own declared `disable_environment` entries and `VK_LOADER_LAYERS_DISABLE` (preserving `VkLayer_MESA_device_select`);
+  - **Homogeneous dual GPUs with a suspended secondary GPU** (e.g., AMD iGPU + suspended AMD dGPU or Intel iGPU + suspended Intel Arc): steers Mesa directly to the active GPU via `MESA_VK_DEVICE_SELECT=<vendor>:<device>!` and `DRI_PRIME=0`.
+- **User Override Respect & Fail-Open Automatic Retry**:
+  - Honors pre-existing `VK_DRIVER_FILES`, `VK_ICD_FILENAMES`, `MESA_VK_DEVICE_SELECT`, and `CLIPBOARDX_DISABLE_ICD_AFFINITY=1`; if a UI worker spawned with affinity overrides exits before signaling `Ready`, `clipboardx-daemon` disables affinity for the session and immediately retries with the unmodified default environment.
+
 ## [v0.8.8-beta.2] - 2026-12-12
 
 > **预览版说明 / Preview Release Notice**：本版本为面向 Linux 极致低占用、瞬时唤醒与核心引擎深度提速加固验证的 **Beta 预览版**（不影响正式通道 `v0.8.7`）。重点落地 **Linux 零 GPU 极简常驻守护进程 + 短命 UI-Worker 双进程物理隔离架构**、**Vulkan 优先跳过 Mesa EGL/GL 2.6 秒冷探测**、**0.1ms Unix Domain Socket 即时唤醒**，以及 **引擎热路径全面提速、形式化不变量验证与历史缺陷属性测试防线**。
