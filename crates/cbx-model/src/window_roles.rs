@@ -281,6 +281,8 @@ pub struct WindowChromeMetrics {
     corner_radius_fallback_phys: AtomicI32,
     min_visual_w_logical_x100: AtomicI32,
     min_visual_h_logical_x100: AtomicI32,
+    max_visual_w_logical_x100: AtomicI32,
+    max_visual_h_logical_x100: AtomicI32,
     tray_shadow_margin_phys: AtomicI32,
     desired_capture_protection: AtomicBool,
     hover_card_rect_phys: Mutex<Option<ScreenRect>>,
@@ -301,6 +303,8 @@ impl WindowChromeMetrics {
             corner_radius_fallback_phys: AtomicI32::new(0),
             min_visual_w_logical_x100: AtomicI32::new(3800),
             min_visual_h_logical_x100: AtomicI32::new(3800),
+            max_visual_w_logical_x100: AtomicI32::new(128_000),
+            max_visual_h_logical_x100: AtomicI32::new(140_000),
             tray_shadow_margin_phys: AtomicI32::new(0),
             desired_capture_protection: AtomicBool::new(false),
             hover_card_rect_phys: Mutex::new(None),
@@ -391,6 +395,32 @@ impl WindowChromeMetrics {
             logical_x100_to_phys(w_x100, dpi).max(24),
             logical_x100_to_phys(h_x100, dpi).max(24),
         )
+    }
+
+    /// Updates the stage-aware maximum logical visual dimensions `(max_logical_w, max_logical_h)`
+    /// enforced during interactive borderless resizing.
+    pub fn set_main_max_visual_size_logical(&self, max_logical_w: f32, max_logical_h: f32) {
+        let w_x100 = if max_logical_w.is_finite() {
+            (max_logical_w.clamp(24.0, 8192.0) * 100.0).round() as i32
+        } else {
+            128_000
+        };
+        let h_x100 = if max_logical_h.is_finite() {
+            (max_logical_h.clamp(24.0, 8192.0) * 100.0).round() as i32
+        } else {
+            140_000
+        };
+        self.max_visual_w_logical_x100
+            .store(w_x100, Ordering::Release);
+        self.max_visual_h_logical_x100
+            .store(h_x100, Ordering::Release);
+    }
+
+    /// Returns the stage-aware maximum logical visual dimensions `(max_w, max_h)`.
+    pub fn main_max_visual_size_logical(&self) -> (f32, f32) {
+        let w = self.max_visual_w_logical_x100.load(Ordering::Acquire) as f32 / 100.0;
+        let h = self.max_visual_h_logical_x100.load(Ordering::Acquire) as f32 / 100.0;
+        (w.max(24.0), h.max(24.0))
     }
 
     pub fn set_tray_shadow_margin_phys(&self, phys_margin: i32) {
@@ -578,6 +608,13 @@ mod tests {
         let chrome = WindowChromeMetrics::new();
         chrome.record_main_chrome(78, 21, 144);
         assert_eq!(chrome.main_shadow_margin_phys(96), 52);
+
+        chrome.set_main_max_visual_size_logical(640.0, 1400.0);
+        assert_eq!(chrome.main_max_visual_size_logical(), (640.0, 1400.0));
+        chrome.set_main_max_visual_size_logical(f32::NAN, -10.0);
+        assert_eq!(chrome.main_max_visual_size_logical(), (1280.0, 24.0));
+        chrome.set_main_max_visual_size_logical(99_999.0, f32::INFINITY);
+        assert_eq!(chrome.main_max_visual_size_logical(), (8192.0, 1400.0));
         assert_eq!(chrome.main_shadow_margin_phys(192), 104);
         assert_eq!(chrome.main_corner_radius_phys(96), 14);
     }

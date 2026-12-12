@@ -26,9 +26,14 @@ pub(crate) struct CgRect {
 }
 
 #[cfg_attr(target_vendor = "apple", link(name = "AppKit", kind = "framework"))]
-unsafe extern "C" {}
+unsafe extern "C" {
+    pub(crate) static NSEventTrackingRunLoopMode: *mut c_void;
+}
 
 #[cfg_attr(target_vendor = "apple", link(name = "Foundation", kind = "framework"))]
+unsafe extern "C" {}
+
+#[cfg_attr(target_vendor = "apple", link(name = "QuartzCore", kind = "framework"))]
 unsafe extern "C" {}
 
 #[cfg_attr(target_vendor = "apple", link(name = "objc"))]
@@ -134,6 +139,52 @@ pub(crate) unsafe fn msg_ptr1_i32(obj: *mut c_void, s: *mut c_void, a1: i32) -> 
     unsafe { f(obj, s, a1) }
 }
 
+pub(crate) unsafe fn msg_ptr1_f64(obj: *mut c_void, s: *mut c_void, a1: f64) -> *mut c_void {
+    if obj.is_null() {
+        return null_mut();
+    }
+    // SAFETY: Exact non-variadic Objective-C message send taking one `NSTimeInterval` (`f64`).
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, f64) -> *mut c_void =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` accept one `f64` and return `id`.
+    unsafe { f(obj, s, a1) }
+}
+
+pub(crate) unsafe fn msg_next_event_matching_mask(
+    app: *mut c_void,
+    mask: usize,
+    until_date: *mut c_void,
+    in_mode: *mut c_void,
+    dequeue: bool,
+) -> *mut c_void {
+    if app.is_null() || in_mode.is_null() {
+        return null_mut();
+    }
+    type NextEventFn = unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        usize,
+        *mut c_void,
+        *mut c_void,
+        bool,
+    ) -> *mut c_void;
+    // SAFETY: Exact non-variadic signature for
+    // `-[NSApplication nextEventMatchingMask:untilDate:inMode:dequeue:]`.
+    let f: NextEventFn = unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `app` is `NSApplication`, `until_date` is `NSDate` or nil,
+    // and `in_mode` is a valid `NSRunLoopMode` `NSString*`.
+    unsafe {
+        f(
+            app,
+            sel(c"nextEventMatchingMask:untilDate:inMode:dequeue:"),
+            mask,
+            until_date,
+            in_mode,
+            dequeue,
+        )
+    }
+}
+
 pub(crate) unsafe fn msg_ptr2_bytes_len(
     obj: *mut c_void,
     s: *mut c_void,
@@ -219,6 +270,17 @@ pub(crate) unsafe fn msg_i32_0(obj: *mut c_void, s: *mut c_void) -> i32 {
     let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> i32 =
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
     // SAFETY: Caller guarantees `obj` and `s` return `i32`.
+    unsafe { f(obj, s) }
+}
+
+pub(crate) unsafe fn msg_u16_0(obj: *mut c_void, s: *mut c_void) -> u16 {
+    if obj.is_null() {
+        return 0;
+    }
+    // SAFETY: Exact non-variadic Objective-C message send returning `unsigned short` (`u16`).
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u16 =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` return `u16` (e.g. `NSEvent.keyCode`).
     unsafe { f(obj, s) }
 }
 
@@ -368,6 +430,17 @@ pub(crate) unsafe fn msg_void1_size(obj: *mut c_void, s: *mut c_void, size: CgSi
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
     // SAFETY: Caller guarantees `obj` and `s` match `(NSSize) -> void`.
     unsafe { f(obj, s, size) };
+}
+
+pub(crate) unsafe fn msg_void1_point(obj: *mut c_void, s: *mut c_void, point: CgPoint) {
+    if obj.is_null() {
+        return;
+    }
+    // SAFETY: 16-byte `NSPoint` (`CgPoint`) passes in registers on both x86_64 and aarch64 macOS.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, CgPoint) =
+        unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
+    // SAFETY: Caller guarantees `obj` and `s` match `(NSPoint) -> void`.
+    unsafe { f(obj, s, point) };
 }
 
 pub(crate) unsafe fn msg_point0(obj: *mut c_void, s: *mut c_void) -> CgPoint {

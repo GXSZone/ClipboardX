@@ -81,6 +81,7 @@ pub struct AppWorkspaceView {
     pub(super) last_observed_width_is_slim: bool,
     pub(super) pending_width_persist: Option<(bool, f32)>,
     pub(super) last_synced_min_visual_size: (f32, f32),
+    pub(super) last_synced_max_visual_size: (f32, f32),
     pub(super) frame_scheduled: bool,
 
     pub(super) shell_morph: Option<ShellMorphAnim>,
@@ -162,6 +163,7 @@ impl AppWorkspaceView {
             last_observed_width_is_slim: cfg.is_compact_mode,
             pending_width_persist: None,
             last_synced_min_visual_size: (0.0, 0.0),
+            last_synced_max_visual_size: (0.0, 0.0),
             frame_scheduled: false,
             shell_morph: None,
             capsule_hover_pop_start: None,
@@ -324,6 +326,16 @@ impl AppWorkspaceView {
         }
     }
 
+    /// Computes the stage-aware maximum logical visual dimensions `(max_w, max_h)` enforced during
+    /// interactive borderless resizing so slim and dual modes clamp smoothly without post-release snapback.
+    pub const fn stage_max_visual_size(is_dual_or_settings: bool) -> (f32, f32) {
+        if is_dual_or_settings {
+            (AppConfig::DUAL_WIDTH_MAX, AppConfig::WINDOW_HEIGHT_MAX)
+        } else {
+            (AppConfig::SLIM_WIDTH_MAX, AppConfig::WINDOW_HEIGHT_MAX)
+        }
+    }
+
     pub(super) fn sync_stage_min_visual_size(&mut self, cx: &App) {
         let is_capsule_or_morphing =
             self.stage == FloatingStage::MiniCapsuleIdle || self.is_morphing_or_locked();
@@ -338,6 +350,16 @@ impl AppWorkspaceView {
                 .platform
                 .window_frame
                 .set_main_window_min_visual_size(desired.0, desired.1);
+        }
+        let desired_max = Self::stage_max_visual_size(is_dual_or_settings);
+        if (desired_max.0 - self.last_synced_max_visual_size.0).abs() > 0.5
+            || (desired_max.1 - self.last_synced_max_visual_size.1).abs() > 0.5
+        {
+            self.last_synced_max_visual_size = desired_max;
+            self.runtime
+                .platform
+                .window_frame
+                .set_main_window_max_visual_size(desired_max.0, desired_max.1);
         }
     }
 
@@ -1052,7 +1074,7 @@ impl Render for AppWorkspaceView {
             )
             .when(
                 !is_capsule_mode && locked_rect.is_none() && morph_sample.is_none(),
-                |el| el.children(window_resize_handles()),
+                |el| el.children(window_resize_handles(cx)),
             );
 
         shell_el = shell_el.on_hover(cx.listener(|this, hovered: &bool, window, cx| {
@@ -1170,7 +1192,7 @@ impl Render for AppWorkspaceView {
     }
 }
 
-fn window_resize_handles() -> Vec<AnyElement> {
+fn window_resize_handles(cx: &mut Context<'_, AppWorkspaceView>) -> Vec<AnyElement> {
     const E: f32 = 4.0;
     const C: f32 = 10.0;
     use CursorStyle as Cs;
@@ -1178,23 +1200,39 @@ fn window_resize_handles() -> Vec<AnyElement> {
     use WindowResizeEdge as We;
 
     vec![
-        resize_handle("resize-n", We::Top, Re::Top, Cs::ResizeUpDown, |d| {
+        resize_handle("resize-n", We::Top, Re::Top, Cs::ResizeUpDown, cx, |d| {
             d.top_0().left(px(C)).right(px(C)).h(px(E))
         }),
-        resize_handle("resize-s", We::Bottom, Re::Bottom, Cs::ResizeUpDown, |d| {
-            d.bottom_0().left(px(C)).right(px(C)).h(px(E))
-        }),
-        resize_handle("resize-w", We::Left, Re::Left, Cs::ResizeLeftRight, |d| {
-            d.left_0().top(px(C)).bottom(px(C)).w(px(E))
-        }),
-        resize_handle("resize-e", We::Right, Re::Right, Cs::ResizeLeftRight, |d| {
-            d.right_0().top(px(C)).bottom(px(C)).w(px(E))
-        }),
+        resize_handle(
+            "resize-s",
+            We::Bottom,
+            Re::Bottom,
+            Cs::ResizeUpDown,
+            cx,
+            |d| d.bottom_0().left(px(C)).right(px(C)).h(px(E)),
+        ),
+        resize_handle(
+            "resize-w",
+            We::Left,
+            Re::Left,
+            Cs::ResizeLeftRight,
+            cx,
+            |d| d.left_0().top(px(C)).bottom(px(C)).w(px(E)),
+        ),
+        resize_handle(
+            "resize-e",
+            We::Right,
+            Re::Right,
+            Cs::ResizeLeftRight,
+            cx,
+            |d| d.right_0().top(px(C)).bottom(px(C)).w(px(E)),
+        ),
         resize_handle(
             "resize-nw",
             We::TopLeft,
             Re::TopLeft,
             Cs::ResizeUpLeftDownRight,
+            cx,
             |d| d.top_0().left_0().size(px(C)),
         ),
         resize_handle(
@@ -1202,6 +1240,7 @@ fn window_resize_handles() -> Vec<AnyElement> {
             We::TopRight,
             Re::TopRight,
             Cs::ResizeUpRightDownLeft,
+            cx,
             |d| d.top_0().right_0().size(px(C)),
         ),
         resize_handle(
@@ -1209,6 +1248,7 @@ fn window_resize_handles() -> Vec<AnyElement> {
             We::BottomLeft,
             Re::BottomLeft,
             Cs::ResizeUpRightDownLeft,
+            cx,
             |d| d.bottom_0().left_0().size(px(C)),
         ),
         resize_handle(
@@ -1216,6 +1256,7 @@ fn window_resize_handles() -> Vec<AnyElement> {
             We::BottomRight,
             Re::BottomRight,
             Cs::ResizeUpLeftDownRight,
+            cx,
             |d| d.bottom_0().right_0().size(px(C)),
         ),
     ]
@@ -1226,14 +1267,21 @@ fn resize_handle(
     native_edge: WindowResizeEdge,
     gpui_edge: ResizeEdge,
     cursor: CursorStyle,
+    cx: &mut Context<'_, AppWorkspaceView>,
     position: impl FnOnce(Stateful<Div>) -> Stateful<Div>,
 ) -> AnyElement {
     position(div().id(id).absolute().cursor(cursor))
-        .on_mouse_down(MouseButton::Left, move |_, window, cx| {
-            reset_blind_drag_click_guard();
-            USER_RESIZE_ARMED.store(true, Ordering::Release);
-            cx.stop_propagation();
-            start_borderless_window_resize(native_edge, gpui_edge, window);
-        })
+        .on_mouse_down(
+            MouseButton::Left,
+            cx.listener(move |this, _, window, cx| {
+                this.hover_open_task = None;
+                this.capsule_collapse_task = None;
+                this.hover_left_at = None;
+                reset_blind_drag_click_guard();
+                USER_RESIZE_ARMED.store(true, Ordering::Release);
+                cx.stop_propagation();
+                start_borderless_window_resize(native_edge, gpui_edge, window);
+            }),
+        )
         .into_any_element()
 }

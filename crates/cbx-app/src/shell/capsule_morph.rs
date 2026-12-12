@@ -28,6 +28,48 @@ use crate::shell::{
     CAPSULE_OVERHANG_ALLOWANCE_LOGICAL, FloatingStage, SettingsOpenTarget,
 };
 
+/// Predicts whether `cursor` lies within the physical capsule rectangle defined by
+/// `(origin, phys_w, phys_h)` so hover suppression is accurate before the OS window shrinks.
+pub(super) fn is_point_in_physical_rect(
+    cursor: Option<(i32, i32)>,
+    origin: Option<(i32, i32)>,
+    phys_w: i32,
+    phys_h: i32,
+) -> bool {
+    if phys_w <= 0 || phys_h <= 0 {
+        return false;
+    }
+    let (Some((cx_px, cy_px)), Some((ox, oy))) = (cursor, origin) else {
+        return false;
+    };
+    cx_px >= ox
+        && cx_px <= ox.saturating_add(phys_w)
+        && cy_px >= oy
+        && cy_px <= oy.saturating_add(phys_h)
+}
+
+/// Synchronous pre-shrink shell state held during the final `on_next_frame -> render` pass
+/// before the async OS window shrink executes.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub(super) struct PreResizeCapsuleHandoff {
+    pub(super) stage: FloatingStage,
+    pub(super) locked_shell_rect: Option<(f32, f32, f32, f32)>,
+    pub(super) hide_content: bool,
+}
+
+/// Evaluates whether the synchronous `finish_shrink_to_capsule_idle` handoff frame (rendered on
+/// the still-oversized panel window right after `on_next_frame`) stays safely locked to the target
+/// capsule box instead of switching to full-window `.size_full()` stretching.
+pub(super) const fn pre_resize_capsule_handoff_state(
+    morph_to: (f32, f32, f32, f32),
+) -> PreResizeCapsuleHandoff {
+    PreResizeCapsuleHandoff {
+        stage: FloatingStage::FullPanel,
+        locked_shell_rect: Some(morph_to),
+        hide_content: true,
+    }
+}
+
 impl AppWorkspaceView {
     /// Snapshots the active lock conditions deciding whether a hover-expanded panel should
     /// promote into a user-locked focused panel or remain eligible for pointer-leave collapse.
@@ -392,24 +434,63 @@ impl AppWorkspaceView {
         let (phys_w, phys_h) = self.capsule_placement.capsule_physical_size(scale);
         let platform = Arc::clone(&self.runtime.platform);
 
+        // Hold the still-oversized OS panel frame pinned to the exact target liquid-glass capsule
+        // rect (`locked_shell_hide_content = true`, `glass_blend = 1.0`, `radius = 999`) while the
+        // current `on_next_frame -> render` completes, so the oversized window never flashes a
+        // full-window `.size_full()` stretched capsule before the async OS shrink executes.
+        let handoff =
+            pre_resize_capsule_handoff_state((morph.to_x, morph.to_y, morph.to_w, morph.to_h));
+        self.stage = handoff.stage;
+        self.locked_shell_rect = handoff.locked_shell_rect;
+        self.locked_shell_hide_content = handoff.hide_content;
+
         if !static_capabilities().atomic_window_transition {
-            // On compositors without DWM freeze-curtain capture (such as macOS AppKit and Linux),
-            // skip the intermediate content-hidden capture frame and switch directly into the
-            // shrunken `MiniCapsuleIdle` surface in a single non-reentrant handoff so frame 21
-            // never flashes a blank empty capsule shell.
-            if self.page == ActivePage::Settings {
-                self.page = ActivePage::History;
-            }
-            self.stage = FloatingStage::MiniCapsuleIdle;
-            self.locked_shell_rect = None;
-            self.locked_shell_hide_content = false;
-            if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
-                sm.mark_hidden();
-            }
+            // On compositors without DWM freeze-curtain capture (macOS AppKit and Linux), flip
+            // entity state right before shrinking the native window with zero intervening `await`
+            // or pre-shrink `window.refresh()`. On macOS, `apply_main_window_visual_bounds` runs
+            // inside a zero-animation `CATransaction` with synchronous `presentsWithTransaction`
+            // layer redraw so WindowServer presents the shrunken capsule frame atomically.
             self.window_geom_task = Some(cx.spawn(async move |this, cx| {
-                let still_valid = this
-                    .read_with(cx, |ws, _| ws.geom_gen == geom_token)
-                    .unwrap_or(false);
+                let predicted_cursor_on_capsule = is_point_in_physical_rect(
+                    platform.display.cursor_screen_pos(),
+                    target_vis_origin,
+                    phys_w,
+                    phys_h,
+                );
+                let mut still_valid = false;
+                let _ = win_handle.update(cx, |_, _, cx| {
+                    let _ = this.update(cx, |ws, cx| {
+                        if ws.geom_gen != geom_token {
+                            return;
+                        }
+                        still_valid = true;
+                        if ws.page == ActivePage::Settings {
+                            ws.page = ActivePage::History;
+                        }
+                        ws.stage = FloatingStage::MiniCapsuleIdle;
+                        ws.locked_shell_rect = None;
+                        ws.locked_shell_hide_content = false;
+                        ws.pending_stage_transition = false;
+                        ws.is_pointer_over = predicted_cursor_on_capsule;
+                        ws.suppress_hover_until_leave = predicted_cursor_on_capsule;
+                        if !predicted_cursor_on_capsule {
+                            ws.hover_entered_at = None;
+                        }
+                        ws.capsule_scale_spring = Some((
+                            SpringState::with_velocity(
+                                1.0,
+                                1.0,
+                                -2.5,
+                                SpringConfig::capsule_bounce(),
+                            ),
+                            Instant::now(),
+                        ));
+                        if let Ok(mut sm) = ws.runtime.trigger_sm.lock() {
+                            sm.mark_hidden();
+                        }
+                        cx.notify();
+                    });
+                });
                 if !still_valid {
                     return;
                 }
@@ -423,7 +504,9 @@ impl AppWorkspaceView {
                         Some(true),
                     )
                 });
-                if !placed {
+                if placed {
+                    platform.window_frame.flush_main_window_paint();
+                } else {
                     let _ = win_handle.update(cx, |_, window, _| {
                         resize_visual_window(window, capsule_w, capsule_h);
                     });
@@ -431,38 +514,30 @@ impl AppWorkspaceView {
                 let cursor_still_on_capsule = platform
                     .window_focus
                     .is_cursor_over_main_window()
-                    .unwrap_or(false);
+                    .unwrap_or(predicted_cursor_on_capsule);
                 let _ = win_handle.update(cx, |_, window, cx| {
                     let _ = this.update(cx, |ws, cx| {
                         if ws.geom_gen != geom_token {
                             return;
                         }
-                        ws.pending_stage_transition = false;
-                        ws.is_pointer_over = cursor_still_on_capsule;
-                        ws.suppress_hover_until_leave = cursor_still_on_capsule;
-                        if !cursor_still_on_capsule {
-                            ws.hover_entered_at = None;
+                        if ws.is_pointer_over != cursor_still_on_capsule {
+                            ws.is_pointer_over = cursor_still_on_capsule;
+                            ws.suppress_hover_until_leave = cursor_still_on_capsule;
+                            if !cursor_still_on_capsule {
+                                ws.hover_entered_at = None;
+                            }
+                            cx.notify();
                         }
-                        ws.capsule_scale_spring = Some((
-                            SpringState::with_velocity(
-                                1.0,
-                                1.0,
-                                -2.5,
-                                SpringConfig::capsule_bounce(),
-                            ),
-                            Instant::now(),
-                        ));
                         ws.schedule_animation_frame(window, cx);
-                        cx.notify();
                     });
-                    window.refresh();
+                    if !placed {
+                        window.refresh();
+                    }
                 });
             }));
             return;
         }
 
-        self.locked_shell_rect = Some((morph.to_x, morph.to_y, morph.to_w, morph.to_h));
-        self.locked_shell_hide_content = true;
         let pre_handoff_render = self.render_count;
 
         self.window_geom_task = Some(cx.spawn(async move |this, cx| {
@@ -1063,6 +1138,10 @@ mod tests {
         compute_panel_bounds_from_capsule,
     };
 
+    use super::{is_point_in_physical_rect, pre_resize_capsule_handoff_state};
+    use crate::shell::FloatingStage;
+    use crate::shell::capsule::compute_capsule_morph_blend;
+
     #[test]
     fn free_mid_screen_capsule_expand_and_collapse_preserve_exact_pixel_continuity() {
         let work = ScreenRect::from_tuple((0, 0, 1920, 1040));
@@ -1089,5 +1168,98 @@ mod tests {
         assert_eq!((plan.cap_x, plan.cap_y), (1820, 60));
         assert_eq!((plan.to_local_x, plan.to_local_y), (612.0, 48.0));
         assert!(plan.glide_window.is_none());
+    }
+
+    #[test]
+    fn counterexample_shrink_to_capsule_never_flashes_full_window_stretched_capsule_before_os_resize()
+     {
+        // Regression counterexample: on macOS (`atomic_window_transition = false`), finishing the
+        // collapse morph on an oversized `796x540` window must keep the shell locked to the
+        // `(758, 241, 38, 58)` local capsule rect with full liquid-glass blend `(0.0, 1.0)` during
+        // the current `on_next_frame -> render` pass instead of flipping to `MiniCapsuleIdle` with
+        // `locked_shell_rect = None` (which stretched the capsule across `.size_full()` for 1 frame).
+        let target_local = (758.0, 241.0, 38.0, 58.0);
+        let handoff = pre_resize_capsule_handoff_state(target_local);
+        assert_eq!(handoff.stage, FloatingStage::FullPanel);
+        assert_eq!(handoff.locked_shell_rect, Some(target_local));
+        assert!(handoff.hide_content);
+        assert_eq!(
+            compute_capsule_morph_blend(
+                handoff.stage == FloatingStage::MiniCapsuleIdle,
+                None,
+                None,
+                handoff.hide_content,
+            ),
+            (0.0, 1.0)
+        );
+    }
+
+    #[test]
+    fn prop_capsule_shrink_handoff_locks_capsule_box_and_cursor_hit_bounds() {
+        let mut seed: u64 = 0xCA95_01E5_2026_1213;
+        let mut next_u64 = || {
+            seed = seed
+                .wrapping_mul(6_364_136_223_846_793_005)
+                .wrapping_add(1_442_695_040_888_963_407);
+            seed
+        };
+
+        for _ in 0..300 {
+            let lx = ((next_u64() % 1200) as f32) - 50.0;
+            let ly = ((next_u64() % 900) as f32) - 50.0;
+            let lw = if next_u64() & 1 == 0 { 38.0 } else { 58.0 };
+            let lh = if lw == 38.0 { 58.0 } else { 38.0 };
+            let handoff = pre_resize_capsule_handoff_state((lx, ly, lw, lh));
+            assert_eq!(handoff.stage, FloatingStage::FullPanel);
+            assert_eq!(handoff.locked_shell_rect, Some((lx, ly, lw, lh)));
+            assert!(handoff.hide_content);
+            assert_eq!(
+                compute_capsule_morph_blend(false, None, None, handoff.hide_content),
+                (0.0, 1.0)
+            );
+
+            let ox = ((next_u64() % 4000) as i32) - 1000;
+            let oy = ((next_u64() % 3000) as i32) - 1000;
+            let pw = ((next_u64() % 120) as i32).max(1);
+            let ph = ((next_u64() % 120) as i32).max(1);
+            assert!(is_point_in_physical_rect(
+                Some((ox, oy)),
+                Some((ox, oy)),
+                pw,
+                ph
+            ));
+            assert!(is_point_in_physical_rect(
+                Some((ox + pw, oy + ph)),
+                Some((ox, oy)),
+                pw,
+                ph
+            ));
+            assert!(!is_point_in_physical_rect(
+                Some((ox - 1, oy)),
+                Some((ox, oy)),
+                pw,
+                ph
+            ));
+            assert!(!is_point_in_physical_rect(
+                Some((ox + pw + 1, oy + ph)),
+                Some((ox, oy)),
+                pw,
+                ph
+            ));
+        }
+        assert!(!is_point_in_physical_rect(None, Some((0, 0)), 38, 58));
+        assert!(!is_point_in_physical_rect(Some((10, 10)), None, 38, 58));
+        assert!(!is_point_in_physical_rect(
+            Some((10, 10)),
+            Some((0, 0)),
+            0,
+            58
+        ));
+        assert!(!is_point_in_physical_rect(
+            Some((i32::MAX, i32::MAX)),
+            Some((i32::MAX - 10, i32::MAX - 10)),
+            -5,
+            58
+        ));
     }
 }

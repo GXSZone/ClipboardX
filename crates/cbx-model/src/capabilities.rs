@@ -425,7 +425,7 @@ impl PlatformCapabilities {
             foreground_caret_tracking: accessibility_granted,
             custom_shadow_margin_logical: CUSTOM_SHADOW_MARGIN_LOGICAL,
             hover_popup_strategy: HoverPopupSurfaceStrategy::FitToCardNativeShadow,
-            native_window_resize: false,
+            native_window_resize: true,
             toolkit_window_move_for_stickers: true,
             atomic_window_transition: false,
             prefer_semibold_for_ui_bold: false,
@@ -948,5 +948,14 @@ mod tests {
         assert!(PlatformCapabilities::linux_x11().edge_capsule_docking);
         assert!(!xwayland.edge_capsule_docking);
         assert!(!gnome_wayland.edge_capsule_docking);
+    }
+
+    #[test]
+    fn counterexample_macos_cocoa_enables_native_borderless_window_resize() {
+        // Upstream `gpui-pre-macos` leaves `PlatformWindow::start_window_resize` as a no-op and
+        // drops `NSWindowStyleMask::Resizable` when `titlebar = None`, so macOS must route
+        // borderless 8-edge handles through `WindowFrameBackend::begin_native_window_resize`.
+        assert!(PlatformCapabilities::macos_cocoa(false).native_window_resize);
+        assert!(PlatformCapabilities::macos_cocoa(true).native_window_resize);
     }
 }

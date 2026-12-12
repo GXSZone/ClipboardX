@@ -23,9 +23,34 @@ use super::objc::{
     AutoreleasePool, CgPoint, CgRect, CgSize, cls, msg_bool0, msg_bool1_isize, msg_bool1_ptr,
     msg_bool2_ptr_ptr, msg_f64_0, msg_init_rgba_bitmap_rep, msg_init_with_size, msg_isize0,
     msg_point0, msg_ptr0, msg_ptr1_ptr, msg_ptr1_usize, msg_ptr2_usize_ptr, msg_rect0, msg_usize0,
-    msg_void_set_frame, msg_void0, msg_void1_bool, msg_void1_ptr, msg_void1_size, msg_void1_usize,
-    nsdata_to_vec, nsstring_to_rust_lossless, rust_to_nsstring, sel, slice_to_nsdata,
+    msg_void_set_frame, msg_void0, msg_void1_bool, msg_void1_point, msg_void1_ptr, msg_void1_size,
+    msg_void1_usize, nsdata_to_vec, nsstring_to_rust_lossless, rust_to_nsstring, sel,
+    slice_to_nsdata,
 };
+
+#[repr(C)]
+struct DispatchQueueOpaque {
+    _private: [u8; 0],
+}
+
+unsafe extern "C" {
+    static _dispatch_main_q: DispatchQueueOpaque;
+    fn dispatch_async_f(
+        queue: *const DispatchQueueOpaque,
+        context: *mut c_void,
+        work: unsafe extern "C" fn(*mut c_void),
+    );
+}
+
+/// Schedules a non-reentrant callback on the macOS main GCD queue so AppKit modal tracking loops
+/// execute after active GPUI `App` borrows have been released.
+pub(crate) fn dispatch_main_async(context: *mut c_void, work: unsafe extern "C" fn(*mut c_void)) {
+    // SAFETY: `_dispatch_main_q` is the process-lifetime libdispatch main queue singleton;
+    // `dispatch_async_f` invokes `work(context)` asynchronously on the main thread.
+    unsafe {
+        dispatch_async_f(&raw const _dispatch_main_q, context, work);
+    }
+}
 
 pub(crate) const NS_NORMAL_WINDOW_LEVEL: isize = 0;
 pub(crate) const NS_FLOATING_WINDOW_LEVEL: isize = 3;
@@ -504,11 +529,103 @@ pub(crate) unsafe fn window_frame_rect_phys(win: *mut c_void) -> ScreenRect {
     cocoa_frame_to_phys_rect(frame)
 }
 
+/// Synchronously renders layer-backed GPUI content subviews inside the active `CATransaction`
+/// so Metal `presentsWithTransaction` commits the newly sized drawable atomically with the frame.
+unsafe fn display_window_content_layers_sync(win: *mut c_void) {
+    if win.is_null() {
+        return;
+    }
+    // SAFETY: Caller verified `win` is a live `NSWindow*` on the main thread inside an autorelease
+    // pool. Only subviews implementing `displayLayer:` (GPUI's backing `NSView`) are redrawn.
+    unsafe {
+        let content_view = msg_ptr0(win, sel(c"contentView"));
+        if content_view.is_null() {
+            return;
+        }
+        msg_void0(content_view, sel(c"layoutSubtreeIfNeeded"));
+        let subviews = msg_ptr0(content_view, sel(c"subviews"));
+        if subviews.is_null() {
+            return;
+        }
+        let count = msg_usize0(subviews, sel(c"count"));
+        let obj_at = sel(c"objectAtIndex:");
+        let responds_sel = sel(c"respondsToSelector:");
+        let display_layer_sel = sel(c"displayLayer:");
+        let layer_sel = sel(c"layer");
+        let set_needs_display_sel = sel(c"setNeedsDisplay");
+        let display_if_needed_sel = sel(c"displayIfNeeded");
+        for i in 0..count {
+            let subview = msg_ptr1_usize(subviews, obj_at, i);
+            if subview.is_null() || !msg_bool1_ptr(subview, responds_sel, display_layer_sel) {
+                continue;
+            }
+            let layer = msg_ptr0(subview, layer_sel);
+            if !layer.is_null() {
+                msg_void0(layer, set_needs_display_sel);
+                msg_void0(layer, display_if_needed_sel);
+            }
+        }
+    }
+}
+
+/// Applies `target` to `win` inside a zero-animation CoreAnimation transaction.
+///
+/// Pure translations use `setFrameOrigin:` without forcing a redundant Metal redraw. Size changes
+/// disable implicit CoreAnimation actions, apply `setFrame:display:NO animate:NO`, and synchronously
+/// trigger the GPUI backing layer's `displayLayer:` (`presentsWithTransaction = YES`) before
+/// committing the transaction so WindowServer presents the new bounds and drawable atomically.
+pub(crate) unsafe fn apply_cocoa_frame_in_ca_transaction(win: *mut c_void, target: CgRect) {
+    if win.is_null() {
+        return;
+    }
+    // SAFETY: Caller verified `win` is a live `NSWindow*` on the main thread with no GPUI `App`
+    // borrow held, so `setFrameSize:` and `displayLayer:` callbacks are reentrancy-safe.
+    unsafe {
+        let old = msg_rect0(win, sel(c"frame"));
+        let size_changed = (old.size.width - target.size.width).abs() > 0.01
+            || (old.size.height - target.size.height).abs() > 0.01;
+        if !size_changed {
+            let origin_changed = (old.origin.x - target.origin.x).abs() > 0.01
+                || (old.origin.y - target.origin.y).abs() > 0.01;
+            if origin_changed {
+                msg_void1_point(win, sel(c"setFrameOrigin:"), target.origin);
+            }
+            return;
+        }
+        let ca_tx = cls(c"CATransaction");
+        if ca_tx.is_null() {
+            msg_void_set_frame(win, target, true, false);
+            return;
+        }
+        msg_void0(ca_tx, sel(c"begin"));
+        msg_void1_bool(ca_tx, sel(c"setDisableActions:"), true);
+        msg_void_set_frame(win, target, false, false);
+        display_window_content_layers_sync(win);
+        msg_void0(ca_tx, sel(c"commit"));
+    }
+}
+
+/// Flushes any pending CoreAnimation transaction on the main thread so committed frame and Metal
+/// drawable updates reach WindowServer immediately.
+pub(crate) fn flush_ca_transaction() {
+    let _pool = AutoreleasePool::new();
+    // SAFETY: Guards `[CATransaction flush]` behind `NSThread.isMainThread`.
+    unsafe {
+        if !msg_bool0(cls(c"NSThread"), sel(c"isMainThread")) {
+            return;
+        }
+        let ca_tx = cls(c"CATransaction");
+        if !ca_tx.is_null() {
+            msg_void0(ca_tx, sel(c"flush"));
+        }
+    }
+}
+
 pub(crate) unsafe fn set_window_frame_phys(win: *mut c_void, x: i32, y: i32, w: i32, h: i32) {
     let rect = phys_rect_to_cocoa(x, y, w, h);
-    // SAFETY: Caller verified `win` is a live `NSWindow*`.
+    // SAFETY: Caller verified `win` is a live `NSWindow*` outside active GPUI borrows.
     unsafe {
-        msg_void_set_frame(win, rect, true, false);
+        apply_cocoa_frame_in_ca_transaction(win, rect);
     }
 }
 
