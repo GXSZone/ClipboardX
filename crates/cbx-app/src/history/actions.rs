@@ -9,12 +9,47 @@ use cbx_model::{
 use cbx_platform::AutofillAction;
 use cbx_shell_fsm::SearchFocusTrigger;
 use cbx_ui_primitives::handle_hotkey_key_down;
-use gpui_kit::{App, Context, Focusable, KeyDownEvent, Window};
+use gpui_kit::{App, Context, Focusable, Global, KeyBinding, KeyDownEvent, Window};
 
 use super::{
     ContextMenuAction, HistoryPanel, INITIAL_FETCH_LIMIT, PanelRequest, RowEntry,
     SEARCH_DEBOUNCE_MS,
 };
+
+gpui_kit::actions!(cbx_history_panel, [CycleNextFilterTab, CyclePrevFilterTab]);
+
+/// Key-binding context active on the history panel root whenever no inline editor or modal
+/// subform owns focus, allowing `Tab` / `Shift+Tab` (and `Ctrl+Tab` / `Ctrl+Shift+Tab`) to cycle
+/// top filter tabs ahead of `gpui-kit`'s outer `Root` focus-traversal bindings.
+pub(super) const HISTORY_PANEL_KEY_CONTEXT: &str = "ClipboardXHistoryPanel";
+
+struct HistoryPanelKeyBindingsInstalled;
+impl Global for HistoryPanelKeyBindingsInstalled {}
+
+pub(super) fn ensure_history_panel_key_bindings(cx: &mut App) {
+    if cx.has_global::<HistoryPanelKeyBindingsInstalled>() {
+        return;
+    }
+    cx.set_global(HistoryPanelKeyBindingsInstalled);
+    cx.bind_keys([
+        KeyBinding::new("tab", CycleNextFilterTab, Some(HISTORY_PANEL_KEY_CONTEXT)),
+        KeyBinding::new(
+            "ctrl-tab",
+            CycleNextFilterTab,
+            Some(HISTORY_PANEL_KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            "shift-tab",
+            CyclePrevFilterTab,
+            Some(HISTORY_PANEL_KEY_CONTEXT),
+        ),
+        KeyBinding::new(
+            "ctrl-shift-tab",
+            CyclePrevFilterTab,
+            Some(HISTORY_PANEL_KEY_CONTEXT),
+        ),
+    ]);
+}
 
 /// Returns the search debounce delay in milliseconds:
 /// `0ms` for clearing the search query (immediate reset), `60ms` for non-empty typing.
@@ -266,6 +301,7 @@ impl HistoryPanel {
             || self.group_editing_id.is_some()
             || self.content_editing_id.is_some()
             || self.confirm_clear_open
+            || self.batch_group_modal_open
             || self.is_color_picker_open()
             || self.is_lan_drop_open()
         {
@@ -291,6 +327,46 @@ impl HistoryPanel {
             return true;
         }
         self.vault_ui.has_ime_composition(cx)
+    }
+
+    pub(super) fn handle_cycle_next_filter_tab(
+        &mut self,
+        _: &CycleNextFilterTab,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.has_active_ime_composition(cx) || self.is_subform_focused(window, cx) {
+            return;
+        }
+        let search_focused = self.is_search_focused(window, cx);
+        let search_empty = self.search_input.read(cx).value().is_empty();
+        let _ = self.dispatch_shortcut_action(
+            ShortcutAction::NextFilterTab,
+            search_focused,
+            search_empty,
+            window,
+            cx,
+        );
+    }
+
+    pub(super) fn handle_cycle_prev_filter_tab(
+        &mut self,
+        _: &CyclePrevFilterTab,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.has_active_ime_composition(cx) || self.is_subform_focused(window, cx) {
+            return;
+        }
+        let search_focused = self.is_search_focused(window, cx);
+        let search_empty = self.search_input.read(cx).value().is_empty();
+        let _ = self.dispatch_shortcut_action(
+            ShortcutAction::PrevFilterTab,
+            search_focused,
+            search_empty,
+            window,
+            cx,
+        );
     }
 
     pub(super) fn handle_capture_key_down(
@@ -452,6 +528,17 @@ impl HistoryPanel {
         }
 
         if in_subform {
+            return;
+        }
+
+        let primary_is_cmd = self
+            .runtime
+            .platform
+            .capabilities()
+            .primary_modifier_is_command;
+        let unhandled_super_or_raw_ctrl = (!primary_is_cmd && mods.platform)
+            || (primary_is_cmd && mods.control && !key.eq_ignore_ascii_case("tab"));
+        if unhandled_super_or_raw_ctrl {
             return;
         }
 
@@ -841,6 +928,16 @@ impl HistoryPanel {
             }
             ShortcutAction::QuickPasteIndex(slot) => {
                 self.activate_slot(usize::from(slot), cx);
+                true
+            }
+            ShortcutAction::NextFilterTab => {
+                let next = self.active_tab.next();
+                self.switch_filter_tab(next, cx);
+                true
+            }
+            ShortcutAction::PrevFilterTab => {
+                let prev = self.active_tab.prev();
+                self.switch_filter_tab(prev, cx);
                 true
             }
         }

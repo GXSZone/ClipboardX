@@ -41,6 +41,8 @@ pub enum ShortcutAction {
     SelectPageDown,
     SelectFirst,
     SelectLast,
+    NextFilterTab,
+    PrevFilterTab,
 }
 
 impl ShortcutAction {
@@ -115,24 +117,44 @@ impl ShortcutAction {
             (Self::SelectPageDown, _) => "PgDn",
             (Self::SelectFirst, _) => "Home",
             (Self::SelectLast, _) => "End",
+            (Self::NextFilterTab, _) => "Tab",
+            (Self::PrevFilterTab, _) => "⇧Tab",
         }
     }
 
     /// Returns the human-readable Settings cheat-sheet keycap label for this action.
     pub const fn cheatsheet_label(self, primary_is_command: bool) -> &'static str {
         match (self, primary_is_command) {
+            (Self::CopyOnly, true) => "⌘C",
+            (Self::CopyOnly, false) => "Ctrl+C",
             (Self::PinToScreen, true) => "⌘T",
             (Self::PinToScreen, false) => "Ctrl+T",
             (Self::ToggleTopPin, true) => "⌘P",
             (Self::ToggleTopPin, false) => "Ctrl+P",
             (Self::ToggleFavorite, true) => "⌘S",
             (Self::ToggleFavorite, false) => "Ctrl+S",
+            (Self::EditContentOrVault, true) => "⌘E",
+            (Self::EditContentOrVault, false) => "Ctrl+E",
+            (Self::MoveToGroup, true) => "⌘G",
+            (Self::MoveToGroup, false) => "Ctrl+G",
+            (Self::ToggleGroupFilter, true) => "⌘K",
+            (Self::ToggleGroupFilter, false) => "Ctrl+K",
+            (Self::NewVaultEntry, true) => "⌘N",
+            (Self::NewVaultEntry, false) => "Ctrl+N",
+            (Self::FocusSearch, true) => "⌘F",
+            (Self::FocusSearch, false) => "Ctrl+F",
+            (Self::ToggleBatchSelectAll, true) => "⌘A",
+            (Self::ToggleBatchSelectAll, false) => "Ctrl+A",
+            (Self::UndoDelete, true) => "⌘Z",
+            (Self::UndoDelete, false) => "Ctrl+Z",
             (Self::ToggleCompactMode, true) => "⌘\\",
             (Self::ToggleCompactMode, false) => "Ctrl+\\",
             (Self::ToggleSpacePreview, _) => "Space",
             (Self::HideOrClearSearch, _) => "Esc",
             (Self::PasteOrAutofill, _) => "Enter",
             (Self::PastePlainOrPasswordOnly, _) => "Shift+Enter",
+            (Self::NextFilterTab, _) => "Tab",
+            (Self::PrevFilterTab, _) => "Shift+Tab",
             _ => self.menu_badge(primary_is_command),
         }
     }
@@ -277,6 +299,56 @@ pub const fn cheatsheet_pin_and_favorite_label(primary_is_command: bool) -> &'st
     }
 }
 
+/// Combined cheat-sheet keycap label for forward/backward filter-tab cycling (`Tab` / `Shift+Tab`).
+pub const fn cheatsheet_filter_tab_cycle_label() -> &'static str {
+    "Tab / Shift+Tab"
+}
+
+/// Combined cheat-sheet keycap label for copy-only (`Ctrl/Cmd+C`) and select-all (`Ctrl/Cmd+A`).
+pub const fn cheatsheet_copy_and_select_all_label(primary_is_command: bool) -> &'static str {
+    if primary_is_command {
+        "⌘C / ⌘A"
+    } else {
+        "Ctrl+C / Ctrl+A"
+    }
+}
+
+/// Combined cheat-sheet keycap label for content/vault edit (`Ctrl/Cmd+E`) and alias rename (`F2`).
+pub const fn cheatsheet_edit_content_and_alias_label(primary_is_command: bool) -> &'static str {
+    if primary_is_command {
+        "⌘E / F2"
+    } else {
+        "Ctrl+E / F2"
+    }
+}
+
+/// Combined cheat-sheet keycap label for group assignment (`Ctrl/Cmd+G`) and group filter (`Ctrl/Cmd+K`).
+pub const fn cheatsheet_group_assign_and_filter_label(primary_is_command: bool) -> &'static str {
+    if primary_is_command {
+        "⌘G / ⌘K"
+    } else {
+        "Ctrl+G / Ctrl+K"
+    }
+}
+
+/// Combined cheat-sheet keycap label for delete (`Del`) and undo last delete (`Ctrl/Cmd+Z`).
+pub const fn cheatsheet_delete_and_undo_label(primary_is_command: bool) -> &'static str {
+    if primary_is_command {
+        "Del / ⌘Z"
+    } else {
+        "Del / Ctrl+Z"
+    }
+}
+
+/// Combined cheat-sheet keycap label for search focus (`Ctrl/Cmd+F`) and compact toggle (`Ctrl/Cmd+\`).
+pub const fn cheatsheet_search_and_compact_label(primary_is_command: bool) -> &'static str {
+    if primary_is_command {
+        "⌘F / ⌘\\"
+    } else {
+        "Ctrl+F / Ctrl+\\"
+    }
+}
+
 /// Resolves an normalized key name and modifier state into its canonical [`ShortcutAction`].
 ///
 /// Modifier discipline:
@@ -347,6 +419,16 @@ pub fn resolve_panel_shortcut(
     }
     if k.eq_ignore_ascii_case("f2") {
         return (!primary_modifier && !shift && !alt).then_some(ShortcutAction::EditAlias);
+    }
+    if k.eq_ignore_ascii_case("tab") {
+        if !alt {
+            return Some(if shift {
+                ShortcutAction::PrevFilterTab
+            } else {
+                ShortcutAction::NextFilterTab
+            });
+        }
+        return None;
     }
     if k.eq_ignore_ascii_case("delete") {
         if primary_modifier || alt {
@@ -485,6 +567,8 @@ mod tests {
             "PgDn" => ("pagedown", false, false, false),
             "Home" => ("home", false, false, false),
             "End" => ("end", false, false, false),
+            "Tab" => ("tab", false, false, false),
+            "⇧Tab" => ("tab", false, true, false),
             "^⇧Del" => ("delete", true, true, false),
             "⌘⇧⌫" => ("backspace", true, true, false),
             other => {
@@ -590,6 +674,8 @@ mod tests {
             ShortcutAction::SelectPageDown,
             ShortcutAction::SelectFirst,
             ShortcutAction::SelectLast,
+            ShortcutAction::NextFilterTab,
+            ShortcutAction::PrevFilterTab,
         ];
 
         for is_cmd in [false, true] {
@@ -663,5 +749,79 @@ mod tests {
             classify_passive_overlay_key("v", false, false, false, true),
             None
         );
+    }
+
+    #[test]
+    fn counterexample_tab_and_ctrl_tab_cycle_filter_tabs_while_preserving_alt_and_super_tab() {
+        for primary in [false, true] {
+            assert_eq!(
+                resolve_panel_shortcut("tab", primary, false, false),
+                Some(ShortcutAction::NextFilterTab)
+            );
+            assert_eq!(
+                resolve_panel_shortcut("Tab", primary, true, false),
+                Some(ShortcutAction::PrevFilterTab)
+            );
+            assert_eq!(
+                classify_passive_overlay_key("Tab", primary, false, false, false),
+                Some(PassivePanelKeyEvent::Action(ShortcutAction::NextFilterTab))
+            );
+            assert_eq!(
+                classify_passive_overlay_key("Tab", primary, true, false, false),
+                Some(PassivePanelKeyEvent::Action(ShortcutAction::PrevFilterTab))
+            );
+            // `Alt+Tab` and `Super/Win+Tab` must never be intercepted by the panel.
+            assert_eq!(resolve_panel_shortcut("tab", primary, false, true), None);
+            assert_eq!(resolve_panel_shortcut("tab", primary, true, true), None);
+            assert_eq!(
+                classify_passive_overlay_key("tab", primary, false, false, true),
+                None
+            );
+        }
+        assert!(!ShortcutAction::NextFilterTab.yields_to_non_empty_focused_search());
+        assert!(!ShortcutAction::PrevFilterTab.yields_to_non_empty_focused_search());
+        assert!(!ShortcutAction::NextFilterTab.promotes_to_active_input());
+        assert!(!ShortcutAction::PrevFilterTab.promotes_to_active_input());
+    }
+
+    #[test]
+    fn property_filter_tab_cycle_is_bijective_eight_step_ring_with_favorites_one_tab_away() {
+        use crate::FilterTab;
+
+        assert_eq!(FilterTab::All.next(), FilterTab::Favorites);
+        assert_eq!(FilterTab::Favorites.prev(), FilterTab::All);
+
+        for (expected_idx, &start) in FilterTab::ALL_FULL.iter().enumerate() {
+            assert_eq!(start.index(), expected_idx);
+            assert_eq!(start.next().prev(), start);
+            assert_eq!(start.prev().next(), start);
+
+            let mut cursor = start;
+            for step in 0..FilterTab::ALL_FULL.len() {
+                if step > 0 {
+                    assert_ne!(cursor, start, "premature cycle wrap at step {step}");
+                }
+                cursor = cursor.next();
+            }
+            assert_eq!(cursor, start);
+        }
+
+        let mut seed: u64 = 0xCB35_7AB5_2026_F117;
+        let mut cursor = FilterTab::All;
+        let mut net_steps: isize = 0;
+        let ring_len = FilterTab::ALL_FULL.len() as isize;
+        for _ in 0..512 {
+            seed ^= seed << 13;
+            seed ^= seed >> 7;
+            seed ^= seed << 17;
+            if seed & 1 == 0 {
+                cursor = cursor.next();
+                net_steps = (net_steps + 1).rem_euclid(ring_len);
+            } else {
+                cursor = cursor.prev();
+                net_steps = (net_steps - 1).rem_euclid(ring_len);
+            }
+            assert_eq!(cursor, FilterTab::ALL_FULL[net_steps as usize]);
+        }
     }
 }

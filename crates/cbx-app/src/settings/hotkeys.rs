@@ -279,16 +279,34 @@ impl SettingsView {
         let is_cmd_mod = self.cached_capabilities.primary_modifier_is_command;
         let cheat_rows: &[(&str, &str, &str, &str)] = &[
             (
-                cbx_model::cheatsheet_quick_paste_range_label(is_cmd_mod),
-                "settings.general.cheatsheet_1_9",
+                cbx_model::cheatsheet_filter_tab_cycle_label(),
+                "settings.general.cheatsheet_switch_tab",
                 cbx_model::cheatsheet_enter_pair_label(),
                 "settings.general.cheatsheet_enter",
             ),
             (
-                cbx_model::ShortcutAction::PinToScreen.cheatsheet_label(is_cmd_mod),
-                "settings.general.cheatsheet_pin_screen",
+                cbx_model::cheatsheet_quick_paste_range_label(is_cmd_mod),
+                "settings.general.cheatsheet_1_9",
+                cbx_model::cheatsheet_copy_and_select_all_label(is_cmd_mod),
+                "settings.general.cheatsheet_copy_select_all",
+            ),
+            (
+                cbx_model::cheatsheet_edit_content_and_alias_label(is_cmd_mod),
+                "settings.general.cheatsheet_edit_alias",
                 cbx_model::cheatsheet_pin_and_favorite_label(is_cmd_mod),
                 "settings.general.cheatsheet_pin_fav",
+            ),
+            (
+                cbx_model::cheatsheet_group_assign_and_filter_label(is_cmd_mod),
+                "settings.general.cheatsheet_group",
+                cbx_model::ShortcutAction::PinToScreen.cheatsheet_label(is_cmd_mod),
+                "settings.general.cheatsheet_pin_screen",
+            ),
+            (
+                cbx_model::cheatsheet_delete_and_undo_label(is_cmd_mod),
+                "settings.general.cheatsheet_del_undo",
+                cbx_model::cheatsheet_search_and_compact_label(is_cmd_mod),
+                "settings.general.cheatsheet_search_compact",
             ),
             (
                 cbx_model::ShortcutAction::ToggleSpacePreview.cheatsheet_label(is_cmd_mod),
