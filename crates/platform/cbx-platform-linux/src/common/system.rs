@@ -27,9 +27,10 @@ pub use crate::ffi::gpu_affinity::{
     DrmGpuDevice, DrmRuntimeStatus, ExistingGpuEnv, GpuVendorClass, PCI_VENDOR_AMD,
     PCI_VENDOR_INTEL, PCI_VENDOR_NVIDIA, VulkanIcdEntry, VulkanImplicitLayerEntry,
     arch_hint_matches_target, classify_vulkan_artifact_vendor, detect_gpu_env_overrides_at,
-    infer_vulkan_arch_hint, is_pure_suspended_idle_gpu, parse_drm_hex_id, parse_drm_runtime_status,
-    plan_linux_gpu_affinity_overrides, scan_drm_gpus_in, scan_vulkan_icds_in,
-    scan_vulkan_implicit_layers_in, vulkan_search_dirs_from_env,
+    infer_vulkan_arch_hint, is_pure_suspended_idle_gpu, is_wgpu_renderer_explicitly_requested,
+    parse_drm_hex_id, parse_drm_runtime_status, plan_linux_gpu_affinity_overrides,
+    scan_drm_gpus_in, scan_vulkan_icds_in, scan_vulkan_implicit_layers_in,
+    vulkan_search_dirs_from_env,
 };
 
 /// Isolated Linux system capability probe, shell integration, and working-set backend.

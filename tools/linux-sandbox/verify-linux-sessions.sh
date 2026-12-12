@@ -24,10 +24,12 @@ cleanup() {
 }
 trap cleanup EXIT
 
-echo "[1/3] Running X11 single-process smoke test (Xvfb + D-Bus + Lavapipe)..."
+echo "[1/3] Running X11 single-process smoke test (Xvfb + D-Bus + native 2D MIT-SHM, zero Vulkan)..."
 X11_DATA="$WORK_ROOT/x11-data"
 dbus-run-session -- xvfb-run -a -s "-screen 0 1280x800x24" env \
-  LIBGL_ALWAYS_SOFTWARE=1 \
+  GPUI_WGPU_BACKENDS=vulkan \
+  VK_DRIVER_FILES=/nonexistent/cbx-shm-must-not-load-vulkan.json \
+  VK_ICD_FILENAMES=/nonexistent/cbx-shm-must-not-load-vulkan.json \
   CLIPBOARDX_SINGLE_PROCESS=1 \
   WAYLAND_DISPLAY="" \
   XDG_SESSION_TYPE=x11 \
@@ -82,7 +84,9 @@ if command -v weston >/dev/null 2>&1; then
     if ! env -u DISPLAY \
       WAYLAND_DISPLAY=cbx-wl-0 \
       XDG_SESSION_TYPE=wayland \
-      LIBGL_ALWAYS_SOFTWARE=1 \
+      GPUI_WGPU_BACKENDS=vulkan \
+      VK_DRIVER_FILES=/nonexistent/cbx-shm-must-not-load-vulkan.json \
+      VK_ICD_FILENAMES=/nonexistent/cbx-shm-must-not-load-vulkan.json \
       CLIPBOARDX_SINGLE_PROCESS=1 \
       "$BIN" --smoke-test --data-dir "$WL_DATA"; then
       echo "error: Wayland single-process smoke test failed; weston compositor log:" >&2
@@ -100,7 +104,9 @@ if command -v weston >/dev/null 2>&1; then
     env -u DISPLAY \
       WAYLAND_DISPLAY=cbx-wl-0 \
       XDG_SESSION_TYPE=wayland \
-      LIBGL_ALWAYS_SOFTWARE=1 \
+      GPUI_WGPU_BACKENDS=vulkan \
+      VK_DRIVER_FILES=/nonexistent/cbx-shm-must-not-load-vulkan.json \
+      VK_ICD_FILENAMES=/nonexistent/cbx-shm-must-not-load-vulkan.json \
       CLIPBOARDX_DAEMON_SMOKE_HOLD_MS=2500 \
       "$DAEMON_BIN" --daemon-smoke-test --data-dir "$DAEMON_DATA" 2>"$DAEMON_ERR" &
     DAEMON_PID=$!

@@ -25,10 +25,10 @@ pub use common::system::{
     detect_gpu_env_overrides_at, encode_dbus_file_uri, has_dbus_session_bus_with,
     infer_vulkan_arch_hint, is_linux_wayland_env, is_portal_global_shortcuts_supported,
     is_portal_remote_desktop_supported, is_pure_suspended_idle_gpu, is_secret_collection_unlocked,
-    linux_secret_store_policy, parse_drm_hex_id, parse_drm_runtime_status,
-    parse_portal_global_shortcuts_version_reply, parse_secret_collection_unlocked_reply,
-    plan_linux_gpu_affinity_overrides, scan_drm_gpus_in, scan_vulkan_icds_in,
-    scan_vulkan_implicit_layers_in, vulkan_search_dirs_from_env,
+    is_wgpu_renderer_explicitly_requested, linux_secret_store_policy, parse_drm_hex_id,
+    parse_drm_runtime_status, parse_portal_global_shortcuts_version_reply,
+    parse_secret_collection_unlocked_reply, plan_linux_gpu_affinity_overrides, scan_drm_gpus_in,
+    scan_vulkan_icds_in, scan_vulkan_implicit_layers_in, vulkan_search_dirs_from_env,
 };
 pub use wayland::clipboard::{
     LinuxWaylandClipboardBackend, classify_wayland_watch_probe,
