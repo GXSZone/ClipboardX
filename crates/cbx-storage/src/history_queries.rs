@@ -57,6 +57,94 @@ pub struct ColdSearchQuery<'a> {
     pub limit: usize,
 }
 
+const CANDIDATE_EXTRA_COLUMNS: &str =
+    "c.search_text, c.pinyin_index, c.paste_count, c.last_pasted_at, c.paste_apps_json";
+const ACTIVE_ORDER_BY: &str =
+    "ORDER BY (c.pin_order IS NULL) ASC, c.pin_order ASC, c.updated_at DESC, c.id DESC";
+
+pub(crate) fn collect_mapped_rows<T, P, F>(
+    conn: &Connection,
+    sql: &str,
+    params: P,
+    context: &str,
+    capacity_hint: usize,
+    map_row: F,
+) -> Result<Vec<T>, StorageError>
+where
+    P: rusqlite::Params,
+    F: FnMut(&Row<'_>) -> rusqlite::Result<T>,
+{
+    let mut stmt = conn
+        .prepare(sql)
+        .map_err(|err| StorageError::Database(format!("prepare {context} failed: {err}")))?;
+    let rows = stmt
+        .query_map(params, map_row)
+        .map_err(|err| StorageError::Database(format!("execute {context} failed: {err}")))?;
+    let mut out = Vec::with_capacity(capacity_hint);
+    for row in rows {
+        out.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
+    }
+    Ok(out)
+}
+
+struct PreparedStructuralFilters {
+    clauses: Vec<String>,
+    bind_vals: Vec<rusqlite::types::Value>,
+    unicode_tag_groups: Vec<Vec<String>>,
+    unicode_app_lower: Option<String>,
+}
+
+impl PreparedStructuralFilters {
+    fn from_spec(spec: ColdSearchQuery<'_>) -> Self {
+        let mut clauses = Vec::new();
+        let mut bind_vals = Vec::new();
+        append_base_filter_clauses(
+            spec.tab,
+            spec.group_id,
+            spec.exclude_favorites,
+            &mut clauses,
+            &mut bind_vals,
+        );
+
+        let mut unicode_tag_groups = Vec::new();
+        append_tag_filter_clauses(
+            spec.tag_filters,
+            &mut clauses,
+            &mut bind_vals,
+            &mut unicode_tag_groups,
+        );
+
+        let mut unicode_app_lower = None;
+        append_app_filter_clause(
+            spec.app_filter,
+            &mut clauses,
+            &mut bind_vals,
+            &mut unicode_app_lower,
+        );
+
+        Self {
+            clauses,
+            bind_vals,
+            unicode_tag_groups,
+            unicode_app_lower,
+        }
+    }
+
+    fn matches_unicode_post_filters(&self, cand: &SearchCandidate) -> bool {
+        if let Some(ref app_sub) = self.unicode_app_lower
+            && !cand
+                .summary
+                .source_app_name
+                .as_deref()
+                .is_some_and(|n| n.to_lowercase().contains(app_sub))
+        {
+            return false;
+        }
+        self.unicode_tag_groups.is_empty()
+            || candidate_matches_unicode_tag_groups(cand, &self.unicode_tag_groups)
+    }
+}
+
 impl HistoryStore {
     /// Efficiently loads up to `limit` active hot-index candidates ordered by independent top-pin
     /// order first and then `updated_at DESC`, omitting cold `payload_inline` columns for fast
@@ -68,29 +156,20 @@ impl HistoryStore {
 
         let conn = self.lock_conn()?;
         let sql = format!(
-            "SELECT {SUMMARY_SELECT_COLUMNS},
-                    c.search_text, c.pinyin_index,
-                    c.paste_count, c.last_pasted_at, c.paste_apps_json
+            "SELECT {SUMMARY_SELECT_COLUMNS}, {CANDIDATE_EXTRA_COLUMNS}
              FROM clip_items c
              WHERE c.lifecycle_state = 'active'
-             ORDER BY (c.pin_order IS NULL) ASC, c.pin_order ASC, c.updated_at DESC, c.id DESC
+             {ACTIVE_ORDER_BY}
              LIMIT ?1"
         );
-        let mut stmt = conn.prepare(&sql).map_err(|err| {
-            StorageError::Database(format!("prepare load_hot_candidates failed: {err}"))
-        })?;
-
-        let rows = stmt
-            .query_map(params![limit as i64], map_search_candidate_row)
-            .map_err(|err| {
-                StorageError::Database(format!("execute load_hot_candidates failed: {err}"))
-            })?;
-
-        let mut out = Vec::with_capacity(limit.min(512));
-        for row in rows {
-            out.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
-        }
-        Ok(out)
+        collect_mapped_rows(
+            &conn,
+            &sql,
+            params![limit as i64],
+            "load_hot_candidates",
+            limit.min(512),
+            map_search_candidate_row,
+        )
     }
 
     /// Loads every protected active candidate (top-pinned, favorited, grouped, or `#tagged`) in a
@@ -99,9 +178,7 @@ impl HistoryStore {
     pub fn load_protected_hot_candidates(&self) -> Result<Vec<SearchCandidate>, StorageError> {
         let conn = self.lock_conn()?;
         let sql = format!(
-            "SELECT {SUMMARY_SELECT_COLUMNS},
-                    c.search_text, c.pinyin_index,
-                    c.paste_count, c.last_pasted_at, c.paste_apps_json
+            "SELECT {SUMMARY_SELECT_COLUMNS}, {CANDIDATE_EXTRA_COLUMNS}
              FROM clip_items c
              WHERE c.lifecycle_state = 'active'
                AND (
@@ -110,27 +187,16 @@ impl HistoryStore {
                    OR c.group_id IS NOT NULL
                    OR EXISTS (SELECT 1 FROM item_tags it WHERE it.item_id = c.id)
                )
-             ORDER BY (c.pin_order IS NULL) ASC, c.pin_order ASC, c.updated_at DESC, c.id DESC"
+             {ACTIVE_ORDER_BY}"
         );
-        let mut stmt = conn.prepare(&sql).map_err(|err| {
-            StorageError::Database(format!(
-                "prepare load_protected_hot_candidates failed: {err}"
-            ))
-        })?;
-
-        let rows = stmt
-            .query_map([], map_search_candidate_row)
-            .map_err(|err| {
-                StorageError::Database(format!(
-                    "execute load_protected_hot_candidates failed: {err}"
-                ))
-            })?;
-
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
-        }
-        Ok(out)
+        collect_mapped_rows(
+            &conn,
+            &sql,
+            [],
+            "load_protected_hot_candidates",
+            0,
+            map_search_candidate_row,
+        )
     }
 
     /// Queries lightweight list summaries filtered by tab, optional group, and optional query.
@@ -177,7 +243,6 @@ impl HistoryStore {
         );
 
         let where_sql = format!("WHERE {}", clauses.join(" AND "));
-
         bind_vals.push(rusqlite::types::Value::Integer(limit as i64));
         let limit_idx = bind_vals.len();
 
@@ -185,24 +250,17 @@ impl HistoryStore {
             "SELECT {SUMMARY_SELECT_COLUMNS}
              FROM clip_items c
              {where_sql}
-             ORDER BY (c.pin_order IS NULL) ASC, c.pin_order ASC, c.updated_at DESC, c.id DESC
+             {ACTIVE_ORDER_BY}
              LIMIT ?{limit_idx}"
         );
-
-        let mut stmt = conn.prepare(&sql).map_err(|err| {
-            StorageError::Database(format!("prepare summary_rows_only failed: {err}"))
-        })?;
-        let rows = stmt
-            .query_map(rusqlite::params_from_iter(bind_vals), map_summary_row)
-            .map_err(|err| {
-                StorageError::Database(format!("execute summary_rows_only failed: {err}"))
-            })?;
-
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
-        }
-        Ok(out)
+        collect_mapped_rows(
+            &conn,
+            &sql,
+            rusqlite::params_from_iter(bind_vals),
+            "summary_rows_only",
+            0,
+            map_summary_row,
+        )
     }
 
     /// Queries full active search candidates (including full `search_text` and `pinyin_index`)
@@ -276,40 +334,13 @@ impl HistoryStore {
         }
 
         let conn = self.lock_conn()?;
-        let mut clauses = Vec::new();
-        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
-        append_base_filter_clauses(
-            spec.tab,
-            spec.group_id,
-            spec.exclude_favorites,
-            &mut clauses,
-            &mut bind_vals,
-        );
-
-        let mut unicode_tag_groups: Vec<Vec<String>> = Vec::new();
-        append_tag_filter_clauses(
-            spec.tag_filters,
-            &mut clauses,
-            &mut bind_vals,
-            &mut unicode_tag_groups,
-        );
-
-        let mut unicode_app_lower: Option<String> = None;
-        append_app_filter_clause(
-            spec.app_filter,
-            &mut clauses,
-            &mut bind_vals,
-            &mut unicode_app_lower,
-        );
-
-        let where_sql = format!("WHERE {}", clauses.join(" AND "));
+        let filters = PreparedStructuralFilters::from_spec(spec);
+        let where_sql = format!("WHERE {}", filters.clauses.join(" AND "));
         let sql = format!(
-            "SELECT {SUMMARY_SELECT_COLUMNS},
-                    c.search_text, c.pinyin_index,
-                    c.paste_count, c.last_pasted_at, c.paste_apps_json
+            "SELECT {SUMMARY_SELECT_COLUMNS}, {CANDIDATE_EXTRA_COLUMNS}
              FROM clip_items c
              {where_sql}
-             ORDER BY (c.pin_order IS NULL) ASC, c.pin_order ASC, c.updated_at DESC, c.id DESC"
+             {ACTIVE_ORDER_BY}"
         );
 
         let mut stmt = conn
@@ -317,7 +348,7 @@ impl HistoryStore {
             .map_err(|err| StorageError::Database(format!("prepare scan query failed: {err}")))?;
         let rows = stmt
             .query_map(
-                rusqlite::params_from_iter(bind_vals),
+                rusqlite::params_from_iter(filters.bind_vals.iter()),
                 map_search_candidate_row,
             )
             .map_err(|err| StorageError::Database(format!("execute scan query failed: {err}")))?;
@@ -325,21 +356,7 @@ impl HistoryStore {
         let mut out = Vec::new();
         for row in rows {
             let cand = row.map_err(|err| StorageError::Database(err.to_string()))?;
-            if let Some(ref app_sub) = unicode_app_lower
-                && !cand
-                    .summary
-                    .source_app_name
-                    .as_deref()
-                    .is_some_and(|n| n.to_lowercase().contains(app_sub))
-            {
-                continue;
-            }
-            if !unicode_tag_groups.is_empty()
-                && !candidate_matches_unicode_tag_groups(&cand, &unicode_tag_groups)
-            {
-                continue;
-            }
-            if predicate(&cand) {
+            if filters.matches_unicode_post_filters(&cand) && predicate(&cand) {
                 out.push(cand);
                 if out.len() >= spec.limit {
                     break;
@@ -354,32 +371,7 @@ impl HistoryStore {
         conn: &Connection,
         spec: ColdSearchQuery<'_>,
     ) -> Result<Vec<SearchCandidate>, StorageError> {
-        let mut clauses = Vec::new();
-        let mut bind_vals: Vec<rusqlite::types::Value> = Vec::new();
-        append_base_filter_clauses(
-            spec.tab,
-            spec.group_id,
-            spec.exclude_favorites,
-            &mut clauses,
-            &mut bind_vals,
-        );
-
-        let mut unicode_tag_groups: Vec<Vec<String>> = Vec::new();
-        append_tag_filter_clauses(
-            spec.tag_filters,
-            &mut clauses,
-            &mut bind_vals,
-            &mut unicode_tag_groups,
-        );
-
-        let mut unicode_app_lower: Option<String> = None;
-        append_app_filter_clause(
-            spec.app_filter,
-            &mut clauses,
-            &mut bind_vals,
-            &mut unicode_app_lower,
-        );
-
+        let mut filters = PreparedStructuralFilters::from_spec(spec);
         let trimmed_query = spec.free_text;
         let mut unicode_tokens_lower: Vec<String> = Vec::new();
         if !trimmed_query.is_empty() {
@@ -400,60 +392,63 @@ impl HistoryStore {
                         unicode_tokens_lower.push(tok.to_lowercase());
                     } else {
                         ascii_like_clauses
-                            .push(build_single_token_like_clause(tok, &mut bind_vals));
+                            .push(build_single_token_like_clause(tok, &mut filters.bind_vals));
                     }
                 }
                 if !ascii_like_clauses.is_empty() {
-                    clauses.push(format!("({})", ascii_like_clauses.join(" AND ")));
+                    filters
+                        .clauses
+                        .push(format!("({})", ascii_like_clauses.join(" AND ")));
                 }
             } else {
                 let mut token_like_clauses = Vec::with_capacity(tokens.len());
                 for tok in &tokens {
-                    token_like_clauses.push(build_single_token_like_clause(tok, &mut bind_vals));
+                    token_like_clauses
+                        .push(build_single_token_like_clause(tok, &mut filters.bind_vals));
                 }
                 let combined_like = token_like_clauses.join(" AND ");
 
                 if let Some(fts_expr) = build_fts5_match_expr(&tokens) {
-                    bind_vals.push(rusqlite::types::Value::Text(fts_expr));
-                    let fts_idx = bind_vals.len();
-                    clauses.push(format!(
+                    filters
+                        .bind_vals
+                        .push(rusqlite::types::Value::Text(fts_expr));
+                    let fts_idx = filters.bind_vals.len();
+                    filters.clauses.push(format!(
                         "(c.id IN (SELECT rowid FROM clip_items_fts WHERE clip_items_fts MATCH ?{fts_idx}) OR ({combined_like}))"
                     ));
                 } else if !combined_like.is_empty() {
-                    clauses.push(format!("({combined_like})"));
+                    filters.clauses.push(format!("({combined_like})"));
                 }
             }
         }
 
-        let where_sql = format!("WHERE {}", clauses.join(" AND "));
-
+        let where_sql = format!("WHERE {}", filters.clauses.join(" AND "));
         let needs_rust_post_filter = !unicode_tokens_lower.is_empty()
-            || !unicode_tag_groups.is_empty()
-            || unicode_app_lower.is_some();
+            || !filters.unicode_tag_groups.is_empty()
+            || filters.unicode_app_lower.is_some();
         let limit_sql = if !needs_rust_post_filter {
-            bind_vals.push(rusqlite::types::Value::Integer(spec.limit as i64));
-            format!("LIMIT ?{}", bind_vals.len())
+            filters
+                .bind_vals
+                .push(rusqlite::types::Value::Integer(spec.limit as i64));
+            format!("LIMIT ?{}", filters.bind_vals.len())
         } else {
             String::new()
         };
 
         let sql = format!(
-            "SELECT {SUMMARY_SELECT_COLUMNS},
-                    c.search_text, c.pinyin_index,
-                    c.paste_count, c.last_pasted_at, c.paste_apps_json
+            "SELECT {SUMMARY_SELECT_COLUMNS}, {CANDIDATE_EXTRA_COLUMNS}
              FROM clip_items c
              {where_sql}
-             ORDER BY (c.pin_order IS NULL) ASC, c.pin_order ASC, c.updated_at DESC, c.id DESC
+             {ACTIVE_ORDER_BY}
              {limit_sql}"
         );
 
         let mut stmt = conn
             .prepare(&sql)
             .map_err(|err| StorageError::Database(format!("prepare query failed: {err}")))?;
-
         let rows = stmt
             .query_map(
-                rusqlite::params_from_iter(bind_vals),
+                rusqlite::params_from_iter(filters.bind_vals.iter()),
                 map_search_candidate_row,
             )
             .map_err(|err| StorageError::Database(format!("execute query failed: {err}")))?;
@@ -461,22 +456,9 @@ impl HistoryStore {
         let mut out = Vec::new();
         for row in rows {
             let cand = row.map_err(|err| StorageError::Database(err.to_string()))?;
-            if let Some(ref app_sub) = unicode_app_lower
-                && !cand
-                    .summary
-                    .source_app_name
-                    .as_deref()
-                    .is_some_and(|n| n.to_lowercase().contains(app_sub))
-            {
-                continue;
-            }
-            if !unicode_tag_groups.is_empty()
-                && !candidate_matches_unicode_tag_groups(&cand, &unicode_tag_groups)
-            {
-                continue;
-            }
-            if unicode_tokens_lower.is_empty()
-                || candidate_matches_unicode_tokens(&cand, &unicode_tokens_lower)
+            if filters.matches_unicode_post_filters(&cand)
+                && (unicode_tokens_lower.is_empty()
+                    || candidate_matches_unicode_tokens(&cand, &unicode_tokens_lower))
             {
                 out.push(cand);
                 if out.len() >= spec.limit {
@@ -526,21 +508,16 @@ impl HistoryStore {
     /// Returns distinct thumbnail blob hashes currently referenced by active `clip_items`.
     pub fn distinct_thumb_refs(&self) -> Result<Vec<String>, StorageError> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare(
-                "SELECT DISTINCT thumb_ref
-                 FROM clip_items
-                 WHERE lifecycle_state = 'active' AND thumb_ref IS NOT NULL",
-            )
-            .map_err(|err| StorageError::Database(format!("distinct_thumb_refs prepare: {err}")))?;
-        let rows = stmt
-            .query_map([], |r| r.get::<_, String>(0))
-            .map_err(|err| StorageError::Database(format!("distinct_thumb_refs query: {err}")))?;
-        let mut out = Vec::new();
-        for row in rows {
-            out.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
-        }
-        Ok(out)
+        collect_mapped_rows(
+            &conn,
+            "SELECT DISTINCT thumb_ref
+             FROM clip_items
+             WHERE lifecycle_state = 'active' AND thumb_ref IS NOT NULL",
+            [],
+            "distinct_thumb_refs",
+            0,
+            |r| r.get::<_, String>(0),
+        )
     }
 
     /// Exports all active stored history items with inline payloads, blob references, and format descriptors.

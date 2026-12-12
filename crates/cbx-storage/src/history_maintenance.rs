@@ -12,6 +12,7 @@ use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
 use crate::history_formats::append_sync_oplog_tx;
+use crate::history_queries::collect_mapped_rows;
 use crate::history_repo::{HistoryStore, current_unix_ms, tombstone_item_tx};
 
 pub(crate) const GC_BLOB_REFERENCED_EXISTS_SQL: &str = "
@@ -222,37 +223,11 @@ impl HistoryStore {
         id: ClipItemId,
         direction: PinMoveDirection,
     ) -> Result<Option<i64>, StorageError> {
-        let now_ms = current_unix_ms();
-        let mut conn = self.lock_conn()?;
-        let tx = conn
-            .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StorageError::Database(format!("move_pinned_item tx failed: {err}")))?;
-
-        let mut pinned = load_pinned_ids_tx(&tx)?;
-        let Some(pos) = pinned.iter().position(|&pid| pid == id.0) else {
-            return Ok(None);
-        };
-
-        let target_pos = match direction {
+        self.reorder_pinned_item_with(id, "move_pinned_item", |pos, len| match direction {
             PinMoveDirection::Up => pos.saturating_sub(1),
-            PinMoveDirection::Down => (pos + 1).min(pinned.len().saturating_sub(1)),
+            PinMoveDirection::Down => (pos + 1).min(len.saturating_sub(1)),
             PinMoveDirection::Top => 0,
-        };
-
-        if target_pos != pos {
-            let item = pinned.remove(pos);
-            pinned.insert(target_pos, item);
-        }
-        rewrite_pin_orders_tx(&tx, &pinned)?;
-
-        let next_slot = (target_pos + 1) as i64;
-        record_pin_move_oplog_tx(&tx, self, id.0, next_slot, now_ms)?;
-
-        tx.commit().map_err(|err| {
-            StorageError::Database(format!("move_pinned_item commit failed: {err}"))
-        })?;
-
-        Ok(Some(next_slot))
+        })
     }
 
     /// Moves a top-pinned active item to a specific 0-based slot index, compacts slots `1..=N`,
@@ -262,30 +237,40 @@ impl HistoryStore {
         id: ClipItemId,
         target_index: usize,
     ) -> Result<Option<i64>, StorageError> {
+        self.reorder_pinned_item_with(id, "move_pinned_to", |_pos, len| {
+            target_index.min(len.saturating_sub(1))
+        })
+    }
+
+    fn reorder_pinned_item_with(
+        &self,
+        id: ClipItemId,
+        op: &str,
+        compute_target: impl FnOnce(usize, usize) -> usize,
+    ) -> Result<Option<i64>, StorageError> {
         let now_ms = current_unix_ms();
         let mut conn = self.lock_conn()?;
         let tx = conn
             .transaction_with_behavior(TransactionBehavior::Immediate)
-            .map_err(|err| StorageError::Database(format!("move_pinned_to tx failed: {err}")))?;
+            .map_err(|err| StorageError::Database(format!("{op} tx failed: {err}")))?;
 
         let mut pinned = load_pinned_ids_tx(&tx)?;
         let Some(pos) = pinned.iter().position(|&pid| pid == id.0) else {
             return Ok(None);
         };
 
-        let clamped = target_index.min(pinned.len().saturating_sub(1));
-        if clamped != pos {
+        let target_pos = compute_target(pos, pinned.len());
+        if target_pos != pos {
             let item = pinned.remove(pos);
-            pinned.insert(clamped, item);
+            pinned.insert(target_pos, item);
         }
         rewrite_pin_orders_tx(&tx, &pinned)?;
 
-        let next_slot = (clamped + 1) as i64;
+        let next_slot = (target_pos + 1) as i64;
         record_pin_move_oplog_tx(&tx, self, id.0, next_slot, now_ms)?;
 
-        tx.commit().map_err(|err| {
-            StorageError::Database(format!("move_pinned_to commit failed: {err}"))
-        })?;
+        tx.commit()
+            .map_err(|err| StorageError::Database(format!("{op} commit failed: {err}")))?;
 
         Ok(Some(next_slot))
     }
@@ -303,11 +288,13 @@ impl HistoryStore {
     /// Lists all user-defined groups.
     pub fn list_groups(&self) -> Result<Vec<Group>, StorageError> {
         let conn = self.lock_conn()?;
-        let mut stmt = conn
-            .prepare("SELECT id, name, color, sort_order, created_at FROM groups ORDER BY sort_order ASC, id ASC")
-            .map_err(|err| StorageError::Database(format!("list_groups prepare failed: {err}")))?;
-        let rows = stmt
-            .query_map([], |row| {
+        collect_mapped_rows(
+            &conn,
+            "SELECT id, name, color, sort_order, created_at FROM groups ORDER BY sort_order ASC, id ASC",
+            [],
+            "list_groups",
+            0,
+            |row| {
                 Ok(Group {
                     id: GroupId(row.get(0)?),
                     name: row.get(1)?,
@@ -315,14 +302,8 @@ impl HistoryStore {
                     sort_order: row.get(3)?,
                     created_at_ms: row.get(4)?,
                 })
-            })
-            .map_err(|err| StorageError::Database(format!("list_groups failed: {err}")))?;
-
-        let mut out = Vec::new();
-        for r in rows {
-            out.push(r.map_err(|err| StorageError::Database(err.to_string()))?);
-        }
-        Ok(out)
+            },
+        )
     }
 
     /// Creates a new custom group (or returns the existing group ID with the same name).
@@ -583,14 +564,7 @@ impl HistoryStore {
                 list
             };
 
-            let mut blobs = BTreeSet::new();
-            for (id, cur_uuid) in &targets {
-                let sync_uuid = ensure_uuid(cur_uuid.clone(), now_ms);
-                let hlc = self.next_hlc_sortable(now_ms);
-                for h in tombstone_item_tx(&tx, *id, &sync_uuid, &hlc, now_ms)? {
-                    blobs.insert(h);
-                }
-            }
+            let blobs = self.tombstone_targets_tx(&tx, &targets, now_ms)?;
             let count = targets.len();
             tx.commit()
                 .map_err(|err| StorageError::Database(format!("clear_unpinned commit: {err}")))?;
@@ -654,14 +628,7 @@ impl HistoryStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| StorageError::Database(format!("purge_otp tx: {err}")))?;
-            let mut blobs = BTreeSet::new();
-            for (id, cur_uuid) in &candidates {
-                let sync_uuid = ensure_uuid(cur_uuid.clone(), now_ms);
-                let hlc = self.next_hlc_sortable(now_ms);
-                for h in tombstone_item_tx(&tx, *id, &sync_uuid, &hlc, now_ms)? {
-                    blobs.insert(h);
-                }
-            }
+            let blobs = self.tombstone_targets_tx(&tx, &candidates, now_ms)?;
             tx.commit()
                 .map_err(|err| StorageError::Database(format!("purge_otp commit: {err}")))?;
             blobs
@@ -670,6 +637,23 @@ impl HistoryStore {
         self.gc_blobs_if_unreferenced(orphaned)?;
         let _ = self.reclaim_disk_space();
         Ok(deleted)
+    }
+
+    fn tombstone_targets_tx(
+        &self,
+        tx: &Transaction<'_>,
+        targets: &[(i64, String)],
+        now_ms: i64,
+    ) -> Result<BTreeSet<String>, StorageError> {
+        let mut blobs = BTreeSet::new();
+        for (id, cur_uuid) in targets {
+            let sync_uuid = ensure_uuid(cur_uuid.clone(), now_ms);
+            let hlc = self.next_hlc_sortable(now_ms);
+            for h in tombstone_item_tx(tx, *id, &sync_uuid, &hlc, now_ms)? {
+                blobs.insert(h);
+            }
+        }
+        Ok(blobs)
     }
 
     pub(crate) fn gc_blob_if_unreferenced(&self, hash: &str) -> Result<(), StorageError> {
@@ -750,21 +734,16 @@ fn record_pin_move_oplog_tx(
 }
 
 pub(crate) fn load_pinned_ids_tx(tx: &Transaction<'_>) -> Result<Vec<i64>, StorageError> {
-    let mut stmt = tx
-        .prepare(
-            "SELECT id FROM clip_items
-             WHERE lifecycle_state = 'active' AND pin_order IS NOT NULL
-             ORDER BY pin_order ASC, id ASC",
-        )
-        .map_err(|err| StorageError::Database(format!("load pinned ids prepare: {err}")))?;
-    let rows = stmt
-        .query_map([], |r| r.get::<_, i64>(0))
-        .map_err(|err| StorageError::Database(format!("load pinned ids query: {err}")))?;
-    let mut ids = Vec::new();
-    for r in rows {
-        ids.push(r.map_err(|err| StorageError::Database(err.to_string()))?);
-    }
-    Ok(ids)
+    collect_mapped_rows(
+        tx,
+        "SELECT id FROM clip_items
+         WHERE lifecycle_state = 'active' AND pin_order IS NOT NULL
+         ORDER BY pin_order ASC, id ASC",
+        [],
+        "load pinned ids",
+        0,
+        |r| r.get::<_, i64>(0),
+    )
 }
 
 pub(crate) fn rewrite_pin_orders_tx(
