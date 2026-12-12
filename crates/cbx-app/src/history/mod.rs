@@ -456,6 +456,7 @@ impl HistoryPanel {
             toast_clear_task: None,
             vault_delete_confirm_task: None,
         };
+        actions::ensure_history_panel_key_bindings(cx);
         panel.refresh_items(cx);
         panel
     }
@@ -1215,9 +1216,15 @@ impl Render for HistoryPanel {
             .size(px(0.0))
         };
 
+        let subform_focused = self.is_subform_focused(window, cx);
         div()
             .id("clipboardx-history-root")
             .track_focus(&self.focus_handle)
+            .when(!subform_focused, |el| {
+                el.key_context(actions::HISTORY_PANEL_KEY_CONTEXT)
+            })
+            .on_action(cx.listener(Self::handle_cycle_next_filter_tab))
+            .on_action(cx.listener(Self::handle_cycle_prev_filter_tab))
             .capture_key_down(cx.listener(Self::handle_capture_key_down))
             .relative()
             .size_full()

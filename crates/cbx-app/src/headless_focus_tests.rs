@@ -907,3 +907,163 @@ fn counterexample_headless_passive_overlay_batch_mode_never_flashes_away_and_cle
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();
 }
+
+#[gpui_kit::test]
+fn counterexample_headless_tab_shortcuts_cycle_filter_tabs_preserve_search_and_yield_to_subforms(
+    cx: &mut TestAppContext,
+) {
+    use cbx_model::FilterTab;
+
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("tab_filter_cycling_and_cheatsheet");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    runtime.update_config(|c| {
+        c.is_compact_mode = false;
+        c.paste_mode = PasteActionMode::CopyOnly;
+        c.smooth_collapse_animation = false;
+    });
+
+    ingest_text(&runtime, "alpha-note", "Notes", 1_700_100_001_000);
+    ingest_text(&runtime, "beta-note", "Editor", 1_700_100_002_000);
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(760.0), px(540.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    let history = vcx.read(|cx| workspace.read(cx).test_history());
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| h.focus_panel_host(window, cx));
+    });
+    redraw_headless(&mut vcx);
+
+    // 1. Pressing `Tab` from default `All` jumps straight to `Favorites`; `Shift+Tab` wraps back.
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_tab()),
+        FilterTab::All
+    );
+    vcx.simulate_keystrokes("tab");
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_tab()),
+        FilterTab::Favorites
+    );
+
+    vcx.simulate_keystrokes("shift-tab");
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_tab()),
+        FilterTab::All
+    );
+
+    vcx.simulate_keystrokes("ctrl-tab");
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_tab()),
+        FilterTab::Favorites
+    );
+
+    vcx.simulate_keystrokes("ctrl-shift-tab");
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_tab()),
+        FilterTab::All
+    );
+
+    // 2. While the search input is focused with a non-empty query, `Tab` / `Shift+Tab` still cycle
+    //    filter tabs cleanly without inserting `\t`, and `Alt+Tab` is never intercepted.
+    click_debug_selector(&mut vcx, "topbar-search-box", Modifiers::none());
+    redraw_headless(&mut vcx);
+    vcx.simulate_input("note");
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+
+    vcx.simulate_keystrokes("tab");
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_tab()),
+        FilterTab::Favorites
+    );
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_search_query_str().to_owned()),
+        "note"
+    );
+
+    vcx.simulate_keystrokes("alt-tab");
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_tab()),
+        FilterTab::Favorites,
+        "Alt+Tab must never switch in-panel filter tabs"
+    );
+
+    // 3. Clearing search and opening an inline subform (`F2` alias editor) causes `Tab` to yield
+    //    to the subform rather than switching the underlying filter tab.
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+    vcx.simulate_keystrokes("shift-tab");
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_tab()),
+        FilterTab::All
+    );
+
+    vcx.simulate_keystrokes("ctrl-tab");
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_tab()),
+        FilterTab::Favorites
+    );
+
+    vcx.simulate_keystrokes("ctrl-shift-tab");
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_tab()),
+        FilterTab::All
+    );
+
+    vcx.simulate_keystrokes("f2");
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    vcx.simulate_keystrokes("tab");
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_tab()),
+        FilterTab::All,
+        "Tab inside an open inline editor subform must not switch background filter tabs"
+    );
+    vcx.simulate_keystrokes("escape");
+    vcx.run_until_parked();
+
+    // 4. Settings -> Hotkeys renders the expanded 12-item shortcut cheat sheet cleanly.
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.open_settings(Some(SettingsTab::Hotkeys), window, cx);
+        });
+    });
+    redraw_headless(&mut vcx);
+
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}

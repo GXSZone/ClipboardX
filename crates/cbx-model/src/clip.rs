@@ -272,6 +272,30 @@ impl FilterTab {
             Self::Favorites => "filter.favorites",
         }
     }
+
+    /// Zero-based display order index matching [`Self::ALL_FULL`].
+    pub const fn index(self) -> usize {
+        match self {
+            Self::All => 0,
+            Self::Favorites => 1,
+            Self::Accounts => 2,
+            Self::Text => 3,
+            Self::Image => 4,
+            Self::Code => 5,
+            Self::Color => 6,
+            Self::Files => 7,
+        }
+    }
+
+    /// Cycles forward to the next top filter tab, wrapping from `Files` back to `All`.
+    pub const fn next(self) -> Self {
+        Self::ALL_FULL[(self.index() + 1) % Self::ALL_FULL.len()]
+    }
+
+    /// Cycles backward to the previous top filter tab, wrapping from `All` to `Files`.
+    pub const fn prev(self) -> Self {
+        Self::ALL_FULL[(self.index() + Self::ALL_FULL.len() - 1) % Self::ALL_FULL.len()]
+    }
 }
 
 /// Stored category tag for an encrypted account vault entry.

@@ -360,6 +360,9 @@ impl HistoryPanel {
         if self.active_tab == tab {
             return;
         }
+        self.search_debounce_task = None;
+        let live_text = self.search_input.read(cx).value().to_string();
+        self.search_query = self.pending_search_query.take().unwrap_or(live_text);
         self.active_tab = tab;
         self.retarget_tab_spring(tab);
         self.fetch_limit = INITIAL_FETCH_LIMIT;
