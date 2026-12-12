@@ -45,7 +45,7 @@ use crate::platform_bridge::{platform_meta_key_label, ui_weight_bold};
 use crate::runtime::{AppRuntime, HotkeySlot, StorageBreakdown};
 
 use self::privacy::push_unique_blacklist_app;
-use self::shared::{CloseCallback, bi, spx};
+use self::shared::{CloseCallback, bi, set_input_placeholder, spx, subscribe_enter_submit};
 use self::sync_card::build_sync_input_entities;
 
 /// Borderless nine-page settings center with a three-group navigation rail and `L1` content island.
@@ -118,109 +118,124 @@ impl SettingsView {
         sync_component_theme(&palette, Some(window), cx);
 
         let focus_handle = cx.focus_handle();
-        let blacklist_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(crate::t!("settings.vault_privacy.blacklist_placeholder").into_owned())
-        });
-        let ignore_regex_input = cx.new(|cx| {
-            InputState::new(window, cx).placeholder(
-                crate::t!("settings.vault_privacy.ignore_regex_placeholder").into_owned(),
+        let make_input = |placeholder: String,
+                          initial: Option<&str>,
+                          masked: bool,
+                          window: &mut Window,
+                          cx: &mut Context<'_, Self>| {
+            let init_owned = initial.filter(|s| !s.is_empty()).map(str::to_owned);
+            cx.new(|cx| {
+                let mut st = InputState::new(window, cx)
+                    .masked(masked)
+                    .placeholder(placeholder);
+                if let Some(val) = init_owned {
+                    st.set_value(val, window, cx);
+                }
+                st
+            })
+        };
+
+        let blacklist_input = make_input(
+            crate::t!("settings.vault_privacy.blacklist_placeholder").into_owned(),
+            None,
+            false,
+            window,
+            cx,
+        );
+        let ignore_regex_input = make_input(
+            crate::t!("settings.vault_privacy.ignore_regex_placeholder").into_owned(),
+            None,
+            false,
+            window,
+            cx,
+        );
+        let cbx_pass_input = make_input(
+            crate::t!("settings.storage.cbx_pass_placeholder").into_owned(),
+            None,
+            true,
+            window,
+            cx,
+        );
+        let vault_old_pass_input = make_input(
+            bi(
+                cfg.locale,
+                "输入当前主密码...",
+                "Enter current master passphrase...",
             )
-        });
-        let cbx_pass_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .masked(true)
-                .placeholder(crate::t!("settings.storage.cbx_pass_placeholder").into_owned())
-        });
-        let old_pw_ph = bi(
-            cfg.locale,
-            "输入当前主密码...",
-            "Enter current master passphrase...",
+            .to_owned(),
+            None,
+            true,
+            window,
+            cx,
         );
-        let new_pw_ph = bi(
-            cfg.locale,
-            "输入新主密码（至少 4 位）...",
-            "Enter new master passphrase (min 4 chars)...",
+        let vault_new_pass_input = make_input(
+            bi(
+                cfg.locale,
+                "输入新主密码（至少 4 位）...",
+                "Enter new master passphrase (min 4 chars)...",
+            )
+            .to_owned(),
+            None,
+            true,
+            window,
+            cx,
         );
-        let vault_old_pass_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .masked(true)
-                .placeholder(old_pw_ph)
-        });
-        let vault_new_pass_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .masked(true)
-                .placeholder(new_pw_ph)
-        });
-        let init_surface = cfg.custom_surface_hex.clone().unwrap_or_default();
-        let init_accent = cfg.custom_accent_hex.clone().unwrap_or_default();
-        let surface_hex_input = cx.new(|cx| {
-            let mut st = InputState::new(window, cx).placeholder("#FFFFFF");
-            if !init_surface.is_empty() {
-                st.set_value(init_surface, window, cx);
-            }
-            st
-        });
-        let accent_hex_input = cx.new(|cx| {
-            let mut st = InputState::new(window, cx).placeholder("#2563EB");
-            if !init_accent.is_empty() {
-                st.set_value(init_accent, window, cx);
-            }
-            st
-        });
-        let init_external_editor = cfg.external_editor_command.clone();
-        let external_editor_input = cx.new(|cx| {
-            let mut st = InputState::new(window, cx).placeholder(
-                crate::t!("settings.general.external_editor_placeholder").into_owned(),
-            );
-            if !init_external_editor.is_empty() {
-                st.set_value(init_external_editor, window, cx);
-            }
-            st
-        });
-        let app_rule_input = cx.new(|cx| {
-            InputState::new(window, cx)
-                .placeholder(crate::t!("settings.app_rules.input_placeholder").into_owned())
-        });
+        let surface_hex_input = make_input(
+            "#FFFFFF".to_owned(),
+            cfg.custom_surface_hex.as_deref(),
+            false,
+            window,
+            cx,
+        );
+        let accent_hex_input = make_input(
+            "#2563EB".to_owned(),
+            cfg.custom_accent_hex.as_deref(),
+            false,
+            window,
+            cx,
+        );
+        let external_editor_input = make_input(
+            crate::t!("settings.general.external_editor_placeholder").into_owned(),
+            Some(&cfg.external_editor_command),
+            false,
+            window,
+            cx,
+        );
+        let app_rule_input = make_input(
+            crate::t!("settings.app_rules.input_placeholder").into_owned(),
+            None,
+            false,
+            window,
+            cx,
+        );
         let sync_inputs = build_sync_input_entities(&runtime, &cfg, window, cx);
 
-        let sub = cx.subscribe_in(&blacklist_input, window, |this, state, ev, win, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) && !state.read(cx).is_composing() {
-                let raw = state.read(cx).value().to_string();
-                let trimmed = raw.trim().to_owned();
-                if !trimmed.is_empty() {
-                    this.runtime.update_config(|cfg| {
-                        push_unique_blacklist_app(&mut cfg.app_blacklist, trimmed);
-                    });
-                    state.update(cx, |s, cx| s.set_value("", win, cx));
-                    this.blacklist_adding = false;
-                    cx.notify();
-                }
+        let sub = subscribe_enter_submit(&blacklist_input, window, cx, |this, state, win, cx| {
+            let trimmed = state.read(cx).value().trim().to_owned();
+            if !trimmed.is_empty() {
+                this.runtime.update_config(|cfg| {
+                    push_unique_blacklist_app(&mut cfg.app_blacklist, trimmed);
+                });
+                state.update(cx, |s, cx| s.set_value("", win, cx));
+                this.blacklist_adding = false;
+                cx.notify();
             }
         });
         let sub_ignore_regex =
-            cx.subscribe_in(&ignore_regex_input, window, |this, state, ev, win, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) && !state.read(cx).is_composing() {
-                    this.submit_ignore_regex_rule(win, cx);
-                }
+            subscribe_enter_submit(&ignore_regex_input, window, cx, |this, _, win, cx| {
+                this.submit_ignore_regex_rule(win, cx);
             });
         let sub_vault_pw =
-            cx.subscribe_in(&vault_new_pass_input, window, |this, state, ev, win, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) && !state.read(cx).is_composing() {
-                    this.submit_vault_passphrase_change(win, cx);
-                }
+            subscribe_enter_submit(&vault_new_pass_input, window, cx, |this, _, win, cx| {
+                this.submit_vault_passphrase_change(win, cx);
             });
         let sub_surface_hex =
-            cx.subscribe_in(&surface_hex_input, window, |this, state, ev, win, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) && !state.read(cx).is_composing() {
-                    this.apply_surface_hex_input(win, cx);
-                }
+            subscribe_enter_submit(&surface_hex_input, window, cx, |this, _, win, cx| {
+                this.apply_surface_hex_input(win, cx);
             });
         let sub_accent_hex =
-            cx.subscribe_in(&accent_hex_input, window, |this, state, ev, win, cx| {
-                if matches!(ev, InputEvent::PressEnter { .. }) && !state.read(cx).is_composing() {
-                    this.apply_accent_hex_input(win, cx);
-                }
+            subscribe_enter_submit(&accent_hex_input, window, cx, |this, _, win, cx| {
+                this.apply_accent_hex_input(win, cx);
             });
         let sub_external_editor = cx.subscribe_in(
             &external_editor_input,
@@ -240,12 +255,10 @@ impl SettingsView {
                 }
             },
         );
-
-        let sub_app_rule = cx.subscribe_in(&app_rule_input, window, |this, state, ev, win, cx| {
-            if matches!(ev, InputEvent::PressEnter { .. }) && !state.read(cx).is_composing() {
+        let sub_app_rule =
+            subscribe_enter_submit(&app_rule_input, window, cx, |this, _, win, cx| {
                 this.submit_app_paste_rule(win, cx);
-            }
-        });
+            });
 
         let cached_capabilities = runtime.capabilities();
         let cached_update_strategy = runtime.self_update_strategy();
@@ -414,63 +427,48 @@ impl SettingsView {
     /// Synchronizes input placeholder texts after an interactive UI locale change.
     pub fn refresh_locale_placeholders(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         let locale = self.runtime.snapshot_config().locale;
-        self.blacklist_input.update(cx, |state, cx| {
-            state.set_placeholder(
+        for (input, text) in [
+            (
+                &self.blacklist_input,
                 crate::t!("settings.vault_privacy.blacklist_placeholder").into_owned(),
-                window,
-                cx,
-            );
-        });
-        self.ignore_regex_input.update(cx, |state, cx| {
-            state.set_placeholder(
+            ),
+            (
+                &self.ignore_regex_input,
                 crate::t!("settings.vault_privacy.ignore_regex_placeholder").into_owned(),
-                window,
-                cx,
-            );
-        });
-        self.cbx_pass_input.update(cx, |state, cx| {
-            state.set_placeholder(
+            ),
+            (
+                &self.cbx_pass_input,
                 crate::t!("settings.storage.cbx_pass_placeholder").into_owned(),
-                window,
-                cx,
-            );
-        });
-        self.vault_old_pass_input.update(cx, |state, cx| {
-            state.set_placeholder(
+            ),
+            (
+                &self.vault_old_pass_input,
                 bi(
                     locale,
                     "输入当前主密码...",
                     "Enter current master passphrase...",
-                ),
-                window,
-                cx,
-            );
-        });
-        self.vault_new_pass_input.update(cx, |state, cx| {
-            state.set_placeholder(
+                )
+                .to_owned(),
+            ),
+            (
+                &self.vault_new_pass_input,
                 bi(
                     locale,
                     "输入新主密码（至少 4 位）...",
                     "Enter new master passphrase (min 4 chars)...",
-                ),
-                window,
-                cx,
-            );
-        });
-        self.external_editor_input.update(cx, |state, cx| {
-            state.set_placeholder(
+                )
+                .to_owned(),
+            ),
+            (
+                &self.external_editor_input,
                 crate::t!("settings.general.external_editor_placeholder").into_owned(),
-                window,
-                cx,
-            );
-        });
-        self.app_rule_input.update(cx, |state, cx| {
-            state.set_placeholder(
+            ),
+            (
+                &self.app_rule_input,
                 crate::t!("settings.app_rules.input_placeholder").into_owned(),
-                window,
-                cx,
-            );
-        });
+            ),
+        ] {
+            set_input_placeholder(input, text, window, cx);
+        }
         self.refresh_sync_locale_placeholders(window, cx);
         cx.notify();
     }
@@ -688,37 +686,29 @@ impl SettingsView {
         }
 
         if ev.keystroke.key.as_str() == "escape" {
-            if self.blacklist_adding || self.ignore_regex_adding {
+            let dismissed_inline = if self.blacklist_adding || self.ignore_regex_adding {
                 self.blacklist_adding = false;
                 self.ignore_regex_adding = false;
                 self.ignore_regex_error = None;
-                self.focus_self(window, cx);
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
-            if self.vault_pass_changing {
+                true
+            } else if self.vault_pass_changing {
                 self.vault_pass_changing = false;
-                self.focus_self(window, cx);
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
-            if self.active_tab == SettingsTab::AboutUpdates && self.credits_expanded {
+                true
+            } else if self.active_tab == SettingsTab::AboutUpdates && self.credits_expanded {
                 self.credits_expanded = false;
-                self.focus_self(window, cx);
-                cx.notify();
-                cx.stop_propagation();
-                return;
-            }
-            if self.active_tab == SettingsTab::AboutUpdates && self.release_notes_expanded {
+                true
+            } else if self.active_tab == SettingsTab::AboutUpdates && self.release_notes_expanded {
                 self.release_notes_expanded = false;
+                true
+            } else {
+                false
+            };
+            if dismissed_inline {
                 self.focus_self(window, cx);
                 cx.notify();
-                cx.stop_propagation();
-                return;
+            } else {
+                (self.on_close)(window, cx);
             }
-            (self.on_close)(window, cx);
             cx.stop_propagation();
         }
     }

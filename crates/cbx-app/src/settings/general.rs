@@ -3,17 +3,18 @@
 
 use std::rc::Rc;
 
-use cbx_model::{AppConfig, CapabilityState, LayoutSpec, PasteActionMode, SoundCue};
+use cbx_model::{AppConfig, LayoutSpec, PasteActionMode, SoundCue};
 use cbx_ui_primitives::ThemePalette;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, div, px};
+use gpui_kit::{AnyElement, Context, FontWeight, div, px};
 
 use crate::platform_bridge::ui_weight_bold;
 
 use super::SettingsView;
 use super::shared::{
     SegmentClickHandler, SegmentedTrackSpec, bento_horizontal_card, bento_subcard,
-    bento_switch_card, bi, recessed_input_slot, sec_head, segmented_track_bar, spx, two_col_row,
+    bento_switch_card, bi, recessed_input_slot, sec_head, segmented_track_bar, spx, status_banner,
+    title_subtitle_stack, two_col_row,
 };
 
 impl SettingsView {
@@ -29,15 +30,10 @@ impl SettingsView {
 
         let auto_paste_state = self.cached_capabilities.auto_paste_state();
         let auto_paste_usable = auto_paste_state.is_usable();
-        let paste_subtitle = match auto_paste_state {
-            CapabilityState::Supported => crate::t!("settings.general.paste_auto_sub").into_owned(),
-            CapabilityState::Degraded { reason } => {
-                crate::i18n::translate(reason.locale_key()).into_owned()
-            }
-            CapabilityState::Unsupported { reason } => {
-                crate::i18n::translate(reason.locale_key()).into_owned()
-            }
-        };
+        let paste_subtitle = auto_paste_state
+            .reason_locale_key()
+            .map(|k| crate::i18n::translate(k).into_owned())
+            .unwrap_or_else(|| crate::t!("settings.general.paste_auto_sub").into_owned());
 
         let rt_paste = Rc::clone(&self.runtime);
         let paste_segments: Vec<(String, bool, SegmentClickHandler)> = vec![
@@ -83,10 +79,8 @@ impl SettingsView {
             palette,
         );
 
-        let rt_plain = Rc::clone(&self.runtime);
-        let rt_move_top = Rc::clone(&self.runtime);
         let row_a = two_col_row(
-            bento_switch_card(
+            self.config_switch_card(
                 "toggle-paste-plain-default",
                 bi(cfg.locale, "默认纯文本粘贴", "Paste Plain Text"),
                 bi(
@@ -99,14 +93,10 @@ impl SettingsView {
                 s,
                 bold,
                 palette,
-                cx.listener(move |_, _, _, cx| {
-                    rt_plain.update_config(|c| {
-                        c.paste_plain_text_by_default = !c.paste_plain_text_by_default;
-                    });
-                    cx.notify();
-                }),
+                cx,
+                |c| c.paste_plain_text_by_default = !c.paste_plain_text_by_default,
             ),
-            bento_switch_card(
+            self.config_switch_card(
                 "toggle-move-to-top",
                 bi(cfg.locale, "用后移至列表顶部", "Move to Top on Use"),
                 bi(
@@ -119,41 +109,27 @@ impl SettingsView {
                 s,
                 bold,
                 palette,
-                cx.listener(move |_, _, _, cx| {
-                    rt_move_top.update_config(|c| {
-                        c.move_to_top_on_use = !c.move_to_top_on_use;
-                    });
-                    cx.notify();
-                }),
+                cx,
+                |c| c.move_to_top_on_use = !c.move_to_top_on_use,
             ),
             8.0,
             s,
         );
 
-        let rt_dual_img = Rc::clone(&self.runtime);
-        let dual_image_card = div()
-            .w_full()
-            .debug_selector(|| "toggle-dual-image-paste".to_owned())
-            .child(bento_switch_card(
-                "toggle-dual-image-paste",
-                &crate::t!("settings.general.dual_image_paste"),
-                &crate::t!("settings.general.dual_image_paste_sub"),
-                cfg.dual_channel_image_paste,
-                false,
-                s,
-                bold,
-                palette,
-                cx.listener(move |_, _, _, cx| {
-                    rt_dual_img.update_config(|c| {
-                        c.dual_channel_image_paste = !c.dual_channel_image_paste;
-                    });
-                    cx.notify();
-                }),
-            ))
-            .into_any_element();
+        let dual_image_card = self.config_switch_card(
+            "toggle-dual-image-paste",
+            &crate::t!("settings.general.dual_image_paste"),
+            &crate::t!("settings.general.dual_image_paste_sub"),
+            cfg.dual_channel_image_paste,
+            false,
+            s,
+            bold,
+            palette,
+            cx,
+            |c| c.dual_channel_image_paste = !c.dual_channel_image_paste,
+        );
 
-        let rt_hide_fav = Rc::clone(&self.runtime);
-        let hide_fav_card = bento_switch_card(
+        let hide_fav_card = self.config_switch_card(
             "toggle-hide-fav-all",
             &crate::t!("settings.general.hide_favorites_in_all"),
             &crate::t!("settings.general.hide_favorites_in_all_sub"),
@@ -162,73 +138,41 @@ impl SettingsView {
             s,
             bold,
             palette,
-            cx.listener(move |_, _, _, cx| {
-                rt_hide_fav.update_config(|c| {
-                    c.hide_favorites_in_all = !c.hide_favorites_in_all;
-                });
-                cx.notify();
-            }),
+            cx,
+            |c| c.hide_favorites_in_all = !c.hide_favorites_in_all,
         );
 
-        let rt_snd_copy = Rc::clone(&self.runtime);
-        let rt_snd_paste = Rc::clone(&self.runtime);
         let sound_cues_row = two_col_row(
-            div()
-                .w_full()
-                .debug_selector(|| "toggle-sound-on-copy".to_owned())
-                .child(bento_switch_card(
-                    "toggle-sound-on-copy",
-                    &crate::t!("settings.general.sound_on_copy"),
-                    &crate::t!("settings.general.sound_on_copy_sub"),
-                    cfg.sound_on_copy,
-                    false,
-                    s,
-                    bold,
-                    palette,
-                    cx.listener(move |_, _, _, cx| {
-                        let mut enabled_now = false;
-                        rt_snd_copy.update_config(|c| {
-                            c.sound_on_copy = !c.sound_on_copy;
-                            enabled_now = c.sound_on_copy;
-                        });
-                        if enabled_now {
-                            rt_snd_copy
-                                .platform
-                                .system
-                                .play_sound_cue(SoundCue::CopyCaptured);
-                        }
-                        cx.notify();
-                    }),
-                ))
-                .into_any_element(),
-            div()
-                .w_full()
-                .debug_selector(|| "toggle-sound-on-paste".to_owned())
-                .child(bento_switch_card(
-                    "toggle-sound-on-paste",
-                    &crate::t!("settings.general.sound_on_paste"),
-                    &crate::t!("settings.general.sound_on_paste_sub"),
-                    cfg.sound_on_paste,
-                    false,
-                    s,
-                    bold,
-                    palette,
-                    cx.listener(move |_, _, _, cx| {
-                        let mut enabled_now = false;
-                        rt_snd_paste.update_config(|c| {
-                            c.sound_on_paste = !c.sound_on_paste;
-                            enabled_now = c.sound_on_paste;
-                        });
-                        if enabled_now {
-                            rt_snd_paste
-                                .platform
-                                .system
-                                .play_sound_cue(SoundCue::PasteDispatched);
-                        }
-                        cx.notify();
-                    }),
-                ))
-                .into_any_element(),
+            self.render_sound_cue_switch(
+                "toggle-sound-on-copy",
+                &crate::t!("settings.general.sound_on_copy"),
+                &crate::t!("settings.general.sound_on_copy_sub"),
+                cfg.sound_on_copy,
+                SoundCue::CopyCaptured,
+                s,
+                bold,
+                palette,
+                cx,
+                |c| {
+                    c.sound_on_copy = !c.sound_on_copy;
+                    c.sound_on_copy
+                },
+            ),
+            self.render_sound_cue_switch(
+                "toggle-sound-on-paste",
+                &crate::t!("settings.general.sound_on_paste"),
+                &crate::t!("settings.general.sound_on_paste_sub"),
+                cfg.sound_on_paste,
+                SoundCue::PasteDispatched,
+                s,
+                bold,
+                palette,
+                cx,
+                |c| {
+                    c.sound_on_paste = !c.sound_on_paste;
+                    c.sound_on_paste
+                },
+            ),
             8.0,
             s,
         );
@@ -237,31 +181,16 @@ impl SettingsView {
             bento_subcard(9.5, 13.0, 6.0, LayoutSpec::SETTINGS_CARD_RADIUS, s, palette)
                 .id("external-editor-card")
                 .debug_selector(|| "external-editor-card".to_owned())
-                .child(
-                    div()
-                        .w_full()
-                        .flex()
-                        .flex_col()
-                        .gap(px(spx(s, 1.5)))
-                        .child(
-                            div()
-                                .text_size(px(spx(s, 10.2)))
-                                .line_height(px(spx(s, 13.5)))
-                                .font_weight(bold)
-                                .text_color(palette.text_primary)
-                                .truncate()
-                                .child(crate::t!("settings.general.external_editor").into_owned()),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(spx(s, 8.8)))
-                                .line_height(px(spx(s, 12.0)))
-                                .text_color(palette.text_muted)
-                                .child(
-                                    crate::t!("settings.general.external_editor_sub").into_owned(),
-                                ),
-                        ),
-                )
+                .child(title_subtitle_stack(
+                    crate::t!("settings.general.external_editor").into_owned(),
+                    Some(crate::t!("settings.general.external_editor_sub").into_owned()),
+                    10.2,
+                    8.8,
+                    bold,
+                    false,
+                    s,
+                    palette,
+                ))
                 .child(recessed_input_slot(
                     "external-editor-input-shield",
                     &self.external_editor_input,
@@ -274,10 +203,8 @@ impl SettingsView {
                 ))
                 .into_any_element();
 
-        let rt_startup = Rc::clone(&self.runtime);
-        let rt_tray = Rc::clone(&self.runtime);
         let row_b = two_col_row(
-            bento_switch_card(
+            self.config_switch_card(
                 "toggle-launch-startup",
                 bi(cfg.locale, "开机自动启动", "Launch at Startup"),
                 bi(
@@ -290,14 +217,10 @@ impl SettingsView {
                 s,
                 bold,
                 palette,
-                cx.listener(move |_, _, _, cx| {
-                    rt_startup.update_config(|c| {
-                        c.launch_at_startup = !c.launch_at_startup;
-                    });
-                    cx.notify();
-                }),
+                cx,
+                |c| c.launch_at_startup = !c.launch_at_startup,
             ),
-            bento_switch_card(
+            self.config_switch_card(
                 "toggle-show-tray-icon",
                 bi(cfg.locale, "系统托盘常驻", "Resident System Tray"),
                 bi(
@@ -310,12 +233,8 @@ impl SettingsView {
                 s,
                 bold,
                 palette,
-                cx.listener(move |_, _, _, cx| {
-                    rt_tray.update_config(|c| {
-                        c.show_tray_icon = !c.show_tray_icon;
-                    });
-                    cx.notify();
-                }),
+                cx,
+                |c| c.show_tray_icon = !c.show_tray_icon,
             ),
             8.0,
             s,
@@ -348,26 +267,61 @@ impl SettingsView {
             ))
             .child(row_b)
             .when(!cfg.show_tray_icon, |el| {
-                el.child(
-                    div()
-                        .w_full()
-                        .rounded(px(spx(s, 8.0)))
-                        .bg(palette.accent_amber_soft)
-                        .py(px(spx(s, 6.0)))
-                        .px(px(spx(s, 10.0)))
-                        .text_size(px(spx(s, 9.2)))
-                        .line_height(px(spx(s, 12.5)))
-                        .text_color(palette.accent_amber_ink)
-                        .child(
-                            crate::t!(
-                                "settings.general.show_tray_hidden_hint",
-                                hotkey = cfg.toggle_hotkey.as_str()
-                            )
-                            .into_owned(),
-                        ),
-                )
+                el.child(status_banner(
+                    crate::t!(
+                        "settings.general.show_tray_hidden_hint",
+                        hotkey = cfg.toggle_hotkey.as_str()
+                    )
+                    .into_owned(),
+                    palette.accent_amber_soft,
+                    palette.accent_amber_ink,
+                    s,
+                    false,
+                ))
             })
             .child(self.render_app_paste_rules_section(cfg, palette, cx))
+            .into_any_element()
+    }
+
+    #[expect(
+        clippy::too_many_arguments,
+        reason = "sound cue switch binds id, localized labels, active state, preview cue, scale, palette, context, and toggle mutator"
+    )]
+    fn render_sound_cue_switch(
+        &self,
+        id: &'static str,
+        title: &str,
+        subtitle: &str,
+        checked: bool,
+        cue: SoundCue,
+        ui_scale: f32,
+        bold_weight: FontWeight,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+        toggle: impl Fn(&mut AppConfig) -> bool + 'static,
+    ) -> AnyElement {
+        let rt = Rc::clone(&self.runtime);
+        div()
+            .w_full()
+            .debug_selector(move || id.to_owned())
+            .child(bento_switch_card(
+                id,
+                title,
+                subtitle,
+                checked,
+                false,
+                ui_scale,
+                bold_weight,
+                palette,
+                cx.listener(move |_, _, _, cx| {
+                    let mut enabled_now = false;
+                    rt.update_config(|c| enabled_now = toggle(c));
+                    if enabled_now {
+                        rt.platform.system.play_sound_cue(cue);
+                    }
+                    cx.notify();
+                }),
+            ))
             .into_any_element()
     }
 }

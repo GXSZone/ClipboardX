@@ -5,19 +5,18 @@
 use std::rc::Rc;
 
 use cbx_model::{
-    AppConfig, CapabilityState, CapsuleExpandTrigger, LayoutSpec, WindowBlurBehavior,
-    WindowPopupPosition,
+    AppConfig, CapabilityState, CapsuleExpandTrigger, WindowBlurBehavior, WindowPopupPosition,
 };
 use cbx_ui_primitives::ThemePalette;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, FontWeight, div, px};
+use gpui_kit::{AnyElement, Context, div, px};
 
 use crate::platform_bridge::ui_weight_bold;
 
 use super::SettingsView;
 use super::shared::{
-    SegmentClickHandler, SegmentedTrackSpec, bento_horizontal_card, bento_switch_card, bi,
-    sec_head, segmented_track_bar, spx, two_col_row,
+    SegmentClickHandler, SegmentedTrackSpec, bento_horizontal_card, bi, sec_head,
+    segmented_track_bar, spx, two_col_row, vertical_seg_subcard,
 };
 
 impl SettingsView {
@@ -53,36 +52,31 @@ impl SettingsView {
             pill_pad_x: 7.0,
             ..SegmentedTrackSpec::settings_compact(s)
         };
-        let popup_items: Vec<(String, bool, SegmentClickHandler)> = WindowPopupPosition::ALL
-            .iter()
-            .copied()
-            .map(|pos| {
-                let rt = Rc::clone(&self.runtime);
-                let label = match pos {
-                    WindowPopupPosition::FollowCaret => {
-                        bi(cfg.locale, "输入光标", "Input Caret").to_owned()
-                    }
-                    WindowPopupPosition::RememberLast => {
-                        bi(cfg.locale, "记住位置", "Remember").to_owned()
-                    }
-                    _ => crate::t!(pos.i18n_key()).into_owned(),
-                };
-                (
-                    label,
-                    cfg.popup_position == pos,
-                    Rc::new(cx.listener(move |_, _, _, cx| {
-                        rt.update_config(|c| c.popup_position = pos);
-                        cx.notify();
-                    })) as SegmentClickHandler,
-                )
-            })
-            .collect();
-
         let popup_pos_card = bento_horizontal_card(
             &crate::t!("settings.general.popup_position"),
             None,
             Some(&popup_sub),
-            segmented_track_bar("popup-pos-seg", popup_spec, bold, popup_items, palette),
+            self.config_enum_segmented(
+                "popup-pos-seg",
+                popup_spec,
+                bold,
+                palette,
+                cfg.popup_position,
+                WindowPopupPosition::ALL.iter().copied().map(|pos| {
+                    let label = match pos {
+                        WindowPopupPosition::FollowCaret => {
+                            bi(cfg.locale, "输入光标", "Input Caret").to_owned()
+                        }
+                        WindowPopupPosition::RememberLast => {
+                            bi(cfg.locale, "记住位置", "Remember").to_owned()
+                        }
+                        _ => crate::t!(pos.i18n_key()).into_owned(),
+                    };
+                    (label, pos)
+                }),
+                |c, pos| c.popup_position = pos,
+                cx,
+            ),
             9.0,
             12.0,
             11.0,
@@ -133,7 +127,7 @@ impl SettingsView {
                                     cx.notify();
                                 }
                             }
-                        })),
+                        })) as SegmentClickHandler,
                     ),
                     (
                         bi(cfg.locale, "自动隐藏", "Auto Hide").to_owned(),
@@ -143,7 +137,7 @@ impl SettingsView {
                                 c.blur_behavior = WindowBlurBehavior::AutoHide;
                             });
                             cx.notify();
-                        })),
+                        })) as SegmentClickHandler,
                     ),
                 ],
                 palette,
@@ -153,39 +147,26 @@ impl SettingsView {
             palette,
         );
 
-        let rt_trig = Rc::clone(&self.runtime);
         let expand_card = vertical_seg_subcard(
             &crate::t!("settings.general.capsule_trigger"),
-            segmented_track_bar(
+            self.config_enum_segmented(
                 "capsule-expand-seg",
                 full_seg_spec,
                 bold,
-                vec![
+                palette,
+                cfg.capsule_expand_trigger,
+                [
                     (
                         crate::t!("settings.general.capsule_trigger_hover").into_owned(),
-                        cfg.capsule_expand_trigger == CapsuleExpandTrigger::Hover,
-                        Rc::new(cx.listener({
-                            let rt = Rc::clone(&rt_trig);
-                            move |_, _, _, cx| {
-                                rt.update_config(|c| {
-                                    c.capsule_expand_trigger = CapsuleExpandTrigger::Hover;
-                                });
-                                cx.notify();
-                            }
-                        })),
+                        CapsuleExpandTrigger::Hover,
                     ),
                     (
                         crate::t!("settings.general.capsule_trigger_click").into_owned(),
-                        cfg.capsule_expand_trigger == CapsuleExpandTrigger::Click,
-                        Rc::new(cx.listener(move |_, _, _, cx| {
-                            rt_trig.update_config(|c| {
-                                c.capsule_expand_trigger = CapsuleExpandTrigger::Click;
-                            });
-                            cx.notify();
-                        })),
+                        CapsuleExpandTrigger::Click,
                     ),
                 ],
-                palette,
+                |c, trig| c.capsule_expand_trigger = trig,
+                cx,
             ),
             s,
             bold,
@@ -198,27 +179,23 @@ impl SettingsView {
             pill_pad_x: 6.5,
             ..SegmentedTrackSpec::settings_compact(s)
         };
-        let delay_items: Vec<(String, bool, SegmentClickHandler)> =
-            AppConfig::CAPSULE_COLLAPSE_DELAY_PRESETS_MS
-                .iter()
-                .copied()
-                .map(|ms| {
-                    let rt = Rc::clone(&self.runtime);
-                    (
-                        format_collapse_delay_label(ms),
-                        cfg.capsule_collapse_delay_ms == ms,
-                        Rc::new(cx.listener(move |_, _, _, cx| {
-                            rt.update_config(|c| c.capsule_collapse_delay_ms = ms);
-                            cx.notify();
-                        })) as SegmentClickHandler,
-                    )
-                })
-                .collect();
         let delay_card = bento_horizontal_card(
             &crate::t!("settings.general.capsule_collapse_delay"),
             None,
             Some(&crate::t!("settings.general.capsule_collapse_delay_sub")),
-            segmented_track_bar("capsule-delay-seg", delay_spec, bold, delay_items, palette),
+            self.config_enum_segmented(
+                "capsule-delay-seg",
+                delay_spec,
+                bold,
+                palette,
+                cfg.capsule_collapse_delay_ms,
+                AppConfig::CAPSULE_COLLAPSE_DELAY_PRESETS_MS
+                    .iter()
+                    .copied()
+                    .map(|ms| (format_collapse_delay_label(ms), ms)),
+                |c, ms| c.capsule_collapse_delay_ms = ms,
+                cx,
+            ),
             8.0,
             12.0,
             11.0,
@@ -227,10 +204,8 @@ impl SettingsView {
             palette,
         );
 
-        let rt_snap = Rc::clone(&self.runtime);
-        let rt_fs = Rc::clone(&self.runtime);
         let win_sw_row = two_col_row(
-            bento_switch_card(
+            self.config_switch_card(
                 "toggle-edge-snap",
                 bi(
                     cfg.locale,
@@ -247,12 +222,10 @@ impl SettingsView {
                 s,
                 bold,
                 palette,
-                cx.listener(move |_, _, _, cx| {
-                    rt_snap.update_config(|c| c.auto_edge_snap = !c.auto_edge_snap);
-                    cx.notify();
-                }),
+                cx,
+                |c| c.auto_edge_snap = !c.auto_edge_snap,
             ),
-            bento_switch_card(
+            self.config_switch_card(
                 "toggle-hide-capsule-fullscreen",
                 bi(
                     cfg.locale,
@@ -269,12 +242,8 @@ impl SettingsView {
                 s,
                 bold,
                 palette,
-                cx.listener(move |_, _, _, cx| {
-                    rt_fs.update_config(|c| {
-                        c.hide_capsule_in_fullscreen = !c.hide_capsule_in_fullscreen;
-                    });
-                    cx.notify();
-                }),
+                cx,
+                |c| c.hide_capsule_in_fullscreen = !c.hide_capsule_in_fullscreen,
             ),
             8.0,
             s,
@@ -285,32 +254,22 @@ impl SettingsView {
             pill_pad_x: 7.0,
             ..SegmentedTrackSpec::settings_compact(s)
         };
-        let opacity_items: Vec<(String, bool, SegmentClickHandler)> =
-            AppConfig::PIN_OPACITY_PRESETS
-                .iter()
-                .copied()
-                .map(|pct| {
-                    let rt = Rc::clone(&self.runtime);
-                    (
-                        format!("{pct}%"),
-                        cfg.pin_default_opacity_percent == pct,
-                        Rc::new(cx.listener(move |_, _, _, cx| {
-                            rt.update_config(|c| c.pin_default_opacity_percent = pct);
-                            cx.notify();
-                        })) as SegmentClickHandler,
-                    )
-                })
-                .collect();
         let pin_opacity_card = bento_horizontal_card(
             &crate::t!("settings.general.pin_default_opacity"),
             None,
             Some(&crate::t!("settings.general.pin_default_opacity_sub")),
-            segmented_track_bar(
+            self.config_enum_segmented(
                 "pin-opacity-seg",
                 opacity_spec,
                 bold,
-                opacity_items,
                 palette,
+                cfg.pin_default_opacity_percent,
+                AppConfig::PIN_OPACITY_PRESETS
+                    .iter()
+                    .copied()
+                    .map(|pct| (format!("{pct}%"), pct)),
+                |c, pct| c.pin_default_opacity_percent = pct,
+                cx,
             ),
             8.0,
             12.0,
@@ -320,10 +279,8 @@ impl SettingsView {
             palette,
         );
 
-        let rt_pin_dbl = Rc::clone(&self.runtime);
-        let rt_pin_hide = Rc::clone(&self.runtime);
         let pin_sw_row = two_col_row(
-            bento_switch_card(
+            self.config_switch_card(
                 "toggle-pin-dblclick",
                 &crate::t!("settings.general.pin_dblclick_close"),
                 bi(
@@ -336,14 +293,10 @@ impl SettingsView {
                 s,
                 bold,
                 palette,
-                cx.listener(move |_, _, _, cx| {
-                    rt_pin_dbl.update_config(|c| {
-                        c.pin_double_click_close = !c.pin_double_click_close;
-                    });
-                    cx.notify();
-                }),
+                cx,
+                |c| c.pin_double_click_close = !c.pin_double_click_close,
             ),
-            bento_switch_card(
+            self.config_switch_card(
                 "toggle-pin-hide-panel",
                 bi(
                     cfg.locale,
@@ -360,12 +313,8 @@ impl SettingsView {
                 s,
                 bold,
                 palette,
-                cx.listener(move |_, _, _, cx| {
-                    rt_pin_hide.update_config(|c| {
-                        c.pin_hide_panel_after_pin = !c.pin_hide_panel_after_pin;
-                    });
-                    cx.notify();
-                }),
+                cx,
+                |c| c.pin_hide_panel_after_pin = !c.pin_hide_panel_after_pin,
             ),
             8.0,
             s,
@@ -398,36 +347,6 @@ impl SettingsView {
             .child(pin_sw_row)
             .into_any_element()
     }
-}
-
-fn vertical_seg_subcard(
-    title: &str,
-    track: AnyElement,
-    ui_scale: f32,
-    bold_weight: FontWeight,
-    palette: &ThemePalette,
-) -> AnyElement {
-    div()
-        .w_full()
-        .rounded(px(spx(ui_scale, LayoutSpec::SETTINGS_CARD_RADIUS)))
-        .bg(palette.bg_subcard)
-        .pt(px(spx(ui_scale, 8.0)))
-        .pb(px(spx(ui_scale, 9.0)))
-        .px(px(spx(ui_scale, 11.0)))
-        .flex()
-        .flex_col()
-        .gap(px(spx(ui_scale, 6.0)))
-        .child(
-            div()
-                .text_size(px(spx(ui_scale, 10.0)))
-                .line_height(px(spx(ui_scale, 13.0)))
-                .font_weight(bold_weight)
-                .text_color(palette.text_primary)
-                .truncate()
-                .child(title.to_owned()),
-        )
-        .child(track)
-        .into_any_element()
 }
 
 fn format_collapse_delay_label(ms: u64) -> String {

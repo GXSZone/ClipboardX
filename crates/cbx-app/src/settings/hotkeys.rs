@@ -17,8 +17,8 @@ use crate::runtime::HotkeySlot;
 
 use super::SettingsView;
 use super::shared::{
-    SegmentClickHandler, SegmentedTrackSpec, bento_horizontal_card, bento_subcard,
-    bento_switch_card, bi, sec_head, sec_pill_btn, segmented_track_bar, spx, two_col_row,
+    SegmentedTrackSpec, bento_horizontal_card, bento_subcard, bento_switch_card, bi, sec_head,
+    sec_pill_btn, spx, status_banner, two_col_row,
 };
 
 impl SettingsView {
@@ -53,75 +53,66 @@ impl SettingsView {
             )
         });
 
+        let slot_card =
+            |id, label: &str, combo: &str, primary, slot, cx: &mut Context<'_, Self>| {
+                hotkey_record_card(
+                    id,
+                    label,
+                    combo,
+                    primary,
+                    self.recording_hotkey == Some(slot),
+                    disabled,
+                    s,
+                    palette,
+                    cx.listener(move |this, _, window, cx| {
+                        if !disabled {
+                            this.begin_hotkey_recording(slot, window, cx);
+                        }
+                    }),
+                )
+            };
+
         let cards_grid = div()
             .w_full()
             .flex()
             .flex_col()
             .gap(px(spx(s, 8.0)))
             .child(two_col_row(
-                hotkey_record_card(
+                slot_card(
                     "hotkey-row-toggle",
                     bi(cfg.locale, "唤出 / 隐藏主面板", "Toggle Main Panel"),
                     &cfg.toggle_hotkey,
                     true,
-                    self.recording_hotkey == Some(HotkeySlot::Toggle),
-                    disabled,
-                    s,
-                    palette,
-                    cx.listener(move |this, _, window, cx| {
-                        if !disabled {
-                            this.begin_hotkey_recording(HotkeySlot::Toggle, window, cx);
-                        }
-                    }),
+                    HotkeySlot::Toggle,
+                    cx,
                 ),
-                hotkey_record_card(
+                slot_card(
                     "hotkey-row-queue-advance",
                     &crate::t!("settings.hotkeys.queue_advance_card"),
                     &cfg.queue_paste_hotkey,
                     false,
-                    self.recording_hotkey == Some(HotkeySlot::QueueAdvance),
-                    disabled,
-                    s,
-                    palette,
-                    cx.listener(move |this, _, window, cx| {
-                        if !disabled {
-                            this.begin_hotkey_recording(HotkeySlot::QueueAdvance, window, cx);
-                        }
-                    }),
+                    HotkeySlot::QueueAdvance,
+                    cx,
                 ),
                 8.0,
                 s,
             ))
             .child(two_col_row(
-                hotkey_record_card(
+                slot_card(
                     "hotkey-row-compact",
                     bi(cfg.locale, "切换单双栏模式", "Toggle Slim / Dual"),
                     &cfg.compact_hotkey,
                     false,
-                    self.recording_hotkey == Some(HotkeySlot::Compact),
-                    disabled,
-                    s,
-                    palette,
-                    cx.listener(move |this, _, window, cx| {
-                        if !disabled {
-                            this.begin_hotkey_recording(HotkeySlot::Compact, window, cx);
-                        }
-                    }),
+                    HotkeySlot::Compact,
+                    cx,
                 ),
-                hotkey_record_card(
+                slot_card(
                     "hotkey-row-pause",
                     bi(cfg.locale, "暂停 / 恢复监听", "Pause / Resume Watch"),
                     &cfg.pause_hotkey,
                     false,
-                    self.recording_hotkey == Some(HotkeySlot::Pause),
-                    disabled,
-                    s,
-                    palette,
-                    cx.listener(move |this, _, window, cx| {
-                        if !disabled {
-                            this.begin_hotkey_recording(HotkeySlot::Pause, window, cx);
-                        }
-                    }),
+                    HotkeySlot::Pause,
+                    cx,
                 ),
                 8.0,
                 s,
@@ -133,51 +124,33 @@ impl SettingsView {
             pill_pad_x: 7.0,
             ..SegmentedTrackSpec::settings_compact(s)
         };
-        let rt_trig = Rc::clone(&self.runtime);
-        let trig_items: Vec<(String, bool, SegmentClickHandler)> = vec![
-            (
-                bi(cfg.locale, "智能混合", "Smart Hybrid").to_owned(),
-                cfg.hotkey_trigger_mode == HotkeyTriggerMode::SmartHybrid,
-                Rc::new(cx.listener({
-                    let rt = Rc::clone(&rt_trig);
-                    move |_, _, _, cx| {
-                        rt.update_config(|c| {
-                            c.hotkey_trigger_mode = HotkeyTriggerMode::SmartHybrid;
-                        });
-                        cx.notify();
-                    }
-                })),
-            ),
-            (
-                bi(cfg.locale, "按住显示", "Hold to Peek").to_owned(),
-                cfg.hotkey_trigger_mode == HotkeyTriggerMode::HoldToPeek,
-                Rc::new(cx.listener({
-                    let rt = Rc::clone(&rt_trig);
-                    move |_, _, _, cx| {
-                        rt.update_config(|c| {
-                            c.hotkey_trigger_mode = HotkeyTriggerMode::HoldToPeek;
-                        });
-                        cx.notify();
-                    }
-                })),
-            ),
-            (
-                bi(cfg.locale, "点按切换", "Tap Toggle").to_owned(),
-                cfg.hotkey_trigger_mode == HotkeyTriggerMode::Toggle,
-                Rc::new(cx.listener(move |_, _, _, cx| {
-                    rt_trig.update_config(|c| {
-                        c.hotkey_trigger_mode = HotkeyTriggerMode::Toggle;
-                    });
-                    cx.notify();
-                })),
-            ),
-        ];
-
         let trigger_card = bento_horizontal_card(
             &crate::t!("settings.general.hotkey_mode"),
             None,
             Some(&crate::t!("settings.general.hotkey_mode_sub")),
-            segmented_track_bar("hotkey-trigger-seg", trig_spec, bold, trig_items, palette),
+            self.config_enum_segmented(
+                "hotkey-trigger-seg",
+                trig_spec,
+                bold,
+                palette,
+                cfg.hotkey_trigger_mode,
+                [
+                    (
+                        bi(cfg.locale, "智能混合", "Smart Hybrid").to_owned(),
+                        HotkeyTriggerMode::SmartHybrid,
+                    ),
+                    (
+                        bi(cfg.locale, "按住显示", "Hold to Peek").to_owned(),
+                        HotkeyTriggerMode::HoldToPeek,
+                    ),
+                    (
+                        bi(cfg.locale, "点按切换", "Tap Toggle").to_owned(),
+                        HotkeyTriggerMode::Toggle,
+                    ),
+                ],
+                |c, mode| c.hotkey_trigger_mode = mode,
+                cx,
+            ),
             11.0,
             13.0,
             12.0,
@@ -191,23 +164,6 @@ impl SettingsView {
             pill_pad_x: 6.5,
             ..SegmentedTrackSpec::settings_compact(s)
         };
-        let mouse_items: Vec<(String, bool, SegmentClickHandler)> = MouseTriggerButton::ALL
-            .iter()
-            .copied()
-            .map(|button| {
-                let rt_mouse = Rc::clone(&self.runtime);
-                let label = crate::t!(button.i18n_key()).into_owned();
-                let active = cfg.mouse_trigger_button == button;
-                let handler: SegmentClickHandler = Rc::new(cx.listener(move |_, _, _, cx| {
-                    rt_mouse.update_config(|c| {
-                        c.mouse_trigger_button = button;
-                    });
-                    cx.notify();
-                }));
-                (label, active, handler)
-            })
-            .collect();
-
         let mouse_trigger_card = div()
             .w_full()
             .debug_selector(|| "mouse-trigger-card".to_owned())
@@ -215,7 +171,19 @@ impl SettingsView {
                 &crate::t!("settings.hotkeys.mouse_trigger_title"),
                 None,
                 Some(&crate::t!("settings.hotkeys.mouse_trigger_sub")),
-                segmented_track_bar("mouse-trigger-seg", mouse_spec, bold, mouse_items, palette),
+                self.config_enum_segmented(
+                    "mouse-trigger-seg",
+                    mouse_spec,
+                    bold,
+                    palette,
+                    cfg.mouse_trigger_button,
+                    MouseTriggerButton::ALL
+                        .iter()
+                        .copied()
+                        .map(|btn| (crate::t!(btn.i18n_key()).into_owned(), btn)),
+                    |c, btn| c.mouse_trigger_button = btn,
+                    cx,
+                ),
                 10.5,
                 13.0,
                 12.0,
@@ -260,44 +228,30 @@ impl SettingsView {
                         let next_enable = !win_v_active;
                         match this.runtime.platform.set_native_win_v_takeover(next_enable) {
                             Ok(()) => {
-                                if next_enable {
-                                    match this
-                                        .runtime
-                                        .update_hotkey(HotkeySlot::Toggle, "Win+V".to_owned())
-                                    {
-                                        Ok(()) => {
-                                            this.hotkey_error = None;
-                                        }
-                                        Err(err) => {
-                                            this.hotkey_error = Some(
-                                                crate::t!(
-                                                    "settings.general.hotkey_err_conflict",
-                                                    reason = err
-                                                )
-                                                .into_owned(),
-                                            );
-                                        }
-                                    }
+                                let target_hotkey = if next_enable {
+                                    Some("Win+V")
+                                } else if this
+                                    .runtime
+                                    .snapshot_config()
+                                    .toggle_hotkey
+                                    .eq_ignore_ascii_case("Win+V")
+                                {
+                                    Some("Alt+V")
                                 } else {
-                                    this.hotkey_error = None;
-                                    if this
-                                        .runtime
-                                        .snapshot_config()
-                                        .toggle_hotkey
-                                        .eq_ignore_ascii_case("Win+V")
-                                        && let Err(err) = this
-                                            .runtime
-                                            .update_hotkey(HotkeySlot::Toggle, "Alt+V".to_owned())
-                                    {
-                                        this.hotkey_error = Some(
+                                    None
+                                };
+                                this.hotkey_error = target_hotkey.and_then(|spec| {
+                                    this.runtime
+                                        .update_hotkey(HotkeySlot::Toggle, spec.to_owned())
+                                        .err()
+                                        .map(|err| {
                                             crate::t!(
                                                 "settings.general.hotkey_err_conflict",
                                                 reason = err
                                             )
-                                            .into_owned(),
-                                        );
-                                    }
-                                }
+                                            .into_owned()
+                                        })
+                                });
                             }
                             Err(err) => {
                                 this.hotkey_error = Some(err.to_string());
@@ -308,32 +262,41 @@ impl SettingsView {
                 ))
                 .when(win_v_active, |el| {
                     el.child(
-                        div()
-                            .id("win-v-active-hint")
-                            .debug_selector(|| "win-v-active-hint".to_owned())
-                            .w_full()
-                            .rounded(px(spx(s, 8.0)))
-                            .bg(palette.accent_blue_soft)
-                            .py(px(spx(s, 6.0)))
-                            .px(px(spx(s, 10.0)))
-                            .text_size(px(spx(s, 9.2)))
-                            .line_height(px(spx(s, 12.5)))
-                            .text_color(palette.accent_blue)
-                            .child(crate::t!("settings.hotkeys.win_v_active_hint").into_owned()),
+                        status_banner(
+                            crate::t!("settings.hotkeys.win_v_active_hint").into_owned(),
+                            palette.accent_blue_soft,
+                            palette.accent_blue,
+                            s,
+                            false,
+                        )
+                        .id("win-v-active-hint")
+                        .debug_selector(|| "win-v-active-hint".to_owned()),
                     )
                 })
                 .into_any_element()
         });
 
         let is_cmd_mod = self.cached_capabilities.primary_modifier_is_command;
-        let num_key_label = cbx_model::cheatsheet_quick_paste_range_label(is_cmd_mod);
-        let pin_screen_key_label =
-            cbx_model::ShortcutAction::PinToScreen.cheatsheet_label(is_cmd_mod);
-        let pin_fav_key_label = cbx_model::cheatsheet_pin_and_favorite_label(is_cmd_mod);
-        let enter_pair_label = cbx_model::cheatsheet_enter_pair_label();
-        let space_label =
-            cbx_model::ShortcutAction::ToggleSpacePreview.cheatsheet_label(is_cmd_mod);
-        let esc_label = cbx_model::ShortcutAction::HideOrClearSearch.cheatsheet_label(is_cmd_mod);
+        let cheat_rows: &[(&str, &str, &str, &str)] = &[
+            (
+                cbx_model::cheatsheet_quick_paste_range_label(is_cmd_mod),
+                "settings.general.cheatsheet_1_9",
+                cbx_model::cheatsheet_enter_pair_label(),
+                "settings.general.cheatsheet_enter",
+            ),
+            (
+                cbx_model::ShortcutAction::PinToScreen.cheatsheet_label(is_cmd_mod),
+                "settings.general.cheatsheet_pin_screen",
+                cbx_model::cheatsheet_pin_and_favorite_label(is_cmd_mod),
+                "settings.general.cheatsheet_pin_fav",
+            ),
+            (
+                cbx_model::ShortcutAction::ToggleSpacePreview.cheatsheet_label(is_cmd_mod),
+                "settings.general.cheatsheet_space",
+                cbx_model::ShortcutAction::HideOrClearSearch.cheatsheet_label(is_cmd_mod),
+                "settings.general.cheatsheet_esc",
+            ),
+        ];
         let cheat_sheet = bento_subcard(
             10.0,
             13.0,
@@ -342,63 +305,25 @@ impl SettingsView {
             s,
             palette,
         )
-        .child(
+        .children(cheat_rows.iter().map(|(k1, d1, k2, d2)| {
             div()
                 .w_full()
                 .flex()
                 .items_center()
                 .gap(px(spx(s, 10.0)))
                 .child(cheat_sheet_cell(
-                    num_key_label,
-                    &crate::t!("settings.general.cheatsheet_1_9"),
+                    k1,
+                    &crate::i18n::translate(d1),
                     s,
                     palette,
                 ))
                 .child(cheat_sheet_cell(
-                    enter_pair_label,
-                    &crate::t!("settings.general.cheatsheet_enter"),
-                    s,
-                    palette,
-                )),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .gap(px(spx(s, 10.0)))
-                .child(cheat_sheet_cell(
-                    pin_screen_key_label,
-                    &crate::t!("settings.general.cheatsheet_pin_screen"),
+                    k2,
+                    &crate::i18n::translate(d2),
                     s,
                     palette,
                 ))
-                .child(cheat_sheet_cell(
-                    pin_fav_key_label,
-                    &crate::t!("settings.general.cheatsheet_pin_fav"),
-                    s,
-                    palette,
-                )),
-        )
-        .child(
-            div()
-                .w_full()
-                .flex()
-                .items_center()
-                .gap(px(spx(s, 10.0)))
-                .child(cheat_sheet_cell(
-                    space_label,
-                    &crate::t!("settings.general.cheatsheet_space"),
-                    s,
-                    palette,
-                ))
-                .child(cheat_sheet_cell(
-                    esc_label,
-                    &crate::t!("settings.general.cheatsheet_esc"),
-                    s,
-                    palette,
-                )),
-        )
+        }))
         .into_any_element();
 
         div()
@@ -415,11 +340,25 @@ impl SettingsView {
             ))
             .child(cards_grid)
             .when_some(self.hotkey_error.clone(), |el, err| {
-                el.child(hotkey_notice_banner(&err, true, s, palette))
+                el.child(status_banner(
+                    err,
+                    palette.accent_red_soft,
+                    palette.accent_red,
+                    s,
+                    false,
+                ))
             })
             .when_some(
                 runtime_issue.filter(|_| self.hotkey_error.is_none() && !disabled),
-                |el, issue| el.child(hotkey_notice_banner(&issue, false, s, palette)),
+                |el, issue| {
+                    el.child(status_banner(
+                        issue,
+                        palette.accent_amber_soft,
+                        palette.accent_amber_ink,
+                        s,
+                        false,
+                    ))
+                },
             )
             .when(self.runtime.is_hotkey_hook_active(), |el| {
                 el.child(
@@ -433,11 +372,12 @@ impl SettingsView {
                 )
             })
             .when_some(hotkey_state.reason_locale_key(), |el, reason_key| {
-                el.child(hotkey_notice_banner(
-                    &crate::i18n::translate(reason_key),
-                    false,
+                el.child(status_banner(
+                    crate::i18n::translate(reason_key).into_owned(),
+                    palette.accent_amber_soft,
+                    palette.accent_amber_ink,
                     s,
-                    palette,
+                    false,
                 ))
             })
             .when_some(win_v_section, |el, sec| el.child(sec))
@@ -587,30 +527,6 @@ fn cheat_sheet_cell(
                 .truncate()
                 .child(description.to_owned()),
         )
-        .into_any_element()
-}
-
-fn hotkey_notice_banner(
-    msg: &str,
-    is_error: bool,
-    ui_scale: f32,
-    palette: &ThemePalette,
-) -> AnyElement {
-    let (bg, fg) = if is_error {
-        (palette.accent_red_soft, palette.accent_red)
-    } else {
-        (palette.accent_amber_soft, palette.accent_amber_ink)
-    };
-    div()
-        .w_full()
-        .rounded(px(spx(ui_scale, 8.0)))
-        .bg(bg)
-        .py(px(spx(ui_scale, 6.0)))
-        .px(px(spx(ui_scale, 10.0)))
-        .text_size(px(spx(ui_scale, 9.2)))
-        .line_height(px(spx(ui_scale, 12.5)))
-        .text_color(fg)
-        .child(msg.to_owned())
         .into_any_element()
 }
 

@@ -10,9 +10,7 @@ use cbx_ui_primitives::{
     KitIcon, ThemePalette, kit_icon, mono_font_family, was_blind_drag_consumed,
 };
 use gpui_kit::prelude::*;
-use gpui_kit::{
-    AnyElement, App, Context, FontWeight, Hsla, PathPromptOptions, SharedString, Window, div, px,
-};
+use gpui_kit::{AnyElement, App, Context, FontWeight, Hsla, Window, div, px};
 
 use crate::platform_bridge::ui_weight_bold;
 use crate::runtime::{StorageBreakdown, UiEvent};
@@ -20,6 +18,7 @@ use crate::runtime::{StorageBreakdown, UiEvent};
 use super::SettingsView;
 use super::shared::{
     bento_subcard, bi, card_action_btn, next_cycle, recessed_input_slot, sec_head, spx,
+    status_banner, title_subtitle_stack, tone_badge,
 };
 
 const KEEP_DAYS_OPTIONS: &[u32] = &[7, 30, 90, 365, 0];
@@ -27,6 +26,20 @@ const MAX_ITEMS_OPTIONS: &[u32] = &[500, 2000, 5000, 10000, 0];
 const MAX_MB_OPTIONS: &[u64] = &[10, 20, 50, 100];
 
 impl SettingsView {
+    pub(super) fn set_storage_feedback(
+        &mut self,
+        msg: String,
+        is_err: bool,
+        also_retention: bool,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if also_retention {
+            self.retention_action_status = Some((msg.clone(), is_err));
+        }
+        self.storage_status = Some((msg.clone(), is_err));
+        self.show_feedback_toast(msg, is_err, cx);
+    }
+
     pub(super) fn open_cbx_export_picker(&mut self, cx: &mut Context<'_, Self>) {
         let backup_dir = self.runtime.backup_dir();
         let modal_guard = self.runtime.enter_modal_dialog();
@@ -52,16 +65,10 @@ impl SettingsView {
                                 vault = stats.vault_exported
                             )
                             .into_owned();
-                            view.storage_status = Some((msg.clone(), false));
-                            view.show_feedback_toast(msg, false, cx);
+                            view.set_storage_feedback(msg, false, false, cx);
                         }
-                        Err(err) => {
-                            let msg = err.to_string();
-                            view.storage_status = Some((msg.clone(), true));
-                            view.show_feedback_toast(msg, true, cx);
-                        }
+                        Err(err) => view.set_storage_feedback(err.to_string(), true, false, cx),
                     }
-                    cx.notify();
                 });
             }
         })
@@ -69,53 +76,36 @@ impl SettingsView {
     }
 
     pub(super) fn open_cbx_import_picker(&mut self, cx: &mut Context<'_, Self>) {
-        let modal_guard = self.runtime.enter_modal_dialog();
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(SharedString::from(
-                crate::t!("settings.storage.cbx_choose_import").into_owned(),
-            )),
-        });
-        cx.spawn(async move |this, cx| {
-            let _modal_guard = modal_guard;
-            if let Ok(Ok(Some(paths))) = rx.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                let _ = this.update(cx, |view, cx| {
-                    let pass_str =
-                        zeroize::Zeroizing::new(view.cbx_pass_input.read(cx).value().to_string());
-                    let pass_opt = (!pass_str.is_empty()).then_some(pass_str.as_bytes());
-                    match view.runtime.import_cbx(&path, pass_opt) {
-                        Ok(stats) => {
-                            let key = if stats.config_imported {
-                                "settings.storage.cbx_import_with_config_ok"
-                            } else {
-                                "settings.storage.cbx_import_ok"
-                            };
-                            let msg = crate::t!(
-                                key,
-                                imported = stats.history_imported,
-                                skipped = stats.history_skipped_duplicates,
-                                vault = stats.vault_imported
-                            )
-                            .into_owned();
-                            view.storage_status = Some((msg.clone(), false));
-                            view.refresh_tab_metrics(SettingsTab::StorageBackup);
-                            view.show_feedback_toast(msg, false, cx);
-                        }
-                        Err(err) => {
-                            let msg = err.to_string();
-                            view.storage_status = Some((msg.clone(), true));
-                            view.show_feedback_toast(msg, true, cx);
-                        }
+        self.prompt_single_path(
+            true,
+            false,
+            crate::t!("settings.storage.cbx_choose_import").into_owned(),
+            cx,
+            |view, path, cx| {
+                let pass_str =
+                    zeroize::Zeroizing::new(view.cbx_pass_input.read(cx).value().to_string());
+                let pass_opt = (!pass_str.is_empty()).then_some(pass_str.as_bytes());
+                match view.runtime.import_cbx(&path, pass_opt) {
+                    Ok(stats) => {
+                        let key = if stats.config_imported {
+                            "settings.storage.cbx_import_with_config_ok"
+                        } else {
+                            "settings.storage.cbx_import_ok"
+                        };
+                        let msg = crate::t!(
+                            key,
+                            imported = stats.history_imported,
+                            skipped = stats.history_skipped_duplicates,
+                            vault = stats.vault_imported
+                        )
+                        .into_owned();
+                        view.refresh_tab_metrics(SettingsTab::StorageBackup);
+                        view.set_storage_feedback(msg, false, false, cx);
                     }
-                    cx.notify();
-                });
-            }
-        })
-        .detach();
+                    Err(err) => view.set_storage_feedback(err.to_string(), true, false, cx),
+                }
+            },
+        );
     }
 
     pub(super) fn run_ditto_import(&mut self, path: PathBuf, cx: &mut Context<'_, Self>) {
@@ -146,44 +136,25 @@ impl SettingsView {
                             skipped = stats.skipped_duplicates
                         )
                         .into_owned();
-                        view.storage_status = Some((msg.clone(), false));
                         view.refresh_tab_metrics(SettingsTab::StorageBackup);
                         view.runtime.notify_ui(UiEvent::HistoryUpdated);
-                        view.show_feedback_toast(msg, false, cx);
+                        view.set_storage_feedback(msg, false, false, cx);
                     }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        view.storage_status = Some((msg.clone(), true));
-                        view.show_feedback_toast(msg, true, cx);
-                    }
+                    Err(err) => view.set_storage_feedback(err.to_string(), true, false, cx),
                 }
-                cx.notify();
             });
         })
         .detach();
     }
 
     pub(super) fn open_ditto_import_picker(&mut self, cx: &mut Context<'_, Self>) {
-        let modal_guard = self.runtime.enter_modal_dialog();
-        let rx = cx.prompt_for_paths(PathPromptOptions {
-            files: true,
-            directories: false,
-            multiple: false,
-            prompt: Some(SharedString::from(
-                crate::t!("settings.storage.ditto_choose_prompt").into_owned(),
-            )),
-        });
-        cx.spawn(async move |this, cx| {
-            let _modal_guard = modal_guard;
-            if let Ok(Ok(Some(paths))) = rx.await
-                && let Some(path) = paths.into_iter().next()
-            {
-                let _ = this.update(cx, |view, cx| {
-                    view.run_ditto_import(path, cx);
-                });
-            }
-        })
-        .detach();
+        self.prompt_single_path(
+            true,
+            false,
+            crate::t!("settings.storage.ditto_choose_prompt").into_owned(),
+            cx,
+            |view, path, cx| view.run_ditto_import(path, cx),
+        );
     }
 
     /// Renders the Storage & Backup settings page.
@@ -211,13 +182,6 @@ impl SettingsView {
             ))
             .into_any_element();
 
-        let retention_card = self.render_retention_card(cfg, s, bold, palette, cx);
-        let eviction_pool_card = self.render_pending_eviction_pool_card(s, bold, palette, cx);
-        let data_dir_card = self.render_data_dir_card(s, bold, palette, cx);
-        let sync_section = self.render_e2ee_webdav_sync_section(cfg, s, bold, palette, cx);
-        let cbx_card = self.render_cbx_archive_card(s, bold, palette, cx);
-        let ditto_card = self.render_ditto_migration_card(cfg, s, bold, palette, cx);
-
         div()
             .w_full()
             .flex()
@@ -238,8 +202,8 @@ impl SettingsView {
                 bold,
                 palette,
             ))
-            .child(retention_card)
-            .child(eviction_pool_card)
+            .child(self.render_retention_card(cfg, s, bold, palette, cx))
+            .child(self.render_pending_eviction_pool_card(s, bold, palette, cx))
             .child(sec_head(
                 &crate::t!("settings.storage.data_dir_title"),
                 None,
@@ -247,8 +211,8 @@ impl SettingsView {
                 bold,
                 palette,
             ))
-            .child(data_dir_card)
-            .child(sync_section)
+            .child(self.render_data_dir_card(s, bold, palette, cx))
+            .child(self.render_e2ee_webdav_sync_section(cfg, s, bold, palette, cx))
             .child(sec_head(
                 bi(
                     cfg.locale,
@@ -260,27 +224,15 @@ impl SettingsView {
                 bold,
                 palette,
             ))
-            .child(cbx_card)
-            .child(ditto_card)
+            .child(self.render_cbx_archive_card(s, bold, palette, cx))
+            .child(self.render_ditto_migration_card(cfg, s, bold, palette, cx))
             .when_some(self.storage_status.clone(), |el, (msg, is_err)| {
                 let (bg, fg) = if is_err {
                     (palette.accent_red_soft, palette.accent_red)
                 } else {
                     (palette.accent_green_soft, palette.accent_green_ink)
                 };
-                el.child(
-                    div()
-                        .w_full()
-                        .rounded(px(spx(s, 8.0)))
-                        .bg(bg)
-                        .py(px(spx(s, 6.0)))
-                        .px(px(spx(s, 10.0)))
-                        .text_size(px(spx(s, 9.2)))
-                        .line_height(px(spx(s, 12.5)))
-                        .text_color(fg)
-                        .truncate()
-                        .child(msg),
-                )
+                el.child(status_banner(msg, bg, fg, s, true))
             })
             .into_any_element()
     }
@@ -437,16 +389,11 @@ impl SettingsView {
                                             view.cached_total_count,
                                             view.cached_storage_usage.total_bytes(),
                                         );
-                                        view.retention_action_status = Some((msg.clone(), false));
-                                        view.storage_status = Some((msg.clone(), false));
                                         rt_bg.notify_ui(UiEvent::HistoryUpdated);
-                                        view.show_feedback_toast(msg, false, cx);
+                                        view.set_storage_feedback(msg, false, true, cx);
                                     }
                                     Err(err) => {
-                                        let msg = err.to_string();
-                                        view.retention_action_status = Some((msg.clone(), true));
-                                        view.storage_status = Some((msg.clone(), true));
-                                        view.show_feedback_toast(msg, true, cx);
+                                        view.set_storage_feedback(err.to_string(), true, true, cx);
                                     }
                                 });
                             })
@@ -495,9 +442,7 @@ impl SettingsView {
                                             before_bytes.saturating_add(transient_reclaimed),
                                             after_bytes,
                                         );
-                                        view.retention_action_status = Some((msg.clone(), false));
-                                        view.storage_status = Some((msg.clone(), false));
-                                        view.show_feedback_toast(msg, false, cx);
+                                        view.set_storage_feedback(msg, false, true, cx);
                                     }
                                     Err(err) => {
                                         let msg = crate::t!(
@@ -505,10 +450,8 @@ impl SettingsView {
                                             error = err.to_string()
                                         )
                                         .into_owned();
-                                        view.retention_action_status = Some((msg.clone(), true));
-                                        view.storage_status = Some((msg.clone(), true));
                                         view.refresh_tab_metrics(SettingsTab::StorageBackup);
-                                        view.show_feedback_toast(msg, true, cx);
+                                        view.set_storage_feedback(msg, true, true, cx);
                                     }
                                 });
                             })
@@ -544,11 +487,9 @@ impl SettingsView {
                                     count = removed
                                 )
                                 .into_owned();
-                                view.retention_action_status = Some((msg.clone(), false));
-                                view.storage_status = Some((msg.clone(), false));
                                 view.refresh_tab_metrics(SettingsTab::StorageBackup);
                                 rt_bg.notify_ui(UiEvent::HistoryUpdated);
-                                view.show_feedback_toast(msg, false, cx);
+                                view.set_storage_feedback(msg, false, true, cx);
                             });
                         })
                         .detach();
@@ -648,53 +589,32 @@ impl SettingsView {
                 .items_start()
                 .justify_between()
                 .gap(px(spx(s, 8.0)))
+                .child(title_subtitle_stack(
+                    crate::t!("settings.storage.eviction_pool_title").into_owned(),
+                    Some(crate::t!("settings.storage.eviction_pool_sub").into_owned()),
+                    10.5,
+                    9.0,
+                    bold_weight,
+                    false,
+                    s,
+                    palette,
+                ))
                 .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .flex_col()
-                        .gap(px(spx(s, 2.0)))
-                        .child(
-                            div()
-                                .text_size(px(spx(s, 10.5)))
-                                .line_height(px(spx(s, 14.0)))
-                                .font_weight(bold_weight)
-                                .text_color(palette.text_primary)
-                                .truncate()
-                                .child(
-                                    crate::t!("settings.storage.eviction_pool_title").into_owned(),
-                                ),
-                        )
-                        .child(
-                            div()
-                                .text_size(px(spx(s, 9.0)))
-                                .line_height(px(spx(s, 12.5)))
-                                .text_color(palette.text_muted)
-                                .child(
-                                    crate::t!("settings.storage.eviction_pool_sub").into_owned(),
-                                ),
-                        ),
-                )
-                .child(
-                    div()
-                        .id("storage-eviction-pool-badge")
-                        .debug_selector(|| "storage-eviction-pool-badge".to_owned())
-                        .flex_shrink_0()
-                        .rounded(px(spx(s, 6.0)))
-                        .bg(badge_bg)
-                        .px(px(spx(s, 8.0)))
-                        .py(px(spx(s, 2.5)))
-                        .font_family(mono_font_family())
-                        .text_size(px(spx(s, 9.0)))
-                        .line_height(px(spx(s, 12.5)))
-                        .font_weight(if has_staged {
+                    tone_badge(
+                        badge_text,
+                        badge_bg,
+                        badge_fg,
+                        9.0,
+                        if has_staged {
                             bold_weight
                         } else {
                             FontWeight::MEDIUM
-                        })
-                        .text_color(badge_fg)
-                        .child(badge_text),
+                        },
+                        s,
+                    )
+                    .id("storage-eviction-pool-badge")
+                    .debug_selector(|| "storage-eviction-pool-badge".to_owned())
+                    .font_family(mono_font_family()),
                 ),
         )
         .child(
@@ -703,12 +623,17 @@ impl SettingsView {
                 .flex()
                 .items_center()
                 .gap(px(spx(s, 6.0)))
-                .child(eviction_pool_action_btn(
+                .child(card_action_btn(
                     "storage-eviction-restore-all-btn",
                     &crate::t!("settings.storage.eviction_restore_all_btn"),
-                    (palette.accent_blue_soft, palette.accent_blue),
+                    26.0,
+                    10.0,
+                    9.5,
+                    palette.accent_blue_soft,
+                    palette.accent_blue,
                     bold_weight,
                     !has_staged,
+                    false,
                     s,
                     cx.listener(move |this, _, _, cx| {
                         let restored = rt_restore
@@ -719,28 +644,31 @@ impl SettingsView {
                         let msg =
                             crate::t!("settings.storage.eviction_restored_msg", count = restored)
                                 .into_owned();
-                        this.storage_status = Some((msg.clone(), false));
                         this.refresh_tab_metrics(SettingsTab::StorageBackup);
                         rt_restore.notify_ui(UiEvent::HistoryUpdated);
-                        this.show_feedback_toast(msg, false, cx);
+                        this.set_storage_feedback(msg, false, false, cx);
                     }),
                 ))
-                .child(eviction_pool_action_btn(
+                .child(card_action_btn(
                     "storage-eviction-purge-now-btn",
                     &crate::t!("settings.storage.eviction_purge_now_btn"),
-                    (palette.accent_red_soft, palette.accent_red),
+                    26.0,
+                    10.0,
+                    9.5,
+                    palette.accent_red_soft,
+                    palette.accent_red,
                     FontWeight::MEDIUM,
                     !has_staged,
+                    false,
                     s,
                     cx.listener(move |this, _, _, cx| {
                         let purged = rt_purge.engine.purge_pending_eviction_now().unwrap_or(0);
                         let _ = rt_purge.engine.reclaim_disk_space();
                         let msg = crate::t!("settings.storage.eviction_purged_msg", count = purged)
                             .into_owned();
-                        this.storage_status = Some((msg.clone(), false));
                         this.refresh_tab_metrics(SettingsTab::StorageBackup);
                         rt_purge.notify_ui(UiEvent::HistoryUpdated);
-                        this.show_feedback_toast(msg, false, cx);
+                        this.set_storage_feedback(msg, false, false, cx);
                     }),
                 )),
         )
@@ -755,17 +683,15 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let s = ui_scale;
-        let argon2_badge = div()
-            .rounded(px(spx(s, 5.0)))
-            .bg(palette.accent_blue_soft)
-            .py(px(spx(s, 1.5)))
-            .px(px(spx(s, 6.0)))
-            .text_size(px(spx(s, 8.5)))
-            .line_height(px(spx(s, 12.0)))
-            .font_weight(FontWeight::MEDIUM)
-            .text_color(palette.accent_blue)
-            .child("Argon2id")
-            .into_any_element();
+        let argon2_badge = tone_badge(
+            "Argon2id",
+            palette.accent_blue_soft,
+            palette.accent_blue,
+            8.5,
+            FontWeight::MEDIUM,
+            s,
+        )
+        .into_any_element();
 
         bento_subcard(
             10.0,
@@ -803,9 +729,7 @@ impl SettingsView {
                     false,
                     true,
                     s,
-                    cx.listener(|this, _, _, cx| {
-                        this.open_cbx_export_picker(cx);
-                    }),
+                    cx.listener(|this, _, _, cx| this.open_cbx_export_picker(cx)),
                 ))
                 .child(card_action_btn(
                     "settings-cbx-import",
@@ -819,9 +743,7 @@ impl SettingsView {
                     false,
                     true,
                     s,
-                    cx.listener(|this, _, _, cx| {
-                        this.open_cbx_import_picker(cx);
-                    }),
+                    cx.listener(|this, _, _, cx| this.open_cbx_import_picker(cx)),
                 )),
         )
         .into_any_element()
@@ -863,31 +785,16 @@ impl SettingsView {
                     .items_center()
                     .justify_between()
                     .gap(px(spx(s, 8.0)))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .flex()
-                            .flex_col()
-                            .gap(px(spx(s, 1.5)))
-                            .child(
-                                div()
-                                    .text_size(px(spx(s, 10.5)))
-                                    .line_height(px(spx(s, 14.0)))
-                                    .font_weight(bold_weight)
-                                    .text_color(palette.text_primary)
-                                    .truncate()
-                                    .child(title),
-                            )
-                            .child(
-                                div()
-                                    .text_size(px(spx(s, 9.0)))
-                                    .line_height(px(spx(s, 12.5)))
-                                    .text_color(palette.text_muted)
-                                    .truncate()
-                                    .child(subtitle),
-                            ),
-                    )
+                    .child(title_subtitle_stack(
+                        title,
+                        Some(subtitle.to_owned()),
+                        10.5,
+                        9.0,
+                        bold_weight,
+                        true,
+                        s,
+                        palette,
+                    ))
                     .child(
                         div()
                             .flex_shrink_0()
@@ -1116,44 +1023,6 @@ fn retention_selector_cell(
                 .truncate()
                 .child(value.to_owned()),
         )
-        .into_any_element()
-}
-
-fn eviction_pool_action_btn(
-    id: &'static str,
-    label: &str,
-    colors: (Hsla, Hsla),
-    weight: FontWeight,
-    disabled: bool,
-    ui_scale: f32,
-    on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    let (bg, fg) = colors;
-    div()
-        .id(id)
-        .debug_selector(move || id.to_owned())
-        .when(!disabled, |el| {
-            el.cursor_pointer().hover(|s| s.opacity(0.88))
-        })
-        .when(disabled, |el| el.opacity(0.45))
-        .flex_shrink_0()
-        .h(px(spx(ui_scale, 26.0)))
-        .px(px(spx(ui_scale, 10.0)))
-        .rounded(px(spx(ui_scale, 7.0)))
-        .bg(bg)
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(spx(ui_scale, 9.5)))
-        .line_height(px(spx(ui_scale, 13.0)))
-        .font_weight(weight)
-        .text_color(fg)
-        .on_click(move |ev, win, cx| {
-            if !disabled && !was_blind_drag_consumed() {
-                on_click(ev, win, cx);
-            }
-        })
-        .child(label.to_owned())
         .into_any_element()
 }
 

@@ -15,6 +15,7 @@ use std::sync::Arc;
 
 use cbx_model::{OcrError, OcrOutput, OcrProvider};
 
+pub use catalog::compute_file_sha256_hex;
 pub use installer::{
     DEFAULT_OCR_MANIFEST_PUBLIC_KEY_HEX, InstalledOcrPlugin, OcrPluginManager,
     canonical_ocr_plugin_signing_bytes, supports_automatic_rapidocr_download,
