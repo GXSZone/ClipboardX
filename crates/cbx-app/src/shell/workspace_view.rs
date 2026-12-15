@@ -22,12 +22,13 @@ use cbx_ui_primitives::{
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, Context, CursorStyle, Div, Entity, Image, MouseButton, MouseDownEvent,
-    MouseMoveEvent, Render, ResizeEdge, Stateful, Task, Window, div, px,
+    MouseMoveEvent, MouseUpEvent, Render, ResizeEdge, Stateful, Task, Window, canvas, div, px,
 };
 
 use crate::history::HistoryPanel;
 use crate::platform_bridge::{
-    global_platform_bundle, start_borderless_window_resize, window_shadow_margin,
+    global_platform_bundle, start_borderless_window_resize, uses_in_app_resize_drag,
+    window_shadow_margin,
 };
 use crate::runtime::AppRuntime;
 use crate::settings::SettingsView;
@@ -41,6 +42,19 @@ use crate::shell::{
     ActivePage, CAPSULE_DOCK_MARGIN_LOGICAL, CAPSULE_IDLE_RADIUS, CAPSULE_SNAP_THRESHOLD_LOGICAL,
     FloatingStage, ShellAction, USER_RESIZE_ARMED,
 };
+
+/// Active in-app borderless resize drag state. On X11 the main panel is an override-redirect
+/// window that the window manager never manages, so `_NET_WM_MOVERESIZE` is ignored and the app
+/// must drive the resize itself via direct `XMoveResizeWindow` bounds updates.
+#[derive(Clone, Copy)]
+pub(super) struct UserResizeDrag {
+    edge: WindowResizeEdge,
+    start_cursor: (i32, i32),
+    start_rect: (i32, i32, i32, i32),
+    work_area: Option<(i32, i32, i32, i32)>,
+    scale: f32,
+    last_applied_bounds: Option<(i32, i32, i32, i32)>,
+}
 
 /// Unified single floating window workspace hosting the dual-form frosted capsule,
 /// slim single-column panel (`336x440`), and dual-pane / Settings panel (`700x440`).
@@ -69,6 +83,7 @@ pub struct AppWorkspaceView {
     pub(super) settings: Option<Entity<SettingsView>>,
     pub(super) drag: BlindDragTracker,
     pub(super) drag_velocity: DragVelocityTracker,
+    pub(super) user_resize: Option<UserResizeDrag>,
 
     pub(super) window_geom_task: Option<Task<()>>,
     pub(super) hover_open_task: Option<Task<()>>,
@@ -148,6 +163,7 @@ impl AppWorkspaceView {
             settings: None,
             drag: BlindDragTracker::new(),
             drag_velocity: DragVelocityTracker::new(),
+            user_resize: None,
             window_geom_task: None,
             hover_open_task: None,
             capsule_collapse_task: None,
@@ -653,12 +669,97 @@ impl AppWorkspaceView {
         )
     }
 
+    fn update_user_resize(&mut self, _window: &mut Window, cx: &mut Context<'_, Self>) {
+        let Some(mut drag) = self.user_resize else {
+            return;
+        };
+        let platform = global_platform_bundle();
+        let Some(cur) = platform.display.cursor_screen_pos() else {
+            return;
+        };
+        let dx = cur.0 - drag.start_cursor.0;
+        let dy = cur.1 - drag.start_cursor.1;
+        let (l, t, r, b) = drag.start_rect;
+        let start_w = (r - l).max(1);
+        let start_h = (b - t).max(1);
+        let scale = drag.scale.max(0.5);
+        use WindowResizeEdge as We;
+        let is_left = matches!(drag.edge, We::Left | We::TopLeft | We::BottomLeft);
+        let is_right = matches!(drag.edge, We::Right | We::TopRight | We::BottomRight);
+        let is_top = matches!(drag.edge, We::Top | We::TopLeft | We::TopRight);
+        let is_bottom = matches!(drag.edge, We::Bottom | We::BottomLeft | We::BottomRight);
+        let is_slim = self.page == ActivePage::History && self.history.read(cx).is_slim();
+        let phys_w = if is_left || is_right {
+            let raw_w = start_w as f32 + if is_left { -dx as f32 } else { dx as f32 };
+            let logical_w = raw_w / scale;
+            let clamped_w = if is_slim {
+                AppConfig::clamp_slim_width(logical_w)
+            } else {
+                AppConfig::clamp_dual_width(logical_w)
+            };
+            (clamped_w * scale).round() as i32
+        } else {
+            start_w
+        };
+        let phys_h = if is_top || is_bottom {
+            let raw_h = start_h as f32 + if is_top { -dy as f32 } else { dy as f32 };
+            let clamped_h = AppConfig::clamp_window_height(raw_h / scale);
+            (clamped_h * scale).round() as i32
+        } else {
+            start_h
+        };
+        let mut phys_w = phys_w.max(24);
+        let mut phys_h = phys_h.max(24);
+        // Keep the stationary edge anchored: clamp the dragged edge to the cached monitor
+        // work area instead of letting clamped-origin logic shift the whole window.
+        if let Some((wl, wt, wr, wb)) = drag.work_area {
+            if is_left {
+                phys_w = phys_w.min((r - wl).max(24));
+            } else if is_right {
+                phys_w = phys_w.min((wr - l).max(24));
+            }
+            if is_top {
+                phys_h = phys_h.min((b - wt).max(24));
+            } else if is_bottom {
+                phys_h = phys_h.min((wb - t).max(24));
+            }
+        }
+        let new_x = if is_left { r - phys_w } else { l };
+        let new_y = if is_top { b - phys_h } else { t };
+        let next_bounds = (new_x, new_y, phys_w, phys_h);
+        if drag.last_applied_bounds == Some(next_bounds) {
+            return;
+        }
+        if platform
+            .window_frame
+            .apply_main_window_visual_bounds(new_x, new_y, phys_w, phys_h, None)
+        {
+            drag.last_applied_bounds = Some(next_bounds);
+            self.user_resize = Some(drag);
+            let applied_w = (phys_w as f32 / scale).round();
+            let applied_h = (phys_h as f32 / scale).round();
+            self.pending_width_persist = Some((
+                is_slim,
+                if is_slim {
+                    AppConfig::clamp_slim_width(applied_w)
+                } else {
+                    AppConfig::clamp_dual_width(applied_w)
+                },
+            ));
+            self.pending_height_persist = Some(AppConfig::clamp_window_height(applied_h));
+            cx.notify();
+        }
+    }
+
     fn handle_blind_drag_move(
         &mut self,
         ev: &MouseMoveEvent,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
+        if self.user_resize.is_some() {
+            return;
+        }
         if !self.drag.on_mouse_move(ev, window, cx) {
             return;
         }
@@ -715,6 +816,37 @@ impl AppWorkspaceView {
     }
 
     pub fn finish_blind_drag(&mut self, window: &Window, cx: &mut Context<'_, Self>) -> bool {
+        if let Some(drag) = self.user_resize.take() {
+            if let Some((nx, ny, pw, ph)) = drag.last_applied_bounds {
+                USER_RESIZE_ARMED.store(false, Ordering::Release);
+                self.pending_height_persist = None;
+                self.pending_width_persist = None;
+                let scale = drag.scale.max(0.5);
+                let clamped_h = AppConfig::clamp_window_height((ph as f32 / scale).round());
+                let cur_is_slim =
+                    self.page == ActivePage::History && self.history.read(cx).is_slim();
+                let logical_w = (pw as f32 / scale).round();
+                let clamped_w = if cur_is_slim {
+                    AppConfig::clamp_slim_width(logical_w)
+                } else {
+                    AppConfig::clamp_dual_width(logical_w)
+                };
+                self.last_observed_visual_height = clamped_h;
+                self.last_observed_width_is_slim = cur_is_slim;
+                self.last_observed_visual_width = clamped_w;
+                self.runtime.persist_window_height(Some(clamped_h));
+                self.runtime.persist_window_width(cur_is_slim, Some(clamped_w));
+                self.pre_expand_origin = None;
+                self.expanded_settled_origin = None;
+                self.pre_settings_origin = None;
+                self.settings_settled_origin = None;
+                self.runtime.persist_window_origin((nx, ny));
+            } else {
+                self.commit_user_resize_if_armed(window, cx);
+            }
+            cx.notify();
+            return false;
+        }
         let now = Instant::now();
         let release_velocity = self.drag_velocity.velocity_px_per_sec(now);
         self.drag_velocity.reset();
@@ -1191,6 +1323,53 @@ impl Render for AppWorkspaceView {
             shell_el = shell_el.relative().size_full();
         }
 
+        let window_drag_capture = {
+            let weak_move = cx.weak_entity();
+            let weak_up = cx.weak_entity();
+            canvas(
+                |_, _, _| (),
+                move |_, _, window, _| {
+                    let weak_move = weak_move.clone();
+                    window.on_mouse_event(move |ev: &MouseMoveEvent, phase, window, cx| {
+                        if !phase.capture() {
+                            return;
+                        }
+                        let _ = weak_move.update(cx, |this, cx| {
+                            if this.user_resize.is_some() {
+                                if ev.pressed_button == Some(MouseButton::Left) {
+                                    this.update_user_resize(window, cx);
+                                } else {
+                                    this.finish_blind_drag(window, cx);
+                                }
+                            } else if is_blind_dragging() {
+                                let vp = window.viewport_size();
+                                let outside = ev.position.x < px(0.0)
+                                    || ev.position.y < px(0.0)
+                                    || ev.position.x > vp.width
+                                    || ev.position.y > vp.height;
+                                if outside {
+                                    this.handle_blind_drag_move(ev, window, cx);
+                                }
+                            }
+                        });
+                    });
+                    let weak_up = weak_up.clone();
+                    window.on_mouse_event(move |ev: &MouseUpEvent, phase, window, cx| {
+                        if !phase.capture() || ev.button != MouseButton::Left {
+                            return;
+                        }
+                        let _ = weak_up.update(cx, |this, cx| {
+                            if this.user_resize.is_some() || is_blind_dragging() {
+                                this.finish_blind_drag(window, cx);
+                            }
+                        });
+                    });
+                },
+            )
+            .absolute()
+            .size(px(0.0))
+        };
+
         div()
             .id("clipboardx-shadow-host")
             .relative()
@@ -1204,6 +1383,7 @@ impl Render for AppWorkspaceView {
                     this.finish_blind_drag(window, cx);
                 }),
             )
+            .child(window_drag_capture)
             .child(shell_el)
             .when(resize_handles_active, |el| {
                 el.children(window_resize_handles(resize_layout, cx))
@@ -1344,6 +1524,29 @@ fn resize_handle(
                 reset_blind_drag_click_guard();
                 USER_RESIZE_ARMED.store(true, Ordering::Release);
                 cx.stop_propagation();
+                if uses_in_app_resize_drag() {
+                    let platform = global_platform_bundle();
+                    if let (Some(cursor), Some(rect)) = (
+                        platform.display.cursor_screen_pos(),
+                        platform.window_frame.main_window_visual_rect(),
+                    ) {
+                        let work_area = platform
+                            .display
+                            .monitor_work_area_at(
+                                rect.0 + (rect.2 - rect.0).max(1) / 2,
+                                rect.1 + (rect.3 - rect.1).max(1) / 2,
+                            );
+                        this.user_resize = Some(UserResizeDrag {
+                            edge: native_edge,
+                            start_cursor: cursor,
+                            start_rect: rect,
+                            work_area,
+                            scale: window.scale_factor().max(0.5),
+                            last_applied_bounds: None,
+                        });
+                        return;
+                    }
+                }
                 start_borderless_window_resize(native_edge, gpui_edge, window);
             }),
         )

@@ -75,6 +75,7 @@ pub fn resolve_x11_app_identity(
 #[cfg(target_os = "linux")]
 mod imp {
     use std::collections::BTreeSet;
+    use std::ffi::c_ulong;
 
     use cbx_model::{
         ActiveWindowInfo, BASE_DPI, ForegroundWindowToken, HoverPopupPlacement, PlatformError,
@@ -161,13 +162,24 @@ mod imp {
 
     pub(super) fn is_own_process_foreground() -> bool {
         with_x11(|conn| {
-            let Some(active) = conn.active_window() else {
-                return false;
+            let self_pid = std::process::id();
+            let is_own = |conn: &mut crate::ffi::x11_conn::X11Conn, win: c_ulong| {
+                conn.window_pid(win) == Some(self_pid)
+                    || global_window_roles().role_of(ulong_to_usize(win)).is_some()
             };
-            conn.window_pid(active) == Some(std::process::id())
-                || global_window_roles()
-                    .role_of(ulong_to_usize(active))
-                    .is_some()
+            if let Some(active) = conn.active_window()
+                && is_own(conn, active)
+            {
+                return true;
+            }
+            // Override-redirect panels never become `_NET_ACTIVE_WINDOW`; the X11 keyboard
+            // input focus is the real indicator that our own window is foreground.
+            if let Some(focused) = conn.input_focus_window()
+                && is_own(conn, focused)
+            {
+                return true;
+            }
+            false
         })
         .unwrap_or(false)
     }

@@ -206,6 +206,56 @@ impl X11Conn {
         if focus_win > 1 { Some(focus_win) } else { None }
     }
 
+    /// Returns the current X11 keyboard input focus window (`XGetInputFocus`).
+    ///
+    /// Override-redirect windows (such as the borderless ClipboardX main panel) never become
+    /// EWMH `_NET_ACTIVE_WINDOW`, so input focus is the authoritative signal for whether the
+    /// panel itself currently owns the keyboard.
+    pub(crate) fn input_focus_window(&self) -> Option<c_ulong> {
+        let mut focus_win: c_ulong = 0;
+        let mut revert: c_int = 0;
+        // SAFETY: Queries the X server's current keyboard focus window.
+        unsafe {
+            let _ = (self.api.get_input_focus)(self.dpy, &mut focus_win, &mut revert);
+        }
+        if focus_win > 1 { Some(focus_win) } else { None }
+    }
+
+    /// Lists direct children of the root window in topmost-first stacking order.
+    fn root_children_topmost_first(&mut self) -> Vec<c_ulong> {
+        let root = self.root();
+        let mut root_ret: c_ulong = 0;
+        let mut parent_ret: c_ulong = 0;
+        let mut children: *mut c_ulong = null_mut();
+        let mut nchildren: c_uint = 0;
+        // SAFETY: `XQueryTree` allocates `children` on success and requires `XFree`.
+        let status = unsafe {
+            (self.api.query_tree)(
+                self.dpy,
+                root,
+                &mut root_ret,
+                &mut parent_ret,
+                &mut children,
+                &mut nchildren,
+            )
+        };
+        if status == 0 || children.is_null() || nchildren == 0 {
+            return Vec::new();
+        }
+        // SAFETY: The X server guarantees `children` holds `nchildren` valid window ids.
+        let raw: Vec<c_ulong> = unsafe {
+            std::slice::from_raw_parts(children, nchildren as usize)
+                .iter()
+                .copied()
+                .collect()
+        };
+        // SAFETY: Releases the array allocated by `XQueryTree`.
+        unsafe {
+            let _ = (self.api.free)(children.cast());
+        }
+        raw.into_iter().rev().collect()
+    }
+
     pub(crate) fn window_pid(&mut self, win: c_ulong) -> Option<u32> {
         let atom = self.atom("_NET_WM_PID");
         self.read_u64_prop(win, atom, XA_CARDINAL)
@@ -595,6 +645,18 @@ impl X11Conn {
         let clients = self.read_u64_prop(self.root(), client_list_atom, XA_WINDOW);
         for &raw in clients.iter().rev() {
             let win = u64_to_ulong(raw);
+            if win != 0
+                && self.window_pid(win) == Some(self_pid)
+                && !roles.is_reserved_for_other_role(ulong_to_usize(win), role)
+            {
+                return Some(win);
+            }
+        }
+        // Fallback for override-redirect windows (WindowKind::PopUp): they are intentionally
+        // absent from `_NET_CLIENT_LIST` and never become `_NET_ACTIVE_WINDOW`, but they are
+        // still direct children of the root window with `_NET_WM_PID` set. Prefer the topmost
+        // own window that is not already assigned to a different role.
+        for win in self.root_children_topmost_first() {
             if win != 0
                 && self.window_pid(win) == Some(self_pid)
                 && !roles.is_reserved_for_other_role(ulong_to_usize(win), role)

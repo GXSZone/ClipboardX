@@ -116,6 +116,12 @@ pub fn platform_meta_key_label() -> &'static str {
     platform_meta_key_label_for(static_capabilities())
 }
 
+/// Returns `true` on X11 where override-redirect panels cannot rely on the window manager
+/// (`_NET_WM_MOVERESIZE`) for interactive borderless resize; the app drives the drag itself.
+pub fn uses_in_app_resize_drag() -> bool {
+    static_capabilities().session.is_x11()
+}
+
 /// Returns `true` when the main window handle should be captured immediately after setup.
 pub fn should_remember_window_on_launch() -> bool {
     should_remember_window_on_launch_for(static_capabilities())
