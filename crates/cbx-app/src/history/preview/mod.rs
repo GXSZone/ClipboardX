@@ -152,6 +152,27 @@ pub struct PreparedPreview {
     pub base64_raw_truncated: String,
     pub source_window_title: Option<String>,
     pub semantic: SemanticInsights,
+    pub(crate) guard_keys: crate::runtime::astrlink_guard::PreviewKeys,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub(crate) enum PreviewMask {
+    Off,
+    Guard,
+}
+
+impl PreviewMask {
+    pub(crate) fn resolve(masked: bool) -> Self {
+        if masked { Self::Guard } else { Self::Off }
+    }
+
+    pub(crate) fn text(self) -> Option<&'static str> {
+        (self == Self::Guard).then_some(crate::runtime::astrlink_guard::MASK)
+    }
+
+    pub(super) fn body(self, revealed: bool) -> Option<&'static str> {
+        if revealed { None } else { self.text() }
+    }
 }
 
 impl PreparedPreview {
@@ -179,6 +200,7 @@ impl PreparedPreview {
             };
 
         let mut prep = Self {
+            guard_keys: Default::default(),
             item_id: item.summary.id,
             char_count,
             line_count,
@@ -349,7 +371,7 @@ pub struct PreviewRenderProps<'a> {
     pub right_pane_width: f32,
     pub selectable_textarea: Option<&'a Entity<TextareaState>>,
     pub selected_snippet: Option<String>,
-    pub mask_sensitive: bool,
+    pub(crate) mask: PreviewMask,
     pub reveal_sensitive: bool,
     pub show_jump_to_timeline: bool,
     pub custom_bottom_dock: Option<AnyElement>,
@@ -454,10 +476,7 @@ pub fn render_preview_card(
         && prep.semantic.otp_code.is_some()
         && prep.char_count <= 160;
 
-    let is_masked_sensitive = props.mask_sensitive
-        && !props.reveal_sensitive
-        && prep.semantic.sensitive.is_some()
-        && item.summary.subtype != SmartSubtype::Jwt;
+    let masked_text = props.mask.body(props.reveal_sensitive);
 
     let top_meta = render_clean_top_meta(item, prep, &props, palette, callbacks);
     let semantic_strip = render_semantic_insights_strip(
@@ -466,16 +485,15 @@ pub fn render_preview_card(
         is_dedicated_otp_card,
         prep,
         props.copied_badge,
-        props.mask_sensitive,
+        props.mask,
         props.reveal_sensitive,
         ui_scale,
         palette,
         callbacks,
     );
 
-    let main_body = if is_masked_sensitive && let Some(sensitive) = prep.semantic.sensitive.as_ref()
-    {
-        render_masked_sensitive_body(sensitive, ui_scale, palette, callbacks)
+    let main_body = if let Some(text) = masked_text {
+        render_masked_sensitive_body(text, ui_scale, palette, callbacks)
     } else if is_dedicated_cron_card && let Some(cron) = prep.semantic.cron.as_ref() {
         render_cron_card(
             cron,
@@ -563,14 +581,7 @@ fn render_main_section(
                 &callbacks.on_copy_snippet,
                 &callbacks.on_open_url,
             ),
-            SmartSubtype::Jwt => render_jwt_card(
-                prep,
-                copied_badge,
-                props.mask_sensitive && !props.reveal_sensitive,
-                ui_scale,
-                palette,
-                callbacks,
-            ),
+            SmartSubtype::Jwt => render_jwt_card(prep, copied_badge, ui_scale, palette, callbacks),
             SmartSubtype::Timestamp => render_timestamp_card(
                 item,
                 prep,
@@ -759,7 +770,7 @@ mod tests {
     }
 
     #[test]
-    fn prepared_preview_populates_semantic_insights_for_cron_url_otp_and_secrets() {
+    fn prepared_preview_preserves_cron_url_and_otp_insights() {
         let make_item = |text: &str, subtype: SmartSubtype| ClipItem {
             summary: ClipSummary {
                 id: ClipItemId(101),
@@ -807,12 +818,13 @@ mod tests {
 
         let otp_prep = PreparedPreview::from_item(&make_item("482910", SmartSubtype::Plain));
         assert_eq!(otp_prep.semantic.otp_code.as_deref(), Some("482910"));
+    }
 
-        let secret_prep = PreparedPreview::from_item(&make_item(
-            "ghp_abcdefghijklmnopqrstuvwxyz0123456789",
-            SmartSubtype::Plain,
-        ));
-        assert!(secret_prep.semantic.sensitive.is_some());
+    #[test]
+    fn only_guard_controls_preview_mask_and_reveal() {
+        assert_eq!(PreviewMask::Off.body(false), None);
+        assert_eq!(PreviewMask::Guard.body(true), None);
+        assert_eq!(PreviewMask::Guard.body(false), Some("••••••••"));
     }
 
     #[test]

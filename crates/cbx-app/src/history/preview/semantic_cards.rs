@@ -4,7 +4,7 @@
 use std::rc::Rc;
 
 use cbx_engine::format_unix_timestamp_with_offset;
-use cbx_model::{ClipItem, CronDescription, SensitiveMatch, SmartSubtype};
+use cbx_model::{ClipItem, CronDescription, SmartSubtype};
 use cbx_ui_primitives::{ThemePalette, bento_subcard, mono_font_family, spx};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, FontWeight, ObjectFit, SharedString, div, img, px};
@@ -466,32 +466,105 @@ pub(super) fn render_semantic_insights_strip(
     is_dedicated_otp_card: bool,
     prep: &PreparedPreview,
     copied_badge: Option<&str>,
-    mask_sensitive: bool,
+    mask: super::PreviewMask,
     reveal_sensitive: bool,
     ui_scale: f32,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
 ) -> Option<AnyElement> {
-    let semantic = &prep.semantic;
-    let show_cron = !is_dedicated_cron_card && semantic.cron.is_some();
-    let show_tracking_url = subtype != SmartSubtype::Url
-        && semantic.cleaned_url.is_some()
-        && !semantic.stripped_tracking_params.is_empty();
-    let show_otp = !is_dedicated_otp_card && semantic.otp_code.is_some();
-    let show_sensitive = subtype != SmartSubtype::Jwt && semantic.sensitive.is_some();
-    if !show_cron && !show_tracking_url && !show_otp && !show_sensitive {
-        return None;
+    let strip = || {
+        div()
+            .w_full()
+            .flex_shrink_0()
+            .flex()
+            .flex_col()
+            .gap(px(spx(ui_scale, 6.0)))
+    };
+
+    if mask == super::PreviewMask::Guard {
+        let on_toggle = Rc::clone(&callbacks.on_toggle_reveal_sensitive);
+        let strip = strip().child(
+            div()
+                .w_full()
+                .rounded(px(spx(ui_scale, 8.0)))
+                .bg(palette.bg_subcard)
+                .px(px(spx(ui_scale, 9.0)))
+                .py(px(spx(ui_scale, 6.0)))
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spx(ui_scale, 8.0)))
+                .child(
+                    div()
+                        .flex_1()
+                        .min_w_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(spx(ui_scale, 6.0)))
+                        .child(
+                            div()
+                                .flex_shrink_0()
+                                .px(px(spx(ui_scale, 6.0)))
+                                .py(px(spx(ui_scale, 1.5)))
+                                .rounded(px(spx(ui_scale, 4.0)))
+                                .bg(palette.accent_red_soft)
+                                .text_size(px(spx(ui_scale, 9.0)))
+                                .line_height(px(spx(ui_scale, 12.0)))
+                                .font_weight(FontWeight::BOLD)
+                                .text_color(palette.accent_red)
+                                .child(crate::t!("preview.semantic_sensitive_badge").to_string()),
+                        )
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(spx(ui_scale, 10.0)))
+                                .line_height(px(spx(ui_scale, 13.5)))
+                                .text_color(palette.text_secondary)
+                                .truncate()
+                                .child("AstrLink Guard"),
+                        ),
+                )
+                .child(
+                    div()
+                        .id("semantic-toggle-reveal")
+                        .cursor_pointer()
+                        .flex_shrink_0()
+                        .px(px(spx(ui_scale, 8.0)))
+                        .py(px(spx(ui_scale, 2.5)))
+                        .rounded(px(spx(ui_scale, 5.0)))
+                        .bg(palette.bg_control_secondary)
+                        .text_size(px(spx(ui_scale, 9.5)))
+                        .line_height(px(spx(ui_scale, 13.0)))
+                        .font_weight(FontWeight::MEDIUM)
+                        .text_color(palette.text_secondary)
+                        .on_click(move |_, _, cx| on_toggle(cx))
+                        .child(if reveal_sensitive {
+                            crate::t!("preview.semantic_hide").to_string()
+                        } else {
+                            crate::t!("preview.semantic_reveal").to_string()
+                        }),
+                ),
+        );
+        return Some(strip.into_any_element());
     }
 
+    let semantic = &prep.semantic;
+    let cron = semantic.cron.as_ref().filter(|_| !is_dedicated_cron_card);
+    let clean_url = semantic
+        .cleaned_url
+        .as_ref()
+        .filter(|_| subtype != SmartSubtype::Url && !semantic.stripped_tracking_params.is_empty());
+    let otp = semantic
+        .otp_code
+        .as_ref()
+        .filter(|_| !is_dedicated_otp_card);
+    if cron.is_none() && clean_url.is_none() && otp.is_none() {
+        return None;
+    }
+    let mut strip = strip();
     let is_zh = is_zh_locale();
-    let mut strip = div()
-        .w_full()
-        .flex_shrink_0()
-        .flex()
-        .flex_col()
-        .gap(px(spx(ui_scale, 6.0)));
-
-    if show_cron && let Some(cron) = semantic.cron.as_ref() {
+    if let Some(cron) = cron {
         let desc = if is_zh { &cron.zh_cn } else { &cron.en_us };
         strip = strip.child(
             div()
@@ -529,12 +602,7 @@ pub(super) fn render_semantic_insights_strip(
         );
     }
 
-    if show_tracking_url
-        && let Some(clean_url) = semantic
-            .cleaned_url
-            .as_ref()
-            .filter(|_| !semantic.stripped_tracking_params.is_empty())
-    {
+    if let Some(clean_url) = clean_url {
         let clean_copied = copied_badge == Some("semantic-copy-clean-url");
         let on_copy = Rc::clone(&callbacks.on_copy_snippet);
         let url_val = clean_url.clone();
@@ -600,7 +668,7 @@ pub(super) fn render_semantic_insights_strip(
         );
     }
 
-    if show_otp && let Some(otp) = semantic.otp_code.as_ref() {
+    if let Some(otp) = otp {
         let otp_copied = copied_badge == Some("semantic-copy-otp");
         let on_copy = Rc::clone(&callbacks.on_copy_snippet);
         let otp_val = otp.clone();
@@ -675,81 +743,12 @@ pub(super) fn render_semantic_insights_strip(
         );
     }
 
-    if show_sensitive && let Some(sensitive) = semantic.sensitive.as_ref() {
-        let on_toggle = Rc::clone(&callbacks.on_toggle_reveal_sensitive);
-        strip = strip.child(
-            div()
-                .w_full()
-                .rounded(px(spx(ui_scale, 8.0)))
-                .bg(palette.bg_subcard)
-                .px(px(spx(ui_scale, 9.0)))
-                .py(px(spx(ui_scale, 6.0)))
-                .flex()
-                .items_center()
-                .justify_between()
-                .gap(px(spx(ui_scale, 8.0)))
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .flex()
-                        .items_center()
-                        .gap(px(spx(ui_scale, 6.0)))
-                        .child(
-                            div()
-                                .flex_shrink_0()
-                                .px(px(spx(ui_scale, 6.0)))
-                                .py(px(spx(ui_scale, 1.5)))
-                                .rounded(px(spx(ui_scale, 4.0)))
-                                .bg(palette.accent_red_soft)
-                                .text_size(px(spx(ui_scale, 9.0)))
-                                .line_height(px(spx(ui_scale, 12.0)))
-                                .font_weight(FontWeight::BOLD)
-                                .text_color(palette.accent_red)
-                                .child(crate::t!("preview.semantic_sensitive_badge").to_string()),
-                        )
-                        .child(
-                            div()
-                                .flex_1()
-                                .min_w_0()
-                                .text_size(px(spx(ui_scale, 10.0)))
-                                .line_height(px(spx(ui_scale, 13.5)))
-                                .text_color(palette.text_secondary)
-                                .truncate()
-                                .child(sensitive.label.clone()),
-                        ),
-                )
-                .when(mask_sensitive, |row| {
-                    row.child(
-                        div()
-                            .id("semantic-toggle-reveal")
-                            .cursor_pointer()
-                            .flex_shrink_0()
-                            .px(px(spx(ui_scale, 8.0)))
-                            .py(px(spx(ui_scale, 2.5)))
-                            .rounded(px(spx(ui_scale, 5.0)))
-                            .bg(palette.bg_control_secondary)
-                            .text_size(px(spx(ui_scale, 9.5)))
-                            .line_height(px(spx(ui_scale, 13.0)))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.text_secondary)
-                            .on_click(move |_, _, cx| on_toggle(cx))
-                            .child(if reveal_sensitive {
-                                crate::t!("preview.semantic_hide").to_string()
-                            } else {
-                                crate::t!("preview.semantic_reveal").to_string()
-                            }),
-                    )
-                }),
-        );
-    }
-
     Some(strip.into_any_element())
 }
 
 /// Renders the masked sensitive credential shield body with one-click reveal toggle.
 pub(super) fn render_masked_sensitive_body(
-    sensitive: &SensitiveMatch,
+    masked_text: &str,
     ui_scale: f32,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
@@ -778,7 +777,7 @@ pub(super) fn render_masked_sensitive_body(
                 .text_color(palette.text_primary)
                 .text_center()
                 .truncate()
-                .child(sensitive.masked_preview.clone()),
+                .child(masked_text.to_owned()),
         )
         .child(
             div()

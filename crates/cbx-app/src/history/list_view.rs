@@ -27,7 +27,8 @@ use gpui_kit::{
 use crate::history::chrome::PanelChromeCtx;
 use crate::history::drag_paste::should_activate_pressed_clip;
 use crate::history::preview::{
-    build_query_highlights, format_bytes, format_relative_time, slice_utf8_preview_window,
+    PreviewMask, build_query_highlights, format_bytes, format_relative_time,
+    slice_utf8_preview_window,
 };
 use crate::image_registry::CachedGpuImage;
 use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
@@ -67,7 +68,7 @@ pub(super) struct ClipRowProps<'a> {
     thumb: Option<CachedGpuImage>,
     group_label: Option<&'a str>,
     search_query: &'a str,
-    mask_sensitive: bool,
+    mask: PreviewMask,
     batch_mode: bool,
     is_active: bool,
     is_multi_selected: bool,
@@ -89,14 +90,6 @@ fn slot_keycap_label(ix: usize, use_command_mod: bool) -> String {
     } else {
         format!("^{slot}")
     }
-}
-
-fn summary_is_sensitive(meta_json: &str) -> bool {
-    !meta_json.is_empty()
-        && serde_json::from_str::<serde_json::Value>(meta_json)
-            .ok()
-            .and_then(|v| v["is_sensitive"].as_bool())
-            .unwrap_or(false)
 }
 
 fn compact_source_pill_text(summary: &ClipRowMeta) -> String {
@@ -480,7 +473,6 @@ impl HistoryPanel {
         let runtime_for_list = Rc::clone(&self.runtime);
         let groups_for_list = self.groups.clone();
         let search_query_for_list = self.search_query.clone();
-        let mask_sensitive_for_list = ctx.mask_sensitive;
         let batch_mode_for_list = !slim_visual && !is_accounts && self.is_dual_batch_mode();
         let active_row_drag = self.row_icon_drag;
         let multi_sel_snapshot = self.multi_selection.clone();
@@ -567,7 +559,7 @@ impl HistoryPanel {
                             thumb,
                             group_label,
                             search_query: &search_query_for_list,
-                            mask_sensitive: mask_sensitive_for_list,
+                            mask: PreviewMask::resolve(runtime_for_list.guard.mask_row(summary)),
                             batch_mode: batch_mode_for_list,
                             is_active,
                             is_multi_selected,
@@ -638,10 +630,13 @@ impl HistoryPanel {
     }
 }
 
-pub(super) fn display_preview_for_summary(summary: &ClipRowMeta, mask_sensitive: bool) -> String {
+fn display_preview_for_summary(summary: &ClipRowMeta, masked: Option<&str>) -> String {
     let alias_trimmed = summary.alias.trim();
     if !alias_trimmed.is_empty() {
         return alias_trimmed.to_owned();
+    }
+    if let Some(text) = masked {
+        return text.to_owned();
     }
     if let Some(dt) = summary.derived_text.as_deref().filter(|s| !s.is_empty()) {
         let (window, _) = slice_utf8_preview_window(dt, 1024);
@@ -655,21 +650,16 @@ pub(super) fn display_preview_for_summary(summary: &ClipRowMeta, mask_sensitive:
             return sanitized;
         }
     }
-    if mask_sensitive && !summary.meta_json.is_empty() {
-        let meta: serde_json::Value = serde_json::from_str(&summary.meta_json).unwrap_or_default();
-        if meta["is_sensitive"].as_bool() == Some(true)
-            && let Some(masked) = meta["masked_preview"].as_str()
-            && !masked.is_empty()
-        {
-            return masked.to_owned();
-        }
-    }
     summary.preview_text.clone()
 }
 
-fn build_two_line_subtitle(summary: &ClipRowMeta, group_label: Option<&str>) -> String {
+fn build_two_line_subtitle(
+    summary: &ClipRowMeta,
+    group_label: Option<&str>,
+    masked: bool,
+) -> String {
     let source = summary.source_app_name.as_deref().unwrap_or("System");
-    if let Some(snippet) = summary.match_snippet.as_deref() {
+    if !masked && let Some(snippet) = summary.match_snippet.as_deref() {
         return format!("{source} · {snippet}");
     }
     let rel_time = format_relative_time(summary.updated_at_ms);
@@ -900,10 +890,11 @@ fn render_clip_row(
                     | SmartSubtype::Timestamp
             ));
 
-    let display_title = display_preview_for_summary(summary, props.mask_sensitive);
+    let masked = props.mask.text();
+    let display_title = display_preview_for_summary(summary, masked);
     let title_highlights = build_query_highlights(&display_title, props.search_query, palette);
-    let subtitle = build_two_line_subtitle(summary, props.group_label);
-    let subtitle_highlights = if summary.match_snippet.is_some() {
+    let subtitle = build_two_line_subtitle(summary, props.group_label, masked.is_some());
+    let subtitle_highlights = if masked.is_none() && summary.match_snippet.is_some() {
         build_query_highlights(&subtitle, props.search_query, palette)
     } else {
         Vec::new()
@@ -1177,7 +1168,7 @@ fn render_clip_row_compact_single(
     let ui_scale = props.ui_scale;
     let is_top_pinned = summary.is_top_pinned();
     let has_alias = !summary.alias.trim().is_empty();
-    let is_sensitive = summary_is_sensitive(&summary.meta_json);
+    let is_sensitive = props.mask == PreviewMask::Guard;
     let is_color = summary.subtype == SmartSubtype::Color;
     let is_mono = !has_alias
         && (is_color
@@ -1283,7 +1274,7 @@ fn render_clip_row_compact_single(
             .into_any_element()
     };
 
-    let display_title = display_preview_for_summary(summary, props.mask_sensitive);
+    let display_title = display_preview_for_summary(summary, props.mask.text());
     let title_highlights = build_query_highlights(&display_title, props.search_query, palette);
     let pill_label = compact_source_pill_text(summary);
 
@@ -1412,4 +1403,48 @@ fn render_list_empty_state(is_accounts: bool, ui_scale: f32, palette: &ThemePale
                 .child(hint),
         )
         .into_any_element()
+}
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn legacy_password_rows_mask_title_and_search_snippet() {
+        let plain = "Test!1234Mix?789";
+        let mut row = ClipRowMeta {
+            id: ClipItemId(1),
+            kind: ClipKind::Text,
+            subtype: SmartSubtype::Plain,
+            content_hash: String::new(),
+            preview_text: plain.to_owned(),
+            alias: String::new(),
+            ocr_text: String::new(),
+            source_app_name: None,
+            byte_size: plain.len() as u64,
+            is_pinned: false,
+            pin_order: None,
+            group_id: None,
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            use_count: 1,
+            thumb_ref: None,
+            detected_lang: None,
+            meta_json: "{}".to_owned(),
+            sync_uuid: String::new(),
+            derived_text: None,
+            has_native_formats: false,
+            tags: Vec::new(),
+            match_snippet: Some(plain.to_owned()),
+        };
+        row.meta_json = r#"{"is_sensitive":true,"masked_preview":"old"}"#.to_owned();
+        row.derived_text = Some(plain.to_owned());
+        let masked = PreviewMask::Guard.text();
+        assert_eq!(display_preview_for_summary(&row, masked), "••••••••");
+        assert!(!build_two_line_subtitle(&row, None, true).contains(plain));
+        assert_eq!(
+            display_preview_for_summary(&row, PreviewMask::Off.text()),
+            plain
+        );
+        assert!(build_two_line_subtitle(&row, None, false).contains(plain));
+    }
 }

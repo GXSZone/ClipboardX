@@ -4,12 +4,9 @@
 //! GPU swapchain, OS keyring, or global hotkey/tray hooks.
 
 use std::cell::RefCell;
-use std::fs;
 use std::path::PathBuf;
 use std::rc::Rc;
-use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Mutex, MutexGuard, PoisonError};
-use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_engine::apply_text_transform;
 use cbx_model::{
@@ -28,7 +25,6 @@ use crate::runtime::AppRuntime;
 use crate::shell::tray_menu::{TRAY_MENU_HEIGHT, TRAY_MENU_WIDTH, TrayMenuCommand, TrayMenuView};
 use crate::shell::{AppWorkspaceView, window_shadow_margin};
 
-static HEADLESS_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
 static HEADLESS_UI_SERIAL_LOCK: Mutex<()> = Mutex::new(());
 
 /// Serializes headless GPUI tests that share process-wide `WindowInputArbiter`, global locale,
@@ -42,31 +38,19 @@ pub(crate) fn acquire_headless_ui_test_lock() -> MutexGuard<'static, ()> {
     guard
 }
 
-pub(crate) struct IsolatedTestDir(PathBuf);
+pub(crate) struct IsolatedTestDir(tempfile::TempDir);
 
 impl IsolatedTestDir {
     pub(crate) fn new(prefix: &str) -> Self {
-        let nanos = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_nanos())
-            .unwrap_or(0);
-        let seq = HEADLESS_DIR_SEQ.fetch_add(1, Ordering::Relaxed);
-        let path = std::env::temp_dir().join(format!(
-            "cbx_headless_ui_{prefix}_{}_{nanos}_{seq}",
-            std::process::id()
-        ));
-        let _ = fs::create_dir_all(&path);
-        Self(path)
+        let dir = tempfile::Builder::new()
+            .prefix(&format!("cbx_headless_ui_{prefix}_"))
+            .tempdir()
+            .expect("create isolated UI test directory");
+        Self(dir)
     }
 
     pub(crate) fn path(&self) -> PathBuf {
-        self.0.clone()
-    }
-}
-
-impl Drop for IsolatedTestDir {
-    fn drop(&mut self) {
-        let _ = fs::remove_dir_all(&self.0);
+        self.0.path().to_path_buf()
     }
 }
 
@@ -80,7 +64,22 @@ pub(crate) fn build_test_runtime(dir: &IsolatedTestDir) -> Option<Rc<AppRuntime>
     res.ok()
 }
 
-pub(crate) fn ingest_text(rt: &AppRuntime, text: &str, app_name: &str, ts_ms: i64) {
+pub(crate) fn ingest_text(
+    rt: &AppRuntime,
+    text: &str,
+    app_name: &str,
+    ts_ms: i64,
+) -> Option<cbx_model::ClipItemId> {
+    ingest_text_with_title(rt, text, app_name, None, ts_ms)
+}
+
+pub(crate) fn ingest_text_with_title(
+    rt: &AppRuntime,
+    text: &str,
+    app_name: &str,
+    title: Option<&str>,
+    ts_ms: i64,
+) -> Option<cbx_model::ClipItemId> {
     let event = CapturedClipboardEvent {
         payload: ClipboardPayload::Text {
             plain: text.to_owned(),
@@ -88,7 +87,7 @@ pub(crate) fn ingest_text(rt: &AppRuntime, text: &str, app_name: &str, ts_ms: i6
         native_formats: Vec::new(),
         source_app_name: Some(app_name.to_owned()),
         source_app_id: None,
-        source_window_title: None,
+        source_window_title: title.map(str::to_owned),
         captured_at_ms: ts_ms,
     };
     let res = rt.engine.ingest_event(event);
@@ -96,6 +95,7 @@ pub(crate) fn ingest_text(rt: &AppRuntime, text: &str, app_name: &str, ts_ms: i6
         res.is_ok(),
         "ingest_event should succeed for test fixture: {res:?}"
     );
+    res.ok().flatten()
 }
 
 fn open_tray_menu_for_test(
@@ -341,6 +341,25 @@ fn workspace_headless_renders_history_filters_search_and_settings(cx: &mut TestA
         });
         vcx.run_until_parked();
         assert!(vcx.read(|cx| workspace.read(cx).is_on_settings()));
+        if tab == SettingsTab::PrivacyFilter {
+            assert!(vcx.debug_bounds("toggle-astrlink-guard").is_some());
+            assert!(vcx.debug_bounds("toggle-mask-sensitive-preview").is_none());
+            assert!(
+                vcx.debug_bounds("settings.vault_privacy.guard_email")
+                    .is_none()
+            );
+            runtime.update_config(|cfg| cfg.astrlink_enabled = true);
+            vcx.update(|window, cx| {
+                workspace.update(cx, |ws, cx| ws.open_settings(Some(tab), window, cx));
+                let _ = window.draw(cx);
+            });
+            vcx.run_until_parked();
+            assert!(
+                vcx.debug_bounds("settings.vault_privacy.guard_email")
+                    .is_some()
+            );
+            runtime.toggle_preview_guard();
+        }
         if tab == SettingsTab::AboutUpdates {
             assert!(vcx.debug_bounds("about-copy-diagnostics-btn").is_some());
             assert!(vcx.debug_bounds("about-open-logs-btn").is_some());

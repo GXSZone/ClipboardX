@@ -13,10 +13,17 @@ static CONFIG_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Fills omitted top-level hotkey fields in a partial `config.toml` using `os`-native defaults
 /// rather than serde's platform-agnostic struct default so partial macOS configs keep `Cmd+...`.
-pub fn apply_os_hotkey_defaults_for_missing_keys(cfg: &mut AppConfig, raw_toml: &str, os: OsKind) {
+pub fn apply_file_defaults(cfg: &mut AppConfig, raw_toml: &str, os: OsKind) {
     let Ok(toml::Value::Table(table)) = toml::from_str::<toml::Value>(raw_toml) else {
         return;
     };
+    if table
+        .get("mask_sensitive_preview")
+        .and_then(toml::Value::as_bool)
+        == Some(false)
+    {
+        cfg.astrlink_enabled = false;
+    }
     let os_defaults = AppConfig::default_for_os(os);
     if !table.contains_key("toggle_hotkey") {
         cfg.toggle_hotkey = os_defaults.toggle_hotkey;
@@ -61,7 +68,7 @@ impl ConfigStore {
             .map_err(|err| ClipboardXError::Config(format!("read config failed: {err}")))?;
         match toml::from_str::<AppConfig>(&raw) {
             Ok(mut cfg) => {
-                apply_os_hotkey_defaults_for_missing_keys(&mut cfg, &raw, os);
+                apply_file_defaults(&mut cfg, &raw, os);
                 Ok(cfg)
             }
             Err(err) => {
@@ -170,6 +177,28 @@ mod tests {
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
+
+    #[test]
+    fn legacy_preview_opt_out_is_respected_without_reviving_two_switches() -> TestResult {
+        for (raw, expected) in [
+            ("mask_sensitive_preview = true", false),
+            (
+                "astrlink_enabled = true\nmask_sensitive_preview = false",
+                false,
+            ),
+            (
+                "astrlink_enabled = true\nmask_sensitive_preview = true",
+                true,
+            ),
+            ("astrlink_enabled = true", true),
+        ] {
+            let mut cfg: AppConfig = toml::from_str(raw)?;
+            apply_file_defaults(&mut cfg, raw, OsKind::MacOs);
+            assert_eq!(cfg.astrlink_enabled, expected);
+            assert!(!toml::to_string(&cfg)?.contains("mask_sensitive_preview"));
+        }
+        Ok(())
+    }
 
     #[test]
     fn config_roundtrip() -> TestResult {
@@ -349,7 +378,7 @@ mod tests {
                 }
                 let raw = lines.join("\n");
                 let mut parsed: AppConfig = toml::from_str(&raw)?;
-                apply_os_hotkey_defaults_for_missing_keys(&mut parsed, &raw, os);
+                apply_file_defaults(&mut parsed, &raw, os);
 
                 assert_eq!(
                     parsed.toggle_hotkey,

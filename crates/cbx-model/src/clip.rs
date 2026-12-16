@@ -824,7 +824,6 @@ pub enum SemanticKind {
     Curl,
     Email,
     OtpCode,
-    SensitiveCredential,
 }
 
 impl SemanticKind {
@@ -838,7 +837,6 @@ impl SemanticKind {
             Self::Curl => "curl",
             Self::Email => "email",
             Self::OtpCode => "otp_code",
-            Self::SensitiveCredential => "sensitive_credential",
         }
     }
 }
@@ -849,14 +847,6 @@ pub struct CronDescription {
     pub expression: String,
     pub zh_cn: String,
     pub en_us: String,
-}
-
-/// Detected sensitive credential metadata with masked preview and Shannon entropy score.
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
-pub struct SensitiveMatch {
-    pub label: String,
-    pub masked_preview: String,
-    pub entropy: f64,
 }
 
 /// Lightweight structured semantic enrichment attached to inspected clipboard text.
@@ -872,8 +862,6 @@ pub struct SemanticInsights {
     pub stripped_tracking_params: Vec<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub otp_code: Option<String>,
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub sensitive: Option<SensitiveMatch>,
 }
 
 impl SemanticInsights {
@@ -882,11 +870,6 @@ impl SemanticInsights {
             && self.cron.is_none()
             && self.cleaned_url.is_none()
             && self.otp_code.is_none()
-            && self.sensitive.is_none()
-    }
-
-    pub fn is_sensitive(&self) -> bool {
-        self.sensitive.is_some()
     }
 
     pub fn is_otp(&self) -> bool {

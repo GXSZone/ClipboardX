@@ -4,20 +4,20 @@
 
 use std::rc::Rc;
 
-use cbx_model::{AppConfig, LayoutSpec};
+use cbx_model::{AppConfig, GuardKind, LayoutSpec};
 use cbx_ui_primitives::{ThemePalette, was_blind_drag_consumed};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, FontWeight, SharedString, Window, div, px};
 
 use crate::focus_driver::focus_text_input;
 use crate::platform_bridge::ui_weight_bold;
-use crate::runtime::UiEvent;
+use crate::runtime::astrlink_guard::Status;
 
 use super::SettingsView;
 use super::shared::{
     SegmentedTrackSpec, bento_horizontal_card, bento_subcard, bento_switch_card, bi,
     card_action_btn, colored_removable_chip, recessed_input_slot, sec_head, sec_pill_btn, spx,
-    two_col_row,
+    status_banner, tone_badge, two_col_row,
 };
 
 const MAX_IGNORE_REGEX_PATTERN_BYTES: usize = 512;
@@ -84,7 +84,230 @@ impl SettingsView {
         );
     }
 
-    /// Renders the Privacy & Filter settings page.
+    fn render_guard_settings(
+        &self,
+        cfg: &AppConfig,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> AnyElement {
+        let s = cfg.ui_scale_factor();
+        let bold = ui_weight_bold();
+        let status = self.runtime.guard.status();
+        let subtitle = if cfg.astrlink_enabled {
+            crate::t!("settings.vault_privacy.guard_on")
+        } else {
+            crate::t!("settings.vault_privacy.guard_off")
+        };
+        let section = div()
+            .w_full()
+            .flex()
+            .flex_col()
+            .gap(px(spx(s, 8.0)))
+            .child(sec_head(
+                &crate::t!("settings.vault_privacy.guard_section"),
+                None,
+                s,
+                bold,
+                palette,
+            ))
+            .child(
+                div()
+                    .w_full()
+                    .debug_selector(|| "toggle-astrlink-guard".to_owned())
+                    .child(bento_switch_card(
+                        "toggle-astrlink-guard",
+                        &crate::t!("settings.vault_privacy.guard_title"),
+                        &subtitle,
+                        cfg.astrlink_enabled,
+                        false,
+                        s,
+                        bold,
+                        palette,
+                        cx.listener(|this, _, _, cx| {
+                            this.runtime.toggle_preview_guard();
+                            cx.notify();
+                        }),
+                    )),
+            );
+        if !cfg.astrlink_enabled {
+            return section.into_any_element();
+        }
+
+        let (label, bg, fg) = match status {
+            Status::Off | Status::Failed => (
+                crate::t!("settings.vault_privacy.guard_failed"),
+                palette.accent_red_soft,
+                palette.accent_red,
+            ),
+            Status::Standby => (
+                crate::t!("settings.vault_privacy.guard_standby"),
+                palette.bg_control_secondary,
+                palette.text_secondary,
+            ),
+            Status::Loading => (
+                crate::t!("settings.vault_privacy.guard_loading"),
+                palette.accent_blue_soft,
+                palette.accent_blue,
+            ),
+            Status::Downloading(percent) => (
+                crate::t!(
+                    "settings.vault_privacy.guard_downloading",
+                    percent = percent
+                ),
+                palette.accent_blue_soft,
+                palette.accent_blue,
+            ),
+            Status::Ready => (
+                crate::t!("settings.vault_privacy.guard_ready"),
+                palette.accent_green_soft,
+                palette.accent_green_ink,
+            ),
+        };
+        let failed = matches!(status, Status::Failed | Status::Off);
+        let status_row = div()
+            .flex()
+            .items_center()
+            .gap(px(spx(s, 6.0)))
+            .child(tone_badge(label.into_owned(), bg, fg, 9.5, bold, s))
+            .when(failed, |row| {
+                row.child(sec_pill_btn(
+                    "astrlink-retry",
+                    &crate::t!("settings.vault_privacy.guard_retry"),
+                    palette.bg_selected,
+                    palette.accent_blue,
+                    Some(bold),
+                    s,
+                    cx.listener(|this, _, _, cx| {
+                        let rt = &this.runtime;
+                        rt.guard.sync(rt, &rt.snapshot_config(), true);
+                        cx.notify();
+                    }),
+                ))
+            });
+        let section = section.child(bento_horizontal_card(
+            "AstrLink Guard · INT8",
+            None,
+            Some(&crate::t!("settings.vault_privacy.guard_local")),
+            status_row.into_any_element(),
+            8.0,
+            12.0,
+            11.0,
+            s,
+            bold,
+            palette,
+        ));
+        if failed {
+            return section
+                .child(status_banner(
+                    crate::t!("settings.vault_privacy.guard_error").into_owned(),
+                    palette.accent_red_soft,
+                    palette.accent_red,
+                    s,
+                    false,
+                ))
+                .into_any_element();
+        }
+        if let Status::Downloading(percent) = status {
+            return section
+                .child(
+                    div()
+                        .w_full()
+                        .h(px(spx(s, 4.0)))
+                        .rounded_full()
+                        .bg(palette.bg_control_secondary)
+                        .child(
+                            div()
+                                .h_full()
+                                .rounded_full()
+                                .bg(palette.accent_blue)
+                                .w(gpui_kit::relative(f32::from(percent) / 100.0)),
+                        ),
+                )
+                .into_any_element();
+        }
+        if status == Status::Loading {
+            return section.into_any_element();
+        }
+
+        let mut levels = vec![50, 65, 80, 85, 95];
+        if !levels.contains(&cfg.astrlink_confidence) {
+            levels.push(cfg.astrlink_confidence);
+            levels.sort_unstable();
+        }
+        let threshold = self.config_enum_segmented(
+            "astrlink-confidence",
+            SegmentedTrackSpec::settings_compact(s),
+            bold,
+            palette,
+            cfg.astrlink_confidence,
+            levels.into_iter().map(|v| (format!("{v}%"), v)),
+            |c, v| c.astrlink_confidence = v,
+            cx,
+        );
+        let kinds = div()
+            .w_full()
+            .flex()
+            .flex_wrap()
+            .gap(px(spx(s, 6.0)))
+            .children(GuardKind::ALL.into_iter().map(|kind| {
+                let selected = cfg.astrlink_kinds.contains(&kind);
+                let label = crate::t!(kind.i18n_key());
+                let caption = if selected {
+                    format!("✓ {label}")
+                } else {
+                    label.into_owned()
+                };
+                let (bg, fg) = if selected {
+                    (palette.accent_blue_soft, palette.accent_blue)
+                } else {
+                    (palette.bg_control_secondary, palette.text_secondary)
+                };
+                card_action_btn(
+                    kind.i18n_key(),
+                    &caption,
+                    26.0,
+                    9.0,
+                    10.0,
+                    bg,
+                    fg,
+                    bold,
+                    selected && cfg.astrlink_kinds.len() == 1,
+                    false,
+                    s,
+                    cx.listener(move |this, _, _, cx| {
+                        this.runtime
+                            .update_config(|cfg| cfg.toggle_guard_kind(kind));
+                        cx.notify();
+                    }),
+                )
+            }));
+        section
+            .child(bento_horizontal_card(
+                &crate::t!("settings.vault_privacy.guard_confidence"),
+                None,
+                Some(&crate::t!("settings.vault_privacy.guard_confidence_sub")),
+                threshold,
+                8.0,
+                12.0,
+                11.0,
+                s,
+                bold,
+                palette,
+            ))
+            .child(
+                bento_subcard(10.0, 12.0, 8.0, 10.0, s, palette)
+                    .child(
+                        div()
+                            .text_size(px(spx(s, 10.2)))
+                            .font_weight(bold)
+                            .text_color(palette.text_primary)
+                            .child(crate::t!("settings.vault_privacy.guard_scope").into_owned()),
+                    )
+                    .child(kinds),
+            )
+            .into_any_element()
+    }
+
     pub(super) fn render_privacy_filter(
         &self,
         cfg: &AppConfig,
@@ -142,8 +365,8 @@ impl SettingsView {
                 bi(cfg.locale, "跳过高危密钥与私钥", "Skip High-Risk Secrets"),
                 bi(
                     cfg.locale,
-                    "拦截 PEM / AWS / GitHub",
-                    "Drop PEM, AWS, and GitHub keys",
+                    "入库前丢弃 PEM / AWS / GitHub 密钥",
+                    "Never save PEM, AWS or GitHub keys",
                 ),
                 cfg.filter_sensitive_secrets,
                 false,
@@ -194,39 +417,17 @@ impl SettingsView {
             s,
         );
 
-        let rt_mask = Rc::clone(&self.runtime);
-        let sw_row_3 = two_col_row(
-            bento_switch_card(
-                "toggle-mask-sensitive-preview",
-                bi(cfg.locale, "敏感凭据列表脱敏", "Mask Sensitive Previews"),
-                &crate::t!("settings.vault_privacy.mask_sensitive_sub"),
-                cfg.mask_sensitive_preview,
-                false,
-                s,
-                bold,
-                palette,
-                cx.listener(move |_, _, _, cx| {
-                    rt_mask.update_config(|c| {
-                        c.mask_sensitive_preview = !c.mask_sensitive_preview;
-                    });
-                    rt_mask.notify_ui(UiEvent::HistoryUpdated);
-                    cx.notify();
-                }),
-            ),
-            self.config_switch_card(
-                "toggle-capture-file-manager-files",
-                &crate::t!("settings.vault_privacy.capture_file_manager_files"),
-                &crate::t!("settings.vault_privacy.capture_file_manager_files_sub"),
-                cfg.capture_file_manager_files,
-                false,
-                s,
-                bold,
-                palette,
-                cx,
-                |c| c.capture_file_manager_files = !c.capture_file_manager_files,
-            ),
-            8.0,
+        let file_capture = self.config_switch_card(
+            "toggle-capture-file-manager-files",
+            &crate::t!("settings.vault_privacy.capture_file_manager_files"),
+            &crate::t!("settings.vault_privacy.capture_file_manager_files_sub"),
+            cfg.capture_file_manager_files,
+            false,
             s,
+            bold,
+            palette,
+            cx,
+            |c| c.capture_file_manager_files = !c.capture_file_manager_files,
         );
 
         let otp_spec = SegmentedTrackSpec {
@@ -524,8 +725,9 @@ impl SettingsView {
             ))
             .child(sw_row_1)
             .child(sw_row_2)
-            .child(sw_row_3)
+            .child(file_capture)
             .child(otp_card)
+            .child(self.render_guard_settings(cfg, palette, cx))
             .child(sec_head(
                 &crate::t!("settings.vault_privacy.ignore_regex_title"),
                 Some(add_regex_pill),

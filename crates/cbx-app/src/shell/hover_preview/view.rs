@@ -51,6 +51,16 @@ impl HoverPreviewPopupView {
                 image,
                 image_orig_dims,
             } => {
+                if let Some(text) = self.mask.text() {
+                    return div()
+                        .size_full()
+                        .flex()
+                        .items_center()
+                        .justify_center()
+                        .text_color(palette.text_primary)
+                        .child(text)
+                        .into_any_element();
+                }
                 // Compact borderless white image hover card with 6px frame and r=7 inner slot,
                 // smoothly scaling via mouse wheel without bottom drag handles.
                 if item.summary.kind == ClipKind::Image && self.spec.geometry.compact_image {
@@ -242,13 +252,6 @@ impl HoverPreviewPopupView {
                     palette.accent_blue_soft,
                     palette.accent_blue,
                 ))
-            } else if let Some(sens) = prep.semantic.sensitive.as_ref() {
-                Some((
-                    t!("preview.semantic_sensitive_badge").into_owned(),
-                    sens.label.clone(),
-                    palette.accent_amber_soft,
-                    palette.accent_amber,
-                ))
             } else {
                 prep.semantic.otp_code.as_ref().map(|otp| {
                     (
@@ -260,13 +263,7 @@ impl HoverPreviewPopupView {
                 })
             };
 
-        let mask_sensitive = self.runtime.snapshot_config().mask_sensitive_preview
-            && prep.semantic.sensitive.is_some()
-            && summary.subtype != SmartSubtype::Jwt;
-        let hover_source_title: Option<String> = (!mask_sensitive)
-            .then_some(prep.source_window_title.as_deref())
-            .flatten()
-            .map(str::to_owned);
+        let hover_source_title = prep.source_window_title.clone();
 
         div()
             .size_full()

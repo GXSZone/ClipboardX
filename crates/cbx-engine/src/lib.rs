@@ -88,9 +88,8 @@ pub use search::{
     highlight_match_ranges, matches_filter_tab, parse_query, tags_match_filter_groups,
 };
 pub use semantic::{
-    analyze_semantics, clean_url_tracking, detect_otp_code, detect_sensitive_credential, is_cidr,
-    is_curl_command, is_email, is_ip_address, is_sql_statement, is_tracking_query_key,
-    mask_sensitive_text, parse_cron_expression, shannon_entropy,
+    analyze_semantics, clean_url_tracking, detect_otp_code, is_cidr, is_curl_command, is_email,
+    is_ip_address, is_sql_statement, is_tracking_query_key, parse_cron_expression,
 };
 pub use service::{ClipboardService, DeletedClipSnapshot, UndoCaptureBudget};
 #[cfg(feature = "sync")]

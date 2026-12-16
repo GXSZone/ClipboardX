@@ -702,11 +702,10 @@ pub(super) fn render_url_card(
         .into_any_element()
 }
 
-/// Renders the offline JWT header/payload decoder card with expiration badge and claims masking.
+/// Renders the offline JWT header/payload decoder card with expiration badge.
 pub(super) fn render_jwt_card(
     prep: &PreparedPreview,
     copied_badge: Option<&str>,
-    masked: bool,
     ui_scale: f32,
     palette: &ThemePalette,
     callbacks: &PreviewCallbacks,
@@ -754,7 +753,6 @@ pub(super) fn render_jwt_card(
     let json_copied = copied_badge == Some("jwt-copy-json");
     let copy_payload = decoded.payload.clone();
     let cb_copy = Rc::clone(&callbacks.on_copy_snippet);
-    let cb_toggle_mask = Rc::clone(&callbacks.on_toggle_reveal_sensitive);
 
     let copy_btn_label = if json_copied {
         format!("{} ✓", crate::t!("preview.copied"))
@@ -763,14 +761,6 @@ pub(super) fn render_jwt_card(
     } else {
         "Copy Payload JSON".to_owned()
     };
-    let mask_btn_label = if masked {
-        crate::t!("preview.semantic_reveal").to_string()
-    } else if zh {
-        "掩码隐藏".to_owned()
-    } else {
-        "Mask Claims".to_owned()
-    };
-
     bento_subcard(12.0, 14.0, 9.0, 12.0, ui_scale, palette)
         .h_full()
         .overflow_hidden()
@@ -817,16 +807,7 @@ pub(super) fn render_jwt_card(
                         .text_size(px(spx(ui_scale, 10.0)))
                         .line_height(px(spx(ui_scale, 14.5)))
                         .text_color(palette.text_primary)
-                        .child(if masked {
-                            StyledText::new(
-                                "{\n  \"sub\": \"••••••••\",\n  \"claims\": \"[masked]\"\n}",
-                            )
-                            .into_any_element()
-                        } else {
-                            StyledText::new(payload_vis)
-                                .with_highlights(payload_hl)
-                                .into_any_element()
-                        }),
+                        .child(StyledText::new(payload_vis).with_highlights(payload_hl)),
                 ),
         )
         .child(
@@ -849,14 +830,6 @@ pub(super) fn render_jwt_card(
                             cx,
                         )
                     },
-                ))
-                .child(smart_card_secondary_btn(
-                    "jwt-toggle-mask",
-                    mask_btn_label,
-                    false,
-                    ui_scale,
-                    palette,
-                    move |cx| cb_toggle_mask(cx),
                 )),
         )
         .into_any_element()

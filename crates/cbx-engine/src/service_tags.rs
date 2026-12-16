@@ -128,12 +128,14 @@ impl ClipboardService {
             && parsed.tag_filters.is_empty()
             && !type_conflict
         {
-            return Ok(self.store().query_summary_rows_only(
+            let mut rows = self.store().query_summary_rows_only(
                 effective_tab,
                 group_id,
                 exclude_favorites,
                 limit,
-            )?);
+            )?;
+            self.restore_legacy_page(&mut rows)?;
+            return Ok(rows);
         }
 
         let spec = ColdSearchQuery {

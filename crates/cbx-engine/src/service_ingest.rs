@@ -19,7 +19,7 @@ use crate::pinyin_index::build_pinyin_index;
 use crate::service::{ClipboardService, INLINE_TEXT_LIMIT_BYTES};
 use crate::text_hygiene::{
     SEARCH_TEXT_INDEX_LIMIT_BYTES, attach_source_window_title_meta, format_bytes,
-    sanitize_preview_text, truncate_preview, truncate_utf8_bytes,
+    is_high_confidence_secret_text, sanitize_preview_text, truncate_preview, truncate_utf8_bytes,
 };
 
 impl ClipboardService {
@@ -133,13 +133,7 @@ impl ClipboardService {
                 plain_sha256 = Some(hash.clone());
                 let inspected =
                     run_isolated_parser("ingest_text_inspector", || inspect_text(&plain))?;
-                let preview = if config.mask_sensitive_preview
-                    && let Some(sensitive) = &inspected.insights.sensitive
-                {
-                    sanitize_preview_text(&sensitive.masked_preview)
-                } else {
-                    truncate_preview(&plain)
-                };
+                let preview = truncate_preview(&plain);
                 let indexed_text = truncate_utf8_bytes(&plain, SEARCH_TEXT_INDEX_LIMIT_BYTES);
                 let pinyin_idx = build_pinyin_index(indexed_text);
                 let (payload_inline, blob_ref, canonical_fmt) =
@@ -171,8 +165,7 @@ impl ClipboardService {
                 meta.insert("lines".to_owned(), json!(plain.lines().count().max(1)));
                 meta.insert("color_hex".to_owned(), json!(inspected.color_hex));
                 attach_semantic_meta(&mut meta, &inspected.insights);
-                let mask_title =
-                    config.mask_sensitive_preview && inspected.insights.sensitive.is_some();
+                let mask_title = raw_win_title.is_some() && is_high_confidence_secret_text(&plain);
                 attach_source_window_title_meta(&mut meta, raw_win_title, src_app, mask_title);
 
                 NewClipRecord {
@@ -224,13 +217,7 @@ impl ClipboardService {
                 let hash = sha256_hex(serialized.as_bytes());
                 let inspected =
                     run_isolated_parser("ingest_richtext_inspector", || inspect_text(&plain))?;
-                let preview = if config.mask_sensitive_preview
-                    && let Some(sensitive) = &inspected.insights.sensitive
-                {
-                    sanitize_preview_text(&sensitive.masked_preview)
-                } else {
-                    truncate_preview(&plain)
-                };
+                let preview = truncate_preview(&plain);
                 let indexed_text = truncate_utf8_bytes(&plain, SEARCH_TEXT_INDEX_LIMIT_BYTES);
                 let pinyin_idx = build_pinyin_index(indexed_text);
 
@@ -264,8 +251,7 @@ impl ClipboardService {
                 meta.insert("has_html".to_owned(), json!(html.is_some()));
                 meta.insert("has_rtf".to_owned(), json!(rtf.is_some()));
                 attach_semantic_meta(&mut meta, &inspected.insights);
-                let mask_title =
-                    config.mask_sensitive_preview && inspected.insights.sensitive.is_some();
+                let mask_title = raw_win_title.is_some() && is_high_confidence_secret_text(&plain);
                 attach_source_window_title_meta(&mut meta, raw_win_title, src_app, mask_title);
 
                 NewClipRecord {
@@ -454,10 +440,5 @@ pub(crate) fn attach_semantic_meta(meta: &mut Map<String, Value>, insights: &Sem
     if let Some(otp) = &insights.otp_code {
         meta.insert("is_otp".to_owned(), json!(true));
         meta.insert("otp_code".to_owned(), json!(otp));
-    }
-    if let Some(sensitive) = &insights.sensitive {
-        meta.insert("is_sensitive".to_owned(), json!(true));
-        meta.insert("sensitive_label".to_owned(), json!(sensitive.label));
-        meta.insert("masked_preview".to_owned(), json!(sensitive.masked_preview));
     }
 }

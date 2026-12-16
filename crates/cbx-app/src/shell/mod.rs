@@ -1332,7 +1332,16 @@ impl ShellController {
         }
 
         let updates = self.runtime.drain_ui_events();
-        if !updates.is_empty() {
+        let mut changes = workspace_view::ViewUpdates::from_events(&updates);
+        if changes.only_progress {
+            if !self.main_window_hidden
+                && let Some((_, view)) = &self.active_window
+                && view.read(cx).is_on_settings()
+                && let Some(settings) = view.read(cx).settings.clone()
+            {
+                settings.update(cx, |_, cx| cx.notify());
+            }
+        } else if !updates.is_empty() {
             if updates.contains(&UiEvent::ShutdownAndRelaunch)
                 || updates.contains(&UiEvent::WorkerShutdown)
             {
@@ -1349,12 +1358,8 @@ impl ShellController {
             } else if updates.contains(&UiEvent::ActivateExistingInstance) {
                 self.show_panel(cx);
             }
-            let config_changed = updates.contains(&UiEvent::ConfigUpdated);
-            let history_changed =
-                updates.contains(&UiEvent::HistoryUpdated) || worker_state_changed;
-            let update_changed = updates.contains(&UiEvent::UpdateStateChanged);
-            let toast_changed = updates.contains(&UiEvent::ToastUpdated);
-            if config_changed {
+            changes.history |= worker_state_changed;
+            if changes.config {
                 let latest_cfg = self.runtime.snapshot_config();
                 let mut is_pinned = false;
                 let mut on_settings = false;
@@ -1397,8 +1402,8 @@ impl ShellController {
                 let view = view.clone();
                 let is_hidden = self.main_window_hidden;
                 let res = handle.update(cx, |_, window, cx| {
-                    if is_hidden && !config_changed {
-                        if history_changed {
+                    if is_hidden && !changes.config {
+                        if changes.history {
                             view.update(cx, |ws, cx| {
                                 ws.history_snapshot_dirty = true;
                                 if !ws.runtime.render_snapshot().vault_unlocked {
@@ -1409,16 +1414,7 @@ impl ShellController {
                             });
                         }
                     } else {
-                        view.update(cx, |ws, cx| {
-                            ws.refresh_events(
-                                history_changed,
-                                config_changed,
-                                update_changed,
-                                toast_changed,
-                                window,
-                                cx,
-                            )
-                        });
+                        view.update(cx, |ws, cx| ws.refresh_events(&changes, window, cx));
                     }
                 });
                 if res.is_err() {
@@ -1429,13 +1425,21 @@ impl ShellController {
                     }
                 }
             }
-            if history_changed {
+            if changes.history {
                 self.on_history_changed_for_idle_reclaim(cx);
-                if self.hover_preview_visible
-                    && let Some(req) = self.hover_preview_last_req
-                {
-                    self.show_hover_preview_now(req, cx);
-                }
+            }
+            if (changes.history || changes.config)
+                && self.hover_preview_visible
+                && let Some(req) = self.hover_preview_last_req
+            {
+                self.show_hover_preview_now(req, cx);
+            } else if changes.guard
+                && self.hover_preview_visible
+                && let Some((handle, view)) = &self.hover_preview_window
+            {
+                let _ = handle.update(cx, |_, win, cx| {
+                    view.update(cx, |v, cx| v.refresh_guard(win, cx));
+                });
             }
         }
 

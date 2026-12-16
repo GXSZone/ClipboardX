@@ -310,6 +310,30 @@ impl HistoryStore {
         )
     }
 
+    /// Projects only active search text for a bounded batch of history rows.
+    pub fn search_texts_by_id(
+        &self,
+        ids: &[ClipItemId],
+    ) -> Result<std::collections::HashMap<ClipItemId, String>, StorageError> {
+        if ids.is_empty() {
+            return Ok(Default::default());
+        }
+        let placeholders = vec!["?"; ids.len()].join(",");
+        let sql = format!(
+            "SELECT id, search_text FROM clip_items WHERE lifecycle_state = 'active' AND id IN ({placeholders})"
+        );
+        let conn = self.lock_conn()?;
+        let rows = collect_mapped_rows(
+            &conn,
+            &sql,
+            rusqlite::params_from_iter(ids.iter().map(|id| id.0)),
+            "search_texts_by_id",
+            ids.len(),
+            |row| Ok((ClipItemId(row.get(0)?), row.get(1)?)),
+        )?;
+        Ok(rows.into_iter().collect())
+    }
+
     /// Returns the exact 0-based row index of `id` inside the unfiltered timeline ordered by
     /// `ACTIVE_ORDER_BY` for `(tab, exclude_favorites)`, or `Ok(None)` if the item is missing,
     /// inactive, or excluded by `(tab, exclude_favorites)`.

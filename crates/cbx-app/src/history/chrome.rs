@@ -38,7 +38,6 @@ pub(super) struct PanelChromeCtx<'a> {
     pub(super) vault_policy: VaultUnlockPolicy,
     pub(super) vault_timeout_minutes: u32,
     pub(super) is_paused: bool,
-    pub(super) mask_sensitive: bool,
     pub(super) is_compact_single_line: bool,
     pub(super) has_update_badge: bool,
     pub(super) ui_scale: f32,

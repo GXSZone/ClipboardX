@@ -4,10 +4,7 @@
 use std::cell::RefCell;
 use std::rc::Rc;
 
-use cbx_model::{
-    CapturedClipboardEvent, ClipItemId, ClipboardPayload, FilterTab, GroupId, VaultCategory,
-    VaultEntryDraft,
-};
+use cbx_model::{ClipItemId, FilterTab, GroupId, VaultCategory, VaultEntryDraft};
 use cbx_shell_fsm::SearchFocusTrigger;
 use gpui_kit::{
     AppContext, Modifiers, MouseButton, Styled, TestAppContext, VisualTestContext, px, size,
@@ -15,15 +12,14 @@ use gpui_kit::{
 
 use crate::headless_ui_tests::{
     IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime, click_debug_selector,
-    ingest_text, redraw_headless,
+    ingest_text, ingest_text_with_title, redraw_headless,
 };
 use crate::history::ContextMenuAction;
-use crate::history::overlays::{BuiltContextMenu, ContextMenuItem, ContextMenuSection};
+use crate::history::overlays::{BuiltContextMenu, ContextMenuSection};
 use crate::history::preview_loader::{
     compute_centered_scroll_top_index, compute_timeline_jump_fetch_limit,
     resolve_timeline_jump_target,
 };
-use crate::runtime::AppRuntime;
 use crate::shell::AppWorkspaceView;
 
 fn right_click_debug_selector(vcx: &mut VisualTestContext, selector: &'static str) {
@@ -40,31 +36,11 @@ fn right_click_debug_selector(vcx: &mut VisualTestContext, selector: &'static st
     }
 }
 
-fn ingest_text_id(rt: &AppRuntime, text: &str, app_name: &str, ts_ms: i64) -> Option<ClipItemId> {
-    let event = CapturedClipboardEvent {
-        payload: ClipboardPayload::Text {
-            plain: text.to_owned(),
-        },
-        native_formats: Vec::new(),
-        source_app_name: Some(app_name.to_owned()),
-        source_app_id: None,
-        source_window_title: None,
-        captured_at_ms: ts_ms,
-    };
-    let res = rt.engine.ingest_event(event);
-    assert!(
-        res.is_ok(),
-        "ingest_event should succeed for test fixture: {res:?}"
-    );
-    res.ok().flatten()
-}
-
-fn find_menu_item(menu: &BuiltContextMenu, id: &str) -> Option<ContextMenuItem> {
-    menu.sections.iter().find_map(|sec| match sec {
-        ContextMenuSection::Group(items) => items.iter().find(|it| it.id == id).cloned(),
-        ContextMenuSection::DangerItem(item) if item.id == id => Some((**item).clone()),
-        _ => None,
-    })
+fn has_menu_item(menu: &BuiltContextMenu, id: &str) -> bool {
+    menu.sections
+        .iter()
+        .flat_map(ContextMenuSection::items)
+        .any(|item| item.id == id)
 }
 
 #[gpui_kit::test]
@@ -342,7 +318,7 @@ fn counterexample_headless_dual_pane_jump_to_timeline_from_search_loads_deep_his
         } else {
             format!("ordinary timeline clip #{i:03}")
         };
-        let id = ingest_text_id(&runtime, &text, "Editor", 1_700_000_000_000 + i * 1_000);
+        let id = ingest_text(&runtime, &text, "Editor", 1_700_000_000_000 + i * 1_000);
         if i == 4 {
             deep_id = id;
         }
@@ -469,7 +445,7 @@ fn counterexample_headless_slim_mode_context_menu_jump_to_timeline_and_filter_vi
         } else {
             format!("slim history row #{i:03}")
         };
-        let id = ingest_text_id(&runtime, &text, "Terminal", 1_700_100_000_000 + i * 1_000);
+        let id = ingest_text(&runtime, &text, "Terminal", 1_700_100_000_000 + i * 1_000);
         if i == 5 {
             deep_id = id;
         }
@@ -508,7 +484,7 @@ fn counterexample_headless_slim_mode_context_menu_jump_to_timeline_and_filter_vi
     assert!(default_menu.is_some());
     if let Some(menu) = default_menu {
         assert!(
-            find_menu_item(&menu, "ctx-jump-timeline").is_none(),
+            !has_menu_item(&menu, "ctx-jump-timeline"),
             "unfiltered All timeline in slim mode must not show Jump to Timeline"
         );
     }
@@ -528,7 +504,7 @@ fn counterexample_headless_slim_mode_context_menu_jump_to_timeline_and_filter_vi
     assert!(filtered_menu.is_some());
     if let Some(menu) = filtered_menu {
         assert!(
-            find_menu_item(&menu, "ctx-jump-timeline").is_some(),
+            has_menu_item(&menu, "ctx-jump-timeline"),
             "filtered slim context menu must expose ctx-jump-timeline"
         );
     }
@@ -563,7 +539,7 @@ fn counterexample_headless_slim_mode_context_menu_jump_to_timeline_and_filter_vi
     assert!(post_jump_menu.is_some());
     if let Some(menu) = post_jump_menu {
         assert!(
-            find_menu_item(&menu, "ctx-jump-timeline").is_none(),
+            !has_menu_item(&menu, "ctx-jump-timeline"),
             "post-jump unfiltered All timeline must hide Jump to Timeline again"
         );
     }
@@ -584,43 +560,28 @@ fn counterexample_headless_source_window_title_renders_only_in_right_preview_and
     runtime.update_config(|c| {
         c.is_compact_mode = false;
         c.smooth_collapse_animation = false;
-        c.mask_sensitive_preview = true;
+        c.astrlink_enabled = false;
     });
 
-    let ingest_with_title =
-        |text: &str, app: &str, title: Option<&str>, ts_ms: i64| -> Option<ClipItemId> {
-            runtime
-                .engine
-                .ingest_event(CapturedClipboardEvent {
-                    payload: ClipboardPayload::Text {
-                        plain: text.to_owned(),
-                    },
-                    native_formats: Vec::new(),
-                    source_app_name: Some(app.to_owned()),
-                    source_app_id: None,
-                    source_window_title: title.map(str::to_owned),
-                    captured_at_ms: ts_ms,
-                })
-                .ok()
-                .flatten()
-        };
-
     // Row 2 (oldest): sensitive credential whose window title must be suppressed when masked.
-    let sensitive_id = ingest_with_title(
+    let sensitive_id = ingest_text_with_title(
+        &runtime,
         "ghp_0123456789abcdef0123456789abcdef0123",
         "chrome.exe",
         Some("API Tokens - GitHub - Google Chrome"),
         1_700_200_010_000,
     );
     // Row 1 (middle): pure app title redundant with `source_app_name` -> must stay hidden.
-    let redundant_id = ingest_with_title(
+    let redundant_id = ingest_text_with_title(
+        &runtime,
         "redundant-app-title-clip",
         "Code",
         Some("Visual Studio Code"),
         1_700_200_020_000,
     );
     // Row 0 (newest): distinct cleaned window title -> visible in right preview & hover card only.
-    let titled_id = ingest_with_title(
+    let titled_id = ingest_text_with_title(
+        &runtime,
         "distinct-window-title-clip",
         "chrome.exe",
         Some("Issue #12 · GXSZone/ClipboardX - Google Chrome"),
@@ -733,8 +694,20 @@ fn counterexample_headless_source_window_title_renders_only_in_right_preview_and
     );
     assert!(
         !render_hover_has_title(sensitive_id, cx),
-        "slim HoverPreviewPopupView must suppress `hover-source-window-title` for masked sensitive clips"
+        "slim HoverPreviewPopupView must suppress `hover-source-window-title` for high-risk credentials"
     );
+
+    // A previously saved title must also disappear while Guard has no verdict.
+    runtime.update_config(|cfg| cfg.astrlink_enabled = true);
+    vcx.simulate_keystrokes("up up");
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_selected_clip_id()),
+        Some(titled_id)
+    );
+    assert!(vcx.debug_bounds("preview-source-window-title").is_none());
+    assert!(!render_hover_has_title(titled_id, cx));
 
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();
@@ -761,18 +734,12 @@ fn counterexample_headless_timeline_jump_protects_selection_highlight_against_im
         } else {
             format!("hover-guard-filler-{i:03}")
         };
-        let id = runtime
-            .engine
-            .ingest_event(CapturedClipboardEvent {
-                payload: ClipboardPayload::Text { plain: body },
-                native_formats: Vec::new(),
-                source_app_name: Some("Editor".to_owned()),
-                source_app_id: None,
-                source_window_title: None,
-                captured_at_ms: 1_700_300_000_000 + i64::from(i) * 1000,
-            })
-            .ok()
-            .flatten();
+        let id = ingest_text(
+            &runtime,
+            &body,
+            "Editor",
+            1_700_300_000_000 + i64::from(i) * 1000,
+        );
         if i == 10 {
             deep_id = id;
         }

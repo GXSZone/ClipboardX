@@ -704,7 +704,7 @@ pub fn filter_and_rank_candidate_refs_top_k(
 }
 
 fn materialize_summary(cand: &SearchCandidate, snippet: SnippetSource<'_>) -> ClipSummary {
-    let mut summary = cand.summary.clone();
+    let mut summary = crate::service::preview_summary(cand);
     summary.match_snippet = match snippet {
         SnippetSource::None => None,
         SnippetSource::RegexSearch(start, end) => {

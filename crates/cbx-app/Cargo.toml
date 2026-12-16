@@ -14,6 +14,11 @@ gui = [
     "dep:cbx-ui-primitives",
     "dep:image",
     "dep:cbx-sync",
+    "dep:astrlink",
+    "dep:ureq",
+    "dep:sha2",
+    "dep:hex",
+    "dep:tempfile",
     "cbx-ocr/network",
     "cbx-updater/network",
     "cbx-engine/sync",
@@ -33,6 +38,11 @@ path = "src/daemon_main.rs"
 workspace = true
 
 [dependencies]
+astrlink = { git = "https://github.com/nowledge-co/astrlink-rs", rev = "1a8fb61b53224bea3e3da6309eb63504943c0ede", optional = true }
+ureq = { workspace = true, optional = true }
+sha2 = { workspace = true, optional = true }
+hex = { workspace = true, optional = true }
+tempfile = { version = "3.27", optional = true }
 cbx-model.workspace = true
 cbx-platform.workspace = true
 cbx-platform-shared.workspace = true

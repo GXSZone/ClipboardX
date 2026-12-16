@@ -10,8 +10,8 @@ use cbx_model::{
     RetentionPolicy,
 };
 use cbx_storage::{
-    HistoryStore, ImportClipOptions, NewClipRecord, NewFormatRecord, PruneRetentionOutcome,
-    SearchCandidate, sha256_hex,
+    HistoryStore, ImportClipOptions, NewClipRecord, PruneRetentionOutcome, SearchCandidate,
+    sha256_hex,
 };
 use serde_json::{Map, Value, json};
 
@@ -20,7 +20,10 @@ use crate::isolation_bulkhead::run_isolated_parser;
 use crate::pinyin_index::build_pinyin_index;
 use crate::search::SearchContext;
 use crate::service_ingest::attach_semantic_meta;
-use crate::text_hygiene::{SEARCH_TEXT_INDEX_LIMIT_BYTES, truncate_preview, truncate_utf8_bytes};
+use crate::text_hygiene::{
+    SEARCH_TEXT_INDEX_LIMIT_BYTES, attach_source_window_title_meta, truncate_preview,
+    truncate_utf8_bytes,
+};
 
 pub use crate::text_hygiene::{
     format_bytes, is_high_confidence_secret_text, matches_any_ignore_regex,
@@ -124,7 +127,9 @@ impl ClipboardService {
     }
 
     pub fn get_item(&self, id: ClipItemId) -> Result<ClipItem, ClipboardXError> {
-        Ok(self.store.get_item(id)?)
+        let mut item = self.store.get_item(id)?;
+        restore_legacy_preview(&mut item.summary, &item.full_text);
+        Ok(item)
     }
 
     pub fn toggle_pin(&self, id: ClipItemId) -> Result<bool, ClipboardXError> {
@@ -221,56 +226,25 @@ impl ClipboardService {
     }
 
     /// Updates an existing text item's content in place, recomputing subtype, preview
-    /// (with sensitive credential masking enabled by default), pinyin index, and FTS5 content.
+    /// pinyin index, and FTS5 content.
     pub fn update_item_text(
         &self,
         id: ClipItemId,
         new_text: &str,
     ) -> Result<ClipItemId, ClipboardXError> {
-        self.update_item_text_with_options(id, new_text, true)
-    }
-
-    /// Updates an existing text item's content in place with explicit `mask_sensitive_preview` control.
-    pub fn update_item_text_with_options(
-        &self,
-        id: ClipItemId,
-        new_text: &str,
-        mask_sensitive_preview: bool,
-    ) -> Result<ClipItemId, ClipboardXError> {
-        let rec = self.build_text_record(
-            new_text,
-            Some("ClipboardX".to_owned()),
-            current_unix_ms(),
-            mask_sensitive_preview,
-        )?;
+        let rec = self.build_text_record(new_text)?;
         Ok(self.store.update_text_record(id, &rec)?)
     }
 
     /// Inserts a newly edited text entry as a fresh history item, optionally preserving
-    /// an alias and group assignment (with sensitive credential masking enabled by default).
+    /// an alias and group assignment.
     pub fn create_text_item(
         &self,
         text: &str,
         alias: &str,
         group_id: Option<GroupId>,
     ) -> Result<ClipItemId, ClipboardXError> {
-        self.create_text_item_with_options(text, alias, group_id, true)
-    }
-
-    /// Inserts a newly edited text entry with explicit `mask_sensitive_preview` control.
-    pub fn create_text_item_with_options(
-        &self,
-        text: &str,
-        alias: &str,
-        group_id: Option<GroupId>,
-        mask_sensitive_preview: bool,
-    ) -> Result<ClipItemId, ClipboardXError> {
-        let rec = self.build_text_record(
-            text,
-            Some("ClipboardX".to_owned()),
-            current_unix_ms(),
-            mask_sensitive_preview,
-        )?;
+        let rec = self.build_text_record(text)?;
         let id = self.store.upsert_item(&rec)?;
         if !alias.trim().is_empty() {
             let _ = self.store.update_alias(id, alias.trim());
@@ -281,44 +255,47 @@ impl ClipboardService {
         Ok(id)
     }
 
-    fn build_text_record(
+    fn build_text_record(&self, plain: &str) -> Result<NewClipRecord, ClipboardXError> {
+        self.text_record(
+            plain,
+            "build_text_inspector",
+            Some("ClipboardX".to_owned()),
+            None,
+            None,
+            current_unix_ms(),
+        )
+    }
+
+    fn text_record(
         &self,
         plain: &str,
+        parser_stage: &'static str,
         source_app_name: Option<String>,
+        source_app_id: Option<String>,
+        window_title: Option<&str>,
         timestamp_ms: i64,
-        mask_sensitive_preview: bool,
     ) -> Result<NewClipRecord, ClipboardXError> {
         let hash = sha256_hex(plain.as_bytes());
-        let inspected = run_isolated_parser("build_text_inspector", || inspect_text(plain))?;
-        let preview =
-            if mask_sensitive_preview && let Some(sensitive) = &inspected.insights.sensitive {
-                sanitize_preview_text(&sensitive.masked_preview)
-            } else {
-                truncate_preview(plain)
-            };
+        let inspected = run_isolated_parser(parser_stage, || inspect_text(plain))?;
+        let preview = truncate_preview(plain);
         let indexed_text = truncate_utf8_bytes(plain, SEARCH_TEXT_INDEX_LIMIT_BYTES);
         let pinyin_idx = build_pinyin_index(indexed_text);
         let byte_size = plain.len() as u64;
-        let (payload_inline, blob_ref, canonical_fmt) = if plain.len() <= INLINE_TEXT_LIMIT_BYTES {
-            (
-                Some(plain.to_owned()),
-                None,
-                NewFormatRecord::canonical_inline(
-                    CANONICAL_MIME_TEXT_PLAIN,
-                    plain.as_bytes().to_vec(),
-                ),
-            )
-        } else {
-            let href = self.store.blobs().put_bytes(plain.as_bytes())?;
-            let fmt =
-                NewFormatRecord::canonical_blob(CANONICAL_MIME_TEXT_PLAIN, href.clone(), byte_size);
-            (None, Some(href), fmt)
-        };
+        let canonical_fmt =
+            self.stage_canonical_bytes(CANONICAL_MIME_TEXT_PLAIN, plain.as_bytes())?;
+        let payload_inline = canonical_fmt.inline_data.as_ref().map(|_| plain.to_owned());
+        let blob_ref = canonical_fmt.blob_hash.clone();
         let mut meta = Map::new();
         meta.insert("chars".to_owned(), json!(plain.chars().count()));
         meta.insert("lines".to_owned(), json!(plain.lines().count().max(1)));
         meta.insert("color_hex".to_owned(), json!(inspected.color_hex));
         attach_semantic_meta(&mut meta, &inspected.insights);
+        attach_source_window_title_meta(
+            &mut meta,
+            window_title,
+            source_app_name.as_deref(),
+            window_title.is_some() && is_high_confidence_secret_text(plain),
+        );
         Ok(NewClipRecord {
             content_hash: hash,
             kind: ClipKind::Text,
@@ -332,7 +309,7 @@ impl ClipboardService {
             thumb_ref: None,
             meta_json: Value::Object(meta).to_string(),
             source_app_name,
-            source_app_id: None,
+            source_app_id,
             byte_size,
             timestamp_ms,
             formats: vec![canonical_fmt],
@@ -617,6 +594,48 @@ fn current_unix_ms() -> i64 {
         .unwrap_or(0)
 }
 
+fn has_legacy_mask(summary: &ClipSummary) -> bool {
+    matches!(summary.kind, ClipKind::Text | ClipKind::RichText)
+        && summary.meta_json.contains("\"masked_preview\"")
+        && serde_json::from_str::<Value>(&summary.meta_json).is_ok_and(|meta| {
+            meta["masked_preview"].as_str().is_some_and(|masked| {
+                masked == summary.preview_text
+                    || sanitize_preview_text(masked) == summary.preview_text
+            })
+        })
+}
+
+fn restore_legacy_preview(summary: &mut ClipSummary, text: &str) {
+    if has_legacy_mask(summary) {
+        summary.preview_text = truncate_preview(text);
+    }
+}
+
+impl ClipboardService {
+    pub(crate) fn restore_legacy_page(
+        &self,
+        rows: &mut [ClipSummary],
+    ) -> Result<(), ClipboardXError> {
+        let mut legacy: Vec<_> = rows.iter_mut().filter(|row| has_legacy_mask(row)).collect();
+        for batch in legacy.chunks_mut(64) {
+            let ids: Vec<_> = batch.iter().map(|row| row.id).collect();
+            let texts = self.store.search_texts_by_id(&ids)?;
+            for row in batch {
+                let text = texts
+                    .get(&row.id)
+                    .ok_or_else(|| cbx_model::StorageError::NotFound(row.id.to_string()))?;
+                row.preview_text = truncate_preview(text);
+            }
+        }
+        Ok(())
+    }
+}
+
+pub(crate) fn preview_summary(candidate: &SearchCandidate) -> ClipSummary {
+    let mut summary = candidate.summary.clone();
+    restore_legacy_preview(&mut summary, &candidate.search_text);
+    summary
+}
 #[cfg(test)]
 mod tests {
     use std::fs;
@@ -706,35 +725,55 @@ mod tests {
     }
 
     #[test]
-    fn build_text_record_masks_sensitive_preview_consistent_with_ingest() -> TestResult {
-        let (dir, svc) = make_test_service("mask_build_text")?;
-        let secret = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz1234567890";
-
-        let created_id = svc.create_text_item(secret, "", None)?;
-        let created = svc.get_item(created_id)?;
-        assert!(created.summary.preview_text.contains("••••"));
-        assert!(!created.summary.preview_text.contains("IjKlMn"));
-        assert_eq!(created.payload_inline.as_deref(), Some(secret));
-
-        let plain_id = svc.create_text_item("ordinary note", "", None)?;
-        let updated_id =
-            svc.update_item_text(plain_id, "sk-ant-api03-AbCdEf1234567890XyZ98765432")?;
-        let updated = svc.get_item(updated_id)?;
-        assert!(updated.summary.preview_text.contains("••••"));
-        assert!(!updated.summary.preview_text.contains("1234567890"));
-
-        let unmasked_id = svc.create_text_item_with_options(
-            "gho_ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210",
-            "",
-            None,
-            false,
-        )?;
-        let unmasked = svc.get_item(unmasked_id)?;
+    fn old_masked_previews_use_search_text_without_rewriting_history() -> TestResult {
+        let (dir, svc) = make_test_service("old_preview")?;
+        let mut rec = svc.build_text_record("example\ntext")?;
+        rec.preview_text = "example••••".into();
+        rec.meta_json =
+            json!({"is_sensitive": true, "masked_preview": rec.preview_text}).to_string();
+        let id = svc.store().upsert_item(&rec)?;
+        let item = svc.get_item(id)?;
+        assert_eq!(item.summary.preview_text, "example text");
+        assert_eq!(item.full_text, "example\ntext");
+        for query in ["", "example"] {
+            let page = svc.query_summaries(FilterTab::All, None, query, false, 10)?;
+            assert_eq!(page[0].preview_text, "example text");
+        }
         assert_eq!(
-            unmasked.summary.preview_text,
-            "gho_ZyXwVuTsRqPoNmLkJiHgFeDcBa9876543210"
+            svc.store().get_item(id)?.summary.preview_text,
+            rec.preview_text
         );
+        let mut page = vec![svc.store().get_item(id)?.summary; 65];
+        svc.restore_legacy_page(&mut page)?;
+        assert!(page.iter().all(|row| row.preview_text == "example text"));
+        page[0].preview_text = rec.preview_text.clone();
+        page[0].id = ClipItemId(-1);
+        assert!(svc.restore_legacy_page(&mut page).is_err());
+        let mut ws_rec = svc.build_text_record("export   API_KEY=secret_value_123456")?;
+        let raw_masked = "export   API_KEY=secr••••3456";
+        ws_rec.preview_text = sanitize_preview_text(raw_masked);
+        ws_rec.meta_json = json!({"is_sensitive": true, "masked_preview": raw_masked}).to_string();
+        let ws_id = svc.store().upsert_item(&ws_rec)?;
+        assert_eq!(
+            svc.get_item(ws_id)?.summary.preview_text,
+            "export API_KEY=secret_value_123456"
+        );
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
 
+    #[test]
+    fn created_and_edited_previews_are_independent_of_masking() -> TestResult {
+        let (dir, svc) = make_test_service("preview_source")?;
+        let token = format!("ghp_{}", "Abc123".repeat(6));
+        let id = svc.create_text_item(&token, "", None)?;
+        let created = svc.get_item(id)?;
+        assert_eq!(created.summary.preview_text, token);
+        assert_eq!(created.payload_inline.as_deref(), Some(token.as_str()));
+        let next = format!("Bearer {}", "Abc123".repeat(6));
+        let updated = svc.get_item(svc.update_item_text(id, &next)?)?;
+        assert_eq!(updated.summary.preview_text, next);
+        assert_eq!(updated.full_text, next);
         let _ = fs::remove_dir_all(dir);
         Ok(())
     }

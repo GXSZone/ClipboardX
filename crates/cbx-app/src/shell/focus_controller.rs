@@ -287,6 +287,7 @@ impl ShellController {
         if !can_reclaim {
             return;
         }
+        self.runtime.guard.sleep();
         self.destroy_hover_preview(cx);
 
         let mut images = self.runtime.drain_image_cache();

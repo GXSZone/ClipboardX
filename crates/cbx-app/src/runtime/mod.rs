@@ -2,6 +2,7 @@
 //! wait-free [`RenderSnapshot`] read handle, OS capability bundle, global hotkeys, system tray,
 //! OCR plugins, background self-updater, and dual-layer GPU image LRU caches.
 
+pub(crate) mod astrlink_guard;
 pub(crate) mod background_workers;
 pub(crate) mod confidential_scrubber;
 pub mod config_persister;
@@ -73,6 +74,8 @@ use self::updater_worker::{spawn_background_maintenance, spawn_periodic_update_c
 pub enum UiEvent {
     HistoryUpdated,
     ConfigUpdated,
+    GuardUpdated,
+    GuardProgress,
     UpdateStateChanged,
     ToastUpdated,
     ActivateExistingInstance,
@@ -195,6 +198,7 @@ impl Drop for ModalDialogGuard {
 /// Shared application runtime coordinating [`CoreEngineActor`], wait-free [`RenderSnapshot`]
 /// reads, cross-platform [`PlatformBundle`] services, and UI-thread GPU image caches.
 pub struct AppRuntime {
+    pub(crate) guard: astrlink_guard::PreviewGuard,
     pub(super) data_dir: PathBuf,
     pub(super) bootstrap_dir: PathBuf,
     pub(super) data_dir_source: DataDirSource,
@@ -544,7 +548,8 @@ impl AppRuntime {
         };
 
         let thumbs_dir = paths.data_dir.join("thumbs");
-        Ok(Rc::new(Self {
+        let runtime = Rc::new(Self {
+            guard: astrlink_guard::PreviewGuard::default(),
             data_dir: paths.data_dir,
             bootstrap_dir: paths.bootstrap_dir,
             data_dir_source: paths.source,
@@ -604,7 +609,11 @@ impl AppRuntime {
             worker_ready_sent: AtomicBool::new(false),
             hot_index_expanded: AtomicBool::new(!ephemeral_ui_worker),
             last_hotkey_issue: Arc::new(Mutex::new(None)),
-        }))
+        });
+        runtime
+            .guard
+            .sync(&runtime, &runtime.snapshot_config(), false);
+        Ok(runtime)
     }
 
     /// Returns a wait-free [`SnapshotReadHandle`] for high-refresh UI views.
@@ -934,9 +943,22 @@ impl AppRuntime {
     /// Mutates persistent settings atomically, updates runtime locale/autostart/engine config,
     /// schedules a serial `config.toml` save off the UI thread, and notifies open UI windows.
     pub fn update_config(&self, mutator: impl FnOnce(&mut AppConfig)) -> AppConfig {
+        self.apply_config(mutator, false)
+    }
+
+    pub(crate) fn toggle_preview_guard(&self) {
+        self.apply_config(|cfg| cfg.astrlink_enabled = !cfg.astrlink_enabled, true);
+    }
+
+    fn apply_config(
+        &self,
+        mutator: impl FnOnce(&mut AppConfig),
+        allow_model_download: bool,
+    ) -> AppConfig {
         let (snapshot_arc, (prev_locale, prev_startup)) = self.mutate_config_locked(|cfg| {
             let prev = (cfg.locale, cfg.launch_at_startup);
             mutator(cfg);
+            cfg.normalize_guard_settings();
             prev
         });
         let snapshot = (*snapshot_arc).clone();
@@ -945,6 +967,7 @@ impl AppRuntime {
             crate::i18n::set_locale(snapshot.locale.code());
             self.sync_tray_labels();
         }
+        self.guard.sync(self, &snapshot, allow_model_download);
         self.capture_gate.update_from_config(&snapshot);
         self.platform
             .sync_user_app_paste_rules(&self.data_dir, &snapshot.app_paste_rules);

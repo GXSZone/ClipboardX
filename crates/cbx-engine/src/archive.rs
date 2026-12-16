@@ -645,7 +645,15 @@ impl CbxArchive {
 /// Fault-tolerantly decodes an optional `app_config` JSON payload from a `.cbx` bundle.
 /// If a single field is corrupt or incompatible across versions, falls back to merging all
 /// individually valid fields onto `AppConfig::default()` instead of failing the archive import.
-fn parse_archived_config_tolerant(raw: serde_json::Value) -> Option<AppConfig> {
+fn parse_archived_config_tolerant(mut raw: serde_json::Value) -> Option<AppConfig> {
+    if let Some(fields) = raw.as_object_mut()
+        && fields
+            .remove("mask_sensitive_preview")
+            .and_then(|v| v.as_bool())
+            == Some(false)
+    {
+        fields.insert("astrlink_enabled".into(), serde_json::Value::Bool(false));
+    }
     if let Ok(cfg) = serde_json::from_value::<AppConfig>(raw.clone()) {
         return Some(sanitize_config_for_archive(&cfg));
     }
@@ -969,7 +977,7 @@ mod tests {
         let cfg = AppConfig {
             locale: cbx_model::Locale::EnUs,
             ui_scale_percent: 125,
-            mask_sensitive_preview: false,
+            astrlink_enabled: true,
             remembered_window_origin: Some((1920, 420)),
             remembered_window_height: Some(680.0),
             remembered_slim_width: Some(380.0),
@@ -1001,7 +1009,7 @@ mod tests {
         let restored = restored_opt.ok_or("expected restored AppConfig")?;
         assert_eq!(restored.locale, cbx_model::Locale::EnUs);
         assert_eq!(restored.ui_scale_percent, 125);
-        assert!(!restored.mask_sensitive_preview);
+        assert!(restored.astrlink_enabled);
         assert!(restored.remembered_window_origin.is_none());
         assert!(restored.remembered_window_height.is_none());
         assert!(restored.remembered_slim_width.is_none());
@@ -1036,6 +1044,7 @@ mod tests {
             "app_config": {
                 "locale": "en-US",
                 "mask_sensitive_preview": false,
+                "astrlink_enabled": true,
                 "ui_scale_percent": "not-a-number",
                 "theme_mode": "unknown_future_variant",
                 "remembered_window_origin": [100, 200],
@@ -1058,7 +1067,7 @@ mod tests {
         assert!(partial_stats.config_imported);
         let partial_cfg = partial_cfg_opt.ok_or("expected partial restored config")?;
         assert_eq!(partial_cfg.locale, cbx_model::Locale::EnUs);
-        assert!(!partial_cfg.mask_sensitive_preview);
+        assert!(!partial_cfg.astrlink_enabled);
         assert_eq!(partial_cfg.ui_scale_percent, AppConfig::UI_SCALE_DEFAULT);
         assert!(partial_cfg.remembered_window_origin.is_none());
         assert!(partial_cfg.ignored_update_version.is_none());

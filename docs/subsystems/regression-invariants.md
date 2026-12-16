@@ -30,6 +30,14 @@ cargo test --release -p cbx-engine --test perf_benchmarks perf_hot_mutations -- 
 
 [冷热差分测试](../../crates/cbx-engine/tests/invariants_formal.rs) 比较查询结果，并用 246 条记录验证窗口两端的子序列命中。测试范围不保证任意长词或混合直接与模糊命中时的全局等价。
 
+## 智能预览脱敏
+
+[PreviewGuard](../../crates/cbx-app/src/runtime/astrlink_guard.rs) 只由 GUI 的 `astrlink_enabled` 开关控制，默认关闭。预览判断仅来自 [AstrLink Guard INT8](https://huggingface.co/QuantumNous/astrlink-guard)（Apache-2.0），由 [astrlink-rs](https://github.com/nowledge-co/astrlink-rs)（MIT）在本机 CPU 执行。只在用户主动开启或重试时允许下载缺少或损坏的模型文件。安装包不含权重，三个文件按固定版本、长度与 SHA-256 校验后逐个原子安装到 `models/astrlink-guard/<revision>/`。重启、导入配置和深度待机后，待机态不保留推理线程；未缓存的预览才触发线程启动和本地加载，不主动联网。
+
+[AppConfig](../../crates/cbx-model/src/settings.rs) 的 `astrlink_kinds` 默认只选密码、密钥与令牌，可选手机号、邮箱、银行卡号、姓名、地址、IP 与账号。后台有界队列按文本或富文本的预览窗口扫描，内存仅缓存摘要及各类别最高分；任一选定类别达到 `astrlink_confidence`（50–100，默认 80）即整条遮挡。改范围或阈值不重跑推理。列表、搜索摘要、派生文本、主预览和悬浮预览遵循同一策略。等待推理和模型失败时，未判定文本保持遮挡；失败时设置页提供重试，不切换到其他识别器。
+
+[ClipboardService](../../crates/cbx-engine/src/service.rs) 不再把脱敏判定写进摘要，展示旧掩码摘要时按需从原文重建，不回写历史。冷浏览仅为命中的旧记录分批投影 `id` 和 `search_text`，不加载完整候选。模型可能漏检；预览遮挡不加密历史、不改变粘贴内容。入库前的[高危密钥跳过、系统隐私标记与自定义过滤](../../crates/cbx-app/src/daemon/shared.rs) 独立于预览，也不依赖模型加载。
+
 ## 启动与重启
 
 [cli_options](../../crates/cbx-engine/src/paths.rs) 跳过可执行文件名，独立的 `--data-dir`、`--open-settings` 与 `--start-macos-update` 各绑定下一词，即使该词以连字符开头；未绑定的 `--` 与内部更新器命令 `--install-macos-update` 结束后续选项解析。目录采用最后一个非空覆盖值。[模式识别](../../crates/cbx-app/src/daemon/mod.rs) 与 [重启参数构造](../../crates/cbx-app/src/daemon/launch.rs) 共用该规则，两个可执行入口复用启动流程。
@@ -43,6 +51,8 @@ cargo test --release -p cbx-engine --test perf_benchmarks perf_hot_mutations -- 
 `reconcile_paste_queue` 经 [CoreEngineActor::missing_clip_ids](../../crates/cbx-engine/src/actor.rs) 确认记录缺失才清理。搜索结果不可见、分页截断或引擎不可用均不能作为已删除的依据。无头测试使用临时存储和可控写入结果。
 
 ## 显示器与弹窗
+
+[菜单关闭策略](../../crates/cbx-shell-fsm/src/menu_policy.rs) 统一托盘菜单与外部右键菜单的点击宽限。激活模式将主面板和弹窗视作同一焦点范围；非激活模式独立检查外部目标是否仍在前台。宿主只负责采样和执行关闭。
 
 [work_span_bounds](../../crates/cbx-model/src/display_space.rs) 在可容纳窗口时优先保持请求边距，空间不足则取剩余空间的一半向下取整。工作区为半开区间，最近像素按右端点和下端点减一计算。跨极端坐标使用无符号距离并扩宽累加。
 

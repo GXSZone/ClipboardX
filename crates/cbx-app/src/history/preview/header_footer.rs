@@ -537,10 +537,7 @@ pub(super) fn render_clean_top_meta(
         )
         .when_some(right_chips, |el, chips| el.child(chips));
 
-    let is_masked_sensitive = props.mask_sensitive
-        && !props.reveal_sensitive
-        && prep.semantic.sensitive.is_some()
-        && summary.subtype != SmartSubtype::Jwt;
+    let is_masked_sensitive = props.mask.body(props.reveal_sensitive).is_some();
     let Some(source_title) = (!is_masked_sensitive)
         .then_some(prep.source_window_title.as_deref())
         .flatten()

@@ -281,6 +281,10 @@ fn default_true() -> bool {
     true
 }
 
+fn default_astrlink_confidence() -> u8 {
+    80
+}
+
 fn default_ui_scale_percent() -> u16 {
     AppConfig::UI_SCALE_DEFAULT
 }
@@ -349,6 +353,45 @@ impl UiFontScale {
 
 fn default_webdav_remote_dir() -> String {
     "ClipboardX-Sync".to_owned()
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum GuardKind {
+    Secret,
+    Phone,
+    Email,
+    PaymentCard,
+    Person,
+    Address,
+    Ip,
+    Account,
+}
+
+impl GuardKind {
+    pub const ALL: [Self; 8] = [
+        Self::Secret,
+        Self::Phone,
+        Self::Email,
+        Self::PaymentCard,
+        Self::Person,
+        Self::Address,
+        Self::Ip,
+        Self::Account,
+    ];
+
+    pub const fn i18n_key(self) -> &'static str {
+        match self {
+            Self::Secret => "settings.vault_privacy.guard_secret",
+            Self::Phone => "settings.vault_privacy.guard_phone",
+            Self::Email => "settings.vault_privacy.guard_email",
+            Self::PaymentCard => "settings.vault_privacy.guard_card",
+            Self::Person => "settings.vault_privacy.guard_person",
+            Self::Address => "settings.vault_privacy.guard_address",
+            Self::Ip => "settings.vault_privacy.guard_ip",
+            Self::Account => "settings.vault_privacy.guard_account",
+        }
+    }
 }
 
 /// Persistent application configuration schema (100% backward-compatible with `v0.7.4` `config.toml`).
@@ -449,8 +492,11 @@ pub struct AppConfig {
     pub restore_clipboard_after_autofill: bool,
     #[serde(default)]
     pub auto_expire_otp_seconds: u32,
-    #[serde(default = "default_true")]
-    pub mask_sensitive_preview: bool,
+    #[serde(default)]
+    pub astrlink_enabled: bool,
+    pub astrlink_kinds: Vec<GuardKind>,
+    #[serde(default = "default_astrlink_confidence")]
+    pub astrlink_confidence: u8,
     #[serde(default = "default_true")]
     pub capture_file_manager_files: bool,
     #[serde(default)]
@@ -573,7 +619,9 @@ impl AppConfig {
             ignore_regex_rules: Vec::new(),
             restore_clipboard_after_autofill: true,
             auto_expire_otp_seconds: 0,
-            mask_sensitive_preview: true,
+            astrlink_enabled: false,
+            astrlink_kinds: vec![GuardKind::Secret],
+            astrlink_confidence: default_astrlink_confidence(),
             capture_file_manager_files: true,
             app_blacklist: Vec::new(),
             retention: RetentionPolicy::default(),
@@ -729,10 +777,30 @@ impl AppConfig {
         }
     }
 
+    pub fn toggle_guard_kind(&mut self, kind: GuardKind) {
+        if !self.astrlink_kinds.contains(&kind) {
+            self.astrlink_kinds.push(kind);
+        } else if self.astrlink_kinds.len() > 1 {
+            self.astrlink_kinds.retain(|k| *k != kind);
+        }
+    }
+
+    pub fn normalize_guard_settings(&mut self) {
+        self.astrlink_kinds.sort_unstable_by_key(|kind| *kind as u8);
+        self.astrlink_kinds.dedup();
+        if self.astrlink_kinds.is_empty() {
+            self.astrlink_kinds.push(GuardKind::Secret);
+        }
+        if !(50..=100).contains(&self.astrlink_confidence) {
+            self.astrlink_confidence = default_astrlink_confidence();
+        }
+    }
+
     /// Normalizes legacy configuration fields loaded from disk (such as retired `300ms`
     /// pointer-leave collapse delay, `260ms` hybrid hotkey hold threshold, or narrow pre-drawer
     /// dual-pane widths) without overriding custom user values.
     pub fn normalize_legacy_fields(&mut self) {
+        self.normalize_guard_settings();
         if self.capsule_collapse_delay_ms == 300 {
             self.capsule_collapse_delay_ms = 0;
         }
@@ -873,6 +941,32 @@ impl AppConfig {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn astrlink_defaults_off_and_preserves_valid_thresholds()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let mut old = toml::Table::try_from(AppConfig::default())?;
+        old.remove("astrlink_enabled");
+        old.remove("astrlink_kinds");
+        old.remove("astrlink_confidence");
+        let mut cfg: AppConfig = old.try_into()?;
+        assert!(!cfg.astrlink_enabled);
+        assert_eq!(cfg.astrlink_confidence, 80);
+        assert_eq!(cfg.astrlink_kinds, vec![GuardKind::Secret]);
+        cfg.astrlink_enabled = true;
+        cfg.toggle_guard_kind(GuardKind::Secret);
+        assert_eq!(cfg.astrlink_kinds, vec![GuardKind::Secret]);
+        cfg.toggle_guard_kind(GuardKind::Email);
+        for (input, expected) in [(0, 80), (49, 80), (50, 50), (85, 85), (100, 100), (101, 80)] {
+            cfg.astrlink_confidence = input;
+            let mut loaded: AppConfig = toml::from_str(&toml::to_string(&cfg)?)?;
+            loaded.normalize_legacy_fields();
+            assert!(loaded.astrlink_enabled);
+            assert_eq!(loaded.astrlink_kinds, cfg.astrlink_kinds);
+            assert_eq!(loaded.astrlink_confidence, expected);
+        }
+        Ok(())
+    }
 
     #[test]
     fn default_config_is_valid_and_capability_aware() {

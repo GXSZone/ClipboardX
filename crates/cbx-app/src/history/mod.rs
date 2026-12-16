@@ -1020,34 +1020,6 @@ impl Render for HistoryPanel {
             self.is_slim
         };
 
-        if !slim_visual
-            && !is_accounts
-            && self.content_editing_id.is_none()
-            && let (Some(item), Some(prep)) = (&self.selected_item, &self.prepared_preview)
-            && matches!(item.summary.kind, ClipKind::Text | ClipKind::RichText)
-        {
-            let text_opt = if cfg.mask_sensitive_preview
-                && self.revealed_sensitive_id != Some(item.summary.id)
-                && let Some(sens) = prep.semantic.sensitive.as_ref()
-            {
-                Some(sens.masked_preview.as_str())
-            } else {
-                match item.summary.subtype {
-                    SmartSubtype::Plain => Some(prep.plain_truncated.as_str()),
-                    SmartSubtype::Code | SmartSubtype::Json => Some(prep.code_visible.as_str()),
-                    _ => None,
-                }
-            };
-            if let Some(text) = text_opt {
-                let sig = (item.summary.id, text.as_ptr() as usize, text.len());
-                if self.last_synced_preview_sig != Some(sig) {
-                    self.last_synced_preview_sig = Some(sig);
-                    let bounded = clamp_textarea_preview_text(text);
-                    sync_readonly_textarea(&self.preview_textarea, &bounded, window, cx);
-                }
-            }
-        }
-
         if self.lan_drop.is_some() {
             let _ = self.sync_lan_drop_received(cx);
         }
@@ -1152,6 +1124,41 @@ impl Render for HistoryPanel {
         self.runtime.flush_evicted_gpu_images(Some(window), cx);
         self.schedule_deferred_allocator_trim_if_needed(cx);
 
+        let preview_visible = show_right && !is_accounts && self.content_editing_id.is_none();
+        let mask = preview::PreviewMask::resolve(
+            preview_visible
+                && self
+                    .selected_item
+                    .as_ref()
+                    .zip(self.prepared_preview.as_ref())
+                    .is_some_and(|(item, prep)| {
+                        self.runtime.guard.mask_item(item, &prep.guard_keys)
+                    }),
+        );
+        if preview_visible
+            && let (Some(item), Some(prep)) = (&self.selected_item, &self.prepared_preview)
+            && matches!(item.summary.kind, ClipKind::Text | ClipKind::RichText)
+        {
+            let revealed = self.revealed_sensitive_id == Some(item.summary.id);
+            let text_opt = if let Some(text) = mask.body(revealed) {
+                Some(text)
+            } else {
+                match item.summary.subtype {
+                    SmartSubtype::Plain => Some(prep.plain_truncated.as_str()),
+                    SmartSubtype::Code | SmartSubtype::Json => Some(prep.code_visible.as_str()),
+                    _ => None,
+                }
+            };
+            if let Some(text) = text_opt {
+                let sig = (item.summary.id, text.as_ptr() as usize, text.len());
+                if self.last_synced_preview_sig != Some(sig) {
+                    self.last_synced_preview_sig = Some(sig);
+                    let bounded = clamp_textarea_preview_text(text);
+                    sync_readonly_textarea(&self.preview_textarea, &bounded, window, cx);
+                }
+            }
+        }
+
         let cached_image = self.selected_item.as_ref().and_then(|item| {
             self.cached_image
                 .as_ref()
@@ -1165,6 +1172,7 @@ impl Render for HistoryPanel {
             Some(self.build_right_pane(
                 vault_unlocked,
                 &cfg,
+                mask,
                 right_pane_width,
                 cached_image,
                 copied_badge.as_deref(),
@@ -1188,7 +1196,6 @@ impl Render for HistoryPanel {
             vault_policy: cfg.vault_unlock_policy,
             vault_timeout_minutes: cfg.vault_timeout_minutes,
             is_paused,
-            mask_sensitive: cfg.mask_sensitive_preview,
             is_compact_single_line: cfg.list_item_style == ListItemStyle::CompactSingleLine,
             has_update_badge,
             ui_scale,

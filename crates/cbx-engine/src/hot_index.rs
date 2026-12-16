@@ -649,7 +649,7 @@ impl HotIndex {
             results.extend(
                 slots
                     .take(limit)
-                    .map(|slot| self.candidates[slot].summary.clone()),
+                    .map(|slot| crate::service::preview_summary(&self.candidates[slot])),
             );
             return results;
         }

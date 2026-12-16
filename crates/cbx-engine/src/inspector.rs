@@ -70,7 +70,6 @@ const fn plain_default() -> InspectionResult {
             cleaned_url: None,
             stripped_tracking_params: Vec::new(),
             otp_code: None,
-            sensitive: None,
         },
     }
 }
@@ -110,14 +109,11 @@ fn bounded_non_ws_tail(raw: &str) -> &str {
 fn classify_window(window: &str, tail_trimmed: &str, is_truncated: bool) -> InspectionResult {
     let mut insights = analyze_semantics(window);
     if is_truncated {
-        // Retain prefix-valid semantic signals (SQL, curl, high-entropy credentials) while
+        // Retain prefix-valid semantic signals (SQL, curl) while
         // discarding whole-string-only tags that could false-trigger on a truncated boundary.
-        insights.tags.retain(|tag| {
-            matches!(
-                tag,
-                SemanticKind::Sql | SemanticKind::Curl | SemanticKind::SensitiveCredential
-            )
-        });
+        insights
+            .tags
+            .retain(|tag| matches!(tag, SemanticKind::Sql | SemanticKind::Curl));
         insights.cron = None;
         insights.cleaned_url = None;
         insights.stripped_tracking_params.clear();

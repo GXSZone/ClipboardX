@@ -173,15 +173,14 @@ fn hybrid_ranking_respects_pin_priority_field_weights_frecency_and_active_app() 
 }
 
 #[test]
-fn ingestion_enriches_semantics_masks_secrets_and_auto_expires_otps() -> TestResult {
+fn ingestion_preserves_preview_source_and_auto_expires_otps() -> TestResult {
     let (dir, svc) = make_service("semantics_otp")?;
     let cfg = AppConfig {
         auto_expire_otp_seconds: 300,
-        mask_sensitive_preview: true,
+        astrlink_enabled: true,
         ..Default::default()
     };
 
-    // 1. Sensitive token gets masked in preview_text while preserving full_text and metadata.
     let secret_token = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz1234567890";
     let Some(secret_id) = svc.ingest_event(
         CapturedClipboardEvent {
@@ -200,11 +199,12 @@ fn ingestion_enriches_semantics_masks_secrets_and_auto_expires_otps() -> TestRes
         return Err("expected secret item".into());
     };
     let secret_item = svc.get_item(secret_id)?;
-    assert!(secret_item.summary.preview_text.contains("••••"));
-    assert!(!secret_item.summary.preview_text.contains("IjKlMn"));
+    assert_eq!(secret_item.summary.preview_text, secret_token);
     assert_eq!(secret_item.full_text, secret_token);
-    let secret_meta: serde_json::Value = serde_json::from_str(&secret_item.summary.meta_json)?;
-    assert_eq!(secret_meta["is_sensitive"].as_bool(), Some(true));
+    let meta: serde_json::Value = serde_json::from_str(&secret_item.summary.meta_json)?;
+    for key in ["is_sensitive", "masked_preview", "sensitive_label"] {
+        assert!(meta.get(key).is_none());
+    }
 
     // 2. Cron and Tracking URL store structured insights in meta_json.
     let Some(cron_id) = svc.ingest_event(

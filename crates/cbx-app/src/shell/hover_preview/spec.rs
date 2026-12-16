@@ -6,7 +6,7 @@ use cbx_model::{ClipKind, SmartSubtype};
 pub use cbx_shell_fsm::HOVER_CARD_GAP;
 
 use crate::history::HoverPreviewContent;
-use crate::history::preview::clamp_textarea_preview_text;
+use crate::history::preview::{PreviewMask, clamp_textarea_preview_text};
 
 /// Fixed outer visual canvas width of the pooled hover preview window (`480px`), providing
 /// transparent hit-test-passthrough headroom for scroll-wheel enlarged cards.
@@ -386,15 +386,23 @@ pub fn compute_spec_geometry(content: &HoverPreviewContent) -> HoverCardGeometry
     }
 }
 
+impl HoverPreviewSpec {
+    pub(super) fn mask(&self, runtime: &crate::runtime::AppRuntime) -> PreviewMask {
+        match &self.content {
+            HoverPreviewContent::Clip { item, prepared, .. } => {
+                PreviewMask::resolve(runtime.guard.mask_item(item, &prepared.guard_keys))
+            }
+            HoverPreviewContent::Vault(_) => PreviewMask::Off,
+        }
+    }
+}
+
 /// Extracts bounded selectable body text for the hover popup's read-only `TextareaState`.
-pub(super) fn extract_hover_selectable_text(
-    spec: &HoverPreviewSpec,
-    mask_sensitive: bool,
-) -> String {
+pub(super) fn extract_hover_selectable_text(spec: &HoverPreviewSpec, mask: PreviewMask) -> String {
     let raw = match &spec.content {
         HoverPreviewContent::Clip { item, prepared, .. } => {
-            if mask_sensitive && let Some(sensitive) = prepared.semantic.sensitive.as_ref() {
-                return sensitive.masked_preview.clone();
+            if let Some(text) = mask.text() {
+                return text.to_owned();
             }
             match item.summary.kind {
                 ClipKind::Text | ClipKind::RichText => match item.summary.subtype {
@@ -562,6 +570,32 @@ mod tests {
         let color_grown = compute_spec_geometry_with_zoom(&color_content, 3);
         assert!(color_shrunk.card_w < color_base.card_w && color_shrunk.card_h < color_base.card_h);
         assert!(color_grown.card_w > color_base.card_w && color_grown.card_h > color_base.card_h);
+    }
+
+    #[test]
+    fn guard_masks_hover_selection_without_changing_clip_text() {
+        let item = dummy_clip_item(ClipKind::RichText, SmartSubtype::Plain, "sample text");
+        let prep = PreparedPreview::from_item(&item);
+        let content = HoverPreviewContent::Clip {
+            item: Rc::new(item),
+            prepared: Rc::new(prep),
+            image: None,
+            image_orig_dims: (0, 0),
+        };
+        let spec = HoverPreviewSpec {
+            geometry: compute_spec_geometry(&content),
+            content,
+            opened_on_left: false,
+            anchor_row_center_y: 0,
+        };
+        assert_eq!(
+            extract_hover_selectable_text(&spec, PreviewMask::Guard),
+            "••••••••"
+        );
+        assert_eq!(
+            extract_hover_selectable_text(&spec, PreviewMask::Off),
+            "sample text"
+        );
     }
 
     #[test]

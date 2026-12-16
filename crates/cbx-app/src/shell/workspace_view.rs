@@ -29,7 +29,7 @@ use crate::image_registry::CachedGpuImage;
 use crate::platform_bridge::{
     global_platform_bundle, start_borderless_window_resize, window_shadow_margin,
 };
-use crate::runtime::AppRuntime;
+use crate::runtime::{AppRuntime, UiEvent};
 use crate::settings::SettingsView;
 use crate::shell::capsule::{
     CAPSULE_IDLE_WIDTH, CAPSULE_PULSE_MS, capsule_liquid_glass_style_blended,
@@ -41,6 +41,38 @@ use crate::shell::{
     ActivePage, CAPSULE_DOCK_MARGIN_LOGICAL, CAPSULE_IDLE_RADIUS, CAPSULE_SNAP_THRESHOLD_LOGICAL,
     FloatingStage, ShellAction, USER_RESIZE_ARMED,
 };
+
+#[derive(Default)]
+pub(super) struct ViewUpdates {
+    pub history: bool,
+    pub config: bool,
+    pub guard: bool,
+    redraw: bool,
+    toast: bool,
+    pub only_progress: bool,
+}
+
+impl ViewUpdates {
+    pub fn from_events(events: &[UiEvent]) -> Self {
+        let mut changes = Self {
+            only_progress: !events.is_empty(),
+            ..Self::default()
+        };
+        for event in events {
+            match event {
+                UiEvent::GuardProgress => continue,
+                UiEvent::HistoryUpdated => changes.history = true,
+                UiEvent::ConfigUpdated => changes.config = true,
+                UiEvent::GuardUpdated => changes.guard = true,
+                UiEvent::UpdateStateChanged => changes.redraw = true,
+                UiEvent::ToastUpdated => changes.toast = true,
+                _ => {}
+            }
+            changes.only_progress = false;
+        }
+        changes
+    }
+}
 
 /// Unified single floating window workspace hosting the dual-form frosted capsule,
 /// slim single-column panel (`336x440`), and dual-pane / Settings panel (`700x440`).
@@ -468,16 +500,13 @@ impl AppWorkspaceView {
             .update(cx, |h, cx| h.reclaim_deep_idle_caches(window, cx))
     }
 
-    pub fn refresh_events(
+    pub(super) fn refresh_events(
         &mut self,
-        history_changed: bool,
-        config_changed: bool,
-        update_changed: bool,
-        toast_changed: bool,
+        changes: &ViewUpdates,
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        if config_changed {
+        if changes.config {
             let cfg = self.runtime.snapshot_config();
             self.capsule_expand_trigger = cfg.capsule_expand_trigger;
             self.sync_theme_transition(window, cx);
@@ -506,13 +535,13 @@ impl AppWorkspaceView {
             }
         }
 
-        if toast_changed {
+        if changes.toast {
             self.history.update(cx, |view, cx| {
                 view.sync_pending_toast(cx);
             });
         }
 
-        if history_changed {
+        if changes.history {
             if self.stage == FloatingStage::MiniCapsuleIdle {
                 self.history_snapshot_dirty = true;
                 self.capsule_pulse_start = Some(Instant::now());
@@ -536,15 +565,15 @@ impl AppWorkspaceView {
                     view.refresh_items(cx);
                 });
             }
-        } else if update_changed {
-            self.history.update(cx, |_, cx| cx.notify());
-            if let Some(settings) = &self.settings {
+        } else {
+            if changes.redraw || changes.guard {
+                self.history.update(cx, |_, cx| cx.notify());
+            }
+            if (changes.redraw || self.is_on_settings())
+                && let Some(settings) = &self.settings
+            {
                 settings.update(cx, |_, cx| cx.notify());
             }
-        } else if self.page == ActivePage::Settings
-            && let Some(settings) = &self.settings
-        {
-            settings.update(cx, |_, cx| cx.notify());
         }
         cx.notify();
     }
@@ -1353,4 +1382,25 @@ fn resize_handle(
             }),
         )
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn progress_only_skips_history_but_mixed_batches_keep_each_refresh() {
+        let progress = ViewUpdates::from_events(&[UiEvent::GuardProgress, UiEvent::GuardProgress]);
+        assert!(progress.only_progress);
+        assert!(!progress.history && !progress.guard && !progress.redraw);
+        let result = ViewUpdates::from_events(&[UiEvent::GuardUpdated, UiEvent::GuardProgress]);
+        assert!(result.guard && !result.history && !result.redraw && !result.only_progress);
+        let mixed = ViewUpdates::from_events(&[
+            UiEvent::GuardProgress,
+            UiEvent::HistoryUpdated,
+            UiEvent::ToastUpdated,
+            UiEvent::UpdateStateChanged,
+        ]);
+        assert!(mixed.history && mixed.toast && mixed.redraw && !mixed.only_progress);
+    }
 }

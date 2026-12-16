@@ -23,6 +23,7 @@ use gpui_kit::{
 
 use crate::focus_driver::focus_raw_handle;
 use crate::history::HoverPreviewContent;
+use crate::history::preview::PreviewMask;
 use crate::image_registry::preview_gpu_bucket_for_physical_extent;
 use crate::platform_bridge::{
     hover_popup_canvas_size, hover_popup_shadow_margin, uses_custom_hover_popup_shadow,
@@ -74,6 +75,7 @@ pub(crate) fn is_hover_resize_guard_active(
 pub struct HoverPreviewPopupView {
     pub(super) runtime: Rc<AppRuntime>,
     pub(super) spec: HoverPreviewSpec,
+    mask: PreviewMask,
     pub(super) selectable_text: Entity<TextareaState>,
     hover_op_gen: Rc<Cell<u64>>,
     cached_theme_sig: ThemeSignature,
@@ -97,7 +99,8 @@ impl HoverPreviewPopupView {
         let cfg = runtime.snapshot_config();
         let theme_sig = ThemeSignature::from_config(&cfg, window.appearance());
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
-        let initial_text = extract_hover_selectable_text(&spec, cfg.mask_sensitive_preview);
+        let mask = spec.mask(&runtime);
+        let initial_text = extract_hover_selectable_text(&spec, mask);
         let selectable_text = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .soft_wrap(true)
@@ -111,6 +114,7 @@ impl HoverPreviewPopupView {
         Self {
             runtime,
             spec,
+            mask,
             selectable_text,
             hover_op_gen,
             cached_theme_sig: theme_sig,
@@ -121,6 +125,16 @@ impl HoverPreviewPopupView {
             resize_pointer_guard: None,
             copied_feedback: None,
             feedback_clear_task: None,
+        }
+    }
+
+    pub(super) fn refresh_guard(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        let mask = self.spec.mask(&self.runtime);
+        if self.mask != mask {
+            self.mask = mask;
+            let text = extract_hover_selectable_text(&self.spec, mask);
+            sync_readonly_textarea(&self.selectable_text, &text, window, cx);
+            cx.notify();
         }
     }
 
@@ -173,7 +187,8 @@ impl HoverPreviewPopupView {
         }
         spec.geometry =
             compute_spec_geometry_for_scale(&spec.content, cfg.ui_scale_factor(), self.zoom_steps);
-        let next_text = extract_hover_selectable_text(&spec, cfg.mask_sensitive_preview);
+        self.mask = spec.mask(&self.runtime);
+        let next_text = extract_hover_selectable_text(&spec, self.mask);
         sync_readonly_textarea(&self.selectable_text, &next_text, window, cx);
         let text_focus = self.selectable_text.read(cx).focus_handle(cx);
         focus_raw_handle(&text_focus, window, cx);
