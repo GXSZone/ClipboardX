@@ -105,17 +105,23 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
         reset_scroll: bool,
     ) {
+        let anchor = self
+            .active_index
+            .and_then(|i| self.rows.get(i))
+            .and_then(|row| match row {
+                RowEntry::Clip(s) if !reset_scroll => Some(s.id),
+                _ => None,
+            });
+        self.refresh_rows(cx, reset_scroll, anchor);
+    }
+
+    fn refresh_rows(
+        &mut self,
+        cx: &mut Context<'_, Self>,
+        reset_scroll: bool,
+        anchor: Option<ClipItemId>,
+    ) {
         let prev_scroll = self.list_state.logical_scroll_top();
-        let anchored_clip_id = if reset_scroll {
-            None
-        } else {
-            self.active_index
-                .and_then(|idx| self.rows.get(idx))
-                .and_then(|row| match row {
-                    RowEntry::Clip(summary) => Some(summary.id),
-                    RowEntry::Vault(_) => None,
-                })
-        };
         let cfg = self.runtime.snapshot_config();
         let tab = self.active_tab;
         let query = self.search_query.clone();
@@ -204,8 +210,6 @@ impl HistoryPanel {
             clamped_scroll.item_ix = clamped_scroll.item_ix.min(self.rows.len() - 1);
             self.list_state.scroll_to(clamped_scroll);
         }
-        self.warm_visible_thumbnails();
-
         if self.rows.is_empty() {
             self.active_index = None;
             self.pointer_hovered_index = None;
@@ -220,7 +224,13 @@ impl HistoryPanel {
             }
         } else {
             self.active_index =
-                resolve_anchored_active_index(&self.rows, self.active_index, anchored_clip_id);
+                resolve_anchored_active_index(&self.rows, self.active_index, anchor);
+            let start = if reset_scroll {
+                self.active_index.unwrap_or(0)
+            } else {
+                0
+            };
+            self.warm_visible_thumbnails(start);
             self.load_preview_entry();
         }
         cx.notify();
@@ -289,10 +299,10 @@ impl HistoryPanel {
 
     /// Loads encrypted image thumbnails into the shared runtime cache and precomputes the first
     /// visible `PreparedPreview` entries so rapid pointer sweeps across list rows hit in-memory cache.
-    fn warm_visible_thumbnails(&mut self) {
+    fn warm_visible_thumbnails(&mut self, start: usize) {
         let mut loaded_thumbs = 0usize;
         let mut loaded_previews = 0usize;
-        for row in self.rows.iter() {
+        for row in &self.rows[start..] {
             if loaded_thumbs >= WARM_THUMB_BATCH && loaded_previews >= 2 {
                 break;
             }
@@ -899,14 +909,10 @@ impl HistoryPanel {
         }
         self.fetch_limit = compute_timeline_jump_fetch_limit(target_pos, self.fetch_limit);
         self.active_index = None;
-        self.pointer_hovered_index = None;
-
-        self.refresh_items_with_scroll(cx, true);
-
+        self.refresh_rows(cx, true, Some(id));
         let Some(new_idx) = self
-            .rows
-            .iter()
-            .position(|row| matches!(row, RowEntry::Clip(s) if s.id == id))
+            .active_index
+            .filter(|&ix| matches!(&self.rows[ix], RowEntry::Clip(s) if s.id == id))
         else {
             return false;
         };
@@ -925,11 +931,11 @@ impl HistoryPanel {
             item_ix: top_ix,
             offset_in_item: px(0.0),
         });
-        if self.active_index == Some(new_idx) {
-            self.list_state.scroll_to_reveal_item(new_idx);
-            cx.notify();
-        } else {
-            self.select_index(new_idx, cx);
+        self.list_state.scroll_to_reveal_item(new_idx);
+        if self.is_slim && new_idx != 0 {
+            let req = self.hover_preview_request_for_index(new_idx, true);
+            (self.on_request)(PanelRequest::HoverPreview(req));
+            self.sync_lan_drop_shared_clip();
         }
         self.arm_timeline_jump_hover_guard(Instant::now());
         self.focus_panel_host(window, cx);
