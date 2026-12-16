@@ -8,7 +8,7 @@ use std::time::{Duration, Instant};
 use cbx_engine::ViewFilterState;
 #[cfg(test)]
 use cbx_model::GroupId;
-use cbx_model::{ClipItem, ClipItemId, ClipKind, FilterTab, SmartSubtype};
+use cbx_model::{ClipItem, ClipItemId, ClipKind, ClipSummary, FilterTab, SmartSubtype};
 use cbx_ui_primitives::sync_readonly_textarea;
 use gpui_kit::{Context, ListOffset, Window, px};
 
@@ -32,6 +32,21 @@ use super::{
 /// Logical baseline container span used to pick the initial quantized GPU bucket for slim-mode
 /// hover preview images so default image cards never upscale 128px list thumbnails.
 const HOVER_PREVIEW_BASE_CONTAINER_LOGICAL: f32 = 260.0;
+
+/// Returns whether a cached [`ClipItem`] summary still matches the latest row summary across
+/// every mutable content/metadata field rendered by the preview pane or hover card.
+fn clip_summary_matches_cached(cached: &ClipSummary, latest: &ClipSummary) -> bool {
+    cached.id == latest.id
+        && cached.updated_at_ms == latest.updated_at_ms
+        && cached.is_pinned == latest.is_pinned
+        && cached.pin_order == latest.pin_order
+        && cached.group_id == latest.group_id
+        && cached.alias == latest.alias
+        && cached.ocr_text == latest.ocr_text
+        && cached.derived_text == latest.derived_text
+        && cached.tags == latest.tags
+        && cached.use_count == latest.use_count
+}
 
 impl HistoryPanel {
     /// Shows a standard transient toast message (`2.8s`).
@@ -191,8 +206,6 @@ impl HistoryPanel {
 
         self.rows = Rc::from(combined);
         self.multi_selection.retain_in_rows(&self.rows);
-        self.selected_item = None;
-        self.prepared_preview = None;
         let row_stride = self.current_list_row_stride(&cfg);
         self.list_state
             .reset_with_uniform_height(self.rows.len(), px(row_stride));
@@ -305,15 +318,10 @@ impl HistoryPanel {
             }
             if loaded_previews < 2 && summary.byte_size <= MAX_SINGLE_CACHED_ITEM_BYTES as u64 {
                 loaded_previews += 1;
-                let valid_cached = self.item_cache.get(&summary.id).is_some_and(|(it, _)| {
-                    it.summary.updated_at_ms == summary.updated_at_ms
-                        && it.summary.is_pinned == summary.is_pinned
-                        && it.summary.pin_order == summary.pin_order
-                        && it.summary.group_id == summary.group_id
-                        && it.summary.alias == summary.alias
-                        && it.summary.ocr_text == summary.ocr_text
-                        && it.summary.tags == summary.tags
-                });
+                let valid_cached = self
+                    .item_cache
+                    .get(&summary.id)
+                    .is_some_and(|(it, _)| clip_summary_matches_cached(&it.summary, summary));
                 if !valid_cached && let Ok(item) = self.runtime.engine.load_cold_clip(summary.id) {
                     let prep = PreparedPreview::from_item(&item);
                     self.item_cache.insert(summary.id, (item, prep));
@@ -504,16 +512,7 @@ impl HistoryPanel {
                 });
                 let (item, prepared) = if let Some((it, prep)) =
                     self.item_cache.get(&id).filter(|(it, _)| {
-                        summary_hint.is_none_or(|s| {
-                            it.summary.updated_at_ms == s.updated_at_ms
-                                && it.summary.is_pinned == s.is_pinned
-                                && it.summary.pin_order == s.pin_order
-                                && it.summary.group_id == s.group_id
-                                && it.summary.alias == s.alias
-                                && it.summary.ocr_text == s.ocr_text
-                                && it.summary.derived_text == s.derived_text
-                                && it.summary.tags == s.tags
-                        })
+                        summary_hint.is_none_or(|s| clip_summary_matches_cached(&it.summary, s))
                     }) {
                     (it.clone(), prep.clone())
                 } else {
@@ -593,30 +592,23 @@ impl HistoryPanel {
                         .as_ref()
                         .is_some_and(|(cached_id, _)| *cached_id == id)
                         && !self.cached_image_needs_bucket_upgrade(desired_edge));
-                if self.selected_item.as_ref().is_some_and(|it| {
-                    it.summary.id == id
-                        && it.summary.updated_at_ms == summary.updated_at_ms
-                        && it.summary.derived_text == summary.derived_text
-                        && it.summary.tags == summary.tags
-                }) && self
-                    .prepared_preview
+                if self
+                    .selected_item
                     .as_ref()
-                    .is_some_and(|p| p.item_id == id)
+                    .is_some_and(|it| clip_summary_matches_cached(&it.summary, summary))
+                    && self
+                        .prepared_preview
+                        .as_ref()
+                        .is_some_and(|p| p.item_id == id)
                     && image_ready
                 {
                     return;
                 }
-                let resolved = if let Some((it, prep)) =
-                    self.item_cache.get(&id).filter(|(it, _)| {
-                        it.summary.updated_at_ms == summary.updated_at_ms
-                            && it.summary.is_pinned == summary.is_pinned
-                            && it.summary.pin_order == summary.pin_order
-                            && it.summary.group_id == summary.group_id
-                            && it.summary.alias == summary.alias
-                            && it.summary.ocr_text == summary.ocr_text
-                            && it.summary.derived_text == summary.derived_text
-                            && it.summary.tags == summary.tags
-                    }) {
+                let resolved = if let Some((it, prep)) = self
+                    .item_cache
+                    .get(&id)
+                    .filter(|(it, _)| clip_summary_matches_cached(&it.summary, summary))
+                {
                     Some((it.clone(), prep.clone()))
                 } else {
                     self.runtime.engine.load_cold_clip(id).ok().map(|item| {
@@ -991,6 +983,42 @@ impl HistoryPanel {
     #[cfg(test)]
     pub(crate) fn test_search_input_value(&self, cx: &gpui_kit::App) -> String {
         self.search_input.read(cx).value().to_string()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_image_zoom_pan_state(&self) -> (bool, f32, (f32, f32)) {
+        (
+            self.image_actual_size,
+            self.image_zoom_factor,
+            self.image_pan,
+        )
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_set_image_zoom_pan_state(
+        &mut self,
+        actual_size: bool,
+        zoom_factor: f32,
+        pan: (f32, f32),
+    ) {
+        self.image_actual_size = actual_size;
+        self.image_zoom_factor = zoom_factor;
+        self.image_pan = pan;
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_selected_item_snapshot(&self) -> Option<ClipItem> {
+        self.selected_item.clone()
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_prepared_preview_item_id(&self) -> Option<ClipItemId> {
+        self.prepared_preview.as_ref().map(|p| p.item_id)
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_select_clip_by_id(&mut self, id: ClipItemId, cx: &mut Context<'_, Self>) {
+        self.select_clip_by_id(id, cx);
     }
 
     pub(super) fn current_copied_label(&mut self) -> Option<String> {
