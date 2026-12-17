@@ -1,0 +1,582 @@
+//! Pure-Rust `zbus` client for the GNOME Shell Wayland companion bridge (`org.clipboardx.GnomeBridge`).
+//!
+//! Communicates exclusively over the active user's local D-Bus session bus without spawning
+//! external D-Bus CLI subprocesses. Provides event-driven `ClipboardChanged` signal watching,
+//! bounded MIME transfers, single-MIME write/clear operations, and foreground window metadata
+//! queries (`app_name`, `wm_class`, `title`, `is_fullscreen`, `pid`, and running desktop apps).
+
+use std::collections::HashSet;
+
+use cbx_model::{ActiveWindowInfo, ClipboardPayload, ClipboardWriteBatch};
+use cbx_platform_shared::{encode_uri_list_paths, normalize_html_for_clipboard_write};
+
+use super::gnome_extension::GNOME_BRIDGE_PROTOCOL_VERSION;
+
+const MAX_SANITARY_MIME_COUNT: usize = 256;
+const MAX_SANITARY_MIME_LEN: usize = 256;
+const MAX_RUNNING_APPS_COUNT: usize = 128;
+
+/// Raw foreground window metadata returned by `org.clipboardx.GnomeBridge.GetActiveWindow`.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GnomeActiveWindowRecord {
+    pub app_name: String,
+    pub wm_class: String,
+    pub title: String,
+    pub is_fullscreen: bool,
+    pub pid: u32,
+}
+
+/// Validates whether a reported bridge protocol version is compatible with this client.
+pub const fn is_gnome_bridge_protocol_compatible(version: Option<u32>) -> bool {
+    matches!(version, Some(ver) if ver >= GNOME_BRIDGE_PROTOCOL_VERSION)
+}
+
+fn sanitize_single_line_label(raw: &str, max_chars: usize) -> Option<String> {
+    let cleaned: String = raw
+        .trim()
+        .chars()
+        .filter(|ch| !ch.is_control())
+        .take(max_chars)
+        .collect();
+    let trimmed = cleaned.trim();
+    (!trimmed.is_empty()).then(|| trimmed.to_owned())
+}
+
+/// Sanitizes MIME type lists returned by the GNOME Shell bridge, stripping control characters,
+/// rejecting empty or overly long entries, deduplicating case-sensitively, and bounding count.
+pub fn sanitize_gnome_mime_list(raw: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    let mut out = Vec::with_capacity(raw.len().min(MAX_SANITARY_MIME_COUNT));
+    for item in raw {
+        let trimmed = item.trim();
+        if trimmed.is_empty()
+            || trimmed.len() > MAX_SANITARY_MIME_LEN
+            || trimmed.bytes().any(|b| b < 0x20 || b == 0x7f)
+        {
+            continue;
+        }
+        if seen.insert(trimmed.to_owned()) {
+            out.push(trimmed.to_owned());
+            if out.len() >= MAX_SANITARY_MIME_COUNT {
+                break;
+            }
+        }
+    }
+    out
+}
+
+/// Converts a raw GNOME bridge foreground window tuple into canonical [`ActiveWindowInfo`].
+pub fn map_gnome_active_window(record: &GnomeActiveWindowRecord) -> ActiveWindowInfo {
+    let wm_class = sanitize_single_line_label(&record.wm_class, 160);
+    let app_name = sanitize_single_line_label(&record.app_name, 160).or_else(|| wm_class.clone());
+    let app_id = wm_class.or_else(|| app_name.clone());
+    let window_title = sanitize_single_line_label(&record.title, 512);
+    ActiveWindowInfo {
+        app_name,
+        app_id,
+        window_title,
+    }
+}
+
+/// Returns `true` when the GNOME Shell active window belongs to the current ClipboardX process
+/// or identifies itself with ClipboardX's Wayland `app_id` / `wm_class`.
+pub fn is_own_clipboardx_window(record: &GnomeActiveWindowRecord, own_pid: u32) -> bool {
+    if own_pid != 0 && record.pid == own_pid {
+        return true;
+    }
+    let matches_self = |raw: &str| {
+        let lower = raw.trim().to_ascii_lowercase();
+        lower == "clipboardx"
+            || lower.starts_with("clipboardx.")
+            || lower == "io.github.gxszone.clipboardx"
+    };
+    matches_self(&record.wm_class) || matches_self(&record.app_name)
+}
+
+/// Deduplicates, filters out ClipboardX itself, and sorts running desktop application labels.
+pub fn filter_gnome_running_apps(raw: Vec<String>) -> Vec<String> {
+    let mut seen_lower = HashSet::new();
+    let mut apps = Vec::new();
+    for entry in raw {
+        let Some(clean) = sanitize_single_line_label(&entry, 160) else {
+            continue;
+        };
+        let lower = clean.to_ascii_lowercase();
+        if lower == "clipboardx"
+            || lower.starts_with("clipboardx.")
+            || lower == "io.github.gxszone.clipboardx"
+        {
+            continue;
+        }
+        if seen_lower.insert(lower) {
+            apps.push(clean);
+            if apps.len() >= MAX_RUNNING_APPS_COUNT {
+                break;
+            }
+        }
+    }
+    apps.sort_by_key(|name| name.to_ascii_lowercase());
+    apps
+}
+
+/// Selects the optimal single `(mime_type, bytes)` representation for GNOME Shell's
+/// `Meta.SelectionSourceMemory`, which serves one MIME per source instance.
+///
+/// For `RichText`, prefers `text/plain;charset=utf-8` whenever non-empty so pasting works
+/// universally across terminals, editors, and browsers instead of failing silently in plain-text
+/// targets when only `text/html` is advertised.
+pub fn select_gnome_single_mime_payload(batch: &ClipboardWriteBatch) -> (&'static str, Vec<u8>) {
+    match &batch.primary {
+        ClipboardPayload::Text { plain } => ("text/plain;charset=utf-8", plain.as_bytes().to_vec()),
+        ClipboardPayload::RichText { plain, html, rtf } => {
+            if !plain.is_empty() {
+                return ("text/plain;charset=utf-8", plain.as_bytes().to_vec());
+            }
+            if let Some(h) = html {
+                let clean = normalize_html_for_clipboard_write(h);
+                if !clean.is_empty() {
+                    return ("text/html", clean.into_bytes());
+                }
+            }
+            if let Some(r) = rtf
+                && !r.is_empty()
+            {
+                return ("text/rtf", r.as_bytes().to_vec());
+            }
+            ("text/plain;charset=utf-8", Vec::new())
+        }
+        ClipboardPayload::Image { png_bytes, .. } => ("image/png", png_bytes.clone()),
+        ClipboardPayload::Files { paths } => {
+            ("text/uri-list", encode_uri_list_paths(paths).into_bytes())
+        }
+    }
+}
+
+#[cfg(target_os = "linux")]
+pub(crate) use linux_imp::{
+    GnomeBridgeWatcherHandle, gnome_bridge_clear, gnome_bridge_list_mimes,
+    gnome_bridge_list_running_apps, gnome_bridge_query_active_window, gnome_bridge_read_mime,
+    gnome_bridge_write_batch, probe_gnome_bridge_active, spawn_gnome_bridge_watcher,
+};
+
+#[cfg(target_os = "linux")]
+mod linux_imp {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::{Arc, Mutex, mpsc};
+    use std::thread::{self, JoinHandle};
+    use std::time::Duration;
+
+    use cbx_model::{ClipboardWriteBatch, PlatformError};
+    use zbus::blocking::{Connection, MessageIterator, Proxy};
+    use zbus::message::Type as MessageType;
+
+    use super::{
+        GnomeActiveWindowRecord, is_gnome_bridge_protocol_compatible, sanitize_gnome_mime_list,
+        select_gnome_single_mime_payload,
+    };
+    use crate::ffi::dbus::has_live_dbus_session_bus;
+    use crate::ffi::gnome_extension::{
+        GNOME_BRIDGE_DBUS_IFACE, GNOME_BRIDGE_DBUS_NAME, GNOME_BRIDGE_DBUS_PATH,
+    };
+
+    const BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_millis(160);
+    const BRIDGE_RPC_TIMEOUT: Duration = Duration::from_millis(1800);
+    const MAX_BRIDGE_WORKERS: usize = 6;
+
+    static INFLIGHT_BRIDGE_WORKERS: std::sync::atomic::AtomicUsize =
+        std::sync::atomic::AtomicUsize::new(0);
+
+    struct BridgeWorkerSlot;
+
+    impl BridgeWorkerSlot {
+        fn try_acquire() -> Option<Self> {
+            let mut cur = INFLIGHT_BRIDGE_WORKERS.load(Ordering::Acquire);
+            loop {
+                if cur >= MAX_BRIDGE_WORKERS {
+                    return None;
+                }
+                match INFLIGHT_BRIDGE_WORKERS.compare_exchange_weak(
+                    cur,
+                    cur + 1,
+                    Ordering::AcqRel,
+                    Ordering::Acquire,
+                ) {
+                    Ok(_) => return Some(Self),
+                    Err(next) => cur = next,
+                }
+            }
+        }
+    }
+
+    impl Drop for BridgeWorkerSlot {
+        fn drop(&mut self) {
+            INFLIGHT_BRIDGE_WORKERS.fetch_sub(1, Ordering::AcqRel);
+        }
+    }
+
+    fn run_bridge_rpc<T, F>(timeout: Duration, op: F) -> Option<T>
+    where
+        T: Send + 'static,
+        F: FnOnce(&Connection) -> Option<T> + Send + 'static,
+    {
+        if !has_live_dbus_session_bus() {
+            return None;
+        }
+        let slot = BridgeWorkerSlot::try_acquire()?;
+        let (tx, rx) = mpsc::channel();
+        thread::Builder::new()
+            .name("cbx-gnome-bridge-rpc".to_owned())
+            .spawn(move || {
+                let _slot = slot;
+                let res = Connection::session().ok().and_then(|conn| op(&conn));
+                let _ = tx.send(res);
+            })
+            .ok()?;
+        rx.recv_timeout(timeout).ok().flatten()
+    }
+
+    fn make_bridge_proxy(conn: &Connection) -> Option<Proxy<'_>> {
+        Proxy::new(
+            conn,
+            GNOME_BRIDGE_DBUS_NAME,
+            GNOME_BRIDGE_DBUS_PATH,
+            GNOME_BRIDGE_DBUS_IFACE,
+        )
+        .ok()
+    }
+
+    /// Probes live availability of `org.clipboardx.GnomeBridge` without caching permanently so
+    /// newly enabled extensions become usable immediately upon re-check.
+    pub(crate) fn probe_gnome_bridge_active() -> bool {
+        let version = run_bridge_rpc(BRIDGE_PROBE_TIMEOUT, |conn| {
+            let dbus = Proxy::new(
+                conn,
+                "org.freedesktop.DBus",
+                "/org/freedesktop/DBus",
+                "org.freedesktop.DBus",
+            )
+            .ok()?;
+            let owned: bool = dbus
+                .call("NameHasOwner", &(GNOME_BRIDGE_DBUS_NAME,))
+                .unwrap_or(false);
+            if !owned {
+                return None;
+            }
+            let proxy = make_bridge_proxy(conn)?;
+            proxy.call::<_, _, u32>("GetVersion", &()).ok()
+        });
+        is_gnome_bridge_protocol_compatible(version)
+    }
+
+    pub(crate) fn gnome_bridge_list_mimes() -> Result<Vec<String>, PlatformError> {
+        run_bridge_rpc(BRIDGE_RPC_TIMEOUT, |conn| {
+            let proxy = make_bridge_proxy(conn)?;
+            let mimes: Vec<String> = proxy.call("ListMimeTypes", &()).ok()?;
+            Some(sanitize_gnome_mime_list(mimes))
+        })
+        .ok_or_else(|| {
+            PlatformError::Unsupported("GNOME Shell clipboard bridge unavailable".to_owned())
+        })
+    }
+
+    pub(crate) fn gnome_bridge_read_mime(mime: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        let mime_owned = mime.to_owned();
+        let bounded = u32::try_from(max_bytes).unwrap_or(u32::MAX);
+        let mut bytes = run_bridge_rpc(BRIDGE_RPC_TIMEOUT, move |conn| {
+            let proxy = make_bridge_proxy(conn)?;
+            let data: Vec<u8> = proxy.call("ReadMime", &(mime_owned, bounded)).ok()?;
+            (!data.is_empty()).then_some(data)
+        })?;
+        if bytes.len() > max_bytes {
+            bytes.truncate(max_bytes);
+        }
+        if mime.starts_with("text/") || mime == "UTF8_STRING" {
+            cbx_platform_shared::trim_utf8_bytes_to_char_boundary(&mut bytes);
+        }
+        Some(bytes)
+    }
+
+    pub(crate) fn gnome_bridge_write_batch(
+        batch: &ClipboardWriteBatch,
+    ) -> Result<(), PlatformError> {
+        let (mime, payload) = select_gnome_single_mime_payload(batch);
+        let mime_owned = mime.to_owned();
+        let ok = run_bridge_rpc(BRIDGE_RPC_TIMEOUT, move |conn| {
+            let proxy = make_bridge_proxy(conn)?;
+            proxy
+                .call::<_, _, bool>("WriteMime", &(mime_owned, payload))
+                .ok()
+        })
+        .unwrap_or(false);
+        if ok {
+            Ok(())
+        } else {
+            Err(PlatformError::Unsupported(
+                "GNOME Shell clipboard bridge write unavailable".to_owned(),
+            ))
+        }
+    }
+
+    pub(crate) fn gnome_bridge_clear() -> Result<(), PlatformError> {
+        let ok = run_bridge_rpc(BRIDGE_RPC_TIMEOUT, |conn| {
+            let proxy = make_bridge_proxy(conn)?;
+            proxy.call::<_, _, bool>("Clear", &()).ok()
+        })
+        .unwrap_or(false);
+        if ok {
+            Ok(())
+        } else {
+            Err(PlatformError::Unsupported(
+                "GNOME Shell clipboard bridge clear unavailable".to_owned(),
+            ))
+        }
+    }
+
+    pub(crate) fn gnome_bridge_query_active_window() -> Option<GnomeActiveWindowRecord> {
+        run_bridge_rpc(BRIDGE_PROBE_TIMEOUT, |conn| {
+            let proxy = make_bridge_proxy(conn)?;
+            let (app_name, wm_class, title, is_fullscreen, pid): (
+                String,
+                String,
+                String,
+                bool,
+                u32,
+            ) = proxy.call("GetActiveWindow", &()).ok()?;
+            Some(GnomeActiveWindowRecord {
+                app_name,
+                wm_class,
+                title,
+                is_fullscreen,
+                pid,
+            })
+        })
+    }
+
+    pub(crate) fn gnome_bridge_list_running_apps() -> Vec<String> {
+        run_bridge_rpc(BRIDGE_PROBE_TIMEOUT, |conn| {
+            let proxy = make_bridge_proxy(conn)?;
+            let apps: Vec<String> = proxy.call("ListRunningApps", &()).ok()?;
+            Some(super::filter_gnome_running_apps(apps))
+        })
+        .unwrap_or_default()
+    }
+
+    /// Running background subscription to `org.clipboardx.GnomeBridge.ClipboardChanged`.
+    pub(crate) struct GnomeBridgeWatcherHandle {
+        stop_flag: Arc<AtomicBool>,
+        conn: Arc<Mutex<Option<Connection>>>,
+        worker: Mutex<Option<JoinHandle<()>>>,
+    }
+
+    impl GnomeBridgeWatcherHandle {
+        pub(crate) fn stop(&self) {
+            self.stop_flag.store(true, Ordering::Release);
+            if let Ok(mut slot) = self.conn.lock()
+                && let Some(conn) = slot.take()
+            {
+                // Closing the dedicated D-Bus connection immediately wakes `MessageIterator::next`.
+                let _ = conn.close();
+            }
+            if let Ok(mut slot) = self.worker.lock()
+                && let Some(handle) = slot.take()
+                && handle.thread().id() != thread::current().id()
+            {
+                let _ = handle.join();
+            }
+        }
+    }
+
+    impl Drop for GnomeBridgeWatcherHandle {
+        fn drop(&mut self) {
+            self.stop();
+        }
+    }
+
+    pub(crate) fn spawn_gnome_bridge_watcher<F>(
+        mut on_change: F,
+    ) -> Result<GnomeBridgeWatcherHandle, PlatformError>
+    where
+        F: FnMut(u64, Vec<String>) + Send + 'static,
+    {
+        if !has_live_dbus_session_bus() || !probe_gnome_bridge_active() {
+            return Err(PlatformError::Unsupported(
+                "GNOME Shell clipboard bridge is not active".to_owned(),
+            ));
+        }
+
+        let conn = Connection::session().map_err(|err| {
+            PlatformError::Clipboard(format!("GNOME bridge D-Bus session failed: {err}"))
+        })?;
+        let match_rule = zbus::MatchRule::builder()
+            .msg_type(MessageType::Signal)
+            .interface(GNOME_BRIDGE_DBUS_IFACE)
+            .and_then(|b| b.path(GNOME_BRIDGE_DBUS_PATH))
+            .and_then(|b| b.member("ClipboardChanged"))
+            .map(|b| b.build())
+            .map_err(|err| {
+                PlatformError::Clipboard(format!("GNOME bridge signal rule failed: {err}"))
+            })?;
+
+        let stream =
+            MessageIterator::for_match_rule(match_rule, &conn, Some(64)).map_err(|err| {
+                PlatformError::Clipboard(format!("GNOME bridge signal subscription failed: {err}"))
+            })?;
+
+        let stop_flag = Arc::new(AtomicBool::new(false));
+        let conn_slot = Arc::new(Mutex::new(Some(conn)));
+        let worker_stop = Arc::clone(&stop_flag);
+        let worker_conn = Arc::clone(&conn_slot);
+
+        let handle = thread::Builder::new()
+            .name("cbx-gnome-bridge-watch".to_owned())
+            .spawn(move || {
+                for msg_res in stream {
+                    if worker_stop.load(Ordering::Acquire) {
+                        break;
+                    }
+                    let Ok(msg) = msg_res else {
+                        break;
+                    };
+                    if let Ok((generation, raw_mimes)) =
+                        msg.body().deserialize::<(u64, Vec<String>)>()
+                    {
+                        let mimes = sanitize_gnome_mime_list(raw_mimes);
+                        on_change(generation, mimes);
+                    }
+                }
+                if let Ok(mut slot) = worker_conn.lock() {
+                    let _ = slot.take();
+                }
+            })
+            .map_err(|err| {
+                PlatformError::Clipboard(format!("spawn GNOME bridge watcher failed: {err}"))
+            })?;
+
+        Ok(GnomeBridgeWatcherHandle {
+            stop_flag,
+            conn: conn_slot,
+            worker: Mutex::new(Some(handle)),
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use cbx_model::ClipboardSensitivity;
+    use proptest::prelude::*;
+
+    use super::*;
+
+    #[test]
+    fn counterexample_gnome_active_window_mapping_handles_missing_names_and_own_process() {
+        let firefox = GnomeActiveWindowRecord {
+            app_name: "Firefox".to_owned(),
+            wm_class: "firefox".to_owned(),
+            title: "ClipboardX Issues\u{0007}".to_owned(),
+            is_fullscreen: false,
+            pid: 4242,
+        };
+        let info = map_gnome_active_window(&firefox);
+        assert_eq!(info.app_name.as_deref(), Some("Firefox"));
+        assert_eq!(info.app_id.as_deref(), Some("firefox"));
+        assert_eq!(info.window_title.as_deref(), Some("ClipboardX Issues"));
+        assert!(!is_own_clipboardx_window(&firefox, 9999));
+
+        let fallback = GnomeActiveWindowRecord {
+            app_name: "   ".to_owned(),
+            wm_class: "org.wezfurlong.wezterm".to_owned(),
+            title: "".to_owned(),
+            is_fullscreen: true,
+            pid: 1001,
+        };
+        let fallback_info = map_gnome_active_window(&fallback);
+        assert_eq!(
+            fallback_info.app_name.as_deref(),
+            Some("org.wezfurlong.wezterm")
+        );
+        assert_eq!(
+            fallback_info.app_id.as_deref(),
+            Some("org.wezfurlong.wezterm")
+        );
+        assert_eq!(fallback_info.window_title, None);
+
+        let own_by_pid = GnomeActiveWindowRecord {
+            app_name: "Unknown".to_owned(),
+            wm_class: "unknown".to_owned(),
+            title: "Panel".to_owned(),
+            is_fullscreen: false,
+            pid: 7777,
+        };
+        assert!(is_own_clipboardx_window(&own_by_pid, 7777));
+
+        let own_by_class = GnomeActiveWindowRecord {
+            app_name: String::new(),
+            wm_class: "io.github.gxszone.ClipboardX".to_owned(),
+            title: String::new(),
+            is_fullscreen: false,
+            pid: 0,
+        };
+        assert!(is_own_clipboardx_window(&own_by_class, 9999));
+    }
+
+    #[test]
+    fn counterexample_gnome_single_mime_prefers_plain_text_for_rich_text_universal_paste() {
+        let rich = ClipboardWriteBatch {
+            primary: ClipboardPayload::RichText {
+                plain: "hello terminal".to_owned(),
+                html: Some("<b>hello terminal</b>".to_owned()),
+                rtf: None,
+            },
+            native_formats: Vec::new(),
+            sensitivity: ClipboardSensitivity::Standard,
+            staged_file_paths: Vec::new(),
+        };
+        let (mime, bytes) = select_gnome_single_mime_payload(&rich);
+        assert_eq!(mime, "text/plain;charset=utf-8");
+        assert_eq!(bytes, b"hello terminal");
+
+        let html_only = ClipboardWriteBatch {
+            primary: ClipboardPayload::RichText {
+                plain: String::new(),
+                html: Some("<p>rich</p>".to_owned()),
+                rtf: None,
+            },
+            native_formats: Vec::new(),
+            sensitivity: ClipboardSensitivity::Standard,
+            staged_file_paths: Vec::new(),
+        };
+        let (mime_html, bytes_html) = select_gnome_single_mime_payload(&html_only);
+        assert_eq!(mime_html, "text/html");
+        assert!(String::from_utf8_lossy(&bytes_html).contains("rich"));
+    }
+
+    #[test]
+    fn counterexample_running_apps_filter_strips_clipboardx_and_deduplicates_case_insensitively() {
+        let apps = filter_gnome_running_apps(vec![
+            "ClipboardX".to_owned(),
+            "io.github.gxszone.ClipboardX".to_owned(),
+            "Firefox".to_owned(),
+            "firefox".to_owned(),
+            "  Alacritty \n".to_owned(),
+            "".to_owned(),
+        ]);
+        assert_eq!(apps, vec!["Alacritty".to_owned(), "Firefox".to_owned()]);
+    }
+
+    proptest! {
+        #[test]
+        fn property_mime_sanitizer_bounds_count_strips_controls_and_deduplicates(
+            items in prop::collection::vec(".*", 0..320)
+        ) {
+            let clean = sanitize_gnome_mime_list(items);
+            prop_assert!(clean.len() <= MAX_SANITARY_MIME_COUNT);
+            let mut seen = HashSet::new();
+            for mime in &clean {
+                prop_assert!(!mime.is_empty());
+                prop_assert!(mime.len() <= MAX_SANITARY_MIME_LEN);
+                prop_assert!(mime.bytes().all(|b| b >= 0x20 && b != 0x7f));
+                prop_assert!(seen.insert(mime.as_str()));
+            }
+        }
+    }
+}

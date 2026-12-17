@@ -419,6 +419,7 @@ fn should_preinit_logging_for_cli(args: &[String]) -> bool {
                 | "--toggle"
                 | "--diagnose"
                 | "--smoke-test"
+                | daemon::INSTALL_GNOME_EXTENSION_CLI_FLAG
                 | daemon::UI_WORKER_CLI_FLAG
                 | daemon::DAEMON_SMOKE_CLI_FLAG
                 | daemon::ISOLATED_SECRET_CLI_FLAG
@@ -491,6 +492,9 @@ fn main() -> ExitCode {
     }
     if daemon::has_flag(&cli_args, daemon::SYNC_WEBDAV_ONCE_CLI_FLAG) {
         return run_sync_webdav_once();
+    }
+    if daemon::has_flag(&cli_args, daemon::INSTALL_GNOME_EXTENSION_CLI_FLAG) {
+        return launch::run_install_companion_bridge_cli();
     }
 
     let smoke_cfg = parse_smoke_launch_config(

@@ -68,6 +68,12 @@ pub const fn is_portal_remote_desktop_supported(version_property: Option<u32>) -
     matches!(version_property, Some(ver) if ver >= 2)
 }
 
+/// Evaluates a typed `org.freedesktop.portal.Clipboard.version` property query,
+/// returning `true` exclusively when the portal interface reports `version >= 1`.
+pub const fn is_portal_clipboard_supported(version_property: Option<u32>) -> bool {
+    matches!(version_property, Some(ver) if ver >= 1)
+}
+
 /// Parses a D-Bus `Properties.Get("org.freedesktop.Secret.Collection", "Locked")` text reply,
 /// returning `true` exclusively when the query succeeded and confirmed `Locked == false`.
 pub fn parse_secret_collection_unlocked_reply(exit_ok: bool, stdout: &str) -> bool {
@@ -103,8 +109,9 @@ pub fn encode_dbus_file_uri(path: &Path) -> Option<String> {
 
 #[cfg(target_os = "linux")]
 pub(crate) use linux_imp::{
-    has_live_dbus_session_bus, probe_portal_global_shortcuts, probe_portal_remote_desktop,
-    probe_secret_service_unlocked, probe_status_notifier_watcher, try_file_manager_show_item,
+    has_live_dbus_session_bus, probe_portal_clipboard, probe_portal_global_shortcuts,
+    probe_portal_remote_desktop, probe_secret_service_unlocked, probe_status_notifier_watcher,
+    try_file_manager_show_item,
 };
 
 #[cfg(target_os = "linux")]
@@ -117,8 +124,9 @@ mod linux_imp {
     use zbus::blocking::{Connection, Proxy};
 
     use super::{
-        encode_dbus_file_uri, has_dbus_session_bus_with, is_portal_global_shortcuts_supported,
-        is_portal_remote_desktop_supported, is_secret_collection_unlocked,
+        encode_dbus_file_uri, has_dbus_session_bus_with, is_portal_clipboard_supported,
+        is_portal_global_shortcuts_supported, is_portal_remote_desktop_supported,
+        is_secret_collection_unlocked,
     };
 
     const DBUS_PROBE_TIMEOUT: Duration = Duration::from_millis(200);
@@ -240,6 +248,23 @@ mod linux_imp {
                 proxy.get_property::<u32>("version").ok()
             });
             is_portal_remote_desktop_supported(version)
+        })
+    }
+
+    pub(crate) fn probe_portal_clipboard() -> bool {
+        static PORTAL_CLIPBOARD_READY: OnceLock<bool> = OnceLock::new();
+        *PORTAL_CLIPBOARD_READY.get_or_init(|| {
+            let version = run_dbus_session_with_timeout(DBUS_PROBE_TIMEOUT, |conn| {
+                let proxy = Proxy::new(
+                    conn,
+                    "org.freedesktop.portal.Desktop",
+                    "/org/freedesktop/portal/desktop",
+                    "org.freedesktop.portal.Clipboard",
+                )
+                .ok()?;
+                proxy.get_property::<u32>("version").ok()
+            });
+            is_portal_clipboard_supported(version)
         })
     }
 

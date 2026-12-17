@@ -146,6 +146,10 @@ pub enum ClipboardWatchMode {
     EventDriven,
     /// Native Wayland `ext-data-control-v1` / `zwlr-data-control-v1` streaming event watch.
     WaylandDataControlEventStream,
+    /// GNOME Shell Wayland companion D-Bus bridge (`org.clipboardx.GnomeBridge`) event stream.
+    WaylandGnomeShellBridge,
+    /// XDG Desktop Portal `org.freedesktop.portal.Clipboard` session fallback (user-authorized).
+    WaylandPortalClipboard,
     /// Wayland controlled polling fallback (`wl-paste` / `data-control` probe).
     WaylandDataControlPolling,
     /// Wayland compositor restricts background clipboard observation (e.g. GNOME without data-control).
@@ -160,9 +164,55 @@ impl ClipboardWatchMode {
             self,
             Self::EventDriven
                 | Self::WaylandDataControlEventStream
+                | Self::WaylandGnomeShellBridge
+                | Self::WaylandPortalClipboard
                 | Self::WaylandDataControlPolling
         )
     }
+}
+
+/// Lifecycle state of an optional desktop-shell companion bridge extension (such as the
+/// GNOME Shell Wayland bridge required when a compositor omits `ext-data-control-v1`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub enum DesktopCompanionBridgeStatus {
+    /// Active desktop session does not require a shell companion extension.
+    #[default]
+    NotApplicable,
+    /// Compositor restricts background clipboard/window access and the bridge is not installed.
+    NotInstalled,
+    /// Local companion extension files exist but are older than the version embedded in this build.
+    InstalledOutdated,
+    /// Companion extension files match this build, but the extension is disabled or not yet loaded.
+    InstalledInactive,
+    /// Companion extension is installed, enabled, and responding on the user D-Bus session bus.
+    Active,
+}
+
+impl DesktopCompanionBridgeStatus {
+    pub const fn is_applicable(self) -> bool {
+        !matches!(self, Self::NotApplicable)
+    }
+
+    pub const fn is_active(self) -> bool {
+        matches!(self, Self::Active)
+    }
+
+    pub const fn needs_install_or_update(self) -> bool {
+        matches!(self, Self::NotInstalled | Self::InstalledOutdated)
+    }
+}
+
+/// Outcome returned when installing or updating an optional desktop-shell companion bridge.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+pub struct CompanionBridgeInstallReport {
+    /// Absolute directory where the companion extension files were written.
+    pub install_dir: String,
+    /// Whether the desktop extension CLI enabled the extension immediately.
+    pub enabled_automatically: bool,
+    /// Whether logging out and back into the desktop session is needed before the shell loads it.
+    pub restart_session_recommended: bool,
+    /// Observed companion bridge status immediately after installation.
+    pub status_after: DesktopCompanionBridgeStatus,
 }
 
 /// OS pasteboard background read authorization state (such as macOS 15.4+ / Tahoe `NSPasteboard.accessBehavior`).
@@ -351,6 +401,8 @@ pub struct PlatformCapabilities {
     pub session: DisplaySession,
     pub clipboard_watch_mode: ClipboardWatchMode,
     pub clipboard_access_permission: ClipboardAccessPermission,
+    pub companion_bridge_status: DesktopCompanionBridgeStatus,
+    pub portal_clipboard: bool,
     pub accessibility_granted: bool,
     pub auto_paste: bool,
     pub auto_paste_requires_portal: bool,
@@ -389,6 +441,8 @@ impl PlatformCapabilities {
             session: DisplaySession::WindowsWin32,
             clipboard_watch_mode: ClipboardWatchMode::EventDriven,
             clipboard_access_permission: ClipboardAccessPermission::Granted,
+            companion_bridge_status: DesktopCompanionBridgeStatus::NotApplicable,
+            portal_clipboard: false,
             accessibility_granted: true,
             auto_paste: true,
             auto_paste_requires_portal: false,
@@ -427,6 +481,8 @@ impl PlatformCapabilities {
             session: DisplaySession::MacOsCocoa,
             clipboard_watch_mode: ClipboardWatchMode::EventDriven,
             clipboard_access_permission: ClipboardAccessPermission::Granted,
+            companion_bridge_status: DesktopCompanionBridgeStatus::NotApplicable,
+            portal_clipboard: false,
             accessibility_granted,
             auto_paste: accessibility_granted,
             auto_paste_requires_portal: false,
@@ -465,6 +521,8 @@ impl PlatformCapabilities {
             session: DisplaySession::LinuxX11,
             clipboard_watch_mode: ClipboardWatchMode::EventDriven,
             clipboard_access_permission: ClipboardAccessPermission::Granted,
+            companion_bridge_status: DesktopCompanionBridgeStatus::NotApplicable,
+            portal_clipboard: false,
             accessibility_granted: true,
             auto_paste: true,
             auto_paste_requires_portal: false,
@@ -510,10 +568,15 @@ impl PlatformCapabilities {
             },
             clipboard_watch_mode,
             clipboard_access_permission: ClipboardAccessPermission::Granted,
+            companion_bridge_status: DesktopCompanionBridgeStatus::NotApplicable,
+            portal_clipboard: false,
             accessibility_granted: true,
             auto_paste: false,
             auto_paste_requires_portal: false,
-            foreground_window_capture: false,
+            foreground_window_capture: matches!(
+                clipboard_watch_mode,
+                ClipboardWatchMode::WaylandGnomeShellBridge
+            ),
             confidential_marker_probe: clipboard_watch_mode.is_available(),
             global_hotkey_supported: false,
             portal_global_shortcuts: false,
@@ -570,6 +633,28 @@ impl PlatformCapabilities {
             self.auto_paste_requires_portal = true;
         }
         self
+    }
+
+    pub const fn with_portal_clipboard(mut self, supported: bool) -> Self {
+        self.portal_clipboard = supported;
+        self
+    }
+
+    pub const fn with_companion_bridge_status(
+        mut self,
+        status: DesktopCompanionBridgeStatus,
+    ) -> Self {
+        self.companion_bridge_status = status;
+        if status.is_active() {
+            self.foreground_window_capture = true;
+        }
+        self
+    }
+
+    /// Returns `true` when the settings center should surface the optional desktop-shell
+    /// companion bridge card (applicable GNOME Wayland sessions without native `data-control`).
+    pub const fn shows_companion_bridge_card(&self) -> bool {
+        self.companion_bridge_status.is_applicable()
     }
 
     pub const fn requires_clipboard_access_permission(&self) -> bool {
@@ -718,9 +803,12 @@ impl PlatformCapabilities {
             ClipboardAccessPermission::Granted => {}
         }
         match self.clipboard_watch_mode {
-            ClipboardWatchMode::EventDriven | ClipboardWatchMode::WaylandDataControlEventStream => {
-                CapabilityState::Supported
-            }
+            ClipboardWatchMode::EventDriven
+            | ClipboardWatchMode::WaylandDataControlEventStream
+            | ClipboardWatchMode::WaylandGnomeShellBridge => CapabilityState::Supported,
+            ClipboardWatchMode::WaylandPortalClipboard => CapabilityState::Degraded {
+                reason: CapabilityDegradeReason::RequiresPortalPermission,
+            },
             ClipboardWatchMode::WaylandDataControlPolling => CapabilityState::Degraded {
                 reason: CapabilityDegradeReason::AdaptivePollingFallback,
             },
@@ -879,6 +967,8 @@ mod tests {
 
         assert!(ClipboardWatchMode::EventDriven.is_available());
         assert!(ClipboardWatchMode::WaylandDataControlEventStream.is_available());
+        assert!(ClipboardWatchMode::WaylandGnomeShellBridge.is_available());
+        assert!(ClipboardWatchMode::WaylandPortalClipboard.is_available());
         assert!(ClipboardWatchMode::WaylandDataControlPolling.is_available());
         assert!(!ClipboardWatchMode::WaylandCompositorRestricted.is_available());
         assert!(!ClipboardWatchMode::Unavailable.is_available());
@@ -1098,6 +1188,8 @@ mod tests {
         let watch_modes = [
             ClipboardWatchMode::EventDriven,
             ClipboardWatchMode::WaylandDataControlEventStream,
+            ClipboardWatchMode::WaylandGnomeShellBridge,
+            ClipboardWatchMode::WaylandPortalClipboard,
             ClipboardWatchMode::WaylandDataControlPolling,
             ClipboardWatchMode::WaylandCompositorRestricted,
             ClipboardWatchMode::Unavailable,
@@ -1195,5 +1287,34 @@ mod tests {
                 "autostart portal hint must only activate on Wayland"
             );
         }
+    }
+
+    #[test]
+    fn counterexample_gnome_bridge_and_portal_clipboard_states_are_honest() {
+        let bridged =
+            PlatformCapabilities::linux_wayland(true, ClipboardWatchMode::WaylandGnomeShellBridge)
+                .with_companion_bridge_status(DesktopCompanionBridgeStatus::Active);
+        assert_eq!(bridged.clipboard_watch_state(), CapabilityState::Supported);
+        assert!(bridged.foreground_window_capture);
+        assert!(bridged.confidential_marker_probe);
+        assert!(bridged.shows_companion_bridge_card());
+
+        let portal_only =
+            PlatformCapabilities::linux_wayland(true, ClipboardWatchMode::WaylandPortalClipboard)
+                .with_portal_clipboard(true)
+                .with_companion_bridge_status(DesktopCompanionBridgeStatus::NotInstalled);
+        assert_eq!(
+            portal_only.clipboard_watch_state(),
+            CapabilityState::Degraded {
+                reason: CapabilityDegradeReason::RequiresPortalPermission
+            }
+        );
+        assert!(!portal_only.foreground_window_capture);
+        assert!(portal_only.confidential_marker_probe);
+        assert!(portal_only.shows_companion_bridge_card());
+
+        assert!(!PlatformCapabilities::windows_desktop().shows_companion_bridge_card());
+        assert!(!PlatformCapabilities::macos_cocoa(true).shows_companion_bridge_card());
+        assert!(!PlatformCapabilities::linux_x11().shows_companion_bridge_card());
     }
 }

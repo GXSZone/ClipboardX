@@ -1,9 +1,11 @@
 //! Pure-safe Linux native Wayland [`WindowFrameBackend`] and [`WindowFocusBackend`] implementations.
 //!
 //! Under native Wayland, the compositor owns global window placement and focus arbitration.
-//! These backends record shared chrome metrics in `cbx_model::global_window_chrome()` and degrade
-//! global screen-coordinate or external focus-stealing operations cleanly to `None`, `false`, or
-//! `Err(PlatformError::Unsupported)` without panicking or reporting false success.
+//! When the optional GNOME Shell companion bridge (`org.clipboardx.GnomeBridge`) is active,
+//! foreground application metadata, fullscreen detection, own-window focus checks, and running
+//! desktop application lists are queried live over the local D-Bus session bus; otherwise these
+//! operations degrade cleanly to `None`, `false`, or `Err(PlatformError::Unsupported)` without
+//! panicking or reporting false success.
 
 use cbx_model::{
     ActiveWindowInfo, BASE_DPI, ForegroundWindowToken, HoverPopupPlacement, PlatformError,
@@ -119,6 +121,10 @@ impl WindowFrameBackend for LinuxWaylandWindowFrameBackend {
 
 impl WindowFocusBackend for LinuxWaylandWindowFocusBackend {
     fn query_active_window_info(&self) -> ActiveWindowInfo {
+        #[cfg(target_os = "linux")]
+        if let Some(rec) = crate::ffi::gnome_bridge::gnome_bridge_query_active_window() {
+            return crate::ffi::gnome_bridge::map_gnome_active_window(&rec);
+        }
         ActiveWindowInfo::default()
     }
 
@@ -140,11 +146,22 @@ impl WindowFocusBackend for LinuxWaylandWindowFocusBackend {
     }
 
     fn is_own_process_foreground(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(rec) = crate::ffi::gnome_bridge::gnome_bridge_query_active_window() {
+            return crate::ffi::gnome_bridge::is_own_clipboardx_window(&rec, std::process::id());
+        }
         false
     }
 
     fn list_running_desktop_apps(&self) -> Vec<String> {
-        Vec::new()
+        #[cfg(target_os = "linux")]
+        {
+            crate::ffi::gnome_bridge::gnome_bridge_list_running_apps()
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Vec::new()
+        }
     }
 
     fn foreground_caret_screen_rect(&self) -> Option<ScreenRect> {
@@ -152,6 +169,10 @@ impl WindowFocusBackend for LinuxWaylandWindowFocusBackend {
     }
 
     fn is_fullscreen_app_active(&self) -> bool {
+        #[cfg(target_os = "linux")]
+        if let Some(rec) = crate::ffi::gnome_bridge::gnome_bridge_query_active_window() {
+            return rec.is_fullscreen;
+        }
         false
     }
 

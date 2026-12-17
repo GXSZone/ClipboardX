@@ -6,35 +6,42 @@
 //! unavailable, plus real-time capability probing and `resume_baseline_epoch` post-pause resync.
 
 #[cfg(target_os = "linux")]
-use std::io;
+use std::io::{BufRead, BufReader};
 #[cfg(target_os = "linux")]
-use std::io::{BufRead, BufReader, Read, Write};
-#[cfg(target_os = "linux")]
-use std::process::{Child, Command, Stdio};
+use std::process::Child;
 #[cfg(target_os = "linux")]
 use std::sync::Arc;
 #[cfg(target_os = "linux")]
 use std::sync::Mutex;
-#[cfg(target_os = "linux")]
-use std::sync::OnceLock;
 #[cfg(target_os = "linux")]
 use std::sync::atomic::{AtomicBool, Ordering};
 #[cfg(target_os = "linux")]
 use std::thread;
 #[cfg(target_os = "linux")]
 use std::thread::JoinHandle;
-#[cfg(target_os = "linux")]
-use std::time::Duration;
-#[cfg(target_os = "linux")]
-use std::time::Instant;
 
 #[cfg(target_os = "linux")]
-use crate::ffi::child_reaper::{DetachedChildReaper, kill_and_reap_child_now};
+use crate::ffi::gnome_bridge::{
+    GnomeBridgeWatcherHandle, gnome_bridge_clear, gnome_bridge_list_mimes, gnome_bridge_read_mime,
+    gnome_bridge_write_batch, probe_gnome_bridge_active, spawn_gnome_bridge_watcher,
+};
+#[cfg(target_os = "linux")]
+use crate::ffi::portal_clipboard::{
+    PortalClipboardWatcherHandle, is_portal_clipboard_fallback_allowed, portal_clipboard_clear,
+    portal_clipboard_list_mimes, portal_clipboard_read_mime, portal_clipboard_write_batch,
+    spawn_portal_clipboard_watcher,
+};
 #[cfg(target_os = "linux")]
 use crate::ffi::wayland_data_control::{
     NativeDataControlAvailability, NativeWaylandWatcher, clear_native_selection, list_native_mimes,
     probe_native_availability, read_native_selection_mimes, start_native_watcher,
     write_native_selection_batch,
+};
+pub use crate::ffi::wl_cli::{build_wl_copy_args, wl_copy_help_supports_sensitive};
+#[cfg(target_os = "linux")]
+use crate::ffi::wl_cli::{
+    run_wl_copy_input, run_wl_paste_bounded, try_spawn_wl_paste_watch_child,
+    wl_copy_supports_sensitive_flag, wl_paste_supports_watch_flag,
 };
 
 use cbx_model::{
@@ -56,15 +63,9 @@ use cbx_platform_shared::{
 };
 
 #[cfg(target_os = "linux")]
-const WL_CMD_TIMEOUT: Duration = Duration::from_millis(650);
-#[cfg(target_os = "linux")]
 const MAX_WL_IMAGE_BYTES: usize = 32 * 1024 * 1024;
 #[cfg(target_os = "linux")]
 const WAYLAND_POLL_INTERVAL_MS: u64 = 350;
-#[cfg(target_os = "linux")]
-const MAX_DETACHED_WL_COPY_CHILDREN: usize = 16;
-#[cfg(target_os = "linux")]
-const WL_COPY_REAPER_POLL_INTERVAL: Duration = Duration::from_millis(200);
 
 /// Pure classifier mapping a `wl-paste --list-types` probe result into [`ClipboardWatchMode`].
 ///
@@ -104,6 +105,30 @@ pub fn classify_wayland_watch_probe_with_stream(
         return ClipboardWatchMode::WaylandCompositorRestricted;
     }
     ClipboardWatchMode::Unavailable
+}
+
+/// Resolves Wayland clipboard watch priority across native `ext/zwlr-data-control`, the GNOME
+/// Shell companion D-Bus bridge, optional XDG Portal Clipboard fallback, and `wl-paste` probes.
+pub const fn resolve_wayland_watch_mode_priority(
+    native_data_control_available: bool,
+    native_compositor_restricted: bool,
+    gnome_bridge_active: bool,
+    portal_clipboard_allowed: bool,
+    wl_paste_fallback: ClipboardWatchMode,
+) -> ClipboardWatchMode {
+    if native_data_control_available {
+        return ClipboardWatchMode::WaylandDataControlEventStream;
+    }
+    if gnome_bridge_active {
+        return ClipboardWatchMode::WaylandGnomeShellBridge;
+    }
+    if portal_clipboard_allowed {
+        return ClipboardWatchMode::WaylandPortalClipboard;
+    }
+    if native_compositor_restricted {
+        return ClipboardWatchMode::WaylandCompositorRestricted;
+    }
+    wl_paste_fallback
 }
 
 /// Pure classifier mapping a `wl-paste --list-types` probe result into [`ClipboardWatchMode`]
@@ -154,27 +179,6 @@ pub const fn should_probe_wayland_watch_event(
     }
 }
 
-/// Returns `true` when `wl-copy --help` advertises `--sensitive` (`wl-clipboard` 2.3.0+).
-pub fn wl_copy_help_supports_sensitive(help_text: &str) -> bool {
-    help_text
-        .split_ascii_whitespace()
-        .any(|tok| tok.trim_end_matches([',', ':']) == "--sensitive")
-}
-
-/// Builds the `wl-copy` argument list for `mime`, prepending `--sensitive` when writing
-/// confidential payloads on `wl-clipboard` 2.3.0+ (emitting `x-kde-passwordManagerHint`).
-pub fn build_wl_copy_args(
-    mime: &'static str,
-    confidential: bool,
-    supports_sensitive: bool,
-) -> Vec<&'static str> {
-    if confidential && supports_sensitive {
-        vec!["--sensitive", "--type", mime]
-    } else {
-        vec!["--type", mime]
-    }
-}
-
 /// Isolated Linux Wayland data-control clipboard backend.
 #[derive(Debug, Default, Clone, Copy)]
 pub struct LinuxWaylandClipboardBackend;
@@ -186,168 +190,19 @@ impl LinuxWaylandClipboardBackend {
 }
 
 #[cfg(target_os = "linux")]
-struct BoundedOutput {
-    success: bool,
-    stdout: Vec<u8>,
-    stderr: String,
-}
-
-#[cfg(target_os = "linux")]
-fn run_wl_cmd_bounded(bin: &str, args: &[&str], max_bytes: usize) -> Option<BoundedOutput> {
-    let mut child = Command::new(bin)
-        .args(args)
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::piped())
-        .spawn()
-        .ok()?;
-
-    let stdout_pipe = child.stdout.take()?;
-    let stderr_pipe = child.stderr.take()?;
-
-    let out_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stdout_pipe
-            .take((max_bytes as u64).saturating_add(1))
-            .read_to_end(&mut buf);
-        buf
-    });
-    let err_handle = thread::spawn(move || {
-        let mut buf = Vec::new();
-        let _ = stderr_pipe.take(4096).read_to_end(&mut buf);
-        String::from_utf8_lossy(&buf).into_owned()
-    });
-
-    let deadline = Instant::now() + WL_CMD_TIMEOUT;
-    let status = loop {
-        match child.try_wait() {
-            Ok(Some(st)) => break Some(st),
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    let _ = child.kill();
-                    let _ = child.wait();
-                    break None;
-                }
-                thread::sleep(Duration::from_millis(12));
-            }
-            Err(_) => {
-                let _ = child.kill();
-                let _ = child.wait();
-                break None;
-            }
-        }
-    }?;
-
-    let mut stdout = out_handle.join().ok()?;
-    let stderr = err_handle.join().unwrap_or_default();
-    if stdout.len() > max_bytes {
-        stdout.truncate(max_bytes);
-        if args
-            .iter()
-            .any(|arg| arg.starts_with("text/") || *arg == "UTF8_STRING")
-        {
-            cbx_platform_shared::trim_utf8_bytes_to_char_boundary(&mut stdout);
-        }
-    }
-    Some(BoundedOutput {
-        success: status.success(),
-        stdout,
-        stderr,
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn run_wl_paste_bounded(args: &[&str], max_bytes: usize) -> Option<BoundedOutput> {
-    run_wl_cmd_bounded("wl-paste", args, max_bytes)
-}
-
-#[cfg(target_os = "linux")]
-fn wl_copy_supports_sensitive_flag() -> bool {
-    static SUPPORTS_SENSITIVE: OnceLock<bool> = OnceLock::new();
-    *SUPPORTS_SENSITIVE.get_or_init(|| {
-        run_wl_cmd_bounded("wl-copy", &["--help"], 16 * 1024).is_some_and(|out| {
-            let combined = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), out.stderr);
-            wl_copy_help_supports_sensitive(&combined)
-        })
-    })
-}
-
-#[cfg(target_os = "linux")]
-fn reap_detached_wl_copy(child: Child) {
-    static REAPER: OnceLock<DetachedChildReaper<Child>> = OnceLock::new();
-    REAPER
-        .get_or_init(|| {
-            DetachedChildReaper::new(MAX_DETACHED_WL_COPY_CHILDREN, WL_COPY_REAPER_POLL_INTERVAL)
-        })
-        .enqueue(child);
-}
-
-#[cfg(target_os = "linux")]
-fn run_wl_copy_input(args: &[&str], payload_bytes: &[u8]) -> Result<(), PlatformError> {
-    let mut child = Command::new("wl-copy")
-        .args(args)
-        .stdin(Stdio::piped())
-        .stdout(Stdio::null())
-        .stderr(Stdio::null())
-        .spawn()
-        .map_err(|err| PlatformError::Clipboard(format!("spawn wl-copy failed: {err}")))?;
-
-    if let Some(mut stdin) = child.stdin.take()
-        && let Err(err) = stdin.write_all(payload_bytes)
-    {
-        drop(stdin);
-        // Reap the killed failed child inline rather than consuming a slot in the detached live
-        // selection reaper (which would risk evicting an active `wl-copy` serving clipboard data).
-        kill_and_reap_child_now(&mut child);
-        return Err(PlatformError::Clipboard(format!(
-            "write to wl-copy stdin failed: {err}"
-        )));
-    }
-
-    let deadline = Instant::now() + WL_CMD_TIMEOUT;
-    loop {
-        match child.try_wait() {
-            Ok(Some(status)) => {
-                if status.success() {
-                    return Ok(());
-                }
-                return Err(PlatformError::Clipboard(format!(
-                    "wl-copy exited with status {status}"
-                )));
-            }
-            Ok(None) => {
-                if Instant::now() >= deadline {
-                    // Do not kill `wl-copy` because compositors without daemon fork keep the
-                    // child alive to serve the active Wayland selection; hand off for async reap.
-                    reap_detached_wl_copy(child);
-                    return Ok(());
-                }
-                thread::sleep(Duration::from_millis(10));
-            }
-            Err(err) if err.kind() == io::ErrorKind::Interrupted => {
-                if Instant::now() >= deadline {
-                    reap_detached_wl_copy(child);
-                    return Ok(());
-                }
-            }
-            Err(err) => {
-                kill_and_reap_child_now(&mut child);
-                return Err(PlatformError::Clipboard(format!(
-                    "wait wl-copy failed: {err}"
-                )));
-            }
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
 fn write_wayland_batch_once(batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
     match write_native_selection_batch(batch) {
         Ok(()) => return Ok(()),
         Err(PlatformError::Unsupported(_)) => {}
         Err(err) => {
-            tracing::debug!(error = %err, "native Wayland selection write failed; trying wl-copy fallback");
+            tracing::debug!(error = %err, "native Wayland selection write failed; trying fallbacks");
         }
+    }
+    if gnome_bridge_write_batch(batch).is_ok() {
+        return Ok(());
+    }
+    if portal_clipboard_write_batch(batch).is_ok() {
+        return Ok(());
     }
     let confidential = batch.sensitivity.is_confidential();
     let supports_sensitive = confidential && wl_copy_supports_sensitive_flag();
@@ -380,17 +235,6 @@ fn write_wayland_batch_once(batch: &ClipboardWriteBatch) -> Result<(), PlatformE
 }
 
 #[cfg(target_os = "linux")]
-fn wl_paste_supports_watch_flag() -> bool {
-    static SUPPORTS_WATCH: OnceLock<bool> = OnceLock::new();
-    *SUPPORTS_WATCH.get_or_init(|| {
-        run_wl_paste_bounded(&["--help"], 16 * 1024).is_some_and(|out| {
-            let combined = format!("{}\n{}", String::from_utf8_lossy(&out.stdout), out.stderr);
-            combined.contains("--watch")
-        })
-    })
-}
-
-#[cfg(target_os = "linux")]
 fn list_wayland_formats() -> Result<Vec<String>, ClipboardWatchMode> {
     let has_display = std::env::var_os("WAYLAND_DISPLAY").is_some_and(|v| !v.is_empty());
     if !has_display {
@@ -399,6 +243,12 @@ fn list_wayland_formats() -> Result<Vec<String>, ClipboardWatchMode> {
     match list_native_mimes() {
         Ok(mimes) => return Ok(mimes),
         Err(NativeDataControlAvailability::CompositorRestricted) => {
+            if let Ok(mimes) = gnome_bridge_list_mimes() {
+                return Ok(mimes);
+            }
+            if let Ok(mimes) = portal_clipboard_list_mimes() {
+                return Ok(mimes);
+            }
             return Err(ClipboardWatchMode::WaylandCompositorRestricted);
         }
         Err(NativeDataControlAvailability::NoWaylandSocket) => {}
@@ -534,6 +384,28 @@ fn probe_wayland_transaction(
         )
     }) {
         return probe;
+    }
+
+    if let Ok(formats) = gnome_bridge_list_mimes() {
+        let mut reader = |mime: &str, max_bytes: usize| gnome_bridge_read_mime(mime, max_bytes);
+        return probe_wayland_transaction_with_reader(
+            formats,
+            check_confidential,
+            source_app_name,
+            source_app_id,
+            &mut reader,
+        );
+    }
+
+    if let Ok(formats) = portal_clipboard_list_mimes() {
+        let mut reader = |mime: &str, max_bytes: usize| portal_clipboard_read_mime(mime, max_bytes);
+        return probe_wayland_transaction_with_reader(
+            formats,
+            check_confidential,
+            source_app_name,
+            source_app_id,
+            &mut reader,
+        );
     }
 
     let Ok(formats) = list_wayland_formats() else {
@@ -719,38 +591,6 @@ fn run_polling_wayland_watcher(processor: &NativeChangeProcessor, stop_worker: &
 }
 
 #[cfg(target_os = "linux")]
-fn try_spawn_wl_paste_watch_child() -> Option<(Child, std::process::ChildStdout)> {
-    if !wl_paste_supports_watch_flag() {
-        return None;
-    }
-    let mut child = Command::new("wl-paste")
-        .args([
-            "--watch",
-            "sh",
-            "-c",
-            "printf '%s\\n' \"${CLIPBOARD_STATE:-data}\"",
-        ])
-        .stdin(Stdio::null())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::null())
-        .spawn()
-        .ok()?;
-    // Verify the child did not immediately fail (e.g. unsupported flag or compositor rejection).
-    thread::sleep(Duration::from_millis(35));
-    match child.try_wait() {
-        Ok(None) => {
-            let stdout = child.stdout.take()?;
-            Some((child, stdout))
-        }
-        Ok(Some(_)) | Err(_) => {
-            let _ = child.kill();
-            let _ = child.wait();
-            None
-        }
-    }
-}
-
-#[cfg(target_os = "linux")]
 struct NativeWaylandWatchSubscription {
     watcher: NativeWaylandWatcher,
 }
@@ -762,18 +602,49 @@ impl ClipboardWatchSubscription for NativeWaylandWatchSubscription {
     }
 }
 
+#[cfg(target_os = "linux")]
+struct GnomeBridgeWatchSubscription {
+    watcher: GnomeBridgeWatcherHandle,
+}
+
+#[cfg(target_os = "linux")]
+impl ClipboardWatchSubscription for GnomeBridgeWatchSubscription {
+    fn stop(&mut self) {
+        self.watcher.stop();
+    }
+}
+
+#[cfg(target_os = "linux")]
+struct PortalClipboardWatchSubscription {
+    watcher: PortalClipboardWatcherHandle,
+}
+
+#[cfg(target_os = "linux")]
+impl ClipboardWatchSubscription for PortalClipboardWatchSubscription {
+    fn stop(&mut self) {
+        self.watcher.stop();
+    }
+}
+
 impl ClipboardBackend for LinuxWaylandClipboardBackend {
     fn detect_watch_mode(&self) -> ClipboardWatchMode {
         #[cfg(target_os = "linux")]
         {
-            match probe_native_availability() {
-                NativeDataControlAvailability::Available(_) => {
-                    ClipboardWatchMode::WaylandDataControlEventStream
-                }
-                NativeDataControlAvailability::CompositorRestricted => {
-                    ClipboardWatchMode::WaylandCompositorRestricted
-                }
-                NativeDataControlAvailability::NoWaylandSocket => match list_wayland_formats() {
+            let availability = probe_native_availability();
+            let native_avail = matches!(availability, NativeDataControlAvailability::Available(_));
+            if native_avail {
+                return ClipboardWatchMode::WaylandDataControlEventStream;
+            }
+            let native_restricted = matches!(
+                availability,
+                NativeDataControlAvailability::CompositorRestricted
+            );
+            let gnome_active = probe_gnome_bridge_active();
+            let portal_allowed = !gnome_active && is_portal_clipboard_fallback_allowed();
+            let wl_fallback = if native_restricted || gnome_active || portal_allowed {
+                ClipboardWatchMode::WaylandCompositorRestricted
+            } else {
+                match list_wayland_formats() {
                     Ok(_) => {
                         if wl_paste_supports_watch_flag() {
                             ClipboardWatchMode::WaylandDataControlEventStream
@@ -782,8 +653,15 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
                         }
                     }
                     Err(mode) => mode,
-                },
-            }
+                }
+            };
+            resolve_wayland_watch_mode_priority(
+                native_avail,
+                native_restricted,
+                gnome_active,
+                portal_allowed,
+                wl_fallback,
+            )
         }
         #[cfg(not(target_os = "linux"))]
         {
@@ -921,7 +799,10 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
         #[cfg(target_os = "linux")]
         {
             execute_suppressed_clear(self, suppressor, || {
-                clear_native_selection().or_else(|_| run_wl_copy_input(&["--clear"], &[]))
+                clear_native_selection()
+                    .or_else(|_| gnome_bridge_clear())
+                    .or_else(|_| portal_clipboard_clear())
+                    .or_else(|_| run_wl_copy_input(&["--clear"], &[]))
             })
         }
         #[cfg(not(target_os = "linux"))]
@@ -957,6 +838,8 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
                 }
                 ClipboardWatchMode::EventDriven
                 | ClipboardWatchMode::WaylandDataControlEventStream
+                | ClipboardWatchMode::WaylandGnomeShellBridge
+                | ClipboardWatchMode::WaylandPortalClipboard
                 | ClipboardWatchMode::WaylandDataControlPolling => {}
             }
 
@@ -985,6 +868,47 @@ impl ClipboardBackend for LinuxWaylandClipboardBackend {
                 })
             } {
                 return Ok(Box::new(NativeWaylandWatchSubscription { watcher }));
+            }
+
+            // Secondary path: GNOME Shell Wayland companion D-Bus bridge (0Hz event-driven).
+            if let Ok(watcher) = {
+                let proc_bridge = Arc::clone(&processor);
+                spawn_gnome_bridge_watcher(move |generation, mimes| {
+                    if mimes.is_empty() {
+                        return;
+                    }
+                    let check_confidential = proc_bridge.gate.ignores_confidential();
+                    if check_confidential
+                        && mimes.iter().any(|m| is_linux_confidential_target_name(m))
+                    {
+                        return;
+                    }
+                    proc_bridge.process_change(generation, probe_wayland_transaction);
+                })
+            } {
+                return Ok(Box::new(GnomeBridgeWatchSubscription { watcher }));
+            }
+
+            // Tertiary path: extension-free XDG Portal Clipboard fallback (opt-in or restored token).
+            if let Ok(watcher) = {
+                let proc_portal = Arc::clone(&processor);
+                spawn_portal_clipboard_watcher(move |ev| {
+                    if ev.session_is_owner || ev.mime_types.is_empty() {
+                        return;
+                    }
+                    let check_confidential = proc_portal.gate.ignores_confidential();
+                    if check_confidential
+                        && ev
+                            .mime_types
+                            .iter()
+                            .any(|m| is_linux_confidential_target_name(m))
+                    {
+                        return;
+                    }
+                    proc_portal.process_change(0, probe_wayland_transaction);
+                })
+            } {
+                return Ok(Box::new(PortalClipboardWatchSubscription { watcher }));
             }
             let stop_flag = Arc::new(AtomicBool::new(false));
             let stop_worker = Arc::clone(&stop_flag);
@@ -1334,5 +1258,49 @@ mod tests {
                 assert_eq!(captured, should_probe);
             }
         }
+    }
+
+    #[test]
+    fn counterexample_wayland_watch_priority_orders_native_gnome_portal_and_restricted() {
+        assert_eq!(
+            resolve_wayland_watch_mode_priority(
+                true,
+                false,
+                true,
+                true,
+                ClipboardWatchMode::Unavailable
+            ),
+            ClipboardWatchMode::WaylandDataControlEventStream
+        );
+        assert_eq!(
+            resolve_wayland_watch_mode_priority(
+                false,
+                true,
+                true,
+                true,
+                ClipboardWatchMode::WaylandCompositorRestricted
+            ),
+            ClipboardWatchMode::WaylandGnomeShellBridge
+        );
+        assert_eq!(
+            resolve_wayland_watch_mode_priority(
+                false,
+                true,
+                false,
+                true,
+                ClipboardWatchMode::WaylandCompositorRestricted
+            ),
+            ClipboardWatchMode::WaylandPortalClipboard
+        );
+        assert_eq!(
+            resolve_wayland_watch_mode_priority(
+                false,
+                true,
+                false,
+                false,
+                ClipboardWatchMode::WaylandCompositorRestricted
+            ),
+            ClipboardWatchMode::WaylandCompositorRestricted
+        );
     }
 }
