@@ -86,6 +86,8 @@ pub fn sanitize_config_for_archive(config: &AppConfig) -> AppConfig {
     portable.background_auto_update = defaults.background_auto_update;
     portable.update_channel = defaults.update_channel;
     portable.webdav_sync_enabled = false;
+    portable.webdav_sync_cadence = defaults.webdav_sync_cadence;
+    portable.webdav_pull_on_summon = defaults.webdav_pull_on_summon;
     portable.webdav_endpoint_url.clear();
     portable.webdav_username.clear();
     portable.webdav_remote_dir = defaults.webdav_remote_dir;
@@ -119,6 +121,8 @@ pub fn merge_imported_config_for_os(
     merged.background_auto_update = local.background_auto_update;
     merged.update_channel = local.update_channel;
     merged.webdav_sync_enabled = local.webdav_sync_enabled;
+    merged.webdav_sync_cadence = local.webdav_sync_cadence;
+    merged.webdav_pull_on_summon = local.webdav_pull_on_summon;
     merged.webdav_endpoint_url = local.webdav_endpoint_url.clone();
     merged.webdav_username = local.webdav_username.clone();
     merged.webdav_remote_dir = local.webdav_remote_dir.clone();

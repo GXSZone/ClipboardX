@@ -1,0 +1,223 @@
+//! Privacy-safe cross-process persistence for the latest E2EE WebDAV synchronization outcome.
+//!
+//! Stores only sanitized summary counters, timestamps, trigger source, and truncated error
+//! reasons inside `<data_dir>/webdav_sync_status.json` (never credentials, URLs with secrets,
+//! or clipboard content) so both single-process and dual-process (daemon + UI worker) modes
+//! can surface accurate background sync health in Settings.
+
+use std::fs;
+use std::path::{Path, PathBuf};
+
+use serde::{Deserialize, Serialize};
+
+use crate::engine::SyncRunReport;
+
+/// Filename persisted inside `data_dir` holding the latest sanitized WebDAV sync summary.
+pub const WEBDAV_SYNC_STATUS_FILENAME: &str = "webdav_sync_status.json";
+
+const MAX_SANITIZED_ERROR_CHARS: usize = 240;
+
+/// Origin that initiated a recorded E2EE WebDAV synchronization attempt.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebDavSyncTrigger {
+    #[default]
+    Manual,
+    AutoPeriodic,
+    AutoMutation,
+    PanelSummon,
+}
+
+/// Sanitized snapshot of the most recent E2EE WebDAV synchronization run.
+#[derive(Debug, Clone, PartialEq, Eq, Default, Serialize, Deserialize)]
+pub struct WebDavSyncStatusRecord {
+    pub last_attempt_at_ms: i64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_success_at_ms: Option<i64>,
+    pub pushed_events: usize,
+    pub pulled_events: usize,
+    pub pushed_blobs: usize,
+    pub pulled_blobs: usize,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub last_error: Option<String>,
+    #[serde(default)]
+    pub trigger: WebDavSyncTrigger,
+}
+
+impl WebDavSyncStatusRecord {
+    /// Builds a successful sync record preserving the reported counters.
+    pub fn from_success(now_ms: i64, trigger: WebDavSyncTrigger, report: SyncRunReport) -> Self {
+        Self {
+            last_attempt_at_ms: now_ms,
+            last_success_at_ms: Some(now_ms),
+            pushed_events: report.pushed_events,
+            pulled_events: report.pulled_events,
+            pushed_blobs: report.pushed_blobs,
+            pulled_blobs: report.pulled_blobs,
+            last_error: None,
+            trigger,
+        }
+    }
+
+    /// Builds a failed sync record while retaining the previous `last_success_at_ms` timestamp.
+    pub fn from_failure(
+        previous: Option<&Self>,
+        now_ms: i64,
+        trigger: WebDavSyncTrigger,
+        raw_error: &str,
+    ) -> Self {
+        Self {
+            last_attempt_at_ms: now_ms,
+            last_success_at_ms: previous.and_then(|p| p.last_success_at_ms),
+            pushed_events: 0,
+            pulled_events: 0,
+            pushed_blobs: 0,
+            pulled_blobs: 0,
+            last_error: Some(sanitize_sync_error_summary(raw_error)),
+            trigger,
+        }
+    }
+}
+
+/// Strips control characters, redacts basic-auth URL credentials if present, and bounds length.
+pub fn sanitize_sync_error_summary(raw: &str) -> String {
+    let single_line: String = raw
+        .chars()
+        .map(|ch| if ch.is_control() { ' ' } else { ch })
+        .collect();
+    let redacted = redact_url_userinfo(&single_line);
+    let collapsed: String = redacted.split_whitespace().collect::<Vec<_>>().join(" ");
+    let mut out = String::new();
+    for ch in collapsed.chars().take(MAX_SANITIZED_ERROR_CHARS) {
+        out.push(ch);
+    }
+    if collapsed.chars().count() > MAX_SANITIZED_ERROR_CHARS {
+        out.push('…');
+    }
+    if out.is_empty() {
+        "WebDAV sync failed".to_owned()
+    } else {
+        out
+    }
+}
+
+fn redact_url_userinfo(input: &str) -> String {
+    let mut result = String::with_capacity(input.len());
+    let mut rest = input;
+    while let Some(scheme_pos) = rest.find("://") {
+        let after_scheme = scheme_pos + 3;
+        result.push_str(&rest[..after_scheme]);
+        let tail = &rest[after_scheme..];
+        let authority_end = tail
+            .find(|ch: char| ch == '/' || ch == '?' || ch == '#' || ch.is_whitespace())
+            .unwrap_or(tail.len());
+        let authority = &tail[..authority_end];
+        if let Some(at_pos) = authority.rfind('@') {
+            result.push_str("[redacted]@");
+            result.push_str(&authority[at_pos + 1..]);
+        } else {
+            result.push_str(authority);
+        }
+        rest = &tail[authority_end..];
+    }
+    result.push_str(rest);
+    result
+}
+
+/// Resolves `<data_dir>/webdav_sync_status.json`.
+pub fn webdav_sync_status_path(data_dir: &Path) -> PathBuf {
+    data_dir.join(WEBDAV_SYNC_STATUS_FILENAME)
+}
+
+/// Loads the latest persisted [`WebDavSyncStatusRecord`] from `data_dir`, returning `None`
+/// if absent or malformed.
+pub fn load_webdav_sync_status(data_dir: &Path) -> Option<WebDavSyncStatusRecord> {
+    let raw = fs::read_to_string(webdav_sync_status_path(data_dir)).ok()?;
+    serde_json::from_str(&raw).ok()
+}
+
+/// Atomically persists `record` to `<data_dir>/webdav_sync_status.json`.
+pub fn save_webdav_sync_status(
+    data_dir: &Path,
+    record: &WebDavSyncStatusRecord,
+) -> std::io::Result<()> {
+    fs::create_dir_all(data_dir)?;
+    let target = webdav_sync_status_path(data_dir);
+    let tmp = data_dir.join(format!(
+        ".{WEBDAV_SYNC_STATUS_FILENAME}.tmp.{}.{}",
+        std::process::id(),
+        record.last_attempt_at_ms
+    ));
+    let bytes = serde_json::to_vec_pretty(record)
+        .map_err(|err| std::io::Error::other(format!("serialize sync status: {err}")))?;
+    fs::write(&tmp, bytes)?;
+    if let Err(err) = fs::rename(&tmp, &target) {
+        let _ = fs::remove_file(&tmp);
+        return Err(err);
+    }
+    Ok(())
+}
+
+#[cfg(test)]
+mod tests {
+    use proptest::prelude::*;
+
+    use super::*;
+
+    #[test]
+    fn counterexample_error_sanitizer_redacts_embedded_credentials_and_controls() {
+        let raw = "PUT https://alice:supersecret@dav.example.com/dav/file failed\n401 Unauthorized";
+        let sanitized = sanitize_sync_error_summary(raw);
+        assert!(!sanitized.contains("supersecret"));
+        assert!(!sanitized.contains("alice:"));
+        assert!(sanitized.contains("https://[redacted]@dav.example.com/dav/file"));
+        assert!(!sanitized.contains('\n'));
+    }
+
+    #[test]
+    fn counterexample_failure_preserves_last_success_timestamp_roundtrip() {
+        let dir = std::env::temp_dir().join(format!(
+            "cbx_sync_status_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        let ok = WebDavSyncStatusRecord::from_success(
+            1_700_000_000_000,
+            WebDavSyncTrigger::Manual,
+            SyncRunReport {
+                pushed_events: 3,
+                pulled_events: 2,
+                pushed_blobs: 1,
+                pulled_blobs: 0,
+            },
+        );
+        save_webdav_sync_status(&dir, &ok).unwrap();
+        let loaded = load_webdav_sync_status(&dir).unwrap();
+        assert_eq!(loaded, ok);
+
+        let fail = WebDavSyncStatusRecord::from_failure(
+            Some(&loaded),
+            1_700_000_060_000,
+            WebDavSyncTrigger::AutoPeriodic,
+            "HTTP 429 Too Many Requests",
+        );
+        save_webdav_sync_status(&dir, &fail).unwrap();
+        let loaded_fail = load_webdav_sync_status(&dir).unwrap();
+        assert_eq!(loaded_fail.last_success_at_ms, Some(1_700_000_000_000));
+        assert_eq!(
+            loaded_fail.last_error.as_deref(),
+            Some("HTTP 429 Too Many Requests")
+        );
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    proptest! {
+        #[test]
+        fn property_error_sanitizer_is_always_non_empty_single_line_and_bounded(raw in ".*") {
+            let clean = sanitize_sync_error_summary(&raw);
+            prop_assert!(!clean.is_empty());
+            prop_assert!(clean.chars().count() <= MAX_SANITIZED_ERROR_CHARS + 1);
+            prop_assert!(clean.chars().all(|c| !c.is_control()));
+        }
+    }
+}

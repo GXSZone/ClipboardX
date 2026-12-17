@@ -4,8 +4,10 @@
 //! dual-channel peer node discovery (encrypted `manifest.cxs` + WebDAV `PROPFIND` over `nodes/`),
 //! CAS blob deduplication & encryption (`blobs/<sha256>.cxb`), and causal HLC oplog batch push/pull.
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::Arc;
 
+use cbx_model::BlobStorePort;
 use cbx_storage::{HistoryStore, SyncBatchEvent, collect_sync_batch_blob_hashes, sha256_hex};
 use serde::{Deserialize, Serialize};
 
@@ -26,7 +28,9 @@ const KEY_CHECK_MAGIC: &str = "clipboardx-e2ee-key-check-v1";
 
 const LOCAL_PUSHED_WATERMARK_KEY: &str = "sync_local_pushed_seq";
 const LOCAL_REPO_SALT_WATERMARK_PREFIX: &str = "sync_repo_epoch:";
+const REMOTE_PEER_WATERMARK_PREFIX: &str = "sync_remote_seq:";
 const EXPORT_BATCH_LIMIT: usize = 200;
+const MAX_SNAPSHOT_PUSH_BATCHES: usize = 512;
 const MAX_UNCOMPACTED_NODE_BATCHES: usize = 32;
 const COMPACT_OLDEST_BATCH_COUNT: usize = 16;
 const MAX_COMPACTED_BATCH_EVENTS: usize = 4_000;
@@ -38,6 +42,57 @@ pub struct SyncRunReport {
     pub pulled_events: usize,
     pub pushed_blobs: usize,
     pub pulled_blobs: usize,
+}
+
+/// Incremental local `sync_oplog` batch snapshotted in Stage 1 for off-actor encryption & upload.
+#[derive(Debug, Clone)]
+pub struct StagedPushBatch {
+    pub prev_seq: i64,
+    pub max_seq: i64,
+    pub events: Vec<SyncBatchEvent>,
+}
+
+/// Read-only local synchronization state captured in Stage 1 so Stage 2 can execute Argon2id
+/// key derivation and all WebDAV HTTP I/O completely off the single-writer engine thread.
+pub struct LocalSyncSnapshot {
+    pub local_node_id: String,
+    pub device_name: Option<String>,
+    pub stored_repo_epoch: i64,
+    pub local_pushed_seq: i64,
+    pub peer_watermarks: BTreeMap<String, i64>,
+    pub pending_batches: Vec<StagedPushBatch>,
+    pub trailing_empty_max_seq: Option<i64>,
+    pub reset_watermarks: bool,
+    pub blobs: Arc<dyn BlobStorePort>,
+}
+
+/// Decrypted remote peer oplog batch downloaded & verified in Stage 2 for Stage 3 SQLite commit.
+#[derive(Debug, Clone)]
+pub struct PulledPeerBatch {
+    pub peer_node_id: String,
+    pub max_seq: i64,
+    pub events: Vec<SyncBatchEvent>,
+}
+
+/// Pure data commit plan produced by Stage 2 and applied atomically in Stage 3.
+#[derive(Debug, Clone)]
+pub struct SyncCommitPlan {
+    pub repo_epoch: i64,
+    pub repo_reset: bool,
+    pub pushed_watermark_seq: Option<i64>,
+    pub pulled_batches: Vec<PulledPeerBatch>,
+    pub pushed_events: usize,
+    pub pushed_blobs: usize,
+    pub pulled_blobs: usize,
+}
+
+/// Result of Stage 2 off-actor network synchronization.
+pub enum SyncNetworkPhaseResult {
+    /// Remote repository epoch changed or local manifest was wiped; caller should capture a fresh
+    /// Stage 1 snapshot with `reset_watermarks = true` and re-run Stage 2 once.
+    NeedsFullRescan,
+    /// Network push and pull completed; ready for brief Stage 3 SQLite commit.
+    ReadyToCommit(SyncCommitPlan),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -109,90 +164,169 @@ impl E2eeSyncCoordinator {
         now_ms: i64,
         device_name: Option<&str>,
     ) -> Result<SyncRunReport, SyncError> {
-        transport.ensure_dir("")?;
-        transport.ensure_dir("batches")?;
-        transport.ensure_dir("blobs")?;
-        transport.ensure_dir("nodes")?;
+        let snapshot = Self::prepare_local_snapshot(store, device_name, false)?;
+        let plan = match Self::execute_network_stage(&snapshot, transport, passphrase, now_ms)? {
+            SyncNetworkPhaseResult::ReadyToCommit(plan) => plan,
+            SyncNetworkPhaseResult::NeedsFullRescan => {
+                let reset_snapshot = Self::prepare_local_snapshot(store, device_name, true)?;
+                match Self::execute_network_stage(&reset_snapshot, transport, passphrase, now_ms)? {
+                    SyncNetworkPhaseResult::ReadyToCommit(plan) => plan,
+                    SyncNetworkPhaseResult::NeedsFullRescan => {
+                        return Err(SyncError::Transport(
+                            "remote sync repository reset unexpectedly during rescan".to_owned(),
+                        ));
+                    }
+                }
+            }
+        };
+        Self::commit_remote_stage(store, plan, now_ms)
+    }
 
-        let (master_key, repo_salt_hex) = bootstrap_or_verify_repository(transport, passphrase)?;
-        let repo_changed = check_and_record_repo_epoch(store, &repo_salt_hex)?;
-
+    /// Stage 1 (fast local SQLite read, zero network I/O): snapshots pending incremental
+    /// `sync_oplog` batches, watermarks, and CAS blob store handle so Stage 2 can run completely
+    /// off the single-writer engine thread.
+    pub fn prepare_local_snapshot(
+        store: &HistoryStore,
+        device_name: Option<&str>,
+        reset_watermarks: bool,
+    ) -> Result<LocalSyncSnapshot, SyncError> {
         let local_node_id = store.local_sync_node_id()?;
-        let (mut known_nodes, remote_manifest_nodes) =
-            discover_known_nodes_with_manifest(transport, &master_key)?;
-        let added_self = known_nodes.insert(local_node_id.clone());
+        let repo_epoch_key = format!("{LOCAL_REPO_SALT_WATERMARK_PREFIX}current");
+        let stored_repo_epoch = store.get_sync_watermark(&repo_epoch_key)?;
+        let local_pushed_seq = if reset_watermarks {
+            0
+        } else {
+            store.get_sync_watermark(LOCAL_PUSHED_WATERMARK_KEY)?
+        };
+        let peer_watermarks = if reset_watermarks {
+            BTreeMap::new()
+        } else {
+            store.list_sync_watermarks_with_prefix(REMOTE_PEER_WATERMARK_PREFIX)?
+        };
+
+        let mut pending_batches = Vec::new();
+        let mut cursor = local_pushed_seq;
+        let mut trailing_empty_max_seq = None;
+        for _ in 0..MAX_SNAPSHOT_PUSH_BATCHES {
+            let (events, batch_max_seq) =
+                store.export_sync_events_since(cursor, EXPORT_BATCH_LIMIT)?;
+            if events.is_empty() {
+                if batch_max_seq > cursor {
+                    trailing_empty_max_seq = Some(batch_max_seq);
+                }
+                break;
+            }
+            pending_batches.push(StagedPushBatch {
+                prev_seq: cursor,
+                max_seq: batch_max_seq,
+                events,
+            });
+            cursor = batch_max_seq;
+        }
 
         let normalized_device_name = device_name
             .map(str::trim)
             .filter(|s| !s.is_empty())
             .map(str::to_owned);
 
-        let mut local_manifest = load_node_manifest(transport, &master_key, &local_node_id)?
+        Ok(LocalSyncSnapshot {
+            local_node_id,
+            device_name: normalized_device_name,
+            stored_repo_epoch,
+            local_pushed_seq,
+            peer_watermarks,
+            pending_batches,
+            trailing_empty_max_seq,
+            reset_watermarks,
+            blobs: Arc::clone(store.blobs()),
+        })
+    }
+
+    /// Stage 2 (off-actor background network & crypto, zero SQLite locks): executes Argon2id
+    /// derivation, repository verification, encrypted blob/batch upload, peer discovery, and
+    /// remote batch download/decryption + CAS blob staging.
+    pub fn execute_network_stage(
+        snapshot: &LocalSyncSnapshot,
+        transport: &dyn SyncTransport,
+        passphrase: &[u8],
+        now_ms: i64,
+    ) -> Result<SyncNetworkPhaseResult, SyncError> {
+        transport.ensure_dir("")?;
+        transport.ensure_dir("batches")?;
+        transport.ensure_dir("blobs")?;
+        transport.ensure_dir("nodes")?;
+
+        let (master_key, repo_salt_hex) = bootstrap_or_verify_repository(transport, passphrase)?;
+        let repo_epoch = compute_repo_epoch(&repo_salt_hex);
+        let repo_changed =
+            snapshot.stored_repo_epoch != 0 && snapshot.stored_repo_epoch != repo_epoch;
+
+        let local_node_id = &snapshot.local_node_id;
+        let (mut known_nodes, remote_manifest_nodes) =
+            discover_known_nodes_with_manifest(transport, &master_key)?;
+        let added_self = known_nodes.insert(local_node_id.clone());
+
+        let mut local_manifest = load_node_manifest(transport, &master_key, local_node_id)?
             .unwrap_or_else(|| NodeManifest {
                 node_id: local_node_id.clone(),
-                device_name: normalized_device_name.clone(),
+                device_name: snapshot.device_name.clone(),
                 latest_seq: 0,
                 batches: Vec::new(),
             });
+
+        let remote_local_empty =
+            local_manifest.batches.is_empty() && local_manifest.latest_seq == 0;
+        let needs_rescan = !snapshot.reset_watermarks
+            && (repo_changed || (remote_local_empty && snapshot.local_pushed_seq > 0));
+        if needs_rescan {
+            return Ok(SyncNetworkPhaseResult::NeedsFullRescan);
+        }
+
         let mut node_manifest_dirty = false;
-        if normalized_device_name.is_some() && local_manifest.device_name != normalized_device_name
-        {
-            local_manifest.device_name = normalized_device_name;
+        if snapshot.device_name.is_some() && local_manifest.device_name != snapshot.device_name {
+            local_manifest.device_name.clone_from(&snapshot.device_name);
             node_manifest_dirty = true;
         }
 
-        let mut report = SyncRunReport::default();
-
-        // Reset local push watermark if the remote repository was freshly recreated.
-        let mut last_pushed_seq = if repo_changed
-            || (local_manifest.batches.is_empty() && local_manifest.latest_seq == 0)
-        {
-            store.set_sync_watermark(LOCAL_PUSHED_WATERMARK_KEY, 0)?;
-            0
-        } else {
-            store.get_sync_watermark(LOCAL_PUSHED_WATERMARK_KEY)?
-        };
-
+        let mut pushed_events = 0usize;
+        let mut pushed_blobs = 0usize;
+        let mut pulled_blobs = 0usize;
         let mut uploaded_blobs_this_run = BTreeSet::new();
         let mut wrote_local_node_manifest = false;
+        let mut pushed_watermark_seq = if snapshot.reset_watermarks {
+            Some(0)
+        } else {
+            None
+        };
 
-        // Push stage: export and upload local incremental oplog batches (up to 200 rows per batch).
-        loop {
-            let (events, batch_max_seq) =
-                store.export_sync_events_since(last_pushed_seq, EXPORT_BATCH_LIMIT)?;
-            if events.is_empty() {
-                if batch_max_seq > last_pushed_seq {
-                    store.set_sync_watermark(LOCAL_PUSHED_WATERMARK_KEY, batch_max_seq)?;
-                }
-                break;
-            }
-
-            for blob_hash in collect_sync_batch_blob_hashes(&events) {
+        // Push stage: upload snapshotted local incremental oplog batches without touching SQLite.
+        for batch in &snapshot.pending_batches {
+            for blob_hash in collect_sync_batch_blob_hashes(&batch.events) {
                 if !is_valid_sha256_hex(&blob_hash) || uploaded_blobs_this_run.contains(&blob_hash)
                 {
                     continue;
                 }
                 let blob_rel = format!("blobs/{blob_hash}.cxb");
                 if !transport.exists(&blob_rel)? {
-                    let plain_blob = store.blobs().get_bytes(&blob_hash)?;
+                    let plain_blob = snapshot.blobs.get_bytes(&blob_hash)?;
                     let blob_aad = format!("blob:{blob_hash}");
                     let sealed_blob =
                         seal_e2ee_payload(&master_key, blob_aad.as_bytes(), &plain_blob)?;
                     transport.put_bytes(&blob_rel, &sealed_blob)?;
-                    report.pushed_blobs += 1;
+                    pushed_blobs += 1;
                 }
                 uploaded_blobs_this_run.insert(blob_hash);
             }
 
-            let event_count = events.len();
-            let batch_rel = format!("batches/{local_node_id}-{batch_max_seq}.cxs");
-            let batch_aad = format!("batch:{local_node_id}:{batch_max_seq}");
+            let event_count = batch.events.len();
+            let batch_rel = format!("batches/{local_node_id}-{}.cxs", batch.max_seq);
+            let batch_aad = format!("batch:{local_node_id}:{}", batch.max_seq);
             let batch_payload = EncryptedBatchPayload {
                 node_id: local_node_id.clone(),
-                prev_seq: last_pushed_seq,
-                max_seq: batch_max_seq,
+                prev_seq: batch.prev_seq,
+                max_seq: batch.max_seq,
                 created_at_ms: now_ms,
-                events,
+                events: batch.events.clone(),
             };
             let batch_json = zeroize::Zeroizing::new(
                 serde_json::to_vec(&batch_payload)
@@ -201,21 +335,21 @@ impl E2eeSyncCoordinator {
             let sealed_batch = seal_e2ee_payload(&master_key, batch_aad.as_bytes(), &batch_json)?;
             transport.put_bytes(&batch_rel, &sealed_batch)?;
 
-            local_manifest.node_id.clone_from(&local_node_id);
-            local_manifest.latest_seq = batch_max_seq;
+            local_manifest.node_id.clone_from(local_node_id);
+            local_manifest.latest_seq = batch.max_seq;
             local_manifest
                 .batches
-                .retain(|b| b.max_seq != batch_max_seq);
+                .retain(|b| b.max_seq != batch.max_seq);
             local_manifest.batches.push(NodeBatchDescriptor {
-                prev_seq: last_pushed_seq,
-                max_seq: batch_max_seq,
+                prev_seq: batch.prev_seq,
+                max_seq: batch.max_seq,
                 rel_path: batch_rel,
             });
             local_manifest.batches.sort_by_key(|b| b.max_seq);
             let _ = compact_local_batches_if_needed(
                 transport,
                 &master_key,
-                &local_node_id,
+                local_node_id,
                 &mut local_manifest,
                 now_ms,
             );
@@ -223,9 +357,13 @@ impl E2eeSyncCoordinator {
             wrote_local_node_manifest = true;
             node_manifest_dirty = false;
 
-            store.set_sync_watermark(LOCAL_PUSHED_WATERMARK_KEY, batch_max_seq)?;
-            report.pushed_events += event_count;
-            last_pushed_seq = batch_max_seq;
+            pushed_watermark_seq = Some(batch.max_seq);
+            pushed_events += event_count;
+        }
+
+        if let Some(empty_max) = snapshot.trailing_empty_max_seq {
+            pushed_watermark_seq =
+                Some(pushed_watermark_seq.map_or(empty_max, |prev| prev.max(empty_max)));
         }
 
         if (added_self && !wrote_local_node_manifest && local_manifest.batches.is_empty())
@@ -244,17 +382,20 @@ impl E2eeSyncCoordinator {
             save_root_manifest(transport, &master_key, &known_nodes)?;
         }
 
-        // Pull stage: fetch unseen batches from all peer nodes in causal HLC order.
+        // Pull stage: fetch, decrypt, and verify unseen peer batches and missing CAS blobs.
+        let mut pulled_batches = Vec::new();
         for peer_node_id in &known_nodes {
-            if peer_node_id == &local_node_id || !is_safe_node_id(peer_node_id) {
+            if peer_node_id == local_node_id || !is_safe_node_id(peer_node_id) {
                 continue;
             }
-            let wm_key = format!("sync_remote_seq:{peer_node_id}");
-            let done_seq = if repo_changed {
-                store.set_sync_watermark(&wm_key, 0)?;
+            let done_seq = if repo_changed || snapshot.reset_watermarks {
                 0
             } else {
-                store.get_sync_watermark(&wm_key)?
+                snapshot
+                    .peer_watermarks
+                    .get(peer_node_id)
+                    .copied()
+                    .unwrap_or(0)
             };
 
             let Some(mut peer_manifest) = load_node_manifest(transport, &master_key, peer_node_id)?
@@ -290,15 +431,15 @@ impl E2eeSyncCoordinator {
                     ));
                 }
 
-                // Fetch and content-verify all referenced CAS blobs missing locally before
-                // mutating SQLite rows.
+                // Fetch and content-verify all referenced CAS blobs missing locally into the
+                // content-addressed blob directory before Stage 3 mutates SQLite rows.
                 for blob_hash in collect_sync_batch_blob_hashes(&batch.events) {
                     if !is_valid_sha256_hex(&blob_hash) {
                         return Err(SyncError::Crypto(format!(
                             "malformed remote blob SHA-256 hash {blob_hash:?}"
                         )));
                     }
-                    if store.blobs().get_bytes(&blob_hash).is_ok() {
+                    if snapshot.blobs.get_bytes(&blob_hash).is_ok() {
                         continue;
                     }
                     let blob_rel = format!("blobs/{blob_hash}.cxb");
@@ -317,22 +458,79 @@ impl E2eeSyncCoordinator {
                             "decrypted blob digest mismatch: expected {blob_hash}, got {actual_hash}"
                         )));
                     }
-                    store.blobs().put_bytes(&plain_blob)?;
-                    report.pulled_blobs += 1;
+                    snapshot.blobs.put_bytes(&plain_blob)?;
+                    pulled_blobs += 1;
                 }
 
                 batch.events.sort_by(|a, b| a.hlc_clock.cmp(&b.hlc_clock));
-                for ev in &batch.events {
-                    if store.apply_remote_sync_event(ev, now_ms)? {
-                        report.pulled_events += 1;
-                    }
-                }
-
-                store.set_sync_watermark(&wm_key, desc.max_seq)?;
+                pulled_batches.push(PulledPeerBatch {
+                    peer_node_id: peer_node_id.clone(),
+                    max_seq: desc.max_seq,
+                    events: batch.events,
+                });
             }
         }
 
-        Ok(report)
+        Ok(SyncNetworkPhaseResult::ReadyToCommit(SyncCommitPlan {
+            repo_epoch,
+            repo_reset: repo_changed || snapshot.reset_watermarks,
+            pushed_watermark_seq,
+            pulled_batches,
+            pushed_events,
+            pushed_blobs,
+            pulled_blobs,
+        }))
+    }
+
+    /// Stage 3 (fast local SQLite commit, zero network I/O): advances only the snapshotted pushed
+    /// watermark (preserving any local mutations captured while Stage 2 was in flight), applies
+    /// decrypted peer batches in causal HLC order, and updates peer watermarks.
+    pub fn commit_remote_stage(
+        store: &HistoryStore,
+        plan: SyncCommitPlan,
+        now_ms: i64,
+    ) -> Result<SyncRunReport, SyncError> {
+        let repo_epoch_key = format!("{LOCAL_REPO_SALT_WATERMARK_PREFIX}current");
+        store.set_sync_watermark(&repo_epoch_key, plan.repo_epoch)?;
+
+        if plan.repo_reset {
+            let existing_peers =
+                store.list_sync_watermarks_with_prefix(REMOTE_PEER_WATERMARK_PREFIX)?;
+            for peer_id in existing_peers.keys() {
+                let wm_key = format!("{REMOTE_PEER_WATERMARK_PREFIX}{peer_id}");
+                store.set_sync_watermark(&wm_key, 0)?;
+            }
+            store.set_sync_watermark(
+                LOCAL_PUSHED_WATERMARK_KEY,
+                plan.pushed_watermark_seq.unwrap_or(0),
+            )?;
+        } else if let Some(pushed_seq) = plan.pushed_watermark_seq {
+            let current_pushed = store.get_sync_watermark(LOCAL_PUSHED_WATERMARK_KEY)?;
+            if pushed_seq > current_pushed {
+                store.set_sync_watermark(LOCAL_PUSHED_WATERMARK_KEY, pushed_seq)?;
+            }
+        }
+
+        let mut pulled_events = 0usize;
+        for batch in plan.pulled_batches {
+            for ev in &batch.events {
+                if store.apply_remote_sync_event(ev, now_ms)? {
+                    pulled_events += 1;
+                }
+            }
+            let wm_key = format!("{REMOTE_PEER_WATERMARK_PREFIX}{}", batch.peer_node_id);
+            let current_peer_seq = store.get_sync_watermark(&wm_key)?;
+            if batch.max_seq > current_peer_seq || plan.repo_reset {
+                store.set_sync_watermark(&wm_key, batch.max_seq)?;
+            }
+        }
+
+        Ok(SyncRunReport {
+            pushed_events: plan.pushed_events,
+            pulled_events,
+            pushed_blobs: plan.pushed_blobs,
+            pulled_blobs: plan.pulled_blobs,
+        })
     }
 }
 
@@ -429,22 +627,12 @@ fn write_key_check(
     transport.put_bytes(KEY_CHECK_PATH, &sealed)
 }
 
-/// Tracks a deterministic integer fingerprint of `repo_salt_hex` inside `schema_meta` so switching
-/// to a wiped or brand-new remote repository cleanly resets stale watermarks.
-fn check_and_record_repo_epoch(
-    store: &HistoryStore,
-    repo_salt_hex: &str,
-) -> Result<bool, SyncError> {
-    let epoch_num = i64::from_str_radix(&repo_salt_hex[..12.min(repo_salt_hex.len())], 16)
+/// Derives a deterministic non-zero integer fingerprint from `repo_salt_hex` so switching to a
+/// wiped or brand-new remote repository cleanly resets stale watermarks.
+fn compute_repo_epoch(repo_salt_hex: &str) -> i64 {
+    i64::from_str_radix(&repo_salt_hex[..12.min(repo_salt_hex.len())], 16)
         .unwrap_or(1)
-        .max(1);
-    let key = format!("{LOCAL_REPO_SALT_WATERMARK_PREFIX}current");
-    let prev = store.get_sync_watermark(&key)?;
-    if prev == epoch_num {
-        return Ok(false);
-    }
-    store.set_sync_watermark(&key, epoch_num)?;
-    Ok(prev != 0)
+        .max(1)
 }
 
 fn discover_known_nodes_with_manifest(

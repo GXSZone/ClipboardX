@@ -12,13 +12,17 @@ pub mod error;
 pub mod lan_drop;
 mod lan_drop_page;
 pub mod qr;
+pub mod status;
 pub mod webdav;
 
 pub use e2ee::{
     E2EE_ENVELOPE_MAGIC, E2EE_REPO_SALT_LEN, E2eeMasterKey, generate_repo_salt, open_e2ee_payload,
     seal_e2ee_payload,
 };
-pub use engine::{E2eeSyncCoordinator, SyncRunReport};
+pub use engine::{
+    E2eeSyncCoordinator, LocalSyncSnapshot, PulledPeerBatch, StagedPushBatch, SyncCommitPlan,
+    SyncNetworkPhaseResult, SyncRunReport,
+};
 pub use error::SyncError;
 pub use lan_drop::{
     DEFAULT_LAN_DROP_TTL_SECS, LanDropConfig, LanDropServer, LanReceivedItem, LanSharedClip,
@@ -27,6 +31,11 @@ pub use lan_drop::{
 pub use qr::{
     DEFAULT_QR_QUIET_ZONE, QrEcLevel, QrMatrix, encode_bch_format_bits, encode_bch_version_bits,
     encode_qr_code, encode_qr_code_with_level,
+};
+pub use status::{
+    WEBDAV_SYNC_STATUS_FILENAME, WebDavSyncStatusRecord, WebDavSyncTrigger,
+    load_webdav_sync_status, sanitize_sync_error_summary, save_webdav_sync_status,
+    webdav_sync_status_path,
 };
 pub use webdav::{
     InMemorySyncTransport, SyncTransport, WebDavTransport, extract_webdav_propfind_filenames,

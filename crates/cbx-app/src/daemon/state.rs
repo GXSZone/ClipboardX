@@ -3,7 +3,7 @@
 
 use std::time::{Duration, Instant};
 
-use cbx_model::{AppConfig, VaultUnlockPolicy};
+use cbx_model::{AppConfig, VaultUnlockPolicy, WebDavSyncCadence};
 use zeroize::Zeroizing;
 
 pub(crate) const DAEMON_LOOP_POLL_INTERVAL: Duration = Duration::from_millis(60);
@@ -15,10 +15,6 @@ pub(crate) const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) const DAEMON_UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(30);
 pub(crate) const DAEMON_UPDATE_PERIODIC_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 pub(crate) const DAEMON_UPDATE_RETRY_DELAY: Duration = Duration::from_secs(10 * 60);
-pub(crate) const AUTO_SYNC_INITIAL_DELAY: Duration = Duration::from_secs(30);
-pub(crate) const AUTO_SYNC_PERIODIC_INTERVAL: Duration = Duration::from_secs(5 * 60);
-pub(crate) const AUTO_SYNC_RETRY_DELAY: Duration = Duration::from_secs(3 * 60);
-pub(crate) const AUTO_SYNC_MUTATION_DEBOUNCE: Duration = Duration::from_secs(45);
 
 /// Returns `true` only when no native event-driven single-instance wakeup socket is active and
 /// the daemon must fall back to polling `data_dir/wakeup.signal`.
@@ -303,6 +299,24 @@ impl DaemonUpdateCheckScheduler {
     }
 }
 
+/// Trigger source tracked by [`AutoWebDavSyncScheduler`] without depending on `cbx-sync`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(crate) enum AutoSyncTriggerKind {
+    Periodic,
+    Mutation,
+    PanelSummon,
+}
+
+impl AutoSyncTriggerKind {
+    pub(crate) const fn cli_token(self) -> &'static str {
+        match self {
+            Self::Periodic => "periodic",
+            Self::Mutation => "mutation",
+            Self::PanelSummon => "summon",
+        }
+    }
+}
+
 /// Pure low-power scheduler for background automatic E2EE WebDAV synchronization shared by both
 /// the single-process desktop runtime and the zero-GPU resident thin daemon.
 #[derive(Debug, Clone, Copy)]
@@ -311,32 +325,32 @@ pub(crate) struct AutoWebDavSyncScheduler {
     last_finished_at: Option<Instant>,
     in_flight: bool,
     pending_local_mutation: bool,
+    pending_trigger: AutoSyncTriggerKind,
 }
 
 impl AutoWebDavSyncScheduler {
-    pub(crate) fn new(now: Instant) -> Self {
+    pub(crate) fn new(now: Instant, cadence: WebDavSyncCadence) -> Self {
         Self {
-            next_due_at: now + AUTO_SYNC_INITIAL_DELAY,
+            next_due_at: now + Duration::from_secs(cadence.initial_delay_secs()),
             last_finished_at: None,
             in_flight: false,
             pending_local_mutation: false,
+            pending_trigger: AutoSyncTriggerKind::Periodic,
         }
     }
 
     /// Accelerates the next automatic sync cycle after a local history mutation while preserving
-    /// a minimum debounce window (`AUTO_SYNC_MUTATION_DEBOUNCE`) to prevent rapid WebDAV chatter.
-    pub(crate) fn note_local_mutation(&mut self, now: Instant) {
+    /// the configured cadence debounce window to prevent rapid WebDAV chatter.
+    pub(crate) fn note_local_mutation(&mut self, now: Instant, cadence: WebDavSyncCadence) {
         self.pending_local_mutation = true;
         if self.in_flight {
             return;
         }
-        let earliest = self
-            .last_finished_at
-            .map_or(now + AUTO_SYNC_MUTATION_DEBOUNCE, |last| {
-                (last + AUTO_SYNC_MUTATION_DEBOUNCE).max(now + AUTO_SYNC_MUTATION_DEBOUNCE)
-            });
+        let debounce = Duration::from_secs(cadence.mutation_debounce_secs());
+        let earliest = now + debounce;
         if earliest < self.next_due_at {
             self.next_due_at = earliest;
+            self.pending_trigger = AutoSyncTriggerKind::Mutation;
         }
     }
 
@@ -346,8 +360,53 @@ impl AutoWebDavSyncScheduler {
             let soon = now + Duration::from_secs(5);
             if soon < self.next_due_at {
                 self.next_due_at = soon;
+                self.pending_trigger = AutoSyncTriggerKind::Periodic;
             }
         }
+    }
+
+    /// Pulls the next scheduled deadline closer when the user switches to a faster sync cadence.
+    pub(crate) fn on_cadence_changed(&mut self, now: Instant, cadence: WebDavSyncCadence) {
+        if self.in_flight {
+            return;
+        }
+        let cap = if self.pending_local_mutation {
+            Duration::from_secs(cadence.mutation_debounce_secs())
+        } else {
+            Duration::from_secs(cadence.periodic_interval_secs())
+        };
+        let capped_due = now + cap;
+        if capped_due < self.next_due_at {
+            self.next_due_at = capped_due;
+        }
+    }
+
+    /// Requests an asynchronous lightweight background pull when the user summons the main panel,
+    /// honoring `pull_on_summon` and the per-cadence cooldown window to prevent provider throttling.
+    pub(crate) fn request_summon_pull(
+        &mut self,
+        now: Instant,
+        enabled: bool,
+        endpoint_configured: bool,
+        pull_on_summon: bool,
+        cadence: WebDavSyncCadence,
+    ) -> bool {
+        if !enabled || !endpoint_configured || !pull_on_summon || self.in_flight {
+            return false;
+        }
+        let cooldown = Duration::from_secs(cadence.summon_pull_cooldown_secs());
+        if let Some(last) = self.last_finished_at
+            && now.saturating_duration_since(last) < cooldown
+        {
+            return false;
+        }
+        self.next_due_at = now;
+        self.pending_trigger = AutoSyncTriggerKind::PanelSummon;
+        true
+    }
+
+    pub(crate) fn is_in_flight(&self) -> bool {
+        self.in_flight
     }
 
     pub(crate) fn should_trigger(
@@ -371,20 +430,30 @@ impl AutoWebDavSyncScheduler {
         Some(self.next_due_at.saturating_duration_since(now))
     }
 
-    pub(crate) fn mark_started(&mut self) {
+    pub(crate) fn mark_started(&mut self) -> AutoSyncTriggerKind {
         self.in_flight = true;
         self.pending_local_mutation = false;
+        let trigger = self.pending_trigger;
+        self.pending_trigger = AutoSyncTriggerKind::Periodic;
+        trigger
     }
 
-    pub(crate) fn mark_finished(&mut self, now: Instant, succeeded: bool) {
+    pub(crate) fn mark_finished(
+        &mut self,
+        now: Instant,
+        succeeded: bool,
+        cadence: WebDavSyncCadence,
+    ) {
         self.in_flight = false;
         self.last_finished_at = Some(now);
         let delay = if !succeeded {
-            AUTO_SYNC_RETRY_DELAY
+            Duration::from_secs(cadence.retry_delay_secs())
         } else if self.pending_local_mutation {
-            AUTO_SYNC_MUTATION_DEBOUNCE
+            self.pending_trigger = AutoSyncTriggerKind::Mutation;
+            Duration::from_secs(cadence.mutation_debounce_secs())
         } else {
-            AUTO_SYNC_PERIODIC_INTERVAL
+            self.pending_trigger = AutoSyncTriggerKind::Periodic;
+            Duration::from_secs(cadence.periodic_interval_secs())
         };
         self.next_due_at = now + delay;
     }
@@ -773,7 +842,8 @@ mod tests {
     #[test]
     fn counterexample_auto_webdav_sync_scheduler_gates_on_enabled_endpoint_and_debounces_writes() {
         let t0 = Instant::now();
-        let mut sched = AutoWebDavSyncScheduler::new(t0);
+        let power_saver = WebDavSyncCadence::PowerSaver;
+        let mut sched = AutoWebDavSyncScheduler::new(t0, power_saver);
 
         // Disabled toggle or empty endpoint must never trigger and return None for idle sleep.
         assert!(!sched.should_trigger(t0 + Duration::from_secs(600), false, true));
@@ -782,35 +852,98 @@ mod tests {
         assert_eq!(sched.next_due_in(t0, true, false), None);
 
         // Initial startup delay (30s) gates the first automatic sync.
+        let initial_delay = Duration::from_secs(power_saver.initial_delay_secs());
+        let periodic_interval = Duration::from_secs(power_saver.periodic_interval_secs());
+        let mutation_debounce = Duration::from_secs(power_saver.mutation_debounce_secs());
+        let retry_delay = Duration::from_secs(power_saver.retry_delay_secs());
+
         assert!(!sched.should_trigger(t0 + Duration::from_secs(29), true, true));
-        assert!(sched.should_trigger(t0 + AUTO_SYNC_INITIAL_DELAY, true, true));
+        assert!(sched.should_trigger(t0 + initial_delay, true, true));
 
         // After success, default cadence waits 5 minutes unless a local mutation arrives.
-        let t1 = t0 + AUTO_SYNC_INITIAL_DELAY;
-        sched.mark_started();
+        let t1 = t0 + initial_delay;
+        assert_eq!(sched.mark_started(), AutoSyncTriggerKind::Periodic);
         assert!(!sched.should_trigger(t1 + Duration::from_secs(600), true, true));
-        sched.mark_finished(t1, true);
+        sched.mark_finished(t1, true, power_saver);
         assert!(!sched.should_trigger(t1 + Duration::from_secs(120), true, true));
-        assert!(sched.should_trigger(t1 + AUTO_SYNC_PERIODIC_INTERVAL, true, true));
+        assert!(sched.should_trigger(t1 + periodic_interval, true, true));
 
         // Local mutation accelerates next sync to the 45s debounce window without hammering.
         let t_mut = t1 + Duration::from_secs(10);
-        sched.note_local_mutation(t_mut);
+        sched.note_local_mutation(t_mut, power_saver);
         assert!(!sched.should_trigger(t_mut + Duration::from_secs(44), true, true));
-        assert!(sched.should_trigger(t_mut + AUTO_SYNC_MUTATION_DEBOUNCE, true, true));
+        assert!(sched.should_trigger(t_mut + mutation_debounce, true, true));
 
         // Failure backs off to 3 minutes.
-        let t_fail = t_mut + AUTO_SYNC_MUTATION_DEBOUNCE;
-        sched.mark_started();
-        sched.mark_finished(t_fail, false);
+        let t_fail = t_mut + mutation_debounce;
+        assert_eq!(sched.mark_started(), AutoSyncTriggerKind::Mutation);
+        sched.mark_finished(t_fail, false, power_saver);
         assert!(!sched.should_trigger(t_fail + Duration::from_secs(179), true, true));
-        assert!(sched.should_trigger(t_fail + AUTO_SYNC_RETRY_DELAY, true, true));
+        assert!(sched.should_trigger(t_fail + retry_delay, true, true));
 
         // Enabling at runtime arms a 5s expedited initial sync.
         let t_enable = t_fail + Duration::from_secs(1);
         sched.arm_soon(t_enable);
         assert!(!sched.should_trigger(t_enable + Duration::from_secs(4), true, true));
         assert!(sched.should_trigger(t_enable + Duration::from_secs(5), true, true));
+    }
+
+    #[test]
+    fn counterexample_realtime_cadence_and_panel_summon_pull_respect_cooldowns() {
+        let t0 = Instant::now();
+        let realtime = WebDavSyncCadence::Realtime;
+        let mut sched = AutoWebDavSyncScheduler::new(t0, WebDavSyncCadence::PowerSaver);
+
+        // Switching from PowerSaver to Realtime immediately pulls the due deadline closer.
+        sched.on_cadence_changed(t0, realtime);
+        assert!(sched.should_trigger(t0 + Duration::from_secs(20), true, true));
+
+        // Complete a sync, then summon panel inside the 3s cooldown -> suppressed.
+        let t1 = t0 + Duration::from_secs(20);
+        sched.mark_started();
+        sched.mark_finished(t1, true, realtime);
+        assert!(!sched.request_summon_pull(
+            t1 + Duration::from_secs(2),
+            true,
+            true,
+            true,
+            realtime
+        ));
+        // Opted-out pull_on_summon stays silent even after cooldown.
+        assert!(!sched.request_summon_pull(
+            t1 + Duration::from_secs(5),
+            true,
+            true,
+            false,
+            realtime
+        ));
+        // Once cooldown passes, summon pull arms immediately with PanelSummon trigger.
+        let t2 = t1 + Duration::from_secs(3);
+        assert!(sched.request_summon_pull(t2, true, true, true, realtime));
+        assert!(sched.should_trigger(t2, true, true));
+        assert_eq!(sched.mark_started(), AutoSyncTriggerKind::PanelSummon);
+
+        // Realtime mutation debounce is 3 seconds.
+        sched.mark_finished(t2, true, realtime);
+        let t3 = t2 + Duration::from_secs(1);
+        sched.note_local_mutation(t3, realtime);
+        assert!(!sched.should_trigger(t3 + Duration::from_secs(2), true, true));
+        assert!(sched.should_trigger(t3 + Duration::from_secs(3), true, true));
+    }
+
+    #[test]
+    fn property_webdav_cadence_presets_are_strictly_ordered_from_power_saver_to_realtime() {
+        let p = WebDavSyncCadence::PowerSaver;
+        let b = WebDavSyncCadence::Balanced;
+        let r = WebDavSyncCadence::Realtime;
+        assert!(p.mutation_debounce_secs() > b.mutation_debounce_secs());
+        assert!(b.mutation_debounce_secs() > r.mutation_debounce_secs());
+        assert!(p.periodic_interval_secs() > b.periodic_interval_secs());
+        assert!(b.periodic_interval_secs() > r.periodic_interval_secs());
+        assert!(p.retry_delay_secs() > b.retry_delay_secs());
+        assert!(b.retry_delay_secs() > r.retry_delay_secs());
+        assert!(p.summon_pull_cooldown_secs() >= b.summon_pull_cooldown_secs());
+        assert!(b.summon_pull_cooldown_secs() >= r.summon_pull_cooldown_secs());
     }
 
     #[test]

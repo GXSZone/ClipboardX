@@ -226,6 +226,7 @@ pub struct AppRuntime {
     modal_dialog_depth: Arc<AtomicUsize>,
     pub(super) external_editor_depth: Arc<AtomicUsize>,
     sync_in_flight_depth: Arc<AtomicUsize>,
+    pub(super) auto_sync_wake_tx: Option<Sender<updater_worker::AutoSyncSignal>>,
     pub platform: Arc<PlatformBundle>,
     pub cached_capabilities: PlatformCapabilities,
     async_portal_hotkey_init: bool,
@@ -528,7 +529,7 @@ impl AppRuntime {
         let updates_dir = paths.updates_dir.clone();
         let confidential_scrubber = ConfidentialClipboardScrubber::new();
 
-        let wakeup_guard = if start_background_workers {
+        let (wakeup_guard, auto_sync_wake_tx) = if start_background_workers {
             let wakeup_ui_tx = ui_tx.clone();
             let wakeup_slot = Arc::clone(&ui_wakeup);
             let guard = platform.desktop.start_wakeup_listener(
@@ -552,12 +553,15 @@ impl AppRuntime {
                 Arc::clone(&ui_wakeup),
             );
 
+            let (sync_wake_tx, sync_wake_rx) = mpsc::channel();
             spawn_periodic_webdav_sync(PeriodicWebDavSyncDeps {
                 platform: Arc::clone(&platform),
                 engine: engine.clone(),
                 config: Arc::clone(&shared_config),
+                data_dir: paths.data_dir.clone(),
                 sync_credentials: sync_credentials.clone(),
                 sync_in_flight_depth: Arc::clone(&sync_in_flight_depth),
+                wake_rx: sync_wake_rx,
                 ui_tx: ui_tx.clone(),
                 ui_wakeup: Arc::clone(&ui_wakeup),
             });
@@ -573,9 +577,9 @@ impl AppRuntime {
                 ui_tx: ui_tx.clone(),
                 ui_wakeup: Arc::clone(&ui_wakeup),
             });
-            guard
+            (guard, Some(sync_wake_tx))
         } else {
-            None
+            (None, None)
         };
 
         let thumbs_dir = paths.data_dir.join("thumbs");
@@ -603,6 +607,7 @@ impl AppRuntime {
             modal_dialog_depth: Arc::new(AtomicUsize::new(0)),
             external_editor_depth: Arc::new(AtomicUsize::new(0)),
             sync_in_flight_depth,
+            auto_sync_wake_tx,
             platform,
             cached_capabilities: caps,
             async_portal_hotkey_init,

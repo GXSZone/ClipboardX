@@ -46,7 +46,7 @@ use crate::runtime::{AppRuntime, HotkeySlot, StorageBreakdown};
 
 use self::privacy::push_unique_blacklist_app;
 use self::shared::{CloseCallback, set_input_placeholder, spx, subscribe_enter_submit};
-use self::sync_card::build_sync_input_entities;
+use self::sync_card::{SyncBusyAction, build_sync_input_entities};
 
 /// Borderless nine-page settings center with a three-group navigation rail and `L1` content island.
 pub struct SettingsView {
@@ -80,8 +80,10 @@ pub struct SettingsView {
     pub(super) sync_webdav_pass_input: Entity<InputState>,
     pub(super) sync_e2ee_pass_input: Entity<InputState>,
     pub(super) sync_in_progress: bool,
+    pub(in crate::settings) sync_busy_action: Option<SyncBusyAction>,
     pub(super) sync_activity_guard: Option<crate::runtime::ModalDialogGuard>,
     pub(super) sync_status: Option<(String, bool)>,
+    pub(super) cached_last_sync_status: Option<cbx_sync::WebDavSyncStatusRecord>,
     pub(super) retention_action_status: Option<(String, bool)>,
     pub(super) storage_status: Option<(String, bool)>,
     pub(super) ocr_status: Option<String>,
@@ -268,6 +270,7 @@ impl SettingsView {
         let cached_update_strategy = runtime.self_update_strategy();
         let running_apps = runtime.platform.window_focus.list_running_desktop_apps();
 
+        let cached_last_sync_status = runtime.load_last_webdav_sync_status();
         Self {
             runtime,
             on_close,
@@ -299,8 +302,10 @@ impl SettingsView {
             sync_webdav_pass_input: sync_inputs.webdav_pass,
             sync_e2ee_pass_input: sync_inputs.e2ee_pass,
             sync_in_progress: false,
+            sync_busy_action: None,
             sync_activity_guard: None,
             sync_status: None,
+            cached_last_sync_status,
             retention_action_status: None,
             storage_status: None,
             ocr_status: None,
@@ -339,6 +344,11 @@ impl SettingsView {
     /// Refreshes disk and capability metrics for the currently active tab outside animation frames.
     pub fn refresh_active_tab_metrics(&mut self) {
         self.refresh_tab_metrics(self.active_tab);
+    }
+
+    /// Lightweight refresh of the persisted latest WebDAV sync summary (zero disk tree scan).
+    pub fn refresh_last_sync_status(&mut self) {
+        self.cached_last_sync_status = self.runtime.load_last_webdav_sync_status();
     }
 
     /// Displays a transient floating notification pill anchored at the bottom of the Settings
@@ -406,6 +416,7 @@ impl SettingsView {
                 self.cached_total_count = self.runtime.render_snapshot().total_clip_count;
                 self.cached_storage_usage = self.runtime.storage_breakdown();
                 self.cached_ditto_path = detect_default_ditto_db_path();
+                self.cached_last_sync_status = self.runtime.load_last_webdav_sync_status();
             }
             SettingsTab::OcrPlugins => {
                 self.cached_ocr_plugins = self.runtime.list_ocr_plugins();
