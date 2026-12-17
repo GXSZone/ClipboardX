@@ -716,7 +716,8 @@ pub fn run_thin_daemon(
     let mut last_tray_retry = start_instant;
     let mut retention_tracker = RetentionPruneTracker::new(start_instant);
     let mut update_scheduler = DaemonUpdateCheckScheduler::new(start_instant);
-    let mut auto_sync_scheduler = AutoWebDavSyncScheduler::new(start_instant);
+    let mut auto_sync_scheduler =
+        AutoWebDavSyncScheduler::new(start_instant, shared_config.load().webdav_sync_cadence);
     let mut running = true;
 
     while running {
@@ -761,13 +762,11 @@ pub fn run_thin_daemon(
                     .saturating_sub(loop_now.saturating_duration_since(last_tray_retry));
                 idle_wait = idle_wait.min(retry_in);
             }
-            if active_worker.is_none()
-                && let Some(sync_in) = auto_sync_scheduler.next_due_in(
-                    loop_now,
-                    cfg_now.webdav_sync_enabled,
-                    !cfg_now.webdav_endpoint_url.trim().is_empty(),
-                )
-            {
+            if let Some(sync_in) = auto_sync_scheduler.next_due_in(
+                loop_now,
+                cfg_now.webdav_sync_enabled,
+                !cfg_now.webdav_endpoint_url.trim().is_empty(),
+            ) {
                 idle_wait = idle_wait.min(sync_in.max(DAEMON_MIN_IDLE_WAIT));
             }
             match event_rx.recv_timeout(idle_wait) {
@@ -806,8 +805,10 @@ pub fn run_thin_daemon(
                     );
                 }
                 DaemonEvent::HistoryMutated => {
-                    otp_sweep_armed = shared_config.load().auto_expire_otp_seconds > 0;
-                    auto_sync_scheduler.note_local_mutation(Instant::now());
+                    let cfg_now = shared_config.load();
+                    otp_sweep_armed = cfg_now.auto_expire_otp_seconds > 0;
+                    auto_sync_scheduler
+                        .note_local_mutation(Instant::now(), cfg_now.webdav_sync_cadence);
                     if let Some(worker) = active_worker.as_mut()
                         && !worker.exiting
                     {
@@ -880,7 +881,8 @@ pub fn run_thin_daemon(
                     succeeded,
                     pulled_events,
                 } => {
-                    auto_sync_scheduler.mark_finished(Instant::now(), succeeded);
+                    let cadence = shared_config.load().webdav_sync_cadence;
+                    auto_sync_scheduler.mark_finished(Instant::now(), succeeded, cadence);
                     if pulled_events > 0 {
                         let _ = engine.reload_from_storage();
                         if let Some(worker) = active_worker.as_mut() {
@@ -898,6 +900,13 @@ pub fn run_thin_daemon(
                             if is_current && let Some(worker) = active_worker.as_mut() {
                                 worker.ready = true;
                                 let cfg_now = shared_config.load();
+                                auto_sync_scheduler.request_summon_pull(
+                                    Instant::now(),
+                                    cfg_now.webdav_sync_enabled,
+                                    !cfg_now.webdav_endpoint_url.trim().is_empty(),
+                                    cfg_now.webdav_pull_on_summon,
+                                    cfg_now.webdav_sync_cadence,
+                                );
                                 capsule_host
                                     .set_worker_panel_active(true, &platform, &cfg_now, &caps);
                                 if paused.load(Ordering::Acquire) {
@@ -1063,6 +1072,12 @@ pub fn run_thin_daemon(
                                 }
                                 if reloaded.webdav_sync_enabled && !prev.webdav_sync_enabled {
                                     auto_sync_scheduler.arm_soon(Instant::now());
+                                }
+                                if reloaded.webdav_sync_cadence != prev.webdav_sync_cadence {
+                                    auto_sync_scheduler.on_cadence_changed(
+                                        Instant::now(),
+                                        reloaded.webdav_sync_cadence,
+                                    );
                                 }
 
                                 let hotkeys_changed = prev.toggle_hotkey != reloaded.toggle_hotkey
@@ -1350,7 +1365,8 @@ pub fn run_thin_daemon(
         let newly_written = writes_since_prune.swap(0, Ordering::AcqRel);
         if newly_written > 0 {
             retention_tracker.record_writes(newly_written);
-            auto_sync_scheduler.note_local_mutation(Instant::now());
+            auto_sync_scheduler
+                .note_local_mutation(Instant::now(), shared_config.load().webdav_sync_cadence);
         }
 
         let now = Instant::now();
@@ -1403,10 +1419,10 @@ pub fn run_thin_daemon(
         }
         let auto_sync_enabled = cfg_for_jobs.webdav_sync_enabled;
         let auto_sync_endpoint_ok = !cfg_for_jobs.webdav_endpoint_url.trim().is_empty();
-        if active_worker.is_none()
+        if !auto_sync_scheduler.is_in_flight()
             && auto_sync_scheduler.should_trigger(now, auto_sync_enabled, auto_sync_endpoint_ok)
         {
-            auto_sync_scheduler.mark_started();
+            let trigger_token = auto_sync_scheduler.mark_started().cli_token();
             let data_dir_arg = cli_data_dir.map(Path::to_path_buf);
             let tx = event_tx.clone();
             let plat = Arc::clone(&platform);
@@ -1417,7 +1433,8 @@ pub fn run_thin_daemon(
                         std::env::current_exe().ok().map_or((false, 0), |cur| {
                             let ui_bin = resolve_sibling_ui_binary(&cur);
                             let mut cmd = Command::new(ui_bin);
-                            cmd.arg(SYNC_WEBDAV_ONCE_CLI_FLAG);
+                            cmd.arg(SYNC_WEBDAV_ONCE_CLI_FLAG)
+                                .arg(format!("--sync-trigger={trigger_token}"));
                             if let Some(dir) = data_dir_arg.as_deref() {
                                 cmd.arg("--data-dir").arg(dir);
                             }

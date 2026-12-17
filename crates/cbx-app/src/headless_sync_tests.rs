@@ -808,6 +808,23 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
     assert_eq!(snap_b.all_tags.len(), 1);
     assert_eq!(snap_b.all_tags[0].name, "synced");
 
+    // 6. Verify persisted last-sync summary and cadence / pull-on-summon controls render and update cleanly.
+    let persisted_b = runtime_b.load_last_webdav_sync_status();
+    assert!(
+        persisted_b
+            .as_ref()
+            .is_some_and(|rec| rec.pulled_events == 1 && rec.last_error.is_none()),
+        "expected persisted WebDAV sync status with pulled_events=1, got {persisted_b:?}"
+    );
+    assert!(
+        vcx_b.debug_bounds("sync-last-run-summary").is_some(),
+        "expected persisted last-sync status summary row in Settings WebDAV card"
+    );
+    assert!(runtime_b.snapshot_config().webdav_pull_on_summon);
+    click_selector(&mut vcx_b, "sync-pull-on-summon-toggle");
+    redraw(&mut vcx_b);
+    assert!(!runtime_b.snapshot_config().webdav_pull_on_summon);
+
     runtime_a.shutdown_gracefully();
     runtime_a.engine.shutdown();
     runtime_b.shutdown_gracefully();

@@ -146,11 +146,17 @@ pub fn run_webdav_sync_once_headless(
     paths: &AppPaths,
     config: &AppConfig,
     caps: &PlatformCapabilities,
+    trigger: cbx_sync::WebDavSyncTrigger,
 ) -> Result<Option<cbx_sync::SyncRunReport>, ClipboardXError> {
     let endpoint = config.webdav_endpoint_url.trim();
     if !config.webdav_sync_enabled || endpoint.is_empty() {
         return Ok(None);
     }
+
+    let now_ms = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(0);
 
     let secret_store =
         OsSecretStore::with_policy(caps.secret_store_policy, paths.data_dir.as_path());
@@ -175,19 +181,31 @@ pub fn run_webdav_sync_once_headless(
         remote_dir,
     )?;
 
-    let now_ms = std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as i64)
-        .unwrap_or(0);
     let device_name = config.sync_device_name.trim();
-    let report = cbx_sync::E2eeSyncCoordinator::sync_once_with_device_name(
+    match cbx_sync::E2eeSyncCoordinator::sync_once_with_device_name(
         &history_store,
         &transport,
         &e2ee_passphrase,
         now_ms,
         (!device_name.is_empty()).then_some(device_name),
-    )?;
-    Ok(Some(report))
+    ) {
+        Ok(report) => {
+            let record = cbx_sync::WebDavSyncStatusRecord::from_success(now_ms, trigger, report);
+            let _ = cbx_sync::save_webdav_sync_status(&paths.data_dir, &record);
+            Ok(Some(report))
+        }
+        Err(err) => {
+            let prev = cbx_sync::load_webdav_sync_status(&paths.data_dir);
+            let record = cbx_sync::WebDavSyncStatusRecord::from_failure(
+                prev.as_ref(),
+                now_ms,
+                trigger,
+                &err.to_string(),
+            );
+            let _ = cbx_sync::save_webdav_sync_status(&paths.data_dir, &record);
+            Err(err.into())
+        }
+    }
 }
 
 #[cfg(test)]

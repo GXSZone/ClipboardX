@@ -347,6 +347,69 @@ impl UiFontScale {
     }
 }
 
+/// Automatic background E2EE WebDAV synchronization cadence preset balancing cross-device
+/// latency against battery usage and WebDAV provider rate limits.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+pub enum WebDavSyncCadence {
+    /// Low-power conservative cadence (45s mutation debounce, 5m periodic pull, 3m error backoff).
+    #[default]
+    PowerSaver,
+    /// Balanced cross-device cadence (10s mutation debounce, 60s periodic pull, 60s error backoff).
+    Balanced,
+    /// Near-realtime cross-device cadence (3s mutation debounce, 20s periodic pull, 30s error backoff).
+    Realtime,
+}
+
+impl WebDavSyncCadence {
+    pub const ALL: &'static [Self] = &[Self::PowerSaver, Self::Balanced, Self::Realtime];
+
+    /// Delay after a local clipboard mutation before pushing to WebDAV.
+    pub const fn mutation_debounce_secs(self) -> u64 {
+        match self {
+            Self::PowerSaver => 45,
+            Self::Balanced => 10,
+            Self::Realtime => 3,
+        }
+    }
+
+    /// Periodic background pull interval when no local mutation occurred.
+    pub const fn periodic_interval_secs(self) -> u64 {
+        match self {
+            Self::PowerSaver => 5 * 60,
+            Self::Balanced => 60,
+            Self::Realtime => 20,
+        }
+    }
+
+    /// Backoff delay after a failed background sync attempt.
+    pub const fn retry_delay_secs(self) -> u64 {
+        match self {
+            Self::PowerSaver => 3 * 60,
+            Self::Balanced => 60,
+            Self::Realtime => 30,
+        }
+    }
+
+    /// Minimum cooldown between panel-summon triggered background pulls.
+    pub const fn summon_pull_cooldown_secs(self) -> u64 {
+        match self {
+            Self::PowerSaver => 15,
+            Self::Balanced => 5,
+            Self::Realtime => 3,
+        }
+    }
+
+    /// Initial startup delay before the first background sync attempt.
+    pub const fn initial_delay_secs(self) -> u64 {
+        match self {
+            Self::PowerSaver => 30,
+            Self::Balanced => 10,
+            Self::Realtime => 5,
+        }
+    }
+}
+
 fn default_webdav_remote_dir() -> String {
     "ClipboardX-Sync".to_owned()
 }
@@ -469,6 +532,10 @@ pub struct AppConfig {
     #[serde(default)]
     pub webdav_sync_enabled: bool,
     #[serde(default)]
+    pub webdav_sync_cadence: WebDavSyncCadence,
+    #[serde(default = "default_true")]
+    pub webdav_pull_on_summon: bool,
+    #[serde(default)]
     pub webdav_endpoint_url: String,
     #[serde(default)]
     pub webdav_username: String,
@@ -587,6 +654,8 @@ impl AppConfig {
             update_channel: UpdateChannel::Stable,
             ignored_update_version: None,
             webdav_sync_enabled: false,
+            webdav_sync_cadence: WebDavSyncCadence::PowerSaver,
+            webdav_pull_on_summon: true,
             webdav_endpoint_url: String::new(),
             webdav_username: String::new(),
             webdav_remote_dir: default_webdav_remote_dir(),

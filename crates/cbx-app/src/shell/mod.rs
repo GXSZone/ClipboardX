@@ -462,6 +462,7 @@ impl ShellController {
             // Flush any deferred background snapshots before `handle.update` invokes
             // `refresh_items`, so waking from hidden/fullscreen state never renders a stale page.
             self.runtime.engine.set_ui_visible(true);
+            self.runtime.notify_panel_summoned_for_sync();
             // Never invoke `window.resize` or `window.activate_window` synchronously inside
             // `handle.update` because moving or activating across monitors triggers synchronous
             // Win32 `WM_DISPLAYCHANGE` / `WM_DPICHANGED` callbacks that re-enter GPUI's borrowed `AppCell`.

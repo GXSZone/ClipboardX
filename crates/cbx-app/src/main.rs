@@ -95,7 +95,7 @@ fn run_check_update_once() -> ExitCode {
     }
 }
 
-fn run_sync_webdav_once() -> ExitCode {
+fn run_sync_webdav_once(cli_args: &[String]) -> ExitCode {
     let Ok(paths) = AppPaths::resolve_default() else {
         return ExitCode::FAILURE;
     };
@@ -107,7 +107,18 @@ fn run_sync_webdav_once() -> ExitCode {
         return ExitCode::FAILURE;
     };
     cfg.normalize_legacy_fields();
-    match crate::runtime::storage_worker::run_webdav_sync_once_headless(&paths, &cfg, &caps) {
+    let trigger = cli_args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--sync-trigger="))
+        .map(|raw| match raw.trim() {
+            "mutation" => cbx_sync::WebDavSyncTrigger::AutoMutation,
+            "summon" => cbx_sync::WebDavSyncTrigger::PanelSummon,
+            _ => cbx_sync::WebDavSyncTrigger::AutoPeriodic,
+        })
+        .unwrap_or(cbx_sync::WebDavSyncTrigger::AutoPeriodic);
+    match crate::runtime::storage_worker::run_webdav_sync_once_headless(
+        &paths, &cfg, &caps, trigger,
+    ) {
         Ok(Some(report)) => {
             let _ = writeln!(std::io::stdout(), "pulled={}", report.pulled_events);
             ExitCode::SUCCESS
@@ -491,7 +502,7 @@ fn main() -> ExitCode {
         return run_check_update_once();
     }
     if daemon::has_flag(&cli_args, daemon::SYNC_WEBDAV_ONCE_CLI_FLAG) {
-        return run_sync_webdav_once();
+        return run_sync_webdav_once(&cli_args);
     }
     if daemon::has_flag(&cli_args, daemon::INSTALL_GNOME_EXTENSION_CLI_FLAG) {
         return launch::run_install_companion_bridge_cli();

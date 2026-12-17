@@ -26,13 +26,18 @@ const TRANSIENT_OR_BOOTSTRAP_ENTRIES: &[&str] = &[
     "editor_scratch",
     "wakeup.signal",
     "update-session.lock",
+    "webdav_sync_status.json",
 ];
 
 /// Disposable transient directories cleaned from `from_dir` once migration has committed cleanly.
 const DISPOSABLE_SOURCE_DIRS: &[&str] = &["logs", "updates", "paste_staging", "editor_scratch"];
 
 /// Disposable transient signal/lock files cleaned from `from_dir` once migration has committed.
-const DISPOSABLE_SOURCE_FILES: &[&str] = &["wakeup.signal", "update-session.lock"];
+const DISPOSABLE_SOURCE_FILES: &[&str] = &[
+    "wakeup.signal",
+    "update-session.lock",
+    "webdav_sync_status.json",
+];
 
 /// Core marker files indicating that a directory already holds an initialized ClipboardX dataset.
 const EXISTING_DATASET_MARKERS: &[&str] = &[

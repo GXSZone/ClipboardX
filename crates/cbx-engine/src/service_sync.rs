@@ -5,7 +5,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_model::{CapturedClipboardEvent, ClipItemId, ClipboardPayload, ClipboardXError};
 use cbx_sync::{
-    E2eeSyncCoordinator, LanReceivedItem, SyncRunReport, SyncTransport, WebDavTransport,
+    E2eeSyncCoordinator, LanReceivedItem, SyncNetworkPhaseResult, SyncRunReport, SyncTransport,
+    WebDavTransport,
 };
 use zeroize::Zeroizing;
 
@@ -103,8 +104,8 @@ impl CoreEngine {
 }
 
 impl CoreEngineActor {
-    /// Verifies WebDAV reachability, Basic Auth credentials, and remote directory permissions on
-    /// the background engine worker thread.
+    /// Verifies WebDAV reachability, Basic Auth credentials, and remote directory permissions
+    /// directly on the caller's thread without ever occupying the single-writer engine thread.
     pub fn test_webdav_connection(
         &self,
         endpoint_url: String,
@@ -112,13 +113,84 @@ impl CoreEngineActor {
         password: Zeroizing<String>,
         remote_dir: String,
     ) -> Result<(), ClipboardXError> {
+        let transport = WebDavTransport::new(&endpoint_url, &username, password, &remote_dir)?;
+        transport.test_connection()?;
+        Ok(())
+    }
+
+    /// Executes a non-blocking three-stage E2EE synchronization cycle against an abstract
+    /// [`SyncTransport`]:
+    /// 1. Stage 1 (brief `self.exec`): snapshots local incremental oplog batches & watermarks.
+    /// 2. Stage 2 (caller background thread, zero engine lock): runs Argon2id key derivation,
+    ///    encryption/decryption, and all network I/O under a dedicated sync re-entrancy guard.
+    /// 3. Stage 3 (brief `self.exec`): commits decrypted remote batches, advances only snapshotted
+    ///    push watermarks (preserving local clips captured mid-sync), and republishes `RenderSnapshot`.
+    pub fn sync_with_transport(
+        &self,
+        transport: &dyn SyncTransport,
+        e2ee_passphrase: &[u8],
+    ) -> Result<SyncRunReport, ClipboardXError> {
+        let _sync_guard = self.lock_sync_pipeline();
+        let now_ms = now_unix_ms();
+
+        let snapshot = self.exec(|e| {
+            let device_name = e.config().sync_device_name.trim().to_owned();
+            let device_opt = (!device_name.is_empty()).then_some(device_name.as_str());
+            Ok(E2eeSyncCoordinator::prepare_local_snapshot(
+                e.service().store(),
+                device_opt,
+                false,
+            )?)
+        })?;
+
+        let plan = match E2eeSyncCoordinator::execute_network_stage(
+            &snapshot,
+            transport,
+            e2ee_passphrase,
+            now_ms,
+        )? {
+            SyncNetworkPhaseResult::ReadyToCommit(plan) => plan,
+            SyncNetworkPhaseResult::NeedsFullRescan => {
+                let reset_snapshot = self.exec(|e| {
+                    let device_name = e.config().sync_device_name.trim().to_owned();
+                    let device_opt = (!device_name.is_empty()).then_some(device_name.as_str());
+                    Ok(E2eeSyncCoordinator::prepare_local_snapshot(
+                        e.service().store(),
+                        device_opt,
+                        true,
+                    )?)
+                })?;
+                match E2eeSyncCoordinator::execute_network_stage(
+                    &reset_snapshot,
+                    transport,
+                    e2ee_passphrase,
+                    now_ms,
+                )? {
+                    SyncNetworkPhaseResult::ReadyToCommit(plan) => plan,
+                    SyncNetworkPhaseResult::NeedsFullRescan => {
+                        return Err(cbx_sync::SyncError::Transport(
+                            "remote sync repository reset unexpectedly during rescan".to_owned(),
+                        )
+                        .into());
+                    }
+                }
+            }
+        };
+
+        let commit_now = now_unix_ms();
         self.exec(move |e| {
-            e.test_webdav_connection(&endpoint_url, &username, password, &remote_dir)
+            let report =
+                E2eeSyncCoordinator::commit_remote_stage(e.service().store(), plan, commit_now)?;
+            if report.pulled_events > 0 {
+                e.reload_from_storage()?;
+            }
+            Ok(report)
         })
     }
 
-    /// Runs `E2eeSyncCoordinator::sync_once` on the engine actor thread, rehydrating `HotIndex`
-    /// and publishing a fresh `RenderSnapshot` whenever `pulled_events > 0`.
+    /// Runs bidirectional E2EE WebDAV synchronization using the non-blocking three-stage pipeline
+    /// so UI engine requests (config updates, window hide/show, clipboard ingestion) never stall
+    /// while network I/O or Argon2id derivation is in flight.
     pub fn sync_webdav_now(
         &self,
         endpoint_url: String,
@@ -127,15 +199,8 @@ impl CoreEngineActor {
         remote_dir: String,
         e2ee_passphrase: Zeroizing<Vec<u8>>,
     ) -> Result<SyncRunReport, ClipboardXError> {
-        self.exec(move |e| {
-            e.sync_webdav_now(
-                &endpoint_url,
-                &username,
-                password,
-                &remote_dir,
-                &e2ee_passphrase,
-            )
-        })
+        let transport = WebDavTransport::new(&endpoint_url, &username, password, &remote_dir)?;
+        self.sync_with_transport(&transport, &e2ee_passphrase)
     }
 
     /// Ingests a mobile text or PNG image delivered via LAN Quick Drop (`source_app_name = Some("LAN Quick Drop")`)
@@ -214,6 +279,13 @@ mod tests {
 
     impl MiniWebDavServer {
         fn spawn() -> std::io::Result<Self> {
+            Self::spawn_with_delay(Duration::ZERO, None)
+        }
+
+        fn spawn_with_delay(
+            per_request_delay: Duration,
+            request_started: Option<Arc<AtomicBool>>,
+        ) -> std::io::Result<Self> {
             let listener = TcpListener::bind("127.0.0.1:0")?;
             let addr = listener.local_addr()?;
             listener.set_nonblocking(true)?;
@@ -228,6 +300,12 @@ mod tests {
                         Ok((mut stream, _)) => {
                             let _ = stream.set_nonblocking(false);
                             let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                            if let Some(ref flag) = request_started {
+                                flag.store(true, Ordering::Release);
+                            }
+                            if !per_request_delay.is_zero() {
+                                thread::sleep(per_request_delay);
+                            }
                             serve_dav_conn(&mut stream, &files);
                         }
                         Err(ref e) if e.kind() == std::io::ErrorKind::WouldBlock => {
@@ -498,6 +576,130 @@ mod tests {
         assert_eq!(snap_b.total_clip_count, 2);
         assert_eq!(snap_b.all_tags.len(), 1);
         assert_eq!(snap_b.all_tags[0].name, "mobile");
+
+        actor_a.shutdown();
+        actor_b.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn counterexample_slow_webdav_test_and_sync_never_block_core_engine_actor() -> TestResult {
+        use std::time::Instant;
+
+        let req_started = Arc::new(AtomicBool::new(false));
+        let slow_dav = MiniWebDavServer::spawn_with_delay(
+            Duration::from_millis(350),
+            Some(Arc::clone(&req_started)),
+        )?;
+        let dir_a = TempDirGuard::new("slow_a")?;
+        let dir_b = TempDirGuard::new("slow_b")?;
+        let actor_a = spawn_test_actor(&dir_a, OsKind::Windows, Arc::new(AtomicU64::new(0)))?;
+        let actor_b = spawn_test_actor(&dir_b, OsKind::Linux, Arc::new(AtomicU64::new(0)))?;
+
+        // 1. `test_webdav_connection` against a slow server must never block `CoreEngineActor`.
+        let endpoint = slow_dav.endpoint_url.clone();
+        let actor_for_test = actor_a.clone();
+        let test_handle = thread::spawn(move || {
+            actor_for_test.test_webdav_connection(
+                endpoint,
+                "tester".to_owned(),
+                Zeroizing::new("secret".to_owned()),
+                "ClipboardX-SlowTest".to_owned(),
+            )
+        });
+
+        let wait_start = Instant::now();
+        while !req_started.load(Ordering::Acquire) && wait_start.elapsed() < Duration::from_secs(2)
+        {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            req_started.load(Ordering::Acquire),
+            "slow WebDAV test request did not reach server"
+        );
+
+        let cfg_probe_start = Instant::now();
+        actor_a.update_config(AppConfig::default_for_os(OsKind::Windows))?;
+        actor_a.set_ui_visible(false);
+        actor_a.sync_barrier()?;
+        let cfg_probe_elapsed = cfg_probe_start.elapsed();
+        assert!(
+            cfg_probe_elapsed < Duration::from_millis(150),
+            "CoreEngineActor stalled during test_webdav_connection: {cfg_probe_elapsed:?}"
+        );
+        assert!(test_handle.join().is_ok_and(|res| res.is_ok()));
+
+        // 2. Seed one local clip, start slow `sync_webdav_now`, and concurrently run engine RPCs
+        //    + ingest a brand-new clip while Stage 2 network I/O is blocked on the slow server.
+        actor_a.ingest_lan_drop_item(LanReceivedItem::Text {
+            plain: "pre-sync clip alpha".to_owned(),
+        })?;
+        req_started.store(false, Ordering::Release);
+
+        let endpoint_sync = slow_dav.endpoint_url.clone();
+        let actor_for_sync = actor_a.clone();
+        let sync_handle = thread::spawn(move || {
+            actor_for_sync.sync_webdav_now(
+                endpoint_sync,
+                "tester".to_owned(),
+                Zeroizing::new("secret".to_owned()),
+                "ClipboardX-SlowTest".to_owned(),
+                Zeroizing::new(b"slow-e2ee-passphrase".to_vec()),
+            )
+        });
+
+        let sync_wait = Instant::now();
+        while !req_started.load(Ordering::Acquire) && sync_wait.elapsed() < Duration::from_secs(2) {
+            thread::sleep(Duration::from_millis(5));
+        }
+        assert!(
+            req_started.load(Ordering::Acquire),
+            "slow WebDAV sync request did not reach server"
+        );
+
+        let mid_sync_start = Instant::now();
+        actor_a.update_config(AppConfig::default_for_os(OsKind::Windows))?;
+        actor_a.set_ui_visible(true);
+        let mid_clip_id = actor_a.ingest_lan_drop_item(LanReceivedItem::Text {
+            plain: "mid-sync clip beta created while network blocked".to_owned(),
+        })?;
+        assert!(mid_clip_id.is_some());
+        actor_a.sync_barrier()?;
+        let mid_sync_elapsed = mid_sync_start.elapsed();
+        assert!(
+            mid_sync_elapsed < Duration::from_millis(150),
+            "CoreEngineActor stalled during sync_webdav_now network phase: {mid_sync_elapsed:?}"
+        );
+
+        let first_report = sync_handle.join().map_err(|_| "sync thread panicked")??;
+        assert_eq!(
+            first_report.pushed_events, 1,
+            "first sync must push only the snapshotted pre-sync clip"
+        );
+
+        // 3. Stage 3 must preserve the mid-sync clip's oplog cursor so the next sync pushes it
+        //    cleanly to Device B without losing data.
+        let second_report = actor_a.sync_webdav_now(
+            slow_dav.endpoint_url.clone(),
+            "tester".to_owned(),
+            Zeroizing::new("secret".to_owned()),
+            "ClipboardX-SlowTest".to_owned(),
+            Zeroizing::new(b"slow-e2ee-passphrase".to_vec()),
+        )?;
+        assert_eq!(
+            second_report.pushed_events, 1,
+            "mid-sync clip created during Stage 2 must remain unpushed and flush on next sync"
+        );
+
+        let b_report = actor_b.sync_webdav_now(
+            slow_dav.endpoint_url.clone(),
+            "tester".to_owned(),
+            Zeroizing::new("secret".to_owned()),
+            "ClipboardX-SlowTest".to_owned(),
+            Zeroizing::new(b"slow-e2ee-passphrase".to_vec()),
+        )?;
+        assert_eq!(b_report.pulled_events, 2);
+        assert_eq!(actor_b.current_snapshot().total_clip_count, 2);
 
         actor_a.shutdown();
         actor_b.shutdown();

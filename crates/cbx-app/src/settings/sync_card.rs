@@ -6,8 +6,10 @@
 //! execute asynchronously on `cx.background_executor()` off the GPUI UI thread.
 
 use std::rc::Rc;
+use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::{AppConfig, LayoutSpec, SettingsTab};
+use cbx_model::{AppConfig, LayoutSpec, SettingsTab, WebDavSyncCadence};
+use cbx_sync::{WebDavSyncStatusRecord, WebDavSyncTrigger};
 use cbx_ui_primitives::{
     ThemePalette, reset_blind_drag_click_guard, scaled_toggle_track, was_blind_drag_consumed,
 };
@@ -22,13 +24,33 @@ use crate::runtime::{AppRuntime, UiEvent};
 
 use super::SettingsView;
 use super::shared::{
-    SettingsTitleStyle, SettingsTypography, bento_subcard, recessed_input_slot, sec_head,
-    set_input_placeholder, spx, status_banner, title_subtitle_stack, tone_badge, two_col_row,
+    SegmentClickHandler, SegmentedTrackSpec, SettingsTitleStyle, SettingsTypography, bento_subcard,
+    recessed_input_slot, sec_head, segmented_track_bar, set_input_placeholder, spx, status_banner,
+    title_subtitle_stack, tone_badge, two_col_row,
 };
 
 const DEFAULT_WEBDAV_REMOTE_DIR: &str = "ClipboardX-Sync";
 const MIN_E2EE_PASSPHRASE_CHARS: usize = 6;
 const MIN_E2EE_PASSPHRASE_BYTES: usize = 6;
+
+/// Distinguishes the active in-flight WebDAV card operation so the user receives immediate,
+/// accurate progress feedback without blocking tab switching or window dismissal.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum SyncBusyAction {
+    SavingCredentials,
+    TestingConnection,
+    SyncingBidirectional,
+}
+
+impl SyncBusyAction {
+    const fn status_locale_key(self) -> &'static str {
+        match self {
+            Self::SavingCredentials => "sync.saving_creds_status",
+            Self::TestingConnection => "sync.testing_status",
+            Self::SyncingBidirectional => "sync.syncing_status",
+        }
+    }
+}
 
 pub(super) struct SyncInputEntities {
     pub(super) endpoint: Entity<InputState>,
@@ -182,13 +204,20 @@ impl SettingsView {
         }
     }
 
-    fn begin_sync_action(&mut self, vals: &SyncFormValues, cx: &mut Context<'_, Self>) {
+    fn begin_sync_action(
+        &mut self,
+        action: SyncBusyAction,
+        vals: &SyncFormValues,
+        cx: &mut Context<'_, Self>,
+    ) {
         self.runtime.update_config(|cfg| {
             cfg.webdav_endpoint_url = vals.endpoint_url.clone();
             cfg.webdav_username = vals.username.clone();
             cfg.webdav_remote_dir = vals.remote_dir.clone();
         });
+        self.runtime.notify_sync_config_changed();
         self.sync_in_progress = true;
+        self.sync_busy_action = Some(action);
         self.sync_activity_guard = Some(self.runtime.enter_sync_operation());
         self.sync_status = None;
         cx.notify();
@@ -202,6 +231,7 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) {
         self.sync_in_progress = false;
+        self.sync_busy_action = None;
         self.sync_activity_guard = None;
         self.sync_status = Some((msg.clone(), is_err));
         if show_toast {
@@ -221,7 +251,7 @@ impl SettingsView {
             return;
         }
 
-        self.begin_sync_action(&vals, cx);
+        self.begin_sync_action(SyncBusyAction::SavingCredentials, &vals, cx);
         let creds_store = self.runtime.sync_credentials_store();
         let webdav_pw = vals.webdav_password;
         let e2ee_pw = Zeroizing::new(vals.e2ee_passphrase.as_bytes().to_vec());
@@ -261,7 +291,7 @@ impl SettingsView {
             return;
         }
 
-        self.begin_sync_action(&vals, cx);
+        self.begin_sync_action(SyncBusyAction::TestingConnection, &vals, cx);
         let engine = self.runtime.engine.clone();
         cx.spawn(async move |this, cx| {
             let result = cx
@@ -301,7 +331,7 @@ impl SettingsView {
             return;
         }
 
-        self.begin_sync_action(&vals, cx);
+        self.begin_sync_action(SyncBusyAction::SyncingBidirectional, &vals, cx);
         let engine = self.runtime.engine.clone();
         let e2ee_bytes = Zeroizing::new(vals.e2ee_passphrase.as_bytes().to_vec());
         cx.spawn(async move |this, cx| {
@@ -317,23 +347,27 @@ impl SettingsView {
                     )
                 })
                 .await;
-            let _ = this.update(cx, |view, cx| match result {
-                Ok(report) => {
-                    view.refresh_tab_metrics(SettingsTab::StorageBackup);
-                    view.runtime.notify_ui(UiEvent::HistoryUpdated);
-                    view.finish_sync_action(
-                        crate::t!(
-                            "sync.sync_ok",
-                            pushed = report.pushed_events,
-                            pulled = report.pulled_events
-                        )
-                        .into_owned(),
-                        false,
-                        false,
-                        cx,
-                    );
+            let _ = this.update(cx, |view, cx| {
+                let record = view.runtime.record_manual_webdav_sync_result(&result);
+                view.cached_last_sync_status = Some(record);
+                match result {
+                    Ok(report) => {
+                        view.refresh_tab_metrics(SettingsTab::StorageBackup);
+                        view.runtime.notify_ui(UiEvent::HistoryUpdated);
+                        view.finish_sync_action(
+                            crate::t!(
+                                "sync.sync_ok",
+                                pushed = report.pushed_events,
+                                pulled = report.pulled_events
+                            )
+                            .into_owned(),
+                            false,
+                            false,
+                            cx,
+                        );
+                    }
+                    Err(err) => view.finish_sync_action(err.to_string(), true, false, cx),
                 }
-                Err(err) => view.finish_sync_action(err.to_string(), true, false, cx),
             });
         })
         .detach();
@@ -363,8 +397,12 @@ impl SettingsView {
         .into_any_element();
 
         let banner_data = if busy {
+            let key = self
+                .sync_busy_action
+                .unwrap_or(SyncBusyAction::SyncingBidirectional)
+                .status_locale_key();
             Some((
-                crate::t!("sync.syncing_status").into_owned(),
+                crate::i18n::translate(key).into_owned(),
                 palette.accent_blue_soft,
                 palette.accent_blue,
             ))
@@ -378,6 +416,109 @@ impl SettingsView {
                 (msg.clone(), bg, fg)
             })
         };
+
+        let rt_cadence = Rc::clone(&self.runtime);
+        let cadence_segments: Vec<(String, bool, SegmentClickHandler)> = WebDavSyncCadence::ALL
+            .iter()
+            .copied()
+            .map(|preset| {
+                let label = match preset {
+                    WebDavSyncCadence::PowerSaver => crate::t!("sync.cadence_power_saver"),
+                    WebDavSyncCadence::Balanced => crate::t!("sync.cadence_balanced"),
+                    WebDavSyncCadence::Realtime => crate::t!("sync.cadence_realtime"),
+                }
+                .into_owned();
+                let rt = Rc::clone(&rt_cadence);
+                let handler: SegmentClickHandler = Rc::new(cx.listener(move |_, _, _, cx| {
+                    rt.update_config(|c| c.webdav_sync_cadence = preset);
+                    rt.notify_sync_config_changed();
+                    cx.notify();
+                }));
+                (label, cfg.webdav_sync_cadence == preset, handler)
+            })
+            .collect();
+
+        let cadence_sub = match cfg.webdav_sync_cadence {
+            WebDavSyncCadence::PowerSaver => crate::t!("sync.cadence_power_saver_sub"),
+            WebDavSyncCadence::Balanced => crate::t!("sync.cadence_balanced_sub"),
+            WebDavSyncCadence::Realtime => crate::t!("sync.cadence_realtime_sub"),
+        }
+        .into_owned();
+
+        let rt_summon = Rc::clone(&self.runtime);
+        let schedule_row = div()
+            .w_full()
+            .rounded(px(spx(s, 8.0)))
+            .bg(palette.bg_surface)
+            .py(px(spx(s, 8.0)))
+            .px(px(spx(s, 10.0)))
+            .flex()
+            .flex_col()
+            .gap(px(spx(s, 7.0)))
+            .child(
+                div()
+                    .w_full()
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(spx(s, 8.0)))
+                    .child(title_subtitle_stack(
+                        crate::t!("sync.cadence_label").into_owned(),
+                        Some(cadence_sub),
+                        SettingsTitleStyle::Feature,
+                        false,
+                        s,
+                        palette,
+                    ))
+                    .child(segmented_track_bar(
+                        "sync-cadence-seg",
+                        SegmentedTrackSpec::settings_compact(s),
+                        bold_weight,
+                        cadence_segments,
+                        palette,
+                    )),
+            )
+            .child(
+                div()
+                    .id("sync-pull-on-summon-toggle")
+                    .debug_selector(|| "sync-pull-on-summon-toggle".to_owned())
+                    .cursor_pointer()
+                    .w_full()
+                    .pt(px(spx(s, 6.0)))
+                    .border_t_1()
+                    .border_color(palette.divider_subtle)
+                    .flex()
+                    .items_center()
+                    .justify_between()
+                    .gap(px(spx(s, 8.0)))
+                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                        reset_blind_drag_click_guard();
+                        cx.stop_propagation();
+                    })
+                    .on_click(cx.listener(move |_, _, _, cx| {
+                        if !was_blind_drag_consumed() {
+                            rt_summon.update_config(|c| {
+                                c.webdav_pull_on_summon = !c.webdav_pull_on_summon;
+                            });
+                            rt_summon.notify_sync_config_changed();
+                            cx.notify();
+                        }
+                    }))
+                    .child(title_subtitle_stack(
+                        crate::t!("sync.pull_on_summon_label").into_owned(),
+                        Some(crate::t!("sync.pull_on_summon_sub").into_owned()),
+                        SettingsTitleStyle::Feature,
+                        false,
+                        s,
+                        palette,
+                    ))
+                    .child(scaled_toggle_track(cfg.webdav_pull_on_summon, s, palette)),
+            );
+
+        let last_sync_summary = self
+            .cached_last_sync_status
+            .as_ref()
+            .map(format_last_sync_summary);
 
         let card = bento_subcard(
             10.0,
@@ -426,6 +567,7 @@ impl SettingsView {
                                 rt_toggle.update_config(|c| {
                                     c.webdav_sync_enabled = !c.webdav_sync_enabled;
                                 });
+                                rt_toggle.notify_sync_config_changed();
                                 cx.notify();
                             }
                         }))
@@ -496,6 +638,7 @@ impl SettingsView {
             s,
             palette,
         ))
+        .child(schedule_row)
         .child(
             div()
                 .w_full()
@@ -544,6 +687,44 @@ impl SettingsView {
                     .font_weight(FontWeight::MEDIUM),
             )
         })
+        .when_some(last_sync_summary, |el, (summary_text, is_err)| {
+            let dot_color = if is_err {
+                palette.accent_red
+            } else {
+                palette.accent_green
+            };
+            el.child(
+                div()
+                    .id("sync-last-run-summary")
+                    .debug_selector(|| "sync-last-run-summary".to_owned())
+                    .w_full()
+                    .pt(px(spx(s, 2.0)))
+                    .flex()
+                    .items_center()
+                    .gap(px(spx(s, 6.0)))
+                    .child(
+                        div()
+                            .size(px(spx(s, 6.0)))
+                            .rounded_full()
+                            .bg(dot_color)
+                            .flex_shrink_0(),
+                    )
+                    .child(
+                        div()
+                            .flex_1()
+                            .min_w_0()
+                            .text_size(px(spx(s, SettingsTypography::CARD_SUBTITLE_PX)))
+                            .line_height(px(spx(s, SettingsTypography::CARD_SUBTITLE_LH)))
+                            .text_color(if is_err {
+                                palette.accent_red
+                            } else {
+                                palette.text_tertiary
+                            })
+                            .truncate()
+                            .child(summary_text),
+                    ),
+            )
+        })
         .into_any_element();
 
         div()
@@ -590,6 +771,59 @@ impl SettingsView {
         (
             self.sync_webdav_pass_input.read(cx).value().to_string(),
             self.sync_e2ee_pass_input.read(cx).value().to_string(),
+        )
+    }
+}
+
+fn format_relative_sync_age(timestamp_ms: i64, now_ms: i64) -> String {
+    let diff_secs = now_ms.saturating_sub(timestamp_ms).max(0) / 1000;
+    if diff_secs < 10 {
+        crate::t!("sync.time_just_now").into_owned()
+    } else if diff_secs < 60 {
+        crate::t!("sync.time_secs_ago", n = diff_secs).into_owned()
+    } else if diff_secs < 3600 {
+        crate::t!("sync.time_mins_ago", n = diff_secs / 60).into_owned()
+    } else if diff_secs < 86_400 {
+        crate::t!("sync.time_hours_ago", n = diff_secs / 3600).into_owned()
+    } else {
+        crate::t!("sync.time_days_ago", n = diff_secs / 86_400).into_owned()
+    }
+}
+
+fn format_last_sync_summary(record: &WebDavSyncStatusRecord) -> (String, bool) {
+    let now_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .map(|d| d.as_millis() as i64)
+        .unwrap_or(record.last_attempt_at_ms);
+    let age = format_relative_sync_age(record.last_attempt_at_ms, now_ms);
+    let trigger_label = match record.trigger {
+        WebDavSyncTrigger::Manual => crate::t!("sync.trigger_manual"),
+        WebDavSyncTrigger::AutoPeriodic => crate::t!("sync.trigger_periodic"),
+        WebDavSyncTrigger::AutoMutation => crate::t!("sync.trigger_mutation"),
+        WebDavSyncTrigger::PanelSummon => crate::t!("sync.trigger_summon"),
+    };
+    if let Some(ref err) = record.last_error {
+        (
+            crate::t!(
+                "sync.last_run_err",
+                time = age.as_str(),
+                trigger = trigger_label.as_ref(),
+                error = err.as_str()
+            )
+            .into_owned(),
+            true,
+        )
+    } else {
+        (
+            crate::t!(
+                "sync.last_run_ok",
+                time = age.as_str(),
+                trigger = trigger_label.as_ref(),
+                pushed = record.pushed_events,
+                pulled = record.pulled_events
+            )
+            .into_owned(),
+            false,
         )
     }
 }

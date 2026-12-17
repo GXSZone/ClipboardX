@@ -1,7 +1,7 @@
 //! Platform-neutral synchronization envelope types, metadata sanitization, stable node identity,
 //! and monotonic watermark persistence for [`HistoryStore`].
 
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 
 use cbx_model::{ClipKind, SmartSubtype, StorageError, SyncOpKind, UuidV7};
 use rusqlite::{OptionalExtension, TransactionBehavior, params};
@@ -231,6 +231,36 @@ impl HistoryStore {
                 StorageError::Database(format!("invalid sync watermark {trimmed}={val:?}: {err}"))
             }),
         }
+    }
+
+    /// Lists all integer synchronization watermarks in `schema_meta` whose keys start with
+    /// `prefix`, returning a deterministic map of `(suffix_after_prefix -> seq)`.
+    pub fn list_sync_watermarks_with_prefix(
+        &self,
+        prefix: &str,
+    ) -> Result<BTreeMap<String, i64>, StorageError> {
+        let conn = self.lock_conn()?;
+        let like_pattern = format!("{prefix}%");
+        let mut stmt = conn
+            .prepare("SELECT key, value FROM schema_meta WHERE key LIKE ?1")
+            .map_err(|err| {
+                StorageError::Database(format!("prepare list sync watermarks: {err}"))
+            })?;
+        let rows = stmt
+            .query_map(params![like_pattern], |r| {
+                Ok((r.get::<_, String>(0)?, r.get::<_, String>(1)?))
+            })
+            .map_err(|err| StorageError::Database(format!("query list sync watermarks: {err}")))?;
+        let mut out = BTreeMap::new();
+        for row in rows {
+            let (key, val) = row.map_err(|err| StorageError::Database(err.to_string()))?;
+            if let Some(suffix) = key.strip_prefix(prefix)
+                && let Ok(seq) = val.trim().parse::<i64>()
+            {
+                out.insert(suffix.to_owned(), seq);
+            }
+        }
+        Ok(out)
     }
 
     /// Persists a synchronization sequence watermark into `schema_meta`.

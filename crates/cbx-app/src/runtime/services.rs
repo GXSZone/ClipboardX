@@ -546,6 +546,55 @@ impl AppRuntime {
             .unwrap_or_default()
     }
 
+    /// Signals the background auto-sync worker that the main panel was just summoned so an
+    /// asynchronous, cooldown-gated pull can fetch fresh remote items without blocking UI open.
+    pub fn notify_panel_summoned_for_sync(&self) {
+        if let Some(ref tx) = self.auto_sync_wake_tx {
+            let _ = tx.send(super::updater_worker::AutoSyncSignal::SummonPull);
+        }
+    }
+
+    /// Signals the background auto-sync worker to immediately apply updated WebDAV cadence settings.
+    pub fn notify_sync_config_changed(&self) {
+        if let Some(ref tx) = self.auto_sync_wake_tx {
+            let _ = tx.send(super::updater_worker::AutoSyncSignal::ConfigChanged);
+        }
+    }
+
+    /// Loads the latest persisted cross-process WebDAV sync status summary from `data_dir`.
+    pub fn load_last_webdav_sync_status(&self) -> Option<cbx_sync::WebDavSyncStatusRecord> {
+        cbx_sync::load_webdav_sync_status(&self.data_dir)
+    }
+
+    /// Records the sanitized outcome of a manual WebDAV sync run into `data_dir`.
+    pub fn record_manual_webdav_sync_result(
+        &self,
+        result: &Result<cbx_sync::SyncRunReport, ClipboardXError>,
+    ) -> cbx_sync::WebDavSyncStatusRecord {
+        let now_ms = std::time::SystemTime::now()
+            .duration_since(std::time::UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+        let record = match result {
+            Ok(report) => cbx_sync::WebDavSyncStatusRecord::from_success(
+                now_ms,
+                cbx_sync::WebDavSyncTrigger::Manual,
+                *report,
+            ),
+            Err(err) => {
+                let prev = cbx_sync::load_webdav_sync_status(&self.data_dir);
+                cbx_sync::WebDavSyncStatusRecord::from_failure(
+                    prev.as_ref(),
+                    now_ms,
+                    cbx_sync::WebDavSyncTrigger::Manual,
+                    &err.to_string(),
+                )
+            }
+        };
+        let _ = cbx_sync::save_webdav_sync_status(&self.data_dir, &record);
+        record
+    }
+
     pub fn is_update_banner_dismissed(&self) -> bool {
         self.update_banner_dismissed.load(Ordering::Acquire)
     }

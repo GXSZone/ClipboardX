@@ -573,7 +573,10 @@ impl AppWorkspaceView {
         } else if update_changed {
             self.history.update(cx, |_, cx| cx.notify());
             if let Some(settings) = &self.settings {
-                settings.update(cx, |_, cx| cx.notify());
+                settings.update(cx, |view, cx| {
+                    view.refresh_last_sync_status();
+                    cx.notify();
+                });
             }
         } else if self.page == ActivePage::Settings
             && let Some(settings) = &self.settings

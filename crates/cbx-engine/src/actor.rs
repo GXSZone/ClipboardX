@@ -39,6 +39,8 @@ pub struct CoreEngineActor {
     tx: Sender<EngineCommand>,
     snapshot: SnapshotReadHandle,
     worker: Arc<Mutex<Option<JoinHandle<()>>>>,
+    #[cfg(feature = "sync")]
+    sync_mutex: Arc<Mutex<()>>,
 }
 
 impl CoreEngineActor {
@@ -58,7 +60,17 @@ impl CoreEngineActor {
             tx,
             snapshot,
             worker: Arc::new(Mutex::new(Some(handle))),
+            #[cfg(feature = "sync")]
+            sync_mutex: Arc::new(Mutex::new(())),
         })
+    }
+
+    /// Acquires the off-actor synchronization serializer lock without blocking the engine thread.
+    #[cfg(feature = "sync")]
+    pub(crate) fn lock_sync_pipeline(&self) -> std::sync::MutexGuard<'_, ()> {
+        self.sync_mutex
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
     }
 
     /// Returns a wait-free [`SnapshotReadHandle`] for UI rendering.
