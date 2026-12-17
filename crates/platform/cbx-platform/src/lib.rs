@@ -11,9 +11,10 @@ use std::thread;
 use std::time::{Duration, Instant};
 
 use cbx_model::{
-    AppPasteFormatMode, AppPasteRule, ClipboardEventHandler, ClipboardPayload, ClipboardWriteBatch,
-    ClipboardXError, ForegroundWindowToken, OsKind, PlatformCapabilities, PlatformError,
-    ScreenPixelGrid, SimulatedKey, VaultEntry, VaultSecretDetail,
+    AppPasteFormatMode, AppPasteRule, ClipboardEventHandler, ClipboardPayload, ClipboardWatchMode,
+    ClipboardWriteBatch, ClipboardXError, DesktopCompanionBridgeStatus, ForegroundWindowToken,
+    OsKind, PlatformCapabilities, PlatformError, ScreenPixelGrid, SimulatedKey, VaultEntry,
+    VaultSecretDetail,
 };
 pub use cbx_platform_shared::*;
 
@@ -268,6 +269,10 @@ impl PlatformBundle {
         caps.clipboard_watch_mode = self.clipboard.detect_watch_mode();
         if caps.session.is_wayland() {
             caps.confidential_marker_probe = caps.clipboard_watch_mode.is_available();
+            if caps.clipboard_watch_mode == ClipboardWatchMode::WaylandGnomeShellBridge {
+                caps.foreground_window_capture = true;
+                caps.companion_bridge_status = DesktopCompanionBridgeStatus::Active;
+            }
         }
         caps
     }

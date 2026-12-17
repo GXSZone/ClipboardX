@@ -27,6 +27,8 @@ pub const ISOLATED_SECRET_CLI_FLAG: &str = "--isolated-secret";
 pub const CHECK_UPDATE_ONCE_CLI_FLAG: &str = "--check-update-once";
 /// CLI flag invoking a headless one-shot automatic E2EE WebDAV sync cycle and exiting immediately.
 pub const SYNC_WEBDAV_ONCE_CLI_FLAG: &str = "--sync-webdav-once";
+/// CLI flag installing or updating the optional GNOME Shell Wayland companion bridge extension.
+pub const INSTALL_GNOME_EXTENSION_CLI_FLAG: &str = "--install-gnome-extension";
 /// Environment override forcing single-process GPUI mode for diagnostics or benchmarking.
 pub const SINGLE_PROCESS_ENV_VAR: &str = "CLIPBOARDX_SINGLE_PROCESS";
 
@@ -226,6 +228,8 @@ pub fn format_cli_help(bin_name: &str, version: &str) -> String {
          \x20                             Aliases for `--minimized`\n\
          \x20       --toggle              Toggle the main panel of an already-running instance\n\
          \x20       --diagnose            Print a privacy-redacted Markdown environment diagnostic report and exit\n\
+         \x20       --install-gnome-extension\n\
+         \x20                             Install/update the GNOME Shell Wayland companion bridge extension and exit\n\
          \x20       --data-dir <PATH>     Override the active data directory (or set `CLIPBOARDX_DATA_DIR`)\n\
          \n\
          EXAMPLES:\n\

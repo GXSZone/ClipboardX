@@ -77,6 +77,9 @@ fn main() -> ExitCode {
         return ExitCode::SUCCESS;
     };
 
+    if daemon::has_flag(&cli_args, daemon::INSTALL_GNOME_EXTENSION_CLI_FLAG) {
+        return launch::run_install_companion_bridge_cli();
+    }
     if daemon::has_flag(&cli_args, "--smoke-test")
         || daemon::has_flag(&cli_args, daemon::UI_WORKER_CLI_FLAG)
         || daemon::has_flag(&cli_args, daemon::CHECK_UPDATE_ONCE_CLI_FLAG)

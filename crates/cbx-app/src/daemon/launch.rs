@@ -120,6 +120,46 @@ pub(crate) fn startup_args() -> Option<Vec<String>> {
     None
 }
 
+/// Installs or updates the optional desktop-shell companion bridge extension from CLI and prints
+/// a concise status summary to stdout/stderr.
+pub(crate) fn run_install_companion_bridge_cli() -> ExitCode {
+    let platform = PlatformBundle::detect();
+    match platform.system.install_desktop_companion_bridge() {
+        Ok(report) => {
+            let _ = writeln!(
+                std::io::stdout(),
+                "Installed companion bridge to: {}",
+                report.install_dir
+            );
+            if report.status_after.is_active() {
+                let _ = writeln!(
+                    std::io::stdout(),
+                    "Status: active (org.clipboardx.GnomeBridge is live). Restart ClipboardX if it was already running."
+                );
+            } else if report.restart_session_recommended {
+                let _ = writeln!(
+                    std::io::stdout(),
+                    "Status: installed (inactive). Log out and back into your GNOME Wayland session, then run `gnome-extensions enable clipboardx-bridge@gxszone.github.io`."
+                );
+            } else {
+                let _ = writeln!(
+                    std::io::stdout(),
+                    "Status: installed (enabled_automatically={}). Enable `ClipboardX Wayland Bridge` in GNOME Extensions if needed.",
+                    report.enabled_automatically
+                );
+            }
+            ExitCode::SUCCESS
+        }
+        Err(err) => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "Companion bridge installation failed: {err}"
+            );
+            ExitCode::FAILURE
+        }
+    }
+}
+
 fn parse_native_ocr_worker_lang_hint(args: &[String]) -> Option<String> {
     let mut iter = args.iter();
     while let Some(arg) = iter.next() {

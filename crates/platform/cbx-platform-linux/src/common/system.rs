@@ -13,8 +13,8 @@ use std::path::{Path, PathBuf};
 use std::sync::{Arc, OnceLock};
 
 use cbx_model::{
-    ClipboardWatchMode, OcrError, OcrOutput, OcrProvider, PlatformCapabilities, PlatformError,
-    SecretStorePolicy, SoundCue,
+    ClipboardWatchMode, CompanionBridgeInstallReport, DesktopCompanionBridgeStatus, OcrError,
+    OcrOutput, OcrProvider, PlatformCapabilities, PlatformError, SecretStorePolicy, SoundCue,
 };
 use cbx_platform_shared::{
     SystemBackend, normalize_unix_shell_path_arg, query_unix_utc_offset_seconds,
@@ -23,9 +23,23 @@ use cbx_platform_shared::{
 };
 
 pub use crate::ffi::dbus::{
-    encode_dbus_file_uri, has_dbus_session_bus_with, is_portal_global_shortcuts_supported,
-    is_portal_remote_desktop_supported, is_secret_collection_unlocked,
-    parse_portal_global_shortcuts_version_reply, parse_secret_collection_unlocked_reply,
+    encode_dbus_file_uri, has_dbus_session_bus_with, is_portal_clipboard_supported,
+    is_portal_global_shortcuts_supported, is_portal_remote_desktop_supported,
+    is_secret_collection_unlocked, parse_portal_global_shortcuts_version_reply,
+    parse_secret_collection_unlocked_reply,
+};
+pub use crate::ffi::gnome_bridge::{
+    GnomeActiveWindowRecord, filter_gnome_running_apps, is_gnome_bridge_protocol_compatible,
+    is_own_clipboardx_window, map_gnome_active_window, sanitize_gnome_mime_list,
+    select_gnome_single_mime_payload,
+};
+pub use crate::ffi::gnome_extension::{
+    GNOME_BRIDGE_DBUS_IFACE, GNOME_BRIDGE_DBUS_NAME, GNOME_BRIDGE_DBUS_PATH,
+    GNOME_BRIDGE_EXTENSION_JS, GNOME_BRIDGE_EXTENSION_UUID, GNOME_BRIDGE_EXTENSION_VERSION,
+    GNOME_BRIDGE_METADATA_JSON, GNOME_BRIDGE_PROTOCOL_VERSION, GnomeExtensionDiskState,
+    classify_gnome_companion_bridge_status, classify_gnome_extensions_enable_result,
+    gnome_bridge_extension_dir, inspect_gnome_extension_files, install_gnome_bridge_extension_to,
+    is_gnome_desktop_env, resolve_gnome_extensions_root,
 };
 pub use crate::ffi::gpu_affinity::{
     DrmGpuDevice, DrmRuntimeStatus, ExistingGpuEnv, GpuVendorClass, PCI_VENDOR_AMD,
@@ -35,6 +49,13 @@ pub use crate::ffi::gpu_affinity::{
     parse_drm_hex_id, parse_drm_runtime_status, plan_linux_gpu_affinity_overrides,
     scan_drm_gpus_in, scan_vulkan_icds_in, scan_vulkan_implicit_layers_in,
     vulkan_search_dirs_from_env,
+};
+pub use crate::ffi::portal_clipboard::{
+    PORTAL_CLIPBOARD_OPT_IN_ENV, PortalMimeTypesWireShape, PortalSelectionOwnerEvent,
+    default_portal_clipboard_token_path, is_portal_clipboard_opt_in_enabled,
+    normalize_portal_owner_changed_event, read_portal_clipboard_token_at,
+    resolve_portal_clipboard_token_path_from_env, sanitize_portal_clipboard_mimes,
+    write_portal_clipboard_token_at,
 };
 
 /// Maps a canonical ClipboardX OCR language hint to a Tesseract `-l` language specification.
@@ -318,19 +339,53 @@ pub const fn classify_linux_capabilities_with_portals(
     portal_global_shortcuts: bool,
     portal_remote_desktop: bool,
 ) -> PlatformCapabilities {
+    classify_linux_capabilities_full(
+        is_wayland,
+        has_wayland_display,
+        has_x11_bridge,
+        has_xtest,
+        secret_service_unlocked,
+        portal_global_shortcuts,
+        portal_remote_desktop,
+        false,
+        DesktopCompanionBridgeStatus::NotApplicable,
+    )
+}
+
+/// Complete Linux capability classifier incorporating XDG Portal `GlobalShortcuts`,
+/// `RemoteDesktop`, `Clipboard`, and optional GNOME Shell companion bridge status.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "pure deterministic capability matrix combines all orthogonal Linux session probes"
+)]
+pub const fn classify_linux_capabilities_full(
+    is_wayland: bool,
+    has_wayland_display: bool,
+    has_x11_bridge: bool,
+    has_xtest: bool,
+    secret_service_unlocked: bool,
+    portal_global_shortcuts: bool,
+    portal_remote_desktop: bool,
+    portal_clipboard: bool,
+    companion_bridge_status: DesktopCompanionBridgeStatus,
+) -> PlatformCapabilities {
     let secret_policy = linux_secret_store_policy(secret_service_unlocked);
     let use_wayland_backends =
         should_use_linux_wayland_backends(has_wayland_display, has_x11_bridge, is_wayland);
     if use_wayland_backends {
-        let watch_mode = if has_wayland_display {
-            ClipboardWatchMode::WaylandDataControlEventStream
-        } else {
+        let watch_mode = if !has_wayland_display {
             ClipboardWatchMode::Unavailable
+        } else if companion_bridge_status.is_active() {
+            ClipboardWatchMode::WaylandGnomeShellBridge
+        } else {
+            ClipboardWatchMode::WaylandDataControlEventStream
         };
         PlatformCapabilities::linux_wayland(has_x11_bridge, watch_mode)
             .with_secret_store_policy(secret_policy)
             .with_portal_global_shortcuts(portal_global_shortcuts)
             .with_wayland_portal_auto_paste(portal_remote_desktop)
+            .with_portal_clipboard(portal_clipboard)
+            .with_companion_bridge_status(companion_bridge_status)
     } else {
         let mut caps = PlatformCapabilities::linux_x11().with_secret_store_policy(secret_policy);
         caps.auto_paste = has_x11_bridge && has_xtest;
@@ -569,26 +624,74 @@ impl SystemBackend for LinuxSystemBackend {
             should_use_linux_wayland_backends(has_wayland_display, has_x11_display_env, is_wayland);
 
         #[cfg(target_os = "linux")]
-        let (has_x11_bridge, has_xtest, secret_ready, portal_shortcuts, portal_remote_desktop) = {
+        let (
+            has_x11_bridge,
+            has_xtest,
+            secret_ready,
+            portal_shortcuts,
+            portal_remote_desktop,
+            portal_clipboard,
+            companion_bridge_status,
+        ) = {
             let (has_bridge, xtest) = crate::ffi::x11::probe_x11_and_xtest(!use_wayland_backends);
             let secret = crate::ffi::dbus::probe_secret_service_unlocked();
-            let (shortcuts, remote_desktop) = if use_wayland_backends {
-                (
-                    crate::ffi::dbus::probe_portal_global_shortcuts(),
-                    crate::ffi::dbus::probe_portal_remote_desktop(),
-                )
+            let (shortcuts, remote_desktop, p_clip, bridge_status) = if use_wayland_backends {
+                let shortcuts = crate::ffi::dbus::probe_portal_global_shortcuts();
+                let remote_desktop = crate::ffi::dbus::probe_portal_remote_desktop();
+                let p_clip = crate::ffi::dbus::probe_portal_clipboard();
+                let has_native_dc = matches!(
+                    crate::ffi::wayland_data_control::probe_native_availability(),
+                    crate::ffi::wayland_data_control::NativeDataControlAvailability::Available(_)
+                );
+                let bridge_active =
+                    !has_native_dc && crate::ffi::gnome_bridge::probe_gnome_bridge_active();
+                let status = crate::ffi::gnome_extension::detect_gnome_companion_bridge_status_live(
+                    true,
+                    has_native_dc,
+                    bridge_active,
+                );
+                (shortcuts, remote_desktop, p_clip, status)
             } else {
-                (false, false)
+                (
+                    false,
+                    false,
+                    false,
+                    DesktopCompanionBridgeStatus::NotApplicable,
+                )
             };
-            (has_bridge, xtest, secret, shortcuts, remote_desktop)
+            (
+                has_bridge,
+                xtest,
+                secret,
+                shortcuts,
+                remote_desktop,
+                p_clip,
+                bridge_status,
+            )
         };
         #[cfg(not(target_os = "linux"))]
-        let (has_x11_bridge, has_xtest, secret_ready, portal_shortcuts, portal_remote_desktop) = {
+        let (
+            has_x11_bridge,
+            has_xtest,
+            secret_ready,
+            portal_shortcuts,
+            portal_remote_desktop,
+            portal_clipboard,
+            companion_bridge_status,
+        ) = {
             let _ = use_wayland_backends;
-            (has_x11_display_env, false, false, false, false)
+            (
+                has_x11_display_env,
+                false,
+                false,
+                false,
+                false,
+                false,
+                DesktopCompanionBridgeStatus::NotApplicable,
+            )
         };
 
-        classify_linux_capabilities_with_portals(
+        classify_linux_capabilities_full(
             is_wayland,
             has_wayland_display,
             has_x11_bridge,
@@ -596,6 +699,8 @@ impl SystemBackend for LinuxSystemBackend {
             secret_ready,
             portal_shortcuts,
             portal_remote_desktop,
+            portal_clipboard,
+            companion_bridge_status,
         )
     }
 
@@ -715,6 +820,24 @@ impl SystemBackend for LinuxSystemBackend {
         cbx_platform_shared::resolve_linux_default_editor_command(file_path, |k| {
             std::env::var(k).ok()
         })
+    }
+
+    fn install_desktop_companion_bridge(
+        &self,
+    ) -> Result<CompanionBridgeInstallReport, PlatformError> {
+        #[cfg(target_os = "linux")]
+        {
+            crate::ffi::gnome_extension::install_and_enable_gnome_bridge_extension(
+                crate::ffi::gnome_bridge::probe_gnome_bridge_active,
+            )
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            Err(PlatformError::Unsupported(
+                "GNOME Shell companion bridge installation is unavailable on non-Linux targets"
+                    .to_owned(),
+            ))
+        }
     }
 }
 
@@ -1052,5 +1175,48 @@ mod tests {
         assert_eq!(provider.id(), "native.linux.tesseract");
         assert_eq!(provider.display_name(), "Linux Tesseract OCR");
         assert!(provider.recognize_png(&[], None).is_err());
+    }
+
+    #[test]
+    fn counterexample_gnome_bridge_active_upgrades_wayland_foreground_capture_and_watch_mode() {
+        let active = classify_linux_capabilities_full(
+            true,
+            true,
+            true,
+            false,
+            true,
+            true,
+            true,
+            true,
+            DesktopCompanionBridgeStatus::Active,
+        );
+        assert_eq!(
+            active.clipboard_watch_mode,
+            ClipboardWatchMode::WaylandGnomeShellBridge
+        );
+        assert_eq!(active.clipboard_watch_state(), CapabilityState::Supported);
+        assert!(active.foreground_window_capture);
+        assert!(active.portal_clipboard);
+        assert_eq!(
+            active.companion_bridge_status,
+            DesktopCompanionBridgeStatus::Active
+        );
+
+        let not_installed = classify_linux_capabilities_full(
+            true,
+            true,
+            true,
+            false,
+            true,
+            false,
+            false,
+            true,
+            DesktopCompanionBridgeStatus::NotInstalled,
+        );
+        assert!(!not_installed.foreground_window_capture);
+        assert!(not_installed.shows_companion_bridge_card());
+        assert!(is_portal_clipboard_supported(Some(1)));
+        assert!(!is_portal_clipboard_supported(Some(0)));
+        assert!(!is_portal_clipboard_supported(None));
     }
 }

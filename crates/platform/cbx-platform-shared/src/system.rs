@@ -11,7 +11,10 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 
-use cbx_model::{OcrError, OcrOutput, OcrProvider, PlatformCapabilities, PlatformError, SoundCue};
+use cbx_model::{
+    CompanionBridgeInstallReport, OcrError, OcrOutput, OcrProvider, PlatformCapabilities,
+    PlatformError, SoundCue,
+};
 
 /// Fallback no-op native OCR provider on platforms without built-in OS OCR APIs (e.g. Linux).
 #[derive(Debug, Default, Clone, Copy)]
@@ -105,6 +108,16 @@ pub trait SystemBackend: Send + Sync {
             "xdg-open".to_owned(),
             vec![file_path.to_string_lossy().into_owned()],
         )
+    }
+
+    /// Installs or updates the optional desktop-shell companion bridge extension (for example,
+    /// the GNOME Shell Wayland bridge on compositors without `ext-data-control-v1`).
+    fn install_desktop_companion_bridge(
+        &self,
+    ) -> Result<CompanionBridgeInstallReport, PlatformError> {
+        Err(PlatformError::Unsupported(
+            "desktop companion bridge is not required on this platform".to_owned(),
+        ))
     }
 }
 

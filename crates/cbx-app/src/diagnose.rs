@@ -12,8 +12,8 @@ use std::path::{Path, PathBuf};
 
 use cbx_engine::{AppPaths, DataDirSource};
 use cbx_model::{
-    CapabilityState, ClipboardAccessPermission, ClipboardWatchMode, DisplaySession,
-    PlatformCapabilities, ScreenRect, SecretStorePolicy,
+    CapabilityState, ClipboardAccessPermission, ClipboardWatchMode, DesktopCompanionBridgeStatus,
+    DisplaySession, PlatformCapabilities, ScreenRect, SecretStorePolicy,
 };
 use cbx_platform::PlatformBundle;
 use serde::Serialize;
@@ -157,6 +157,8 @@ pub struct DiagnosticReport {
     pub session: DisplaySession,
     pub clipboard_watch_mode: ClipboardWatchMode,
     pub clipboard_access_permission: ClipboardAccessPermission,
+    pub companion_bridge_status: DesktopCompanionBridgeStatus,
+    pub portal_clipboard: bool,
     pub secret_store_policy: SecretStorePolicy,
     pub capabilities: DiagnosticCapabilities,
     pub has_tray_session_bus: bool,
@@ -395,6 +397,8 @@ pub fn collect_diagnostic_report_with_runtime_context(
         session: caps.session,
         clipboard_watch_mode: caps.clipboard_watch_mode,
         clipboard_access_permission: caps.clipboard_access_permission,
+        companion_bridge_status: caps.companion_bridge_status,
+        portal_clipboard: caps.portal_clipboard,
         secret_store_policy: caps.secret_store_policy,
         capabilities: DiagnosticCapabilities::from_platform(&caps),
         has_tray_session_bus: platform.desktop.has_tray_session_bus(),
@@ -550,6 +554,8 @@ mod tests {
             session: caps.session,
             clipboard_watch_mode: caps.clipboard_watch_mode,
             clipboard_access_permission: caps.clipboard_access_permission,
+            companion_bridge_status: caps.companion_bridge_status,
+            portal_clipboard: caps.portal_clipboard,
             secret_store_policy: caps.secret_store_policy,
             capabilities: DiagnosticCapabilities::from_platform(&caps),
             has_tray_session_bus: true,

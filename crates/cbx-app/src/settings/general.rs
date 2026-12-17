@@ -219,11 +219,20 @@ impl SettingsView {
             s,
         );
 
+        let show_bridge_card = self.cached_capabilities.shows_companion_bridge_card()
+            && !self.cached_capabilities.clipboard_watch_state().is_usable();
+
         div()
             .w_full()
             .flex()
             .flex_col()
             .gap(px(spx(s, 10.0)))
+            .when(show_bridge_card, |el| {
+                el.when_some(
+                    self.render_companion_bridge_card(s, bold, palette, cx),
+                    |inner, card| inner.child(card),
+                )
+            })
             .child(sec_head(
                 &crate::t!("settings.general.paste_section_title"),
                 None,

@@ -7,8 +7,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 
 use cbx_model::{
-    AppConfig, CapabilityDegradeReason, CapabilityState, LayoutSpec, Locale, PlatformCapabilities,
-    SelfUpdateStrategy, UpdateChannel, UpdateReleaseInfo,
+    AppConfig, CapabilityDegradeReason, CapabilityState, DesktopCompanionBridgeStatus, LayoutSpec,
+    Locale, PlatformCapabilities, SelfUpdateStrategy, UpdateChannel, UpdateReleaseInfo,
 };
 use cbx_platform::SystemBackend;
 use cbx_ui_primitives::{
@@ -86,6 +86,10 @@ impl SettingsView {
                 |c| c.background_auto_update = !c.background_auto_update,
             ))
             .child(self.render_update_channel_card(cfg, s, bold, palette, cx))
+            .when_some(
+                self.render_companion_bridge_card(s, bold, palette, cx),
+                |el, card| el.child(card),
+            )
             .child(self.render_diagnostics_logs_card(s, bold, palette, cx))
             .when_some(env_warning, |el, warn| {
                 el.child(status_banner(
@@ -762,6 +766,160 @@ impl SettingsView {
             s,
             palette,
         )
+    }
+
+    /// Renders the optional desktop-shell companion bridge card when applicable (e.g. GNOME
+    /// Wayland sessions lacking native `ext-data-control-v1`).
+    pub(super) fn render_companion_bridge_card(
+        &self,
+        ui_scale: f32,
+        bold_weight: FontWeight,
+        palette: &ThemePalette,
+        cx: &mut Context<'_, Self>,
+    ) -> Option<AnyElement> {
+        if !self.cached_capabilities.shows_companion_bridge_card() {
+            return None;
+        }
+        let s = ui_scale;
+        let status = self.cached_capabilities.companion_bridge_status;
+        let (badge_label, badge_bg, badge_fg, subtitle) = match status {
+            DesktopCompanionBridgeStatus::NotApplicable => return None,
+            DesktopCompanionBridgeStatus::NotInstalled => (
+                crate::t!("settings.about.companion_bridge_badge_missing").into_owned(),
+                palette.accent_amber_soft,
+                palette.accent_amber_ink,
+                crate::t!("settings.about.companion_bridge_sub_missing").into_owned(),
+            ),
+            DesktopCompanionBridgeStatus::InstalledOutdated => (
+                crate::t!("settings.about.companion_bridge_badge_outdated").into_owned(),
+                palette.accent_amber_soft,
+                palette.accent_amber_ink,
+                crate::t!("settings.about.companion_bridge_sub_outdated").into_owned(),
+            ),
+            DesktopCompanionBridgeStatus::InstalledInactive => (
+                crate::t!("settings.about.companion_bridge_badge_inactive").into_owned(),
+                palette.bg_selected,
+                palette.accent_blue,
+                crate::t!("settings.about.companion_bridge_sub_inactive").into_owned(),
+            ),
+            DesktopCompanionBridgeStatus::Active => (
+                crate::t!("settings.about.companion_bridge_badge_active").into_owned(),
+                palette.accent_green_soft,
+                palette.accent_green_ink,
+                crate::t!("settings.about.companion_bridge_sub_active").into_owned(),
+            ),
+        };
+
+        let badge = tone_badge(
+            badge_label,
+            badge_bg,
+            badge_fg,
+            SettingsTypography::BADGE_PX,
+            bold_weight,
+            s,
+        );
+
+        let primary_label = if status == DesktopCompanionBridgeStatus::InstalledOutdated {
+            crate::t!("settings.about.companion_bridge_update_btn").into_owned()
+        } else {
+            crate::t!("settings.about.companion_bridge_install_btn").into_owned()
+        };
+
+        let show_install_btn = status != DesktopCompanionBridgeStatus::Active;
+        let actions = div()
+            .flex_shrink_0()
+            .flex()
+            .items_center()
+            .gap(px(spx(s, 6.0)))
+            .when(show_install_btn, |el| {
+                el.child(card_action_btn(
+                    "companion-bridge-install-btn",
+                    &primary_label,
+                    26.0,
+                    10.5,
+                    SettingsTypography::CONTROL_LABEL_PX,
+                    palette.bg_selected,
+                    palette.accent_blue,
+                    bold_weight,
+                    false,
+                    false,
+                    s,
+                    cx.listener(|this, _, _, cx| {
+                        let res = this
+                            .runtime
+                            .platform
+                            .system
+                            .install_desktop_companion_bridge();
+                        this.cached_capabilities = this.runtime.capabilities();
+                        match res {
+                            Ok(report) => {
+                                let toast = if report.status_after.is_active() {
+                                    crate::t!("settings.about.companion_bridge_toast_active")
+                                        .into_owned()
+                                } else if report.restart_session_recommended {
+                                    crate::t!(
+                                        "settings.about.companion_bridge_toast_relogin",
+                                        dir = report.install_dir.as_str()
+                                    )
+                                    .into_owned()
+                                } else {
+                                    crate::t!(
+                                        "settings.about.companion_bridge_toast_installed",
+                                        dir = report.install_dir.as_str()
+                                    )
+                                    .into_owned()
+                                };
+                                this.show_feedback_toast(toast, false, cx);
+                            }
+                            Err(err) => {
+                                this.show_feedback_toast(
+                                    crate::t!(
+                                        "settings.about.diag_action_failed_toast",
+                                        error = err.to_string()
+                                    )
+                                    .into_owned(),
+                                    true,
+                                    cx,
+                                );
+                            }
+                        }
+                    }),
+                ))
+            })
+            .child(card_action_btn(
+                "companion-bridge-recheck-btn",
+                &crate::t!("settings.about.recheck_btn"),
+                26.0,
+                10.5,
+                SettingsTypography::CONTROL_LABEL_PX,
+                palette.bg_control_secondary,
+                palette.text_secondary,
+                FontWeight::MEDIUM,
+                false,
+                false,
+                s,
+                cx.listener(|this, _, _, cx| {
+                    this.cached_capabilities = this.runtime.capabilities();
+                    this.show_feedback_toast(
+                        crate::t!("settings.about.companion_bridge_toast_rechecked").into_owned(),
+                        false,
+                        cx,
+                    );
+                }),
+            ))
+            .into_any_element();
+
+        Some(bento_horizontal_card(
+            &crate::t!("settings.about.companion_bridge_title"),
+            Some(badge.into_any_element()),
+            Some(&subtitle),
+            actions,
+            SettingsTypography::CARD_PAD_Y,
+            13.0,
+            13.0,
+            s,
+            palette,
+        ))
     }
 
     fn toast_diagnostic_result<E: std::fmt::Display>(
