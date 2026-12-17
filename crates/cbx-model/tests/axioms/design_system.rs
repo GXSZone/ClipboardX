@@ -122,3 +122,48 @@ fn design_system_text_transforms_and_thin_stroke_svg_invariants() {
         );
     }
 }
+
+#[test]
+fn counterexample_settings_sources_enforce_minimum_readable_font_size_floor() {
+    let settings_dir = workspace_root().join("crates/cbx-app/src/settings");
+    let entries = fs::read_dir(&settings_dir).unwrap_or_else(|e| {
+        panic!(
+            "failed to read settings directory `{}`: {e}",
+            settings_dir.display()
+        );
+    });
+
+    let mut checked_files = 0usize;
+    for entry in entries.flatten() {
+        let path = entry.path();
+        if path.extension().and_then(|e| e.to_str()) != Some("rs") {
+            continue;
+        }
+        checked_files += 1;
+        let src = fs::read_to_string(&path).unwrap_or_else(|e| {
+            panic!("failed to read `{}`: {e}", path.display());
+        });
+        for (line_idx, line) in src.lines().enumerate() {
+            let trimmed = line.trim();
+            if trimmed.starts_with("//") {
+                continue;
+            }
+            if let Some(after) = trimmed.split(".text_size(px(spx(").nth(1)
+                && let Some(arg_part) = after.split(',').nth(1)
+                && let Some(num_str) = arg_part.split(')').next()
+                && let Ok(px_val) = num_str.trim().parse::<f32>()
+            {
+                assert!(
+                    px_val >= 9.5,
+                    "settings file `{}` line {} uses sub-9.5px literal text_size ({px_val}px); use SettingsTypography tokens",
+                    path.display(),
+                    line_idx + 1
+                );
+            }
+        }
+    }
+    assert!(
+        checked_files >= 10,
+        "expected to audit all settings source files, only checked {checked_files}"
+    );
+}

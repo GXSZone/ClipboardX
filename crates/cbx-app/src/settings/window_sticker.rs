@@ -15,8 +15,8 @@ use crate::platform_bridge::ui_weight_bold;
 
 use super::SettingsView;
 use super::shared::{
-    SegmentClickHandler, SegmentedTrackSpec, bento_horizontal_card, sec_head, segmented_track_bar,
-    spx, two_col_row, vertical_seg_subcard,
+    SegmentClickHandler, SegmentedTrackSpec, SettingsTypography, bento_horizontal_card, sec_head,
+    segmented_track_bar, spx, two_col_row, vertical_seg_subcard,
 };
 
 impl SettingsView {
@@ -48,7 +48,7 @@ impl SettingsView {
         };
 
         let popup_spec = SegmentedTrackSpec {
-            pill_pad_y: 3.0,
+            pill_pad_y: 3.5,
             pill_pad_x: 7.0,
             ..SegmentedTrackSpec::settings_compact(s)
         };
@@ -77,18 +77,16 @@ impl SettingsView {
                 |c, pos| c.popup_position = pos,
                 cx,
             ),
-            9.0,
+            SettingsTypography::CARD_PAD_Y,
             12.0,
             11.0,
             s,
-            bold,
             palette,
         );
 
         let full_seg_spec = SegmentedTrackSpec {
-            pill_pad_y: 3.0,
+            pill_pad_y: 3.5,
             pill_pad_x: 7.0,
-            font_px: 9.2,
             ..SegmentedTrackSpec::settings_full_width(s)
         };
         let capsule_supported = self.cached_capabilities.edge_capsule_docking;
@@ -139,7 +137,6 @@ impl SettingsView {
                 palette,
             ),
             s,
-            bold,
             palette,
         );
 
@@ -165,13 +162,12 @@ impl SettingsView {
                 cx,
             ),
             s,
-            bold,
             palette,
         );
         let win_seg_row = two_col_row(blur_card, expand_card, 8.0, s);
 
         let delay_spec = SegmentedTrackSpec {
-            pill_pad_y: 3.0,
+            pill_pad_y: 3.5,
             pill_pad_x: 6.5,
             ..SegmentedTrackSpec::settings_compact(s)
         };
@@ -192,11 +188,10 @@ impl SettingsView {
                 |c, ms| c.capsule_collapse_delay_ms = ms,
                 cx,
             ),
-            8.0,
+            SettingsTypography::CARD_PAD_Y,
             12.0,
             11.0,
             s,
-            bold,
             palette,
         );
 
@@ -208,7 +203,6 @@ impl SettingsView {
                 cfg.auto_edge_snap,
                 !capsule_supported,
                 s,
-                bold,
                 palette,
                 cx,
                 |c| c.auto_edge_snap = !c.auto_edge_snap,
@@ -220,7 +214,6 @@ impl SettingsView {
                 cfg.hide_capsule_in_fullscreen,
                 false,
                 s,
-                bold,
                 palette,
                 cx,
                 |c| c.hide_capsule_in_fullscreen = !c.hide_capsule_in_fullscreen,
@@ -230,7 +223,7 @@ impl SettingsView {
         );
 
         let opacity_spec = SegmentedTrackSpec {
-            pill_pad_y: 3.0,
+            pill_pad_y: 3.5,
             pill_pad_x: 7.0,
             ..SegmentedTrackSpec::settings_compact(s)
         };
@@ -251,11 +244,10 @@ impl SettingsView {
                 |c, pct| c.pin_default_opacity_percent = pct,
                 cx,
             ),
-            8.0,
+            SettingsTypography::CARD_PAD_Y,
             12.0,
             11.0,
             s,
-            bold,
             palette,
         );
 
@@ -267,7 +259,6 @@ impl SettingsView {
                 cfg.pin_double_click_close,
                 false,
                 s,
-                bold,
                 palette,
                 cx,
                 |c| c.pin_double_click_close = !c.pin_double_click_close,
@@ -279,7 +270,6 @@ impl SettingsView {
                 cfg.pin_hide_panel_after_pin,
                 false,
                 s,
-                bold,
                 palette,
                 cx,
                 |c| c.pin_hide_panel_after_pin = !c.pin_hide_panel_after_pin,
@@ -297,7 +287,6 @@ impl SettingsView {
                 &crate::t!("settings.general.window_capsule_section_title"),
                 None,
                 s,
-                bold,
                 palette,
             ))
             .child(popup_pos_card)
@@ -308,7 +297,6 @@ impl SettingsView {
                 &crate::t!("settings.general.pin_sticker_title"),
                 None,
                 s,
-                bold,
                 palette,
             ))
             .child(pin_opacity_card)

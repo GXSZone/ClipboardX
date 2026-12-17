@@ -15,7 +15,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, Context, FontWeight, Hsla, PathPromptOptions, SharedString, div, px};
 
 use super::SettingsView;
-use super::shared::{bento_subcard, card_action_btn, spx, tone_badge};
+use super::shared::{SettingsTypography, bento_subcard, card_action_btn, spx, tone_badge};
 use super::storage::format_storage_bytes;
 
 pub(super) fn localized_source_badge(
@@ -278,29 +278,36 @@ impl SettingsView {
                         .min_w_0()
                         .flex()
                         .flex_col()
-                        .gap(px(spx(s, 2.0)))
+                        .gap(px(spx(s, SettingsTypography::TITLE_SUBTITLE_GAP)))
                         .child(
                             div()
                                 .font_family(mono_font_family())
-                                .text_size(px(spx(s, 10.2)))
-                                .line_height(px(spx(s, 14.0)))
-                                .font_weight(bold_weight)
+                                .text_size(px(spx(s, 11.0)))
+                                .line_height(px(spx(s, 15.5)))
+                                .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text_primary)
                                 .truncate()
                                 .child(data_dir_str),
                         )
                         .child(
                             div()
-                                .text_size(px(spx(s, 9.0)))
-                                .line_height(px(spx(s, 12.5)))
-                                .text_color(palette.text_muted)
+                                .text_size(px(spx(s, SettingsTypography::CARD_SUBTITLE_PX)))
+                                .line_height(px(spx(s, SettingsTypography::CARD_SUBTITLE_LH)))
+                                .text_color(palette.text_tertiary)
                                 .child(subtitle),
                         ),
                 )
                 .child(
-                    tone_badge(badge_label, badge_bg, badge_fg, 8.8, bold_weight, s)
-                        .id("settings-data-dir-source-badge")
-                        .debug_selector(|| "settings-data-dir-source-badge".to_owned()),
+                    tone_badge(
+                        badge_label,
+                        badge_bg,
+                        badge_fg,
+                        SettingsTypography::BADGE_PX,
+                        FontWeight::MEDIUM,
+                        s,
+                    )
+                    .id("settings-data-dir-source-badge")
+                    .debug_selector(|| "settings-data-dir-source-badge".to_owned()),
                 ),
         )
         .child(
@@ -314,9 +321,9 @@ impl SettingsView {
                     row.child(card_action_btn(
                         "settings-change-data-dir",
                         &crate::t!("settings.storage.change_dir_btn"),
-                        25.0,
-                        9.5,
-                        9.0,
+                        26.0,
+                        10.0,
+                        SettingsTypography::HINT_PX,
                         palette.accent_blue_soft,
                         palette.accent_blue,
                         bold_weight,

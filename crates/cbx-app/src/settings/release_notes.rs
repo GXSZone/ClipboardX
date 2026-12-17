@@ -17,7 +17,7 @@ use crate::runtime::UpdateStatus;
 
 use super::SettingsView;
 use super::about::REPO_URL;
-use super::shared::{card_action_btn, spx};
+use super::shared::{SettingsTypography, card_action_btn, spx};
 
 const SUMMARY_MAX_ITEMS: usize = 5;
 
@@ -126,12 +126,12 @@ impl SettingsView {
                             .min_w_0()
                             .flex()
                             .flex_col()
-                            .gap(px(spx(s, 1.0)))
+                            .gap(px(spx(s, 2.5)))
                             .child(
                                 div()
-                                    .text_size(px(spx(s, 13.5)))
-                                    .line_height(px(spx(s, 18.0)))
-                                    .font_weight(bold)
+                                    .text_size(px(spx(s, SettingsTypography::PAGE_TITLE_PX)))
+                                    .line_height(px(spx(s, SettingsTypography::PAGE_TITLE_LH)))
+                                    .font_weight(SettingsTypography::PAGE_TITLE_WEIGHT)
                                     .text_color(palette.text_primary)
                                     .truncate()
                                     .child(format!(
@@ -142,10 +142,10 @@ impl SettingsView {
                             .child(
                                 div()
                                     .font_family(inter_font_family())
-                                    .text_size(px(spx(s, 9.0)))
-                                    .line_height(px(spx(s, 12.0)))
-                                    .font_weight(FontWeight::MEDIUM)
-                                    .text_color(palette.text_muted)
+                                    .text_size(px(spx(s, SettingsTypography::CARD_SUBTITLE_PX)))
+                                    .line_height(px(spx(s, SettingsTypography::CARD_SUBTITLE_LH)))
+                                    .font_weight(FontWeight::NORMAL)
+                                    .text_color(palette.text_tertiary)
                                     .truncate()
                                     .child(header_sub),
                             ),
@@ -162,9 +162,9 @@ impl SettingsView {
                             .rounded(px(spx(s, 6.0)))
                             .bg(palette.accent_green_soft)
                             .py(px(spx(s, 3.0)))
-                            .px(px(spx(s, 8.0)))
-                            .text_size(px(spx(s, 9.0)))
-                            .line_height(px(spx(s, 13.0)))
+                            .px(px(spx(s, 8.5)))
+                            .text_size(px(spx(s, SettingsTypography::BADGE_PX)))
+                            .line_height(px(spx(s, SettingsTypography::BADGE_LH)))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.accent_green_ink)
                             .child(crate::t!("settings.about.verified_sig_badge").into_owned()),
@@ -273,7 +273,7 @@ impl SettingsView {
                         10.0,
                         10.0,
                         palette.bg_subcard,
-                        palette.text_muted,
+                        palette.text_tertiary,
                         FontWeight::MEDIUM,
                         false,
                         false,
@@ -356,7 +356,6 @@ pub(super) fn render_summary_changelog_well(
     total_bullets: usize,
     locale: Locale,
     ui_scale: f32,
-    bold_weight: FontWeight,
     palette: &ThemePalette,
 ) -> AnyElement {
     let s = ui_scale;
@@ -370,9 +369,9 @@ pub(super) fn render_summary_changelog_well(
         let (_, heading_fg) = section_tone_colors(sec.tone, palette);
         rows.push(
             div()
-                .text_size(px(spx(s, 9.5)))
-                .line_height(px(spx(s, 13.0)))
-                .font_weight(bold_weight)
+                .text_size(px(spx(s, 10.5)))
+                .line_height(px(spx(s, 15.0)))
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(heading_fg)
                 .child(sec.title.clone())
                 .into_any_element(),
@@ -384,8 +383,8 @@ pub(super) fn render_summary_changelog_well(
             rendered_count += 1;
             rows.push(
                 div()
-                    .text_size(px(spx(s, 9.5)))
-                    .line_height(px(spx(s, 14.0)))
+                    .text_size(px(spx(s, 10.5)))
+                    .line_height(px(spx(s, 15.5)))
                     .text_color(palette.text_primary)
                     .truncate()
                     .child(format!("• {item}"))
@@ -408,10 +407,10 @@ pub(super) fn render_summary_changelog_well(
         };
         rows.push(
             div()
-                .text_size(px(spx(s, 9.0)))
-                .line_height(px(spx(s, 13.0)))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette.text_placeholder)
+                .text_size(px(spx(s, SettingsTypography::CONTROL_LABEL_PX)))
+                .line_height(px(spx(s, SettingsTypography::CONTROL_LABEL_LH)))
+                .font_weight(FontWeight::NORMAL)
+                .text_color(palette.text_tertiary)
                 .truncate()
                 .child(more_hint)
                 .into_any_element(),
@@ -450,10 +449,10 @@ fn render_full_notes_section(
             div()
                 .rounded(px(spx(s, 5.0)))
                 .bg(pill_bg)
-                .py(px(spx(s, 2.0)))
-                .px(px(spx(s, 7.0)))
-                .text_size(px(spx(s, 9.0)))
-                .line_height(px(spx(s, 13.0)))
+                .py(px(spx(s, 2.5)))
+                .px(px(spx(s, 7.5)))
+                .text_size(px(spx(s, SettingsTypography::HINT_PX)))
+                .line_height(px(spx(s, SettingsTypography::HINT_LH)))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(pill_fg)
                 .child(section.title),
@@ -462,15 +461,15 @@ fn render_full_notes_section(
             match split_changelog_item(&line) {
                 Some((head, body)) => div()
                     .w_full()
-                    .text_size(px(spx(s, 10.0)))
-                    .line_height(px(spx(s, 15.5)))
+                    .text_size(px(spx(s, 11.0)))
+                    .line_height(px(spx(s, 17.0)))
                     .text_color(palette.text_primary)
                     .child(format!("• {head}{body}"))
                     .into_any_element(),
                 None => div()
                     .w_full()
-                    .text_size(px(spx(s, 10.0)))
-                    .line_height(px(spx(s, 15.5)))
+                    .text_size(px(spx(s, 11.0)))
+                    .line_height(px(spx(s, 17.0)))
                     .font_weight(if line.starts_with('[') {
                         bold_weight
                     } else {

@@ -15,8 +15,9 @@ use crate::runtime::UiEvent;
 
 use super::SettingsView;
 use super::shared::{
-    SegmentedTrackSpec, bento_horizontal_card, bento_subcard, bento_switch_card, card_action_btn,
-    colored_removable_chip, recessed_input_slot, sec_head, sec_pill_btn, spx, two_col_row,
+    SegmentedTrackSpec, SettingsTypography, bento_horizontal_card, bento_subcard,
+    bento_switch_card, card_action_btn, colored_removable_chip, recessed_input_slot, sec_head,
+    sec_pill_btn, spx, two_col_row,
 };
 
 const MAX_IGNORE_REGEX_PATTERN_BYTES: usize = 512;
@@ -129,7 +130,6 @@ impl SettingsView {
                 supports_capture && cfg.hide_from_screen_capture,
                 !supports_capture,
                 s,
-                bold,
                 palette,
                 cx.listener(move |_, _, _, cx| {
                     if !supports_capture {
@@ -152,7 +152,6 @@ impl SettingsView {
                 cfg.filter_sensitive_secrets,
                 false,
                 s,
-                bold,
                 palette,
                 cx,
                 |c| c.filter_sensitive_secrets = !c.filter_sensitive_secrets,
@@ -169,7 +168,6 @@ impl SettingsView {
                 cfg.ignore_confidential_clipboard,
                 false,
                 s,
-                bold,
                 palette,
                 cx,
                 |c| c.ignore_confidential_clipboard = !c.ignore_confidential_clipboard,
@@ -181,7 +179,6 @@ impl SettingsView {
                 cfg.ignore_private_browsing,
                 false,
                 s,
-                bold,
                 palette,
                 cx,
                 |c| c.ignore_private_browsing = !c.ignore_private_browsing,
@@ -199,7 +196,6 @@ impl SettingsView {
                 cfg.mask_sensitive_preview,
                 false,
                 s,
-                bold,
                 palette,
                 cx.listener(move |_, _, _, cx| {
                     rt_mask.update_config(|c| {
@@ -216,7 +212,6 @@ impl SettingsView {
                 cfg.capture_file_manager_files,
                 false,
                 s,
-                bold,
                 palette,
                 cx,
                 |c| c.capture_file_manager_files = !c.capture_file_manager_files,
@@ -226,7 +221,7 @@ impl SettingsView {
         );
 
         let otp_spec = SegmentedTrackSpec {
-            pill_pad_y: 3.0,
+            pill_pad_y: 3.5,
             pill_pad_x: 7.0,
             ..SegmentedTrackSpec::settings_compact(s)
         };
@@ -247,11 +242,10 @@ impl SettingsView {
                 |c, secs| c.auto_expire_otp_seconds = secs,
                 cx,
             ),
-            8.0,
+            SettingsTypography::CARD_PAD_Y,
             12.0,
             11.0,
             s,
-            bold,
             palette,
         );
 
@@ -275,59 +269,62 @@ impl SettingsView {
             }),
         );
 
-        let regex_card =
-            bento_subcard(9.0, 11.0, 7.0, LayoutSpec::SETTINGS_CARD_RADIUS, s, palette)
-                .child(recessed_input_slot(
-                    "regex-input-shield",
-                    &self.ignore_regex_input,
-                    23.0,
-                    9.2,
-                    true,
-                    None,
-                    s,
-                    palette,
-                ))
-                .when_some(self.ignore_regex_error.clone(), |el, err| {
-                    el.child(
-                        div()
-                            .text_size(px(spx(s, 9.0)))
-                            .line_height(px(spx(s, 12.0)))
-                            .text_color(palette.accent_red)
-                            .child(err),
-                    )
-                })
-                .when(!cfg.ignore_regex_rules.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(spx(s, 6.0)))
-                            .children(cfg.ignore_regex_rules.iter().enumerate().map(
-                                |(idx, pat)| {
-                                    let pat_cmp = pat.clone();
-                                    let rt_rm = Rc::clone(&self.runtime);
-                                    colored_removable_chip(
-                                        SharedString::from(format!("regex-chip-{idx}")),
-                                        format!("{pat}  ×"),
-                                        palette.accent_purple_soft,
-                                        palette.accent_purple,
-                                        true,
-                                        8.8,
-                                        s,
-                                        cx.listener(move |_, _, _, cx| {
-                                            rt_rm.update_config(|c| {
-                                                c.ignore_regex_rules
-                                                    .retain(|item| item != &pat_cmp);
-                                            });
-                                            cx.notify();
-                                        }),
-                                    )
-                                },
-                            )),
-                    )
-                })
-                .into_any_element();
+        let regex_card = bento_subcard(
+            10.0,
+            12.0,
+            7.5,
+            LayoutSpec::SETTINGS_CARD_RADIUS,
+            s,
+            palette,
+        )
+        .child(recessed_input_slot(
+            "regex-input-shield",
+            &self.ignore_regex_input,
+            26.0,
+            SettingsTypography::CONTROL_LABEL_PX,
+            true,
+            None,
+            s,
+            palette,
+        ))
+        .when_some(self.ignore_regex_error.clone(), |el, err| {
+            el.child(
+                div()
+                    .text_size(px(spx(s, SettingsTypography::HINT_PX)))
+                    .line_height(px(spx(s, SettingsTypography::HINT_LH)))
+                    .text_color(palette.accent_red)
+                    .child(err),
+            )
+        })
+        .when(!cfg.ignore_regex_rules.is_empty(), |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(spx(s, 6.0)))
+                    .children(cfg.ignore_regex_rules.iter().enumerate().map(|(idx, pat)| {
+                        let pat_cmp = pat.clone();
+                        let rt_rm = Rc::clone(&self.runtime);
+                        colored_removable_chip(
+                            SharedString::from(format!("regex-chip-{idx}")),
+                            format!("{pat}  ×"),
+                            palette.accent_purple_soft,
+                            palette.accent_purple,
+                            true,
+                            SettingsTypography::BADGE_PX,
+                            s,
+                            cx.listener(move |_, _, _, cx| {
+                                rt_rm.update_config(|c| {
+                                    c.ignore_regex_rules.retain(|item| item != &pat_cmp);
+                                });
+                                cx.notify();
+                            }),
+                        )
+                    })),
+            )
+        })
+        .into_any_element();
 
         let add_title_pill = sec_pill_btn(
             "title-toggle-add-btn",
@@ -348,50 +345,58 @@ impl SettingsView {
             }),
         );
 
-        let title_card =
-            bento_subcard(9.0, 11.0, 7.0, LayoutSpec::SETTINGS_CARD_RADIUS, s, palette)
-                .child(recessed_input_slot(
-                    "title-input-shield",
-                    &self.ignore_title_input,
-                    23.0,
-                    9.2,
-                    false,
-                    None,
-                    s,
-                    palette,
-                ))
-                .when(!cfg.ignored_window_titles.is_empty(), |el| {
-                    el.child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .flex_wrap()
-                            .gap(px(spx(s, 6.0)))
-                            .children(cfg.ignored_window_titles.iter().enumerate().map(
-                                |(idx, kw)| {
-                                    let kw_cmp = kw.clone();
-                                    let rt_rm = Rc::clone(&self.runtime);
-                                    colored_removable_chip(
-                                        SharedString::from(format!("title-chip-{idx}")),
-                                        format!("{kw}  ×"),
-                                        palette.accent_amber_soft,
-                                        palette.accent_amber_ink,
-                                        false,
-                                        8.8,
-                                        s,
-                                        cx.listener(move |_, _, _, cx| {
-                                            rt_rm.update_config(|c| {
-                                                c.ignored_window_titles
-                                                    .retain(|item| item != &kw_cmp);
-                                            });
-                                            cx.notify();
-                                        }),
-                                    )
-                                },
-                            )),
-                    )
-                })
-                .into_any_element();
+        let title_card = bento_subcard(
+            10.0,
+            12.0,
+            7.5,
+            LayoutSpec::SETTINGS_CARD_RADIUS,
+            s,
+            palette,
+        )
+        .child(recessed_input_slot(
+            "title-input-shield",
+            &self.ignore_title_input,
+            26.0,
+            SettingsTypography::CONTROL_LABEL_PX,
+            false,
+            None,
+            s,
+            palette,
+        ))
+        .when(!cfg.ignored_window_titles.is_empty(), |el| {
+            el.child(
+                div()
+                    .w_full()
+                    .flex()
+                    .flex_wrap()
+                    .gap(px(spx(s, 6.0)))
+                    .children(
+                        cfg.ignored_window_titles
+                            .iter()
+                            .enumerate()
+                            .map(|(idx, kw)| {
+                                let kw_cmp = kw.clone();
+                                let rt_rm = Rc::clone(&self.runtime);
+                                colored_removable_chip(
+                                    SharedString::from(format!("title-chip-{idx}")),
+                                    format!("{kw}  ×"),
+                                    palette.accent_amber_soft,
+                                    palette.accent_amber_ink,
+                                    false,
+                                    SettingsTypography::BADGE_PX,
+                                    s,
+                                    cx.listener(move |_, _, _, cx| {
+                                        rt_rm.update_config(|c| {
+                                            c.ignored_window_titles.retain(|item| item != &kw_cmp);
+                                        });
+                                        cx.notify();
+                                    }),
+                                )
+                            }),
+                    ),
+            )
+        })
+        .into_any_element();
 
         let rt_preset = Rc::clone(&self.runtime);
         let blacklist_actions = div()
@@ -446,7 +451,7 @@ impl SettingsView {
                                 palette.bg_selected,
                                 palette.accent_blue,
                                 false,
-                                9.0,
+                                SettingsTypography::BADGE_PX,
                                 s,
                                 cx.listener(move |_, _, _, cx| {
                                     rt_rm.update_config(|c| {
@@ -488,8 +493,8 @@ impl SettingsView {
                             .child(div().flex_1().min_w_0().child(recessed_input_slot(
                                 "bl-input-shield",
                                 &self.blacklist_input,
-                                24.0,
-                                9.2,
+                                26.0,
+                                SettingsTypography::CONTROL_LABEL_PX,
                                 false,
                                 None,
                                 s,
@@ -498,9 +503,9 @@ impl SettingsView {
                             .child(card_action_btn(
                                 "bl-input-submit-btn",
                                 &crate::t!("preview.alias_save"),
-                                24.0,
-                                9.0,
-                                9.0,
+                                26.0,
+                                10.0,
+                                SettingsTypography::CONTROL_LABEL_PX,
                                 palette.accent_blue,
                                 palette.accent_on_primary,
                                 FontWeight::MEDIUM,
@@ -539,10 +544,10 @@ impl SettingsView {
                                             .rounded(px(spx(s, 5.0)))
                                             .bg(palette.bg_surface)
                                             .hover(|st| st.bg(palette.bg_selected))
-                                            .py(px(spx(s, 3.0)))
-                                            .px(px(spx(s, 7.0)))
-                                            .text_size(px(spx(s, 9.0)))
-                                            .line_height(px(spx(s, 12.0)))
+                                            .py(px(spx(s, 3.5)))
+                                            .px(px(spx(s, 7.5)))
+                                            .text_size(px(spx(s, SettingsTypography::HINT_PX)))
+                                            .line_height(px(spx(s, SettingsTypography::HINT_LH)))
                                             .text_color(palette.text_secondary)
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if was_blind_drag_consumed() {
@@ -575,7 +580,6 @@ impl SettingsView {
                 &crate::t!("settings.vault_privacy.section_privacy_head"),
                 None,
                 s,
-                bold,
                 palette,
             ))
             .child(sw_row_1)
@@ -586,7 +590,6 @@ impl SettingsView {
                 &crate::t!("settings.vault_privacy.ignore_regex_title"),
                 Some(add_regex_pill),
                 s,
-                bold,
                 palette,
             ))
             .child(regex_card)
@@ -594,7 +597,6 @@ impl SettingsView {
                 &crate::t!("settings.vault_privacy.ignore_titles_title"),
                 Some(add_title_pill),
                 s,
-                bold,
                 palette,
             ))
             .child(title_card)
@@ -602,7 +604,6 @@ impl SettingsView {
                 &crate::t!("settings.vault_privacy.blacklist_title"),
                 Some(blacklist_actions),
                 s,
-                bold,
                 palette,
             ))
             .child(blacklist_card)

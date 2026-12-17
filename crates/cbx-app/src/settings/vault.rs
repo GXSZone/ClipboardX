@@ -15,8 +15,9 @@ use crate::runtime::UiEvent;
 
 use super::SettingsView;
 use super::shared::{
-    SegmentClickHandler, SegmentedTrackSpec, bento_horizontal_card, bento_subcard, card_action_btn,
-    recessed_input_slot, sec_head, segmented_track_bar, spx, status_banner, title_subtitle_stack,
+    SegmentClickHandler, SegmentedTrackSpec, SettingsTitleStyle, SettingsTypography,
+    bento_horizontal_card, bento_subcard, card_action_btn, recessed_input_slot, sec_head,
+    segmented_track_bar, spx, status_banner, title_subtitle_stack,
 };
 
 const VAULT_TIMEOUT_OPTIONS: &[u32] = &[5, 10, 15, 30, 60];
@@ -150,10 +151,8 @@ impl SettingsView {
                     .child(title_subtitle_stack(
                         status_headline,
                         Some(status_sub.into_owned()),
-                        11.0,
-                        9.0,
-                        bold,
-                        true,
+                        SettingsTitleStyle::Feature,
+                        false,
                         s,
                         palette,
                     )),
@@ -167,9 +166,9 @@ impl SettingsView {
                     .child(card_action_btn(
                         "settings-vault-change-pw-toggle",
                         &pw_btn_label,
-                        24.0,
-                        9.0,
+                        26.0,
                         9.5,
+                        SettingsTypography::CONTROL_LABEL_PX,
                         palette.bg_control_secondary,
                         palette.text_secondary,
                         FontWeight::MEDIUM,
@@ -193,12 +192,12 @@ impl SettingsView {
                     .child(card_action_btn(
                         "settings-vault-lock-now",
                         &crate::t!("settings.vault_privacy.lock_now"),
-                        24.0,
-                        9.0,
+                        26.0,
                         9.5,
+                        SettingsTypography::CONTROL_LABEL_PX,
                         palette.accent_amber_soft,
                         palette.accent_amber_ink,
-                        bold,
+                        FontWeight::MEDIUM,
                         !unlocked,
                         false,
                         s,
@@ -295,7 +294,6 @@ impl SettingsView {
             13.0,
             12.0,
             s,
-            bold,
             palette,
         );
 
@@ -306,7 +304,6 @@ impl SettingsView {
             cfg.restore_clipboard_after_autofill,
             false,
             s,
-            bold,
             palette,
             cx,
             |c| c.restore_clipboard_after_autofill = !c.restore_clipboard_after_autofill,
@@ -333,7 +330,6 @@ impl SettingsView {
                 &crate::t!("settings.vault_privacy.section_unlock_head"),
                 None,
                 s,
-                bold,
                 palette,
             ))
             .child(unlock_policy_card)
@@ -365,7 +361,6 @@ impl SettingsView {
                 &crate::t!("settings.vault_privacy.section_autofill_head"),
                 None,
                 s,
-                bold,
                 palette,
             ))
             .child(restore_card)

@@ -2,8 +2,8 @@
 //! and recessed input slots used across the nine-page settings center.
 
 pub(super) use cbx_ui_primitives::{
-    CloseCallback, SegmentClickHandler, SegmentedTrackSpec, bento_subcard, bento_switch_card,
-    next_cycle, sec_head, segmented_track_bar, spx,
+    CloseCallback, SegmentClickHandler, SegmentedTrackSpec, SettingsTitleStyle, SettingsTypography,
+    bento_subcard, bento_switch_card, next_cycle, sec_head, segmented_track_bar, spx,
 };
 
 use std::path::PathBuf;
@@ -40,7 +40,7 @@ pub(super) fn two_col_row(
         .into_any_element()
 }
 
-/// Compact `r=6` section-header accessory pill button (`p=[3, 8]`, `9.0px`).
+/// Compact `r=6` section-header accessory pill button (`p=[3.5, 8.5]`, `9.5px`).
 pub(super) fn sec_pill_btn(
     id: impl Into<ElementId>,
     label: &str,
@@ -56,14 +56,14 @@ pub(super) fn sec_pill_btn(
         .rounded(px(spx(ui_scale, 6.0)))
         .bg(bg)
         .hover(|s| s.opacity(0.86))
-        .py(px(spx(ui_scale, 3.0)))
-        .px(px(spx(ui_scale, 8.0)))
+        .py(px(spx(ui_scale, 3.5)))
+        .px(px(spx(ui_scale, 8.5)))
         .flex()
         .items_center()
         .justify_center()
         .flex_shrink_0()
-        .text_size(px(spx(ui_scale, 9.0)))
-        .line_height(px(spx(ui_scale, 12.0)))
+        .text_size(px(spx(ui_scale, SettingsTypography::BADGE_PX)))
+        .line_height(px(spx(ui_scale, SettingsTypography::BADGE_LH)))
         .font_weight(bold_weight.unwrap_or(FontWeight::MEDIUM))
         .text_color(fg)
         .on_mouse_down(MouseButton::Left, |_, _, _| {
@@ -189,15 +189,16 @@ pub(super) fn bento_horizontal_card(
     pad_x_left: f32,
     pad_x_right: f32,
     ui_scale: f32,
-    bold_weight: FontWeight,
     palette: &ThemePalette,
 ) -> AnyElement {
+    let m = SettingsTypography::scaled_card_metrics(SettingsTitleStyle::Card, ui_scale);
+    let resolved_pad_y = spx(ui_scale, pad_y.max(SettingsTypography::CARD_PAD_Y));
     div()
         .w_full()
         .rounded(px(spx(ui_scale, LayoutSpec::SETTINGS_CARD_RADIUS)))
         .bg(palette.bg_subcard)
-        .pt(px(spx(ui_scale, pad_y)))
-        .pb(px(spx(ui_scale, pad_y)))
+        .pt(px(resolved_pad_y))
+        .pb(px(resolved_pad_y))
         .pl(px(spx(ui_scale, pad_x_left)))
         .pr(px(spx(ui_scale, pad_x_right)))
         .flex()
@@ -210,7 +211,7 @@ pub(super) fn bento_horizontal_card(
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap(px(spx(ui_scale, 1.5)))
+                .gap(px(m.title_subtitle_gap))
                 .child(
                     div()
                         .flex()
@@ -218,9 +219,9 @@ pub(super) fn bento_horizontal_card(
                         .gap(px(spx(ui_scale, 6.0)))
                         .child(
                             div()
-                                .text_size(px(spx(ui_scale, 10.2)))
-                                .line_height(px(spx(ui_scale, 13.5)))
-                                .font_weight(bold_weight)
+                                .text_size(px(m.title_px))
+                                .line_height(px(m.title_lh))
+                                .font_weight(m.title_weight)
                                 .text_color(palette.text_primary)
                                 .truncate()
                                 .child(title.to_owned()),
@@ -230,10 +231,10 @@ pub(super) fn bento_horizontal_card(
                 .when_some(subtitle.filter(|s| !s.is_empty()), |el, sub| {
                     el.child(
                         div()
-                            .text_size(px(spx(ui_scale, 8.8)))
-                            .line_height(px(spx(ui_scale, 12.0)))
-                            .text_color(palette.text_muted)
-                            .truncate()
+                            .text_size(px(m.subtitle_px))
+                            .line_height(px(m.subtitle_lh))
+                            .font_weight(m.subtitle_weight)
+                            .text_color(palette.text_tertiary)
                             .child(sub.to_owned()),
                     )
                 }),
@@ -296,14 +297,15 @@ pub(super) fn tone_badge(
     weight: FontWeight,
     ui_scale: f32,
 ) -> Div {
+    let line_px = (font_px * 1.36).max(font_px + 3.5);
     div()
         .flex_shrink_0()
         .rounded(px(spx(ui_scale, 5.0)))
         .bg(bg)
-        .py(px(spx(ui_scale, 2.0)))
-        .px(px(spx(ui_scale, 6.5)))
+        .py(px(spx(ui_scale, 2.5)))
+        .px(px(spx(ui_scale, 7.0)))
         .text_size(px(spx(ui_scale, font_px)))
-        .line_height(px(spx(ui_scale, font_px + 3.2)))
+        .line_height(px(spx(ui_scale, line_px)))
         .font_weight(weight)
         .text_color(fg)
         .child(label.into())
@@ -321,41 +323,36 @@ pub(super) fn status_banner(
         .w_full()
         .rounded(px(spx(ui_scale, 8.0)))
         .bg(bg)
-        .py(px(spx(ui_scale, 6.0)))
-        .px(px(spx(ui_scale, 10.0)))
-        .text_size(px(spx(ui_scale, 9.2)))
-        .line_height(px(spx(ui_scale, 12.5)))
+        .py(px(spx(ui_scale, 7.0)))
+        .px(px(spx(ui_scale, 11.0)))
+        .text_size(px(spx(ui_scale, SettingsTypography::CONTROL_LABEL_PX)))
+        .line_height(px(spx(ui_scale, SettingsTypography::CONTROL_LABEL_LH)))
         .text_color(fg)
         .when(truncate, |el| el.truncate())
         .child(msg.into())
 }
 
-/// Reusable title and optional muted subtitle vertical stack for Bento card headers.
-#[expect(
-    clippy::too_many_arguments,
-    reason = "title/subtitle stack binds copy, font sizing, weight, truncation policy, scale, and palette"
-)]
+/// Reusable title and optional subtitle vertical stack using unified [`SettingsTypography`].
 pub(super) fn title_subtitle_stack(
     title: impl Into<String>,
     subtitle: Option<String>,
-    title_px: f32,
-    sub_px: f32,
-    bold_weight: FontWeight,
+    style: SettingsTitleStyle,
     truncate_sub: bool,
     ui_scale: f32,
     palette: &ThemePalette,
 ) -> Div {
+    let m = SettingsTypography::scaled_card_metrics(style, ui_scale);
     div()
         .flex_1()
         .min_w_0()
         .flex()
         .flex_col()
-        .gap(px(spx(ui_scale, 1.5)))
+        .gap(px(m.title_subtitle_gap))
         .child(
             div()
-                .text_size(px(spx(ui_scale, title_px)))
-                .line_height(px(spx(ui_scale, title_px + 3.5)))
-                .font_weight(bold_weight)
+                .text_size(px(m.title_px))
+                .line_height(px(m.title_lh))
+                .font_weight(m.title_weight)
                 .text_color(palette.text_primary)
                 .truncate()
                 .child(title.into()),
@@ -363,38 +360,39 @@ pub(super) fn title_subtitle_stack(
         .when_some(subtitle.filter(|s| !s.is_empty()), |el, sub| {
             el.child(
                 div()
-                    .text_size(px(spx(ui_scale, sub_px)))
-                    .line_height(px(spx(ui_scale, sub_px + 3.5)))
-                    .text_color(palette.text_muted)
+                    .text_size(px(m.subtitle_px))
+                    .line_height(px(m.subtitle_lh))
+                    .font_weight(m.subtitle_weight)
+                    .text_color(palette.text_tertiary)
                     .when(truncate_sub, |d| d.truncate())
                     .child(sub),
             )
         })
 }
 
-/// Vertical Bento subcard stacking a compact title above a full-width segmented control.
+/// Vertical Bento subcard stacking a unified card title above a full-width segmented control.
 pub(super) fn vertical_seg_subcard(
     title: &str,
     track: AnyElement,
     ui_scale: f32,
-    bold_weight: FontWeight,
     palette: &ThemePalette,
 ) -> AnyElement {
+    let m = SettingsTypography::scaled_card_metrics(SettingsTitleStyle::Card, ui_scale);
     div()
         .w_full()
         .rounded(px(spx(ui_scale, LayoutSpec::SETTINGS_CARD_RADIUS)))
         .bg(palette.bg_subcard)
-        .pt(px(spx(ui_scale, 8.0)))
-        .pb(px(spx(ui_scale, 9.0)))
-        .px(px(spx(ui_scale, 11.0)))
+        .pt(px(m.card_pad_y))
+        .pb(px(m.card_pad_y))
+        .px(px(spx(ui_scale, 12.0)))
         .flex()
         .flex_col()
-        .gap(px(spx(ui_scale, 6.0)))
+        .gap(px(spx(ui_scale, 7.0)))
         .child(
             div()
-                .text_size(px(spx(ui_scale, 10.0)))
-                .line_height(px(spx(ui_scale, 13.0)))
-                .font_weight(bold_weight)
+                .text_size(px(m.title_px))
+                .line_height(px(m.title_lh))
+                .font_weight(m.title_weight)
                 .text_color(palette.text_primary)
                 .truncate()
                 .child(title.to_owned()),
@@ -447,7 +445,6 @@ impl SettingsView {
         checked: bool,
         disabled: bool,
         ui_scale: f32,
-        bold_weight: FontWeight,
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
         mutate: impl Fn(&mut AppConfig) + 'static,
@@ -463,7 +460,6 @@ impl SettingsView {
                 checked,
                 disabled,
                 ui_scale,
-                bold_weight,
                 palette,
                 cx.listener(move |_, _, _, cx| {
                     if !disabled {

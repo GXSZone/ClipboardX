@@ -16,8 +16,8 @@ use crate::runtime::OcrDownloadStatus;
 
 use super::SettingsView;
 use super::shared::{
-    SegmentedTrackSpec, bento_horizontal_card, bento_subcard, card_action_btn, sec_head, spx,
-    status_banner, title_subtitle_stack, tone_badge,
+    SegmentedTrackSpec, SettingsTitleStyle, SettingsTypography, bento_horizontal_card,
+    bento_subcard, card_action_btn, sec_head, spx, status_banner, title_subtitle_stack, tone_badge,
 };
 
 impl SettingsView {
@@ -87,12 +87,11 @@ impl SettingsView {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(spx(s, 6.5)))
+            .gap(px(spx(s, 7.5)))
             .child(sec_head(
                 &crate::t!("settings.ocr.native_section_head"),
                 None,
                 s,
-                bold,
                 palette,
             ))
             .child(native_section)
@@ -100,7 +99,6 @@ impl SettingsView {
                 &crate::t!("settings.ocr.plugin_section_title"),
                 None,
                 s,
-                bold,
                 palette,
             ))
             .child(plugin_cards)
@@ -117,7 +115,6 @@ impl SettingsView {
                 &crate::t!("settings.ocr.platform_strategy_title"),
                 None,
                 s,
-                bold,
                 palette,
             ))
             .child(offline_strategy_card)
@@ -161,22 +158,28 @@ impl SettingsView {
             )
         };
 
-        let status_pill = tone_badge(pill_text, pill_bg, pill_fg, 9.2, FontWeight::MEDIUM, s)
-            .rounded(px(spx(s, 6.0)))
-            .py(px(spx(s, 3.0)))
-            .px(px(spx(s, 8.0)))
-            .into_any_element();
+        let status_pill = tone_badge(
+            pill_text,
+            pill_bg,
+            pill_fg,
+            SettingsTypography::BADGE_PX,
+            FontWeight::MEDIUM,
+            s,
+        )
+        .rounded(px(spx(s, 6.0)))
+        .py(px(spx(s, 3.0)))
+        .px(px(spx(s, 8.5)))
+        .into_any_element();
 
         let probe_card = bento_horizontal_card(
             &crate::t!("settings.ocr.native_status_label"),
             None,
             Some(&crate::t!("settings.ocr.native_status_sub")),
             status_pill,
-            8.0,
+            SettingsTypography::CARD_PAD_Y,
             12.0,
             12.0,
             s,
-            bold_weight,
             palette,
         );
 
@@ -187,16 +190,14 @@ impl SettingsView {
             cfg.auto_ocr_native,
             false,
             s,
-            bold_weight,
             palette,
             cx,
             |c| c.auto_ocr_native = !c.auto_ocr_native,
         );
 
         let lang_spec = SegmentedTrackSpec {
-            pill_pad_y: 3.0,
+            pill_pad_y: 3.5,
             pill_pad_x: 8.0,
-            font_px: 9.2,
             ..SegmentedTrackSpec::settings_compact(s)
         };
         let lang_card = bento_horizontal_card(
@@ -216,11 +217,10 @@ impl SettingsView {
                 |c, st| c.ocr_language_strategy = st,
                 cx,
             ),
-            8.0,
+            SettingsTypography::CARD_PAD_Y,
             12.0,
             12.0,
             s,
-            bold_weight,
             palette,
         );
 
@@ -305,10 +305,8 @@ impl SettingsView {
                 .child(title_subtitle_stack(
                     crate::t!("settings.ocr.rapid_title").into_owned(),
                     Some(rapid_subtitle),
-                    10.5,
-                    9.0,
-                    bold_weight,
-                    true,
+                    SettingsTitleStyle::Card,
+                    false,
                     s,
                     palette,
                 ))
@@ -316,9 +314,9 @@ impl SettingsView {
                     card_action_btn(
                         "ocr-download-primary-btn",
                         &btn_label,
-                        26.0,
-                        11.0,
-                        9.5,
+                        27.0,
+                        11.5,
+                        SettingsTypography::CONTROL_LABEL_PX,
                         btn_bg,
                         btn_fg,
                         bold_weight,
@@ -335,8 +333,8 @@ impl SettingsView {
                     tone_badge(
                         crate::t!("settings.ocr.rapid_windows_only_badge").into_owned(),
                         palette.bg_control_secondary,
-                        palette.text_muted,
-                        9.0,
+                        palette.text_tertiary,
+                        SettingsTypography::BADGE_PX,
                         FontWeight::MEDIUM,
                         s,
                     )
@@ -373,8 +371,8 @@ impl SettingsView {
         } else if let OcrDownloadStatus::Error(err_msg) = dl_status {
             card = card.child(
                 div()
-                    .text_size(px(spx(s, 9.2)))
-                    .line_height(px(spx(s, 12.5)))
+                    .text_size(px(spx(s, SettingsTypography::CONTROL_LABEL_PX)))
+                    .line_height(px(spx(s, SettingsTypography::CONTROL_LABEL_LH)))
                     .text_color(palette.accent_red)
                     .truncate()
                     .child(err_msg.clone()),
@@ -428,9 +426,9 @@ impl SettingsView {
             if active {
                 palette.accent_blue
             } else {
-                palette.text_muted
+                palette.text_tertiary
             },
-            9.0,
+            SettingsTypography::BADGE_PX,
             FontWeight::MEDIUM,
             s,
         );
@@ -465,10 +463,8 @@ impl SettingsView {
                 .child(title_subtitle_stack(
                     plugin.manifest.name.clone(),
                     Some(desc),
-                    10.5,
-                    9.0,
-                    bold_weight,
-                    true,
+                    SettingsTitleStyle::Card,
+                    false,
                     s,
                     palette,
                 ))
@@ -589,19 +585,17 @@ impl SettingsView {
                     .child(title_subtitle_stack(
                         crate::t!("settings.ocr.import_card_title").into_owned(),
                         Some(crate::t!("settings.ocr.import_card_sub").into_owned()),
-                        10.5,
-                        9.0,
-                        bold_weight,
-                        true,
+                        SettingsTitleStyle::Card,
+                        false,
                         s,
                         palette,
                     ))
                     .child(card_action_btn(
                         "ocr-import-zip-btn",
                         &crate::t!("settings.ocr.import_btn"),
-                        25.0,
-                        10.0,
-                        9.5,
+                        26.0,
+                        10.5,
+                        SettingsTypography::CONTROL_LABEL_PX,
                         palette.accent_blue_soft,
                         palette.accent_blue,
                         bold_weight,
@@ -653,24 +647,24 @@ fn platform_strategy_tile(
         .min_w_0()
         .rounded(px(spx(ui_scale, 7.0)))
         .bg(palette.bg_surface)
-        .py(px(spx(ui_scale, 5.0)))
-        .px(px(spx(ui_scale, 8.0)))
+        .py(px(spx(ui_scale, 6.0)))
+        .px(px(spx(ui_scale, 8.5)))
         .flex()
         .flex_col()
-        .gap(px(spx(ui_scale, 1.0)))
+        .gap(px(spx(ui_scale, 2.5)))
         .child(
             div()
                 .font_family(inter_font_family())
-                .text_size(px(spx(ui_scale, 8.5)))
-                .line_height(px(spx(ui_scale, 11.0)))
-                .font_weight(FontWeight::BOLD)
-                .text_color(palette.text_placeholder)
+                .text_size(px(spx(ui_scale, SettingsTypography::BADGE_PX)))
+                .line_height(px(spx(ui_scale, SettingsTypography::BADGE_LH)))
+                .font_weight(FontWeight::SEMIBOLD)
+                .text_color(palette.text_tertiary)
                 .child(os_name.to_owned()),
         )
         .child(
             div()
-                .text_size(px(spx(ui_scale, 9.0)))
-                .line_height(px(spx(ui_scale, 12.0)))
+                .text_size(px(spx(ui_scale, SettingsTypography::CONTROL_LABEL_PX)))
+                .line_height(px(spx(ui_scale, SettingsTypography::CONTROL_LABEL_LH)))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text_secondary)
                 .truncate()

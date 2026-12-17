@@ -22,8 +22,8 @@ use crate::runtime::{AppRuntime, UiEvent};
 
 use super::SettingsView;
 use super::shared::{
-    bento_subcard, recessed_input_slot, sec_head, set_input_placeholder, spx, status_banner,
-    title_subtitle_stack, tone_badge, two_col_row,
+    SettingsTitleStyle, SettingsTypography, bento_subcard, recessed_input_slot, sec_head,
+    set_input_placeholder, spx, status_banner, title_subtitle_stack, tone_badge, two_col_row,
 };
 
 const DEFAULT_WEBDAV_REMOTE_DIR: &str = "ClipboardX-Sync";
@@ -356,7 +356,7 @@ impl SettingsView {
             "Argon2id + XChaCha20",
             palette.accent_blue_soft,
             palette.accent_blue,
-            8.5,
+            SettingsTypography::BADGE_PX,
             FontWeight::MEDIUM,
             s,
         )
@@ -399,9 +399,7 @@ impl SettingsView {
                 .child(title_subtitle_stack(
                     crate::t!("sync.card_title").into_owned(),
                     Some(crate::t!("sync.card_sub").into_owned()),
-                    10.5,
-                    9.0,
-                    bold_weight,
+                    SettingsTitleStyle::Card,
                     false,
                     s,
                     palette,
@@ -433,8 +431,8 @@ impl SettingsView {
                         }))
                         .child(
                             div()
-                                .text_size(px(spx(s, 9.2)))
-                                .line_height(px(spx(s, 12.5)))
+                                .text_size(px(spx(s, SettingsTypography::CONTROL_LABEL_PX)))
+                                .line_height(px(spx(s, SettingsTypography::CONTROL_LABEL_LH)))
                                 .font_weight(FontWeight::MEDIUM)
                                 .text_color(palette.text_secondary)
                                 .child(crate::t!("sync.enable_label").into_owned()),
@@ -445,8 +443,8 @@ impl SettingsView {
         .child(recessed_input_slot(
             "sync-endpoint-shield",
             &self.sync_endpoint_input,
-            27.0,
-            9.5,
+            28.0,
+            SettingsTypography::CONTROL_LABEL_PX,
             true,
             None,
             s,
@@ -456,8 +454,8 @@ impl SettingsView {
             recessed_input_slot(
                 "sync-username-shield",
                 &self.sync_username_input,
-                27.0,
-                9.5,
+                28.0,
+                SettingsTypography::CONTROL_LABEL_PX,
                 false,
                 None,
                 s,
@@ -467,8 +465,8 @@ impl SettingsView {
             recessed_input_slot(
                 "sync-remote-dir-shield",
                 &self.sync_remote_dir_input,
-                27.0,
-                9.5,
+                28.0,
+                SettingsTypography::CONTROL_LABEL_PX,
                 true,
                 None,
                 s,
@@ -481,8 +479,8 @@ impl SettingsView {
         .child(recessed_input_slot(
             "sync-webdav-pass-shield",
             &self.sync_webdav_pass_input,
-            27.0,
-            9.5,
+            28.0,
+            SettingsTypography::CONTROL_LABEL_PX,
             false,
             None,
             s,
@@ -491,8 +489,8 @@ impl SettingsView {
         .child(recessed_input_slot(
             "sync-e2ee-pass-shield",
             &self.sync_e2ee_pass_input,
-            27.0,
-            9.5,
+            28.0,
+            SettingsTypography::CONTROL_LABEL_PX,
             false,
             Some(e2ee_badge),
             s,
@@ -553,13 +551,7 @@ impl SettingsView {
             .flex()
             .flex_col()
             .gap(px(spx(s, 7.0)))
-            .child(sec_head(
-                &crate::t!("sync.section_title"),
-                None,
-                s,
-                bold_weight,
-                palette,
-            ))
+            .child(sec_head(&crate::t!("sync.section_title"), None, s, palette))
             .child(card)
             .into_any_element()
     }
@@ -633,8 +625,8 @@ fn sync_card_btn(
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(spx(ui_scale, 9.8)))
-        .line_height(px(spx(ui_scale, 13.5)))
+        .text_size(px(spx(ui_scale, 10.2)))
+        .line_height(px(spx(ui_scale, 14.0)))
         .font_weight(weight)
         .text_color(fg)
         .on_mouse_down(MouseButton::Left, |_, _, cx| {

@@ -14,7 +14,9 @@ use crate::focus_driver::focus_text_input;
 use crate::platform_bridge::ui_weight_bold;
 
 use super::SettingsView;
-use super::shared::{bento_subcard, recessed_input_slot, sec_head, sec_pill_btn, spx};
+use super::shared::{
+    SettingsTypography, bento_subcard, recessed_input_slot, sec_head, sec_pill_btn, spx,
+};
 
 fn normalize_app_rule_pattern(raw: &str) -> String {
     raw.trim().to_owned()
@@ -123,26 +125,33 @@ impl SettingsView {
         let running_candidates =
             available_running_apps_for_rules(&self.running_apps, &cfg.app_paste_rules);
 
-        let mut card = bento_subcard(9.5, 13.0, 7.0, LayoutSpec::SETTINGS_CARD_RADIUS, s, palette)
-            .id("app-paste-rules-card")
-            .debug_selector(|| "app-paste-rules-card".to_owned())
-            .child(
-                div()
-                    .text_size(px(spx(s, 8.8)))
-                    .line_height(px(spx(s, 12.0)))
-                    .text_color(palette.text_muted)
-                    .child(crate::t!("settings.app_rules.subtitle").into_owned()),
-            )
-            .child(recessed_input_slot(
-                "app-rule-input-shield",
-                &self.app_rule_input,
-                25.0,
-                9.4,
-                false,
-                None,
-                s,
-                palette,
-            ));
+        let mut card = bento_subcard(
+            SettingsTypography::CARD_PAD_Y,
+            13.0,
+            7.5,
+            LayoutSpec::SETTINGS_CARD_RADIUS,
+            s,
+            palette,
+        )
+        .id("app-paste-rules-card")
+        .debug_selector(|| "app-paste-rules-card".to_owned())
+        .child(
+            div()
+                .text_size(px(spx(s, SettingsTypography::CARD_SUBTITLE_PX)))
+                .line_height(px(spx(s, SettingsTypography::CARD_SUBTITLE_LH)))
+                .text_color(palette.text_tertiary)
+                .child(crate::t!("settings.app_rules.subtitle").into_owned()),
+        )
+        .child(recessed_input_slot(
+            "app-rule-input-shield",
+            &self.app_rule_input,
+            27.0,
+            SettingsTypography::CONTROL_LABEL_PX,
+            false,
+            None,
+            s,
+            palette,
+        ));
 
         if !running_candidates.is_empty() {
             let mut running_row = div()
@@ -150,12 +159,12 @@ impl SettingsView {
                 .flex()
                 .flex_wrap()
                 .items_center()
-                .gap(px(spx(s, 5.0)))
+                .gap(px(spx(s, 5.5)))
                 .child(
                     div()
-                        .text_size(px(spx(s, 8.5)))
-                        .line_height(px(spx(s, 11.5)))
-                        .text_color(palette.text_muted)
+                        .text_size(px(spx(s, SettingsTypography::HINT_PX)))
+                        .line_height(px(spx(s, SettingsTypography::HINT_LH)))
+                        .text_color(palette.text_tertiary)
                         .child(crate::t!("settings.app_rules.pick_running").into_owned()),
                 );
 
@@ -173,10 +182,10 @@ impl SettingsView {
                             st.bg(palette.accent_blue_soft)
                                 .text_color(palette.accent_blue)
                         })
-                        .py(px(spx(s, 2.0)))
-                        .px(px(spx(s, 6.5)))
-                        .text_size(px(spx(s, 8.6)))
-                        .line_height(px(spx(s, 11.5)))
+                        .py(px(spx(s, 2.5)))
+                        .px(px(spx(s, 7.0)))
+                        .text_size(px(spx(s, SettingsTypography::BADGE_PX)))
+                        .line_height(px(spx(s, SettingsTypography::BADGE_LH)))
                         .text_color(palette.text_secondary)
                         .on_click(cx.listener(move |_, _, _, cx| {
                             if !was_blind_drag_consumed() {
@@ -201,9 +210,9 @@ impl SettingsView {
         if cfg.app_paste_rules.is_empty() {
             card = card.child(
                 div()
-                    .text_size(px(spx(s, 8.6)))
-                    .line_height(px(spx(s, 12.0)))
-                    .text_color(palette.text_placeholder)
+                    .text_size(px(spx(s, SettingsTypography::CONTROL_LABEL_PX)))
+                    .line_height(px(spx(s, SettingsTypography::CONTROL_LABEL_LH)))
+                    .text_color(palette.text_tertiary)
                     .child(crate::t!("settings.app_rules.empty_hint").into_owned()),
             );
         } else {
@@ -224,7 +233,6 @@ impl SettingsView {
                 &crate::t!("settings.app_rules.section_title"),
                 Some(add_btn),
                 s,
-                bold,
                 palette,
             ))
             .child(card)
@@ -316,9 +324,9 @@ impl SettingsView {
                             .flex_1()
                             .min_w_0()
                             .font_family(mono_font_family())
-                            .text_size(px(spx(s, 9.4)))
-                            .line_height(px(spx(s, 13.0)))
-                            .font_weight(FontWeight::SEMIBOLD)
+                            .text_size(px(spx(s, 10.5)))
+                            .line_height(px(spx(s, 14.5)))
+                            .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.text_primary)
                             .truncate()
                             .child(rule.app_pattern.clone()),
@@ -335,7 +343,7 @@ impl SettingsView {
                         crate::i18n::translate(fmt_mode.i18n_key()).into_owned(),
                         fmt_bg,
                         fmt_fg,
-                        8.5,
+                        SettingsTypography::BADGE_PX,
                         FontWeight::MEDIUM,
                         false,
                         s,
@@ -353,7 +361,7 @@ impl SettingsView {
                         crate::i18n::translate(key_mode.i18n_key()).into_owned(),
                         key_bg,
                         key_fg,
-                        8.5,
+                        SettingsTypography::BADGE_PX,
                         FontWeight::MEDIUM,
                         false,
                         s,
@@ -370,8 +378,8 @@ impl SettingsView {
                         format!("app-rule-delay-{idx}"),
                         crate::t!("settings.app_rules.delay_label", ms = delay_ms).into_owned(),
                         palette.bg_control_secondary,
-                        palette.text_muted,
-                        8.3,
+                        palette.text_tertiary,
+                        SettingsTypography::BADGE_PX,
                         FontWeight::MEDIUM,
                         true,
                         s,
@@ -389,8 +397,8 @@ impl SettingsView {
                         "×".to_owned(),
                         palette.accent_red_soft,
                         palette.accent_red,
-                        8.5,
-                        FontWeight::BOLD,
+                        SettingsTypography::BADGE_PX,
+                        FontWeight::SEMIBOLD,
                         false,
                         s,
                         cx.listener(move |_, _, _, cx| {
@@ -429,11 +437,11 @@ fn rule_pill_btn(
         .rounded(px(spx(ui_scale, 5.0)))
         .bg(bg)
         .hover(|st| st.opacity(0.86))
-        .py(px(spx(ui_scale, 2.0)))
-        .px(px(spx(ui_scale, 5.5)))
+        .py(px(spx(ui_scale, 2.5)))
+        .px(px(spx(ui_scale, 6.0)))
         .when(mono, |el| el.font_family(mono_font_family()))
         .text_size(px(spx(ui_scale, font_px)))
-        .line_height(px(spx(ui_scale, 11.5)))
+        .line_height(px(spx(ui_scale, SettingsTypography::BADGE_LH)))
         .font_weight(weight)
         .text_color(fg)
         .on_click(move |ev, win, cx| {

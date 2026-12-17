@@ -496,7 +496,7 @@ pub const CATPPUCCIN_LATTE_TOKENS: ThemeTokens = ThemeTokens {
     scrollbar_thumb: RgbHex(0xBCC0CC),
     text_primary: RgbHex(0x4C4F69),
     text_secondary: RgbHex(0x5C5F77),
-    text_tertiary: RgbHex(0x6C6F85),
+    text_tertiary: RgbHex(0x66697F),
     text_muted: RgbHex(0x7E8296),
     text_placeholder: RgbHex(0x9CA0B0),
     accent_blue: RgbHex(0x1E66F5),
