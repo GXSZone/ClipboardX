@@ -6,15 +6,15 @@ use std::rc::Rc;
 use cbx_model::{AppConfig, LayoutSpec, PasteActionMode, SoundCue};
 use cbx_ui_primitives::ThemePalette;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, FontWeight, div, px};
+use gpui_kit::{AnyElement, Context, div, px};
 
 use crate::platform_bridge::ui_weight_bold;
 
 use super::SettingsView;
 use super::shared::{
-    SegmentClickHandler, SegmentedTrackSpec, bento_horizontal_card, bento_subcard,
-    bento_switch_card, recessed_input_slot, sec_head, segmented_track_bar, spx, status_banner,
-    title_subtitle_stack, two_col_row,
+    SegmentClickHandler, SegmentedTrackSpec, SettingsTitleStyle, SettingsTypography,
+    bento_horizontal_card, bento_subcard, bento_switch_card, recessed_input_slot, sec_head,
+    segmented_track_bar, spx, status_banner, title_subtitle_stack, two_col_row,
 };
 
 impl SettingsView {
@@ -71,11 +71,10 @@ impl SettingsView {
                 paste_segments,
                 palette,
             ),
-            10.0,
+            SettingsTypography::CARD_PAD_Y,
             13.0,
             12.0,
             s,
-            bold,
             palette,
         );
 
@@ -87,7 +86,6 @@ impl SettingsView {
                 cfg.paste_plain_text_by_default,
                 false,
                 s,
-                bold,
                 palette,
                 cx,
                 |c| c.paste_plain_text_by_default = !c.paste_plain_text_by_default,
@@ -99,7 +97,6 @@ impl SettingsView {
                 cfg.move_to_top_on_use,
                 false,
                 s,
-                bold,
                 palette,
                 cx,
                 |c| c.move_to_top_on_use = !c.move_to_top_on_use,
@@ -115,7 +112,6 @@ impl SettingsView {
             cfg.dual_channel_image_paste,
             false,
             s,
-            bold,
             palette,
             cx,
             |c| c.dual_channel_image_paste = !c.dual_channel_image_paste,
@@ -128,7 +124,6 @@ impl SettingsView {
             cfg.hide_favorites_in_all,
             false,
             s,
-            bold,
             palette,
             cx,
             |c| c.hide_favorites_in_all = !c.hide_favorites_in_all,
@@ -142,7 +137,6 @@ impl SettingsView {
                 cfg.sound_on_copy,
                 SoundCue::CopyCaptured,
                 s,
-                bold,
                 palette,
                 cx,
                 |c| {
@@ -157,7 +151,6 @@ impl SettingsView {
                 cfg.sound_on_paste,
                 SoundCue::PasteDispatched,
                 s,
-                bold,
                 palette,
                 cx,
                 |c| {
@@ -169,31 +162,35 @@ impl SettingsView {
             s,
         );
 
-        let external_editor_card =
-            bento_subcard(9.5, 13.0, 6.0, LayoutSpec::SETTINGS_CARD_RADIUS, s, palette)
-                .id("external-editor-card")
-                .debug_selector(|| "external-editor-card".to_owned())
-                .child(title_subtitle_stack(
-                    crate::t!("settings.general.external_editor").into_owned(),
-                    Some(crate::t!("settings.general.external_editor_sub").into_owned()),
-                    10.2,
-                    8.8,
-                    bold,
-                    false,
-                    s,
-                    palette,
-                ))
-                .child(recessed_input_slot(
-                    "external-editor-input-shield",
-                    &self.external_editor_input,
-                    25.0,
-                    9.5,
-                    true,
-                    None,
-                    s,
-                    palette,
-                ))
-                .into_any_element();
+        let external_editor_card = bento_subcard(
+            SettingsTypography::CARD_PAD_Y,
+            13.0,
+            7.0,
+            LayoutSpec::SETTINGS_CARD_RADIUS,
+            s,
+            palette,
+        )
+        .id("external-editor-card")
+        .debug_selector(|| "external-editor-card".to_owned())
+        .child(title_subtitle_stack(
+            crate::t!("settings.general.external_editor").into_owned(),
+            Some(crate::t!("settings.general.external_editor_sub").into_owned()),
+            SettingsTitleStyle::Card,
+            false,
+            s,
+            palette,
+        ))
+        .child(recessed_input_slot(
+            "external-editor-input-shield",
+            &self.external_editor_input,
+            27.0,
+            SettingsTypography::CONTROL_LABEL_PX,
+            true,
+            None,
+            s,
+            palette,
+        ))
+        .into_any_element();
 
         let row_b = two_col_row(
             self.config_switch_card(
@@ -203,7 +200,6 @@ impl SettingsView {
                 cfg.launch_at_startup,
                 false,
                 s,
-                bold,
                 palette,
                 cx,
                 |c| c.launch_at_startup = !c.launch_at_startup,
@@ -215,7 +211,6 @@ impl SettingsView {
                 cfg.show_tray_icon,
                 false,
                 s,
-                bold,
                 palette,
                 cx,
                 |c| c.show_tray_icon = !c.show_tray_icon,
@@ -233,7 +228,6 @@ impl SettingsView {
                 &crate::t!("settings.general.paste_section_title"),
                 None,
                 s,
-                bold,
                 palette,
             ))
             .child(paste_mode_card)
@@ -246,7 +240,6 @@ impl SettingsView {
                 &crate::t!("settings.general.tray_startup_section_title"),
                 None,
                 s,
-                bold,
                 palette,
             ))
             .child(row_b)
@@ -295,7 +288,6 @@ impl SettingsView {
         checked: bool,
         cue: SoundCue,
         ui_scale: f32,
-        bold_weight: FontWeight,
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
         toggle: impl Fn(&mut AppConfig) -> bool + 'static,
@@ -311,7 +303,6 @@ impl SettingsView {
                 checked,
                 false,
                 ui_scale,
-                bold_weight,
                 palette,
                 cx.listener(move |_, _, _, cx| {
                     let mut enabled_now = false;

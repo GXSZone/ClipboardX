@@ -17,8 +17,8 @@ use crate::runtime::HotkeySlot;
 
 use super::SettingsView;
 use super::shared::{
-    SegmentedTrackSpec, bento_horizontal_card, bento_subcard, bento_switch_card, sec_head,
-    sec_pill_btn, spx, status_banner, two_col_row,
+    SegmentedTrackSpec, SettingsTypography, bento_horizontal_card, bento_subcard,
+    bento_switch_card, sec_head, sec_pill_btn, spx, status_banner, two_col_row,
 };
 
 impl SettingsView {
@@ -120,8 +120,8 @@ impl SettingsView {
             .into_any_element();
 
         let trig_spec = SegmentedTrackSpec {
-            pill_pad_y: 3.0,
-            pill_pad_x: 7.0,
+            pill_pad_y: 3.5,
+            pill_pad_x: 7.5,
             ..SegmentedTrackSpec::settings_compact(s)
         };
         let trigger_card = bento_horizontal_card(
@@ -155,13 +155,12 @@ impl SettingsView {
             13.0,
             12.0,
             s,
-            bold,
             palette,
         );
 
         let mouse_spec = SegmentedTrackSpec {
-            pill_pad_y: 3.0,
-            pill_pad_x: 6.5,
+            pill_pad_y: 3.5,
+            pill_pad_x: 7.0,
             ..SegmentedTrackSpec::settings_compact(s)
         };
         let mouse_trigger_card = div()
@@ -188,7 +187,6 @@ impl SettingsView {
                 13.0,
                 12.0,
                 s,
-                bold,
                 palette,
             ))
             .into_any_element();
@@ -208,7 +206,6 @@ impl SettingsView {
                     &crate::t!("settings.hotkeys.win_v_section_title"),
                     None,
                     s,
-                    bold,
                     palette,
                 ))
                 .child(bento_switch_card(
@@ -218,7 +215,6 @@ impl SettingsView {
                     win_v_active,
                     disabled,
                     s,
-                    bold,
                     palette,
                     cx.listener(move |this, _, _, cx| {
                         if disabled {
@@ -359,7 +355,6 @@ impl SettingsView {
                 &crate::t!("settings.general.hotkey_global_section_title"),
                 reset_pill,
                 s,
-                bold,
                 palette,
             ))
             .child(cards_grid)
@@ -387,9 +382,9 @@ impl SettingsView {
             .when(self.runtime.is_hotkey_hook_active(), |el| {
                 el.child(
                     div()
-                        .text_size(px(spx(s, 9.2)))
-                        .line_height(px(spx(s, 12.5)))
-                        .text_color(palette.text_muted)
+                        .text_size(px(spx(s, SettingsTypography::CONTROL_LABEL_PX)))
+                        .line_height(px(spx(s, SettingsTypography::CONTROL_LABEL_LH)))
+                        .text_color(palette.text_tertiary)
                         .child(
                             crate::t!("settings.general.hotkey_system_hook_active").into_owned(),
                         ),
@@ -409,7 +404,6 @@ impl SettingsView {
                 &crate::t!("settings.general.hotkey_mechanism_section_title"),
                 None,
                 s,
-                bold,
                 palette,
             ))
             .child(trigger_card)
@@ -417,7 +411,6 @@ impl SettingsView {
                 &crate::t!("settings.hotkeys.mouse_section_title"),
                 None,
                 s,
-                bold,
                 palette,
             ))
             .child(mouse_trigger_card)
@@ -425,7 +418,6 @@ impl SettingsView {
                 &crate::t!("settings.general.hotkey_cheatsheet_section_title"),
                 None,
                 s,
-                bold,
                 palette,
             ))
             .child(cheat_sheet)
@@ -491,9 +483,10 @@ fn hotkey_record_card(
         .child(
             div()
                 .w_full()
-                .text_size(px(spx(ui_scale, 9.5)))
-                .line_height(px(spx(ui_scale, 12.5)))
-                .text_color(palette.text_muted)
+                .text_size(px(spx(ui_scale, SettingsTypography::PAGE_SUBTITLE_PX)))
+                .line_height(px(spx(ui_scale, SettingsTypography::PAGE_SUBTITLE_LH)))
+                .font_weight(FontWeight::MEDIUM)
+                .text_color(palette.text_secondary)
                 .truncate()
                 .child(label.to_owned()),
         )
@@ -503,11 +496,11 @@ fn hotkey_record_card(
                 .rounded(px(spx(ui_scale, 6.0)))
                 .bg(pill_bg)
                 .py(px(spx(ui_scale, 4.5)))
-                .px(px(spx(ui_scale, 9.0)))
+                .px(px(spx(ui_scale, 9.5)))
                 .font_family(mono_font_family())
-                .text_size(px(spx(ui_scale, 10.5)))
-                .line_height(px(spx(ui_scale, 14.0)))
-                .font_weight(FontWeight::BOLD)
+                .text_size(px(spx(ui_scale, 11.0)))
+                .line_height(px(spx(ui_scale, 15.0)))
+                .font_weight(FontWeight::SEMIBOLD)
                 .text_color(pill_fg)
                 .truncate()
                 .child(pill_text),
@@ -526,18 +519,18 @@ fn cheat_sheet_cell(
         .min_w_0()
         .flex()
         .items_center()
-        .gap(px(spx(ui_scale, 7.0)))
+        .gap(px(spx(ui_scale, 7.5)))
         .child(
             div()
                 .flex_shrink_0()
                 .rounded(px(spx(ui_scale, 5.0)))
                 .bg(palette.bg_control_secondary)
                 .py(px(spx(ui_scale, 2.5)))
-                .px(px(spx(ui_scale, 6.0)))
+                .px(px(spx(ui_scale, 6.5)))
                 .font_family(inter_font_family())
-                .text_size(px(spx(ui_scale, 8.8)))
-                .line_height(px(spx(ui_scale, 11.5)))
-                .font_weight(FontWeight::SEMIBOLD)
+                .text_size(px(spx(ui_scale, SettingsTypography::BADGE_PX)))
+                .line_height(px(spx(ui_scale, SettingsTypography::BADGE_LH)))
+                .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text_secondary)
                 .child(keycap.to_owned()),
         )
@@ -545,9 +538,9 @@ fn cheat_sheet_cell(
             div()
                 .flex_1()
                 .min_w_0()
-                .text_size(px(spx(ui_scale, 9.2)))
-                .line_height(px(spx(ui_scale, 12.0)))
-                .text_color(palette.text_muted)
+                .text_size(px(spx(ui_scale, SettingsTypography::CONTROL_LABEL_PX)))
+                .line_height(px(spx(ui_scale, SettingsTypography::CONTROL_LABEL_LH)))
+                .text_color(palette.text_tertiary)
                 .truncate()
                 .child(description.to_owned()),
         )

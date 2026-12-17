@@ -29,9 +29,9 @@ use cbx_platform::{
     CapturedHotkeyEvent, HotkeyCaptureSubscription, is_reserved_system_hotkey, parse_hotkey,
 };
 use cbx_ui_primitives::{
-    AppIcon, KitIcon, ThemePalette, app_icon, brand_app_icon, inter_font_family, kit_icon,
-    reset_blind_drag_click_guard, settings_close_button, sync_component_theme, ui_font_family,
-    was_blind_drag_consumed,
+    AppIcon, KitIcon, SettingsTypography, ThemePalette, app_icon, brand_app_icon,
+    inter_font_family, kit_icon, reset_blind_drag_click_guard, settings_close_button,
+    sync_component_theme, ui_font_family, was_blind_drag_consumed,
 };
 use gpui_kit::component::input::{InputEvent, InputState};
 use gpui_kit::prelude::*;
@@ -41,7 +41,7 @@ use gpui_kit::{
 };
 
 use crate::focus_driver::focus_raw_handle;
-use crate::platform_bridge::{platform_meta_key_label, ui_weight_bold};
+use crate::platform_bridge::platform_meta_key_label;
 use crate::runtime::{AppRuntime, HotkeySlot, StorageBreakdown};
 
 use self::privacy::push_unique_blacklist_app;
@@ -727,7 +727,6 @@ impl SettingsView {
     ) -> AnyElement {
         let s = cfg.ui_scale_factor();
         let nav_width = cfg.scaled_settings_nav_width();
-        let bold = ui_weight_bold();
         let has_update_dot = self.runtime.update_status().has_actionable_update();
         let rt_zh = Rc::clone(&self.runtime);
         let rt_en = Rc::clone(&self.runtime);
@@ -817,7 +816,7 @@ impl SettingsView {
                                             let icon_color = if active {
                                                 palette.accent_blue
                                             } else {
-                                                palette.text_muted
+                                                palette.text_tertiary
                                             };
                                             let text_color = if active {
                                                 palette.accent_blue
@@ -831,7 +830,7 @@ impl SettingsView {
                                                 )))
                                                 .cursor_pointer()
                                                 .w_full()
-                                                .h(px(spx(s, 26.5)))
+                                                .h(px(spx(s, SettingsTypography::NAV_ITEM_HEIGHT)))
                                                 .rounded(px(spx(s, 7.0)))
                                                 .bg(if active {
                                                     palette.bg_selected
@@ -865,18 +864,24 @@ impl SettingsView {
                                                         .min_w_0()
                                                         .flex()
                                                         .items_center()
-                                                        .gap(px(spx(s, 7.0)))
+                                                        .gap(px(spx(s, 7.5)))
                                                         .child(render_nav_tab_icon(
                                                             tab,
-                                                            spx(s, 12.5),
+                                                            spx(s, 13.0),
                                                             icon_color,
                                                         ))
                                                         .child(
                                                             div()
-                                                                .text_size(px(spx(s, 10.5)))
-                                                                .line_height(px(spx(s, 13.5)))
+                                                                .text_size(px(spx(
+                                                                    s,
+                                                                    SettingsTypography::NAV_ITEM_PX,
+                                                                )))
+                                                                .line_height(px(spx(
+                                                                    s,
+                                                                    SettingsTypography::NAV_ITEM_LH,
+                                                                )))
                                                                 .font_weight(if active {
-                                                                    bold
+                                                                    FontWeight::SEMIBOLD
                                                                 } else {
                                                                     FontWeight::MEDIUM
                                                                 })
@@ -903,17 +908,17 @@ impl SettingsView {
                     ),
             )
             .child(div().id("settings-nav-drag-spacer").flex_1().w_full())
-            // SidebarFooter: bilingual segmented track (168x21 r=7) + version auto-save hint (8.5px)
+            // SidebarFooter: bilingual segmented track (168x23 r=7) + version auto-save hint
             .child(
                 div()
                     .w_full()
                     .flex()
                     .flex_col()
-                    .gap(px(spx(s, 5.0)))
+                    .gap(px(spx(s, 5.5)))
                     .child(
                         div()
                             .w_full()
-                            .h(px(spx(s, 21.0)))
+                            .h(px(spx(s, 23.0)))
                             .rounded(px(spx(s, 7.0)))
                             .bg(palette.bg_surface)
                             .p(px(spx(s, 2.0)))
@@ -925,7 +930,6 @@ impl SettingsView {
                                 "中文",
                                 cfg.locale == Locale::ZhCn,
                                 s,
-                                bold,
                                 palette,
                                 cx.listener(move |this, _, win, cx| {
                                     rt_zh.update_config(|c| c.locale = Locale::ZhCn);
@@ -937,7 +941,6 @@ impl SettingsView {
                                 "EN",
                                 cfg.locale == Locale::EnUs,
                                 s,
-                                bold,
                                 palette,
                                 cx.listener(move |this, _, win, cx| {
                                     rt_en.update_config(|c| c.locale = Locale::EnUs);
@@ -947,9 +950,9 @@ impl SettingsView {
                     )
                     .child(
                         div()
-                            .text_size(px(spx(s, 8.5)))
-                            .line_height(px(spx(s, 11.0)))
-                            .text_color(palette.text_placeholder)
+                            .text_size(px(spx(s, SettingsTypography::HINT_PX)))
+                            .line_height(px(spx(s, SettingsTypography::HINT_LH)))
+                            .text_color(palette.text_tertiary)
                             .truncate()
                             .child(
                                 crate::t!(
@@ -972,156 +975,159 @@ impl Render for SettingsView {
         let palette = self.palette.clone();
         let cfg = self.runtime.snapshot_config();
         let s = cfg.ui_scale_factor();
-        let bold = ui_weight_bold();
 
         let sidebar = self.render_sidebar(&cfg, &palette, cx);
 
-        let right_island: AnyElement =
-            if self.active_tab == SettingsTab::AboutUpdates && self.release_notes_expanded {
-                self.render_full_island_release_notes(&cfg, &palette, cx)
-            } else if self.active_tab == SettingsTab::AboutUpdates && self.credits_expanded {
-                self.render_full_island_credits(&cfg, &palette, cx)
-            } else {
-                let title = crate::t!(self.active_tab.i18n_key()).into_owned();
-                let subtitle = crate::t!(self.active_tab.subtitle_i18n_key()).into_owned();
-                let content = match self.active_tab {
-                    SettingsTab::GeneralPaste => self.render_general(&cfg, &palette, cx),
-                    SettingsTab::WindowSticker => self.render_window_sticker(&cfg, &palette, cx),
-                    SettingsTab::Hotkeys => self.render_hotkeys(&cfg, &palette, cx),
-                    SettingsTab::AppearanceTheme => self.render_appearance(&cfg, &palette, cx),
-                    SettingsTab::AccountVault => self.render_account_vault(&cfg, &palette, cx),
-                    SettingsTab::PrivacyFilter => self.render_privacy_filter(&cfg, &palette, cx),
-                    SettingsTab::StorageBackup => self.render_storage_backup(&cfg, &palette, cx),
-                    SettingsTab::OcrPlugins => self.render_ocr_plugins(&cfg, &palette, cx),
-                    SettingsTab::AboutUpdates => self.render_about_updates(&cfg, &palette, cx),
-                };
+        let right_island: AnyElement = if self.active_tab == SettingsTab::AboutUpdates
+            && self.release_notes_expanded
+        {
+            self.render_full_island_release_notes(&cfg, &palette, cx)
+        } else if self.active_tab == SettingsTab::AboutUpdates && self.credits_expanded {
+            self.render_full_island_credits(&cfg, &palette, cx)
+        } else {
+            let title = crate::t!(self.active_tab.i18n_key()).into_owned();
+            let subtitle = crate::t!(self.active_tab.subtitle_i18n_key()).into_owned();
+            let content = match self.active_tab {
+                SettingsTab::GeneralPaste => self.render_general(&cfg, &palette, cx),
+                SettingsTab::WindowSticker => self.render_window_sticker(&cfg, &palette, cx),
+                SettingsTab::Hotkeys => self.render_hotkeys(&cfg, &palette, cx),
+                SettingsTab::AppearanceTheme => self.render_appearance(&cfg, &palette, cx),
+                SettingsTab::AccountVault => self.render_account_vault(&cfg, &palette, cx),
+                SettingsTab::PrivacyFilter => self.render_privacy_filter(&cfg, &palette, cx),
+                SettingsTab::StorageBackup => self.render_storage_backup(&cfg, &palette, cx),
+                SettingsTab::OcrPlugins => self.render_ocr_plugins(&cfg, &palette, cx),
+                SettingsTab::AboutUpdates => self.render_about_updates(&cfg, &palette, cx),
+            };
 
-                div()
-                    .id("settings-content-island")
-                    .debug_selector(|| "settings-content-island".to_owned())
-                    .relative()
-                    .flex_1()
-                    .min_w_0()
-                    .h_full()
-                    .rounded(px(spx(s, LayoutSpec::RIGHT_SURFACE_RADIUS)))
-                    .bg(palette.bg_surface)
-                    .pt(px(spx(s, 14.0)))
-                    .pb(px(spx(s, 14.0)))
-                    .px(px(spx(s, 16.0)))
-                    .flex()
-                    .flex_col()
-                    .gap(px(spx(s, 10.0)))
-                    .overflow_hidden()
-                    .child(
-                        div()
-                            .w_full()
-                            .flex()
-                            .items_center()
-                            .justify_between()
-                            .gap(px(spx(s, 8.0)))
-                            .child(
-                                div()
-                                    .id("settings-header-drag-title")
-                                    .flex_1()
-                                    .min_w_0()
-                                    .flex()
-                                    .flex_col()
-                                    .gap(px(spx(s, 2.0)))
-                                    .child(
-                                        div()
-                                            .text_size(px(spx(s, 14.0)))
-                                            .line_height(px(spx(s, 18.0)))
-                                            .font_weight(bold)
-                                            .text_color(palette.text_primary)
-                                            .truncate()
-                                            .child(title),
-                                    )
-                                    .child(
-                                        div()
-                                            .text_size(px(spx(s, 9.5)))
-                                            .line_height(px(spx(s, 12.5)))
-                                            .text_color(palette.text_muted)
-                                            .truncate()
-                                            .child(subtitle),
-                                    ),
-                            )
-                            .child(settings_close_button(
-                                "settings-back-btn",
-                                s,
-                                true,
-                                &palette,
-                                cx.listener(|this, _, window, cx| {
-                                    (this.on_close)(window, cx);
-                                }),
-                            )),
-                    )
-                    .child(
-                        div()
-                            .id("settings-content-scroll")
-                            .flex_1()
-                            .min_h_0()
-                            .w_full()
-                            .overflow_y_scroll()
-                            .child(div().w_full().child(content)),
-                    )
-                    .when_some(self.feedback_toast.clone(), |el, (msg, is_err)| {
-                        let (pill_bg, pill_fg, icon_el) = if is_err {
-                            (
-                                palette.accent_red_soft,
-                                palette.accent_red,
-                                kit_icon(KitIcon::CircleAlert, spx(s, 12.5), palette.accent_red),
-                            )
-                        } else {
-                            (
-                                palette.accent_green_soft,
-                                palette.accent_green_ink,
-                                kit_icon(KitIcon::Check, spx(s, 12.5), palette.accent_green),
-                            )
-                        };
-                        el.child(
+            div()
+                .id("settings-content-island")
+                .debug_selector(|| "settings-content-island".to_owned())
+                .relative()
+                .flex_1()
+                .min_w_0()
+                .h_full()
+                .rounded(px(spx(s, LayoutSpec::RIGHT_SURFACE_RADIUS)))
+                .bg(palette.bg_surface)
+                .pt(px(spx(s, 14.0)))
+                .pb(px(spx(s, 14.0)))
+                .px(px(spx(s, 16.0)))
+                .flex()
+                .flex_col()
+                .gap(px(spx(s, 10.0)))
+                .overflow_hidden()
+                .child(
+                    div()
+                        .w_full()
+                        .flex()
+                        .items_center()
+                        .justify_between()
+                        .gap(px(spx(s, 8.0)))
+                        .child(
                             div()
-                                .id("settings-feedback-toast")
-                                .debug_selector(|| "settings-feedback-toast".to_owned())
-                                .occlude()
-                                .cursor_pointer()
-                                .absolute()
-                                .bottom(px(spx(s, 12.0)))
-                                .left(px(spx(s, 16.0)))
-                                .right(px(spx(s, 16.0)))
-                                .rounded(px(spx(s, 9.0)))
-                                .bg(pill_bg)
-                                .shadow(palette.modal_menu_shadows())
-                                .py(px(spx(s, 7.0)))
-                                .px(px(spx(s, 11.0)))
+                                .id("settings-header-drag-title")
+                                .flex_1()
+                                .min_w_0()
                                 .flex()
-                                .items_center()
-                                .gap(px(spx(s, 7.0)))
-                                .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                                    reset_blind_drag_click_guard();
-                                    cx.stop_propagation();
-                                })
-                                .on_click(cx.listener(|this, _, _, cx| {
-                                    if !was_blind_drag_consumed() {
-                                        this.feedback_toast = None;
-                                        cx.notify();
-                                    }
-                                }))
-                                .child(div().flex_shrink_0().child(icon_el))
+                                .flex_col()
+                                .gap(px(spx(s, SettingsTypography::TITLE_SUBTITLE_GAP)))
                                 .child(
                                     div()
-                                        .flex_1()
-                                        .min_w_0()
-                                        .text_size(px(spx(s, 9.8)))
-                                        .line_height(px(spx(s, 13.5)))
-                                        .font_weight(bold)
-                                        .text_color(pill_fg)
+                                        .text_size(px(spx(s, SettingsTypography::PAGE_TITLE_PX)))
+                                        .line_height(px(spx(s, SettingsTypography::PAGE_TITLE_LH)))
+                                        .font_weight(SettingsTypography::PAGE_TITLE_WEIGHT)
+                                        .text_color(palette.text_primary)
                                         .truncate()
-                                        .child(msg),
+                                        .child(title),
+                                )
+                                .child(
+                                    div()
+                                        .text_size(px(spx(s, SettingsTypography::PAGE_SUBTITLE_PX)))
+                                        .line_height(px(spx(
+                                            s,
+                                            SettingsTypography::PAGE_SUBTITLE_LH,
+                                        )))
+                                        .text_color(palette.text_tertiary)
+                                        .truncate()
+                                        .child(subtitle),
                                 ),
                         )
-                    })
-                    .into_any_element()
-            };
+                        .child(settings_close_button(
+                            "settings-back-btn",
+                            s,
+                            true,
+                            &palette,
+                            cx.listener(|this, _, window, cx| {
+                                (this.on_close)(window, cx);
+                            }),
+                        )),
+                )
+                .child(
+                    div()
+                        .id("settings-content-scroll")
+                        .flex_1()
+                        .min_h_0()
+                        .w_full()
+                        .overflow_y_scroll()
+                        .child(div().w_full().child(content)),
+                )
+                .when_some(self.feedback_toast.clone(), |el, (msg, is_err)| {
+                    let (pill_bg, pill_fg, icon_el) = if is_err {
+                        (
+                            palette.accent_red_soft,
+                            palette.accent_red,
+                            kit_icon(KitIcon::CircleAlert, spx(s, 12.5), palette.accent_red),
+                        )
+                    } else {
+                        (
+                            palette.accent_green_soft,
+                            palette.accent_green_ink,
+                            kit_icon(KitIcon::Check, spx(s, 12.5), palette.accent_green),
+                        )
+                    };
+                    el.child(
+                        div()
+                            .id("settings-feedback-toast")
+                            .debug_selector(|| "settings-feedback-toast".to_owned())
+                            .occlude()
+                            .cursor_pointer()
+                            .absolute()
+                            .bottom(px(spx(s, 12.0)))
+                            .left(px(spx(s, 16.0)))
+                            .right(px(spx(s, 16.0)))
+                            .rounded(px(spx(s, 9.0)))
+                            .bg(pill_bg)
+                            .shadow(palette.modal_menu_shadows())
+                            .py(px(spx(s, 7.0)))
+                            .px(px(spx(s, 11.0)))
+                            .flex()
+                            .items_center()
+                            .gap(px(spx(s, 7.0)))
+                            .on_mouse_down(MouseButton::Left, |_, _, cx| {
+                                reset_blind_drag_click_guard();
+                                cx.stop_propagation();
+                            })
+                            .on_click(cx.listener(|this, _, _, cx| {
+                                if !was_blind_drag_consumed() {
+                                    this.feedback_toast = None;
+                                    cx.notify();
+                                }
+                            }))
+                            .child(div().flex_shrink_0().child(icon_el))
+                            .child(
+                                div()
+                                    .flex_1()
+                                    .min_w_0()
+                                    .text_size(px(spx(s, 10.5)))
+                                    .line_height(px(spx(s, 14.5)))
+                                    .font_weight(FontWeight::MEDIUM)
+                                    .text_color(pill_fg)
+                                    .truncate()
+                                    .child(msg),
+                            ),
+                    )
+                })
+                .into_any_element()
+        };
 
         div()
             .id("settings-root")
@@ -1160,7 +1166,6 @@ fn sidebar_locale_seg(
     label: &'static str,
     active: bool,
     ui_scale: f32,
-    bold_weight: FontWeight,
     palette: &ThemePalette,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
@@ -1181,17 +1186,17 @@ fn sidebar_locale_seg(
         .flex()
         .items_center()
         .justify_center()
-        .text_size(px(spx(ui_scale, 9.2)))
-        .line_height(px(spx(ui_scale, 11.5)))
+        .text_size(px(spx(ui_scale, SettingsTypography::SEGMENT_COMPACT_PX)))
+        .line_height(px(spx(ui_scale, SettingsTypography::SEGMENT_COMPACT_LH)))
         .font_weight(if active {
-            bold_weight
-        } else {
             FontWeight::MEDIUM
+        } else {
+            FontWeight::NORMAL
         })
         .text_color(if active {
             palette.accent_blue
         } else {
-            palette.text_muted
+            palette.text_tertiary
         })
         .on_click(move |ev, win, cx| {
             if !was_blind_drag_consumed() {

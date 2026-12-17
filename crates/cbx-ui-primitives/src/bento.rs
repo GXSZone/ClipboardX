@@ -5,7 +5,7 @@
 //! window, account vault, and nine-page settings center so cross-view geometry and tokens
 //! stay strictly consistent.
 
-use cbx_model::{BadgeTone, DsRadius, DsType, LayoutSpec};
+use cbx_model::{BadgeTone, DsRadius, DsType, LayoutSpec, ThemeTokens};
 use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyElement, App, ClickEvent, Div, ElementId, FontWeight, Hsla, MouseButton, SharedString,
@@ -19,13 +19,180 @@ use crate::controls::{
 };
 use crate::theme::{ThemePalette, inter_font_family};
 
-/// Section heading inside a `ContentIsland`, featuring a `3x10 r=1.5` accent vertical bar
-/// on the left (`10.5px Bold`) and an optional right-aligned accessory node.
+/// Visual tier for a settings card title/subtitle stack.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SettingsTitleStyle {
+    /// Standard preference card (`11.5px Medium` title + `10.0px Normal` subtitle).
+    Card,
+    /// Emphasized feature or status card (`12.0px Semibold` title + `10.0px Normal` subtitle).
+    Feature,
+}
+
+/// Scaled metrics produced by [`SettingsTypography::scaled_card_metrics`] and consumed
+/// directly by settings card widgets so rendered geometry matches tested invariants.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct ScaledSettingsCardMetrics {
+    pub title_px: f32,
+    pub title_lh: f32,
+    pub title_weight: FontWeight,
+    pub subtitle_px: f32,
+    pub subtitle_lh: f32,
+    pub subtitle_weight: FontWeight,
+    pub title_subtitle_gap: f32,
+    pub card_pad_y: f32,
+}
+
+/// WCAG contrast summary for settings typography rendered on card and island surfaces.
+#[derive(Debug, Clone, Copy, PartialEq)]
+pub struct SettingsReadabilityReport {
+    pub title_on_subcard_contrast: f64,
+    pub subtitle_on_subcard_contrast: f64,
+    pub title_on_surface_contrast: f64,
+    pub subtitle_on_surface_contrast: f64,
+    pub section_head_on_surface_contrast: f64,
+}
+
+impl SettingsReadabilityReport {
+    /// Returns `true` when every settings text tier meets WCAG AA (`>= 4.5:1`)
+    /// while preserving a clear luminance hierarchy between titles and subtitles.
+    #[must_use]
+    pub fn meets_wcag_aa(&self) -> bool {
+        let min = SettingsTypography::MIN_SUBTITLE_CONTRAST;
+        self.title_on_subcard_contrast >= min
+            && self.subtitle_on_subcard_contrast >= min
+            && self.title_on_surface_contrast >= min
+            && self.subtitle_on_surface_contrast >= min
+            && self.section_head_on_surface_contrast >= min
+            && self.title_on_subcard_contrast > self.subtitle_on_subcard_contrast
+            && self.title_on_surface_contrast > self.subtitle_on_surface_contrast
+    }
+}
+
+/// Single source of truth for typography, vertical rhythm, and readability thresholds
+/// across the nine-page settings center and shared Bento preference cards.
+///
+/// Sizes and weights are calibrated so CJK and Latin glyphs stay crisp on Windows
+/// DirectWrite, macOS CoreText, and Linux FreeType without small-size bold inflation
+/// or low-contrast faint subtitles.
+pub struct SettingsTypography;
+
+impl SettingsTypography {
+    /// Page header main title (`15.0 / 21.0`, semibold).
+    pub const PAGE_TITLE_PX: f32 = 15.0;
+    pub const PAGE_TITLE_LH: f32 = 21.0;
+    pub const PAGE_TITLE_WEIGHT: FontWeight = FontWeight::SEMIBOLD;
+
+    /// Page header explanatory subtitle (`10.5 / 15.0`, normal, `text_tertiary`).
+    pub const PAGE_SUBTITLE_PX: f32 = 10.5;
+    pub const PAGE_SUBTITLE_LH: f32 = 15.0;
+
+    /// Sidebar navigation item typography and hit height (`11.5 / 15.5`, `h=28`).
+    pub const NAV_ITEM_PX: f32 = 11.5;
+    pub const NAV_ITEM_LH: f32 = 15.5;
+    pub const NAV_ITEM_HEIGHT: f32 = 28.0;
+
+    /// Section heading inside `ContentIsland` (`11.0 / 15.5`, semibold).
+    pub const SECTION_HEAD_PX: f32 = 11.0;
+    pub const SECTION_HEAD_LH: f32 = 15.5;
+    pub const SECTION_HEAD_WEIGHT: FontWeight = FontWeight::SEMIBOLD;
+
+    /// Emphasized status/feature card headline (`12.0 / 17.0`, semibold).
+    pub const FEATURE_TITLE_PX: f32 = 12.0;
+    pub const FEATURE_TITLE_LH: f32 = 17.0;
+    pub const FEATURE_TITLE_WEIGHT: FontWeight = FontWeight::SEMIBOLD;
+
+    /// Standard Bento preference card title (`11.5 / 16.0`, medium).
+    pub const CARD_TITLE_PX: f32 = 11.5;
+    pub const CARD_TITLE_LH: f32 = 16.0;
+    pub const CARD_TITLE_WEIGHT: FontWeight = FontWeight::MEDIUM;
+
+    /// Standard Bento preference card explanatory subtitle (`10.0 / 14.5`, normal).
+    pub const CARD_SUBTITLE_PX: f32 = 10.0;
+    pub const CARD_SUBTITLE_LH: f32 = 14.5;
+    pub const CARD_SUBTITLE_WEIGHT: FontWeight = FontWeight::NORMAL;
+
+    /// Vertical separation between a card title and its subtitle (`3.0px`).
+    pub const TITLE_SUBTITLE_GAP: f32 = 3.0;
+
+    /// Vertical padding for standard Bento switch and horizontal preference cards (`10.0px`).
+    pub const CARD_PAD_Y: f32 = 10.0;
+
+    /// Compact and full-width segmented control labels inside settings cards.
+    pub const SEGMENT_COMPACT_PX: f32 = 10.0;
+    pub const SEGMENT_COMPACT_LH: f32 = 13.5;
+    pub const SEGMENT_FULL_PX: f32 = 10.2;
+    pub const SEGMENT_FULL_LH: f32 = 14.0;
+
+    /// Action button, inline status banner, and input control typography (`10.0 / 14.0`).
+    pub const CONTROL_LABEL_PX: f32 = 10.0;
+    pub const CONTROL_LABEL_LH: f32 = 14.0;
+
+    /// Compact inline metadata and empty-state hint typography (`9.8 / 13.8`).
+    pub const HINT_PX: f32 = 9.8;
+    pub const HINT_LH: f32 = 13.8;
+
+    /// Compact badge pill and header accessory button typography (`9.5 / 13.0`).
+    pub const BADGE_PX: f32 = 9.5;
+    pub const BADGE_LH: f32 = 13.0;
+
+    /// Minimum WCAG 2.1 contrast ratio required for readable settings subtitles.
+    pub const MIN_SUBTITLE_CONTRAST: f64 = 4.5;
+
+    /// Minimum line-height to font-size ratio across settings text tiers.
+    pub const MIN_LINE_HEIGHT_RATIO: f32 = 1.32;
+
+    /// Resolves half-pixel-aligned scaled metrics for a settings card title/subtitle block.
+    #[must_use]
+    pub fn scaled_card_metrics(
+        style: SettingsTitleStyle,
+        ui_scale: f32,
+    ) -> ScaledSettingsCardMetrics {
+        let (raw_title_px, raw_title_lh, title_weight) = match style {
+            SettingsTitleStyle::Card => (
+                Self::CARD_TITLE_PX,
+                Self::CARD_TITLE_LH,
+                Self::CARD_TITLE_WEIGHT,
+            ),
+            SettingsTitleStyle::Feature => (
+                Self::FEATURE_TITLE_PX,
+                Self::FEATURE_TITLE_LH,
+                Self::FEATURE_TITLE_WEIGHT,
+            ),
+        };
+        ScaledSettingsCardMetrics {
+            title_px: spx(ui_scale, raw_title_px),
+            title_lh: spx(ui_scale, raw_title_lh),
+            title_weight,
+            subtitle_px: spx(ui_scale, Self::CARD_SUBTITLE_PX),
+            subtitle_lh: spx(ui_scale, Self::CARD_SUBTITLE_LH),
+            subtitle_weight: Self::CARD_SUBTITLE_WEIGHT,
+            title_subtitle_gap: spx(ui_scale, Self::TITLE_SUBTITLE_GAP),
+            card_pad_y: spx(ui_scale, Self::CARD_PAD_Y),
+        }
+    }
+
+    /// Evaluates WCAG contrast ratios for settings titles, subtitles, and section headings
+    /// against both card (`bg_subcard`) and island (`bg_surface`) backgrounds.
+    #[must_use]
+    pub fn validate_theme_readability(tokens: &ThemeTokens) -> SettingsReadabilityReport {
+        SettingsReadabilityReport {
+            title_on_subcard_contrast: tokens.text_primary.contrast_ratio(tokens.bg_subcard),
+            subtitle_on_subcard_contrast: tokens.text_tertiary.contrast_ratio(tokens.bg_subcard),
+            title_on_surface_contrast: tokens.text_primary.contrast_ratio(tokens.bg_surface),
+            subtitle_on_surface_contrast: tokens.text_tertiary.contrast_ratio(tokens.bg_surface),
+            section_head_on_surface_contrast: tokens
+                .text_secondary
+                .contrast_ratio(tokens.bg_surface),
+        }
+    }
+}
+
+/// Section heading inside a `ContentIsland`, featuring a `3x11 r=1.5` accent vertical bar
+/// on the left (`11.0px Semibold`) and an optional right-aligned accessory node.
 pub fn sec_head(
     label: &str,
     right: Option<AnyElement>,
     ui_scale: f32,
-    bold_weight: FontWeight,
     palette: &ThemePalette,
 ) -> AnyElement {
     div()
@@ -42,16 +209,16 @@ pub fn sec_head(
                 .child(
                     div()
                         .w(px(spx(ui_scale, 3.0)))
-                        .h(px(spx(ui_scale, 10.0)))
+                        .h(px(spx(ui_scale, 11.0)))
                         .rounded(px(spx(ui_scale, 1.5)))
                         .bg(palette.accent_blue)
                         .flex_shrink_0(),
                 )
                 .child(
                     div()
-                        .text_size(px(spx(ui_scale, 10.5)))
-                        .line_height(px(spx(ui_scale, 13.5)))
-                        .font_weight(bold_weight)
+                        .text_size(px(spx(ui_scale, SettingsTypography::SECTION_HEAD_PX)))
+                        .line_height(px(spx(ui_scale, SettingsTypography::SECTION_HEAD_LH)))
+                        .font_weight(SettingsTypography::SECTION_HEAD_WEIGHT)
                         .text_color(palette.text_secondary)
                         .child(label.to_owned()),
                 ),
@@ -80,7 +247,7 @@ pub fn bento_subcard(
         .gap(px(spx(ui_scale, gap)))
 }
 
-/// Bento toggle preference card (`r=10`, `bg_subcard`, `p=[9, 11, 9, 12]`, `30x17` green/slate switch).
+/// Bento toggle preference card (`r=10`, `bg_subcard`, `p=[10, 11, 10, 12]`, `30x17` green/slate switch).
 #[expect(
     clippy::too_many_arguments,
     reason = "preference card binds identity, bilingual labels, state flags, scale, theme, and click callback"
@@ -92,10 +259,10 @@ pub fn bento_switch_card(
     enabled: bool,
     disabled: bool,
     ui_scale: f32,
-    bold_weight: FontWeight,
     palette: &ThemePalette,
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
+    let m = SettingsTypography::scaled_card_metrics(SettingsTitleStyle::Card, ui_scale);
     div()
         .id(id)
         .when(!disabled, |el| el.cursor_pointer())
@@ -104,14 +271,14 @@ pub fn bento_switch_card(
         .rounded(px(spx(ui_scale, LayoutSpec::SETTINGS_CARD_RADIUS)))
         .bg(palette.bg_subcard)
         .when(!disabled, |el| el.hover(|s| s.bg(palette.accent_blue_soft)))
-        .pt(px(spx(ui_scale, 9.0)))
-        .pb(px(spx(ui_scale, 9.0)))
+        .pt(px(m.card_pad_y))
+        .pb(px(m.card_pad_y))
         .pl(px(spx(ui_scale, 12.0)))
         .pr(px(spx(ui_scale, 11.0)))
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(spx(ui_scale, 8.0)))
+        .gap(px(spx(ui_scale, 10.0)))
         .on_mouse_down(MouseButton::Left, |_, _, cx| {
             reset_blind_drag_click_guard();
             cx.stop_propagation();
@@ -127,12 +294,12 @@ pub fn bento_switch_card(
                 .min_w_0()
                 .flex()
                 .flex_col()
-                .gap(px(spx(ui_scale, 1.5)))
+                .gap(px(m.title_subtitle_gap))
                 .child(
                     div()
-                        .text_size(px(spx(ui_scale, 10.2)))
-                        .line_height(px(spx(ui_scale, 13.5)))
-                        .font_weight(bold_weight)
+                        .text_size(px(m.title_px))
+                        .line_height(px(m.title_lh))
+                        .font_weight(m.title_weight)
                         .text_color(palette.text_primary)
                         .truncate()
                         .child(label.to_owned()),
@@ -140,10 +307,10 @@ pub fn bento_switch_card(
                 .when(!sublabel.is_empty(), |el| {
                     el.child(
                         div()
-                            .text_size(px(spx(ui_scale, 8.8)))
-                            .line_height(px(spx(ui_scale, 12.0)))
-                            .text_color(palette.text_muted)
-                            .truncate()
+                            .text_size(px(m.subtitle_px))
+                            .line_height(px(m.subtitle_lh))
+                            .font_weight(m.subtitle_weight)
+                            .text_color(palette.text_tertiary)
                             .child(sublabel.to_owned()),
                     )
                 }),
@@ -168,34 +335,35 @@ pub struct SegmentedTrackSpec {
 }
 
 impl SegmentedTrackSpec {
-    /// Standard compact settings segmented control (`r=7`, pill `r=5.5`, `9.2px`).
+    /// Standard compact settings segmented control (`r=7`, pill `r=5.5`, `10.0px`).
     pub const fn settings_compact(ui_scale: f32) -> Self {
         Self {
             track_radius: 7.0,
             pill_radius: 5.5,
             track_pad: 2.0,
-            pill_pad_y: 3.5,
-            pill_pad_x: 10.0,
+            pill_pad_y: 4.0,
+            pill_pad_x: 9.5,
             gap: 2.0,
-            font_px: 9.2,
-            line_px: 12.0,
+            font_px: SettingsTypography::SEGMENT_COMPACT_PX,
+            line_px: SettingsTypography::SEGMENT_COMPACT_LH,
             equal_width: false,
             ui_scale,
         }
     }
 
-    /// Full-width equal-columns segmented bar inside a card (`r=7`, pill `r=5.5`, `9.5px`).
+    /// Full-width equal-columns segmented bar inside a card (`r=7`, pill `r=5.5`, `10.2px`).
     pub const fn settings_full_width(ui_scale: f32) -> Self {
         Self {
             equal_width: true,
-            font_px: 9.5,
+            font_px: SettingsTypography::SEGMENT_FULL_PX,
+            line_px: SettingsTypography::SEGMENT_FULL_LH,
             ..Self::settings_compact(ui_scale)
         }
     }
 }
 
 /// Shared zero-border segmented track (`bg_surface` track + `bg_subcard` active pill with
-/// subtle `blur=2` elevation shadow and `accent_blue` bold label).
+/// subtle `blur=2` elevation shadow and `accent_blue_ink` active label).
 pub fn segmented_track_bar(
     id_prefix: &str,
     spec: SegmentedTrackSpec,
@@ -204,6 +372,11 @@ pub fn segmented_track_bar(
     palette: &ThemePalette,
 ) -> AnyElement {
     let s = spec.ui_scale;
+    let active_weight = if spec.font_px < 11.0 {
+        FontWeight::MEDIUM
+    } else {
+        bold_weight
+    };
     let track_debug_id = id_prefix.to_owned();
     div()
         .debug_selector(move || track_debug_id.clone())
@@ -243,14 +416,14 @@ pub fn segmented_track_bar(
                         .text_size(px(spx(s, spec.font_px)))
                         .line_height(px(spx(s, spec.line_px)))
                         .font_weight(if active {
-                            bold_weight
+                            active_weight
                         } else {
                             FontWeight::NORMAL
                         })
                         .text_color(if active {
                             palette.accent_blue_ink
                         } else {
-                            palette.text_muted
+                            palette.text_tertiary
                         })
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             reset_blind_drag_click_guard();
@@ -817,5 +990,155 @@ mod tests {
         assert_eq!(SeamlessRowGeometry::SLIM_ACCOUNT.base_height, 46.0);
         assert_eq!(SeamlessRowGeometry::COMPACT_SINGLE_31.base_height, 31.0);
         assert_eq!(SeamlessRowGeometry::COMPACT_SINGLE_31.radius, 7.0);
+    }
+
+    #[test]
+    fn counterexample_settings_card_typography_rejects_blurry_small_bold_and_faint_subtitles() {
+        let card = SettingsTypography::scaled_card_metrics(SettingsTitleStyle::Card, 1.0);
+        assert!(
+            card.title_px >= 11.5,
+            "card titles below 11.5px blur CJK strokes on 100% DPI: got {}",
+            card.title_px
+        );
+        assert_eq!(
+            card.title_weight,
+            FontWeight::MEDIUM,
+            "standard card titles must stay Medium to prevent small-size synthetic bold blur"
+        );
+        assert!(
+            card.subtitle_px >= 10.0,
+            "explanatory subtitles below 10.0px fail pixel-grid alignment: got {}",
+            card.subtitle_px
+        );
+        assert!(
+            card.title_subtitle_gap >= 3.0,
+            "title-to-subtitle vertical gap must be at least 3.0px: got {}",
+            card.title_subtitle_gap
+        );
+        assert!(
+            card.card_pad_y >= 10.0,
+            "card vertical padding must be at least 10.0px: got {}",
+            card.card_pad_y
+        );
+
+        let compact_seg = SegmentedTrackSpec::settings_compact(1.0);
+        let full_seg = SegmentedTrackSpec::settings_full_width(1.0);
+        assert!(compact_seg.font_px >= 10.0 && compact_seg.line_px >= 13.5);
+        assert!(full_seg.font_px >= 10.0 && full_seg.line_px >= 14.0);
+
+        // Explicit historical contrast counterexamples: muted text fell below WCAG AA 4.5:1
+        // on Minimal Light island and Catppuccin Latte surfaces, whereas tertiary passes.
+        let minimal_light = cbx_model::ThemeId::MinimalLight.tokens();
+        assert!(
+            minimal_light
+                .text_muted
+                .contrast_ratio(minimal_light.bg_surface)
+                < SettingsTypography::MIN_SUBTITLE_CONTRAST
+        );
+        let latte = cbx_model::ThemeId::CatppuccinLatte.tokens();
+        assert!(
+            latte.text_muted.contrast_ratio(latte.bg_subcard)
+                < SettingsTypography::MIN_SUBTITLE_CONTRAST
+        );
+        assert!(
+            SettingsTypography::validate_theme_readability(&minimal_light).meets_wcag_aa(),
+            "Minimal Light settings typography must pass WCAG AA"
+        );
+        assert!(
+            SettingsTypography::validate_theme_readability(&latte).meets_wcag_aa(),
+            "Catppuccin Latte settings typography must pass WCAG AA"
+        );
+    }
+
+    #[test]
+    fn property_settings_typography_invariants_across_all_scales_styles_and_themes() {
+        for style in [SettingsTitleStyle::Card, SettingsTitleStyle::Feature] {
+            let mut prev_title_px = 0.0_f32;
+            let mut prev_sub_px = 0.0_f32;
+            for pct in 90..=150 {
+                let scale = pct as f32 / 100.0;
+                let m = SettingsTypography::scaled_card_metrics(style, scale);
+
+                assert!(
+                    m.title_px > m.subtitle_px,
+                    "title ({}) must stay strictly larger than subtitle ({}) at scale {scale}",
+                    m.title_px,
+                    m.subtitle_px
+                );
+                assert!(
+                    m.title_lh / m.title_px >= SettingsTypography::MIN_LINE_HEIGHT_RATIO,
+                    "title line-height ratio too tight at scale {scale}: {}/{}",
+                    m.title_lh,
+                    m.title_px
+                );
+                assert!(
+                    m.subtitle_lh / m.subtitle_px >= SettingsTypography::MIN_LINE_HEIGHT_RATIO,
+                    "subtitle line-height ratio too tight at scale {scale}: {}/{}",
+                    m.subtitle_lh,
+                    m.subtitle_px
+                );
+                assert!(
+                    m.title_subtitle_gap >= spx(scale, SettingsTypography::TITLE_SUBTITLE_GAP),
+                    "title-subtitle gap shrunk unexpectedly at scale {scale}"
+                );
+                assert!(
+                    m.title_px >= prev_title_px && m.subtitle_px >= prev_sub_px,
+                    "scaled font metrics must be monotonically non-decreasing at scale {scale}"
+                );
+                prev_title_px = m.title_px;
+                prev_sub_px = m.subtitle_px;
+            }
+        }
+
+        // All built-in themes must satisfy WCAG AA with strict title > subtitle hierarchy.
+        for id in cbx_model::ThemeId::ALL {
+            let report = SettingsTypography::validate_theme_readability(&id.tokens());
+            assert!(
+                report.meets_wcag_aa(),
+                "built-in theme {id:?} failed settings readability report: {report:?}"
+            );
+        }
+
+        // Deterministic PRNG sweep over light and dark custom surface + accent palettes.
+        let mut seed: u64 = 0x5E77_1A65_C0DE_1234;
+        let mut next_u8 = || -> u8 {
+            seed = seed
+                .wrapping_mul(6364136223846793005)
+                .wrapping_add(1442695040888963407);
+            ((seed >> 33) & 0xFF) as u8
+        };
+
+        for idx in 0..32 {
+            let is_light = idx % 2 == 0;
+            let (r, g, b) = if is_light {
+                // Realistic light surfaces (#E6..#FF)
+                (
+                    230 + (next_u8() % 26),
+                    230 + (next_u8() % 26),
+                    230 + (next_u8() % 26),
+                )
+            } else {
+                // Realistic dark surfaces (#0C..#22)
+                (
+                    12 + (next_u8() % 23),
+                    12 + (next_u8() % 23),
+                    12 + (next_u8() % 23),
+                )
+            };
+            let surface_hex = format!("#{r:02X}{g:02X}{b:02X}");
+            let accent_hex = format!("#{:02X}{:02X}{:02X}", next_u8(), next_u8(), next_u8());
+            let base = if is_light {
+                cbx_model::MINIMAL_LIGHT_TOKENS
+            } else {
+                cbx_model::ONE_DARK_TOKENS
+            };
+            let (derived, _) =
+                base.with_custom_colors(!is_light, Some(&surface_hex), Some(&accent_hex));
+            let report = SettingsTypography::validate_theme_readability(&derived);
+            assert!(
+                report.meets_wcag_aa(),
+                "custom theme ({surface_hex}, {accent_hex}) failed readability: {report:?}"
+            );
+        }
     }
 }

@@ -18,8 +18,9 @@ use crate::platform_bridge::ui_weight_bold;
 
 use super::SettingsView;
 use super::shared::{
-    SegmentedTrackSpec, bento_horizontal_card, bento_subcard, card_action_btn, recessed_input_slot,
-    sec_head, spx, status_banner, title_subtitle_stack, tone_badge, two_col_row,
+    SegmentedTrackSpec, SettingsTitleStyle, SettingsTypography, bento_horizontal_card,
+    bento_subcard, card_action_btn, recessed_input_slot, sec_head, spx, status_banner,
+    title_subtitle_stack, tone_badge, two_col_row,
 };
 
 const CUSTOM_SURFACE_SWATCHES: &[&str] = &["#EFF2F7", "#F3F1EC", "#F4F6FA", "#14171D"];
@@ -139,13 +140,12 @@ impl SettingsView {
         let bold = ui_weight_bold();
 
         let mode_spec = SegmentedTrackSpec {
-            pill_pad_y: 3.0,
+            pill_pad_y: 3.5,
             pill_pad_x: 9.0,
-            font_px: 9.5,
             ..SegmentedTrackSpec::settings_compact(s)
         };
         let preset_card = bento_subcard(
-            10.0,
+            SettingsTypography::CARD_PAD_Y,
             12.0,
             9.0,
             LayoutSpec::SETTINGS_CARD_RADIUS,
@@ -162,10 +162,8 @@ impl SettingsView {
                 .child(title_subtitle_stack(
                     crate::t!("settings.appearance.theme_mode").into_owned(),
                     Some(crate::t!("settings.appearance.mode_follow_os_sub").into_owned()),
-                    10.5,
-                    9.0,
-                    bold,
-                    true,
+                    SettingsTitleStyle::Card,
+                    false,
                     s,
                     palette,
                 ))
@@ -193,14 +191,14 @@ impl SettingsView {
                     cx,
                 )),
         )
-        .child(self.render_four_theme_preset_row(cfg, s, bold, palette, cx))
+        .child(self.render_four_theme_preset_row(cfg, s, palette, cx))
         .into_any_element();
 
         let wcag_badge = tone_badge(
             crate::t!("settings.appearance.wcag_guard_badge").into_owned(),
             palette.accent_green_soft,
             palette.accent_green_ink,
-            8.5,
+            SettingsTypography::BADGE_PX,
             FontWeight::MEDIUM,
             s,
         )
@@ -218,7 +216,6 @@ impl SettingsView {
                     is_surface: true,
                 },
                 s,
-                bold,
                 palette,
                 cx,
             ),
@@ -233,7 +230,6 @@ impl SettingsView {
                     is_surface: false,
                 },
                 s,
-                bold,
                 palette,
                 cx,
             ),
@@ -243,8 +239,8 @@ impl SettingsView {
 
         let live_dim = div()
             .font_family(mono_font_family())
-            .text_size(px(spx(s, 9.5)))
-            .line_height(px(spx(s, 13.0)))
+            .text_size(px(spx(s, SettingsTypography::CONTROL_LABEL_PX)))
+            .line_height(px(spx(s, SettingsTypography::CONTROL_LABEL_LH)))
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette.accent_blue)
             .child(format!(
@@ -258,15 +254,15 @@ impl SettingsView {
             "NEW",
             palette.bg_selected,
             palette.accent_blue,
-            8.0,
-            FontWeight::BOLD,
+            9.0,
+            FontWeight::SEMIBOLD,
             s,
         )
         .font_family(inter_font_family())
         .into_any_element();
 
         let row_style_spec = SegmentedTrackSpec {
-            pill_pad_y: 3.0,
+            pill_pad_y: 3.5,
             pill_pad_x: 7.0,
             ..SegmentedTrackSpec::settings_compact(s)
         };
@@ -287,18 +283,16 @@ impl SettingsView {
                 |c, style| c.list_item_style = style,
                 cx,
             ),
-            8.0,
+            SettingsTypography::CARD_PAD_Y,
             12.0,
             11.0,
             s,
-            bold,
             palette,
         );
 
         let font_spec = SegmentedTrackSpec {
-            pill_pad_y: 3.0,
+            pill_pad_y: 3.5,
             pill_pad_x: 8.0,
-            font_px: 9.5,
             ..SegmentedTrackSpec::settings_compact(s)
         };
         let font_density_card = bento_horizontal_card(
@@ -318,11 +312,10 @@ impl SettingsView {
                 |c, fs| c.ui_font_scale = fs,
                 cx,
             ),
-            8.0,
+            SettingsTypography::CARD_PAD_Y,
             12.0,
             12.0,
             s,
-            bold,
             palette,
         );
 
@@ -336,7 +329,6 @@ impl SettingsView {
                 cfg.window_vibrancy,
                 false,
                 s,
-                bold,
                 palette,
                 cx,
                 |c| c.window_vibrancy = !c.window_vibrancy,
@@ -348,7 +340,6 @@ impl SettingsView {
                 cfg.smooth_collapse_animation,
                 false,
                 s,
-                bold,
                 palette,
                 cx,
                 |c| c.smooth_collapse_animation = !c.smooth_collapse_animation,
@@ -361,12 +352,11 @@ impl SettingsView {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(spx(s, 7.0)))
+            .gap(px(spx(s, 8.0)))
             .child(sec_head(
                 &crate::t!("settings.appearance.preset_section_title"),
                 None,
                 s,
-                bold,
                 palette,
             ))
             .child(preset_card)
@@ -374,7 +364,6 @@ impl SettingsView {
                 &crate::t!("settings.appearance.custom_colors_title"),
                 Some(wcag_badge),
                 s,
-                bold,
                 palette,
             ))
             .child(custom_colors_row)
@@ -391,7 +380,6 @@ impl SettingsView {
                 &crate::t!("settings.appearance.density_section_title"),
                 Some(live_dim),
                 s,
-                bold,
                 palette,
             ))
             .child(list_style_card)
@@ -405,7 +393,6 @@ impl SettingsView {
         &self,
         cfg: &AppConfig,
         ui_scale: f32,
-        bold_weight: FontWeight,
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
@@ -450,7 +437,6 @@ impl SettingsView {
                     &role_tag,
                     active,
                     ui_scale,
-                    bold_weight,
                     palette,
                     cx.listener(move |_, _, _, cx| {
                         rt.update_config(|c| {
@@ -477,136 +463,140 @@ impl SettingsView {
         &self,
         spec: CustomColorCardSpec<'_>,
         ui_scale: f32,
-        bold_weight: FontWeight,
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let is_surface = spec.is_surface;
         let s = ui_scale;
 
-        bento_subcard(9.0, 11.0, 7.0, LayoutSpec::SETTINGS_CARD_RADIUS, s, palette)
-            .child(title_subtitle_stack(
-                spec.title,
-                Some(spec.subtitle.to_owned()),
-                10.5,
-                8.5,
-                bold_weight,
-                true,
-                s,
-                palette,
-            ))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(spx(s, 6.0)))
-                    .children(
-                        spec.presets
-                            .iter()
-                            .copied()
-                            .enumerate()
-                            .map(|(idx, hex_str)| {
-                                let selected = spec
-                                    .active_hex
-                                    .is_some_and(|cur| cur.eq_ignore_ascii_case(hex_str))
-                                    || (spec.active_hex.is_none() && idx == 0);
-                                let swatch_color =
-                                    parse_hex_str_hsla(hex_str).unwrap_or(palette.accent_blue);
-                                div()
-                                    .id(SharedString::from(format!(
-                                        "custom-swatch-{}-{}",
-                                        spec.key, hex_str
-                                    )))
-                                    .cursor_pointer()
-                                    .size(px(spx(s, 18.0)))
-                                    .rounded(px(999.0))
-                                    .bg(if selected {
-                                        palette.accent_blue_soft
-                                    } else {
-                                        gpui_kit::transparent_black()
-                                    })
-                                    .flex()
-                                    .items_center()
-                                    .justify_center()
-                                    .on_click(cx.listener(move |this, _, win, cx| {
-                                        if !was_blind_drag_consumed() {
-                                            this.custom_color_error = None;
-                                            this.set_custom_hex_slot(
-                                                is_surface,
-                                                Some(hex_str.to_owned()),
-                                                win,
-                                                cx,
-                                            );
-                                            cx.notify();
-                                        }
-                                    }))
-                                    .child(
-                                        div()
-                                            .size(px(spx(s, if selected { 13.0 } else { 15.0 })))
-                                            .rounded(px(999.0))
-                                            .bg(swatch_color),
-                                    )
-                            }),
+        bento_subcard(
+            SettingsTypography::CARD_PAD_Y,
+            12.0,
+            7.5,
+            LayoutSpec::SETTINGS_CARD_RADIUS,
+            s,
+            palette,
+        )
+        .child(title_subtitle_stack(
+            spec.title,
+            Some(spec.subtitle.to_owned()),
+            SettingsTitleStyle::Card,
+            false,
+            s,
+            palette,
+        ))
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(spx(s, 6.0)))
+                .children(
+                    spec.presets
+                        .iter()
+                        .copied()
+                        .enumerate()
+                        .map(|(idx, hex_str)| {
+                            let selected = spec
+                                .active_hex
+                                .is_some_and(|cur| cur.eq_ignore_ascii_case(hex_str))
+                                || (spec.active_hex.is_none() && idx == 0);
+                            let swatch_color =
+                                parse_hex_str_hsla(hex_str).unwrap_or(palette.accent_blue);
+                            div()
+                                .id(SharedString::from(format!(
+                                    "custom-swatch-{}-{}",
+                                    spec.key, hex_str
+                                )))
+                                .cursor_pointer()
+                                .size(px(spx(s, 18.0)))
+                                .rounded(px(999.0))
+                                .bg(if selected {
+                                    palette.accent_blue_soft
+                                } else {
+                                    gpui_kit::transparent_black()
+                                })
+                                .flex()
+                                .items_center()
+                                .justify_center()
+                                .on_click(cx.listener(move |this, _, win, cx| {
+                                    if !was_blind_drag_consumed() {
+                                        this.custom_color_error = None;
+                                        this.set_custom_hex_slot(
+                                            is_surface,
+                                            Some(hex_str.to_owned()),
+                                            win,
+                                            cx,
+                                        );
+                                        cx.notify();
+                                    }
+                                }))
+                                .child(
+                                    div()
+                                        .size(px(spx(s, if selected { 13.0 } else { 15.0 })))
+                                        .rounded(px(999.0))
+                                        .bg(swatch_color),
+                                )
+                        }),
+                ),
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .gap(px(spx(s, 5.0)))
+                .child(
+                    div().flex_1().min_w_0().child(
+                        recessed_input_slot(
+                            format!("custom-hex-shield-{}", spec.key),
+                            spec.input,
+                            25.0,
+                            SettingsTypography::CONTROL_LABEL_PX,
+                            true,
+                            None,
+                            s,
+                            palette,
+                        )
+                        .rounded(px(spx(s, 6.0))),
                     ),
-            )
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .gap(px(spx(s, 5.0)))
-                    .child(
-                        div().flex_1().min_w_0().child(
-                            recessed_input_slot(
-                                format!("custom-hex-shield-{}", spec.key),
-                                spec.input,
-                                23.0,
-                                9.5,
-                                true,
-                                None,
-                                s,
-                                palette,
-                            )
-                            .rounded(px(spx(s, 6.0))),
-                        ),
-                    )
-                    .child(card_action_btn(
-                        SharedString::from(format!("custom-hex-apply-{}", spec.key)),
-                        &crate::t!("settings.appearance.custom_apply"),
-                        23.0,
-                        8.0,
-                        9.0,
-                        palette.accent_blue,
-                        palette.accent_on_primary,
-                        bold_weight,
-                        false,
-                        false,
-                        s,
-                        cx.listener(move |this, _, win, cx| {
-                            this.apply_custom_hex_input(is_surface, win, cx);
-                        }),
-                    ))
-                    .child(card_action_btn(
-                        SharedString::from(format!("custom-hex-reset-{}", spec.key)),
-                        &crate::t!("settings.appearance.custom_reset"),
-                        23.0,
-                        7.0,
-                        9.0,
-                        palette.bg_control_secondary,
-                        palette.text_muted,
-                        FontWeight::MEDIUM,
-                        false,
-                        false,
-                        s,
-                        cx.listener(move |this, _, win, cx| {
-                            this.custom_color_error = None;
-                            this.set_custom_hex_slot(is_surface, None, win, cx);
-                            cx.notify();
-                        }),
-                    )),
-            )
-            .into_any_element()
+                )
+                .child(card_action_btn(
+                    SharedString::from(format!("custom-hex-apply-{}", spec.key)),
+                    &crate::t!("settings.appearance.custom_apply"),
+                    25.0,
+                    8.5,
+                    SettingsTypography::HINT_PX,
+                    palette.accent_blue,
+                    palette.accent_on_primary,
+                    FontWeight::MEDIUM,
+                    false,
+                    false,
+                    s,
+                    cx.listener(move |this, _, win, cx| {
+                        this.apply_custom_hex_input(is_surface, win, cx);
+                    }),
+                ))
+                .child(card_action_btn(
+                    SharedString::from(format!("custom-hex-reset-{}", spec.key)),
+                    &crate::t!("settings.appearance.custom_reset"),
+                    25.0,
+                    7.5,
+                    SettingsTypography::HINT_PX,
+                    palette.bg_control_secondary,
+                    palette.text_tertiary,
+                    FontWeight::MEDIUM,
+                    false,
+                    false,
+                    s,
+                    cx.listener(move |this, _, win, cx| {
+                        this.custom_color_error = None;
+                        this.set_custom_hex_slot(is_surface, None, win, cx);
+                        cx.notify();
+                    }),
+                )),
+        )
+        .into_any_element()
     }
 
     fn render_ui_scale_card(
@@ -619,9 +609,8 @@ impl SettingsView {
     ) -> AnyElement {
         let cur_pct = cfg.normalized_ui_scale_percent();
         let scale_spec = SegmentedTrackSpec {
-            pill_pad_y: 3.0,
+            pill_pad_y: 3.5,
             pill_pad_x: 6.5,
-            font_px: 9.0,
             ..SegmentedTrackSpec::settings_compact(ui_scale)
         };
         let is_custom_pct = !AppConfig::UI_SCALE_PRESETS.contains(&cur_pct);
@@ -651,14 +640,14 @@ impl SettingsView {
                 el.child(
                     div()
                         .h(px(spx(ui_scale, 23.0)))
-                        .px(px(spx(ui_scale, 6.0)))
+                        .px(px(spx(ui_scale, 6.5)))
                         .rounded(px(spx(ui_scale, 6.0)))
                         .bg(palette.bg_selected)
                         .flex()
                         .items_center()
                         .font_family(mono_font_family())
-                        .text_size(px(spx(ui_scale, 9.0)))
-                        .font_weight(bold_weight)
+                        .text_size(px(spx(ui_scale, SettingsTypography::HINT_PX)))
+                        .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.accent_blue)
                         .child(format!("{cur_pct}%")),
                 )
@@ -716,27 +705,21 @@ impl SettingsView {
             None,
             Some(&crate::t!("settings.appearance.ui_scale_sub")),
             controls,
-            8.0,
+            SettingsTypography::CARD_PAD_Y,
             12.0,
             12.0,
             ui_scale,
-            bold_weight,
             palette,
         )
     }
 }
 
-#[expect(
-    clippy::too_many_arguments,
-    reason = "miniature theme card binds theme id, localized labels, active flag, scale, weight, palette, and click handler"
-)]
 fn miniature_theme_card(
     id: ThemeId,
     title: &str,
     role_tag: &str,
     active: bool,
     ui_scale: f32,
-    bold_weight: FontWeight,
     palette: &ThemePalette,
     on_click: impl Fn(&gpui_kit::ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
@@ -808,10 +791,10 @@ fn miniature_theme_card(
         )
         .child(
             div()
-                .text_size(px(spx(s, 9.5)))
-                .line_height(px(spx(s, 13.0)))
+                .text_size(px(spx(s, 10.5)))
+                .line_height(px(spx(s, 14.5)))
                 .font_weight(if active {
-                    bold_weight
+                    FontWeight::SEMIBOLD
                 } else {
                     FontWeight::MEDIUM
                 })
@@ -825,12 +808,12 @@ fn miniature_theme_card(
         )
         .child(
             div()
-                .text_size(px(spx(s, 8.5)))
-                .line_height(px(spx(s, 11.0)))
+                .text_size(px(spx(s, SettingsTypography::BADGE_PX)))
+                .line_height(px(spx(s, SettingsTypography::BADGE_LH)))
                 .text_color(if active {
                     palette.accent_blue
                 } else {
-                    palette.text_placeholder
+                    palette.text_tertiary
                 })
                 .truncate()
                 .child(role_tag.to_owned()),

@@ -24,8 +24,8 @@ use crate::runtime::UpdateStatus;
 use super::SettingsView;
 use super::release_notes::{parse_release_notes_sections, render_summary_changelog_well};
 use super::shared::{
-    SegmentedTrackSpec, bento_horizontal_card, card_action_btn, spx, status_banner,
-    title_subtitle_stack, tone_badge,
+    SegmentedTrackSpec, SettingsTitleStyle, SettingsTypography, bento_horizontal_card,
+    card_action_btn, spx, status_banner, title_subtitle_stack, tone_badge,
 };
 
 pub(super) const REPO_URL: &str = "https://github.com/GXSZone/ClipboardX";
@@ -81,7 +81,6 @@ impl SettingsView {
                 cfg.background_auto_update,
                 false,
                 s,
-                bold,
                 palette,
                 cx,
                 |c| c.background_auto_update = !c.background_auto_update,
@@ -116,9 +115,9 @@ impl SettingsView {
             .bg(palette.bg_control_secondary)
             .hover(|st| st.bg(palette.bg_hover))
             .py(px(spx(ui_scale, 4.5)))
-            .px(px(spx(ui_scale, 9.0)))
-            .text_size(px(spx(ui_scale, 9.5)))
-            .line_height(px(spx(ui_scale, 12.0)))
+            .px(px(spx(ui_scale, 9.5)))
+            .text_size(px(spx(ui_scale, SettingsTypography::CONTROL_LABEL_PX)))
+            .line_height(px(spx(ui_scale, SettingsTypography::CONTROL_LABEL_LH)))
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette.text_secondary)
             .on_mouse_down(MouseButton::Left, |_, _, _| {
@@ -201,17 +200,17 @@ impl SettingsView {
                                     .child(tone_badge(
                                         crate::t!("settings.about.mit_oss_chip").into_owned(),
                                         palette.bg_surface,
-                                        palette.text_muted,
-                                        8.8,
+                                        palette.text_tertiary,
+                                        SettingsTypography::BADGE_PX,
                                         FontWeight::MEDIUM,
                                         s,
                                     )),
                             )
                             .child(
                                 div()
-                                    .text_size(px(spx(s, 9.8)))
-                                    .line_height(px(spx(s, 13.0)))
-                                    .text_color(palette.text_muted)
+                                    .text_size(px(spx(s, SettingsTypography::PAGE_SUBTITLE_PX)))
+                                    .line_height(px(spx(s, SettingsTypography::PAGE_SUBTITLE_LH)))
+                                    .text_color(palette.text_tertiary)
                                     .truncate()
                                     .child(crate::t!("settings.about.zero_telemetry").into_owned()),
                             ),
@@ -349,10 +348,8 @@ impl SettingsView {
                     .child(title_subtitle_stack(
                         status_title,
                         Some(status_sub),
-                        11.5,
-                        9.2,
-                        bold_weight,
-                        true,
+                        SettingsTitleStyle::Feature,
+                        false,
                         s,
                         palette,
                     )),
@@ -431,8 +428,8 @@ impl SettingsView {
                     .child(tone_badge(
                         crate::t!("settings.about.mit_zero_telemetry_badge").into_owned(),
                         palette.bg_surface,
-                        palette.text_muted,
-                        8.5,
+                        palette.text_tertiary,
+                        SettingsTypography::BADGE_PX,
                         FontWeight::MEDIUM,
                         s,
                     )),
@@ -484,14 +481,8 @@ impl SettingsView {
         let sections = parse_release_notes_sections(&info.notes, cfg.locale);
         let total_bullets: usize = sections.iter().map(|sec| sec.items.len()).sum();
 
-        let summary_well = render_summary_changelog_well(
-            &sections,
-            total_bullets,
-            cfg.locale,
-            s,
-            bold_weight,
-            palette,
-        );
+        let summary_well =
+            render_summary_changelog_well(&sections, total_bullets, cfg.locale, s, palette);
 
         let rt_apply = Rc::clone(&self.runtime);
         let rt_dl = Rc::clone(&self.runtime);
@@ -548,10 +539,10 @@ impl SettingsView {
                                     div()
                                         .flex_shrink_0()
                                         .font_family(inter_font_family())
-                                        .text_size(px(spx(s, 9.0)))
-                                        .line_height(px(spx(s, 12.0)))
+                                        .text_size(px(spx(s, SettingsTypography::BADGE_PX)))
+                                        .line_height(px(spx(s, SettingsTypography::BADGE_LH)))
                                         .font_weight(FontWeight::MEDIUM)
-                                        .text_color(palette.text_placeholder)
+                                        .text_color(palette.text_tertiary)
                                         .child(published_date),
                                 )
                             }),
@@ -631,7 +622,7 @@ impl SettingsView {
                             9.0,
                             9.5,
                             palette.bg_control_secondary,
-                            palette.text_muted,
+                            palette.text_tertiary,
                             FontWeight::MEDIUM,
                             false,
                             false,
@@ -676,9 +667,8 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let chan_spec = SegmentedTrackSpec {
-            pill_pad_y: 3.0,
+            pill_pad_y: 3.5,
             pill_pad_x: 9.0,
-            font_px: 9.2,
             ..SegmentedTrackSpec::settings_compact(ui_scale)
         };
         bento_horizontal_card(
@@ -704,11 +694,10 @@ impl SettingsView {
                 |c, ch| c.update_channel = ch,
                 cx,
             ),
-            8.0,
+            SettingsTypography::CARD_PAD_Y,
             13.0,
             13.0,
             ui_scale,
-            bold_weight,
             palette,
         )
     }
@@ -729,9 +718,9 @@ impl SettingsView {
             .child(card_action_btn(
                 "about-copy-diagnostics-btn",
                 &crate::t!("settings.about.copy_diag_btn"),
-                25.0,
-                10.0,
-                9.5,
+                26.0,
+                10.5,
+                SettingsTypography::CONTROL_LABEL_PX,
                 palette.bg_selected,
                 palette.accent_blue,
                 bold_weight,
@@ -746,9 +735,9 @@ impl SettingsView {
             .child(card_action_btn(
                 "about-open-logs-btn",
                 &crate::t!("settings.about.open_logs_btn"),
-                25.0,
-                10.0,
-                9.5,
+                26.0,
+                10.5,
+                SettingsTypography::CONTROL_LABEL_PX,
                 palette.bg_control_secondary,
                 palette.text_secondary,
                 FontWeight::MEDIUM,
@@ -767,11 +756,10 @@ impl SettingsView {
             None,
             Some(&crate::t!("settings.about.diag_card_sub")),
             actions,
-            8.0,
+            SettingsTypography::CARD_PAD_Y,
             13.0,
             13.0,
             s,
-            bold_weight,
             palette,
         )
     }
@@ -941,9 +929,15 @@ impl SettingsView {
                                     .child(
                                         div()
                                             .font_family(inter_font_family())
-                                            .text_size(px(spx(s, 10.5)))
-                                            .line_height(px(spx(s, 14.0)))
-                                            .font_weight(FontWeight::BOLD)
+                                            .text_size(px(spx(
+                                                s,
+                                                SettingsTypography::CARD_TITLE_PX,
+                                            )))
+                                            .line_height(px(spx(
+                                                s,
+                                                SettingsTypography::CARD_TITLE_LH,
+                                            )))
+                                            .font_weight(FontWeight::SEMIBOLD)
                                             .text_color(palette.text_primary)
                                             .child((*name).to_owned()),
                                     )
@@ -951,9 +945,9 @@ impl SettingsView {
                                         tone_badge(
                                             *lic,
                                             palette.bg_surface,
-                                            palette.text_muted,
-                                            8.5,
-                                            FontWeight::SEMIBOLD,
+                                            palette.text_tertiary,
+                                            SettingsTypography::BADGE_PX,
+                                            FontWeight::MEDIUM,
                                             s,
                                         )
                                         .font_family(inter_font_family()),
@@ -961,9 +955,9 @@ impl SettingsView {
                             )
                             .child(
                                 div()
-                                    .text_size(px(spx(s, 9.2)))
-                                    .line_height(px(spx(s, 13.0)))
-                                    .text_color(palette.text_muted)
+                                    .text_size(px(spx(s, SettingsTypography::CARD_SUBTITLE_PX)))
+                                    .line_height(px(spx(s, SettingsTypography::CARD_SUBTITLE_LH)))
+                                    .text_color(palette.text_tertiary)
                                     .child(desc.as_ref().to_owned()),
                             )
                     })),
@@ -1017,30 +1011,30 @@ fn tech_stack_card(
     div()
         .flex_1()
         .min_w_0()
-        .min_h(px(spx(ui_scale, 66.0)))
+        .min_h(px(spx(ui_scale, 72.0)))
         .rounded(px(spx(ui_scale, LayoutSpec::SETTINGS_CARD_RADIUS)))
         .bg(palette.bg_subcard)
-        .pt(px(spx(ui_scale, 9.0)))
-        .pb(px(spx(ui_scale, 10.0)))
-        .px(px(spx(ui_scale, 10.0)))
+        .pt(px(spx(ui_scale, SettingsTypography::CARD_PAD_Y)))
+        .pb(px(spx(ui_scale, SettingsTypography::CARD_PAD_Y)))
+        .px(px(spx(ui_scale, 11.0)))
         .flex()
         .flex_col()
         .items_start()
-        .gap(px(spx(ui_scale, 4.0)))
+        .gap(px(spx(ui_scale, 4.5)))
         .child(tone_badge(
             badge,
             badge_bg,
             badge_fg,
-            8.5,
+            SettingsTypography::BADGE_PX,
             bold_weight,
             ui_scale,
         ))
         .child(
             div()
                 .w_full()
-                .text_size(px(spx(ui_scale, 10.5)))
-                .line_height(px(spx(ui_scale, 13.5)))
-                .font_weight(bold_weight)
+                .text_size(px(spx(ui_scale, SettingsTypography::CARD_TITLE_PX)))
+                .line_height(px(spx(ui_scale, SettingsTypography::CARD_TITLE_LH)))
+                .font_weight(SettingsTypography::CARD_TITLE_WEIGHT)
                 .text_color(palette.text_primary)
                 .truncate()
                 .child(headline.to_owned()),
@@ -1048,9 +1042,9 @@ fn tech_stack_card(
         .child(
             div()
                 .w_full()
-                .text_size(px(spx(ui_scale, 9.0)))
-                .line_height(px(spx(ui_scale, 12.5)))
-                .text_color(palette.text_muted)
+                .text_size(px(spx(ui_scale, SettingsTypography::CARD_SUBTITLE_PX)))
+                .line_height(px(spx(ui_scale, SettingsTypography::CARD_SUBTITLE_LH)))
+                .text_color(palette.text_tertiary)
                 .truncate()
                 .child(subtitle.to_owned()),
         )
@@ -1073,10 +1067,10 @@ fn external_pill_btn(
         .bg(palette.bg_control_secondary)
         .hover(|st| st.opacity(0.86))
         .py(px(spx(ui_scale, 4.5)))
-        .px(px(spx(ui_scale, 9.0)))
+        .px(px(spx(ui_scale, 9.5)))
         .when(latin_font, |el| el.font_family(inter_font_family()))
-        .text_size(px(spx(ui_scale, 9.5)))
-        .line_height(px(spx(ui_scale, 12.0)))
+        .text_size(px(spx(ui_scale, SettingsTypography::CONTROL_LABEL_PX)))
+        .line_height(px(spx(ui_scale, SettingsTypography::CONTROL_LABEL_LH)))
         .font_weight(if latin_font {
             FontWeight::SEMIBOLD
         } else {

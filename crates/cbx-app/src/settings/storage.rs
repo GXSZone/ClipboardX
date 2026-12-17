@@ -17,8 +17,8 @@ use crate::runtime::{StorageBreakdown, UiEvent};
 
 use super::SettingsView;
 use super::shared::{
-    bento_subcard, card_action_btn, next_cycle, recessed_input_slot, sec_head, spx, status_banner,
-    title_subtitle_stack, tone_badge,
+    SettingsTitleStyle, SettingsTypography, bento_subcard, card_action_btn, next_cycle,
+    recessed_input_slot, sec_head, spx, status_banner, title_subtitle_stack, tone_badge,
 };
 
 const KEEP_DAYS_OPTIONS: &[u32] = &[7, 30, 90, 365, 0];
@@ -192,12 +192,11 @@ impl SettingsView {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(spx(s, 7.0)))
+            .gap(px(spx(s, 8.0)))
             .child(sec_head(
                 &crate::t!("settings.storage.total_usage"),
                 Some(usage_right),
                 s,
-                bold,
                 palette,
             ))
             .child(render_storage_usage_card(usage, s, palette))
@@ -205,7 +204,6 @@ impl SettingsView {
                 &crate::t!("settings.storage.retention_title"),
                 None,
                 s,
-                bold,
                 palette,
             ))
             .child(self.render_retention_card(cfg, s, bold, palette, cx))
@@ -214,7 +212,6 @@ impl SettingsView {
                 &crate::t!("settings.storage.data_dir_title"),
                 None,
                 s,
-                bold,
                 palette,
             ))
             .child(self.render_data_dir_card(s, bold, palette, cx))
@@ -223,7 +220,6 @@ impl SettingsView {
                 &crate::t!("settings.storage.archive_section_head"),
                 None,
                 s,
-                bold,
                 palette,
             ))
             .child(self.render_cbx_archive_card(s, bold, palette, cx))
@@ -529,8 +525,8 @@ impl SettingsView {
                         div()
                             .flex_1()
                             .min_w_0()
-                            .text_size(px(spx(s, 9.2)))
-                            .line_height(px(spx(s, 12.5)))
+                            .text_size(px(spx(s, SettingsTypography::CONTROL_LABEL_PX)))
+                            .line_height(px(spx(s, SettingsTypography::CONTROL_LABEL_LH)))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(fg)
                             .truncate()
@@ -567,7 +563,7 @@ impl SettingsView {
             (
                 crate::t!("settings.storage.eviction_pool_empty").into_owned(),
                 palette.bg_surface,
-                palette.text_muted,
+                palette.text_tertiary,
             )
         };
 
@@ -594,9 +590,7 @@ impl SettingsView {
                 .child(title_subtitle_stack(
                     crate::t!("settings.storage.eviction_pool_title").into_owned(),
                     Some(crate::t!("settings.storage.eviction_pool_sub").into_owned()),
-                    10.5,
-                    9.0,
-                    bold_weight,
+                    SettingsTitleStyle::Card,
                     false,
                     s,
                     palette,
@@ -606,7 +600,7 @@ impl SettingsView {
                         badge_text,
                         badge_bg,
                         badge_fg,
-                        9.0,
+                        SettingsTypography::BADGE_PX,
                         if has_staged {
                             bold_weight
                         } else {
@@ -689,7 +683,7 @@ impl SettingsView {
             "Argon2id",
             palette.accent_blue_soft,
             palette.accent_blue,
-            8.5,
+            SettingsTypography::BADGE_PX,
             FontWeight::MEDIUM,
             s,
         )
@@ -714,7 +708,7 @@ impl SettingsView {
             "cbx-pass-shield",
             &self.cbx_pass_input,
             27.0,
-            9.5,
+            SettingsTypography::CONTROL_LABEL_PX,
             false,
             Some(argon2_badge),
             s,
@@ -777,67 +771,72 @@ impl SettingsView {
         };
         let subtitle = crate::t!("settings.storage.ditto_short_sub");
 
-        bento_subcard(9.0, 12.0, 0.0, LayoutSpec::SETTINGS_CARD_RADIUS, s, palette)
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(spx(s, 8.0)))
-                    .child(title_subtitle_stack(
-                        title,
-                        Some(subtitle.into_owned()),
-                        10.5,
-                        9.0,
-                        bold_weight,
-                        true,
-                        s,
-                        palette,
-                    ))
-                    .child(
-                        div()
-                            .flex_shrink_0()
-                            .flex()
-                            .items_center()
-                            .gap(px(spx(s, 5.0)))
-                            .when_some(detected_ditto, |row, path| {
-                                row.child(card_action_btn(
-                                    "settings-ditto-quick-import",
-                                    &crate::t!("settings.storage.ditto_quick_short_btn"),
-                                    25.0,
-                                    9.0,
-                                    9.5,
-                                    palette.accent_green_soft,
-                                    palette.accent_green_ink,
-                                    bold_weight,
-                                    is_importing,
-                                    false,
-                                    s,
-                                    cx.listener(move |this, _, _, cx| {
-                                        this.run_ditto_import(path.clone(), cx);
-                                    }),
-                                ))
-                            })
-                            .child(card_action_btn(
-                                "settings-ditto-choose-import",
-                                &crate::t!("settings.storage.ditto_choose_short_btn"),
+        bento_subcard(
+            SettingsTypography::CARD_PAD_Y,
+            12.0,
+            0.0,
+            LayoutSpec::SETTINGS_CARD_RADIUS,
+            s,
+            palette,
+        )
+        .child(
+            div()
+                .w_full()
+                .flex()
+                .items_center()
+                .justify_between()
+                .gap(px(spx(s, 8.0)))
+                .child(title_subtitle_stack(
+                    title,
+                    Some(subtitle.into_owned()),
+                    SettingsTitleStyle::Card,
+                    false,
+                    s,
+                    palette,
+                ))
+                .child(
+                    div()
+                        .flex_shrink_0()
+                        .flex()
+                        .items_center()
+                        .gap(px(spx(s, 5.0)))
+                        .when_some(detected_ditto, |row, path| {
+                            row.child(card_action_btn(
+                                "settings-ditto-quick-import",
+                                &crate::t!("settings.storage.ditto_quick_short_btn"),
                                 25.0,
-                                8.0,
+                                9.0,
                                 9.5,
-                                palette.bg_control_secondary,
-                                palette.text_secondary,
-                                FontWeight::MEDIUM,
+                                palette.accent_green_soft,
+                                palette.accent_green_ink,
+                                bold_weight,
                                 is_importing,
                                 false,
                                 s,
                                 cx.listener(move |this, _, _, cx| {
-                                    this.open_ditto_import_picker(cx);
+                                    this.run_ditto_import(path.clone(), cx);
                                 }),
-                            )),
-                    ),
-            )
-            .into_any_element()
+                            ))
+                        })
+                        .child(card_action_btn(
+                            "settings-ditto-choose-import",
+                            &crate::t!("settings.storage.ditto_choose_short_btn"),
+                            25.0,
+                            8.0,
+                            9.5,
+                            palette.bg_control_secondary,
+                            palette.text_secondary,
+                            FontWeight::MEDIUM,
+                            is_importing,
+                            false,
+                            s,
+                            cx.listener(move |this, _, _, cx| {
+                                this.open_ditto_import_picker(cx);
+                            }),
+                        )),
+                ),
+        )
+        .into_any_element()
     }
 }
 
@@ -962,9 +961,9 @@ fn storage_legend_dot(
         )
         .child(
             div()
-                .text_size(px(spx(ui_scale, 9.0)))
-                .line_height(px(spx(ui_scale, 12.5)))
-                .text_color(palette.text_muted)
+                .text_size(px(spx(ui_scale, SettingsTypography::CONTROL_LABEL_PX)))
+                .line_height(px(spx(ui_scale, SettingsTypography::CONTROL_LABEL_LH)))
+                .text_color(palette.text_tertiary)
                 .child(label.to_owned()),
         )
         .into_any_element()
@@ -992,11 +991,11 @@ fn retention_selector_cell(
         .rounded(px(spx(ui_scale, 8.0)))
         .bg(palette.bg_surface)
         .hover(|s| s.bg(palette.bg_hover))
-        .py(px(spx(ui_scale, 7.0)))
-        .px(px(spx(ui_scale, 10.0)))
+        .py(px(spx(ui_scale, 8.0)))
+        .px(px(spx(ui_scale, 10.5)))
         .flex()
         .flex_col()
-        .gap(px(spx(ui_scale, 2.0)))
+        .gap(px(spx(ui_scale, SettingsTypography::TITLE_SUBTITLE_GAP)))
         .on_click(move |ev, win, cx| {
             if !was_blind_drag_consumed() {
                 on_click(ev, win, cx);
@@ -1004,16 +1003,16 @@ fn retention_selector_cell(
         })
         .child(
             div()
-                .text_size(px(spx(ui_scale, 9.0)))
-                .line_height(px(spx(ui_scale, 12.0)))
-                .text_color(palette.text_muted)
+                .text_size(px(spx(ui_scale, SettingsTypography::CONTROL_LABEL_PX)))
+                .line_height(px(spx(ui_scale, SettingsTypography::CONTROL_LABEL_LH)))
+                .text_color(palette.text_tertiary)
                 .truncate()
                 .child(label.to_owned()),
         )
         .child(
             div()
-                .text_size(px(spx(ui_scale, 11.0)))
-                .line_height(px(spx(ui_scale, 15.0)))
+                .text_size(px(spx(ui_scale, SettingsTypography::FEATURE_TITLE_PX)))
+                .line_height(px(spx(ui_scale, SettingsTypography::FEATURE_TITLE_LH)))
                 .font_weight(bold_weight)
                 .text_color(if highlight_green {
                     palette.accent_green
