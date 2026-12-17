@@ -10,6 +10,7 @@ pub mod e2ee;
 pub mod engine;
 pub mod error;
 pub mod lan_drop;
+mod lan_drop_page;
 pub mod qr;
 pub mod webdav;
 

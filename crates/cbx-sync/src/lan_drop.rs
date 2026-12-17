@@ -699,7 +699,11 @@ fn handle_http_connection(
 
     match (head.method.as_str(), tail_route) {
         ("GET", "") => {
-            let html = render_mobile_portal_html(expected_token);
+            let html = crate::lan_drop_page::render_portal_html(
+                expected_token,
+                MAX_LAN_DROP_BODY_BYTES,
+                MAX_LAN_DROP_IMAGE_DIM,
+            );
             let _ = write_http_response(
                 stream,
                 200,
@@ -998,91 +1002,6 @@ fn write_http_response(
     stream.write_all(header.as_bytes())?;
     stream.write_all(body)?;
     stream.flush()
-}
-
-fn render_mobile_portal_html(token: &str) -> String {
-    format!(
-        r#"<!DOCTYPE html>
-<html lang="en">
-<head>
-<meta charset="utf-8">
-<meta name="viewport" content="width=device-width,initial-scale=1,maximum-scale=1">
-<title>ClipboardX Quick Drop</title>
-<style>
-:root{{color-scheme:dark;--bg:#0f1117;--card:#181b24;--muted:#8f96a8;--fg:#eef1f8;--accent:#4f8cff;--ok:#2ecc71;--err:#ff5c5c}}
-*{{box-sizing:border-box;margin:0;padding:0}}
-body{{font-family:-apple-system,BlinkMacSystemFont,"Segoe UI",Roboto,sans-serif;background:var(--bg);color:var(--fg);padding:18px;max-width:520px;margin:0 auto;line-height:1.45}}
-header{{display:flex;align-items:center;justify-content:space-between;margin-bottom:16px}}
-h1{{font-size:18px;font-weight:650;letter-spacing:-0.01em}}
-.badge{{font-size:11px;padding:3px 9px;border-radius:99px;background:rgba(79,140,255,.16);color:var(--accent);font-weight:600}}
-.card{{background:var(--card);border-radius:14px;padding:16px;margin-bottom:14px}}
-.card h2{{font-size:13px;color:var(--muted);font-weight:600;margin-bottom:10px;text-transform:uppercase;letter-spacing:.04em}}
-textarea{{width:100%;min-height:104px;background:#10131a;color:var(--fg);border:none;border-radius:10px;padding:12px;font-size:15px;resize:vertical;outline:none;margin-bottom:10px}}
-button,.file-btn{{display:inline-flex;align-items:center;justify-content:center;width:100%;padding:12px 14px;border:none;border-radius:10px;background:var(--accent);color:#fff;font-size:14px;font-weight:600;cursor:pointer}}
-.secondary{{background:#242938;color:var(--fg);margin-top:8px}}
-input[type=file]{{display:none}}
-#shared-box{{background:#10131a;border-radius:10px;padding:12px;font-size:14px;word-break:break-all;min-height:44px;color:var(--muted)}}
-#shared-box img{{max-width:100%;border-radius:8px;display:block;margin-bottom:8px}}
-#status{{font-size:13px;text-align:center;min-height:20px;margin-top:6px;color:var(--muted)}}
-</style>
-</head>
-<body>
-<header><h1>ClipboardX Quick Drop</h1><span class="badge">LAN Direct</span></header>
-<section class="card">
-  <h2>1. Send Text or Code to Desktop</h2>
-  <textarea id="txt" placeholder="Paste text, URL, or verification code..."></textarea>
-  <button id="send-txt">Send Text</button>
-</section>
-<section class="card">
-  <h2>2. Send Photo or Screenshot</h2>
-  <label class="file-btn" for="img-in">Choose Photo / Camera</label>
-  <input id="img-in" type="file" accept="image/*">
-</section>
-<section class="card">
-  <h2>3. Desktop Shared Clip</h2>
-  <div id="shared-box">Tap refresh to view current desktop clip.</div>
-  <button class="secondary" id="refresh-cur">View / Copy Desktop Clip</button>
-</section>
-<div id="status"></div>
-<script>
-const BASE="/d/{token}";
-const st=document.getElementById("status");
-function msg(t,ok){{st.textContent=t;st.style.color=ok?"var(--ok)":"var(--err)";}}
-document.getElementById("send-txt").onclick=async()=>{{
-  const v=document.getElementById("txt").value;
-  if(!v.trim()){{msg("Enter text first",false);return;}}
-  const r=await fetch(BASE+"/text",{{method:"POST",headers:{{"Content-Type":"text/plain; charset=utf-8"}},body:v}});
-  if(r.ok){{document.getElementById("txt").value="";msg("Delivered to desktop clipboard",true);}}
-  else{{msg("Send failed ("+r.status+")",false);}}
-}};
-document.getElementById("img-in").onchange=async(e)=>{{
-  const f=e.target.files[0];if(!f)return;
-  msg("Uploading image...",true);
-  const buf=await f.arrayBuffer();
-  const r=await fetch(BASE+"/image",{{method:"POST",headers:{{"Content-Type":f.type||"application/octet-stream"}},body:buf}});
-  e.target.value="";
-  if(r.ok){{msg("Image delivered to desktop",true);}}else{{msg("Image upload failed ("+r.status+")",false);}}
-}};
-document.getElementById("refresh-cur").onclick=async()=>{{
-  const box=document.getElementById("shared-box");
-  const r=await fetch(BASE+"/current");
-  if(!r.ok){{msg("Fetch failed",false);return;}}
-  const d=await r.json();
-  if(!d.available){{box.textContent="No clip shared from desktop yet.";return;}}
-  if(d.kind==="text"){{
-    box.textContent=d.text;
-    if(navigator.clipboard){{try{{await navigator.clipboard.writeText(d.text);msg("Copied desktop text",true);}}catch(_){{}}}}
-  }}else if(d.kind==="image"){{
-    box.innerHTML="";
-    const im=document.createElement("img");im.src=d.image_url+"?t="+Date.now();
-    const a=document.createElement("a");a.href=d.image_url;a.download="clipboardx.png";a.style.color="var(--accent)";a.textContent="Download Original PNG ("+d.width+"x"+d.height+")";
-    box.appendChild(im);box.appendChild(a);
-  }}
-}};
-</script>
-</body>
-</html>"#
-    )
 }
 
 #[cfg(test)]
@@ -1391,5 +1310,128 @@ mod tests {
             select_preferred_lan_ipv4(&[Ipv4Addr::UNSPECIFIED, Ipv4Addr::LOCALHOST]),
             Ipv4Addr::LOCALHOST
         );
+    }
+
+    #[test]
+    fn counterexample_lan_drop_sequential_multi_text_and_multi_image_queue_preserves_order_and_serves_bilingual_portal()
+    -> TestResult {
+        let received: Arc<Mutex<Vec<LanReceivedItem>>> = Arc::new(Mutex::new(Vec::new()));
+        let recv_sink = Arc::clone(&received);
+
+        let server = LanDropServer::start(
+            LanDropConfig {
+                bind_ip: "127.0.0.1".to_owned(),
+                port: 0,
+                advertise_host: None,
+                ttl: Duration::from_secs(60),
+                qr_module_px: 4,
+            },
+            move |item| {
+                if let Ok(mut guard) = recv_sink.lock() {
+                    guard.push(item);
+                }
+            },
+        )?;
+        let addr = server.local_addr();
+        let token = server.token().to_owned();
+
+        // 1. Portal page serves bilingual controls, paste/drag-drop hooks, multi-select, and serial queue.
+        let portal_req =
+            format!("GET /d/{token} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
+        let portal_resp = send_raw_http(addr, portal_req.as_bytes())?;
+        let (code, body) = parse_http_status_and_body(&portal_resp).ok_or("parse portal")?;
+        assert_eq!(code, 200);
+        let html = std::str::from_utf8(body)?;
+        assert!(html.contains("ClipboardX 局域网秒传"));
+        assert!(html.contains("window.addEventListener(\"paste\""));
+        assert!(html.contains("window.addEventListener(\"drop\""));
+        assert!(html.contains("accept=\"image/*\" multiple"));
+        assert!(html.contains("async function drainQueue()"));
+
+        // 2. Deliver multiple texts and multiple images sequentially, with an invalid request in between,
+        // verifying strict FIFO arrival order and resilience to per-item failures.
+        for text in ["first-note", "第二条中文内容", "third-line"] {
+            let req = format!(
+                "POST /d/{token}/text HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
+                text.len()
+            );
+            let resp = send_raw_http(addr, req.as_bytes())?;
+            assert_eq!(parse_http_status_and_body(&resp).map(|p| p.0), Some(200));
+        }
+
+        // Empty text returns 400 without disrupting subsequent queue items.
+        let bad_req = format!(
+            "POST /d/{token}/text HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 3\r\nConnection: close\r\n\r\n   "
+        );
+        let bad_resp = send_raw_http(addr, bad_req.as_bytes())?;
+        assert_eq!(
+            parse_http_status_and_body(&bad_resp).map(|p| p.0),
+            Some(400)
+        );
+
+        let dims = [(8u32, 6u32), (10u32, 12u32), (14u32, 7u32)];
+        for (idx, &(w, h)) in dims.iter().enumerate() {
+            let mut img = RgbaImage::new(w, h);
+            img.put_pixel(0, 0, Rgba([(idx as u8) * 60 + 20, 120, 200, 255]));
+            let mut buf = Cursor::new(Vec::new());
+            DynamicImage::ImageRgba8(img).write_to(&mut buf, ImageFormat::Png)?;
+            let png = buf.into_inner();
+            let mut req = format!(
+                "POST /d/{token}/image HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: image/png\r\nContent-Length: {}\r\nConnection: close\r\n\r\n",
+                png.len()
+            )
+            .into_bytes();
+            req.extend_from_slice(&png);
+            let resp = send_raw_http(addr, &req)?;
+            let (img_code, img_body) =
+                parse_http_status_and_body(&resp).ok_or("parse image resp")?;
+            assert_eq!(img_code, 200);
+            let parsed: serde_json::Value = serde_json::from_slice(img_body)?;
+            assert_eq!(parsed["ok"], true);
+            assert_eq!(parsed["width"], w);
+            assert_eq!(parsed["height"], h);
+        }
+
+        let items = received.lock().map_err(|_| "poisoned")?.clone();
+        assert_eq!(items.len(), 6);
+        assert_eq!(
+            items[0],
+            LanReceivedItem::Text {
+                plain: "first-note".to_owned()
+            }
+        );
+        assert_eq!(
+            items[1],
+            LanReceivedItem::Text {
+                plain: "第二条中文内容".to_owned()
+            }
+        );
+        assert_eq!(
+            items[2],
+            LanReceivedItem::Text {
+                plain: "third-line".to_owned()
+            }
+        );
+        for (offset, &(expected_w, expected_h)) in dims.iter().enumerate() {
+            match &items[3 + offset] {
+                LanReceivedItem::Image {
+                    png_bytes,
+                    width,
+                    height,
+                } => {
+                    assert_eq!((*width, *height), (expected_w, expected_h));
+                    assert!(png_bytes.starts_with(b"\x89PNG\r\n\x1A\n"));
+                }
+                other => {
+                    return Err(
+                        format!("expected Image at index {}, got {other:?}", 3 + offset).into(),
+                    );
+                }
+            }
+        }
+
+        drop(server);
+        assert!(TcpStream::connect_timeout(&addr, Duration::from_millis(500)).is_err());
+        Ok(())
     }
 }
