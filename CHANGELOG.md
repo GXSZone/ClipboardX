@@ -4,6 +4,36 @@
 
 发版时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会优先提取本文件中对应版本标签（如 `## [v0.3.2]`）下的内容作为 GitHub Release 正文与应用内更新说明；若未手动编写，则自动基于两次标签之间的提交历史按类别生成变更列表。
 
+## [v0.8.15] - 2026-12-18
+
+> Linux GNOME Wayland 零切 X11 伴生桥接、E2EE WebDAV 全异步非阻塞实时同步升级与局域网秒传/界面体验精修版本：原生交付 GNOME Shell 45–49 轻量伴生扩展与 Portal Clipboard 保底，整合 Wayland `SCM_RIGHTS` FD 队列严格对齐修复（#55），彻底重构 WebDAV 同步为三阶段非阻塞流水线（#56）并引入三档同步节奏、唤窗冷却拉取与跨进程状态摘要（#57），同步落地局域网秒传页强化（#54）与设置页 WCAG 对比度统一（#53）。
+
+### 🔄 E2EE WebDAV 全异步非阻塞三阶段同步与实时性升级（#56, #57）
+- **彻底告别点击同步/测试连接卡死界面（#56）**：将 `cbx-sync` 重构为 `prepare_local_snapshot` → `execute_network_stage` → `commit_remote_stage` 三阶段流水线，Argon2id 密钥派生、加解密、WebDAV 网络往返与 CAS Blob 校验落盘完全移出单线程 `CoreEngine`，同时将 `test_webdav_connection` 脱离 `CoreEngineActor::exec`；通过独立 `sync_mutex` 串行化并发请求并按快照水位推进，确保同步期间本地新复制条目零阻塞、零丢失。
+- **三档自动同步节奏、唤出主面板异步拉取与跨进程状态摘要（#57）**：新增 `PowerSaver`（省电：45s/5m）、`Balanced`（均衡：10s/60s）与 `Realtime`（高频跨端：3s/20s）三档同步节奏预设；支持唤出主面板时按冷却间隔异步拉取远端新内容（单进程与零 GPU 薄守护双进程均已闭环）；新增脱敏持久化状态文件 `webdav_sync_status.json` 与设置页精确进行中横幅（区分保存凭据 / 测试连接 / 双向同步）及「上次同步状态」实时摘要条。
+
+### 🐧 Linux GNOME Wayland 伴生桥接扩展、Portal 保底与 FD 队列对齐加固（#55）
+- **GNOME Wayland 免切 X11 完整体验**：内置自包含 GNOME Shell 45–49 ESM 伴生桥接扩展（`clipboardx-bridge@gxszone.github.io`），通过本地会话 D-Bus 提供 0Hz 事件驱动的后台剪贴板监听与前台应用识别（零顶栏远程控制图标）；支持在「设置 → 关于」一键安装/更新/重检及 `--install-gnome-extension` / `--diagnose` 命令行诊断，并补充 `xdg-desktop-portal` Clipboard 保底链路。
+- **Wayland 原生 data-control `SCM_RIGHTS` FD 1:1 严格对齐（#55）**：追踪活跃 selection source 生命周期直至收到 `wl_display.delete_id`，确保所有已取消/过期 source 滞留内核缓冲的迟到 `send` 事件 100% 弹出并关闭附带 FD，杜绝 FD 错位与目标应用粘贴卡死；升级 `serve_source_send_fd` 为非阻塞快路径 + 有界异步写管防队头阻塞，并加固 `recvmsg` 控制缓冲与断连处理。
+
+### 📡 局域网扫码秒传（Quick Drop）增强与设置页可读性统一（#53, #54）
+- **局域网扫码秒传页面交互升级（#54）**：局域网临时秒传门户新增一键粘贴剪贴板图片/文本、文件拖拽上传、多任务串行队列与实时状态反馈及完整中英双语界面。
+- **设置页排版阶梯与 WCAG 对比度精修（#53）**：统一设置页各分组标题/正文/副标题字阶与字重，提升浅色与深色主题下辅助说明文字对比度至 WCAG 可读标准。
+
+### 🙏 社区致谢
+- 感谢 `@DabengBa` 提交 PR `#55` 修复 Wayland 原生 data-control `SCM_RIGHTS` FD 队列错位与粘贴阻塞问题。
+- 感谢 `@SHENRUN622` 提交 Issue `#56` 与 `#57`，精准定位 WebDAV 同步卡死根因并提出跨端实时同步改进方案。
+- 感谢参与反馈设置页字体对比度（`#53`）、局域网秒传（`#54`）及 Ubuntu 新版 GNOME Wayland 兼容性的各位社区用户。
+
+---
+
+### 🔄 Non-Blocking 3-Stage E2EE WebDAV Sync, GNOME Wayland Companion Bridge, Wayland FD Hardening & UX Polish (English)
+> Delivers a zero-X11 GNOME Shell 45–49 companion bridge extension with Portal Clipboard fallback, integrates strict Wayland `SCM_RIGHTS` FD alignment (#55), refactors WebDAV sync into a non-blocking 3-stage pipeline (#56) with selectable cadence presets, cooldown-gated summon pull, and cross-process status persistence (#57), plus Quick Drop portal enhancements (#54) and WCAG settings contrast polish (#53).
+
+- **Non-Blocking 3-Stage WebDAV Sync & Multi-Device Responsiveness (#56, #57)**: Refactors `cbx-sync` into `prepare_local_snapshot -> execute_network_stage -> commit_remote_stage` and moves `test_webdav_connection` off `CoreEngineActor::exec`, eliminating UI freezes during slow network I/O while preserving local copies captured mid-sync; adds `PowerSaver` / `Balanced` / `Realtime` sync cadences, cooldown-gated async pull on panel summon (both single-process and thin-daemon modes), sanitized `webdav_sync_status.json` persistence, distinct in-progress banners, and a live last-sync summary row.
+- **GNOME Wayland Companion Bridge, Portal Fallback & Wayland FD Alignment (#55)**: Bundles an event-driven GNOME Shell 45–49 ESM companion extension (`clipboardx-bridge@gxszone.github.io`) with one-click Settings install/update/recheck, `--install-gnome-extension`, `--diagnose` reporting, and `xdg-desktop-portal` Clipboard fallback; integrates and hardens PR `#55` (`@DabengBa`) to track live source IDs until `wl_display.delete_id`, pair `SCM_RIGHTS` FDs 1:1 with send frames, and serve slow readers via bounded async pipe writers without head-of-line blocking.
+- **LAN Quick Drop Portal & Settings Typography Contrast (#53, #54)**: Enhances the ephemeral LAN Quick Drop web portal with clipboard paste, drag-and-drop upload, serialized upload queueing, and bilingual UI; unifies settings typography scale and raises subtitle contrast to WCAG standards across light and dark themes.
+
 ## [v0.8.14] - 2026-12-17
 
 > 全面统一设计系统 Token、双栏/单栏操作体验精简与窗口级零抖动交互根治版本：落地统一字阶/圆角/图标设计规范、四档全等高响应式右栏操作底栏、固定双槽位零抖动右键清洗二级菜单、超长 URL 预览自动换行，并从底层架构彻底根治冷启动双栏首帧过窄与拖动边框缩放误触发巨型白胶囊问题。
