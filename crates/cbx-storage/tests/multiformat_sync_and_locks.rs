@@ -111,9 +111,9 @@ fn multiformat_write_batch_large_native_blobs_and_lossless_derived_text_roundtri
     ];
 
     let rec = make_rich_record_with_formats(plain, html, rtf, formats, 10_000);
-    let item_id = store.upsert_item(&rec)?;
+    let item_id = store.clips().upsert_item(&rec)?;
 
-    let loaded = store.get_item(item_id)?;
+    let loaded = store.clips().get_item(item_id)?;
     assert!(UuidV7::parse(&loaded.summary.sync_uuid).is_some());
     assert!(loaded.summary.has_native_formats);
     assert_eq!(loaded.summary.derived_text, None);
@@ -128,7 +128,9 @@ fn multiformat_write_batch_large_native_blobs_and_lossless_derived_text_roundtri
     );
 
     // 1. Windows target_os receives canonical RichText plus both inline & blob-backed Windows raw formats.
-    let win_batch = store.load_write_batch(item_id, false, Some(OsKind::Windows))?;
+    let win_batch = store
+        .clips()
+        .load_write_batch(item_id, false, Some(OsKind::Windows))?;
     assert_eq!(
         win_batch.primary,
         ClipboardPayload::RichText {
@@ -154,15 +156,21 @@ fn multiformat_write_batch_large_native_blobs_and_lossless_derived_text_roundtri
     );
 
     // 2. macOS target_os receives only macOS native raw formats; Linux receives zero native raw formats.
-    let mac_batch = store.load_write_batch(item_id, false, Some(OsKind::MacOs))?;
+    let mac_batch = store
+        .clips()
+        .load_write_batch(item_id, false, Some(OsKind::MacOs))?;
     assert_eq!(mac_batch.native_formats.len(), 1);
     assert_eq!(mac_batch.native_formats[0].bytes, mac_tabular);
 
-    let linux_batch = store.load_write_batch(item_id, false, Some(OsKind::Linux))?;
+    let linux_batch = store
+        .clips()
+        .load_write_batch(item_id, false, Some(OsKind::Linux))?;
     assert!(linux_batch.native_formats.is_empty());
 
     // 3. force_plain strips rich and native formats without modifying persisted data.
-    let forced_plain = store.load_write_batch(item_id, true, Some(OsKind::Windows))?;
+    let forced_plain = store
+        .clips()
+        .load_write_batch(item_id, true, Some(OsKind::Windows))?;
     assert_eq!(
         forced_plain.primary,
         ClipboardPayload::Text {
@@ -172,8 +180,10 @@ fn multiformat_write_batch_large_native_blobs_and_lossless_derived_text_roundtri
     assert!(forced_plain.native_formats.is_empty());
 
     // 4. set_derived_text(Some) overrides get_item.full_text and load_write_batch while keeping 1:N formats intact.
-    store.set_derived_text(item_id, Some("A1,B1\n100,200"), 12_000)?;
-    let with_derived = store.get_item(item_id)?;
+    store
+        .clips()
+        .set_derived_text(item_id, Some("A1,B1\n100,200"), 12_000)?;
+    let with_derived = store.clips().get_item(item_id)?;
     assert_eq!(
         with_derived.summary.derived_text.as_deref(),
         Some("A1,B1\n100,200")
@@ -181,7 +191,9 @@ fn multiformat_write_batch_large_native_blobs_and_lossless_derived_text_roundtri
     assert_eq!(with_derived.full_text, "A1,B1\n100,200");
     assert_eq!(with_derived.formats.len(), 6);
 
-    let derived_batch = store.load_write_batch(item_id, false, Some(OsKind::Windows))?;
+    let derived_batch = store
+        .clips()
+        .load_write_batch(item_id, false, Some(OsKind::Windows))?;
     assert_eq!(
         derived_batch.primary,
         ClipboardPayload::Text {
@@ -191,12 +203,14 @@ fn multiformat_write_batch_large_native_blobs_and_lossless_derived_text_roundtri
     assert!(derived_batch.native_formats.is_empty());
 
     // 5. set_derived_text(None) losslessly restores the original RichText + Biff12 + XML Spreadsheet batch!
-    store.set_derived_text(item_id, None, 13_000)?;
-    let restored_item = store.get_item(item_id)?;
+    store.clips().set_derived_text(item_id, None, 13_000)?;
+    let restored_item = store.clips().get_item(item_id)?;
     assert_eq!(restored_item.summary.derived_text, None);
     assert_eq!(restored_item.full_text, plain);
 
-    let restored_batch = store.load_write_batch(item_id, false, Some(OsKind::Windows))?;
+    let restored_batch = store
+        .clips()
+        .load_write_batch(item_id, false, Some(OsKind::Windows))?;
     assert_eq!(restored_batch, win_batch);
 
     Ok(())
@@ -230,17 +244,23 @@ fn foreign_key_restrict_guards_physically_reject_raw_delete_on_pinned_favorited_
         )],
     };
 
-    let fav_id = store.upsert_item(&make_plain("favorited row", 1_000))?;
-    let pin_id = store.upsert_item(&make_plain("top-pinned row", 2_000))?;
-    let tag_id = store.upsert_item(&make_plain("tagged row", 3_000))?;
+    let fav_id = store
+        .clips()
+        .upsert_item(&make_plain("favorited row", 1_000))?;
+    let pin_id = store
+        .clips()
+        .upsert_item(&make_plain("top-pinned row", 2_000))?;
+    let tag_id = store
+        .clips()
+        .upsert_item(&make_plain("tagged row", 3_000))?;
 
-    assert!(store.toggle_favorite(fav_id)?);
-    assert_eq!(store.pin_item(pin_id)?, 1);
-    store.add_item_tag(tag_id, "work", 3_100)?;
-    store.add_item_tag(tag_id, "#alpha", 3_200)?;
+    assert!(store.clips().toggle_favorite(fav_id)?);
+    assert_eq!(store.clips().pin_item(pin_id)?, 1);
+    store.taxonomy().add_item_tag(tag_id, "work", 3_100)?;
+    store.taxonomy().add_item_tag(tag_id, "#alpha", 3_200)?;
 
     assert_eq!(
-        store.get_item(tag_id)?.summary.tags,
+        store.clips().get_item(tag_id)?.summary.tags,
         vec!["alpha".to_owned(), "work".to_owned()]
     );
 
@@ -264,7 +284,7 @@ fn foreign_key_restrict_guards_physically_reject_raw_delete_on_pinned_favorited_
     }
 
     // Unfavoriting and unpinning automatically releases `favorite_locks` via trigger.
-    assert!(!store.toggle_favorite(fav_id)?);
+    assert!(!store.clips().toggle_favorite(fav_id)?);
     let lock_count_fav: i64 = raw_conn.query_row(
         "SELECT count(*) FROM favorite_locks WHERE item_id = ?1",
         params![fav_id.0],
@@ -278,10 +298,15 @@ fn foreign_key_restrict_guards_physically_reject_raw_delete_on_pinned_favorited_
         max_items: 0,
         max_item_bytes: 1024 * 1024,
     };
-    assert_eq!(store.prune_retention(&aggressive, 100 * 86_400_000)?, 1); // only unlocked fav_id pruned
-    assert_eq!(store.clear_unprotected()?, 0);
-    assert!(store.get_item(pin_id).is_ok());
-    assert!(store.get_item(tag_id).is_ok());
+    assert_eq!(
+        store
+            .retention()
+            .prune_retention(&aggressive, 100 * 86_400_000)?,
+        1
+    ); // only unlocked fav_id pruned
+    assert_eq!(store.retention().clear_unprotected()?, 0);
+    assert!(store.clips().get_item(pin_id).is_ok());
+    assert!(store.clips().get_item(tag_id).is_ok());
 
     Ok(())
 }
@@ -316,14 +341,16 @@ fn soft_delete_tombstone_resurrection_dedup_format_merge_and_atomic_sync_oplog()
         )],
     };
 
-    let id = store.upsert_item(&rec)?;
-    let grp = store.create_group("Team", 1_100)?;
-    store.assign_group(id, Some(grp))?;
-    assert!(store.toggle_favorite(id)?);
-    store.update_alias(id, "protected-alias")?;
-    store.update_ocr_text(id, "ocr-keep")?;
-    store.set_derived_text(id, Some("derived-keep"), 1_200)?;
-    store.add_item_tag(id, "important", 1_300)?;
+    let id = store.clips().upsert_item(&rec)?;
+    let grp = store.taxonomy().create_group("Team", 1_100)?;
+    store.taxonomy().assign_group(id, Some(grp))?;
+    assert!(store.clips().toggle_favorite(id)?);
+    store.clips().update_alias(id, "protected-alias")?;
+    store.clips().update_ocr_text(id, "ocr-keep")?;
+    store
+        .clips()
+        .set_derived_text(id, Some("derived-keep"), 1_200)?;
+    store.taxonomy().add_item_tag(id, "important", 1_300)?;
 
     // Duplicate upsert with an additional NativeRaw format merges the new format WITHOUT overwriting
     // favorite, group, alias, ocr_text, derived_text, or item_tags!
@@ -334,10 +361,10 @@ fn soft_delete_tombstone_resurrection_dedup_format_merge_and_atomic_sync_oplog()
         native_hash.clone(),
         native_blob_bytes.len() as u64,
     ));
-    let dup_id = store.upsert_item(&rec)?;
+    let dup_id = store.clips().upsert_item(&rec)?;
     assert_eq!(dup_id, id);
 
-    let after_merge = store.get_item(id)?;
+    let after_merge = store.clips().get_item(id)?;
     assert!(after_merge.summary.is_favorite);
     assert_eq!(after_merge.summary.group_id, Some(grp));
     assert_eq!(after_merge.summary.alias, "protected-alias");
@@ -349,24 +376,26 @@ fn soft_delete_tombstone_resurrection_dedup_format_merge_and_atomic_sync_oplog()
     assert_eq!(after_merge.summary.tags, vec!["important".to_owned()]);
     assert!(after_merge.summary.has_native_formats);
     assert_eq!(after_merge.formats.len(), 2);
-    assert_eq!(store.group_counts()?.get(&grp).copied(), Some(1));
+    assert_eq!(store.taxonomy().group_counts()?.get(&grp).copied(), Some(1));
 
     // Soft-delete converts the row into a tombstone, hides it from all queries, GCs its format blob,
     // and records SyncOpKind::Tombstone in sync_oplog.
     let orig_uuid = after_merge.summary.sync_uuid.clone();
-    store.delete_item(id)?;
+    store.clips().delete_item(id)?;
 
-    assert_eq!(store.total_count()?, 0);
-    assert!(store.group_counts()?.is_empty());
-    assert!(store.get_item(id).is_err());
+    assert_eq!(store.clips().total_count()?, 0);
+    assert!(store.taxonomy().group_counts()?.is_empty());
+    assert!(store.clips().get_item(id).is_err());
     assert!(
         store
+            .clips()
             .query_summaries(FilterTab::All, None, "", 10)?
             .is_empty()
     );
-    assert!(store.load_hot_candidates(10)?.is_empty());
+    assert!(store.clips().load_hot_candidates(10)?.is_empty());
     assert!(
         store
+            .clips()
             .touch_if_content_hash_exists(&rec.content_hash, 3_000, true)?
             .is_none()
     );
@@ -392,15 +421,15 @@ fn soft_delete_tombstone_resurrection_dedup_format_merge_and_atomic_sync_oplog()
         CANONICAL_MIME_TEXT_PLAIN,
         b"hello sync world".to_vec(),
     )];
-    let resurrected_id = store.upsert_item(&resurrect_rec)?;
+    let resurrected_id = store.clips().upsert_item(&resurrect_rec)?;
     assert_eq!(resurrected_id, id);
-    assert_eq!(store.total_count()?, 1);
-    let resurrected = store.get_item(id)?;
+    assert_eq!(store.clips().total_count()?, 1);
+    let resurrected = store.clips().get_item(id)?;
     assert_eq!(resurrected.summary.sync_uuid, orig_uuid);
     assert_eq!(resurrected.summary.use_count, 1);
 
     // Verify sync_oplog monotonicity and complete lifecycle sequence.
-    let oplog = store.list_sync_oplog_since(0, 100)?;
+    let oplog = store.sync_oplog().list_sync_oplog_since(0, 100)?;
     assert!(oplog.len() >= 9);
     for pair in oplog.windows(2) {
         assert!(pair[0].seq < pair[1].seq, "seq must strictly increase");
@@ -485,12 +514,12 @@ fn v2_legacy_rows_backfill_deterministic_uuidv7_canonical_formats_and_favorite_l
     let store = HistoryStore::open(&db_path, blobs)?;
 
     let expected_uuid_1 = UuidV7::deterministic_from_legacy_row(100, 1, "h_txt").to_string();
-    let item1 = store.get_item(cbx_model::ClipItemId(1))?;
+    let item1 = store.clips().get_item(cbx_model::ClipItemId(1))?;
     assert_eq!(item1.summary.sync_uuid, expected_uuid_1);
     assert_eq!(item1.formats.len(), 1);
     assert_eq!(item1.formats[0].format_name, CANONICAL_MIME_TEXT_PLAIN);
 
-    let item2 = store.get_item(cbx_model::ClipItemId(2))?;
+    let item2 = store.clips().get_item(cbx_model::ClipItemId(2))?;
     let fmt_names_2: Vec<&str> = item2
         .formats
         .iter()
@@ -505,21 +534,26 @@ fn v2_legacy_rows_backfill_deterministic_uuidv7_canonical_formats_and_favorite_l
         ]
     );
 
-    let item3 = store.get_item(cbx_model::ClipItemId(3))?;
+    let item3 = store.clips().get_item(cbx_model::ClipItemId(3))?;
     assert_eq!(item3.formats.len(), 1);
     assert_eq!(item3.formats[0].format_name, CANONICAL_MIME_IMAGE_PNG);
 
-    let item4 = store.get_item(cbx_model::ClipItemId(4))?;
+    let item4 = store.clips().get_item(cbx_model::ClipItemId(4))?;
     assert_eq!(item4.formats.len(), 1);
     assert_eq!(item4.formats[0].format_name, CANONICAL_MIME_URI_LIST);
-    let files_native_batch = store.load_write_batch(cbx_model::ClipItemId(4), false, None)?;
+    let files_native_batch =
+        store
+            .clips()
+            .load_write_batch(cbx_model::ClipItemId(4), false, None)?;
     assert_eq!(
         files_native_batch.primary,
         ClipboardPayload::Files {
             paths: vec!["/tmp/a.txt".to_owned(), "/tmp/b.txt".to_owned()],
         }
     );
-    let files_plain_batch = store.load_write_batch(cbx_model::ClipItemId(4), true, None)?;
+    let files_plain_batch = store
+        .clips()
+        .load_write_batch(cbx_model::ClipItemId(4), true, None)?;
     assert_eq!(
         files_plain_batch.primary,
         ClipboardPayload::Text {
@@ -714,7 +748,9 @@ fn counterexample_v3_to_v4_migration_unpacks_large_richtext_blob_restores_masked
     assert!(!col_names.iter().any(|c| c == "blob_ref"));
 
     // 2. Large RichText item has all three canonical formats losslessly reconstructed via item_formats.
-    let rich_batch = store.load_write_batch(cbx_model::ClipItemId(1), false, None)?;
+    let rich_batch = store
+        .clips()
+        .load_write_batch(cbx_model::ClipItemId(1), false, None)?;
     assert_eq!(
         rich_batch.primary,
         ClipboardPayload::RichText {
@@ -725,7 +761,7 @@ fn counterexample_v3_to_v4_migration_unpacks_large_richtext_blob_restores_masked
     );
 
     // 3. Legacy masked_preview row has its sanitized preview restored and legacy meta_json flag removed.
-    let unmasked = store.get_item(cbx_model::ClipItemId(2))?;
+    let unmasked = store.clips().get_item(cbx_model::ClipItemId(2))?;
     assert_eq!(
         unmasked.summary.preview_text,
         "export API_KEY=ghp_AbCdEfGhIjKlMnOpQrStUvWxYz1234567890"
@@ -738,6 +774,7 @@ fn counterexample_v3_to_v4_migration_unpacks_large_richtext_blob_restores_masked
     );
     assert_eq!(
         store
+            .clips()
             .load_write_batch(cbx_model::ClipItemId(2), false, None)?
             .primary,
         ClipboardPayload::Text {

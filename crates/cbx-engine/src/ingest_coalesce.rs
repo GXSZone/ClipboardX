@@ -14,7 +14,7 @@ use cbx_storage::sha256_hex;
 /// restoration of the prior active item `A` (`A -> B -> A`) for `B` to be retracted automatically.
 pub const TRANSIENT_BORROW_MAX_MS: i64 = 300;
 
-/// Detailed persistence outcome produced by [`crate::ClipboardService::ingest_event_detailed`].
+/// Detailed persistence outcome produced by [`crate::clip_ops::ingest_event_detailed`].
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct IngestEventOutcome {
     pub id: ClipItemId,
@@ -252,7 +252,7 @@ mod tests {
     use zeroize::Zeroizing;
 
     use super::*;
-    use crate::{ClipboardCoalescer, ClipboardService, CoalesceDecision, CoreEngine, VaultService};
+    use crate::{ClipboardCoalescer, CoalesceDecision, CoreEngine, VaultService};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -310,7 +310,7 @@ mod tests {
             VaultStore::new(dir.path().join("vault.db")),
             Arc::new(DummySecretStore),
         );
-        let engine = CoreEngine::new(ClipboardService::new(history), vault, AppConfig::default())?;
+        let engine = CoreEngine::new(history, vault, AppConfig::default())?;
         Ok((dir, engine))
     }
 
@@ -385,7 +385,7 @@ mod tests {
         assert_eq!(engine.current_snapshot().total_clip_count, 1);
         assert_eq!(engine.current_snapshot().clips.len(), 1);
         assert_eq!(engine.current_snapshot().clips[0].id, id_a);
-        assert!(engine.service().get_item(id_b).is_err());
+        assert!(engine.store().clips().get_item(id_b).is_err());
         assert!(!engine.hot_index().contains(id_b));
         engine.verify_hot_index_matches_sqlite()?;
 
@@ -420,9 +420,9 @@ mod tests {
         .ok_or("expected plain revert of RichText A")?;
 
         assert_eq!(id_rich_revert, id_rich_a);
-        assert!(engine.service().get_item(id_trans_2).is_err());
+        assert!(engine.store().clips().get_item(id_trans_2).is_err());
         assert_eq!(
-            engine.service().get_item(id_rich_a)?.summary.kind,
+            engine.store().clips().get_item(id_rich_a)?.summary.kind,
             ClipKind::RichText
         );
         assert_eq!(engine.current_snapshot().total_clip_count, 2); // Only `id_a` and `id_rich_a`
@@ -459,7 +459,7 @@ mod tests {
         )?
         .ok_or("expected revert after two-step B")?;
         assert_eq!(id_revert_after_two_step, id_rich_a);
-        assert!(engine.service().get_item(id_trans_3_t).is_err());
+        assert!(engine.store().clips().get_item(id_trans_3_t).is_err());
         engine.verify_hot_index_matches_sqlite()?;
 
         Ok(())
@@ -486,7 +486,7 @@ mod tests {
             .ok_or("expected hit on OldB")?;
         assert_eq!(hit_old_b, id_old_b);
         let _ = engine.ingest_event(text_event("active-anchor-A", Some("Bob"), 3_100))?;
-        assert!(engine.service().get_item(id_old_b).is_ok());
+        assert!(engine.store().clips().get_item(id_old_b).is_ok());
         assert!(engine.hot_index().contains(id_old_b));
 
         // Case 2: `A -> LateB (new) -> A` after 301ms (> 300ms): `LateB` MUST be preserved!
@@ -494,7 +494,7 @@ mod tests {
             .ingest_event(text_event("slow-copy-301ms", Some("Bob"), 5_000))?
             .ok_or("expected LateB")?;
         let _ = engine.ingest_event(text_event("active-anchor-A", Some("Bob"), 5_301))?;
-        assert!(engine.service().get_item(id_late_b).is_ok());
+        assert!(engine.store().clips().get_item(id_late_b).is_ok());
         assert!(engine.hot_index().contains(id_late_b));
 
         // Case 3: Each user protection attribute (favorite, top-pin, group, alias, tag, derived_text)
@@ -525,8 +525,8 @@ mod tests {
                 }
                 4 => {
                     engine
-                        .service()
                         .store()
+                        .taxonomy()
                         .add_item_tag(id_protected, "keep", base_ts + 50)?;
                     engine.reload_from_storage()?;
                     // Re-establish `A -> protected` sequence check directly on storage metadata:
@@ -539,7 +539,7 @@ mod tests {
             let _ =
                 engine.ingest_event(text_event("active-anchor-A", Some("Bob"), base_ts + 100))?;
             assert!(
-                engine.service().get_item(id_protected).is_ok(),
+                engine.store().clips().get_item(id_protected).is_ok(),
                 "protected item mode={mode} must never be retracted"
             );
             assert!(
@@ -804,7 +804,7 @@ mod tests {
                         .map_err(|e| TestCaseError::fail(e.to_string()))?;
 
                     for &protected_id in &must_survive {
-                        if engine.service().get_item(protected_id).is_err() {
+                        if engine.store().clips().get_item(protected_id).is_err() {
                             return Err(TestCaseError::fail(format!(
                                 "must-survive item {protected_id:?} was unexpectedly deleted!"
                             )));

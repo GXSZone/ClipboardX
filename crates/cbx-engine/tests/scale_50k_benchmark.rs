@@ -6,7 +6,7 @@
 //!    URLs, hex colors, and native raw formats) with 100% retention of early top-pinned,
 //!    favorited, grouped, and `#tagged` records across both [`HotIndex`] and `prune_retention`.
 //! 2. Five-dimensional search accuracy, latency budgets, and 100% result equivalence between
-//!    full-mirror [`HotIndex`] queries, hybrid [`CoreEngine`] queries, and [`ClipboardService`]
+//!    full-mirror [`HotIndex`] queries, hybrid [`CoreEngine`] queries, and [`cbx_engine::cold_query`]
 //!    SQLite cold-storage fallback across keyword + `u64` bitmask pre-filtering, pinyin recall,
 //!    subsequence fuzzy matching, bounded `/regex/`, and multi-tag `tag:alpha tag:beta|gamma`
 //!    `AND/OR` filtering.
@@ -237,8 +237,8 @@ fn scale_50k_multiformat_hydration_five_dim_search_parity_and_protected_eviction
     let dir = TempDirGuard::new("gate_50k")?;
     let db_path = dir.path().join("history.db");
     let (service, vault) = open_services(dir.path())?;
-    let store = service.store();
-    let group_id = store.create_group("CoreInfra", 500)?;
+    let store = &service;
+    let group_id = store.taxonomy().create_group("CoreInfra", 500)?;
 
     // Batch-populate 50,000 multi-format rows inside one explicit SQLite transaction so FTS5
     // triggers, `item_formats`, `favorite_locks` triggers, and `item_tags` populate atomically.
@@ -348,7 +348,7 @@ fn scale_50k_multiformat_hydration_five_dim_search_parity_and_protected_eviction
     }
 
     // Attach `#tags` on both earliest cold-range IDs (`15, 19, 23, 27`) and a hot-window ID (`49_500`).
-    store.set_item_tags(
+    store.taxonomy().set_item_tags(
         ClipItemId(15),
         &[
             "#alpha".to_owned(),
@@ -357,20 +357,24 @@ fn scale_50k_multiformat_hydration_five_dim_search_parity_and_protected_eviction
         ],
         1_600_000,
     )?;
-    store.set_item_tags(
+    store.taxonomy().set_item_tags(
         ClipItemId(19),
         &["#alpha".to_owned(), "#gamma".to_owned()],
         1_600_001,
     )?;
-    store.set_item_tags(ClipItemId(23), &["#alpha".to_owned()], 1_600_002)?;
-    store.set_item_tags(ClipItemId(27), &["#beta".to_owned()], 1_600_003)?;
-    store.set_item_tags(
+    store
+        .taxonomy()
+        .set_item_tags(ClipItemId(23), &["#alpha".to_owned()], 1_600_002)?;
+    store
+        .taxonomy()
+        .set_item_tags(ClipItemId(27), &["#beta".to_owned()], 1_600_003)?;
+    store.taxonomy().set_item_tags(
         ClipItemId(49_500),
         &["#Alpha".to_owned(), "#Beta".to_owned()],
         1_600_004,
     )?;
 
-    assert_eq!(store.total_count()?, TOTAL_BENCHMARK_ITEMS as u64);
+    assert_eq!(store.clips().total_count()?, TOTAL_BENCHMARK_ITEMS as u64);
 
     // 1. Measure `CoreEngine` + `HotIndex` (`DEFAULT_HOT_INDEX_SOFT_CAP = 5,000`) cold startup hydration.
     let config = AppConfig::default();
@@ -411,7 +415,9 @@ fn scale_50k_multiformat_hydration_five_dim_search_parity_and_protected_eviction
     }
 
     // 2. Build a 50,000-row full-mirror `HotIndex` oracle to verify 100% parity with SQLite fallback.
-    let all_50k_candidates = store.load_hot_candidates(TOTAL_BENCHMARK_ITEMS as usize)?;
+    let all_50k_candidates = store
+        .clips()
+        .load_hot_candidates(TOTAL_BENCHMARK_ITEMS as usize)?;
     assert_eq!(all_50k_candidates.len(), TOTAL_BENCHMARK_ITEMS as usize);
     let full_mirror = HotIndex::from_candidates(
         all_50k_candidates,
@@ -457,7 +463,8 @@ fn scale_50k_multiformat_hydration_five_dim_search_parity_and_protected_eviction
         );
 
         let oracle_hits = full_mirror.query(FilterTab::All, None, q, true, fixed_ctx, 50);
-        let sqlite_hits = service.query_summaries_with_search_context(
+        let sqlite_hits = cbx_engine::query_summaries_with_search_context(
+            &service,
             FilterTab::All,
             None,
             q,
@@ -507,11 +514,11 @@ fn scale_50k_multiformat_hydration_five_dim_search_parity_and_protected_eviction
             "protected record {pid} lost from HotIndex after 50k prune_retention"
         );
         assert!(
-            store.get_item(pid).is_ok(),
+            store.clips().get_item(pid).is_ok(),
             "protected record {pid} lost from SQLite active state after 50k prune_retention"
         );
     }
-    assert!(store.get_item(ClipItemId(49_500)).is_ok());
+    assert!(store.clips().get_item(ClipItemId(49_500)).is_ok());
 
     let snap = engine.current_snapshot();
     assert_eq!(

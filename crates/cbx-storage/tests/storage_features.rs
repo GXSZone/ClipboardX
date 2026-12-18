@@ -72,50 +72,67 @@ fn pin_ordering_compaction_moves_hot_candidates_and_eviction_exemption() -> Test
     let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
     assert_eq!(store.pragma_temp_store()?, 2);
 
-    let id_a = store.upsert_item(&make_text_record("alpha item", 1_000))?;
-    let id_b = store.upsert_item(&make_text_record("beta item", 2_000))?;
-    let id_c = store.upsert_item(&make_text_record("gamma item", 3_000))?;
-    let id_d = store.upsert_item(&make_text_record("delta item", 4_000))?;
+    let id_a = store
+        .clips()
+        .upsert_item(&make_text_record("alpha item", 1_000))?;
+    let id_b = store
+        .clips()
+        .upsert_item(&make_text_record("beta item", 2_000))?;
+    let id_c = store
+        .clips()
+        .upsert_item(&make_text_record("gamma item", 3_000))?;
+    let id_d = store
+        .clips()
+        .upsert_item(&make_text_record("delta item", 4_000))?;
 
     // Pin A, C, B in that order -> slots 1, 2, 3.
-    assert_eq!(store.pin_item(id_a)?, 1);
-    assert_eq!(store.pin_item(id_c)?, 2);
-    assert_eq!(store.pin_item(id_b)?, 3);
+    assert_eq!(store.clips().pin_item(id_a)?, 1);
+    assert_eq!(store.clips().pin_item(id_c)?, 2);
+    assert_eq!(store.clips().pin_item(id_b)?, 3);
     // Re-pinning an already-pinned item is idempotent.
-    assert_eq!(store.pin_item(id_c)?, 2);
-    assert_eq!(store.list_pinned_ids()?, vec![id_a, id_c, id_b]);
+    assert_eq!(store.clips().pin_item(id_c)?, 2);
+    assert_eq!(store.clips().list_pinned_ids()?, vec![id_a, id_c, id_b]);
 
     // Move B up -> [A, B, C].
-    assert_eq!(store.move_pinned_item(id_b, PinMoveDirection::Up)?, Some(2));
-    assert_eq!(store.list_pinned_ids()?, vec![id_a, id_b, id_c]);
+    assert_eq!(
+        store.clips().move_pinned_item(id_b, PinMoveDirection::Up)?,
+        Some(2)
+    );
+    assert_eq!(store.clips().list_pinned_ids()?, vec![id_a, id_b, id_c]);
 
     // Move C to top -> [C, A, B].
     assert_eq!(
-        store.move_pinned_item(id_c, PinMoveDirection::Top)?,
+        store
+            .clips()
+            .move_pinned_item(id_c, PinMoveDirection::Top)?,
         Some(1)
     );
-    assert_eq!(store.list_pinned_ids()?, vec![id_c, id_a, id_b]);
+    assert_eq!(store.clips().list_pinned_ids()?, vec![id_c, id_a, id_b]);
 
     // Move C down -> [A, C, B].
     assert_eq!(
-        store.move_pinned_item(id_c, PinMoveDirection::Down)?,
+        store
+            .clips()
+            .move_pinned_item(id_c, PinMoveDirection::Down)?,
         Some(2)
     );
-    assert_eq!(store.list_pinned_ids()?, vec![id_a, id_c, id_b]);
+    assert_eq!(store.clips().list_pinned_ids()?, vec![id_a, id_c, id_b]);
 
     // Move B directly to index 0 -> [B, A, C].
-    assert_eq!(store.move_pinned_to(id_b, 0)?, Some(1));
-    assert_eq!(store.list_pinned_ids()?, vec![id_b, id_a, id_c]);
+    assert_eq!(store.clips().move_pinned_to(id_b, 0)?, Some(1));
+    assert_eq!(store.clips().list_pinned_ids()?, vec![id_b, id_a, id_c]);
 
     // Moving unpinned D returns None.
-    assert_eq!(store.move_pinned_to(id_d, 0)?, None);
+    assert_eq!(store.clips().move_pinned_to(id_d, 0)?, None);
 
     // Hot candidates and summary queries place top-pinned items first in pin_order ASC.
-    let hot = store.load_hot_candidates(10)?;
+    let hot = store.clips().load_hot_candidates(10)?;
     let hot_ids: Vec<_> = hot.iter().map(|c| c.summary.id).collect();
     assert_eq!(hot_ids, vec![id_b, id_a, id_c, id_d]);
 
-    let listed = store.query_summaries(FilterTab::All, None, "", 10)?;
+    let listed = store
+        .clips()
+        .query_summaries(FilterTab::All, None, "", 10)?;
     let ids: Vec<_> = listed.iter().map(|s| s.id).collect();
     assert_eq!(ids, vec![id_b, id_a, id_c, id_d]);
     assert_eq!(listed[0].pin_order, Some(1));
@@ -124,12 +141,12 @@ fn pin_ordering_compaction_moves_hot_candidates_and_eviction_exemption() -> Test
     assert_eq!(listed[3].pin_order, None);
 
     // Unpin middle item A -> remaining [B, C] compact to slots 1, 2.
-    assert!(store.unpin_item(id_a)?);
-    assert!(!store.unpin_item(id_a)?);
-    assert_eq!(store.list_pinned_ids()?, vec![id_b, id_c]);
-    assert_eq!(store.get_item(id_b)?.summary.pin_order, Some(1));
-    assert_eq!(store.get_item(id_c)?.summary.pin_order, Some(2));
-    assert_eq!(store.get_item(id_a)?.summary.pin_order, None);
+    assert!(store.clips().unpin_item(id_a)?);
+    assert!(!store.clips().unpin_item(id_a)?);
+    assert_eq!(store.clips().list_pinned_ids()?, vec![id_b, id_c]);
+    assert_eq!(store.clips().get_item(id_b)?.summary.pin_order, Some(1));
+    assert_eq!(store.clips().get_item(id_c)?.summary.pin_order, Some(2));
+    assert_eq!(store.clips().get_item(id_a)?.summary.pin_order, None);
 
     // Retention pruning and clear_unpinned must never delete top-pinned B & C.
     let aggressive = RetentionPolicy {
@@ -137,19 +154,23 @@ fn pin_ordering_compaction_moves_hot_candidates_and_eviction_exemption() -> Test
         max_items: 1,
         max_item_bytes: 1024 * 1024,
     };
-    let pruned = store.prune_retention(&aggressive, 100 * 86_400_000)?;
+    let pruned = store
+        .retention()
+        .prune_retention(&aggressive, 100 * 86_400_000)?;
     assert_eq!(pruned, 2);
-    assert_eq!(store.total_count()?, 2);
+    assert_eq!(store.clips().total_count()?, 2);
 
     // Re-insert an unpinned item and clear_unpinned -> only the unpinned item is removed.
-    let _id_e = store.upsert_item(&make_text_record("ephemeral item", 5_000))?;
-    assert_eq!(store.clear_unprotected()?, 1);
-    assert_eq!(store.list_pinned_ids()?, vec![id_b, id_c]);
+    let _id_e = store
+        .clips()
+        .upsert_item(&make_text_record("ephemeral item", 5_000))?;
+    assert_eq!(store.retention().clear_unprotected()?, 1);
+    assert_eq!(store.clips().list_pinned_ids()?, vec![id_b, id_c]);
 
     // Deleting a top-pinned item compacts remaining pin_order slots with no gaps (#1, #2 -> #1).
-    store.delete_item(id_b)?;
-    assert_eq!(store.list_pinned_ids()?, vec![id_c]);
-    assert_eq!(store.get_item(id_c)?.summary.pin_order, Some(1));
+    store.clips().delete_item(id_b)?;
+    assert_eq!(store.clips().list_pinned_ids()?, vec![id_c]);
+    assert_eq!(store.clips().get_item(id_c)?.summary.pin_order, Some(1));
 
     Ok(())
 }
@@ -210,7 +231,9 @@ fn lossless_v1_to_v2_migration_paste_usage_and_disk_reclaim() -> TestResult {
     let store = HistoryStore::open(&db_path, blobs)?;
     assert_eq!(store.pragma_temp_store()?, 2);
 
-    let candidates = store.query_search_candidates(FilterTab::All, None, "", false, 10)?;
+    let candidates = store
+        .clips()
+        .query_search_candidates(FilterTab::All, None, "", false, 10)?;
     assert_eq!(candidates.len(), 1);
     assert_eq!(candidates[0].summary.preview_text, "legacy row");
     assert_eq!(candidates[0].summary.pin_order, None);
@@ -218,11 +241,25 @@ fn lossless_v1_to_v2_migration_paste_usage_and_disk_reclaim() -> TestResult {
     assert_eq!(candidates[0].paste_apps_json, "{}");
 
     let legacy_id = candidates[0].summary.id;
-    assert!(store.record_paste_usage(legacy_id, Some("VSCode"), 5_000, true)?);
-    assert!(store.record_paste_usage(legacy_id, Some("vscode"), 6_000, true)?);
-    assert!(!store.record_paste_usage(legacy_id, Some("Terminal"), 7_000, false)?);
+    assert!(
+        store
+            .clips()
+            .record_paste_usage(legacy_id, Some("VSCode"), 5_000, true)?
+    );
+    assert!(
+        store
+            .clips()
+            .record_paste_usage(legacy_id, Some("vscode"), 6_000, true)?
+    );
+    assert!(
+        !store
+            .clips()
+            .record_paste_usage(legacy_id, Some("Terminal"), 7_000, false)?
+    );
 
-    let updated = store.query_search_candidates(FilterTab::All, None, "", false, 10)?;
+    let updated = store
+        .clips()
+        .query_search_candidates(FilterTab::All, None, "", false, 10)?;
     assert_eq!(updated[0].paste_count, 3);
     assert_eq!(updated[0].last_pasted_at_ms, Some(7_000));
     let apps: std::collections::HashMap<String, u32> =
@@ -304,17 +341,30 @@ fn move_to_top_on_use_promotes_unpinned_and_preserves_pinned_order() -> TestResu
     let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
     let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
 
-    let pin_first = store.upsert_item(&make_text_record("pinned first", 1_000))?;
-    let pin_second = store.upsert_item(&make_text_record("pinned second", 2_000))?;
-    let old_unpinned = store.upsert_item(&make_text_record("old unpinned", 3_000))?;
-    let new_unpinned = store.upsert_item(&make_text_record("new unpinned", 4_000))?;
+    let pin_first = store
+        .clips()
+        .upsert_item(&make_text_record("pinned first", 1_000))?;
+    let pin_second = store
+        .clips()
+        .upsert_item(&make_text_record("pinned second", 2_000))?;
+    let old_unpinned = store
+        .clips()
+        .upsert_item(&make_text_record("old unpinned", 3_000))?;
+    let new_unpinned = store
+        .clips()
+        .upsert_item(&make_text_record("new unpinned", 4_000))?;
 
-    store.pin_item(pin_first)?;
-    store.pin_item(pin_second)?;
+    store.clips().pin_item(pin_first)?;
+    store.clips().pin_item(pin_second)?;
 
     // Disabled: using an older unpinned item keeps its original position.
-    assert!(!store.record_paste_usage(old_unpinned, Some("Notes"), 5_000, false)?);
+    assert!(
+        !store
+            .clips()
+            .record_paste_usage(old_unpinned, Some("Notes"), 5_000, false)?
+    );
     let ids_after_disabled: Vec<_> = store
+        .clips()
         .query_search_candidates(FilterTab::All, None, "", false, 10)?
         .into_iter()
         .map(|c| c.summary.id)
@@ -325,8 +375,13 @@ fn move_to_top_on_use_promotes_unpinned_and_preserves_pinned_order() -> TestResu
     );
 
     // Enabled: using an older unpinned item moves it to the top of unpinned items (below pinned).
-    assert!(store.record_paste_usage(old_unpinned, Some("Notes"), 3_500, true)?);
+    assert!(
+        store
+            .clips()
+            .record_paste_usage(old_unpinned, Some("Notes"), 3_500, true)?
+    );
     let ids_after_enabled: Vec<_> = store
+        .clips()
         .query_search_candidates(FilterTab::All, None, "", false, 10)?
         .into_iter()
         .map(|c| c.summary.id)
@@ -337,8 +392,13 @@ fn move_to_top_on_use_promotes_unpinned_and_preserves_pinned_order() -> TestResu
     );
 
     // Using the second pinned item with move_to_top=true must NOT alter pinned item order.
-    assert!(!store.record_paste_usage(pin_second, Some("Notes"), 9_000, true)?);
+    assert!(
+        !store
+            .clips()
+            .record_paste_usage(pin_second, Some("Notes"), 9_000, true)?
+    );
     let ids_after_pinned_use: Vec<_> = store
+        .clips()
         .query_search_candidates(FilterTab::All, None, "", false, 10)?
         .into_iter()
         .map(|c| c.summary.id)
@@ -361,12 +421,13 @@ fn counterexample_touch_promotes_monotonically_and_orphan_blob_sweep_protects_li
 
     let older_rec = make_text_record("older item", 1_000);
     let newer_rec = make_text_record("newer item", 10_000);
-    let older_id = store.upsert_item(&older_rec)?;
-    let _newer_id = store.upsert_item(&newer_rec)?;
+    let older_id = store.clips().upsert_item(&older_rec)?;
+    let _newer_id = store.clips().upsert_item(&newer_rec)?;
 
     // Even if system clock regresses (now_ms = 5_000 < 10_000), move_to_top must strictly promote
     // `older_id` above `newer_id`.
     let touched = store
+        .clips()
         .touch_if_content_hash_exists(&older_rec.content_hash, 5_000, true)?
         .ok_or("expected touched item")?;
     assert_eq!(touched.id, older_id);
@@ -380,7 +441,7 @@ fn counterexample_touch_promotes_monotonically_and_orphan_blob_sweep_protects_li
         live_hash.clone(),
         b"live-payload-bytes".len() as u64,
     )];
-    store.upsert_item(&live_rec)?;
+    store.clips().upsert_item(&live_rec)?;
 
     let orphan_hash = "ab".repeat(32);
     let orphan_dir = blobs_dir.join("ab");
@@ -390,14 +451,18 @@ fn counterexample_touch_promotes_monotonically_and_orphan_blob_sweep_protects_li
 
     // With a 1-hour min_age, the freshly written orphan is protected from premature GC.
     assert_eq!(
-        store.sweep_orphan_blobs(&blobs_dir, std::time::Duration::from_secs(3_600))?,
+        store
+            .retention()
+            .sweep_orphan_blobs(&blobs_dir, std::time::Duration::from_secs(3_600))?,
         0
     );
     assert!(orphan_path.exists());
 
     // With min_age == 0, the unreferenced orphan is swept while the live blob remains intact.
     assert_eq!(
-        store.sweep_orphan_blobs(&blobs_dir, std::time::Duration::ZERO)?,
+        store
+            .retention()
+            .sweep_orphan_blobs(&blobs_dir, std::time::Duration::ZERO)?,
         1
     );
     assert!(!orphan_path.exists());
@@ -411,50 +476,58 @@ fn counterexample_rename_and_delete_group_enforce_constraints_and_emit_sync_oplo
     let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
     let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
 
-    let work_id = store.create_group("Work", 1_000)?;
-    let personal_id = store.create_group("Personal", 2_000)?;
-    let clip_a = store.upsert_item(&make_text_record("grouped alpha", 3_000))?;
-    let clip_b = store.upsert_item(&make_text_record("grouped beta", 4_000))?;
-    store.assign_group_batch(&[clip_a, clip_b], Some(work_id))?;
+    let work_id = store.taxonomy().create_group("Work", 1_000)?;
+    let personal_id = store.taxonomy().create_group("Personal", 2_000)?;
+    let clip_a = store
+        .clips()
+        .upsert_item(&make_text_record("grouped alpha", 3_000))?;
+    let clip_b = store
+        .clips()
+        .upsert_item(&make_text_record("grouped beta", 4_000))?;
+    store
+        .taxonomy()
+        .assign_group_batch(&[clip_a, clip_b], Some(work_id))?;
 
     // Advance watermark past initial creation/assignment.
-    let (_, baseline_seq) = store.export_sync_events_since(0, 100)?;
+    let (_, baseline_seq) = store.sync_oplog().export_sync_events_since(0, 100)?;
 
     // Reject empty, whitespace, control characters, overlong names, conflicts, and unknown IDs.
     assert!(matches!(
-        store.rename_group(work_id, "   \t "),
+        store.taxonomy().rename_group(work_id, "   \t "),
         Err(StorageError::Database(_))
     ));
     assert!(matches!(
-        store.rename_group(work_id, "Work\nInjected"),
+        store.taxonomy().rename_group(work_id, "Work\nInjected"),
         Err(StorageError::Database(_))
     ));
     let too_long = "g".repeat(MAX_GROUP_NAME_CHARS + 1);
     assert!(matches!(
-        store.rename_group(work_id, &too_long),
+        store.taxonomy().rename_group(work_id, &too_long),
         Err(StorageError::Database(_))
     ));
     assert!(matches!(
-        store.rename_group(work_id, "Personal"),
+        store.taxonomy().rename_group(work_id, "Personal"),
         Err(StorageError::Conflict(_))
     ));
     assert!(matches!(
-        store.rename_group(GroupId(99_999), "Ghost"),
+        store.taxonomy().rename_group(GroupId(99_999), "Ghost"),
         Err(StorageError::NotFound(_))
     ));
 
     // Idempotent rename with surrounding whitespace emits zero extra oplog rows.
-    assert_eq!(store.rename_group(work_id, "  Work  ")?, "Work");
-    let (idempotent_events, idempotent_seq) = store.export_sync_events_since(baseline_seq, 100)?;
+    assert_eq!(store.taxonomy().rename_group(work_id, "  Work  ")?, "Work");
+    let (idempotent_events, idempotent_seq) = store
+        .sync_oplog()
+        .export_sync_events_since(baseline_seq, 100)?;
     assert!(idempotent_events.is_empty());
     assert_eq!(idempotent_seq, baseline_seq);
 
     // Valid rename updates group row, preserves clip group membership, and emits sync oplog rows.
     assert_eq!(
-        store.rename_group(work_id, "  Engineering  ")?,
+        store.taxonomy().rename_group(work_id, "  Engineering  ")?,
         "Engineering"
     );
-    let groups = store.list_groups()?;
+    let groups = store.taxonomy().list_groups()?;
     assert!(
         groups
             .iter()
@@ -465,10 +538,18 @@ fn counterexample_rename_and_delete_group_enforce_constraints_and_emit_sync_oplo
             .iter()
             .any(|g| g.id == personal_id && g.name == "Personal")
     );
-    assert_eq!(store.get_item(clip_a)?.summary.group_id, Some(work_id));
-    assert_eq!(store.get_item(clip_b)?.summary.group_id, Some(work_id));
+    assert_eq!(
+        store.clips().get_item(clip_a)?.summary.group_id,
+        Some(work_id)
+    );
+    assert_eq!(
+        store.clips().get_item(clip_b)?.summary.group_id,
+        Some(work_id)
+    );
 
-    let (rename_events, after_rename_seq) = store.export_sync_events_since(baseline_seq, 100)?;
+    let (rename_events, after_rename_seq) = store
+        .sync_oplog()
+        .export_sync_events_since(baseline_seq, 100)?;
     assert_eq!(rename_events.len(), 3);
     assert!(rename_events.iter().any(|ev| {
         ev.group_op
@@ -490,12 +571,20 @@ fn counterexample_rename_and_delete_group_enforce_constraints_and_emit_sync_oplo
     }
 
     // Deleting the group preserves both clips as ungrouped and emits sync oplog updates clearing group_name.
-    store.delete_group(work_id)?;
-    assert!(!store.list_groups()?.iter().any(|g| g.id == work_id));
-    assert_eq!(store.get_item(clip_a)?.summary.group_id, None);
-    assert_eq!(store.get_item(clip_b)?.summary.group_id, None);
+    store.taxonomy().delete_group(work_id)?;
+    assert!(
+        !store
+            .taxonomy()
+            .list_groups()?
+            .iter()
+            .any(|g| g.id == work_id)
+    );
+    assert_eq!(store.clips().get_item(clip_a)?.summary.group_id, None);
+    assert_eq!(store.clips().get_item(clip_b)?.summary.group_id, None);
 
-    let (delete_events, _) = store.export_sync_events_since(after_rename_seq, 100)?;
+    let (delete_events, _) = store
+        .sync_oplog()
+        .export_sync_events_since(after_rename_seq, 100)?;
     assert_eq!(delete_events.len(), 3);
     assert!(delete_events.iter().any(|ev| {
         ev.group_op

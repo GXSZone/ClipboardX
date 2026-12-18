@@ -153,7 +153,6 @@ fn perf_hot_index_and_config_read_smoke_budget() {
 fn perf_lazy_hidden_snapshot_materializes_on_wakeup_and_cuts_background_write_overhead()
 -> Result<(), Box<dyn std::error::Error>> {
     use cbx_engine::engine::CoreEngine;
-    use cbx_engine::service::ClipboardService;
     use cbx_engine::vault_service::VaultService;
     use cbx_model::VaultUnlockPolicy;
     use cbx_storage::{BlobStore, HistoryStore, OsSecretStore, VaultStore};
@@ -162,7 +161,7 @@ fn perf_lazy_hidden_snapshot_materializes_on_wakeup_and_cuts_background_write_ov
     let root = dir.path();
     let blobs = BlobStore::new(root.join("blobs"))?;
     let store = HistoryStore::open(&root.join("history.db"), Arc::new(blobs))?;
-    let service = ClipboardService::new(store);
+    let service = store;
     let vault_store = VaultStore::new(root.join("vault.db"));
     vault_store.set_lock_config(VaultUnlockPolicy::OncePerSession, 15);
     vault_store.init_with_passphrase(b"BenchVaultPass#2026", None)?;

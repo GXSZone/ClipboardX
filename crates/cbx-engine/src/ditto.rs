@@ -35,7 +35,7 @@ pub fn import_ditto_database(
         .unwrap_or(0);
 
     // 1. Pre-load existing ClipboardX groups for case-insensitive name reconciliation.
-    let existing_groups = history.list_groups()?;
+    let existing_groups = history.taxonomy().list_groups()?;
     let mut name_to_group: HashMap<String, GroupId> = existing_groups
         .into_iter()
         .map(|g| (g.name.to_lowercase(), g.id))
@@ -61,7 +61,7 @@ pub fn import_ditto_database(
                         } else {
                             now_ms
                         };
-                        let new_id = history.create_group(&g.name, ts)?;
+                        let new_id = history.taxonomy().create_group(&g.name, ts)?;
                         name_to_group.insert(key, new_id);
                         groups_created += 1;
                         new_id
@@ -91,7 +91,7 @@ pub fn import_ditto_database(
                     };
                     record.preview_text = sanitize_preview_text(&record.preview_text);
 
-                    let inserted = history.import_item_with_options(
+                    let inserted = history.clips().import_item_with_options(
                         &record,
                         &ImportClipOptions {
                             is_favorite: clip.is_favorite,
@@ -164,7 +164,7 @@ mod tests {
     use rusqlite::{Connection, params};
 
     use super::*;
-    use crate::service::ClipboardService;
+    use crate::clip_ops::ingest_event;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -183,11 +183,11 @@ mod tests {
         let dir = temp_ditto_dir("richtext_hash_align")?;
         let blobs = BlobStore::new(dir.join("blobs"))?;
         let store = HistoryStore::open(&dir.join("history.db"), Arc::new(blobs))?;
-        let svc = ClipboardService::new(store.clone());
 
         let plain = "RichText Dedup Sample";
         let html = "<b>RichText Dedup Sample</b>";
-        svc.ingest_event(
+        ingest_event(
+            &store,
             CapturedClipboardEvent {
                 payload: ClipboardPayload::RichText {
                     plain: plain.to_owned(),
@@ -232,7 +232,7 @@ mod tests {
         let stats = import_ditto_database(&store, &ditto_path)?;
         assert_eq!(stats.imported_items, 0);
         assert_eq!(stats.skipped_duplicates, 1);
-        assert_eq!(store.total_count()?, 1);
+        assert_eq!(store.clips().total_count()?, 1);
 
         let _ = fs::remove_dir_all(dir);
         Ok(())

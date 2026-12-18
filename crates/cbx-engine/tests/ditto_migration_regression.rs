@@ -10,7 +10,7 @@ use std::sync::Arc;
 mod common;
 use common::TempDirGuard;
 
-use cbx_engine::{ClipboardService, import_ditto_database};
+use cbx_engine::import_ditto_database;
 use cbx_model::{ClipKind, ClipboardPayload, ClipboardXError, FilterTab, StorageError};
 use cbx_storage::HistoryStore;
 use cbx_storage::{BlobStore, sha256_hex};
@@ -127,13 +127,7 @@ fn property_ditto_favorites_match_any_positive_sticky_column_or_retention_flag()
         import_ditto_database(&store, &source)?.imported_items,
         count
     );
-    let rows = ClipboardService::new(store).query_summaries(
-        FilterTab::Favorites,
-        None,
-        "",
-        false,
-        count,
-    )?;
+    let rows = cbx_engine::query_summaries(&store, FilterTab::Favorites, None, "", false, count)?;
     let actual: BTreeSet<_> = rows.into_iter().map(|row| row.preview_text).collect();
     assert_eq!(actual, expected);
     Ok(())
@@ -209,8 +203,8 @@ fn regression_real_sticky_columns_and_group_pinning_to_favorites() -> TestResult
     assert_eq!(stats.imported_items, 6);
     assert_eq!(stats.skipped_duplicates, 0);
 
-    let svc = ClipboardService::new(store);
-    let groups = svc.list_groups()?;
+    let svc = store;
+    let groups = svc.taxonomy().list_groups()?;
     let ops_group_id = groups
         .iter()
         .find(|g| g.name == "Ops Commands")
@@ -222,7 +216,7 @@ fn regression_real_sticky_columns_and_group_pinning_to_favorites() -> TestResult
         .map(|g| g.id)
         .ok_or("expected Scratch group to exist")?;
 
-    let favorites = svc.query_summaries(FilterTab::Favorites, None, "", false, 20)?;
+    let favorites = cbx_engine::query_summaries(&svc, FilterTab::Favorites, None, "", false, 20)?;
     let fav_previews: BTreeSet<String> =
         favorites.iter().map(|it| it.preview_text.clone()).collect();
     assert_eq!(
@@ -243,7 +237,7 @@ fn regression_real_sticky_columns_and_group_pinning_to_favorites() -> TestResult
     assert_eq!(group_pinned.group_id, Some(ops_group_id));
     assert_eq!(group_pinned.alias, "k8s-pods");
 
-    let unpinned_all = svc.query_summaries(FilterTab::All, None, "", true, 20)?;
+    let unpinned_all = cbx_engine::query_summaries(&svc, FilterTab::All, None, "", true, 20)?;
     let unpinned_previews: BTreeSet<String> = unpinned_all
         .iter()
         .map(|it| it.preview_text.clone())
@@ -257,7 +251,7 @@ fn regression_real_sticky_columns_and_group_pinning_to_favorites() -> TestResult
     );
 
     let scratch_items =
-        svc.query_summaries(FilterTab::All, Some(scratch_group_id), "", false, 20)?;
+        cbx_engine::query_summaries(&svc, FilterTab::All, Some(scratch_group_id), "", false, 20)?;
     assert_eq!(scratch_items.len(), 1);
     assert_eq!(scratch_items[0].preview_text, "normal-unpinned-negative");
     assert!(!scratch_items[0].is_favorite);
@@ -344,8 +338,8 @@ fn regression_mixed_payloads_text_richtext_png_cf_dib_and_readonly_source() -> T
     assert_eq!(stats.imported_items, 4);
     assert_eq!(stats.skipped_unsupported, 0);
 
-    let svc = ClipboardService::new(store);
-    let all = svc.query_summaries(FilterTab::All, None, "", false, 20)?;
+    let svc = store;
+    let all = cbx_engine::query_summaries(&svc, FilterTab::All, None, "", false, 20)?;
     assert_eq!(all.len(), 4);
 
     let plain_summary = all
@@ -354,7 +348,9 @@ fn regression_mixed_payloads_text_richtext_png_cf_dib_and_readonly_source() -> T
         .ok_or("missing imported plain text clip")?;
     assert_eq!(plain_summary.kind, ClipKind::Text);
     assert_eq!(
-        svc.load_payload_for_paste(plain_summary.id, false)?,
+        svc.clips()
+            .load_write_batch(plain_summary.id, false, None)?
+            .primary,
         ClipboardPayload::Text {
             plain: "Full Unicode Text Payload 你好".to_owned(),
         }
@@ -365,7 +361,11 @@ fn regression_mixed_payloads_text_richtext_png_cf_dib_and_readonly_source() -> T
         .find(|s| s.alias == "rich-note")
         .ok_or("missing imported rich text clip")?;
     assert_eq!(rich_summary.kind, ClipKind::RichText);
-    match svc.load_payload_for_paste(rich_summary.id, false)? {
+    match svc
+        .clips()
+        .load_write_batch(rich_summary.id, false, None)?
+        .primary
+    {
         ClipboardPayload::RichText { plain, html, rtf } => {
             assert_eq!(plain, "Rich Body");
             assert_eq!(html.as_deref(), Some("<p><strong>Rich Body</strong></p>"));
@@ -384,7 +384,11 @@ fn regression_mixed_payloads_text_richtext_png_cf_dib_and_readonly_source() -> T
         .find(|s| s.alias == "png-img")
         .ok_or("missing imported PNG clip")?;
     assert_eq!(png_summary.kind, ClipKind::Image);
-    match svc.load_payload_for_paste(png_summary.id, false)? {
+    match svc
+        .clips()
+        .load_write_batch(png_summary.id, false, None)?
+        .primary
+    {
         ClipboardPayload::Image {
             png_bytes,
             width,
@@ -406,7 +410,11 @@ fn regression_mixed_payloads_text_richtext_png_cf_dib_and_readonly_source() -> T
         .find(|s| s.alias == "dib-img")
         .ok_or("missing imported CF_DIB clip")?;
     assert_eq!(dib_summary.kind, ClipKind::Image);
-    match svc.load_payload_for_paste(dib_summary.id, false)? {
+    match svc
+        .clips()
+        .load_write_batch(dib_summary.id, false, None)?
+        .primary
+    {
         ClipboardPayload::Image {
             png_bytes,
             width,
@@ -511,9 +519,9 @@ fn regression_idempotent_reimport_and_sha256_content_dedup() -> TestResult {
     assert_eq!(third.imported_items, 1);
     assert_eq!(third.skipped_duplicates, 4);
 
-    let svc = ClipboardService::new(store);
-    assert_eq!(svc.total_count()?, 3);
-    assert_eq!(svc.list_groups()?.len(), 1);
+    let svc = store;
+    assert_eq!(svc.clips().total_count()?, 3);
+    assert_eq!(svc.taxonomy().list_groups()?.len(), 1);
     Ok(())
 }
 

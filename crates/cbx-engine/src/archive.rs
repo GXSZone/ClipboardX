@@ -248,8 +248,8 @@ impl CbxArchive {
                 .map_err(|err| ArchiveError::Io(format!("create backup dir failed: {err}")))?;
         }
 
-        let groups = history.list_groups()?;
-        let exported_pairs = history.export_all_items_with_formats()?;
+        let groups = history.taxonomy().list_groups()?;
+        let exported_pairs = history.clips().export_all_items_with_formats()?;
 
         let mut blobs_raw = BTreeMap::new();
         let mut history_items = Vec::with_capacity(exported_pairs.len());
@@ -576,12 +576,12 @@ impl CbxArchive {
             .map_err(|err| ArchiveError::InvalidFormat(format!("corrupt bundle payload: {err}")))?;
 
         // 1. Recreate groups and map old group IDs to local DB group IDs.
-        let existing_groups = history.list_groups()?;
+        let existing_groups = history.taxonomy().list_groups()?;
         let mut groups_created = 0usize;
         let mut group_map: HashMap<i64, GroupId> = HashMap::new();
         for g in &bundle.groups {
             let already = existing_groups.iter().any(|eg| eg.name == g.name);
-            let local_gid = history.create_group(&g.name, g.created_at_ms)?;
+            let local_gid = history.taxonomy().create_group(&g.name, g.created_at_ms)?;
             if !already {
                 groups_created += 1;
             }
@@ -634,7 +634,7 @@ impl CbxArchive {
                 formats: restored_formats,
             };
 
-            let inserted = history.import_item_with_options(
+            let inserted = history.clips().import_item_with_options(
                 &rec,
                 &ImportClipOptions {
                     is_favorite: item.summary.is_favorite,

@@ -669,7 +669,7 @@ fn proptest_core_engine_hot_index_stays_100_percent_consistent_with_sqlite_ssot(
                             let _ = engine
                                 .clear_unprotected()
                                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
-                            known_ids.retain(|id| engine.service().get_item(*id).is_ok());
+                            known_ids.retain(|id| engine.store().clips().get_item(*id).is_ok());
                         } else {
                             let idx = usize::from(target_seed) % known_ids.len();
                             let id = known_ids.swap_remove(idx);
@@ -778,14 +778,10 @@ fn property_undo_capture_budget_enforces_item_and_aggregate_byte_ceilings() -> T
     for i in 0..12usize {
         let mut payload = vec![b'A' + (i as u8 % 26); 2048];
         payload[0] = i as u8;
-        let blob_hash = engine
-            .service()
-            .store()
-            .blobs()
-            .put_uncompressed_bytes(&payload)?;
+        let blob_hash = engine.store().blobs().put_uncompressed_bytes(&payload)?;
         let id = engine
-            .service()
             .store()
+            .clips()
             .upsert_item(&cbx_storage::NewClipRecord {
                 content_hash: format!("img_budget_hash_{i}"),
                 kind: ClipKind::Image,
@@ -817,9 +813,7 @@ fn property_undo_capture_budget_enforces_item_and_aggregate_byte_ceilings() -> T
                 max_single_blob_bytes: 4_096,
                 max_total_blob_bytes: max_total,
             };
-            let captured = engine
-                .service()
-                .capture_items_for_undo_bounded(&ids, budget);
+            let captured = cbx_engine::capture_items_for_undo_bounded(engine.store(), &ids, budget);
             if ids.len() > max_items {
                 assert!(captured.is_empty());
             } else {
@@ -865,7 +859,7 @@ fn property_undo_capture_budget_enforces_item_and_aggregate_byte_ceilings() -> T
 fn partial_mirror_page_matches_sqlite_even_when_old_protected_rows_fill_it() -> TestResult {
     let dir = TempDirGuard::new("protected_gap")?;
     let (service, vault) = open_services(dir.path())?;
-    let group = service.create_group("kept")?;
+    let group = service.taxonomy().create_group("kept", 0)?;
     let mut engine =
         CoreEngine::with_options(service.clone(), vault, AppConfig::default(), 3, None)?;
     let mut ids = Vec::new();
@@ -889,7 +883,7 @@ fn partial_mirror_page_matches_sqlite_even_when_old_protected_rows_fill_it() -> 
             for limit in 1..=8 {
                 let page = engine.query_summaries_hybrid(tab, None, "", None, limit)?;
                 let expected = service
-                    .store()
+                    .clips()
                     .query_summary_rows_only(tab, None, true, limit)?;
                 let ids = |rows: &[ClipSummary]| rows.iter().map(|r| r.id).collect::<Vec<_>>();
                 assert_eq!(ids(&page), ids(&expected), "limit={limit}, step={step}");

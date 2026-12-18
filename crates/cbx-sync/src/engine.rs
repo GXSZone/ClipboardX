@@ -260,18 +260,22 @@ impl E2eeSyncCoordinator {
         reset_watermarks: bool,
         direction: SyncDirection,
     ) -> Result<LocalSyncSnapshot, SyncError> {
-        let local_node_id = store.local_sync_node_id()?;
+        let local_node_id = store.sync_oplog().local_sync_node_id()?;
         let repo_epoch_key = format!("{LOCAL_REPO_SALT_WATERMARK_PREFIX}current");
-        let stored_repo_epoch = store.get_sync_watermark(&repo_epoch_key)?;
+        let stored_repo_epoch = store.sync_oplog().get_sync_watermark(&repo_epoch_key)?;
         let local_pushed_seq = if reset_watermarks {
             0
         } else {
-            store.get_sync_watermark(LOCAL_PUSHED_WATERMARK_KEY)?
+            store
+                .sync_oplog()
+                .get_sync_watermark(LOCAL_PUSHED_WATERMARK_KEY)?
         };
         let peer_watermarks = if reset_watermarks || direction == SyncDirection::PushOnly {
             BTreeMap::new()
         } else {
-            store.list_sync_watermarks_with_prefix(REMOTE_PEER_WATERMARK_PREFIX)?
+            store
+                .sync_oplog()
+                .list_sync_watermarks_with_prefix(REMOTE_PEER_WATERMARK_PREFIX)?
         };
 
         let mut pending_batches = Vec::new();
@@ -279,8 +283,9 @@ impl E2eeSyncCoordinator {
         if direction != SyncDirection::PullOnly || reset_watermarks {
             let mut cursor = local_pushed_seq;
             for _ in 0..MAX_SNAPSHOT_PUSH_BATCHES {
-                let (events, batch_max_seq) =
-                    store.export_sync_events_since(cursor, EXPORT_BATCH_LIMIT)?;
+                let (events, batch_max_seq) = store
+                    .sync_oplog()
+                    .export_sync_events_since(cursor, EXPORT_BATCH_LIMIT)?;
                 if events.is_empty() {
                     if batch_max_seq > cursor {
                         trailing_empty_max_seq = Some(batch_max_seq);
@@ -401,37 +406,46 @@ impl E2eeSyncCoordinator {
         now_ms: i64,
     ) -> Result<SyncRunReport, SyncError> {
         let repo_epoch_key = format!("{LOCAL_REPO_SALT_WATERMARK_PREFIX}current");
-        store.set_sync_watermark(&repo_epoch_key, plan.repo_epoch)?;
+        store
+            .sync_oplog()
+            .set_sync_watermark(&repo_epoch_key, plan.repo_epoch)?;
 
         if plan.repo_reset {
-            let existing_peers =
-                store.list_sync_watermarks_with_prefix(REMOTE_PEER_WATERMARK_PREFIX)?;
+            let existing_peers = store
+                .sync_oplog()
+                .list_sync_watermarks_with_prefix(REMOTE_PEER_WATERMARK_PREFIX)?;
             for peer_id in existing_peers.keys() {
                 let wm_key = format!("{REMOTE_PEER_WATERMARK_PREFIX}{peer_id}");
-                store.set_sync_watermark(&wm_key, 0)?;
+                store.sync_oplog().set_sync_watermark(&wm_key, 0)?;
             }
-            store.set_sync_watermark(
+            store.sync_oplog().set_sync_watermark(
                 LOCAL_PUSHED_WATERMARK_KEY,
                 plan.pushed_watermark_seq.unwrap_or(0),
             )?;
         } else if let Some(pushed_seq) = plan.pushed_watermark_seq {
-            let current_pushed = store.get_sync_watermark(LOCAL_PUSHED_WATERMARK_KEY)?;
+            let current_pushed = store
+                .sync_oplog()
+                .get_sync_watermark(LOCAL_PUSHED_WATERMARK_KEY)?;
             if pushed_seq > current_pushed {
-                store.set_sync_watermark(LOCAL_PUSHED_WATERMARK_KEY, pushed_seq)?;
+                store
+                    .sync_oplog()
+                    .set_sync_watermark(LOCAL_PUSHED_WATERMARK_KEY, pushed_seq)?;
             }
         }
 
         let mut pulled_events = 0usize;
         for batch in plan.pulled_batches {
             for ev in &batch.events {
-                if store.apply_remote_sync_event(ev, now_ms)? {
+                if store.sync_oplog().apply_remote_sync_event(ev, now_ms)? {
                     pulled_events += 1;
                 }
             }
             let wm_key = format!("{REMOTE_PEER_WATERMARK_PREFIX}{}", batch.peer_node_id);
-            let current_peer_seq = store.get_sync_watermark(&wm_key)?;
+            let current_peer_seq = store.sync_oplog().get_sync_watermark(&wm_key)?;
             if batch.max_seq > current_peer_seq || plan.repo_reset {
-                store.set_sync_watermark(&wm_key, batch.max_seq)?;
+                store
+                    .sync_oplog()
+                    .set_sync_watermark(&wm_key, batch.max_seq)?;
             }
         }
 

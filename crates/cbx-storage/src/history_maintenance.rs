@@ -16,7 +16,9 @@ use serde_json::json;
 
 use crate::history_formats::append_sync_oplog_tx;
 use crate::history_queries::collect_mapped_rows;
-use crate::history_repo::{HistoryStore, current_unix_ms, tombstone_item_tx};
+use crate::history_repo::{
+    ClipRepo, HistoryStore, RetentionRepo, TaxonomyRepo, current_unix_ms, tombstone_item_tx,
+};
 use crate::history_sync::{SyncGroupOp, append_group_sync_op_tx};
 
 pub(crate) const GC_BLOB_REFERENCED_EXISTS_SQL: &str = "
@@ -79,7 +81,9 @@ impl HistoryStore {
         .map_err(|err| StorageError::Database(format!("reclaim_disk_space failed: {err}")))?;
         Ok(())
     }
+}
 
+impl ClipRepo<'_> {
     /// Toggles the favorite (`is_pinned`) status of an active item, updating `hlc_clock` and
     /// appending a `Metadata` synchronization oplog entry in the same transaction.
     pub fn toggle_favorite(&self, id: ClipItemId) -> Result<bool, StorageError> {
@@ -226,7 +230,9 @@ impl HistoryStore {
             |r| r.get(0).map(ClipItemId),
         )
     }
+}
 
+impl TaxonomyRepo<'_> {
     /// Lists all user-defined groups.
     pub fn list_groups(&self) -> Result<Vec<Group>, StorageError> {
         let conn = self.lock_conn()?;
@@ -485,7 +491,9 @@ impl HistoryStore {
             .map_err(|err| StorageError::Database(format!("assign_group_batch commit: {err}")))?;
         Ok(updated)
     }
+}
 
+impl ClipRepo<'_> {
     /// Tombstones a batch of clip items inside a single atomic `IMMEDIATE` transaction, compacting
     /// remaining top-pin slots once at the end when needed and performing indexed batch blob GC
     /// outside the database lock.
@@ -554,7 +562,9 @@ impl HistoryStore {
         self.gc_blobs_if_unreferenced(orphaned)?;
         Ok(deleted)
     }
+}
 
+impl TaxonomyRepo<'_> {
     /// Deletes a user group inside an atomic `IMMEDIATE` transaction (items remain in history
     /// with `group_id = NULL`) and emits `Metadata` oplog entries for affected active clips so
     /// E2EE sync propagates the ungrouping.
@@ -633,7 +643,9 @@ impl HistoryStore {
             .map_err(|err| StorageError::Database(format!("delete_group commit: {err}")))?;
         Ok(())
     }
+}
 
+impl RetentionRepo<'_> {
     /// Tombstones all unprotected active history items (non-favorited, non-top-pinned, ungrouped,
     /// and untagged) atomically inside a single transaction, records `Tombstone` oplog rows,
     /// garbage-collects unreferenced `.blob` files, and reclaims freed SQLite disk space.
@@ -665,7 +677,7 @@ impl HistoryStore {
                 list
             };
 
-            let blobs = self.tombstone_targets_tx(&tx, &targets, now_ms)?;
+            let blobs = self.0.tombstone_targets_tx(&tx, &targets, now_ms)?;
             let count = targets.len();
             tx.commit()
                 .map_err(|err| StorageError::Database(format!("clear_unpinned commit: {err}")))?;
@@ -674,7 +686,7 @@ impl HistoryStore {
 
         self.gc_blobs_if_unreferenced(orphaned)?;
         if deleted > 0 {
-            let _ = self.reclaim_disk_space();
+            let _ = self.0.reclaim_disk_space();
         }
         Ok(deleted)
     }
@@ -729,18 +741,20 @@ impl HistoryStore {
             let tx = conn
                 .transaction_with_behavior(TransactionBehavior::Immediate)
                 .map_err(|err| StorageError::Database(format!("purge_otp tx: {err}")))?;
-            let blobs = self.tombstone_targets_tx(&tx, &candidates, now_ms)?;
+            let blobs = self.0.tombstone_targets_tx(&tx, &candidates, now_ms)?;
             tx.commit()
                 .map_err(|err| StorageError::Database(format!("purge_otp commit: {err}")))?;
             blobs
         };
 
         self.gc_blobs_if_unreferenced(orphaned)?;
-        let _ = self.reclaim_disk_space();
+        let _ = self.0.reclaim_disk_space();
         Ok(deleted)
     }
+}
 
-    fn tombstone_targets_tx(
+impl HistoryStore {
+    pub(crate) fn tombstone_targets_tx(
         &self,
         tx: &Transaction<'_>,
         targets: &[(i64, String)],
@@ -760,7 +774,9 @@ impl HistoryStore {
     pub(crate) fn gc_blob_if_unreferenced(&self, hash: &str) -> Result<(), StorageError> {
         self.gc_blobs_if_unreferenced([hash])
     }
+}
 
+impl RetentionRepo<'_> {
     /// Scans `blobs_dir` for crash-orphaned `.blob` files whose modification timestamp is older
     /// than `min_age` (default 10 minutes in background maintenance) and that are not referenced by
     /// any active or pending-eviction row in `clip_items` or `item_formats`.
@@ -848,7 +864,9 @@ impl HistoryStore {
         }
         Ok(removed)
     }
+}
 
+impl HistoryStore {
     /// Checks candidate CAS blob hashes against partial covering indexes inside a single connection
     /// lock, releases the SQLite mutex immediately, and removes unreferenced `.blob` files on disk.
     pub(crate) fn gc_blobs_if_unreferenced<I, S>(&self, hashes: I) -> Result<(), StorageError>

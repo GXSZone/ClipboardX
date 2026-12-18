@@ -10,7 +10,6 @@ use cbx_engine::hot_index::{
     compute_query_required_masks,
 };
 use cbx_engine::search::{SearchContext, filter_and_rank_candidates_with_context, parse_query};
-use cbx_engine::service::ClipboardService;
 use cbx_model::{
     AppConfig, CapturedClipboardEvent, ClipItemId, ClipKind, ClipSummary, ClipboardPayload,
     FilterTab, SmartSubtype,
@@ -216,9 +215,9 @@ fn formal_differential_hot_index_matches_cold_sqlite_query_across_mixed_filters(
     let dir = TempDirGuard::new("hot_cold_iso")?;
     let blobs = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
     let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
-    let service = ClipboardService::new(store.clone());
+    let service = store.clone();
     let cfg = AppConfig::default();
-    let group_id = service.create_group("Engineering")?;
+    let group_id = service.taxonomy().create_group("Engineering", 0)?;
 
     let fixtures = [
         (
@@ -283,27 +282,25 @@ fn formal_differential_hot_index_matches_cold_sqlite_query_across_mixed_filters(
             source_window_title: None,
             captured_at_ms: 1_750_000_000_000 + (idx as i64) * 5_000,
         };
-        let id = service
-            .ingest_event(ev, &cfg)?
-            .ok_or("fixture was skipped")?;
+        let id = cbx_engine::ingest_event(&service, ev, &cfg)?.ok_or("fixture was skipped")?;
         if *top_pin {
-            service.pin_item(id)?;
+            service.clips().pin_item(id)?;
         }
         if *fav {
-            service.toggle_favorite(id)?;
+            service.clips().toggle_favorite(id)?;
         }
         if *in_group {
-            service.assign_group(id, Some(group_id))?;
+            service.taxonomy().assign_group(id, Some(group_id))?;
         }
         if !tags.is_empty() {
             let owned: Vec<String> = tags.iter().map(|s| (*s).to_owned()).collect();
-            service.set_item_tags(id, &owned)?;
+            service.taxonomy().set_item_tags(id, &owned, 0)?;
         }
     }
 
-    let total = store.total_count()?;
+    let total = store.clips().total_count()?;
     assert_eq!(total, fixtures.len() as u64);
-    let cands = store.load_hot_candidates(64)?;
+    let cands = store.clips().load_hot_candidates(64)?;
     let hot = HotIndex::from_candidates(cands, total, 64);
     assert!(hot.is_complete_mirror());
     assert!(hot.validate_invariants().is_ok());
@@ -342,8 +339,10 @@ fn formal_differential_hot_index_matches_cold_sqlite_query_across_mixed_filters(
                         .into_iter()
                         .map(|s| s.id)
                         .collect();
-                    let cold_ids: Vec<ClipItemId> = service
-                        .query_summaries_with_search_context(tab, gid, query, hide_fav, ctx, 25)?
+                    let cold_ids: Vec<ClipItemId> =
+                        cbx_engine::query_summaries_with_search_context(
+                            &service, tab, gid, query, hide_fav, ctx, 25,
+                        )?
                         .into_iter()
                         .map(|s| s.id)
                         .collect();
@@ -364,7 +363,7 @@ fn fuzzy_hits_do_not_depend_on_recent_window() -> Result<(), Box<dyn std::error:
     let dir = TempDirGuard::new("fuzzy_window")?;
     let blobs = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
     let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
-    let service = ClipboardService::new(store.clone());
+    let service = store.clone();
     let cfg = AppConfig::default();
     for i in 0..=245 {
         let plain = if i == 0 || i == 245 {
@@ -372,7 +371,8 @@ fn fuzzy_hits_do_not_depend_on_recent_window() -> Result<(), Box<dyn std::error:
         } else {
             format!("misc note {i}")
         };
-        let id = service.ingest_event(
+        let id = cbx_engine::ingest_event(
+            &service,
             CapturedClipboardEvent {
                 payload: ClipboardPayload::Text { plain },
                 native_formats: Vec::new(),
@@ -385,15 +385,22 @@ fn fuzzy_hits_do_not_depend_on_recent_window() -> Result<(), Box<dyn std::error:
         )?;
         assert!(id.is_some());
     }
-    let all = HotIndex::from_candidates(store.load_hot_candidates(300)?, 246, 300);
+    let all = HotIndex::from_candidates(store.clips().load_hot_candidates(300)?, 246, 300);
     let ctx = SearchContext {
         active_app: None,
         now_ms: 1_750_100_000_000,
     };
     let expected = all.query(FilterTab::All, None, "qxz", false, ctx, 10);
     assert_eq!(expected.len(), 2);
-    let actual =
-        service.query_summaries_with_search_context(FilterTab::All, None, "qxz", false, ctx, 10)?;
+    let actual = cbx_engine::query_summaries_with_search_context(
+        &service,
+        FilterTab::All,
+        None,
+        "qxz",
+        false,
+        ctx,
+        10,
+    )?;
     assert_eq!(actual, expected);
     Ok(())
 }

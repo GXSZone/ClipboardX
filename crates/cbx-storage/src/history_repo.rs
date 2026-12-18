@@ -84,13 +84,99 @@ pub struct ImportClipOptions<'a> {
     pub created_at_ms: i64,
 }
 
-/// Standard plaintext SQLite 3 history repository (`history.db`).
+/// Standard plaintext SQLite 3 history repository handle (`history.db`).
+///
+/// Domain queries and mutations are partitioned across four zero-cost aggregate-root views:
+/// [`ClipRepo`], [`TaxonomyRepo`], [`RetentionRepo`], and [`SyncOplogRepo`].
 #[derive(Clone)]
 pub struct HistoryStore {
     conn: Arc<Mutex<Connection>>,
     blobs: Arc<dyn BlobStorePort>,
     hlc: Arc<HlcClock>,
 }
+
+/// Zero-cost borrowed repository view for clip rows, multi-format records, ordering, and queries.
+#[derive(Clone, Copy)]
+pub struct ClipRepo<'a>(pub(crate) &'a HistoryStore);
+
+/// Zero-cost borrowed repository view for user-defined groups and `#tag` taxonomy records.
+#[derive(Clone, Copy)]
+pub struct TaxonomyRepo<'a>(pub(crate) &'a HistoryStore);
+
+/// Zero-cost borrowed repository view for retention pruning, pending-eviction buffers, and OTP expiry.
+#[derive(Clone, Copy)]
+pub struct RetentionRepo<'a>(pub(crate) &'a HistoryStore);
+
+/// Zero-cost borrowed repository view for synchronization oplog watermarks and batch replication.
+#[derive(Clone, Copy)]
+pub struct SyncOplogRepo<'a>(pub(crate) &'a HistoryStore);
+
+macro_rules! impl_repo_store_access {
+    ($($repo:ident),+ $(,)?) => {
+        $(
+            impl $repo<'_> {
+                #[inline]
+                pub(crate) fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
+                    self.0.lock_conn()
+                }
+
+                #[inline]
+                pub(crate) fn next_hlc_sortable(&self, physical_now_ms: i64) -> String {
+                    self.0.next_hlc_sortable(physical_now_ms)
+                }
+            }
+        )+
+    };
+}
+
+macro_rules! impl_repo_blobs {
+    ($($repo:ident),+ $(,)?) => {
+        $(
+            impl $repo<'_> {
+                #[inline]
+                pub(crate) fn blobs(&self) -> &Arc<dyn BlobStorePort> {
+                    self.0.blobs()
+                }
+            }
+        )+
+    };
+}
+
+macro_rules! impl_repo_blob_gc {
+    ($($repo:ident),+ $(,)?) => {
+        $(
+            impl $repo<'_> {
+                #[inline]
+                pub(crate) fn gc_blob_if_unreferenced(&self, hash: &str) -> Result<(), StorageError> {
+                    self.0.gc_blob_if_unreferenced(hash)
+                }
+
+                #[inline]
+                pub(crate) fn gc_blobs_if_unreferenced<I, S>(
+                    &self,
+                    hashes: I,
+                ) -> Result<(), StorageError>
+                where
+                    I: IntoIterator<Item = S>,
+                    S: AsRef<str>,
+                {
+                    self.0.gc_blobs_if_unreferenced(hashes)
+                }
+            }
+        )+
+    };
+}
+
+impl SyncOplogRepo<'_> {
+    #[inline]
+    pub(crate) fn gc_blob_if_unreferenced(&self, hash: &str) -> Result<(), StorageError> {
+        self.0.gc_blob_if_unreferenced(hash)
+    }
+}
+
+impl_repo_store_access!(ClipRepo, TaxonomyRepo, RetentionRepo, SyncOplogRepo);
+impl_repo_blobs!(ClipRepo, SyncOplogRepo);
+impl_repo_blob_gc!(ClipRepo, RetentionRepo);
 
 impl HistoryStore {
     /// Opens (or creates) a standard plaintext SQLite 3 `history.db` directly with zero OS keyring
@@ -140,6 +226,30 @@ impl HistoryStore {
         })
     }
 
+    /// Returns the aggregate repository view for clip rows, formats, pinning, and queries.
+    #[inline]
+    pub fn clips(&self) -> ClipRepo<'_> {
+        ClipRepo(self)
+    }
+
+    /// Returns the aggregate repository view for custom groups and `#tag` assignments.
+    #[inline]
+    pub fn taxonomy(&self) -> TaxonomyRepo<'_> {
+        TaxonomyRepo(self)
+    }
+
+    /// Returns the aggregate repository view for retention eviction, OTP expiry, and orphan GC.
+    #[inline]
+    pub fn retention(&self) -> RetentionRepo<'_> {
+        RetentionRepo(self)
+    }
+
+    /// Returns the aggregate repository view for E2EE synchronization watermarks and oplog events.
+    #[inline]
+    pub fn sync_oplog(&self) -> SyncOplogRepo<'_> {
+        SyncOplogRepo(self)
+    }
+
     /// Returns the attached content-addressed blob store port.
     pub fn blobs(&self) -> &Arc<dyn BlobStorePort> {
         &self.blobs
@@ -180,6 +290,14 @@ impl HistoryStore {
         }
     }
 
+    pub(crate) fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
+        self.conn
+            .lock()
+            .map_err(|_| StorageError::Database("history db mutex poisoned".to_owned()))
+    }
+}
+
+impl ClipRepo<'_> {
     /// Fast-path deduplication check by `content_hash` over active items: when an existing active
     /// item matches, increments `use_count` (and bumps `updated_at` if `move_to_top` is `true`),
     /// advances `hlc_clock`, appends an `Upsert` synchronization oplog entry in the same
@@ -917,12 +1035,6 @@ impl HistoryStore {
     pub fn delete_item(&self, id: ClipItemId) -> Result<(), StorageError> {
         self.delete_items_batch(&[id]).map(|_| ())
     }
-
-    pub(crate) fn lock_conn(&self) -> Result<MutexGuard<'_, Connection>, StorageError> {
-        self.conn
-            .lock()
-            .map_err(|_| StorageError::Database("history db mutex poisoned".to_owned()))
-    }
 }
 
 pub(crate) fn current_unix_ms() -> i64 {
@@ -1153,13 +1265,13 @@ mod tests {
 
         rx.recv()?;
         let rec = sample_text_rec(&"a".repeat(64), "hello busy timeout", 1_000, None);
-        store.upsert_item(&rec)?;
+        store.clips().upsert_item(&rec)?;
 
         let locker_res = locker
             .join()
             .map_err(|_| std::io::Error::other("locker thread panicked"))?;
         locker_res.map_err(std::io::Error::other)?;
-        assert_eq!(store.total_count()?, 1);
+        assert_eq!(store.clips().total_count()?, 1);
 
         Ok(())
     }
@@ -1172,15 +1284,21 @@ mod tests {
 
         assert!(
             store
+                .clips()
                 .touch_if_content_hash_exists("missing_hash", 1_000, true)?
                 .is_none()
         );
 
-        let id1 = store.upsert_item(&sample_text_rec("hash_a", "alpha", 1_000, None))?;
-        let id2 = store.upsert_item(&sample_text_rec("hash_b", "beta", 2_000, None))?;
+        let id1 = store
+            .clips()
+            .upsert_item(&sample_text_rec("hash_a", "alpha", 1_000, None))?;
+        let id2 = store
+            .clips()
+            .upsert_item(&sample_text_rec("hash_b", "beta", 2_000, None))?;
 
         // move_to_top = false increments use_count without changing updated_at.
         let touched_stay = store
+            .clips()
             .touch_if_content_hash_exists("hash_a", 5_000, false)?
             .ok_or("expected hash_a hit")?;
         assert_eq!(touched_stay.id, id1);
@@ -1190,12 +1308,15 @@ mod tests {
 
         // move_to_top = true bumps updated_at and promotes item above id2.
         let touched_top = store
+            .clips()
             .touch_if_content_hash_exists("hash_a", 6_000, true)?
             .ok_or("expected hash_a hit")?;
         assert_eq!(touched_top.use_count, 3);
         assert_eq!(touched_top.updated_at_ms, 6_000);
 
-        let rows = store.query_summary_rows_only(FilterTab::All, None, true, 10)?;
+        let rows = store
+            .clips()
+            .query_summary_rows_only(FilterTab::All, None, true, 10)?;
         assert_eq!(rows.len(), 2);
         assert_eq!(rows[0].id, id1);
         assert_eq!(rows[1].id, id2);
@@ -1207,7 +1328,7 @@ mod tests {
 
         let blobs2: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
         let reopened = HistoryStore::open(&dir.path().join("history.db"), blobs2)?;
-        assert_eq!(reopened.total_count()?, 2);
+        assert_eq!(reopened.clips().total_count()?, 2);
 
         Ok(())
     }
@@ -1276,28 +1397,36 @@ mod tests {
         let dir = TempDirGuard::new("prop_sparse_index_queries")?;
         let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
         let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
-        let group_id = store.create_group("Work", 1_000)?;
+        let group_id = store.taxonomy().create_group("Work", 1_000)?;
 
         let mut ids = Vec::new();
         for i in 0..48usize {
             let text = format!("plain clip payload #{i}");
             let hash = format!("hash_{i:04}");
             let rec = sample_text_rec(&hash, &text, 10_000 + i as i64, None);
-            let id = store.upsert_item(&rec)?;
+            let id = store.clips().upsert_item(&rec)?;
             if i % 4 == 0 {
-                store.assign_group(id, Some(group_id))?;
+                store.taxonomy().assign_group(id, Some(group_id))?;
             }
             if i % 6 == 0 {
-                let _ = store.record_paste_usage(id, Some("Terminal"), 20_000 + i as i64, false)?;
+                let _ = store.clips().record_paste_usage(
+                    id,
+                    Some("Terminal"),
+                    20_000 + i as i64,
+                    false,
+                )?;
             }
             ids.push(id);
         }
 
-        assert_eq!(store.total_count()?, 48);
-        let grouped = store.query_summary_rows_only(FilterTab::All, Some(group_id), false, 100)?;
+        assert_eq!(store.clips().total_count()?, 48);
+        let grouped =
+            store
+                .clips()
+                .query_summary_rows_only(FilterTab::All, Some(group_id), false, 100)?;
         assert_eq!(grouped.len(), 12);
         for &id in &ids {
-            let item = store.get_item(id)?;
+            let item = store.clips().get_item(id)?;
             assert!(
                 !item.formats.is_empty(),
                 "fresh insert must persist canonical item_formats for {id}"

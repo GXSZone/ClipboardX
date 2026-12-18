@@ -429,15 +429,19 @@ fn verify_full_dual_device_scenario(
             ),
         ],
     };
-    let id_rich_a = store_a.upsert_item(&rich_rec)?;
-    let grp_a = store_a.create_group("CrossDeviceProject", 10_010)?;
-    store_a.assign_group(id_rich_a, Some(grp_a))?;
-    store_a.set_item_tags(
+    let id_rich_a = store_a.clips().upsert_item(&rich_rec)?;
+    let grp_a = store_a
+        .taxonomy()
+        .create_group("CrossDeviceProject", 10_010)?;
+    store_a.taxonomy().assign_group(id_rich_a, Some(grp_a))?;
+    store_a.taxonomy().set_item_tags(
         id_rich_a,
         &["#confidential".to_owned(), "#richtext".to_owned()],
         10_020,
     )?;
-    store_a.update_alias(id_rich_a, "Q4 Architecture Notes")?;
+    store_a
+        .clips()
+        .update_alias(id_rich_a, "Q4 Architecture Notes")?;
 
     // 2. Device A creates a 28x20 PNG Image clip stored in CAS BlobStore + #screenshot tag.
     let png_bytes = generate_test_png(28, 20)?;
@@ -463,8 +467,10 @@ fn verify_full_dual_device_scenario(
             stored_img_size,
         )],
     };
-    let id_img_a = store_a.upsert_item(&img_rec)?;
-    store_a.set_item_tags(id_img_a, &["#screenshot".to_owned()], 11_050)?;
+    let id_img_a = store_a.clips().upsert_item(&img_rec)?;
+    store_a
+        .taxonomy()
+        .set_item_tags(id_img_a, &["#screenshot".to_owned()], 11_050)?;
 
     // 3. Push from Device A (2 clips + 1 causal group-create event).
     let push_report = E2eeSyncCoordinator::sync_once(&store_a, transport_a, e2ee_pass, 12_000)?;
@@ -510,7 +516,7 @@ fn verify_full_dual_device_scenario(
         wrong_pass_res,
         Err(SyncError::InvalidPassphrase(_))
     ));
-    assert_eq!(store_b.total_count()?, 0);
+    assert_eq!(store_b.clips().total_count()?, 0);
 
     // 5. Pull on macOS Device B with authentic passphrase.
     let pull_report = E2eeSyncCoordinator::sync_once(&store_b, transport_b, e2ee_pass, 13_000)?;
@@ -519,7 +525,12 @@ fn verify_full_dual_device_scenario(
     assert_eq!(pull_report.pushed_events, 0);
 
     // Device B must emit ZERO echo oplogs when applying remote events!
-    assert!(store_b.list_sync_oplog_since(0, 50)?.is_empty());
+    assert!(
+        store_b
+            .sync_oplog()
+            .list_sync_oplog_since(0, 50)?
+            .is_empty()
+    );
 
     // Repeat sync on both devices is 100% idempotent (`0` pushed, `0` pulled).
     assert_eq!(
@@ -532,7 +543,9 @@ fn verify_full_dual_device_scenario(
     );
 
     // 6. Verify RichText, PNG Image pixels, tags, group, and zero Windows NativeRaw/hotkey leak on Device B.
-    let summaries_b = store_b.query_summary_rows_only(FilterTab::All, None, false, 10)?;
+    let summaries_b = store_b
+        .clips()
+        .query_summary_rows_only(FilterTab::All, None, false, 10)?;
     assert_eq!(summaries_b.len(), 2);
 
     let img_sum_b = summaries_b
@@ -541,7 +554,9 @@ fn verify_full_dual_device_scenario(
         .ok_or("missing synced image on B")?;
     assert_eq!(img_sum_b.tags, vec!["screenshot".to_owned()]);
     assert!(img_sum_b.thumb_ref.is_some(), "thumbnail must hydrate on B");
-    let img_batch_b = store_b.load_write_batch(img_sum_b.id, false, Some(OsKind::MacOs))?;
+    let img_batch_b = store_b
+        .clips()
+        .load_write_batch(img_sum_b.id, false, Some(OsKind::MacOs))?;
     match img_batch_b.primary {
         ClipboardPayload::Image {
             png_bytes: synced_png,
@@ -572,7 +587,10 @@ fn verify_full_dual_device_scenario(
     assert_eq!(cfg_mac_b.portable.toggle_hotkey, "Cmd+Shift+V");
     assert_eq!(cfg_mac_b.window.remembered_window_origin, Some((1240, 88)));
 
-    let rich_batch_b = store_b.load_write_batch(rich_sum_b.id, false, Some(OsKind::Windows))?;
+    let rich_batch_b =
+        store_b
+            .clips()
+            .load_write_batch(rich_sum_b.id, false, Some(OsKind::Windows))?;
     assert!(rich_batch_b.native_formats.is_empty());
     match rich_batch_b.primary {
         ClipboardPayload::RichText { plain, html, rtf } => {
@@ -584,12 +602,20 @@ fn verify_full_dual_device_scenario(
     }
 
     // 7. Concurrent edits on the same `sync_uuid`: Device B's higher HLC timestamp MUST win deterministically.
-    store_a.set_derived_text(id_rich_a, Some("older derived from A"), 20_000)?;
-    store_a.set_item_tags(id_rich_a, &["#from_a".to_owned()], 20_010)?;
+    store_a
+        .clips()
+        .set_derived_text(id_rich_a, Some("older derived from A"), 20_000)?;
+    store_a
+        .taxonomy()
+        .set_item_tags(id_rich_a, &["#from_a".to_owned()], 20_010)?;
 
     // Advance Device B's HLC clock to a strictly newer wall timestamp (`30_000`) and edit concurrently.
-    store_b.set_derived_text(rich_sum_b.id, Some("newer winning derived from B"), 30_000)?;
-    store_b.set_item_tags(
+    store_b.clips().set_derived_text(
+        rich_sum_b.id,
+        Some("newer winning derived from B"),
+        30_000,
+    )?;
+    store_b.taxonomy().set_item_tags(
         rich_sum_b.id,
         &["#winner_b".to_owned(), "#converged".to_owned()],
         30_050,
@@ -600,8 +626,8 @@ fn verify_full_dual_device_scenario(
     let _ = E2eeSyncCoordinator::sync_once(&store_b, transport_b, e2ee_pass, 30_100)?;
     let _ = E2eeSyncCoordinator::sync_once(&store_a, transport_a, e2ee_pass, 30_200)?;
 
-    let item_a_after = store_a.get_item(id_rich_a)?;
-    let item_b_after = store_b.get_item(rich_sum_b.id)?;
+    let item_a_after = store_a.clips().get_item(id_rich_a)?;
+    let item_b_after = store_b.clips().get_item(rich_sum_b.id)?;
     assert_eq!(
         item_a_after.summary.derived_text.as_deref(),
         Some("newer winning derived from B")
@@ -617,10 +643,12 @@ fn verify_full_dual_device_scenario(
     assert_eq!(item_a_after.summary.tags, item_b_after.summary.tags);
 
     // 8. Tombstone anti-resurrection: Device B deletes the image; stale offline edits on A cannot resurrect it.
-    store_a.set_item_tags(id_img_a, &["#stale_offline_edit".to_owned()], 35_000)?;
+    store_a
+        .taxonomy()
+        .set_item_tags(id_img_a, &["#stale_offline_edit".to_owned()], 35_000)?;
     // Force a later HLC timestamp for Device B's deletion via advancing local HLC at `50_000`.
     let _ = store_b.hlc_clock().tick_local(50_000);
-    store_b.delete_item(img_sum_b.id)?;
+    store_b.clips().delete_item(img_sum_b.id)?;
 
     // B pushes the tombstone (`HLC >= 50_000`), A syncs (pushes stale `35_000` edit + pulls `50_000` tombstone),
     // B syncs (pulls A's stale `35_000` edit and rejects resurrection!).
@@ -632,10 +660,10 @@ fn verify_full_dual_device_scenario(
         "tombstone must never resurrect from an older HLC event"
     );
 
-    assert_eq!(store_a.total_count()?, 1);
-    assert_eq!(store_b.total_count()?, 1);
-    assert!(store_a.get_item(id_img_a).is_err());
-    assert!(store_b.get_item(img_sum_b.id).is_err());
+    assert_eq!(store_a.clips().total_count()?, 1);
+    assert_eq!(store_b.clips().total_count()?, 1);
+    assert!(store_a.clips().get_item(id_img_a).is_err());
+    assert!(store_b.clips().get_item(img_sum_b.id).is_err());
 
     Ok(())
 }
@@ -721,14 +749,14 @@ fn counterexample_push_dedup_checks_remote_blob_via_exists_without_downloading()
         )],
     };
 
-    store_a.upsert_item(&make_img_rec(1_000, "img-a"))?;
+    store_a.clips().upsert_item(&make_img_rec(1_000, "img-a"))?;
     let r1 = E2eeSyncCoordinator::sync_once(&store_a, &transport, pass, 1_100)?;
     assert_eq!(r1.pushed_blobs, 1);
 
     // Device B inserts the identical CAS blob locally and pushes: existence check MUST use
     // zero-body `exists` and skip re-uploading or downloading the existing blob.
     let _ = store_b.blobs().put_optimized_image(&png_bytes)?;
-    store_b.upsert_item(&make_img_rec(2_000, "img-b"))?;
+    store_b.clips().upsert_item(&make_img_rec(2_000, "img-b"))?;
     transport.reset_call_counts();
     let r2 = E2eeSyncCoordinator::sync_once(&store_b, &transport, pass, 2_100)?;
     assert_eq!(r2.pushed_blobs, 0);
@@ -858,8 +886,12 @@ fn counterexample_same_hash_offline_duplicate_merge_tombstones_retired_uuid_for_
 
     // Both A and B copy the identical sensitive secret while offline, minting distinct sync_uuids.
     let secret = "sk-live-offline-duplicate-99887766";
-    let _id_a = store_a.upsert_item(&make_plain_text_record(secret, 10_000))?;
-    let id_b = store_b.upsert_item(&make_plain_text_record(secret, 20_000))?;
+    let _id_a = store_a
+        .clips()
+        .upsert_item(&make_plain_text_record(secret, 10_000))?;
+    let id_b = store_b
+        .clips()
+        .upsert_item(&make_plain_text_record(secret, 20_000))?;
 
     // A pushes uuid_A, B pushes uuid_B, then A pulls uuid_B and adopts it by hash match.
     E2eeSyncCoordinator::sync_once(&store_a, &transport, pass, 21_000)?;
@@ -867,17 +899,17 @@ fn counterexample_same_hash_offline_duplicate_merge_tombstones_retired_uuid_for_
     E2eeSyncCoordinator::sync_once(&store_a, &transport, pass, 23_000)?;
 
     // B deletes the secret and pushes Tombstone(uuid_B); A syncs and pushes Tombstone(uuid_A).
-    store_b.delete_item(id_b)?;
+    store_b.clips().delete_item(id_b)?;
     E2eeSyncCoordinator::sync_once(&store_b, &transport, pass, 30_000)?;
     E2eeSyncCoordinator::sync_once(&store_a, &transport, pass, 31_000)?;
-    assert_eq!(store_a.total_count()?, 0);
-    assert_eq!(store_b.total_count()?, 0);
+    assert_eq!(store_a.clips().total_count()?, 0);
+    assert_eq!(store_b.clips().total_count()?, 0);
 
     // A brand-new third device C syncing all historical batches must NEVER resurrect the secret
     // through the retired uuid_A!
     E2eeSyncCoordinator::sync_once(&store_c, &transport, pass, 32_000)?;
     assert_eq!(
-        store_c.total_count()?,
+        store_c.clips().total_count()?,
         0,
         "third device must not resurrect deleted item through retired duplicate sync_uuid"
     );
@@ -894,16 +926,26 @@ fn counterexample_group_crud_create_rename_delete_converges_without_zombie_group
     let pass = b"group-crud-sync-passphrase";
 
     // 1. Empty group creation and rename sync cleanly without members.
-    let empty_id = store_a.create_group("EmptyDrafts", 1_000)?;
+    let empty_id = store_a.taxonomy().create_group("EmptyDrafts", 1_000)?;
     E2eeSyncCoordinator::sync_once(&store_a, &transport, pass, 1_100)?;
     E2eeSyncCoordinator::sync_once(&store_b, &transport, pass, 1_200)?;
-    let names_b1: Vec<String> = store_b.list_groups()?.into_iter().map(|g| g.name).collect();
+    let names_b1: Vec<String> = store_b
+        .taxonomy()
+        .list_groups()?
+        .into_iter()
+        .map(|g| g.name)
+        .collect();
     assert_eq!(names_b1, vec!["EmptyDrafts".to_owned()]);
 
-    store_a.rename_group(empty_id, "EmptyArchive")?;
+    store_a.taxonomy().rename_group(empty_id, "EmptyArchive")?;
     E2eeSyncCoordinator::sync_once(&store_a, &transport, pass, 2_100)?;
     E2eeSyncCoordinator::sync_once(&store_b, &transport, pass, 2_200)?;
-    let names_b2: Vec<String> = store_b.list_groups()?.into_iter().map(|g| g.name).collect();
+    let names_b2: Vec<String> = store_b
+        .taxonomy()
+        .list_groups()?
+        .into_iter()
+        .map(|g| g.name)
+        .collect();
     assert_eq!(
         names_b2,
         vec!["EmptyArchive".to_owned()],
@@ -911,40 +953,50 @@ fn counterexample_group_crud_create_rename_delete_converges_without_zombie_group
     );
 
     // 2. Populated group rename and delete migrate members and remove old names cleanly.
-    let work_id = store_a.create_group("Work", 3_000)?;
-    let clip_id = store_a.upsert_item(&make_plain_text_record("quarterly roadmap", 3_010))?;
-    store_a.assign_group(clip_id, Some(work_id))?;
+    let work_id = store_a.taxonomy().create_group("Work", 3_000)?;
+    let clip_id = store_a
+        .clips()
+        .upsert_item(&make_plain_text_record("quarterly roadmap", 3_010))?;
+    store_a.taxonomy().assign_group(clip_id, Some(work_id))?;
     E2eeSyncCoordinator::sync_once(&store_a, &transport, pass, 3_100)?;
     E2eeSyncCoordinator::sync_once(&store_b, &transport, pass, 3_200)?;
 
-    store_a.rename_group(work_id, "Clients")?;
+    store_a.taxonomy().rename_group(work_id, "Clients")?;
     E2eeSyncCoordinator::sync_once(&store_a, &transport, pass, 4_100)?;
     E2eeSyncCoordinator::sync_once(&store_b, &transport, pass, 4_200)?;
-    let names_b3: Vec<String> = store_b.list_groups()?.into_iter().map(|g| g.name).collect();
+    let names_b3: Vec<String> = store_b
+        .taxonomy()
+        .list_groups()?
+        .into_iter()
+        .map(|g| g.name)
+        .collect();
     assert_eq!(
         names_b3,
         vec!["EmptyArchive".to_owned(), "Clients".to_owned()],
         "populated group rename must eliminate old 'Work' zombie group on peer"
     );
     let clients_b = store_b
+        .taxonomy()
         .list_groups()?
         .into_iter()
         .find(|g| g.name == "Clients")
         .ok_or("Clients group missing on B")?;
     let grouped_on_b =
-        store_b.query_summary_rows_only(FilterTab::All, Some(clients_b.id), false, 10)?;
+        store_b
+            .clips()
+            .query_summary_rows_only(FilterTab::All, Some(clients_b.id), false, 10)?;
     assert_eq!(grouped_on_b.len(), 1);
 
-    store_a.delete_group(work_id)?;
-    store_a.delete_group(empty_id)?;
+    store_a.taxonomy().delete_group(work_id)?;
+    store_a.taxonomy().delete_group(empty_id)?;
     E2eeSyncCoordinator::sync_once(&store_a, &transport, pass, 5_100)?;
     E2eeSyncCoordinator::sync_once(&store_b, &transport, pass, 5_200)?;
     assert!(
-        store_b.list_groups()?.is_empty(),
+        store_b.taxonomy().list_groups()?.is_empty(),
         "deleted groups must be removed from peer groups table"
     );
     assert_eq!(
-        store_b.total_count()?,
+        store_b.clips().total_count()?,
         1,
         "deleting a group must retain the underlying clip ungrouped on peer"
     );
@@ -1013,14 +1065,16 @@ fn property_idle_sync_skips_manifest_rewrites_and_many_batches_compact_losslessl
     for i in 0..35usize {
         let ts = 10_000 + (i as i64) * 100;
         let text = format!("compacted-sync-clip-{i:02}");
-        store_a.upsert_item(&make_plain_text_record(&text, ts))?;
+        store_a
+            .clips()
+            .upsert_item(&make_plain_text_record(&text, ts))?;
         E2eeSyncCoordinator::sync_once(&store_a, &transport, pass, ts + 10)?;
     }
 
     // A brand-new third device C must losslessly receive all 35 clips after compaction.
     let pulled_c = E2eeSyncCoordinator::sync_once(&store_c, &transport, pass, 50_000)?;
     assert_eq!(pulled_c.pulled_events, 35);
-    assert_eq!(store_c.total_count()?, 35);
+    assert_eq!(store_c.clips().total_count()?, 35);
     Ok(())
 }
 
@@ -1038,7 +1092,9 @@ fn counterexample_steady_state_cached_sync_uses_single_propfind_and_zero_repeat_
     let mut cache_b = SyncRuntimeCache::for_scope(&scope);
 
     // Cold handshake: A pushes one clip, B pulls it, A learns B's fingerprint.
-    store_a.upsert_item(&make_plain_text_record("hello-fast-sync", 1_000))?;
+    store_a
+        .clips()
+        .upsert_item(&make_plain_text_record("hello-fast-sync", 1_000))?;
     E2eeSyncCoordinator::sync_once_cached(
         &store_a,
         &transport,
@@ -1100,7 +1156,9 @@ fn counterexample_steady_state_cached_sync_uses_single_propfind_and_zero_repeat_
     );
 
     // PushOnly after a local copy must issue ZERO PROPFIND and ZERO GET calls.
-    store_a.upsert_item(&make_plain_text_record("push-only-fast-clip", 10_000))?;
+    store_a
+        .clips()
+        .upsert_item(&make_plain_text_record("push-only-fast-clip", 10_000))?;
     transport.reset_call_counts();
     let push_a = E2eeSyncCoordinator::sync_once_cached(
         &store_a,
@@ -1128,11 +1186,13 @@ fn counterexample_steady_state_cached_sync_uses_single_propfind_and_zero_repeat_
         &mut cache_b,
     )?;
     assert_eq!(pull_b.pulled_events, 1);
-    assert_eq!(store_b.total_count()?, 2);
+    assert_eq!(store_b.clips().total_count()?, 2);
 
     // Fallback test: when a minimal WebDAV server omits ETag/mtime/length, pull gracefully falls back.
     transport.set_emit_fingerprints(false);
-    store_a.upsert_item(&make_plain_text_record("no-etag-server-clip", 20_000))?;
+    store_a
+        .clips()
+        .upsert_item(&make_plain_text_record("no-etag-server-clip", 20_000))?;
     E2eeSyncCoordinator::sync_once_cached(
         &store_a,
         &transport,
@@ -1152,7 +1212,7 @@ fn counterexample_steady_state_cached_sync_uses_single_propfind_and_zero_repeat_
         &mut cache_b,
     )?;
     assert_eq!(pull_no_fp.pulled_events, 1);
-    assert_eq!(store_b.total_count()?, 3);
+    assert_eq!(store_b.clips().total_count()?, 3);
     Ok(())
 }
 
@@ -1169,7 +1229,9 @@ fn counterexample_remote_repo_reset_and_salt_rotation_invalidate_cache_automatic
     let mut cache_a = SyncRuntimeCache::for_scope(&scope);
     let mut cache_b = SyncRuntimeCache::for_scope(&scope);
 
-    store_a.upsert_item(&make_plain_text_record("before-wipe", 1_000))?;
+    store_a
+        .clips()
+        .upsert_item(&make_plain_text_record("before-wipe", 1_000))?;
     E2eeSyncCoordinator::sync_once_cached(
         &store_a,
         &transport,
@@ -1193,7 +1255,9 @@ fn counterexample_remote_repo_reset_and_salt_rotation_invalidate_cache_automatic
     // Simulate server wipe + fresh repository initialization with a brand-new random repo_salt.
     transport.clear_all();
     let mut fresh_cache_a = SyncRuntimeCache::for_scope(&scope);
-    store_a.upsert_item(&make_plain_text_record("after-wipe-new-salt", 5_000))?;
+    store_a
+        .clips()
+        .upsert_item(&make_plain_text_record("after-wipe-new-salt", 5_000))?;
     E2eeSyncCoordinator::sync_once_cached(
         &store_a,
         &transport,
@@ -1222,6 +1286,7 @@ fn counterexample_remote_repo_reset_and_salt_rotation_invalidate_cache_automatic
     );
     assert!(
         store_b
+            .clips()
             .query_summary_rows_only(FilterTab::All, None, false, 20)?
             .iter()
             .any(|c| c.preview_text.contains("after-wipe-new-salt"))
@@ -1299,7 +1364,7 @@ fn counterexample_pull_checks_local_blob_via_exists_without_reading_disk_payload
     let blob_ref_b = blobs_b.put_bytes(&png_bytes)?;
     assert_eq!(blob_ref_a, blob_ref_b);
 
-    store_a.upsert_item(&NewClipRecord {
+    store_a.clips().upsert_item(&NewClipRecord {
         kind: ClipKind::Image,
         subtype: SmartSubtype::Plain,
         detected_lang: None,

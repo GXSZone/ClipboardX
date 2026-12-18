@@ -52,7 +52,7 @@ fn fresh_and_existing_plaintext_history_open_directly_and_reject_corrupt_headers
     assert_eq!(store.pragma_temp_store()?, 2);
 
     let marker = "OPEN_SQLITE3_CLIPBOARD_RECORD_ALPHA";
-    store.upsert_item(&NewClipRecord {
+    store.clips().upsert_item(&NewClipRecord {
         content_hash: sha256_hex(marker.as_bytes()),
         kind: ClipKind::Text,
         subtype: SmartSubtype::Plain,
@@ -88,7 +88,7 @@ fn fresh_and_existing_plaintext_history_open_directly_and_reject_corrupt_headers
     // 3. Reopening the existing plaintext database succeeds directly with zero keyring access.
     let blobs_reopen: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
     let reopened = HistoryStore::open(&db_path, blobs_reopen)?;
-    assert_eq!(reopened.total_count()?, 1);
+    assert_eq!(reopened.clips().total_count()?, 1);
 
     // 4. Non-SQLite binary headers are rejected cleanly without clobbering the file.
     let corrupt_path = dir.path().join("corrupt.db");
@@ -108,7 +108,7 @@ fn deduplication_and_retention_exempt_pinned_items() -> TestResult {
     let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
     let store = HistoryStore::open(&db_path, blobs)?;
 
-    let id1 = store.upsert_item(&NewClipRecord {
+    let id1 = store.clips().upsert_item(&NewClipRecord {
         content_hash: sha256_hex(b"pinned-item"),
         kind: ClipKind::Text,
         subtype: SmartSubtype::Plain,
@@ -128,11 +128,11 @@ fn deduplication_and_retention_exempt_pinned_items() -> TestResult {
         )],
     })?;
 
-    assert!(store.toggle_favorite(id1)?);
-    store.update_alias(id1, "keep-forever")?;
+    assert!(store.clips().toggle_favorite(id1)?);
+    store.clips().update_alias(id1, "keep-forever")?;
 
     // Duplicate insertion bumps timestamp while preserving pin and alias.
-    let id1_dup = store.upsert_item(&NewClipRecord {
+    let id1_dup = store.clips().upsert_item(&NewClipRecord {
         content_hash: sha256_hex(b"pinned-item"),
         kind: ClipKind::Text,
         subtype: SmartSubtype::Plain,
@@ -154,7 +154,7 @@ fn deduplication_and_retention_exempt_pinned_items() -> TestResult {
     assert_eq!(id1, id1_dup);
 
     // Insert an old unpinned item that should be pruned.
-    store.upsert_item(&NewClipRecord {
+    store.clips().upsert_item(&NewClipRecord {
         content_hash: sha256_hex(b"old-unpinned"),
         kind: ClipKind::Text,
         subtype: SmartSubtype::Plain,
@@ -179,10 +179,12 @@ fn deduplication_and_retention_exempt_pinned_items() -> TestResult {
         max_items: 2000,
         max_item_bytes: 1024 * 1024,
     };
-    let pruned = store.prune_retention(&policy, 500 + 35 * 86_400_000)?;
+    let pruned = store
+        .retention()
+        .prune_retention(&policy, 500 + 35 * 86_400_000)?;
     assert_eq!(pruned, 1);
 
-    let loaded = store.get_item(id1)?;
+    let loaded = store.clips().get_item(id1)?;
     assert!(loaded.summary.is_favorite);
     assert_eq!(loaded.summary.alias, "keep-forever");
     assert_eq!(loaded.summary.use_count, 2);
@@ -199,7 +201,7 @@ fn retention_zero_disables_day_and_item_pruning() -> TestResult {
 
     for idx in 0..3u64 {
         let text = format!("item-{idx}");
-        store.upsert_item(&NewClipRecord {
+        store.clips().upsert_item(&NewClipRecord {
             content_hash: sha256_hex(text.as_bytes()),
             kind: ClipKind::Text,
             subtype: SmartSubtype::Plain,
@@ -228,7 +230,12 @@ fn retention_zero_disables_day_and_item_pruning() -> TestResult {
         max_items: 0,
         max_item_bytes: 1024 * 1024,
     };
-    assert_eq!(store.prune_retention(&never_policy, far_future)?, 0);
+    assert_eq!(
+        store
+            .retention()
+            .prune_retention(&never_policy, far_future)?,
+        0
+    );
 
     // 2. max_days = 0 with max_items = 2: skip age pruning, only cap by count.
     let count_only_policy = RetentionPolicy {
@@ -236,7 +243,12 @@ fn retention_zero_disables_day_and_item_pruning() -> TestResult {
         max_items: 2,
         max_item_bytes: 1024 * 1024,
     };
-    assert_eq!(store.prune_retention(&count_only_policy, far_future)?, 1);
+    assert_eq!(
+        store
+            .retention()
+            .prune_retention(&count_only_policy, far_future)?,
+        1
+    );
 
     // 3. max_days = 30 with max_items = 0: prune old items by age only.
     let days_only_policy = RetentionPolicy {
@@ -244,7 +256,12 @@ fn retention_zero_disables_day_and_item_pruning() -> TestResult {
         max_items: 0,
         max_item_bytes: 1024 * 1024,
     };
-    assert_eq!(store.prune_retention(&days_only_policy, far_future)?, 2);
+    assert_eq!(
+        store
+            .retention()
+            .prune_retention(&days_only_policy, far_future)?,
+        2
+    );
 
     Ok(())
 }

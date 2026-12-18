@@ -12,7 +12,7 @@ use serde_json::json;
 
 use crate::history_formats::append_sync_oplog_tx;
 use crate::history_maintenance::UNPROTECTED_ACTIVE_CLAUSE;
-use crate::history_repo::{HistoryStore, tombstone_item_tx};
+use crate::history_repo::{RetentionRepo, TaxonomyRepo, tombstone_item_tx};
 
 /// Grace period (`72 hours` in milliseconds) during which automatically pruned ordinary clips
 /// remain losslessly restorable inside the pending-eviction buffer before physical blob GC.
@@ -88,7 +88,7 @@ pub(crate) fn resolve_or_insert_tag_tx(
     .map_err(|err| StorageError::Database(format!("read inserted tag failed: {err}")))
 }
 
-impl HistoryStore {
+impl RetentionRepo<'_> {
     /// Enforces two-stage retention limits (`max_days`, `max_items`) atomically:
     ///
     /// - **Stage 1 (`Active -> PendingEviction`)**: Unprotected active items exceeding `max_days`
@@ -329,7 +329,7 @@ impl HistoryStore {
             self.gc_blob_if_unreferenced(&hash)?;
         }
         if tombstoned_any {
-            let _ = self.reclaim_disk_space();
+            let _ = self.0.reclaim_disk_space();
         }
         Ok(PruneRetentionOutcome {
             removed_active_ids,
@@ -560,11 +560,13 @@ impl HistoryStore {
             self.gc_blob_if_unreferenced(&hash)?;
         }
         if purged_count > 0 {
-            let _ = self.reclaim_disk_space();
+            let _ = self.0.reclaim_disk_space();
         }
         Ok(purged_count)
     }
+}
 
+impl TaxonomyRepo<'_> {
     /// Aggregates all tags bound to `lifecycle_state = 'active'` clips together with their active
     /// item counts, ordered by `item_count DESC, name ASC`.
     pub fn list_all_tags(&self) -> Result<Vec<TagSummary>, StorageError> {
@@ -752,7 +754,7 @@ mod tests {
     use crate::crypto::{BlobStore, sha256_hex};
     use crate::history_formats::NewFormatRecord;
     use crate::history_merge::SAME_PLAIN_MERGE_WINDOW_MS;
-    use crate::history_repo::NewClipRecord;
+    use crate::history_repo::{HistoryStore, NewClipRecord};
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -812,7 +814,7 @@ mod tests {
         let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
 
         let plain = "critical tagged architecture snippet";
-        let first_out = store.ingest_record(
+        let first_out = store.clips().ingest_record(
             &make_plain_record(plain, "Editor", 1_000),
             Some(plain),
             SAME_PLAIN_MERGE_WINDOW_MS,
@@ -821,7 +823,10 @@ mod tests {
         let item_id = first_out.id;
 
         // Attach `#important` tag via set_item_tags.
-        let assigned = store.set_item_tags(item_id, &["#important".to_owned()], 1_050)?;
+        let assigned =
+            store
+                .taxonomy()
+                .set_item_tags(item_id, &["#important".to_owned()], 1_050)?;
         assert_eq!(assigned, vec!["important".to_owned()]);
 
         // 1. Progressive `<= 650ms` HTML rich-format merge with identical plain text must keep `#important`.
@@ -852,54 +857,66 @@ mod tests {
                 ),
             ],
         };
-        let merged_out = store.ingest_record(&rich_rec, Some(plain), SAME_PLAIN_MERGE_WINDOW_MS)?;
+        let merged_out =
+            store
+                .clips()
+                .ingest_record(&rich_rec, Some(plain), SAME_PLAIN_MERGE_WINDOW_MS)?;
         assert_eq!(merged_out.id, item_id);
         assert!(!merged_out.was_newly_created);
         assert_eq!(
-            store.get_item(item_id)?.summary.tags,
+            store.clips().get_item(item_id)?.summary.tags,
             vec!["important".to_owned()]
         );
 
         // 2. Subsequent exact-duplicate re-copy and within-window plain re-copy must also keep `#important`.
         let mut dup_rich = rich_rec.clone();
         dup_rich.timestamp_ms = 5_000;
-        let dup_out = store.ingest_record(&dup_rich, Some(plain), SAME_PLAIN_MERGE_WINDOW_MS)?;
+        let dup_out =
+            store
+                .clips()
+                .ingest_record(&dup_rich, Some(plain), SAME_PLAIN_MERGE_WINDOW_MS)?;
         assert_eq!(dup_out.id, item_id);
         assert_eq!(
-            store.get_item(item_id)?.summary.tags,
+            store.clips().get_item(item_id)?.summary.tags,
             vec!["important".to_owned()]
         );
 
-        let plain_followup = store.ingest_record(
+        let plain_followup = store.clips().ingest_record(
             &make_plain_record(plain, "Editor", 5_200),
             Some(plain),
             SAME_PLAIN_MERGE_WINDOW_MS,
         )?;
         assert_eq!(plain_followup.id, item_id);
         assert_eq!(
-            store.get_item(item_id)?.summary.tags,
+            store.clips().get_item(item_id)?.summary.tags,
             vec!["important".to_owned()]
         );
 
         // 3. Insert newer untagged ordinary items and prune with `max_items = 1`:
         //    the older `#important` item must remain 100% exempt and active!
-        let _untagged_1 = store.upsert_item(&make_plain_record("ephemeral 1", "Notes", 10_000))?;
-        let untagged_2 = store.upsert_item(&make_plain_record("ephemeral 2", "Notes", 20_000))?;
+        let _untagged_1 =
+            store
+                .clips()
+                .upsert_item(&make_plain_record("ephemeral 1", "Notes", 10_000))?;
+        let untagged_2 =
+            store
+                .clips()
+                .upsert_item(&make_plain_record("ephemeral 2", "Notes", 20_000))?;
 
         let strict_policy = RetentionPolicy {
             max_days: 0,
             max_items: 1,
             max_item_bytes: 1024 * 1024,
         };
-        let evicted = store.prune_retention(&strict_policy, 30_000)?;
+        let evicted = store.retention().prune_retention(&strict_policy, 30_000)?;
         assert_eq!(evicted, 1);
-        assert_eq!(store.pending_eviction_stats()?.item_count, 1);
+        assert_eq!(store.retention().pending_eviction_stats()?.item_count, 1);
 
-        let surviving_tagged = store.get_item(item_id)?;
+        let surviving_tagged = store.clips().get_item(item_id)?;
         assert_eq!(surviving_tagged.summary.tags, vec!["important".to_owned()]);
-        assert!(store.get_item(untagged_2).is_ok());
+        assert!(store.clips().get_item(untagged_2).is_ok());
         assert_eq!(
-            store.list_all_tags()?,
+            store.taxonomy().list_all_tags()?,
             vec![TagSummary {
                 name: "important".to_owned(),
                 item_count: 1,
@@ -925,7 +942,7 @@ mod tests {
         let rich_plain = "Sheet1!A1:B2";
         let rich_html = "<table><tr><td>42</td></tr></table>";
         let rich_json = json!({ "plain": rich_plain, "html": rich_html, "rtf": null }).to_string();
-        let rich_id = store.upsert_item(&NewClipRecord {
+        let rich_id = store.clips().upsert_item(&NewClipRecord {
             content_hash: sha256_hex(rich_json.as_bytes()),
             kind: ClipKind::RichText,
             subtype: SmartSubtype::Plain,
@@ -961,7 +978,7 @@ mod tests {
         let img_blob_hash = blobs.put_uncompressed_bytes(&fake_png_bytes)?;
         let thumb_bytes: Vec<u8> = b"synthetic-thumbnail-bytes".to_vec();
         let thumb_blob_hash = blobs.put_uncompressed_bytes(&thumb_bytes)?;
-        let img_id = store.upsert_item(&NewClipRecord {
+        let img_id = store.clips().upsert_item(&NewClipRecord {
             content_hash: sha256_hex(&fake_png_bytes),
             kind: ClipKind::Image,
             subtype: SmartSubtype::Plain,
@@ -983,7 +1000,10 @@ mod tests {
         })?;
 
         // Newer item pushes both `rich_id` and `img_id` past `max_items = 1`.
-        let newest_id = store.upsert_item(&make_plain_record("newest keep", "Editor", 5_000))?;
+        let newest_id =
+            store
+                .clips()
+                .upsert_item(&make_plain_record("newest keep", "Editor", 5_000))?;
 
         let policy = RetentionPolicy {
             max_days: 0,
@@ -991,16 +1011,16 @@ mod tests {
             max_item_bytes: 10 * 1024 * 1024,
         };
         let t0 = 10_000;
-        assert_eq!(store.prune_retention(&policy, t0)?, 2);
+        assert_eq!(store.retention().prune_retention(&policy, t0)?, 2);
 
         // Stage 1 verification: hidden from active queries, tracked in `pending_eviction_stats`,
         // and all CAS blobs remain untouched on disk.
-        assert_eq!(store.total_count()?, 1);
-        assert!(store.get_item(rich_id).is_err());
-        assert!(store.get_item(img_id).is_err());
-        assert!(store.get_item(newest_id).is_ok());
+        assert_eq!(store.clips().total_count()?, 1);
+        assert!(store.clips().get_item(rich_id).is_err());
+        assert!(store.clips().get_item(img_id).is_err());
+        assert!(store.clips().get_item(newest_id).is_ok());
 
-        let stats = store.pending_eviction_stats()?;
+        let stats = store.retention().pending_eviction_stats()?;
         assert_eq!(stats.item_count, 2);
         assert!(stats.total_bytes >= native_stream.len() as u64);
         assert_eq!(stats.oldest_evicted_at_ms, Some(t0));
@@ -1009,11 +1029,14 @@ mod tests {
         assert_eq!(blobs.get_bytes(&thumb_blob_hash)?, thumb_bytes);
 
         // Lossless restoration brings both multi-format and image records back with 100% fidelity.
-        assert_eq!(store.restore_all_pending_eviction(t0 + 500)?, 2);
-        assert_eq!(store.pending_eviction_stats()?.item_count, 0);
-        assert_eq!(store.total_count()?, 3);
+        assert_eq!(store.retention().restore_all_pending_eviction(t0 + 500)?, 2);
+        assert_eq!(store.retention().pending_eviction_stats()?.item_count, 0);
+        assert_eq!(store.clips().total_count()?, 3);
 
-        let restored_batch = store.load_write_batch(rich_id, false, Some(OsKind::Windows))?;
+        let restored_batch =
+            store
+                .clips()
+                .load_write_batch(rich_id, false, Some(OsKind::Windows))?;
         assert_eq!(
             restored_batch.primary,
             ClipboardPayload::RichText {
@@ -1030,7 +1053,7 @@ mod tests {
                 bytes: native_stream.clone(),
             }]
         );
-        let restored_img_batch = store.load_write_batch(img_id, false, None)?;
+        let restored_img_batch = store.clips().load_write_batch(img_id, false, None)?;
         assert_eq!(
             restored_img_batch.primary,
             ClipboardPayload::Image {
@@ -1042,21 +1065,25 @@ mod tests {
 
         // Evict again at `t1`, then advance past `t1 + PENDING_EVICTION_GRACE_MS + 1` -> Stage 2 tombstones & GCs blobs!
         let t1 = 50_000;
-        assert_eq!(store.prune_retention(&policy, t1)?, 2);
-        assert_eq!(store.pending_eviction_stats()?.item_count, 2);
+        assert_eq!(store.retention().prune_retention(&policy, t1)?, 2);
+        assert_eq!(store.retention().pending_eviction_stats()?.item_count, 2);
 
         // Within grace period: 0 additional items affected, blobs still preserved.
         assert_eq!(
-            store.prune_retention(&policy, t1 + PENDING_EVICTION_GRACE_MS - 1)?,
+            store
+                .retention()
+                .prune_retention(&policy, t1 + PENDING_EVICTION_GRACE_MS - 1)?,
             0
         );
-        assert_eq!(store.pending_eviction_stats()?.item_count, 2);
+        assert_eq!(store.retention().pending_eviction_stats()?.item_count, 2);
         assert!(blobs.get_bytes(&native_blob_hash).is_ok());
 
         // Past 72h grace period: Stage 2 converts both to tombstones and deletes unreferenced `.blob` files.
-        let expired_gc = store.prune_retention(&policy, t1 + PENDING_EVICTION_GRACE_MS + 1)?;
+        let expired_gc = store
+            .retention()
+            .prune_retention(&policy, t1 + PENDING_EVICTION_GRACE_MS + 1)?;
         assert_eq!(expired_gc, 2);
-        assert_eq!(store.pending_eviction_stats()?.item_count, 0);
+        assert_eq!(store.retention().pending_eviction_stats()?.item_count, 0);
         assert!(blobs.get_bytes(&native_blob_hash).is_err());
         assert!(blobs.get_bytes(&img_blob_hash).is_err());
         assert!(blobs.get_bytes(&thumb_blob_hash).is_err());
@@ -1073,7 +1100,7 @@ mod tests {
 
         // Also verify immediate `purge_pending_eviction_now` deletes blobs without waiting 72h.
         let extra_blob = blobs.put_uncompressed_bytes(b"immediate-purge-blob-payload")?;
-        let extra_id = store.upsert_item(&NewClipRecord {
+        let extra_id = store.clips().upsert_item(&NewClipRecord {
             content_hash: sha256_hex(b"immediate-purge-item"),
             kind: ClipKind::Text,
             subtype: SmartSubtype::Plain,
@@ -1094,17 +1121,21 @@ mod tests {
             )],
         })?;
         assert_eq!(
-            store.prune_retention(&policy, t1 + PENDING_EVICTION_GRACE_MS + 100)?,
+            store
+                .retention()
+                .prune_retention(&policy, t1 + PENDING_EVICTION_GRACE_MS + 100)?,
             1
         );
-        assert!(store.get_item(extra_id).is_err());
+        assert!(store.clips().get_item(extra_id).is_err());
         assert!(blobs.get_bytes(&extra_blob).is_ok());
 
         assert_eq!(
-            store.purge_pending_eviction_now(t1 + PENDING_EVICTION_GRACE_MS + 200)?,
+            store
+                .retention()
+                .purge_pending_eviction_now(t1 + PENDING_EVICTION_GRACE_MS + 200)?,
             1
         );
-        assert_eq!(store.pending_eviction_stats()?.item_count, 0);
+        assert_eq!(store.retention().pending_eviction_stats()?.item_count, 0);
         assert!(blobs.get_bytes(&extra_blob).is_err());
 
         let _ = FilterTab::All;
@@ -1122,13 +1153,13 @@ mod tests {
         let keep = 20usize;
         let mut protected_id = ClipItemId(0);
         for idx in 0..total {
-            let id = store.upsert_item(&make_plain_record(
+            let id = store.clips().upsert_item(&make_plain_record(
                 &format!("batch-item-{idx}"),
                 "Editor",
                 10_000 + idx as i64,
             ))?;
             if idx == 0 {
-                store.toggle_favorite(id)?;
+                store.clips().toggle_favorite(id)?;
                 protected_id = id;
             }
         }
@@ -1138,14 +1169,16 @@ mod tests {
             max_items: keep as u32,
             max_item_bytes: 1024 * 1024,
         };
-        let outcome = store.prune_retention_returning_ids(&policy, 900_000)?;
+        let outcome = store
+            .retention()
+            .prune_retention_returning_ids(&policy, 900_000)?;
         let expected_evicted = total - 1 - keep;
         assert_eq!(outcome.removed_active_ids.len(), expected_evicted);
         assert_eq!(outcome.affected_count, expected_evicted);
-        assert_eq!(store.total_count()?, (keep + 1) as u64);
-        assert!(store.get_item(protected_id).is_ok());
+        assert_eq!(store.clips().total_count()?, (keep + 1) as u64);
+        assert!(store.clips().get_item(protected_id).is_ok());
         assert_eq!(
-            store.pending_eviction_stats()?.item_count,
+            store.retention().pending_eviction_stats()?.item_count,
             MAX_PENDING_EVICTION_POOL_ITEMS as u64
         );
         Ok(())
@@ -1168,7 +1201,7 @@ mod tests {
             let Ok(store) = HistoryStore::open(&dir.path().join("history.db"), blobs) else {
                 return Err(TestCaseError::fail("history store open failed"));
             };
-            let Ok(gid) = store.create_group("ProtectedGroup", 500) else {
+            let Ok(gid) = store.taxonomy().create_group("ProtectedGroup", 500) else {
                 return Err(TestCaseError::fail("group creation failed"));
             };
 
@@ -1178,24 +1211,24 @@ mod tests {
             for (idx, (protection_kind, salt)) in flags.into_iter().enumerate() {
                 let text = format!("prop-entry-{idx}-{salt}");
                 let ts = 1_000 + (idx as i64) * 10;
-                let Ok(id) = store.upsert_item(&make_plain_record(&text, "PropApp", ts)) else {
+                let Ok(id) = store.clips().upsert_item(&make_plain_record(&text, "PropApp", ts)) else {
                     return Err(TestCaseError::fail("upsert failed"));
                 };
                 match protection_kind {
                     1 => {
-                        let _ = store.toggle_favorite(id);
+                        let _ = store.clips().toggle_favorite(id);
                         protected_ids.insert(id);
                     }
                     2 => {
-                        let _ = store.pin_item(id);
+                        let _ = store.clips().pin_item(id);
                         protected_ids.insert(id);
                     }
                     3 => {
-                        let _ = store.assign_group(id, Some(gid));
+                        let _ = store.taxonomy().assign_group(id, Some(gid));
                         protected_ids.insert(id);
                     }
                     4 => {
-                        let _ = store.set_item_tags(id, &["#shield".to_owned()], ts + 1);
+                        let _ = store.taxonomy().set_item_tags(id, &["#shield".to_owned()], ts + 1);
                         protected_ids.insert(id);
                     }
                     _ => {}
@@ -1207,26 +1240,26 @@ mod tests {
                 max_items,
                 max_item_bytes: 1024 * 1024,
             };
-            let Ok(evicted) = store.prune_retention(&policy, 50_000) else {
+            let Ok(evicted) = store.retention().prune_retention(&policy, 50_000) else {
                 return Err(TestCaseError::fail("prune_retention failed"));
             };
 
             // Every protected item must remain active.
             for &pid in &protected_ids {
-                prop_assert!(store.get_item(pid).is_ok());
+                prop_assert!(store.clips().get_item(pid).is_ok());
             }
 
-            let Ok(stats) = store.pending_eviction_stats() else {
+            let Ok(stats) = store.retention().pending_eviction_stats() else {
                 return Err(TestCaseError::fail("stats failed"));
             };
             prop_assert_eq!(stats.item_count as usize, evicted);
 
             // Restoring all pending-eviction records must bring active total_count back to 100%.
-            let Ok(restored) = store.restore_all_pending_eviction(51_000) else {
+            let Ok(restored) = store.retention().restore_all_pending_eviction(51_000) else {
                 return Err(TestCaseError::fail("restore failed"));
             };
             prop_assert_eq!(restored, evicted);
-            let Ok(active_after_restore) = store.total_count() else {
+            let Ok(active_after_restore) = store.clips().total_count() else {
                 return Err(TestCaseError::fail("total_count failed"));
             };
             prop_assert_eq!(active_after_restore as usize, total_inserted);

@@ -14,7 +14,7 @@ use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, 
 use serde_json::json;
 
 use crate::history_eviction_pool::{normalize_tag_input, resolve_or_insert_tag_tx};
-use crate::history_repo::{HistoryStore, NewClipRecord};
+use crate::history_repo::{ClipRepo, NewClipRecord, SyncOplogRepo, TaxonomyRepo};
 
 /// Input representation row persisted inside `item_formats` (`1:N` per logical clip item).
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -347,7 +347,7 @@ pub(crate) fn append_sync_oplog_tx(
     Ok(())
 }
 
-impl HistoryStore {
+impl ClipRepo<'_> {
     /// Sets or clears (`None`) a lossless derived-text override for `id` without altering its
     /// underlying `1:N` canonical or OS-native formats, recording a `Metadata` oplog entry in the
     /// same transaction.
@@ -401,7 +401,9 @@ impl HistoryStore {
         })?;
         Ok(())
     }
+}
 
+impl TaxonomyRepo<'_> {
     /// Attaches a normalized tag to `item_id`, creating the tag record if needed and recording
     /// a `Metadata` synchronization oplog entry in the same transaction.
     pub fn add_item_tag(
@@ -606,7 +608,9 @@ impl HistoryStore {
         }
         Ok(counts)
     }
+}
 
+impl SyncOplogRepo<'_> {
     /// Reads incremental synchronization oplog entries with `seq > after_seq` ordered by `seq ASC`.
     pub fn list_sync_oplog_since(
         &self,
@@ -645,7 +649,9 @@ impl HistoryStore {
         }
         Ok(out)
     }
+}
 
+impl ClipRepo<'_> {
     /// Loads all stored `1:N` format records (inline bytes and CAS blob hashes) for `id`.
     pub fn load_item_formats(&self, id: ClipItemId) -> Result<Vec<NewFormatRecord>, StorageError> {
         let conn = self.lock_conn()?;

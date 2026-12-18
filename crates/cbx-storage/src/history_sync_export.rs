@@ -13,7 +13,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 use serde_json::Value;
 
 use crate::history_formats::NewFormatRecord;
-use crate::history_repo::HistoryStore;
+use crate::history_repo::SyncOplogRepo;
 use crate::history_sync::{
     GROUP_SYNC_OP_UUID_PREFIX, SYNC_INLINE_FORMAT_MAX_BYTES, SyncBatchEvent, SyncClipEnvelope,
     SyncFormatPayload, SyncGroupOp, sanitize_meta_json_for_sync,
@@ -82,7 +82,7 @@ pub(crate) fn is_item_eligible_for_remote_sync(
         && !meta_json_is_otp(meta_json)
 }
 
-impl HistoryStore {
+impl SyncOplogRepo<'_> {
     /// Exports incremental synchronization events from `sync_oplog WHERE seq > after_seq` up to
     /// `limit` oplog rows, coalescing multiple mutations of the same `sync_uuid` into its latest
     /// authoritative state and stripping all OS-specific `NativeRaw` formats.
