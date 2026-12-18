@@ -4,9 +4,8 @@
 use std::collections::BTreeSet;
 
 use cbx_model::{
-    CANONICAL_MIME_IMAGE_PNG, CANONICAL_MIME_TEXT_HTML, CANONICAL_MIME_TEXT_PLAIN,
-    CANONICAL_MIME_TEXT_RTF, CANONICAL_MIME_URI_LIST, ClipKind, ClipLifecycleState, HlcTimestamp,
-    StorageError, SyncOpKind, extract_visible_text_from_html,
+    CANONICAL_MIME_IMAGE_PNG, CANONICAL_MIME_TEXT_PLAIN, CANONICAL_MIME_URI_LIST, ClipKind,
+    ClipLifecycleState, HlcTimestamp, StorageError, SyncOpKind,
 };
 use rusqlite::{OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
@@ -19,8 +18,7 @@ use crate::history_formats::{
 use crate::history_maintenance::{shift_pin_neighbors, validate_group_name};
 use crate::history_repo::HistoryStore;
 use crate::history_sync::{
-    SYNC_INLINE_FORMAT_MAX_BYTES, SyncBatchEvent, SyncClipEnvelope, SyncGroupOp,
-    sanitize_meta_json_for_sync,
+    SyncBatchEvent, SyncClipEnvelope, SyncGroupOp, sanitize_meta_json_for_sync,
 };
 
 struct LocalMatchRow {
@@ -33,9 +31,7 @@ struct LocalMatchRow {
     ocr_text: String,
 }
 
-struct MaterializedClipColumns {
-    payload_inline: Option<String>,
-    blob_ref: Option<String>,
+struct MaterializedRemoteClip {
     thumb_ref: Option<String>,
     byte_size: u64,
     formats: Vec<NewFormatRecord>,
@@ -84,7 +80,7 @@ impl HistoryStore {
             ))
         })?;
 
-        let materialized = self.materialize_remote_clip_columns(clip)?;
+        let materialized = self.prepare_remote_clip_formats(clip)?;
 
         let (applied, orphaned_blobs) = {
             let mut conn = self.lock_conn()?;
@@ -185,20 +181,18 @@ impl HistoryStore {
                              ocr_text = ?9,
                              alias = ?10,
                              derived_text = ?11,
-                             payload_inline = ?12,
-                             blob_ref = ?13,
-                             thumb_ref = ?14,
-                             meta_json = ?15,
-                             is_pinned = ?16,
-                             pin_order = ?17,
-                             group_id = ?18,
-                             byte_size = ?19,
-                             created_at = ?20,
-                             updated_at = ?21,
+                             thumb_ref = ?12,
+                             meta_json = ?13,
+                             is_pinned = ?14,
+                             pin_order = ?15,
+                             group_id = ?16,
+                             byte_size = ?17,
+                             created_at = ?18,
+                             updated_at = ?19,
                              lifecycle_state = 'active',
                              deleted_at = NULL,
-                             hlc_clock = ?22
-                         WHERE id = ?23",
+                             hlc_clock = ?20
+                         WHERE id = ?21",
                         params![
                             sync_uuid,
                             clip.content_hash,
@@ -211,8 +205,6 @@ impl HistoryStore {
                             clip.ocr_text,
                             clip.alias,
                             clip.derived_text,
-                            materialized.payload_inline,
-                            materialized.blob_ref,
                             materialized.thumb_ref,
                             sanitize_meta_json_for_sync(&clip.meta_json),
                             i64::from(clip.is_favorite),
@@ -299,17 +291,17 @@ impl HistoryStore {
                     "INSERT INTO clip_items (
                         content_hash, kind, detected_subtype, detected_lang,
                         preview_text, search_text, pinyin_index, ocr_text, alias,
-                        derived_text, payload_inline, blob_ref, thumb_ref, meta_json,
+                        derived_text, thumb_ref, meta_json,
                         source_app_name, source_app_id, is_pinned, pin_order, group_id,
                         use_count, byte_size, created_at, updated_at,
                         sync_uuid, lifecycle_state, hlc_clock
                     ) VALUES (
                         ?1, ?2, ?3, ?4,
                         ?5, ?6, ?7, ?8, ?9,
-                        ?10, ?11, ?12, ?13, ?14,
-                        NULL, NULL, ?15, ?16, ?17,
-                        1, ?18, ?19, ?20,
-                        ?21, 'active', ?22
+                        ?10, ?11, ?12,
+                        NULL, NULL, ?13, ?14, ?15,
+                        1, ?16, ?17, ?18,
+                        ?19, 'active', ?20
                     )",
                     params![
                         clip.content_hash,
@@ -322,8 +314,6 @@ impl HistoryStore {
                         clip.ocr_text,
                         clip.alias,
                         clip.derived_text,
-                        materialized.payload_inline,
-                        materialized.blob_ref,
                         materialized.thumb_ref,
                         sanitize_meta_json_for_sync(&clip.meta_json),
                         i64::from(clip.is_favorite),
@@ -552,10 +542,10 @@ impl HistoryStore {
         Ok(changed)
     }
 
-    fn materialize_remote_clip_columns(
+    fn prepare_remote_clip_formats(
         &self,
         clip: &SyncClipEnvelope,
-    ) -> Result<MaterializedClipColumns, StorageError> {
+    ) -> Result<MaterializedRemoteClip, StorageError> {
         let mut formats = Vec::with_capacity(clip.formats.len());
         for fmt in &clip.formats {
             if let Some(ref hash) = fmt.blob_hash
@@ -584,154 +574,63 @@ impl HistoryStore {
         }
 
         match clip.kind {
-            ClipKind::Text => {
+            ClipKind::Text | ClipKind::RichText => {
                 if formats.is_empty() {
                     formats.push(NewFormatRecord::canonical_inline(
                         CANONICAL_MIME_TEXT_PLAIN,
                         clip.search_text.as_bytes().to_vec(),
                     ));
                 }
-                let plain_fmt = formats
+                let byte_size = formats
                     .iter()
-                    .find(|f| f.format_name == CANONICAL_MIME_TEXT_PLAIN)
-                    .or_else(|| formats.first());
-
-                let (payload_inline, blob_ref, byte_size) = match plain_fmt {
-                    Some(f) if f.blob_hash.is_some() => (None, f.blob_hash.clone(), f.byte_size),
-                    Some(f) => {
-                        let bytes = f.inline_data.as_deref().unwrap_or_default();
-                        (
-                            Some(String::from_utf8_lossy(bytes).into_owned()),
-                            None,
-                            bytes.len() as u64,
-                        )
-                    }
-                    None => (
-                        Some(clip.search_text.clone()),
-                        None,
-                        clip.search_text.len() as u64,
-                    ),
-                };
-
-                Ok(MaterializedClipColumns {
-                    payload_inline,
-                    blob_ref,
-                    thumb_ref: None,
-                    byte_size,
-                    formats,
-                })
-            }
-            ClipKind::RichText => {
-                let plain = self
-                    .read_canonical_text_format(&formats, CANONICAL_MIME_TEXT_PLAIN)?
-                    .or_else(|| {
-                        self.read_canonical_text_format(&formats, CANONICAL_MIME_TEXT_HTML)
-                            .ok()
-                            .flatten()
-                            .and_then(|h| extract_visible_text_from_html(&h))
-                    })
-                    .unwrap_or_else(|| clip.search_text.clone());
-                let html = self.read_canonical_text_format(&formats, CANONICAL_MIME_TEXT_HTML)?;
-                let rtf = self.read_canonical_text_format(&formats, CANONICAL_MIME_TEXT_RTF)?;
-
-                if formats.is_empty() {
-                    formats.push(NewFormatRecord::canonical_inline(
-                        CANONICAL_MIME_TEXT_PLAIN,
-                        plain.as_bytes().to_vec(),
-                    ));
-                }
-
-                let serialized = json!({
-                    "plain": plain,
-                    "html": html,
-                    "rtf": rtf,
-                })
-                .to_string();
-                let byte_size = serialized.len() as u64;
-                let (payload_inline, blob_ref) = if serialized.len() <= SYNC_INLINE_FORMAT_MAX_BYTES
-                {
-                    (Some(serialized), None)
-                } else {
-                    let hash = self.blobs().put_bytes(serialized.as_bytes())?;
-                    (None, Some(hash))
-                };
-
-                Ok(MaterializedClipColumns {
-                    payload_inline,
-                    blob_ref,
+                    .map(|f| f.byte_size)
+                    .fold(0u64, u64::saturating_add)
+                    .max(clip.search_text.len() as u64);
+                Ok(MaterializedRemoteClip {
                     thumb_ref: None,
                     byte_size,
                     formats,
                 })
             }
             ClipKind::Image => {
-                let img_fmt = formats
+                let (blob_hash, byte_size) = formats
                     .iter()
                     .find(|f| f.format_name == CANONICAL_MIME_IMAGE_PNG)
-                    .and_then(|f| f.blob_hash.clone().map(|h| (h, f.byte_size)));
-
-                let (blob_hash, byte_size) = img_fmt.ok_or_else(|| {
-                    StorageError::BlobIo(
-                        "remote image sync event missing canonical image/png blob_hash".to_owned(),
-                    )
-                })?;
+                    .and_then(|f| f.blob_hash.clone().map(|h| (h, f.byte_size)))
+                    .ok_or_else(|| {
+                        StorageError::BlobIo(
+                            "remote image sync event missing canonical image/png blob_hash"
+                                .to_owned(),
+                        )
+                    })?;
 
                 let png_bytes = self.blobs().get_image_png_bytes(&blob_hash)?;
                 let thumb_ref = self.blobs().put_image_thumbnail(&png_bytes).ok();
 
-                Ok(MaterializedClipColumns {
-                    payload_inline: None,
-                    blob_ref: Some(blob_hash),
+                Ok(MaterializedRemoteClip {
                     thumb_ref,
                     byte_size,
                     formats,
                 })
             }
             ClipKind::Files => {
-                let uri_list = self
-                    .read_canonical_text_format(&formats, CANONICAL_MIME_URI_LIST)?
-                    .unwrap_or_else(|| clip.search_text.clone());
                 if formats.is_empty() {
                     formats.push(NewFormatRecord::canonical_inline(
                         CANONICAL_MIME_URI_LIST,
-                        uri_list.as_bytes().to_vec(),
+                        clip.search_text.as_bytes().to_vec(),
                     ));
                 }
-                let paths: Vec<String> = uri_list
-                    .lines()
-                    .map(str::trim)
-                    .filter(|s| !s.is_empty())
-                    .map(str::to_owned)
-                    .collect();
-                let serialized = serde_json::to_string(&paths).unwrap_or_else(|_| "[]".to_owned());
-
-                Ok(MaterializedClipColumns {
-                    payload_inline: Some(serialized),
-                    blob_ref: None,
+                let byte_size = formats
+                    .iter()
+                    .map(|f| f.byte_size)
+                    .fold(0u64, u64::saturating_add);
+                Ok(MaterializedRemoteClip {
                     thumb_ref: None,
-                    byte_size: uri_list.len() as u64,
+                    byte_size,
                     formats,
                 })
             }
         }
-    }
-
-    fn read_canonical_text_format(
-        &self,
-        formats: &[NewFormatRecord],
-        mime: &str,
-    ) -> Result<Option<String>, StorageError> {
-        let Some(fmt) = formats.iter().find(|f| f.format_name == mime) else {
-            return Ok(None);
-        };
-        if let Some(ref inline) = fmt.inline_data {
-            return Ok(Some(String::from_utf8_lossy(inline).into_owned()));
-        }
-        if let Some(ref hash) = fmt.blob_hash {
-            let bytes = self.blobs().get_bytes(hash)?;
-            return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
-        }
-        Ok(None)
     }
 }
 
@@ -837,19 +736,18 @@ fn tombstone_item_silent_tx(
     now_ms: i64,
 ) -> Result<Vec<String>, StorageError> {
     let mut blobs = BTreeSet::new();
-    let item_refs: Option<(Option<String>, Option<String>)> = tx
+    let thumb_ref: Option<String> = tx
         .query_row(
-            "SELECT blob_ref, thumb_ref FROM clip_items WHERE id = ?1",
+            "SELECT thumb_ref FROM clip_items WHERE id = ?1",
             params![item_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )
         .optional()
-        .map_err(|err| StorageError::Database(format!("silent tombstone read refs: {err}")))?;
+        .map_err(|err| StorageError::Database(format!("silent tombstone read refs: {err}")))?
+        .flatten();
 
-    if let Some((b, t)) = item_refs {
-        for hash in b.into_iter().chain(t) {
-            blobs.insert(hash);
-        }
+    if let Some(t) = thumb_ref {
+        blobs.insert(t);
     }
     for hash in collect_item_format_blob_hashes_tx(tx, item_id)? {
         blobs.insert(hash);
@@ -871,8 +769,6 @@ fn tombstone_item_silent_tx(
              group_id = NULL,
              lifecycle_state = 'tombstone',
              deleted_at = ?2,
-             payload_inline = NULL,
-             blob_ref = NULL,
              thumb_ref = NULL,
              derived_text = NULL,
              preview_text = '',

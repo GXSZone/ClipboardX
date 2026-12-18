@@ -835,8 +835,6 @@ mod tests {
                 match_snippet: None,
             },
             full_text: "/fallback/ignored.txt".to_owned(),
-            payload_inline: None,
-            blob_ref: None,
             formats: Vec::new(),
         };
         let paths = extract_file_paths_from_item(&item);

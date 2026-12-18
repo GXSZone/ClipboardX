@@ -94,7 +94,7 @@ impl HistoryStore {
     /// - **Stage 1 (`Active -> PendingEviction`)**: Unprotected active items exceeding `max_days`
     ///   or `max_items` (strictly exempting favorited, top-pinned, grouped, and `#tagged` items)
     ///   transition to `lifecycle_state = 'pending_eviction'` with `deleted_at = now_ms` while
-    ///   preserving 100% of `item_formats`, `payload_inline`, `blob_ref`, and `thumb_ref`.
+    ///   preserving 100% of `item_formats` and `thumb_ref`.
     /// - **Stage 2 (`PendingEviction -> Tombstone + Blob GC`)**: Buffer items whose `deleted_at`
     ///   has aged past [`PENDING_EVICTION_GRACE_MS`] (`72h`) or that overflow
     ///   [`MAX_PENDING_EVICTION_POOL_ITEMS`] (`500`) are converted to tombstones, recorded in
@@ -791,8 +791,6 @@ mod tests {
             preview_text: plain.to_owned(),
             search_text: plain.to_owned(),
             pinyin_index: String::new(),
-            payload_inline: Some(plain.to_owned()),
-            blob_ref: None,
             thumb_ref: None,
             meta_json: "{}".to_owned(),
             source_app_name: Some(app.to_owned()),
@@ -837,8 +835,6 @@ mod tests {
             preview_text: plain.to_owned(),
             search_text: plain.to_owned(),
             pinyin_index: String::new(),
-            payload_inline: Some(rich_json.clone()),
-            blob_ref: None,
             thumb_ref: None,
             meta_json: "{}".to_owned(),
             source_app_name: Some("Editor".to_owned()),
@@ -937,8 +933,6 @@ mod tests {
             preview_text: rich_plain.to_owned(),
             search_text: rich_plain.to_owned(),
             pinyin_index: String::new(),
-            payload_inline: Some(rich_json.clone()),
-            blob_ref: None,
             thumb_ref: None,
             meta_json: "{}".to_owned(),
             source_app_name: Some("Calc".to_owned()),
@@ -975,8 +969,6 @@ mod tests {
             preview_text: "Image 100x80".to_owned(),
             search_text: "image 100x80".to_owned(),
             pinyin_index: String::new(),
-            payload_inline: None,
-            blob_ref: Some(img_blob_hash.clone()),
             thumb_ref: Some(thumb_blob_hash.clone()),
             meta_json: r#"{"width":100,"height":80}"#.to_owned(),
             source_app_name: Some("Capture".to_owned()),
@@ -1089,8 +1081,6 @@ mod tests {
             preview_text: "older purge target".to_owned(),
             search_text: "older purge target".to_owned(),
             pinyin_index: String::new(),
-            payload_inline: None,
-            blob_ref: Some(extra_blob.clone()),
             thumb_ref: None,
             meta_json: "{}".to_owned(),
             source_app_name: None,

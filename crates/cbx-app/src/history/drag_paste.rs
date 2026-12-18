@@ -391,8 +391,7 @@ impl HistoryPanel {
             }
             ClipKind::Image => {
                 let hash = item
-                    .blob_ref
-                    .as_deref()
+                    .primary_blob_ref()
                     .or(item.summary.thumb_ref.as_deref())?;
                 let png_bytes = self.runtime.engine.load_blob_png(hash).ok()?;
                 let temp_path = write_temp_drag_png(&png_bytes, &format!("clip-{}", id.0)).ok()?;

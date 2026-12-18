@@ -5,8 +5,12 @@ use std::fs;
 use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
-use cbx_model::{BlobStorePort, ClipKind, RetentionPolicy, SmartSubtype};
-use cbx_storage::{BlobStore, HistoryStore, NewClipRecord, SQLITE3_PLAINTEXT_HEADER, sha256_hex};
+use cbx_model::{
+    BlobStorePort, CANONICAL_MIME_TEXT_PLAIN, ClipKind, RetentionPolicy, SmartSubtype,
+};
+use cbx_storage::{
+    BlobStore, HistoryStore, NewClipRecord, NewFormatRecord, SQLITE3_PLAINTEXT_HEADER, sha256_hex,
+};
 use rusqlite::Connection;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -56,15 +60,16 @@ fn fresh_and_existing_plaintext_history_open_directly_and_reject_corrupt_headers
         preview_text: marker.to_owned(),
         search_text: marker.to_owned(),
         pinyin_index: String::new(),
-        payload_inline: Some(marker.to_owned()),
-        blob_ref: None,
         thumb_ref: None,
         meta_json: "{}".to_owned(),
         source_app_name: Some("IntegrationTest".to_owned()),
         source_app_id: Some("test.app".to_owned()),
         byte_size: marker.len() as u64,
         timestamp_ms: 1_763_800_000_000,
-        formats: Vec::new(),
+        formats: vec![NewFormatRecord::canonical_inline(
+            CANONICAL_MIME_TEXT_PLAIN,
+            marker.as_bytes().to_vec(),
+        )],
     })?;
 
     store.checkpoint_wal_passive();
@@ -111,15 +116,16 @@ fn deduplication_and_retention_exempt_pinned_items() -> TestResult {
         preview_text: "pinned-item".to_owned(),
         search_text: "pinned-item".to_owned(),
         pinyin_index: String::new(),
-        payload_inline: Some("pinned-item".to_owned()),
-        blob_ref: None,
         thumb_ref: None,
         meta_json: "{}".to_owned(),
         source_app_name: None,
         source_app_id: None,
         byte_size: 11,
         timestamp_ms: 1000,
-        formats: Vec::new(),
+        formats: vec![NewFormatRecord::canonical_inline(
+            CANONICAL_MIME_TEXT_PLAIN,
+            b"pinned-item".to_vec(),
+        )],
     })?;
 
     assert!(store.toggle_favorite(id1)?);
@@ -134,15 +140,16 @@ fn deduplication_and_retention_exempt_pinned_items() -> TestResult {
         preview_text: "pinned-item".to_owned(),
         search_text: "pinned-item".to_owned(),
         pinyin_index: String::new(),
-        payload_inline: Some("pinned-item".to_owned()),
-        blob_ref: None,
         thumb_ref: None,
         meta_json: "{}".to_owned(),
         source_app_name: Some("Terminal".to_owned()),
         source_app_id: None,
         byte_size: 11,
         timestamp_ms: 2000,
-        formats: Vec::new(),
+        formats: vec![NewFormatRecord::canonical_inline(
+            CANONICAL_MIME_TEXT_PLAIN,
+            b"pinned-item".to_vec(),
+        )],
     })?;
     assert_eq!(id1, id1_dup);
 
@@ -155,15 +162,16 @@ fn deduplication_and_retention_exempt_pinned_items() -> TestResult {
         preview_text: "old-unpinned".to_owned(),
         search_text: "old-unpinned".to_owned(),
         pinyin_index: String::new(),
-        payload_inline: Some("old-unpinned".to_owned()),
-        blob_ref: None,
         thumb_ref: None,
         meta_json: "{}".to_owned(),
         source_app_name: None,
         source_app_id: None,
         byte_size: 12,
         timestamp_ms: 500,
-        formats: Vec::new(),
+        formats: vec![NewFormatRecord::canonical_inline(
+            CANONICAL_MIME_TEXT_PLAIN,
+            b"old-unpinned".to_vec(),
+        )],
     })?;
 
     let policy = RetentionPolicy {
@@ -199,15 +207,16 @@ fn retention_zero_disables_day_and_item_pruning() -> TestResult {
             preview_text: text.clone(),
             search_text: text.clone(),
             pinyin_index: String::new(),
-            payload_inline: Some(text.clone()),
-            blob_ref: None,
             thumb_ref: None,
             meta_json: "{}".to_owned(),
             source_app_name: None,
             source_app_id: None,
             byte_size: text.len() as u64,
             timestamp_ms: 1_000 + (idx as i64) * 1_000,
-            formats: Vec::new(),
+            formats: vec![NewFormatRecord::canonical_inline(
+                CANONICAL_MIME_TEXT_PLAIN,
+                text.as_bytes().to_vec(),
+            )],
         })?;
     }
 

@@ -299,8 +299,7 @@ impl HistoryPanel {
         match item.summary.kind {
             ClipKind::Image => {
                 let blob_ref = item
-                    .blob_ref
-                    .as_deref()
+                    .primary_blob_ref()
                     .or(item.summary.thumb_ref.as_deref())?;
                 let png_bytes = self.runtime.engine.load_blob_png(blob_ref).ok()?;
                 if png_bytes.is_empty() {

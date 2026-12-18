@@ -352,11 +352,15 @@ pub(crate) fn estimate_cached_preview_bytes(item: &ClipItem, prep: &PreparedPrev
     let format_bytes: usize = item
         .formats
         .iter()
-        .map(|f| f.format_name.len().saturating_add(64))
+        .map(|f| {
+            f.format_name
+                .len()
+                .saturating_add(f.blob_hash.as_deref().map_or(0, str::len))
+                .saturating_add(64)
+        })
         .sum();
     item.full_text
         .len()
-        .saturating_add(item.payload_inline.as_deref().map_or(0, str::len))
         .saturating_add(format_bytes)
         .saturating_add(item.summary.preview_text.len())
         .saturating_add(item.summary.ocr_text.len())
@@ -775,8 +779,6 @@ mod tests {
                 match_snippet: None,
             },
             full_text: text,
-            payload_inline: None,
-            blob_ref: None,
             formats: Vec::new(),
         }
     }

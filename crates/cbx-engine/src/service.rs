@@ -2,23 +2,23 @@
 //! panic-isolated untrusted payload parsing, deduplication, query orchestration, undo snapshot
 //! capture/restore, and `ClipboardWriteBatch` reconstruction for paste write-back.
 
+use std::collections::HashMap;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_model::{
-    ClipItem, ClipItemId, ClipKind, ClipSummary, ClipboardPayload, ClipboardWriteBatch,
-    ClipboardXError, FilterTab, Group, GroupId, OsKind, PinMoveDirection, RetentionPolicy,
+    CANONICAL_MIME_TEXT_PLAIN, ClipItem, ClipItemId, ClipKind, ClipSummary, ClipboardPayload,
+    ClipboardWriteBatch, ClipboardXError, FilterTab, Group, GroupId, OsKind, PinMoveDirection,
+    RetentionPolicy,
 };
 use cbx_storage::{
-    HistoryStore, ImportClipOptions, NewClipRecord, PruneRetentionOutcome, SearchCandidate,
+    HistoryStore, ImportClipOptions, NewClipRecord, NewFormatRecord, PruneRetentionOutcome,
+    SearchCandidate,
 };
-use serde_json::Value;
-#[cfg(test)]
-use serde_json::json;
 
 use crate::pinyin_index::build_pinyin_index;
 use crate::record_builder::build_plain_text_record;
 use crate::search::SearchContext;
-use crate::text_hygiene::{SEARCH_TEXT_INDEX_LIMIT_BYTES, truncate_preview, truncate_utf8_bytes};
+use crate::text_hygiene::{SEARCH_TEXT_INDEX_LIMIT_BYTES, truncate_utf8_bytes};
 
 pub use crate::text_hygiene::{
     format_bytes, is_high_confidence_secret_text, matches_any_ignore_regex,
@@ -28,11 +28,13 @@ pub use crate::text_hygiene::{
 pub(crate) const INLINE_TEXT_LIMIT_BYTES: usize = 64 * 1024;
 
 /// Lossless in-memory snapshot captured immediately before deleting a clip item so
-/// short-lived undo can restore metadata, pin and group state, and small CAS payloads.
+/// short-lived undo can restore metadata, tags, `derived_text`, `1:N` formats, pin/group state,
+/// and bounded CAS blob payloads.
 #[derive(Debug, Clone)]
 pub struct DeletedClipSnapshot {
     pub item: ClipItem,
-    pub blob_bytes: Option<Vec<u8>>,
+    pub formats: Vec<NewFormatRecord>,
+    pub format_blobs: Vec<(String, Vec<u8>)>,
     pub thumb_bytes: Option<Vec<u8>>,
 }
 
@@ -99,9 +101,7 @@ impl ClipboardService {
         &self,
         limit: usize,
     ) -> Result<Vec<SearchCandidate>, ClipboardXError> {
-        let mut candidates = self.store.load_hot_candidates(limit)?;
-        restore_legacy_candidate_previews(&mut candidates);
-        Ok(candidates)
+        Ok(self.store.load_hot_candidates(limit)?)
     }
 
     pub fn load_hot_candidates_budgeted(
@@ -109,24 +109,18 @@ impl ClipboardService {
         limit: usize,
         max_bytes: usize,
     ) -> Result<Vec<SearchCandidate>, ClipboardXError> {
-        let mut candidates = self.store.load_hot_candidates_budgeted(limit, max_bytes)?;
-        restore_legacy_candidate_previews(&mut candidates);
-        Ok(candidates)
+        Ok(self.store.load_hot_candidates_budgeted(limit, max_bytes)?)
     }
 
     pub fn load_hot_candidate_by_id(
         &self,
         id: ClipItemId,
     ) -> Result<SearchCandidate, ClipboardXError> {
-        let mut candidate = self.store.load_hot_candidate_by_id(id)?;
-        restore_legacy_preview(&mut candidate.summary, &candidate.search_text);
-        Ok(candidate)
+        Ok(self.store.load_hot_candidate_by_id(id)?)
     }
 
     pub fn load_protected_hot_candidates(&self) -> Result<Vec<SearchCandidate>, ClipboardXError> {
-        let mut candidates = self.store.load_protected_hot_candidates()?;
-        restore_legacy_candidate_previews(&mut candidates);
-        Ok(candidates)
+        Ok(self.store.load_protected_hot_candidates()?)
     }
 
     pub fn total_count(&self) -> Result<u64, ClipboardXError> {
@@ -134,32 +128,7 @@ impl ClipboardService {
     }
 
     pub fn get_item(&self, id: ClipItemId) -> Result<ClipItem, ClipboardXError> {
-        let mut item = self.store.get_item(id)?;
-        restore_legacy_preview(&mut item.summary, &item.full_text);
-        Ok(item)
-    }
-
-    /// Restores clean unmasked previews on read for legacy rows whose `preview_text` was
-    /// persisted with a baked-in `masked_preview` string, without rewriting SQLite history.
-    pub(crate) fn restore_legacy_summary_previews(
-        &self,
-        summaries: &mut [ClipSummary],
-    ) -> Result<(), ClipboardXError> {
-        let legacy_ids: Vec<ClipItemId> = summaries
-            .iter()
-            .filter(|s| has_legacy_masked_preview(s))
-            .map(|s| s.id)
-            .collect();
-        if legacy_ids.is_empty() {
-            return Ok(());
-        }
-        let search_texts = self.store.search_texts_by_id(&legacy_ids)?;
-        for summary in summaries {
-            if let Some(source) = search_texts.get(&summary.id) {
-                restore_legacy_preview(summary, source);
-            }
-        }
-        Ok(())
+        Ok(self.store.get_item(id)?)
     }
 
     pub fn toggle_favorite(&self, id: ClipItemId) -> Result<bool, ClipboardXError> {
@@ -339,20 +308,27 @@ impl ClipboardService {
             let Ok(item) = self.store.get_item(id) else {
                 continue;
             };
-            let blob_bytes = item.blob_ref.as_deref().and_then(|hash| {
+            let formats = self.store.load_item_formats(id).unwrap_or_default();
+            let mut format_blobs = Vec::new();
+            let mut seen_hashes = std::collections::BTreeSet::new();
+            for fmt in &formats {
+                let Some(hash) = fmt.blob_hash.as_deref() else {
+                    continue;
+                };
+                if !seen_hashes.insert(hash.to_owned()) {
+                    continue;
+                }
                 let len = blobs.blob_file_len(hash);
                 let next_total = total_blob_bytes.saturating_add(len as usize);
                 if len > 0
                     && len <= budget.max_single_blob_bytes as u64
                     && next_total <= budget.max_total_blob_bytes
+                    && let Ok(bytes) = blobs.get_bytes(hash)
                 {
-                    let bytes = blobs.get_bytes(hash).ok()?;
                     total_blob_bytes = total_blob_bytes.saturating_add(bytes.len());
-                    Some(bytes)
-                } else {
-                    None
+                    format_blobs.push((hash.to_owned(), bytes));
                 }
-            });
+            }
             let thumb_bytes = item.summary.thumb_ref.as_deref().and_then(|hash| {
                 let len = blobs.blob_file_len(hash);
                 let next_total = total_blob_bytes.saturating_add(len as usize);
@@ -369,30 +345,42 @@ impl ClipboardService {
             });
             out.push(DeletedClipSnapshot {
                 item,
-                blob_bytes,
+                formats,
+                format_blobs,
                 thumb_bytes,
             });
         }
         out
     }
 
-    /// Captures a full [`ClipItem`] plus its CAS blob and thumbnail payloads (when within
-    /// `max_blob_bytes`) immediately prior to deletion so an in-memory undo stack can restore it.
+    /// Captures a full [`ClipItem`] plus its `1:N` `item_formats` rows, CAS format blobs, and
+    /// thumbnail payload (when within `max_blob_bytes`) immediately prior to deletion so an
+    /// in-memory undo stack can restore it losslessly.
     pub fn capture_item_for_undo(
         &self,
         id: ClipItemId,
         max_blob_bytes: usize,
     ) -> Result<DeletedClipSnapshot, ClipboardXError> {
         let item = self.store.get_item(id)?;
+        let formats = self.store.load_item_formats(id)?;
         let blobs = self.store.blobs();
-        let blob_bytes = item.blob_ref.as_deref().and_then(|hash| {
-            let len = blobs.blob_file_len(hash);
-            if len > 0 && len <= max_blob_bytes as u64 {
-                blobs.get_bytes(hash).ok()
-            } else {
-                None
+        let mut format_blobs = Vec::new();
+        let mut seen_hashes = std::collections::BTreeSet::new();
+        for fmt in &formats {
+            let Some(hash) = fmt.blob_hash.as_deref() else {
+                continue;
+            };
+            if !seen_hashes.insert(hash.to_owned()) {
+                continue;
             }
-        });
+            let len = blobs.blob_file_len(hash);
+            if len > 0
+                && len <= max_blob_bytes as u64
+                && let Ok(bytes) = blobs.get_bytes(hash)
+            {
+                format_blobs.push((hash.to_owned(), bytes));
+            }
+        }
         let thumb_bytes = item.summary.thumb_ref.as_deref().and_then(|hash| {
             let len = blobs.blob_file_len(hash);
             if len > 0 && len <= max_blob_bytes as u64 {
@@ -403,29 +391,51 @@ impl ClipboardService {
         });
         Ok(DeletedClipSnapshot {
             item,
-            blob_bytes,
+            formats,
+            format_blobs,
             thumb_bytes,
         })
     }
 
-    /// Restores a previously deleted clip item (including alias, group, favorite and top-pin state,
-    /// OCR text, timestamps, and captured CAS blob/thumbnail bytes).
+    /// Restores a previously deleted clip item (including `1:N` formats, alias, tags,
+    /// `derived_text`, group, favorite and top-pin state, OCR text, timestamps, and captured CAS
+    /// blob/thumbnail bytes).
     pub fn restore_deleted_item(
         &self,
         snapshot: &DeletedClipSnapshot,
     ) -> Result<Option<ClipItemId>, ClipboardXError> {
         let item = &snapshot.item;
         let blobs = self.store.blobs();
-        let blob_ref = if let Some(bytes) = snapshot.blob_bytes.as_deref() {
-            Some(blobs.put_bytes(bytes)?)
-        } else {
-            item.blob_ref.clone()
-        };
+        let mut blob_remap: HashMap<String, String> = HashMap::new();
+        for (old_hash, bytes) in &snapshot.format_blobs {
+            let new_hash = blobs.put_bytes(bytes)?;
+            blob_remap.insert(old_hash.clone(), new_hash);
+        }
         let thumb_ref = if let Some(bytes) = snapshot.thumb_bytes.as_deref() {
             Some(blobs.put_bytes(bytes)?)
         } else {
             item.summary.thumb_ref.clone()
         };
+
+        let mut restored_formats: Vec<NewFormatRecord> = snapshot
+            .formats
+            .iter()
+            .cloned()
+            .map(|mut fmt| {
+                if let Some(old_hash) = fmt.blob_hash.as_ref()
+                    && let Some(new_hash) = blob_remap.get(old_hash)
+                {
+                    fmt.blob_hash = Some(new_hash.clone());
+                }
+                fmt
+            })
+            .collect();
+        if restored_formats.is_empty() && !item.full_text.is_empty() {
+            restored_formats.push(NewFormatRecord::canonical_inline(
+                CANONICAL_MIME_TEXT_PLAIN,
+                item.full_text.as_bytes().to_vec(),
+            ));
+        }
 
         let valid_group_id = item.summary.group_id.filter(|gid| {
             self.store
@@ -444,15 +454,13 @@ impl ClipboardService {
             preview_text: item.summary.preview_text.clone(),
             search_text: indexed_text.to_owned(),
             pinyin_index,
-            payload_inline: item.payload_inline.clone(),
-            blob_ref,
             thumb_ref,
             meta_json: item.summary.meta_json.clone(),
             source_app_name: item.summary.source_app_name.clone(),
             source_app_id: None,
             byte_size: item.summary.byte_size,
             timestamp_ms: item.summary.updated_at_ms,
-            formats: Vec::new(),
+            formats: restored_formats,
         };
         let opts = ImportClipOptions {
             is_favorite: item.summary.is_favorite,
@@ -460,6 +468,8 @@ impl ClipboardService {
             group_id: valid_group_id,
             alias: &item.summary.alias,
             ocr_text: &item.summary.ocr_text,
+            derived_text: item.summary.derived_text.as_deref(),
+            tags: &item.summary.tags,
             created_at_ms: item.summary.created_at_ms,
         };
         let (restored_id, _) = self.store.import_item_returning_id(&rec, &opts)?;
@@ -532,19 +542,10 @@ impl ClipboardService {
                 continue;
             };
             let text = match item.summary.kind {
-                ClipKind::Text | ClipKind::RichText => {
+                ClipKind::Text | ClipKind::RichText | ClipKind::Files => {
                     match self.load_payload_for_paste(id, true) {
                         Ok(ClipboardPayload::Text { plain }) => plain,
                         _ => item.full_text,
-                    }
-                }
-                ClipKind::Files => {
-                    if let Some(raw) = item.payload_inline.as_deref()
-                        && let Ok(paths) = serde_json::from_str::<Vec<String>>(raw)
-                    {
-                        paths.join("\n")
-                    } else {
-                        item.full_text
                     }
                 }
                 ClipKind::Image => item.summary.ocr_text.trim().to_owned(),
@@ -577,39 +578,6 @@ impl ClipboardService {
             .store
             .load_write_batch(id, plain_text_only, None)?
             .primary)
-    }
-}
-
-fn has_legacy_masked_preview(summary: &ClipSummary) -> bool {
-    if !matches!(summary.kind, ClipKind::Text | ClipKind::RichText)
-        || summary.meta_json.is_empty()
-        || !summary.meta_json.contains("masked_preview")
-    {
-        return false;
-    }
-    let Ok(meta) = serde_json::from_str::<Value>(&summary.meta_json) else {
-        return false;
-    };
-    let Some(legacy_masked) = meta["masked_preview"].as_str().filter(|s| !s.is_empty()) else {
-        return false;
-    };
-    summary.preview_text == legacy_masked
-        || summary.preview_text == sanitize_preview_text(legacy_masked)
-}
-
-fn restore_legacy_preview(summary: &mut ClipSummary, source_text: &str) {
-    if source_text.trim().is_empty() || !has_legacy_masked_preview(summary) {
-        return;
-    }
-    let restored = sanitize_preview_text(&truncate_preview(source_text));
-    if !restored.is_empty() {
-        summary.preview_text = restored;
-    }
-}
-
-fn restore_legacy_candidate_previews(candidates: &mut [SearchCandidate]) {
-    for cand in candidates {
-        restore_legacy_preview(&mut cand.summary, &cand.search_text);
     }
 }
 
@@ -696,7 +664,6 @@ mod tests {
             .ok_or("expected ingested item")?;
         let item = svc.get_item(id)?;
         assert_eq!(item.summary.preview_text, "Alphaexe.txtiso Beta");
-        assert_eq!(item.payload_inline.as_deref(), Some(dirty));
         assert_eq!(
             svc.load_payload_for_paste(id, false)?,
             ClipboardPayload::Text {
@@ -709,14 +676,19 @@ mod tests {
     }
 
     #[test]
-    fn build_text_record_persists_clean_preview_and_restores_legacy_masked_rows() -> TestResult {
-        let (dir, svc) = make_test_service("clean_preview_and_legacy_restore")?;
+    fn build_text_record_persists_clean_preview_for_display_time_redaction() -> TestResult {
+        let (dir, svc) = make_test_service("clean_preview_display_redaction")?;
         let secret = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz1234567890";
 
         let created_id = svc.create_text_item(secret, "", None)?;
         let created = svc.get_item(created_id)?;
         assert_eq!(created.summary.preview_text, secret);
-        assert_eq!(created.payload_inline.as_deref(), Some(secret));
+        assert_eq!(
+            svc.load_payload_for_paste(created_id, false)?,
+            ClipboardPayload::Text {
+                plain: secret.to_owned()
+            }
+        );
         assert!(
             !created.summary.meta_json.contains("masked_preview"),
             "new records must not bake masked_preview into persisted meta_json"
@@ -731,24 +703,6 @@ mod tests {
         let updated_id = svc.update_item_text(plain_id, updated_secret)?;
         let updated = svc.get_item(updated_id)?;
         assert_eq!(updated.summary.preview_text, updated_secret);
-
-        // Counterexample: legacy database row with whitespace-collapsed `masked_preview` baked into
-        // `preview_text` must be transparently restored to clean text on read without mutating DB.
-        let mut legacy = created.summary.clone();
-        let legacy_raw = "export   API_KEY=ghp_AbCdEfGhIjKlMnOpQrStUvWxYz1234567890";
-        let legacy_masked = "export   API_KEY=ghp_••••7890";
-        legacy.preview_text = sanitize_preview_text(legacy_masked);
-        legacy.meta_json = json!({
-            "is_sensitive": true,
-            "masked_preview": legacy_masked,
-        })
-        .to_string();
-        assert!(has_legacy_masked_preview(&legacy));
-        restore_legacy_preview(&mut legacy, legacy_raw);
-        assert_eq!(
-            legacy.preview_text,
-            sanitize_preview_text(&truncate_preview(legacy_raw))
-        );
 
         let _ = fs::remove_dir_all(dir);
         Ok(())
@@ -867,8 +821,7 @@ mod tests {
 
         let stored_text = svc.get_item(text_id)?;
         assert!(stored_text.full_text.len() <= SEARCH_TEXT_INDEX_LIMIT_BYTES);
-        assert!(stored_text.blob_ref.is_some());
-        assert!(stored_text.payload_inline.is_none());
+        assert!(stored_text.primary_blob_ref().is_some());
         assert!(stored_text.summary.has_native_formats);
         assert_eq!(stored_text.formats.len(), 3);
 
@@ -914,7 +867,7 @@ mod tests {
 
         let stored_rich = svc.get_item(rich_id)?;
         assert!(stored_rich.full_text.len() <= SEARCH_TEXT_INDEX_LIMIT_BYTES);
-        assert!(stored_rich.blob_ref.is_some());
+        assert!(stored_rich.primary_blob_ref().is_some());
         assert_eq!(
             svc.load_payload_for_paste(rich_id, true)?,
             ClipboardPayload::Text {
@@ -959,9 +912,11 @@ mod tests {
         svc.assign_group(orig_id, Some(gid))?;
         svc.toggle_favorite(orig_id)?;
         svc.pin_item(orig_id)?;
+        svc.store().add_item_tag(orig_id, "undo-tag", 5_100)?;
+        svc.set_derived_text(orig_id, Some("derived-override"))?;
 
         let snapshot = svc.capture_item_for_undo(orig_id, 16 * 1024 * 1024)?;
-        assert!(snapshot.blob_bytes.is_some());
+        assert!(!snapshot.format_blobs.is_empty());
         svc.delete_item(orig_id)?;
         assert!(svc.get_item(orig_id).is_err());
 
@@ -973,6 +928,12 @@ mod tests {
         assert_eq!(restored.summary.group_id, Some(gid));
         assert!(restored.summary.is_favorite);
         assert!(restored.summary.is_top_pinned());
+        assert_eq!(restored.summary.tags, vec!["undo-tag".to_owned()]);
+        assert_eq!(
+            restored.summary.derived_text.as_deref(),
+            Some("derived-override")
+        );
+        svc.set_derived_text(restored_id, None)?;
         assert_eq!(
             svc.load_payload_for_paste(restored_id, true)?,
             ClipboardPayload::Text { plain: huge_text }
@@ -1007,7 +968,9 @@ mod tests {
             .ok_or("expected ingested image item")?;
 
         let item = svc.get_item(id)?;
-        let blob_ref = item.blob_ref.as_deref().ok_or("expected image blob_ref")?;
+        let blob_ref = item
+            .primary_blob_ref()
+            .ok_or("expected image primary blob_ref")?;
         let loaded = svc.load_blob_png_bytes(blob_ref)?;
         assert!(loaded.starts_with(b"\x89PNG\r\n\x1a\n"));
 

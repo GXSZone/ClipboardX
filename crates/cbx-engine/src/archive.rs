@@ -10,11 +10,14 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use cbx_model::{
-    AppConfig, ArchiveError, ClipItem, ClipboardXError, Group, GroupId, OsKind,
-    PortablePreferences, VaultEntry, VaultEntryDraft,
+    AppConfig, ArchiveError, CANONICAL_MIME_IMAGE_PNG, CANONICAL_MIME_TEXT_HTML,
+    CANONICAL_MIME_TEXT_PLAIN, CANONICAL_MIME_TEXT_RTF, CANONICAL_MIME_URI_LIST, ClipItem,
+    ClipKind, ClipboardXError, FormatTier, Group, GroupId, OsKind, PortablePreferences, VaultEntry,
+    VaultEntryDraft,
 };
 use cbx_storage::{
-    HistoryStore, ImportClipOptions, NewClipRecord, rename_replacing_with_retry, unique_temp_path,
+    HistoryStore, ImportClipOptions, NewClipRecord, NewFormatRecord, rename_replacing_with_retry,
+    unique_temp_path,
 };
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
@@ -25,6 +28,7 @@ use zip::write::SimpleFileOptions;
 use zip::{CompressionMethod, ZipArchive, ZipWriter};
 
 use crate::pinyin_index::build_pinyin_index;
+use crate::record_builder::stage_canonical_bytes;
 use crate::text_hygiene::{
     SEARCH_TEXT_INDEX_LIMIT_BYTES, sanitize_preview_text, truncate_utf8_bytes,
 };
@@ -160,9 +164,35 @@ struct CbxManifest {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+struct CbxArchiveFormat {
+    tier: FormatTier,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    os_kind: Option<OsKind>,
+    format_name: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    inline_data: Option<Vec<u8>>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    blob_hash: Option<String>,
+    byte_size: u64,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+struct CbxArchivedClipItem {
+    #[serde(flatten)]
+    item: ClipItem,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    stored_formats: Vec<CbxArchiveFormat>,
+    /// Legacy v1 fallback fields accepted on import only.
+    #[serde(default, skip_serializing)]
+    payload_inline: Option<String>,
+    #[serde(default, skip_serializing)]
+    blob_ref: Option<String>,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 struct CbxBundle {
     groups: Vec<Group>,
-    history_items: Vec<ClipItem>,
+    history_items: Vec<CbxArchivedClipItem>,
     vault_entries: Vec<VaultEntry>,
     blobs_raw: BTreeMap<String, Vec<u8>>,
     #[serde(default, skip_serializing_if = "Option::is_none")]
@@ -219,20 +249,40 @@ impl CbxArchive {
         }
 
         let groups = history.list_groups()?;
-        let history_items = history.export_all_items()?;
+        let exported_pairs = history.export_all_items_with_formats()?;
 
         let mut blobs_raw = BTreeMap::new();
-        for item in &history_items {
-            for hash in [item.blob_ref.as_deref(), item.summary.thumb_ref.as_deref()]
-                .into_iter()
-                .flatten()
+        let mut history_items = Vec::with_capacity(exported_pairs.len());
+        for (item, formats) in exported_pairs {
+            if let Some(thumb_hash) = item.summary.thumb_ref.as_deref()
+                && !blobs_raw.contains_key(thumb_hash)
+                && let Ok(bytes) = history.blobs().get_bytes(thumb_hash)
             {
-                if !blobs_raw.contains_key(hash)
+                blobs_raw.insert(thumb_hash.to_owned(), bytes);
+            }
+            let mut stored_formats = Vec::with_capacity(formats.len());
+            for fmt in formats {
+                if let Some(hash) = fmt.blob_hash.as_deref()
+                    && !blobs_raw.contains_key(hash)
                     && let Ok(bytes) = history.blobs().get_bytes(hash)
                 {
                     blobs_raw.insert(hash.to_owned(), bytes);
                 }
+                stored_formats.push(CbxArchiveFormat {
+                    tier: fmt.tier,
+                    os_kind: fmt.os_kind,
+                    format_name: fmt.format_name,
+                    inline_data: fmt.inline_data,
+                    blob_hash: fmt.blob_hash,
+                    byte_size: fmt.byte_size,
+                });
             }
+            history_items.push(CbxArchivedClipItem {
+                item,
+                stored_formats,
+                payload_inline: None,
+                blob_ref: None,
+            });
         }
 
         let (vault_entries, vault_skipped_unencrypted) = if let Some(v) = vault {
@@ -548,20 +598,23 @@ impl CbxArchive {
         // 3. Merge history items idempotently by content_hash.
         let mut history_imported = 0usize;
         let mut history_skipped_duplicates = 0usize;
-        for item in &bundle.history_items {
+        for archived in &bundle.history_items {
+            let item = &archived.item;
             let mapped_group = item
                 .summary
                 .group_id
                 .and_then(|old_gid| group_map.get(&old_gid.0).copied());
-            let mapped_blob = item
-                .blob_ref
-                .as_ref()
-                .map(|old| blob_remap.get(old).cloned().unwrap_or_else(|| old.clone()));
             let mapped_thumb = item
                 .summary
                 .thumb_ref
                 .as_ref()
                 .map(|old| blob_remap.get(old).cloned().unwrap_or_else(|| old.clone()));
+            let restored_formats = reconstruct_archived_formats(
+                history.blobs().as_ref(),
+                archived,
+                &blob_remap,
+                &bundle.blobs_raw,
+            )?;
 
             let indexed_text = truncate_utf8_bytes(&item.full_text, SEARCH_TEXT_INDEX_LIMIT_BYTES);
             let rec = NewClipRecord {
@@ -572,15 +625,13 @@ impl CbxArchive {
                 preview_text: sanitize_preview_text(&item.summary.preview_text),
                 search_text: indexed_text.to_owned(),
                 pinyin_index: build_pinyin_index(indexed_text),
-                payload_inline: item.payload_inline.clone(),
-                blob_ref: mapped_blob,
                 thumb_ref: mapped_thumb,
                 meta_json: item.summary.meta_json.clone(),
                 source_app_name: item.summary.source_app_name.clone(),
                 source_app_id: None,
                 byte_size: item.summary.byte_size,
                 timestamp_ms: item.summary.updated_at_ms,
-                formats: Vec::new(),
+                formats: restored_formats,
             };
 
             let inserted = history.import_item_with_options(
@@ -591,6 +642,8 @@ impl CbxArchive {
                     group_id: mapped_group,
                     alias: &item.summary.alias,
                     ocr_text: &item.summary.ocr_text,
+                    derived_text: item.summary.derived_text.as_deref(),
+                    tags: &item.summary.tags,
                     created_at_ms: item.summary.created_at_ms,
                 },
             )?;
@@ -651,6 +704,150 @@ impl CbxArchive {
             },
             restored_prefs,
         ))
+    }
+}
+
+/// Restores `1:N` `item_formats` rows for an imported `.cbx` clip item, using native v2
+/// `stored_formats` when present and falling back cleanly to legacy v1 `payload_inline`/`blob_ref`.
+fn reconstruct_archived_formats(
+    blobs: &dyn cbx_model::BlobStorePort,
+    archived: &CbxArchivedClipItem,
+    blob_remap: &HashMap<String, String>,
+    blobs_raw: &BTreeMap<String, Vec<u8>>,
+) -> Result<Vec<NewFormatRecord>, ClipboardXError> {
+    if !archived.stored_formats.is_empty() {
+        return Ok(archived
+            .stored_formats
+            .iter()
+            .map(|fmt| NewFormatRecord {
+                tier: fmt.tier,
+                os_kind: fmt.os_kind,
+                format_name: fmt.format_name.clone(),
+                inline_data: fmt.inline_data.clone(),
+                blob_hash: fmt
+                    .blob_hash
+                    .as_ref()
+                    .map(|old| blob_remap.get(old).cloned().unwrap_or_else(|| old.clone())),
+                byte_size: fmt.byte_size,
+            })
+            .collect());
+    }
+
+    let item = &archived.item;
+    let legacy_blob = archived.blob_ref.as_deref();
+    let mapped_blob = legacy_blob.map(|old| {
+        blob_remap
+            .get(old)
+            .cloned()
+            .unwrap_or_else(|| old.to_owned())
+    });
+
+    match item.summary.kind {
+        ClipKind::Image => Ok(mapped_blob
+            .map(|h| {
+                vec![NewFormatRecord::canonical_blob(
+                    CANONICAL_MIME_IMAGE_PNG,
+                    h,
+                    item.summary.byte_size,
+                )]
+            })
+            .unwrap_or_default()),
+        ClipKind::Files => {
+            let paths = archived
+                .payload_inline
+                .as_deref()
+                .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
+                .unwrap_or_else(|| {
+                    item.full_text
+                        .lines()
+                        .map(str::trim)
+                        .filter(|line| !line.is_empty())
+                        .map(str::to_owned)
+                        .collect()
+                });
+            let joined = paths.join("\n");
+            Ok(vec![stage_canonical_bytes(
+                blobs,
+                CANONICAL_MIME_URI_LIST,
+                joined.as_bytes(),
+            )?])
+        }
+        ClipKind::RichText => {
+            let json_text: Option<String> = archived.payload_inline.clone().or_else(|| {
+                legacy_blob
+                    .and_then(|old| blobs_raw.get(old))
+                    .and_then(|bytes| String::from_utf8(bytes.clone()).ok())
+            });
+            if let Some(raw) = json_text
+                && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw)
+            {
+                let mut out = Vec::new();
+                let plain = val
+                    .get("plain")
+                    .and_then(|v| v.as_str())
+                    .unwrap_or(&item.full_text);
+                out.push(stage_canonical_bytes(
+                    blobs,
+                    CANONICAL_MIME_TEXT_PLAIN,
+                    plain.as_bytes(),
+                )?);
+                if let Some(h) = val
+                    .get("html")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    out.push(stage_canonical_bytes(
+                        blobs,
+                        CANONICAL_MIME_TEXT_HTML,
+                        h.as_bytes(),
+                    )?);
+                }
+                if let Some(r) = val
+                    .get("rtf")
+                    .and_then(|v| v.as_str())
+                    .filter(|s| !s.is_empty())
+                {
+                    out.push(stage_canonical_bytes(
+                        blobs,
+                        CANONICAL_MIME_TEXT_RTF,
+                        r.as_bytes(),
+                    )?);
+                }
+                return Ok(out);
+            }
+            if let Some(h) = mapped_blob {
+                Ok(vec![NewFormatRecord::canonical_blob(
+                    CANONICAL_MIME_TEXT_PLAIN,
+                    h,
+                    item.summary.byte_size,
+                )])
+            } else {
+                Ok(vec![stage_canonical_bytes(
+                    blobs,
+                    CANONICAL_MIME_TEXT_PLAIN,
+                    item.full_text.as_bytes(),
+                )?])
+            }
+        }
+        ClipKind::Text => {
+            if let Some(h) = mapped_blob {
+                Ok(vec![NewFormatRecord::canonical_blob(
+                    CANONICAL_MIME_TEXT_PLAIN,
+                    h,
+                    item.summary.byte_size,
+                )])
+            } else {
+                let text = archived
+                    .payload_inline
+                    .as_deref()
+                    .unwrap_or(&item.full_text);
+                Ok(vec![stage_canonical_bytes(
+                    blobs,
+                    CANONICAL_MIME_TEXT_PLAIN,
+                    text.as_bytes(),
+                )?])
+            }
+        }
     }
 }
 

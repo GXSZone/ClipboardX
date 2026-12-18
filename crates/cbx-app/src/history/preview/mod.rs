@@ -689,8 +689,6 @@ mod tests {
                 match_snippet: None,
             },
             full_text: "{ \"a\" : 1 , \"b\" : 2 }".to_owned(),
-            payload_inline: None,
-            blob_ref: None,
             formats: Vec::new(),
         };
         let prep_json = PreparedPreview::from_item(&json_item);
@@ -755,8 +753,6 @@ mod tests {
                 match_snippet: None,
             },
             full_text: huge_cjk,
-            payload_inline: None,
-            blob_ref: None,
             formats: Vec::new(),
         };
         let prep = PreparedPreview::from_item(&big_code_item);
@@ -794,8 +790,6 @@ mod tests {
                 match_snippet: None,
             },
             full_text: text.to_owned(),
-            payload_inline: None,
-            blob_ref: None,
             formats: Vec::new(),
         };
 

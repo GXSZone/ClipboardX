@@ -794,15 +794,17 @@ fn property_undo_capture_budget_enforces_item_and_aggregate_byte_ceilings() -> T
                 preview_text: format!("Image {i}"),
                 search_text: format!("Image {i}"),
                 pinyin_index: String::new(),
-                payload_inline: None,
-                blob_ref: Some(blob_hash),
                 thumb_ref: None,
                 meta_json: "{}".to_owned(),
                 source_app_name: Some("Shot".to_owned()),
                 source_app_id: None,
                 byte_size: payload.len() as u64,
                 timestamp_ms: 10_000 + i as i64,
-                formats: Vec::new(),
+                formats: vec![cbx_storage::NewFormatRecord::canonical_blob(
+                    cbx_model::CANONICAL_MIME_IMAGE_PNG,
+                    blob_hash,
+                    payload.len() as u64,
+                )],
             })?;
         ids.push(id);
     }
@@ -825,7 +827,7 @@ fn property_undo_capture_budget_enforces_item_and_aggregate_byte_ceilings() -> T
                 let total_bytes: usize = captured
                     .iter()
                     .map(|s| {
-                        s.blob_bytes.as_ref().map_or(0, Vec::len)
+                        s.format_blobs.iter().map(|(_, b)| b.len()).sum::<usize>()
                             + s.thumb_bytes.as_ref().map_or(0, Vec::len)
                     })
                     .sum();

@@ -40,8 +40,6 @@ pub struct SyncOplogRecord {
 struct WriteBatchItemRow {
     kind_raw: String,
     derived_text: Option<String>,
-    payload_inline: Option<String>,
-    blob_ref: Option<String>,
     meta_json: String,
     search_text: String,
 }
@@ -117,94 +115,25 @@ struct StoredFormatRow {
     byte_size: u64,
 }
 
-/// Derives default canonical `item_formats` rows from legacy or single-payload `clip_items` columns.
-pub(crate) fn derive_canonical_formats_from_columns(
-    kind: ClipKind,
-    payload_inline: Option<&str>,
-    blob_ref: Option<&str>,
-    byte_size: u64,
-    search_text: &str,
-) -> Vec<NewFormatRecord> {
-    match kind {
-        ClipKind::Text => {
-            if let Some(hash) = blob_ref {
-                vec![NewFormatRecord::canonical_blob(
-                    CANONICAL_MIME_TEXT_PLAIN,
-                    hash.to_owned(),
-                    byte_size,
-                )]
-            } else {
-                let text = payload_inline.unwrap_or(search_text);
-                vec![NewFormatRecord::canonical_inline(
-                    CANONICAL_MIME_TEXT_PLAIN,
-                    text.as_bytes().to_vec(),
-                )]
-            }
-        }
-        ClipKind::RichText => {
-            if let Some(raw_json) = payload_inline
-                && let Ok(val) = serde_json::from_str::<serde_json::Value>(raw_json)
-            {
-                let mut rows = Vec::with_capacity(3);
-                let plain = val["plain"].as_str().unwrap_or(search_text);
-                rows.push(NewFormatRecord::canonical_inline(
-                    CANONICAL_MIME_TEXT_PLAIN,
-                    plain.as_bytes().to_vec(),
-                ));
-                if let Some(html) = val["html"].as_str().filter(|s| !s.is_empty()) {
-                    rows.push(NewFormatRecord::canonical_inline(
-                        CANONICAL_MIME_TEXT_HTML,
-                        html.as_bytes().to_vec(),
-                    ));
-                }
-                if let Some(rtf) = val["rtf"].as_str().filter(|s| !s.is_empty()) {
-                    rows.push(NewFormatRecord::canonical_inline(
-                        CANONICAL_MIME_TEXT_RTF,
-                        rtf.as_bytes().to_vec(),
-                    ));
-                }
-                return rows;
-            }
-            vec![NewFormatRecord::canonical_inline(
-                CANONICAL_MIME_TEXT_PLAIN,
-                search_text.as_bytes().to_vec(),
-            )]
-        }
-        ClipKind::Image => {
-            if let Some(hash) = blob_ref {
-                vec![NewFormatRecord::canonical_blob(
-                    CANONICAL_MIME_IMAGE_PNG,
-                    hash.to_owned(),
-                    byte_size,
-                )]
-            } else {
-                Vec::new()
-            }
-        }
-        ClipKind::Files => {
-            let uri_list = payload_inline
-                .and_then(|raw| serde_json::from_str::<Vec<String>>(raw).ok())
-                .map(|paths| paths.join("\n"))
-                .unwrap_or_else(|| payload_inline.unwrap_or(search_text).to_owned());
-            vec![NewFormatRecord::canonical_inline(
-                CANONICAL_MIME_URI_LIST,
-                uri_list.into_bytes(),
-            )]
-        }
-    }
-}
-
+/// Ensures every persisted `clip_items` row has at least one canonical `item_formats` row.
+///
+/// Production builders always populate `rec.formats` explicitly; this fallback covers minimal
+/// plain-text test records that omit `formats`.
 pub(crate) fn resolve_effective_formats(rec: &NewClipRecord) -> Vec<NewFormatRecord> {
     if !rec.formats.is_empty() {
         return rec.formats.clone();
     }
-    derive_canonical_formats_from_columns(
-        rec.kind,
-        rec.payload_inline.as_deref(),
-        rec.blob_ref.as_deref(),
-        rec.byte_size,
-        &rec.search_text,
-    )
+    match rec.kind {
+        ClipKind::Text | ClipKind::RichText => vec![NewFormatRecord::canonical_inline(
+            CANONICAL_MIME_TEXT_PLAIN,
+            rec.search_text.as_bytes().to_vec(),
+        )],
+        ClipKind::Files => vec![NewFormatRecord::canonical_inline(
+            CANONICAL_MIME_URI_LIST,
+            rec.search_text.as_bytes().to_vec(),
+        )],
+        ClipKind::Image => Vec::new(),
+    }
 }
 
 /// Inserts formats for a newly created `clip_items` row without issuing a redundant `DELETE` probe.
@@ -311,7 +240,7 @@ pub(crate) fn load_format_descriptors_conn(
 ) -> Result<Vec<ClipFormatDescriptor>, StorageError> {
     let mut stmt = conn
         .prepare(
-            "SELECT tier, os_kind, format_name, byte_size
+            "SELECT tier, os_kind, format_name, byte_size, blob_hash
              FROM item_formats
              WHERE item_id = ?1
              ORDER BY sort_order ASC, id ASC",
@@ -323,11 +252,13 @@ pub(crate) fn load_format_descriptors_conn(
             let os_raw: Option<String> = row.get(1)?;
             let format_name: String = row.get(2)?;
             let byte_size: i64 = row.get(3)?;
+            let blob_hash: Option<String> = row.get(4)?;
             Ok(ClipFormatDescriptor {
                 tier: FormatTier::parse(&tier_raw),
                 os_kind: os_raw.as_deref().and_then(OsKind::parse_code),
                 format_name,
                 byte_size: byte_size.max(0) as u64,
+                blob_hash,
             })
         })
         .map_err(|err| StorageError::Database(format!("query load_format_descriptors: {err}")))?;
@@ -336,6 +267,24 @@ pub(crate) fn load_format_descriptors_conn(
         out.push(row.map_err(|err| StorageError::Database(err.to_string()))?);
     }
     Ok(out)
+}
+
+pub(crate) fn load_item_formats_conn(
+    conn: &Connection,
+    item_id: i64,
+) -> Result<Vec<NewFormatRecord>, StorageError> {
+    let stored = load_stored_format_rows_conn(conn, item_id)?;
+    Ok(stored
+        .into_iter()
+        .map(|row| NewFormatRecord {
+            tier: row.tier,
+            os_kind: row.os_kind,
+            format_name: row.format_name,
+            inline_data: row.inline_data,
+            blob_hash: row.blob_hash,
+            byte_size: row.byte_size,
+        })
+        .collect())
 }
 
 fn load_stored_format_rows_conn(
@@ -697,11 +646,17 @@ impl HistoryStore {
         Ok(out)
     }
 
+    /// Loads all stored `1:N` format records (inline bytes and CAS blob hashes) for `id`.
+    pub fn load_item_formats(&self, id: ClipItemId) -> Result<Vec<NewFormatRecord>, StorageError> {
+        let conn = self.lock_conn()?;
+        load_item_formats_conn(&conn, id.0)
+    }
+
     /// Reconstructs an atomic [`ClipboardWriteBatch`] for clipboard write-back:
     /// - When `force_plain` is `true` or the item has `derived_text: Some(dt)`, returns
     ///   `ClipboardWriteBatch::primary_only(ClipboardPayload::Text { plain })`.
-    /// - Otherwise reconstructs the full canonical `primary` payload and attaches all stored
-    ///   `FormatTier::NativeRaw` streams matching `target_os`.
+    /// - Otherwise reconstructs the full canonical `primary` payload solely from `item_formats`
+    ///   and attaches all stored `FormatTier::NativeRaw` streams matching `target_os`.
     pub fn load_write_batch(
         &self,
         id: ClipItemId,
@@ -712,7 +667,7 @@ impl HistoryStore {
             let conn = self.lock_conn()?;
             let row: Option<WriteBatchItemRow> = conn
                 .query_row(
-                    "SELECT kind, derived_text, payload_inline, blob_ref, meta_json, search_text
+                    "SELECT kind, derived_text, meta_json, search_text
                      FROM clip_items
                      WHERE id = ?1 AND lifecycle_state = 'active'",
                     params![id.0],
@@ -720,10 +675,8 @@ impl HistoryStore {
                         Ok(WriteBatchItemRow {
                             kind_raw: r.get(0)?,
                             derived_text: r.get(1)?,
-                            payload_inline: r.get(2)?,
-                            blob_ref: r.get(3)?,
-                            meta_json: r.get(4)?,
-                            search_text: r.get(5)?,
+                            meta_json: r.get(2)?,
+                            search_text: r.get(3)?,
                         })
                     },
                 )
@@ -739,8 +692,6 @@ impl HistoryStore {
         let WriteBatchItemRow {
             kind_raw,
             derived_text,
-            payload_inline,
-            blob_ref,
             meta_json,
             search_text,
         } = row;
@@ -753,26 +704,13 @@ impl HistoryStore {
         }
 
         if force_plain {
-            let plain = self.resolve_plain_text_from_stored(
-                kind,
-                payload_inline.as_deref(),
-                blob_ref.as_deref(),
-                &search_text,
-                &formats,
-            )?;
+            let plain = self.resolve_plain_text_from_stored(kind, &search_text, &formats)?;
             return Ok(ClipboardWriteBatch::primary_only(ClipboardPayload::Text {
                 plain,
             }));
         }
 
-        let primary = self.reconstruct_primary_payload(
-            kind,
-            payload_inline,
-            blob_ref,
-            &meta_json,
-            search_text,
-            &formats,
-        )?;
+        let primary = self.reconstruct_primary_payload(kind, &meta_json, search_text, &formats)?;
 
         let mut native_formats = Vec::new();
         if let Some(want_os) = target_os {
@@ -826,20 +764,11 @@ impl HistoryStore {
     fn resolve_plain_text_from_stored(
         &self,
         kind: ClipKind,
-        payload_inline: Option<&str>,
-        blob_ref: Option<&str>,
         search_text: &str,
         formats: &[StoredFormatRow],
     ) -> Result<String, StorageError> {
         match kind {
             ClipKind::Text => {
-                if let Some(inline) = payload_inline {
-                    return Ok(inline.to_owned());
-                }
-                if let Some(hash) = blob_ref {
-                    let bytes = self.blobs().get_bytes(hash)?;
-                    return Ok(String::from_utf8_lossy(&bytes).into_owned());
-                }
                 if let Some(plain) =
                     self.find_canonical_format_string(formats, CANONICAL_MIME_TEXT_PLAIN)?
                 {
@@ -848,30 +777,6 @@ impl HistoryStore {
                 Ok(search_text.to_owned())
             }
             ClipKind::RichText => {
-                let raw_json_opt = if let Some(inline) = payload_inline {
-                    Some(inline.to_owned())
-                } else if let Some(hash) = blob_ref {
-                    let bytes = self.blobs().get_bytes(hash)?;
-                    Some(String::from_utf8_lossy(&bytes).into_owned())
-                } else {
-                    None
-                };
-
-                if let Some(raw_json) = raw_json_opt
-                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_json)
-                {
-                    let stored_plain = val["plain"].as_str().unwrap_or("");
-                    if !stored_plain.trim().is_empty() {
-                        return Ok(stored_plain.to_owned());
-                    }
-                    if let Some(extracted) = val["html"]
-                        .as_str()
-                        .and_then(extract_visible_text_from_html)
-                    {
-                        return Ok(extracted);
-                    }
-                }
-
                 if let Some(plain) =
                     self.find_canonical_format_string(formats, CANONICAL_MIME_TEXT_PLAIN)?
                     && !plain.trim().is_empty()
@@ -887,11 +792,6 @@ impl HistoryStore {
                 Ok(search_text.to_owned())
             }
             ClipKind::Files => {
-                if let Some(raw) = payload_inline
-                    && let Ok(paths) = serde_json::from_str::<Vec<String>>(raw)
-                {
-                    return Ok(paths.join("\n"));
-                }
                 if let Some(uri_list) =
                     self.find_canonical_format_string(formats, CANONICAL_MIME_URI_LIST)?
                 {
@@ -906,21 +806,14 @@ impl HistoryStore {
     fn reconstruct_primary_payload(
         &self,
         kind: ClipKind,
-        payload_inline: Option<String>,
-        blob_ref: Option<String>,
         meta_json: &str,
         search_text: String,
         formats: &[StoredFormatRow],
     ) -> Result<ClipboardPayload, StorageError> {
         match kind {
             ClipKind::Text => {
-                let plain = self.resolve_plain_text_from_stored(
-                    ClipKind::Text,
-                    payload_inline.as_deref(),
-                    blob_ref.as_deref(),
-                    &search_text,
-                    formats,
-                )?;
+                let plain =
+                    self.resolve_plain_text_from_stored(ClipKind::Text, &search_text, formats)?;
                 Ok(ClipboardPayload::Text { plain })
             }
             ClipKind::RichText => {
@@ -930,35 +823,6 @@ impl HistoryStore {
                     self.find_canonical_format_string(formats, CANONICAL_MIME_TEXT_HTML)?;
                 let fmt_rtf =
                     self.find_canonical_format_string(formats, CANONICAL_MIME_TEXT_RTF)?;
-
-                let raw_json_opt = match (payload_inline, blob_ref) {
-                    (Some(inline), _) => Some(inline),
-                    (None, Some(hash)) => {
-                        let bytes = self.blobs().get_bytes(&hash)?;
-                        Some(String::from_utf8_lossy(&bytes).into_owned())
-                    }
-                    (None, None) => None,
-                };
-
-                if let Some(raw_json) = raw_json_opt
-                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_json)
-                {
-                    let html = val["html"].as_str().map(str::to_owned).or(fmt_html);
-                    let rtf = val["rtf"].as_str().map(str::to_owned).or(fmt_rtf);
-                    let stored_plain = val["plain"]
-                        .as_str()
-                        .map(str::to_owned)
-                        .or(fmt_plain)
-                        .unwrap_or_else(|| search_text.clone());
-                    let plain = if !stored_plain.trim().is_empty() {
-                        stored_plain
-                    } else {
-                        html.as_deref()
-                            .and_then(extract_visible_text_from_html)
-                            .unwrap_or(stored_plain)
-                    };
-                    return Ok(ClipboardPayload::RichText { plain, html, rtf });
-                }
 
                 if fmt_html.is_some() || fmt_rtf.is_some() {
                     let stored_plain = fmt_plain.unwrap_or(search_text);
@@ -982,15 +846,15 @@ impl HistoryStore {
                 })
             }
             ClipKind::Image => {
-                let fmt_hash = formats
+                let hash = formats
                     .iter()
                     .find(|f| {
                         f.tier == FormatTier::Canonical && f.format_name == CANONICAL_MIME_IMAGE_PNG
                     })
-                    .and_then(|f| f.blob_hash.clone());
-                let hash = blob_ref
-                    .or(fmt_hash)
-                    .ok_or_else(|| StorageError::NotFound("missing image blob_ref".to_owned()))?;
+                    .and_then(|f| f.blob_hash.clone())
+                    .ok_or_else(|| {
+                        StorageError::NotFound("missing canonical image/png blob_hash".to_owned())
+                    })?;
                 let png_bytes = self.blobs().get_image_png_bytes(&hash)?;
                 let meta: serde_json::Value = serde_json::from_str(meta_json).unwrap_or_default();
                 let width = meta["width"].as_u64().unwrap_or(0) as u32;
@@ -1002,11 +866,6 @@ impl HistoryStore {
                 })
             }
             ClipKind::Files => {
-                if let Some(raw) = payload_inline
-                    && let Ok(paths) = serde_json::from_str::<Vec<String>>(&raw)
-                {
-                    return Ok(ClipboardPayload::Files { paths });
-                }
                 if let Some(uri_list) =
                     self.find_canonical_format_string(formats, CANONICAL_MIME_URI_LIST)?
                 {

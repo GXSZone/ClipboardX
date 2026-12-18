@@ -62,8 +62,6 @@ pub struct NewClipRecord {
     pub preview_text: String,
     pub search_text: String,
     pub pinyin_index: String,
-    pub payload_inline: Option<String>,
-    pub blob_ref: Option<String>,
     pub thumb_ref: Option<String>,
     pub meta_json: String,
     pub source_app_name: Option<String>,
@@ -81,6 +79,8 @@ pub struct ImportClipOptions<'a> {
     pub group_id: Option<GroupId>,
     pub alias: &'a str,
     pub ocr_text: &'a str,
+    pub derived_text: Option<&'a str>,
+    pub tags: &'a [String],
     pub created_at_ms: i64,
 }
 
@@ -128,7 +128,7 @@ impl HistoryStore {
                 StorageError::Database(format!("verify plaintext history.db header failed: {err}"))
             })?;
 
-        migrate_history_db(&conn)?;
+        migrate_history_db(&conn, blobs.as_ref())?;
 
         let hlc = Arc::new(HlcClock::default());
         seed_hlc_from_existing_records(&conn, &hlc);
@@ -444,25 +444,24 @@ impl HistoryStore {
                 .map_err(|err| {
                     StorageError::Database(format!("update_text_record tx failed: {err}"))
                 })?;
-            let existing_meta: Option<(String, Option<String>, Option<i64>)> = tx
+            let existing_meta: Option<(String, Option<i64>)> = tx
                 .query_row(
-                    "SELECT COALESCE(sync_uuid, ''), blob_ref, pin_order
+                    "SELECT COALESCE(sync_uuid, ''), pin_order
                      FROM clip_items
                      WHERE id = ?1 AND lifecycle_state = 'active'",
                     params![id.0],
-                    |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
+                    |r| Ok((r.get(0)?, r.get(1)?)),
                 )
                 .optional()
-                .map_err(|err| StorageError::Database(format!("load old blob failed: {err}")))?;
+                .map_err(|err| {
+                    StorageError::Database(format!("load old metadata failed: {err}"))
+                })?;
 
-            let Some((src_uuid, old_blob, old_pin_order)) = existing_meta else {
+            let Some((src_uuid, old_pin_order)) = existing_meta else {
                 return Err(StorageError::NotFound(id.to_string()));
             };
 
             let mut stale = BTreeSet::new();
-            if let Some(b) = old_blob {
-                stale.insert(b);
-            }
             for h in collect_item_format_blob_hashes_tx(&tx, id.0)? {
                 stale.insert(h);
             }
@@ -499,14 +498,12 @@ impl HistoryStore {
                              search_text = ?6,
                              pinyin_index = ?7,
                              derived_text = NULL,
-                             payload_inline = ?8,
-                             blob_ref = ?9,
-                             meta_json = ?10,
-                             byte_size = ?11,
+                             meta_json = ?8,
+                             byte_size = ?9,
                              use_count = 1,
-                             updated_at = ?12,
-                             hlc_clock = ?13
-                         WHERE id = ?14",
+                             updated_at = ?10,
+                             hlc_clock = ?11
+                         WHERE id = ?12",
                         params![
                             dup_uuid,
                             rec.kind.as_str(),
@@ -515,8 +512,6 @@ impl HistoryStore {
                             rec.preview_text,
                             rec.search_text,
                             rec.pinyin_index,
-                            rec.payload_inline,
-                            rec.blob_ref,
                             rec.meta_json,
                             rec.byte_size as i64,
                             rec.timestamp_ms,
@@ -577,13 +572,11 @@ impl HistoryStore {
                          search_text = ?6,
                          pinyin_index = ?7,
                          derived_text = NULL,
-                         payload_inline = ?8,
-                         blob_ref = ?9,
-                         meta_json = ?10,
-                         byte_size = ?11,
-                         updated_at = ?12,
-                         hlc_clock = ?13
-                     WHERE id = ?14",
+                         meta_json = ?8,
+                         byte_size = ?9,
+                         updated_at = ?10,
+                         hlc_clock = ?11
+                     WHERE id = ?12",
                     params![
                         rec.content_hash,
                         rec.kind.as_str(),
@@ -592,8 +585,6 @@ impl HistoryStore {
                         rec.preview_text,
                         rec.search_text,
                         rec.pinyin_index,
-                        rec.payload_inline,
-                        rec.blob_ref,
                         rec.meta_json,
                         rec.byte_size as i64,
                         rec.timestamp_ms,
@@ -740,21 +731,19 @@ impl HistoryStore {
                          pinyin_index = ?7,
                          ocr_text = ?8,
                          alias = ?9,
-                         derived_text = NULL,
-                         payload_inline = ?10,
-                         blob_ref = ?11,
-                         thumb_ref = ?12,
-                         meta_json = ?13,
-                         source_app_name = ?14,
-                         source_app_id = ?15,
-                         is_pinned = ?16,
-                         pin_order = ?17,
-                         group_id = ?18,
-                         byte_size = ?19,
-                         created_at = ?20,
-                         updated_at = ?21,
-                         hlc_clock = ?22
-                     WHERE id = ?23",
+                         derived_text = ?10,
+                         thumb_ref = ?11,
+                         meta_json = ?12,
+                         source_app_name = ?13,
+                         source_app_id = ?14,
+                         is_pinned = ?15,
+                         pin_order = ?16,
+                         group_id = ?17,
+                         byte_size = ?18,
+                         created_at = ?19,
+                         updated_at = ?20,
+                         hlc_clock = ?21
+                     WHERE id = ?22",
                     params![
                         sync_uuid,
                         rec.kind.as_str(),
@@ -765,8 +754,7 @@ impl HistoryStore {
                         rec.pinyin_index,
                         opts.ocr_text,
                         opts.alias,
-                        rec.payload_inline,
-                        rec.blob_ref,
+                        opts.derived_text,
                         rec.thumb_ref,
                         rec.meta_json,
                         rec.source_app_name,
@@ -786,6 +774,7 @@ impl HistoryStore {
                 })?;
 
                 replace_item_formats_tx(&tx, id, &effective_formats)?;
+                attach_import_tags_tx(&tx, id, opts.tags, rec.timestamp_ms)?;
                 let payload = json!({ "content_hash": rec.content_hash }).to_string();
                 append_sync_oplog_tx(
                     &tx,
@@ -815,7 +804,10 @@ impl HistoryStore {
             let next_pin_order =
                 shift_pin_neighbors(&tx, cur_pin_order, cur_pin_order.or(opts.pin_order))?;
             merge_missing_item_formats_tx(&tx, id, &effective_formats)?;
+            let added_tags = attach_import_tags_tx(&tx, id, opts.tags, rec.timestamp_ms)?;
             if was_pending
+                || added_tags
+                || opts.derived_text.is_some()
                 || next_alias != cur_alias
                 || next_ocr != cur_ocr
                 || next_pin_order != cur_pin_order
@@ -826,10 +818,18 @@ impl HistoryStore {
                          deleted_at = NULL,
                          alias = ?1,
                          ocr_text = ?2,
-                         pin_order = ?3,
-                         hlc_clock = ?4
-                     WHERE id = ?5",
-                    params![next_alias, next_ocr, next_pin_order, hlc, id],
+                         derived_text = COALESCE(derived_text, ?3),
+                         pin_order = ?4,
+                         hlc_clock = ?5
+                     WHERE id = ?6",
+                    params![
+                        next_alias,
+                        next_ocr,
+                        opts.derived_text,
+                        next_pin_order,
+                        hlc,
+                        id
+                    ],
                 )
                 .map_err(|err| StorageError::Database(format!("import merge failed: {err}")))?;
                 let payload = json!({ "field": "import_merge" }).to_string();
@@ -852,17 +852,17 @@ impl HistoryStore {
             "INSERT INTO clip_items (
                 content_hash, kind, detected_subtype, detected_lang,
                 preview_text, search_text, pinyin_index, ocr_text, alias,
-                payload_inline, blob_ref, thumb_ref, meta_json,
+                derived_text, thumb_ref, meta_json,
                 source_app_name, source_app_id, is_pinned, pin_order, group_id,
                 byte_size, created_at, updated_at,
                 sync_uuid, lifecycle_state, hlc_clock
             ) VALUES (
                 ?1, ?2, ?3, ?4,
                 ?5, ?6, ?7, ?8, ?9,
-                ?10, ?11, ?12, ?13,
-                ?14, ?15, ?16, ?17, ?18,
-                ?19, ?20, ?21,
-                ?22, 'active', ?23
+                ?10, ?11, ?12,
+                ?13, ?14, ?15, ?16, ?17,
+                ?18, ?19, ?20,
+                ?21, 'active', ?22
             )",
             params![
                 rec.content_hash,
@@ -874,8 +874,7 @@ impl HistoryStore {
                 rec.pinyin_index,
                 opts.ocr_text,
                 opts.alias,
-                rec.payload_inline,
-                rec.blob_ref,
+                opts.derived_text,
                 rec.thumb_ref,
                 rec.meta_json,
                 rec.source_app_name,
@@ -894,6 +893,7 @@ impl HistoryStore {
 
         let id = tx.last_insert_rowid();
         replace_item_formats_tx(&tx, id, &effective_formats)?;
+        attach_import_tags_tx(&tx, id, opts.tags, rec.timestamp_ms)?;
         let payload = json!({ "content_hash": rec.content_hash }).to_string();
         append_sync_oplog_tx(
             &tx,
@@ -957,19 +957,18 @@ pub(crate) fn tombstone_item_tx(
     now_ms: i64,
 ) -> Result<Vec<String>, StorageError> {
     let mut blobs = BTreeSet::new();
-    let item_refs: Option<(Option<String>, Option<String>)> = tx
+    let thumb_ref: Option<String> = tx
         .query_row(
-            "SELECT blob_ref, thumb_ref FROM clip_items WHERE id = ?1",
+            "SELECT thumb_ref FROM clip_items WHERE id = ?1",
             params![item_id],
-            |r| Ok((r.get(0)?, r.get(1)?)),
+            |r| r.get(0),
         )
         .optional()
-        .map_err(|err| StorageError::Database(format!("tombstone read refs failed: {err}")))?;
+        .map_err(|err| StorageError::Database(format!("tombstone read refs failed: {err}")))?
+        .flatten();
 
-    if let Some((b, t)) = item_refs {
-        for hash in b.into_iter().chain(t) {
-            blobs.insert(hash);
-        }
+    if let Some(t) = thumb_ref {
+        blobs.insert(t);
     }
     for hash in collect_item_format_blob_hashes_tx(tx, item_id)? {
         blobs.insert(hash);
@@ -991,8 +990,6 @@ pub(crate) fn tombstone_item_tx(
              group_id = NULL,
              lifecycle_state = 'tombstone',
              deleted_at = ?2,
-             payload_inline = NULL,
-             blob_ref = NULL,
              thumb_ref = NULL,
              derived_text = NULL,
              preview_text = '',
@@ -1012,6 +1009,32 @@ pub(crate) fn tombstone_item_tx(
     append_sync_oplog_tx(tx, sync_uuid, SyncOpKind::Tombstone, hlc, &payload, now_ms)?;
 
     Ok(blobs.into_iter().collect())
+}
+
+fn attach_import_tags_tx(
+    tx: &Transaction<'_>,
+    item_id: i64,
+    tags: &[String],
+    now_ms: i64,
+) -> Result<bool, StorageError> {
+    let mut added = false;
+    for raw in tags {
+        let Some(normalized) = crate::history_eviction_pool::normalize_tag_input(raw) else {
+            continue;
+        };
+        let (tag_id, _) =
+            crate::history_eviction_pool::resolve_or_insert_tag_tx(tx, &normalized, now_ms)?;
+        let changed = tx
+            .execute(
+                "INSERT OR IGNORE INTO item_tags(item_id, tag_id) VALUES (?1, ?2)",
+                params![item_id, tag_id],
+            )
+            .map_err(|err| StorageError::Database(format!("attach import tag failed: {err}")))?;
+        if changed > 0 {
+            added = true;
+        }
+    }
+    Ok(added)
 }
 
 fn update_paste_apps_json(existing_json: &str, target_app_name: Option<&str>) -> String {
@@ -1069,6 +1092,17 @@ mod tests {
     }
 
     fn sample_text_rec(hash: &str, text: &str, ts: i64, blob_ref: Option<String>) -> NewClipRecord {
+        let formats = match blob_ref {
+            Some(blob_hash) => vec![NewFormatRecord::canonical_blob(
+                cbx_model::CANONICAL_MIME_TEXT_PLAIN,
+                blob_hash,
+                text.len() as u64,
+            )],
+            None => vec![NewFormatRecord::canonical_inline(
+                cbx_model::CANONICAL_MIME_TEXT_PLAIN,
+                text.as_bytes().to_vec(),
+            )],
+        };
         NewClipRecord {
             content_hash: hash.to_owned(),
             kind: ClipKind::Text,
@@ -1077,15 +1111,13 @@ mod tests {
             preview_text: text.to_owned(),
             search_text: text.to_owned(),
             pinyin_index: String::new(),
-            payload_inline: blob_ref.is_none().then(|| text.to_owned()),
-            blob_ref,
             thumb_ref: None,
             meta_json: "{}".to_owned(),
             source_app_name: Some("Editor".to_owned()),
             source_app_id: None,
             byte_size: text.len() as u64,
             timestamp_ms: ts,
-            formats: Vec::new(),
+            formats,
         }
     }
 

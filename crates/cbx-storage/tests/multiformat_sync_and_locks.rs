@@ -65,8 +65,6 @@ fn make_rich_record_with_formats(
         preview_text: plain.to_owned(),
         search_text: plain.to_owned(),
         pinyin_index: String::new(),
-        payload_inline: Some(serialized.clone()),
-        blob_ref: None,
         thumb_ref: None,
         meta_json: "{}".to_owned(),
         source_app_name: Some("Excel".to_owned()),
@@ -220,15 +218,16 @@ fn foreign_key_restrict_guards_physically_reject_raw_delete_on_pinned_favorited_
         preview_text: text.to_owned(),
         search_text: text.to_owned(),
         pinyin_index: String::new(),
-        payload_inline: Some(text.to_owned()),
-        blob_ref: None,
         thumb_ref: None,
         meta_json: "{}".to_owned(),
         source_app_name: None,
         source_app_id: None,
         byte_size: text.len() as u64,
         timestamp_ms: ts,
-        formats: Vec::new(),
+        formats: vec![NewFormatRecord::canonical_inline(
+            CANONICAL_MIME_TEXT_PLAIN,
+            text.as_bytes().to_vec(),
+        )],
     };
 
     let fav_id = store.upsert_item(&make_plain("favorited row", 1_000))?;
@@ -305,8 +304,6 @@ fn soft_delete_tombstone_resurrection_dedup_format_merge_and_atomic_sync_oplog()
         preview_text: "hello sync world".to_owned(),
         search_text: "hello sync world".to_owned(),
         pinyin_index: String::new(),
-        payload_inline: Some("hello sync world".to_owned()),
-        blob_ref: None,
         thumb_ref: None,
         meta_json: "{}".to_owned(),
         source_app_name: Some("Notes".to_owned()),
@@ -542,6 +539,210 @@ fn v2_legacy_rows_backfill_deterministic_uuidv7_canonical_formats_and_favorite_l
         raw_conn
             .execute("DELETE FROM clip_items WHERE id = 3", [])
             .is_err()
+    );
+
+    Ok(())
+}
+
+#[test]
+fn counterexample_v3_to_v4_migration_unpacks_large_richtext_blob_restores_masked_preview_and_drops_legacy_columns()
+-> TestResult {
+    let dir = TempDirGuard::new("v3_to_v4_ssot")?;
+    let db_path = dir.path().join("history.db");
+    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+
+    // Prepare a > 64 KiB legacy RichText JSON payload stored in `clip_items.blob_ref` while
+    // `item_formats` only had a stale `text/plain` row (the exact pre-v4 data-loss failure mode).
+    let large_html = format!(
+        "<article>{}</article>",
+        "<p>Rich paragraph</p>".repeat(4_000)
+    );
+    let large_rtf = format!("{{\\rtf1\\ansi {}}}", "Formatted line\\par ".repeat(3_500));
+    let large_plain = "Large rich document summary";
+    let legacy_rich_json = serde_json::json!({
+        "plain": large_plain,
+        "html": large_html,
+        "rtf": large_rtf,
+    })
+    .to_string();
+    assert!(legacy_rich_json.len() > 64 * 1024);
+    let legacy_rich_blob = blobs.put_bytes(legacy_rich_json.as_bytes())?;
+
+    let legacy_secret = "export   API_KEY=ghp_AbCdEfGhIjKlMnOpQrStUvWxYz1234567890";
+    let masked_preview = "export   API_KEY=ghp_••••7890";
+    let masked_meta = serde_json::json!({
+        "masked_preview": masked_preview,
+        "custom_tag": "preserved"
+    })
+    .to_string();
+
+    {
+        let conn = Connection::open(&db_path)?;
+        conn.execute_batch(
+            r#"
+            CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
+            CREATE TABLE groups (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                color TEXT,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE clip_items (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                content_hash TEXT NOT NULL UNIQUE,
+                kind TEXT NOT NULL,
+                detected_subtype TEXT NOT NULL DEFAULT 'plain',
+                detected_lang TEXT,
+                preview_text TEXT NOT NULL,
+                search_text TEXT NOT NULL,
+                pinyin_index TEXT NOT NULL DEFAULT '',
+                ocr_text TEXT NOT NULL DEFAULT '',
+                alias TEXT NOT NULL DEFAULT '',
+                payload_inline TEXT,
+                blob_ref TEXT,
+                thumb_ref TEXT,
+                meta_json TEXT NOT NULL DEFAULT '{}',
+                source_app_name TEXT,
+                source_app_id TEXT,
+                is_pinned INTEGER NOT NULL DEFAULT 0,
+                group_id INTEGER REFERENCES groups(id) ON DELETE SET NULL,
+                use_count INTEGER NOT NULL DEFAULT 1,
+                byte_size INTEGER NOT NULL DEFAULT 0,
+                created_at INTEGER NOT NULL,
+                updated_at INTEGER NOT NULL,
+                pin_order INTEGER,
+                paste_count INTEGER NOT NULL DEFAULT 0,
+                last_pasted_at INTEGER,
+                paste_apps_json TEXT NOT NULL DEFAULT '{}',
+                sync_uuid TEXT NOT NULL,
+                derived_text TEXT,
+                lifecycle_state TEXT NOT NULL DEFAULT 'active',
+                deleted_at INTEGER,
+                hlc_clock TEXT NOT NULL DEFAULT ''
+            );
+            CREATE TABLE item_formats (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                item_id INTEGER NOT NULL REFERENCES clip_items(id) ON DELETE CASCADE,
+                tier TEXT NOT NULL,
+                os_kind TEXT,
+                format_name TEXT NOT NULL,
+                inline_data BLOB,
+                blob_hash TEXT,
+                byte_size INTEGER NOT NULL DEFAULT 0,
+                sort_order INTEGER NOT NULL DEFAULT 0,
+                UNIQUE(item_id, tier, format_name)
+            );
+            CREATE TABLE tags (
+                id INTEGER PRIMARY KEY AUTOINCREMENT,
+                name TEXT NOT NULL UNIQUE,
+                color TEXT,
+                created_at INTEGER NOT NULL
+            );
+            CREATE TABLE item_tags (
+                item_id INTEGER NOT NULL REFERENCES clip_items(id) ON DELETE RESTRICT,
+                tag_id INTEGER NOT NULL REFERENCES tags(id) ON DELETE CASCADE,
+                PRIMARY KEY (item_id, tag_id)
+            );
+            CREATE TABLE favorite_locks (
+                item_id INTEGER PRIMARY KEY REFERENCES clip_items(id) ON DELETE RESTRICT,
+                locked_at INTEGER NOT NULL
+            );
+            CREATE TABLE sync_oplog (
+                seq INTEGER PRIMARY KEY AUTOINCREMENT,
+                sync_uuid TEXT NOT NULL,
+                op_kind TEXT NOT NULL,
+                hlc_clock TEXT NOT NULL,
+                payload_json TEXT NOT NULL DEFAULT '{}',
+                created_at INTEGER NOT NULL
+            );
+            INSERT INTO schema_meta(key, value) VALUES ('version', '3');
+            "#,
+        )?;
+
+        conn.execute(
+            "INSERT INTO clip_items (
+                id, content_hash, kind, preview_text, search_text, blob_ref,
+                byte_size, created_at, updated_at, sync_uuid, hlc_clock
+             ) VALUES (1, 'h_big_rich', 'rich_text', ?1, ?1, ?2, ?3, 1000, 1000, ?4, ?5)",
+            params![
+                large_plain,
+                legacy_rich_blob,
+                legacy_rich_json.len() as i64,
+                UuidV7::deterministic_from_legacy_row(1000, 1, "h_big_rich").to_string(),
+                HlcTimestamp::initial_for_wall_ms(1000).encode_sortable(),
+            ],
+        )?;
+        // Simulate legacy v3 partial backfill that only wrote text/plain and omitted html/rtf.
+        conn.execute(
+            "INSERT INTO item_formats (item_id, tier, format_name, inline_data, byte_size, sort_order)
+             VALUES (1, 'canonical', 'text/plain', ?1, ?2, 0)",
+            params![large_plain.as_bytes(), large_plain.len() as i64],
+        )?;
+
+        conn.execute(
+            "INSERT INTO clip_items (
+                id, content_hash, kind, preview_text, search_text, payload_inline, meta_json,
+                byte_size, created_at, updated_at, sync_uuid, hlc_clock
+             ) VALUES (2, 'h_masked', 'text', ?1, ?2, ?2, ?3, ?4, 2000, 2000, ?5, ?6)",
+            params![
+                masked_preview,
+                legacy_secret,
+                masked_meta,
+                legacy_secret.len() as i64,
+                UuidV7::deterministic_from_legacy_row(2000, 2, "h_masked").to_string(),
+                HlcTimestamp::initial_for_wall_ms(2000).encode_sortable(),
+            ],
+        )?;
+    }
+
+    let store = HistoryStore::open(&db_path, Arc::clone(&blobs))?;
+
+    // 1. Schema version is now 4 and legacy dual-track columns are physically gone.
+    let raw_conn = Connection::open(&db_path)?;
+    let version: String = raw_conn.query_row(
+        "SELECT value FROM schema_meta WHERE key = 'version'",
+        [],
+        |r| r.get(0),
+    )?;
+    assert_eq!(version, "4");
+    let mut stmt = raw_conn.prepare("PRAGMA table_info(clip_items)")?;
+    let col_names: Vec<String> = stmt
+        .query_map([], |r| r.get::<_, String>(1))?
+        .collect::<Result<Vec<_>, _>>()?;
+    assert!(!col_names.iter().any(|c| c == "payload_inline"));
+    assert!(!col_names.iter().any(|c| c == "blob_ref"));
+
+    // 2. Large RichText item has all three canonical formats losslessly reconstructed via item_formats.
+    let rich_batch = store.load_write_batch(cbx_model::ClipItemId(1), false, None)?;
+    assert_eq!(
+        rich_batch.primary,
+        ClipboardPayload::RichText {
+            plain: large_plain.to_owned(),
+            html: Some(large_html),
+            rtf: Some(large_rtf),
+        }
+    );
+
+    // 3. Legacy masked_preview row has its sanitized preview restored and legacy meta_json flag removed.
+    let unmasked = store.get_item(cbx_model::ClipItemId(2))?;
+    assert_eq!(
+        unmasked.summary.preview_text,
+        "export API_KEY=ghp_AbCdEfGhIjKlMnOpQrStUvWxYz1234567890"
+    );
+    let meta: serde_json::Value = serde_json::from_str(&unmasked.summary.meta_json)?;
+    assert!(meta.get("masked_preview").is_none());
+    assert_eq!(
+        meta.get("custom_tag").and_then(|v| v.as_str()),
+        Some("preserved")
+    );
+    assert_eq!(
+        store
+            .load_write_batch(cbx_model::ClipItemId(2), false, None)?
+            .primary,
+        ClipboardPayload::Text {
+            plain: legacy_secret.to_owned(),
+        }
     );
 
     Ok(())

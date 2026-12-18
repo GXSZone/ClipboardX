@@ -99,7 +99,7 @@ fn next_significant_is_emoji(mut iter: std::str::Chars<'_>) -> bool {
 /// joiners (at string edges, adjacent to whitespace, or outside Emoji sequences), while
 /// preserving valid `U+200D` (ZWJ) links between two non-empty Emoji and folding whitespace.
 ///
-/// Raw `payload_inline` and `blob_ref` bytes always remain untouched.
+/// Raw stored `item_formats` payloads and CAS blobs always remain untouched.
 pub fn sanitize_preview_text(raw: &str) -> String {
     let mut out = String::with_capacity(raw.len());
     let mut pending_space = false;

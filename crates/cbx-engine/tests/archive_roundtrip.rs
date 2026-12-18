@@ -376,3 +376,95 @@ fn property_archive_config_merge_preserves_host_security_invariants_across_all_o
         }
     }
 }
+
+#[test]
+fn counterexample_cbx_v2_archive_roundtrips_large_richtext_formats_tags_and_derived_text()
+-> TestResult {
+    let dir = temp_dir("v2_full_formats_tags_derived")?;
+    let src_dir = dir.join("src");
+    let dst_dir = dir.join("dst");
+    let cbx_path = dir.join("full_v2.cbx");
+
+    let src_blobs = BlobStore::new(src_dir.join("blobs"))?;
+    let src_history = HistoryStore::open(&src_dir.join("history.db"), Arc::new(src_blobs))?;
+    let src_svc = ClipboardService::new(src_history.clone());
+
+    let large_html = format!(
+        "<section>{}</section>",
+        "<p>Archive HTML block</p>".repeat(3_500)
+    );
+    let large_rtf = format!(
+        "{{\\rtf1\\ansi {}}}",
+        "Archive RTF line\\par ".repeat(3_500)
+    );
+    let plain = "Quarterly Report Draft";
+    assert!(large_html.len() > 64 * 1024);
+    assert!(large_rtf.len() > 64 * 1024);
+
+    let clip_id = src_svc
+        .ingest_event(
+            CapturedClipboardEvent {
+                payload: ClipboardPayload::RichText {
+                    plain: plain.to_owned(),
+                    html: Some(large_html.clone()),
+                    rtf: Some(large_rtf.clone()),
+                },
+                native_formats: Vec::new(),
+                source_app_name: Some("Docs".to_owned()),
+                source_app_id: None,
+                source_window_title: None,
+                captured_at_ms: 99_000,
+            },
+            &AppConfig::default(),
+        )?
+        .ok_or("expected ingested large richtext clip")?;
+    src_history.set_item_tags(
+        clip_id,
+        &["#quarterly".to_owned(), "#finance".to_owned()],
+        99_100,
+    )?;
+    src_svc.set_derived_text(clip_id, Some("Cleaned Quarterly Summary"))?;
+
+    let exp = CbxArchive::export_to_path(&cbx_path, &src_history, None, Some(b"v2-pass-2026"))?;
+    assert_eq!(exp.history_exported, 1);
+    assert!(exp.blobs_exported >= 2);
+
+    let dst_blobs = BlobStore::new(dst_dir.join("blobs"))?;
+    let dst_history = HistoryStore::open(&dst_dir.join("history.db"), Arc::new(dst_blobs))?;
+    let imp = CbxArchive::import_from_path(&cbx_path, &dst_history, None, Some(b"v2-pass-2026"))?;
+    assert_eq!(imp.history_imported, 1);
+
+    let dst_svc = ClipboardService::new(dst_history);
+    let rows = dst_svc.query_summaries(FilterTab::All, None, "", false, 10)?;
+    assert_eq!(rows.len(), 1);
+    let imported_id = rows[0].id;
+    let imported = dst_svc.get_item(imported_id)?;
+    assert_eq!(
+        imported.summary.tags,
+        vec!["finance".to_owned(), "quarterly".to_owned()]
+    );
+    assert_eq!(
+        imported.summary.derived_text.as_deref(),
+        Some("Cleaned Quarterly Summary")
+    );
+    assert_eq!(
+        dst_svc.load_payload_for_paste(imported_id, false)?,
+        ClipboardPayload::Text {
+            plain: "Cleaned Quarterly Summary".to_owned(),
+        }
+    );
+
+    // Clearing derived_text reveals the intact >64 KiB HTML and RTF representations restored via CAS blobs.
+    dst_svc.set_derived_text(imported_id, None)?;
+    assert_eq!(
+        dst_svc.load_payload_for_paste(imported_id, false)?,
+        ClipboardPayload::RichText {
+            plain: plain.to_owned(),
+            html: Some(large_html),
+            rtf: Some(large_rtf),
+        }
+    );
+
+    let _ = fs::remove_dir_all(dir);
+    Ok(())
+}
