@@ -142,7 +142,8 @@ impl MacosDesktopBackend {
 
 impl DesktopBackend for MacosDesktopBackend {
     fn try_acquire_single_instance(&self) -> Option<Box<dyn Send>> {
-        FileSingleInstanceLock::try_acquire_default().map(|lock| Box::new(lock) as Box<dyn Send>)
+        FileSingleInstanceLock::try_acquire_for_os(OsKind::MacOs)
+            .map(|lock| Box::new(lock) as Box<dyn Send>)
     }
 
     fn sync_launch_at_startup(&self, enabled: bool) -> Result<(), PlatformError> {

@@ -24,6 +24,8 @@ pub const TRAY_ICON_ID: &str = "clipboardx";
 pub const TRAY_APP_TITLE: &str = "ClipboardX";
 
 const WAKEUP_SIGNAL_FILE_NAME: &str = "wakeup.signal";
+/// Canonical single-instance lock filename when anchored inside a stable per-user directory.
+pub const SINGLE_INSTANCE_LOCK_FILE_NAME: &str = "clipboardx-instance.lock";
 
 /// Visual and interaction configuration for a resident zero-GPU native standby mini-capsule.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -488,6 +490,71 @@ pub trait DesktopBackend: Send + Sync {
     }
 }
 
+/// Resolves the canonical per-user single-instance lock path for `os` from environment variables.
+///
+/// - macOS anchors the lock inside `$HOME/Library/Application Support/ClipboardX/` so differing
+///   `TMPDIR` or `USER` values across `launchd` LaunchAgents, Finder/Launchpad, and terminals
+///   always contend on the exact same lock file.
+/// - Linux prefers `$XDG_RUNTIME_DIR` and falls back to `$XDG_CACHE_HOME/clipboardx` or
+///   `$HOME/.cache/clipboardx` before using the system temp directory.
+/// - Windows fallback uses `$LOCALAPPDATA/ClipboardX` before the system temp directory.
+pub fn resolve_single_instance_lock_path_with_env<F>(
+    os: OsKind,
+    get_env: F,
+    fallback_temp_dir: &Path,
+) -> PathBuf
+where
+    F: Fn(&str) -> Option<String>,
+{
+    let non_empty_env = |key: &str| -> Option<PathBuf> {
+        get_env(key)
+            .map(|v| v.trim().to_owned())
+            .filter(|v| !v.is_empty())
+            .map(PathBuf::from)
+    };
+    let user_tag = get_env("USER")
+        .or_else(|| get_env("USERNAME"))
+        .unwrap_or_else(|| "user".to_owned());
+
+    match os {
+        OsKind::MacOs => {
+            if let Some(home) = non_empty_env("HOME") {
+                return home
+                    .join("Library")
+                    .join("Application Support")
+                    .join("ClipboardX")
+                    .join(SINGLE_INSTANCE_LOCK_FILE_NAME);
+            }
+            FileSingleInstanceLock::lock_path_for(fallback_temp_dir, &user_tag)
+        }
+        OsKind::Linux => {
+            if let Some(runtime_dir) = non_empty_env("XDG_RUNTIME_DIR") {
+                return FileSingleInstanceLock::lock_path_for(&runtime_dir, &user_tag);
+            }
+            if let Some(cache_home) = non_empty_env("XDG_CACHE_HOME") {
+                return cache_home
+                    .join("clipboardx")
+                    .join(SINGLE_INSTANCE_LOCK_FILE_NAME);
+            }
+            if let Some(home) = non_empty_env("HOME") {
+                return home
+                    .join(".cache")
+                    .join("clipboardx")
+                    .join(SINGLE_INSTANCE_LOCK_FILE_NAME);
+            }
+            FileSingleInstanceLock::lock_path_for(fallback_temp_dir, &user_tag)
+        }
+        OsKind::Windows => {
+            if let Some(local_app_data) = non_empty_env("LOCALAPPDATA") {
+                return local_app_data
+                    .join("ClipboardX")
+                    .join(SINGLE_INSTANCE_LOCK_FILE_NAME);
+            }
+            FileSingleInstanceLock::lock_path_for(fallback_temp_dir, &user_tag)
+        }
+    }
+}
+
 /// Kernel-enforced single-instance lock backed by `std::fs::File::try_lock`.
 #[derive(Debug)]
 pub struct FileSingleInstanceLock {
@@ -509,15 +576,12 @@ impl FileSingleInstanceLock {
         base_dir.join(format!("clipboardx-instance-{suffix}.lock"))
     }
 
-    pub fn default_lock_path() -> PathBuf {
-        let base = std::env::var_os("XDG_RUNTIME_DIR")
-            .filter(|v| !v.is_empty())
-            .map(PathBuf::from)
-            .unwrap_or_else(std::env::temp_dir);
-        let user_tag = std::env::var("USER")
-            .or_else(|_| std::env::var("USERNAME"))
-            .unwrap_or_else(|_| "user".to_owned());
-        Self::lock_path_for(&base, &user_tag)
+    pub fn default_lock_path_for_os(os: OsKind) -> PathBuf {
+        resolve_single_instance_lock_path_with_env(
+            os,
+            |key| std::env::var(key).ok(),
+            &std::env::temp_dir(),
+        )
     }
 
     pub fn try_acquire_at(path: &Path) -> Option<Self> {
@@ -535,8 +599,8 @@ impl FileSingleInstanceLock {
         Some(Self { file: Some(file) })
     }
 
-    pub fn try_acquire_default() -> Option<Self> {
-        Self::try_acquire_at(&Self::default_lock_path())
+    pub fn try_acquire_for_os(os: OsKind) -> Option<Self> {
+        Self::try_acquire_at(&Self::default_lock_path_for_os(os))
     }
 
     pub fn release(&mut self) {
@@ -1215,6 +1279,124 @@ mod tests {
         assert_eq!(
             parse_wakeup_payload("wake"),
             Some(SingleInstanceWakeup::Wake)
+        );
+    }
+
+    #[test]
+    fn counterexample_macos_single_instance_lock_is_invariant_across_launchd_finder_and_terminal_envs()
+     {
+        let launchd_path = resolve_single_instance_lock_path_with_env(
+            OsKind::MacOs,
+            |key| match key {
+                "HOME" => Some("/Users/alice".to_owned()),
+                _ => None,
+            },
+            Path::new("/tmp"),
+        );
+        let finder_path = resolve_single_instance_lock_path_with_env(
+            OsKind::MacOs,
+            |key| match key {
+                "HOME" => Some("/Users/alice".to_owned()),
+                "USER" => Some("alice".to_owned()),
+                _ => None,
+            },
+            Path::new("/var/folders/aa/bb1234/T"),
+        );
+        let terminal_path = resolve_single_instance_lock_path_with_env(
+            OsKind::MacOs,
+            |key| match key {
+                "HOME" => Some("/Users/alice".to_owned()),
+                "USER" => Some("different-user-var".to_owned()),
+                "XDG_RUNTIME_DIR" => Some("/private/tmp/runtime".to_owned()),
+                _ => None,
+            },
+            Path::new("/private/tmp/custom"),
+        );
+
+        let expected = PathBuf::from("/Users/alice")
+            .join("Library")
+            .join("Application Support")
+            .join("ClipboardX")
+            .join(SINGLE_INSTANCE_LOCK_FILE_NAME);
+        assert_eq!(launchd_path, expected);
+        assert_eq!(finder_path, expected);
+        assert_eq!(terminal_path, expected);
+    }
+
+    #[test]
+    fn property_single_instance_lock_path_is_deterministic_and_scoped_across_os_envs() {
+        // macOS must remain immune to TMPDIR, USER, and XDG_RUNTIME_DIR variations whenever HOME is set.
+        for home in ["/Users/alice", "/Users/bob_dev"] {
+            let expected = PathBuf::from(home)
+                .join("Library")
+                .join("Application Support")
+                .join("ClipboardX")
+                .join(SINGLE_INSTANCE_LOCK_FILE_NAME);
+            for (user, tmp, xdg) in [
+                (None, "/tmp", None),
+                (Some("alice"), "/var/folders/1/2/T", None),
+                (Some("other"), "/private/tmp", Some("/run/user/501")),
+            ] {
+                let resolved = resolve_single_instance_lock_path_with_env(
+                    OsKind::MacOs,
+                    |key| match key {
+                        "HOME" => Some(home.to_owned()),
+                        "USER" => user.map(str::to_owned),
+                        "XDG_RUNTIME_DIR" => xdg.map(str::to_owned),
+                        _ => None,
+                    },
+                    Path::new(tmp),
+                );
+                assert_eq!(resolved, expected);
+            }
+        }
+
+        // Linux uses XDG_RUNTIME_DIR first, then XDG_CACHE_HOME / HOME/.cache, never drifting on temp_dir.
+        let linux_xdg = resolve_single_instance_lock_path_with_env(
+            OsKind::Linux,
+            |key| match key {
+                "XDG_RUNTIME_DIR" => Some("/run/user/1000".to_owned()),
+                "HOME" => Some("/home/alice".to_owned()),
+                "USER" => Some("alice".to_owned()),
+                _ => None,
+            },
+            Path::new("/tmp"),
+        );
+        assert_eq!(
+            linux_xdg,
+            PathBuf::from("/run/user/1000").join("clipboardx-instance-alice.lock")
+        );
+
+        let linux_no_runtime = resolve_single_instance_lock_path_with_env(
+            OsKind::Linux,
+            |key| match key {
+                "HOME" => Some("/home/alice".to_owned()),
+                _ => None,
+            },
+            Path::new("/tmp/other-session"),
+        );
+        assert_eq!(
+            linux_no_runtime,
+            PathBuf::from("/home/alice")
+                .join(".cache")
+                .join("clipboardx")
+                .join(SINGLE_INSTANCE_LOCK_FILE_NAME)
+        );
+
+        // Windows fallback anchors under LOCALAPPDATA when available.
+        let win_local = resolve_single_instance_lock_path_with_env(
+            OsKind::Windows,
+            |key| match key {
+                "LOCALAPPDATA" => Some(r"C:\Users\alice\AppData\Local".to_owned()),
+                _ => None,
+            },
+            Path::new(r"C:\Windows\Temp"),
+        );
+        assert_eq!(
+            win_local,
+            PathBuf::from(r"C:\Users\alice\AppData\Local")
+                .join("ClipboardX")
+                .join(SINGLE_INSTANCE_LOCK_FILE_NAME)
         );
     }
 }

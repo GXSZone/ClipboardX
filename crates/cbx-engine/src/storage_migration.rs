@@ -26,6 +26,7 @@ const TRANSIENT_OR_BOOTSTRAP_ENTRIES: &[&str] = &[
     "paste_staging",
     "editor_scratch",
     "wakeup.signal",
+    "clipboardx-instance.lock",
     "update-session.lock",
     "webdav_sync_status.json",
     "webdav_sync_cache.json",
@@ -38,6 +39,7 @@ const DISPOSABLE_SOURCE_DIRS: &[&str] = &["logs", "updates", "paste_staging", "e
 /// Disposable transient signal/lock files cleaned from `from_dir` once migration has committed.
 const DISPOSABLE_SOURCE_FILES: &[&str] = &[
     "wakeup.signal",
+    "clipboardx-instance.lock",
     "update-session.lock",
     "webdav_sync_status.json",
     "webdav_sync_cache.json",
