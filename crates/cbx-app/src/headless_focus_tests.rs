@@ -27,10 +27,10 @@ fn counterexample_headless_search_opt_in_focus_capsule_hover_collapse_and_slim_c
     };
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
     runtime.update_config(|c| {
-        c.is_compact_mode = true;
-        c.paste_mode = PasteActionMode::CopyOnly;
-        c.smooth_collapse_animation = false;
-        c.capsule_collapse_delay_ms = 200;
+        c.window.is_compact_mode = true;
+        c.portable.paste_mode = PasteActionMode::CopyOnly;
+        c.portable.smooth_collapse_animation = false;
+        c.portable.capsule_collapse_delay_ms = 200;
     });
 
     ingest_text(&runtime, "row-zero-clip", "Notes", 1_700_000_001_000);
@@ -213,8 +213,8 @@ fn counterexample_headless_fullscreen_screenshot_capsule_restore_and_in_flight_e
     };
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
     runtime.update_config(|c| {
-        c.is_compact_mode = true;
-        c.paste_mode = PasteActionMode::CopyOnly;
+        c.window.is_compact_mode = true;
+        c.portable.paste_mode = PasteActionMode::CopyOnly;
     });
 
     ingest_text(
@@ -488,8 +488,8 @@ fn counterexample_headless_passive_overlay_active_input_promotion_and_type_to_se
         return;
     };
     runtime.update_config(|c| {
-        c.is_compact_mode = true;
-        c.paste_mode = PasteActionMode::CopyOnly;
+        c.window.is_compact_mode = true;
+        c.portable.paste_mode = PasteActionMode::CopyOnly;
     });
     ingest_text(&runtime, "quick-open-item", "IntelliJ", 1_700_000_050_000);
 
@@ -582,10 +582,10 @@ fn counterexample_headless_dual_to_slim_then_immediate_capsule_collapse_preserve
         return;
     };
     runtime.update_config(|c| {
-        c.is_compact_mode = false;
-        c.remember_compact_mode = true;
-        c.smooth_collapse_animation = true;
-        c.paste_mode = PasteActionMode::CopyOnly;
+        c.window.is_compact_mode = false;
+        c.portable.remember_compact_mode = true;
+        c.portable.smooth_collapse_animation = true;
+        c.portable.paste_mode = PasteActionMode::CopyOnly;
     });
     ingest_text(&runtime, "dual-to-slim-item", "Editor", 1_700_000_080_000);
 
@@ -638,7 +638,7 @@ fn counterexample_headless_dual_to_slim_then_immediate_capsule_collapse_preserve
         "collapsing dual-pane to slim and immediately parking in capsule must stay slim on re-expand"
     );
     assert!(
-        runtime.snapshot_config().is_compact_mode,
+        runtime.snapshot_config().window.is_compact_mode,
         "persisted config must record compact mode immediately at frame 0"
     );
 
@@ -656,9 +656,9 @@ fn counterexample_headless_brand_pin_slot_hovers_pins_unpins_and_resets_on_escap
         return;
     };
     runtime.update_config(|c| {
-        c.is_compact_mode = true;
-        c.blur_behavior = cbx_model::WindowBlurBehavior::DockRightCapsule;
-        c.smooth_collapse_animation = false;
+        c.window.is_compact_mode = true;
+        c.portable.blur_behavior = cbx_model::WindowBlurBehavior::DockRightCapsule;
+        c.portable.smooth_collapse_animation = false;
     });
 
     cx.update(gpui_kit::init);
@@ -753,8 +753,8 @@ fn counterexample_headless_brand_pin_slot_hovers_pins_unpins_and_resets_on_escap
     );
 
     // 7. Settings -> General & Paste exposes opt-in copy & paste sound cue switches (off by default).
-    assert!(!runtime.snapshot_config().sound_on_copy);
-    assert!(!runtime.snapshot_config().sound_on_paste);
+    assert!(!runtime.snapshot_config().portable.sound_on_copy);
+    assert!(!runtime.snapshot_config().portable.sound_on_paste);
     vcx.update(|window, cx| {
         workspace.update(cx, |ws, cx| {
             ws.open_settings(Some(SettingsTab::GeneralPaste), window, cx);
@@ -767,19 +767,19 @@ fn counterexample_headless_brand_pin_slot_hovers_pins_unpins_and_resets_on_escap
 
     click_debug_selector(&mut vcx, "toggle-sound-on-copy", Modifiers::none());
     redraw_headless(&mut vcx);
-    assert!(runtime.snapshot_config().sound_on_copy);
-    assert!(!runtime.snapshot_config().sound_on_paste);
+    assert!(runtime.snapshot_config().portable.sound_on_copy);
+    assert!(!runtime.snapshot_config().portable.sound_on_paste);
 
     click_debug_selector(&mut vcx, "toggle-sound-on-paste", Modifiers::none());
     redraw_headless(&mut vcx);
-    assert!(runtime.snapshot_config().sound_on_copy);
-    assert!(runtime.snapshot_config().sound_on_paste);
+    assert!(runtime.snapshot_config().portable.sound_on_copy);
+    assert!(runtime.snapshot_config().portable.sound_on_paste);
 
     click_debug_selector(&mut vcx, "toggle-sound-on-copy", Modifiers::none());
     click_debug_selector(&mut vcx, "toggle-sound-on-paste", Modifiers::none());
     redraw_headless(&mut vcx);
-    assert!(!runtime.snapshot_config().sound_on_copy);
-    assert!(!runtime.snapshot_config().sound_on_paste);
+    assert!(!runtime.snapshot_config().portable.sound_on_copy);
+    assert!(!runtime.snapshot_config().portable.sound_on_paste);
 
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();
@@ -795,8 +795,8 @@ fn counterexample_headless_passive_overlay_batch_mode_never_flashes_away_and_cle
         return;
     };
     runtime.update_config(|c| {
-        c.is_compact_mode = false;
-        c.smooth_collapse_animation = false;
+        c.window.is_compact_mode = false;
+        c.portable.smooth_collapse_animation = false;
     });
 
     ingest_text(&runtime, "keep-top-pinned", "Notes", 1_700_000_000_100);
@@ -923,9 +923,9 @@ fn counterexample_headless_tab_shortcuts_cycle_filter_tabs_preserve_search_and_y
         return;
     };
     runtime.update_config(|c| {
-        c.is_compact_mode = false;
-        c.paste_mode = PasteActionMode::CopyOnly;
-        c.smooth_collapse_animation = false;
+        c.window.is_compact_mode = false;
+        c.portable.paste_mode = PasteActionMode::CopyOnly;
+        c.portable.smooth_collapse_animation = false;
     });
 
     ingest_text(&runtime, "alpha-note", "Notes", 1_700_100_001_000);
@@ -1375,8 +1375,8 @@ fn counterexample_headless_direct_type_to_search_and_vault_copy_shortcut(cx: &mu
         return;
     };
     runtime.update_config(|c| {
-        c.is_compact_mode = false;
-        c.smooth_collapse_animation = false;
+        c.window.is_compact_mode = false;
+        c.portable.smooth_collapse_animation = false;
     });
 
     ingest_text(&runtime, "alpha-only-clip", "Notes", 1_700_400_001_000);

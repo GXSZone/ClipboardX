@@ -125,7 +125,7 @@ impl ClipboardService {
                     return Ok(None);
                 }
                 let byte_size = plain.len() as u64;
-                if byte_size > config.retention.max_item_bytes {
+                if byte_size > config.portable.retention.max_item_bytes {
                     return Ok(None);
                 }
 
@@ -165,8 +165,8 @@ impl ClipboardService {
                 meta.insert("lines".to_owned(), json!(plain.lines().count().max(1)));
                 meta.insert("color_hex".to_owned(), json!(inspected.color_hex));
                 attach_semantic_meta(&mut meta, &inspected.insights);
-                let mask_title =
-                    config.mask_sensitive_preview && inspected.insights.sensitive.is_some();
+                let mask_title = config.portable.mask_sensitive_preview
+                    && inspected.insights.sensitive.is_some();
                 attach_source_window_title_meta(&mut meta, raw_win_title, src_app, mask_title);
 
                 NewClipRecord {
@@ -206,7 +206,7 @@ impl ClipboardService {
                 }
                 let serialized = json!({ "plain": plain, "html": html, "rtf": rtf }).to_string();
                 let byte_size = serialized.len() as u64;
-                if byte_size > config.retention.max_item_bytes {
+                if byte_size > config.portable.retention.max_item_bytes {
                     return Ok(None);
                 }
 
@@ -252,8 +252,8 @@ impl ClipboardService {
                 meta.insert("has_html".to_owned(), json!(html.is_some()));
                 meta.insert("has_rtf".to_owned(), json!(rtf.is_some()));
                 attach_semantic_meta(&mut meta, &inspected.insights);
-                let mask_title =
-                    config.mask_sensitive_preview && inspected.insights.sensitive.is_some();
+                let mask_title = config.portable.mask_sensitive_preview
+                    && inspected.insights.sensitive.is_some();
                 attach_source_window_title_meta(&mut meta, raw_win_title, src_app, mask_title);
 
                 NewClipRecord {
@@ -281,7 +281,7 @@ impl ClipboardService {
                 height,
             } => {
                 let raw_size = png_bytes.len() as u64;
-                if raw_size == 0 || raw_size > config.retention.max_item_bytes {
+                if raw_size == 0 || raw_size > config.portable.retention.max_item_bytes {
                     return Ok(None);
                 }
                 let hash = sha256_hex(&png_bytes);

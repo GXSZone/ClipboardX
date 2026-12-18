@@ -47,7 +47,7 @@ impl SettingsView {
         } else {
             let cfg = self.runtime.snapshot_config();
             let cache_trusted = self.cached_capabilities.secret_store_state().is_supported()
-                && cfg.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt;
+                && cfg.local.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt;
             if snap.vault_unlocked {
                 self.runtime
                     .engine
@@ -222,9 +222,9 @@ impl SettingsView {
                 crate::t!("settings.vault_privacy.unlock_strategy_sub").into_owned()
             });
 
-        let timeout_seg_label = match cfg.locale {
-            Locale::ZhCn => format!("超时 {} 分", cfg.vault_timeout_minutes),
-            Locale::EnUs => format!("{}m Timeout", cfg.vault_timeout_minutes),
+        let timeout_seg_label = match cfg.portable.locale {
+            Locale::ZhCn => format!("超时 {} 分", cfg.local.vault_timeout_minutes),
+            Locale::EnUs => format!("{}m Timeout", cfg.local.vault_timeout_minutes),
         };
         let rt_pol = Rc::clone(&self.runtime);
         let pol_spec = SegmentedTrackSpec {
@@ -236,7 +236,7 @@ impl SettingsView {
             (
                 crate::t!("settings.vault_privacy.policy_trusted_short").into_owned(),
                 supports_trusted
-                    && cfg.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt,
+                    && cfg.local.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt,
                 Rc::new(cx.listener({
                     let rt = Rc::clone(&rt_pol);
                     move |_, _, _, cx| {
@@ -252,7 +252,7 @@ impl SettingsView {
                             rt.sync_daemon_vault_dek_after_unlock();
                         }
                         rt.update_config(|c| {
-                            c.vault_unlock_policy = VaultUnlockPolicy::TrustedDeviceNoPrompt;
+                            c.local.vault_unlock_policy = VaultUnlockPolicy::TrustedDeviceNoPrompt;
                         });
                         cx.notify();
                     }
@@ -260,13 +260,13 @@ impl SettingsView {
             ),
             (
                 timeout_seg_label,
-                cfg.vault_unlock_policy == VaultUnlockPolicy::PromptWithTimeout,
+                cfg.local.vault_unlock_policy == VaultUnlockPolicy::PromptWithTimeout,
                 Rc::new(cx.listener({
                     let rt = Rc::clone(&rt_pol);
                     move |_, _, _, cx| {
                         let _ = rt.engine.clear_vault_trusted_cache();
                         rt.update_config(|c| {
-                            c.vault_unlock_policy = VaultUnlockPolicy::PromptWithTimeout;
+                            c.local.vault_unlock_policy = VaultUnlockPolicy::PromptWithTimeout;
                         });
                         cx.notify();
                     }
@@ -274,11 +274,11 @@ impl SettingsView {
             ),
             (
                 crate::t!("settings.vault_privacy.policy_session_short").into_owned(),
-                cfg.vault_unlock_policy == VaultUnlockPolicy::OncePerSession,
+                cfg.local.vault_unlock_policy == VaultUnlockPolicy::OncePerSession,
                 Rc::new(cx.listener(move |_, _, _, cx| {
                     let _ = rt_pol.engine.clear_vault_trusted_cache();
                     rt_pol.update_config(|c| {
-                        c.vault_unlock_policy = VaultUnlockPolicy::OncePerSession;
+                        c.local.vault_unlock_policy = VaultUnlockPolicy::OncePerSession;
                     });
                     cx.notify();
                 })),
@@ -301,12 +301,15 @@ impl SettingsView {
             "toggle-restore-after-fill",
             &crate::t!("settings.vault_privacy.restore_clipboard"),
             &crate::t!("settings.vault_privacy.restore_clipboard_sub"),
-            cfg.restore_clipboard_after_autofill,
+            cfg.portable.restore_clipboard_after_autofill,
             false,
             s,
             palette,
             cx,
-            |c| c.restore_clipboard_after_autofill = !c.restore_clipboard_after_autofill,
+            |c| {
+                c.portable.restore_clipboard_after_autofill =
+                    !c.portable.restore_clipboard_after_autofill
+            },
         );
 
         div()
@@ -334,7 +337,7 @@ impl SettingsView {
             ))
             .child(unlock_policy_card)
             .when(
-                cfg.vault_unlock_policy == VaultUnlockPolicy::PromptWithTimeout,
+                cfg.local.vault_unlock_policy == VaultUnlockPolicy::PromptWithTimeout,
                 |el| {
                     el.child(
                         bento_subcard(6.0, 10.0, 0.0, LayoutSpec::SETTINGS_CARD_RADIUS, s, palette)
@@ -343,15 +346,15 @@ impl SettingsView {
                                 SegmentedTrackSpec::settings_full_width(s),
                                 bold,
                                 palette,
-                                cfg.vault_timeout_minutes,
+                                cfg.local.vault_timeout_minutes,
                                 VAULT_TIMEOUT_OPTIONS.iter().copied().map(|mins| {
-                                    let lbl = match cfg.locale {
+                                    let lbl = match cfg.portable.locale {
                                         Locale::ZhCn => format!("{mins} 分钟"),
                                         Locale::EnUs => format!("{mins} min"),
                                     };
                                     (lbl, mins)
                                 }),
-                                |c, mins| c.vault_timeout_minutes = mins,
+                                |c, mins| c.local.vault_timeout_minutes = mins,
                                 cx,
                             )),
                     )

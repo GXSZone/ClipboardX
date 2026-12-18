@@ -101,7 +101,8 @@ impl HoverPreviewPopupView {
         let cfg = runtime.snapshot_config();
         let theme_sig = ThemeSignature::from_config(&cfg, window.appearance());
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
-        let initial_text = extract_hover_selectable_text(&spec, cfg.mask_sensitive_preview);
+        let initial_text =
+            extract_hover_selectable_text(&spec, cfg.portable.mask_sensitive_preview);
         let selectable_text = cx.new(|cx| {
             TextareaState::new(window, cx)
                 .soft_wrap(true)
@@ -177,7 +178,7 @@ impl HoverPreviewPopupView {
         }
         spec.geometry =
             compute_spec_geometry_for_scale(&spec.content, cfg.ui_scale_factor(), self.zoom_steps);
-        let next_text = extract_hover_selectable_text(&spec, cfg.mask_sensitive_preview);
+        let next_text = extract_hover_selectable_text(&spec, cfg.portable.mask_sensitive_preview);
         sync_readonly_textarea(&self.selectable_text, &next_text, window, cx);
         let text_focus = self.selectable_text.read(cx).focus_handle(cx);
         focus_raw_handle(&text_focus, window, cx);

@@ -31,10 +31,10 @@ impl SettingsView {
         let bold = ui_weight_bold();
 
         let caret_state = self.cached_capabilities.foreground_caret_state();
-        let popup_sub = if cfg.popup_position == WindowPopupPosition::FollowCaret {
+        let popup_sub = if cfg.portable.popup_position == WindowPopupPosition::FollowCaret {
             match caret_state {
                 CapabilityState::Supported => {
-                    crate::t!(cfg.popup_position.desc_i18n_key()).into_owned()
+                    crate::t!(cfg.portable.popup_position.desc_i18n_key()).into_owned()
                 }
                 CapabilityState::Degraded { reason } => {
                     crate::i18n::translate(reason.locale_key()).into_owned()
@@ -44,7 +44,7 @@ impl SettingsView {
                 }
             }
         } else {
-            crate::t!(cfg.popup_position.desc_i18n_key()).into_owned()
+            crate::t!(cfg.portable.popup_position.desc_i18n_key()).into_owned()
         };
 
         let popup_spec = SegmentedTrackSpec {
@@ -61,7 +61,7 @@ impl SettingsView {
                 popup_spec,
                 bold,
                 palette,
-                cfg.popup_position,
+                cfg.portable.popup_position,
                 WindowPopupPosition::ALL.iter().copied().map(|pos| {
                     let label = match pos {
                         WindowPopupPosition::FollowCaret => {
@@ -74,7 +74,7 @@ impl SettingsView {
                     };
                     (label, pos)
                 }),
-                |c, pos| c.popup_position = pos,
+                |c, pos| c.portable.popup_position = pos,
                 cx,
             ),
             SettingsTypography::CARD_PAD_Y,
@@ -116,7 +116,8 @@ impl SettingsView {
                             move |_, _, _, cx| {
                                 if capsule_supported {
                                     rt.update_config(|c| {
-                                        c.blur_behavior = WindowBlurBehavior::DockRightCapsule;
+                                        c.portable.blur_behavior =
+                                            WindowBlurBehavior::DockRightCapsule;
                                     });
                                     cx.notify();
                                 }
@@ -128,7 +129,7 @@ impl SettingsView {
                         effective_blur == WindowBlurBehavior::AutoHide,
                         Rc::new(cx.listener(move |_, _, _, cx| {
                             rt_blur.update_config(|c| {
-                                c.blur_behavior = WindowBlurBehavior::AutoHide;
+                                c.portable.blur_behavior = WindowBlurBehavior::AutoHide;
                             });
                             cx.notify();
                         })) as SegmentClickHandler,
@@ -147,7 +148,7 @@ impl SettingsView {
                 full_seg_spec,
                 bold,
                 palette,
-                cfg.capsule_expand_trigger,
+                cfg.portable.capsule_expand_trigger,
                 [
                     (
                         crate::t!("settings.general.capsule_trigger_hover").into_owned(),
@@ -158,7 +159,7 @@ impl SettingsView {
                         CapsuleExpandTrigger::Click,
                     ),
                 ],
-                |c, trig| c.capsule_expand_trigger = trig,
+                |c, trig| c.portable.capsule_expand_trigger = trig,
                 cx,
             ),
             s,
@@ -180,12 +181,12 @@ impl SettingsView {
                 delay_spec,
                 bold,
                 palette,
-                cfg.capsule_collapse_delay_ms,
+                cfg.portable.capsule_collapse_delay_ms,
                 AppConfig::CAPSULE_COLLAPSE_DELAY_PRESETS_MS
                     .iter()
                     .copied()
                     .map(|ms| (format_collapse_delay_label(ms), ms)),
-                |c, ms| c.capsule_collapse_delay_ms = ms,
+                |c, ms| c.portable.capsule_collapse_delay_ms = ms,
                 cx,
             ),
             SettingsTypography::CARD_PAD_Y,
@@ -200,23 +201,23 @@ impl SettingsView {
                 "toggle-edge-snap",
                 &crate::t!("settings.general.capsule_snap_label"),
                 &crate::t!("settings.general.capsule_snap_sub"),
-                cfg.auto_edge_snap,
+                cfg.portable.auto_edge_snap,
                 !capsule_supported,
                 s,
                 palette,
                 cx,
-                |c| c.auto_edge_snap = !c.auto_edge_snap,
+                |c| c.portable.auto_edge_snap = !c.portable.auto_edge_snap,
             ),
             self.config_switch_card(
                 "toggle-hide-capsule-fullscreen",
                 &crate::t!("settings.general.capsule_fullscreen_label"),
                 &crate::t!("settings.general.capsule_fullscreen_short_sub"),
-                cfg.hide_capsule_in_fullscreen,
+                cfg.portable.hide_capsule_in_fullscreen,
                 false,
                 s,
                 palette,
                 cx,
-                |c| c.hide_capsule_in_fullscreen = !c.hide_capsule_in_fullscreen,
+                |c| c.portable.hide_capsule_in_fullscreen = !c.portable.hide_capsule_in_fullscreen,
             ),
             8.0,
             s,
@@ -236,12 +237,12 @@ impl SettingsView {
                 opacity_spec,
                 bold,
                 palette,
-                cfg.pin_default_opacity_percent,
+                cfg.portable.pin_default_opacity_percent,
                 AppConfig::PIN_OPACITY_PRESETS
                     .iter()
                     .copied()
                     .map(|pct| (format!("{pct}%"), pct)),
-                |c, pct| c.pin_default_opacity_percent = pct,
+                |c, pct| c.portable.pin_default_opacity_percent = pct,
                 cx,
             ),
             SettingsTypography::CARD_PAD_Y,
@@ -256,23 +257,23 @@ impl SettingsView {
                 "toggle-pin-dblclick",
                 &crate::t!("settings.general.pin_dblclick_close"),
                 &crate::t!("settings.general.pin_dblclick_short_sub"),
-                cfg.pin_double_click_close,
+                cfg.portable.pin_double_click_close,
                 false,
                 s,
                 palette,
                 cx,
-                |c| c.pin_double_click_close = !c.pin_double_click_close,
+                |c| c.portable.pin_double_click_close = !c.portable.pin_double_click_close,
             ),
             self.config_switch_card(
                 "toggle-pin-hide-panel",
                 &crate::t!("settings.general.pin_hide_short_label"),
                 &crate::t!("settings.general.pin_hide_short_sub"),
-                cfg.pin_hide_panel_after_pin,
+                cfg.portable.pin_hide_panel_after_pin,
                 false,
                 s,
                 palette,
                 cx,
-                |c| c.pin_hide_panel_after_pin = !c.pin_hide_panel_after_pin,
+                |c| c.portable.pin_hide_panel_after_pin = !c.portable.pin_hide_panel_after_pin,
             ),
             8.0,
             s,

@@ -39,12 +39,14 @@ impl SettingsView {
         let paste_segments: Vec<(String, bool, SegmentClickHandler)> = vec![
             (
                 crate::t!("settings.general.paste_auto_short").into_owned(),
-                auto_paste_usable && cfg.paste_mode == PasteActionMode::AutoPaste,
+                auto_paste_usable && cfg.portable.paste_mode == PasteActionMode::AutoPaste,
                 Rc::new(cx.listener({
                     let rt = Rc::clone(&rt_paste);
                     move |_, _, _, cx| {
                         if auto_paste_usable {
-                            rt.update_config(|c| c.paste_mode = PasteActionMode::AutoPaste);
+                            rt.update_config(|c| {
+                                c.portable.paste_mode = PasteActionMode::AutoPaste
+                            });
                             cx.notify();
                         }
                     }
@@ -52,9 +54,9 @@ impl SettingsView {
             ),
             (
                 crate::t!("settings.general.paste_copy_short").into_owned(),
-                !auto_paste_usable || cfg.paste_mode == PasteActionMode::CopyOnly,
+                !auto_paste_usable || cfg.portable.paste_mode == PasteActionMode::CopyOnly,
                 Rc::new(cx.listener(move |_, _, _, cx| {
-                    rt_paste.update_config(|c| c.paste_mode = PasteActionMode::CopyOnly);
+                    rt_paste.update_config(|c| c.portable.paste_mode = PasteActionMode::CopyOnly);
                     cx.notify();
                 })),
             ),
@@ -83,23 +85,25 @@ impl SettingsView {
                 "toggle-paste-plain-default",
                 &crate::t!("settings.general.paste_plain_label"),
                 &crate::t!("settings.general.paste_plain_short_sub"),
-                cfg.paste_plain_text_by_default,
+                cfg.portable.paste_plain_text_by_default,
                 false,
                 s,
                 palette,
                 cx,
-                |c| c.paste_plain_text_by_default = !c.paste_plain_text_by_default,
+                |c| {
+                    c.portable.paste_plain_text_by_default = !c.portable.paste_plain_text_by_default
+                },
             ),
             self.config_switch_card(
                 "toggle-move-to-top",
                 &crate::t!("settings.general.move_top_label"),
                 &crate::t!("settings.general.move_top_short_sub"),
-                cfg.move_to_top_on_use,
+                cfg.portable.move_to_top_on_use,
                 false,
                 s,
                 palette,
                 cx,
-                |c| c.move_to_top_on_use = !c.move_to_top_on_use,
+                |c| c.portable.move_to_top_on_use = !c.portable.move_to_top_on_use,
             ),
             8.0,
             s,
@@ -109,24 +113,24 @@ impl SettingsView {
             "toggle-dual-image-paste",
             &crate::t!("settings.general.dual_image_paste"),
             &crate::t!("settings.general.dual_image_paste_sub"),
-            cfg.dual_channel_image_paste,
+            cfg.portable.dual_channel_image_paste,
             false,
             s,
             palette,
             cx,
-            |c| c.dual_channel_image_paste = !c.dual_channel_image_paste,
+            |c| c.portable.dual_channel_image_paste = !c.portable.dual_channel_image_paste,
         );
 
         let hide_fav_card = self.config_switch_card(
             "toggle-hide-fav-all",
             &crate::t!("settings.general.hide_favorites_in_all"),
             &crate::t!("settings.general.hide_favorites_in_all_sub"),
-            cfg.hide_favorites_in_all,
+            cfg.portable.hide_favorites_in_all,
             false,
             s,
             palette,
             cx,
-            |c| c.hide_favorites_in_all = !c.hide_favorites_in_all,
+            |c| c.portable.hide_favorites_in_all = !c.portable.hide_favorites_in_all,
         );
 
         let sound_cues_row = two_col_row(
@@ -134,28 +138,28 @@ impl SettingsView {
                 "toggle-sound-on-copy",
                 &crate::t!("settings.general.sound_on_copy"),
                 &crate::t!("settings.general.sound_on_copy_sub"),
-                cfg.sound_on_copy,
+                cfg.portable.sound_on_copy,
                 SoundCue::CopyCaptured,
                 s,
                 palette,
                 cx,
                 |c| {
-                    c.sound_on_copy = !c.sound_on_copy;
-                    c.sound_on_copy
+                    c.portable.sound_on_copy = !c.portable.sound_on_copy;
+                    c.portable.sound_on_copy
                 },
             ),
             self.render_sound_cue_switch(
                 "toggle-sound-on-paste",
                 &crate::t!("settings.general.sound_on_paste"),
                 &crate::t!("settings.general.sound_on_paste_sub"),
-                cfg.sound_on_paste,
+                cfg.portable.sound_on_paste,
                 SoundCue::PasteDispatched,
                 s,
                 palette,
                 cx,
                 |c| {
-                    c.sound_on_paste = !c.sound_on_paste;
-                    c.sound_on_paste
+                    c.portable.sound_on_paste = !c.portable.sound_on_paste;
+                    c.portable.sound_on_paste
                 },
             ),
             8.0,
@@ -197,23 +201,23 @@ impl SettingsView {
                 "toggle-launch-startup",
                 &crate::t!("settings.general.launch_startup_label"),
                 &crate::t!("settings.general.launch_startup_short_sub"),
-                cfg.launch_at_startup,
+                cfg.local.launch_at_startup,
                 false,
                 s,
                 palette,
                 cx,
-                |c| c.launch_at_startup = !c.launch_at_startup,
+                |c| c.local.launch_at_startup = !c.local.launch_at_startup,
             ),
             self.config_switch_card(
                 "toggle-show-tray-icon",
                 &crate::t!("settings.general.tray_resident_label"),
                 &crate::t!("settings.general.tray_resident_sub"),
-                cfg.show_tray_icon,
+                cfg.portable.show_tray_icon,
                 false,
                 s,
                 palette,
                 cx,
-                |c| c.show_tray_icon = !c.show_tray_icon,
+                |c| c.portable.show_tray_icon = !c.portable.show_tray_icon,
             ),
             8.0,
             s,
@@ -253,7 +257,8 @@ impl SettingsView {
             ))
             .child(row_b)
             .when(
-                cfg.launch_at_startup && self.cached_capabilities.requires_autostart_portal_hint(),
+                cfg.local.launch_at_startup
+                    && self.cached_capabilities.requires_autostart_portal_hint(),
                 |el| {
                     el.child(
                         status_banner(
@@ -268,11 +273,11 @@ impl SettingsView {
                     )
                 },
             )
-            .when(!cfg.show_tray_icon, |el| {
+            .when(!cfg.portable.show_tray_icon, |el| {
                 el.child(status_banner(
                     crate::t!(
                         "settings.general.show_tray_hidden_hint",
-                        hotkey = cfg.toggle_hotkey.as_str()
+                        hotkey = cfg.portable.toggle_hotkey.as_str()
                     )
                     .into_owned(),
                     palette.accent_amber_soft,

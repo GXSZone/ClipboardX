@@ -10,6 +10,7 @@ pub(crate) mod shared;
 pub(crate) mod state;
 #[cfg(feature = "gui")]
 pub mod worker_bridge;
+pub(crate) mod worker_process;
 
 use std::path::{Path, PathBuf};
 

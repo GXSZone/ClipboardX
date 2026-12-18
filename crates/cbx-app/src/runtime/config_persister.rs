@@ -19,6 +19,7 @@ const SHUTDOWN_CONFIG_FLUSH_TIMEOUT: Duration = Duration::from_millis(1500);
 
 enum ConfigPersistMsg {
     Save { sync_startup: Option<bool> },
+    SaveWindowState,
     Flush(mpsc::SyncSender<()>),
 }
 
@@ -63,16 +64,20 @@ impl ConfigPersister {
             .name("clipboardx-config-writer".to_owned())
             .spawn(move || {
                 while let Ok(first) = rx.recv() {
-                    let mut should_save = false;
+                    let mut should_save_config = false;
+                    let mut should_save_window = false;
                     let mut pending_startup: Option<bool> = None;
                     let mut flush_acks = Vec::new();
 
                     let mut consume = |msg: ConfigPersistMsg| match msg {
                         ConfigPersistMsg::Save { sync_startup } => {
-                            should_save = true;
+                            should_save_config = true;
                             if sync_startup.is_some() {
                                 pending_startup = sync_startup;
                             }
+                        }
+                        ConfigPersistMsg::SaveWindowState => {
+                            should_save_window = true;
                         }
                         ConfigPersistMsg::Flush(ack) => {
                             flush_acks.push(ack);
@@ -83,10 +88,18 @@ impl ConfigPersister {
                         consume(extra);
                     }
 
-                    if should_save {
+                    if should_save_config {
                         let latest = config.load();
                         if let Err(err) = config_store.save(&latest) {
                             tracing::warn!(error = %err, "serial config.toml persistence failed");
+                        }
+                    } else if should_save_window {
+                        let latest = config.load();
+                        if let Err(err) = config_store.save_window_state(&latest.window) {
+                            tracing::warn!(
+                                error = %err,
+                                "serial window-state.toml persistence failed"
+                            );
                         }
                     }
                     if let Some(enabled) = pending_startup {
@@ -108,6 +121,12 @@ impl ConfigPersister {
     pub(crate) fn schedule_save(&self, sync_startup: Option<bool>) {
         if let Some(tx) = self.ensure_worker_tx() {
             let _ = tx.send(ConfigPersistMsg::Save { sync_startup });
+        }
+    }
+
+    pub(crate) fn schedule_window_state_save(&self) {
+        if let Some(tx) = self.ensure_worker_tx() {
+            let _ = tx.send(ConfigPersistMsg::SaveWindowState);
         }
     }
 
@@ -208,8 +227,8 @@ mod tests {
 
         for step in 1..=25u32 {
             let mut next = (**shared.load()).clone();
-            next.vault_timeout_minutes = step;
-            next.show_tray_icon = step % 2 == 1;
+            next.local.vault_timeout_minutes = step;
+            next.portable.show_tray_icon = step % 2 == 1;
             shared.store(Arc::new(next));
             persister.schedule_save(None);
         }
@@ -219,8 +238,8 @@ mod tests {
         let loaded = store.load_or_default().ok();
         assert!(loaded.is_some());
         if let Some(cfg) = loaded {
-            assert_eq!(cfg.vault_timeout_minutes, 25);
-            assert!(cfg.show_tray_icon);
+            assert_eq!(cfg.local.vault_timeout_minutes, 25);
+            assert!(cfg.portable.show_tray_icon);
         }
         let _ = std::fs::remove_dir_all(&dir);
     }
@@ -233,10 +252,10 @@ mod tests {
         };
         assert!(should_skip_captured_payload(&secret, &cfg));
 
-        cfg.filter_sensitive_secrets = false;
+        cfg.portable.filter_sensitive_secrets = false;
         assert!(!should_skip_captured_payload(&secret, &cfg));
 
-        cfg.filter_sensitive_secrets = true;
+        cfg.portable.filter_sensitive_secrets = true;
         assert!(should_skip_captured_payload(&secret, &cfg));
 
         let ordinary = ClipboardPayload::Text {
@@ -244,7 +263,7 @@ mod tests {
         };
         assert!(!should_skip_captured_payload(&ordinary, &cfg));
 
-        cfg.ignore_regex_rules = vec![r"^INTERNAL_TOKEN_\d+$".to_owned()];
+        cfg.portable.ignore_regex_rules = vec![r"^INTERNAL_TOKEN_\d+$".to_owned()];
         assert!(should_skip_captured_payload(&ordinary, &cfg));
     }
 

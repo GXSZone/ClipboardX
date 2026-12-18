@@ -65,19 +65,23 @@ fn run_check_update_once() -> ExitCode {
     let cfg = ConfigStore::new(paths.config_path)
         .load_or_default()
         .unwrap_or_default();
-    if !cfg.background_auto_update {
+    if !cfg.local.background_auto_update {
         crate::runtime::save_or_clear_pending_update(&paths.data_dir, None);
         return ExitCode::SUCCESS;
     }
     let client = GitHubUpdateClient::new(env!("CARGO_PKG_VERSION"));
-    match client.check_latest(cfg.update_channel) {
+    match client.check_latest(cfg.local.update_channel) {
         Ok(Some(info)) => {
             let clean_found = info.version.trim().trim_start_matches(['v', 'V']);
-            let is_ignored = cfg.ignored_update_version.as_deref().is_some_and(|ign| {
-                ign.trim()
-                    .trim_start_matches(['v', 'V'])
-                    .eq_ignore_ascii_case(clean_found)
-            });
+            let is_ignored = cfg
+                .local
+                .ignored_update_version
+                .as_deref()
+                .is_some_and(|ign| {
+                    ign.trim()
+                        .trim_start_matches(['v', 'V'])
+                        .eq_ignore_ascii_case(clean_found)
+                });
             if is_ignored {
                 crate::runtime::save_or_clear_pending_update(&paths.data_dir, None);
             } else {

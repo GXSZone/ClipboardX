@@ -646,7 +646,7 @@ impl CoreEngineActor {
         &self,
         path: &Path,
         passphrase: Option<&[u8]>,
-    ) -> Result<(CbxImportStats, Option<AppConfig>), ClipboardXError> {
+    ) -> Result<(CbxImportStats, Option<cbx_model::PortablePreferences>), ClipboardXError> {
         let pass = passphrase.map(|p| Zeroizing::new(p.to_vec()));
         let target = path.to_path_buf();
         self.exec(move |e| e.import_cbx(&target, pass.as_deref().map(Vec::as_slice)))

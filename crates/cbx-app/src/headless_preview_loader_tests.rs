@@ -24,8 +24,8 @@ fn headless_refresh_rows_preserves_image_zoom_pan_and_reloads_metadata_updates(
     };
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
     runtime.update_config(|c| {
-        c.smooth_collapse_animation = false;
-        c.hide_favorites_in_all = false;
+        c.portable.smooth_collapse_animation = false;
+        c.portable.hide_favorites_in_all = false;
     });
 
     let text_event = CapturedClipboardEvent {
@@ -234,9 +234,9 @@ fn headless_url_preview_wraps_long_unbroken_links_without_overflow_or_clipping_a
     };
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
     runtime.update_config(|c| {
-        c.smooth_collapse_animation = false;
-        c.is_compact_mode = false;
-        c.hide_favorites_in_all = false;
+        c.portable.smooth_collapse_animation = false;
+        c.window.is_compact_mode = false;
+        c.portable.hide_favorites_in_all = false;
     });
 
     let ingest_url = |url: &str, ts_ms: i64| -> cbx_model::ClipItemId {
@@ -484,9 +484,9 @@ fn counterexample_panel_summon_resets_scroll_selection_and_fetch_limit_to_top(
     };
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
     runtime.update_config(|c| {
-        c.smooth_collapse_animation = false;
-        c.hide_favorites_in_all = false;
-        c.is_compact_mode = false;
+        c.portable.smooth_collapse_animation = false;
+        c.portable.hide_favorites_in_all = false;
+        c.window.is_compact_mode = false;
     });
 
     let ingest_text_id = |body: &str, app: &str, ts_ms: i64| -> cbx_model::ClipItemId {

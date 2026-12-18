@@ -250,23 +250,23 @@ impl SettingsView {
         let rt_prune = Rc::clone(&self.runtime);
         let rt_reclaim = Rc::clone(&self.runtime);
         let rt_clear = Rc::clone(&self.runtime);
-        let current_mb = (cfg.retention.max_item_bytes / (1024 * 1024)).max(1);
+        let current_mb = (cfg.portable.retention.max_item_bytes / (1024 * 1024)).max(1);
 
-        let days_value = if cfg.retention.max_days == 0 {
+        let days_value = if cfg.portable.retention.max_days == 0 {
             crate::t!("settings.storage.keep_days_never").into_owned()
         } else {
             crate::t!(
                 "settings.storage.keep_days_val",
-                days = cfg.retention.max_days
+                days = cfg.portable.retention.max_days
             )
             .into_owned()
         };
-        let items_value = if cfg.retention.max_items == 0 {
+        let items_value = if cfg.portable.retention.max_items == 0 {
             crate::t!("settings.storage.max_items_unlimited").into_owned()
         } else {
             crate::t!(
                 "settings.storage.max_items_val",
-                items = format_thousands(cfg.retention.max_items)
+                items = format_thousands(cfg.portable.retention.max_items)
             )
             .into_owned()
         };
@@ -289,15 +289,15 @@ impl SettingsView {
                     "ret-days",
                     &crate::t!("settings.storage.keep_days_label"),
                     &days_value,
-                    cfg.retention.max_days == 0,
+                    cfg.portable.retention.max_days == 0,
                     s,
                     bold_weight,
                     palette,
                     cx.listener(move |this, _, _, cx| {
                         this.retention_action_status = None;
                         rt_days.update_config(|c| {
-                            c.retention.max_days =
-                                next_cycle(KEEP_DAYS_OPTIONS, c.retention.max_days);
+                            c.portable.retention.max_days =
+                                next_cycle(KEEP_DAYS_OPTIONS, c.portable.retention.max_days);
                         });
                         cx.notify();
                     }),
@@ -306,15 +306,15 @@ impl SettingsView {
                     "ret-items",
                     &crate::t!("settings.storage.max_items_label"),
                     &items_value,
-                    cfg.retention.max_items == 0,
+                    cfg.portable.retention.max_items == 0,
                     s,
                     bold_weight,
                     palette,
                     cx.listener(move |this, _, _, cx| {
                         this.retention_action_status = None;
                         rt_items.update_config(|c| {
-                            c.retention.max_items =
-                                next_cycle(MAX_ITEMS_OPTIONS, c.retention.max_items);
+                            c.portable.retention.max_items =
+                                next_cycle(MAX_ITEMS_OPTIONS, c.portable.retention.max_items);
                         });
                         cx.notify();
                     }),
@@ -332,9 +332,9 @@ impl SettingsView {
                         rt_mb.update_config(|c| {
                             let mb = next_cycle(
                                 MAX_MB_OPTIONS,
-                                (c.retention.max_item_bytes / (1024 * 1024)).max(1),
+                                (c.portable.retention.max_item_bytes / (1024 * 1024)).max(1),
                             );
-                            c.retention.max_item_bytes = mb * 1024 * 1024;
+                            c.portable.retention.max_item_bytes = mb * 1024 * 1024;
                         });
                         cx.notify();
                     }),
@@ -359,7 +359,7 @@ impl SettingsView {
                     false,
                     s,
                     cx.listener({
-                        let locale = cfg.locale;
+                        let locale = cfg.portable.locale;
                         move |_, _, _, cx| {
                             let rt_bg = Rc::clone(&rt_prune);
                             let engine = rt_bg.engine.clone();
@@ -412,7 +412,7 @@ impl SettingsView {
                     false,
                     s,
                     cx.listener({
-                        let locale = cfg.locale;
+                        let locale = cfg.portable.locale;
                         move |this, _, _, cx| {
                             let before_bytes = this.cached_storage_usage.total_bytes();
                             let engine = rt_reclaim.engine.clone();

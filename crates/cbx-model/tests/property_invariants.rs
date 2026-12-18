@@ -37,14 +37,12 @@ proptest! {
         raw_dual_w in -5000.0f32..=5000.0f32,
         raw_hover_h in -5000.0f32..=5000.0f32,
     ) {
-        let cfg = AppConfig {
-            ui_scale_percent: raw_scale,
-            remembered_window_height: Some(raw_h),
-            remembered_slim_width: Some(raw_slim_w),
-            remembered_dual_width: Some(raw_dual_w),
-            hover_preview_height: Some(raw_hover_h),
-            ..Default::default()
-        };
+        let mut cfg = AppConfig::default();
+        cfg.portable.ui_scale_percent = raw_scale;
+        cfg.window.remembered_window_height = Some(raw_h);
+        cfg.window.remembered_slim_width = Some(raw_slim_w);
+        cfg.window.remembered_dual_width = Some(raw_dual_w);
+        cfg.window.hover_preview_height = Some(raw_hover_h);
 
         let norm = cfg.normalized_ui_scale_percent();
         prop_assert!((AppConfig::UI_SCALE_MIN..=AppConfig::UI_SCALE_MAX).contains(&norm));

@@ -9,7 +9,6 @@ use std::time::Instant;
 
 use cbx_model::{
     ClipItemId, ClipKind, ClipSummary, DsRadius, DsType, LayoutSpec, ListItemStyle, SmartSubtype,
-    UiFontScale,
 };
 use cbx_platform::AutofillAction;
 use cbx_ui_primitives::{
@@ -76,7 +75,6 @@ pub(super) struct ClipRowProps<'a> {
     is_drag_source: bool,
     is_pin_drop_target: bool,
     list_item_style: ListItemStyle,
-    font_scale: UiFontScale,
     ui_scale: f32,
     use_command_mod: bool,
     row_height: f32,
@@ -432,8 +430,7 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let cfg = self.runtime.snapshot_config();
-        let list_item_style = cfg.list_item_style;
-        let font_scale = cfg.ui_font_scale;
+        let list_item_style = cfg.portable.list_item_style;
         let ui_scale = ctx.ui_scale;
         let slim_visual = ctx.slim_visual;
         let is_accounts = ctx.is_accounts;
@@ -575,7 +572,6 @@ impl HistoryPanel {
                             is_drag_source,
                             is_pin_drop_target,
                             list_item_style,
-                            font_scale,
                             ui_scale,
                             use_command_mod: use_cmd,
                             row_height: clip_row_height,
@@ -593,7 +589,6 @@ impl HistoryPanel {
                         is_slim: slim_visual,
                         vault_unlocked,
                         list_item_style,
-                        font_scale,
                         ui_scale,
                         primary_modifier_is_command: use_cmd,
                     },
@@ -886,14 +881,14 @@ fn render_clip_row(
     };
 
     let title_px = if is_mono_title {
-        props.font_scale.px(DsType::MONO_BODY_PX)
+        DsType::MONO_BODY_PX
     } else {
-        props.font_scale.px(DsType::BODY_PX)
+        DsType::BODY_PX
     };
     let title_lh = if is_mono_title {
-        props.font_scale.px(DsType::MONO_BODY_LH)
+        DsType::MONO_BODY_LH
     } else {
-        props.font_scale.px(DsType::BODY_LH)
+        DsType::BODY_LH
     };
 
     let title_div = div()
@@ -942,8 +937,8 @@ fn render_clip_row(
         &actions.on_click_tag,
     );
 
-    let meta_px = spx(ui_scale, props.font_scale.px(DsType::CAPTION_PX));
-    let meta_lh = spx(ui_scale, props.font_scale.px(DsType::CAPTION_LH));
+    let meta_px = spx(ui_scale, DsType::CAPTION_PX);
+    let meta_lh = spx(ui_scale, DsType::CAPTION_LH);
     let has_meta_body = !meta_body.is_empty();
     let has_rel_time = !rel_time.is_empty();
 
@@ -1291,8 +1286,8 @@ fn render_clip_row_compact_single(
                         .flex_1()
                         .min_w_0()
                         .when(is_mono, |el| el.font_family(mono_font_family()))
-                        .text_size(px(spx(ui_scale, props.font_scale.px(10.8))))
-                        .line_height(px(spx(ui_scale, props.font_scale.px(14.0))))
+                        .text_size(px(spx(ui_scale, 10.8)))
+                        .line_height(px(spx(ui_scale, 14.0)))
                         .font_weight(if props.is_active || props.is_multi_selected {
                             ui_weight_bold()
                         } else {

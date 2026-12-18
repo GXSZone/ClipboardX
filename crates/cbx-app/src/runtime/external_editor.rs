@@ -311,7 +311,7 @@ impl AppRuntime {
             engine: self.engine.clone(),
             data_dir: self.data_dir.clone(),
             system: Arc::clone(&self.platform.system),
-            configured_cmd: self.snapshot_config().external_editor_command.clone(),
+            configured_cmd: self.snapshot_config().local.external_editor_command.clone(),
             id,
             toast_slot: Arc::clone(&self.pending_toast),
             ui_tx: self.ui_tx.clone(),

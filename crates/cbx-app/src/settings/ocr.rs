@@ -187,12 +187,12 @@ impl SettingsView {
             "toggle-auto-ocr",
             &crate::t!("settings.ocr.auto_native_sub"),
             &crate::t!("settings.ocr.auto_ocr_short_sub"),
-            cfg.auto_ocr_native,
+            cfg.portable.auto_ocr_native,
             false,
             s,
             palette,
             cx,
-            |c| c.auto_ocr_native = !c.auto_ocr_native,
+            |c| c.portable.auto_ocr_native = !c.portable.auto_ocr_native,
         );
 
         let lang_spec = SegmentedTrackSpec {
@@ -209,12 +209,12 @@ impl SettingsView {
                 lang_spec,
                 bold_weight,
                 palette,
-                cfg.ocr_language_strategy,
+                cfg.portable.ocr_language_strategy,
                 OcrLanguageStrategy::ALL
                     .iter()
                     .copied()
                     .map(|st| (crate::t!(st.i18n_key()).into_owned(), st)),
-                |c, st| c.ocr_language_strategy = st,
+                |c, st| c.portable.ocr_language_strategy = st,
                 cx,
             ),
             SettingsTypography::CARD_PAD_Y,
@@ -398,7 +398,7 @@ impl SettingsView {
     ) -> AnyElement {
         let s = ui_scale;
         let plugin_id = plugin.manifest.id.clone();
-        let active = cfg.active_ocr_plugin.as_deref() == Some(plugin_id.as_str());
+        let active = cfg.local.active_ocr_plugin.as_deref() == Some(plugin_id.as_str());
         let desc = if plugin.manifest.description.is_empty() {
             format!(
                 "v{} · {}",
@@ -503,7 +503,7 @@ impl SettingsView {
                     cx.listener(move |_, _, _, cx| {
                         let target_id = id_switch.clone();
                         rt_switch.update_config(|c| {
-                            c.active_ocr_plugin = (!active).then_some(target_id);
+                            c.local.active_ocr_plugin = (!active).then_some(target_id);
                         });
                         cx.notify();
                     }),

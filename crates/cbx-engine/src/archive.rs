@@ -10,8 +10,8 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use cbx_model::{
-    AppConfig, ArchiveError, ClipItem, ClipboardXError, Group, GroupId, OsKind, VaultEntry,
-    VaultEntryDraft,
+    AppConfig, ArchiveError, ClipItem, ClipboardXError, Group, GroupId, OsKind,
+    PortablePreferences, VaultEntry, VaultEntryDraft,
 };
 use cbx_storage::{
     HistoryStore, ImportClipOptions, NewClipRecord, rename_replacing_with_retry, unique_temp_path,
@@ -64,102 +64,47 @@ pub struct CbxImportStats {
     pub source_os: Option<OsKind>,
 }
 
-/// Strips machine-specific transient window geometry, executable command hooks, security
-/// unlock policies, update state, and remote sync endpoints from [`AppConfig`] before bundling
-/// portable preferences into a `.cbx` archive (or after restoring them on another machine).
-pub fn sanitize_config_for_archive(config: &AppConfig) -> AppConfig {
-    let mut portable = config.clone();
-    let defaults = AppConfig::default();
-    portable.remembered_window_origin = None;
-    portable.remembered_capsule_origin = None;
-    portable.remembered_window_height = None;
-    portable.remembered_slim_width = None;
-    portable.remembered_dual_width = None;
-    portable.hover_preview_height = None;
-    portable.ignored_update_version = None;
-    portable.external_editor_command.clear();
-    portable.vault_unlock_policy = defaults.vault_unlock_policy;
-    portable.vault_timeout_minutes = defaults.vault_timeout_minutes;
-    portable.active_ocr_plugin = None;
-    portable.launch_at_startup = defaults.launch_at_startup;
-    portable.background_auto_update = defaults.background_auto_update;
-    portable.update_channel = defaults.update_channel;
-    portable.webdav_sync_enabled = false;
-    portable.webdav_sync_cadence = defaults.webdav_sync_cadence;
-    portable.webdav_pull_on_summon = defaults.webdav_pull_on_summon;
-    portable.webdav_endpoint_url.clear();
-    portable.webdav_username.clear();
-    portable.webdav_remote_dir = defaults.webdav_remote_dir;
-    portable.sync_device_name.clear();
-    portable
-}
-
-/// Merges portable [`AppConfig`] preferences restored from a `.cbx` archive into `local`
-/// while preserving machine-specific window geometry, local security/execution policies,
-/// remote sync endpoints, already-enabled privacy protections, and incompatible cross-OS
-/// global hotkeys.
-pub fn merge_imported_config_for_os(
+/// Merges imported [`PortablePreferences`] restored from a `.cbx` archive onto `local` while
+/// preserving [`cbx_model::LocalMachineConfig`], [`cbx_model::WindowGeometryState`], already
+/// enabled privacy protections, and OS-incompatible global hotkeys.
+pub fn merge_imported_preferences_for_os(
     local: &AppConfig,
-    imported: AppConfig,
+    mut imported: PortablePreferences,
     archive_source_os: Option<OsKind>,
     local_os: OsKind,
 ) -> AppConfig {
-    let mut merged = sanitize_config_for_archive(&imported);
-    merged.remembered_window_origin = local.remembered_window_origin;
-    merged.remembered_capsule_origin = local.remembered_capsule_origin;
-    merged.remembered_window_height = local.remembered_window_height;
-    merged.remembered_slim_width = local.remembered_slim_width;
-    merged.remembered_dual_width = local.remembered_dual_width;
-    merged.hover_preview_height = local.hover_preview_height;
-    merged.ignored_update_version = local.ignored_update_version.clone();
-    merged.external_editor_command = local.external_editor_command.clone();
-    merged.vault_unlock_policy = local.vault_unlock_policy;
-    merged.vault_timeout_minutes = local.vault_timeout_minutes;
-    merged.active_ocr_plugin = local.active_ocr_plugin.clone();
-    merged.launch_at_startup = local.launch_at_startup;
-    merged.background_auto_update = local.background_auto_update;
-    merged.update_channel = local.update_channel;
-    merged.webdav_sync_enabled = local.webdav_sync_enabled;
-    merged.webdav_sync_cadence = local.webdav_sync_cadence;
-    merged.webdav_pull_on_summon = local.webdav_pull_on_summon;
-    merged.webdav_endpoint_url = local.webdav_endpoint_url.clone();
-    merged.webdav_username = local.webdav_username.clone();
-    merged.webdav_remote_dir = local.webdav_remote_dir.clone();
-    merged.sync_device_name = local.sync_device_name.clone();
-
     // Never allow an imported archive to silently weaken locally enabled privacy guards.
-    merged.ignore_confidential_clipboard =
-        local.ignore_confidential_clipboard || merged.ignore_confidential_clipboard;
-    merged.filter_sensitive_secrets =
-        local.filter_sensitive_secrets || merged.filter_sensitive_secrets;
-    merged.ignore_private_browsing =
-        local.ignore_private_browsing || merged.ignore_private_browsing;
-    merged.hide_from_screen_capture =
-        local.hide_from_screen_capture || merged.hide_from_screen_capture;
+    imported.ignore_confidential_clipboard |= local.portable.ignore_confidential_clipboard;
+    imported.filter_sensitive_secrets |= local.portable.filter_sensitive_secrets;
+    imported.ignore_private_browsing |= local.portable.ignore_private_browsing;
+    imported.hide_from_screen_capture |= local.portable.hide_from_screen_capture;
 
     let is_cross_os = matches!(archive_source_os, Some(src) if src != local_os);
     if is_cross_os {
-        merged.toggle_hotkey = local.toggle_hotkey.clone();
-        merged.compact_hotkey = local.compact_hotkey.clone();
-        merged.pause_hotkey = local.pause_hotkey.clone();
-        merged.queue_paste_hotkey = local.queue_paste_hotkey.clone();
-        return merged;
+        imported.toggle_hotkey = local.portable.toggle_hotkey.clone();
+        imported.compact_hotkey = local.portable.compact_hotkey.clone();
+        imported.pause_hotkey = local.portable.pause_hotkey.clone();
+        imported.queue_paste_hotkey = local.portable.queue_paste_hotkey.clone();
+    } else {
+        if !is_hotkey_compatible_with_os(&imported.toggle_hotkey, local_os, true) {
+            imported.toggle_hotkey = local.portable.toggle_hotkey.clone();
+        }
+        if !is_hotkey_compatible_with_os(&imported.compact_hotkey, local_os, false) {
+            imported.compact_hotkey = local.portable.compact_hotkey.clone();
+        }
+        if !is_hotkey_compatible_with_os(&imported.pause_hotkey, local_os, false) {
+            imported.pause_hotkey = local.portable.pause_hotkey.clone();
+        }
+        if !is_hotkey_compatible_with_os(&imported.queue_paste_hotkey, local_os, false) {
+            imported.queue_paste_hotkey = local.portable.queue_paste_hotkey.clone();
+        }
     }
 
-    if !is_hotkey_compatible_with_os(&merged.toggle_hotkey, local_os, true) {
-        merged.toggle_hotkey = local.toggle_hotkey.clone();
+    AppConfig {
+        local: local.local.clone(),
+        portable: imported,
+        window: local.window.clone(),
     }
-    if !is_hotkey_compatible_with_os(&merged.compact_hotkey, local_os, false) {
-        merged.compact_hotkey = local.compact_hotkey.clone();
-    }
-    if !is_hotkey_compatible_with_os(&merged.pause_hotkey, local_os, false) {
-        merged.pause_hotkey = local.pause_hotkey.clone();
-    }
-    if !is_hotkey_compatible_with_os(&merged.queue_paste_hotkey, local_os, false) {
-        merged.queue_paste_hotkey = local.queue_paste_hotkey.clone();
-    }
-
-    merged
 }
 
 fn is_hotkey_compatible_with_os(hotkey: &str, local_os: OsKind, is_toggle_slot: bool) -> bool {
@@ -302,12 +247,9 @@ impl CbxArchive {
         };
 
         let app_config = match config {
-            Some(cfg) => {
-                let portable = sanitize_config_for_archive(cfg);
-                Some(serde_json::to_value(&portable).map_err(|err| {
-                    ArchiveError::InvalidFormat(format!("serialize portable config failed: {err}"))
-                })?)
-            }
+            Some(cfg) => Some(serde_json::to_value(&cfg.portable).map_err(|err| {
+                ArchiveError::InvalidFormat(format!("serialize portable preferences failed: {err}"))
+            })?),
             None => None,
         };
         let config_exported = app_config.is_some();
@@ -454,14 +396,14 @@ impl CbxArchive {
     }
 
     /// Imports an archive package idempotently into `history` (and optionally an unlocked `vault`),
-    /// also returning any bundled portable [`AppConfig`] preferences parsed with fault tolerance.
+    /// also returning any bundled [`PortablePreferences`] parsed with fault tolerance.
     /// Legacy `.cbx` archives without an embedded `app_config` cleanly return `Ok((stats, None))`.
     pub fn import_from_path_with_config(
         input_path: &Path,
         history: &HistoryStore,
         vault: Option<&VaultService>,
         passphrase: Option<&[u8]>,
-    ) -> Result<(CbxImportStats, Option<AppConfig>), ClipboardXError> {
+    ) -> Result<(CbxImportStats, Option<PortablePreferences>), ClipboardXError> {
         Self::import_from_path_with_limits(
             input_path,
             history,
@@ -479,7 +421,7 @@ impl CbxArchive {
         passphrase: Option<&[u8]>,
         max_manifest_bytes: u64,
         max_payload_bytes: u64,
-    ) -> Result<(CbxImportStats, Option<AppConfig>), ClipboardXError> {
+    ) -> Result<(CbxImportStats, Option<PortablePreferences>), ClipboardXError> {
         let file = File::open(input_path)
             .map_err(|err| ArchiveError::Io(format!("open cbx archive failed: {err}")))?;
         let mut zip = ZipArchive::new(file).map_err(|err| {
@@ -690,9 +632,11 @@ impl CbxArchive {
             }
         }
 
-        // 5. Fault-tolerantly parse optional bundled `AppConfig` preferences without failing import.
-        let restored_config = bundle.app_config.and_then(parse_archived_config_tolerant);
-        let config_imported = restored_config.is_some();
+        // 5. Fault-tolerantly parse optional bundled `PortablePreferences` without failing import.
+        let restored_prefs = bundle
+            .app_config
+            .and_then(parse_archived_preferences_tolerant);
+        let config_imported = restored_prefs.is_some();
         let source_os = manifest.source_os.as_deref().and_then(OsKind::parse_code);
 
         Ok((
@@ -705,17 +649,16 @@ impl CbxArchive {
                 config_imported,
                 source_os,
             },
-            restored_config,
+            restored_prefs,
         ))
     }
 }
 
-/// Fault-tolerantly decodes an optional `app_config` JSON payload from a `.cbx` bundle.
-/// If a single field is corrupt or incompatible across versions, falls back to merging all
-/// individually valid fields onto `AppConfig::default()` instead of failing the archive import.
-fn parse_archived_config_tolerant(raw: serde_json::Value) -> Option<AppConfig> {
-    if let Ok(cfg) = serde_json::from_value::<AppConfig>(raw.clone()) {
-        return Some(sanitize_config_for_archive(&cfg));
+/// Fault-tolerantly decodes an optional `app_config` JSON payload from a `.cbx` bundle into
+/// [`PortablePreferences`], automatically ignoring machine-local or window-geometry keys.
+fn parse_archived_preferences_tolerant(raw: serde_json::Value) -> Option<PortablePreferences> {
+    if let Ok(prefs) = serde_json::from_value::<PortablePreferences>(raw.clone()) {
+        return Some(prefs);
     }
 
     let serde_json::Value::Object(incoming) = raw else {
@@ -723,7 +666,8 @@ fn parse_archived_config_tolerant(raw: serde_json::Value) -> Option<AppConfig> {
         return None;
     };
 
-    let Ok(serde_json::Value::Object(mut merged)) = serde_json::to_value(AppConfig::default())
+    let Ok(serde_json::Value::Object(mut merged)) =
+        serde_json::to_value(PortablePreferences::default())
     else {
         return None;
     };
@@ -734,7 +678,9 @@ fn parse_archived_config_tolerant(raw: serde_json::Value) -> Option<AppConfig> {
             continue;
         }
         let prev = merged.insert(key.clone(), value);
-        if serde_json::from_value::<AppConfig>(serde_json::Value::Object(merged.clone())).is_ok() {
+        if serde_json::from_value::<PortablePreferences>(serde_json::Value::Object(merged.clone()))
+            .is_ok()
+        {
             applied_any = true;
         } else {
             tracing::warn!(field = %key, "skipping incompatible app_config field in .cbx archive");
@@ -750,9 +696,7 @@ fn parse_archived_config_tolerant(raw: serde_json::Value) -> Option<AppConfig> {
         return None;
     }
 
-    serde_json::from_value::<AppConfig>(serde_json::Value::Object(merged))
-        .ok()
-        .map(|cfg| sanitize_config_for_archive(&cfg))
+    serde_json::from_value::<PortablePreferences>(serde_json::Value::Object(merged)).ok()
 }
 
 fn build_archive_v2_aad(manifest: &CbxManifest) -> Vec<u8> {
@@ -1071,20 +1015,18 @@ mod tests {
         let src_history = open_test_history(&dir.join("src"))?;
         let dst_history = open_test_history(&dir.join("dst"))?;
 
-        let cfg = AppConfig {
-            locale: cbx_model::Locale::EnUs,
-            ui_scale_percent: 125,
-            mask_sensitive_preview: false,
-            remembered_window_origin: Some((1920, 420)),
-            remembered_window_height: Some(680.0),
-            remembered_slim_width: Some(380.0),
-            remembered_dual_width: Some(860.0),
-            hover_preview_height: Some(300.0),
-            ignored_update_version: Some("9.9.9".to_owned()),
-            ..Default::default()
-        };
+        let mut cfg = AppConfig::default();
+        cfg.portable.locale = cbx_model::Locale::EnUs;
+        cfg.portable.ui_scale_percent = 125;
+        cfg.portable.mask_sensitive_preview = false;
+        cfg.window.remembered_window_origin = Some((1920, 420));
+        cfg.window.remembered_window_height = Some(680.0);
+        cfg.window.remembered_slim_width = Some(380.0);
+        cfg.window.remembered_dual_width = Some(860.0);
+        cfg.window.hover_preview_height = Some(300.0);
+        cfg.local.ignored_update_version = Some("9.9.9".to_owned());
 
-        // 1. Encrypted archive bundles sanitized portable config and restores it cleanly.
+        // 1. Encrypted archive bundles PortablePreferences only and restores them cleanly.
         let enc_path = dir.join("with_config_enc.cbx");
         let exp = CbxArchive::export_to_path_with_config(
             &enc_path,
@@ -1103,16 +1045,10 @@ mod tests {
             Some(b"cfg-pass-2026"),
         )?;
         assert!(imp.config_imported);
-        let restored = restored_opt.ok_or("expected restored AppConfig")?;
+        let restored = restored_opt.ok_or("expected restored PortablePreferences")?;
         assert_eq!(restored.locale, cbx_model::Locale::EnUs);
         assert_eq!(restored.ui_scale_percent, 125);
         assert!(!restored.mask_sensitive_preview);
-        assert!(restored.remembered_window_origin.is_none());
-        assert!(restored.remembered_window_height.is_none());
-        assert!(restored.remembered_slim_width.is_none());
-        assert!(restored.remembered_dual_width.is_none());
-        assert!(restored.hover_preview_height.is_none());
-        assert!(restored.ignored_update_version.is_none());
 
         // 2. Legacy archive without `includes_config` or `app_config` stays compatible.
         let legacy_path = dir.join("legacy.cbx");
@@ -1161,12 +1097,10 @@ mod tests {
             None,
         )?;
         assert!(partial_stats.config_imported);
-        let partial_cfg = partial_cfg_opt.ok_or("expected partial restored config")?;
+        let partial_cfg = partial_cfg_opt.ok_or("expected partial restored preferences")?;
         assert_eq!(partial_cfg.locale, cbx_model::Locale::EnUs);
         assert!(!partial_cfg.mask_sensitive_preview);
         assert_eq!(partial_cfg.ui_scale_percent, AppConfig::UI_SCALE_DEFAULT);
-        assert!(partial_cfg.remembered_window_origin.is_none());
-        assert!(partial_cfg.ignored_update_version.is_none());
 
         // 4. Completely malformed non-object `app_config` is ignored without failing import.
         let non_obj_path = dir.join("non_object_cfg.cbx");
@@ -1202,10 +1136,10 @@ mod tests {
 
         // 1. Archive exported on macOS (`Cmd+Shift+V`) imported onto Windows preserves Windows hotkeys.
         let mut mac_cfg = AppConfig::default_for_os(OsKind::MacOs);
-        mac_cfg.locale = cbx_model::Locale::EnUs;
-        mac_cfg.ui_scale_percent = 120;
-        mac_cfg.compact_hotkey = "Cmd+\\".to_owned();
-        mac_cfg.pause_hotkey = "Cmd+Opt+P".to_owned();
+        mac_cfg.portable.locale = cbx_model::Locale::EnUs;
+        mac_cfg.portable.ui_scale_percent = 120;
+        mac_cfg.portable.compact_hotkey = "Cmd+\\".to_owned();
+        mac_cfg.portable.pause_hotkey = "Cmd+Opt+P".to_owned();
 
         let mac_cbx = dir.join("from_macos.cbx");
         CbxArchive::export_to_path_with_config_for_os(
@@ -1219,56 +1153,65 @@ mod tests {
         let (mac_stats, mac_imported_opt) =
             CbxArchive::import_from_path_with_config(&mac_cbx, &dst_history, None, None)?;
         assert_eq!(mac_stats.source_os, Some(OsKind::MacOs));
-        let mac_imported = mac_imported_opt.ok_or("expected imported config")?;
+        let mac_imported = mac_imported_opt.ok_or("expected imported preferences")?;
 
         let mut win_local = AppConfig::default_for_os(OsKind::Windows);
-        win_local.remembered_window_origin = Some((300, 180));
-        win_local.ignored_update_version = Some("0.7.4".to_owned());
+        win_local.window.remembered_window_origin = Some((300, 180));
+        win_local.local.ignored_update_version = Some("0.7.4".to_owned());
 
-        let merged_on_win = merge_imported_config_for_os(
+        let merged_on_win = merge_imported_preferences_for_os(
             &win_local,
             mac_imported.clone(),
             mac_stats.source_os,
             OsKind::Windows,
         );
-        assert_eq!(merged_on_win.locale, cbx_model::Locale::EnUs);
-        assert_eq!(merged_on_win.ui_scale_percent, 120);
-        assert_eq!(merged_on_win.toggle_hotkey, "Alt+V");
-        assert_eq!(merged_on_win.compact_hotkey, "Ctrl+\\");
-        assert_eq!(merged_on_win.pause_hotkey, "Ctrl+Alt+P");
-        assert_eq!(merged_on_win.remembered_window_origin, Some((300, 180)));
+        assert_eq!(merged_on_win.portable.locale, cbx_model::Locale::EnUs);
+        assert_eq!(merged_on_win.portable.ui_scale_percent, 120);
+        assert_eq!(merged_on_win.portable.toggle_hotkey, "Alt+V");
+        assert_eq!(merged_on_win.portable.compact_hotkey, "Ctrl+\\");
+        assert_eq!(merged_on_win.portable.pause_hotkey, "Ctrl+Alt+P");
         assert_eq!(
-            merged_on_win.ignored_update_version.as_deref(),
+            merged_on_win.window.remembered_window_origin,
+            Some((300, 180))
+        );
+        assert_eq!(
+            merged_on_win.local.ignored_update_version.as_deref(),
             Some("0.7.4")
         );
 
         // 2. Same-OS import (macOS -> macOS) applies customized macOS hotkeys cleanly.
         let mac_local = AppConfig::default_for_os(OsKind::MacOs);
-        let merged_same_mac = merge_imported_config_for_os(
+        let merged_same_mac = merge_imported_preferences_for_os(
             &mac_local,
             mac_imported,
             mac_stats.source_os,
             OsKind::MacOs,
         );
-        assert_eq!(merged_same_mac.toggle_hotkey, "Cmd+Shift+V");
-        assert_eq!(merged_same_mac.compact_hotkey, "Cmd+\\");
-        assert_eq!(merged_same_mac.pause_hotkey, "Cmd+Opt+P");
+        assert_eq!(merged_same_mac.portable.toggle_hotkey, "Cmd+Shift+V");
+        assert_eq!(merged_same_mac.portable.compact_hotkey, "Cmd+\\");
+        assert_eq!(merged_same_mac.portable.pause_hotkey, "Cmd+Opt+P");
 
         // 3. Legacy archive without `source_os` carrying Windows `Alt+V` or `Win+V` imported onto macOS
         //    preserves local macOS `Cmd+Shift+V`; legacy `Cmd+Shift+V` imported onto Linux preserves `Alt+V`.
-        let mut legacy_win_cfg = AppConfig::default_for_os(OsKind::Windows);
-        legacy_win_cfg.pause_hotkey = "Win+Alt+P".to_owned();
+        let mut legacy_win_prefs = PortablePreferences::default_for_os(OsKind::Windows);
+        legacy_win_prefs.pause_hotkey = "Win+Alt+P".to_owned();
         let merged_legacy_on_mac =
-            merge_imported_config_for_os(&mac_local, legacy_win_cfg, None, OsKind::MacOs);
-        assert_eq!(merged_legacy_on_mac.toggle_hotkey, "Cmd+Shift+V");
-        assert_eq!(merged_legacy_on_mac.pause_hotkey, "Ctrl+Alt+P");
+            merge_imported_preferences_for_os(&mac_local, legacy_win_prefs, None, OsKind::MacOs);
+        assert_eq!(merged_legacy_on_mac.portable.toggle_hotkey, "Cmd+Shift+V");
+        assert_eq!(merged_legacy_on_mac.portable.pause_hotkey, "Ctrl+Alt+P");
 
         let linux_local = AppConfig::default_for_os(OsKind::Linux);
         let merged_legacy_mac_on_linux =
-            merge_imported_config_for_os(&linux_local, mac_cfg, None, OsKind::Linux);
-        assert_eq!(merged_legacy_mac_on_linux.toggle_hotkey, "Alt+V");
-        assert_eq!(merged_legacy_mac_on_linux.compact_hotkey, "Ctrl+\\");
-        assert_eq!(merged_legacy_mac_on_linux.pause_hotkey, "Ctrl+Alt+P");
+            merge_imported_preferences_for_os(&linux_local, mac_cfg.portable, None, OsKind::Linux);
+        assert_eq!(merged_legacy_mac_on_linux.portable.toggle_hotkey, "Alt+V");
+        assert_eq!(
+            merged_legacy_mac_on_linux.portable.compact_hotkey,
+            "Ctrl+\\"
+        );
+        assert_eq!(
+            merged_legacy_mac_on_linux.portable.pause_hotkey,
+            "Ctrl+Alt+P"
+        );
 
         let _ = fs::remove_dir_all(dir);
         Ok(())

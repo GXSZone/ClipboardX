@@ -4,7 +4,7 @@
 //!
 //! Centralizes domain models, hot/cold storage projections, strongly typed IDs,
 //! theme semantic tokens, layout constants, shortcut actions, application settings,
-//! multi-monitor display geometry, mutually exclusive window-role registries,
+//! multi-monitor display geometry, window roles,
 //! standardized domain errors, and cross-subsystem event contracts.
 
 pub mod capabilities;

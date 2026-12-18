@@ -126,7 +126,7 @@ impl AppWorkspaceView {
             on_action,
             page: ActivePage::History,
             stage: FloatingStage::FullPanel,
-            capsule_expand_trigger: cfg.capsule_expand_trigger,
+            capsule_expand_trigger: cfg.portable.capsule_expand_trigger,
             window_pinned: false,
             hover_expanded_panel: false,
             capsule_placement: CapsulePlacement::default(),
@@ -156,12 +156,12 @@ impl AppWorkspaceView {
             locked_shell_hide_content: false,
             last_observed_visual_height: cfg.effective_window_height(),
             pending_height_persist: None,
-            last_observed_visual_width: if cfg.is_compact_mode {
+            last_observed_visual_width: if cfg.window.is_compact_mode {
                 cfg.effective_slim_width()
             } else {
                 cfg.effective_dual_width()
             },
-            last_observed_width_is_slim: cfg.is_compact_mode,
+            last_observed_width_is_slim: cfg.window.is_compact_mode,
             pending_width_persist: None,
             last_synced_min_visual_size: (0.0, 0.0),
             last_synced_max_visual_size: (0.0, 0.0),
@@ -511,7 +511,7 @@ impl AppWorkspaceView {
     ) {
         if config_changed {
             let cfg = self.runtime.snapshot_config();
-            self.capsule_expand_trigger = cfg.capsule_expand_trigger;
+            self.capsule_expand_trigger = cfg.portable.capsule_expand_trigger;
             self.sync_theme_transition(window, cx);
             let next_scale_pct = cfg.normalized_ui_scale_percent();
             if next_scale_pct != self.active_ui_scale_percent {
@@ -720,7 +720,11 @@ impl AppWorkspaceView {
         if crate::shell::is_main_window_user_resizing() {
             return;
         }
-        let delay_ms = self.runtime.snapshot_config().capsule_collapse_delay_ms;
+        let delay_ms = self
+            .runtime
+            .snapshot_config()
+            .portable
+            .capsule_collapse_delay_ms;
         let geom_token = self.geom_gen;
         let win_handle = window.window_handle();
         self.capsule_collapse_task = Some(cx.spawn(async move |weak, cx| {
@@ -773,7 +777,7 @@ impl AppWorkspaceView {
             self.capsule_collapse_task = None;
             let scale = window.scale_factor().max(0.5);
             self.runtime.update_display_scale_factor(scale);
-            let auto_snap = self.runtime.snapshot_config().auto_edge_snap;
+            let auto_snap = self.runtime.snapshot_config().portable.auto_edge_snap;
             let snap_phys = if auto_snap {
                 (CAPSULE_SNAP_THRESHOLD_LOGICAL * scale).round() as i32
             } else {

@@ -161,7 +161,7 @@ impl HistoryPanel {
         let cfg = self.runtime.snapshot_config();
         let snap = self.runtime.render_snapshot();
         let cache_trusted = supports_trusted_vault_keyring()
-            && cfg.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt;
+            && cfg.local.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt;
 
         let res = if !snap.vault_exists || !snap.vault_has_passphrase {
             if snap.vault_unlocked {
@@ -482,7 +482,7 @@ impl HistoryPanel {
                     if let Ok(now_favorited) = runtime_pin.engine.toggle_favorite(id)
                         && super::batch_actions::should_notify_moved_to_favorites(
                             now_favorited,
-                            runtime_pin.snapshot_config().hide_favorites_in_all,
+                            runtime_pin.snapshot_config().portable.hide_favorites_in_all,
                             !filtered_when_favorited,
                         )
                     {
@@ -648,7 +648,7 @@ impl HistoryPanel {
                 right_pane_width,
                 selectable_textarea: Some(&self.preview_textarea),
                 selected_snippet,
-                mask_sensitive: cfg.mask_sensitive_preview,
+                mask_sensitive: cfg.portable.mask_sensitive_preview,
                 reveal_sensitive,
                 show_jump_to_timeline,
                 custom_bottom_dock,
@@ -699,7 +699,7 @@ impl HistoryPanel {
                 }
                 let _ = weak_trusted.update(cx, |p, cx| {
                     p.runtime.update_config(|c| {
-                        c.vault_unlock_policy = VaultUnlockPolicy::TrustedDeviceNoPrompt
+                        c.local.vault_unlock_policy = VaultUnlockPolicy::TrustedDeviceNoPrompt
                     });
                     match p.runtime.engine.try_unlock_vault_trusted() {
                         Ok(true) => {
@@ -1010,7 +1010,7 @@ impl HistoryPanel {
                 vault_unlocked,
                 vault_initialized: self.vault_initialized,
                 has_passphrase: self.vault_has_passphrase,
-                policy: cfg.vault_unlock_policy,
+                policy: cfg.local.vault_unlock_policy,
                 supports_trusted_keyring: supports_trusted_vault_keyring(),
                 selected_entry: self.selected_vault.as_ref(),
                 revealed_password,

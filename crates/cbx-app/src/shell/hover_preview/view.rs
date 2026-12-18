@@ -260,7 +260,11 @@ impl HoverPreviewPopupView {
                 })
             };
 
-        let mask_sensitive = self.runtime.snapshot_config().mask_sensitive_preview
+        let mask_sensitive = self
+            .runtime
+            .snapshot_config()
+            .portable
+            .mask_sensitive_preview
             && prep.semantic.sensitive.is_some()
             && summary.subtype != SmartSubtype::Jwt;
         let hover_source_title: Option<String> = (!mask_sensitive)

@@ -41,10 +41,7 @@ pub mod vault_service;
 pub mod word_segmenter;
 
 pub use actor::{CoreEngineActor, EngineCommand};
-pub use archive::{
-    CbxArchive, CbxExportStats, CbxImportStats, merge_imported_config_for_os,
-    sanitize_config_for_archive,
-};
+pub use archive::{CbxArchive, CbxExportStats, CbxImportStats, merge_imported_preferences_for_os};
 pub use cbx_storage::detect_default_ditto_db_path;
 #[cfg(feature = "sync")]
 pub use cbx_sync::{

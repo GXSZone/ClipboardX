@@ -139,8 +139,12 @@ impl AppWorkspaceView {
             return left_window;
         }
 
-        let collapse_delay =
-            Duration::from_millis(self.runtime.snapshot_config().capsule_collapse_delay_ms);
+        let collapse_delay = Duration::from_millis(
+            self.runtime
+                .snapshot_config()
+                .portable
+                .capsule_collapse_delay_ms,
+        );
 
         match self.stage {
             FloatingStage::MiniCapsuleIdle => {
@@ -814,11 +818,11 @@ impl AppWorkspaceView {
             phys_margin,
             from_x,
             from_y,
-        ) = if !from_hover && cfg.popup_position != WindowPopupPosition::AutoEdge {
+        ) = if !from_hover && cfg.portable.popup_position != WindowPopupPosition::AutoEdge {
             let placement = resolve_panel_placement_with_platform(
                 platform.as_ref(),
-                cfg.popup_position,
-                cfg.remembered_window_origin,
+                cfg.portable.popup_position,
+                cfg.window.remembered_window_origin,
                 target_w,
                 self.base_height(),
                 None,

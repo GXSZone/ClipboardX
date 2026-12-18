@@ -122,9 +122,9 @@ pub(super) fn spawn_periodic_update_check(
 
                 let cfg = config.load();
                 let (enabled, channel, ignored_version) = (
-                    cfg.background_auto_update,
-                    cfg.update_channel,
-                    cfg.ignored_update_version.clone(),
+                    cfg.local.background_auto_update,
+                    cfg.local.update_channel,
+                    cfg.local.ignored_update_version.clone(),
                 );
 
                 let already_actionable = status_arc.lock().is_ok_and(|s| {
@@ -234,10 +234,10 @@ pub(super) fn spawn_periodic_webdav_sync(deps: PeriodicWebDavSyncDeps) {
             let init_cfg = config.load();
             let mut scheduler = crate::daemon::state::AutoWebDavSyncScheduler::new(
                 Instant::now(),
-                init_cfg.webdav_sync_cadence,
+                init_cfg.local.webdav_sync_cadence,
             );
-            let mut was_enabled = init_cfg.webdav_sync_enabled;
-            let mut last_cadence = init_cfg.webdav_sync_cadence;
+            let mut was_enabled = init_cfg.local.webdav_sync_enabled;
+            let mut last_cadence = init_cfg.local.webdav_sync_cadence;
             let mut last_seen_revision = engine.snapshot_handle().load().revision;
             let mut creds_loaded = false;
             let mut cached_creds: Option<cbx_storage::StoredSyncCredentialsWithCache> = None;
@@ -247,8 +247,8 @@ pub(super) fn spawn_periodic_webdav_sync(deps: PeriodicWebDavSyncDeps) {
                 let cfg_wait = config.load();
                 let wait_due = scheduler.next_due_in(
                     now_before_wait,
-                    cfg_wait.webdav_sync_enabled,
-                    !cfg_wait.webdav_endpoint_url.trim().is_empty(),
+                    cfg_wait.local.webdav_sync_enabled,
+                    !cfg_wait.local.webdav_endpoint_url.trim().is_empty(),
                 );
 
                 let first_sig = match wait_due {
@@ -287,9 +287,9 @@ pub(super) fn spawn_periodic_webdav_sync(deps: PeriodicWebDavSyncDeps) {
 
                 let now = Instant::now();
                 let cfg = config.load();
-                let endpoint = cfg.webdav_endpoint_url.trim().to_owned();
-                let enabled = cfg.webdav_sync_enabled;
-                let cadence = cfg.webdav_sync_cadence;
+                let endpoint = cfg.local.webdav_endpoint_url.trim().to_owned();
+                let enabled = cfg.local.webdav_sync_enabled;
+                let cadence = cfg.local.webdav_sync_cadence;
 
                 if config_changed {
                     creds_loaded = false;
@@ -331,7 +331,7 @@ pub(super) fn spawn_periodic_webdav_sync(deps: PeriodicWebDavSyncDeps) {
                         now,
                         enabled,
                         !endpoint.is_empty(),
-                        cfg.webdav_pull_on_summon,
+                        cfg.local.webdav_pull_on_summon,
                         cadence,
                     );
                 }
@@ -384,10 +384,10 @@ pub(super) fn spawn_periodic_webdav_sync(deps: PeriodicWebDavSyncDeps) {
                         cbx_sync::SyncDirection::Bidirectional
                     }
                 };
-                let remote_dir = if cfg.webdav_remote_dir.trim().is_empty() {
+                let remote_dir = if cfg.local.webdav_remote_dir.trim().is_empty() {
                     "ClipboardX-Sync".to_owned()
                 } else {
-                    cfg.webdav_remote_dir.trim().to_owned()
+                    cfg.local.webdav_remote_dir.trim().to_owned()
                 };
                 let prev_had_error = last_sync_status
                     .lock()
@@ -399,7 +399,7 @@ pub(super) fn spawn_periodic_webdav_sync(deps: PeriodicWebDavSyncDeps) {
                 let (succeeded, rate_limit_secs) = match engine.sync_webdav_with_options(
                     cbx_engine::WebDavSyncOptions {
                         endpoint_url: endpoint,
-                        username: cfg.webdav_username.trim().to_owned(),
+                        username: cfg.local.webdav_username.trim().to_owned(),
                         password: webdav_password.clone(),
                         remote_dir,
                         e2ee_passphrase: e2ee_passphrase.clone(),
@@ -532,7 +532,7 @@ pub(super) fn spawn_background_maintenance(deps: BackgroundMaintenanceDeps) {
                     trigger_ui_wakeup(&ui_wakeup);
                 }
                 if ticks.is_multiple_of(18) {
-                    let otp_ttl = config.load().auto_expire_otp_seconds;
+                    let otp_ttl = config.load().portable.auto_expire_otp_seconds;
                     if otp_ttl > 0
                         && let Ok(burned) = engine.purge_expired_otp()
                         && burned > 0
@@ -546,7 +546,7 @@ pub(super) fn spawn_background_maintenance(deps: BackgroundMaintenanceDeps) {
                     retention_tracker.record_writes(newly_written);
                 }
                 let now = Instant::now();
-                let max_items_enabled = config.load().retention.max_items > 0;
+                let max_items_enabled = config.load().portable.retention.max_items > 0;
                 if let Some(reason) = retention_tracker.due_reason(now, max_items_enabled) {
                     let pruned = engine.prune_retention().unwrap_or(0);
                     retention_tracker.mark_completed(now, reason);
@@ -606,7 +606,7 @@ pub(super) fn spawn_rapidocr_download(deps: RapidOcrDownloadDeps) {
                     let updated = {
                         let _guard = config_write_lock.lock();
                         let mut next = (**config_arc.load()).clone();
-                        next.active_ocr_plugin = Some(plugin_id.clone());
+                        next.local.active_ocr_plugin = Some(plugin_id.clone());
                         config_arc.store(Arc::new(next.clone()));
                         next
                     };
@@ -624,7 +624,7 @@ pub(super) fn spawn_rapidocr_download(deps: RapidOcrDownloadDeps) {
                     trigger_ui_wakeup(&ui_wakeup);
                 }
                 Err(err) => {
-                    let current_plugin = config_arc.load().active_ocr_plugin.clone();
+                    let current_plugin = config_arc.load().local.active_ocr_plugin.clone();
                     ocr_registry.refresh(current_plugin.as_deref());
                     if let Ok(mut s) = status_arc.lock() {
                         *s = OcrDownloadStatus::Error(err);

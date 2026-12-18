@@ -362,12 +362,12 @@ impl AppRuntime {
         let config_store = ConfigStore::new(paths.config_path.clone());
         let mut config = config_store.load_or_default()?;
         config.normalize_legacy_fields();
-        crate::i18n::set_locale(config.locale.code());
+        crate::i18n::set_locale(config.portable.locale.code());
 
         let platform =
             crate::platform_bridge::resolve_runtime_platform_bundle(isolated_local_secret);
         let suppressor = platform.suppressor.clone();
-        platform.sync_user_app_paste_rules(&paths.data_dir, &config.app_paste_rules);
+        platform.sync_user_app_paste_rules(&paths.data_dir, &config.portable.app_paste_rules);
         let caps = platform.capabilities();
         let async_portal_hotkey_init = start_background_workers && caps.portal_global_shortcuts;
 
@@ -496,7 +496,7 @@ impl AppRuntime {
             plugins_dir,
             platform.system.native_ocr_provider(),
             Some(ocr_cmd_hook),
-            shared_config.load().active_ocr_plugin.as_deref(),
+            shared_config.load().local.active_ocr_plugin.as_deref(),
         ));
         let ocr_in_flight = Arc::new(Mutex::new(HashSet::new()));
         let writes_since_prune = Arc::new(AtomicUsize::new(0));
@@ -537,7 +537,7 @@ impl AppRuntime {
             load_fresh_pending_update(
                 &paths.data_dir,
                 env!("CARGO_PKG_VERSION"),
-                cfg_now.ignored_update_version.as_deref(),
+                cfg_now.local.ignored_update_version.as_deref(),
             )
             .map_or(UpdateStatus::Idle, UpdateStatus::Available)
         } else {
@@ -760,10 +760,10 @@ impl AppRuntime {
                 *guard = None;
             }
             let input = Arc::clone(&self.platform.input);
-            let toggle = cfg.toggle_hotkey.clone();
-            let compact = cfg.compact_hotkey.clone();
-            let pause = cfg.pause_hotkey.clone();
-            let queue = cfg.queue_paste_hotkey.clone();
+            let toggle = cfg.portable.toggle_hotkey.clone();
+            let compact = cfg.portable.compact_hotkey.clone();
+            let pause = cfg.portable.pause_hotkey.clone();
+            let queue = cfg.portable.queue_paste_hotkey.clone();
             let issue_cb = self.build_hotkey_issue_callback();
             let ui_tx = self.ui_tx.clone();
             let wakeup = Arc::clone(&self.ui_wakeup);
@@ -786,10 +786,10 @@ impl AppRuntime {
             Some(Box::new(proxy))
         } else {
             match self.register_hotkeys_with_slot(
-                &cfg.toggle_hotkey,
-                &cfg.compact_hotkey,
-                &cfg.pause_hotkey,
-                Some(&cfg.queue_paste_hotkey),
+                &cfg.portable.toggle_hotkey,
+                &cfg.portable.compact_hotkey,
+                &cfg.portable.pause_hotkey,
+                Some(&cfg.portable.queue_paste_hotkey),
                 None,
             ) {
                 Ok(sub) => Some(sub),
@@ -806,7 +806,7 @@ impl AppRuntime {
             *guard = sub;
         }
 
-        if cfg.show_tray_icon {
+        if cfg.portable.show_tray_icon {
             let _ = self.ensure_tray_created();
         } else {
             self.destroy_tray();
@@ -1004,32 +1004,32 @@ impl AppRuntime {
         let (snapshot_arc, (prev_locale, prev_startup, prev_ocr_plugin)) = self
             .mutate_config_locked(|cfg| {
                 let prev = (
-                    cfg.locale,
-                    cfg.launch_at_startup,
-                    cfg.active_ocr_plugin.clone(),
+                    cfg.portable.locale,
+                    cfg.local.launch_at_startup,
+                    cfg.local.active_ocr_plugin.clone(),
                 );
                 mutator(cfg);
                 prev
             });
         let snapshot = (*snapshot_arc).clone();
 
-        if snapshot.locale != prev_locale {
-            crate::i18n::set_locale(snapshot.locale.code());
+        if snapshot.portable.locale != prev_locale {
+            crate::i18n::set_locale(snapshot.portable.locale.code());
             self.sync_tray_labels();
         }
-        if snapshot.active_ocr_plugin != prev_ocr_plugin {
+        if snapshot.local.active_ocr_plugin != prev_ocr_plugin {
             self.ocr_worker.release_warm_worker();
             self.ocr_registry
-                .refresh(snapshot.active_ocr_plugin.as_deref());
+                .refresh(snapshot.local.active_ocr_plugin.as_deref());
         }
         self.capture_gate.update_from_config(&snapshot);
         self.platform
-            .sync_user_app_paste_rules(&self.data_dir, &snapshot.app_paste_rules);
+            .sync_user_app_paste_rules(&self.data_dir, &snapshot.portable.app_paste_rules);
         let _ = self.engine.update_config(snapshot.clone());
         self.notify_ui(UiEvent::ConfigUpdated);
 
-        let sync_startup =
-            (snapshot.launch_at_startup != prev_startup).then_some(snapshot.launch_at_startup);
+        let sync_startup = (snapshot.local.launch_at_startup != prev_startup)
+            .then_some(snapshot.local.launch_at_startup);
         self.save_config_and_sync_daemon(sync_startup);
         snapshot
     }
@@ -1042,43 +1042,52 @@ impl AppRuntime {
         }
     }
 
+    pub(super) fn save_window_state_and_sync_daemon(&self) {
+        self.config_persister.schedule_window_state_save();
+        if let Some(ipc) = self.worker_ipc.as_ref() {
+            self.config_persister.flush_now();
+            ipc.reload_config();
+        }
+    }
+
     /// Updates user-defined per-application paste rules, persists `config.toml`, and refreshes
     /// the live [`cbx_platform::QuirkEngine`] immediately.
     pub fn mutate_app_paste_rules(&self, mutator: impl FnOnce(&mut Vec<cbx_model::AppPasteRule>)) {
-        self.update_config(|cfg| mutator(&mut cfg.app_paste_rules));
+        self.update_config(|cfg| mutator(&mut cfg.portable.app_paste_rules));
     }
 
     pub fn set_compact_mode(&self, compact: bool) {
-        if self.config.load().is_compact_mode == compact {
+        if self.config.load().window.is_compact_mode == compact {
             return;
         }
         let (next_arc, should_save) = self.mutate_config_locked(|cfg| {
-            cfg.is_compact_mode = compact;
-            cfg.remember_compact_mode
+            cfg.window.is_compact_mode = compact;
+            cfg.portable.remember_compact_mode
         });
         let _ = self.engine.update_config((*next_arc).clone());
         if should_save {
-            self.save_config_and_sync_daemon(None);
+            self.save_window_state_and_sync_daemon();
         }
     }
 
-    /// Silently persists the last manually dragged panel origin without broadcasting `ConfigUpdated`.
+    /// Silently persists the last manually dragged panel origin into `window-state.toml`.
     pub fn persist_window_origin(&self, origin: (i32, i32)) {
-        if self.config.load().remembered_window_origin == Some(origin) {
+        if self.config.load().window.remembered_window_origin == Some(origin) {
             return;
         }
-        let _ = self.mutate_config_locked(|cfg| {
-            cfg.remembered_window_origin = Some(origin);
-        });
-        self.save_config_and_sync_daemon(None);
+        let _ = self.mutate_config_locked(|cfg| cfg.window.remembered_window_origin = Some(origin));
+        self.save_window_state_and_sync_daemon();
     }
 
-    /// Silently persists the user's custom logical panel height without broadcasting `ConfigUpdated`.
+    /// Silently persists the user's custom logical panel height into `window-state.toml`.
     pub fn persist_window_height(&self, height: Option<f32>) {
         let normalized = height
             .filter(|h| h.is_finite())
             .map(AppConfig::clamp_window_height);
-        let unchanged = match (self.config.load().remembered_window_height, normalized) {
+        let unchanged = match (
+            self.config.load().window.remembered_window_height,
+            normalized,
+        ) {
             (None, None) => true,
             (Some(a), Some(b)) => (a - b).abs() < 0.5,
             _ => false,
@@ -1086,10 +1095,8 @@ impl AppRuntime {
         if unchanged {
             return;
         }
-        let _ = self.mutate_config_locked(|cfg| {
-            cfg.remembered_window_height = normalized;
-        });
-        self.save_config_and_sync_daemon(None);
+        let _ = self.mutate_config_locked(|cfg| cfg.window.remembered_window_height = normalized);
+        self.save_window_state_and_sync_daemon();
     }
 
     /// Silently persists the user's custom logical panel width for slim or dual mode independently.
@@ -1103,9 +1110,9 @@ impl AppRuntime {
         });
         let current = self.config.load();
         let existing = if is_slim {
-            current.remembered_slim_width
+            current.window.remembered_slim_width
         } else {
-            current.remembered_dual_width
+            current.window.remembered_dual_width
         };
         let unchanged = match (existing, normalized) {
             (None, None) => true,
@@ -1117,12 +1124,12 @@ impl AppRuntime {
         }
         let _ = self.mutate_config_locked(|cfg| {
             if is_slim {
-                cfg.remembered_slim_width = normalized;
+                cfg.window.remembered_slim_width = normalized;
             } else {
-                cfg.remembered_dual_width = normalized;
+                cfg.window.remembered_dual_width = normalized;
             }
         });
-        self.save_config_and_sync_daemon(None);
+        self.save_window_state_and_sync_daemon();
     }
 
     /// Acquires a RAII guard indicating an OS modal dialog (open/save file picker) is active.
@@ -1207,7 +1214,7 @@ impl AppRuntime {
                 .lock()
                 .map(|mut sm| {
                     sync_trigger_visibility(&mut sm, panel_actually_visible);
-                    sm.on_hotkey_pressed(cfg.hotkey_trigger_mode, Instant::now())
+                    sm.on_hotkey_pressed(cfg.portable.hotkey_trigger_mode, Instant::now())
                 })
                 .unwrap_or(TriggerOutcome::None),
             Some(HotkeyEventKind::TogglePanelReleased) => self
@@ -1215,9 +1222,9 @@ impl AppRuntime {
                 .lock()
                 .map(|mut sm| {
                     sm.on_modifier_tick(
-                        cfg.hotkey_trigger_mode,
+                        cfg.portable.hotkey_trigger_mode,
                         false,
-                        cfg.hold_threshold_ms,
+                        cfg.portable.hold_threshold_ms,
                         Instant::now(),
                     )
                 })
@@ -1251,26 +1258,26 @@ impl AppRuntime {
         let (next_toggle, next_compact, next_pause, next_queue) = match slot {
             HotkeySlot::Toggle => (
                 new_spec,
-                prev.compact_hotkey.clone(),
-                prev.pause_hotkey.clone(),
-                prev.queue_paste_hotkey.clone(),
+                prev.portable.compact_hotkey.clone(),
+                prev.portable.pause_hotkey.clone(),
+                prev.portable.queue_paste_hotkey.clone(),
             ),
             HotkeySlot::Compact => (
-                prev.toggle_hotkey.clone(),
+                prev.portable.toggle_hotkey.clone(),
                 new_spec,
-                prev.pause_hotkey.clone(),
-                prev.queue_paste_hotkey.clone(),
+                prev.portable.pause_hotkey.clone(),
+                prev.portable.queue_paste_hotkey.clone(),
             ),
             HotkeySlot::Pause => (
-                prev.toggle_hotkey.clone(),
-                prev.compact_hotkey.clone(),
+                prev.portable.toggle_hotkey.clone(),
+                prev.portable.compact_hotkey.clone(),
                 new_spec,
-                prev.queue_paste_hotkey.clone(),
+                prev.portable.queue_paste_hotkey.clone(),
             ),
             HotkeySlot::QueueAdvance => (
-                prev.toggle_hotkey.clone(),
-                prev.compact_hotkey.clone(),
-                prev.pause_hotkey.clone(),
+                prev.portable.toggle_hotkey.clone(),
+                prev.portable.compact_hotkey.clone(),
+                prev.portable.pause_hotkey.clone(),
                 new_spec,
             ),
         };
@@ -1300,10 +1307,10 @@ impl AppRuntime {
                 Err(err) => {
                     *guard = self
                         .register_hotkeys_with_slot(
-                            &prev.toggle_hotkey,
-                            &prev.compact_hotkey,
-                            &prev.pause_hotkey,
-                            Some(&prev.queue_paste_hotkey),
+                            &prev.portable.toggle_hotkey,
+                            &prev.portable.compact_hotkey,
+                            &prev.portable.pause_hotkey,
+                            Some(&prev.portable.queue_paste_hotkey),
                             None,
                         )
                         .ok();
@@ -1313,10 +1320,10 @@ impl AppRuntime {
         }
 
         self.update_config(|c| {
-            c.toggle_hotkey = next_toggle;
-            c.compact_hotkey = next_compact;
-            c.pause_hotkey = next_pause;
-            c.queue_paste_hotkey = next_queue;
+            c.portable.toggle_hotkey = next_toggle;
+            c.portable.compact_hotkey = next_compact;
+            c.portable.pause_hotkey = next_pause;
+            c.portable.queue_paste_hotkey = next_queue;
         });
         Ok(())
     }
@@ -1332,20 +1339,20 @@ impl AppRuntime {
                 .map_err(|_| "hotkey mutex poisoned".to_owned())?;
             *guard = None;
             match self.register_hotkeys_with_slot(
-                &defaults.toggle_hotkey,
-                &defaults.compact_hotkey,
-                &defaults.pause_hotkey,
-                Some(&defaults.queue_paste_hotkey),
+                &defaults.portable.toggle_hotkey,
+                &defaults.portable.compact_hotkey,
+                &defaults.portable.pause_hotkey,
+                Some(&defaults.portable.queue_paste_hotkey),
                 None,
             ) {
                 Ok(sub) => *guard = Some(sub),
                 Err(err) => {
                     *guard = self
                         .register_hotkeys_with_slot(
-                            &prev.toggle_hotkey,
-                            &prev.compact_hotkey,
-                            &prev.pause_hotkey,
-                            Some(&prev.queue_paste_hotkey),
+                            &prev.portable.toggle_hotkey,
+                            &prev.portable.compact_hotkey,
+                            &prev.portable.pause_hotkey,
+                            Some(&prev.portable.queue_paste_hotkey),
                             None,
                         )
                         .ok();
@@ -1354,10 +1361,10 @@ impl AppRuntime {
             }
         }
         self.update_config(|c| {
-            c.toggle_hotkey = defaults.toggle_hotkey;
-            c.compact_hotkey = defaults.compact_hotkey;
-            c.pause_hotkey = defaults.pause_hotkey;
-            c.queue_paste_hotkey = defaults.queue_paste_hotkey;
+            c.portable.toggle_hotkey = defaults.portable.toggle_hotkey;
+            c.portable.compact_hotkey = defaults.portable.compact_hotkey;
+            c.portable.pause_hotkey = defaults.portable.pause_hotkey;
+            c.portable.queue_paste_hotkey = defaults.portable.queue_paste_hotkey;
         });
         Ok(())
     }
@@ -1393,104 +1400,5 @@ pub(crate) fn should_refresh_foreground_app_metadata(
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    use cbx_model::HotkeyTriggerMode;
-
-    #[test]
-    fn hotkey_trigger_syncs_after_external_focus_blur_hide() {
-        let mut sm = HotkeyTriggerStateMachine::new();
-        let t0 = Instant::now();
-        assert_eq!(
-            sm.on_hotkey_pressed(HotkeyTriggerMode::Toggle, t0),
-            TriggerOutcome::Show
-        );
-        assert!(sm.is_visible());
-        sync_trigger_visibility(&mut sm, false);
-        assert!(!sm.is_visible());
-        assert_eq!(
-            sm.on_hotkey_pressed(HotkeyTriggerMode::Toggle, t0),
-            TriggerOutcome::Show
-        );
-    }
-
-    #[test]
-    fn paste_plain_mode_resolves_default_toggle_xor_shift_override() {
-        assert!(!AppRuntime::resolve_paste_plain_mode(false, false));
-        assert!(AppRuntime::resolve_paste_plain_mode(false, true));
-        assert!(AppRuntime::resolve_paste_plain_mode(true, false));
-        assert!(!AppRuntime::resolve_paste_plain_mode(true, true));
-    }
-
-    #[test]
-    fn modal_dialog_guard_tracks_nested_native_pickers_with_raii_cleanup() {
-        let depth = Arc::new(AtomicUsize::new(0));
-        assert_eq!(depth.load(Ordering::Acquire), 0);
-        {
-            let _g1 = ModalDialogGuard::acquire(Arc::clone(&depth));
-            assert_eq!(depth.load(Ordering::Acquire), 1);
-            {
-                let _g2 = ModalDialogGuard::acquire(Arc::clone(&depth));
-                assert_eq!(depth.load(Ordering::Acquire), 2);
-            }
-            assert_eq!(depth.load(Ordering::Acquire), 1);
-        }
-        assert_eq!(depth.load(Ordering::Acquire), 0);
-    }
-
-    #[test]
-    fn isolated_headless_runtime_bootstraps_and_publishes_empty_snapshot() {
-        let dir = std::env::temp_dir().join(format!(
-            "cbx_app_runtime_test_{}_{}",
-            std::process::id(),
-            std::time::SystemTime::now()
-                .duration_since(std::time::UNIX_EPOCH)
-                .map(|d| d.as_nanos())
-                .unwrap_or(0)
-        ));
-        let rt = AppRuntime::new_for_headless_ui_test(dir.clone());
-        assert!(rt.is_ok());
-        if let Ok(rt) = rt {
-            let snap = rt.render_snapshot();
-            assert_eq!(snap.total_clip_count, 0);
-            assert!(snap.clips.is_empty());
-            assert!(snap.vault_rows.is_empty());
-            rt.engine.shutdown();
-        }
-        let _ = std::fs::remove_dir_all(&dir);
-    }
-
-    #[test]
-    fn counterexample_and_property_foreground_metadata_refresh_invariants() {
-        let browser = Some(ForegroundWindowToken(101));
-        let editor = Some(ForegroundWindowToken(202));
-        assert!(should_refresh_foreground_app_metadata(None, browser, false));
-        assert!(!should_refresh_foreground_app_metadata(
-            browser, browser, true
-        ));
-        assert!(should_refresh_foreground_app_metadata(
-            browser, editor, true
-        ));
-
-        let tokens = [
-            None,
-            Some(ForegroundWindowToken(1)),
-            Some(ForegroundWindowToken(2)),
-            Some(ForegroundWindowToken(isize::MAX)),
-        ];
-        for prev in tokens {
-            for next in tokens {
-                for has_cached_app in [false, true] {
-                    let expected = match next {
-                        Some(n) => prev != Some(n) || !has_cached_app,
-                        None => !has_cached_app,
-                    };
-                    assert_eq!(
-                        should_refresh_foreground_app_metadata(prev, next, has_cached_app),
-                        expected
-                    );
-                }
-            }
-        }
-    }
-}
+#[path = "mod_tests.rs"]
+mod tests;

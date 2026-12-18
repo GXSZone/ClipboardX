@@ -128,6 +128,7 @@ impl ShellController {
             && self
                 .runtime
                 .snapshot_config()
+                .portable
                 .mouse_trigger_button
                 .is_enabled()
             && !self.is_full_panel_visible(cx)
@@ -600,7 +601,7 @@ impl ShellController {
         now: Instant,
         cx: &mut App,
     ) {
-        if !cfg.mouse_trigger_button.is_enabled() {
+        if !cfg.portable.mouse_trigger_button.is_enabled() {
             if self.mouse_hold_active {
                 self.mouse_hold_active = false;
             }
@@ -612,7 +613,7 @@ impl ShellController {
             .runtime
             .platform
             .input
-            .is_mouse_trigger_button_down(cfg.mouse_trigger_button);
+            .is_mouse_trigger_button_down(cfg.portable.mouse_trigger_button);
         if !button_down && !self.mouse_hold_active {
             self.mouse_hold_fsm.reset();
             return;
@@ -643,7 +644,7 @@ impl ShellController {
             other_or_panel_active,
             cursor_pos,
             now_ms,
-            cfg.mouse_hold_threshold_ms,
+            cfg.portable.mouse_hold_threshold_ms,
             scale,
         ) {
             MouseHoldOutcome::Idle => {

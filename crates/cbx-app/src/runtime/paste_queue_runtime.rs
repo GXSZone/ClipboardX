@@ -31,7 +31,7 @@ impl AppRuntime {
             .map(|mut q| q.load_batch(ordered_ids))
             .unwrap_or(0);
         if total > 0 {
-            let hotkey = self.snapshot_config().queue_paste_hotkey.clone();
+            let hotkey = self.snapshot_config().portable.queue_paste_hotkey.clone();
             self.push_toast(
                 crate::t!("queue.enqueued_toast", total = total, hotkey = hotkey).into_owned(),
             );
@@ -178,7 +178,7 @@ impl AppRuntime {
             .and_then(|mut batch| {
                 attach_dual_channel_staged_image(
                     &mut batch,
-                    cfg.dual_channel_image_paste,
+                    cfg.portable.dual_channel_image_paste,
                     effective_plain,
                     &self.data_dir.join("paste_staging"),
                 );
@@ -209,10 +209,10 @@ impl AppRuntime {
         let _ = self.engine.record_paste_usage(
             item_id,
             self.last_foreground_app_name(),
-            cfg.move_to_top_on_use,
+            cfg.portable.move_to_top_on_use,
         );
         self.emit_paste_or_copy_sound_cue(&cfg, false);
-        if cfg.paste_mode == PasteActionMode::AutoPaste && self.capabilities().auto_paste {
+        if cfg.portable.paste_mode == PasteActionMode::AutoPaste && self.capabilities().auto_paste {
             if let Some(ipc) = self.worker_ipc.as_ref() {
                 ipc.auto_paste(token, "sequential-queue-paste");
             } else {
@@ -248,7 +248,7 @@ mod tests {
         let _guard = acquire_headless_ui_test_lock();
         let dir = IsolatedTestDir::new("paste_queue");
         let rt = AppRuntime::new_for_headless_ui_test(dir.path())?;
-        rt.update_config(|c| c.paste_mode = PasteActionMode::CopyOnly);
+        rt.update_config(|c| c.portable.paste_mode = PasteActionMode::CopyOnly);
         test(&rt);
         rt.shutdown_gracefully();
         rt.engine.shutdown();

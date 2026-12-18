@@ -104,21 +104,21 @@ pub(super) fn build_sync_input_entities(
     SyncInputEntities {
         endpoint: new_prefilled_input(
             crate::t!("sync.endpoint_placeholder").into_owned(),
-            Some(&cfg.webdav_endpoint_url),
+            Some(&cfg.local.webdav_endpoint_url),
             false,
             window,
             cx,
         ),
         username: new_prefilled_input(
             crate::t!("sync.username_placeholder").into_owned(),
-            Some(&cfg.webdav_username),
+            Some(&cfg.local.webdav_username),
             false,
             window,
             cx,
         ),
         remote_dir: new_prefilled_input(
             crate::t!("sync.remote_dir_placeholder").into_owned(),
-            Some(&cfg.webdav_remote_dir),
+            Some(&cfg.local.webdav_remote_dir),
             false,
             window,
             cx,
@@ -209,9 +209,9 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) {
         self.runtime.update_config(|cfg| {
-            cfg.webdav_endpoint_url = vals.endpoint_url.clone();
-            cfg.webdav_username = vals.username.clone();
-            cfg.webdav_remote_dir = vals.remote_dir.clone();
+            cfg.local.webdav_endpoint_url = vals.endpoint_url.clone();
+            cfg.local.webdav_username = vals.username.clone();
+            cfg.local.webdav_remote_dir = vals.remote_dir.clone();
         });
         self.runtime.notify_sync_config_changed();
         self.sync_in_progress = true;
@@ -466,15 +466,15 @@ impl SettingsView {
                 .into_owned();
                 let rt = Rc::clone(&rt_cadence);
                 let handler: SegmentClickHandler = Rc::new(cx.listener(move |_, _, _, cx| {
-                    rt.update_config(|c| c.webdav_sync_cadence = preset);
+                    rt.update_config(|c| c.local.webdav_sync_cadence = preset);
                     rt.notify_sync_config_changed();
                     cx.notify();
                 }));
-                (label, cfg.webdav_sync_cadence == preset, handler)
+                (label, cfg.local.webdav_sync_cadence == preset, handler)
             })
             .collect();
 
-        let cadence_sub = match cfg.webdav_sync_cadence {
+        let cadence_sub = match cfg.local.webdav_sync_cadence {
             WebDavSyncCadence::OnDemand => crate::t!("sync.cadence_on_demand_sub"),
             WebDavSyncCadence::PowerSaver => crate::t!("sync.cadence_power_saver_sub"),
             WebDavSyncCadence::Realtime => crate::t!("sync.cadence_realtime_sub"),
@@ -513,13 +513,13 @@ impl SettingsView {
             "sync-pull-on-summon-toggle",
             &crate::t!("sync.pull_on_summon_label"),
             &crate::t!("sync.pull_on_summon_sub"),
-            cfg.webdav_pull_on_summon,
+            cfg.local.webdav_pull_on_summon,
             false,
             s,
             palette,
             cx.listener(move |_, _, _, cx| {
                 rt_summon.update_config(|c| {
-                    c.webdav_pull_on_summon = !c.webdav_pull_on_summon;
+                    c.local.webdav_pull_on_summon = !c.local.webdav_pull_on_summon;
                 });
                 rt_summon.notify_sync_config_changed();
                 cx.notify();
@@ -573,7 +573,7 @@ impl SettingsView {
                         .on_click(cx.listener(move |_, _, _, cx| {
                             if !was_blind_drag_consumed() {
                                 rt_toggle.update_config(|c| {
-                                    c.webdav_sync_enabled = !c.webdav_sync_enabled;
+                                    c.local.webdav_sync_enabled = !c.local.webdav_sync_enabled;
                                 });
                                 rt_toggle.notify_sync_config_changed();
                                 cx.notify();
@@ -587,7 +587,11 @@ impl SettingsView {
                                 .text_color(palette.text_secondary)
                                 .child(crate::t!("sync.enable_label").into_owned()),
                         )
-                        .child(scaled_toggle_track(cfg.webdav_sync_enabled, s, palette)),
+                        .child(scaled_toggle_track(
+                            cfg.local.webdav_sync_enabled,
+                            s,
+                            palette,
+                        )),
                 ),
         )
         .child(recessed_input_slot(

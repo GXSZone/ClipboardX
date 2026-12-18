@@ -81,7 +81,7 @@ impl SettingsView {
                 slot_card(
                     "hotkey-row-toggle",
                     &crate::t!("settings.general.hotkey_toggle_label"),
-                    &cfg.toggle_hotkey,
+                    &cfg.portable.toggle_hotkey,
                     true,
                     HotkeySlot::Toggle,
                     cx,
@@ -89,7 +89,7 @@ impl SettingsView {
                 slot_card(
                     "hotkey-row-queue-advance",
                     &crate::t!("settings.hotkeys.queue_advance_card"),
-                    &cfg.queue_paste_hotkey,
+                    &cfg.portable.queue_paste_hotkey,
                     false,
                     HotkeySlot::QueueAdvance,
                     cx,
@@ -101,7 +101,7 @@ impl SettingsView {
                 slot_card(
                     "hotkey-row-compact",
                     &crate::t!("settings.general.hotkey_compact_label"),
-                    &cfg.compact_hotkey,
+                    &cfg.portable.compact_hotkey,
                     false,
                     HotkeySlot::Compact,
                     cx,
@@ -109,7 +109,7 @@ impl SettingsView {
                 slot_card(
                     "hotkey-row-pause",
                     &crate::t!("settings.general.hotkey_pause_label"),
-                    &cfg.pause_hotkey,
+                    &cfg.portable.pause_hotkey,
                     false,
                     HotkeySlot::Pause,
                     cx,
@@ -133,7 +133,7 @@ impl SettingsView {
                 trig_spec,
                 bold,
                 palette,
-                cfg.hotkey_trigger_mode,
+                cfg.portable.hotkey_trigger_mode,
                 [
                     (
                         crate::t!("settings.general.mode_hybrid_short").into_owned(),
@@ -148,7 +148,7 @@ impl SettingsView {
                         HotkeyTriggerMode::Toggle,
                     ),
                 ],
-                |c, mode| c.hotkey_trigger_mode = mode,
+                |c, mode| c.portable.hotkey_trigger_mode = mode,
                 cx,
             ),
             11.0,
@@ -175,12 +175,12 @@ impl SettingsView {
                     mouse_spec,
                     bold,
                     palette,
-                    cfg.mouse_trigger_button,
+                    cfg.portable.mouse_trigger_button,
                     MouseTriggerButton::ALL
                         .iter()
                         .copied()
                         .map(|btn| (crate::t!(btn.i18n_key()).into_owned(), btn)),
-                    |c, btn| c.mouse_trigger_button = btn,
+                    |c, btn| c.portable.mouse_trigger_button = btn,
                     cx,
                 ),
                 10.5,
@@ -194,7 +194,7 @@ impl SettingsView {
         let supports_win_v = self.runtime.platform.supports_native_win_v_takeover();
         let win_v_active = supports_win_v
             && self.runtime.platform.is_native_win_v_takeover_enabled()
-            && cfg.toggle_hotkey.eq_ignore_ascii_case("Win+V");
+            && cfg.portable.toggle_hotkey.eq_ignore_ascii_case("Win+V");
         let win_v_section = supports_win_v.then(|| {
             div()
                 .w_full()
@@ -229,6 +229,7 @@ impl SettingsView {
                                 } else if this
                                     .runtime
                                     .snapshot_config()
+                                    .portable
                                     .toggle_hotkey
                                     .eq_ignore_ascii_case("Win+V")
                                 {

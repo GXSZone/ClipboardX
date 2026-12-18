@@ -175,11 +175,9 @@ fn hybrid_ranking_respects_pin_priority_field_weights_frecency_and_active_app() 
 #[test]
 fn ingestion_enriches_semantics_masks_secrets_and_auto_expires_otps() -> TestResult {
     let (dir, svc) = make_service("semantics_otp")?;
-    let cfg = AppConfig {
-        auto_expire_otp_seconds: 300,
-        mask_sensitive_preview: true,
-        ..Default::default()
-    };
+    let mut cfg = AppConfig::default();
+    cfg.portable.auto_expire_otp_seconds = 300;
+    cfg.portable.mask_sensitive_preview = true;
 
     // 1. Sensitive token keeps clean persisted preview_text while dynamic redaction masks display
     //    text and preserves semantic metadata.
@@ -313,7 +311,7 @@ fn ingestion_enriches_semantics_masks_secrets_and_auto_expires_otps() -> TestRes
 
     // At t = 600_000 with TTL = 300s (cutoff = 300_000): only old_otp_id expires.
     assert_eq!(
-        svc.purge_expired_otp_at(cfg.auto_expire_otp_seconds, 600_000)?,
+        svc.purge_expired_otp_at(cfg.portable.auto_expire_otp_seconds, 600_000)?,
         1
     );
     assert!(svc.get_item(old_otp_id).is_err());

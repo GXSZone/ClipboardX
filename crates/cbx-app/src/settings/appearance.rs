@@ -1,11 +1,11 @@
 //! Appearance & Theme preferences page covering color mode strategy, four miniature theme
 //! preset cards, two-column custom `#HEX` surface/accent derivation with WCAG contrast guard,
-//! list item density style (`DefaultTwoLine` / `CompactSingleLine`), UI font density,
-//! proportional global `UiScale`, and window motion toggles.
+//! list item density style (`DefaultTwoLine` / `CompactSingleLine`), proportional global
+//! `UiScale`, and window motion toggles.
 
 use std::rc::Rc;
 
-use cbx_model::{AppConfig, LayoutSpec, ListItemStyle, RgbColor, ThemeId, ThemeMode, UiFontScale};
+use cbx_model::{AppConfig, LayoutSpec, ListItemStyle, RgbColor, ThemeId, ThemeMode};
 use cbx_ui_primitives::{
     ThemePalette, hex_to_hsla, inter_font_family, mono_font_family, parse_hex_str_hsla,
     was_blind_drag_consumed,
@@ -71,9 +71,9 @@ impl SettingsView {
         input.update(cx, |s, cx| s.set_value(display, window, cx));
         self.runtime.update_config(|c| {
             if is_surface {
-                c.custom_surface_hex = hex;
+                c.portable.custom_surface_hex = hex;
             } else {
-                c.custom_accent_hex = hex;
+                c.portable.custom_accent_hex = hex;
             }
         });
     }
@@ -95,9 +95,9 @@ impl SettingsView {
                 self.custom_color_error = None;
                 self.runtime.update_config(|c| {
                     if is_surface {
-                        c.custom_surface_hex = None;
+                        c.portable.custom_surface_hex = None;
                     } else {
-                        c.custom_accent_hex = None;
+                        c.portable.custom_accent_hex = None;
                     }
                 });
             }
@@ -172,7 +172,7 @@ impl SettingsView {
                     mode_spec,
                     bold,
                     palette,
-                    cfg.theme_mode,
+                    cfg.portable.theme_mode,
                     [
                         (
                             crate::t!("settings.appearance.mode_system_short").into_owned(),
@@ -187,7 +187,7 @@ impl SettingsView {
                             ThemeMode::AlwaysLight,
                         ),
                     ],
-                    |c, mode| c.theme_mode = mode,
+                    |c, mode| c.portable.theme_mode = mode,
                     cx,
                 )),
         )
@@ -211,7 +211,7 @@ impl SettingsView {
                     title: &crate::t!("settings.appearance.custom_surface_label"),
                     subtitle: &crate::t!("settings.appearance.custom_surface_short_sub"),
                     presets: CUSTOM_SURFACE_SWATCHES,
-                    active_hex: cfg.custom_surface_hex.as_deref(),
+                    active_hex: cfg.portable.custom_surface_hex.as_deref(),
                     input: &self.surface_hex_input,
                     is_surface: true,
                 },
@@ -225,7 +225,7 @@ impl SettingsView {
                     title: &crate::t!("settings.appearance.custom_accent_label"),
                     subtitle: &crate::t!("settings.appearance.custom_accent_short_sub"),
                     presets: CUSTOM_ACCENT_SWATCHES,
-                    active_hex: cfg.custom_accent_hex.as_deref(),
+                    active_hex: cfg.portable.custom_accent_hex.as_deref(),
                     input: &self.accent_hex_input,
                     is_surface: false,
                 },
@@ -275,46 +275,17 @@ impl SettingsView {
                 row_style_spec,
                 bold,
                 palette,
-                cfg.list_item_style,
+                cfg.portable.list_item_style,
                 ListItemStyle::ALL
                     .iter()
                     .copied()
                     .map(|style| (crate::t!(style.i18n_key()).into_owned(), style)),
-                |c, style| c.list_item_style = style,
+                |c, style| c.portable.list_item_style = style,
                 cx,
             ),
             SettingsTypography::CARD_PAD_Y,
             12.0,
             11.0,
-            s,
-            palette,
-        );
-
-        let font_spec = SegmentedTrackSpec {
-            pill_pad_y: 3.5,
-            pill_pad_x: 8.0,
-            ..SegmentedTrackSpec::settings_compact(s)
-        };
-        let font_density_card = bento_horizontal_card(
-            &crate::t!("settings.appearance.font_scale"),
-            None,
-            None,
-            self.config_enum_segmented(
-                "ui-font-scale-seg",
-                font_spec,
-                bold,
-                palette,
-                cfg.ui_font_scale,
-                UiFontScale::ALL
-                    .iter()
-                    .copied()
-                    .map(|fs| (crate::t!(fs.i18n_key()).into_owned(), fs)),
-                |c, fs| c.ui_font_scale = fs,
-                cx,
-            ),
-            SettingsTypography::CARD_PAD_Y,
-            12.0,
-            12.0,
             s,
             palette,
         );
@@ -326,23 +297,23 @@ impl SettingsView {
                 "toggle-vibrancy",
                 &crate::t!("settings.appearance.vibrancy_label"),
                 &crate::t!("settings.appearance.vibrancy_short_sub"),
-                cfg.window_vibrancy,
+                cfg.portable.window_vibrancy,
                 false,
                 s,
                 palette,
                 cx,
-                |c| c.window_vibrancy = !c.window_vibrancy,
+                |c| c.portable.window_vibrancy = !c.portable.window_vibrancy,
             ),
             self.config_switch_card(
                 "toggle-smooth-morph",
                 &crate::t!("settings.appearance.smooth_fade_label"),
                 &crate::t!("settings.appearance.smooth_fade_sub"),
-                cfg.smooth_collapse_animation,
+                cfg.portable.smooth_collapse_animation,
                 false,
                 s,
                 palette,
                 cx,
-                |c| c.smooth_collapse_animation = !c.smooth_collapse_animation,
+                |c| c.portable.smooth_collapse_animation = !c.portable.smooth_collapse_animation,
             ),
             7.0,
             s,
@@ -383,7 +354,6 @@ impl SettingsView {
                 palette,
             ))
             .child(list_style_card)
-            .child(font_density_card)
             .child(ui_scale_card)
             .child(motion_row)
             .into_any_element()
@@ -426,9 +396,9 @@ impl SettingsView {
             .gap(px(spx(ui_scale, 8.0)))
             .children(presets.into_iter().map(|(theme_id, name, role_tag)| {
                 let active = if theme_id.is_dark() {
-                    cfg.dark_theme == theme_id
+                    cfg.portable.dark_theme == theme_id
                 } else {
-                    cfg.light_theme == theme_id
+                    cfg.portable.light_theme == theme_id
                 };
                 let rt = Rc::clone(&self.runtime);
                 miniature_theme_card(
@@ -441,14 +411,14 @@ impl SettingsView {
                     cx.listener(move |_, _, _, cx| {
                         rt.update_config(|c| {
                             if theme_id.is_dark() {
-                                c.dark_theme = theme_id;
-                                if c.theme_mode == ThemeMode::AlwaysLight {
-                                    c.theme_mode = ThemeMode::AlwaysDark;
+                                c.portable.dark_theme = theme_id;
+                                if c.portable.theme_mode == ThemeMode::AlwaysLight {
+                                    c.portable.theme_mode = ThemeMode::AlwaysDark;
                                 }
                             } else {
-                                c.light_theme = theme_id;
-                                if c.theme_mode == ThemeMode::AlwaysDark {
-                                    c.theme_mode = ThemeMode::AlwaysLight;
+                                c.portable.light_theme = theme_id;
+                                if c.portable.theme_mode == ThemeMode::AlwaysDark {
+                                    c.portable.theme_mode = ThemeMode::AlwaysLight;
                                 }
                             }
                         });

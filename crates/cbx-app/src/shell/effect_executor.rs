@@ -514,7 +514,7 @@ pub(super) fn handoff_and_exit_ephemeral_ui_worker(shell: &mut ShellController, 
             .active_window
             .as_ref()
             .map(|(_, view)| view.read(cx).active_theme_sig.theme_id.is_dark())
-            .unwrap_or_else(|| matches!(cfg.theme_mode, cbx_model::ThemeMode::AlwaysDark));
+            .unwrap_or_else(|| matches!(cfg.portable.theme_mode, cbx_model::ThemeMode::AlwaysDark));
         let queue_snap = shell.runtime.paste_queue_snapshot();
         let queue_remaining = queue_snap.total.saturating_sub(queue_snap.cursor);
         ipc.notify_paste_queue_changed(queue_remaining);
@@ -567,7 +567,10 @@ pub(super) fn handle_worker_ui_events(
                     .lock()
                     .map(|mut sm| {
                         crate::runtime::sync_trigger_visibility(&mut sm, visible);
-                        sm.on_hotkey_pressed(cfg.hotkey_trigger_mode, std::time::Instant::now())
+                        sm.on_hotkey_pressed(
+                            cfg.portable.hotkey_trigger_mode,
+                            std::time::Instant::now(),
+                        )
                     })
                     .unwrap_or(if visible {
                         cbx_platform::TriggerOutcome::Hide
@@ -588,9 +591,9 @@ pub(super) fn handle_worker_ui_events(
                     .lock()
                     .map(|mut sm| {
                         sm.on_modifier_tick(
-                            cfg.hotkey_trigger_mode,
+                            cfg.portable.hotkey_trigger_mode,
                             false,
-                            cfg.hold_threshold_ms,
+                            cfg.portable.hold_threshold_ms,
                             std::time::Instant::now(),
                         )
                     })

@@ -117,7 +117,7 @@ impl CoreEngine {
         transport: &dyn SyncTransport,
         e2ee_passphrase: &[u8],
     ) -> Result<SyncRunReport, ClipboardXError> {
-        let device_name = self.config().sync_device_name.trim();
+        let device_name = self.config().local.sync_device_name.trim();
         let report = E2eeSyncCoordinator::sync_once_with_device_name(
             self.service().store(),
             transport,
@@ -206,7 +206,7 @@ impl CoreEngineActor {
         let now_ms = now_unix_ms();
 
         let snapshot = self.exec(|e| {
-            let device_name = e.config().sync_device_name.trim().to_owned();
+            let device_name = e.config().local.sync_device_name.trim().to_owned();
             let device_opt = (!device_name.is_empty()).then_some(device_name.as_str());
             Ok(E2eeSyncCoordinator::prepare_local_snapshot(
                 e.service().store(),
@@ -224,7 +224,7 @@ impl CoreEngineActor {
             SyncNetworkPhaseResult::ReadyToCommit(plan) => plan,
             SyncNetworkPhaseResult::NeedsFullRescan => {
                 let reset_snapshot = self.exec(|e| {
-                    let device_name = e.config().sync_device_name.trim().to_owned();
+                    let device_name = e.config().local.sync_device_name.trim().to_owned();
                     let device_opt = (!device_name.is_empty()).then_some(device_name.as_str());
                     Ok(E2eeSyncCoordinator::prepare_local_snapshot(
                         e.service().store(),
@@ -327,7 +327,7 @@ impl CoreEngineActor {
         let direction = opts.direction;
         let snapshot = self
             .exec(move |e| {
-                let device_name = e.config().sync_device_name.trim().to_owned();
+                let device_name = e.config().local.sync_device_name.trim().to_owned();
                 let device_opt = (!device_name.is_empty()).then_some(device_name.as_str());
                 Ok(E2eeSyncCoordinator::prepare_local_snapshot_for_direction(
                     e.service().store(),
@@ -352,7 +352,7 @@ impl CoreEngineActor {
             Ok(SyncNetworkPhaseResult::NeedsFullRescan) => {
                 let reset_snapshot = self
                     .exec(|e| {
-                        let device_name = e.config().sync_device_name.trim().to_owned();
+                        let device_name = e.config().local.sync_device_name.trim().to_owned();
                         let device_opt = (!device_name.is_empty()).then_some(device_name.as_str());
                         Ok(E2eeSyncCoordinator::prepare_local_snapshot_for_direction(
                             e.service().store(),

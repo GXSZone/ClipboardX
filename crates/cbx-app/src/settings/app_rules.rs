@@ -123,7 +123,7 @@ impl SettingsView {
         );
 
         let running_candidates =
-            available_running_apps_for_rules(&self.running_apps, &cfg.app_paste_rules);
+            available_running_apps_for_rules(&self.running_apps, &cfg.portable.app_paste_rules);
 
         let mut card = bento_subcard(
             SettingsTypography::CARD_PAD_Y,
@@ -207,7 +207,7 @@ impl SettingsView {
             card = card.child(running_row);
         }
 
-        if cfg.app_paste_rules.is_empty() {
+        if cfg.portable.app_paste_rules.is_empty() {
             card = card.child(
                 div()
                     .text_size(px(spx(s, SettingsTypography::CONTROL_LABEL_PX)))
@@ -217,7 +217,7 @@ impl SettingsView {
             );
         } else {
             let mut rows_col = div().w_full().flex().flex_col().gap(px(spx(s, 5.0)));
-            for (idx, rule) in cfg.app_paste_rules.iter().enumerate() {
+            for (idx, rule) in cfg.portable.app_paste_rules.iter().enumerate() {
                 rows_col =
                     rows_col.child(self.render_single_app_rule_row(idx, rule, s, palette, cx));
             }
