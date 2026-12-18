@@ -1077,6 +1077,8 @@ impl HistoryPanel {
             crate::t!("footer.dual_hint").to_string()
         };
 
+        let has_active_group_filter = !is_paused && self.active_group.is_some();
+
         div()
             .id("history-footer-drag")
             .w_full()
@@ -1091,7 +1093,9 @@ impl HistoryPanel {
             .child(
                 div()
                     .id("footer-status-pill")
-                    .when(is_paused, |el| el.cursor_pointer())
+                    .when(is_paused || has_active_group_filter, |el| {
+                        el.cursor_pointer()
+                    })
                     .flex_1()
                     .min_w_0()
                     .flex()
@@ -1100,10 +1104,15 @@ impl HistoryPanel {
                     .on_mouse_down(MouseButton::Left, |_, _, _| {
                         reset_blind_drag_click_guard();
                     })
-                    .on_click(cx.listener(move |this, _, _, cx| {
-                        if is_paused && !was_blind_drag_consumed() {
+                    .on_click(cx.listener(move |this, _, window, cx| {
+                        if was_blind_drag_consumed() {
+                            return;
+                        }
+                        if is_paused {
                             let _ = this.runtime.toggle_pause();
                             cx.notify();
+                        } else if has_active_group_filter {
+                            this.toggle_group_popover(window, cx);
                         }
                     }))
                     .when(is_paused, |el| {

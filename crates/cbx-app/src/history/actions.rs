@@ -914,11 +914,7 @@ impl HistoryPanel {
             }
             ShortcutAction::ToggleGroupFilter => {
                 if self.active_tab != FilterTab::Accounts {
-                    if self.is_slim {
-                        self.begin_group_edit(window, cx);
-                    } else {
-                        self.toggle_group_popover(window, cx);
-                    }
+                    self.toggle_group_popover(window, cx);
                 }
                 true
             }

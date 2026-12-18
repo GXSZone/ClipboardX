@@ -269,3 +269,177 @@ fn headless_dual_pane_batch_manage_select_delete_undo_and_slim_isolation(cx: &mu
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();
 }
+
+#[gpui_kit::test]
+fn counterexample_slim_mode_toolbox_and_shortcut_open_group_popover(cx: &mut TestAppContext) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("slim_group_popover");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
+    runtime.update_config(|c| {
+        c.smooth_collapse_animation = false;
+        c.hide_favorites_in_all = false;
+        c.is_compact_mode = true;
+    });
+
+    ingest_text(&runtime, "slim-alpha-clip", "Notes", 1_700_300_001_000);
+    ingest_text(&runtime, "slim-beta-clip", "Editor", 1_700_300_002_000);
+    let _ = runtime.engine.sync_barrier();
+    let snap = runtime.render_snapshot();
+    let alpha_id = snap
+        .clips
+        .iter()
+        .find(|c| c.preview_text.contains("slim-alpha-clip"))
+        .map(|c| c.id);
+    assert!(alpha_id.is_some(), "expected alpha clip id");
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(300.0), px(520.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+
+    let history = vcx.read(|cx| workspace.read(cx).test_history());
+    assert!(vcx.read(|cx| history.read(cx).is_slim()));
+    assert_eq!(vcx.read(|cx| history.read(cx).test_visible_clip_count()), 2);
+
+    // 1. Click toolbox -> "Group Filter & Manage" in slim mode must visibly render the popover
+    //    within the 300px slim viewport bounds.
+    click_debug_selector(&mut vcx, "topbar-toolbox-btn", Modifiers::none());
+    redraw_headless(&mut vcx);
+    click_debug_selector(&mut vcx, "filter-group-dropdown-btn", Modifiers::none());
+    redraw_headless(&mut vcx);
+
+    let Some(pop_bounds) = vcx.debug_bounds("group-popover-card") else {
+        panic!("group-popover-card must render in slim mode after clicking toolbox group item");
+    };
+    assert!(
+        f32::from(pop_bounds.origin.x) >= 0.0 && f32::from(pop_bounds.right()) <= 300.0,
+        "group-popover-card must stay inside 300px slim viewport without clipping: {pop_bounds:?}"
+    );
+    assert!(vcx.debug_bounds("group-pop-new").is_some());
+
+    // 2. Create a new group inline inside the slim popover, assign a clip, and filter by it.
+    click_debug_selector(&mut vcx, "group-pop-new", Modifiers::none());
+    redraw_headless(&mut vcx);
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.test_set_group_input_text("SlimFocus", window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    click_debug_selector(&mut vcx, "group-pop-create-save", Modifiers::none());
+    redraw_headless(&mut vcx);
+
+    let created_group = vcx
+        .read(|cx| history.read(cx).test_groups())
+        .into_iter()
+        .find(|g| g.name == "SlimFocus");
+    let Some(group) = created_group else {
+        panic!("expected newly created SlimFocus group in slim popover");
+    };
+    if let Some(cid) = alpha_id {
+        assert!(runtime.engine.assign_group(cid, Some(group.id)).is_ok());
+        let _ = runtime.engine.sync_barrier();
+    }
+
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| h.refresh_items(cx));
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(group.id.0, 1, "first created group should have id 1");
+    let Some(row_bounds) = vcx.debug_bounds("group-pop-1") else {
+        panic!("expected `group-pop-1` row inside slim group popover");
+    };
+    vcx.simulate_mouse_down(
+        row_bounds.center(),
+        gpui_kit::MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.simulate_mouse_up(
+        row_bounds.center(),
+        gpui_kit::MouseButton::Left,
+        Modifiers::none(),
+    );
+    vcx.run_until_parked();
+    redraw_headless(&mut vcx);
+
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_group()),
+        Some(group.id),
+        "clicking a group row inside slim popover must activate group filtering"
+    );
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_visible_clip_count()),
+        1,
+        "group filter in slim mode must narrow list rows to the selected group"
+    );
+    assert!(
+        vcx.debug_bounds("group-popover-card").is_none(),
+        "selecting a group should dismiss the popover"
+    );
+
+    // 3. Pressing ToggleGroupFilter (`Ctrl/Cmd+K`) in slim mode must toggle the same popover.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            let _ = h.dispatch_shortcut_action(
+                cbx_model::ShortcutAction::ToggleGroupFilter,
+                false,
+                true,
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(
+        vcx.debug_bounds("group-popover-card").is_some(),
+        "ShortcutAction::ToggleGroupFilter must open group-popover-card in slim mode"
+    );
+
+    // 4. First Esc closes the popover, second Esc clears the active group filter in slim mode.
+    vcx.simulate_keystrokes("escape");
+    redraw_headless(&mut vcx);
+    assert!(vcx.debug_bounds("group-popover-card").is_none());
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_group()),
+        Some(group.id)
+    );
+
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            let _ = h.dispatch_shortcut_action(
+                cbx_model::ShortcutAction::HideOrClearSearch,
+                false,
+                true,
+                window,
+                cx,
+            );
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(vcx.read(|cx| history.read(cx).test_active_group()), None);
+    assert_eq!(vcx.read(|cx| history.read(cx).test_visible_clip_count()), 2);
+
+    if let Some(prev) = prior_clip {
+        let _ = runtime.platform.write_clipboard(&prev);
+    }
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}
