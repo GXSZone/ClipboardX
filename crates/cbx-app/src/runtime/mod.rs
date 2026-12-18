@@ -2,15 +2,16 @@
 //! wait-free [`RenderSnapshot`] read handle, OS capability bundle, global hotkeys, system tray,
 //! OCR plugins, background self-updater, and dual-layer GPU image LRU caches.
 
-pub(crate) mod background_workers;
-pub(crate) mod confidential_scrubber;
 pub mod config_persister;
 pub(crate) mod external_editor;
+pub(crate) mod host_client;
+mod maintenance_worker;
+mod ocr_download_worker;
 pub(crate) mod paste_executor;
 mod paste_queue_runtime;
 mod services;
-pub mod storage_worker;
-mod updater_worker;
+mod sync_worker;
+mod update_worker;
 
 use std::cell::RefCell;
 use std::collections::HashSet;
@@ -42,9 +43,7 @@ use cbx_platform_shared::{ShutdownFlushHook, ShutdownHookGuard};
 use cbx_shell_fsm::SequentialPasteQueue;
 use cbx_updater::{StagedUpdate, prune_stale_updates_dir};
 
-pub(crate) use crate::daemon::shared::{
-    UiWakeupSlot, dir_size, ensure_runtime_dirs, trigger_ui_wakeup,
-};
+pub(crate) use crate::daemon::shared::{dir_size, ensure_runtime_dirs};
 pub use crate::daemon::shared::{request_relaunch_on_exit, take_relaunch_on_exit};
 use crate::daemon::worker_bridge::{WorkerIpcClient, WorkerPushEvent};
 use crate::image_registry::{
@@ -52,24 +51,36 @@ use crate::image_registry::{
     MAX_SHARED_IMAGE_BYTES, MAX_SHARED_IMAGE_CACHE,
 };
 
-pub(crate) use self::background_workers::prune_transient_disk_caches;
-use self::background_workers::{
-    ClipboardWatcherDeps, LazyOcrWorker, OcrWorkerDeps, WorkerOwnedHotkeySubscription,
-    prune_paste_staging_dir, start_background_clipboard_watcher,
-};
-use self::confidential_scrubber::ConfidentialClipboardScrubber;
 use self::config_persister::{
     ConfigPersister, PENDING_TOAST_TTL, push_toast_to_slot, take_fresh_toast_from_slot,
 };
+use self::host_client::{DirectHostClient, HostClient, PipeRpcHostClient};
+use self::maintenance_worker::{
+    MaintenanceDeps, MaintenanceSignal, spawn_event_driven_maintenance,
+};
 use self::paste_executor::PasteExecutor;
 pub use self::services::{LoadedSyncCredentials, RuntimeEventSink};
-pub use self::storage_worker::SyncCredentialsStore;
-use self::storage_worker::spawn_isolated_engine_actor_with_cap;
-use self::updater_worker::{
-    PeriodicWebDavSyncDeps, spawn_background_maintenance, spawn_periodic_update_check,
-    spawn_periodic_webdav_sync,
+use self::sync_worker::{PeriodicWebDavSyncDeps, spawn_periodic_webdav_sync};
+use self::update_worker::spawn_periodic_update_check;
+pub(crate) use self::update_worker::{load_fresh_pending_update, save_or_clear_pending_update};
+pub(crate) use crate::host::background_workers::prune_transient_disk_caches;
+use crate::host::background_workers::{
+    ClipboardWatcherDeps, LazyOcrWorker, OcrWorkerDeps, WorkerOwnedHotkeySubscription,
+    prune_paste_staging_dir, start_background_clipboard_watcher,
 };
-pub(crate) use self::updater_worker::{load_fresh_pending_update, save_or_clear_pending_update};
+use crate::host::confidential_scrubber::ConfidentialClipboardScrubber;
+pub use crate::host::storage_worker::SyncCredentialsStore;
+use crate::host::storage_worker::spawn_isolated_engine_actor_with_cap;
+
+type UiWakeupCallback = Arc<dyn Fn() + Send + Sync>;
+pub(crate) type UiWakeupSlot = Arc<Mutex<Option<UiWakeupCallback>>>;
+
+pub(crate) fn trigger_ui_wakeup(slot: &UiWakeupSlot) {
+    let cb = slot.lock().ok().and_then(|g| g.clone());
+    if let Some(cb) = cb {
+        cb();
+    }
+}
 
 /// Events sent from background listeners, engine snapshots, or settings to the GPUI UI loop.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -228,7 +239,7 @@ pub struct AppRuntime {
     pub(super) external_editor_depth: Arc<AtomicUsize>,
     pub(super) sync_in_flight_depth: Arc<AtomicUsize>,
     pub(super) last_webdav_sync_status: Arc<Mutex<Option<cbx_sync::WebDavSyncStatusRecord>>>,
-    pub(super) auto_sync_wake_tx: Option<Sender<updater_worker::AutoSyncSignal>>,
+    pub(super) auto_sync_wake_tx: Option<Sender<sync_worker::AutoSyncSignal>>,
     pub platform: Arc<PlatformBundle>,
     pub cached_capabilities: PlatformCapabilities,
     async_portal_hotkey_init: bool,
@@ -249,15 +260,13 @@ pub struct AppRuntime {
     _watcher: Mutex<Option<Box<dyn ClipboardWatchSubscription>>>,
     _wakeup_guard: Option<Box<dyn Send>>,
     _shutdown_hook_guard: ShutdownHookGuard,
-    pub(super) paste_executor: PasteExecutor,
-    pub(super) confidential_scrubber: ConfidentialClipboardScrubber,
     ui_rx: Mutex<Receiver<UiEvent>>,
     pub(super) ui_tx: Sender<UiEvent>,
     pub(super) ui_wakeup: UiWakeupSlot,
     pub(super) pending_toast: PendingToastSlot,
     pub(super) pending_auto_paste: Mutex<Option<(Option<ForegroundWindowToken>, &'static str)>>,
     pub(super) paste_queue: Arc<Mutex<SequentialPasteQueue>>,
-    pub(crate) worker_ipc: Option<Arc<WorkerIpcClient>>,
+    pub(crate) host: Arc<dyn HostClient>,
     pub(super) worker_ready_sent: AtomicBool,
     pub(super) hot_index_expanded: AtomicBool,
 }
@@ -380,13 +389,23 @@ impl AppRuntime {
         } else {
             (None, None)
         };
+        let (maintenance_tx, maintenance_rx) = if start_background_workers {
+            let (tx, rx) = mpsc::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let engine_tx = ui_tx.clone();
         let engine_wakeup_slot = Arc::clone(&ui_wakeup);
         let engine_sync_tx = sync_wake_tx.clone();
+        let engine_maint_tx = maintenance_tx.clone();
         let engine_wakeup: EngineWakeup = Arc::new(move |_rev| {
             let _ = engine_tx.send(UiEvent::HistoryUpdated);
             if let Some(ref tx) = engine_sync_tx {
-                let _ = tx.send(updater_worker::AutoSyncSignal::LocalMutation);
+                let _ = tx.send(sync_worker::AutoSyncSignal::LocalMutation);
+            }
+            if let Some(ref tx) = engine_maint_tx {
+                let _ = tx.send(MaintenanceSignal::ClipboardWritten);
             }
             trigger_ui_wakeup(&engine_wakeup_slot);
         });
@@ -506,14 +525,23 @@ impl AppRuntime {
         ));
         let ocr_in_flight = Arc::new(Mutex::new(HashSet::new()));
         let writes_since_prune = Arc::new(AtomicUsize::new(0));
+        let pending_toast: PendingToastSlot = Arc::new(Mutex::new(None));
+        let paste_executor = PasteExecutor::new();
+        let history_updated_hook: crate::host::HistoryUpdatedHook = {
+            let tx = ui_tx.clone();
+            let slot = Arc::clone(&ui_wakeup);
+            Arc::new(move || {
+                let _ = tx.send(UiEvent::HistoryUpdated);
+                trigger_ui_wakeup(&slot);
+            })
+        };
         let ocr_worker = LazyOcrWorker::new(OcrWorkerDeps {
             platform: Arc::clone(&platform),
             engine: engine.clone(),
             config: Arc::clone(&shared_config),
             ocr_registry: Arc::clone(&ocr_registry),
             ocr_in_flight: Arc::clone(&ocr_in_flight),
-            ui_tx: ui_tx.clone(),
-            ui_wakeup: Arc::clone(&ui_wakeup),
+            on_history_updated: Arc::clone(&history_updated_hook),
         });
 
         let paste_queue = Arc::new(Mutex::new(SequentialPasteQueue::new()));
@@ -530,8 +558,7 @@ impl AppRuntime {
                 writes_since_prune: Arc::clone(&writes_since_prune),
                 paste_queue: Arc::clone(&paste_queue),
                 on_queue_captured: None,
-                ui_tx: ui_tx.clone(),
-                ui_wakeup: Arc::clone(&ui_wakeup),
+                on_history_updated: history_updated_hook,
             })
         } else {
             None
@@ -596,20 +623,43 @@ impl AppRuntime {
                 });
             }
 
-            spawn_background_maintenance(updater_worker::BackgroundMaintenanceDeps {
-                platform: Arc::clone(&platform),
-                engine: engine.clone(),
-                config: Arc::clone(&shared_config),
-                confidential_scrubber: confidential_scrubber.clone(),
-                data_dir: paths.data_dir.clone(),
-                has_native_wakeup_listener,
-                writes_since_prune,
-                ui_tx: ui_tx.clone(),
-                ui_wakeup: Arc::clone(&ui_wakeup),
-            });
+            if let Some(wake_rx) = maintenance_rx {
+                spawn_event_driven_maintenance(MaintenanceDeps {
+                    platform: Arc::clone(&platform),
+                    engine: engine.clone(),
+                    config: Arc::clone(&shared_config),
+                    confidential_scrubber: confidential_scrubber.clone(),
+                    data_dir: paths.data_dir.clone(),
+                    has_native_wakeup_listener,
+                    writes_since_prune,
+                    wake_rx,
+                    ui_tx: ui_tx.clone(),
+                    ui_wakeup: Arc::clone(&ui_wakeup),
+                });
+            }
             guard
         } else {
             None
+        };
+
+        let host: Arc<dyn HostClient> = match worker_ipc {
+            Some(ipc) => Arc::new(PipeRpcHostClient {
+                ipc,
+                engine: engine.clone(),
+                paste_executor: paste_executor.clone(),
+                ui_tx: ui_tx.clone(),
+                ui_wakeup: Arc::clone(&ui_wakeup),
+            }),
+            None => Arc::new(DirectHostClient {
+                platform: Arc::clone(&platform),
+                engine: engine.clone(),
+                paste_executor: paste_executor.clone(),
+                confidential_scrubber: confidential_scrubber.clone(),
+                maintenance_tx,
+                pending_toast: Arc::clone(&pending_toast),
+                ui_tx: ui_tx.clone(),
+                ui_wakeup: Arc::clone(&ui_wakeup),
+            }),
         };
 
         let thumbs_dir = paths.data_dir.join("thumbs");
@@ -665,15 +715,13 @@ impl AppRuntime {
             _watcher: Mutex::new(watcher),
             _wakeup_guard: wakeup_guard,
             _shutdown_hook_guard: shutdown_hook_guard,
-            paste_executor: PasteExecutor::new(),
-            confidential_scrubber,
             ui_rx: Mutex::new(ui_rx),
             ui_tx,
             ui_wakeup,
-            pending_toast: Arc::new(Mutex::new(None)),
+            pending_toast,
             pending_auto_paste: Mutex::new(None),
             paste_queue,
-            worker_ipc,
+            host,
             worker_ready_sent: AtomicBool::new(false),
             hot_index_expanded: AtomicBool::new(!ephemeral_ui_worker),
             last_hotkey_issue,
@@ -897,11 +945,7 @@ impl AppRuntime {
     /// single-writer actor, and drops global OS hotkey and tray registrations before process exit.
     pub fn shutdown_gracefully(&self) {
         self.config_persister.flush_now();
-        if let Some(ipc) = self.worker_ipc.as_ref() {
-            let _ = ipc.sync_barrier();
-        } else {
-            self.engine.checkpoint_wal_truncate();
-        }
+        self.host.flush_before_shutdown(&self.engine);
         if let Ok(mut guard) = self.hotkey_sub.lock() {
             *guard = None;
         }
@@ -967,9 +1011,7 @@ impl AppRuntime {
     /// Arms a one-shot privacy bypass that skips the next external clipboard copy.
     pub fn ignore_next_copy(&self) {
         self.capture_gate.ignore_next_once();
-        if let Some(ipc) = self.worker_ipc.as_ref() {
-            ipc.arm_ignore_next_copy();
-        }
+        self.host.arm_ignore_next_copy();
         self.sync_tray_labels();
     }
 
@@ -981,9 +1023,7 @@ impl AppRuntime {
     pub fn toggle_pause(&self) -> bool {
         let next = !self.paused.load(Ordering::Acquire);
         self.sync_remote_paused_state(next);
-        if let Some(ipc) = self.worker_ipc.as_ref() {
-            ipc.set_paused(next);
-        }
+        self.host.set_paused(next);
         next
     }
 
@@ -1042,18 +1082,12 @@ impl AppRuntime {
 
     fn save_config_and_sync_daemon(&self, sync_startup: Option<bool>) {
         self.config_persister.schedule_save(sync_startup);
-        if let Some(ipc) = self.worker_ipc.as_ref() {
-            self.config_persister.flush_now();
-            ipc.reload_config();
-        }
+        self.host.sync_config_reloaded(&self.config_persister);
     }
 
     pub(super) fn save_window_state_and_sync_daemon(&self) {
         self.config_persister.schedule_window_state_save();
-        if let Some(ipc) = self.worker_ipc.as_ref() {
-            self.config_persister.flush_now();
-            ipc.reload_config();
-        }
+        self.host.sync_config_reloaded(&self.config_persister);
     }
 
     /// Updates user-defined per-application paste rules, persists `config.toml`, and refreshes
@@ -1288,7 +1322,7 @@ impl AppRuntime {
             ),
         };
 
-        if self.worker_ipc.is_none() {
+        if !self.host.is_remote_daemon() {
             let mut guard = self
                 .hotkey_sub
                 .lock()
@@ -1338,7 +1372,7 @@ impl AppRuntime {
     pub fn reset_default_hotkeys(&self) -> Result<(), String> {
         let defaults = AppConfig::default_for_capabilities(&self.capabilities());
         let prev = self.snapshot_config();
-        if self.worker_ipc.is_none() {
+        if !self.host.is_remote_daemon() {
             let mut guard = self
                 .hotkey_sub
                 .lock()

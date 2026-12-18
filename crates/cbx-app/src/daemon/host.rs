@@ -51,13 +51,13 @@ use super::worker_process::{
 use super::{CHECK_UPDATE_ONCE_CLI_FLAG, resolve_sibling_ui_binary};
 use crate::daemon::paste_worker::PasteExecutor;
 use crate::daemon::shared::{ensure_runtime_dirs, request_relaunch_on_exit};
-use crate::runtime::UiEvent;
-use crate::runtime::background_workers::{
+use crate::host::background_workers::{
     ClipboardWatcherDeps, LazyOcrWorker, OcrWorkerDeps, WorkerOwnedHotkeySubscription,
     prune_transient_disk_caches, start_background_clipboard_watcher,
 };
-use crate::runtime::confidential_scrubber::ConfidentialClipboardScrubber;
-use crate::runtime::storage_worker::spawn_isolated_engine_actor_with_cap;
+use crate::host::confidential_scrubber::ConfidentialClipboardScrubber;
+use crate::host::noop_history_updated_hook;
+use crate::host::storage_worker::spawn_isolated_engine_actor_with_cap;
 
 const OTP_PURGE_INTERVAL: Duration = Duration::from_secs(5);
 const VAULT_DEK_SWEEP_INTERVAL: Duration = Duration::from_secs(2);
@@ -384,8 +384,6 @@ pub fn run_thin_daemon(
     );
     let has_native_wakeup_listener = _wakeup_guard.is_some();
 
-    let (dummy_ui_tx, _dummy_ui_rx) = mpsc::channel::<UiEvent>();
-    let dummy_ui_wakeup = Arc::new(Mutex::new(None));
     let ocr_in_flight = Arc::new(Mutex::new(HashSet::<ClipItemId>::new()));
     let writes_since_prune = Arc::new(AtomicUsize::new(0));
     let system_for_ocr = Arc::clone(&platform.system);
@@ -405,8 +403,7 @@ pub fn run_thin_daemon(
             config: Arc::clone(&shared_config),
             ocr_registry: Arc::clone(&ocr_registry),
             ocr_in_flight: Arc::clone(&ocr_in_flight),
-            ui_tx: dummy_ui_tx.clone(),
-            ui_wakeup: Arc::clone(&dummy_ui_wakeup),
+            on_history_updated: noop_history_updated_hook(),
         })
     } else {
         LazyOcrWorker::disabled()
@@ -433,8 +430,7 @@ pub fn run_thin_daemon(
                     DaemonEvent::QueueClipCaptured(id),
                 );
             })),
-            ui_tx: dummy_ui_tx.clone(),
-            ui_wakeup: Arc::clone(&dummy_ui_wakeup),
+            on_history_updated: noop_history_updated_hook(),
         })
     } else {
         None
@@ -997,6 +993,22 @@ pub fn run_thin_daemon(
                                         caps.portal_global_shortcuts,
                                         &event_tx,
                                     );
+                                    if hotkey_sub.is_none() && !caps.portal_global_shortcuts {
+                                        // Restore previous bindings when the new shortcut collides so
+                                        // dual-process hotkey edits match single-process rollback.
+                                        hotkey_sub = register_daemon_hotkeys(
+                                            &platform, &prev, false, &event_tx,
+                                        );
+                                        reloaded.portable.toggle_hotkey =
+                                            prev.portable.toggle_hotkey.clone();
+                                        reloaded.portable.compact_hotkey =
+                                            prev.portable.compact_hotkey.clone();
+                                        reloaded.portable.pause_hotkey =
+                                            prev.portable.pause_hotkey.clone();
+                                        reloaded.portable.queue_paste_hotkey =
+                                            prev.portable.queue_paste_hotkey.clone();
+                                        let _ = config_store.save(&reloaded);
+                                    }
                                     hotkey_push_driven =
                                         wire_hotkey_wakeup(&hotkey_sub, &platform, &event_tx);
                                 }

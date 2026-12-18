@@ -20,13 +20,13 @@ use cbx_ocr::{InstalledOcrPlugin, supports_automatic_rapidocr_download};
 use cbx_updater::{UpdateApplyOutcome, detect_self_update_strategy};
 use zeroize::Zeroizing;
 
-use super::storage_worker::SyncCredentialsStore;
-use super::updater_worker::{
-    RapidOcrDownloadDeps, spawn_manual_update_check, spawn_rapidocr_download, spawn_update_download,
-};
+use crate::host::storage_worker::SyncCredentialsStore;
+
+use super::ocr_download_worker::{RapidOcrDownloadDeps, spawn_rapidocr_download};
+use super::update_worker::{spawn_manual_update_check, spawn_update_download};
 use super::{
     AppRuntime, OcrDownloadStatus, PendingToastSlot, StorageBreakdown, UiEvent, UiWakeupSlot,
-    UpdateStatus, dir_size, file_len, request_relaunch_on_exit, trigger_ui_wakeup,
+    UpdateStatus, dir_size, file_len, trigger_ui_wakeup,
 };
 
 /// Decrypted `(webdav_password, e2ee_master_passphrase)` pair loaded from the active secret store.
@@ -211,26 +211,20 @@ impl AppRuntime {
         plan: &PlannedStorageSwitch,
     ) -> Result<(), ClipboardXError> {
         stage_pending_storage_switch(&self.bootstrap_dir, plan)?;
-        if let Some(ipc) = self.worker_ipc.as_ref() {
-            ipc.relaunch_daemon();
-        } else {
-            request_relaunch_on_exit();
-        }
+        self.host.request_relaunch();
         self.notify_ui(UiEvent::ShutdownAndRelaunch);
         Ok(())
     }
 
     /// Returns `true` when this process is an ephemeral `--ui-worker` managed by the thin daemon.
     pub fn is_ephemeral_ui_worker(&self) -> bool {
-        self.worker_ipc.is_some()
+        self.host.is_remote_daemon()
     }
 
     /// Signals `Ready` to the parent thin daemon once the initial GPUI window has been created.
     pub fn signal_worker_ready_once(&self) {
-        if let Some(ipc) = self.worker_ipc.as_ref()
-            && !self.worker_ready_sent.swap(true, Ordering::AcqRel)
-        {
-            ipc.send_ready();
+        if self.host.is_remote_daemon() && !self.worker_ready_sent.swap(true, Ordering::AcqRel) {
+            self.host.signal_ready();
         }
     }
 
@@ -248,11 +242,7 @@ impl AppRuntime {
             self.capture_gate.pause_indefinitely();
             self.paused.store(true, Ordering::Release);
         } else {
-            if self.worker_ipc.is_none() {
-                self.platform.resume_capture(&self.capture_gate);
-            } else {
-                self.capture_gate.resume();
-            }
+            self.host.resume_local_capture_gate(&self.capture_gate);
             self.paused.store(false, Ordering::Release);
         }
         self.sync_tray_labels();
@@ -273,24 +263,15 @@ impl AppRuntime {
         &self,
         batch: &ClipboardWriteBatch,
     ) -> Result<(), PlatformError> {
-        if let Some(ipc) = self.worker_ipc.as_ref() {
-            ipc.write_clipboard_batch(batch)
-        } else {
-            self.platform.write_clipboard_batch(batch)
-        }
+        self.host.write_clipboard_batch(batch)
     }
 
-    /// Writes a single clipboard payload via the parent thin daemon in UI-worker mode or directly
-    /// via `PlatformBundle` in single-process mode.
+    /// Writes a single clipboard payload via the active host client.
     pub fn write_clipboard_payload_checked(
         &self,
         payload: &ClipboardPayload,
     ) -> Result<(), PlatformError> {
-        if let Some(ipc) = self.worker_ipc.as_ref() {
-            ipc.write_clipboard_payload(payload)
-        } else {
-            self.platform.write_clipboard(payload)
-        }
+        self.host.write_clipboard_payload(payload)
     }
 
     fn should_cache_trusted_vault_dek(&self) -> bool {
@@ -377,9 +358,7 @@ impl AppRuntime {
 
     /// Asks the parent thin daemon to terminate the entire resident application.
     pub fn request_daemon_quit(&self) {
-        if let Some(ipc) = self.worker_ipc.as_ref() {
-            ipc.quit_daemon();
-        }
+        self.host.request_quit_daemon();
     }
 
     /// Consumes any one-shot startup migration outcome and enqueues a localized UI Toast.
@@ -623,7 +602,7 @@ impl AppRuntime {
             config_write_lock: Arc::clone(&self.config_write_lock),
             engine: self.engine.clone(),
             config_persister: self.config_persister.clone(),
-            worker_ipc: self.worker_ipc.clone(),
+            host: Arc::clone(&self.host),
             ui_tx: self.ui_tx.clone(),
             ui_wakeup: Arc::clone(&self.ui_wakeup),
         });
@@ -657,7 +636,7 @@ impl AppRuntime {
     /// asynchronous, cooldown-gated pull can fetch fresh remote items without blocking UI open.
     pub fn notify_panel_summoned_for_sync(&self) {
         if let Some(ref tx) = self.auto_sync_wake_tx {
-            let _ = tx.send(super::updater_worker::AutoSyncSignal::SummonPull);
+            let _ = tx.send(super::sync_worker::AutoSyncSignal::SummonPull);
         }
     }
 
@@ -695,7 +674,7 @@ impl AppRuntime {
     pub fn notify_sync_config_changed(&self) {
         self.engine.invalidate_sync_session_cache();
         if let Some(ref tx) = self.auto_sync_wake_tx {
-            let _ = tx.send(super::updater_worker::AutoSyncSignal::ConfigChanged);
+            let _ = tx.send(super::sync_worker::AutoSyncSignal::ConfigChanged);
         }
     }
 
@@ -765,7 +744,7 @@ impl AppRuntime {
             *slot = Some(record.clone());
         }
         if let Some(ref tx) = self.auto_sync_wake_tx {
-            let _ = tx.send(super::updater_worker::AutoSyncSignal::ManualSyncCompleted {
+            let _ = tx.send(super::sync_worker::AutoSyncSignal::ManualSyncCompleted {
                 succeeded,
                 rate_limit_secs,
             });
@@ -867,7 +846,7 @@ impl AppRuntime {
                             }
                             if let Some(ref tx) = wake_tx {
                                 let _ = tx.send(
-                                    super::updater_worker::AutoSyncSignal::ManualSyncCompleted {
+                                    super::sync_worker::AutoSyncSignal::ManualSyncCompleted {
                                         succeeded: true,
                                         rate_limit_secs: None,
                                     },
@@ -902,12 +881,11 @@ impl AppRuntime {
                             *slot = Some(rec);
                         }
                         if let Some(ref tx) = wake_tx {
-                            let _ = tx.send(
-                                super::updater_worker::AutoSyncSignal::ManualSyncCompleted {
+                            let _ =
+                                tx.send(super::sync_worker::AutoSyncSignal::ManualSyncCompleted {
                                     succeeded: false,
                                     rate_limit_secs: rl_secs,
-                                },
-                            );
+                                });
                         }
                         if emit_toast {
                             sink.push_toast(cbx_sync::sanitize_sync_error_summary(
@@ -1024,9 +1002,7 @@ impl AppRuntime {
             return Ok(false);
         }
         self.config_persister.flush_now();
-        if let Some(ipc) = self.worker_ipc.as_ref() {
-            let _ = ipc.quit_for_update();
-        }
+        self.host.request_quit_for_update();
         Ok(true)
     }
 }

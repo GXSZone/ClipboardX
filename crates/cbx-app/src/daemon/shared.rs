@@ -2,7 +2,6 @@
 
 use std::path::Path;
 use std::sync::atomic::{AtomicBool, Ordering};
-use std::sync::{Arc, Mutex};
 
 use cbx_engine::{AppPaths, is_high_confidence_secret_text, matches_any_ignore_regex};
 use cbx_model::{AppConfig, ClipboardPayload, ClipboardXError};
@@ -18,16 +17,6 @@ pub fn request_relaunch_on_exit() {
 /// Atomically consumes the pending exit-relaunch flag.
 pub fn take_relaunch_on_exit() -> bool {
     RELAUNCH_ON_EXIT.swap(false, Ordering::AcqRel)
-}
-
-type UiWakeupCallback = Arc<dyn Fn() + Send + Sync>;
-pub(crate) type UiWakeupSlot = Arc<Mutex<Option<UiWakeupCallback>>>;
-
-pub(crate) fn trigger_ui_wakeup(slot: &UiWakeupSlot) {
-    let cb = slot.lock().ok().and_then(|g| g.clone());
-    if let Some(cb) = cb {
-        cb();
-    }
 }
 
 /// Evaluates whether a newly captured clipboard payload must be dropped before database
@@ -51,6 +40,12 @@ pub fn should_skip_captured_payload(payload: &ClipboardPayload, cfg: &AppConfig)
         return true;
     }
     false
+}
+
+/// Returns `true` only when no native event-driven single-instance wakeup listener is active and
+/// the host must fall back to polling `data_dir/wakeup.signal`.
+pub(crate) const fn should_poll_wakeup_fallback(has_native_wakeup_listener: bool) -> bool {
+    !has_native_wakeup_listener
 }
 
 pub(crate) fn ensure_runtime_dirs(paths: &AppPaths) -> Result<(), ClipboardXError> {

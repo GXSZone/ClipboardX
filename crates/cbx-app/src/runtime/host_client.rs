@@ -1,0 +1,309 @@
+//! Unified host-client boundary isolating `AppRuntime` and UI views from whether authoritative
+//! clipboard, paste, capture-gate, and lifecycle operations execute in-process
+//! ([`DirectHostClient`]) or over the anonymous stdio pipe RPC channel ([`PipeRpcHostClient`]).
+//!
+//! Strictly excludes `gpui_kit`, `cbx_ui_primitives`, and `mimalloc`.
+
+use std::sync::Arc;
+use std::sync::mpsc::Sender;
+
+use cbx_engine::CoreEngineActor;
+use cbx_model::{
+    ClipboardPayload, ClipboardWriteBatch, ForegroundWindowToken, PlatformError, VaultEntryId,
+};
+use cbx_platform::{AutofillAction, CaptureGate, PlatformBundle};
+
+use super::config_persister::ConfigPersister;
+use super::maintenance_worker::MaintenanceSignal;
+use super::paste_executor::VaultAutofillRequest;
+use super::{PendingToastSlot, UiEvent, UiWakeupSlot, trigger_ui_wakeup};
+use crate::daemon::paste_worker::PasteExecutor;
+use crate::daemon::shared::request_relaunch_on_exit;
+use crate::daemon::worker_bridge::WorkerIpcClient;
+use crate::host::confidential_scrubber::ConfidentialClipboardScrubber;
+
+/// Uniform contract between the GUI runtime and its authoritative background host.
+pub(crate) trait HostClient: Send + Sync {
+    /// Returns `true` when backed by a separate resident thin daemon process.
+    fn is_remote_daemon(&self) -> bool;
+
+    /// Notifies a remote daemon that the initial UI window has finished bootstrapping.
+    fn signal_ready(&self);
+
+    /// Writes a multi-format clipboard batch atomically with self-write loop suppression.
+    fn write_clipboard_batch(&self, batch: &ClipboardWriteBatch) -> Result<(), PlatformError>;
+
+    /// Writes a single canonical clipboard payload with self-write loop suppression.
+    fn write_clipboard_payload(&self, payload: &ClipboardPayload) -> Result<(), PlatformError>;
+
+    /// Writes a confidential vault secret and arms delayed clipboard auto-clear scrubbing.
+    fn write_confidential_text(&self, secret: &str) -> Result<(), PlatformError>;
+
+    /// Dispatches Stage-2 foreground verification and native paste keystroke injection.
+    fn dispatch_auto_paste(&self, target: Option<ForegroundWindowToken>, label: &'static str);
+
+    /// Loads `id`'s zeroizing secret off the UI thread and executes credential autofill.
+    fn dispatch_vault_autofill(
+        &self,
+        id: VaultEntryId,
+        target: Option<ForegroundWindowToken>,
+        action: AutofillAction,
+        restore_clipboard: bool,
+    );
+
+    /// Applies a locally initiated capture pause/resume state transition.
+    fn set_paused(&self, paused: bool);
+
+    /// Applies a daemon-pushed resume transition on the local capture gate without echoing back.
+    fn resume_local_capture_gate(&self, gate: &CaptureGate);
+
+    /// Propagates one-shot "ignore next copy" arming to the authoritative capture host.
+    fn arm_ignore_next_copy(&self);
+
+    /// Flushes `config_persister` and notifies a remote daemon to reload `config.toml` / state.
+    fn sync_config_reloaded(&self, config_persister: &ConfigPersister);
+
+    /// Propagates continuous sequential paste-queue recording mode to the authoritative host.
+    fn set_paste_queue_recording(&self, enabled: bool);
+
+    /// Reports the remaining sequential paste-queue badge count to a remote daemon's native capsule.
+    fn notify_paste_queue_changed(&self, remaining: usize);
+
+    /// Coordinates standby handoff (showing a native docked capsule if configured) before worker exit.
+    fn prepare_standby_handoff(
+        &self,
+        show_native_capsule: bool,
+        capsule_bounds: Option<(i32, i32, i32, i32)>,
+        is_dark: bool,
+    ) -> Result<(), PlatformError>;
+
+    /// Synchronizes pending state before graceful process shutdown.
+    fn flush_before_shutdown(&self, engine: &CoreEngineActor);
+
+    /// Requests the entire resident application to terminate (remote daemon only).
+    fn request_quit_daemon(&self);
+
+    /// Arms a full relaunch after flushing state (in-process flag or remote daemon RPC).
+    fn request_relaunch(&self);
+
+    /// Requests a remote daemon to quit cleanly so an update installer can replace binaries.
+    fn request_quit_for_update(&self);
+}
+
+/// In-process single-binary host implementation (Windows desktop and forced single-process mode).
+pub(crate) struct DirectHostClient {
+    pub(crate) platform: Arc<PlatformBundle>,
+    pub(crate) engine: CoreEngineActor,
+    pub(crate) paste_executor: PasteExecutor,
+    pub(crate) confidential_scrubber: ConfidentialClipboardScrubber,
+    pub(crate) maintenance_tx: Option<Sender<MaintenanceSignal>>,
+    pub(crate) pending_toast: PendingToastSlot,
+    pub(crate) ui_tx: Sender<UiEvent>,
+    pub(crate) ui_wakeup: UiWakeupSlot,
+}
+
+impl HostClient for DirectHostClient {
+    fn is_remote_daemon(&self) -> bool {
+        false
+    }
+
+    fn signal_ready(&self) {}
+
+    fn write_clipboard_batch(&self, batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
+        self.platform.write_clipboard_batch(batch)
+    }
+
+    fn write_clipboard_payload(&self, payload: &ClipboardPayload) -> Result<(), PlatformError> {
+        self.platform.write_clipboard(payload)
+    }
+
+    fn write_confidential_text(&self, secret: &str) -> Result<(), PlatformError> {
+        self.platform.write_confidential_text(secret)?;
+        let seq = self.platform.clipboard.sequence_number();
+        self.confidential_scrubber.arm(secret, seq);
+        if let Some(ref tx) = self.maintenance_tx {
+            let _ = tx.send(MaintenanceSignal::ScrubberArmed);
+        }
+        Ok(())
+    }
+
+    fn dispatch_auto_paste(&self, target: Option<ForegroundWindowToken>, label: &'static str) {
+        self.paste_executor.enqueue_verify_and_paste(
+            Arc::clone(&self.platform),
+            target,
+            label,
+            Arc::clone(&self.pending_toast),
+            self.ui_tx.clone(),
+            Arc::clone(&self.ui_wakeup),
+        );
+    }
+
+    fn dispatch_vault_autofill(
+        &self,
+        id: VaultEntryId,
+        target: Option<ForegroundWindowToken>,
+        action: AutofillAction,
+        restore_clipboard: bool,
+    ) {
+        self.paste_executor
+            .enqueue_vault_autofill(VaultAutofillRequest {
+                engine: self.engine.clone(),
+                platform: Arc::clone(&self.platform),
+                confidential_scrubber: self.confidential_scrubber.clone(),
+                id,
+                token: target,
+                action,
+                restore: restore_clipboard,
+                toast_slot: Arc::clone(&self.pending_toast),
+                ui_tx: self.ui_tx.clone(),
+                ui_wakeup: Arc::clone(&self.ui_wakeup),
+            });
+    }
+
+    fn set_paused(&self, _paused: bool) {}
+
+    fn resume_local_capture_gate(&self, gate: &CaptureGate) {
+        self.platform.resume_capture(gate);
+    }
+
+    fn arm_ignore_next_copy(&self) {}
+
+    fn sync_config_reloaded(&self, _config_persister: &ConfigPersister) {
+        if let Some(ref tx) = self.maintenance_tx {
+            let _ = tx.send(MaintenanceSignal::ConfigChanged);
+        }
+    }
+
+    fn set_paste_queue_recording(&self, _enabled: bool) {}
+
+    fn notify_paste_queue_changed(&self, _remaining: usize) {}
+
+    fn prepare_standby_handoff(
+        &self,
+        _show_native_capsule: bool,
+        _capsule_bounds: Option<(i32, i32, i32, i32)>,
+        _is_dark: bool,
+    ) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn flush_before_shutdown(&self, engine: &CoreEngineActor) {
+        engine.checkpoint_wal_truncate();
+    }
+
+    fn request_quit_daemon(&self) {}
+
+    fn request_relaunch(&self) {
+        request_relaunch_on_exit();
+    }
+
+    fn request_quit_for_update(&self) {}
+}
+
+/// Pipe-RPC host implementation backing an ephemeral `--ui-worker` spawned by `clipboardx-daemon`.
+pub(crate) struct PipeRpcHostClient {
+    pub(crate) ipc: Arc<WorkerIpcClient>,
+    pub(crate) engine: CoreEngineActor,
+    pub(crate) paste_executor: PasteExecutor,
+    pub(crate) ui_tx: Sender<UiEvent>,
+    pub(crate) ui_wakeup: UiWakeupSlot,
+}
+
+impl HostClient for PipeRpcHostClient {
+    fn is_remote_daemon(&self) -> bool {
+        true
+    }
+
+    fn signal_ready(&self) {
+        self.ipc.send_ready();
+    }
+
+    fn write_clipboard_batch(&self, batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
+        self.ipc.write_clipboard_batch(batch)
+    }
+
+    fn write_clipboard_payload(&self, payload: &ClipboardPayload) -> Result<(), PlatformError> {
+        self.ipc.write_clipboard_payload(payload)
+    }
+
+    fn write_confidential_text(&self, secret: &str) -> Result<(), PlatformError> {
+        self.ipc.write_confidential_text(secret)
+    }
+
+    fn dispatch_auto_paste(&self, target: Option<ForegroundWindowToken>, label: &'static str) {
+        self.ipc.auto_paste(target, label);
+    }
+
+    fn dispatch_vault_autofill(
+        &self,
+        id: VaultEntryId,
+        target: Option<ForegroundWindowToken>,
+        action: AutofillAction,
+        restore_clipboard: bool,
+    ) {
+        let ipc = Arc::clone(&self.ipc);
+        let engine = self.engine.clone();
+        let ui_tx = self.ui_tx.clone();
+        let ui_wakeup = Arc::clone(&self.ui_wakeup);
+        self.paste_executor
+            .enqueue(move || match engine.load_vault_secret(id) {
+                Ok(secret) => ipc.vault_autofill(target, &secret, action, restore_clipboard),
+                Err(err) => {
+                    tracing::warn!(error = %err, "vault secret on-demand lookup failed");
+                    let _ = ui_tx.send(UiEvent::HistoryUpdated);
+                    trigger_ui_wakeup(&ui_wakeup);
+                }
+            });
+    }
+
+    fn set_paused(&self, paused: bool) {
+        self.ipc.set_paused(paused);
+    }
+
+    fn resume_local_capture_gate(&self, gate: &CaptureGate) {
+        gate.resume();
+    }
+
+    fn arm_ignore_next_copy(&self) {
+        self.ipc.arm_ignore_next_copy();
+    }
+
+    fn sync_config_reloaded(&self, config_persister: &ConfigPersister) {
+        config_persister.flush_now();
+        self.ipc.reload_config();
+    }
+
+    fn set_paste_queue_recording(&self, enabled: bool) {
+        self.ipc.set_paste_queue_recording(enabled);
+    }
+
+    fn notify_paste_queue_changed(&self, remaining: usize) {
+        self.ipc.notify_paste_queue_changed(remaining);
+    }
+
+    fn prepare_standby_handoff(
+        &self,
+        show_native_capsule: bool,
+        capsule_bounds: Option<(i32, i32, i32, i32)>,
+        is_dark: bool,
+    ) -> Result<(), PlatformError> {
+        self.ipc
+            .prepare_standby_handoff(show_native_capsule, capsule_bounds, is_dark)
+    }
+
+    fn flush_before_shutdown(&self, _engine: &CoreEngineActor) {
+        let _ = self.ipc.sync_barrier();
+    }
+
+    fn request_quit_daemon(&self) {
+        self.ipc.quit_daemon();
+    }
+
+    fn request_relaunch(&self) {
+        self.ipc.relaunch_daemon();
+    }
+
+    fn request_quit_for_update(&self) {
+        let _ = self.ipc.quit_for_update();
+    }
+}

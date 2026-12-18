@@ -12,17 +12,14 @@ pub(crate) const STARTUP_RETENTION_DELAY: Duration = Duration::from_secs(3);
 pub(crate) const RETENTION_WRITE_BATCH_THRESHOLD: usize = 32;
 pub(crate) const RETENTION_WRITE_MIN_INTERVAL: Duration = Duration::from_secs(2);
 pub(crate) const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
-pub(crate) const DAEMON_UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(30);
-pub(crate) const DAEMON_UPDATE_PERIODIC_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
-pub(crate) const DAEMON_UPDATE_RETRY_DELAY: Duration = Duration::from_secs(10 * 60);
+pub(crate) use crate::daemon::shared::should_poll_wakeup_fallback as should_poll_wakeup_signal_file;
+pub(crate) use crate::host::{
+    UPDATE_CHECK_PERIODIC_INTERVAL as DAEMON_UPDATE_PERIODIC_INTERVAL,
+    UPDATE_CHECK_RETRY_DELAY as DAEMON_UPDATE_RETRY_DELAY,
+    UPDATE_CHECK_STARTUP_DELAY as DAEMON_UPDATE_INITIAL_DELAY,
+};
 /// Maximum time a retiring ephemeral UI worker may linger after standby handoff before forced kill.
 pub(crate) const WORKER_RETIRE_KILL_GRACE: Duration = Duration::from_secs(5);
-
-/// Returns `true` only when no native event-driven single-instance wakeup socket is active and
-/// the daemon must fall back to polling `data_dir/wakeup.signal`.
-pub(crate) const fn should_poll_wakeup_signal_file(has_native_wakeup_listener: bool) -> bool {
-    !has_native_wakeup_listener
-}
 
 /// Returns `true` when an unready UI worker launched with GPU affinity overrides should retry
 /// once without those environment overrides.
@@ -804,20 +801,26 @@ mod tests {
         let t0 = Instant::now();
         let mut sched = DaemonUpdateCheckScheduler::new(t0);
 
-        assert!(!sched.should_trigger(t0 + Duration::from_secs(29), true));
+        assert!(!sched.should_trigger(
+            t0 + DAEMON_UPDATE_INITIAL_DELAY - Duration::from_secs(1),
+            true
+        ));
         assert!(!sched.should_trigger(t0 + DAEMON_UPDATE_INITIAL_DELAY, false));
         assert!(sched.should_trigger(t0 + DAEMON_UPDATE_INITIAL_DELAY, true));
 
         sched.mark_started();
         assert!(!sched.should_trigger(t0 + Duration::from_secs(40), true));
 
-        // First failure retries once after 10 minutes instead of spinning.
+        // First failure retries once after the shared retry delay instead of spinning.
         let t1 = t0 + Duration::from_secs(35);
         sched.mark_finished(t1, false);
-        assert!(!sched.should_trigger(t1 + Duration::from_secs(599), true));
+        assert!(!sched.should_trigger(
+            t1 + DAEMON_UPDATE_RETRY_DELAY - Duration::from_secs(1),
+            true
+        ));
         assert!(sched.should_trigger(t1 + DAEMON_UPDATE_RETRY_DELAY, true));
 
-        // Subsequent completion waits full 12 hours.
+        // Subsequent completion waits the full shared periodic update interval.
         let t2 = t1 + DAEMON_UPDATE_RETRY_DELAY;
         sched.mark_started();
         sched.mark_finished(t2, true);
