@@ -9,12 +9,11 @@ use cbx_ui_primitives::{ThemePalette, bento_subcard, mono_font_family, spx};
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, FontWeight, ObjectFit, SharedString, div, img, px};
 
+use crate::i18n::is_zh_locale;
 use crate::image_registry::CachedGpuImage;
 use crate::platform_bridge::ui_weight_bold;
 
-use super::smart_cards::{
-    is_zh_locale, smart_card_header, smart_card_primary_btn, smart_card_secondary_btn,
-};
+use super::smart_cards::{smart_card_header, smart_card_primary_btn, smart_card_secondary_btn};
 use super::{PreparedPreview, PreviewCallbacks, SnippetCopyAction};
 
 /// Renders the Unix timestamp dual-timezone conversion card.

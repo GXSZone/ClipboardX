@@ -58,6 +58,11 @@ pub fn current_locale() -> &'static str {
     }
 }
 
+/// Returns `true` when the active UI locale is Simplified Chinese (zero allocation).
+pub fn is_zh_locale() -> bool {
+    ACTIVE_LOCALE.load(Ordering::Acquire) != LOCALE_EN_US
+}
+
 /// Looks up `key` in the active locale (falling back to `zh-CN`, then returning `key` itself).
 pub fn translate(key: &str) -> Cow<'static, str> {
     translate_in_locale(current_locale(), key)

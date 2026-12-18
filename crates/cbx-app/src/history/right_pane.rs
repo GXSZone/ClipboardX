@@ -17,7 +17,7 @@ use crate::history::preview::{PreviewCallbacks, PreviewRenderProps, render_previ
 use crate::image_registry::CachedGpuImage;
 use crate::platform_bridge::supports_trusted_vault_keyring;
 use crate::runtime::UiEvent;
-use crate::vault::{VaultCallbacks, VaultPaneProps, render_vault_right_pane};
+use crate::vault::{VaultAction, VaultActionHandler, VaultPaneProps, render_vault_right_pane};
 
 use super::{HistoryPanel, PanelRequest, RowEntry};
 
@@ -635,6 +635,194 @@ impl HistoryPanel {
         )
     }
 
+    fn dispatch_vault_action(
+        &mut self,
+        action: VaultAction,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        match action {
+            VaultAction::UnlockPassphrase => self.submit_vault_unlock_passphrase(window, cx),
+            VaultAction::UnlockTrusted => {
+                if !supports_trusted_vault_keyring() {
+                    return;
+                }
+                self.runtime.update_config(|c| {
+                    c.local.vault_unlock_policy = VaultUnlockPolicy::TrustedDeviceNoPrompt
+                });
+                match self.runtime.try_unlock_vault_trusted_session() {
+                    Ok(true) => {
+                        self.vault_ui.unlock_error = None;
+                        self.vault_ui.unlock_key_mismatch = false;
+                        self.focus_for_trigger(
+                            cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
+                            window,
+                            cx,
+                        );
+                        self.refresh_items(cx);
+                    }
+                    Ok(false) => {
+                        let snap = self.runtime.render_snapshot();
+                        self.vault_has_passphrase = snap.vault_has_passphrase;
+                        if !snap.vault_exists {
+                            self.vault_ui.unlock_key_mismatch = false;
+                            self.vault_ui.unlock_error =
+                                Some(crate::t!("vault.init_hint").to_string());
+                        } else {
+                            self.vault_ui.unlock_key_mismatch = !self.vault_has_passphrase;
+                            self.vault_ui.unlock_error =
+                                Some(if self.vault_ui.unlock_key_mismatch {
+                                    crate::t!("vault.key_mismatch").to_string()
+                                } else {
+                                    crate::t!("vault.unlock_hint").to_string()
+                                });
+                        }
+                        cx.notify();
+                    }
+                    Err(_) => {
+                        self.vault_ui.unlock_key_mismatch = true;
+                        self.vault_ui.unlock_error =
+                            Some(crate::t!("vault.key_mismatch").to_string());
+                        cx.notify();
+                    }
+                }
+            }
+            VaultAction::ResetVault => {
+                if let Err(err) = self.runtime.reset_vault_session() {
+                    tracing::warn!(error = %err, "vault reset failed");
+                    self.vault_ui.unlock_error = Some(err.to_string());
+                    cx.notify();
+                    return;
+                }
+                self.revealed_vault_secret = None;
+                self.vault_ui.unlock_error = None;
+                self.vault_ui.unlock_key_mismatch = false;
+                self.vault_ui
+                    .passphrase_input
+                    .update(cx, |s, cx| s.set_value("", window, cx));
+                self.refresh_items(cx);
+            }
+            VaultAction::Lock => self.lock_vault_now(window, cx),
+            VaultAction::Autofill(id, autofill) => {
+                self.runtime.execute_vault_autofill(id, autofill);
+                (self.on_request)(PanelRequest::AfterPaste);
+            }
+            VaultAction::ToggleReveal => {
+                if self.vault_ui.reveal_password {
+                    self.vault_ui.reveal_password = false;
+                    self.revealed_vault_secret = None;
+                    cx.notify();
+                } else if let Some(id) = self.selected_vault.as_ref().map(|e| e.id) {
+                    match self.runtime.engine.load_vault_secret(id) {
+                        Ok(secret) => {
+                            self.revealed_vault_secret =
+                                Some((id, Zeroizing::new(secret.password.clone())));
+                            self.vault_ui.reveal_password = true;
+                            cx.notify();
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "on-demand vault secret reveal failed");
+                            self.vault_ui.reveal_password = false;
+                            self.revealed_vault_secret = None;
+                            self.refresh_items(cx);
+                        }
+                    }
+                }
+            }
+            VaultAction::ToggleEntrySubmit(id) => {
+                let _ = self.runtime.engine.toggle_vault_auto_submit(id);
+                self.refresh_items(cx);
+            }
+            VaultAction::EditEntry(id) => {
+                let row_opt = self
+                    .selected_vault
+                    .as_ref()
+                    .filter(|e| e.id == id)
+                    .cloned()
+                    .or_else(|| {
+                        self.rows.iter().find_map(|r| match r {
+                            RowEntry::Vault(v) if v.id == id => Some(v.clone()),
+                            _ => None,
+                        })
+                    });
+                let Some(row_meta) = row_opt else {
+                    return;
+                };
+                match self.runtime.engine.load_vault_secret(id) {
+                    Ok(secret) => {
+                        self.vault_ui.open_edit(&row_meta, &secret, window, cx);
+                        cx.notify();
+                    }
+                    Err(err) => {
+                        tracing::warn!(error = %err, "load vault secret for editor failed");
+                        self.revealed_vault_secret = None;
+                        self.refresh_items(cx);
+                    }
+                }
+            }
+            VaultAction::DeleteEntry(id) => {
+                if self.vault_ui.confirm_delete_id == Some(id) {
+                    self.vault_ui.confirm_delete_id = None;
+                    self.vault_delete_confirm_task = None;
+                    let _ = self.runtime.engine.delete_vault_entry(id);
+                    if self
+                        .revealed_vault_secret
+                        .as_ref()
+                        .is_some_and(|(vid, _)| *vid == id)
+                    {
+                        self.revealed_vault_secret = None;
+                    }
+                    self.refresh_items(cx);
+                } else {
+                    self.vault_ui.confirm_delete_id = Some(id);
+                    cx.notify();
+                    self.vault_delete_confirm_task = Some(cx.spawn(async move |this, cx| {
+                        cx.background_executor().timer(Duration::from_secs(3)).await;
+                        let _ = this.update(cx, |panel, cx| {
+                            if panel.vault_ui.confirm_delete_id == Some(id) {
+                                panel.vault_ui.confirm_delete_id = None;
+                                cx.notify();
+                            }
+                        });
+                    }));
+                }
+            }
+            VaultAction::SaveEditor => self.save_vault_editor(window, cx),
+            VaultAction::CancelEditor => {
+                self.vault_ui.clear_sensitive_editor(window, cx);
+                self.focus_for_trigger(
+                    cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
+                    window,
+                    cx,
+                );
+                cx.notify();
+            }
+            VaultAction::ToggleEditorSubmit => {
+                self.vault_ui.editor_auto_submit = !self.vault_ui.editor_auto_submit;
+                cx.notify();
+            }
+            VaultAction::TogglePassphraseMask => {
+                self.vault_ui.toggle_passphrase_mask(window, cx);
+                cx.notify();
+            }
+            VaultAction::ToggleEditorPassMask => {
+                self.vault_ui.toggle_editor_pass_mask(window, cx);
+                cx.notify();
+            }
+            VaultAction::GeneratePassword => {
+                self.vault_ui.fill_generated_password(window, cx);
+                cx.notify();
+            }
+            VaultAction::SetEditorCategory(category) => {
+                self.vault_ui.editor_category = category;
+                cx.notify();
+            }
+            VaultAction::CopyUsername(id) => self.copy_vault_username_by_id(id, cx),
+            VaultAction::CopyPassword(id) => self.copy_vault_password_by_id(id, cx),
+            VaultAction::CopyTotp(id) => self.copy_vault_totp_by_id(id, cx),
+        }
+    }
+
     fn build_vault_right_pane(
         &self,
         vault_unlocked: bool,
@@ -643,316 +831,15 @@ impl HistoryPanel {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
-        let weak_unlock = cx.weak_entity();
-        let weak_trusted = cx.weak_entity();
-        let weak_reset = cx.weak_entity();
-        let weak_lock = cx.weak_entity();
-        let weak_reveal = cx.weak_entity();
-        let weak_submit = cx.weak_entity();
-        let weak_edit = cx.weak_entity();
-        let weak_del = cx.weak_entity();
-        let weak_save = cx.weak_entity();
-        let weak_cancel = cx.weak_entity();
-        let weak_ed_sub = cx.weak_entity();
-        let weak_set_cat = cx.weak_entity();
-        let weak_copy_u = cx.weak_entity();
-        let weak_copy_p = cx.weak_entity();
-        let weak_copy_t = cx.weak_entity();
-        let rt_autofill = Rc::clone(&self.runtime);
-        let req_hide = Rc::clone(&self.on_request);
-
-        let callbacks = VaultCallbacks {
-            on_unlock_passphrase: Rc::new(move |window, cx| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                let _ = weak_unlock.update(cx, |p, cx| {
-                    p.submit_vault_unlock_passphrase(window, cx);
-                });
-            }),
-            on_unlock_trusted: Rc::new(move |window, cx| {
-                if was_blind_drag_consumed() || !supports_trusted_vault_keyring() {
-                    return;
-                }
-                let _ = weak_trusted.update(cx, |p, cx| {
-                    p.runtime.update_config(|c| {
-                        c.local.vault_unlock_policy = VaultUnlockPolicy::TrustedDeviceNoPrompt
-                    });
-                    match p.runtime.try_unlock_vault_trusted_session() {
-                        Ok(true) => {
-                            p.vault_ui.unlock_error = None;
-                            p.vault_ui.unlock_key_mismatch = false;
-                            p.focus_for_trigger(
-                                cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
-                                window,
-                                cx,
-                            );
-                            p.refresh_items(cx);
-                        }
-                        Ok(false) => {
-                            let snap = p.runtime.render_snapshot();
-                            p.vault_has_passphrase = snap.vault_has_passphrase;
-                            if !snap.vault_exists {
-                                p.vault_ui.unlock_key_mismatch = false;
-                                p.vault_ui.unlock_error =
-                                    Some(crate::t!("vault.init_hint").to_string());
-                            } else {
-                                p.vault_ui.unlock_key_mismatch = !p.vault_has_passphrase;
-                                p.vault_ui.unlock_error = Some(if p.vault_ui.unlock_key_mismatch {
-                                    crate::t!("vault.key_mismatch").to_string()
-                                } else {
-                                    crate::t!("vault.unlock_hint").to_string()
-                                });
-                            }
-                            cx.notify();
-                        }
-                        Err(_) => {
-                            p.vault_ui.unlock_key_mismatch = true;
-                            p.vault_ui.unlock_error =
-                                Some(crate::t!("vault.key_mismatch").to_string());
-                            cx.notify();
-                        }
-                    }
-                });
-            }),
-            on_reset_vault: Rc::new(move |window, cx| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                let _ = weak_reset.update(cx, |p, cx| {
-                    if let Err(err) = p.runtime.reset_vault_session() {
-                        tracing::warn!(error = %err, "vault reset failed");
-                        p.vault_ui.unlock_error = Some(err.to_string());
-                        cx.notify();
-                        return;
-                    }
-                    p.revealed_vault_secret = None;
-                    p.vault_ui.unlock_error = None;
-                    p.vault_ui.unlock_key_mismatch = false;
-                    p.vault_ui
-                        .passphrase_input
-                        .update(cx, |s, cx| s.set_value("", window, cx));
-                    p.refresh_items(cx);
-                });
-            }),
-            on_lock: Rc::new(move |window, cx| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                let _ = weak_lock.update(cx, |p, cx| {
-                    p.lock_vault_now(window, cx);
-                });
-            }),
-            on_autofill: Rc::new(move |id, action| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                rt_autofill.execute_vault_autofill(id, action);
-                req_hide(PanelRequest::AfterPaste);
-            }),
-            on_toggle_reveal: Rc::new(move |cx| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                let _ = weak_reveal.update(cx, |p, cx| {
-                    if p.vault_ui.reveal_password {
-                        p.vault_ui.reveal_password = false;
-                        p.revealed_vault_secret = None;
-                        cx.notify();
-                    } else if let Some(id) = p.selected_vault.as_ref().map(|e| e.id) {
-                        match p.runtime.engine.load_vault_secret(id) {
-                            Ok(secret) => {
-                                p.revealed_vault_secret =
-                                    Some((id, Zeroizing::new(secret.password.clone())));
-                                p.vault_ui.reveal_password = true;
-                                cx.notify();
-                            }
-                            Err(err) => {
-                                tracing::warn!(
-                                    error = %err,
-                                    "on-demand vault secret reveal failed"
-                                );
-                                p.vault_ui.reveal_password = false;
-                                p.revealed_vault_secret = None;
-                                p.refresh_items(cx);
-                            }
-                        }
-                    }
-                });
-            }),
-            on_toggle_entry_submit: Rc::new(move |id: VaultEntryId, cx| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                let _ = weak_submit.update(cx, |p, cx| {
-                    let _ = p.runtime.engine.toggle_vault_auto_submit(id);
-                    p.refresh_items(cx);
-                });
-            }),
-            on_edit_entry: Rc::new(move |id, window, cx| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                let _ = weak_edit.update(cx, |p, cx| {
-                    let row_opt = p
-                        .selected_vault
-                        .as_ref()
-                        .filter(|e| e.id == id)
-                        .cloned()
-                        .or_else(|| {
-                            p.rows.iter().find_map(|r| match r {
-                                RowEntry::Vault(v) if v.id == id => Some(v.clone()),
-                                _ => None,
-                            })
-                        });
-                    let Some(row_meta) = row_opt else {
-                        return;
-                    };
-                    match p.runtime.engine.load_vault_secret(id) {
-                        Ok(secret) => {
-                            p.vault_ui.open_edit(&row_meta, &secret, window, cx);
-                            cx.notify();
-                        }
-                        Err(err) => {
-                            tracing::warn!(error = %err, "load vault secret for editor failed");
-                            p.revealed_vault_secret = None;
-                            p.refresh_items(cx);
-                        }
-                    }
-                });
-            }),
-            on_delete_entry: Rc::new(move |id, cx| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                let _ = weak_del.update(cx, |p, cx| {
-                    if p.vault_ui.confirm_delete_id == Some(id) {
-                        p.vault_ui.confirm_delete_id = None;
-                        p.vault_delete_confirm_task = None;
-                        let _ = p.runtime.engine.delete_vault_entry(id);
-                        if p.revealed_vault_secret
-                            .as_ref()
-                            .is_some_and(|(vid, _)| *vid == id)
-                        {
-                            p.revealed_vault_secret = None;
-                        }
-                        p.refresh_items(cx);
-                    } else {
-                        p.vault_ui.confirm_delete_id = Some(id);
-                        cx.notify();
-                        p.vault_delete_confirm_task = Some(cx.spawn(async move |this, cx| {
-                            cx.background_executor().timer(Duration::from_secs(3)).await;
-                            let _ = this.update(cx, |panel, cx| {
-                                if panel.vault_ui.confirm_delete_id == Some(id) {
-                                    panel.vault_ui.confirm_delete_id = None;
-                                    cx.notify();
-                                }
-                            });
-                        }));
-                    }
-                });
-            }),
-            on_save_editor: Rc::new(move |window, cx| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                let _ = weak_save.update(cx, |p, cx| {
-                    p.save_vault_editor(window, cx);
-                });
-            }),
-            on_cancel_editor: Rc::new(move |window, cx| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                let _ = weak_cancel.update(cx, |p, cx| {
-                    p.vault_ui.clear_sensitive_editor(window, cx);
-                    p.focus_for_trigger(
-                        cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
-                        window,
-                        cx,
-                    );
-                    cx.notify();
-                });
-            }),
-            on_toggle_editor_submit: Rc::new(move |cx| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                let _ = weak_ed_sub.update(cx, |p, cx| {
-                    p.vault_ui.editor_auto_submit = !p.vault_ui.editor_auto_submit;
-                    cx.notify();
-                });
-            }),
-            on_toggle_passphrase_mask: Rc::new({
-                let weak_pm = cx.weak_entity();
-                move |window, cx| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    let _ = weak_pm.update(cx, |p, cx| {
-                        p.vault_ui.toggle_passphrase_mask(window, cx);
-                        cx.notify();
-                    });
-                }
-            }),
-            on_toggle_editor_pass_mask: Rc::new({
-                let weak_em = cx.weak_entity();
-                move |window, cx| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    let _ = weak_em.update(cx, |p, cx| {
-                        p.vault_ui.toggle_editor_pass_mask(window, cx);
-                        cx.notify();
-                    });
-                }
-            }),
-            on_generate_password: Rc::new({
-                let weak_gen = cx.weak_entity();
-                move |window, cx| {
-                    if was_blind_drag_consumed() {
-                        return;
-                    }
-                    let _ = weak_gen.update(cx, |p, cx| {
-                        p.vault_ui.fill_generated_password(window, cx);
-                        cx.notify();
-                    });
-                }
-            }),
-            on_set_editor_category: Rc::new(move |category, cx| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                let _ = weak_set_cat.update(cx, |p, cx| {
-                    p.vault_ui.editor_category = category;
-                    cx.notify();
-                });
-            }),
-            on_copy_username: Rc::new(move |id, cx| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                let _ = weak_copy_u.update(cx, |p, cx| {
-                    p.copy_vault_username_by_id(id, cx);
-                });
-            }),
-            on_copy_password: Rc::new(move |id, cx| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                let _ = weak_copy_p.update(cx, |p, cx| {
-                    p.copy_vault_password_by_id(id, cx);
-                });
-            }),
-            on_copy_totp: Rc::new(move |id, cx| {
-                if was_blind_drag_consumed() {
-                    return;
-                }
-                let _ = weak_copy_t.update(cx, |p, cx| {
-                    p.copy_vault_totp_by_id(id, cx);
-                });
-            }),
-        };
+        let weak = cx.weak_entity();
+        let on_action: VaultActionHandler = Rc::new(move |action, window, cx| {
+            if was_blind_drag_consumed() {
+                return;
+            }
+            let _ = weak.update(cx, |panel, cx| {
+                panel.dispatch_vault_action(action, window, cx);
+            });
+        });
 
         let editor_password_snapshot = self.vault_ui.pass_input.read(cx).value().to_string();
         let revealed_password = if self.vault_ui.reveal_password {
@@ -994,7 +881,7 @@ impl HistoryPanel {
             },
             &self.vault_ui,
             palette,
-            &callbacks,
+            &on_action,
         )
     }
 }

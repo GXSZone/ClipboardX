@@ -6,11 +6,12 @@ use cbx_engine::format_bytes;
 use cbx_model::{BadgeTone, ClipItem, ClipKind, DsRadius, DsType, SmartSubtype};
 use cbx_ui_primitives::{
     AppIcon, COMPACT_TOOLTIP_SHOW_DELAY, ThemePalette, app_icon, build_compact_tooltip,
-    inter_font_family, spx, was_blind_drag_consumed,
+    inter_font_family, reset_blind_drag_click_guard, spx, was_blind_drag_consumed,
 };
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, FontWeight, SharedString, div, px};
+use gpui_kit::{AnyElement, App, FontWeight, MouseButton, SharedString, div, px};
 
+use crate::i18n::is_zh_locale;
 use crate::platform_bridge::ui_weight_bold;
 
 use super::media_file::format_file_paths_for_copy;
@@ -18,12 +19,6 @@ use super::{
     MAX_PREVIEW_TEXT_BYTES, PreparedPreview, PreviewCallbacks, PreviewRenderProps,
     format_relative_time,
 };
-
-fn is_zh_locale() -> bool {
-    crate::i18n::current_locale()
-        .to_ascii_lowercase()
-        .starts_with("zh")
-}
 
 fn render_top_utility_chip(
     id: &'static str,
@@ -55,6 +50,9 @@ fn render_top_utility_chip(
             palette.accent_green_ink
         } else {
             palette.text_secondary
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, _| {
+            reset_blind_drag_click_guard();
         })
         .on_click(move |_, _, cx| {
             if !was_blind_drag_consumed() {
@@ -115,6 +113,9 @@ pub(super) fn render_clean_top_meta(
                 .line_height(px(spx(ui_scale, DsType::MICRO_LH)))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.accent_blue_ink)
+                .on_mouse_down(MouseButton::Left, |_, _, _| {
+                    reset_blind_drag_click_guard();
+                })
                 .on_click(move |_, win, cx| {
                     if !was_blind_drag_consumed() {
                         jump_cb(jump_id, win, cx);
@@ -309,6 +310,9 @@ pub(super) fn render_clean_top_meta(
                             } else {
                                 palette.text_secondary
                             })
+                            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                reset_blind_drag_click_guard();
+                            })
                             .on_click(move |_, _, cx| {
                                 if !was_blind_drag_consumed() {
                                     set_fit_cb(false, cx);
@@ -341,6 +345,9 @@ pub(super) fn render_clean_top_meta(
                                 palette.accent_blue
                             } else {
                                 palette.text_secondary
+                            })
+                            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                reset_blind_drag_click_guard();
                             })
                             .on_click({
                                 let set_actual_cb = Rc::clone(&callbacks.on_set_image_fit_mode);
@@ -386,6 +393,9 @@ pub(super) fn render_clean_top_meta(
                         .line_height(px(spx(ui_scale, 14.0)))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.accent_amber_ink)
+                        .on_mouse_down(MouseButton::Left, |_, _, _| {
+                            reset_blind_drag_click_guard();
+                        })
                         .on_click(move |_, win, cx| {
                             if !was_blind_drag_consumed() {
                                 restore_cb(restore_id, win, cx);
@@ -523,6 +533,9 @@ pub(super) fn render_clean_top_meta(
             .line_height(px(spx(ui_scale, 14.0)))
             .font_weight(FontWeight::MEDIUM)
             .text_color(palette.accent_blue)
+            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                reset_blind_drag_click_guard();
+            })
             .on_click(move |_, win, cx| {
                 if !was_blind_drag_consumed() {
                     jump_cb(jump_id, win, cx);

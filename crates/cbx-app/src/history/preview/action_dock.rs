@@ -6,6 +6,8 @@
 
 use std::rc::Rc;
 
+use crate::i18n::is_zh_locale;
+
 use cbx_model::{ClipItem, ClipKind, DsRadius, DsType, LayoutSpec, SmartSubtype};
 use cbx_ui_primitives::{
     AppIcon, COMPACT_TOOLTIP_SHOW_DELAY, KitIcon, ThemePalette, action_dock_secondary_btn,
@@ -18,12 +20,6 @@ use gpui_kit::{
 };
 
 use super::{PreparedPreview, PreviewCallbacks, PreviewRenderProps};
-
-fn is_zh_locale() -> bool {
-    crate::i18n::current_locale()
-        .to_ascii_lowercase()
-        .starts_with("zh")
-}
 
 /// Responsive label/icon collapse tier for the right-pane Action Dock.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]

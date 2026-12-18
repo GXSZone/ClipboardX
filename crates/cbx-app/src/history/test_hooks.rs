@@ -155,3 +155,94 @@ impl HistoryPanel {
         self.exit_batch_manage_mode(cx);
     }
 }
+
+#[cfg(test)]
+mod regression_tests {
+    use std::cell::RefCell;
+    use std::rc::Rc;
+
+    use cbx_model::{ClipItemId, FilterTab};
+    use cbx_shell_fsm::FocusTarget;
+    use gpui_kit::{AppContext, Entity, Styled, VisualTestContext, px, size};
+
+    use super::*;
+    use crate::headless_ui_tests::{IsolatedTestDir, acquire_headless_ui_test_lock, ingest_text};
+    use crate::history::{ActiveOverlay, preview_text_fingerprint};
+    use crate::runtime::AppRuntime;
+
+    #[test]
+    fn preview_text_fingerprint_is_content_addressed_not_pointer_addressed() {
+        let a = String::from("identical preview text payload");
+        let b = a.clone();
+        assert_ne!(a.as_ptr(), b.as_ptr());
+        assert_eq!(preview_text_fingerprint(&a), preview_text_fingerprint(&b));
+        assert_ne!(
+            preview_text_fingerprint(&a),
+            preview_text_fingerprint("different preview text payload")
+        );
+        assert_eq!(ActiveOverlay::None.focus_target(), None);
+        assert_eq!(
+            ActiveOverlay::LanDrop.focus_target(),
+            Some(FocusTarget::ModalEditor)
+        );
+        assert_eq!(
+            ActiveOverlay::ToolboxPopover.focus_target(),
+            Some(FocusTarget::ContextPopover)
+        );
+    }
+
+    #[gpui_kit::test]
+    fn counterexample_select_index_and_select_tab_clear_stale_inline_editors(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        let _lock = acquire_headless_ui_test_lock();
+        cx.update(gpui_kit::init);
+        let dir = IsolatedTestDir::new("history_inline_editors");
+        let root = dir.path();
+        let paths = cbx_engine::AppPaths::from_root_with_meta(
+            root.clone(),
+            root,
+            cbx_engine::DataDirSource::Portable,
+        );
+        let Ok(runtime) = AppRuntime::new_for_headless_ui_test_with_paths(paths) else {
+            return;
+        };
+        ingest_text(&runtime, "first-clip", "Notes", 1_700_000_001_000);
+        ingest_text(&runtime, "second-clip", "Editor", 1_700_000_002_000);
+
+        let slot: Rc<RefCell<Option<Entity<HistoryPanel>>>> = Rc::new(RefCell::new(None));
+        let capture = Rc::clone(&slot);
+        let rt = Rc::clone(&runtime);
+        let handle = cx.open_window(size(px(760.0), px(520.0)), move |window, cx| {
+            let panel = cx.new(|cx| HistoryPanel::new(rt, Rc::new(|_| {}), window, cx));
+            *capture.borrow_mut() = Some(panel.clone());
+            gpui_kit::base::Root::new(panel, window, cx).bg(gpui_kit::transparent_black())
+        });
+        let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+        let Some(panel) = slot.borrow().clone() else {
+            return;
+        };
+
+        vcx.update(|_window, cx| {
+            panel.update(cx, |p, cx| {
+                p.refresh_items(cx);
+                p.group_editing_id = Some(ClipItemId(1));
+                p.sync_focus_stack();
+                assert_eq!(p.focus_stack.current(), FocusTarget::ModalEditor);
+                p.select_index(1, cx);
+                assert_eq!(
+                    p.group_editing_id, None,
+                    "selecting another row must close stale group_editing_id"
+                );
+                p.content_editing_id = Some(ClipItemId(2));
+                p.switch_filter_tab(FilterTab::Text, cx);
+                assert_eq!(
+                    p.content_editing_id, None,
+                    "switching tabs must close stale content_editing_id"
+                );
+                p.sync_focus_stack();
+                assert_eq!(p.focus_stack.current(), FocusTarget::ClipList);
+            });
+        });
+    }
+}

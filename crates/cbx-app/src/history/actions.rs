@@ -423,63 +423,80 @@ impl HistoryPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> bool {
-        if self.is_lan_drop_open() {
-            self.close_lan_drop_modal(window, cx);
-            return true;
-        }
-        if self.is_color_picker_open() {
-            self.close_color_picker(window, cx);
-            return true;
-        }
-        if self.batch_group_modal_open {
-            self.close_batch_group_modal(window, cx);
-            return true;
-        }
-        if self.confirm_clear_open {
-            self.confirm_clear_open = false;
-            self.scoped_clear_ids = None;
-            self.focus_for_trigger(SearchFocusTrigger::SubmodalDismissed, window, cx);
-            cx.notify();
-            return true;
-        }
-        if self.close_toolbox_popover() {
-            cx.notify();
-            return true;
-        }
-        if self.text_clean_popover_open {
-            self.text_clean_popover_open = false;
-            self.text_clean_hovered_kind = None;
-            cx.notify();
-            return true;
-        }
-        if self.is_group_popover_open() {
-            if self.is_group_popover_interactive_submode() {
-                self.cancel_popover_group_mode(window, cx);
-            } else {
-                self.close_group_popover();
-                cx.notify();
+        self.sync_focus_stack();
+        match self.active_overlay() {
+            super::ActiveOverlay::LanDrop => {
+                self.close_lan_drop_modal(window, cx);
+                self.sync_focus_stack();
+                return true;
             }
-            return true;
-        }
-        if self.external_context_anchor_row.is_some() {
-            self.external_context_anchor_row = None;
-            (self.on_request)(PanelRequest::CloseExternalContextMenu);
-            cx.notify();
-            return true;
-        }
-        if self.vault_ui.editor_open {
-            self.vault_ui.clear_sensitive_editor(window, cx);
-            self.focus_for_trigger(SearchFocusTrigger::SubmodalDismissed, window, cx);
-            cx.notify();
-            return true;
-        }
-        if self.content_editing_id.is_some() {
-            self.close_content_editor(window, cx);
-            return true;
-        }
-        if self.alias_editing_id.is_some() || self.group_editing_id.is_some() {
-            self.close_note_and_group_editor(window, cx);
-            return true;
+            super::ActiveOverlay::ColorPicker => {
+                self.close_color_picker(window, cx);
+                self.sync_focus_stack();
+                return true;
+            }
+            super::ActiveOverlay::BatchGroup => {
+                self.close_batch_group_modal(window, cx);
+                self.sync_focus_stack();
+                return true;
+            }
+            super::ActiveOverlay::ConfirmClear => {
+                self.confirm_clear_open = false;
+                self.scoped_clear_ids = None;
+                self.focus_for_trigger(SearchFocusTrigger::SubmodalDismissed, window, cx);
+                self.sync_focus_stack();
+                cx.notify();
+                return true;
+            }
+            super::ActiveOverlay::ToolboxPopover => {
+                if self.close_toolbox_popover() {
+                    self.sync_focus_stack();
+                    cx.notify();
+                }
+                return true;
+            }
+            super::ActiveOverlay::TextCleanPopover => {
+                self.text_clean_popover_open = false;
+                self.text_clean_hovered_kind = None;
+                self.sync_focus_stack();
+                cx.notify();
+                return true;
+            }
+            super::ActiveOverlay::GroupPopover => {
+                if self.is_group_popover_interactive_submode() {
+                    self.cancel_popover_group_mode(window, cx);
+                } else {
+                    self.close_group_popover();
+                    cx.notify();
+                }
+                self.sync_focus_stack();
+                return true;
+            }
+            super::ActiveOverlay::ExternalContextMenu => {
+                self.external_context_anchor_row = None;
+                (self.on_request)(PanelRequest::CloseExternalContextMenu);
+                self.sync_focus_stack();
+                cx.notify();
+                return true;
+            }
+            super::ActiveOverlay::VaultEditor => {
+                self.vault_ui.clear_sensitive_editor(window, cx);
+                self.focus_for_trigger(SearchFocusTrigger::SubmodalDismissed, window, cx);
+                self.sync_focus_stack();
+                cx.notify();
+                return true;
+            }
+            super::ActiveOverlay::ContentEditor => {
+                self.close_content_editor(window, cx);
+                self.sync_focus_stack();
+                return true;
+            }
+            super::ActiveOverlay::OrganizeEditor => {
+                self.close_note_and_group_editor(window, cx);
+                self.sync_focus_stack();
+                return true;
+            }
+            super::ActiveOverlay::None => {}
         }
         let pass_focused = self
             .vault_ui

@@ -297,39 +297,39 @@ pub(crate) const fn default_category_for_tab(tab: VaultFilterTab) -> VaultCatego
     }
 }
 
-/// Callback type aliases for vault UI interactions.
-pub type VaultWindowCb = Rc<dyn Fn(&mut Window, &mut App)>;
+/// Callback type aliases for vault list row interactions and unified pane action dispatch.
 pub type VaultEntryActionCb = Rc<dyn Fn(VaultEntryId, &mut App)>;
-pub type VaultEntryEditCb = Rc<dyn Fn(VaultEntryId, &mut Window, &mut App)>;
 pub type RowIndexCb = Rc<dyn Fn(usize, &mut App)>;
 pub type RowHoverCb = Rc<dyn Fn(usize, bool, &mut App)>;
 pub type RowContextMenuCb = Rc<dyn Fn(usize, gpui_kit::Point<gpui_kit::Pixels>, &mut App)>;
-pub type VaultCategoryCb = Rc<dyn Fn(VaultCategory, &mut App)>;
 pub type VaultFilterTabCb = Rc<dyn Fn(VaultFilterTab, &mut App)>;
 
-/// Callbacks triggered from interactive vault detail, editor, and lock cards.
-#[derive(Clone)]
-pub struct VaultCallbacks {
-    pub on_unlock_passphrase: VaultWindowCb,
-    pub on_unlock_trusted: VaultWindowCb,
-    pub on_reset_vault: VaultWindowCb,
-    pub on_lock: VaultWindowCb,
-    pub on_autofill: Rc<dyn Fn(VaultEntryId, AutofillAction)>,
-    pub on_toggle_reveal: Rc<dyn Fn(&mut App)>,
-    pub on_toggle_entry_submit: VaultEntryActionCb,
-    pub on_edit_entry: VaultEntryEditCb,
-    pub on_delete_entry: VaultEntryActionCb,
-    pub on_save_editor: VaultWindowCb,
-    pub on_cancel_editor: VaultWindowCb,
-    pub on_toggle_editor_submit: Rc<dyn Fn(&mut App)>,
-    pub on_toggle_passphrase_mask: VaultWindowCb,
-    pub on_toggle_editor_pass_mask: VaultWindowCb,
-    pub on_generate_password: VaultWindowCb,
-    pub on_set_editor_category: VaultCategoryCb,
-    pub on_copy_username: VaultEntryActionCb,
-    pub on_copy_password: VaultEntryActionCb,
-    pub on_copy_totp: VaultEntryActionCb,
+/// Single typed action enum emitted by vault lock, detail, and editor surfaces.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum VaultAction {
+    UnlockPassphrase,
+    UnlockTrusted,
+    ResetVault,
+    Lock,
+    Autofill(VaultEntryId, AutofillAction),
+    ToggleReveal,
+    ToggleEntrySubmit(VaultEntryId),
+    EditEntry(VaultEntryId),
+    DeleteEntry(VaultEntryId),
+    SaveEditor,
+    CancelEditor,
+    ToggleEditorSubmit,
+    TogglePassphraseMask,
+    ToggleEditorPassMask,
+    GeneratePassword,
+    SetEditorCategory(VaultCategory),
+    CopyUsername(VaultEntryId),
+    CopyPassword(VaultEntryId),
+    CopyTotp(VaultEntryId),
 }
+
+/// Shared single-closure dispatcher replacing the former 19-field vault callback bag.
+pub type VaultActionHandler = Rc<dyn Fn(VaultAction, &mut Window, &mut App)>;
 
 /// Interaction callbacks wired to each rendered vault list row.
 pub struct VaultRowActions {
@@ -387,7 +387,7 @@ pub const fn resolve_vault_right_pane_mode(
 }
 
 pub(super) fn is_english_locale() -> bool {
-    crate::i18n::current_locale().eq_ignore_ascii_case("en-US")
+    !crate::i18n::is_zh_locale()
 }
 
 /// Evaluates password strength into `(segments 0..=4, label)` based on length and character diversity.
@@ -436,7 +436,7 @@ pub fn render_vault_right_pane(
     props: VaultPaneProps<'_>,
     state: &VaultUiState,
     palette: &ThemePalette,
-    callbacks: &VaultCallbacks,
+    on_action: &VaultActionHandler,
 ) -> AnyElement {
     let ui_scale = normalize_ui_scale(props.ui_scale);
     let locked_props = LockedCardProps {
@@ -452,13 +452,13 @@ pub fn render_vault_right_pane(
         state.editor_open,
         props.selected_entry.is_some(),
     ) {
-        VaultRightPaneMode::Locked => render_locked_card(locked_props, state, palette, callbacks),
+        VaultRightPaneMode::Locked => render_locked_card(locked_props, state, palette, on_action),
         VaultRightPaneMode::Editor => render_editor_card(
             state,
             props.editor_password_value,
             ui_scale,
             palette,
-            callbacks,
+            on_action,
         ),
         VaultRightPaneMode::Empty => render_empty_vault_island(ui_scale, palette),
         VaultRightPaneMode::Detail => {
@@ -480,10 +480,10 @@ pub fn render_vault_right_pane(
                         right_pane_width: effective_right_w,
                     },
                     palette,
-                    callbacks,
+                    on_action,
                 )
             } else {
-                render_locked_card(locked_props, state, palette, callbacks)
+                render_locked_card(locked_props, state, palette, on_action)
             }
         }
     }

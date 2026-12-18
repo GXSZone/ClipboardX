@@ -1,6 +1,7 @@
 //! Shared floating modal shells, dismissible backdrops, and tonal action buttons reused
 //! across history dialogs, batch operations, context menus, and the LAN quick-drop modal.
 
+use cbx_shell_fsm::FocusTarget;
 use cbx_ui_primitives::{
     ThemePalette, is_blind_dragging, reset_blind_drag_click_guard, spx, was_blind_drag_consumed,
 };
@@ -9,6 +10,53 @@ use gpui_kit::{
     AnyElement, App, ClickEvent, Div, FontWeight, Hsla, MouseButton, MouseDownEvent, SharedString,
     Stateful, Window, div, px,
 };
+
+/// Single highest-priority transient overlay or inline editor active inside `HistoryPanel`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum ActiveOverlay {
+    None,
+    LanDrop,
+    ColorPicker,
+    BatchGroup,
+    ConfirmClear,
+    ToolboxPopover,
+    TextCleanPopover,
+    GroupPopover,
+    ExternalContextMenu,
+    VaultEditor,
+    ContentEditor,
+    OrganizeEditor,
+}
+
+impl ActiveOverlay {
+    pub(super) const fn focus_target(self) -> Option<FocusTarget> {
+        match self {
+            Self::None => None,
+            Self::LanDrop
+            | Self::ColorPicker
+            | Self::BatchGroup
+            | Self::ConfirmClear
+            | Self::VaultEditor
+            | Self::ContentEditor
+            | Self::OrganizeEditor => Some(FocusTarget::ModalEditor),
+            Self::ToolboxPopover
+            | Self::TextCleanPopover
+            | Self::GroupPopover
+            | Self::ExternalContextMenu => Some(FocusTarget::ContextPopover),
+        }
+    }
+}
+
+/// Computes a deterministic content fingerprint for readonly preview textarea synchronization
+/// without relying on heap pointer addresses that can alias after reallocations.
+pub(super) fn preview_text_fingerprint(text: &str) -> u64 {
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in text.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(0x0100_0000_01b3);
+    }
+    hash
+}
 
 /// Borderless elevated floating modal card (`r=14 bg_window modal_menu_shadows`) that absorbs
 /// pointer presses so clicking inside does not trigger the outer backdrop dismiss handler.

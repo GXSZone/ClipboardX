@@ -43,6 +43,9 @@ fn editor_toolbar_pill(
         .line_height(px(spx(ui_scale, 13.0)))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
+        .on_mouse_down(MouseButton::Left, |_, _, _| {
+            reset_blind_drag_click_guard();
+        })
         .on_click(move |ev, win, cx| {
             if !was_blind_drag_consumed() {
                 on_click(ev, win, cx);
