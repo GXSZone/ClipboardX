@@ -671,11 +671,7 @@ fn extract_binary_from_zip_with_limit(
         if fallback_idx.is_none()
             && (name.eq_ignore_ascii_case(&target_lower)
                 || name.eq_ignore_ascii_case("ClipboardX.exe")
-                || name.eq_ignore_ascii_case("clipboardx-app.exe")
-                || name.eq_ignore_ascii_case("cbx-app.exe")
-                || name.eq_ignore_ascii_case("clipboardx")
-                || name == "clipboardx-app"
-                || name == "cbx-app")
+                || name.eq_ignore_ascii_case("clipboardx"))
         {
             fallback_idx = Some(idx);
         }
