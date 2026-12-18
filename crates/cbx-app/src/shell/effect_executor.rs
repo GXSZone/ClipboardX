@@ -495,7 +495,7 @@ pub(super) fn can_exit_ephemeral_ui_worker(shell: &ShellController, cx: &App) ->
 /// ephemeral UI worker process.
 pub(super) fn handoff_and_exit_ephemeral_ui_worker(shell: &mut ShellController, cx: &mut App) {
     shell.runtime.flush_pending_config();
-    if let Some(ipc) = shell.runtime.worker_ipc.as_ref() {
+    if shell.runtime.host.is_remote_daemon() {
         let cfg = shell.runtime.snapshot_config();
         let caps = static_capabilities();
         let show_native_capsule = caps.supports_native_standby_capsule()
@@ -517,8 +517,15 @@ pub(super) fn handoff_and_exit_ephemeral_ui_worker(shell: &mut ShellController, 
             .unwrap_or_else(|| matches!(cfg.portable.theme_mode, cbx_model::ThemeMode::AlwaysDark));
         let queue_snap = shell.runtime.paste_queue_snapshot();
         let queue_remaining = queue_snap.total.saturating_sub(queue_snap.cursor);
-        ipc.notify_paste_queue_changed(queue_remaining);
-        let _ = ipc.prepare_standby_handoff(show_native_capsule, capsule_bounds, is_dark);
+        shell
+            .runtime
+            .host
+            .notify_paste_queue_changed(queue_remaining);
+        let _ = shell.runtime.host.prepare_standby_handoff(
+            show_native_capsule,
+            capsule_bounds,
+            is_dark,
+        );
     }
     shell.shutdown_and_quit(cx);
 }

@@ -13,7 +13,7 @@ use cbx_model::{ClipboardXError, SingleInstanceWakeup};
 use cbx_platform::{PlatformBundle, SystemBackend, send_single_instance_wakeup};
 use cbx_updater::{UpdateRecoveryNotice, UpdateStartupGuard};
 
-use crate::{daemon, diagnose, logging, runtime};
+use crate::{daemon, diagnose, logging};
 
 pub(crate) fn detect_saved_locale(config_path: &Path) -> &'static str {
     let Ok(raw) = std::fs::read_to_string(config_path) else {
@@ -313,7 +313,7 @@ fn resolve_relaunch_executable() -> Option<PathBuf> {
 
 /// Both the log handle and single-instance lock must be released before this call.
 pub(crate) fn relaunch_if_requested(cli_args: &[String]) {
-    if !runtime::take_relaunch_on_exit() {
+    if !daemon::shared::take_relaunch_on_exit() {
         return;
     }
     let Some(exe) = resolve_relaunch_executable() else {

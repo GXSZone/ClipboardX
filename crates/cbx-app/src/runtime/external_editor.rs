@@ -640,7 +640,7 @@ mod tests {
         );
         // Fresh files are kept for 1h window, while zero-age purge removes abandoned files.
         assert_eq!(
-            crate::runtime::background_workers::prune_stale_editor_scratch_dir(
+            crate::host::background_workers::prune_stale_editor_scratch_dir(
                 &dir,
                 std::time::Duration::from_secs(3600),
             ),
@@ -648,7 +648,7 @@ mod tests {
         );
         assert!(scratch.is_file());
         assert_eq!(
-            crate::runtime::background_workers::prune_stale_editor_scratch_dir(
+            crate::host::background_workers::prune_stale_editor_scratch_dir(
                 &dir,
                 std::time::Duration::ZERO,
             ),

@@ -26,8 +26,9 @@ use cbx_platform::{
 };
 use cbx_shell_fsm::SequentialPasteQueue;
 
-use super::config_persister::should_skip_captured_payload;
-use super::{UiEvent, UiWakeupSlot, trigger_ui_wakeup};
+use crate::daemon::shared::{dir_size, should_skip_captured_payload};
+
+use super::HistoryUpdatedHook;
 
 /// Idle duration after which the lazily spawned OCR worker thread exits to release its stack,
 /// warm plugin subprocesses, and thread-local allocator caches until the next OCR request arrives.
@@ -266,8 +267,7 @@ pub(crate) struct ClipboardWatcherDeps {
     pub(crate) writes_since_prune: Arc<AtomicUsize>,
     pub(crate) paste_queue: Arc<Mutex<SequentialPasteQueue>>,
     pub(crate) on_queue_captured: Option<Arc<dyn Fn(ClipItemId) + Send + Sync>>,
-    pub(crate) ui_tx: Sender<UiEvent>,
-    pub(crate) ui_wakeup: UiWakeupSlot,
+    pub(crate) on_history_updated: HistoryUpdatedHook,
 }
 
 /// Starts the background OS clipboard watcher with duplicate-burst coalescing, sensitive/regex
@@ -288,8 +288,7 @@ pub(crate) fn start_background_clipboard_watcher(
         writes_since_prune,
         paste_queue,
         on_queue_captured,
-        ui_tx,
-        ui_wakeup,
+        on_history_updated,
     } = deps;
     let platform_for_watch = Arc::clone(&platform);
     let coalescer = Arc::new(Mutex::new(ClipboardCoalescer::default()));
@@ -331,8 +330,7 @@ pub(crate) fn start_background_clipboard_watcher(
                         if let Some(cb) = on_queue_captured.as_ref() {
                             cb(id);
                         }
-                        let _ = ui_tx.send(UiEvent::HistoryUpdated);
-                        trigger_ui_wakeup(&ui_wakeup);
+                        on_history_updated();
                     }
                     if is_image_event
                         && cfg_snap.portable.auto_ocr_native
@@ -470,16 +468,16 @@ pub(crate) fn prune_stale_editor_scratch_dir(data_dir: &Path, max_age: Duration)
 pub(crate) fn prune_transient_disk_caches(data_dir: &Path, updates_dir: &Path) -> u64 {
     let staging_dir = data_dir.join("paste_staging");
     let scratch_dir = data_dir.join("editor_scratch");
-    let before_aux = super::dir_size(&staging_dir)
-        .saturating_add(super::dir_size(&scratch_dir))
-        .saturating_add(super::dir_size(updates_dir));
+    let before_aux = dir_size(&staging_dir)
+        .saturating_add(dir_size(&scratch_dir))
+        .saturating_add(dir_size(updates_dir));
     let logs_reclaimed = crate::logging::prune_inactive_logs_to_budget(&data_dir.join("logs"));
     let _ = prune_paste_staging_dir(data_dir);
     let _ = prune_stale_editor_scratch_dir(data_dir, Duration::from_secs(60 * 60));
     let _ = cbx_updater::prune_stale_updates_dir(updates_dir, Duration::from_secs(60 * 60));
-    let after_aux = super::dir_size(&staging_dir)
-        .saturating_add(super::dir_size(&scratch_dir))
-        .saturating_add(super::dir_size(updates_dir));
+    let after_aux = dir_size(&staging_dir)
+        .saturating_add(dir_size(&scratch_dir))
+        .saturating_add(dir_size(updates_dir));
     logs_reclaimed.saturating_add(before_aux.saturating_sub(after_aux))
 }
 
@@ -489,8 +487,7 @@ pub(crate) struct OcrWorkerDeps {
     pub(crate) config: Arc<ArcSwap<AppConfig>>,
     pub(crate) ocr_registry: Arc<OcrRuntimeRegistry>,
     pub(crate) ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
-    pub(crate) ui_tx: Sender<UiEvent>,
-    pub(crate) ui_wakeup: UiWakeupSlot,
+    pub(crate) on_history_updated: HistoryUpdatedHook,
 }
 
 /// Thread-local warm OCR provider cache owned by the lazy OCR worker thread.
@@ -755,8 +752,7 @@ fn process_ocr_item(
                 );
             }
             if was_in_flight {
-                let _ = deps.ui_tx.send(UiEvent::HistoryUpdated);
-                trigger_ui_wakeup(&deps.ui_wakeup);
+                (deps.on_history_updated)();
             }
             return;
         }
@@ -792,8 +788,7 @@ fn process_ocr_item(
         {
             tracing::warn!(error = %err, "failed to store OCR text");
         }
-        let _ = deps.ui_tx.send(UiEvent::HistoryUpdated);
-        trigger_ui_wakeup(&deps.ui_wakeup);
+        (deps.on_history_updated)();
     }
     if touched_payload {
         deps.platform.system.trim_allocator_caches();

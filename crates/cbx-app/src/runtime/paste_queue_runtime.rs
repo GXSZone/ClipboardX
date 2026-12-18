@@ -1,8 +1,6 @@
 //! Runtime orchestration for the sequential paste queue: batch loading from multi-select,
 //! continuous copy-capture enqueueing, deletion synchronization, and step-by-step verified paste.
 
-use std::sync::Arc;
-
 use cbx_model::{ClipItemId, ClipboardWriteBatch, ClipboardXError, PasteActionMode, PlatformError};
 use cbx_shell_fsm::{PasteQueueSnapshot, QueueAdvanceOutcome};
 
@@ -50,9 +48,7 @@ impl AppRuntime {
                 q.set_capture_recording(target)
             })
             .unwrap_or(false);
-        if let Some(ipc) = self.worker_ipc.as_ref() {
-            ipc.set_paste_queue_recording(next);
-        }
+        self.host.set_paste_queue_recording(next);
         if next {
             self.push_toast(crate::t!("queue.recording_on_toast").into_owned());
         }
@@ -85,10 +81,8 @@ impl AppRuntime {
                 active
             })
             .unwrap_or(false);
-        if let Some(ipc) = self.worker_ipc.as_ref() {
-            ipc.set_paste_queue_recording(false);
-            ipc.notify_paste_queue_changed(0);
-        }
+        self.host.set_paste_queue_recording(false);
+        self.host.notify_paste_queue_changed(0);
         if was_active {
             self.push_toast(crate::t!("queue.cleared_toast").into_owned());
         }
@@ -213,18 +207,8 @@ impl AppRuntime {
         );
         self.emit_paste_or_copy_sound_cue(&cfg, false);
         if cfg.portable.paste_mode == PasteActionMode::AutoPaste && self.capabilities().auto_paste {
-            if let Some(ipc) = self.worker_ipc.as_ref() {
-                ipc.auto_paste(token, "sequential-queue-paste");
-            } else {
-                self.paste_executor.enqueue_verify_and_paste(
-                    Arc::clone(&self.platform),
-                    token,
-                    "sequential-queue-paste",
-                    Arc::clone(&self.pending_toast),
-                    self.ui_tx.clone(),
-                    Arc::clone(&self.ui_wakeup),
-                );
-            }
+            self.host
+                .dispatch_auto_paste(token, "sequential-queue-paste");
         }
         if let QueueAdvanceOutcome::Completed {
             completed_total, ..

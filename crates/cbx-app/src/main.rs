@@ -24,6 +24,7 @@ mod headless_sync_tests;
 #[cfg(test)]
 mod headless_ui_tests;
 pub mod history;
+pub mod host;
 pub mod i18n;
 pub mod image_registry;
 pub mod logging;
@@ -127,7 +128,7 @@ fn run_sync_webdav_once(cli_args: &[String]) -> ExitCode {
             _ => cbx_sync::SyncDirection::Bidirectional,
         })
         .unwrap_or(cbx_sync::SyncDirection::Bidirectional);
-    match crate::runtime::storage_worker::run_webdav_sync_once_headless(
+    match crate::host::storage_worker::run_webdav_sync_once_headless(
         &paths, &cfg, &caps, trigger, direction,
     ) {
         Ok(Some(report)) => {

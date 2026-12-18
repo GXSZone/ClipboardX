@@ -15,9 +15,9 @@ use cbx_platform::{AutofillAction, PlatformBundle};
 
 pub(crate) use crate::daemon::paste_worker::PasteExecutor;
 
-use super::confidential_scrubber::ConfidentialClipboardScrubber;
 use super::config_persister::{push_toast_to_slot, toast_message_for_platform_error};
 use super::{AppRuntime, PendingToastSlot, UiEvent, UiWakeupSlot};
+use crate::host::confidential_scrubber::ConfidentialClipboardScrubber;
 
 /// Pure dispatch decision for Stage-2 synthetic auto-paste after Stage-1 clipboard write succeeds.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -187,18 +187,7 @@ impl AppRuntime {
             .ok()
             .and_then(|mut guard| guard.take());
         if let Some((token, label)) = pending {
-            if let Some(ipc) = self.worker_ipc.as_ref() {
-                ipc.auto_paste(token, label);
-                return;
-            }
-            self.paste_executor.enqueue_verify_and_paste(
-                Arc::clone(&self.platform),
-                token,
-                label,
-                Arc::clone(&self.pending_toast),
-                self.ui_tx.clone(),
-                Arc::clone(&self.ui_wakeup),
-            );
+            self.host.dispatch_auto_paste(token, label);
         }
     }
 
@@ -340,13 +329,7 @@ impl AppRuntime {
     /// platform-standard confidential/history-exclusion markers, silent copy (no audio cue),
     /// and a 30-second auto-clear scrub if the clipboard content remains unchanged.
     pub fn write_vault_secret_to_clipboard(&self, secret: &str) -> Result<(), PlatformError> {
-        if let Some(ipc) = self.worker_ipc.as_ref() {
-            return ipc.write_confidential_text(secret);
-        }
-        self.platform.write_confidential_text(secret)?;
-        let seq = self.platform.clipboard.sequence_number();
-        self.confidential_scrubber.arm(secret, seq);
-        Ok(())
+        self.host.write_confidential_text(secret)
     }
 
     /// Writes `payload` to the OS clipboard with internal loop-guard marking and plays
@@ -436,34 +419,8 @@ impl AppRuntime {
         }
         let restore = cfg.portable.restore_clipboard_after_autofill;
         let token = self.current_foreground_target();
-        if let Some(ipc) = self.worker_ipc.as_ref().cloned() {
-            let engine = self.engine.clone();
-            let ui_tx = self.ui_tx.clone();
-            let ui_wakeup = Arc::clone(&self.ui_wakeup);
-            self.paste_executor
-                .enqueue(move || match engine.load_vault_secret(id) {
-                    Ok(secret) => ipc.vault_autofill(token, &secret, action, restore),
-                    Err(err) => {
-                        tracing::warn!(error = %err, "vault secret on-demand lookup failed");
-                        let _ = ui_tx.send(UiEvent::HistoryUpdated);
-                        super::trigger_ui_wakeup(&ui_wakeup);
-                    }
-                });
-            return;
-        }
-        self.paste_executor
-            .enqueue_vault_autofill(VaultAutofillRequest {
-                engine: self.engine.clone(),
-                platform: Arc::clone(&self.platform),
-                confidential_scrubber: self.confidential_scrubber.clone(),
-                id,
-                token,
-                action,
-                restore,
-                toast_slot: Arc::clone(&self.pending_toast),
-                ui_tx: self.ui_tx.clone(),
-                ui_wakeup: Arc::clone(&self.ui_wakeup),
-            });
+        self.host
+            .dispatch_vault_autofill(id, token, action, restore);
     }
 }
 

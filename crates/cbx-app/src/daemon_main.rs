@@ -9,30 +9,9 @@
 
 pub mod daemon;
 pub mod diagnose;
+pub mod host;
 pub mod i18n;
 pub mod logging;
-
-/// Minimal zero-GUI runtime module facade sharing the exact storage boundary, confidential
-/// scrubber, and background worker modules with `clipboardx` without importing any UI toolkit.
-pub mod runtime {
-    pub(crate) mod background_workers;
-    pub(crate) mod confidential_scrubber;
-    pub mod storage_worker;
-
-    pub(crate) mod config_persister {
-        pub(crate) use crate::daemon::shared::should_skip_captured_payload;
-    }
-
-    /// Minimal UI event placeholder consumed by shared clipboard/OCR background workers.
-    #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-    pub enum UiEvent {
-        HistoryUpdated,
-    }
-
-    pub(crate) use crate::daemon::shared::{
-        UiWakeupSlot, dir_size, take_relaunch_on_exit, trigger_ui_wakeup,
-    };
-}
 
 use std::io::Write;
 use std::path::PathBuf;

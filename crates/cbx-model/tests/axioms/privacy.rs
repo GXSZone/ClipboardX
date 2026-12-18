@@ -122,9 +122,8 @@ fn disk_budget_log_cap_migration_exclusions_and_sqlite_wal_limit_enforced() {
 
     let runtime_mod =
         fs::read_to_string(root.join("crates/cbx-app/src/runtime/mod.rs")).unwrap_or_default();
-    let bg_workers =
-        fs::read_to_string(root.join("crates/cbx-app/src/runtime/background_workers.rs"))
-            .unwrap_or_default();
+    let bg_workers = fs::read_to_string(root.join("crates/cbx-app/src/host/background_workers.rs"))
+        .unwrap_or_default();
     assert!(
         runtime_mod.contains("prune_stale_updates_dir")
             && bg_workers.contains("prune_stale_updates_dir")

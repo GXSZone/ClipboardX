@@ -433,7 +433,7 @@ fn cbx_app_enforces_single_focus_driver_single_storage_boundary_and_binary_name(
                     idx + 1
                 );
             }
-            if rel != "runtime/storage_worker.rs" {
+            if rel != "host/storage_worker.rs" {
                 for store_ctor in [
                     "HistoryStore::open",
                     "VaultStore::new",
@@ -469,8 +469,10 @@ fn thin_daemon_host_forbids_gpu_and_ui_toolkit_imports() {
     );
 
     let daemon_dir = root.join("crates/cbx-app/src/daemon");
+    let host_dir = root.join("crates/cbx-app/src/host");
     let mut files = Vec::new();
     collect_rs_files(&daemon_dir, &mut files);
+    collect_rs_files(&host_dir, &mut files);
     files.push(root.join("crates/cbx-app/src/daemon_main.rs"));
     assert!(
         !files.is_empty(),
