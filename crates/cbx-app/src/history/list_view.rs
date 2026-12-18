@@ -316,7 +316,7 @@ fn build_vault_row_actions(
 }
 
 impl HistoryPanel {
-    pub(super) fn arm_timeline_jump_hover_guard(&mut self, now: Instant) {
+    pub(super) fn arm_hover_selection_deadzone(&mut self, now: Instant) {
         self.pointer_hovered_index = None;
         let cursor = self.runtime.platform.display.cursor_screen_pos();
         self.hover_deadzone.arm(cursor, now);

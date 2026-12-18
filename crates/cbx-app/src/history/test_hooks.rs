@@ -141,4 +141,17 @@ impl HistoryPanel {
     pub(crate) fn test_toast_message(&self) -> Option<String> {
         self.toast_banner.as_ref().map(|b| b.message.clone())
     }
+
+    pub(crate) fn test_fetch_limit(&self) -> usize {
+        self.fetch_limit
+    }
+
+    pub(crate) fn test_set_fetch_limit(&mut self, limit: usize, cx: &mut Context<'_, Self>) {
+        self.fetch_limit = limit;
+        self.refresh_items(cx);
+    }
+
+    pub(crate) fn test_exit_batch_manage_mode(&mut self, cx: &mut Context<'_, Self>) {
+        self.exit_batch_manage_mode(cx);
+    }
 }

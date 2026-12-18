@@ -459,24 +459,21 @@ impl ShellController {
                     cfg.effective_slim_width()
                 };
 
-            // Flush any deferred background snapshots before `handle.update` invokes
-            // `refresh_items`, so waking from hidden/fullscreen state never renders a stale page.
+            // Flush deferred snapshots before updating UI so waking from hidden/capsule never renders stale data.
             self.runtime.engine.set_ui_visible(true);
             self.runtime.notify_panel_summoned_for_sync();
-            // Never invoke `window.resize` or `window.activate_window` synchronously inside
-            // `handle.update` because moving or activating across monitors triggers synchronous
-            // Win32 `WM_DISPLAYCHANGE` / `WM_DPICHANGED` callbacks that re-enter GPUI's borrowed `AppCell`.
+            // Defer window resize/activate outside `handle.update` so Win32 DPI callbacks never re-enter GPUI.
             let res = handle.update(cx, |_, window, cx| {
                 live_scale = window.scale_factor().max(0.5);
                 view.update(cx, |ws, cx| {
                     is_pinned = ws.is_window_pinned();
-                    if reposition_to_cursor && ws.stage != FloatingStage::FullPanel {
+                    let started_in_capsule = ws.stage != FloatingStage::FullPanel;
+                    if reposition_to_cursor && started_in_capsule {
                         let _ = ws.cancel_pending_geometry();
                         ws.stage = FloatingStage::FullPanel;
                     }
-                    was_capsule_standby = !was_hidden
-                        && !reposition_to_cursor
-                        && ws.stage != FloatingStage::FullPanel;
+                    was_capsule_standby =
+                        !was_hidden && !reposition_to_cursor && started_in_capsule;
                     if was_capsule_standby && let Some(target) = settings_target {
                         ws.prepare_settings_target_for_capsule_expand(target, window, cx);
                         ws.restore_full_panel(true, false, window, cx);
@@ -485,7 +482,9 @@ impl ShellController {
                         if let Some(target) = settings_target {
                             ws.open_settings_target(target, window, cx);
                         } else {
-                            if ws.history_snapshot_dirty && !was_capsule_standby {
+                            if (was_hidden || started_in_capsule) && !was_capsule_standby {
+                                ws.reset_history_for_panel_summon(cx);
+                            } else if ws.history_snapshot_dirty && !was_capsule_standby {
                                 ws.history_snapshot_dirty = false;
                                 ws.history.update(cx, |h, cx| h.refresh_items(cx));
                             }
