@@ -9,6 +9,7 @@ mod hotkeys;
 mod ocr;
 mod privacy;
 mod release_notes;
+mod release_notes_md;
 mod shared;
 mod storage;
 mod storage_location;

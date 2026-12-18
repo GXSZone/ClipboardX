@@ -580,6 +580,13 @@ impl AppRuntime {
             .unwrap_or_default()
     }
 
+    #[cfg(test)]
+    pub(crate) fn test_set_update_status(&self, status: UpdateStatus) {
+        if let Ok(mut guard) = self.update_status.lock() {
+            *guard = status;
+        }
+    }
+
     /// Signals the background auto-sync worker that the main panel was just summoned so an
     /// asynchronous, cooldown-gated pull can fetch fresh remote items without blocking UI open.
     pub fn notify_panel_summoned_for_sync(&self) {

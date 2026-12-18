@@ -22,7 +22,7 @@ use crate::platform_bridge::ui_weight_bold;
 use crate::runtime::UpdateStatus;
 
 use super::SettingsView;
-use super::release_notes::{parse_release_notes_sections, render_summary_changelog_well};
+use super::release_notes::{parse_release_notes, render_summary_changelog_well};
 use super::shared::{
     SegmentedTrackSpec, SettingsTitleStyle, SettingsTypography, bento_horizontal_card,
     card_action_btn, spx, status_banner, title_subtitle_stack, tone_badge,
@@ -482,11 +482,18 @@ impl SettingsView {
             (palette.accent_green_soft, palette.accent_green_ink)
         };
         let published_date = info.published_date().to_owned();
-        let sections = parse_release_notes_sections(&info.notes, cfg.locale);
-        let total_bullets: usize = sections.iter().map(|sec| sec.items.len()).sum();
+        let parsed_notes = parse_release_notes(&info.notes, cfg.locale);
 
-        let summary_well =
-            render_summary_changelog_well(&sections, total_bullets, cfg.locale, s, palette);
+        let summary_well = render_summary_changelog_well(
+            &parsed_notes,
+            cfg.locale,
+            s,
+            palette,
+            cx.listener(|this, _, _, cx| {
+                this.release_notes_expanded = true;
+                cx.notify();
+            }),
+        );
 
         let rt_apply = Rc::clone(&self.runtime);
         let rt_dl = Rc::clone(&self.runtime);
@@ -581,7 +588,7 @@ impl SettingsView {
                         &primary_label,
                         27.0,
                         12.0,
-                        10.0,
+                        SettingsTypography::CONTROL_LABEL_PX,
                         palette.accent_blue,
                         palette.accent_on_primary,
                         bold_weight,
@@ -607,8 +614,8 @@ impl SettingsView {
                             "about-update-later-btn",
                             &crate::t!("settings.about.restart_later"),
                             27.0,
-                            9.0,
-                            9.5,
+                            10.0,
+                            SettingsTypography::CONTROL_LABEL_PX,
                             palette.bg_control_secondary,
                             palette.text_secondary,
                             FontWeight::MEDIUM,
@@ -623,8 +630,8 @@ impl SettingsView {
                             "about-update-ignore-btn",
                             &crate::t!("settings.about.ignore_version"),
                             27.0,
-                            9.0,
-                            9.5,
+                            10.0,
+                            SettingsTypography::CONTROL_LABEL_PX,
                             palette.bg_control_secondary,
                             palette.text_tertiary,
                             FontWeight::MEDIUM,
@@ -643,8 +650,8 @@ impl SettingsView {
                         "about-update-recheck-btn",
                         &crate::t!("settings.about.recheck_btn"),
                         27.0,
-                        9.0,
-                        9.5,
+                        10.0,
+                        SettingsTypography::CONTROL_LABEL_PX,
                         palette.bg_control_secondary,
                         palette.text_secondary,
                         FontWeight::MEDIUM,

@@ -115,23 +115,56 @@ def generate_from_git_log(prev_tag: str, current_tag: str) -> str:
     return "\n".join(parts).strip()
 
 
+MAX_MANIFEST_NOTES_BYTES = 16_384
+
+
+def _trim_markdown_section(section: str, max_bytes: int) -> str:
+    kept: list[str] = []
+    used_bytes = 0
+    prev_blank = False
+    for raw_line in section.splitlines():
+        line = raw_line.rstrip()
+        stripped = line.strip()
+        if stripped.startswith("**Full Changelog**") or stripped.startswith("Full Changelog:"):
+            continue
+        if not stripped:
+            if not kept or prev_blank:
+                continue
+            prev_blank = True
+            kept.append("")
+            used_bytes += 1
+            continue
+        prev_blank = False
+        encoded_len = len(line.encode("utf-8")) + 1
+        if used_bytes + encoded_len > max_bytes:
+            break
+        kept.append(line)
+        used_bytes += encoded_len
+    while kept and not kept[-1].strip():
+        kept.pop()
+    return "\n".join(kept)
+
+
 def build_manifest_summary(body: str, current_tag: str) -> str:
-    sections = re.split(r"(?m)^\s*---\s*$", body)
-    rendered_sections: list[str] = []
-    for section in sections:
-        bullet_lines: list[str] = []
-        for line in section.splitlines():
-            stripped = line.strip()
-            if stripped.startswith(("- ", "* ")):
-                cleaned = stripped[2:].replace("**", "").strip()
-                if cleaned:
-                    bullet_lines.append(f"• {cleaned}")
-            if len(bullet_lines) >= 6:
-                break
-        if bullet_lines:
-            rendered_sections.append("\n".join(bullet_lines))
-    if rendered_sections:
-        return "\n\n".join(rendered_sections)
+    """Build structured bilingual Markdown for the signed update manifest.
+
+    Preserves summary blockquotes (`>`), category headings (`###`), inline
+    Markdown (`**bold**`, `` `code` ``), and horizontal bilingual dividers (`---`)
+    so the in-app release notes viewer renders full structured typography while
+    staying within a bounded byte budget.
+    """
+    raw_sections = [s.strip() for s in re.split(r"(?m)^\s*---\s*$", body) if s.strip()]
+    if not raw_sections:
+        return f"ClipboardX {current_tag} release"
+
+    per_section_budget = max(2048, (MAX_MANIFEST_NOTES_BYTES - 16 * len(raw_sections)) // len(raw_sections))
+    cleaned_sections = [
+        trimmed
+        for s in raw_sections
+        if (trimmed := _trim_markdown_section(s, per_section_budget))
+    ]
+    if cleaned_sections:
+        return "\n\n---\n\n".join(cleaned_sections)
     return f"ClipboardX {current_tag} release"
 
 

@@ -268,29 +268,36 @@ fn is_generic_placeholder_notes(notes: &str, version: &str) -> bool {
 }
 
 fn extract_notes_from_release_body(body: &str) -> Option<String> {
+    const MAX_FALLBACK_NOTES_BYTES: usize = 16_384;
     let mut lines = Vec::new();
+    let mut used_bytes = 0usize;
+    let mut prev_blank = false;
+
     for raw in body.lines() {
-        let trimmed = raw.trim();
-        if trimmed.is_empty()
-            || trimmed.starts_with('#')
-            || trimmed.starts_with("**Full Changelog**")
-            || trimmed.starts_with("Full Changelog:")
-        {
+        let line = raw.trim_end();
+        let trimmed = line.trim();
+        if trimmed.starts_with("**Full Changelog**") || trimmed.starts_with("Full Changelog:") {
             continue;
         }
-        let cleaned = trimmed
-            .strip_prefix("- ")
-            .or_else(|| trimmed.strip_prefix("* "))
-            .or_else(|| trimmed.strip_prefix("• "))
-            .unwrap_or(trimmed)
-            .replace("**", "");
-        let cleaned = cleaned.trim();
-        if !cleaned.is_empty() {
-            lines.push(format!("• {cleaned}"));
+        if trimmed.is_empty() {
+            if lines.is_empty() || prev_blank {
+                continue;
+            }
+            prev_blank = true;
+            lines.push(String::new());
+            used_bytes = used_bytes.saturating_add(1);
+            continue;
         }
-        if lines.len() >= 8 {
+        prev_blank = false;
+        let next_bytes = line.len().saturating_add(1);
+        if used_bytes.saturating_add(next_bytes) > MAX_FALLBACK_NOTES_BYTES {
             break;
         }
+        lines.push(line.to_owned());
+        used_bytes = used_bytes.saturating_add(next_bytes);
+    }
+    while lines.last().is_some_and(|l| l.trim().is_empty()) {
+        lines.pop();
     }
     if lines.is_empty() {
         None
@@ -461,11 +468,13 @@ mod tests {
         ));
         assert!(!is_generic_placeholder_notes("• 新增收藏功能", "0.3.2"));
 
-        let body = "### ✨ 新功能\n- **收藏功能**：支持星标收藏\n- 修复若干问题\n\n**Full Changelog**: https://github.com/GXSZone/ClipboardX/compare/v0.3.1...v0.3.2";
+        let body = "> 版本导语\n\n### ✨ 新功能\n- **收藏功能**：支持 `Star` 星标收藏\n- 修复若干问题\n\n**Full Changelog**: https://github.com/GXSZone/ClipboardX/compare/v0.3.1...v0.3.2";
         let extracted = extract_notes_from_release_body(body);
         assert_eq!(
             extracted.as_deref(),
-            Some("• 收藏功能：支持星标收藏\n• 修复若干问题")
+            Some(
+                "> 版本导语\n\n### ✨ 新功能\n- **收藏功能**：支持 `Star` 星标收藏\n- 修复若干问题"
+            )
         );
     }
 }
