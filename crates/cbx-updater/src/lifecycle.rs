@@ -528,7 +528,7 @@ pub fn apply_staged_update(
             appimage_path: appimage_override.as_deref(),
         },
         system,
-        |target| spawn_relaunch_process(target, system),
+        spawn_relaunch_process,
         |url| {
             system
                 .open_external_url(url)
@@ -612,10 +612,8 @@ fn apply_staged_update_with(
     }
 }
 
-fn spawn_relaunch_process(target: &Path, system: &dyn SystemBackend) -> bool {
-    let mut cmd = Command::new(target);
-    let _ = system;
-    cmd.spawn().is_ok()
+fn spawn_relaunch_process(target: &Path) -> bool {
+    Command::new(target).spawn().is_ok()
 }
 
 fn is_windows_msi_installer(path: &Path) -> bool {

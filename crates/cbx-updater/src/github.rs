@@ -28,8 +28,6 @@ struct GitHubReleaseDto {
     #[serde(default)]
     html_url: String,
     #[serde(default)]
-    body: String,
-    #[serde(default)]
     assets: Vec<GitHubAssetDto>,
 }
 
@@ -204,11 +202,6 @@ impl GitHubUpdateClient {
                 if rel.html_url.starts_with("https://") {
                     verified.release_url = rel.html_url;
                 }
-                if is_generic_placeholder_notes(&verified.notes, &verified.version)
-                    && let Some(fallback) = extract_notes_from_release_body(&rel.body)
-                {
-                    verified.notes = fallback;
-                }
                 return Ok(Some(verified));
             }
         }
@@ -253,56 +246,6 @@ impl GitHubUpdateClient {
             .map_err(|err| UpdaterError::Network(format_http_error(&err)))?;
 
         self.evaluate_manifest_json(&manifest_json, channel)
-    }
-}
-
-fn is_generic_placeholder_notes(notes: &str, version: &str) -> bool {
-    let trimmed = notes.trim();
-    if trimmed.is_empty() {
-        return true;
-    }
-    let clean_ver = version.trim_start_matches(['v', 'V']);
-    trimmed.eq_ignore_ascii_case(&format!("ClipboardX v{clean_ver} release"))
-        || trimmed.eq_ignore_ascii_case(&format!("ClipboardX {clean_ver} release"))
-        || trimmed.eq_ignore_ascii_case(&format!("ClipboardX v{clean_ver}"))
-}
-
-fn extract_notes_from_release_body(body: &str) -> Option<String> {
-    const MAX_FALLBACK_NOTES_BYTES: usize = 16_384;
-    let mut lines = Vec::new();
-    let mut used_bytes = 0usize;
-    let mut prev_blank = false;
-
-    for raw in body.lines() {
-        let line = raw.trim_end();
-        let trimmed = line.trim();
-        if trimmed.starts_with("**Full Changelog**") || trimmed.starts_with("Full Changelog:") {
-            continue;
-        }
-        if trimmed.is_empty() {
-            if lines.is_empty() || prev_blank {
-                continue;
-            }
-            prev_blank = true;
-            lines.push(String::new());
-            used_bytes = used_bytes.saturating_add(1);
-            continue;
-        }
-        prev_blank = false;
-        let next_bytes = line.len().saturating_add(1);
-        if used_bytes.saturating_add(next_bytes) > MAX_FALLBACK_NOTES_BYTES {
-            break;
-        }
-        lines.push(line.to_owned());
-        used_bytes = used_bytes.saturating_add(next_bytes);
-    }
-    while lines.last().is_some_and(|l| l.trim().is_empty()) {
-        lines.pop();
-    }
-    if lines.is_empty() {
-        None
-    } else {
-        Some(lines.join("\n"))
     }
 }
 
@@ -461,20 +404,77 @@ mod tests {
     }
 
     #[test]
-    fn falls_back_to_release_body_when_manifest_notes_are_generic() {
-        assert!(is_generic_placeholder_notes(
-            "ClipboardX v0.3.1 release",
-            "0.3.1"
-        ));
-        assert!(!is_generic_placeholder_notes("• 新增收藏功能", "0.3.2"));
-
-        let body = "> 版本导语\n\n### ✨ 新功能\n- **收藏功能**：支持 `Star` 星标收藏\n- 修复若干问题\n\n**Full Changelog**: https://github.com/GXSZone/ClipboardX/compare/v0.3.1...v0.3.2";
-        let extracted = extract_notes_from_release_body(body);
-        assert_eq!(
-            extracted.as_deref(),
-            Some(
-                "> 版本导语\n\n### ✨ 新功能\n- **收藏功能**：支持 `Star` 星标收藏\n- 修复若干问题"
-            )
+    fn counterexample_signed_placeholder_notes_are_preserved_without_unsigned_override() {
+        let signing_key = SigningKey::from_bytes(&[19u8; 32]);
+        let pub_hex = hex::encode(signing_key.verifying_key().to_bytes());
+        let sha = "bbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbbb";
+        let sig_hex = hex::encode(
+            signing_key
+                .sign(&canonical_asset_signing_bytes(
+                    "0.8.18",
+                    "windows-x86_64",
+                    sha,
+                ))
+                .to_bytes(),
         );
+
+        let mut assets = BTreeMap::new();
+        assets.insert(
+            "windows-x86_64".to_owned(),
+            ManifestAsset {
+                url: "https://github.com/GXSZone/ClipboardX/releases/download/v0.8.18/clipboardx-windows-x86_64.zip".to_owned(),
+                sha256_hex: sha.to_owned(),
+                signature_hex: sig_hex,
+                size_bytes: 2048,
+            },
+        );
+
+        // Even when signed notes are terse or look like a generic placeholder, the client must
+        // strictly return the Ed25519-authenticated notes and never pull unsigned release body text.
+        for signed_notes in [
+            "",
+            "ClipboardX v0.8.18 release",
+            "ClipboardX 0.8.18 release",
+            "### Signed highlights\n- Verified fix",
+        ] {
+            let mut manifest = SignedUpdateManifest {
+                schema_version: 2,
+                version: "0.8.18".to_owned(),
+                channel: UpdateChannel::Stable,
+                published_at: "2026-12-18T00:00:00Z".to_owned(),
+                notes: signed_notes.to_owned(),
+                assets: assets.clone(),
+                manifest_signature_hex: None,
+            };
+            let manifest_msg = crate::manifest::canonical_manifest_signing_bytes(&manifest);
+            manifest.manifest_signature_hex =
+                Some(hex::encode(signing_key.sign(&manifest_msg).to_bytes()));
+            let json = serde_json::to_string(&manifest).unwrap_or_default();
+
+            let client = GitHubUpdateClient::new("0.8.17")
+                .with_platform_key("windows-x86_64")
+                .with_public_key_hex(&pub_hex);
+            let evaluated = client
+                .evaluate_manifest_json(&json, UpdateChannel::Stable)
+                .ok()
+                .flatten();
+            assert_eq!(
+                evaluated.as_ref().map(|r| r.notes.as_str()),
+                Some(signed_notes)
+            );
+        }
+
+        // Release DTO deserialization deliberately ignores unsigned `body` payloads.
+        let dto: Result<GitHubReleaseDto, _> = serde_json::from_str(
+            r#"{
+                "tag_name": "v0.8.18",
+                "draft": false,
+                "prerelease": false,
+                "html_url": "https://github.com/GXSZone/ClipboardX/releases/tag/v0.8.18",
+                "body": "UNTRUSTED PHISHING BODY",
+                "assets": []
+            }"#,
+        );
+        assert!(dto.is_ok());
     }
 }
