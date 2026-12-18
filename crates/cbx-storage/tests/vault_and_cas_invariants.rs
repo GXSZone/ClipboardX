@@ -145,7 +145,7 @@ fn formal_cas_blob_reference_conservation_across_dedup_pending_eviction_and_gc()
 
     // Favorite B and prune by max_days so unpinned C enters pending_eviction while its CAS blob
     // remains conserved until final purge.
-    assert!(store.toggle_pin(id_b).is_ok());
+    assert!(store.toggle_favorite(id_b).is_ok());
     let policy = RetentionPolicy {
         max_days: 1,
         max_items: 100,
@@ -270,14 +270,14 @@ fn formal_dual_connection_sqlite_data_version_tracks_cross_process_writes() {
     // Local write on the worker connection must NOT mutate worker's own PRAGMA data_version,
     // while Daemon's sibling connection DOES observe a newer data_version.
     let d_before = daemon_store.data_version().unwrap_or(0);
-    assert!(worker_store.toggle_pin(daemon_id).is_ok());
+    assert!(worker_store.toggle_favorite(daemon_id).is_ok());
     let d_after = daemon_store.data_version().unwrap_or(0);
     assert_ne!(d_after, d_before);
     assert_eq!(
         daemon_store
             .get_item(daemon_id)
             .ok()
-            .map(|it| it.summary.is_pinned),
+            .map(|it| it.summary.is_favorite),
         Some(true)
     );
 

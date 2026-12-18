@@ -3,13 +3,14 @@
 //! Tracks active external applications (`_NET_ACTIVE_WINDOW`, `WM_CLASS`, `_NET_WM_NAME`,
 //! `_NET_CLIENT_LIST`, `_NET_WM_STATE_FULLSCREEN`), verifies and restores foreground focus
 //! (`_NET_ACTIVE_WINDOW` + `XSetInputFocus`), and positions/hit-tests the hover-preview and
-//! tray popups via `cbx_model::{global_window_roles, global_window_chrome}`.
+//! tray popups via `cbx_platform_shared::{global_window_roles, global_window_chrome}`.
 
 use cbx_model::{
     ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement, PlatformError, ScreenRect,
-    WindowRole, global_window_chrome, global_window_roles,
+    WindowRole,
 };
 use cbx_platform_shared::WindowFocusBackend;
+use cbx_platform_shared::{global_window_chrome, global_window_roles};
 pub use cbx_platform_shared::{parse_net_workarea_quads, parse_wm_class_bytes};
 
 /// Isolated Linux X11 foreground focus tracking and auxiliary popup coordination backend.
@@ -86,9 +87,9 @@ mod imp {
     use cbx_model::{
         ActiveWindowInfo, BASE_DPI, ForegroundWindowToken, HoverPopupPlacement, PlatformError,
         RoundedBox, WindowRole, compute_hover_popup_layout, compute_transient_popup_origin,
-        global_window_chrome, global_window_roles, point_in_rect, rect_covers_display,
-        select_work_area_for_point,
+        point_in_rect, rect_covers_display, select_work_area_for_point,
     };
+    use cbx_platform_shared::{global_window_chrome, global_window_roles};
 
     use super::{
         compute_x11_transient_popup_outer_frame, parse_wm_class_bytes, resolve_x11_app_identity,

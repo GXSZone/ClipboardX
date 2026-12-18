@@ -260,7 +260,7 @@ fn regression_real_sticky_columns_and_group_pinning_to_favorites() -> TestResult
         svc.query_summaries(FilterTab::All, Some(scratch_group_id), "", false, 20)?;
     assert_eq!(scratch_items.len(), 1);
     assert_eq!(scratch_items[0].preview_text, "normal-unpinned-negative");
-    assert!(!scratch_items[0].is_pinned);
+    assert!(!scratch_items[0].is_favorite);
     Ok(())
 }
 

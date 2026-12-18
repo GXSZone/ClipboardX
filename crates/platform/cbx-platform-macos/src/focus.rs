@@ -6,11 +6,10 @@ use std::sync::atomic::{AtomicI32, Ordering};
 
 #[cfg(not(target_os = "macos"))]
 use cbx_model::{ActiveWindowInfo, HoverPopupPlacement};
-use cbx_model::{
-    ForegroundWindowToken, PlatformError, ScreenRect, expand_visual_bounds_by_shadow_margin,
-};
+use cbx_model::{ForegroundWindowToken, PlatformError, ScreenRect};
 #[cfg(any(not(target_os = "macos"), test))]
 use cbx_platform_shared::WindowFocusBackend;
+use cbx_platform_shared::expand_visual_bounds_by_shadow_margin;
 
 const NS_WINDOW_COLLECTION_BEHAVIOR_CAN_JOIN_ALL_SPACES: usize = 1 << 0;
 const NS_WINDOW_COLLECTION_BEHAVIOR_MOVE_TO_ACTIVE_SPACE: usize = 1 << 1;
@@ -221,11 +220,13 @@ mod macos_impl {
 
     use cbx_model::{
         ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement, PlatformError, ScreenRect,
-        WindowRole, compute_hover_popup_layout, compute_transient_popup_origin,
-        global_window_chrome, global_window_roles, main_window_interactive_box, point_in_rect,
+        WindowRole, compute_hover_popup_layout, compute_transient_popup_origin, point_in_rect,
         rect_covers_display,
     };
     use cbx_platform_shared::WindowFocusBackend;
+    use cbx_platform_shared::{
+        global_window_chrome, global_window_roles, main_window_interactive_box,
+    };
 
     use super::{
         COMPANION_UI_PID, MacosWindowFocusBackend, POPUP_VISIBLE_COLLECTION_BEHAVIOR,
@@ -1068,16 +1069,16 @@ impl WindowFocusBackend for MacosWindowFocusBackend {
     fn register_hover_preview_window(&self) {}
 
     fn reset_hover_preview_window(&self) {
-        cbx_model::global_window_roles().unregister(cbx_model::WindowRole::HoverPreview);
-        cbx_model::global_window_chrome().set_hover_card_rect_phys(None);
+        cbx_platform_shared::global_window_roles().unregister(cbx_model::WindowRole::HoverPreview);
+        cbx_platform_shared::global_window_chrome().set_hover_card_rect_phys(None);
     }
 
     fn register_tray_popup_window(&self) {}
 
     fn reset_tray_popup_window(&self) {
-        cbx_model::global_window_roles().unregister(cbx_model::WindowRole::TrayMenu);
-        cbx_model::global_window_chrome().set_tray_shadow_margin_phys(0);
-        cbx_model::global_window_chrome().set_transient_popup_hit_rects_phys(None);
+        cbx_platform_shared::global_window_roles().unregister(cbx_model::WindowRole::TrayMenu);
+        cbx_platform_shared::global_window_chrome().set_tray_shadow_margin_phys(0);
+        cbx_platform_shared::global_window_chrome().set_transient_popup_hit_rects_phys(None);
     }
 
     fn configure_transient_popup_window(
@@ -1088,7 +1089,7 @@ impl WindowFocusBackend for MacosWindowFocusBackend {
         _phys_visual_h: i32,
         phys_shadow_margin: i32,
     ) {
-        cbx_model::global_window_chrome().set_tray_shadow_margin_phys(phys_shadow_margin);
+        cbx_platform_shared::global_window_chrome().set_tray_shadow_margin_phys(phys_shadow_margin);
     }
 
     fn position_hover_preview_popup(&self, _placement: HoverPopupPlacement) -> bool {
@@ -1096,7 +1097,7 @@ impl WindowFocusBackend for MacosWindowFocusBackend {
     }
 
     fn hide_hover_preview_popup(&self) {
-        cbx_model::global_window_chrome().set_hover_card_rect_phys(None);
+        cbx_platform_shared::global_window_chrome().set_hover_card_rect_phys(None);
     }
 
     fn activate_hover_preview_popup(&self) {}
@@ -1203,7 +1204,7 @@ mod tests {
             ] {
                 let card = (l, t, l + w, t + h);
                 let (ox, oy, ow, oh) = compute_hover_popup_outer_frame_phys(card, margin);
-                let inset = cbx_model::inset_visual_rect_by_shadow_margin(
+                let inset = cbx_platform_shared::inset_visual_rect_by_shadow_margin(
                     (ox, oy, ox + ow, oy + oh),
                     margin,
                 );
@@ -1236,14 +1237,14 @@ mod tests {
         );
 
         let backend = MacosWindowFocusBackend::new();
-        cbx_model::global_window_chrome().set_tray_shadow_margin_phys(28);
+        cbx_platform_shared::global_window_chrome().set_tray_shadow_margin_phys(28);
         assert_eq!(
-            cbx_model::global_window_chrome().tray_shadow_margin_phys(),
+            cbx_platform_shared::global_window_chrome().tray_shadow_margin_phys(),
             28
         );
         backend.reset_tray_popup_window();
         assert_eq!(
-            cbx_model::global_window_chrome().tray_shadow_margin_phys(),
+            cbx_platform_shared::global_window_chrome().tray_shadow_margin_phys(),
             0
         );
     }

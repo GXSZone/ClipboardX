@@ -819,7 +819,7 @@ mod tests {
                 ocr_text: String::new(),
                 source_app_name: None,
                 byte_size: 0,
-                is_pinned: false,
+                is_favorite: false,
                 pin_order: None,
                 group_id: None,
                 created_at_ms: 0,

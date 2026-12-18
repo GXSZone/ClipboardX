@@ -702,7 +702,7 @@ impl HoverPreviewPopupView {
             .bg(if is_copied {
                 palette.accent_green_soft
             } else {
-                palette.bg_elevated
+                palette.bg_control_secondary
             })
             .hover(|s| if is_copied { s } else { s.bg(palette.bg_hover) })
             .text_size(px(9.5))
@@ -832,7 +832,7 @@ impl HoverPreviewPopupView {
                             .bg(if is_copied {
                                 palette.accent_green_soft
                             } else {
-                                palette.bg_elevated
+                                palette.bg_control_secondary
                             })
                             .hover(|s| if is_copied { s } else { s.bg(palette.bg_hover) })
                             .px(px(7.0))

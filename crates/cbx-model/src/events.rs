@@ -37,9 +37,6 @@ pub enum TrayAction {
     Quit,
 }
 
-/// Alias matching cross-crate tray menu action naming.
-pub type TrayMenuAction = TrayAction;
-
 /// Localized label snapshot for OS-native tray menus (Linux KSNI).
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct NativeTrayLabels {

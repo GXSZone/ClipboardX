@@ -10,7 +10,7 @@ use std::rc::Rc;
 use std::time::{Duration, Instant};
 
 use cbx_model::{
-    ClipItem, ClipItemId, ClipKind, ClipRowMeta, ClipboardPayload, HoverPopupPlacement,
+    ClipItem, ClipItemId, ClipKind, ClipSummary, ClipboardPayload, HoverPopupPlacement,
     SmartSubtype,
 };
 use cbx_ui_primitives::{
@@ -462,7 +462,7 @@ impl Render for HoverPreviewPopupView {
 
 fn empty_hover_preview_content() -> HoverPreviewContent {
     let item = ClipItem {
-        summary: ClipRowMeta {
+        summary: ClipSummary {
             id: ClipItemId(0),
             content_hash: String::new(),
             kind: ClipKind::Text,
@@ -473,7 +473,7 @@ fn empty_hover_preview_content() -> HoverPreviewContent {
             ocr_text: String::new(),
             thumb_ref: None,
             source_app_name: None,
-            is_pinned: false,
+            is_favorite: false,
             pin_order: None,
             group_id: None,
             use_count: 0,

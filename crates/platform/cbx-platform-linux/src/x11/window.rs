@@ -3,13 +3,11 @@
 //! Manages the main floating panel and pin-sticker windows via EWMH `_NET_ACTIVE_WINDOW`,
 //! `_NET_WM_PID`, `_NET_WM_STATE_ABOVE`, `_NET_WM_STATE_SKIP_TASKBAR`, `_NET_WM_STATE_SKIP_PAGER`,
 //! `_NET_WM_MOVERESIZE`, `XMapRaised`, `XUnmapWindow`, and `XMoveResizeWindow`, coordinating
-//! handles and chrome metrics through `cbx_model::{global_window_roles, global_window_chrome}`.
+//! handles and chrome metrics through `cbx_platform_shared::{global_window_roles, global_window_chrome}`.
 
-use cbx_model::{
-    BASE_DPI, ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole, global_window_chrome,
-    global_window_roles,
-};
+use cbx_model::{BASE_DPI, ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole};
 use cbx_platform_shared::WindowFrameBackend;
+use cbx_platform_shared::{global_window_chrome, global_window_roles};
 pub use cbx_platform_shared::{parse_net_workarea_quads, x11_moveresize_direction};
 
 /// Isolated Linux X11 window framing, visibility, topmost, and move/resize backend.
@@ -59,8 +57,9 @@ pub const fn outer_to_visual_rect(outer: ScreenRect, margin: i32) -> ScreenRect 
 mod imp {
     use cbx_model::{
         BASE_DPI, ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole, clamp_origin_in_work_area,
-        global_window_chrome, global_window_roles, select_work_area_for_point,
+        select_work_area_for_point,
     };
+    use cbx_platform_shared::{global_window_chrome, global_window_roles};
 
     use super::{
         motif_borderless_hints, outer_to_visual_rect, visual_to_outer_frame,

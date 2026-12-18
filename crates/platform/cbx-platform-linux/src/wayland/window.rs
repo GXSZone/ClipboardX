@@ -9,10 +9,10 @@
 
 use cbx_model::{
     ActiveWindowInfo, BASE_DPI, ForegroundWindowToken, HoverPopupPlacement, PlatformError,
-    ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole, global_window_chrome,
-    global_window_roles,
+    ScreenPoint, ScreenRect, WindowResizeEdge, WindowRole,
 };
 use cbx_platform_shared::{WindowFocusBackend, WindowFrameBackend};
+use cbx_platform_shared::{global_window_chrome, global_window_roles};
 
 /// Isolated pure-safe Linux native Wayland window framing backend.
 #[derive(Debug, Default, Clone, Copy)]

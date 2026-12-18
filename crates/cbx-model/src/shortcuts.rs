@@ -30,7 +30,7 @@ pub enum ShortcutAction {
     DeleteItem,
     BackspaceDelete,
     ForceDeleteItem,
-    ClearUnpinnedPrompt,
+    ClearUnprotectedPrompt,
     HideOrClearSearch,
     MovePinnedUp,
     MovePinnedDown,
@@ -46,153 +46,451 @@ pub enum ShortcutAction {
     PrevFilterTab,
 }
 
+/// Declarative SSOT specification row for a fixed (non-indexed) [`ShortcutAction`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct ShortcutSpec {
+    pub action: ShortcutAction,
+    pub wire_code: u32,
+    pub badge_cmd: &'static str,
+    pub badge_ctrl: &'static str,
+    pub cheatsheet_cmd: &'static str,
+    pub cheatsheet_ctrl: &'static str,
+    pub yields_to_non_empty_search: bool,
+    pub promotes_to_active_input: bool,
+}
+
+const fn spec(
+    action: ShortcutAction,
+    wire_code: u32,
+    badges: (&'static str, &'static str),
+    cheatsheets: (&'static str, &'static str),
+    yields_to_non_empty_search: bool,
+    promotes_to_active_input: bool,
+) -> ShortcutSpec {
+    ShortcutSpec {
+        action,
+        wire_code,
+        badge_cmd: badges.0,
+        badge_ctrl: badges.1,
+        cheatsheet_cmd: cheatsheets.0,
+        cheatsheet_ctrl: cheatsheets.1,
+        yields_to_non_empty_search,
+        promotes_to_active_input,
+    }
+}
+
+/// Single authoritative table defining badges, cheat-sheet labels, search-yielding rules,
+/// active-input promotion, and atomic ring-buffer wire codes for every fixed [`ShortcutAction`].
+pub const SHORTCUT_SPECS: &[ShortcutSpec] = &[
+    spec(
+        ShortcutAction::PasteOrAutofill,
+        1,
+        ("↵", "↵"),
+        ("Enter", "Enter"),
+        false,
+        false,
+    ),
+    spec(
+        ShortcutAction::PastePlainOrPasswordOnly,
+        2,
+        ("⇧↵", "⇧↵"),
+        ("Shift+Enter", "Shift+Enter"),
+        false,
+        false,
+    ),
+    spec(
+        ShortcutAction::CopyOnly,
+        3,
+        ("⌘C", "^C"),
+        ("⌘C", "Ctrl+C"),
+        true,
+        false,
+    ),
+    spec(
+        ShortcutAction::CopyOnlyAndDismiss,
+        4,
+        ("⌘↵", "^↵"),
+        ("⌘Enter", "Ctrl+Enter"),
+        false,
+        false,
+    ),
+    spec(
+        ShortcutAction::PinToScreen,
+        5,
+        ("⌘T", "^T"),
+        ("⌘T", "Ctrl+T"),
+        false,
+        false,
+    ),
+    spec(
+        ShortcutAction::ToggleTopPin,
+        6,
+        ("⌘P", "^P"),
+        ("⌘P", "Ctrl+P"),
+        false,
+        false,
+    ),
+    spec(
+        ShortcutAction::ToggleFavorite,
+        7,
+        ("⌘S", "^S"),
+        ("⌘S", "Ctrl+S"),
+        false,
+        false,
+    ),
+    spec(
+        ShortcutAction::CopyOcrText,
+        8,
+        ("⌘O", "^O"),
+        ("⌘O", "^O"),
+        false,
+        false,
+    ),
+    spec(
+        ShortcutAction::PasteVaultUsername,
+        9,
+        ("⌘U", "^U"),
+        ("⌘U", "^U"),
+        false,
+        false,
+    ),
+    spec(
+        ShortcutAction::EditContentOrVault,
+        10,
+        ("⌘E", "^E"),
+        ("⌘E", "Ctrl+E"),
+        false,
+        true,
+    ),
+    spec(
+        ShortcutAction::EditAlias,
+        11,
+        ("F2", "F2"),
+        ("F2", "F2"),
+        false,
+        true,
+    ),
+    spec(
+        ShortcutAction::MoveToGroup,
+        12,
+        ("⌘G", "^G"),
+        ("⌘G", "Ctrl+G"),
+        false,
+        true,
+    ),
+    spec(
+        ShortcutAction::ToggleGroupFilter,
+        13,
+        ("⌘K", "^K"),
+        ("⌘K", "Ctrl+K"),
+        false,
+        true,
+    ),
+    spec(
+        ShortcutAction::NewVaultEntry,
+        14,
+        ("⌘N", "^N"),
+        ("⌘N", "Ctrl+N"),
+        false,
+        true,
+    ),
+    spec(
+        ShortcutAction::FocusSearch,
+        15,
+        ("⌘F", "^F"),
+        ("⌘F", "Ctrl+F"),
+        false,
+        true,
+    ),
+    spec(
+        ShortcutAction::ToggleBatchSelectAll,
+        16,
+        ("⌘A", "^A"),
+        ("⌘A", "Ctrl+A"),
+        true,
+        false,
+    ),
+    spec(
+        ShortcutAction::UndoDelete,
+        17,
+        ("⌘Z", "^Z"),
+        ("⌘Z", "Ctrl+Z"),
+        true,
+        false,
+    ),
+    spec(
+        ShortcutAction::ToggleCompactMode,
+        18,
+        ("⌘\\", "^\\"),
+        ("⌘\\", "Ctrl+\\"),
+        false,
+        false,
+    ),
+    spec(
+        ShortcutAction::ToggleSpacePreview,
+        19,
+        ("Space", "Space"),
+        ("Space", "Space"),
+        true,
+        false,
+    ),
+    spec(
+        ShortcutAction::DeleteItem,
+        20,
+        ("Del", "Del"),
+        ("Del", "Del"),
+        true,
+        false,
+    ),
+    spec(
+        ShortcutAction::BackspaceDelete,
+        21,
+        ("Del", "Del"),
+        ("Del", "Del"),
+        true,
+        false,
+    ),
+    spec(
+        ShortcutAction::ForceDeleteItem,
+        22,
+        ("Del", "Del"),
+        ("Del", "Del"),
+        false,
+        false,
+    ),
+    spec(
+        ShortcutAction::ClearUnprotectedPrompt,
+        23,
+        ("⌘⇧⌫", "^⇧Del"),
+        ("⌘⇧⌫", "^⇧Del"),
+        false,
+        true,
+    ),
+    spec(
+        ShortcutAction::HideOrClearSearch,
+        24,
+        ("Esc", "Esc"),
+        ("Esc", "Esc"),
+        false,
+        false,
+    ),
+    spec(
+        ShortcutAction::MovePinnedUp,
+        25,
+        ("⌘⇧↑", "^⇧↑"),
+        ("⌘⇧↑", "^⇧↑"),
+        false,
+        false,
+    ),
+    spec(
+        ShortcutAction::MovePinnedDown,
+        26,
+        ("⌘⇧↓", "^⇧↓"),
+        ("⌘⇧↓", "^⇧↓"),
+        false,
+        false,
+    ),
+    spec(
+        ShortcutAction::ExtendSelectionUp,
+        27,
+        ("⇧↑", "⇧↑"),
+        ("⇧↑", "⇧↑"),
+        false,
+        false,
+    ),
+    spec(
+        ShortcutAction::ExtendSelectionDown,
+        28,
+        ("⇧↓", "⇧↓"),
+        ("⇧↓", "⇧↓"),
+        false,
+        false,
+    ),
+    spec(
+        ShortcutAction::SelectPrev,
+        29,
+        ("↑", "↑"),
+        ("↑", "↑"),
+        false,
+        false,
+    ),
+    spec(
+        ShortcutAction::SelectNext,
+        30,
+        ("↓", "↓"),
+        ("↓", "↓"),
+        false,
+        false,
+    ),
+    spec(
+        ShortcutAction::SelectPageUp,
+        31,
+        ("PgUp", "PgUp"),
+        ("PgUp", "PgUp"),
+        false,
+        false,
+    ),
+    spec(
+        ShortcutAction::SelectPageDown,
+        32,
+        ("PgDn", "PgDn"),
+        ("PgDn", "PgDn"),
+        false,
+        false,
+    ),
+    spec(
+        ShortcutAction::SelectFirst,
+        33,
+        ("Home", "Home"),
+        ("Home", "Home"),
+        true,
+        false,
+    ),
+    spec(
+        ShortcutAction::SelectLast,
+        34,
+        ("End", "End"),
+        ("End", "End"),
+        true,
+        false,
+    ),
+    spec(
+        ShortcutAction::NextFilterTab,
+        35,
+        ("Tab", "Tab"),
+        ("Tab", "Tab"),
+        false,
+        false,
+    ),
+    spec(
+        ShortcutAction::PrevFilterTab,
+        36,
+        ("⇧Tab", "⇧Tab"),
+        ("Shift+Tab", "Shift+Tab"),
+        false,
+        false,
+    ),
+];
+
+const QUICK_PASTE_BADGES_CMD: [&str; 9] = ["⌘1", "⌘2", "⌘3", "⌘4", "⌘5", "⌘6", "⌘7", "⌘8", "⌘9"];
+const QUICK_PASTE_BADGES_CTRL: [&str; 9] = ["^1", "^2", "^3", "^4", "^5", "^6", "^7", "^8", "^9"];
+
+const fn find_shortcut_spec(action: ShortcutAction) -> Option<&'static ShortcutSpec> {
+    let mut i = 0;
+    while i < SHORTCUT_SPECS.len() {
+        let entry = &SHORTCUT_SPECS[i];
+        if shortcut_action_eq(entry.action, action) {
+            return Some(entry);
+        }
+        i += 1;
+    }
+    None
+}
+
+const fn find_shortcut_by_wire_code(code: u32) -> Option<ShortcutAction> {
+    let mut i = 0;
+    while i < SHORTCUT_SPECS.len() {
+        if SHORTCUT_SPECS[i].wire_code == code {
+            return Some(SHORTCUT_SPECS[i].action);
+        }
+        i += 1;
+    }
+    None
+}
+
+const fn shortcut_action_eq(a: ShortcutAction, b: ShortcutAction) -> bool {
+    match (a, b) {
+        (ShortcutAction::PasteOrAutofill, ShortcutAction::PasteOrAutofill)
+        | (ShortcutAction::PastePlainOrPasswordOnly, ShortcutAction::PastePlainOrPasswordOnly)
+        | (ShortcutAction::CopyOnly, ShortcutAction::CopyOnly)
+        | (ShortcutAction::CopyOnlyAndDismiss, ShortcutAction::CopyOnlyAndDismiss)
+        | (ShortcutAction::PinToScreen, ShortcutAction::PinToScreen)
+        | (ShortcutAction::ToggleTopPin, ShortcutAction::ToggleTopPin)
+        | (ShortcutAction::ToggleFavorite, ShortcutAction::ToggleFavorite)
+        | (ShortcutAction::CopyOcrText, ShortcutAction::CopyOcrText)
+        | (ShortcutAction::PasteVaultUsername, ShortcutAction::PasteVaultUsername)
+        | (ShortcutAction::EditContentOrVault, ShortcutAction::EditContentOrVault)
+        | (ShortcutAction::EditAlias, ShortcutAction::EditAlias)
+        | (ShortcutAction::MoveToGroup, ShortcutAction::MoveToGroup)
+        | (ShortcutAction::ToggleGroupFilter, ShortcutAction::ToggleGroupFilter)
+        | (ShortcutAction::NewVaultEntry, ShortcutAction::NewVaultEntry)
+        | (ShortcutAction::FocusSearch, ShortcutAction::FocusSearch)
+        | (ShortcutAction::ToggleBatchSelectAll, ShortcutAction::ToggleBatchSelectAll)
+        | (ShortcutAction::UndoDelete, ShortcutAction::UndoDelete)
+        | (ShortcutAction::ToggleCompactMode, ShortcutAction::ToggleCompactMode)
+        | (ShortcutAction::ToggleSpacePreview, ShortcutAction::ToggleSpacePreview)
+        | (ShortcutAction::DeleteItem, ShortcutAction::DeleteItem)
+        | (ShortcutAction::BackspaceDelete, ShortcutAction::BackspaceDelete)
+        | (ShortcutAction::ForceDeleteItem, ShortcutAction::ForceDeleteItem)
+        | (ShortcutAction::ClearUnprotectedPrompt, ShortcutAction::ClearUnprotectedPrompt)
+        | (ShortcutAction::HideOrClearSearch, ShortcutAction::HideOrClearSearch)
+        | (ShortcutAction::MovePinnedUp, ShortcutAction::MovePinnedUp)
+        | (ShortcutAction::MovePinnedDown, ShortcutAction::MovePinnedDown)
+        | (ShortcutAction::ExtendSelectionUp, ShortcutAction::ExtendSelectionUp)
+        | (ShortcutAction::ExtendSelectionDown, ShortcutAction::ExtendSelectionDown)
+        | (ShortcutAction::SelectPrev, ShortcutAction::SelectPrev)
+        | (ShortcutAction::SelectNext, ShortcutAction::SelectNext)
+        | (ShortcutAction::SelectPageUp, ShortcutAction::SelectPageUp)
+        | (ShortcutAction::SelectPageDown, ShortcutAction::SelectPageDown)
+        | (ShortcutAction::SelectFirst, ShortcutAction::SelectFirst)
+        | (ShortcutAction::SelectLast, ShortcutAction::SelectLast)
+        | (ShortcutAction::NextFilterTab, ShortcutAction::NextFilterTab)
+        | (ShortcutAction::PrevFilterTab, ShortcutAction::PrevFilterTab) => true,
+        (ShortcutAction::QuickPasteIndex(x), ShortcutAction::QuickPasteIndex(y)) => x == y,
+        _ => false,
+    }
+}
+
 impl ShortcutAction {
     /// Returns the compact context-menu badge (`"^T"` / `"⌘T"`, `"↵"`, `"F2"`, `"Del"`)
     /// guaranteed to match [`resolve_panel_shortcut`].
     pub const fn menu_badge(self, primary_is_command: bool) -> &'static str {
-        match (self, primary_is_command) {
-            (Self::PasteOrAutofill, _) => "↵",
-            (Self::PastePlainOrPasswordOnly, _) => "⇧↵",
-            (Self::CopyOnly, true) => "⌘C",
-            (Self::CopyOnly, false) => "^C",
-            (Self::CopyOnlyAndDismiss, true) => "⌘↵",
-            (Self::CopyOnlyAndDismiss, false) => "^↵",
-            (Self::QuickPasteIndex(1), true) => "⌘1",
-            (Self::QuickPasteIndex(1), false) => "^1",
-            (Self::QuickPasteIndex(2), true) => "⌘2",
-            (Self::QuickPasteIndex(2), false) => "^2",
-            (Self::QuickPasteIndex(3), true) => "⌘3",
-            (Self::QuickPasteIndex(3), false) => "^3",
-            (Self::QuickPasteIndex(4), true) => "⌘4",
-            (Self::QuickPasteIndex(4), false) => "^4",
-            (Self::QuickPasteIndex(5), true) => "⌘5",
-            (Self::QuickPasteIndex(5), false) => "^5",
-            (Self::QuickPasteIndex(6), true) => "⌘6",
-            (Self::QuickPasteIndex(6), false) => "^6",
-            (Self::QuickPasteIndex(7), true) => "⌘7",
-            (Self::QuickPasteIndex(7), false) => "^7",
-            (Self::QuickPasteIndex(8), true) => "⌘8",
-            (Self::QuickPasteIndex(8), false) => "^8",
-            (Self::QuickPasteIndex(9), true) => "⌘9",
-            (Self::QuickPasteIndex(9), false) => "^9",
-            (Self::QuickPasteIndex(_), _) => "",
-            (Self::PinToScreen, true) => "⌘T",
-            (Self::PinToScreen, false) => "^T",
-            (Self::ToggleTopPin, true) => "⌘P",
-            (Self::ToggleTopPin, false) => "^P",
-            (Self::ToggleFavorite, true) => "⌘S",
-            (Self::ToggleFavorite, false) => "^S",
-            (Self::CopyOcrText, true) => "⌘O",
-            (Self::CopyOcrText, false) => "^O",
-            (Self::PasteVaultUsername, true) => "⌘U",
-            (Self::PasteVaultUsername, false) => "^U",
-            (Self::EditContentOrVault, true) => "⌘E",
-            (Self::EditContentOrVault, false) => "^E",
-            (Self::EditAlias, _) => "F2",
-            (Self::MoveToGroup, true) => "⌘G",
-            (Self::MoveToGroup, false) => "^G",
-            (Self::ToggleGroupFilter, true) => "⌘K",
-            (Self::ToggleGroupFilter, false) => "^K",
-            (Self::NewVaultEntry, true) => "⌘N",
-            (Self::NewVaultEntry, false) => "^N",
-            (Self::FocusSearch, true) => "⌘F",
-            (Self::FocusSearch, false) => "^F",
-            (Self::ToggleBatchSelectAll, true) => "⌘A",
-            (Self::ToggleBatchSelectAll, false) => "^A",
-            (Self::UndoDelete, true) => "⌘Z",
-            (Self::UndoDelete, false) => "^Z",
-            (Self::ToggleCompactMode, true) => "⌘\\",
-            (Self::ToggleCompactMode, false) => "^\\",
-            (Self::ToggleSpacePreview, _) => "Space",
-            (Self::DeleteItem | Self::BackspaceDelete | Self::ForceDeleteItem, _) => "Del",
-            (Self::ClearUnpinnedPrompt, true) => "⌘⇧⌫",
-            (Self::ClearUnpinnedPrompt, false) => "^⇧Del",
-            (Self::HideOrClearSearch, _) => "Esc",
-            (Self::MovePinnedUp, true) => "⌘⇧↑",
-            (Self::MovePinnedUp, false) => "^⇧↑",
-            (Self::MovePinnedDown, true) => "⌘⇧↓",
-            (Self::MovePinnedDown, false) => "^⇧↓",
-            (Self::ExtendSelectionUp, _) => "⇧↑",
-            (Self::ExtendSelectionDown, _) => "⇧↓",
-            (Self::SelectPrev, _) => "↑",
-            (Self::SelectNext, _) => "↓",
-            (Self::SelectPageUp, _) => "PgUp",
-            (Self::SelectPageDown, _) => "PgDn",
-            (Self::SelectFirst, _) => "Home",
-            (Self::SelectLast, _) => "End",
-            (Self::NextFilterTab, _) => "Tab",
-            (Self::PrevFilterTab, _) => "⇧Tab",
+        if let Self::QuickPasteIndex(n) = self {
+            if n >= 1 && n <= 9 {
+                let idx = (n - 1) as usize;
+                return if primary_is_command {
+                    QUICK_PASTE_BADGES_CMD[idx]
+                } else {
+                    QUICK_PASTE_BADGES_CTRL[idx]
+                };
+            }
+            return "";
+        }
+        match find_shortcut_spec(self) {
+            Some(entry) if primary_is_command => entry.badge_cmd,
+            Some(entry) => entry.badge_ctrl,
+            None => "",
         }
     }
 
     /// Returns the human-readable Settings cheat-sheet keycap label for this action.
     pub const fn cheatsheet_label(self, primary_is_command: bool) -> &'static str {
-        match (self, primary_is_command) {
-            (Self::CopyOnly, true) => "⌘C",
-            (Self::CopyOnly, false) => "Ctrl+C",
-            (Self::CopyOnlyAndDismiss, true) => "⌘Enter",
-            (Self::CopyOnlyAndDismiss, false) => "Ctrl+Enter",
-            (Self::PinToScreen, true) => "⌘T",
-            (Self::PinToScreen, false) => "Ctrl+T",
-            (Self::ToggleTopPin, true) => "⌘P",
-            (Self::ToggleTopPin, false) => "Ctrl+P",
-            (Self::ToggleFavorite, true) => "⌘S",
-            (Self::ToggleFavorite, false) => "Ctrl+S",
-            (Self::EditContentOrVault, true) => "⌘E",
-            (Self::EditContentOrVault, false) => "Ctrl+E",
-            (Self::MoveToGroup, true) => "⌘G",
-            (Self::MoveToGroup, false) => "Ctrl+G",
-            (Self::ToggleGroupFilter, true) => "⌘K",
-            (Self::ToggleGroupFilter, false) => "Ctrl+K",
-            (Self::NewVaultEntry, true) => "⌘N",
-            (Self::NewVaultEntry, false) => "Ctrl+N",
-            (Self::FocusSearch, true) => "⌘F",
-            (Self::FocusSearch, false) => "Ctrl+F",
-            (Self::ToggleBatchSelectAll, true) => "⌘A",
-            (Self::ToggleBatchSelectAll, false) => "Ctrl+A",
-            (Self::UndoDelete, true) => "⌘Z",
-            (Self::UndoDelete, false) => "Ctrl+Z",
-            (Self::ToggleCompactMode, true) => "⌘\\",
-            (Self::ToggleCompactMode, false) => "Ctrl+\\",
-            (Self::ToggleSpacePreview, _) => "Space",
-            (Self::HideOrClearSearch, _) => "Esc",
-            (Self::PasteOrAutofill, _) => "Enter",
-            (Self::PastePlainOrPasswordOnly, _) => "Shift+Enter",
-            (Self::NextFilterTab, _) => "Tab",
-            (Self::PrevFilterTab, _) => "Shift+Tab",
-            _ => self.menu_badge(primary_is_command),
+        if let Self::QuickPasteIndex(_) = self {
+            return self.menu_badge(primary_is_command);
+        }
+        match find_shortcut_spec(self) {
+            Some(entry) if primary_is_command => entry.cheatsheet_cmd,
+            Some(entry) => entry.cheatsheet_ctrl,
+            None => "",
         }
     }
 
     /// Returns `true` when this shortcut must yield to native text-editing keys whenever the
     /// search input is actively focused with a non-empty query.
     pub const fn yields_to_non_empty_focused_search(self) -> bool {
-        matches!(
-            self,
-            Self::CopyOnly
-                | Self::ToggleBatchSelectAll
-                | Self::UndoDelete
-                | Self::ToggleSpacePreview
-                | Self::DeleteItem
-                | Self::BackspaceDelete
-                | Self::SelectFirst
-                | Self::SelectLast
-        )
+        match find_shortcut_spec(self) {
+            Some(entry) => entry.yields_to_non_empty_search,
+            None => false,
+        }
     }
 
     /// Returns `true` when executing this action requires promoting the main window from
     /// non-activating passive overlay mode into foreground active-input mode for text/IME editing.
     pub const fn promotes_to_active_input(self) -> bool {
-        matches!(
-            self,
-            Self::EditContentOrVault
-                | Self::EditAlias
-                | Self::MoveToGroup
-                | Self::ToggleGroupFilter
-                | Self::NewVaultEntry
-                | Self::FocusSearch
-                | Self::ClearUnpinnedPrompt
-        )
+        match find_shortcut_spec(self) {
+            Some(entry) => entry.promotes_to_active_input,
+            None => false,
+        }
     }
 }
 
@@ -220,44 +518,9 @@ impl PassivePanelKeyEvent {
                 (Self::TAG_QUICK_PASTE << 32) | (idx as u64)
             }
             Self::Action(action) => {
-                let code: u64 = match action {
-                    ShortcutAction::PasteOrAutofill => 1,
-                    ShortcutAction::PastePlainOrPasswordOnly => 2,
-                    ShortcutAction::CopyOnly => 3,
-                    ShortcutAction::CopyOnlyAndDismiss => 4,
-                    ShortcutAction::QuickPasteIndex(_) => 0,
-                    ShortcutAction::PinToScreen => 5,
-                    ShortcutAction::ToggleTopPin => 6,
-                    ShortcutAction::ToggleFavorite => 7,
-                    ShortcutAction::CopyOcrText => 8,
-                    ShortcutAction::PasteVaultUsername => 9,
-                    ShortcutAction::EditContentOrVault => 10,
-                    ShortcutAction::EditAlias => 11,
-                    ShortcutAction::MoveToGroup => 12,
-                    ShortcutAction::ToggleGroupFilter => 13,
-                    ShortcutAction::NewVaultEntry => 14,
-                    ShortcutAction::FocusSearch => 15,
-                    ShortcutAction::ToggleBatchSelectAll => 16,
-                    ShortcutAction::UndoDelete => 17,
-                    ShortcutAction::ToggleCompactMode => 18,
-                    ShortcutAction::ToggleSpacePreview => 19,
-                    ShortcutAction::DeleteItem => 20,
-                    ShortcutAction::BackspaceDelete => 21,
-                    ShortcutAction::ForceDeleteItem => 22,
-                    ShortcutAction::ClearUnpinnedPrompt => 23,
-                    ShortcutAction::HideOrClearSearch => 24,
-                    ShortcutAction::MovePinnedUp => 25,
-                    ShortcutAction::MovePinnedDown => 26,
-                    ShortcutAction::ExtendSelectionUp => 27,
-                    ShortcutAction::ExtendSelectionDown => 28,
-                    ShortcutAction::SelectPrev => 29,
-                    ShortcutAction::SelectNext => 30,
-                    ShortcutAction::SelectPageUp => 31,
-                    ShortcutAction::SelectPageDown => 32,
-                    ShortcutAction::SelectFirst => 33,
-                    ShortcutAction::SelectLast => 34,
-                    ShortcutAction::NextFilterTab => 35,
-                    ShortcutAction::PrevFilterTab => 36,
+                let code = match find_shortcut_spec(action) {
+                    Some(entry) => entry.wire_code as u64,
+                    None => 0,
                 };
                 (Self::TAG_ACTION << 32) | code
             }
@@ -280,48 +543,10 @@ impl PassivePanelKeyEvent {
                     None
                 }
             }
-            Self::TAG_ACTION => {
-                let action = match payload {
-                    1 => ShortcutAction::PasteOrAutofill,
-                    2 => ShortcutAction::PastePlainOrPasswordOnly,
-                    3 => ShortcutAction::CopyOnly,
-                    4 => ShortcutAction::CopyOnlyAndDismiss,
-                    5 => ShortcutAction::PinToScreen,
-                    6 => ShortcutAction::ToggleTopPin,
-                    7 => ShortcutAction::ToggleFavorite,
-                    8 => ShortcutAction::CopyOcrText,
-                    9 => ShortcutAction::PasteVaultUsername,
-                    10 => ShortcutAction::EditContentOrVault,
-                    11 => ShortcutAction::EditAlias,
-                    12 => ShortcutAction::MoveToGroup,
-                    13 => ShortcutAction::ToggleGroupFilter,
-                    14 => ShortcutAction::NewVaultEntry,
-                    15 => ShortcutAction::FocusSearch,
-                    16 => ShortcutAction::ToggleBatchSelectAll,
-                    17 => ShortcutAction::UndoDelete,
-                    18 => ShortcutAction::ToggleCompactMode,
-                    19 => ShortcutAction::ToggleSpacePreview,
-                    20 => ShortcutAction::DeleteItem,
-                    21 => ShortcutAction::BackspaceDelete,
-                    22 => ShortcutAction::ForceDeleteItem,
-                    23 => ShortcutAction::ClearUnpinnedPrompt,
-                    24 => ShortcutAction::HideOrClearSearch,
-                    25 => ShortcutAction::MovePinnedUp,
-                    26 => ShortcutAction::MovePinnedDown,
-                    27 => ShortcutAction::ExtendSelectionUp,
-                    28 => ShortcutAction::ExtendSelectionDown,
-                    29 => ShortcutAction::SelectPrev,
-                    30 => ShortcutAction::SelectNext,
-                    31 => ShortcutAction::SelectPageUp,
-                    32 => ShortcutAction::SelectPageDown,
-                    33 => ShortcutAction::SelectFirst,
-                    34 => ShortcutAction::SelectLast,
-                    35 => ShortcutAction::NextFilterTab,
-                    36 => ShortcutAction::PrevFilterTab,
-                    _ => return None,
-                };
-                Some(Self::Action(action))
-            }
+            Self::TAG_ACTION => match find_shortcut_by_wire_code(payload) {
+                Some(action) => Some(Self::Action(action)),
+                None => None,
+            },
             _ => None,
         }
     }
@@ -553,7 +778,7 @@ pub fn resolve_panel_shortcut(
     if k.eq_ignore_ascii_case("delete") {
         if primary_modifier || alt {
             return Some(if shift {
-                ShortcutAction::ClearUnpinnedPrompt
+                ShortcutAction::ClearUnprotectedPrompt
             } else {
                 ShortcutAction::ForceDeleteItem
             });
@@ -563,7 +788,7 @@ pub fn resolve_panel_shortcut(
     if k.eq_ignore_ascii_case("backspace") {
         if primary_modifier || alt {
             return Some(if shift {
-                ShortcutAction::ClearUnpinnedPrompt
+                ShortcutAction::ClearUnprotectedPrompt
             } else {
                 ShortcutAction::ForceDeleteItem
             });
@@ -784,7 +1009,7 @@ mod tests {
             ShortcutAction::ToggleCompactMode,
             ShortcutAction::ToggleSpacePreview,
             ShortcutAction::DeleteItem,
-            ShortcutAction::ClearUnpinnedPrompt,
+            ShortcutAction::ClearUnprotectedPrompt,
             ShortcutAction::HideOrClearSearch,
             ShortcutAction::MovePinnedUp,
             ShortcutAction::MovePinnedDown,
@@ -1033,7 +1258,7 @@ mod tests {
             ShortcutAction::DeleteItem,
             ShortcutAction::BackspaceDelete,
             ShortcutAction::ForceDeleteItem,
-            ShortcutAction::ClearUnpinnedPrompt,
+            ShortcutAction::ClearUnprotectedPrompt,
             ShortcutAction::HideOrClearSearch,
             ShortcutAction::MovePinnedUp,
             ShortcutAction::MovePinnedDown,
@@ -1082,5 +1307,45 @@ mod tests {
             PassivePanelKeyEvent::from_non_zero_u64((3u64 << 32) | 0xD800),
             None
         );
+    }
+
+    #[test]
+    fn property_shortcut_specs_table_is_unique_and_complete() {
+        let mut seen_actions = std::collections::HashSet::new();
+        let mut seen_codes = std::collections::HashSet::new();
+        for spec in SHORTCUT_SPECS {
+            assert!(
+                seen_actions.insert(spec.action),
+                "duplicate ShortcutAction in SHORTCUT_SPECS: {:?}",
+                spec.action
+            );
+            assert_ne!(spec.wire_code, 0, "wire_code 0 is reserved");
+            assert!(
+                seen_codes.insert(spec.wire_code),
+                "duplicate wire_code {} in SHORTCUT_SPECS",
+                spec.wire_code
+            );
+            assert!(!spec.badge_cmd.is_empty());
+            assert!(!spec.badge_ctrl.is_empty());
+            assert!(!spec.cheatsheet_cmd.is_empty());
+            assert!(!spec.cheatsheet_ctrl.is_empty());
+            assert_eq!(spec.action.menu_badge(true), spec.badge_cmd);
+            assert_eq!(spec.action.menu_badge(false), spec.badge_ctrl);
+            assert_eq!(spec.action.cheatsheet_label(true), spec.cheatsheet_cmd);
+            assert_eq!(spec.action.cheatsheet_label(false), spec.cheatsheet_ctrl);
+            assert_eq!(
+                spec.action.yields_to_non_empty_focused_search(),
+                spec.yields_to_non_empty_search
+            );
+            assert_eq!(
+                spec.action.promotes_to_active_input(),
+                spec.promotes_to_active_input
+            );
+            let encoded = PassivePanelKeyEvent::Action(spec.action).to_non_zero_u64();
+            assert_eq!(
+                PassivePanelKeyEvent::from_non_zero_u64(encoded),
+                Some(PassivePanelKeyEvent::Action(spec.action))
+            );
+        }
     }
 }

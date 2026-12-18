@@ -6,10 +6,10 @@ use std::time::{SystemTime, UNIX_EPOCH};
 
 use arc_swap::ArcSwap;
 use cbx_model::{
-    AppConfig, CapturedClipboardEvent, ClipItemId, ClipSummary, ClipboardPayload,
-    ClipboardWriteBatch, ClipboardXError, ColdClipDetail, FilterTab, Group, GroupId, OsKind,
-    PendingEvictionStats, PinMoveDirection, StorageError, TagSummary, VaultEntryDraft,
-    VaultEntryId, VaultRowMeta, VaultSecretDetail, VaultUnlockPolicy,
+    AppConfig, CapturedClipboardEvent, ClipItem, ClipItemId, ClipSummary, ClipboardPayload,
+    ClipboardWriteBatch, ClipboardXError, FilterTab, Group, GroupId, OsKind, PendingEvictionStats,
+    PinMoveDirection, StorageError, TagSummary, VaultEntryDraft, VaultEntryId, VaultRowMeta,
+    VaultSecretDetail, VaultUnlockPolicy,
 };
 use zeroize::Zeroizing;
 
@@ -466,7 +466,7 @@ impl CoreEngine {
     }
 
     pub fn toggle_favorite(&mut self, id: ClipItemId) -> Result<bool, ClipboardXError> {
-        let pinned = self.service.toggle_pin(id)?;
+        let pinned = self.service.toggle_favorite(id)?;
         if !self.hot_index.update_favorite(id, pinned) && pinned {
             self.upsert_hot_item_from_storage(id)?;
         }
@@ -775,12 +775,12 @@ impl CoreEngine {
         Ok((restored_count, restored_first))
     }
 
-    pub fn clear_unpinned(&mut self) -> Result<usize, ClipboardXError> {
+    pub fn clear_unprotected(&mut self) -> Result<usize, ClipboardXError> {
         let was_complete = self.hot_index.is_complete_mirror();
-        let deleted = self.service.clear_unpinned()?;
+        let deleted = self.service.clear_unprotected()?;
         self.borrow_tracker.reset();
         if was_complete {
-            self.hot_index.clear_unpinned();
+            self.hot_index.clear_unprotected();
             self.hot_index
                 .set_total_db_count(self.service.total_count()?);
             seed_borrow_tracker_from_hot_index(&mut self.borrow_tracker, &self.hot_index);
@@ -1043,7 +1043,7 @@ impl CoreEngine {
         self.publish_snapshot()
     }
 
-    pub fn load_cold_clip(&self, id: ClipItemId) -> Result<ColdClipDetail, ClipboardXError> {
+    pub fn load_cold_clip(&self, id: ClipItemId) -> Result<ClipItem, ClipboardXError> {
         self.service.get_item(id)
     }
 
@@ -1089,7 +1089,7 @@ impl CoreEngine {
                 ))
             })?;
             let db_sum = &db_item.summary;
-            if hot_sum.is_pinned != db_sum.is_pinned
+            if hot_sum.is_favorite != db_sum.is_favorite
                 || hot_sum.pin_order != db_sum.pin_order
                 || hot_sum.group_id != db_sum.group_id
                 || hot_sum.alias != db_sum.alias
@@ -1099,13 +1099,13 @@ impl CoreEngine {
                 return Err(ClipboardXError::Validation(format!(
                     "HotIndex resident {:?} metadata drift vs SQLite: hot=(pinned={}, pin_order={:?}, group={:?}, alias={:?}, derived={:?}, tags={:?}) vs db=(pinned={}, pin_order={:?}, group={:?}, alias={:?}, derived={:?}, tags={:?})",
                     hot_sum.id,
-                    hot_sum.is_pinned,
+                    hot_sum.is_favorite,
                     hot_sum.pin_order,
                     hot_sum.group_id,
                     hot_sum.alias,
                     hot_sum.derived_text,
                     hot_sum.tags,
-                    db_sum.is_pinned,
+                    db_sum.is_favorite,
                     db_sum.pin_order,
                     db_sum.group_id,
                     db_sum.alias,

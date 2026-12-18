@@ -512,7 +512,7 @@ pub fn keycap_pill(
             FontWeight::MEDIUM,
         ),
         KeycapTone::Muted => (
-            palette.bg_keycap_muted,
+            palette.bg_keycap,
             palette.text_placeholder,
             FontWeight::MEDIUM,
         ),
@@ -596,7 +596,7 @@ pub fn micro_type_tag(
 pub fn enter_keycap_pill(tone: KeycapTone, ui_scale: f32, palette: &ThemePalette) -> AnyElement {
     let (bg, fg) = match tone {
         KeycapTone::Default => (palette.bg_keycap, palette.text_muted),
-        KeycapTone::Muted => (palette.bg_keycap_muted, palette.text_muted),
+        KeycapTone::Muted => (palette.bg_keycap, palette.text_muted),
         KeycapTone::Selected => (palette.bg_selected_keycap, palette.accent_blue),
         KeycapTone::SolidBlue => (palette.accent_blue, palette.accent_on_primary),
     };
@@ -880,19 +880,19 @@ impl SeamlessRowGeometry {
 
     /// Dual-pane account vault list row (`w=280, h=46, r=8, p=[6,8,6,10], g=8, btn=18`).
     pub const DUAL_VAULT: Self = Self {
-        base_height: LayoutSpec::LIST_ROW_VAULT_HEIGHT,
+        base_height: LayoutSpec::LIST_ROW_HEIGHT,
         ..Self::DUAL_HISTORY
     };
 
     /// Slim quick-paste list row (`w=280, h=46, r=8, p=[6,8,6,10], g=8, btn=18`).
     pub const SLIM_QUICK_PASTE: Self = Self {
-        base_height: LayoutSpec::LIST_ROW_SLIM_HEIGHT,
+        base_height: LayoutSpec::LIST_ROW_HEIGHT,
         ..Self::DUAL_HISTORY
     };
 
     /// Slim account row (`w=280, h=46, r=8, p=[6,8,6,10], g=8, btn=18`).
     pub const SLIM_ACCOUNT: Self = Self {
-        base_height: LayoutSpec::LIST_ROW_SLIM_ACCOUNT_HEIGHT,
+        base_height: LayoutSpec::LIST_ROW_HEIGHT,
         ..Self::SLIM_QUICK_PASTE
     };
 

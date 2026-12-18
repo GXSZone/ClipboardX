@@ -9,7 +9,6 @@ use crate::workspace_root;
 fn design_system_layout_tokens_and_column_arithmetic_invariants() {
     // Single-column slim width = left list (280) + horizontal outer padding (10 * 2).
     assert_eq!(LayoutSpec::LEFT_LIST_WIDTH, 280.0);
-    assert_eq!(LayoutSpec::VAULT_LEFT_LIST_WIDTH, 280.0);
     assert_eq!(
         LayoutSpec::WINDOW_SLIM_WIDTH,
         LayoutSpec::LEFT_LIST_WIDTH + 20.0
@@ -28,10 +27,7 @@ fn design_system_layout_tokens_and_column_arithmetic_invariants() {
 
     // Unified compact row rhythm (46px rows, 2px gap) and 26px Action Dock contract.
     assert_eq!(LayoutSpec::LIST_ROW_HEIGHT, 46.0);
-    assert_eq!(LayoutSpec::LIST_ROW_SLIM_HEIGHT, 46.0);
-    assert_eq!(LayoutSpec::LIST_ROW_VAULT_HEIGHT, 46.0);
     assert_eq!(LayoutSpec::LIST_ROW_GAP, 2.0);
-    assert_eq!(LayoutSpec::LIST_ROW_VAULT_GAP, 2.0);
     assert_eq!(LayoutSpec::POPOVER_RADIUS, DsRadius::PANEL);
     assert_eq!(LayoutSpec::ACTION_DOCK_HEIGHT, 26.0);
     assert_eq!(LayoutSpec::ACTION_DOCK_RADIUS, DsRadius::CONTROL);

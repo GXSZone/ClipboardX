@@ -570,7 +570,8 @@ impl SystemBackend for MacosSystemBackend {
         let trimmed = validate_reveal_path(raw_path)?;
         #[cfg(target_os = "macos")]
         {
-            if cbx_model::is_network_unc_path(trimmed) || trimmed.starts_with("/Volumes/") {
+            if cbx_platform_shared::is_network_unc_path(trimmed) || trimmed.starts_with("/Volumes/")
+            {
                 let mut cmd = Command::new("/usr/bin/open");
                 cmd.args(build_macos_open_path_args(Path::new(trimmed), true));
                 spawn_detached_shell_command(&mut cmd).map_err(|err| {

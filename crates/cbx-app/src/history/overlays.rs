@@ -765,7 +765,7 @@ pub(crate) fn compute_context_menu_height(menu: &BuiltContextMenu, ui_scale: f32
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::{ClipRowMeta, SmartSubtype, VaultCategory, VaultEntryId, VaultRowMeta};
+    use cbx_model::{ClipSummary, SmartSubtype, VaultCategory, VaultEntryId, VaultRowMeta};
 
     use super::*;
 
@@ -774,8 +774,8 @@ mod tests {
         subtype: SmartSubtype,
         ocr_text: &str,
         pinned_top: bool,
-    ) -> Box<ClipRowMeta> {
-        Box::new(ClipRowMeta {
+    ) -> Box<ClipSummary> {
+        Box::new(ClipSummary {
             id: ClipItemId(1),
             content_hash: "abc".to_owned(),
             kind,
@@ -786,7 +786,7 @@ mod tests {
             ocr_text: ocr_text.to_owned(),
             thumb_ref: None,
             source_app_name: Some("App".to_owned()),
-            is_pinned: false,
+            is_favorite: false,
             pin_order: pinned_top.then_some(1),
             group_id: None,
             use_count: 1,

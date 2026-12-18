@@ -8,7 +8,7 @@ use std::sync::Arc;
 use std::time::Duration;
 
 use cbx_model::{
-    AppWindowRole, DEFAULT_COLOR_PICKER_GRID_RADIUS, RgbColor, ScreenPixelGrid, ScreenRect,
+    DEFAULT_COLOR_PICKER_GRID_RADIUS, RgbColor, ScreenPixelGrid, ScreenRect, WindowRole,
 };
 use cbx_ui_primitives::{ThemePalette, mono_font_family};
 use gpui_kit::prelude::*;
@@ -633,7 +633,7 @@ impl ShellController {
         let options = apply_borderless_window_chrome(
             WindowOptions {
                 window_bounds: Some(bounds),
-                app_id: resolve_window_role_app_id(compositor, AppWindowRole::TrayMenu),
+                app_id: resolve_window_role_app_id(compositor, WindowRole::TrayMenu),
                 focus: true,
                 show: true,
                 kind: WindowKind::PopUp,

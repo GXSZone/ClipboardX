@@ -1,6 +1,6 @@
 //! Headless GPUI test inspection and driving helpers for [`HistoryPanel`].
 
-use cbx_model::{ClipItemId, ClipRowMeta, FilterTab};
+use cbx_model::{ClipItemId, ClipSummary, FilterTab};
 use gpui_kit::{App, Context, Window};
 
 use super::{HistoryPanel, RowEntry};
@@ -131,7 +131,7 @@ impl HistoryPanel {
         self.external_context_anchor_row
     }
 
-    pub(crate) fn test_first_clip_summary(&self) -> Option<ClipRowMeta> {
+    pub(crate) fn test_first_clip_summary(&self) -> Option<ClipSummary> {
         self.rows.iter().find_map(|r| match r {
             RowEntry::Clip(s) => Some((**s).clone()),
             RowEntry::Vault(_) => None,

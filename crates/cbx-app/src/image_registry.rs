@@ -6,7 +6,7 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use cbx_model::{ClipItemId, ClipKind, ClipRowMeta, ClipSummary};
+use cbx_model::{ClipItemId, ClipKind, ClipSummary};
 use cbx_storage::{decode_image_to_bgra_for_gpu, downscale_image_for_gpu_budget};
 use gpui_kit::{Image, ImageFormat, ImageSource, RenderImage};
 use image::{Frame, RgbaImage};
@@ -544,7 +544,7 @@ impl AppRuntime {
     }
 
     /// Loads and caches an image clip's thumbnail handle from a hot [`ClipRowMeta`] projection.
-    pub fn warm_image_thumb_from_row(&self, row: &ClipRowMeta) -> Option<CachedImageThumb> {
+    pub fn warm_image_thumb_from_row(&self, row: &ClipSummary) -> Option<CachedImageThumb> {
         self.warm_image_thumb_from_summary(row)
     }
 

@@ -43,9 +43,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use cbx_engine::{AppPaths, ConfigStore};
-use cbx_model::{
-    AppWindowRole, CapturedClipboardEvent, ClipboardPayload, LayoutSpec, UpdateClient,
-};
+use cbx_model::{CapturedClipboardEvent, ClipboardPayload, LayoutSpec, UpdateClient, WindowRole};
 use cbx_ui_primitives::{AppAssets, ensure_embedded_fonts_registered, init_gpui_kit_with_fonts};
 use cbx_updater::{GitHubUpdateClient, begin_startup_session, handle_updater_cli_args};
 use gpui_kit::{
@@ -245,7 +243,7 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
                         point(px(32.0), px(32.0)),
                         size(px(680.0), px(420.0)),
                     ))),
-                    app_id: resolve_window_role_app_id(compositor, AppWindowRole::MainPanel),
+                    app_id: resolve_window_role_app_id(compositor, WindowRole::Main),
                     focus: false,
                     show: true,
                     kind: crate::platform_bridge::main_panel_window_kind(),

@@ -54,7 +54,7 @@ pub struct NewClipRecord {
 /// Metadata options used when importing an archived record idempotently.
 #[derive(Debug, Clone, Copy)]
 pub struct ImportClipOptions<'a> {
-    pub is_pinned: bool,
+    pub is_favorite: bool,
     pub pin_order: Option<i64>,
     pub group_id: Option<GroupId>,
     pub alias: &'a str,
@@ -786,7 +786,7 @@ impl HistoryStore {
                         rec.meta_json,
                         rec.source_app_name,
                         rec.source_app_id,
-                        i64::from(opts.is_pinned),
+                        i64::from(opts.is_favorite),
                         shift_pin_neighbors(&tx, None, opts.pin_order)?,
                         opts.group_id.map(|g| g.0),
                         rec.byte_size as i64,
@@ -895,7 +895,7 @@ impl HistoryStore {
                 rec.meta_json,
                 rec.source_app_name,
                 rec.source_app_id,
-                i64::from(opts.is_pinned),
+                i64::from(opts.is_favorite),
                 shift_pin_neighbors(&tx, None, opts.pin_order)?,
                 opts.group_id.map(|g| g.0),
                 rec.byte_size as i64,

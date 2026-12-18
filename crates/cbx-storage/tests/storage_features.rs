@@ -142,7 +142,7 @@ fn pin_ordering_compaction_moves_hot_candidates_and_eviction_exemption() -> Test
 
     // Re-insert an unpinned item and clear_unpinned -> only the unpinned item is removed.
     let _id_e = store.upsert_item(&make_text_record("ephemeral item", 5_000))?;
-    assert_eq!(store.clear_unpinned()?, 1);
+    assert_eq!(store.clear_unprotected()?, 1);
     assert_eq!(store.list_pinned_ids()?, vec![id_b, id_c]);
 
     // Deleting a top-pinned item compacts remaining pin_order slots with no gaps (#1, #2 -> #1).

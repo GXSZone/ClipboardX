@@ -11,10 +11,8 @@ use std::path::Path;
 #[cfg(target_os = "windows")]
 use std::sync::Arc;
 
-use cbx_model::{
-    ClipboardEventHandler, ClipboardPayload, ClipboardWriteBatch, PlatformError,
-    is_network_unc_path,
-};
+use cbx_model::{ClipboardEventHandler, ClipboardPayload, ClipboardWriteBatch, PlatformError};
+use cbx_platform_shared::is_network_unc_path;
 #[cfg(target_os = "windows")]
 use cbx_platform_shared::{
     AtomicTextSnapshotResult, execute_suppressed_clear, execute_suppressed_write,

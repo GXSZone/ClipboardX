@@ -5,7 +5,7 @@ use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
 use cbx_model::{
-    AppConfig, AppWindowRole, PlatformCapabilities, WindowBlurBehavior, WindowResizeEdge,
+    AppConfig, PlatformCapabilities, WindowBlurBehavior, WindowResizeEdge, WindowRole,
     wayland_window_app_id,
 };
 pub use cbx_platform::PlatformBundle;
@@ -218,10 +218,10 @@ pub fn uses_strict_os_foreground_focus() -> bool {
     static_capabilities().strict_os_foreground_focus
 }
 
-/// Resolves the `WindowOptions::app_id` for a specific [`AppWindowRole`] on native Wayland,
+/// Resolves the `WindowOptions::app_id` for a specific [`WindowRole`] on native Wayland,
 /// returning `None` on X11, Windows, and macOS so `WM_CLASS` / native classes stay untouched.
-pub fn resolve_window_role_app_id(compositor_name: &str, role: AppWindowRole) -> Option<String> {
-    if role == AppWindowRole::MainPanel {
+pub fn resolve_window_role_app_id(compositor_name: &str, role: WindowRole) -> Option<String> {
+    if role == WindowRole::Main {
         resolve_main_panel_app_id(compositor_name)
     } else {
         wayland_window_app_id(compositor_name, role)
@@ -290,17 +290,14 @@ mod tests {
     #[test]
     fn window_role_app_ids_target_wayland_compositor_distinctly() {
         assert_eq!(
-            resolve_window_role_app_id("Wayland", AppWindowRole::MainPanel),
+            resolve_window_role_app_id("Wayland", WindowRole::Main),
             Some(cbx_model::WAYLAND_DESKTOP_APP_ID.to_owned())
         );
         assert_eq!(
-            resolve_window_role_app_id("Wayland", AppWindowRole::PinSticker),
+            resolve_window_role_app_id("Wayland", WindowRole::PinSticker),
             Some(cbx_model::WAYLAND_DESKTOP_APP_ID.to_owned())
         );
-        assert_eq!(
-            resolve_window_role_app_id("X11", AppWindowRole::MainPanel),
-            None
-        );
+        assert_eq!(resolve_window_role_app_id("X11", WindowRole::Main), None);
     }
 
     #[test]

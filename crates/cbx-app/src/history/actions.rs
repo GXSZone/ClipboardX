@@ -1032,7 +1032,7 @@ impl HistoryPanel {
                 }
                 false
             }
-            ShortcutAction::ClearUnpinnedPrompt => {
+            ShortcutAction::ClearUnprotectedPrompt => {
                 if self.active_tab != FilterTab::Accounts && !self.is_slim {
                     self.open_clear_unpinned_prompt(cx);
                 } else {

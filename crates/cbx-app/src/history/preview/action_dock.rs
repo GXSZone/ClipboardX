@@ -352,7 +352,7 @@ pub(super) fn render_clean_action_bar(
     let zh = is_zh_locale();
 
     let id = item.summary.id;
-    let is_favorited = item.summary.is_pinned;
+    let is_favorited = item.summary.is_favorite;
     let is_top_pinned = item.summary.is_top_pinned();
     let has_alias_or_group = !item.summary.alias.trim().is_empty()
         || item.summary.group_id.is_some()

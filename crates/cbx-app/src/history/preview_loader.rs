@@ -811,7 +811,7 @@ impl HistoryPanel {
     /// Returns whether `row` supports jumping to the unfiltered timeline from the current view.
     pub(super) fn can_jump_row_to_timeline(&self, row: &RowEntry) -> bool {
         match row {
-            RowEntry::Clip(summary) => self.can_jump_clip_to_timeline(summary.is_pinned),
+            RowEntry::Clip(summary) => self.can_jump_clip_to_timeline(summary.is_favorite),
             RowEntry::Vault(_) => false,
         }
     }
@@ -830,14 +830,14 @@ impl HistoryPanel {
             .rows
             .iter()
             .find_map(|row| match row {
-                RowEntry::Clip(s) if s.id == id => Some(s.is_pinned),
+                RowEntry::Clip(s) if s.id == id => Some(s.is_favorite),
                 _ => None,
             })
             .or_else(|| {
                 self.selected_item
                     .as_ref()
                     .filter(|it| it.summary.id == id)
-                    .map(|it| it.summary.is_pinned)
+                    .map(|it| it.summary.is_favorite)
             })
             .unwrap_or(false);
 

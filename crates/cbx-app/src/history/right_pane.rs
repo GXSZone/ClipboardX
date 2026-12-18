@@ -625,7 +625,7 @@ impl HistoryPanel {
         let show_jump_to_timeline = self
             .selected_item
             .as_ref()
-            .is_some_and(|it| self.can_jump_clip_to_timeline(it.summary.is_pinned));
+            .is_some_and(|it| self.can_jump_clip_to_timeline(it.summary.is_favorite));
         let custom_bottom_dock =
             self.render_right_pane_batch_dock(cfg.ui_scale_factor(), right_pane_width, palette, cx);
         render_preview_card(

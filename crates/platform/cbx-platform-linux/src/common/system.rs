@@ -480,7 +480,7 @@ mod linux_imp {
 
     pub(super) fn reveal_path_on_linux(validated_path: &str) -> Result<(), PlatformError> {
         let target = Path::new(validated_path);
-        if cbx_model::is_network_unc_path(validated_path)
+        if cbx_platform_shared::is_network_unc_path(validated_path)
             || validated_path.starts_with("/net/")
             || validated_path.contains("/gvfs/")
         {

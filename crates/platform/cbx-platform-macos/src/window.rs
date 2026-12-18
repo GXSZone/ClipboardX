@@ -333,9 +333,10 @@ mod macos_impl {
 
     use cbx_model::{
         BASE_DPI, CUSTOM_SHADOW_MARGIN_LOGICAL, ScreenPoint, ScreenRect, WindowResizeEdge,
-        WindowRole, clamp_origin_in_work_area, global_window_chrome, global_window_roles,
+        WindowRole, clamp_origin_in_work_area,
     };
     use cbx_platform_shared::WindowFrameBackend;
+    use cbx_platform_shared::{global_window_chrome, global_window_roles};
 
     use super::{
         CocoaFrameRect, MAIN_WINDOW_VISIBLE_COLLECTION_BEHAVIOR, MacosWindowDragStrategy,
@@ -978,14 +979,14 @@ impl WindowFrameBackend for MacosWindowFrameBackend {
     }
 
     fn set_main_window_capture_protection(&self, enabled: bool) -> bool {
-        cbx_model::global_window_chrome().set_desired_capture_protection(enabled);
+        cbx_platform_shared::global_window_chrome().set_desired_capture_protection(enabled);
         false
     }
 
     fn bring_main_window_to_front(&self, _keep_topmost: bool) {}
 
     fn configure_custom_shadow_window(&self, phys_shadow_margin: i32, phys_corner_radius: i32) {
-        cbx_model::global_window_chrome().record_main_chrome(
+        cbx_platform_shared::global_window_chrome().record_main_chrome(
             phys_shadow_margin,
             phys_corner_radius,
             cbx_model::BASE_DPI,

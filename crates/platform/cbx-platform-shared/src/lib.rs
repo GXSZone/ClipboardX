@@ -10,8 +10,10 @@ pub mod display;
 pub mod drag;
 pub mod input;
 pub mod system;
+pub mod unc_path;
 pub mod window_focus;
 pub mod window_frame;
+pub mod window_state;
 
 pub use audio_cue::*;
 pub use clipboard::*;
@@ -20,5 +22,7 @@ pub use display::*;
 pub use drag::*;
 pub use input::*;
 pub use system::*;
+pub use unc_path::*;
 pub use window_focus::*;
 pub use window_frame::*;
+pub use window_state::*;

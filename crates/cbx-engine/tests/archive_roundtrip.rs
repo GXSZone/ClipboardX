@@ -81,7 +81,7 @@ fn encrypted_cbx_archive_roundtrip_preserves_history_groups_and_vault_without_pl
             &cfg,
         )?
         .ok_or("expected ingested clip id")?;
-    src_svc.toggle_pin(clip_id)?;
+    src_svc.toggle_favorite(clip_id)?;
     src_svc.update_alias(clip_id, "Brand Color")?;
     src_svc.assign_group(clip_id, Some(gid))?;
 

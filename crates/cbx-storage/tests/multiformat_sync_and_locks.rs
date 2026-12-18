@@ -235,7 +235,7 @@ fn foreign_key_restrict_guards_physically_reject_raw_delete_on_pinned_favorited_
     let pin_id = store.upsert_item(&make_plain("top-pinned row", 2_000))?;
     let tag_id = store.upsert_item(&make_plain("tagged row", 3_000))?;
 
-    assert!(store.toggle_pin(fav_id)?);
+    assert!(store.toggle_favorite(fav_id)?);
     assert_eq!(store.pin_item(pin_id)?, 1);
     store.add_item_tag(tag_id, "work", 3_100)?;
     store.add_item_tag(tag_id, "#alpha", 3_200)?;
@@ -265,7 +265,7 @@ fn foreign_key_restrict_guards_physically_reject_raw_delete_on_pinned_favorited_
     }
 
     // Unfavoriting and unpinning automatically releases `favorite_locks` via trigger.
-    assert!(!store.toggle_pin(fav_id)?);
+    assert!(!store.toggle_favorite(fav_id)?);
     let lock_count_fav: i64 = raw_conn.query_row(
         "SELECT count(*) FROM favorite_locks WHERE item_id = ?1",
         params![fav_id.0],
@@ -280,7 +280,7 @@ fn foreign_key_restrict_guards_physically_reject_raw_delete_on_pinned_favorited_
         max_item_bytes: 1024 * 1024,
     };
     assert_eq!(store.prune_retention(&aggressive, 100 * 86_400_000)?, 1); // only unlocked fav_id pruned
-    assert_eq!(store.clear_unpinned()?, 0);
+    assert_eq!(store.clear_unprotected()?, 0);
     assert!(store.get_item(pin_id).is_ok());
     assert!(store.get_item(tag_id).is_ok());
 
@@ -322,7 +322,7 @@ fn soft_delete_tombstone_resurrection_dedup_format_merge_and_atomic_sync_oplog()
     let id = store.upsert_item(&rec)?;
     let grp = store.create_group("Team", 1_100)?;
     store.assign_group(id, Some(grp))?;
-    assert!(store.toggle_pin(id)?);
+    assert!(store.toggle_favorite(id)?);
     store.update_alias(id, "protected-alias")?;
     store.update_ocr_text(id, "ocr-keep")?;
     store.set_derived_text(id, Some("derived-keep"), 1_200)?;
@@ -341,7 +341,7 @@ fn soft_delete_tombstone_resurrection_dedup_format_merge_and_atomic_sync_oplog()
     assert_eq!(dup_id, id);
 
     let after_merge = store.get_item(id)?;
-    assert!(after_merge.summary.is_pinned);
+    assert!(after_merge.summary.is_favorite);
     assert_eq!(after_merge.summary.group_id, Some(grp));
     assert_eq!(after_merge.summary.alias, "protected-alias");
     assert_eq!(after_merge.summary.ocr_text, "ocr-keep");

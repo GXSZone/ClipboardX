@@ -82,7 +82,8 @@ pub struct SyncClipEnvelope {
     pub group_name: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tags: Vec<String>,
-    pub is_pinned: bool,
+    #[serde(rename = "is_pinned", alias = "is_favorite")]
+    pub is_favorite: bool,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub pin_order: Option<i64>,
     pub meta_json: String,

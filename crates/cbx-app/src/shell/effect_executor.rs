@@ -47,7 +47,7 @@ use crate::shell::{
 /// oversized capsule.
 pub(crate) fn is_main_window_user_resizing() -> bool {
     USER_RESIZE_ARMED.load(std::sync::atomic::Ordering::Acquire)
-        || cbx_model::global_window_chrome().is_main_os_size_move_active()
+        || cbx_platform_shared::global_window_chrome().is_main_os_size_move_active()
 }
 
 /// Pure render-time invariant detecting a torn state where `stage == MiniCapsuleIdle` while the
@@ -245,10 +245,10 @@ pub(super) fn sync_native_shadow_region_scaled(scale: f32, visual_radius: f32) {
             (logical_margin * safe_scale).round() as i32,
             (visual_radius * safe_scale).round() as i32,
         );
-    let chrome = cbx_model::global_window_chrome();
+    let chrome = cbx_platform_shared::global_window_chrome();
     chrome.record_main_chrome_logical(logical_margin, visual_radius);
     let resize_slop = if visual_radius <= cbx_model::LayoutSpec::WINDOW_RADIUS + 0.5 {
-        cbx_model::compute_resize_handle_layout(logical_margin).outer_hit_slop
+        cbx_platform_shared::compute_resize_handle_layout(logical_margin).outer_hit_slop
     } else {
         0.0
     };

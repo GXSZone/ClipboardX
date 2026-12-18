@@ -1088,11 +1088,11 @@ ignore_private_browsing = false
             46.0
         );
         assert_eq!(
-            cfg.scaled_list_row_height_for(LayoutSpec::LIST_ROW_VAULT_HEIGHT),
+            cfg.scaled_list_row_height_for(LayoutSpec::LIST_ROW_HEIGHT),
             46.0
         );
         assert_eq!(
-            cfg.scaled_list_row_height_for(LayoutSpec::LIST_ROW_SLIM_HEIGHT),
+            cfg.scaled_list_row_height_for(LayoutSpec::LIST_ROW_HEIGHT),
             46.0
         );
         assert_eq!(cfg.scaled_list_row_stride(), 48.0);
@@ -1103,7 +1103,7 @@ ignore_private_browsing = false
             31.0
         );
         assert_eq!(
-            cfg.scaled_list_row_height_for(LayoutSpec::LIST_ROW_SLIM_HEIGHT),
+            cfg.scaled_list_row_height_for(LayoutSpec::LIST_ROW_HEIGHT),
             31.0
         );
         assert_eq!(cfg.scaled_list_row_stride(), 33.5);

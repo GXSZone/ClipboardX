@@ -9,7 +9,7 @@
 use std::ops::Range;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::RgbHex;
+use cbx_model::RgbColor;
 
 /// Converted color representations and WCAG 2.1 contrast ratios against white and black.
 #[derive(Clone, Debug, PartialEq)]
@@ -35,10 +35,10 @@ pub fn compute_color_formats(hex: &str) -> ColorFormats {
         "3B82F6"
     };
     let val = u32::from_str_radix(padded, 16).unwrap_or(0x3B82F6);
-    let rgb_hex = RgbHex(val);
-    let r = rgb_hex.r_u8();
-    let g = rgb_hex.g_u8();
-    let b = rgb_hex.b_u8();
+    let color = RgbColor::from_hex(val);
+    let r = color.r;
+    let g = color.g;
+    let b = color.b;
 
     let rf = f64::from(r) / 255.0;
     let gf = f64::from(g) / 255.0;

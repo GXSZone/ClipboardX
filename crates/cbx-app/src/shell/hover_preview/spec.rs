@@ -437,7 +437,7 @@ mod tests {
                 ocr_text: String::new(),
                 source_app_name: Some("Code".to_owned()),
                 byte_size: text.len() as u64,
-                is_pinned: false,
+                is_favorite: false,
                 pin_order: None,
                 group_id: None,
                 created_at_ms: 0,

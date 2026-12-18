@@ -33,7 +33,7 @@ struct ModelEntry {
     id: ClipItemId,
     kind: ClipKind,
     subtype: SmartSubtype,
-    is_pinned: bool,
+    is_favorite: bool,
     pin_order: Option<i64>,
     group_id: Option<GroupId>,
     updated_at_ms: i64,
@@ -41,7 +41,7 @@ struct ModelEntry {
 
 impl ModelEntry {
     fn is_protected(&self) -> bool {
-        self.pin_order.is_some() || self.is_pinned || self.group_id.is_some()
+        self.pin_order.is_some() || self.is_favorite || self.group_id.is_some()
     }
 
     fn to_candidate(&self) -> SearchCandidate {
@@ -58,7 +58,7 @@ impl ModelEntry {
                 ocr_text: String::new(),
                 thumb_ref: None,
                 source_app_name: Some("PropApp".to_owned()),
-                is_pinned: self.is_pinned,
+                is_favorite: self.is_favorite,
                 pin_order: self.pin_order,
                 group_id: self.group_id,
                 use_count: 1,
@@ -133,7 +133,7 @@ fn proptest_hot_index_preserves_protected_items_and_soa_bijection_under_overflow
                             id,
                             kind: kind_from_byte(kind_seed),
                             subtype: subtype_from_byte(group_seed),
-                            is_pinned: false,
+                            is_favorite: false,
                             pin_order: None,
                             group_id: None,
                             updated_at_ms: clock_ms,
@@ -155,8 +155,8 @@ fn proptest_hot_index_preserves_protected_items_and_soa_bijection_under_overflow
                         let keys: Vec<ClipItemId> = model.keys().copied().collect();
                         let id = keys[usize::from(target_seed) % keys.len()];
                         if let Some(entry) = model.get_mut(&id) {
-                            entry.is_pinned = !entry.is_pinned;
-                            if !hot.update_favorite(id, entry.is_pinned) && entry.is_pinned {
+                            entry.is_favorite = !entry.is_favorite;
+                            if !hot.update_favorite(id, entry.is_favorite) && entry.is_favorite {
                                 hot.upsert(entry.to_candidate());
                             }
                         }
@@ -203,7 +203,7 @@ fn proptest_hot_index_preserves_protected_items_and_soa_bijection_under_overflow
                     // 9: Delete an existing record or clear unpinned when `group_seed` hits a rare value.
                     _ => {
                         if group_seed % 16 == 0 {
-                            hot.clear_unpinned();
+                            hot.clear_unprotected();
                             model.retain(|_, entry| entry.is_protected());
                         } else {
                             let keys: Vec<ClipItemId> = model.keys().copied().collect();
@@ -245,11 +245,11 @@ fn proptest_hot_index_preserves_protected_items_and_soa_bijection_under_overflow
                                 "protected entry {:?} (pinned={}, fav={}, group={:?}) was evicted from HotIndex!",
                                 entry.id,
                                 entry.pin_order.is_some(),
-                                entry.is_pinned,
+                                entry.is_favorite,
                                 entry.group_id
                             )));
                         };
-                        if summary.is_pinned != entry.is_pinned
+                        if summary.is_favorite != entry.is_favorite
                             || summary.pin_order != entry.pin_order
                             || summary.group_id != entry.group_id
                         {
@@ -667,7 +667,7 @@ fn proptest_core_engine_hot_index_stays_100_percent_consistent_with_sqlite_ssot(
                     _ => {
                         if arg_seed % 8 == 0 {
                             let _ = engine
-                                .clear_unpinned()
+                                .clear_unprotected()
                                 .map_err(|e| TestCaseError::fail(e.to_string()))?;
                             known_ids.retain(|id| engine.service().get_item(*id).is_ok());
                         } else {

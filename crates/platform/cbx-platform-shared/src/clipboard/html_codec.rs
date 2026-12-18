@@ -1177,7 +1177,7 @@ mod tests {
 
     #[test]
     fn counterexample_rfc8089_4_and_5_slash_and_ipv6_unc_uris_stay_blocked_after_decode() {
-        use cbx_model::is_network_unc_path;
+        use crate::is_network_unc_path;
 
         let cases = [
             (
@@ -1231,7 +1231,7 @@ mod tests {
     #[test]
     fn counterexample_file_uri_and_unc_agree_on_mixed_slashes_localhost_unc_and_drive_authorities()
     {
-        use cbx_model::is_network_unc_path;
+        use crate::is_network_unc_path;
 
         // `file://C:/...` is classified as a local drive path and must decode to `C:/...`
         // rather than `//C:/...`.
@@ -1317,7 +1317,7 @@ mod tests {
 
     #[test]
     fn property_unc_classification_is_invariant_across_file_uri_decoding() {
-        use cbx_model::is_network_unc_path;
+        use crate::is_network_unc_path;
 
         let schemes = ["file://", "FILE://", "File://"];
         let authorities = ["", "localhost", "LOCALHOST"];

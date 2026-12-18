@@ -8,8 +8,8 @@ use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cbx_model::{
-    AppConfig, AppWindowRole, ClipItemId, ClipKind, HoverPopupPlacement, SmartSubtype, TrayAction,
-    WindowBlurBehavior,
+    AppConfig, ClipItemId, ClipKind, HoverPopupPlacement, SmartSubtype, TrayAction,
+    WindowBlurBehavior, WindowRole,
 };
 use cbx_shell_fsm::{
     FullscreenCapsuleAction, HoverBridgeAction, HoverPopupLayoutInput, PanelFocusMode,
@@ -783,7 +783,7 @@ impl ShellController {
         let options = apply_borderless_window_chrome(
             WindowOptions {
                 window_bounds: Some(bounds),
-                app_id: resolve_window_role_app_id(compositor, AppWindowRole::HoverPreview),
+                app_id: resolve_window_role_app_id(compositor, WindowRole::HoverPreview),
                 focus: false,
                 show: true,
                 kind: WindowKind::PopUp,
@@ -939,7 +939,7 @@ impl ShellController {
         let options = apply_borderless_window_chrome(
             WindowOptions {
                 window_bounds: Some(bounds),
-                app_id: resolve_window_role_app_id(compositor, AppWindowRole::TrayMenu),
+                app_id: resolve_window_role_app_id(compositor, WindowRole::TrayMenu),
                 focus: true,
                 show: true,
                 kind: WindowKind::PopUp,
@@ -1083,7 +1083,7 @@ impl ShellController {
         let options = apply_borderless_window_chrome(
             WindowOptions {
                 window_bounds: Some(cascaded_bounds),
-                app_id: resolve_window_role_app_id(compositor, AppWindowRole::PinSticker),
+                app_id: resolve_window_role_app_id(compositor, WindowRole::PinSticker),
                 focus: true,
                 show: true,
                 kind: WindowKind::PopUp,

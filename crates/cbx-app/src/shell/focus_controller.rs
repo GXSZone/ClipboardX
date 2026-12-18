@@ -425,12 +425,12 @@ impl ShellController {
         // Stage 1: Restore OS foreground focus to the last captured external target on the UI
         // thread BEFORE hiding the resident panel so ClipboardX still holds Win32 foreground rights.
         self.runtime.restore_foreground_now();
-        let is_pinned = !self.main_window_hidden
+        let is_favorite = !self.main_window_hidden
             && self
                 .active_window
                 .as_ref()
                 .is_some_and(|(_, view)| view.read(cx).is_window_pinned());
-        if !is_pinned {
+        if !is_favorite {
             self.dismiss_panel_explicitly(420, cx);
         } else {
             self.runtime
@@ -474,12 +474,12 @@ impl ShellController {
         self.suppress_blur_until =
             Some(Instant::now() + Duration::from_millis(ACTIVE_INPUT_PROMOTION_BLUR_SUPPRESS_MS));
 
-        let mut is_pinned = false;
+        let mut is_favorite = false;
         let mut on_settings = false;
         if let Some((handle, view)) = self.active_window.as_ref().cloned() {
             let _ = handle.update(cx, |_, _, cx| {
                 view.update(cx, |ws, cx| {
-                    is_pinned = ws.is_window_pinned();
+                    is_favorite = ws.is_window_pinned();
                     on_settings = ws.is_on_settings();
                     ws.hover_expanded_panel = false;
                     ws.is_focused = true;
@@ -490,7 +490,7 @@ impl ShellController {
         let keep_topmost = resolve_visible_panel_topmost(
             on_settings,
             self.runtime.has_active_modal_dialog(),
-            is_pinned,
+            is_favorite,
         );
         self.last_applied_topmost = Some(keep_topmost);
         schedule_main_window_placement(
@@ -990,7 +990,9 @@ impl ShellController {
             });
         }
 
-        if !any_mouse_down && !cbx_model::global_window_chrome().is_main_os_size_move_active() {
+        if !any_mouse_down
+            && !cbx_platform_shared::global_window_chrome().is_main_os_size_move_active()
+        {
             let _ = handle.update(cx, |_, window, cx| {
                 view.update(cx, |ws, cx| {
                     ws.commit_user_resize_if_armed(window, cx);

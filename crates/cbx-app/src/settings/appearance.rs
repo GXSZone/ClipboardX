@@ -5,7 +5,7 @@
 
 use std::rc::Rc;
 
-use cbx_model::{AppConfig, LayoutSpec, ListItemStyle, RgbHex, ThemeId, ThemeMode, UiFontScale};
+use cbx_model::{AppConfig, LayoutSpec, ListItemStyle, RgbColor, ThemeId, ThemeMode, UiFontScale};
 use cbx_ui_primitives::{
     ThemePalette, hex_to_hsla, inter_font_family, mono_font_family, parse_hex_str_hsla,
     was_blind_drag_consumed,
@@ -48,8 +48,8 @@ fn parse_custom_hex_input(raw: &str) -> ParsedCustomHex {
     if trimmed.is_empty() {
         return ParsedCustomHex::Clear;
     }
-    match RgbHex::parse_hex(trimmed) {
-        Some(hex) => ParsedCustomHex::Normalized(hex.to_hex_string()),
+    match RgbColor::parse_hex(trimmed) {
+        Some(hex) => ParsedCustomHex::Normalized(hex.to_hex_uppercase()),
         None => ParsedCustomHex::Invalid,
     }
 }

@@ -469,7 +469,7 @@ pub fn render_vault_right_pane(
                 let effective_right_w = if props.right_pane_width > 1.0 {
                     props.right_pane_width
                 } else {
-                    LayoutSpec::VAULT_RIGHT_DETAIL_WIDTH * ui_scale
+                    LayoutSpec::RIGHT_PREVIEW_WIDTH * ui_scale
                 };
                 render_entry_detail_card(
                     DetailCardProps {

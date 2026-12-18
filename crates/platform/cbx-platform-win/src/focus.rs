@@ -78,8 +78,8 @@ mod foreground {
 
     use cbx_model::{
         ActiveWindowInfo, ForegroundWindowToken, PlatformError, ScreenRect, WindowRole,
-        global_window_roles,
     };
+    use cbx_platform_shared::global_window_roles;
     use windows::Win32::Foundation::{ERROR_ACCESS_DENIED, HANDLE, HWND, LPARAM, POINT, RECT};
     use windows::Win32::Graphics::Gdi::{
         ClientToScreen, GetMonitorInfoW, MONITOR_DEFAULTTONEAREST, MONITORINFO, MonitorFromWindow,
