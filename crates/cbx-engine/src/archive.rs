@@ -5,8 +5,7 @@
 use std::collections::{BTreeMap, HashMap, HashSet};
 use std::fs::{self, File};
 use std::io::{Read, Write};
-use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use argon2::{Algorithm, Argon2, Params, Version};
@@ -14,7 +13,9 @@ use cbx_model::{
     AppConfig, ArchiveError, ClipItem, ClipboardXError, Group, GroupId, OsKind, VaultEntry,
     VaultEntryDraft,
 };
-use cbx_storage::{HistoryStore, ImportClipOptions, NewClipRecord};
+use cbx_storage::{
+    HistoryStore, ImportClipOptions, NewClipRecord, rename_replacing_with_retry, unique_temp_path,
+};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use rand::Rng;
@@ -38,8 +39,6 @@ const NONCE_LEN: usize = 24;
 const KEY_LEN: usize = 32;
 const MAX_MANIFEST_BYTES: u64 = 1024 * 1024;
 const MAX_PAYLOAD_BYTES: u64 = 512 * 1024 * 1024;
-
-static ARCHIVE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Summary counts returned after exporting a `.cbx` migration package.
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -396,7 +395,7 @@ impl CbxArchive {
             (m, None)
         };
 
-        let tmp_path = unique_archive_temp_path(output_path);
+        let tmp_path = unique_temp_path(output_path, "archive.cbx");
         let write_res = (|| -> Result<(), ArchiveError> {
             let file = File::create(&tmp_path)
                 .map_err(|err| ArchiveError::Io(format!("create cbx archive failed: {err}")))?;
@@ -434,7 +433,7 @@ impl CbxArchive {
             return Err(err.into());
         }
 
-        if let Err(err) = fs::rename(&tmp_path, output_path) {
+        if let Err(err) = rename_replacing_with_retry(&tmp_path, output_path) {
             let _ = fs::remove_file(&tmp_path);
             return Err(ArchiveError::Io(format!("commit cbx file failed: {err}")).into());
         }
@@ -786,15 +785,6 @@ fn build_archive_v2_aad(manifest: &CbxManifest) -> Vec<u8> {
     aad
 }
 
-fn unique_archive_temp_path(output_path: &Path) -> PathBuf {
-    let seq = ARCHIVE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let base = output_path
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("archive.cbx");
-    output_path.with_file_name(format!(".{base}.{}.{seq}.tmp", std::process::id()))
-}
-
 fn read_zip_entry_bounded<R: Read>(
     entry: &mut R,
     entry_name: &str,
@@ -831,6 +821,7 @@ fn derive_archive_key(
 #[cfg(test)]
 mod tests {
     use std::io::Cursor;
+    use std::path::PathBuf;
     use std::sync::Arc;
 
     use cbx_model::{SecretStore, StorageError};

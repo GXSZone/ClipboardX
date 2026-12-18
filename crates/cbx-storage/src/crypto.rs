@@ -2,10 +2,9 @@
 //! keyless content-addressed plaintext/LZ77-compressed `BlobStore` (`blobs/<2-hex>/<sha256>.blob`),
 //! lossless WebP image slimming, thumbnail generation, and strong password generation.
 
-use std::fs::{self, File};
-use std::io::{Cursor, Write};
+use std::fs;
+use std::io::Cursor;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use cbx_model::{BlobStorePort, StorageError};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
@@ -19,6 +18,7 @@ use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
 use crate::compress::{compress_lz77, decompress_lz77, is_likely_precompressed};
+use crate::fs_atomic::write_bytes_atomic_if_absent;
 
 const LEGACY_BLOB_MAGIC_V1: &[u8; 4] = b"CXB1";
 const LEGACY_BLOB_MAGIC_V2_COMPRESSED: &[u8; 4] = b"CXB2";
@@ -28,8 +28,6 @@ const THUMB_MAX_EDGE: u32 = 256;
 const COMPRESS_MIN_BYTES: usize = 512;
 const COMPRESS_MIN_SAVINGS_BYTES: usize = 16;
 const IMAGE_SLIM_MIN_BYTES: usize = 256 * 1024;
-
-static BLOB_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 /// Derived subkeys expanded from a legacy 32-byte master key via HKDF-SHA256
 /// for one-time decryption migration of `v0.7.x` encrypted history databases and `.enc` blobs.
@@ -285,45 +283,8 @@ impl BlobStore {
     ) -> Result<String, StorageError> {
         let hash = sha256_hex(plaintext_for_hash);
         let path = self.blob_path(&hash)?;
-        if path.exists() {
-            return Ok(hash);
-        }
-
-        if let Some(parent) = path.parent() {
-            fs::create_dir_all(parent)
-                .map_err(|err| StorageError::BlobIo(format!("create shard dir failed: {err}")))?;
-        }
-
-        // Write atomically via a unique temp file in the same directory to prevent torn blobs
-        // and cross-thread sharing violations when two callers store the same content hash.
-        let seq = BLOB_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-        let tmp_path = path.with_file_name(format!("{hash}.{}.{seq}.tmp", std::process::id()));
-        let write_res = (|| -> std::io::Result<()> {
-            let mut file = File::create(&tmp_path)?;
-            file.write_all(on_disk_bytes)?;
-            file.sync_all()?;
-            Ok(())
-        })();
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp_path);
-            return Err(StorageError::BlobIo(format!(
-                "write temp blob failed: {err}"
-            )));
-        }
-
-        if path.exists() {
-            let _ = fs::remove_file(&tmp_path);
-            return Ok(hash);
-        }
-
-        if let Err(err) = fs::rename(&tmp_path, &path) {
-            let _ = fs::remove_file(&tmp_path);
-            if path.exists() {
-                return Ok(hash);
-            }
-            return Err(StorageError::BlobIo(format!("rename blob failed: {err}")));
-        }
-
+        write_bytes_atomic_if_absent(&path, on_disk_bytes)
+            .map_err(|err| StorageError::BlobIo(format!("write blob failed: {err}")))?;
         Ok(hash)
     }
 

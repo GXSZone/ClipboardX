@@ -9,6 +9,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_model::ClipboardXError;
+use cbx_storage::{rename_replacing_with_retry, write_bytes_atomic};
 use serde::{Deserialize, Serialize};
 
 use crate::paths::{AppPaths, STORAGE_LOCATION_POINTER_FILE};
@@ -220,45 +221,20 @@ pub fn load_storage_location_config(
     Ok(parsed)
 }
 
-/// Atomically persists `<bootstrap_dir>/storage-location.toml` via write + fsync + rename.
+/// Atomically persists `<bootstrap_dir>/storage-location.toml` via write + fsync + retryable rename.
 pub fn save_storage_location_config_atomic(
     bootstrap_dir: &Path,
     cfg: &StorageLocationConfig,
 ) -> Result<(), ClipboardXError> {
-    fs::create_dir_all(bootstrap_dir).map_err(|err| {
-        ClipboardXError::Config(format!(
-            "failed to create bootstrap directory {}: {err}",
-            bootstrap_dir.display()
-        ))
-    })?;
-
     let target = storage_location_pointer_path(bootstrap_dir);
     let encoded = toml::to_string_pretty(cfg)
         .map_err(|err| ClipboardXError::Config(format!("encode storage pointer failed: {err}")))?;
-
-    let seq = PROBE_SEQ.fetch_add(1, Ordering::Relaxed);
-    let tmp = bootstrap_dir.join(format!(
-        ".{STORAGE_LOCATION_POINTER_FILE}.{}.{seq}.tmp",
-        std::process::id()
-    ));
-
-    let write_res = (|| -> std::io::Result<()> {
-        let mut file = File::create(&tmp)?;
-        file.write_all(encoded.as_bytes())?;
-        file.sync_all()?;
-        drop(file);
-        fs::rename(&tmp, &target)?;
-        Ok(())
-    })();
-
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp);
-        return Err(ClipboardXError::Config(format!(
+    write_bytes_atomic(&target, encoded.as_bytes()).map_err(|err| {
+        ClipboardXError::Config(format!(
             "failed to persist storage pointer {}: {err}",
             target.display()
-        )));
-    }
-    Ok(())
+        ))
+    })
 }
 
 /// Consumes and clears any pending one-shot [`MigrationNotice`] from `bootstrap_dir`.
@@ -502,7 +478,7 @@ fn copy_file_verified(
 
     let _ = fs::set_permissions(&tmp_dst, perms);
     let existed_before = dst.exists();
-    if let Err(err) = fs::rename(&tmp_dst, dst) {
+    if let Err(err) = rename_replacing_with_retry(&tmp_dst, dst) {
         let _ = fs::remove_file(&tmp_dst);
         return Err(err);
     }

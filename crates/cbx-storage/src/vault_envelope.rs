@@ -1,10 +1,8 @@
 //! Argon2id + XChaCha20-Poly1305 passphrase envelope sealing and owner-only permission helpers
 //! for the encrypted account vault (`vault.key.json`).
 
-use std::fs::{self, OpenOptions};
-use std::io::Write;
+use std::fs;
 use std::path::Path;
-use std::sync::atomic::{AtomicU64, Ordering};
 
 use argon2::{Algorithm, Argon2, Params, Version};
 use cbx_model::StorageError;
@@ -14,12 +12,12 @@ use rand::Rng;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::fs_atomic::write_bytes_atomic_owner_only;
+
 pub(crate) const DEK_LEN: usize = 32;
 const ENVELOPE_AAD: &[u8] = b"clipboardx.vault.envelope.v1";
 const SALT_LEN: usize = 16;
 const NONCE_LEN: usize = 24;
-
-static ENVELOPE_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PassphraseEnvelope {
@@ -86,59 +84,8 @@ pub(crate) fn write_passphrase_envelope(
     let json = serde_json::to_vec_pretty(&envelope)
         .map_err(|err| StorageError::BlobIo(format!("serialize envelope failed: {err}")))?;
 
-    let seq = ENVELOPE_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let base_name = path
-        .file_name()
-        .and_then(|n| n.to_str())
-        .unwrap_or("vault.key.json");
-    let tmp_path = path.with_file_name(format!(".{base_name}.{}.{seq}.tmp", std::process::id()));
-    let write_res = (|| -> std::io::Result<()> {
-        let mut options = OpenOptions::new();
-        options.write(true).create_new(true);
-        #[cfg(unix)]
-        {
-            use std::os::unix::fs::OpenOptionsExt;
-            options.mode(0o600);
-        }
-        let mut file = options.open(&tmp_path)?;
-        file.write_all(&json)?;
-        file.sync_all()?;
-        drop(file);
-        enforce_owner_only_permissions(&tmp_path)?;
-        Ok(())
-    })();
-    if let Err(err) = write_res {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(StorageError::BlobIo(format!(
-            "write temp envelope failed: {err}"
-        )));
-    }
-    if let Err(err) = fs::rename(&tmp_path, path) {
-        let _ = fs::remove_file(&tmp_path);
-        return Err(StorageError::BlobIo(format!(
-            "commit envelope failed: {err}"
-        )));
-    }
-    enforce_owner_only_permissions(path).map_err(|err| {
-        StorageError::BlobIo(format!("set envelope permissions 0600 failed: {err}"))
-    })?;
-    Ok(())
-}
-
-#[cfg(unix)]
-fn enforce_owner_only_permissions(path: &Path) -> std::io::Result<()> {
-    use std::os::unix::fs::PermissionsExt;
-
-    let metadata = fs::metadata(path)?;
-    let mode = metadata.permissions().mode() & 0o777;
-    if mode != 0o600 {
-        fs::set_permissions(path, fs::Permissions::from_mode(0o600))?;
-    }
-    Ok(())
-}
-
-#[cfg(not(unix))]
-fn enforce_owner_only_permissions(_path: &Path) -> std::io::Result<()> {
+    write_bytes_atomic_owner_only(path, &json)
+        .map_err(|err| StorageError::BlobIo(format!("persist vault envelope failed: {err}")))?;
     Ok(())
 }
 
