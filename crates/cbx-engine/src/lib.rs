@@ -24,6 +24,7 @@ pub mod isolation_bulkhead;
 pub mod parsers;
 pub mod paths;
 pub mod pinyin_index;
+pub mod record_builder;
 pub mod redaction;
 pub mod search;
 mod search_match;
@@ -85,8 +86,8 @@ pub use paths::{
 pub use pinyin_index::build_pinyin_index;
 pub use redaction::{
     DeterministicSpanDetector, LayeredPreviewRedactor, MAX_REDACTION_SCAN_BYTES, RedactionPolicy,
-    SensitiveDetector, build_preview_redaction, is_plausible_payment_card, is_valid_cn_national_id,
-    mask_span_slice, redact_preview_text,
+    SensitiveDetector, build_preview_redaction, has_high_confidence_secret,
+    is_plausible_payment_card, is_valid_cn_national_id, mask_span_slice, redact_preview_text,
 };
 pub use search::{
     MAX_HIGHLIGHT_RANGES, MAX_REGEX_PATTERN_BYTES, ParsedQuery, SearchContext,

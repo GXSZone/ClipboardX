@@ -14,7 +14,7 @@ use cbx_engine::{
     AppPaths, ClipboardService, CoreEngine, CoreEngineActor, EngineWakeup, VaultService,
 };
 use cbx_model::{AppConfig, ClipboardXError, PlatformCapabilities, SecretStorePolicy};
-use cbx_storage::{BlobStore, CryptoKeys, HistoryStore, OsSecretStore, VaultStore};
+use cbx_storage::{BlobStore, HistoryStore, OsSecretStore, VaultStore};
 
 use crate::logging::redact_home_paths;
 
@@ -107,15 +107,7 @@ pub(crate) fn spawn_isolated_engine_actor_with_cap(
     before_opening_data()?;
 
     let blobs = Arc::new(BlobStore::new(paths.blobs_dir.clone())?);
-    let legacy_secret_ref = Arc::clone(&secret_store);
-    let (history_store, migrated_legacy) =
-        HistoryStore::open_with_legacy_migration(&paths.history_db_path, blobs, move || {
-            let master_key = legacy_secret_ref.load_existing_legacy_master_key()?;
-            CryptoKeys::derive_from_master(&master_key)
-        })?;
-    if migrated_legacy {
-        tracing::info!("completed one-time shadow decryption migration for history.db");
-    }
+    let history_store = HistoryStore::open(&paths.history_db_path, blobs)?;
     let service = ClipboardService::new(history_store);
 
     let sync_credentials = SyncCredentialsStore(Arc::clone(&secret_store));

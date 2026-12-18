@@ -5,21 +5,19 @@
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_model::{
-    CANONICAL_MIME_TEXT_PLAIN, ClipItem, ClipItemId, ClipKind, ClipSummary, ClipboardPayload,
-    ClipboardWriteBatch, ClipboardXError, FilterTab, Group, GroupId, OsKind, PinMoveDirection,
-    RetentionPolicy,
+    ClipItem, ClipItemId, ClipKind, ClipSummary, ClipboardPayload, ClipboardWriteBatch,
+    ClipboardXError, FilterTab, Group, GroupId, OsKind, PinMoveDirection, RetentionPolicy,
 };
 use cbx_storage::{
-    HistoryStore, ImportClipOptions, NewClipRecord, NewFormatRecord, PruneRetentionOutcome,
-    SearchCandidate, sha256_hex,
+    HistoryStore, ImportClipOptions, NewClipRecord, PruneRetentionOutcome, SearchCandidate,
 };
-use serde_json::{Map, Value, json};
+use serde_json::Value;
+#[cfg(test)]
+use serde_json::json;
 
-use crate::inspector::inspect_text;
-use crate::isolation_bulkhead::run_isolated_parser;
 use crate::pinyin_index::build_pinyin_index;
+use crate::record_builder::build_plain_text_record;
 use crate::search::SearchContext;
-use crate::service_ingest::attach_semantic_meta;
 use crate::text_hygiene::{SEARCH_TEXT_INDEX_LIMIT_BYTES, truncate_preview, truncate_utf8_bytes};
 
 pub use crate::text_hygiene::{
@@ -299,50 +297,12 @@ impl ClipboardService {
         source_app_name: Option<String>,
         timestamp_ms: i64,
     ) -> Result<NewClipRecord, ClipboardXError> {
-        let hash = sha256_hex(plain.as_bytes());
-        let inspected = run_isolated_parser("build_text_inspector", || inspect_text(plain))?;
-        let preview = sanitize_preview_text(&truncate_preview(plain));
-        let indexed_text = truncate_utf8_bytes(plain, SEARCH_TEXT_INDEX_LIMIT_BYTES);
-        let pinyin_idx = build_pinyin_index(indexed_text);
-        let byte_size = plain.len() as u64;
-        let (payload_inline, blob_ref, canonical_fmt) = if plain.len() <= INLINE_TEXT_LIMIT_BYTES {
-            (
-                Some(plain.to_owned()),
-                None,
-                NewFormatRecord::canonical_inline(
-                    CANONICAL_MIME_TEXT_PLAIN,
-                    plain.as_bytes().to_vec(),
-                ),
-            )
-        } else {
-            let href = self.store.blobs().put_bytes(plain.as_bytes())?;
-            let fmt =
-                NewFormatRecord::canonical_blob(CANONICAL_MIME_TEXT_PLAIN, href.clone(), byte_size);
-            (None, Some(href), fmt)
-        };
-        let mut meta = Map::new();
-        meta.insert("chars".to_owned(), json!(plain.chars().count()));
-        meta.insert("lines".to_owned(), json!(plain.lines().count().max(1)));
-        meta.insert("color_hex".to_owned(), json!(inspected.color_hex));
-        attach_semantic_meta(&mut meta, &inspected.insights);
-        Ok(NewClipRecord {
-            content_hash: hash,
-            kind: ClipKind::Text,
-            subtype: inspected.subtype,
-            detected_lang: inspected.detected_lang,
-            preview_text: preview,
-            search_text: indexed_text.to_owned(),
-            pinyin_index: pinyin_idx,
-            payload_inline,
-            blob_ref,
-            thumb_ref: None,
-            meta_json: Value::Object(meta).to_string(),
+        build_plain_text_record(
+            self.store.blobs().as_ref(),
+            plain,
             source_app_name,
-            source_app_id: None,
-            byte_size,
             timestamp_ms,
-            formats: vec![canonical_fmt],
-        })
+        )
     }
 
     pub fn update_ocr_text(&self, id: ClipItemId, ocr_text: &str) -> Result<(), ClipboardXError> {

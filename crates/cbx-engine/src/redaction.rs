@@ -364,6 +364,16 @@ fn collect_pem_private_key_spans(text: &str, out: &mut Vec<RedactionSpan>) {
         let Some(header_end_rel) = rest.find("PRIVATE KEY-----") else {
             break;
         };
+        let label_start = "-----BEGIN ".len();
+        let header_mid = &rest[label_start..header_end_rel];
+        if header_mid.len() > 32
+            || !header_mid
+                .bytes()
+                .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit() || b == b' ')
+        {
+            search_from = start + label_start;
+            continue;
+        }
         let header_end = start + header_end_rel + "PRIVATE KEY-----".len();
         let after_header = &text[header_end..];
         let end = if let Some(end_marker_rel) = after_header.find("-----END ")
@@ -500,23 +510,42 @@ fn collect_bearer_token_spans(text: &str, out: &mut Vec<RedactionSpan>) {
     }
 }
 
+/// Returns `true` when `text` contains a high-confidence private key header or known vendor
+/// credential token. Shared SSOT for both ingestion secret filtering and preview redaction.
+pub fn has_high_confidence_secret(text: &str) -> bool {
+    if text.is_empty() {
+        return false;
+    }
+    let scan_window = utf8_prefix_window(text, MAX_REDACTION_SCAN_BYTES);
+    let mut spans = Vec::new();
+    collect_pem_private_key_spans(scan_window, &mut spans);
+    if !spans.is_empty() {
+        return true;
+    }
+    collect_vendor_token_spans(scan_window, &mut spans);
+    !spans.is_empty()
+}
+
 fn collect_vendor_token_spans(text: &str, out: &mut Vec<RedactionSpan>) {
-    const PREFIXES: &[(&str, &str, usize)] = &[
-        ("github_pat_", "GitHub Token", 24),
-        ("sk-ant-", "Anthropic API Key", 24),
-        ("sk-proj-", "API Secret Key", 24),
-        ("sk_live_", "Stripe Live Key", 24),
-        ("rk_live_", "Stripe Live Key", 24),
-        ("ghp_", "GitHub Token", 24),
-        ("gho_", "GitHub Token", 24),
-        ("ghu_", "GitHub Token", 24),
-        ("ghs_", "GitHub Token", 24),
-        ("xoxb-", "Slack Token", 24),
-        ("xoxp-", "Slack Token", 24),
-        ("xoxa-", "Slack Token", 24),
-        ("AIza", "Google API Key", 30),
-        ("AKIA", "AWS Access Key", 20),
-        ("sk-", "API Secret Key", 24),
+    const PREFIXES: &[(&str, &str)] = &[
+        ("github_pat_", "GitHub Token"),
+        ("sk-ant-", "Anthropic API Key"),
+        ("sk-proj-", "API Secret Key"),
+        ("sk_live_", "Stripe Live Key"),
+        ("rk_live_", "Stripe Live Key"),
+        ("ghp_", "GitHub Token"),
+        ("gho_", "GitHub Token"),
+        ("ghu_", "GitHub Token"),
+        ("ghs_", "GitHub Token"),
+        ("ghr_", "GitHub Token"),
+        ("xoxb-", "Slack Token"),
+        ("xoxp-", "Slack Token"),
+        ("xoxo-", "Slack Token"),
+        ("xoxa-", "Slack Token"),
+        ("AIza", "Google API Key"),
+        ("AKIA", "AWS Access Key"),
+        ("ASIA", "AWS Access Key"),
+        ("sk-", "API Secret Key"),
     ];
 
     let bytes = text.as_bytes();
@@ -526,15 +555,21 @@ fn collect_vendor_token_spans(text: &str, out: &mut Vec<RedactionSpan>) {
             i += 1;
             continue;
         }
-        let prev_ok = i == 0 || !is_ascii_word_byte(bytes[i - 1]);
-        if !prev_ok {
-            i += 1;
-            continue;
-        }
+        let prev_byte = if i > 0 { Some(bytes[i - 1]) } else { None };
         let rest = &text[i..];
         let mut matched: Option<(&str, usize)> = None;
-        for &(prefix, label, min_len) in PREFIXES {
+        for &(prefix, label) in PREFIXES {
             if !rest.starts_with(prefix) {
+                continue;
+            }
+            let prev_ok = match prefix {
+                "AKIA" | "ASIA" => prev_byte.is_none_or(|b| !b.is_ascii_alphanumeric()),
+                "sk-ant-" | "sk-proj-" | "sk-" | "xoxb-" | "xoxp-" | "xoxo-" | "xoxa-" | "AIza" => {
+                    prev_byte.is_none_or(|b| !is_ascii_word_byte(b) && b != b'-')
+                }
+                _ => prev_byte.is_none_or(|b| !is_ascii_word_byte(b)),
+            };
+            if !prev_ok {
                 continue;
             }
             let mut end = i + prefix.len();
@@ -542,21 +577,45 @@ fn collect_vendor_token_spans(text: &str, out: &mut Vec<RedactionSpan>) {
                 end += 1;
             }
             let token = &text[i..end];
+            let body = &token[prefix.len()..];
             let valid = match prefix {
-                "AKIA" => {
-                    token.len() == 20
-                        && token
+                "AKIA" | "ASIA" => {
+                    body.len() == 16
+                        && body
                             .bytes()
                             .all(|b| b.is_ascii_uppercase() || b.is_ascii_digit())
                 }
-                "sk-" => {
-                    token.len() >= min_len
-                        && token
+                "AIza" => {
+                    body.len() == 35
+                        && body
                             .bytes()
-                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_'))
-                        && token.bytes().any(|b| b.is_ascii_digit())
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
                 }
-                _ => token.len() >= min_len,
+                "github_pat_" => {
+                    (22..=255).contains(&body.len())
+                        && body.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_')
+                }
+                "ghp_" | "gho_" | "ghu_" | "ghs_" | "ghr_" | "sk_live_" | "rk_live_" => {
+                    (20..=255).contains(&body.len())
+                        && body.bytes().all(|b| b.is_ascii_alphanumeric())
+                }
+                "sk-ant-" | "sk-proj-" => {
+                    (20..=255).contains(&body.len())
+                        && body
+                            .bytes()
+                            .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'_' | b'-'))
+                }
+                "xoxb-" | "xoxp-" | "xoxo-" | "xoxa-" => {
+                    (20..=255).contains(&body.len())
+                        && body.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'-')
+                }
+                "sk-" => {
+                    (20..=255).contains(&body.len())
+                        && body.bytes().all(|b| b.is_ascii_alphanumeric())
+                        && body.bytes().any(|b| b.is_ascii_alphabetic())
+                        && body.bytes().any(|b| b.is_ascii_digit())
+                }
+                _ => false,
             };
             if valid {
                 matched = Some((label, end));
@@ -956,5 +1015,41 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn counterexample_ingestion_and_preview_redaction_agree_on_all_vendor_secret_prefixes() {
+        let must_match = [
+            "ghr_AbCdEfGhIjKlMnOpQrStUvWxYz123456",
+            "ASIAIOSFODNN7EXAMPLE",
+            "xoxo-1234567890-1234567890-abcdef123456",
+            "AIzaSyDaGmWKa4JsXZ-HjGw7ISLn_3namBGewQe",
+            "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz1234567890",
+            "sk-ant-api03-AbCdEf1234567890XyZ98765432",
+            "sk-1234567890abcdefghij123456",
+            "-----BEGIN EC PRIVATE KEY-----\nMHcCAQEE\n-----END EC PRIVATE KEY-----",
+        ];
+        for sample in must_match {
+            assert!(
+                has_high_confidence_secret(sample),
+                "expected high-confidence secret match for {sample}"
+            );
+            assert!(
+                crate::text_hygiene::is_high_confidence_secret_text(sample),
+                "ingestion filter must agree with redaction SSOT for {sample}"
+            );
+            assert!(
+                redact_preview_text(sample).is_some(),
+                "display preview redaction must mask {sample}"
+            );
+        }
+
+        // Truncated 30-byte AIza string is not a valid 39-byte Google API key.
+        let short_aiza = "AIzaSyShortNotValidKey12345678";
+        assert_eq!(short_aiza.len(), 30);
+        assert!(!has_high_confidence_secret(short_aiza));
+        assert!(!crate::text_hygiene::is_high_confidence_secret_text(
+            short_aiza
+        ));
     }
 }

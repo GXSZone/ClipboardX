@@ -10,9 +10,7 @@ use cbx_model::{
     BlobStorePort, ClipKind, FilterTab, GroupId, MAX_GROUP_NAME_CHARS, PinMoveDirection,
     RetentionPolicy, SmartSubtype, StorageError,
 };
-use cbx_storage::{
-    BlobStore, CryptoKeys, HistoryStore, NewClipRecord, sha256_hex, validate_group_name,
-};
+use cbx_storage::{BlobStore, HistoryStore, NewClipRecord, sha256_hex, validate_group_name};
 use rusqlite::Connection;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -157,16 +155,10 @@ fn pin_ordering_compaction_moves_hot_candidates_and_eviction_exemption() -> Test
 fn lossless_v1_to_v2_migration_paste_usage_and_disk_reclaim() -> TestResult {
     let dir = TempDirGuard::new("v1_migrate")?;
     let db_path = dir.path().join("history.db");
-    let keys = CryptoKeys::derive_from_master(&[0x44u8; 32])?;
 
-    // Manually construct a legacy v1 encrypted database lacking v2 columns.
+    // Manually construct a plaintext v1 schema database lacking v2/v3 columns.
     {
         let conn = Connection::open(&db_path)?;
-        let unlock = format!(
-            "PRAGMA cipher = 'chacha20'; PRAGMA key = \"x'{}'\";",
-            keys.db_key_hex.as_str()
-        );
-        conn.execute_batch(&unlock)?;
         conn.execute_batch(
             r#"
             CREATE TABLE schema_meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
@@ -210,10 +202,9 @@ fn lossless_v1_to_v2_migration_paste_usage_and_disk_reclaim() -> TestResult {
         )?;
     }
 
-    // Reopen through HistoryStore::open_with_legacy_migration -> upgrades v1->v2 and decrypts to plaintext.
-    let blobs = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
-    let (store, migrated) = HistoryStore::open_with_legacy_migration(&db_path, blobs, || Ok(keys))?;
-    assert!(migrated);
+    // Reopen through HistoryStore::open -> upgrades v1 -> v2 -> v3 losslessly.
+    let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+    let store = HistoryStore::open(&db_path, blobs)?;
     assert_eq!(store.pragma_temp_store()?, 2);
 
     let candidates = store.query_search_candidates(FilterTab::All, None, "", false, 10)?;

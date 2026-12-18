@@ -436,7 +436,6 @@ fn cbx_app_enforces_single_focus_driver_single_storage_boundary_and_binary_name(
             if rel != "runtime/storage_worker.rs" {
                 for store_ctor in [
                     "HistoryStore::open",
-                    "HistoryStore::open_with_legacy_migration",
                     "VaultStore::new",
                     "BlobStore::new",
                     "OsSecretStore::",

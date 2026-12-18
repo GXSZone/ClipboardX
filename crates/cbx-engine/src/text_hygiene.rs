@@ -2,8 +2,6 @@
 //! grapheme-cluster-safe preview truncation, secret pattern detection, bounded ignore-regex
 //! validation, byte-size formatting, and ordered plain-text multi-selection concatenation.
 
-use std::sync::OnceLock;
-
 use cbx_model::{META_KEY_SOURCE_WINDOW_TITLE, normalize_source_window_title};
 use regex::{Regex, RegexBuilder};
 use serde_json::{Map, Value};
@@ -13,7 +11,6 @@ use crate::search::MAX_REGEX_PATTERN_BYTES;
 pub(crate) const SEARCH_TEXT_INDEX_LIMIT_BYTES: usize = 64 * 1024;
 pub(crate) const PREVIEW_TRUNCATE_CHARS: usize = 240;
 const MAX_REGEX_SIZE_LIMIT: usize = 256 * 1024;
-const MAX_SECRET_SCAN_BYTES: usize = 256 * 1024;
 const STREAMING_PREVIEW_SCAN_CAP_BYTES: usize = 16 * 1024;
 const MAX_SINGLE_GRAPHEME_CODEPOINTS: usize = 32;
 
@@ -247,62 +244,14 @@ pub(crate) fn truncate_sanitized_grapheme_safe(sanitized: &str, max_chars: usize
 
 /// Returns `true` when `text` contains a high-confidence secret credential pattern such as
 /// PEM private key headers (`-----BEGIN ... PRIVATE KEY-----`), GitHub tokens (`ghp_`, `gho_`,
-/// `github_pat_`), OpenAI or Anthropic API keys (`sk-`, `sk-ant-`, `sk-proj-`), AWS Access Keys
-/// (`AKIA[0-9A-Z]{16}`), Stripe live keys, Slack tokens, or Google API keys.
+/// `ghu_`, `ghs_`, `ghr_`, `github_pat_`), OpenAI or Anthropic API keys (`sk-`, `sk-ant-`,
+/// `sk-proj-`), AWS Access Keys (`AKIA`/`ASIA` + 16 chars), Stripe live keys, Slack tokens
+/// (`xox[bpoa]-`), or 39-byte Google API keys (`AIza...`).
 ///
-/// Designed to avoid false positives on ordinary source code and prose while staying bounded
-/// by `RegexBuilder::size_limit(256 * 1024)`.
+/// Delegates to [`crate::redaction::has_high_confidence_secret`] so ingestion filtering and
+/// display-time preview redaction share a single source of truth.
 pub fn is_high_confidence_secret_text(text: &str) -> bool {
-    if text.is_empty() {
-        return false;
-    }
-    let slice = truncate_utf8_bytes(text, MAX_SECRET_SCAN_BYTES);
-
-    static HIGH_CONFIDENCE_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let direct_re = HIGH_CONFIDENCE_RE.get_or_init(|| {
-        RegexBuilder::new(concat!(
-            r"-----BEGIN [A-Z0-9 ]{0,32}PRIVATE KEY-----",
-            r"|(?:^|[^A-Za-z0-9_])(?:ghp|gho|ghu|ghs|ghr)_[A-Za-z0-9]{20,255}(?:$|[^A-Za-z0-9_])",
-            r"|(?:^|[^A-Za-z0-9_])github_pat_[A-Za-z0-9_]{22,255}(?:$|[^A-Za-z0-9_])",
-            r"|(?:^|[^A-Za-z0-9_-])sk-ant-[A-Za-z0-9_-]{20,255}(?:$|[^A-Za-z0-9_-])",
-            r"|(?:^|[^A-Za-z0-9_-])sk-proj-[A-Za-z0-9_-]{20,255}(?:$|[^A-Za-z0-9_-])",
-            r"|(?:^|[^A-Za-z0-9])(?:AKIA|ASIA)[0-9A-Z]{16}(?:$|[^A-Za-z0-9])",
-            r"|(?:^|[^A-Za-z0-9_])(?:sk|rk)_live_[A-Za-z0-9]{20,255}(?:$|[^A-Za-z0-9_])",
-            r"|(?:^|[^A-Za-z0-9_-])xox[bpoa]-[A-Za-z0-9-]{20,255}(?:$|[^A-Za-z0-9_-])",
-            r"|(?:^|[^A-Za-z0-9_-])AIza[0-9A-Za-z_-]{35}(?:$|[^A-Za-z0-9_-])",
-        ))
-        .size_limit(MAX_REGEX_SIZE_LIMIT)
-        .dfa_size_limit(MAX_REGEX_SIZE_LIMIT)
-        .build()
-        .ok()
-    });
-    if direct_re.as_ref().is_some_and(|re| re.is_match(slice)) {
-        return true;
-    }
-
-    // Classic `sk-<alnum>` API keys: require mixed digits and letters to avoid false positives
-    // on plain English identifiers or hyphenated CSS tokens.
-    static CLASSIC_SK_RE: OnceLock<Option<Regex>> = OnceLock::new();
-    let sk_re = CLASSIC_SK_RE.get_or_init(|| {
-        RegexBuilder::new(r"(?:^|[^A-Za-z0-9_-])(sk-([A-Za-z0-9]{20,255}))(?:$|[^A-Za-z0-9_-])")
-            .size_limit(MAX_REGEX_SIZE_LIMIT)
-            .dfa_size_limit(MAX_REGEX_SIZE_LIMIT)
-            .build()
-            .ok()
-    });
-    if let Some(re) = sk_re.as_ref() {
-        for caps in re.captures_iter(slice) {
-            if let Some(body) = caps.get(2).map(|m| m.as_str()) {
-                let has_alpha = body.bytes().any(|b| b.is_ascii_alphabetic());
-                let has_digit = body.bytes().any(|b| b.is_ascii_digit());
-                if has_alpha && has_digit {
-                    return true;
-                }
-            }
-        }
-    }
-
-    false
+    crate::redaction::has_high_confidence_secret(text)
 }
 
 fn compile_ignore_regex(pattern: &str) -> Result<Regex, String> {

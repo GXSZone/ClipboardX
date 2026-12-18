@@ -454,6 +454,9 @@ impl HistoryStore {
                       AND is_pinned = 0
                       AND pin_order IS NULL
                       AND group_id IS NULL
+                      AND NOT EXISTS (
+                          SELECT 1 FROM item_tags t WHERE t.item_id = clip_items.id
+                      )
                       AND meta_json LIKE '%\"is_otp\":true%'
                 )",
                 [],
@@ -1232,6 +1235,31 @@ mod tests {
             store.locate_clip_timeline_index(ids[0], FilterTab::Accounts, false)?,
             None
         );
+        Ok(())
+    }
+
+    #[test]
+    fn counterexample_has_active_otp_items_excludes_tagged_otps_matching_purge_predicate()
+    -> TestResult {
+        let dir = TempDirGuard::new("otp_tagged_idle")?;
+        let blobs = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+        let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
+
+        let mut otp_rec = sample_text_rec("otp-tagged-hash", "123456", 1_000);
+        otp_rec.meta_json = r#"{"is_otp":true}"#.to_owned();
+        let otp_id = store.upsert_item(&otp_rec)?;
+        assert!(store.has_active_otp_items()?);
+
+        // Once tagged, `purge_expired_otp` protects the item; `has_active_otp_items`
+        // must also return `false` so idle maintenance loops do not spin forever.
+        store.add_item_tag(otp_id, "keep", 2_000)?;
+        assert!(!store.has_active_otp_items()?);
+        assert_eq!(store.purge_expired_otp(10_000)?, 0);
+
+        store.remove_item_tag(otp_id, "keep", 3_000)?;
+        assert!(store.has_active_otp_items()?);
+        assert_eq!(store.purge_expired_otp(10_000)?, 1);
+        assert!(!store.has_active_otp_items()?);
         Ok(())
     }
 }
