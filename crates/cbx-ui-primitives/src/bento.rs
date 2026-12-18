@@ -263,8 +263,11 @@ pub fn bento_switch_card(
     on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let m = SettingsTypography::scaled_card_metrics(SettingsTitleStyle::Card, ui_scale);
+    let eid: ElementId = id.into();
+    let debug_id = eid.to_string();
     div()
-        .id(id)
+        .id(eid)
+        .debug_selector(move || debug_id.clone())
         .when(!disabled, |el| el.cursor_pointer())
         .when(disabled, |el| el.opacity(0.52))
         .w_full()

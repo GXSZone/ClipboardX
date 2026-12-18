@@ -563,7 +563,7 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
         Rc::new(RefCell::new(None));
     let ws_a_cap = Rc::clone(&ws_a_slot);
     let rt_a = Rc::clone(&runtime_a);
-    let handle_a = cx.open_window(size(px(860.0), px(980.0)), move |window, cx| {
+    let handle_a = cx.open_window(size(px(860.0), px(1160.0)), move |window, cx| {
         let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt_a, window, cx));
         *ws_a_cap.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
@@ -763,7 +763,7 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
         Rc::new(RefCell::new(None));
     let ws_b_cap = Rc::clone(&ws_b_slot);
     let rt_b = Rc::clone(&runtime_b);
-    let handle_b = cx.open_window(size(px(860.0), px(980.0)), move |window, cx| {
+    let handle_b = cx.open_window(size(px(860.0), px(1160.0)), move |window, cx| {
         let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt_b, window, cx));
         *ws_b_cap.borrow_mut() = Some(view.clone());
         gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
@@ -820,7 +820,51 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
         vcx_b.debug_bounds("sync-last-run-summary").is_some(),
         "expected persisted last-sync status summary row in Settings WebDAV card"
     );
+    // Verify Bento design-system alignment: peer cards align flush on X and action buttons share
+    // equal width and height.
+    if let (Some(cred_b), Some(cadence_b), Some(summon_b)) = (
+        vcx_b.debug_bounds("settings-e2ee-webdav-sync-card"),
+        vcx_b.debug_bounds("sync-cadence-card"),
+        vcx_b.debug_bounds("sync-pull-on-summon-toggle"),
+    ) {
+        assert!(
+            (f32::from(cred_b.origin.x) - f32::from(cadence_b.origin.x)).abs() <= 1.0
+                && (f32::from(cred_b.origin.x) - f32::from(summon_b.origin.x)).abs() <= 1.0,
+            "WebDAV sibling Bento cards must align flush on X: cred={cred_b:?}, cadence={cadence_b:?}, summon={summon_b:?}"
+        );
+        assert!(
+            (f32::from(cred_b.size.width) - f32::from(cadence_b.size.width)).abs() <= 1.0
+                && (f32::from(cred_b.size.width) - f32::from(summon_b.size.width)).abs() <= 1.0,
+            "WebDAV sibling Bento cards must share identical full width"
+        );
+    } else {
+        panic!(
+            "expected settings-e2ee-webdav-sync-card, sync-cadence-card, and sync-pull-on-summon-toggle bounds"
+        );
+    }
+    if let (Some(save_b), Some(test_b), Some(run_b)) = (
+        vcx_b.debug_bounds("sync-save-creds-btn"),
+        vcx_b.debug_bounds("sync-test-conn-btn"),
+        vcx_b.debug_bounds("sync-run-now-btn"),
+    ) {
+        assert!(
+            (f32::from(save_b.size.height) - f32::from(test_b.size.height)).abs() <= 1.0
+                && (f32::from(save_b.size.height) - f32::from(run_b.size.height)).abs() <= 1.0,
+            "WebDAV action buttons must share identical height: save={save_b:?}, test={test_b:?}, run={run_b:?}"
+        );
+        assert!(
+            (f32::from(save_b.size.width) - f32::from(test_b.size.width)).abs() <= 2.0
+                && (f32::from(save_b.size.width) - f32::from(run_b.size.width)).abs() <= 2.0,
+            "WebDAV action buttons must share balanced equal widths: save={save_b:?}, test={test_b:?}, run={run_b:?}"
+        );
+    }
     assert!(runtime_b.snapshot_config().webdav_pull_on_summon);
+    click_selector(&mut vcx_b, "sync-cadence-seg-2");
+    redraw(&mut vcx_b);
+    assert_eq!(
+        runtime_b.snapshot_config().webdav_sync_cadence,
+        cbx_model::WebDavSyncCadence::Realtime
+    );
     click_selector(&mut vcx_b, "sync-pull-on-summon-toggle");
     redraw(&mut vcx_b);
     assert!(!runtime_b.snapshot_config().webdav_pull_on_summon);
