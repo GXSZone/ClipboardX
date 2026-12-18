@@ -74,16 +74,6 @@ pub struct WebDavSyncUiSnapshot {
     pub last_status: Option<cbx_sync::WebDavSyncStatusRecord>,
 }
 
-/// Optional explicit endpoint/credential overrides supplied by Settings Sync card inputs when
-/// triggering a manual sync directly from the form before saving.
-pub struct ManualWebDavSyncOverride {
-    pub endpoint_url: String,
-    pub username: String,
-    pub password: Zeroizing<String>,
-    pub remote_dir: String,
-    pub e2ee_passphrase: Zeroizing<Vec<u8>>,
-}
-
 /// `Send + Sync` event sink allowing background HTTP or sync workers to enqueue Toast banners
 /// and `UiEvent` wakeups without holding the UI-thread `Rc<AppRuntime>`.
 #[derive(Clone)]
@@ -686,51 +676,27 @@ impl AppRuntime {
         }
     }
 
-    /// Records the sanitized outcome of a manual WebDAV sync run into `data_dir`, updates the
-    /// in-memory status cache, and notifies the auto-sync scheduler to refresh its cooldown.
-    pub fn record_manual_webdav_sync_result(
-        &self,
-        result: &Result<cbx_sync::SyncRunReport, ClipboardXError>,
-    ) -> cbx_sync::WebDavSyncStatusRecord {
-        self.record_manual_webdav_sync_outcome(
-            result.as_ref().copied().map_err(|e| e.to_string()),
-            None,
-        )
-    }
-
     pub(crate) fn record_manual_webdav_sync_outcome(
         &self,
-        result: Result<cbx_sync::SyncRunReport, String>,
-        rate_limit_secs: Option<u64>,
+        result: Result<cbx_sync::SyncRunReport, &cbx_sync::SyncError>,
     ) -> cbx_sync::WebDavSyncStatusRecord {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
         let succeeded = result.is_ok();
-        let record = match result {
-            Ok(report) => cbx_sync::WebDavSyncStatusRecord::from_success(
-                now_ms,
-                cbx_sync::WebDavSyncTrigger::Manual,
-                report,
-            ),
-            Err(err_msg) => {
-                let prev = self
-                    .last_webdav_sync_status
-                    .lock()
-                    .ok()
-                    .and_then(|g| g.clone())
-                    .or_else(|| cbx_sync::load_webdav_sync_status(&self.data_dir));
-                cbx_sync::WebDavSyncStatusRecord::from_failure_with_rate_limit(
-                    prev.as_ref(),
-                    now_ms,
-                    cbx_sync::WebDavSyncTrigger::Manual,
-                    &err_msg,
-                    rate_limit_secs,
-                )
-            }
-        };
-        let _ = cbx_sync::save_webdav_sync_status(&self.data_dir, &record);
+        let prev = self
+            .last_webdav_sync_status
+            .lock()
+            .ok()
+            .and_then(|g| g.clone());
+        let (record, rate_limit_secs) = cbx_sync::persist_webdav_sync_outcome(
+            &self.data_dir,
+            prev.as_ref(),
+            now_ms,
+            cbx_sync::WebDavSyncTrigger::Manual,
+            result,
+        );
         if let Ok(mut slot) = self.last_webdav_sync_status.lock() {
             *slot = Some(record.clone());
         }
@@ -743,48 +709,26 @@ impl AppRuntime {
         record
     }
 
-    /// Unified non-blocking entry point shared by the main panel chrome, slim toolbox popover,
-    /// and Settings Sync card to trigger an immediate bidirectional E2EE WebDAV sync:
-    /// - Re-entrancy guarded via `sync_in_flight_depth`
-    /// - Skips background cooldowns and executes off-actor on a dedicated background thread
-    /// - Persists sanitized status & derived key cache, updates scheduler cooldown, and refreshes UI
-    pub fn trigger_manual_webdav_sync(
-        &self,
-        override_form: Option<ManualWebDavSyncOverride>,
-        emit_toast: bool,
-    ) -> bool {
+    /// Unified non-blocking entry point shared by the main panel chrome and slim toolbox popover
+    /// to trigger an immediate bidirectional E2EE WebDAV sync using persisted credentials.
+    pub fn trigger_manual_webdav_sync(&self, emit_toast: bool) -> bool {
         if self.has_in_flight_sync() {
             return false;
         }
         let cfg = self.config.load();
-        let (endpoint_url, username, remote_dir, creds_override) = match override_form {
-            Some(ov) => (
-                ov.endpoint_url,
-                ov.username,
-                ov.remote_dir,
-                Some((ov.password, ov.e2ee_passphrase)),
-            ),
-            None => {
-                let endpoint = cfg.local.webdav_endpoint_url.trim().to_owned();
-                if endpoint.is_empty() {
-                    if emit_toast {
-                        self.push_toast(crate::t!("sync.missing_endpoint_err").into_owned());
-                    }
-                    return false;
-                }
-                let remote = if cfg.local.webdav_remote_dir.trim().is_empty() {
-                    "ClipboardX-Sync".to_owned()
-                } else {
-                    cfg.local.webdav_remote_dir.trim().to_owned()
-                };
-                (
-                    endpoint,
-                    cfg.local.webdav_username.trim().to_owned(),
-                    remote,
-                    None,
-                )
+        let endpoint_url = cfg.local.webdav_endpoint_url.trim().to_owned();
+        if endpoint_url.is_empty() {
+            if emit_toast {
+                self.push_toast(crate::t!("sync.missing_endpoint_err").into_owned());
             }
+            return false;
+        }
+        let remote_dir = if cfg.local.webdav_remote_dir.trim().is_empty() {
+            "ClipboardX-Sync".to_owned()
+        } else {
+            cfg.local.webdav_remote_dir.trim().to_owned()
         };
+        let username = cfg.local.webdav_username.trim().to_owned();
 
         let busy_guard = self.enter_sync_operation();
         self.notify_ui(UiEvent::UpdateStateChanged);
@@ -805,37 +749,28 @@ impl AppRuntime {
                     .map(|d| d.as_millis() as i64)
                     .unwrap_or(0);
 
-                let (password, e2ee_passphrase, seeded_key) = match creds_override {
-                    Some((pw, pass)) => {
-                        let cached = creds_store
-                            .load_with_cache()
-                            .ok()
-                            .flatten()
-                            .and_then(|(_, _, k)| k);
-                        (pw, pass, cached)
-                    }
-                    None => match creds_store.load_with_cache() {
-                        Ok(Some((pw, pass, cached))) if !pass.is_empty() => (pw, pass, cached),
-                        _ => {
-                            let msg = crate::t!("sync.missing_e2ee_pass_err").into_owned();
-                            let prev = last_status_slot.lock().ok().and_then(|g| g.clone());
-                            let rec = cbx_sync::WebDavSyncStatusRecord::from_failure(
-                                prev.as_ref(),
-                                now_ms,
-                                cbx_sync::WebDavSyncTrigger::Manual,
-                                &msg,
-                            );
-                            let _ = cbx_sync::save_webdav_sync_status(&data_dir, &rec);
-                            if let Ok(mut slot) = last_status_slot.lock() {
-                                *slot = Some(rec);
-                            }
-                            if emit_toast {
-                                sink.push_toast(msg);
-                            }
-                            sink.notify_ui(UiEvent::UpdateStateChanged);
-                            return;
+                let (password, e2ee_passphrase, seeded_key) = match creds_store.load_with_cache() {
+                    Ok(Some((pw, pass, cached))) if !pass.is_empty() => (pw, pass, cached),
+                    _ => {
+                        let msg = crate::t!("sync.missing_e2ee_pass_err").into_owned();
+                        let err = cbx_sync::SyncError::InvalidConfig(msg.clone());
+                        let prev = last_status_slot.lock().ok().and_then(|g| g.clone());
+                        let (rec, _) = cbx_sync::persist_webdav_sync_outcome(
+                            &data_dir,
+                            prev.as_ref(),
+                            now_ms,
+                            cbx_sync::WebDavSyncTrigger::Manual,
+                            Err(&err),
+                        );
+                        if let Ok(mut slot) = last_status_slot.lock() {
+                            *slot = Some(rec);
                         }
-                    },
+                        if emit_toast {
+                            sink.push_toast(msg);
+                        }
+                        sink.notify_ui(UiEvent::UpdateStateChanged);
+                        return;
+                    }
                 };
 
                 let exec_res = engine.sync_webdav_with_options(cbx_engine::WebDavSyncOptions {
@@ -856,12 +791,13 @@ impl AppRuntime {
                         }
                         if !exec.skipped_busy {
                             let report = exec.report;
-                            let rec = cbx_sync::WebDavSyncStatusRecord::from_success(
+                            let (rec, _) = cbx_sync::persist_webdav_sync_outcome(
+                                &data_dir,
+                                None,
                                 now_ms,
                                 cbx_sync::WebDavSyncTrigger::Manual,
-                                report,
+                                Ok(report),
                             );
-                            let _ = cbx_sync::save_webdav_sync_status(&data_dir, &rec);
                             if let Ok(mut slot) = last_status_slot.lock() {
                                 *slot = Some(rec);
                             }
@@ -890,25 +826,14 @@ impl AppRuntime {
                         sink.notify_ui(UiEvent::UpdateStateChanged);
                     }
                     Err(err) => {
-                        let rl_secs = match &err {
-                            cbx_sync::SyncError::RateLimited {
-                                retry_after_secs, ..
-                            } => Some(*retry_after_secs),
-                            _ => None,
-                        };
-                        let prev = last_status_slot
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.clone())
-                            .or_else(|| cbx_sync::load_webdav_sync_status(&data_dir));
-                        let rec = cbx_sync::WebDavSyncStatusRecord::from_failure_with_rate_limit(
+                        let prev = last_status_slot.lock().ok().and_then(|g| g.clone());
+                        let (rec, rl_secs) = cbx_sync::persist_webdav_sync_outcome(
+                            &data_dir,
                             prev.as_ref(),
                             now_ms,
                             cbx_sync::WebDavSyncTrigger::Manual,
-                            &err.to_string(),
-                            rl_secs,
+                            Err(&err),
                         );
-                        let _ = cbx_sync::save_webdav_sync_status(&data_dir, &rec);
                         if let Ok(mut slot) = last_status_slot.lock() {
                             *slot = Some(rec);
                         }

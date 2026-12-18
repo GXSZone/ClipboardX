@@ -7,6 +7,7 @@
 //! multi-monitor display geometry, window roles,
 //! standardized domain errors, and cross-subsystem event contracts.
 
+pub mod base64;
 pub mod capabilities;
 pub mod clip;
 mod clip_title;
@@ -19,12 +20,14 @@ pub mod redaction;
 pub mod settings;
 pub mod shortcuts;
 pub mod sync_primitives;
+pub mod sync_schedule;
 pub mod theme;
 pub mod tooling;
 pub mod totp;
 pub mod window_roles;
 pub mod workflow;
 
+pub use base64::*;
 pub use capabilities::*;
 pub use clip::*;
 pub use display_space::*;
@@ -36,6 +39,7 @@ pub use redaction::*;
 pub use settings::*;
 pub use shortcuts::*;
 pub use sync_primitives::*;
+pub use sync_schedule::*;
 pub use theme::*;
 pub use tooling::*;
 pub use totp::*;

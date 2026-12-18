@@ -232,7 +232,7 @@ pub(super) fn spawn_periodic_webdav_sync(deps: PeriodicWebDavSyncDeps) {
         .name("clipboardx-auto-sync".to_owned())
         .spawn(move || {
             let init_cfg = config.load();
-            let mut scheduler = crate::daemon::state::AutoWebDavSyncScheduler::new(
+            let mut scheduler = cbx_model::AutoWebDavSyncScheduler::new(
                 Instant::now(),
                 init_cfg.local.webdav_sync_cadence,
             );
@@ -363,24 +363,24 @@ pub(super) fn spawn_periodic_webdav_sync(deps: PeriodicWebDavSyncDeps) {
                 let _busy_guard = ModalDialogGuard::acquire(Arc::clone(&sync_in_flight_depth));
                 let (trigger_kind, dir_token) = scheduler.mark_started_plan();
                 let sync_trigger = match trigger_kind {
-                    crate::daemon::state::AutoSyncTriggerKind::Periodic => {
+                    cbx_model::AutoSyncTriggerKind::Periodic => {
                         cbx_sync::WebDavSyncTrigger::AutoPeriodic
                     }
-                    crate::daemon::state::AutoSyncTriggerKind::Mutation => {
+                    cbx_model::AutoSyncTriggerKind::Mutation => {
                         cbx_sync::WebDavSyncTrigger::AutoMutation
                     }
-                    crate::daemon::state::AutoSyncTriggerKind::PanelSummon => {
+                    cbx_model::AutoSyncTriggerKind::PanelSummon => {
                         cbx_sync::WebDavSyncTrigger::PanelSummon
                     }
                 };
                 let direction = match dir_token {
-                    crate::daemon::state::AutoSyncDirectionToken::PushOnly => {
+                    cbx_model::AutoSyncDirectionToken::PushOnly => {
                         cbx_sync::SyncDirection::PushOnly
                     }
-                    crate::daemon::state::AutoSyncDirectionToken::PullOnly => {
+                    cbx_model::AutoSyncDirectionToken::PullOnly => {
                         cbx_sync::SyncDirection::PullOnly
                     }
-                    crate::daemon::state::AutoSyncDirectionToken::Bidirectional => {
+                    cbx_model::AutoSyncDirectionToken::Bidirectional => {
                         cbx_sync::SyncDirection::Bidirectional
                     }
                 };
@@ -417,12 +417,13 @@ pub(super) fn spawn_periodic_webdav_sync(deps: PeriodicWebDavSyncDeps) {
                             }
                         }
                         let report = exec.report;
-                        let rec = cbx_sync::WebDavSyncStatusRecord::from_success(
+                        let (rec, _) = cbx_sync::persist_webdav_sync_outcome(
+                            &data_dir,
+                            None,
                             attempt_ms,
                             sync_trigger,
-                            report,
+                            Ok(report),
                         );
-                        let _ = cbx_sync::save_webdav_sync_status(&data_dir, &rec);
                         if let Ok(mut slot) = last_sync_status.lock() {
                             *slot = Some(rec);
                         }
@@ -438,26 +439,15 @@ pub(super) fn spawn_periodic_webdav_sync(deps: PeriodicWebDavSyncDeps) {
                         (true, None)
                     }
                     Err(err) => {
-                        let rl_secs = match &err {
-                            cbx_sync::SyncError::RateLimited {
-                                retry_after_secs, ..
-                            } => Some(*retry_after_secs),
-                            _ => None,
-                        };
                         tracing::debug!(error = %err, "background WebDAV auto-sync attempt skipped");
-                        let prev = last_sync_status
-                            .lock()
-                            .ok()
-                            .and_then(|g| g.clone())
-                            .or_else(|| cbx_sync::load_webdav_sync_status(&data_dir));
-                        let rec = cbx_sync::WebDavSyncStatusRecord::from_failure_with_rate_limit(
+                        let prev = last_sync_status.lock().ok().and_then(|g| g.clone());
+                        let (rec, rl_secs) = cbx_sync::persist_webdav_sync_outcome(
+                            &data_dir,
                             prev.as_ref(),
                             attempt_ms,
                             sync_trigger,
-                            &err.to_string(),
-                            rl_secs,
+                            Err(&err),
                         );
-                        let _ = cbx_sync::save_webdav_sync_status(&data_dir, &rec);
                         if let Ok(mut slot) = last_sync_status.lock() {
                             *slot = Some(rec);
                         }

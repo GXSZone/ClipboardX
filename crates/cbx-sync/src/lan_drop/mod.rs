@@ -7,21 +7,24 @@
 //! - Enforces constant-time token verification (`403 Forbidden` on any mismatch) and a strict
 //!   `<= 16 MiB` request body ceiling before decoding text or transcoding uploaded images to PNG
 
-use std::io::{Cursor, Read, Write};
-use std::net::{IpAddr, Ipv4Addr, SocketAddr, TcpListener, TcpStream, UdpSocket};
+mod http;
+mod network;
+
+use std::net::{SocketAddr, TcpListener};
 use std::panic::{AssertUnwindSafe, catch_unwind};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::{Arc, Mutex};
 use std::thread::{self, JoinHandle};
 use std::time::{Duration, Instant};
 
-use image::{DynamicImage, ImageFormat, ImageReader, Limits};
 use rand::Rng;
 use serde::{Deserialize, Serialize};
-use serde_json::json;
 
 use crate::error::SyncError;
 use crate::qr::{QrMatrix, encode_qr_code};
+
+use http::{STREAM_IO_TIMEOUT, handle_http_connection, write_http_response};
+pub use network::{constant_time_token_eq, detect_lan_ipv4, is_lan_peer_allowed};
 
 /// Hard ceiling (`16 MiB`) on a single mobile text or image upload body to prevent OOM abuse.
 pub const MAX_LAN_DROP_BODY_BYTES: usize = 16 * 1024 * 1024;
@@ -38,8 +41,6 @@ const MAX_LAN_DROP_CONCURRENT_CONNS: usize = 4;
 /// Default pairing session Time-To-Live (`300 seconds`) before automatic socket shutdown.
 pub const DEFAULT_LAN_DROP_TTL_SECS: u64 = 300;
 
-const MAX_HTTP_HEADER_BYTES: usize = 16 * 1024;
-const STREAM_IO_TIMEOUT: Duration = Duration::from_secs(3);
 const STREAM_POLL_READ_TIMEOUT: Duration = Duration::from_millis(250);
 const MAX_LAN_CONN_TOTAL_DURATION: Duration = Duration::from_secs(10);
 const ACCEPT_POLL_INTERVAL: Duration = Duration::from_millis(25);
@@ -96,82 +97,6 @@ pub enum LanSharedClip {
         width: u32,
         height: u32,
     },
-}
-
-/// Ranks candidate local IPv4 addresses, preferring real RFC 1918 LAN interfaces over virtual
-/// Docker bridge (`172.17.0.0/16`), link-local (`169.254.0.0/16`), or CGNAT (`100.64.0.0/10`)
-/// tunnels, and falling back to `127.0.0.1` when no usable non-loopback address exists.
-pub(crate) fn select_preferred_lan_ipv4(candidates: &[Ipv4Addr]) -> Ipv4Addr {
-    fn score(ip: Ipv4Addr) -> Option<u8> {
-        if ip.is_unspecified() || ip.is_loopback() || ip.is_multicast() || ip.is_broadcast() {
-            return None;
-        }
-        let oct = ip.octets();
-        if oct[0] == 192 && oct[1] == 168 {
-            return Some(100);
-        }
-        if oct[0] == 10 {
-            return Some(90);
-        }
-        if oct[0] == 172 && (16..=31).contains(&oct[1]) {
-            if oct[1] == 17 {
-                // Common default Docker bridge interface; prefer genuine physical LAN subnets first.
-                return Some(40);
-            }
-            return Some(80);
-        }
-        if oct[0] == 100 && (64..=127).contains(&oct[1]) {
-            return Some(30);
-        }
-        if ip.is_link_local() {
-            return Some(20);
-        }
-        Some(10)
-    }
-
-    candidates
-        .iter()
-        .copied()
-        .filter_map(|ip| score(ip).map(|rank| (rank, ip)))
-        .max_by_key(|(rank, _)| *rank)
-        .map_or(Ipv4Addr::LOCALHOST, |(_, ip)| ip)
-}
-
-/// Detects the primary outbound LAN IPv4 address without sending any network packets on the wire,
-/// falling back to `"127.0.0.1"` when offline or isolated.
-pub fn detect_lan_ipv4() -> String {
-    // Pure unicast routing probes avoid `EACCES` on Linux/BSD sockets without `SO_BROADCAST`.
-    const PROBE_TARGETS: &[&str] = &[
-        "192.168.0.1:80",
-        "10.0.0.1:80",
-        "172.16.0.1:80",
-        "192.0.2.1:80",
-        "198.51.100.1:80",
-        "203.0.113.1:80",
-    ];
-    let mut candidates = Vec::new();
-    for target in PROBE_TARGETS {
-        if let Ok(sock) = UdpSocket::bind("0.0.0.0:0")
-            && sock.connect(target).is_ok()
-            && let Ok(local) = sock.local_addr()
-            && let IpAddr::V4(v4) = local.ip()
-        {
-            candidates.push(v4);
-        }
-    }
-    select_preferred_lan_ipv4(&candidates).to_string()
-}
-
-/// Constant-time byte comparison preventing timing side-channel probing of the 128-bit session token.
-pub fn constant_time_token_eq(candidate: &[u8], expected: &[u8]) -> bool {
-    let mut diff = candidate.len() ^ expected.len();
-    let max_len = candidate.len().max(expected.len());
-    for i in 0..max_len {
-        let a = candidate.get(i).copied().unwrap_or(0);
-        let b = expected.get(i).copied().unwrap_or(0xFF);
-        diff |= usize::from(a ^ b);
-    }
-    diff == 0
 }
 
 /// Ephemeral LAN quick-drop HTTP server holding zero ports when idle and deterministically
@@ -336,44 +261,6 @@ impl Drop for LanDropServer {
     }
 }
 
-/// Returns `true` strictly for loopback, RFC 1918 private IPv4, link-local, RFC 6598 CGNAT,
-/// and IPv6 loopback / ULA / link-local peers so public internet hosts are always rejected.
-pub fn is_lan_peer_allowed(ip: IpAddr) -> bool {
-    match ip {
-        IpAddr::V4(v4) => {
-            let oct = v4.octets();
-            v4.is_loopback()
-                || v4.is_private()
-                || v4.is_link_local()
-                || (oct[0] == 100 && (64..=127).contains(&oct[1]))
-        }
-        IpAddr::V6(v6) => {
-            if let Some(mapped_v4) = v6.to_ipv4_mapped() {
-                return is_lan_peer_allowed(IpAddr::V4(mapped_v4));
-            }
-            let seg0 = v6.segments()[0];
-            v6.is_loopback() || (seg0 & 0xfe00) == 0xfc00 || (seg0 & 0xffc0) == 0xfe80
-        }
-    }
-}
-
-/// Decodes an uploaded image payload under strict pixel-dimension and allocation ceilings,
-/// catching any decoder panic so malformed or adversarial files cannot kill the LAN worker.
-pub(crate) fn decode_bounded_lan_image(raw_bytes: &[u8]) -> Result<DynamicImage, ()> {
-    let outcome = catch_unwind(AssertUnwindSafe(|| {
-        let mut reader = ImageReader::new(Cursor::new(raw_bytes))
-            .with_guessed_format()
-            .map_err(|_| ())?;
-        let mut limits = Limits::default();
-        limits.max_image_width = Some(MAX_LAN_DROP_IMAGE_DIM);
-        limits.max_image_height = Some(MAX_LAN_DROP_IMAGE_DIM);
-        limits.max_alloc = Some(MAX_LAN_DROP_IMAGE_DECODE_ALLOC_BYTES);
-        reader.limits(limits);
-        reader.decode().map_err(|_| ())
-    }));
-    outcome.unwrap_or(Err(()))
-}
-
 struct ActiveConnGuard(Arc<AtomicUsize>);
 
 impl Drop for ActiveConnGuard {
@@ -473,543 +360,15 @@ fn run_accept_loop(
     running_flag.store(false, Ordering::Release);
 }
 
-struct ParsedHttpHead {
-    method: String,
-    path: String,
-    query: String,
-    content_length: Option<usize>,
-    content_type: String,
-    accept: String,
-    prefetched_body: Vec<u8>,
-}
-
-fn read_chunk_with_deadlines(
-    stream: &mut TcpStream,
-    buf: &mut [u8],
-    conn_deadline: Instant,
-    stop_flag: &AtomicBool,
-) -> Result<usize, (u16, &'static str)> {
-    let idle_deadline = Instant::now() + STREAM_IO_TIMEOUT;
-    loop {
-        if stop_flag.load(Ordering::Acquire) {
-            return Err((503, "Service Unavailable"));
-        }
-        let now = Instant::now();
-        if now >= conn_deadline || now >= idle_deadline {
-            return Err((408, "Request Timeout"));
-        }
-        match stream.read(buf) {
-            Ok(n) => return Ok(n),
-            Err(err)
-                if matches!(
-                    err.kind(),
-                    std::io::ErrorKind::WouldBlock | std::io::ErrorKind::TimedOut
-                ) =>
-            {
-                continue;
-            }
-            Err(_) => return Err((400, "Bad Request")),
-        }
-    }
-}
-
-fn read_http_head(
-    stream: &mut TcpStream,
-    conn_deadline: Instant,
-    stop_flag: &AtomicBool,
-) -> Result<ParsedHttpHead, (u16, &'static str)> {
-    let mut buf = Vec::with_capacity(2048);
-    let mut chunk = [0u8; 1024];
-    let header_end = loop {
-        if let Some(pos) = find_header_terminator(&buf) {
-            break pos;
-        }
-        if buf.len() >= MAX_HTTP_HEADER_BYTES {
-            return Err((431, "Request Header Fields Too Large"));
-        }
-        let n = read_chunk_with_deadlines(stream, &mut chunk, conn_deadline, stop_flag)?;
-        if n == 0 {
-            return Err((400, "Bad Request"));
-        }
-        buf.extend_from_slice(&chunk[..n]);
-    };
-
-    let head_str = std::str::from_utf8(&buf[..header_end]).map_err(|_| (400, "Bad Request"))?;
-    let prefetched_body = buf[header_end + 4..].to_vec();
-
-    let mut lines = head_str.split("\r\n");
-    let req_line = lines.next().ok_or((400, "Bad Request"))?;
-    let mut parts = req_line.split_whitespace();
-    let method = parts
-        .next()
-        .ok_or((400, "Bad Request"))?
-        .to_ascii_uppercase();
-    let raw_target = parts.next().ok_or((400, "Bad Request"))?;
-
-    let (path_part, query_part) = raw_target
-        .split_once('?')
-        .map_or((raw_target, ""), |(p, q)| (p, q));
-
-    let mut content_length = None;
-    let mut content_type = String::new();
-    let mut accept = String::new();
-
-    for line in lines {
-        if line.is_empty() {
-            continue;
-        }
-        if let Some((name, val)) = line.split_once(':') {
-            let key = name.trim().to_ascii_lowercase();
-            let v = val.trim();
-            if key == "content-length" {
-                let parsed = v.parse::<usize>().map_err(|_| (413, "Payload Too Large"))?;
-                if parsed > MAX_LAN_DROP_BODY_BYTES {
-                    return Err((413, "Payload Too Large"));
-                }
-                content_length = Some(parsed);
-            } else if key == "content-type" {
-                content_type = v.to_ascii_lowercase();
-            } else if key == "accept" {
-                accept = v.to_ascii_lowercase();
-            }
-        }
-    }
-
-    Ok(ParsedHttpHead {
-        method,
-        path: path_part.to_owned(),
-        query: query_part.to_owned(),
-        content_length,
-        content_type,
-        accept,
-        prefetched_body,
-    })
-}
-
-fn find_header_terminator(buf: &[u8]) -> Option<usize> {
-    buf.windows(4).position(|w| w == b"\r\n\r\n")
-}
-
-fn read_bounded_body(
-    stream: &mut TcpStream,
-    head: &ParsedHttpHead,
-    conn_deadline: Instant,
-    stop_flag: &AtomicBool,
-) -> Result<Vec<u8>, (u16, &'static str)> {
-    if head.prefetched_body.len() > MAX_LAN_DROP_BODY_BYTES {
-        return Err((413, "Payload Too Large"));
-    }
-
-    let mut chunk = [0u8; 8192];
-    if let Some(expected_len) = head.content_length {
-        if expected_len > MAX_LAN_DROP_BODY_BYTES {
-            return Err((413, "Payload Too Large"));
-        }
-        let mut body = Vec::with_capacity(expected_len.min(64 * 1024));
-        let take_from_prefetch = head.prefetched_body.len().min(expected_len);
-        body.extend_from_slice(&head.prefetched_body[..take_from_prefetch]);
-        while body.len() < expected_len {
-            let need = (expected_len - body.len()).min(chunk.len());
-            let n =
-                read_chunk_with_deadlines(stream, &mut chunk[..need], conn_deadline, stop_flag)?;
-            if n == 0 {
-                return Err((400, "Bad Request"));
-            }
-            body.extend_from_slice(&chunk[..n]);
-        }
-        Ok(body)
-    } else {
-        let mut body = head.prefetched_body.clone();
-        loop {
-            if body.len() > MAX_LAN_DROP_BODY_BYTES {
-                return Err((413, "Payload Too Large"));
-            }
-            let budget = (MAX_LAN_DROP_BODY_BYTES + 1).saturating_sub(body.len());
-            if budget == 0 {
-                return Err((413, "Payload Too Large"));
-            }
-            let max_read = budget.min(chunk.len());
-            let n = read_chunk_with_deadlines(
-                stream,
-                &mut chunk[..max_read],
-                conn_deadline,
-                stop_flag,
-            )?;
-            if n == 0 {
-                break;
-            }
-            body.extend_from_slice(&chunk[..n]);
-        }
-        if body.len() > MAX_LAN_DROP_BODY_BYTES {
-            return Err((413, "Payload Too Large"));
-        }
-        Ok(body)
-    }
-}
-
-fn handle_http_connection(
-    stream: &mut TcpStream,
-    expected_token: &str,
-    shared_clip: &Arc<Mutex<Option<LanSharedClip>>>,
-    callback: &Arc<dyn Fn(LanReceivedItem) + Send + Sync>,
-    conn_deadline: Instant,
-    stop_flag: &AtomicBool,
-) {
-    let head = match read_http_head(stream, conn_deadline, stop_flag) {
-        Ok(h) => h,
-        Err((code, msg)) => {
-            let _ = write_http_response(
-                stream,
-                code,
-                msg,
-                "text/plain; charset=utf-8",
-                msg.as_bytes(),
-            );
-            return;
-        }
-    };
-
-    // Route structure must strictly begin with `/d/<token>`.
-    let Some(after_prefix) = head.path.strip_prefix("/d/") else {
-        let _ = write_http_response(
-            stream,
-            403,
-            "Forbidden",
-            "text/plain; charset=utf-8",
-            b"Forbidden",
-        );
-        return;
-    };
-    let (candidate_token, tail_route) = after_prefix
-        .split_once('/')
-        .map_or((after_prefix, ""), |(tok, rest)| {
-            (tok, rest.trim_end_matches('/'))
-        });
-
-    if !constant_time_token_eq(candidate_token.as_bytes(), expected_token.as_bytes()) {
-        let _ = write_http_response(
-            stream,
-            403,
-            "Forbidden",
-            "text/plain; charset=utf-8",
-            b"Forbidden",
-        );
-        return;
-    }
-
-    match (head.method.as_str(), tail_route) {
-        ("GET", "") => {
-            let html = crate::lan_drop_page::render_portal_html(
-                expected_token,
-                MAX_LAN_DROP_BODY_BYTES,
-                MAX_LAN_DROP_IMAGE_DIM,
-            );
-            let _ = write_http_response(
-                stream,
-                200,
-                "OK",
-                "text/html; charset=utf-8",
-                html.as_bytes(),
-            );
-        }
-        ("POST", "text") => {
-            let body = match read_bounded_body(stream, &head, conn_deadline, stop_flag) {
-                Ok(b) => b,
-                Err((code, msg)) => {
-                    let _ = write_http_response(
-                        stream,
-                        code,
-                        msg,
-                        "text/plain; charset=utf-8",
-                        msg.as_bytes(),
-                    );
-                    return;
-                }
-            };
-            let decoded_text = if head.content_type.contains("application/json") {
-                match serde_json::from_slice::<serde_json::Value>(&body)
-                    .ok()
-                    .and_then(|val| val.get("text").and_then(|v| v.as_str()).map(str::to_owned))
-                {
-                    Some(t) => t,
-                    None => {
-                        let _ = write_http_response(
-                            stream,
-                            400,
-                            "Bad Request",
-                            "application/json",
-                            br#"{"ok":false,"error":"invalid JSON text payload"}"#,
-                        );
-                        return;
-                    }
-                }
-            } else {
-                match String::from_utf8(body) {
-                    Ok(s) => s,
-                    Err(_) => {
-                        let _ = write_http_response(
-                            stream,
-                            400,
-                            "Bad Request",
-                            "application/json",
-                            br#"{"ok":false,"error":"invalid UTF-8 text"}"#,
-                        );
-                        return;
-                    }
-                }
-            };
-
-            if decoded_text.trim().is_empty() {
-                let _ = write_http_response(
-                    stream,
-                    400,
-                    "Bad Request",
-                    "application/json",
-                    br#"{"ok":false,"error":"text cannot be empty"}"#,
-                );
-                return;
-            }
-
-            callback(LanReceivedItem::Text {
-                plain: decoded_text,
-            });
-            let _ = write_http_response(
-                stream,
-                200,
-                "OK",
-                "application/json",
-                br#"{"ok":true,"kind":"text"}"#,
-            );
-        }
-        ("POST", "image") => {
-            let body = match read_bounded_body(stream, &head, conn_deadline, stop_flag) {
-                Ok(b) => b,
-                Err((code, msg)) => {
-                    let _ = write_http_response(
-                        stream,
-                        code,
-                        msg,
-                        "text/plain; charset=utf-8",
-                        msg.as_bytes(),
-                    );
-                    return;
-                }
-            };
-            let raw_img_bytes = match extract_image_bytes(&body) {
-                Ok(b) if !b.is_empty() => b,
-                _ => {
-                    let _ = write_http_response(
-                        stream,
-                        400,
-                        "Bad Request",
-                        "application/json",
-                        br#"{"ok":false,"error":"invalid image payload"}"#,
-                    );
-                    return;
-                }
-            };
-
-            let Ok(decoded) = decode_bounded_lan_image(&raw_img_bytes) else {
-                let _ = write_http_response(
-                    stream,
-                    400,
-                    "Bad Request",
-                    "application/json",
-                    br#"{"ok":false,"error":"unsupported or oversized image payload"}"#,
-                );
-                return;
-            };
-            let width = decoded.width();
-            let height = decoded.height();
-            let Ok(png_bytes) = encode_dynamic_image_to_png(decoded) else {
-                let _ = write_http_response(
-                    stream,
-                    500,
-                    "Internal Server Error",
-                    "application/json",
-                    br#"{"ok":false,"error":"PNG transcode failed"}"#,
-                );
-                return;
-            };
-
-            callback(LanReceivedItem::Image {
-                png_bytes,
-                width,
-                height,
-            });
-            let resp_json = json!({
-                "ok": true,
-                "kind": "image",
-                "width": width,
-                "height": height,
-            })
-            .to_string();
-            let _ =
-                write_http_response(stream, 200, "OK", "application/json", resp_json.as_bytes());
-        }
-        ("GET", "current") | ("GET", "current/image.png") => {
-            let snapshot = shared_clip.lock().ok().and_then(|g| g.clone());
-            let wants_raw_png = tail_route == "current/image.png"
-                || head.query.contains("raw=1")
-                || head.accept.contains("image/png");
-
-            match snapshot {
-                None => {
-                    let _ = write_http_response(
-                        stream,
-                        200,
-                        "OK",
-                        "application/json",
-                        br#"{"available":false}"#,
-                    );
-                }
-                Some(LanSharedClip::Text { plain }) => {
-                    let payload = json!({
-                        "available": true,
-                        "kind": "text",
-                        "text": plain,
-                    })
-                    .to_string();
-                    let _ = write_http_response(
-                        stream,
-                        200,
-                        "OK",
-                        "application/json",
-                        payload.as_bytes(),
-                    );
-                }
-                Some(LanSharedClip::Image {
-                    png_bytes,
-                    width,
-                    height,
-                }) => {
-                    if wants_raw_png {
-                        let _ = write_http_response(stream, 200, "OK", "image/png", &png_bytes);
-                    } else {
-                        let payload = json!({
-                            "available": true,
-                            "kind": "image",
-                            "width": width,
-                            "height": height,
-                            "byte_size": png_bytes.len(),
-                            "image_url": format!("/d/{expected_token}/current/image.png"),
-                        })
-                        .to_string();
-                        let _ = write_http_response(
-                            stream,
-                            200,
-                            "OK",
-                            "application/json",
-                            payload.as_bytes(),
-                        );
-                    }
-                }
-            }
-        }
-        _ => {
-            let _ = write_http_response(
-                stream,
-                404,
-                "Not Found",
-                "application/json",
-                br#"{"ok":false,"error":"not found"}"#,
-            );
-        }
-    }
-}
-
-fn encode_dynamic_image_to_png(img: DynamicImage) -> Result<Vec<u8>, SyncError> {
-    let mut cursor = Cursor::new(Vec::new());
-    img.write_to(&mut cursor, ImageFormat::Png)
-        .map_err(|err| SyncError::LanDrop(format!("PNG encode failed: {err}")))?;
-    Ok(cursor.into_inner())
-}
-
-fn extract_image_bytes(raw: &[u8]) -> Result<Vec<u8>, ()> {
-    let trimmed = trim_ascii_whitespace(raw);
-    if trimmed.starts_with(b"data:image/")
-        && let Ok(as_str) = std::str::from_utf8(trimmed)
-        && let Some((_, b64_part)) = as_str.split_once(";base64,")
-    {
-        return decode_base64_clean(b64_part);
-    }
-    Ok(raw.to_vec())
-}
-
-fn trim_ascii_whitespace(mut bytes: &[u8]) -> &[u8] {
-    while let Some((&first, rest)) = bytes.split_first() {
-        if first.is_ascii_whitespace() {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    while let Some((&last, rest)) = bytes.split_last() {
-        if last.is_ascii_whitespace() {
-            bytes = rest;
-        } else {
-            break;
-        }
-    }
-    bytes
-}
-
-fn decode_base64_clean(input: &str) -> Result<Vec<u8>, ()> {
-    let filtered: Vec<u8> = input.bytes().filter(|b| !b.is_ascii_whitespace()).collect();
-    if filtered.is_empty() || !filtered.len().is_multiple_of(4) {
-        return Err(());
-    }
-    let mut out = Vec::with_capacity((filtered.len() / 4) * 3);
-    let (quads, _) = filtered.as_chunks::<4>();
-    for &[c0, c1, c2, c3] in quads {
-        let v0 = b64_val(c0).ok_or(())?;
-        let v1 = b64_val(c1).ok_or(())?;
-        out.push((v0 << 2) | (v1 >> 4));
-        if c2 != b'=' {
-            let v2 = b64_val(c2).ok_or(())?;
-            out.push(((v1 & 0x0F) << 4) | (v2 >> 2));
-            if c3 != b'=' {
-                let v3 = b64_val(c3).ok_or(())?;
-                out.push(((v2 & 0x03) << 6) | v3);
-            }
-        }
-    }
-    Ok(out)
-}
-
-const fn b64_val(b: u8) -> Option<u8> {
-    match b {
-        b'A'..=b'Z' => Some(b - b'A'),
-        b'a'..=b'z' => Some(b - b'a' + 26),
-        b'0'..=b'9' => Some(b - b'0' + 52),
-        b'+' | b'-' => Some(62),
-        b'/' | b'_' => Some(63),
-        _ => None,
-    }
-}
-
-fn write_http_response(
-    stream: &mut TcpStream,
-    status_code: u16,
-    reason: &str,
-    content_type: &str,
-    body: &[u8],
-) -> std::io::Result<()> {
-    let header = format!(
-        "HTTP/1.1 {status_code} {reason}\r\nContent-Type: {content_type}\r\nContent-Length: {}\r\nCache-Control: no-store\r\nX-Content-Type-Options: nosniff\r\nConnection: close\r\n\r\n",
-        body.len()
-    );
-    stream.write_all(header.as_bytes())?;
-    stream.write_all(body)?;
-    stream.flush()
-}
-
 #[cfg(test)]
 mod tests {
-    use std::net::TcpStream;
+    use std::io::{Cursor, Read, Write};
+    use std::net::{IpAddr, Ipv4Addr, TcpStream};
 
-    use image::{Rgba, RgbaImage};
+    use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 
+    use super::http::{decode_bounded_lan_image, find_header_terminator};
+    use super::network::select_preferred_lan_ipv4;
     use super::*;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -1058,7 +417,6 @@ mod tests {
         assert!(server.pairing_url().contains(&token));
         assert!(server.qr_png_bytes().starts_with(b"\x89PNG\r\n\x1A\n"));
 
-        // 1. Missing or wrong token requests MUST return 403 Forbidden.
         let unauth_root = send_raw_http(
             addr,
             b"GET / HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n",
@@ -1078,7 +436,6 @@ mod tests {
             Some(403)
         );
 
-        // 2. Valid token GET renders responsive mobile portal HTML.
         let portal_req =
             format!("GET /d/{token} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         let portal_resp = send_raw_http(addr, portal_req.as_bytes())?;
@@ -1087,7 +444,6 @@ mod tests {
         assert_eq!(portal_code, 200);
         assert!(std::str::from_utf8(portal_body)?.contains("ClipboardX Quick Drop"));
 
-        // 3. Valid token POST `/text` triggers callback with exact UTF-8 string.
         let text_payload = "OTP 849201 from mobile phone";
         let post_text_req = format!(
             "POST /d/{token}/text HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
@@ -1100,7 +456,6 @@ mod tests {
             Some(200)
         );
 
-        // 4. Valid token POST `/image` (even JPEG input) transcodes to standard PNG and triggers callback.
         let mut src_img = RgbaImage::new(12, 9);
         src_img.put_pixel(3, 4, Rgba([220, 40, 90, 255]));
         let mut jpeg_buf = Cursor::new(Vec::new());
@@ -1119,7 +474,6 @@ mod tests {
             Some(200)
         );
 
-        // Oversized Content-Length (> 16 MiB) is rejected immediately with 413.
         let oversize_req = format!(
             "POST /d/{token}/image HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Length: {}\r\nConnection: close\r\n\r\nx",
             MAX_LAN_DROP_BODY_BYTES + 1024
@@ -1150,7 +504,6 @@ mod tests {
             other => return Err(format!("expected Image callback item, got {other:?}").into()),
         }
 
-        // 5. Desktop shared clip is retrievable via `GET /d/<token>/current`.
         server.set_shared_clip(Some(LanSharedClip::Text {
             plain: "Desktop shared snippet #42".to_owned(),
         }));
@@ -1165,7 +518,6 @@ mod tests {
         assert_eq!(cur_json["available"], true);
         assert_eq!(cur_json["text"], "Desktop shared snippet #42");
 
-        // 6. Dropping `LanDropServer` MUST immediately close and release the TCP port.
         drop(server);
         let post_drop_connect = TcpStream::connect_timeout(&addr, Duration::from_millis(500));
         assert!(
@@ -1178,31 +530,21 @@ mod tests {
 
     #[test]
     fn counterexample_lan_drop_rejects_public_peer_ips_and_oversized_png_bombs() {
-        // Public IPv4/IPv6 peers must never be allowed to connect.
-        assert!(!is_lan_peer_allowed(IpAddr::V4(std::net::Ipv4Addr::new(
-            8, 8, 8, 8
-        ))));
-        assert!(!is_lan_peer_allowed(IpAddr::V4(std::net::Ipv4Addr::new(
-            1, 1, 1, 1
-        ))));
+        assert!(!is_lan_peer_allowed(IpAddr::V4(Ipv4Addr::new(8, 8, 8, 8))));
+        assert!(!is_lan_peer_allowed(IpAddr::V4(Ipv4Addr::new(1, 1, 1, 1))));
         assert!(!is_lan_peer_allowed(IpAddr::V6(std::net::Ipv6Addr::new(
             0x2606, 0x4700, 0x4700, 0, 0, 0, 0, 0x1111
         ))));
 
-        // Loopback, RFC1918, link-local, CGNAT, and IPv6 ULA are allowed.
-        assert!(is_lan_peer_allowed(IpAddr::V4(
-            std::net::Ipv4Addr::LOCALHOST
-        )));
-        assert!(is_lan_peer_allowed(IpAddr::V4(std::net::Ipv4Addr::new(
+        assert!(is_lan_peer_allowed(IpAddr::V4(Ipv4Addr::LOCALHOST)));
+        assert!(is_lan_peer_allowed(IpAddr::V4(Ipv4Addr::new(
             192, 168, 1, 42
         ))));
-        assert!(is_lan_peer_allowed(IpAddr::V4(std::net::Ipv4Addr::new(
-            10, 0, 0, 9
-        ))));
-        assert!(is_lan_peer_allowed(IpAddr::V4(std::net::Ipv4Addr::new(
+        assert!(is_lan_peer_allowed(IpAddr::V4(Ipv4Addr::new(10, 0, 0, 9))));
+        assert!(is_lan_peer_allowed(IpAddr::V4(Ipv4Addr::new(
             172, 20, 10, 2
         ))));
-        assert!(is_lan_peer_allowed(IpAddr::V4(std::net::Ipv4Addr::new(
+        assert!(is_lan_peer_allowed(IpAddr::V4(Ipv4Addr::new(
             100, 64, 0, 5
         ))));
         assert!(is_lan_peer_allowed(IpAddr::V6(
@@ -1212,8 +554,6 @@ mod tests {
             0xfd12, 0x3456, 0, 0, 0, 0, 0, 1
         ))));
 
-        // Craft a minimal valid PNG header claiming 20,000 x 20,000 dimensions (decompression bomb)
-        // and verify `decode_bounded_lan_image` rejects it immediately without OOM or panic.
         let mut fake_png = Vec::new();
         fake_png.extend_from_slice(b"\x89PNG\r\n\x1A\n");
         fake_png.extend_from_slice(&13u32.to_be_bytes());
@@ -1250,7 +590,6 @@ mod tests {
         let addr = server.local_addr();
         let token = server.token().to_owned();
 
-        // Counterexample 1: Malformed JSON with `application/json` must return 400 and never ingest raw JSON.
         let bad_json = "{broken";
         let bad_json_req = format!(
             "POST /d/{token}/text HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{bad_json}",
@@ -1259,7 +598,6 @@ mod tests {
         let resp1 = send_raw_http(addr, bad_json_req.as_bytes())?;
         assert_eq!(parse_http_status_and_body(&resp1).map(|p| p.0), Some(400));
 
-        // Counterexample 2: Valid JSON missing `"text"` field must also return 400.
         let missing_field = r#"{"other":"value"}"#;
         let missing_req = format!(
             "POST /d/{token}/text HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: application/json\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{missing_field}",
@@ -1268,8 +606,6 @@ mod tests {
         let resp2 = send_raw_http(addr, missing_req.as_bytes())?;
         assert_eq!(parse_http_status_and_body(&resp2).map(|p| p.0), Some(400));
 
-        // Counterexample 3: Upload without Content-Length that stalls mid-body must fail with 408
-        // instead of swallowing the timeout error and ingesting partial text.
         let mut stalled = TcpStream::connect_timeout(&addr, Duration::from_secs(2))?;
         stalled.set_read_timeout(Some(Duration::from_secs(5)))?;
         let partial_req = format!(
@@ -1335,7 +671,6 @@ mod tests {
         let addr = server.local_addr();
         let token = server.token().to_owned();
 
-        // 1. Portal page serves bilingual controls, paste/drag-drop hooks, multi-select, and serial queue.
         let portal_req =
             format!("GET /d/{token} HTTP/1.1\r\nHost: 127.0.0.1\r\nConnection: close\r\n\r\n");
         let portal_resp = send_raw_http(addr, portal_req.as_bytes())?;
@@ -1348,8 +683,6 @@ mod tests {
         assert!(html.contains("accept=\"image/*\" multiple"));
         assert!(html.contains("async function drainQueue()"));
 
-        // 2. Deliver multiple texts and multiple images sequentially, with an invalid request in between,
-        // verifying strict FIFO arrival order and resilience to per-item failures.
         for text in ["first-note", "第二条中文内容", "third-line"] {
             let req = format!(
                 "POST /d/{token}/text HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{text}",
@@ -1359,7 +692,6 @@ mod tests {
             assert_eq!(parse_http_status_and_body(&resp).map(|p| p.0), Some(200));
         }
 
-        // Empty text returns 400 without disrupting subsequent queue items.
         let bad_req = format!(
             "POST /d/{token}/text HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: 3\r\nConnection: close\r\n\r\n   "
         );

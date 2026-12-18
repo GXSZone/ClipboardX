@@ -365,21 +365,9 @@ impl SettingsView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                let (mapped, rl_secs) = match &result {
-                    Ok(exec) => (Ok(exec.report), None),
-                    Err(err) => {
-                        let rl = match err {
-                            cbx_sync::SyncError::RateLimited {
-                                retry_after_secs, ..
-                            } => Some(*retry_after_secs),
-                            _ => None,
-                        };
-                        (Err(err.to_string()), rl)
-                    }
-                };
                 let record = view
                     .runtime
-                    .record_manual_webdav_sync_outcome(mapped, rl_secs);
+                    .record_manual_webdav_sync_outcome(result.as_ref().map(|exec| exec.report));
                 view.cached_last_sync_status = Some(record);
                 match result {
                     Ok(exec) => {

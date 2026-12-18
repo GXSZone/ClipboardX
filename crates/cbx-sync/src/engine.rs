@@ -521,60 +521,36 @@ struct NetworkAttemptCtx<'a> {
     using_cached_session: bool,
 }
 
+struct PushStageOutcome {
+    pushed_events: usize,
+    pushed_blobs: usize,
+    pushed_watermark_seq: Option<i64>,
+    need_root_manifest_reconcile: bool,
+    needs_full_rescan: bool,
+}
+
+struct PeerDiscoveryOutcome {
+    known_nodes: BTreeSet<String>,
+    remote_meta_by_node: BTreeMap<String, CachedNodeFingerprint>,
+}
+
 fn execute_network_stage_attempt(
     ctx: &NetworkAttemptCtx<'_>,
     cache: &mut SyncRuntimeCache,
 ) -> Result<StageAttemptOutcome, SyncError> {
-    let NetworkAttemptCtx {
-        snapshot,
-        transport,
-        passphrase,
-        now_ms,
-        direction,
-        using_cached_session,
-    } = *ctx;
-    let (master_key, repo_epoch) = if using_cached_session {
-        let Some((key, _salt, epoch)) = cache.matching_verified_key(passphrase) else {
-            return Ok(StageAttemptOutcome::RetryAfterInvalidate);
-        };
-        (key.clone(), epoch)
-    } else {
-        ensure_all_dirs(transport)?;
-        cache.persisted.dirs_ensured = true;
-        let (key, salt_hex) = bootstrap_or_verify_repository(transport, passphrase)?;
-        let epoch = compute_repo_epoch(&salt_hex);
-        cache.record_verified_key(passphrase, salt_hex, epoch, key.clone());
-        (key, epoch)
+    let Some((master_key, repo_epoch)) = resolve_session_key_and_epoch(ctx, cache)? else {
+        return Ok(StageAttemptOutcome::RetryAfterInvalidate);
     };
 
-    let repo_changed = snapshot.stored_repo_epoch != 0 && snapshot.stored_repo_epoch != repo_epoch;
-    if !snapshot.reset_watermarks && repo_changed {
+    let repo_changed =
+        ctx.snapshot.stored_repo_epoch != 0 && ctx.snapshot.stored_repo_epoch != repo_epoch;
+    if !ctx.snapshot.reset_watermarks && repo_changed {
         return Ok(StageAttemptOutcome::Done(
             SyncNetworkPhaseResult::NeedsFullRescan,
         ));
     }
 
-    let local_node_id = &snapshot.local_node_id;
-    let mut pushed_events = 0usize;
-    let mut pushed_blobs = 0usize;
-    let mut pulled_blobs = 0usize;
-    let mut pushed_watermark_seq = if snapshot.reset_watermarks {
-        Some(0)
-    } else {
-        None
-    };
-
-    // Ultra-fast PushOnly short-circuit: nothing new locally and local node already initialized.
-    let device_name_needs_update =
-        snapshot.device_name.is_some() && cache.persisted.local_device_name != snapshot.device_name;
-    if direction == SyncDirection::PushOnly
-        && using_cached_session
-        && snapshot.pending_batches.is_empty()
-        && snapshot.trailing_empty_max_seq.is_none()
-        && cache.persisted.local_manifest_loaded
-        && cache.persisted.local_node_id.as_deref() == Some(local_node_id.as_str())
-        && !device_name_needs_update
-    {
+    if is_fast_push_only_noop(ctx, cache) {
         return Ok(StageAttemptOutcome::Done(
             SyncNetworkPhaseResult::ReadyToCommit(SyncCommitPlan {
                 repo_epoch,
@@ -588,172 +564,309 @@ fn execute_network_stage_attempt(
         ));
     }
 
-    // Push stage: skip completely during steady-state PullOnly probes.
-    let run_push = direction != SyncDirection::PullOnly || !using_cached_session;
-    let mut uploaded_blobs_this_run = BTreeSet::new();
-    let mut wrote_local_node_manifest = false;
-    let mut need_root_manifest_reconcile = !cache.persisted.root_manifest_synced
-        || !cache.persisted.known_nodes.contains(local_node_id);
-
-    if run_push {
-        let (mut local_manifest, remote_local_existed) = if using_cached_session
-            && let Some(cached) = cached_local_manifest(cache, local_node_id)
-        {
-            (cached, true)
-        } else {
-            let loaded = load_node_manifest(transport, &master_key, local_node_id)?;
-            let existed = loaded.is_some();
-            let manifest = loaded.unwrap_or_else(|| NodeManifest {
-                node_id: local_node_id.clone(),
-                device_name: snapshot.device_name.clone(),
-                latest_seq: 0,
-                batches: Vec::new(),
-            });
-            let remote_local_empty = manifest.batches.is_empty() && manifest.latest_seq == 0;
-            if !snapshot.reset_watermarks && remote_local_empty && snapshot.local_pushed_seq > 0 {
-                return Ok(StageAttemptOutcome::Done(
-                    SyncNetworkPhaseResult::NeedsFullRescan,
-                ));
-            }
-            store_local_manifest_in_cache(cache, &manifest);
-            (manifest, existed)
-        };
-
-        let mut node_manifest_dirty = false;
-        if snapshot.device_name.is_some() && local_manifest.device_name != snapshot.device_name {
-            local_manifest.device_name.clone_from(&snapshot.device_name);
-            node_manifest_dirty = true;
-        }
-
-        for batch in &snapshot.pending_batches {
-            for blob_hash in collect_sync_batch_blob_hashes(&batch.events) {
-                if !is_valid_sha256_hex(&blob_hash) || uploaded_blobs_this_run.contains(&blob_hash)
-                {
-                    continue;
-                }
-                let blob_rel = format!("blobs/{blob_hash}.cxb");
-                if !transport.exists(&blob_rel)? {
-                    let plain_blob = snapshot.blobs.get_bytes(&blob_hash)?;
-                    let blob_aad = format!("blob:{blob_hash}");
-                    let sealed_blob =
-                        seal_e2ee_payload(&master_key, blob_aad.as_bytes(), &plain_blob)?;
-                    put_with_dir_fallback(
-                        transport,
-                        &blob_rel,
-                        &sealed_blob,
-                        &mut cache.persisted.dirs_ensured,
-                    )?;
-                    pushed_blobs += 1;
-                }
-                uploaded_blobs_this_run.insert(blob_hash);
-            }
-
-            let event_count = batch.events.len();
-            let batch_rel = format!("batches/{local_node_id}-{}.cxs", batch.max_seq);
-            let batch_aad = format!("batch:{local_node_id}:{}", batch.max_seq);
-            let batch_payload = EncryptedBatchPayload {
-                node_id: local_node_id.clone(),
-                prev_seq: batch.prev_seq,
-                max_seq: batch.max_seq,
-                created_at_ms: now_ms,
-                events: batch.events.clone(),
-            };
-            let batch_json = zeroize::Zeroizing::new(
-                serde_json::to_vec(&batch_payload)
-                    .map_err(|err| SyncError::Crypto(format!("serialize sync batch: {err}")))?,
-            );
-            let sealed_batch = seal_e2ee_payload(&master_key, batch_aad.as_bytes(), &batch_json)?;
-            put_with_dir_fallback(
-                transport,
-                &batch_rel,
-                &sealed_batch,
-                &mut cache.persisted.dirs_ensured,
-            )?;
-
-            local_manifest.node_id.clone_from(local_node_id);
-            local_manifest.latest_seq = batch.max_seq;
-            local_manifest
-                .batches
-                .retain(|b| b.max_seq != batch.max_seq);
-            local_manifest.batches.push(NodeBatchDescriptor {
-                prev_seq: batch.prev_seq,
-                max_seq: batch.max_seq,
-                rel_path: batch_rel,
-            });
-            local_manifest.batches.sort_by_key(|b| b.max_seq);
-            let _ = compact_local_batches_if_needed(
-                transport,
-                &master_key,
-                local_node_id,
-                &mut local_manifest,
-                now_ms,
-            );
-            save_node_manifest_cached(
-                transport,
-                &master_key,
-                &local_manifest,
-                &mut cache.persisted.dirs_ensured,
-            )?;
-            store_local_manifest_in_cache(cache, &local_manifest);
-            wrote_local_node_manifest = true;
-            node_manifest_dirty = false;
-
-            pushed_watermark_seq = Some(batch.max_seq);
-            pushed_events += event_count;
-        }
-
-        if let Some(empty_max) = snapshot.trailing_empty_max_seq {
-            pushed_watermark_seq =
-                Some(pushed_watermark_seq.map_or(empty_max, |prev| prev.max(empty_max)));
-        }
-
-        if (!remote_local_existed
-            && !wrote_local_node_manifest
-            && local_manifest.batches.is_empty())
-            || node_manifest_dirty
-        {
-            save_node_manifest_cached(
-                transport,
-                &master_key,
-                &local_manifest,
-                &mut cache.persisted.dirs_ensured,
-            )?;
-            store_local_manifest_in_cache(cache, &local_manifest);
-        }
-
-        if direction == SyncDirection::PushOnly {
-            if need_root_manifest_reconcile {
-                let (mut known, remote_manifest_nodes) =
-                    discover_known_nodes_from_root_manifest(transport, &master_key)?;
-                known.extend(cache.persisted.known_nodes.iter().cloned());
-                known.insert(local_node_id.clone());
-                if remote_manifest_nodes.as_ref() != Some(&known) {
-                    save_root_manifest_cached(
-                        transport,
-                        &master_key,
-                        &known,
-                        &mut cache.persisted.dirs_ensured,
-                    )?;
-                }
-                cache.persisted.known_nodes = known;
-                cache.persisted.root_manifest_synced = true;
-            }
-            return Ok(StageAttemptOutcome::Done(
-                SyncNetworkPhaseResult::ReadyToCommit(SyncCommitPlan {
-                    repo_epoch,
-                    repo_reset: repo_changed || snapshot.reset_watermarks,
-                    pushed_watermark_seq,
-                    pulled_batches: Vec::new(),
-                    pushed_events,
-                    pushed_blobs,
-                    pulled_blobs: 0,
-                }),
-            ));
-        }
+    let push_out = execute_push_stage(ctx, &master_key, cache)?;
+    if push_out.needs_full_rescan {
+        return Ok(StageAttemptOutcome::Done(
+            SyncNetworkPhaseResult::NeedsFullRescan,
+        ));
     }
 
-    // Pull stage (1-RTT steady-state probe via `PROPFIND Depth: 1 nodes/`).
-    let propfind_entries = transport.list_dir_entries("nodes")?;
+    if ctx.direction == SyncDirection::PushOnly {
+        reconcile_root_manifest_for_push_only(
+            ctx,
+            &master_key,
+            cache,
+            push_out.need_root_manifest_reconcile,
+        )?;
+        return Ok(StageAttemptOutcome::Done(
+            SyncNetworkPhaseResult::ReadyToCommit(SyncCommitPlan {
+                repo_epoch,
+                repo_reset: repo_changed || ctx.snapshot.reset_watermarks,
+                pushed_watermark_seq: push_out.pushed_watermark_seq,
+                pulled_batches: Vec::new(),
+                pushed_events: push_out.pushed_events,
+                pushed_blobs: push_out.pushed_blobs,
+                pulled_blobs: 0,
+            }),
+        ));
+    }
+
+    let Some(discovery) = discover_remote_peer_nodes(
+        ctx,
+        &master_key,
+        cache,
+        push_out.need_root_manifest_reconcile,
+    )?
+    else {
+        return Ok(StageAttemptOutcome::RetryAfterInvalidate);
+    };
+
+    let (pulled_batches, pulled_blobs) = execute_pull_stage(
+        ctx,
+        &master_key,
+        cache,
+        &discovery,
+        repo_changed || ctx.snapshot.reset_watermarks,
+    )?;
+
+    Ok(StageAttemptOutcome::Done(
+        SyncNetworkPhaseResult::ReadyToCommit(SyncCommitPlan {
+            repo_epoch,
+            repo_reset: repo_changed || ctx.snapshot.reset_watermarks,
+            pushed_watermark_seq: push_out.pushed_watermark_seq,
+            pulled_batches,
+            pushed_events: push_out.pushed_events,
+            pushed_blobs: push_out.pushed_blobs,
+            pulled_blobs,
+        }),
+    ))
+}
+
+/// Resolves the verified E2EE master key and repository epoch, reusing cached key
+/// material when valid or bootstrapping/verifying `repo_meta.json` + `key_check.cxs`.
+fn resolve_session_key_and_epoch(
+    ctx: &NetworkAttemptCtx<'_>,
+    cache: &mut SyncRuntimeCache,
+) -> Result<Option<(E2eeMasterKey, i64)>, SyncError> {
+    if ctx.using_cached_session {
+        return Ok(cache
+            .matching_verified_key(ctx.passphrase)
+            .map(|(key, _salt, epoch)| (key.clone(), epoch)));
+    }
+    ensure_all_dirs(ctx.transport)?;
+    cache.persisted.dirs_ensured = true;
+    let (key, salt_hex) = bootstrap_or_verify_repository(ctx.transport, ctx.passphrase)?;
+    let epoch = compute_repo_epoch(&salt_hex);
+    cache.record_verified_key(ctx.passphrase, salt_hex, epoch, key.clone());
+    Ok(Some((key, epoch)))
+}
+
+fn is_fast_push_only_noop(ctx: &NetworkAttemptCtx<'_>, cache: &SyncRuntimeCache) -> bool {
+    let device_name_needs_update = ctx.snapshot.device_name.is_some()
+        && cache.persisted.local_device_name != ctx.snapshot.device_name;
+    ctx.direction == SyncDirection::PushOnly
+        && ctx.using_cached_session
+        && ctx.snapshot.pending_batches.is_empty()
+        && ctx.snapshot.trailing_empty_max_seq.is_none()
+        && cache.persisted.local_manifest_loaded
+        && cache.persisted.local_node_id.as_deref() == Some(ctx.snapshot.local_node_id.as_str())
+        && !device_name_needs_update
+}
+
+/// Pushes staged local batches and deduplicated CAS blobs and updates the local node manifest.
+fn execute_push_stage(
+    ctx: &NetworkAttemptCtx<'_>,
+    master_key: &E2eeMasterKey,
+    cache: &mut SyncRuntimeCache,
+) -> Result<PushStageOutcome, SyncError> {
+    let local_node_id = &ctx.snapshot.local_node_id;
+    let mut pushed_events = 0usize;
+    let mut pushed_blobs = 0usize;
+    let mut pushed_watermark_seq = ctx.snapshot.reset_watermarks.then_some(0);
+    let need_root_manifest_reconcile = !cache.persisted.root_manifest_synced
+        || !cache.persisted.known_nodes.contains(local_node_id);
+
+    let run_push = ctx.direction != SyncDirection::PullOnly || !ctx.using_cached_session;
+    if !run_push {
+        return Ok(PushStageOutcome {
+            pushed_events,
+            pushed_blobs,
+            pushed_watermark_seq,
+            need_root_manifest_reconcile,
+            needs_full_rescan: false,
+        });
+    }
+
+    let (mut local_manifest, remote_local_existed) = if ctx.using_cached_session
+        && let Some(cached) = cached_local_manifest(cache, local_node_id)
+    {
+        (cached, true)
+    } else {
+        let loaded = load_node_manifest(ctx.transport, master_key, local_node_id)?;
+        let existed = loaded.is_some();
+        let manifest = loaded.unwrap_or_else(|| NodeManifest {
+            node_id: local_node_id.clone(),
+            device_name: ctx.snapshot.device_name.clone(),
+            latest_seq: 0,
+            batches: Vec::new(),
+        });
+        let remote_local_empty = manifest.batches.is_empty() && manifest.latest_seq == 0;
+        if !ctx.snapshot.reset_watermarks && remote_local_empty && ctx.snapshot.local_pushed_seq > 0
+        {
+            return Ok(PushStageOutcome {
+                pushed_events: 0,
+                pushed_blobs: 0,
+                pushed_watermark_seq: None,
+                need_root_manifest_reconcile,
+                needs_full_rescan: true,
+            });
+        }
+        store_local_manifest_in_cache(cache, &manifest);
+        (manifest, existed)
+    };
+
+    let mut uploaded_blobs_this_run = BTreeSet::new();
+    let mut wrote_local_node_manifest = false;
+    let mut node_manifest_dirty = false;
+    if ctx.snapshot.device_name.is_some() && local_manifest.device_name != ctx.snapshot.device_name
+    {
+        local_manifest
+            .device_name
+            .clone_from(&ctx.snapshot.device_name);
+        node_manifest_dirty = true;
+    }
+
+    for batch in &ctx.snapshot.pending_batches {
+        pushed_blobs += upload_missing_batch_blobs(
+            ctx,
+            master_key,
+            &batch.events,
+            &mut uploaded_blobs_this_run,
+            &mut cache.persisted.dirs_ensured,
+        )?;
+
+        let event_count = batch.events.len();
+        let batch_rel = format!("batches/{local_node_id}-{}.cxs", batch.max_seq);
+        let batch_aad = format!("batch:{local_node_id}:{}", batch.max_seq);
+        let batch_payload = EncryptedBatchPayload {
+            node_id: local_node_id.clone(),
+            prev_seq: batch.prev_seq,
+            max_seq: batch.max_seq,
+            created_at_ms: ctx.now_ms,
+            events: batch.events.clone(),
+        };
+        let batch_json = zeroize::Zeroizing::new(
+            serde_json::to_vec(&batch_payload)
+                .map_err(|err| SyncError::Crypto(format!("serialize sync batch: {err}")))?,
+        );
+        let sealed_batch = seal_e2ee_payload(master_key, batch_aad.as_bytes(), &batch_json)?;
+        put_with_dir_fallback(
+            ctx.transport,
+            &batch_rel,
+            &sealed_batch,
+            &mut cache.persisted.dirs_ensured,
+        )?;
+
+        local_manifest.node_id.clone_from(local_node_id);
+        local_manifest.latest_seq = batch.max_seq;
+        local_manifest
+            .batches
+            .retain(|b| b.max_seq != batch.max_seq);
+        local_manifest.batches.push(NodeBatchDescriptor {
+            prev_seq: batch.prev_seq,
+            max_seq: batch.max_seq,
+            rel_path: batch_rel,
+        });
+        local_manifest.batches.sort_by_key(|b| b.max_seq);
+        let _ = compact_local_batches_if_needed(
+            ctx.transport,
+            master_key,
+            local_node_id,
+            &mut local_manifest,
+            ctx.now_ms,
+        );
+        save_node_manifest_cached(
+            ctx.transport,
+            master_key,
+            &local_manifest,
+            &mut cache.persisted.dirs_ensured,
+        )?;
+        store_local_manifest_in_cache(cache, &local_manifest);
+        wrote_local_node_manifest = true;
+        node_manifest_dirty = false;
+
+        pushed_watermark_seq = Some(batch.max_seq);
+        pushed_events += event_count;
+    }
+
+    if let Some(empty_max) = ctx.snapshot.trailing_empty_max_seq {
+        pushed_watermark_seq =
+            Some(pushed_watermark_seq.map_or(empty_max, |prev| prev.max(empty_max)));
+    }
+
+    if (!remote_local_existed && !wrote_local_node_manifest && local_manifest.batches.is_empty())
+        || node_manifest_dirty
+    {
+        save_node_manifest_cached(
+            ctx.transport,
+            master_key,
+            &local_manifest,
+            &mut cache.persisted.dirs_ensured,
+        )?;
+        store_local_manifest_in_cache(cache, &local_manifest);
+    }
+
+    Ok(PushStageOutcome {
+        pushed_events,
+        pushed_blobs,
+        pushed_watermark_seq,
+        need_root_manifest_reconcile,
+        needs_full_rescan: false,
+    })
+}
+
+fn upload_missing_batch_blobs(
+    ctx: &NetworkAttemptCtx<'_>,
+    master_key: &E2eeMasterKey,
+    events: &[SyncBatchEvent],
+    uploaded_blobs_this_run: &mut BTreeSet<String>,
+    dirs_ensured: &mut bool,
+) -> Result<usize, SyncError> {
+    let mut uploaded = 0usize;
+    for blob_hash in collect_sync_batch_blob_hashes(events) {
+        if !is_valid_sha256_hex(&blob_hash) || uploaded_blobs_this_run.contains(&blob_hash) {
+            continue;
+        }
+        let blob_rel = format!("blobs/{blob_hash}.cxb");
+        if !ctx.transport.exists(&blob_rel)? {
+            let plain_blob = ctx.snapshot.blobs.get_bytes(&blob_hash)?;
+            let blob_aad = format!("blob:{blob_hash}");
+            let sealed_blob = seal_e2ee_payload(master_key, blob_aad.as_bytes(), &plain_blob)?;
+            put_with_dir_fallback(ctx.transport, &blob_rel, &sealed_blob, dirs_ensured)?;
+            uploaded += 1;
+        }
+        uploaded_blobs_this_run.insert(blob_hash);
+    }
+    Ok(uploaded)
+}
+
+fn reconcile_root_manifest_for_push_only(
+    ctx: &NetworkAttemptCtx<'_>,
+    master_key: &E2eeMasterKey,
+    cache: &mut SyncRuntimeCache,
+    need_reconcile: bool,
+) -> Result<(), SyncError> {
+    if !need_reconcile {
+        return Ok(());
+    }
+    let local_node_id = &ctx.snapshot.local_node_id;
+    let (mut known, remote_manifest_nodes) =
+        discover_known_nodes_from_root_manifest(ctx.transport, master_key)?;
+    known.extend(cache.persisted.known_nodes.iter().cloned());
+    known.insert(local_node_id.clone());
+    if remote_manifest_nodes.as_ref() != Some(&known) {
+        save_root_manifest_cached(
+            ctx.transport,
+            master_key,
+            &known,
+            &mut cache.persisted.dirs_ensured,
+        )?;
+    }
+    cache.persisted.known_nodes = known;
+    cache.persisted.root_manifest_synced = true;
+    Ok(())
+}
+
+/// Discovers remote peer node manifests via 1-RTT `PROPFIND Depth: 1 nodes/`, detecting
+/// silent remote wipes and keeping `manifest.cxs` reconciled without redundant GETs.
+fn discover_remote_peer_nodes(
+    ctx: &NetworkAttemptCtx<'_>,
+    master_key: &E2eeMasterKey,
+    cache: &mut SyncRuntimeCache,
+    mut need_root_manifest_reconcile: bool,
+) -> Result<Option<PeerDiscoveryOutcome>, SyncError> {
+    let local_node_id = &ctx.snapshot.local_node_id;
+    let propfind_entries = ctx.transport.list_dir_entries("nodes")?;
     let mut remote_meta_by_node: BTreeMap<String, CachedNodeFingerprint> = BTreeMap::new();
     let mut propfind_nodes: BTreeSet<String> = BTreeSet::new();
     for entry in propfind_entries {
@@ -772,48 +885,46 @@ fn execute_network_stage_attempt(
         }
     }
 
-    // Detect silent remote repository wipe during a cached steady-state probe:
-    // if `nodes/` came back completely empty while we previously synced a root manifest,
-    // verify `manifest.cxs` and trigger cache revalidation if wiped.
-    if using_cached_session && propfind_nodes.is_empty() && cache.persisted.root_manifest_synced {
-        let (_, root_opt) = discover_known_nodes_from_root_manifest(transport, &master_key)?;
+    if ctx.using_cached_session && propfind_nodes.is_empty() && cache.persisted.root_manifest_synced
+    {
+        let (_, root_opt) = discover_known_nodes_from_root_manifest(ctx.transport, master_key)?;
         if root_opt.is_none() {
-            return Ok(StageAttemptOutcome::RetryAfterInvalidate);
+            return Ok(None);
         }
     }
 
-    // Detect if a cached steady-state run discovered a brand-new peer or missed root manifest sync.
-    let mut known_nodes: BTreeSet<String> = if using_cached_session && !propfind_nodes.is_empty() {
-        let mut set = propfind_nodes.clone();
-        set.insert(local_node_id.clone());
-        set
-    } else {
-        let (mut from_root, remote_manifest_nodes) =
-            discover_known_nodes_from_root_manifest(transport, &master_key)?;
-        from_root.extend(propfind_nodes.iter().cloned());
-        from_root.insert(local_node_id.clone());
-        if remote_manifest_nodes.as_ref() != Some(&from_root) {
-            save_root_manifest_cached(
-                transport,
-                &master_key,
-                &from_root,
-                &mut cache.persisted.dirs_ensured,
-            )?;
-        }
-        cache.persisted.root_manifest_synced = true;
-        need_root_manifest_reconcile = false;
-        from_root
-    };
+    let mut known_nodes: BTreeSet<String> =
+        if ctx.using_cached_session && !propfind_nodes.is_empty() {
+            let mut set = propfind_nodes.clone();
+            set.insert(local_node_id.clone());
+            set
+        } else {
+            let (mut from_root, remote_manifest_nodes) =
+                discover_known_nodes_from_root_manifest(ctx.transport, master_key)?;
+            from_root.extend(propfind_nodes.iter().cloned());
+            from_root.insert(local_node_id.clone());
+            if remote_manifest_nodes.as_ref() != Some(&from_root) {
+                save_root_manifest_cached(
+                    ctx.transport,
+                    master_key,
+                    &from_root,
+                    &mut cache.persisted.dirs_ensured,
+                )?;
+            }
+            cache.persisted.root_manifest_synced = true;
+            need_root_manifest_reconcile = false;
+            from_root
+        };
 
-    if need_root_manifest_reconcile && !using_cached_session {
+    if need_root_manifest_reconcile && !ctx.using_cached_session {
         let (mut from_root, remote_manifest_nodes) =
-            discover_known_nodes_from_root_manifest(transport, &master_key)?;
+            discover_known_nodes_from_root_manifest(ctx.transport, master_key)?;
         from_root.extend(known_nodes.iter().cloned());
         from_root.insert(local_node_id.clone());
         if remote_manifest_nodes.as_ref() != Some(&from_root) {
             save_root_manifest_cached(
-                transport,
-                &master_key,
+                ctx.transport,
+                master_key,
                 &from_root,
                 &mut cache.persisted.dirs_ensured,
             )?;
@@ -822,7 +933,6 @@ fn execute_network_stage_attempt(
         cache.persisted.root_manifest_synced = true;
     } else if !propfind_nodes.is_empty() && !propfind_nodes.is_subset(&cache.persisted.known_nodes)
     {
-        // A new peer appeared in `nodes/`; keep local cache updated without extra GETs.
         cache
             .persisted
             .known_nodes
@@ -831,75 +941,92 @@ fn execute_network_stage_attempt(
         cache.persisted.known_nodes.insert(local_node_id.clone());
     }
 
+    Ok(Some(PeerDiscoveryOutcome {
+        known_nodes,
+        remote_meta_by_node,
+    }))
+}
+
+/// Pulls only modified peer node manifests, decrypts incremental batches, verifies
+/// SHA-256 content hashes for missing CAS blobs, and updates cached peer fingerprints.
+fn execute_pull_stage(
+    ctx: &NetworkAttemptCtx<'_>,
+    master_key: &E2eeMasterKey,
+    cache: &mut SyncRuntimeCache,
+    discovery: &PeerDiscoveryOutcome,
+    force_full_pull: bool,
+) -> Result<(Vec<PulledPeerBatch>, usize), SyncError> {
+    let local_node_id = &ctx.snapshot.local_node_id;
     let mut pulled_batches = Vec::new();
-    for peer_node_id in &known_nodes {
+    let mut pulled_blobs = 0usize;
+
+    for peer_node_id in &discovery.known_nodes {
         if peer_node_id == local_node_id || !is_safe_node_id(peer_node_id) {
             continue;
         }
-        let done_seq = if repo_changed || snapshot.reset_watermarks {
+        let done_seq = if force_full_pull {
             0
         } else {
-            snapshot
+            ctx.snapshot
                 .peer_watermarks
                 .get(peer_node_id)
                 .copied()
                 .unwrap_or(0)
         };
 
-        let remote_fp = remote_meta_by_node.get(peer_node_id);
+        let remote_fp = discovery.remote_meta_by_node.get(peer_node_id);
         let cached_fp = cache.persisted.node_fingerprints.get(peer_node_id);
-        if using_cached_session
-            && !repo_changed
-            && !snapshot.reset_watermarks
+        if ctx.using_cached_session
+            && !force_full_pull
             && let (Some(rem), Some(prev)) = (remote_fp, cached_fp)
             && rem.matches(prev)
         {
-            // Fingerprint matches cached value: zero GET, zero decryption, zero SQLite writes.
             continue;
         }
 
-        let if_none_match = if using_cached_session && !repo_changed && !snapshot.reset_watermarks {
+        let if_none_match = if ctx.using_cached_session && !force_full_pull {
             cached_fp.and_then(|fp| fp.etag.as_deref())
         } else {
             None
         };
 
         let rel = format!("nodes/{peer_node_id}.cxs");
-        let (sealed_manifest, fetched_fp) = match transport.get_conditional(&rel, if_none_match)? {
-            ConditionalGetResult::NotModified => {
-                if let Some(rem) = remote_fp
-                    && rem.has_any_signal()
-                {
-                    cache
-                        .persisted
-                        .node_fingerprints
-                        .insert(peer_node_id.clone(), rem.clone());
+        let (sealed_manifest, fetched_fp) =
+            match ctx.transport.get_conditional(&rel, if_none_match)? {
+                ConditionalGetResult::NotModified => {
+                    if let Some(rem) = remote_fp
+                        && rem.has_any_signal()
+                    {
+                        cache
+                            .persisted
+                            .node_fingerprints
+                            .insert(peer_node_id.clone(), rem.clone());
+                    }
+                    continue;
                 }
-                continue;
-            }
-            ConditionalGetResult::NotFound => {
-                cache.persisted.node_fingerprints.remove(peer_node_id);
-                continue;
-            }
-            ConditionalGetResult::Found {
-                bytes,
-                etag,
-                last_modified,
-                content_length,
-            } => {
-                let merged_fp = CachedNodeFingerprint {
-                    etag: etag.or_else(|| remote_fp.and_then(|r| r.etag.clone())),
-                    last_modified: last_modified
-                        .or_else(|| remote_fp.and_then(|r| r.last_modified.clone())),
-                    content_length: content_length
-                        .or_else(|| remote_fp.and_then(|r| r.content_length)),
-                };
-                (bytes, merged_fp)
-            }
-        };
+                ConditionalGetResult::NotFound => {
+                    cache.persisted.node_fingerprints.remove(peer_node_id);
+                    continue;
+                }
+                ConditionalGetResult::Found {
+                    bytes,
+                    etag,
+                    last_modified,
+                    content_length,
+                } => {
+                    let merged_fp = CachedNodeFingerprint {
+                        etag: etag.or_else(|| remote_fp.and_then(|r| r.etag.clone())),
+                        last_modified: last_modified
+                            .or_else(|| remote_fp.and_then(|r| r.last_modified.clone())),
+                        content_length: content_length
+                            .or_else(|| remote_fp.and_then(|r| r.content_length)),
+                    };
+                    (bytes, merged_fp)
+                }
+            };
 
         let aad = format!("node:{peer_node_id}");
-        let plain = open_e2ee_payload(&master_key, aad.as_bytes(), &sealed_manifest)?;
+        let plain = open_e2ee_payload(master_key, aad.as_bytes(), &sealed_manifest)?;
         let mut peer_manifest: NodeManifest = serde_json::from_slice(&plain)
             .map_err(|err| SyncError::Crypto(format!("corrupt node manifest {rel}: {err}")))?;
         peer_manifest.batches.sort_by_key(|b| b.max_seq);
@@ -908,7 +1035,7 @@ fn execute_network_stage_attempt(
             if desc.max_seq <= done_seq {
                 continue;
             }
-            let raw_batch = transport.get_optional(&desc.rel_path)?.ok_or_else(|| {
+            let raw_batch = ctx.transport.get_optional(&desc.rel_path)?.ok_or_else(|| {
                 SyncError::Transport(format!(
                     "referenced peer sync batch missing at {}",
                     desc.rel_path
@@ -916,7 +1043,7 @@ fn execute_network_stage_attempt(
             })?;
             let expected_aad = format!("batch:{peer_node_id}:{}", desc.max_seq);
             let batch_plain = zeroize::Zeroizing::new(open_e2ee_payload(
-                &master_key,
+                master_key,
                 expected_aad.as_bytes(),
                 &raw_batch,
             )?);
@@ -931,37 +1058,7 @@ fn execute_network_stage_attempt(
                 ));
             }
 
-            // Fetch and content-verify only CAS blobs genuinely missing locally (`exists` does
-            // zero file payload reads into RAM).
-            for blob_hash in collect_sync_batch_blob_hashes(&batch.events) {
-                if !is_valid_sha256_hex(&blob_hash) {
-                    return Err(SyncError::Crypto(format!(
-                        "malformed remote blob SHA-256 hash {blob_hash:?}"
-                    )));
-                }
-                if snapshot.blobs.exists(&blob_hash) {
-                    continue;
-                }
-                let blob_rel = format!("blobs/{blob_hash}.cxb");
-                let sealed_blob = transport.get_optional(&blob_rel)?.ok_or_else(|| {
-                    SyncError::Transport(format!("missing remote CAS blob {blob_rel}"))
-                })?;
-                let blob_aad = format!("blob:{blob_hash}");
-                let plain_blob = zeroize::Zeroizing::new(open_e2ee_payload(
-                    &master_key,
-                    blob_aad.as_bytes(),
-                    &sealed_blob,
-                )?);
-                let actual_hash = sha256_hex(&plain_blob);
-                if actual_hash != blob_hash {
-                    return Err(SyncError::AuthenticationFailed(format!(
-                        "decrypted blob digest mismatch: expected {blob_hash}, got {actual_hash}"
-                    )));
-                }
-                snapshot.blobs.put_bytes(&plain_blob)?;
-                pulled_blobs += 1;
-            }
-
+            pulled_blobs += fetch_missing_peer_blobs(ctx, master_key, &batch.events)?;
             batch.events.sort_by(|a, b| a.hlc_clock.cmp(&b.hlc_clock));
             pulled_batches.push(PulledPeerBatch {
                 peer_node_id: peer_node_id.clone(),
@@ -978,17 +1075,45 @@ fn execute_network_stage_attempt(
         }
     }
 
-    Ok(StageAttemptOutcome::Done(
-        SyncNetworkPhaseResult::ReadyToCommit(SyncCommitPlan {
-            repo_epoch,
-            repo_reset: repo_changed || snapshot.reset_watermarks,
-            pushed_watermark_seq,
-            pulled_batches,
-            pushed_events,
-            pushed_blobs,
-            pulled_blobs,
-        }),
-    ))
+    Ok((pulled_batches, pulled_blobs))
+}
+
+fn fetch_missing_peer_blobs(
+    ctx: &NetworkAttemptCtx<'_>,
+    master_key: &E2eeMasterKey,
+    events: &[SyncBatchEvent],
+) -> Result<usize, SyncError> {
+    let mut fetched = 0usize;
+    for blob_hash in collect_sync_batch_blob_hashes(events) {
+        if !is_valid_sha256_hex(&blob_hash) {
+            return Err(SyncError::Crypto(format!(
+                "malformed remote blob SHA-256 hash {blob_hash:?}"
+            )));
+        }
+        if ctx.snapshot.blobs.exists(&blob_hash) {
+            continue;
+        }
+        let blob_rel = format!("blobs/{blob_hash}.cxb");
+        let sealed_blob = ctx
+            .transport
+            .get_optional(&blob_rel)?
+            .ok_or_else(|| SyncError::Transport(format!("missing remote CAS blob {blob_rel}")))?;
+        let blob_aad = format!("blob:{blob_hash}");
+        let plain_blob = zeroize::Zeroizing::new(open_e2ee_payload(
+            master_key,
+            blob_aad.as_bytes(),
+            &sealed_blob,
+        )?);
+        let actual_hash = sha256_hex(&plain_blob);
+        if actual_hash != blob_hash {
+            return Err(SyncError::AuthenticationFailed(format!(
+                "decrypted blob digest mismatch: expected {blob_hash}, got {actual_hash}"
+            )));
+        }
+        ctx.snapshot.blobs.put_bytes(&plain_blob)?;
+        fetched += 1;
+    }
+    Ok(fetched)
 }
 
 fn bootstrap_or_verify_repository(

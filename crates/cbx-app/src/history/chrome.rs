@@ -525,7 +525,7 @@ impl HistoryPanel {
                         })
                         .on_click(cx.listener(|this, _, _, cx| {
                             if !was_blind_drag_consumed() {
-                                let _ = this.runtime.trigger_manual_webdav_sync(None, true);
+                                let _ = this.runtime.trigger_manual_webdav_sync(true);
                                 cx.notify();
                             }
                         }))

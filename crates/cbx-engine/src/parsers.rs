@@ -259,40 +259,7 @@ fn pretty_json_or_raw(raw: &str) -> String {
         .unwrap_or_else(|_| raw.to_owned())
 }
 
-/// Decodes a Base64 or Base64URL string into valid UTF-8 text.
-pub fn decode_base64_utf8(input: &str) -> Option<String> {
-    let bytes = decode_base64_bytes(input)?;
-    String::from_utf8(bytes).ok()
-}
-
-/// Decodes raw Base64 or Base64URL payloads into owned bytes for UTF-8 text or inline image previews.
-pub fn decode_base64_bytes(input: &str) -> Option<Vec<u8>> {
-    let mut buf = Vec::with_capacity(input.len() * 3 / 4);
-    let mut acc: u32 = 0;
-    let mut bits: u8 = 0;
-
-    for b in input.bytes() {
-        if b == b'=' || b.is_ascii_whitespace() {
-            continue;
-        }
-        let val = match b {
-            b'A'..=b'Z' => b - b'A',
-            b'a'..=b'z' => b - b'a' + 26,
-            b'0'..=b'9' => b - b'0' + 52,
-            b'+' | b'-' => 62,
-            b'/' | b'_' => 63,
-            _ => return None,
-        };
-        acc = (acc << 6) | u32::from(val);
-        bits += 6;
-        if bits >= 8 {
-            bits -= 8;
-            buf.push(((acc >> bits) & 0xFF) as u8);
-        }
-    }
-
-    Some(buf)
-}
+pub use cbx_model::{decode_base64_bytes, decode_base64_utf8};
 
 /// Semantic syntax token classification emitted by [`tokenize_syntax`].
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
