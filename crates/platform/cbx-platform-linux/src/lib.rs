@@ -45,6 +45,11 @@ pub use common::system::{
     scan_vulkan_icds_in, scan_vulkan_implicit_layers_in, select_gnome_single_mime_payload,
     vulkan_search_dirs_from_env, write_portal_clipboard_token_at,
 };
+pub use ffi::x11_incr::{
+    X11_INCR_CHUNK_IDLE_TIMEOUT, X11_INCR_READ_TOTAL_TIMEOUT, X11_INCR_WRITE_CHUNK_BYTES,
+    X11IncrReadAccumulator, X11IncrReadClock, X11IncrReadStep, X11IncrStartEffects,
+    X11IncrWriteTable, X11IncrWriteTransfer, is_x11_selection_owner_torn,
+};
 pub use wayland::clipboard::{
     LinuxWaylandClipboardBackend, WaylandWatchEventState, build_wl_copy_args,
     classify_wayland_watch_probe, classify_wayland_watch_probe_with_stream,

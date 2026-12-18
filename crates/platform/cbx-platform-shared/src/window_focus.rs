@@ -28,16 +28,29 @@ impl FocusVerifyTiming {
 /// Platform backend contract for foreground application tracking and auxiliary popup windows.
 pub trait WindowFocusBackend: Send + Sync {
     /// Queries metadata about the currently focused foreground desktop application.
-    fn query_active_window_info(&self) -> ActiveWindowInfo;
+    fn query_active_window_info(&self) -> ActiveWindowInfo {
+        ActiveWindowInfo::default()
+    }
 
     /// Captures an opaque token representing the currently focused external OS window.
-    fn capture_foreground_window(&self) -> Option<ForegroundWindowToken>;
+    fn capture_foreground_window(&self) -> Option<ForegroundWindowToken> {
+        None
+    }
 
     /// Restores keyboard input focus back to a previously captured OS window token.
-    fn restore_foreground_window(&self, token: ForegroundWindowToken) -> Result<(), PlatformError>;
+    fn restore_foreground_window(
+        &self,
+        _token: ForegroundWindowToken,
+    ) -> Result<(), PlatformError> {
+        Err(PlatformError::Unsupported(
+            "compositor forbids external window focus restoration".to_owned(),
+        ))
+    }
 
     /// Verifies whether `token` is genuinely the current OS foreground window prior to pasting.
-    fn is_foreground_window(&self, token: ForegroundWindowToken) -> bool;
+    fn is_foreground_window(&self, _token: ForegroundWindowToken) -> bool {
+        false
+    }
 
     /// Returns `true` when `token` belongs to a higher-privilege (UAC-elevated) process.
     fn is_foreground_target_elevated(&self, _token: ForegroundWindowToken) -> bool {
@@ -49,7 +62,9 @@ pub trait WindowFocusBackend: Send + Sync {
     fn relinquish_own_window_focus(&self) {}
 
     /// Returns `true` when the currently focused OS foreground window belongs to this process.
-    fn is_own_process_foreground(&self) -> bool;
+    fn is_own_process_foreground(&self) -> bool {
+        false
+    }
 
     /// Records the PID of a companion dual-process UI worker (or `None` when exited) so the thin
     /// resident daemon treats its spawned UI worker as part of ClipboardX during foreground focus,
@@ -57,10 +72,14 @@ pub trait WindowFocusBackend: Send + Sync {
     fn set_companion_ui_pid(&self, _pid: Option<u32>) {}
 
     /// Lists deduplicated display/executable names of currently running desktop applications.
-    fn list_running_desktop_apps(&self) -> Vec<String>;
+    fn list_running_desktop_apps(&self) -> Vec<String> {
+        Vec::new()
+    }
 
     /// Queries the foreground native text caret rectangle in physical screen pixels, if available.
-    fn foreground_caret_screen_rect(&self) -> Option<ScreenRect>;
+    fn foreground_caret_screen_rect(&self) -> Option<ScreenRect> {
+        None
+    }
 
     /// Returns `true` when another process currently owns a fullscreen window.
     fn is_fullscreen_app_active(&self) -> bool {
@@ -68,26 +87,27 @@ pub trait WindowFocusBackend: Send + Sync {
     }
 
     /// Registers the active native window handle under `WindowRole::HoverPreview`.
-    fn register_hover_preview_window(&self);
+    fn register_hover_preview_window(&self) {}
 
     /// Clears the cached hover preview popup handle when the preview window is destroyed.
-    fn reset_hover_preview_window(&self);
+    fn reset_hover_preview_window(&self) {}
 
     /// Registers the active native window handle under `WindowRole::TrayMenu`.
-    fn register_tray_popup_window(&self);
+    fn register_tray_popup_window(&self) {}
 
     /// Clears the cached transient tray popup handle when the tray menu closes.
-    fn reset_tray_popup_window(&self);
+    fn reset_tray_popup_window(&self) {}
 
     /// Configures and positions a transient popup window (e.g. tray menu) beside an anchor point.
     fn configure_transient_popup_window(
         &self,
-        phys_anchor_x: i32,
-        phys_anchor_y: i32,
-        phys_visual_w: i32,
-        phys_visual_h: i32,
-        phys_shadow_margin: i32,
-    );
+        _phys_anchor_x: i32,
+        _phys_anchor_y: i32,
+        _phys_visual_w: i32,
+        _phys_visual_h: i32,
+        _phys_shadow_margin: i32,
+    ) {
+    }
 
     /// Positions the registered transient popup window at an exact physical visual origin,
     /// optionally promoting it to the foreground and excluding it from OS screen capture.
@@ -111,22 +131,28 @@ pub trait WindowFocusBackend: Send + Sync {
 
     /// Configures and positions the non-activating hover preview popup beside the main panel.
     /// Returns `true` if placed on the left, `false` if placed on the right.
-    fn position_hover_preview_popup(&self, placement: HoverPopupPlacement) -> bool;
+    fn position_hover_preview_popup(&self, _placement: HoverPopupPlacement) -> bool {
+        false
+    }
 
     /// Hides the cached hover preview popup immediately without destroying its OS window.
-    fn hide_hover_preview_popup(&self);
+    fn hide_hover_preview_popup(&self) {}
 
     /// Activates the visible hover preview popup in-place when this process is foreground.
-    fn activate_hover_preview_popup(&self);
+    fn activate_hover_preview_popup(&self) {}
 
     /// Smoothly restores OS foreground focus from the hover preview popup back to the main panel.
-    fn restore_main_window_focus_from_hover_preview(&self);
+    fn restore_main_window_focus_from_hover_preview(&self) {}
 
     /// Returns whether the OS cursor currently lies inside the main floating window bounds.
-    fn is_cursor_over_main_window(&self) -> Option<bool>;
+    fn is_cursor_over_main_window(&self) -> Option<bool> {
+        None
+    }
 
     /// Returns whether the OS cursor currently lies inside the interactive hover preview card.
-    fn is_cursor_over_hover_preview(&self) -> Option<bool>;
+    fn is_cursor_over_hover_preview(&self) -> Option<bool> {
+        None
+    }
 
     /// Returns whether the OS cursor currently lies inside the visible custom tray menu card.
     fn is_cursor_over_tray_menu(&self) -> Option<bool> {
@@ -198,12 +224,6 @@ mod tests {
     }
 
     impl WindowFocusBackend for MockFocus {
-        fn query_active_window_info(&self) -> ActiveWindowInfo {
-            ActiveWindowInfo::default()
-        }
-        fn capture_foreground_window(&self) -> Option<ForegroundWindowToken> {
-            None
-        }
         fn restore_foreground_window(&self, _: ForegroundWindowToken) -> Result<(), PlatformError> {
             Ok(())
         }
@@ -216,32 +236,6 @@ mod tests {
         }
         fn is_foreground_target_elevated(&self, _: ForegroundWindowToken) -> bool {
             self.elevated
-        }
-        fn is_own_process_foreground(&self) -> bool {
-            false
-        }
-        fn list_running_desktop_apps(&self) -> Vec<String> {
-            Vec::new()
-        }
-        fn foreground_caret_screen_rect(&self) -> Option<ScreenRect> {
-            None
-        }
-        fn register_hover_preview_window(&self) {}
-        fn reset_hover_preview_window(&self) {}
-        fn register_tray_popup_window(&self) {}
-        fn reset_tray_popup_window(&self) {}
-        fn configure_transient_popup_window(&self, _: i32, _: i32, _: i32, _: i32, _: i32) {}
-        fn position_hover_preview_popup(&self, _: HoverPopupPlacement) -> bool {
-            false
-        }
-        fn hide_hover_preview_popup(&self) {}
-        fn activate_hover_preview_popup(&self) {}
-        fn restore_main_window_focus_from_hover_preview(&self) {}
-        fn is_cursor_over_main_window(&self) -> Option<bool> {
-            None
-        }
-        fn is_cursor_over_hover_preview(&self) -> Option<bool> {
-            None
         }
     }
 

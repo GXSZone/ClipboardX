@@ -405,9 +405,41 @@ pub fn update_explorer_disabled_hotkeys_value(
     if kept.is_empty() { None } else { Some(kept) }
 }
 
+/// Optional extension for platforms supporting native `Win+V` shortcut takeover (Windows).
+pub trait WinVTakeover: Send + Sync {
+    fn is_win_v_takeover_enabled(&self) -> bool;
+    fn set_win_v_takeover(&self, enabled: bool) -> Result<(), PlatformError>;
+}
+
+/// Optional extension for resident thin daemons requiring an explicit main-thread OS event pump.
+pub trait DaemonPump: Send + Sync {
+    fn prepare_host(&self);
+    fn pump_events(&self, timeout: Duration);
+    fn wake_pump(&self);
+}
+
+/// Optional extension for platforms providing a zero-GPU native standby mini-capsule.
+pub trait NativeCapsuleFactory: Send + Sync {
+    fn create_capsule(&self) -> Result<Option<Box<dyn NativeCapsuleController>>, PlatformError>;
+}
+
 /// Platform backend contract for single-instance locking, launch-at-startup, system tray,
 /// and OS shutdown/logoff flush hooks.
 pub trait DesktopBackend: Send + Sync {
+    /// Returns the optional Windows-only `Win+V` takeover extension when supported.
+    fn win_v_takeover(&self) -> Option<&dyn WinVTakeover> {
+        None
+    }
+
+    /// Returns the optional thin-daemon main-thread event pump extension when supported.
+    fn daemon_pump(&self) -> Option<&dyn DaemonPump> {
+        None
+    }
+
+    /// Returns the optional zero-GPU native standby capsule factory extension when supported.
+    fn native_capsule_factory(&self) -> Option<&dyn NativeCapsuleFactory> {
+        None
+    }
     /// Claims the per-user single-instance lock, returning an opaque RAII handle held for the
     /// process lifetime, or `None` if another ClipboardX instance is already running.
     fn try_acquire_single_instance(&self) -> Option<Box<dyn Send>>;
@@ -455,38 +487,57 @@ pub trait DesktopBackend: Send + Sync {
 
     /// Initializes any lightweight main-thread accessory application host required by resident
     /// thin-daemon tray icons, global hotkeys, or native standby capsules (zero GPU/Metal).
-    fn prepare_resident_daemon_host(&self) {}
+    fn prepare_resident_daemon_host(&self) {
+        if let Some(pump) = self.daemon_pump() {
+            pump.prepare_host();
+        }
+    }
 
     /// Pumps native main-thread OS events inside a resident thin daemon for at most `timeout`.
-    fn pump_resident_daemon_events(&self, _timeout: Duration) {}
+    fn pump_resident_daemon_events(&self, timeout: Duration) {
+        if let Some(pump) = self.daemon_pump() {
+            pump.pump_events(timeout);
+        }
+    }
 
     /// Wakes a blocked main-thread `pump_resident_daemon_events` call immediately from a worker thread.
-    fn wake_resident_daemon_event_pump(&self) {}
+    fn wake_resident_daemon_event_pump(&self) {
+        if let Some(pump) = self.daemon_pump() {
+            pump.wake_pump();
+        }
+    }
 
     /// Creates a resident zero-GPU native standby mini-capsule when supported by the OS.
     fn create_native_capsule(
         &self,
     ) -> Result<Option<Box<dyn NativeCapsuleController>>, PlatformError> {
-        Ok(None)
+        match self.native_capsule_factory() {
+            Some(factory) => factory.create_capsule(),
+            None => Ok(None),
+        }
     }
 
     /// Returns `true` when the OS supports releasing its built-in `Win+V` clipboard shortcut via
     /// user-hive configuration (Windows `Explorer\Advanced\DisabledHotkeys`).
     fn supports_native_win_v_takeover(&self) -> bool {
-        false
+        self.win_v_takeover().is_some()
     }
 
     /// Queries whether `Explorer\Advanced\DisabledHotkeys` currently contains `'V'`.
     fn is_native_win_v_takeover_enabled(&self) -> bool {
-        false
+        self.win_v_takeover()
+            .is_some_and(WinVTakeover::is_win_v_takeover_enabled)
     }
 
     /// Adds or removes `'V'` in `HKCU\Software\Microsoft\Windows\CurrentVersion\Explorer\Advanced\DisabledHotkeys`
     /// using native OS registry APIs without spawning external shell interpreters.
-    fn set_native_win_v_takeover(&self, _enabled: bool) -> Result<(), PlatformError> {
-        Err(PlatformError::Unsupported(
-            "native Explorer Win+V takeover is only available on Windows".to_owned(),
-        ))
+    fn set_native_win_v_takeover(&self, enabled: bool) -> Result<(), PlatformError> {
+        match self.win_v_takeover() {
+            Some(ext) => ext.set_win_v_takeover(enabled),
+            None => Err(PlatformError::Unsupported(
+                "native Explorer Win+V takeover is only available on Windows".to_owned(),
+            )),
+        }
     }
 }
 

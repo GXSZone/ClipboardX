@@ -66,6 +66,50 @@ pub trait HotkeyCaptureSubscription {
     fn try_recv(&self) -> Option<CapturedHotkeyEvent>;
 }
 
+/// Canonical four-slot global hotkey specification bundle shared across platform backends.
+#[derive(Debug, Clone, PartialEq, Eq, Default)]
+pub struct GlobalHotkeySlots {
+    pub toggle: String,
+    pub compact: Option<String>,
+    pub pause: Option<String>,
+    pub queue_paste: Option<String>,
+}
+
+impl GlobalHotkeySlots {
+    /// Returns the non-empty `(kind, spec)` entries in canonical registration order.
+    pub fn configured_entries(&self) -> Vec<(HotkeyEventKind, &str)> {
+        let mut out = Vec::with_capacity(4);
+        if !self.toggle.trim().is_empty() {
+            out.push((HotkeyEventKind::TogglePanelPressed, self.toggle.trim()));
+        }
+        if let Some(spec) = self
+            .compact
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push((HotkeyEventKind::ToggleCompactPressed, spec));
+        }
+        if let Some(spec) = self
+            .pause
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push((HotkeyEventKind::TogglePausePressed, spec));
+        }
+        if let Some(spec) = self
+            .queue_paste
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+        {
+            out.push((HotkeyEventKind::AdvancePasteQueuePressed, spec));
+        }
+        out
+    }
+}
+
 /// Ensures at most one active consumer drains global static hotkey receivers at a time.
 pub struct GlobalHotkeyDispatchSlot {
     claimed: AtomicBool,

@@ -8,7 +8,7 @@ pub mod gate;
 pub mod html_codec;
 pub mod image_io;
 pub mod privacy_markers;
-pub mod x11_incr;
+pub mod utf8;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -73,12 +73,7 @@ pub use privacy_markers::{
     should_skip_win32_dib_fallback, validate_macos_richtext_write_outcome,
     windows_emitted_confidential_markers, windows_privacy_rule_kind,
 };
-pub use x11_incr::{
-    X11_INCR_CHUNK_IDLE_TIMEOUT, X11_INCR_READ_TOTAL_TIMEOUT, X11_INCR_WRITE_CHUNK_BYTES,
-    X11IncrReadAccumulator, X11IncrReadClock, X11IncrReadStep, X11IncrStartEffects,
-    X11IncrWriteTable, X11IncrWriteTransfer, is_x11_selection_owner_torn,
-    trim_utf8_bytes_to_char_boundary,
-};
+pub use utf8::trim_utf8_bytes_to_char_boundary;
 
 pub const CLIPBOARD_LOCK_MAX_ATTEMPTS: usize = 6;
 pub const CLIPBOARD_LOCK_RETRY_DELAY: Duration = Duration::from_millis(15);
