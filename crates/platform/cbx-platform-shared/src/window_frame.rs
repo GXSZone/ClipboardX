@@ -5,17 +5,40 @@ use std::sync::Arc;
 
 use cbx_model::{ScreenPoint, ScreenRect, WindowResizeEdge};
 
+/// Optional extension for zero-tear atomic window reposition/resize transitions
+/// (for example Windows DWM cloaking and macOS/X11 freeze curtains).
+pub trait AtomicCurtainOps: Send + Sync {
+    fn begin_transition(
+        &self,
+        phys_vis_x: i32,
+        phys_vis_y: i32,
+        phys_vis_w: i32,
+        phys_vis_h: i32,
+        flush_before_capture: bool,
+    ) -> bool;
+
+    fn finish_transition(&self, wait_vsync: bool);
+}
+
 /// Platform backend contract for main floating panel and pin-sticker native window chrome.
+///
+/// Compositors without client-driven global placement (such as native Wayland) inherit the
+/// honest no-op / `None` / `false` default implementations instead of duplicating stubs.
 pub trait WindowFrameBackend: Send + Sync {
+    /// Returns the optional atomic freeze-curtain transition extension when supported.
+    fn atomic_curtain_ops(&self) -> Option<&dyn AtomicCurtainOps> {
+        None
+    }
+
     /// Captures and registers the active native window handle under `WindowRole::Main`.
-    fn remember_main_window(&self);
+    fn remember_main_window(&self) {}
 
     /// Unregisters the cached `WindowRole::Main` handle without prematurely dropping active
     /// asynchronous teardown forwarding entries.
-    fn reset_main_window(&self);
+    fn reset_main_window(&self) {}
 
     /// Updates the always-on-top z-order of the main floating window without stealing focus.
-    fn set_main_window_topmost(&self, topmost: bool);
+    fn set_main_window_topmost(&self, _topmost: bool) {}
 
     /// Shows or hides the resident main window without destroying its backing surface when supported.
     fn set_main_window_visible(&self, _visible: bool) -> bool {
@@ -23,10 +46,12 @@ pub trait WindowFrameBackend: Send + Sync {
     }
 
     /// Enables or disables OS-level screen-capture / screen-sharing exclusion on the main window.
-    fn set_main_window_capture_protection(&self, enabled: bool) -> bool;
+    fn set_main_window_capture_protection(&self, _enabled: bool) -> bool {
+        false
+    }
 
     /// Raises the main floating window to the visual front and requests foreground activation.
-    fn bring_main_window_to_front(&self, keep_topmost: bool);
+    fn bring_main_window_to_front(&self, _keep_topmost: bool) {}
 
     /// Shows and raises the main floating window at the visual front without stealing OS
     /// foreground activation (`SW_SHOWNOACTIVATE` + `SWP_NOACTIVATE`).
@@ -47,7 +72,7 @@ pub trait WindowFrameBackend: Send + Sync {
     fn set_main_window_no_activate_click(&self, _enabled: bool) {}
 
     /// Configures custom transparent shadow margins and rounded-corner hit-test pass-through.
-    fn configure_custom_shadow_window(&self, phys_shadow_margin: i32, phys_corner_radius: i32);
+    fn configure_custom_shadow_window(&self, _phys_shadow_margin: i32, _phys_corner_radius: i32) {}
 
     /// Updates the stage-aware minimum logical visual dimensions `(min_logical_w, min_logical_h)`
     /// enforced by the OS native resize loop (`WM_GETMINMAXINFO` / `NSWindow.contentMinSize`).
@@ -64,16 +89,18 @@ pub trait WindowFrameBackend: Send + Sync {
     }
 
     /// Configures an active desktop pin-sticker window without touching other window roles.
-    fn configure_pin_sticker_window(&self);
+    fn configure_pin_sticker_window(&self) {}
 
     /// Initiates an OS-native borderless window drag on the currently active window.
-    fn begin_native_window_drag(&self);
+    fn begin_native_window_drag(&self) {}
 
     /// Initiates an OS-native borderless window resize from the specified edge or corner.
-    fn begin_native_window_resize(&self, edge: WindowResizeEdge);
+    fn begin_native_window_resize(&self, _edge: WindowResizeEdge) {}
 
     /// Returns the physical screen visual rect `(l, t, r, b)` of the main floating window.
-    fn main_window_visual_rect(&self) -> Option<ScreenRect>;
+    fn main_window_visual_rect(&self) -> Option<ScreenRect> {
+        None
+    }
 
     /// Returns the physical screen visual top-left origin `(x, y)` of the main floating window.
     fn main_window_visual_origin(&self) -> Option<ScreenPoint> {
@@ -81,38 +108,46 @@ pub trait WindowFrameBackend: Send + Sync {
     }
 
     /// Moves the main floating window's visual top-left corner directly to `(phys_visual_x, phys_visual_y)`.
-    fn move_main_window_visual_to(&self, phys_visual_x: i32, phys_visual_y: i32) -> bool;
+    fn move_main_window_visual_to(&self, _phys_visual_x: i32, _phys_visual_y: i32) -> bool {
+        false
+    }
 
     /// Atomically applies exact physical visual bounds and optional topmost state without stealing focus.
     fn apply_main_window_visual_bounds(
         &self,
-        phys_vis_x: i32,
-        phys_vis_y: i32,
-        phys_vis_w: i32,
-        phys_vis_h: i32,
-        topmost: Option<bool>,
-    ) -> bool;
+        _phys_vis_x: i32,
+        _phys_vis_y: i32,
+        _phys_vis_w: i32,
+        _phys_vis_h: i32,
+        _topmost: Option<bool>,
+    ) -> bool {
+        false
+    }
 
     /// Predicts the settled clamped visual origin for a resize without mutating the native window.
     fn predict_clamped_visual_origin(
         &self,
-        phys_visual_width: i32,
-        phys_visual_height: i32,
-        preferred_visual_origin: Option<ScreenPoint>,
-        phys_edge_margin: i32,
-    ) -> Option<ScreenPoint>;
+        _phys_visual_width: i32,
+        _phys_visual_height: i32,
+        _preferred_visual_origin: Option<ScreenPoint>,
+        _phys_edge_margin: i32,
+    ) -> Option<ScreenPoint> {
+        None
+    }
 
     /// Atomically resizes the main floating window while clamping its visual box inside the monitor work area.
     fn resize_main_window_clamped(
         &self,
-        phys_visual_width: i32,
-        phys_visual_height: i32,
-        preferred_visual_origin: Option<ScreenPoint>,
-        phys_edge_margin: i32,
-    ) -> Option<ScreenPoint>;
+        _phys_visual_width: i32,
+        _phys_visual_height: i32,
+        _preferred_visual_origin: Option<ScreenPoint>,
+        _phys_edge_margin: i32,
+    ) -> Option<ScreenPoint> {
+        None
+    }
 
     /// Forces an immediate synchronous paint of the main window when supported by the OS.
-    fn flush_main_window_paint(&self);
+    fn flush_main_window_paint(&self) {}
 
     /// Begins a zero-tear atomic window reposition/resize transition (e.g. DWM cloak + freeze curtain).
     fn begin_atomic_window_transition(
@@ -122,10 +157,24 @@ pub trait WindowFrameBackend: Send + Sync {
         phys_vis_w: i32,
         phys_vis_h: i32,
         flush_before_capture: bool,
-    ) -> bool;
+    ) -> bool {
+        self.atomic_curtain_ops().is_some_and(|ops| {
+            ops.begin_transition(
+                phys_vis_x,
+                phys_vis_y,
+                phys_vis_w,
+                phys_vis_h,
+                flush_before_capture,
+            )
+        })
+    }
 
     /// Finishes an active atomic window transition, optionally waiting for compositor vsync latch.
-    fn finish_atomic_window_transition(&self, wait_vsync: bool);
+    fn finish_atomic_window_transition(&self, wait_vsync: bool) {
+        if let Some(ops) = self.atomic_curtain_ops() {
+            ops.finish_transition(wait_vsync);
+        }
+    }
 }
 
 /// RAII guard guaranteeing that an active atomic window transition always uncloaks on drop.
@@ -185,62 +234,25 @@ mod tests {
         finish_drop: AtomicUsize,
     }
 
-    impl WindowFrameBackend for MockFrame {
-        fn remember_main_window(&self) {}
-        fn reset_main_window(&self) {}
-        fn set_main_window_topmost(&self, _: bool) {}
-        fn set_main_window_capture_protection(&self, _: bool) -> bool {
-            false
-        }
-        fn bring_main_window_to_front(&self, _: bool) {}
-        fn configure_custom_shadow_window(&self, _: i32, _: i32) {}
-        fn configure_pin_sticker_window(&self) {}
-        fn begin_native_window_drag(&self) {}
-        fn begin_native_window_resize(&self, _: WindowResizeEdge) {}
-        fn main_window_visual_rect(&self) -> Option<ScreenRect> {
-            Some((10, 20, 310, 420))
-        }
-        fn move_main_window_visual_to(&self, _: i32, _: i32) -> bool {
+    impl AtomicCurtainOps for MockFrame {
+        fn begin_transition(&self, _: i32, _: i32, _: i32, _: i32, _: bool) -> bool {
             true
         }
-        fn apply_main_window_visual_bounds(
-            &self,
-            _: i32,
-            _: i32,
-            _: i32,
-            _: i32,
-            _: Option<bool>,
-        ) -> bool {
-            true
-        }
-        fn predict_clamped_visual_origin(
-            &self,
-            _: i32,
-            _: i32,
-            pref: Option<ScreenPoint>,
-            _: i32,
-        ) -> Option<ScreenPoint> {
-            pref
-        }
-        fn resize_main_window_clamped(
-            &self,
-            _: i32,
-            _: i32,
-            pref: Option<ScreenPoint>,
-            _: i32,
-        ) -> Option<ScreenPoint> {
-            pref
-        }
-        fn flush_main_window_paint(&self) {}
-        fn begin_atomic_window_transition(&self, _: i32, _: i32, _: i32, _: i32, _: bool) -> bool {
-            true
-        }
-        fn finish_atomic_window_transition(&self, wait_vsync: bool) {
+        fn finish_transition(&self, wait_vsync: bool) {
             if wait_vsync {
                 self.finish_vsync.fetch_add(1, Ordering::AcqRel);
             } else {
                 self.finish_drop.fetch_add(1, Ordering::AcqRel);
             }
+        }
+    }
+
+    impl WindowFrameBackend for MockFrame {
+        fn atomic_curtain_ops(&self) -> Option<&dyn AtomicCurtainOps> {
+            Some(self)
+        }
+        fn main_window_visual_rect(&self) -> Option<ScreenRect> {
+            Some((10, 20, 310, 420))
         }
     }
 

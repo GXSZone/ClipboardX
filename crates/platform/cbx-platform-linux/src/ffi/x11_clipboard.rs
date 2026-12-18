@@ -18,13 +18,17 @@ use cbx_model::{
 use cbx_platform_shared::{
     CaptureGate, ClipboardBackend, ClipboardReadOutcome, ClipboardWatchSubscription,
     ForegroundWindowProbe, MAX_CLIP_TEXT_BYTES, NativeChangeProcessor, NativeClipboardProbe,
-    NativeFormatBudgetCollector, RawClipboardData, SelfWriteSuppressor, X11_INCR_WRITE_CHUNK_BYTES,
-    X11IncrReadAccumulator, X11IncrReadClock, X11IncrReadStep, X11IncrWriteTable,
-    X11IncrWriteTransfer, classify_raw_clipboard_data, encode_gnome_copied_files_paths,
-    encode_uri_list_paths, has_deferred_word_link_formats, is_forbidden_native_raw_format,
-    is_linux_confidential_target_name, is_x11_selection_owner_torn,
-    linux_x11_emitted_confidential_markers, normalize_html_for_clipboard_write,
-    parse_uri_list_paths, select_advertised_mimes_in_priority_order, sleep_interruptible,
+    NativeFormatBudgetCollector, RawClipboardData, SelfWriteSuppressor,
+    classify_raw_clipboard_data, encode_gnome_copied_files_paths, encode_uri_list_paths,
+    has_deferred_word_link_formats, is_forbidden_native_raw_format,
+    is_linux_confidential_target_name, linux_x11_emitted_confidential_markers,
+    normalize_html_for_clipboard_write, parse_uri_list_paths,
+    select_advertised_mimes_in_priority_order, sleep_interruptible,
+};
+
+use super::x11_incr::{
+    X11_INCR_WRITE_CHUNK_BYTES, X11IncrReadAccumulator, X11IncrReadClock, X11IncrReadStep,
+    X11IncrWriteTable, X11IncrWriteTransfer, is_x11_selection_owner_torn,
 };
 
 use super::x11::{
