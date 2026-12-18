@@ -15,9 +15,7 @@ use cbx_ui_primitives::{
 };
 use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
-use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, Entity, FontWeight, Hsla, MouseButton, Window, div, px,
-};
+use gpui_kit::{AnyElement, App, Context, Entity, FontWeight, MouseButton, Window, div, px};
 use zeroize::Zeroizing;
 
 use crate::runtime::{AppRuntime, UiEvent};
@@ -25,8 +23,8 @@ use crate::runtime::{AppRuntime, UiEvent};
 use super::SettingsView;
 use super::shared::{
     SegmentClickHandler, SegmentedTrackSpec, SettingsTitleStyle, SettingsTypography, bento_subcard,
-    recessed_input_slot, sec_head, segmented_track_bar, set_input_placeholder, spx, status_banner,
-    title_subtitle_stack, tone_badge, two_col_row,
+    bento_switch_card, card_action_btn, recessed_input_slot, sec_head, segmented_track_bar,
+    set_input_placeholder, spx, status_banner, title_subtitle_stack, tone_badge, two_col_row,
 };
 
 const DEFAULT_WEBDAV_REMOTE_DIR: &str = "ClipboardX-Sync";
@@ -484,82 +482,57 @@ impl SettingsView {
         .into_owned();
 
         let rt_summon = Rc::clone(&self.runtime);
-        let schedule_row = div()
-            .w_full()
-            .rounded(px(spx(s, 8.0)))
-            .bg(palette.bg_surface)
-            .py(px(spx(s, 8.0)))
-            .px(px(spx(s, 10.0)))
-            .flex()
-            .flex_col()
-            .gap(px(spx(s, 7.0)))
-            .child(
-                div()
-                    .w_full()
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(spx(s, 8.0)))
-                    .child(title_subtitle_stack(
-                        crate::t!("sync.cadence_label").into_owned(),
-                        Some(cadence_sub),
-                        SettingsTitleStyle::Feature,
-                        false,
-                        s,
-                        palette,
-                    ))
-                    .child(segmented_track_bar(
-                        "sync-cadence-seg",
-                        SegmentedTrackSpec::settings_compact(s),
-                        bold_weight,
-                        cadence_segments,
-                        palette,
-                    )),
-            )
-            .child(
-                div()
-                    .id("sync-pull-on-summon-toggle")
-                    .debug_selector(|| "sync-pull-on-summon-toggle".to_owned())
-                    .cursor_pointer()
-                    .w_full()
-                    .pt(px(spx(s, 6.0)))
-                    .border_t_1()
-                    .border_color(palette.divider_subtle)
-                    .flex()
-                    .items_center()
-                    .justify_between()
-                    .gap(px(spx(s, 8.0)))
-                    .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                        reset_blind_drag_click_guard();
-                        cx.stop_propagation();
-                    })
-                    .on_click(cx.listener(move |_, _, _, cx| {
-                        if !was_blind_drag_consumed() {
-                            rt_summon.update_config(|c| {
-                                c.webdav_pull_on_summon = !c.webdav_pull_on_summon;
-                            });
-                            rt_summon.notify_sync_config_changed();
-                            cx.notify();
-                        }
-                    }))
-                    .child(title_subtitle_stack(
-                        crate::t!("sync.pull_on_summon_label").into_owned(),
-                        Some(crate::t!("sync.pull_on_summon_sub").into_owned()),
-                        SettingsTitleStyle::Feature,
-                        false,
-                        s,
-                        palette,
-                    ))
-                    .child(scaled_toggle_track(cfg.webdav_pull_on_summon, s, palette)),
-            );
+        let cadence_card = bento_subcard(
+            SettingsTypography::CARD_PAD_Y,
+            12.0,
+            8.0,
+            LayoutSpec::SETTINGS_CARD_RADIUS,
+            s,
+            palette,
+        )
+        .id("sync-cadence-card")
+        .debug_selector(|| "sync-cadence-card".to_owned())
+        .child(title_subtitle_stack(
+            crate::t!("sync.cadence_label").into_owned(),
+            Some(cadence_sub),
+            SettingsTitleStyle::Card,
+            false,
+            s,
+            palette,
+        ))
+        .child(segmented_track_bar(
+            "sync-cadence-seg",
+            SegmentedTrackSpec::settings_full_width(s),
+            bold_weight,
+            cadence_segments,
+            palette,
+        ))
+        .into_any_element();
+
+        let pull_on_summon_card = bento_switch_card(
+            "sync-pull-on-summon-toggle",
+            &crate::t!("sync.pull_on_summon_label"),
+            &crate::t!("sync.pull_on_summon_sub"),
+            cfg.webdav_pull_on_summon,
+            false,
+            s,
+            palette,
+            cx.listener(move |_, _, _, cx| {
+                rt_summon.update_config(|c| {
+                    c.webdav_pull_on_summon = !c.webdav_pull_on_summon;
+                });
+                rt_summon.notify_sync_config_changed();
+                cx.notify();
+            }),
+        );
 
         let last_sync_summary = self
             .cached_last_sync_status
             .as_ref()
             .map(format_last_sync_summary);
 
-        let card = bento_subcard(
-            10.0,
+        let credentials_card = bento_subcard(
+            SettingsTypography::CARD_PAD_Y,
             12.0,
             8.0,
             LayoutSpec::SETTINGS_CARD_RADIUS,
@@ -572,7 +545,7 @@ impl SettingsView {
             div()
                 .w_full()
                 .flex()
-                .items_start()
+                .items_center()
                 .justify_between()
                 .gap(px(spx(s, 10.0)))
                 .child(title_subtitle_stack(
@@ -589,13 +562,10 @@ impl SettingsView {
                         .debug_selector(|| "sync-enable-toggle".to_owned())
                         .cursor_pointer()
                         .flex_shrink_0()
-                        .rounded(px(spx(s, 7.0)))
-                        .bg(palette.bg_surface)
-                        .py(px(spx(s, 4.5)))
-                        .px(px(spx(s, 8.5)))
+                        .py(px(spx(s, 2.0)))
                         .flex()
                         .items_center()
-                        .gap(px(spx(s, 6.5)))
+                        .gap(px(spx(s, 7.0)))
                         .on_mouse_down(MouseButton::Left, |_, _, cx| {
                             reset_blind_drag_click_guard();
                             cx.stop_propagation();
@@ -623,7 +593,7 @@ impl SettingsView {
         .child(recessed_input_slot(
             "sync-endpoint-shield",
             &self.sync_endpoint_input,
-            28.0,
+            27.0,
             SettingsTypography::CONTROL_LABEL_PX,
             true,
             None,
@@ -634,7 +604,7 @@ impl SettingsView {
             recessed_input_slot(
                 "sync-username-shield",
                 &self.sync_username_input,
-                28.0,
+                27.0,
                 SettingsTypography::CONTROL_LABEL_PX,
                 false,
                 None,
@@ -645,7 +615,7 @@ impl SettingsView {
             recessed_input_slot(
                 "sync-remote-dir-shield",
                 &self.sync_remote_dir_input,
-                28.0,
+                27.0,
                 SettingsTypography::CONTROL_LABEL_PX,
                 true,
                 None,
@@ -659,7 +629,7 @@ impl SettingsView {
         .child(recessed_input_slot(
             "sync-webdav-pass-shield",
             &self.sync_webdav_pass_input,
-            28.0,
+            27.0,
             SettingsTypography::CONTROL_LABEL_PX,
             false,
             None,
@@ -669,45 +639,53 @@ impl SettingsView {
         .child(recessed_input_slot(
             "sync-e2ee-pass-shield",
             &self.sync_e2ee_pass_input,
-            28.0,
+            27.0,
             SettingsTypography::CONTROL_LABEL_PX,
             false,
             Some(e2ee_badge),
             s,
             palette,
         ))
-        .child(schedule_row)
         .child(
             div()
                 .w_full()
                 .flex()
                 .items_center()
                 .gap(px(spx(s, 7.0)))
-                .child(sync_card_btn(
+                .child(card_action_btn(
                     "sync-save-creds-btn",
-                    crate::t!("sync.save_creds_btn").into_owned(),
+                    &crate::t!("sync.save_creds_btn"),
+                    27.0,
+                    10.0,
+                    SettingsTypography::CONTROL_LABEL_PX,
                     palette.bg_control_secondary,
-                    palette.text_secondary,
+                    palette.text_primary,
                     FontWeight::MEDIUM,
                     busy,
-                    false,
+                    true,
                     s,
                     cx.listener(|this, _, _, cx| this.save_sync_credentials_action(cx)),
                 ))
-                .child(sync_card_btn(
+                .child(card_action_btn(
                     "sync-test-conn-btn",
-                    crate::t!("sync.test_btn").into_owned(),
-                    palette.accent_blue_soft,
-                    palette.accent_blue,
-                    bold_weight,
+                    &crate::t!("sync.test_btn"),
+                    27.0,
+                    10.0,
+                    SettingsTypography::CONTROL_LABEL_PX,
+                    palette.bg_control_secondary,
+                    palette.text_primary,
+                    FontWeight::MEDIUM,
                     busy,
-                    false,
+                    true,
                     s,
                     cx.listener(|this, _, _, cx| this.test_webdav_connection_action(cx)),
                 ))
-                .child(sync_card_btn(
+                .child(card_action_btn(
                     "sync-run-now-btn",
-                    crate::t!("sync.sync_now_btn").into_owned(),
+                    &crate::t!("sync.sync_now_btn"),
+                    27.0,
+                    10.0,
+                    SettingsTypography::CONTROL_LABEL_PX,
                     palette.accent_blue,
                     palette.accent_on_primary,
                     bold_weight,
@@ -769,9 +747,11 @@ impl SettingsView {
             .w_full()
             .flex()
             .flex_col()
-            .gap(px(spx(s, 7.0)))
+            .gap(px(spx(s, 8.0)))
             .child(sec_head(&crate::t!("sync.section_title"), None, s, palette))
-            .child(card)
+            .child(credentials_card)
+            .child(cadence_card)
+            .child(pull_on_summon_card)
             .into_any_element()
     }
 
@@ -864,55 +844,6 @@ pub(crate) fn format_last_sync_summary(record: &WebDavSyncStatusRecord) -> (Stri
             false,
         )
     }
-}
-
-#[expect(
-    clippy::too_many_arguments,
-    reason = "sync action button binds selector id, label, colors, weight, busy state, layout mode, scale, and callback"
-)]
-fn sync_card_btn(
-    id: &'static str,
-    label: String,
-    bg: Hsla,
-    fg: Hsla,
-    weight: FontWeight,
-    disabled: bool,
-    fill_width: bool,
-    ui_scale: f32,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    div()
-        .id(id)
-        .debug_selector(move || id.to_owned())
-        .when(!disabled, |el| {
-            el.cursor_pointer().hover(|s| s.opacity(0.88))
-        })
-        .when(disabled, |el| el.opacity(0.52))
-        .when(fill_width, |el| el.flex_1().min_w_0())
-        .when(!fill_width, |el| el.flex_shrink_0())
-        .h(px(spx(ui_scale, 27.0)))
-        .px(px(spx(ui_scale, 11.0)))
-        .rounded(px(spx(ui_scale, 7.0)))
-        .bg(bg)
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(spx(ui_scale, 10.2)))
-        .line_height(px(spx(ui_scale, 14.0)))
-        .font_weight(weight)
-        .text_color(fg)
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            reset_blind_drag_click_guard();
-            cx.stop_propagation();
-        })
-        .on_click(move |ev, win, cx| {
-            cx.stop_propagation();
-            if !disabled && !was_blind_drag_consumed() {
-                on_click(ev, win, cx);
-            }
-        })
-        .child(div().truncate().child(label))
-        .into_any_element()
 }
 
 #[cfg(test)]
