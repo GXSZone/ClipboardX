@@ -1,12 +1,16 @@
 //! Engine and actor bridge methods for client-side E2EE WebDAV synchronization and on-demand
 //! LAN quick-drop ingestion (`source_app_name = Some("LAN Quick Drop")`).
 
-use std::time::{SystemTime, UNIX_EPOCH};
+use std::path::Path;
+use std::sync::Arc;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
 
 use cbx_model::{CapturedClipboardEvent, ClipItemId, ClipboardPayload, ClipboardXError};
+use cbx_storage::{CachedDerivedSyncKey, sha256_hex};
 use cbx_sync::{
-    E2eeSyncCoordinator, LanReceivedItem, SyncNetworkPhaseResult, SyncRunReport, SyncTransport,
-    WebDavTransport,
+    E2eeSyncCoordinator, LanReceivedItem, SyncDirection, SyncError, SyncNetworkPhaseResult,
+    SyncRunReport, SyncRuntimeCache, SyncTransport, WebDavSyncProcessLock, WebDavTransport,
+    compute_sync_scope_hash, load_persisted_sync_cache, save_persisted_sync_cache,
 };
 use zeroize::Zeroizing;
 
@@ -15,6 +19,74 @@ use crate::engine::CoreEngine;
 
 /// Source application label assigned to mobile text and image items ingested via LAN Quick Drop.
 pub const LAN_QUICK_DROP_SOURCE_APP: &str = "LAN Quick Drop";
+
+const SYNC_LOCK_ACQUIRE_TIMEOUT: Duration = Duration::from_secs(2);
+
+/// Reusable in-memory WebDAV client and derived-key cache owned by [`CoreEngineActor`] so steady-
+/// state single-process sync reuses TLS connection pools, system CA roots, and `E2eeMasterKey`.
+#[derive(Default)]
+pub(crate) struct EngineSyncSessionState {
+    transport_sig: Option<(String, String, String, String)>,
+    transport: Option<Arc<WebDavTransport>>,
+    cache: Option<SyncRuntimeCache>,
+}
+
+impl EngineSyncSessionState {
+    pub(crate) fn clear(&mut self) {
+        self.transport_sig = None;
+        self.transport = None;
+        self.cache = None;
+    }
+
+    fn get_or_build_transport(
+        &mut self,
+        endpoint_url: &str,
+        username: &str,
+        password: Zeroizing<String>,
+        remote_dir: &str,
+    ) -> Result<Arc<WebDavTransport>, SyncError> {
+        let sig = (
+            endpoint_url.trim().trim_end_matches('/').to_owned(),
+            username.trim().to_owned(),
+            sha256_hex(password.as_bytes()),
+            remote_dir.trim().trim_matches('/').to_owned(),
+        );
+        if self.transport_sig.as_ref() == Some(&sig)
+            && let Some(existing) = self.transport.as_ref()
+        {
+            return Ok(Arc::clone(existing));
+        }
+        let fresh = Arc::new(WebDavTransport::new(
+            endpoint_url,
+            username,
+            password,
+            remote_dir,
+        )?);
+        self.transport_sig = Some(sig);
+        self.transport = Some(Arc::clone(&fresh));
+        Ok(fresh)
+    }
+}
+
+/// Parameters for an optimized cached WebDAV synchronization run.
+pub struct WebDavSyncOptions<'a> {
+    pub endpoint_url: String,
+    pub username: String,
+    pub password: Zeroizing<String>,
+    pub remote_dir: String,
+    pub e2ee_passphrase: Zeroizing<Vec<u8>>,
+    pub direction: SyncDirection,
+    pub data_dir: &'a Path,
+    pub seeded_derived_key: Option<CachedDerivedSyncKey>,
+}
+
+/// Outcome returned by [`CoreEngineActor::sync_webdav_with_options`].
+#[derive(Clone)]
+pub struct WebDavSyncExecutionResult {
+    pub report: SyncRunReport,
+    pub updated_derived_key: Option<CachedDerivedSyncKey>,
+    pub skipped_busy: bool,
+}
 
 fn now_unix_ms() -> i64 {
     SystemTime::now()
@@ -201,6 +273,160 @@ impl CoreEngineActor {
     ) -> Result<SyncRunReport, ClipboardXError> {
         let transport = WebDavTransport::new(&endpoint_url, &username, password, &remote_dir)?;
         self.sync_with_transport(&transport, &e2ee_passphrase)
+    }
+
+    /// Runs a cached, direction-aware, cross-process locked E2EE WebDAV synchronization cycle
+    /// reusing long-lived `WebDavTransport` connection pools and verified `E2eeMasterKey` sessions.
+    pub fn sync_webdav_with_options(
+        &self,
+        opts: WebDavSyncOptions<'_>,
+    ) -> Result<WebDavSyncExecutionResult, SyncError> {
+        let _sync_guard = self.lock_sync_pipeline();
+        let Some(_process_lock) =
+            WebDavSyncProcessLock::acquire_with_timeout(opts.data_dir, SYNC_LOCK_ACQUIRE_TIMEOUT)?
+        else {
+            return Ok(WebDavSyncExecutionResult {
+                report: SyncRunReport::default(),
+                updated_derived_key: None,
+                skipped_busy: true,
+            });
+        };
+
+        let scope_hash = compute_sync_scope_hash(&opts.endpoint_url, &opts.remote_dir);
+        let (transport, mut runtime_cache) = {
+            let mut session = self.lock_sync_session();
+            let transport = session.get_or_build_transport(
+                &opts.endpoint_url,
+                &opts.username,
+                opts.password,
+                &opts.remote_dir,
+            )?;
+            let cache = match session.cache.take() {
+                Some(mut existing) if existing.persisted.scope_hash == scope_hash => {
+                    if existing.key_session.is_none()
+                        && let Some(seed) = opts.seeded_derived_key.as_ref()
+                    {
+                        existing.seed_derived_key(seed);
+                    }
+                    existing.derived_key_updated = false;
+                    existing
+                }
+                _ => {
+                    let persisted = load_persisted_sync_cache(opts.data_dir, &scope_hash);
+                    SyncRuntimeCache::from_persisted(
+                        persisted,
+                        &scope_hash,
+                        opts.seeded_derived_key.as_ref(),
+                    )
+                }
+            };
+            (transport, cache)
+        };
+
+        let now_ms = now_unix_ms();
+        let direction = opts.direction;
+        let snapshot = self
+            .exec(move |e| {
+                let device_name = e.config().sync_device_name.trim().to_owned();
+                let device_opt = (!device_name.is_empty()).then_some(device_name.as_str());
+                Ok(E2eeSyncCoordinator::prepare_local_snapshot_for_direction(
+                    e.service().store(),
+                    device_opt,
+                    false,
+                    direction,
+                )?)
+            })
+            .map_err(|err| SyncError::Transport(err.to_string()))?;
+
+        let stage_res = E2eeSyncCoordinator::execute_network_stage_cached(
+            &snapshot,
+            transport.as_ref(),
+            &opts.e2ee_passphrase,
+            now_ms,
+            direction,
+            &mut runtime_cache,
+        );
+
+        let plan = match stage_res {
+            Ok(SyncNetworkPhaseResult::ReadyToCommit(plan)) => plan,
+            Ok(SyncNetworkPhaseResult::NeedsFullRescan) => {
+                let reset_snapshot = self
+                    .exec(|e| {
+                        let device_name = e.config().sync_device_name.trim().to_owned();
+                        let device_opt = (!device_name.is_empty()).then_some(device_name.as_str());
+                        Ok(E2eeSyncCoordinator::prepare_local_snapshot_for_direction(
+                            e.service().store(),
+                            device_opt,
+                            true,
+                            SyncDirection::Bidirectional,
+                        )?)
+                    })
+                    .map_err(|err| SyncError::Transport(err.to_string()))?;
+                match E2eeSyncCoordinator::execute_network_stage_cached(
+                    &reset_snapshot,
+                    transport.as_ref(),
+                    &opts.e2ee_passphrase,
+                    now_ms,
+                    SyncDirection::Bidirectional,
+                    &mut runtime_cache,
+                )? {
+                    SyncNetworkPhaseResult::ReadyToCommit(plan) => plan,
+                    SyncNetworkPhaseResult::NeedsFullRescan => {
+                        return Err(SyncError::Transport(
+                            "remote sync repository reset unexpectedly during rescan".to_owned(),
+                        ));
+                    }
+                }
+            }
+            Err(err) => {
+                // Persist invalidated cache if verification failed, and return error cleanly.
+                let _ = save_persisted_sync_cache(opts.data_dir, &runtime_cache.persisted);
+                self.lock_sync_session().cache = Some(runtime_cache);
+                return Err(err);
+            }
+        };
+
+        let updated_derived_key = if runtime_cache.derived_key_updated {
+            runtime_cache.export_derived_key()
+        } else {
+            None
+        };
+        let _ = save_persisted_sync_cache(opts.data_dir, &runtime_cache.persisted);
+        self.lock_sync_session().cache = Some(runtime_cache);
+
+        let needs_sqlite_commit = plan.repo_reset
+            || plan.pushed_watermark_seq.is_some()
+            || !plan.pulled_batches.is_empty()
+            || snapshot.stored_repo_epoch != plan.repo_epoch;
+
+        let report = if needs_sqlite_commit {
+            let commit_now = now_unix_ms();
+            self.exec(move |e| {
+                let report = E2eeSyncCoordinator::commit_remote_stage(
+                    e.service().store(),
+                    plan,
+                    commit_now,
+                )?;
+                if report.pulled_events > 0 {
+                    e.reload_from_storage()?;
+                }
+                Ok(report)
+            })
+            .map_err(|err| SyncError::Transport(err.to_string()))?
+        } else {
+            SyncRunReport {
+                pushed_events: plan.pushed_events,
+                pulled_events: 0,
+                pushed_blobs: plan.pushed_blobs,
+                pulled_blobs: plan.pulled_blobs,
+            }
+        };
+
+        Ok(WebDavSyncExecutionResult {
+            report,
+            updated_derived_key,
+            skipped_busy: false,
+        })
     }
 
     /// Ingests a mobile text or PNG image delivered via LAN Quick Drop (`source_app_name = Some("LAN Quick Drop")`)

@@ -830,3 +830,124 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
     runtime_b.shutdown_gracefully();
     runtime_b.engine.shutdown();
 }
+
+#[gpui_kit::test]
+fn headless_main_panel_webdav_sync_entry_respects_visibility_dual_and_slim_modes(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = crate::headless_ui_tests::acquire_headless_ui_test_lock();
+    let Some(dav) = LoopbackWebDavStub::spawn() else {
+        return;
+    };
+    let dir = IsolatedSyncTestDir::new("main_panel_sync_entry");
+    let Some(runtime) = build_isolated_runtime(&dir) else {
+        return;
+    };
+    runtime.update_config(|c| {
+        c.is_compact_mode = false;
+        c.webdav_sync_enabled = false;
+        c.webdav_endpoint_url.clear();
+    });
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_cap = Rc::clone(&ws_slot);
+    let rt_init = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(860.0), px(620.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt_init, window, cx));
+        *ws_cap.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(_workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw(&mut vcx);
+
+    // 1. When WebDAV sync is disabled, zero sync elements render in either dual-pane or slim toolbox.
+    assert!(
+        vcx.debug_bounds("topbar-webdav-sync-pill").is_none(),
+        "disabled WebDAV must not render any topbar sync pill"
+    );
+    click_selector(&mut vcx, "topbar-toolbox-btn");
+    redraw(&mut vcx);
+    assert!(
+        vcx.debug_bounds("topbar-lan-drop-btn").is_some(),
+        "toolbox should open cleanly"
+    );
+    assert!(
+        vcx.debug_bounds("topbar-webdav-sync-toolbox-btn").is_none(),
+        "disabled WebDAV must not render any toolbox sync row"
+    );
+    click_selector(&mut vcx, "topbar-toolbox-btn");
+    redraw(&mut vcx);
+
+    // 2. Enable and configure WebDAV -> dual-pane status_left renders minimal clickable sync pill.
+    assert!(
+        runtime
+            .save_sync_credentials("dav-app-pass-123", b"main-panel-sync-pass-2026")
+            .is_ok()
+    );
+    runtime.update_config(|c| {
+        c.webdav_sync_enabled = true;
+        c.webdav_endpoint_url = dav.endpoint_url.clone();
+        c.webdav_username = "alice".to_owned();
+        c.webdav_remote_dir = "ClipboardX-MainUI-Test".to_owned();
+    });
+    redraw(&mut vcx);
+
+    assert!(
+        vcx.debug_bounds("topbar-webdav-sync-pill").is_some(),
+        "enabled WebDAV must render clickable micro sync pill next to listening status in dual-pane mode"
+    );
+    for fixed_btn in [
+        "topbar-toolbox-btn",
+        "btn-compact",
+        "btn-settings",
+        "btn-close",
+    ] {
+        assert!(
+            vcx.debug_bounds(fixed_btn).is_some(),
+            "right-side 4-icon topbar symmetry must remain intact ({fixed_btn})"
+        );
+    }
+
+    // 3. Clicking the dual-pane topbar sync pill triggers a real off-actor bidirectional sync.
+    click_selector(&mut vcx, "topbar-webdav-sync-pill");
+    let deadline = std::time::Instant::now() + Duration::from_secs(10);
+    while std::time::Instant::now() < deadline {
+        redraw(&mut vcx);
+        if !runtime.has_in_flight_sync()
+            && runtime
+                .load_last_webdav_sync_status()
+                .is_some_and(|r| r.last_success_at_ms.is_some())
+        {
+            break;
+        }
+        std::thread::sleep(Duration::from_millis(25));
+    }
+    let status_after = runtime.load_last_webdav_sync_status();
+    assert!(
+        status_after
+            .as_ref()
+            .is_some_and(|r| r.last_error.is_none() && r.last_success_at_ms.is_some()),
+        "clicking topbar sync pill must complete bidirectional WebDAV sync cleanly, got {status_after:?}"
+    );
+
+    // 4. Switch to slim mode -> toolbox popover renders Sync Now row adjacent to LAN Quick Drop.
+    runtime.update_config(|c| {
+        c.is_compact_mode = true;
+    });
+    redraw(&mut vcx);
+    click_selector(&mut vcx, "topbar-toolbox-btn");
+    redraw(&mut vcx);
+    assert!(vcx.debug_bounds("topbar-lan-drop-btn").is_some());
+    assert!(
+        vcx.debug_bounds("topbar-webdav-sync-toolbox-btn").is_some(),
+        "slim toolbox popover must render WebDAV Sync Now row when enabled"
+    );
+
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}

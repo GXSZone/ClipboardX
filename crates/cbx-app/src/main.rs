@@ -116,8 +116,17 @@ fn run_sync_webdav_once(cli_args: &[String]) -> ExitCode {
             _ => cbx_sync::WebDavSyncTrigger::AutoPeriodic,
         })
         .unwrap_or(cbx_sync::WebDavSyncTrigger::AutoPeriodic);
+    let direction = cli_args
+        .iter()
+        .find_map(|arg| arg.strip_prefix("--sync-direction="))
+        .map(|raw| match raw.trim() {
+            "push" => cbx_sync::SyncDirection::PushOnly,
+            "pull" => cbx_sync::SyncDirection::PullOnly,
+            _ => cbx_sync::SyncDirection::Bidirectional,
+        })
+        .unwrap_or(cbx_sync::SyncDirection::Bidirectional);
     match crate::runtime::storage_worker::run_webdav_sync_once_headless(
-        &paths, &cfg, &caps, trigger,
+        &paths, &cfg, &caps, trigger, direction,
     ) {
         Ok(Some(report)) => {
             let _ = writeln!(std::io::stdout(), "pulled={}", report.pulled_events);
@@ -126,6 +135,12 @@ fn run_sync_webdav_once(cli_args: &[String]) -> ExitCode {
         Ok(None) => {
             let _ = writeln!(std::io::stdout(), "pulled=0");
             ExitCode::SUCCESS
+        }
+        Err(cbx_sync::SyncError::RateLimited {
+            retry_after_secs, ..
+        }) => {
+            let _ = writeln!(std::io::stdout(), "retry_after={retry_after_secs}");
+            ExitCode::FAILURE
         }
         Err(_) => ExitCode::FAILURE,
     }

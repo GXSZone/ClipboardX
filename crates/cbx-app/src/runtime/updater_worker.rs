@@ -176,13 +176,17 @@ pub(super) fn spawn_periodic_update_check(
         .ok();
 }
 
-const AUTO_SYNC_WORKER_POLL_STEP: Duration = Duration::from_secs(1);
-
-/// Lightweight wakeup hint delivered to the single-process WebDAV auto-sync background thread.
+/// Event-driven wakeup signal delivered to the single-process WebDAV auto-sync worker so the
+/// thread sleeps indefinitely (`0` wakeups/hour) when disabled or idle in `OnDemand` mode.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub(crate) enum AutoSyncSignal {
+    LocalMutation,
     SummonPull,
     ConfigChanged,
+    ManualSyncCompleted {
+        succeeded: bool,
+        rate_limit_secs: Option<u64>,
+    },
 }
 
 pub(super) struct PeriodicWebDavSyncDeps {
@@ -192,6 +196,7 @@ pub(super) struct PeriodicWebDavSyncDeps {
     pub(super) data_dir: PathBuf,
     pub(super) sync_credentials: SyncCredentialsStore,
     pub(super) sync_in_flight_depth: Arc<AtomicUsize>,
+    pub(super) last_sync_status: Arc<Mutex<Option<cbx_sync::WebDavSyncStatusRecord>>>,
     pub(super) wake_rx: std::sync::mpsc::Receiver<AutoSyncSignal>,
     pub(super) ui_tx: Sender<UiEvent>,
     pub(super) ui_wakeup: UiWakeupSlot,
@@ -204,8 +209,12 @@ fn current_unix_ms() -> i64 {
         .unwrap_or(0)
 }
 
-/// Runs low-power periodic, mutation-debounced, and summon-triggered background E2EE WebDAV
-/// synchronization in single-process desktop mode whenever `webdav_sync_enabled` is enabled.
+/// Runs event-driven, zero-idle-poll E2EE WebDAV background synchronization in single-process
+/// desktop mode whenever `webdav_sync_enabled` is enabled.
+///
+/// Sleeps on `wake_rx.recv()` (`0` wakeups/hour) when sync is disabled, unconfigured, or set to
+/// `OnDemand` with no queued summon pull, caches loaded credentials in `Zeroizing` memory until
+/// `ConfigChanged`, and avoids waking hidden UI windows on silent no-op sync cycles.
 pub(super) fn spawn_periodic_webdav_sync(deps: PeriodicWebDavSyncDeps) {
     let PeriodicWebDavSyncDeps {
         platform,
@@ -214,6 +223,7 @@ pub(super) fn spawn_periodic_webdav_sync(deps: PeriodicWebDavSyncDeps) {
         data_dir,
         sync_credentials,
         sync_in_flight_depth,
+        last_sync_status,
         wake_rx,
         ui_tx,
         ui_wakeup,
@@ -229,22 +239,50 @@ pub(super) fn spawn_periodic_webdav_sync(deps: PeriodicWebDavSyncDeps) {
             let mut was_enabled = init_cfg.webdav_sync_enabled;
             let mut last_cadence = init_cfg.webdav_sync_cadence;
             let mut last_seen_revision = engine.snapshot_handle().load().revision;
+            let mut creds_loaded = false;
+            let mut cached_creds: Option<cbx_storage::StoredSyncCredentialsWithCache> = None;
 
             loop {
+                let now_before_wait = Instant::now();
+                let cfg_wait = config.load();
+                let wait_due = scheduler.next_due_in(
+                    now_before_wait,
+                    cfg_wait.webdav_sync_enabled,
+                    !cfg_wait.webdav_endpoint_url.trim().is_empty(),
+                );
+
+                let first_sig = match wait_due {
+                    None => match wake_rx.recv() {
+                        Ok(sig) => Some(sig),
+                        Err(_) => break,
+                    },
+                    Some(dur) if dur.is_zero() => wake_rx.try_recv().ok(),
+                    Some(dur) => match wake_rx.recv_timeout(dur) {
+                        Ok(sig) => Some(sig),
+                        Err(std::sync::mpsc::RecvTimeoutError::Timeout) => None,
+                        Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+                    },
+                };
+
                 let mut summon_requested = false;
-                match wake_rx.recv_timeout(AUTO_SYNC_WORKER_POLL_STEP) {
-                    Ok(sig) => {
-                        if sig == AutoSyncSignal::SummonPull {
-                            summon_requested = true;
-                        }
-                        while let Ok(more) = wake_rx.try_recv() {
-                            if more == AutoSyncSignal::SummonPull {
-                                summon_requested = true;
-                            }
-                        }
+                let mut config_changed = false;
+                let mut local_mutation_hint = false;
+                let mut manual_completed: Option<(bool, Option<u64>)> = None;
+
+                let mut absorb = |sig: AutoSyncSignal| match sig {
+                    AutoSyncSignal::LocalMutation => local_mutation_hint = true,
+                    AutoSyncSignal::SummonPull => summon_requested = true,
+                    AutoSyncSignal::ConfigChanged => config_changed = true,
+                    AutoSyncSignal::ManualSyncCompleted {
+                        succeeded,
+                        rate_limit_secs,
+                    } => manual_completed = Some((succeeded, rate_limit_secs)),
+                };
+                if let Some(sig) = first_sig {
+                    absorb(sig);
+                    while let Ok(more) = wake_rx.try_recv() {
+                        absorb(more);
                     }
-                    Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
-                    Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
                 }
 
                 let now = Instant::now();
@@ -252,8 +290,18 @@ pub(super) fn spawn_periodic_webdav_sync(deps: PeriodicWebDavSyncDeps) {
                 let endpoint = cfg.webdav_endpoint_url.trim().to_owned();
                 let enabled = cfg.webdav_sync_enabled;
                 let cadence = cfg.webdav_sync_cadence;
+
+                if config_changed {
+                    creds_loaded = false;
+                    cached_creds = None;
+                }
                 if enabled && !was_enabled {
-                    scheduler.arm_soon(now);
+                    scheduler.arm_soon(now, cadence);
+                }
+                if !enabled && was_enabled {
+                    engine.invalidate_sync_session_cache();
+                    creds_loaded = false;
+                    cached_creds = None;
                 }
                 if cadence != last_cadence {
                     scheduler.on_cadence_changed(now, cadence);
@@ -261,11 +309,20 @@ pub(super) fn spawn_periodic_webdav_sync(deps: PeriodicWebDavSyncDeps) {
                 }
                 was_enabled = enabled;
 
-                let cur_revision = engine.snapshot_handle().load().revision;
-                if cur_revision != last_seen_revision {
-                    last_seen_revision = cur_revision;
-                    if enabled && !endpoint.is_empty() {
-                        scheduler.note_local_mutation(now, cadence);
+                if let Some((manual_ok, manual_rl)) = manual_completed {
+                    last_seen_revision = engine.snapshot_handle().load().revision;
+                    if !scheduler.is_in_flight() {
+                        scheduler.mark_finished_with_backoff(now, manual_ok, manual_rl, cadence);
+                    }
+                }
+
+                if local_mutation_hint {
+                    let cur_revision = engine.snapshot_handle().load().revision;
+                    if cur_revision != last_seen_revision {
+                        last_seen_revision = cur_revision;
+                        if enabled && !endpoint.is_empty() {
+                            scheduler.note_local_mutation(now, cadence);
+                        }
                     }
                 }
 
@@ -283,22 +340,28 @@ pub(super) fn spawn_periodic_webdav_sync(deps: PeriodicWebDavSyncDeps) {
                     continue;
                 }
                 if sync_in_flight_depth.load(Ordering::Acquire) > 0 {
+                    // Manual sync is currently active; wait for its completion signal.
                     continue;
                 }
 
-                let Ok(Some((webdav_password, e2ee_passphrase))) = sync_credentials.load() else {
-                    let _ = scheduler.mark_started();
-                    scheduler.mark_finished(Instant::now(), false, cadence);
+                if !creds_loaded {
+                    cached_creds = sync_credentials.load_with_cache().ok().flatten();
+                    creds_loaded = true;
+                }
+                let Some((ref webdav_password, ref e2ee_passphrase, ref seeded_key)) = cached_creds
+                else {
+                    let _ = scheduler.mark_started_plan();
+                    scheduler.mark_finished_with_backoff(Instant::now(), false, None, cadence);
                     continue;
                 };
                 if e2ee_passphrase.is_empty() {
-                    let _ = scheduler.mark_started();
-                    scheduler.mark_finished(Instant::now(), false, cadence);
+                    let _ = scheduler.mark_started_plan();
+                    scheduler.mark_finished_with_backoff(Instant::now(), false, None, cadence);
                     continue;
                 }
 
                 let _busy_guard = ModalDialogGuard::acquire(Arc::clone(&sync_in_flight_depth));
-                let trigger_kind = scheduler.mark_started();
+                let (trigger_kind, dir_token) = scheduler.mark_started_plan();
                 let sync_trigger = match trigger_kind {
                     crate::daemon::state::AutoSyncTriggerKind::Periodic => {
                         cbx_sync::WebDavSyncTrigger::AutoPeriodic
@@ -310,52 +373,107 @@ pub(super) fn spawn_periodic_webdav_sync(deps: PeriodicWebDavSyncDeps) {
                         cbx_sync::WebDavSyncTrigger::PanelSummon
                     }
                 };
+                let direction = match dir_token {
+                    crate::daemon::state::AutoSyncDirectionToken::PushOnly => {
+                        cbx_sync::SyncDirection::PushOnly
+                    }
+                    crate::daemon::state::AutoSyncDirectionToken::PullOnly => {
+                        cbx_sync::SyncDirection::PullOnly
+                    }
+                    crate::daemon::state::AutoSyncDirectionToken::Bidirectional => {
+                        cbx_sync::SyncDirection::Bidirectional
+                    }
+                };
                 let remote_dir = if cfg.webdav_remote_dir.trim().is_empty() {
                     "ClipboardX-Sync".to_owned()
                 } else {
                     cfg.webdav_remote_dir.trim().to_owned()
                 };
+                let prev_had_error = last_sync_status
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.as_ref().map(|r| r.last_error.is_some()))
+                    .unwrap_or(false);
+
                 let attempt_ms = current_unix_ms();
-                let succeeded = match engine.sync_webdav_now(
-                    endpoint,
-                    cfg.webdav_username.trim().to_owned(),
-                    webdav_password,
-                    remote_dir,
-                    e2ee_passphrase,
+                let (succeeded, rate_limit_secs) = match engine.sync_webdav_with_options(
+                    cbx_engine::WebDavSyncOptions {
+                        endpoint_url: endpoint,
+                        username: cfg.webdav_username.trim().to_owned(),
+                        password: webdav_password.clone(),
+                        remote_dir,
+                        e2ee_passphrase: e2ee_passphrase.clone(),
+                        direction,
+                        data_dir: &data_dir,
+                        seeded_derived_key: seeded_key.clone(),
+                    },
                 ) {
-                    Ok(report) => {
+                    Ok(exec) if exec.skipped_busy => (true, None),
+                    Ok(exec) => {
+                        if let Some(new_key) = exec.updated_derived_key {
+                            let _ = sync_credentials.update_cached_derived_key(Some(&new_key));
+                            if let Some((_, _, slot)) = cached_creds.as_mut() {
+                                *slot = Some(new_key);
+                            }
+                        }
+                        let report = exec.report;
                         let rec = cbx_sync::WebDavSyncStatusRecord::from_success(
                             attempt_ms,
                             sync_trigger,
                             report,
                         );
                         let _ = cbx_sync::save_webdav_sync_status(&data_dir, &rec);
+                        if let Ok(mut slot) = last_sync_status.lock() {
+                            *slot = Some(rec);
+                        }
                         if report.pulled_events > 0 {
                             last_seen_revision = engine.snapshot_handle().load().revision;
                             let _ = ui_tx.send(UiEvent::HistoryUpdated);
+                            let _ = ui_tx.send(UiEvent::UpdateStateChanged);
+                            trigger_ui_wakeup(&ui_wakeup);
+                        } else if report.pushed_events > 0 || prev_had_error {
+                            let _ = ui_tx.send(UiEvent::UpdateStateChanged);
+                            trigger_ui_wakeup(&ui_wakeup);
                         }
-                        let _ = ui_tx.send(UiEvent::UpdateStateChanged);
-                        trigger_ui_wakeup(&ui_wakeup);
-                        true
+                        (true, None)
                     }
                     Err(err) => {
+                        let rl_secs = match &err {
+                            cbx_sync::SyncError::RateLimited {
+                                retry_after_secs, ..
+                            } => Some(*retry_after_secs),
+                            _ => None,
+                        };
                         tracing::debug!(error = %err, "background WebDAV auto-sync attempt skipped");
-                        let prev = cbx_sync::load_webdav_sync_status(&data_dir);
-                        let rec = cbx_sync::WebDavSyncStatusRecord::from_failure(
+                        let prev = last_sync_status
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.clone())
+                            .or_else(|| cbx_sync::load_webdav_sync_status(&data_dir));
+                        let rec = cbx_sync::WebDavSyncStatusRecord::from_failure_with_rate_limit(
                             prev.as_ref(),
                             attempt_ms,
                             sync_trigger,
                             &err.to_string(),
+                            rl_secs,
                         );
                         let _ = cbx_sync::save_webdav_sync_status(&data_dir, &rec);
+                        if let Ok(mut slot) = last_sync_status.lock() {
+                            *slot = Some(rec);
+                        }
                         let _ = ui_tx.send(UiEvent::UpdateStateChanged);
                         trigger_ui_wakeup(&ui_wakeup);
-                        false
+                        (false, rl_secs)
                     }
                 };
                 drop(_busy_guard);
                 platform.system.trim_allocator_caches();
-                scheduler.mark_finished(Instant::now(), succeeded, cadence);
+                scheduler.mark_finished_with_backoff(
+                    Instant::now(),
+                    succeeded,
+                    rate_limit_secs,
+                    cadence,
+                );
             }
         })
         .ok();

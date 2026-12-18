@@ -24,8 +24,9 @@ use cbx_model::{
 };
 use cbx_storage::{BlobStore, HistoryStore, NewClipRecord, NewFormatRecord, sha256_hex};
 use cbx_sync::{
-    E2EE_ENVELOPE_MAGIC, E2eeSyncCoordinator, InMemorySyncTransport, SyncError, SyncRunReport,
-    SyncTransport, WebDavTransport,
+    E2EE_ENVELOPE_MAGIC, E2eeMasterKey, E2eeSyncCoordinator, InMemorySyncTransport, SyncDirection,
+    SyncError, SyncRunReport, SyncRuntimeCache, SyncTransport, WebDavTransport,
+    compute_sync_scope_hash,
 };
 use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 use serde_json::json;
@@ -1028,5 +1029,322 @@ fn property_idle_sync_skips_manifest_rewrites_and_many_batches_compact_losslessl
     let pulled_c = E2eeSyncCoordinator::sync_once(&store_c, &transport, pass, 50_000)?;
     assert_eq!(pulled_c.pulled_events, 35);
     assert_eq!(store_c.total_count()?, 35);
+    Ok(())
+}
+
+#[test]
+fn counterexample_steady_state_cached_sync_uses_single_propfind_and_zero_repeat_argon2()
+-> TestResult {
+    let dir_a = TempDirGuard::new("fast_a")?;
+    let dir_b = TempDirGuard::new("fast_b")?;
+    let store_a = open_device_store(&dir_a)?;
+    let store_b = open_device_store(&dir_b)?;
+    let transport = InMemorySyncTransport::new();
+    let pass = b"cached-fast-sync-passphrase";
+    let scope = compute_sync_scope_hash("https://dav.example.com/dav", "ClipboardX-Sync");
+    let mut cache_a = SyncRuntimeCache::for_scope(&scope);
+    let mut cache_b = SyncRuntimeCache::for_scope(&scope);
+
+    // Cold handshake: A pushes one clip, B pulls it, A learns B's fingerprint.
+    store_a.upsert_item(&make_plain_text_record("hello-fast-sync", 1_000))?;
+    E2eeSyncCoordinator::sync_once_cached(
+        &store_a,
+        &transport,
+        pass,
+        1_010,
+        Some("Dev-A"),
+        SyncDirection::Bidirectional,
+        &mut cache_a,
+    )?;
+    let first_b = E2eeSyncCoordinator::sync_once_cached(
+        &store_b,
+        &transport,
+        pass,
+        1_020,
+        Some("Dev-B"),
+        SyncDirection::Bidirectional,
+        &mut cache_b,
+    )?;
+    assert_eq!(first_b.pulled_events, 1);
+    E2eeSyncCoordinator::sync_once_cached(
+        &store_a,
+        &transport,
+        pass,
+        1_030,
+        Some("Dev-A"),
+        SyncDirection::Bidirectional,
+        &mut cache_a,
+    )?;
+
+    // Measure steady-state idle probes across 4 consecutive cycles: each idle probe must issue
+    // EXACTLY 1 HTTP request (PROPFIND nodes/) and ZERO Argon2id derivations.
+    let kdf_before = E2eeMasterKey::argon2_derive_count();
+    for step in 0..4i64 {
+        transport.reset_call_counts();
+        let report_b = E2eeSyncCoordinator::sync_once_cached(
+            &store_b,
+            &transport,
+            pass,
+            2_000 + step * 1_000,
+            Some("Dev-B"),
+            SyncDirection::PullOnly,
+            &mut cache_b,
+        )?;
+        assert_eq!(report_b, SyncRunReport::default());
+        assert_eq!(transport.propfind_call_count(), 1);
+        assert_eq!(transport.mkcol_call_count(), 0);
+        assert_eq!(transport.get_call_count(), 0);
+        assert_eq!(transport.put_call_count(), 0);
+        assert_eq!(
+            transport.total_http_call_count(),
+            1,
+            "steady-state idle pull must execute exactly 1 PROPFIND request"
+        );
+    }
+    assert_eq!(
+        E2eeMasterKey::argon2_derive_count(),
+        kdf_before,
+        "steady-state cached sync must run zero Argon2id derivations"
+    );
+
+    // PushOnly after a local copy must issue ZERO PROPFIND and ZERO GET calls.
+    store_a.upsert_item(&make_plain_text_record("push-only-fast-clip", 10_000))?;
+    transport.reset_call_counts();
+    let push_a = E2eeSyncCoordinator::sync_once_cached(
+        &store_a,
+        &transport,
+        pass,
+        10_010,
+        Some("Dev-A"),
+        SyncDirection::PushOnly,
+        &mut cache_a,
+    )?;
+    assert_eq!(push_a.pushed_events, 1);
+    assert_eq!(transport.propfind_call_count(), 0);
+    assert_eq!(transport.mkcol_call_count(), 0);
+    assert_eq!(transport.get_call_count(), 0);
+    assert_eq!(transport.put_call_count(), 2);
+
+    // Device B pulls the newly pushed clip via 1 PROPFIND + peer manifest GET + batch GET.
+    let pull_b = E2eeSyncCoordinator::sync_once_cached(
+        &store_b,
+        &transport,
+        pass,
+        10_020,
+        Some("Dev-B"),
+        SyncDirection::PullOnly,
+        &mut cache_b,
+    )?;
+    assert_eq!(pull_b.pulled_events, 1);
+    assert_eq!(store_b.total_count()?, 2);
+
+    // Fallback test: when a minimal WebDAV server omits ETag/mtime/length, pull gracefully falls back.
+    transport.set_emit_fingerprints(false);
+    store_a.upsert_item(&make_plain_text_record("no-etag-server-clip", 20_000))?;
+    E2eeSyncCoordinator::sync_once_cached(
+        &store_a,
+        &transport,
+        pass,
+        20_010,
+        Some("Dev-A"),
+        SyncDirection::PushOnly,
+        &mut cache_a,
+    )?;
+    let pull_no_fp = E2eeSyncCoordinator::sync_once_cached(
+        &store_b,
+        &transport,
+        pass,
+        20_020,
+        Some("Dev-B"),
+        SyncDirection::PullOnly,
+        &mut cache_b,
+    )?;
+    assert_eq!(pull_no_fp.pulled_events, 1);
+    assert_eq!(store_b.total_count()?, 3);
+    Ok(())
+}
+
+#[test]
+fn counterexample_remote_repo_reset_and_salt_rotation_invalidate_cache_automatically() -> TestResult
+{
+    let dir_a = TempDirGuard::new("reset_a")?;
+    let dir_b = TempDirGuard::new("reset_b")?;
+    let store_a = open_device_store(&dir_a)?;
+    let store_b = open_device_store(&dir_b)?;
+    let transport = InMemorySyncTransport::new();
+    let pass = b"salt-rotation-passphrase";
+    let scope = compute_sync_scope_hash("https://dav.example.com/dav", "ClipboardX-Sync");
+    let mut cache_a = SyncRuntimeCache::for_scope(&scope);
+    let mut cache_b = SyncRuntimeCache::for_scope(&scope);
+
+    store_a.upsert_item(&make_plain_text_record("before-wipe", 1_000))?;
+    E2eeSyncCoordinator::sync_once_cached(
+        &store_a,
+        &transport,
+        pass,
+        1_010,
+        None,
+        SyncDirection::Bidirectional,
+        &mut cache_a,
+    )?;
+    E2eeSyncCoordinator::sync_once_cached(
+        &store_b,
+        &transport,
+        pass,
+        1_020,
+        None,
+        SyncDirection::Bidirectional,
+        &mut cache_b,
+    )?;
+    let old_salt = cache_b.persisted.repo_salt_hex.clone();
+
+    // Simulate server wipe + fresh repository initialization with a brand-new random repo_salt.
+    transport.clear_all();
+    let mut fresh_cache_a = SyncRuntimeCache::for_scope(&scope);
+    store_a.upsert_item(&make_plain_text_record("after-wipe-new-salt", 5_000))?;
+    E2eeSyncCoordinator::sync_once_cached(
+        &store_a,
+        &transport,
+        pass,
+        5_010,
+        None,
+        SyncDirection::Bidirectional,
+        &mut fresh_cache_a,
+    )?;
+    assert_ne!(fresh_cache_a.persisted.repo_salt_hex, old_salt);
+
+    // Device B still holds the stale cache from the old salt; it must self-heal automatically.
+    let pulled = E2eeSyncCoordinator::sync_once_cached(
+        &store_b,
+        &transport,
+        pass,
+        5_020,
+        None,
+        SyncDirection::PullOnly,
+        &mut cache_b,
+    )?;
+    assert!(pulled.pulled_events >= 1);
+    assert_eq!(
+        cache_b.persisted.repo_salt_hex,
+        fresh_cache_a.persisted.repo_salt_hex
+    );
+    assert!(
+        store_b
+            .query_summary_rows_only(FilterTab::All, None, false, 20)?
+            .iter()
+            .any(|c| c.preview_text.contains("after-wipe-new-salt"))
+    );
+    Ok(())
+}
+
+#[test]
+fn counterexample_pull_checks_local_blob_via_exists_without_reading_disk_payload() -> TestResult {
+    use std::sync::atomic::AtomicUsize;
+
+    struct CountingBlobStore {
+        inner: BlobStore,
+        get_bytes_calls: Arc<AtomicUsize>,
+        exists_calls: Arc<AtomicUsize>,
+    }
+
+    impl BlobStorePort for CountingBlobStore {
+        fn put_bytes(&self, plaintext: &[u8]) -> Result<String, cbx_model::StorageError> {
+            self.inner.put_bytes(plaintext)
+        }
+        fn put_uncompressed_bytes(
+            &self,
+            plaintext: &[u8],
+        ) -> Result<String, cbx_model::StorageError> {
+            self.inner.put_uncompressed_bytes(plaintext)
+        }
+        fn get_bytes(&self, hash: &str) -> Result<Vec<u8>, cbx_model::StorageError> {
+            self.get_bytes_calls.fetch_add(1, Ordering::AcqRel);
+            self.inner.get_bytes(hash)
+        }
+        fn put_optimized_image(
+            &self,
+            png_bytes: &[u8],
+        ) -> Result<(String, u64, &'static str), cbx_model::StorageError> {
+            self.inner.put_optimized_image(png_bytes)
+        }
+        fn get_image_png_bytes(&self, hash: &str) -> Result<Vec<u8>, cbx_model::StorageError> {
+            self.inner.get_image_png_bytes(hash)
+        }
+        fn put_image_thumbnail(&self, png_bytes: &[u8]) -> Result<String, cbx_model::StorageError> {
+            self.inner.put_image_thumbnail(png_bytes)
+        }
+        fn remove_if_exists(&self, hash: &str) -> Result<(), cbx_model::StorageError> {
+            self.inner.remove_if_exists(hash)
+        }
+        fn blob_file_len(&self, hash: &str) -> u64 {
+            self.inner.blob_file_len(hash)
+        }
+        fn exists(&self, hash: &str) -> bool {
+            self.exists_calls.fetch_add(1, Ordering::AcqRel);
+            self.inner.exists(hash)
+        }
+    }
+
+    let dir_a = TempDirGuard::new("blob_exists_a")?;
+    let dir_b = TempDirGuard::new("blob_exists_b")?;
+    let store_a = open_device_store(&dir_a)?;
+    let get_calls_b = Arc::new(AtomicUsize::new(0));
+    let exists_calls_b = Arc::new(AtomicUsize::new(0));
+    let blobs_b = Arc::new(CountingBlobStore {
+        inner: BlobStore::new(dir_b.path().join("blobs"))?,
+        get_bytes_calls: Arc::clone(&get_calls_b),
+        exists_calls: Arc::clone(&exists_calls_b),
+    });
+    let store_b = HistoryStore::open(&dir_b.path().join("history.db"), blobs_b.clone())?;
+    let transport = InMemorySyncTransport::new();
+    let pass = b"blob-exists-zero-read-pass";
+
+    // Create a PNG image on A and pre-populate the identical CAS blob locally on B.
+    let img = RgbaImage::from_pixel(4, 4, Rgba([12, 140, 240, 255]));
+    let mut png_bytes = Vec::new();
+    DynamicImage::ImageRgba8(img).write_to(&mut Cursor::new(&mut png_bytes), ImageFormat::Png)?;
+    let blob_ref_a = store_a.blobs().put_bytes(&png_bytes)?;
+    let blob_ref_b = blobs_b.put_bytes(&png_bytes)?;
+    assert_eq!(blob_ref_a, blob_ref_b);
+
+    store_a.upsert_item(&NewClipRecord {
+        kind: ClipKind::Image,
+        subtype: SmartSubtype::Plain,
+        detected_lang: None,
+        content_hash: sha256_hex(&png_bytes),
+        preview_text: "4x4 PNG".to_owned(),
+        search_text: "4x4 png".to_owned(),
+        pinyin_index: String::new(),
+        payload_inline: None,
+        blob_ref: Some(blob_ref_a.clone()),
+        thumb_ref: None,
+        byte_size: png_bytes.len() as u64,
+        source_app_name: Some("Paint".to_owned()),
+        source_app_id: None,
+        meta_json: json!({"width": 4, "height": 4}).to_string(),
+        timestamp_ms: 1_000,
+        formats: vec![NewFormatRecord::canonical_blob(
+            CANONICAL_MIME_IMAGE_PNG,
+            blob_ref_a,
+            png_bytes.len() as u64,
+        )],
+    })?;
+
+    E2eeSyncCoordinator::sync_once(&store_a, &transport, pass, 1_010)?;
+    get_calls_b.store(0, Ordering::Release);
+    exists_calls_b.store(0, Ordering::Release);
+
+    let pulled = E2eeSyncCoordinator::sync_once(&store_b, &transport, pass, 1_020)?;
+    assert_eq!(pulled.pulled_events, 1);
+    assert_eq!(pulled.pulled_blobs, 0);
+    assert!(
+        exists_calls_b.load(Ordering::Acquire) >= 1,
+        "pull must check local blob presence via BlobStorePort::exists"
+    );
+    assert_eq!(
+        get_calls_b.load(Ordering::Acquire),
+        0,
+        "pull must not read entire local blob bytes from disk just to check existence"
+    );
     Ok(())
 }

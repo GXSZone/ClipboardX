@@ -141,17 +141,25 @@ pub(crate) fn spawn_isolated_engine_actor_with_cap(
 
 /// Executes a single headless automatic E2EE WebDAV synchronization cycle without initializing
 /// GPUI or loading the encrypted credential vault, keeping resident thin daemons TLS-free.
+///
+/// Reuses persisted `<data_dir>/webdav_sync_cache.json` and sealed Argon2id-derived keys from
+/// [`OsSecretStore`] under the exclusive `<data_dir>/webdav_sync.lock` RAII guard.
 #[cfg(feature = "gui")]
 pub fn run_webdav_sync_once_headless(
     paths: &AppPaths,
     config: &AppConfig,
     caps: &PlatformCapabilities,
     trigger: cbx_sync::WebDavSyncTrigger,
-) -> Result<Option<cbx_sync::SyncRunReport>, ClipboardXError> {
+    direction: cbx_sync::SyncDirection,
+) -> Result<Option<cbx_sync::SyncRunReport>, cbx_sync::SyncError> {
     let endpoint = config.webdav_endpoint_url.trim();
     if !config.webdav_sync_enabled || endpoint.is_empty() {
         return Ok(None);
     }
+
+    let Some(_process_lock) = cbx_sync::WebDavSyncProcessLock::try_acquire(&paths.data_dir)? else {
+        return Ok(None);
+    };
 
     let now_ms = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
@@ -160,15 +168,20 @@ pub fn run_webdav_sync_once_headless(
 
     let secret_store =
         OsSecretStore::with_policy(caps.secret_store_policy, paths.data_dir.as_path());
-    let Some((webdav_password, e2ee_passphrase)) = secret_store.load_sync_credentials()? else {
+    let Some((webdav_password, e2ee_passphrase, cached_key)) = secret_store
+        .load_sync_credentials_with_cache()
+        .map_err(cbx_sync::SyncError::Storage)?
+    else {
         return Ok(None);
     };
     if e2ee_passphrase.is_empty() {
         return Ok(None);
     }
 
-    let blobs = Arc::new(BlobStore::new(paths.blobs_dir.clone())?);
-    let history_store = HistoryStore::open(&paths.history_db_path, blobs)?;
+    let blobs =
+        Arc::new(BlobStore::new(paths.blobs_dir.clone()).map_err(cbx_sync::SyncError::Storage)?);
+    let history_store =
+        HistoryStore::open(&paths.history_db_path, blobs).map_err(cbx_sync::SyncError::Storage)?;
     let remote_dir = if config.webdav_remote_dir.trim().is_empty() {
         "ClipboardX-Sync"
     } else {
@@ -181,29 +194,54 @@ pub fn run_webdav_sync_once_headless(
         remote_dir,
     )?;
 
+    let scope_hash = cbx_sync::compute_sync_scope_hash(endpoint, remote_dir);
+    let persisted_cache = cbx_sync::load_persisted_sync_cache(&paths.data_dir, &scope_hash);
+    let mut runtime_cache = cbx_sync::SyncRuntimeCache::from_persisted(
+        persisted_cache,
+        &scope_hash,
+        cached_key.as_ref(),
+    );
+
     let device_name = config.sync_device_name.trim();
-    match cbx_sync::E2eeSyncCoordinator::sync_once_with_device_name(
+    let result = cbx_sync::E2eeSyncCoordinator::sync_once_cached(
         &history_store,
         &transport,
         &e2ee_passphrase,
         now_ms,
         (!device_name.is_empty()).then_some(device_name),
-    ) {
+        direction,
+        &mut runtime_cache,
+    );
+    let _ = cbx_sync::save_persisted_sync_cache(&paths.data_dir, &runtime_cache.persisted);
+    if runtime_cache.derived_key_updated
+        && let Some(new_key) = runtime_cache.export_derived_key()
+    {
+        let _ = secret_store.update_cached_sync_derived_key(Some(&new_key));
+    }
+
+    match result {
         Ok(report) => {
             let record = cbx_sync::WebDavSyncStatusRecord::from_success(now_ms, trigger, report);
             let _ = cbx_sync::save_webdav_sync_status(&paths.data_dir, &record);
             Ok(Some(report))
         }
         Err(err) => {
+            let retry_after = match &err {
+                cbx_sync::SyncError::RateLimited {
+                    retry_after_secs, ..
+                } => Some(*retry_after_secs),
+                _ => None,
+            };
             let prev = cbx_sync::load_webdav_sync_status(&paths.data_dir);
-            let record = cbx_sync::WebDavSyncStatusRecord::from_failure(
+            let record = cbx_sync::WebDavSyncStatusRecord::from_failure_with_rate_limit(
                 prev.as_ref(),
                 now_ms,
                 trigger,
                 &err.to_string(),
+                retry_after,
             );
             let _ = cbx_sync::save_webdav_sync_status(&paths.data_dir, &record);
-            Err(err.into())
+            Err(err)
         }
     }
 }

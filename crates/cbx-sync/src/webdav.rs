@@ -13,13 +13,53 @@ use ureq::tls::{RootCerts, TlsConfig};
 use zeroize::Zeroizing;
 
 use crate::error::SyncError;
+pub use crate::webdav_xml::{extract_webdav_propfind_entries, extract_webdav_propfind_filenames};
 
 const MAX_WEBDAV_OBJECT_BYTES: u64 = 64 * 1024 * 1024;
 const WEBDAV_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const WEBDAV_GLOBAL_TIMEOUT: Duration = Duration::from_secs(30);
 const WEBDAV_USER_AGENT: &str = "ClipboardX-Sync/1.0";
 
-const PROPFIND_MINIMAL_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/></d:prop></d:propfind>"#;
+const PROPFIND_NODE_META_XML: &str = r#"<?xml version="1.0" encoding="utf-8"?><d:propfind xmlns:d="DAV:"><d:prop><d:resourcetype/><d:getetag/><d:getlastmodified/><d:getcontentlength/></d:prop></d:propfind>"#;
+const DEFAULT_RATE_LIMIT_RETRY_SECS: u64 = 60;
+const MIN_RATE_LIMIT_RETRY_SECS: u64 = 1;
+const MAX_RATE_LIMIT_RETRY_SECS: u64 = 3_600;
+
+/// Metadata extracted for a single direct child file in a WebDAV `PROPFIND Depth: 1` response.
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct RemoteFileMeta {
+    pub name: String,
+    pub etag: Option<String>,
+    pub last_modified: Option<String>,
+    pub content_length: Option<u64>,
+}
+
+/// Result of a conditional `GET` carrying an optional `If-None-Match` ETag validator.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum ConditionalGetResult {
+    /// Server returned `304 Not Modified`; local cached state is still up to date.
+    NotModified,
+    /// Server returned `404 Not Found`.
+    NotFound,
+    /// Server returned `200 OK` with payload bytes and optional freshness headers.
+    Found {
+        bytes: Vec<u8>,
+        etag: Option<String>,
+        last_modified: Option<String>,
+        content_length: Option<u64>,
+    },
+}
+
+/// Parses an HTTP `Retry-After` response header into a bounded backoff duration in seconds.
+pub fn parse_retry_after_secs(raw: Option<&str>) -> u64 {
+    let Some(text) = raw.map(str::trim).filter(|s| !s.is_empty()) else {
+        return DEFAULT_RATE_LIMIT_RETRY_SECS;
+    };
+    if let Ok(secs) = text.parse::<u64>() {
+        return secs.clamp(MIN_RATE_LIMIT_RETRY_SECS, MAX_RATE_LIMIT_RETRY_SECS);
+    }
+    DEFAULT_RATE_LIMIT_RETRY_SECS
+}
 
 /// Abstract remote byte-object transport supporting E2EE incremental synchronization.
 pub trait SyncTransport: Send + Sync {
@@ -35,8 +75,36 @@ pub trait SyncTransport: Send + Sync {
     /// Fetches an object by relative path, returning `Ok(None)` when the object does not exist (`404`).
     fn get_optional(&self, rel_path: &str) -> Result<Option<Vec<u8>>, SyncError>;
 
+    /// Fetches `rel_path` conditionally with an optional `If-None-Match` ETag header so unchanged
+    /// peer manifests terminate immediately on `304 Not Modified`.
+    fn get_conditional(
+        &self,
+        rel_path: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalGetResult, SyncError> {
+        let _ = if_none_match;
+        match self.get_optional(rel_path)? {
+            Some(bytes) => Ok(ConditionalGetResult::Found {
+                content_length: Some(bytes.len() as u64),
+                bytes,
+                etag: None,
+                last_modified: None,
+            }),
+            None => Ok(ConditionalGetResult::NotFound),
+        }
+    }
+
     /// Atomically uploads or overwrites an object at `rel_path`.
     fn put_bytes(&self, rel_path: &str, bytes: &[u8]) -> Result<(), SyncError>;
+
+    /// Uploads `rel_path` directly without issuing pre-flight `MKCOL` checks.
+    ///
+    /// Returns `Ok(true)` when stored, or `Ok(false)` when the server rejects the write with
+    /// `404`/`409` because a parent collection does not exist yet (prompting caller `ensure_dir`).
+    fn put_bytes_direct(&self, rel_path: &str, bytes: &[u8]) -> Result<bool, SyncError> {
+        self.put_bytes(rel_path, bytes)?;
+        Ok(true)
+    }
 
     /// Atomically creates `rel_path` only if it does not already exist (`If-None-Match: *`).
     ///
@@ -52,6 +120,21 @@ pub trait SyncTransport: Send + Sync {
     fn list_dir_files(&self, rel_dir: &str) -> Result<Vec<String>, SyncError> {
         let _ = rel_dir;
         Ok(Vec::new())
+    }
+
+    /// Lists direct child files together with optional server-supplied change fingerprints
+    /// (`ETag`, `Last-Modified`, `Content-Length`) in a single `PROPFIND Depth: 1` round-trip.
+    fn list_dir_entries(&self, rel_dir: &str) -> Result<Vec<RemoteFileMeta>, SyncError> {
+        Ok(self
+            .list_dir_files(rel_dir)?
+            .into_iter()
+            .map(|name| RemoteFileMeta {
+                name,
+                etag: None,
+                last_modified: None,
+                content_length: None,
+            })
+            .collect())
     }
 }
 
@@ -95,23 +178,62 @@ pub(crate) fn normalize_rel_path(raw: &str, allow_empty: bool) -> Result<String,
 struct InMemoryRepo {
     dirs: BTreeSet<String>,
     files: BTreeMap<String, Vec<u8>>,
+    etags: BTreeMap<String, String>,
+    next_etag_seq: u64,
+    emit_fingerprints: bool,
 }
 
 /// Thread-safe in-memory [`SyncTransport`] for deterministic multi-device E2EE sync verification.
-#[derive(Clone, Default)]
+#[derive(Clone)]
 pub struct InMemorySyncTransport {
     inner: Arc<Mutex<InMemoryRepo>>,
+    mkcol_calls: Arc<AtomicUsize>,
+    propfind_calls: Arc<AtomicUsize>,
     get_calls: Arc<AtomicUsize>,
     exists_calls: Arc<AtomicUsize>,
     put_calls: Arc<AtomicUsize>,
 }
 
+impl Default for InMemorySyncTransport {
+    fn default() -> Self {
+        Self::new()
+    }
+}
+
 impl InMemorySyncTransport {
     pub fn new() -> Self {
-        Self::default()
+        Self {
+            inner: Arc::new(Mutex::new(InMemoryRepo {
+                emit_fingerprints: true,
+                ..InMemoryRepo::default()
+            })),
+            mkcol_calls: Arc::new(AtomicUsize::new(0)),
+            propfind_calls: Arc::new(AtomicUsize::new(0)),
+            get_calls: Arc::new(AtomicUsize::new(0)),
+            exists_calls: Arc::new(AtomicUsize::new(0)),
+            put_calls: Arc::new(AtomicUsize::new(0)),
+        }
     }
 
-    /// Number of full `get_optional` object fetches executed against this transport.
+    /// Configures whether `list_dir_entries` emits ETag/Content-Length fingerprints (simulating
+    /// minimal WebDAV servers that omit metadata when set to `false`).
+    pub fn set_emit_fingerprints(&self, emit: bool) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.emit_fingerprints = emit;
+        }
+    }
+
+    /// Number of `MKCOL` (`ensure_dir`) calls executed against this transport.
+    pub fn mkcol_call_count(&self) -> usize {
+        self.mkcol_calls.load(Ordering::Acquire)
+    }
+
+    /// Number of `PROPFIND` (`list_dir_*`) calls executed against this transport.
+    pub fn propfind_call_count(&self) -> usize {
+        self.propfind_calls.load(Ordering::Acquire)
+    }
+
+    /// Number of full `get_optional` / `get_conditional` object fetches executed against this transport.
     pub fn get_call_count(&self) -> usize {
         self.get_calls.load(Ordering::Acquire)
     }
@@ -121,16 +243,36 @@ impl InMemorySyncTransport {
         self.exists_calls.load(Ordering::Acquire)
     }
 
-    /// Number of `put_bytes` / `put_bytes_if_absent` write calls executed against this transport.
+    /// Number of `put_bytes` / `put_bytes_direct` / `put_bytes_if_absent` write calls executed.
     pub fn put_call_count(&self) -> usize {
         self.put_calls.load(Ordering::Acquire)
     }
 
+    /// Total number of transport operations (`MKCOL + PROPFIND + GET + HEAD + PUT`).
+    pub fn total_http_call_count(&self) -> usize {
+        self.mkcol_call_count()
+            + self.propfind_call_count()
+            + self.get_call_count()
+            + self.exists_call_count()
+            + self.put_call_count()
+    }
+
     /// Resets call counters for phase-specific bandwidth assertions in tests.
     pub fn reset_call_counts(&self) {
+        self.mkcol_calls.store(0, Ordering::Release);
+        self.propfind_calls.store(0, Ordering::Release);
         self.get_calls.store(0, Ordering::Release);
         self.exists_calls.store(0, Ordering::Release);
         self.put_calls.store(0, Ordering::Release);
+    }
+
+    /// Wipes all stored directories and files to simulate remote repository reset/deletion.
+    pub fn clear_all(&self) {
+        if let Ok(mut guard) = self.inner.lock() {
+            guard.dirs.clear();
+            guard.files.clear();
+            guard.etags.clear();
+        }
     }
 
     /// Returns a snapshot of all stored relative paths and raw bytes for zero-plaintext auditing.
@@ -155,6 +297,7 @@ impl InMemorySyncTransport {
 
 impl SyncTransport for InMemorySyncTransport {
     fn ensure_dir(&self, rel_dir: &str) -> Result<(), SyncError> {
+        self.mkcol_calls.fetch_add(1, Ordering::AcqRel);
         let norm = normalize_rel_path(rel_dir, true)?;
         let mut guard = self
             .inner
@@ -184,6 +327,38 @@ impl SyncTransport for InMemorySyncTransport {
         Ok(guard.files.get(&norm).cloned())
     }
 
+    fn get_conditional(
+        &self,
+        rel_path: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalGetResult, SyncError> {
+        self.get_calls.fetch_add(1, Ordering::AcqRel);
+        let norm = normalize_rel_path(rel_path, false)?;
+        let guard = self
+            .inner
+            .lock()
+            .map_err(|_| SyncError::Transport("in-memory transport mutex poisoned".to_owned()))?;
+        let Some(bytes) = guard.files.get(&norm) else {
+            return Ok(ConditionalGetResult::NotFound);
+        };
+        let etag = if guard.emit_fingerprints {
+            guard.etags.get(&norm).cloned()
+        } else {
+            None
+        };
+        if let (Some(want), Some(cur)) = (if_none_match, etag.as_deref())
+            && want == cur
+        {
+            return Ok(ConditionalGetResult::NotModified);
+        }
+        Ok(ConditionalGetResult::Found {
+            content_length: guard.emit_fingerprints.then_some(bytes.len() as u64),
+            bytes: bytes.clone(),
+            etag,
+            last_modified: None,
+        })
+    }
+
     fn put_bytes(&self, rel_path: &str, bytes: &[u8]) -> Result<(), SyncError> {
         self.put_calls.fetch_add(1, Ordering::AcqRel);
         let norm = normalize_rel_path(rel_path, false)?;
@@ -194,8 +369,29 @@ impl SyncTransport for InMemorySyncTransport {
         if let Some((parent, _)) = norm.rsplit_once('/') {
             guard.dirs.insert(parent.to_owned());
         }
-        guard.files.insert(norm, bytes.to_vec());
+        guard.next_etag_seq = guard.next_etag_seq.wrapping_add(1);
+        let etag = format!("\"mem-{}\"", guard.next_etag_seq);
+        guard.files.insert(norm.clone(), bytes.to_vec());
+        guard.etags.insert(norm, etag);
         Ok(())
+    }
+
+    fn put_bytes_direct(&self, rel_path: &str, bytes: &[u8]) -> Result<bool, SyncError> {
+        self.put_calls.fetch_add(1, Ordering::AcqRel);
+        let norm = normalize_rel_path(rel_path, false)?;
+        let mut guard = self
+            .inner
+            .lock()
+            .map_err(|_| SyncError::Transport("in-memory transport mutex poisoned".to_owned()))?;
+        let parent = norm.rsplit_once('/').map_or("", |(p, _)| p);
+        if !parent.is_empty() && !guard.dirs.contains(parent) {
+            return Ok(false);
+        }
+        guard.next_etag_seq = guard.next_etag_seq.wrapping_add(1);
+        let etag = format!("\"mem-{}\"", guard.next_etag_seq);
+        guard.files.insert(norm.clone(), bytes.to_vec());
+        guard.etags.insert(norm, etag);
+        Ok(true)
     }
 
     fn put_bytes_if_absent(&self, rel_path: &str, bytes: &[u8]) -> Result<bool, SyncError> {
@@ -211,31 +407,52 @@ impl SyncTransport for InMemorySyncTransport {
         if let Some((parent, _)) = norm.rsplit_once('/') {
             guard.dirs.insert(parent.to_owned());
         }
-        guard.files.insert(norm, bytes.to_vec());
+        guard.next_etag_seq = guard.next_etag_seq.wrapping_add(1);
+        let etag = format!("\"mem-{}\"", guard.next_etag_seq);
+        guard.files.insert(norm.clone(), bytes.to_vec());
+        guard.etags.insert(norm, etag);
         Ok(true)
     }
 
     fn list_dir_files(&self, rel_dir: &str) -> Result<Vec<String>, SyncError> {
+        Ok(self
+            .list_dir_entries(rel_dir)?
+            .into_iter()
+            .map(|e| e.name)
+            .collect())
+    }
+
+    fn list_dir_entries(&self, rel_dir: &str) -> Result<Vec<RemoteFileMeta>, SyncError> {
+        self.propfind_calls.fetch_add(1, Ordering::AcqRel);
         let norm_dir = normalize_rel_path(rel_dir, true)?;
         let guard = self
             .inner
             .lock()
             .map_err(|_| SyncError::Transport("in-memory transport mutex poisoned".to_owned()))?;
-        let mut names = Vec::new();
-        for key in guard.files.keys() {
-            if norm_dir.is_empty() {
-                if !key.contains('/') {
-                    names.push(key.clone());
-                }
-            } else if let Some(rest) = key.strip_prefix(&norm_dir)
-                && let Some(child) = rest.strip_prefix('/')
-                && !child.is_empty()
-                && !child.contains('/')
-            {
-                names.push(child.to_owned());
+        let mut entries = Vec::new();
+        for (key, body) in &guard.files {
+            let child = if norm_dir.is_empty() {
+                (!key.contains('/')).then_some(key.as_str())
+            } else {
+                key.strip_prefix(&norm_dir)
+                    .and_then(|rest| rest.strip_prefix('/'))
+                    .filter(|c| !c.is_empty() && !c.contains('/'))
+            };
+            if let Some(name) = child {
+                let (etag, content_length) = if guard.emit_fingerprints {
+                    (guard.etags.get(key).cloned(), Some(body.len() as u64))
+                } else {
+                    (None, None)
+                };
+                entries.push(RemoteFileMeta {
+                    name: name.to_owned(),
+                    etag,
+                    last_modified: None,
+                    content_length,
+                });
             }
         }
-        Ok(names)
+        Ok(entries)
     }
 }
 
@@ -335,10 +552,18 @@ impl WebDavTransport {
             .run(req)
             .map_err(|err| SyncError::Transport(format!("WebDAV MKCOL failed: {err}")))?;
         let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get("Retry-After")
+            .and_then(|v| v.to_str().ok());
 
         match status {
             200..=299 | 405 => Ok(()),
             401 | 403 => Err(SyncError::Unauthorized(format!("MKCOL HTTP {status}"))),
+            429 | 503 => Err(SyncError::RateLimited {
+                retry_after_secs: parse_retry_after_secs(retry_after),
+                message: format!("MKCOL HTTP {status}"),
+            }),
             other => Err(SyncError::Transport(format!(
                 "MKCOL unexpected HTTP {other}"
             ))),
@@ -386,14 +611,20 @@ impl SyncTransport for WebDavTransport {
             .call()
             .map_err(|err| SyncError::Transport(format!("WebDAV HEAD failed: {err}")))?;
 
-        match resp.status().as_u16() {
+        let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get("Retry-After")
+            .and_then(|v| v.to_str().ok());
+        match status {
             200..=299 => Ok(true),
             404 => Ok(false),
             405 | 501 => Ok(self.get_optional(&norm)?.is_some()),
-            401 | 403 => Err(SyncError::Unauthorized(format!(
-                "HEAD HTTP {}",
-                resp.status().as_u16()
-            ))),
+            401 | 403 => Err(SyncError::Unauthorized(format!("HEAD HTTP {status}"))),
+            429 | 503 => Err(SyncError::RateLimited {
+                retry_after_secs: parse_retry_after_secs(retry_after),
+                message: format!("HEAD HTTP {status}"),
+            }),
             other => Err(SyncError::Transport(format!(
                 "HEAD unexpected HTTP {other}"
             ))),
@@ -401,18 +632,51 @@ impl SyncTransport for WebDavTransport {
     }
 
     fn get_optional(&self, rel_path: &str) -> Result<Option<Vec<u8>>, SyncError> {
+        match self.get_conditional(rel_path, None)? {
+            ConditionalGetResult::Found { bytes, .. } => Ok(Some(bytes)),
+            ConditionalGetResult::NotFound | ConditionalGetResult::NotModified => Ok(None),
+        }
+    }
+
+    fn get_conditional(
+        &self,
+        rel_path: &str,
+        if_none_match: Option<&str>,
+    ) -> Result<ConditionalGetResult, SyncError> {
         let norm = normalize_rel_path(rel_path, false)?;
         let segments = self.combined_rel_segments(&norm)?;
         let url = self.build_url(&segments, false);
 
-        let resp = self
+        let mut req = self
             .agent
             .get(&url)
-            .header("Authorization", self.auth_header.as_str())
+            .header("Authorization", self.auth_header.as_str());
+        if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
+            req = req.header("If-None-Match", etag);
+        }
+        let resp = req
             .call()
             .map_err(|err| SyncError::Transport(format!("WebDAV GET failed: {err}")))?;
 
         let status = resp.status().as_u16();
+        let etag = resp
+            .headers()
+            .get("ETag")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let last_modified = resp
+            .headers()
+            .get("Last-Modified")
+            .and_then(|v| v.to_str().ok())
+            .map(|s| s.trim().to_owned())
+            .filter(|s| !s.is_empty());
+        let retry_after = resp
+            .headers()
+            .get("Retry-After")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
+
         match status {
             200..=299 => {
                 let bytes = resp
@@ -423,10 +687,21 @@ impl SyncTransport for WebDavTransport {
                     .map_err(|err| {
                         SyncError::Transport(format!("read WebDAV GET body failed: {err}"))
                     })?;
-                Ok(Some(bytes))
+                let content_length = Some(bytes.len() as u64);
+                Ok(ConditionalGetResult::Found {
+                    bytes,
+                    etag,
+                    last_modified,
+                    content_length,
+                })
             }
-            404 => Ok(None),
+            304 => Ok(ConditionalGetResult::NotModified),
+            404 => Ok(ConditionalGetResult::NotFound),
             401 | 403 => Err(SyncError::Unauthorized(format!("GET HTTP {status}"))),
+            429 | 503 => Err(SyncError::RateLimited {
+                retry_after_secs: parse_retry_after_secs(retry_after.as_deref()),
+                message: format!("GET HTTP {status}"),
+            }),
             other => Err(SyncError::Transport(format!("GET unexpected HTTP {other}"))),
         }
     }
@@ -451,9 +726,47 @@ impl SyncTransport for WebDavTransport {
             .map_err(|err| SyncError::Transport(format!("WebDAV PUT failed: {err}")))?;
 
         let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get("Retry-After")
+            .and_then(|v| v.to_str().ok());
         match status {
             200..=299 => Ok(()),
             401 | 403 => Err(SyncError::Unauthorized(format!("PUT HTTP {status}"))),
+            429 | 503 => Err(SyncError::RateLimited {
+                retry_after_secs: parse_retry_after_secs(retry_after),
+                message: format!("PUT HTTP {status}"),
+            }),
+            other => Err(SyncError::Transport(format!("PUT unexpected HTTP {other}"))),
+        }
+    }
+
+    fn put_bytes_direct(&self, rel_path: &str, bytes: &[u8]) -> Result<bool, SyncError> {
+        let norm = normalize_rel_path(rel_path, false)?;
+        let segments = self.combined_rel_segments(&norm)?;
+        let url = self.build_url(&segments, false);
+
+        let resp = self
+            .agent
+            .put(&url)
+            .header("Authorization", self.auth_header.as_str())
+            .header("Content-Type", "application/octet-stream")
+            .send(bytes)
+            .map_err(|err| SyncError::Transport(format!("WebDAV PUT failed: {err}")))?;
+
+        let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get("Retry-After")
+            .and_then(|v| v.to_str().ok());
+        match status {
+            200..=299 => Ok(true),
+            404 | 409 => Ok(false),
+            401 | 403 => Err(SyncError::Unauthorized(format!("PUT HTTP {status}"))),
+            429 | 503 => Err(SyncError::RateLimited {
+                retry_after_secs: parse_retry_after_secs(retry_after),
+                message: format!("PUT HTTP {status}"),
+            }),
             other => Err(SyncError::Transport(format!("PUT unexpected HTTP {other}"))),
         }
     }
@@ -479,12 +792,20 @@ impl SyncTransport for WebDavTransport {
             .map_err(|err| SyncError::Transport(format!("WebDAV conditional PUT failed: {err}")))?;
 
         let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get("Retry-After")
+            .and_then(|v| v.to_str().ok());
         match status {
             200..=299 => Ok(true),
             412 => Ok(false),
             401 | 403 => Err(SyncError::Unauthorized(format!(
                 "conditional PUT HTTP {status}"
             ))),
+            429 | 503 => Err(SyncError::RateLimited {
+                retry_after_secs: parse_retry_after_secs(retry_after),
+                message: format!("conditional PUT HTTP {status}"),
+            }),
             other => Err(SyncError::Transport(format!(
                 "conditional PUT unexpected HTTP {other}"
             ))),
@@ -492,6 +813,14 @@ impl SyncTransport for WebDavTransport {
     }
 
     fn list_dir_files(&self, rel_dir: &str) -> Result<Vec<String>, SyncError> {
+        Ok(self
+            .list_dir_entries(rel_dir)?
+            .into_iter()
+            .map(|e| e.name)
+            .collect())
+    }
+
+    fn list_dir_entries(&self, rel_dir: &str) -> Result<Vec<RemoteFileMeta>, SyncError> {
         let segments = self.combined_rel_segments(rel_dir)?;
         let dir_url = self.build_url(&segments, true);
         let dir_leaf = segments.last().map(String::as_str).unwrap_or("");
@@ -502,12 +831,17 @@ impl SyncTransport for WebDavTransport {
             .header("Authorization", self.auth_header.as_str())
             .header("Depth", "1")
             .header("Content-Type", "application/xml; charset=utf-8")
-            .body(PROPFIND_MINIMAL_XML.as_bytes())
+            .body(PROPFIND_NODE_META_XML.as_bytes())
             .map_err(|err| SyncError::Transport(format!("build WebDAV PROPFIND failed: {err}")))?;
         let Ok(resp) = self.agent.run(req) else {
             return Ok(Vec::new());
         };
         let status = resp.status().as_u16();
+        let retry_after = resp
+            .headers()
+            .get("Retry-After")
+            .and_then(|v| v.to_str().ok())
+            .map(str::to_owned);
 
         match status {
             200 | 207 => {
@@ -518,9 +852,13 @@ impl SyncTransport for WebDavTransport {
                     .read_to_vec()
                     .unwrap_or_default();
                 let xml = String::from_utf8_lossy(&xml_bytes);
-                Ok(extract_webdav_propfind_filenames(&xml, dir_leaf))
+                Ok(extract_webdav_propfind_entries(&xml, dir_leaf))
             }
             401 | 403 => Err(SyncError::Unauthorized(format!("PROPFIND HTTP {status}"))),
+            429 | 503 => Err(SyncError::RateLimited {
+                retry_after_secs: parse_retry_after_secs(retry_after.as_deref()),
+                message: format!("PROPFIND HTTP {status}"),
+            }),
             _ => Ok(Vec::new()),
         }
     }
@@ -634,37 +972,6 @@ fn percent_encode_path_segment(segment: &str) -> String {
     out
 }
 
-fn percent_decode_str(raw: &str) -> String {
-    let bytes = raw.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut idx = 0usize;
-    while idx < bytes.len() {
-        if bytes[idx] == b'%'
-            && idx + 2 < bytes.len()
-            && let (Some(hi), Some(lo)) = (
-                decode_hex_nibble(bytes[idx + 1]),
-                decode_hex_nibble(bytes[idx + 2]),
-            )
-        {
-            out.push((hi << 4) | lo);
-            idx += 3;
-        } else {
-            out.push(bytes[idx]);
-            idx += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
-}
-
-const fn decode_hex_nibble(b: u8) -> Option<u8> {
-    match b {
-        b'0'..=b'9' => Some(b - b'0'),
-        b'a'..=b'f' => Some(b - b'a' + 10),
-        b'A'..=b'F' => Some(b - b'A' + 10),
-        _ => None,
-    }
-}
-
 /// Pure-safe Base64 encoder using `as_chunks::<3>()` for HTTP Basic Auth headers.
 pub(crate) fn encode_base64_standard(input: &[u8]) -> String {
     const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
@@ -695,93 +1002,6 @@ pub(crate) fn encode_base64_standard(input: &[u8]) -> String {
         _ => {}
     }
     out
-}
-
-/// Extracts direct child filenames from any WebDAV `207 Multi-Status` XML response (`<d:href>`,
-/// `<D:href>`, `<ns0:href>`, or `<href>`) without requiring a full XML DOM dependency.
-pub fn extract_webdav_propfind_filenames(xml: &str, current_dir_leaf: &str) -> Vec<String> {
-    let mut files = BTreeSet::new();
-    let lower = xml.to_ascii_lowercase();
-    let bytes = lower.as_bytes();
-    let mut cursor = 0usize;
-
-    while let Some(rel_lt) = lower[cursor..].find('<') {
-        let tag_start = cursor + rel_lt;
-        let Some(rel_gt) = lower[tag_start..].find('>') else {
-            break;
-        };
-        let tag_end = tag_start + rel_gt;
-        let tag_inner = lower[tag_start + 1..tag_end].trim();
-        cursor = tag_end + 1;
-
-        if tag_inner.starts_with('/') || tag_inner.ends_with('/') {
-            continue;
-        }
-        let tag_name = tag_inner.split_whitespace().next().unwrap_or("");
-        let local_name = tag_name.rsplit_once(':').map_or(tag_name, |(_, n)| n);
-        if local_name != "href" {
-            continue;
-        }
-
-        // Find matching closing `</...href...>` tag.
-        let mut close_search = cursor;
-        let mut value_end = None;
-        while let Some(close_rel) = lower[close_search..].find("</") {
-            let c_start = close_search + close_rel;
-            let Some(c_gt_rel) = lower[c_start..].find('>') else {
-                break;
-            };
-            let c_end = c_start + c_gt_rel;
-            let c_name = lower[c_start + 2..c_end].trim();
-            let c_local = c_name.rsplit_once(':').map_or(c_name, |(_, n)| n);
-            if c_local == "href" {
-                value_end = Some((c_start, c_end + 1));
-                break;
-            }
-            close_search = c_end + 1;
-            if close_search >= bytes.len() {
-                break;
-            }
-        }
-
-        let Some((val_end_idx, after_close)) = value_end else {
-            break;
-        };
-        let raw_href = xml[cursor..val_end_idx].trim();
-        cursor = after_close;
-
-        // Skip directory hrefs ending with `/` and strip scheme/authority if absolute URL.
-        if raw_href.is_empty() || raw_href.ends_with('/') {
-            continue;
-        }
-        let path_part = if let Some(scheme_pos) = raw_href.find("://") {
-            let after_auth = &raw_href[scheme_pos + 3..];
-            after_auth
-                .find('/')
-                .map_or("", |slash| &after_auth[slash..])
-        } else {
-            raw_href
-        };
-        let clean_path = path_part
-            .split(['?', '#'])
-            .next()
-            .unwrap_or("")
-            .trim_matches('/');
-        let leaf = clean_path.rsplit('/').next().unwrap_or("");
-        let decoded = percent_decode_str(leaf);
-        let decoded_trimmed = decoded.trim();
-        if !decoded_trimmed.is_empty()
-            && !decoded_trimmed.eq_ignore_ascii_case(current_dir_leaf)
-            && !decoded_trimmed.contains('/')
-            && !decoded_trimmed.contains('\\')
-            && decoded_trimmed != "."
-            && decoded_trimmed != ".."
-        {
-            files.insert(decoded_trimmed.to_owned());
-        }
-    }
-
-    files.into_iter().collect()
 }
 
 #[cfg(test)]
@@ -974,6 +1194,95 @@ mod tests {
             !trap_hit.load(Ordering::Acquire),
             "WebDAV transport must never follow HTTP 302 redirects to another target"
         );
+        Ok(())
+    }
+
+    #[test]
+    fn counterexample_propfind_entries_extract_etag_mtime_length_and_skip_collections() {
+        let sample_xml = r#"
+            <?xml version="1.0" encoding="utf-8"?>
+            <D:multistatus xmlns:D="DAV:">
+                <D:response>
+                    <D:href>/dav/ClipboardX-Sync/nodes/</D:href>
+                    <D:propstat><D:prop><D:resourcetype><D:collection/></D:resourcetype></D:prop></D:propstat>
+                </D:response>
+                <D:response>
+                    <D:href>/dav/ClipboardX-Sync/nodes/node-a.cxs</D:href>
+                    <D:propstat>
+                        <D:prop>
+                            <D:resourcetype/>
+                            <D:getetag>&quot;abc-123&quot;</D:getetag>
+                            <D:getlastmodified>Thu, 18 Dec 2026 00:10:00 GMT</D:getlastmodified>
+                            <D:getcontentlength>512</D:getcontentlength>
+                        </D:prop>
+                    </D:propstat>
+                </D:response>
+                <d:response xmlns:d="DAV:">
+                    <d:href>/dav/ClipboardX-Sync/nodes/node-b.cxs</d:href>
+                    <d:propstat>
+                        <d:prop>
+                            <d:resourcetype/>
+                            <d:getetag>"xyz-999"</d:getetag>
+                        </d:prop>
+                    </d:propstat>
+                </d:response>
+            </D:multistatus>
+        "#;
+        let entries = extract_webdav_propfind_entries(sample_xml, "nodes");
+        assert_eq!(entries.len(), 2);
+        assert_eq!(entries[0].name, "node-a.cxs");
+        assert_eq!(entries[0].etag.as_deref(), Some("\"abc-123\""));
+        assert_eq!(
+            entries[0].last_modified.as_deref(),
+            Some("Thu, 18 Dec 2026 00:10:00 GMT")
+        );
+        assert_eq!(entries[0].content_length, Some(512));
+        assert_eq!(entries[1].name, "node-b.cxs");
+        assert_eq!(entries[1].etag.as_deref(), Some("\"xyz-999\""));
+        assert_eq!(entries[1].content_length, None);
+    }
+
+    #[test]
+    fn counterexample_webdav_429_parses_retry_after_into_rate_limited_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use std::io::{Read, Write};
+        use std::net::TcpListener;
+
+        assert_eq!(parse_retry_after_secs(Some("42")), 42);
+        assert_eq!(parse_retry_after_secs(Some("0")), MIN_RATE_LIMIT_RETRY_SECS);
+        assert_eq!(
+            parse_retry_after_secs(Some("99999")),
+            MAX_RATE_LIMIT_RETRY_SECS
+        );
+        assert_eq!(parse_retry_after_secs(None), DEFAULT_RATE_LIMIT_RETRY_SECS);
+
+        let listener = TcpListener::bind("127.0.0.1:0")?;
+        let port = listener.local_addr()?.port();
+        let server = std::thread::spawn(move || {
+            if let Ok((mut stream, _)) = listener.accept() {
+                let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
+                let mut buf = [0u8; 1024];
+                let _ = stream.read(&mut buf);
+                let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 75\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
+                let _ = stream.write_all(resp.as_bytes());
+            }
+        });
+
+        let transport = WebDavTransport::new(
+            format!("http://127.0.0.1:{port}/dav"),
+            "user",
+            Zeroizing::new("secret".to_owned()),
+            "ClipboardX-Sync",
+        )?;
+        let err = transport.list_dir_entries("nodes").err();
+        let _ = server.join();
+        assert!(matches!(
+            err,
+            Some(SyncError::RateLimited {
+                retry_after_secs: 75,
+                ..
+            })
+        ));
         Ok(())
     }
 }

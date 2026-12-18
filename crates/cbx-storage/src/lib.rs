@@ -59,7 +59,7 @@ pub use history_sync::{
     GROUP_SYNC_OP_UUID_PREFIX, SYNC_INLINE_FORMAT_MAX_BYTES, SyncBatchEvent, SyncClipEnvelope,
     SyncFormatPayload, SyncGroupOp, collect_sync_batch_blob_hashes, sanitize_meta_json_for_sync,
 };
-pub use keyring::OsSecretStore;
+pub use keyring::{CachedDerivedSyncKey, OsSecretStore, StoredSyncCredentialsWithCache};
 pub use legacy_decrypt::{
     SQLITE3_PLAINTEXT_HEADER, create_legacy_encrypted_history_fixture,
     is_plaintext_or_new_sqlite_file, migrate_legacy_history_db_to_plaintext,

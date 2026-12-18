@@ -352,41 +352,44 @@ impl UiFontScale {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
 #[serde(rename_all = "snake_case")]
 pub enum WebDavSyncCadence {
-    /// Low-power conservative cadence (45s mutation debounce, 5m periodic pull, 3m error backoff).
+    /// Zero background timer: syncs only on explicit manual clicks or panel summon (when enabled).
+    #[serde(alias = "balanced")]
+    OnDemand,
+    /// Smart low-power default: 5s PushOnly after copy, 5s summon pull cooldown, 10m 1-RTT fallback pull.
     #[default]
     PowerSaver,
-    /// Balanced cross-device cadence (10s mutation debounce, 60s periodic pull, 60s error backoff).
-    Balanced,
-    /// Near-realtime cross-device cadence (3s mutation debounce, 20s periodic pull, 30s error backoff).
+    /// Realtime collaboration: 2s PushOnly after copy, 3s summon pull cooldown, 30s 1-RTT fallback pull.
     Realtime,
 }
 
 impl WebDavSyncCadence {
-    pub const ALL: &'static [Self] = &[Self::PowerSaver, Self::Balanced, Self::Realtime];
+    pub const ALL: &'static [Self] = &[Self::OnDemand, Self::PowerSaver, Self::Realtime];
 
-    /// Delay after a local clipboard mutation before pushing to WebDAV.
-    pub const fn mutation_debounce_secs(self) -> u64 {
+    /// Delay after a local clipboard mutation before executing a lightweight `PushOnly` upload.
+    /// Returns `None` in [`Self::OnDemand`] mode so no background push timer is armed.
+    pub const fn mutation_debounce_secs(self) -> Option<u64> {
         match self {
-            Self::PowerSaver => 45,
-            Self::Balanced => 10,
-            Self::Realtime => 3,
+            Self::OnDemand => None,
+            Self::PowerSaver => Some(5),
+            Self::Realtime => Some(2),
         }
     }
 
-    /// Periodic background pull interval when no local mutation occurred.
-    pub const fn periodic_interval_secs(self) -> u64 {
+    /// Periodic background 1-RTT pull interval when no local mutation occurred.
+    /// Returns `None` in [`Self::OnDemand`] mode so the background worker sleeps with zero wakeups.
+    pub const fn periodic_interval_secs(self) -> Option<u64> {
         match self {
-            Self::PowerSaver => 5 * 60,
-            Self::Balanced => 60,
-            Self::Realtime => 20,
+            Self::OnDemand => None,
+            Self::PowerSaver => Some(10 * 60),
+            Self::Realtime => Some(30),
         }
     }
 
-    /// Backoff delay after a failed background sync attempt.
+    /// Backoff delay after a failed background sync attempt (unless server supplies `Retry-After`).
     pub const fn retry_delay_secs(self) -> u64 {
         match self {
+            Self::OnDemand => 60,
             Self::PowerSaver => 3 * 60,
-            Self::Balanced => 60,
             Self::Realtime => 30,
         }
     }
@@ -394,18 +397,18 @@ impl WebDavSyncCadence {
     /// Minimum cooldown between panel-summon triggered background pulls.
     pub const fn summon_pull_cooldown_secs(self) -> u64 {
         match self {
-            Self::PowerSaver => 15,
-            Self::Balanced => 5,
+            Self::OnDemand => 5,
+            Self::PowerSaver => 5,
             Self::Realtime => 3,
         }
     }
 
-    /// Initial startup delay before the first background sync attempt.
-    pub const fn initial_delay_secs(self) -> u64 {
+    /// Initial startup delay before the first background pull check, or `None` in [`Self::OnDemand`].
+    pub const fn initial_delay_secs(self) -> Option<u64> {
         match self {
-            Self::PowerSaver => 30,
-            Self::Balanced => 10,
-            Self::Realtime => 5,
+            Self::OnDemand => None,
+            Self::PowerSaver => Some(15),
+            Self::Realtime => Some(5),
         }
     }
 }
