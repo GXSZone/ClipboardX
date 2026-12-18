@@ -8,11 +8,13 @@ use std::rc::Rc;
 use cbx_model::{AppConfig, LayoutSpec, ListItemStyle, RgbColor, ThemeId, ThemeMode};
 use cbx_ui_primitives::{
     ThemePalette, hex_to_hsla, inter_font_family, mono_font_family, parse_hex_str_hsla,
-    was_blind_drag_consumed,
+    reset_blind_drag_click_guard, was_blind_drag_consumed,
 };
 use gpui_kit::component::input::InputState;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, Entity, FontWeight, SharedString, Window, div, px};
+use gpui_kit::{
+    AnyElement, App, Context, Entity, FontWeight, MouseButton, SharedString, Window, div, px,
+};
 
 use crate::platform_bridge::ui_weight_bold;
 
@@ -64,9 +66,9 @@ impl SettingsView {
     ) {
         let display = hex.clone().unwrap_or_default();
         let input = if is_surface {
-            &self.surface_hex_input
+            &self.appearance.surface_hex_input
         } else {
-            &self.accent_hex_input
+            &self.appearance.accent_hex_input
         };
         input.update(cx, |s, cx| s.set_value(display, window, cx));
         self.runtime.update_config(|c| {
@@ -85,14 +87,14 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) {
         let input = if is_surface {
-            &self.surface_hex_input
+            &self.appearance.surface_hex_input
         } else {
-            &self.accent_hex_input
+            &self.appearance.accent_hex_input
         };
         let raw = input.read(cx).value().to_string();
         match parse_custom_hex_input(&raw) {
             ParsedCustomHex::Clear => {
-                self.custom_color_error = None;
+                self.appearance.custom_color_error = None;
                 self.runtime.update_config(|c| {
                     if is_surface {
                         c.portable.custom_surface_hex = None;
@@ -102,11 +104,11 @@ impl SettingsView {
                 });
             }
             ParsedCustomHex::Normalized(normalized) => {
-                self.custom_color_error = None;
+                self.appearance.custom_color_error = None;
                 self.set_custom_hex_slot(is_surface, Some(normalized), window, cx);
             }
             ParsedCustomHex::Invalid => {
-                self.custom_color_error =
+                self.appearance.custom_color_error =
                     Some(crate::t!("settings.appearance.custom_hex_invalid").into_owned());
             }
         }
@@ -212,7 +214,7 @@ impl SettingsView {
                     subtitle: &crate::t!("settings.appearance.custom_surface_short_sub"),
                     presets: CUSTOM_SURFACE_SWATCHES,
                     active_hex: cfg.portable.custom_surface_hex.as_deref(),
-                    input: &self.surface_hex_input,
+                    input: &self.appearance.surface_hex_input,
                     is_surface: true,
                 },
                 s,
@@ -226,7 +228,7 @@ impl SettingsView {
                     subtitle: &crate::t!("settings.appearance.custom_accent_short_sub"),
                     presets: CUSTOM_ACCENT_SWATCHES,
                     active_hex: cfg.portable.custom_accent_hex.as_deref(),
-                    input: &self.accent_hex_input,
+                    input: &self.appearance.accent_hex_input,
                     is_surface: false,
                 },
                 s,
@@ -338,7 +340,7 @@ impl SettingsView {
                 palette,
             ))
             .child(custom_colors_row)
-            .when_some(self.custom_color_error.clone(), |el, err| {
+            .when_some(self.appearance.custom_color_error.clone(), |el, err| {
                 el.child(status_banner(
                     err,
                     palette.accent_red_soft,
@@ -489,9 +491,12 @@ impl SettingsView {
                                 .flex()
                                 .items_center()
                                 .justify_center()
+                                .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                    reset_blind_drag_click_guard();
+                                })
                                 .on_click(cx.listener(move |this, _, win, cx| {
                                     if !was_blind_drag_consumed() {
-                                        this.custom_color_error = None;
+                                        this.appearance.custom_color_error = None;
                                         this.set_custom_hex_slot(
                                             is_surface,
                                             Some(hex_str.to_owned()),
@@ -560,7 +565,7 @@ impl SettingsView {
                     false,
                     s,
                     cx.listener(move |this, _, win, cx| {
-                        this.custom_color_error = None;
+                        this.appearance.custom_color_error = None;
                         this.set_custom_hex_slot(is_surface, None, win, cx);
                         cx.notify();
                     }),
@@ -714,6 +719,9 @@ fn miniature_theme_card(
         .flex()
         .flex_col()
         .gap(px(spx(s, 5.0)))
+        .on_mouse_down(MouseButton::Left, |_, _, _| {
+            reset_blind_drag_click_guard();
+        })
         .on_click(move |ev, win, cx| {
             if !was_blind_drag_consumed() {
                 on_click(ev, win, cx);

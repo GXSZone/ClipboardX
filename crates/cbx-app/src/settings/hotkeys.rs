@@ -7,10 +7,11 @@ use std::rc::Rc;
 
 use cbx_model::{AppConfig, HotkeyTriggerMode, LayoutSpec, MouseTriggerButton};
 use cbx_ui_primitives::{
-    ThemePalette, inter_font_family, mono_font_family, was_blind_drag_consumed,
+    ThemePalette, inter_font_family, mono_font_family, reset_blind_drag_click_guard,
+    was_blind_drag_consumed,
 };
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, FontWeight, Window, div, px};
+use gpui_kit::{AnyElement, App, Context, FontWeight, MouseButton, Window, div, px};
 
 use crate::platform_bridge::ui_weight_bold;
 use crate::runtime::HotkeySlot;
@@ -47,7 +48,7 @@ impl SettingsView {
                 s,
                 cx.listener(move |this, _, _, cx| {
                     this.stop_hotkey_recording();
-                    this.hotkey_error = rt_reset.reset_default_hotkeys().err();
+                    this.hotkeys.error = rt_reset.reset_default_hotkeys().err();
                     cx.notify();
                 }),
             )
@@ -60,7 +61,7 @@ impl SettingsView {
                     label,
                     combo,
                     primary,
-                    self.recording_hotkey == Some(slot),
+                    self.hotkeys.recording_hotkey == Some(slot),
                     disabled,
                     s,
                     palette,
@@ -237,7 +238,7 @@ impl SettingsView {
                                 } else {
                                     None
                                 };
-                                this.hotkey_error = target_hotkey.and_then(|spec| {
+                                this.hotkeys.error = target_hotkey.and_then(|spec| {
                                     this.runtime
                                         .update_hotkey(HotkeySlot::Toggle, spec.to_owned())
                                         .err()
@@ -251,7 +252,7 @@ impl SettingsView {
                                 });
                             }
                             Err(err) => {
-                                this.hotkey_error = Some(err.to_string());
+                                this.hotkeys.error = Some(err.to_string());
                             }
                         }
                         cx.notify();
@@ -359,7 +360,7 @@ impl SettingsView {
                 palette,
             ))
             .child(cards_grid)
-            .when_some(self.hotkey_error.clone(), |el, err| {
+            .when_some(self.hotkeys.error.clone(), |el, err| {
                 el.child(status_banner(
                     err,
                     palette.accent_red_soft,
@@ -369,7 +370,7 @@ impl SettingsView {
                 ))
             })
             .when_some(
-                runtime_issue.filter(|_| self.hotkey_error.is_none() && !disabled),
+                runtime_issue.filter(|_| self.hotkeys.error.is_none() && !disabled),
                 |el, issue| {
                     el.child(status_banner(
                         issue,
@@ -476,6 +477,9 @@ fn hotkey_record_card(
         .items_start()
         .justify_between()
         .gap(px(spx(ui_scale, 8.0)))
+        .on_mouse_down(MouseButton::Left, |_, _, _| {
+            reset_blind_drag_click_guard();
+        })
         .on_click(move |ev, win, cx| {
             if !disabled && !was_blind_drag_consumed() {
                 on_click(ev, win, cx);

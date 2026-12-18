@@ -5,9 +5,9 @@
 use std::rc::Rc;
 
 use cbx_model::{AppConfig, LayoutSpec};
-use cbx_ui_primitives::{ThemePalette, was_blind_drag_consumed};
+use cbx_ui_primitives::{ThemePalette, reset_blind_drag_click_guard, was_blind_drag_consumed};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, Context, FontWeight, SharedString, Window, div, px};
+use gpui_kit::{AnyElement, Context, FontWeight, MouseButton, SharedString, Window, div, px};
 
 use crate::focus_driver::focus_text_input;
 use crate::platform_bridge::ui_weight_bold;
@@ -44,7 +44,7 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let raw = self.ignore_regex_input.read(cx).value().to_string();
+        let raw = self.privacy.ignore_regex_input.read(cx).value().to_string();
         let mut candidate_list = self
             .runtime
             .snapshot_config()
@@ -59,13 +59,14 @@ impl SettingsView {
                         &added,
                     );
                 });
-                self.ignore_regex_input
+                self.privacy
+                    .ignore_regex_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
-                self.ignore_regex_error = None;
-                self.ignore_regex_adding = false;
+                self.privacy.ignore_regex_error = None;
+                self.privacy.ignore_regex_adding = false;
             }
             Err(err) => {
-                self.ignore_regex_error = Some(format_ignore_regex_error(&err));
+                self.privacy.ignore_regex_error = Some(format_ignore_regex_error(&err));
             }
         }
         cx.notify();
@@ -76,15 +77,16 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let raw = self.ignore_title_input.read(cx).value().to_string();
+        let raw = self.privacy.ignore_title_input.read(cx).value().to_string();
         let trimmed = raw.trim().to_owned();
         if !trimmed.is_empty() {
             self.runtime.update_config(|cfg| {
                 push_unique_ignored_window_title(&mut cfg.portable.ignored_window_titles, trimmed);
             });
-            self.ignore_title_input
+            self.privacy
+                .ignore_title_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
-            self.ignore_title_adding = false;
+            self.privacy.ignore_title_adding = false;
             cx.notify();
         }
     }
@@ -102,7 +104,7 @@ impl SettingsView {
                         view.runtime.update_config(|cfg| {
                             push_unique_blacklist_app(&mut cfg.portable.app_blacklist, name);
                         });
-                        view.blacklist_adding = false;
+                        view.privacy.blacklist_adding = false;
                         cx.notify();
                     }
                 }
@@ -270,13 +272,19 @@ impl SettingsView {
             Some(bold),
             s,
             cx.listener(|this, _, window, cx| {
-                let pending = this.ignore_regex_input.read(cx).value().trim().to_owned();
+                let pending = this
+                    .privacy
+                    .ignore_regex_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_owned();
                 if !pending.is_empty() {
                     this.submit_ignore_regex_rule(window, cx);
                 } else {
-                    this.ignore_regex_adding = true;
-                    this.ignore_regex_error = None;
-                    focus_text_input(&this.ignore_regex_input, None, window, cx);
+                    this.privacy.ignore_regex_adding = true;
+                    this.privacy.ignore_regex_error = None;
+                    focus_text_input(&this.privacy.ignore_regex_input, None, window, cx);
                     cx.notify();
                 }
             }),
@@ -292,7 +300,7 @@ impl SettingsView {
         )
         .child(recessed_input_slot(
             "regex-input-shield",
-            &self.ignore_regex_input,
+            &self.privacy.ignore_regex_input,
             26.0,
             SettingsTypography::CONTROL_LABEL_PX,
             true,
@@ -300,7 +308,7 @@ impl SettingsView {
             s,
             palette,
         ))
-        .when_some(self.ignore_regex_error.clone(), |el, err| {
+        .when_some(self.privacy.ignore_regex_error.clone(), |el, err| {
             el.child(
                 div()
                     .text_size(px(spx(s, SettingsTypography::HINT_PX)))
@@ -351,12 +359,18 @@ impl SettingsView {
             Some(bold),
             s,
             cx.listener(|this, _, window, cx| {
-                let pending = this.ignore_title_input.read(cx).value().trim().to_owned();
+                let pending = this
+                    .privacy
+                    .ignore_title_input
+                    .read(cx)
+                    .value()
+                    .trim()
+                    .to_owned();
                 if !pending.is_empty() {
                     this.submit_ignored_window_title_rule(window, cx);
                 } else {
-                    this.ignore_title_adding = true;
-                    focus_text_input(&this.ignore_title_input, None, window, cx);
+                    this.privacy.ignore_title_adding = true;
+                    focus_text_input(&this.privacy.ignore_title_input, None, window, cx);
                     cx.notify();
                 }
             }),
@@ -372,7 +386,7 @@ impl SettingsView {
         )
         .child(recessed_input_slot(
             "title-input-shield",
-            &self.ignore_title_input,
+            &self.privacy.ignore_title_input,
             26.0,
             SettingsTypography::CONTROL_LABEL_PX,
             false,
@@ -448,7 +462,8 @@ impl SettingsView {
             ))
             .into_any_element();
 
-        let available_apps = filter_available_apps(&self.running_apps, &cfg.portable.app_blacklist);
+        let available_apps =
+            filter_available_apps(&self.privacy.running_apps, &cfg.portable.app_blacklist);
         let blacklist_card =
             bento_subcard(9.0, 11.0, 7.0, LayoutSpec::SETTINGS_CARD_RADIUS, s, palette)
                 .child(
@@ -489,20 +504,25 @@ impl SettingsView {
                             Some(bold),
                             s,
                             cx.listener(|this, _, window, cx| {
-                                this.blacklist_adding = !this.blacklist_adding;
-                                if this.blacklist_adding {
-                                    this.running_apps = this
+                                this.privacy.blacklist_adding = !this.privacy.blacklist_adding;
+                                if this.privacy.blacklist_adding {
+                                    this.privacy.running_apps = this
                                         .runtime
                                         .platform
                                         .window_focus
                                         .list_running_desktop_apps();
-                                    focus_text_input(&this.blacklist_input, None, window, cx);
+                                    focus_text_input(
+                                        &this.privacy.blacklist_input,
+                                        None,
+                                        window,
+                                        cx,
+                                    );
                                 }
                                 cx.notify();
                             }),
                         )),
                 )
-                .when(self.blacklist_adding, |el| {
+                .when(self.privacy.blacklist_adding, |el| {
                     let rt_submit = Rc::clone(&self.runtime);
                     el.child(
                         div()
@@ -512,7 +532,7 @@ impl SettingsView {
                             .gap(px(spx(s, 6.0)))
                             .child(div().flex_1().min_w_0().child(recessed_input_slot(
                                 "bl-input-shield",
-                                &self.blacklist_input,
+                                &self.privacy.blacklist_input,
                                 26.0,
                                 SettingsTypography::CONTROL_LABEL_PX,
                                 false,
@@ -533,8 +553,13 @@ impl SettingsView {
                                 false,
                                 s,
                                 cx.listener(move |this, _, win, cx| {
-                                    let raw =
-                                        this.blacklist_input.read(cx).value().trim().to_owned();
+                                    let raw = this
+                                        .privacy
+                                        .blacklist_input
+                                        .read(cx)
+                                        .value()
+                                        .trim()
+                                        .to_owned();
                                     if !raw.is_empty() {
                                         rt_submit.update_config(|c| {
                                             push_unique_blacklist_app(
@@ -542,9 +567,10 @@ impl SettingsView {
                                                 raw,
                                             );
                                         });
-                                        this.blacklist_input
+                                        this.privacy
+                                            .blacklist_input
                                             .update(cx, |st, cx| st.set_value("", win, cx));
-                                        this.blacklist_adding = false;
+                                        this.privacy.blacklist_adding = false;
                                         cx.notify();
                                     }
                                 }),
@@ -572,6 +598,9 @@ impl SettingsView {
                                             .text_size(px(spx(s, SettingsTypography::HINT_PX)))
                                             .line_height(px(spx(s, SettingsTypography::HINT_LH)))
                                             .text_color(palette.text_secondary)
+                                            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                                reset_blind_drag_click_guard();
+                                            })
                                             .on_click(cx.listener(move |this, _, _, cx| {
                                                 if was_blind_drag_consumed() {
                                                     return;
@@ -583,7 +612,7 @@ impl SettingsView {
                                                         name,
                                                     );
                                                 });
-                                                this.blacklist_adding = false;
+                                                this.privacy.blacklist_adding = false;
                                                 cx.notify();
                                             }))
                                             .child(chip_label)

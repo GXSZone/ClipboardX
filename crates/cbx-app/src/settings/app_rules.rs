@@ -4,10 +4,13 @@
 use std::rc::Rc;
 
 use cbx_model::{AppConfig, AppPasteFormatMode, AppPasteRule, AppPasteShortcutMode, LayoutSpec};
-use cbx_ui_primitives::{ThemePalette, mono_font_family, was_blind_drag_consumed};
+use cbx_ui_primitives::{
+    ThemePalette, mono_font_family, reset_blind_drag_click_guard, was_blind_drag_consumed,
+};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Context, FontWeight, Hsla, SharedString, Window, div, px,
+    AnyElement, App, ClickEvent, Context, FontWeight, Hsla, MouseButton, SharedString, Window, div,
+    px,
 };
 
 use crate::focus_driver::focus_text_input;
@@ -122,8 +125,10 @@ impl SettingsView {
             }),
         );
 
-        let running_candidates =
-            available_running_apps_for_rules(&self.running_apps, &cfg.portable.app_paste_rules);
+        let running_candidates = available_running_apps_for_rules(
+            &self.privacy.running_apps,
+            &cfg.portable.app_paste_rules,
+        );
 
         let mut card = bento_subcard(
             SettingsTypography::CARD_PAD_Y,
@@ -187,6 +192,9 @@ impl SettingsView {
                         .text_size(px(spx(s, SettingsTypography::BADGE_PX)))
                         .line_height(px(spx(s, SettingsTypography::BADGE_LH)))
                         .text_color(palette.text_secondary)
+                        .on_mouse_down(MouseButton::Left, |_, _, _| {
+                            reset_blind_drag_click_guard();
+                        })
                         .on_click(cx.listener(move |_, _, _, cx| {
                             if !was_blind_drag_consumed() {
                                 let name = target_app.clone();
@@ -298,6 +306,9 @@ impl SettingsView {
                     .flex()
                     .items_center()
                     .gap(px(spx(s, 6.0)))
+                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                        reset_blind_drag_click_guard();
+                    })
                     .on_click(cx.listener(move |_, _, _, cx| {
                         if !was_blind_drag_consumed() {
                             rt_toggle.mutate_app_paste_rules(|rules| {
@@ -444,6 +455,9 @@ fn rule_pill_btn(
         .line_height(px(spx(ui_scale, SettingsTypography::BADGE_LH)))
         .font_weight(weight)
         .text_color(fg)
+        .on_mouse_down(MouseButton::Left, |_, _, _| {
+            reset_blind_drag_click_guard();
+        })
         .on_click(move |ev, win, cx| {
             if !was_blind_drag_consumed() {
                 on_click(ev, win, cx);

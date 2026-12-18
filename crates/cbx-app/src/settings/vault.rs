@@ -27,48 +27,77 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let old_pass =
-            zeroize::Zeroizing::new(self.vault_old_pass_input.read(cx).value().to_string());
-        let new_pass =
-            zeroize::Zeroizing::new(self.vault_new_pass_input.read(cx).value().to_string());
-        match self
-            .runtime
-            .change_or_attach_vault_passphrase(old_pass.as_bytes(), new_pass.as_bytes())
-        {
-            Ok(()) => {
-                self.vault_old_pass_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                self.vault_new_pass_input
-                    .update(cx, |s, cx| s.set_value("", window, cx));
-                self.vault_pass_changing = false;
-                let msg = crate::t!("settings.vault_privacy.pass_updated").into_owned();
-                self.vault_pass_status = Some((msg.clone(), true));
-                self.focus_self(window, cx);
-                self.show_feedback_toast(msg, false, cx);
-            }
-            Err(kind) => {
-                let msg = match kind {
-                    cbx_engine::VaultFailureKind::PassphraseTooShort => {
-                        crate::t!("vault.passphrase_too_short").into_owned()
-                    }
-                    cbx_engine::VaultFailureKind::KeyMismatch => {
-                        crate::t!("vault.key_mismatch").into_owned()
-                    }
-                    cbx_engine::VaultFailureKind::Locked => {
-                        crate::t!("vault.status_locked_pill").into_owned()
-                    }
-                    cbx_engine::VaultFailureKind::WrongPassphrase
-                    | cbx_engine::VaultFailureKind::Other(_) => {
-                        crate::t!("vault.wrong_passphrase").into_owned()
-                    }
-                };
-                self.vault_pass_status = Some((msg.clone(), false));
-                if kind != cbx_engine::VaultFailureKind::PassphraseTooShort {
-                    self.show_feedback_toast(msg, true, cx);
-                }
-            }
+        if self.vault.pass_submitting {
+            return;
         }
+        let old_pass =
+            zeroize::Zeroizing::new(self.vault.old_pass_input.read(cx).value().to_string());
+        let new_pass =
+            zeroize::Zeroizing::new(self.vault.new_pass_input.read(cx).value().to_string());
+        if new_pass.len() < 4 {
+            let msg = crate::t!("vault.passphrase_too_short").into_owned();
+            self.vault.pass_status = Some((msg, false));
+            cx.notify();
+            return;
+        }
+        self.vault.pass_submitting = true;
+        self.vault.pass_status = None;
         cx.notify();
+
+        let engine = self.runtime.engine.clone();
+        let plan = self.runtime.prepare_vault_passphrase_change();
+        self.run_settings_background_job_in(
+            window,
+            cx,
+            move || {
+                crate::runtime::services::execute_vault_passphrase_change(
+                    &engine,
+                    plan,
+                    old_pass.as_bytes(),
+                    new_pass.as_bytes(),
+                )
+            },
+            |view, result, window, cx| {
+                view.vault.pass_submitting = false;
+                match result {
+                    Ok(()) => {
+                        view.vault
+                            .old_pass_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        view.vault
+                            .new_pass_input
+                            .update(cx, |s, cx| s.set_value("", window, cx));
+                        view.vault.pass_changing = false;
+                        let msg = crate::t!("settings.vault_privacy.pass_updated").into_owned();
+                        view.vault.pass_status = Some((msg.clone(), true));
+                        view.focus_self(window, cx);
+                        view.show_feedback_toast(msg, false, cx);
+                    }
+                    Err(kind) => {
+                        let msg = match kind {
+                            cbx_engine::VaultFailureKind::PassphraseTooShort => {
+                                crate::t!("vault.passphrase_too_short").into_owned()
+                            }
+                            cbx_engine::VaultFailureKind::KeyMismatch => {
+                                crate::t!("vault.key_mismatch").into_owned()
+                            }
+                            cbx_engine::VaultFailureKind::Locked => {
+                                crate::t!("vault.status_locked_pill").into_owned()
+                            }
+                            cbx_engine::VaultFailureKind::WrongPassphrase
+                            | cbx_engine::VaultFailureKind::Other(_) => {
+                                crate::t!("vault.wrong_passphrase").into_owned()
+                            }
+                        };
+                        view.vault.pass_status = Some((msg.clone(), false));
+                        if kind != cbx_engine::VaultFailureKind::PassphraseTooShort {
+                            view.show_feedback_toast(msg, true, cx);
+                        }
+                    }
+                }
+                cx.notify();
+            },
+        );
     }
 
     /// Renders the Account Vault settings page.
@@ -166,13 +195,13 @@ impl SettingsView {
                         false,
                         s,
                         cx.listener(move |this, _, window, cx| {
-                            this.vault_pass_changing = !this.vault_pass_changing;
-                            this.vault_pass_status = None;
-                            if this.vault_pass_changing {
+                            this.vault.pass_changing = !this.vault.pass_changing;
+                            this.vault.pass_status = None;
+                            if this.vault.pass_changing {
                                 let target = if has_envelope {
-                                    &this.vault_old_pass_input
+                                    &this.vault.old_pass_input
                                 } else {
-                                    &this.vault_new_pass_input
+                                    &this.vault.new_pass_input
                                 };
                                 focus_text_input(target, None, window, cx);
                             }
@@ -304,10 +333,10 @@ impl SettingsView {
             .flex_col()
             .gap(px(spx(s, 10.0)))
             .child(status_card)
-            .when(self.vault_pass_changing, |el| {
+            .when(self.vault.pass_changing, |el| {
                 el.child(self.render_passphrase_form(has_envelope, s, bold, palette, cx))
             })
-            .when_some(self.vault_pass_status.clone(), |el, (msg, ok)| {
+            .when_some(self.vault.pass_status.clone(), |el, (msg, ok)| {
                 let (bg, fg) = if ok {
                     (palette.accent_green_soft, palette.accent_green_ink)
                 } else {
@@ -375,7 +404,7 @@ impl SettingsView {
         .when(has_envelope, |card| {
             card.child(recessed_input_slot(
                 "vault-old-pass-shield",
-                &self.vault_old_pass_input,
+                &self.vault.old_pass_input,
                 28.0,
                 10.0,
                 false,
@@ -392,7 +421,7 @@ impl SettingsView {
                 .gap(px(spx(ui_scale, 6.0)))
                 .child(div().flex_1().min_w_0().child(recessed_input_slot(
                     "vault-new-pass-shield",
-                    &self.vault_new_pass_input,
+                    &self.vault.new_pass_input,
                     28.0,
                     10.0,
                     false,
@@ -409,7 +438,7 @@ impl SettingsView {
                     palette.accent_blue,
                     palette.accent_on_primary,
                     bold_weight,
-                    false,
+                    self.vault.pass_submitting,
                     false,
                     ui_scale,
                     cx.listener(|this, _, win, cx| {

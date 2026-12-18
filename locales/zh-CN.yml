@@ -682,6 +682,7 @@ settings:
     release_notes_title: "版本更新日志"
     check_now: "检测更新"
     checking: "正在检查 GitHub Releases..."
+    connecting_btn: "连接中..."
     download_btn: "下载验签"
     downloading: "正在下载并校验 Ed25519 + SHA-256..."
     restart_install: "重启更新"

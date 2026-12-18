@@ -5,12 +5,12 @@ use std::rc::Rc;
 
 use cbx_model::{LayoutSpec, VaultUnlockPolicy};
 use cbx_ui_primitives::{
-    AppIcon, KitIcon, ThemePalette, app_icon, input_shield, kit_icon, mono_font_family, spx,
-    was_blind_drag_consumed,
+    AppIcon, KitIcon, ThemePalette, app_icon, input_shield, kit_icon, mono_font_family,
+    reset_blind_drag_click_guard, spx, was_blind_drag_consumed,
 };
 use gpui_kit::component::input::Input;
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, FontWeight, div, px};
+use gpui_kit::{AnyElement, FontWeight, MouseButton, div, px};
 
 use crate::platform_bridge::ui_weight_bold;
 
@@ -130,6 +130,9 @@ pub(super) fn render_locked_card(
                 .flex()
                 .items_center()
                 .justify_center()
+                .on_mouse_down(MouseButton::Left, |_, _, _| {
+                    reset_blind_drag_click_guard();
+                })
                 .on_click(move |_, win, cx| {
                     if !was_blind_drag_consumed() {
                         on_toggle_mask(win, cx);
@@ -228,6 +231,9 @@ pub(super) fn render_locked_card(
                 .line_height(px(spx(s, 15.5)))
                 .font_weight(ui_weight_bold())
                 .text_color(palette.accent_on_primary)
+                .on_mouse_down(MouseButton::Left, |_, _, _| {
+                    reset_blind_drag_click_guard();
+                })
                 .on_click(move |_, window, cx| {
                     if !was_blind_drag_consumed() {
                         on_unlock(window, cx);
@@ -249,6 +255,9 @@ pub(super) fn render_locked_card(
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(palette.accent_blue)
                     .text_center()
+                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                        reset_blind_drag_click_guard();
+                    })
                     .on_click(move |_, window, cx| {
                         if !was_blind_drag_consumed() {
                             on_trusted(window, cx);
@@ -285,6 +294,9 @@ pub(super) fn render_locked_card(
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(palette.accent_red)
                     .text_center()
+                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                        reset_blind_drag_click_guard();
+                    })
                     .on_click(move |_, window, cx| {
                         if !was_blind_drag_consumed() {
                             on_reset(window, cx);

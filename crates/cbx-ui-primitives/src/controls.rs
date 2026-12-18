@@ -11,8 +11,8 @@ use cbx_model::{
 use gpui_kit::component::input::{Textarea, TextareaState};
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Div, ElementId, Entity, FontWeight, Hsla, KeyDownEvent,
-    MouseButton, SharedString, Styled, Window, div, px, relative,
+    AnyElement, App, ClickEvent, Div, ElementId, Entity, Hsla, KeyDownEvent, MouseButton,
+    SharedString, Styled, Window, div, px, relative,
 };
 
 use crate::theme::ThemePalette;
@@ -58,7 +58,7 @@ static WINDOW_INPUT_ARBITER: OnceLock<Mutex<WindowInputArbiter>> = OnceLock::new
 
 /// Invokes `f` under the process-wide [`WindowInputArbiter`] lock so blind window dragging,
 /// text-input selection shielding, and hotkey-hold focus guards share one SSOT state machine.
-pub fn with_input_arbiter<R>(f: impl FnOnce(&mut WindowInputArbiter) -> R) -> R {
+fn with_input_arbiter<R>(f: impl FnOnce(&mut WindowInputArbiter) -> R) -> R {
     let lock = WINDOW_INPUT_ARBITER.get_or_init(|| Mutex::new(WindowInputArbiter::new()));
     let mut guard = lock.lock().unwrap_or_else(PoisonError::into_inner);
     f(&mut guard)
@@ -267,154 +267,7 @@ pub type CloseCallback = Rc<dyn Fn(&mut Window, &mut App)>;
 /// Shared segmented control click handler signature.
 pub type SegmentClickHandler = Rc<dyn Fn(&ClickEvent, &mut Window, &mut App)>;
 
-/// Renders a compact borderless section title header with an optional trailing accessory element.
-pub fn section_header(
-    label: &str,
-    right: Option<AnyElement>,
-    palette: &ThemePalette,
-) -> AnyElement {
-    div()
-        .w_full()
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(8.0))
-        .child(
-            div()
-                .text_size(px(10.0))
-                .line_height(px(13.0))
-                .font_weight(FontWeight::MEDIUM)
-                .text_color(palette.text_muted)
-                .child(label.to_owned()),
-        )
-        .when_some(right, |el, node| el.child(node))
-        .into_any_element()
-}
-
-/// Constructs a zero-border rounded Bento subcard container (`bg_subcard`, `r=10`).
-pub fn soft_group(pad_y: f32, pad_x: f32, gap: f32, palette: &ThemePalette) -> Div {
-    div()
-        .w_full()
-        .rounded(px(LayoutSpec::SETTINGS_CARD_RADIUS))
-        .bg(palette.bg_subcard)
-        .px(px(pad_x))
-        .py(px(pad_y))
-        .flex()
-        .flex_col()
-        .gap(px(gap))
-}
-
-/// Renders a compact locale / mode toggle pill guarded against blind-drag click leakage.
-pub fn lang_pill(
-    id: &'static str,
-    label: &'static str,
-    active: bool,
-    palette: &ThemePalette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    div()
-        .id(id)
-        .cursor_pointer()
-        .flex_1()
-        .h(px(17.0))
-        .rounded(px(5.5))
-        .bg(if active {
-            palette.bg_subcard
-        } else {
-            gpui_kit::transparent_black()
-        })
-        .when(active, |el| el.shadow(palette.segmented_pill_shadows()))
-        .flex()
-        .items_center()
-        .justify_center()
-        .text_size(px(9.2))
-        .line_height(px(12.0))
-        .font_weight(if active {
-            FontWeight::BOLD
-        } else {
-            FontWeight::MEDIUM
-        })
-        .text_color(if active {
-            palette.accent_blue
-        } else {
-            palette.text_muted
-        })
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            reset_blind_drag_click_guard();
-            cx.stop_propagation();
-        })
-        .on_click(move |ev, win, cx| {
-            if !was_blind_drag_consumed() {
-                on_click(ev, win, cx);
-            }
-        })
-        .child(label)
-        .into_any_element()
-}
-
-/// Renders a zero-border segmented pill bar across `items`.
-pub fn clean_segment_bar(
-    track_bg: Hsla,
-    items: Vec<(String, bool, SegmentClickHandler)>,
-    palette: &ThemePalette,
-) -> AnyElement {
-    div()
-        .w_full()
-        .rounded(px(7.0))
-        .bg(track_bg)
-        .p(px(2.0))
-        .flex()
-        .items_center()
-        .gap(px(2.0))
-        .children(
-            items
-                .into_iter()
-                .enumerate()
-                .map(|(idx, (label, active, cb))| {
-                    div()
-                        .id(SharedString::from(format!("clean-seg-{idx}-{label}")))
-                        .cursor_pointer()
-                        .flex_1()
-                        .py(px(3.5))
-                        .px(px(10.0))
-                        .rounded(px(5.5))
-                        .bg(if active {
-                            palette.bg_subcard
-                        } else {
-                            gpui_kit::transparent_black()
-                        })
-                        .when(active, |el| el.shadow(palette.segmented_pill_shadows()))
-                        .hover(|s| if active { s } else { s.bg(palette.bg_hover) })
-                        .flex()
-                        .items_center()
-                        .justify_center()
-                        .text_size(px(9.5))
-                        .line_height(px(12.0))
-                        .font_weight(if active {
-                            FontWeight::BOLD
-                        } else {
-                            FontWeight::MEDIUM
-                        })
-                        .text_color(if active {
-                            palette.accent_blue
-                        } else {
-                            palette.text_muted
-                        })
-                        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-                            reset_blind_drag_click_guard();
-                            cx.stop_propagation();
-                        })
-                        .on_click(move |ev, win, cx| {
-                            if !was_blind_drag_consumed() {
-                                cb(ev, win, cx);
-                            }
-                        })
-                        .child(label)
-                }),
-        )
-        .into_any_element()
-}
-
+/// Renders a scaled borderless pill toggle track without wiring click handlers.
 pub fn scaled_toggle_track(enabled: bool, ui_scale: f32, palette: &ThemePalette) -> Div {
     div()
         .w(px(spx(ui_scale, LayoutSpec::TOGGLE_WIDTH)))
@@ -437,101 +290,6 @@ pub fn scaled_toggle_track(enabled: bool, ui_scale: f32, palette: &ThemePalette)
                 .rounded(px(999.0))
                 .bg(gpui_kit::rgb(0xFFFFFF)),
         )
-}
-
-fn toggle_track(enabled: bool, palette: &ThemePalette) -> Div {
-    scaled_toggle_track(enabled, 1.0, palette)
-}
-
-/// Renders a standalone pill toggle switch guarded against blind-drag click leakage.
-pub fn toggle_switch(
-    id: &'static str,
-    enabled: bool,
-    palette: &ThemePalette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    toggle_track(enabled, palette)
-        .id(id)
-        .cursor_pointer()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            reset_blind_drag_click_guard();
-            cx.stop_propagation();
-        })
-        .on_click(move |ev, win, cx| {
-            if !was_blind_drag_consumed() {
-                on_click(ev, win, cx);
-            }
-        })
-        .into_any_element()
-}
-
-/// Renders a full-width labeled toggle preference row.
-pub fn clean_toggle_row(
-    id: &'static str,
-    label: &str,
-    sublabel: &str,
-    enabled: bool,
-    palette: &ThemePalette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    clean_toggle_row_stateful(id, label, sublabel, enabled, false, palette, on_click)
-}
-
-/// Renders a full-width labeled toggle preference row with explicit `disabled` gating.
-pub fn clean_toggle_row_stateful(
-    id: &'static str,
-    label: &str,
-    sublabel: &str,
-    enabled: bool,
-    disabled: bool,
-    palette: &ThemePalette,
-    on_click: impl Fn(&ClickEvent, &mut Window, &mut App) + 'static,
-) -> AnyElement {
-    div()
-        .id(id)
-        .when(!disabled, |el| el.cursor_pointer())
-        .when(disabled, |el| el.opacity(0.55))
-        .w_full()
-        .on_mouse_down(MouseButton::Left, |_, _, cx| {
-            reset_blind_drag_click_guard();
-            cx.stop_propagation();
-        })
-        .on_click(move |ev, win, cx| {
-            if !disabled && !was_blind_drag_consumed() {
-                on_click(ev, win, cx);
-            }
-        })
-        .flex()
-        .items_center()
-        .justify_between()
-        .gap(px(12.0))
-        .child(
-            div()
-                .flex_1()
-                .min_w_0()
-                .flex()
-                .flex_col()
-                .gap(px(2.0))
-                .child(
-                    div()
-                        .text_size(px(12.0))
-                        .line_height(px(16.0))
-                        .font_weight(FontWeight::MEDIUM)
-                        .text_color(palette.text_primary)
-                        .truncate()
-                        .child(label.to_owned()),
-                )
-                .child(
-                    div()
-                        .text_size(px(10.0))
-                        .line_height(px(14.0))
-                        .text_color(palette.text_muted)
-                        .truncate()
-                        .child(sublabel.to_owned()),
-                ),
-        )
-        .child(toggle_track(enabled, palette))
-        .into_any_element()
 }
 
 /// Advances `current` cyclically to the next element in `options`.

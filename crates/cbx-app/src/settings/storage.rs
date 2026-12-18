@@ -7,10 +7,11 @@ use std::rc::Rc;
 
 use cbx_model::{AppConfig, LayoutSpec, Locale, SettingsTab};
 use cbx_ui_primitives::{
-    KitIcon, ThemePalette, kit_icon, mono_font_family, was_blind_drag_consumed,
+    KitIcon, ThemePalette, kit_icon, mono_font_family, reset_blind_drag_click_guard,
+    was_blind_drag_consumed,
 };
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Context, FontWeight, Hsla, Window, div, px};
+use gpui_kit::{AnyElement, App, Context, FontWeight, Hsla, MouseButton, Window, div, px};
 
 use crate::platform_bridge::ui_weight_bold;
 use crate::runtime::{StorageBreakdown, UiEvent};
@@ -34,9 +35,9 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) {
         if also_retention {
-            self.retention_action_status = Some((msg.clone(), is_err));
+            self.storage.retention_action_status = Some((msg.clone(), is_err));
         }
-        self.storage_status = Some((msg.clone(), is_err));
+        self.storage.status = Some((msg.clone(), is_err));
         self.show_feedback_toast(msg, is_err, cx);
     }
 
@@ -49,32 +50,43 @@ impl SettingsView {
             if let Ok(Ok(Some(path))) = rx.await {
                 let _ = this.update(cx, |view, cx| {
                     let pass_str =
-                        zeroize::Zeroizing::new(view.cbx_pass_input.read(cx).value().to_string());
-                    let pass_opt = (!pass_str.is_empty()).then_some(pass_str.as_bytes());
-                    match view.runtime.export_cbx(&path, pass_opt) {
-                        Ok(stats) => {
-                            let key = match (stats.vault_skipped_unencrypted, stats.config_exported)
-                            {
-                                (true, true) => {
-                                    "settings.storage.cbx_export_plain_skipped_vault_with_config_ok"
-                                }
-                                (true, false) => {
-                                    "settings.storage.cbx_export_plain_skipped_vault_ok"
-                                }
-                                (false, true) => "settings.storage.cbx_export_with_config_ok",
-                                (false, false) => "settings.storage.cbx_export_ok",
-                            };
-                            let msg = crate::t!(
-                                key,
-                                clips = stats.history_exported,
-                                groups = stats.groups_exported,
-                                vault = stats.vault_exported
-                            )
-                            .into_owned();
-                            view.set_storage_feedback(msg, false, false, cx);
-                        }
-                        Err(err) => view.set_storage_feedback(err.to_string(), true, false, cx),
-                    }
+                        zeroize::Zeroizing::new(view.storage.cbx_pass_input.read(cx).value().to_string());
+                    let engine = view.runtime.engine.clone();
+                    view.run_settings_background_job(
+                        cx,
+                        move || {
+                            let pass_opt = (!pass_str.is_empty()).then_some(pass_str.as_bytes());
+                            engine.export_cbx(&path, pass_opt)
+                        },
+                        |view, result, cx| match result {
+                            Ok(stats) => {
+                                let key = match (
+                                    stats.vault_skipped_unencrypted,
+                                    stats.config_exported,
+                                ) {
+                                    (true, true) => {
+                                        "settings.storage.cbx_export_plain_skipped_vault_with_config_ok"
+                                    }
+                                    (true, false) => {
+                                        "settings.storage.cbx_export_plain_skipped_vault_ok"
+                                    }
+                                    (false, true) => "settings.storage.cbx_export_with_config_ok",
+                                    (false, false) => "settings.storage.cbx_export_ok",
+                                };
+                                let msg = crate::t!(
+                                    key,
+                                    clips = stats.history_exported,
+                                    groups = stats.groups_exported,
+                                    vault = stats.vault_exported
+                                )
+                                .into_owned();
+                                view.set_storage_feedback(msg, false, false, cx);
+                            }
+                            Err(err) => {
+                                view.set_storage_feedback(err.to_string(), true, false, cx);
+                            }
+                        },
+                    );
                 });
             }
         })
@@ -88,51 +100,59 @@ impl SettingsView {
             crate::t!("settings.storage.cbx_choose_import").into_owned(),
             cx,
             |view, path, cx| {
-                let pass_str =
-                    zeroize::Zeroizing::new(view.cbx_pass_input.read(cx).value().to_string());
-                let pass_opt = (!pass_str.is_empty()).then_some(pass_str.as_bytes());
-                match view.runtime.import_cbx(&path, pass_opt) {
-                    Ok(stats) => {
-                        let key = if stats.config_imported {
-                            "settings.storage.cbx_import_with_config_ok"
-                        } else {
-                            "settings.storage.cbx_import_ok"
-                        };
-                        let msg = crate::t!(
-                            key,
-                            imported = stats.history_imported,
-                            skipped = stats.history_skipped_duplicates,
-                            vault = stats.vault_imported
-                        )
-                        .into_owned();
-                        view.refresh_tab_metrics(SettingsTab::StorageBackup);
-                        view.set_storage_feedback(msg, false, false, cx);
-                    }
-                    Err(err) => view.set_storage_feedback(err.to_string(), true, false, cx),
-                }
+                let pass_str = zeroize::Zeroizing::new(
+                    view.storage.cbx_pass_input.read(cx).value().to_string(),
+                );
+                let engine = view.runtime.engine.clone();
+                view.run_settings_background_job(
+                    cx,
+                    move || {
+                        let pass_opt = (!pass_str.is_empty()).then_some(pass_str.as_bytes());
+                        engine.import_cbx(&path, pass_opt)
+                    },
+                    |view, result, cx| match result {
+                        Ok((stats, restored_cfg_opt)) => {
+                            view.runtime
+                                .apply_imported_cbx_preferences(stats.source_os, restored_cfg_opt);
+                            let key = if stats.config_imported {
+                                "settings.storage.cbx_import_with_config_ok"
+                            } else {
+                                "settings.storage.cbx_import_ok"
+                            };
+                            let msg = crate::t!(
+                                key,
+                                imported = stats.history_imported,
+                                skipped = stats.history_skipped_duplicates,
+                                vault = stats.vault_imported
+                            )
+                            .into_owned();
+                            view.refresh_tab_metrics(SettingsTab::StorageBackup);
+                            view.set_storage_feedback(msg, false, false, cx);
+                        }
+                        Err(err) => view.set_storage_feedback(err.to_string(), true, false, cx),
+                    },
+                );
             },
         );
     }
 
     pub(super) fn run_ditto_import(&mut self, path: PathBuf, cx: &mut Context<'_, Self>) {
-        if self.ditto_importing {
+        if self.storage.ditto_importing {
             return;
         }
-        self.ditto_importing = true;
-        self.storage_status = Some((
+        self.storage.ditto_importing = true;
+        self.storage.status = Some((
             crate::t!("settings.storage.ditto_importing").into_owned(),
             false,
         ));
         cx.notify();
 
         let rt_engine = self.runtime.engine.clone();
-        cx.spawn(async move |this, cx| {
-            let result = cx
-                .background_executor()
-                .spawn(async move { rt_engine.import_ditto(&path) })
-                .await;
-            let _ = this.update(cx, |view, cx| {
-                view.ditto_importing = false;
+        self.run_settings_background_job(
+            cx,
+            move || rt_engine.import_ditto(&path),
+            |view, result, cx| {
+                view.storage.ditto_importing = false;
                 match result {
                     Ok(stats) => {
                         let msg = crate::t!(
@@ -148,9 +168,8 @@ impl SettingsView {
                     }
                     Err(err) => view.set_storage_feedback(err.to_string(), true, false, cx),
                 }
-            });
-        })
-        .detach();
+            },
+        );
     }
 
     pub(super) fn open_ditto_import_picker(&mut self, cx: &mut Context<'_, Self>) {
@@ -172,8 +191,8 @@ impl SettingsView {
     ) -> AnyElement {
         let s = cfg.ui_scale_factor();
         let bold = ui_weight_bold();
-        let count = self.cached_total_count;
-        let usage = self.cached_storage_usage;
+        let count = self.storage.cached_total_count;
+        let usage = self.storage.cached_usage;
 
         let usage_right = div()
             .font_family(mono_font_family())
@@ -224,7 +243,7 @@ impl SettingsView {
             ))
             .child(self.render_cbx_archive_card(s, bold, palette, cx))
             .child(self.render_ditto_migration_card(cfg, s, bold, palette, cx))
-            .when_some(self.storage_status.clone(), |el, (msg, is_err)| {
+            .when_some(self.storage.status.clone(), |el, (msg, is_err)| {
                 let (bg, fg) = if is_err {
                     (palette.accent_red_soft, palette.accent_red)
                 } else {
@@ -294,7 +313,7 @@ impl SettingsView {
                     bold_weight,
                     palette,
                     cx.listener(move |this, _, _, cx| {
-                        this.retention_action_status = None;
+                        this.storage.retention_action_status = None;
                         rt_days.update_config(|c| {
                             c.portable.retention.max_days =
                                 next_cycle(KEEP_DAYS_OPTIONS, c.portable.retention.max_days);
@@ -311,7 +330,7 @@ impl SettingsView {
                     bold_weight,
                     palette,
                     cx.listener(move |this, _, _, cx| {
-                        this.retention_action_status = None;
+                        this.storage.retention_action_status = None;
                         rt_items.update_config(|c| {
                             c.portable.retention.max_items =
                                 next_cycle(MAX_ITEMS_OPTIONS, c.portable.retention.max_items);
@@ -328,7 +347,7 @@ impl SettingsView {
                     bold_weight,
                     palette,
                     cx.listener(move |this, _, _, cx| {
-                        this.retention_action_status = None;
+                        this.storage.retention_action_status = None;
                         rt_mb.update_config(|c| {
                             let mb = next_cycle(
                                 MAX_MB_OPTIONS,
@@ -360,32 +379,30 @@ impl SettingsView {
                     s,
                     cx.listener({
                         let locale = cfg.portable.locale;
-                        move |_, _, _, cx| {
+                        move |this, _, _, cx| {
                             let rt_bg = Rc::clone(&rt_prune);
                             let engine = rt_bg.engine.clone();
                             let data_dir = rt_bg.data_dir().to_path_buf();
                             let updates_dir = rt_bg.updates_dir().to_path_buf();
-                            cx.spawn(async move |this, cx| {
-                                let result = cx
-                                    .background_executor()
-                                    .spawn(async move {
-                                        let removed = engine.prune_retention()?;
-                                        let _ = engine.reclaim_disk_space();
-                                        let _ = crate::runtime::prune_transient_disk_caches(
-                                            &data_dir,
-                                            &updates_dir,
-                                        );
-                                        Ok::<_, cbx_model::ClipboardXError>(removed)
-                                    })
-                                    .await;
-                                let _ = this.update(cx, |view, cx| match result {
+                            this.run_settings_background_job(
+                                cx,
+                                move || {
+                                    let removed = engine.prune_retention()?;
+                                    let _ = engine.reclaim_disk_space();
+                                    let _ = crate::runtime::prune_transient_disk_caches(
+                                        &data_dir,
+                                        &updates_dir,
+                                    );
+                                    Ok::<_, cbx_model::ClipboardXError>(removed)
+                                },
+                                move |view, result, cx| match result {
                                     Ok(removed) => {
                                         view.refresh_tab_metrics(SettingsTab::StorageBackup);
                                         let msg = format_prune_feedback_message(
                                             locale,
                                             removed,
-                                            view.cached_total_count,
-                                            view.cached_storage_usage.total_bytes(),
+                                            view.storage.cached_total_count,
+                                            view.storage.cached_usage.total_bytes(),
                                         );
                                         rt_bg.notify_ui(UiEvent::HistoryUpdated);
                                         view.set_storage_feedback(msg, false, true, cx);
@@ -393,9 +410,8 @@ impl SettingsView {
                                     Err(err) => {
                                         view.set_storage_feedback(err.to_string(), true, true, cx);
                                     }
-                                });
-                            })
-                            .detach();
+                                },
+                            );
                         }
                     }),
                 ))
@@ -414,27 +430,25 @@ impl SettingsView {
                     cx.listener({
                         let locale = cfg.portable.locale;
                         move |this, _, _, cx| {
-                            let before_bytes = this.cached_storage_usage.total_bytes();
+                            let before_bytes = this.storage.cached_usage.total_bytes();
                             let engine = rt_reclaim.engine.clone();
                             let data_dir = rt_reclaim.data_dir().to_path_buf();
                             let updates_dir = rt_reclaim.updates_dir().to_path_buf();
-                            cx.spawn(async move |this, cx| {
-                                let result = cx
-                                    .background_executor()
-                                    .spawn(async move {
-                                        engine.reclaim_disk_space()?;
-                                        let transient_reclaimed =
-                                            crate::runtime::prune_transient_disk_caches(
-                                                &data_dir,
-                                                &updates_dir,
-                                            );
-                                        Ok::<u64, cbx_model::ClipboardXError>(transient_reclaimed)
-                                    })
-                                    .await;
-                                let _ = this.update(cx, |view, cx| match result {
+                            this.run_settings_background_job(
+                                cx,
+                                move || {
+                                    engine.reclaim_disk_space()?;
+                                    let transient_reclaimed =
+                                        crate::runtime::prune_transient_disk_caches(
+                                            &data_dir,
+                                            &updates_dir,
+                                        );
+                                    Ok::<u64, cbx_model::ClipboardXError>(transient_reclaimed)
+                                },
+                                move |view, result, cx| match result {
                                     Ok(transient_reclaimed) => {
                                         view.refresh_tab_metrics(SettingsTab::StorageBackup);
-                                        let after_bytes = view.cached_storage_usage.total_bytes();
+                                        let after_bytes = view.storage.cached_usage.total_bytes();
                                         let msg = format_reclaim_feedback_message(
                                             locale,
                                             before_bytes.saturating_add(transient_reclaimed),
@@ -451,9 +465,8 @@ impl SettingsView {
                                         view.refresh_tab_metrics(SettingsTab::StorageBackup);
                                         view.set_storage_feedback(msg, true, true, cx);
                                     }
-                                });
-                            })
-                            .detach();
+                                },
+                            );
                         }
                     }),
                 ))
@@ -494,46 +507,49 @@ impl SettingsView {
                     }),
                 )),
         )
-        .when_some(self.retention_action_status.clone(), |el, (msg, is_err)| {
-            let (bg, fg, icon) = if is_err {
-                (
-                    palette.accent_red_soft,
-                    palette.accent_red,
-                    kit_icon(KitIcon::CircleAlert, spx(s, 11.5), palette.accent_red),
+        .when_some(
+            self.storage.retention_action_status.clone(),
+            |el, (msg, is_err)| {
+                let (bg, fg, icon) = if is_err {
+                    (
+                        palette.accent_red_soft,
+                        palette.accent_red,
+                        kit_icon(KitIcon::CircleAlert, spx(s, 11.5), palette.accent_red),
+                    )
+                } else {
+                    (
+                        palette.accent_green_soft,
+                        palette.accent_green_ink,
+                        kit_icon(KitIcon::Check, spx(s, 11.5), palette.accent_green),
+                    )
+                };
+                el.child(
+                    div()
+                        .id("settings-retention-status-banner")
+                        .debug_selector(|| "settings-retention-status-banner".to_owned())
+                        .w_full()
+                        .rounded(px(spx(s, 7.0)))
+                        .bg(bg)
+                        .py(px(spx(s, 5.5)))
+                        .px(px(spx(s, 9.0)))
+                        .flex()
+                        .items_center()
+                        .gap(px(spx(s, 6.0)))
+                        .child(div().flex_shrink_0().child(icon))
+                        .child(
+                            div()
+                                .flex_1()
+                                .min_w_0()
+                                .text_size(px(spx(s, SettingsTypography::CONTROL_LABEL_PX)))
+                                .line_height(px(spx(s, SettingsTypography::CONTROL_LABEL_LH)))
+                                .font_weight(FontWeight::MEDIUM)
+                                .text_color(fg)
+                                .truncate()
+                                .child(msg),
+                        ),
                 )
-            } else {
-                (
-                    palette.accent_green_soft,
-                    palette.accent_green_ink,
-                    kit_icon(KitIcon::Check, spx(s, 11.5), palette.accent_green),
-                )
-            };
-            el.child(
-                div()
-                    .id("settings-retention-status-banner")
-                    .debug_selector(|| "settings-retention-status-banner".to_owned())
-                    .w_full()
-                    .rounded(px(spx(s, 7.0)))
-                    .bg(bg)
-                    .py(px(spx(s, 5.5)))
-                    .px(px(spx(s, 9.0)))
-                    .flex()
-                    .items_center()
-                    .gap(px(spx(s, 6.0)))
-                    .child(div().flex_shrink_0().child(icon))
-                    .child(
-                        div()
-                            .flex_1()
-                            .min_w_0()
-                            .text_size(px(spx(s, SettingsTypography::CONTROL_LABEL_PX)))
-                            .line_height(px(spx(s, SettingsTypography::CONTROL_LABEL_LH)))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(fg)
-                            .truncate()
-                            .child(msg),
-                    ),
-            )
-        })
+            },
+        )
         .into_any_element()
     }
 
@@ -658,13 +674,26 @@ impl SettingsView {
                     false,
                     s,
                     cx.listener(move |this, _, _, cx| {
-                        let purged = rt_purge.engine.purge_pending_eviction_now().unwrap_or(0);
-                        let _ = rt_purge.engine.reclaim_disk_space();
-                        let msg = crate::t!("settings.storage.eviction_purged_msg", count = purged)
-                            .into_owned();
-                        this.refresh_tab_metrics(SettingsTab::StorageBackup);
-                        rt_purge.notify_ui(UiEvent::HistoryUpdated);
-                        this.set_storage_feedback(msg, false, false, cx);
+                        let engine = rt_purge.engine.clone();
+                        let rt_done = Rc::clone(&rt_purge);
+                        this.run_settings_background_job(
+                            cx,
+                            move || {
+                                let purged = engine.purge_pending_eviction_now().unwrap_or(0);
+                                let _ = engine.reclaim_disk_space();
+                                purged
+                            },
+                            move |view, purged, cx| {
+                                let msg = crate::t!(
+                                    "settings.storage.eviction_purged_msg",
+                                    count = purged
+                                )
+                                .into_owned();
+                                view.refresh_tab_metrics(SettingsTab::StorageBackup);
+                                rt_done.notify_ui(UiEvent::HistoryUpdated);
+                                view.set_storage_feedback(msg, false, false, cx);
+                            },
+                        );
                     }),
                 )),
         )
@@ -689,7 +718,7 @@ impl SettingsView {
         )
         .into_any_element();
 
-        let has_passphrase = !self.cbx_pass_input.read(cx).value().is_empty();
+        let has_passphrase = !self.storage.cbx_pass_input.read(cx).value().is_empty();
         let export_label = if has_passphrase {
             crate::t!("settings.storage.cbx_export")
         } else {
@@ -706,7 +735,7 @@ impl SettingsView {
         )
         .child(recessed_input_slot(
             "cbx-pass-shield",
-            &self.cbx_pass_input,
+            &self.storage.cbx_pass_input,
             27.0,
             SettingsTypography::CONTROL_LABEL_PX,
             false,
@@ -761,8 +790,8 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let s = ui_scale;
-        let detected_ditto = self.cached_ditto_path.clone();
-        let is_importing = self.ditto_importing;
+        let detected_ditto = self.storage.cached_ditto_path.clone();
+        let is_importing = self.storage.ditto_importing;
 
         let title = if detected_ditto.is_some() {
             crate::t!("settings.storage.ditto_detected_title").into_owned()
@@ -996,6 +1025,9 @@ fn retention_selector_cell(
         .flex()
         .flex_col()
         .gap(px(spx(ui_scale, SettingsTypography::TITLE_SUBTITLE_GAP)))
+        .on_mouse_down(MouseButton::Left, |_, _, _| {
+            reset_blind_drag_click_guard();
+        })
         .on_click(move |ev, win, cx| {
             if !was_blind_drag_consumed() {
                 on_click(ev, win, cx);

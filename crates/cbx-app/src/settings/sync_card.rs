@@ -18,7 +18,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, Context, Entity, FontWeight, MouseButton, Window, div, px};
 use zeroize::Zeroizing;
 
-use crate::runtime::{AppRuntime, UiEvent};
+use crate::runtime::UiEvent;
 
 use super::SettingsView;
 use super::shared::{
@@ -86,21 +86,12 @@ fn new_prefilled_input(
 }
 
 pub(super) fn build_sync_input_entities(
-    runtime: &AppRuntime,
     cfg: &AppConfig,
     window: &mut Window,
     cx: &mut Context<'_, SettingsView>,
 ) -> SyncInputEntities {
-    let loaded_creds = runtime.load_sync_credentials().ok().flatten();
-    let init_webdav_pw = loaded_creds
-        .as_ref()
-        .map(|(pw, _)| Zeroizing::new(pw.as_str().to_owned()));
-    let init_e2ee_pw = loaded_creds.as_ref().and_then(|(_, e2ee_bytes)| {
-        std::str::from_utf8(e2ee_bytes)
-            .ok()
-            .map(|s| Zeroizing::new(s.to_owned()))
-    });
-
+    // Keep secret password fields empty until the user actually visits Storage & Backup so
+    // opening Settings never decrypts WebDAV or E2EE passphrases into resident UI memory eagerly.
     SyncInputEntities {
         endpoint: new_prefilled_input(
             crate::t!("sync.endpoint_placeholder").into_owned(),
@@ -125,14 +116,14 @@ pub(super) fn build_sync_input_entities(
         ),
         webdav_pass: new_prefilled_input(
             crate::t!("sync.password_placeholder").into_owned(),
-            init_webdav_pw.as_deref().map(String::as_str),
+            None,
             true,
             window,
             cx,
         ),
         e2ee_pass: new_prefilled_input(
             crate::t!("sync.e2ee_pass_placeholder").into_owned(),
-            init_e2ee_pw.as_deref().map(String::as_str),
+            None,
             true,
             window,
             cx,
@@ -152,33 +143,59 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) {
         for (input, key) in [
-            (&self.sync_endpoint_input, "sync.endpoint_placeholder"),
-            (&self.sync_username_input, "sync.username_placeholder"),
-            (&self.sync_remote_dir_input, "sync.remote_dir_placeholder"),
-            (&self.sync_webdav_pass_input, "sync.password_placeholder"),
-            (&self.sync_e2ee_pass_input, "sync.e2ee_pass_placeholder"),
+            (&self.sync.endpoint_input, "sync.endpoint_placeholder"),
+            (&self.sync.username_input, "sync.username_placeholder"),
+            (&self.sync.remote_dir_input, "sync.remote_dir_placeholder"),
+            (&self.sync.webdav_pass_input, "sync.password_placeholder"),
+            (&self.sync.e2ee_pass_input, "sync.e2ee_pass_placeholder"),
         ] {
             set_input_placeholder(input, crate::i18n::translate(key).into_owned(), window, cx);
         }
     }
 
     pub(super) fn has_sync_ime_composition(&self, cx: &App) -> bool {
-        [
-            &self.sync_endpoint_input,
-            &self.sync_username_input,
-            &self.sync_remote_dir_input,
-            &self.sync_webdav_pass_input,
-            &self.sync_e2ee_pass_input,
-        ]
-        .into_iter()
-        .any(|input| input.read(cx).is_composing())
+        self.sync
+            .inputs()
+            .into_iter()
+            .any(|input| input.read(cx).is_composing())
+    }
+
+    pub(super) fn load_sync_secret_inputs_if_needed(
+        &mut self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+    ) {
+        if self.sync.credentials_loaded {
+            return;
+        }
+        let loaded = self.runtime.load_sync_credentials().ok().flatten();
+        if let Some((pw, e2ee_bytes)) = loaded {
+            let webdav_pw = Zeroizing::new(pw.as_str().to_owned());
+            let e2ee_pw = std::str::from_utf8(&e2ee_bytes)
+                .ok()
+                .map(|s| Zeroizing::new(s.to_owned()));
+            if !webdav_pw.is_empty() {
+                self.sync.webdav_pass_input.update(cx, |st, cx| {
+                    st.set_value(webdav_pw.as_str().to_owned(), window, cx)
+                });
+            }
+            if let Some(ref e2ee) = e2ee_pw
+                && !e2ee.is_empty()
+            {
+                self.sync.e2ee_pass_input.update(cx, |st, cx| {
+                    st.set_value(e2ee.as_str().to_owned(), window, cx)
+                });
+            }
+        }
+        self.sync.credentials_loaded = true;
     }
 
     fn read_sync_form_values(&self, cx: &App) -> SyncFormValues {
-        let endpoint_url = self.sync_endpoint_input.read(cx).value().trim().to_owned();
-        let username = self.sync_username_input.read(cx).value().trim().to_owned();
+        let endpoint_url = self.sync.endpoint_input.read(cx).value().trim().to_owned();
+        let username = self.sync.username_input.read(cx).value().trim().to_owned();
         let raw_dir = self
-            .sync_remote_dir_input
+            .sync
+            .remote_dir_input
             .read(cx)
             .value()
             .trim()
@@ -189,9 +206,9 @@ impl SettingsView {
             raw_dir
         };
         let webdav_password =
-            Zeroizing::new(self.sync_webdav_pass_input.read(cx).value().to_string());
+            Zeroizing::new(self.sync.webdav_pass_input.read(cx).value().to_string());
         let e2ee_passphrase =
-            Zeroizing::new(self.sync_e2ee_pass_input.read(cx).value().to_string());
+            Zeroizing::new(self.sync.e2ee_pass_input.read(cx).value().to_string());
 
         SyncFormValues {
             endpoint_url,
@@ -214,10 +231,10 @@ impl SettingsView {
             cfg.local.webdav_remote_dir = vals.remote_dir.clone();
         });
         self.runtime.notify_sync_config_changed();
-        self.sync_in_progress = true;
-        self.sync_busy_action = Some(action);
-        self.sync_activity_guard = Some(self.runtime.enter_sync_operation());
-        self.sync_status = None;
+        self.sync.in_progress = true;
+        self.sync.busy_action = Some(action);
+        self.sync.activity_guard = Some(self.runtime.enter_sync_operation());
+        self.sync.status = None;
         cx.notify();
     }
 
@@ -228,10 +245,10 @@ impl SettingsView {
         show_toast: bool,
         cx: &mut Context<'_, Self>,
     ) {
-        self.sync_in_progress = false;
-        self.sync_busy_action = None;
-        self.sync_activity_guard = None;
-        self.sync_status = Some((msg.clone(), is_err));
+        self.sync.in_progress = false;
+        self.sync.busy_action = None;
+        self.sync.activity_guard = None;
+        self.sync.status = Some((msg.clone(), is_err));
         if show_toast {
             self.show_feedback_toast(msg, is_err, cx);
         }
@@ -239,12 +256,12 @@ impl SettingsView {
     }
 
     pub(super) fn save_sync_credentials_action(&mut self, cx: &mut Context<'_, Self>) {
-        if self.sync_in_progress || self.has_sync_ime_composition(cx) {
+        if self.sync.in_progress || self.has_sync_ime_composition(cx) {
             return;
         }
         let vals = self.read_sync_form_values(cx);
         if !vals.e2ee_passphrase.is_empty() && !is_valid_e2ee_passphrase(&vals.e2ee_passphrase) {
-            self.sync_status = Some((crate::t!("sync.missing_e2ee_pass_err").into_owned(), true));
+            self.sync.status = Some((crate::t!("sync.missing_e2ee_pass_err").into_owned(), true));
             cx.notify();
             return;
         }
@@ -282,12 +299,12 @@ impl SettingsView {
     }
 
     pub(super) fn test_webdav_connection_action(&mut self, cx: &mut Context<'_, Self>) {
-        if self.sync_in_progress || self.has_sync_ime_composition(cx) {
+        if self.sync.in_progress || self.has_sync_ime_composition(cx) {
             return;
         }
         let vals = self.read_sync_form_values(cx);
         if vals.endpoint_url.is_empty() {
-            self.sync_status = Some((crate::t!("sync.missing_endpoint_err").into_owned(), true));
+            self.sync.status = Some((crate::t!("sync.missing_endpoint_err").into_owned(), true));
             cx.notify();
             return;
         }
@@ -317,17 +334,17 @@ impl SettingsView {
     }
 
     pub(super) fn run_webdav_sync_now_action(&mut self, cx: &mut Context<'_, Self>) {
-        if self.sync_in_progress || self.has_sync_ime_composition(cx) {
+        if self.sync.in_progress || self.has_sync_ime_composition(cx) {
             return;
         }
         let vals = self.read_sync_form_values(cx);
         if vals.endpoint_url.is_empty() {
-            self.sync_status = Some((crate::t!("sync.missing_endpoint_err").into_owned(), true));
+            self.sync.status = Some((crate::t!("sync.missing_endpoint_err").into_owned(), true));
             cx.notify();
             return;
         }
         if !is_valid_e2ee_passphrase(&vals.e2ee_passphrase) {
-            self.sync_status = Some((crate::t!("sync.missing_e2ee_pass_err").into_owned(), true));
+            self.sync.status = Some((crate::t!("sync.missing_e2ee_pass_err").into_owned(), true));
             cx.notify();
             return;
         }
@@ -368,7 +385,7 @@ impl SettingsView {
                 let record = view
                     .runtime
                     .record_manual_webdav_sync_outcome(result.as_ref().map(|exec| exec.report));
-                view.cached_last_sync_status = Some(record);
+                view.sync.cached_last_status = Some(record);
                 match result {
                     Ok(exec) => {
                         let report = exec.report;
@@ -407,7 +424,7 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) -> AnyElement {
         let s = ui_scale;
-        let busy = self.sync_in_progress;
+        let busy = self.sync.in_progress;
         let rt_toggle = Rc::clone(&self.runtime);
 
         let e2ee_badge = tone_badge(
@@ -422,7 +439,8 @@ impl SettingsView {
 
         let banner_data = if busy {
             let key = self
-                .sync_busy_action
+                .sync
+                .busy_action
                 .unwrap_or(SyncBusyAction::SyncingBidirectional)
                 .status_locale_key();
             Some((
@@ -431,7 +449,7 @@ impl SettingsView {
                 palette.accent_blue,
             ))
         } else {
-            self.sync_status.as_ref().map(|(msg, is_err)| {
+            self.sync.status.as_ref().map(|(msg, is_err)| {
                 let (bg, fg) = if *is_err {
                     (palette.accent_red_soft, palette.accent_red)
                 } else {
@@ -515,7 +533,8 @@ impl SettingsView {
         );
 
         let last_sync_summary = self
-            .cached_last_sync_status
+            .sync
+            .cached_last_status
             .as_ref()
             .map(format_last_sync_summary);
 
@@ -584,7 +603,7 @@ impl SettingsView {
         )
         .child(recessed_input_slot(
             "sync-endpoint-shield",
-            &self.sync_endpoint_input,
+            &self.sync.endpoint_input,
             27.0,
             SettingsTypography::CONTROL_LABEL_PX,
             true,
@@ -595,7 +614,7 @@ impl SettingsView {
         .child(two_col_row(
             recessed_input_slot(
                 "sync-username-shield",
-                &self.sync_username_input,
+                &self.sync.username_input,
                 27.0,
                 SettingsTypography::CONTROL_LABEL_PX,
                 false,
@@ -606,7 +625,7 @@ impl SettingsView {
             .into_any_element(),
             recessed_input_slot(
                 "sync-remote-dir-shield",
-                &self.sync_remote_dir_input,
+                &self.sync.remote_dir_input,
                 27.0,
                 SettingsTypography::CONTROL_LABEL_PX,
                 true,
@@ -620,7 +639,7 @@ impl SettingsView {
         ))
         .child(recessed_input_slot(
             "sync-webdav-pass-shield",
-            &self.sync_webdav_pass_input,
+            &self.sync.webdav_pass_input,
             27.0,
             SettingsTypography::CONTROL_LABEL_PX,
             false,
@@ -630,7 +649,7 @@ impl SettingsView {
         ))
         .child(recessed_input_slot(
             "sync-e2ee-pass-shield",
-            &self.sync_e2ee_pass_input,
+            &self.sync.e2ee_pass_input,
             27.0,
             SettingsTypography::CONTROL_LABEL_PX,
             false,
@@ -756,11 +775,11 @@ impl SettingsView {
     ) {
         let (endpoint, username, remote_dir, webdav_pass, e2ee_pass) = fields;
         for (entity, val) in [
-            (&self.sync_endpoint_input, endpoint),
-            (&self.sync_username_input, username),
-            (&self.sync_remote_dir_input, remote_dir),
-            (&self.sync_webdav_pass_input, webdav_pass),
-            (&self.sync_e2ee_pass_input, e2ee_pass),
+            (&self.sync.endpoint_input, endpoint),
+            (&self.sync.username_input, username),
+            (&self.sync.remote_dir_input, remote_dir),
+            (&self.sync.webdav_pass_input, webdav_pass),
+            (&self.sync.e2ee_pass_input, e2ee_pass),
         ] {
             entity.update(cx, |s, cx| s.set_value(val.to_owned(), window, cx));
         }
@@ -768,19 +787,19 @@ impl SettingsView {
 
     #[cfg(test)]
     pub(crate) fn test_sync_status(&self) -> Option<(String, bool)> {
-        self.sync_status.clone()
+        self.sync.status.clone()
     }
 
     #[cfg(test)]
     pub(crate) fn test_is_sync_in_progress(&self) -> bool {
-        self.sync_in_progress
+        self.sync.in_progress
     }
 
     #[cfg(test)]
     pub(crate) fn test_sync_prefilled_secrets(&self, cx: &App) -> (String, String) {
         (
-            self.sync_webdav_pass_input.read(cx).value().to_string(),
-            self.sync_e2ee_pass_input.read(cx).value().to_string(),
+            self.sync.webdav_pass_input.read(cx).value().to_string(),
+            self.sync.e2ee_pass_input.read(cx).value().to_string(),
         )
     }
 }

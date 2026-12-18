@@ -12,11 +12,12 @@ use cbx_platform::AutofillAction;
 use cbx_ui_primitives::{
     ActionDockTier, AppIcon, KitIcon, ThemePalette, action_dock_icon_btn, action_dock_primary_btn,
     action_dock_secondary_btn, app_icon, bento_subcard, input_shield, kit_icon, mono_font_family,
-    scaled_toggle_track, spx, type_badge_tile, was_blind_drag_consumed,
+    reset_blind_drag_click_guard, scaled_toggle_track, spx, type_badge_tile,
+    was_blind_drag_consumed,
 };
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Entity, FontWeight, Hsla, SharedString, div, px};
+use gpui_kit::{AnyElement, App, Entity, FontWeight, Hsla, MouseButton, SharedString, div, px};
 
 use crate::history::preview::format_relative_time;
 use crate::platform_bridge::ui_weight_bold;
@@ -398,6 +399,9 @@ fn render_detail_header(
                         .line_height(px(spx(s, 13.5)))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(submit_fg)
+                        .on_mouse_down(MouseButton::Left, |_, _, _| {
+                            reset_blind_drag_click_guard();
+                        })
                         .on_click(move |_, _, cx| {
                             if !was_blind_drag_consumed() {
                                 on_toggle_submit(entry_id, cx);
@@ -478,6 +482,9 @@ fn detail_subcard_action_btn(
         .line_height(px(spx(s, 14.0)))
         .font_weight(FontWeight::MEDIUM)
         .text_color(fg)
+        .on_mouse_down(MouseButton::Left, |_, _, _| {
+            reset_blind_drag_click_guard();
+        })
         .on_click(move |_, _, cx| {
             if !was_blind_drag_consumed() {
                 on_click(cx);
@@ -717,6 +724,9 @@ pub(super) fn render_editor_card(
                 } else {
                     palette.text_muted
                 })
+                .on_mouse_down(MouseButton::Left, |_, _, _| {
+                    reset_blind_drag_click_guard();
+                })
                 .on_click(move |_, _, cx| {
                     if !was_blind_drag_consumed() {
                         cb(cat, cx);
@@ -751,6 +761,9 @@ pub(super) fn render_editor_card(
                 .line_height(px(spx(s, 12.5)))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.accent_green_ink)
+                .on_mouse_down(MouseButton::Left, |_, _, _| {
+                    reset_blind_drag_click_guard();
+                })
                 .on_click(move |_, w, cx| {
                     if !was_blind_drag_consumed() {
                         on_gen(w, cx);
@@ -775,6 +788,9 @@ pub(super) fn render_editor_card(
         .flex()
         .items_center()
         .justify_center()
+        .on_mouse_down(MouseButton::Left, |_, _, _| {
+            reset_blind_drag_click_guard();
+        })
         .on_click(move |_, w, cx| {
             if !was_blind_drag_consumed() {
                 on_mask(w, cx);
@@ -810,6 +826,9 @@ pub(super) fn render_editor_card(
         .items_center()
         .justify_between()
         .gap(px(spx(s, 8.0)))
+        .on_mouse_down(MouseButton::Left, |_, _, _| {
+            reset_blind_drag_click_guard();
+        })
         .on_click(move |_, _, cx| {
             if !was_blind_drag_consumed() {
                 on_toggle_submit(cx);
@@ -989,6 +1008,9 @@ pub(super) fn render_editor_card(
                         .line_height(px(spx(s, 15.0)))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.text_secondary)
+                        .on_mouse_down(MouseButton::Left, |_, _, _| {
+                            reset_blind_drag_click_guard();
+                        })
                         .on_click(move |_, w, cx| {
                             if !was_blind_drag_consumed() {
                                 on_cancel(w, cx);
@@ -1013,6 +1035,9 @@ pub(super) fn render_editor_card(
                         .line_height(px(spx(s, 15.0)))
                         .font_weight(ui_weight_bold())
                         .text_color(palette.accent_on_primary)
+                        .on_mouse_down(MouseButton::Left, |_, _, _| {
+                            reset_blind_drag_click_guard();
+                        })
                         .on_click(move |_, w, cx| {
                             if !was_blind_drag_consumed() {
                                 on_save(w, cx);
