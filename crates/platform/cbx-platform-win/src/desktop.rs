@@ -116,7 +116,7 @@ mod win_impl {
     use std::sync::{Arc, Mutex, mpsc};
     use std::thread::{self, JoinHandle};
 
-    use cbx_model::{NativeTrayLabels, PlatformError, TrayAction};
+    use cbx_model::{NativeTrayLabels, OsKind, PlatformError, TrayAction};
     use cbx_platform_shared::{
         BRAND_TRAY_ICON_PNG, FileSingleInstanceLock, TRAY_APP_TITLE, TRAY_ICON_ID,
         TrayCallbackDispatchSlot, TrayController,
@@ -317,8 +317,10 @@ mod win_impl {
         match try_acquire_named_mutex(&name) {
             NamedMutexOutcome::Acquired(guard) => Some(Box::new(guard)),
             NamedMutexOutcome::AlreadyRunning => None,
-            NamedMutexOutcome::Failed => FileSingleInstanceLock::try_acquire_default()
-                .map(|lock| Box::new(lock) as Box<dyn Send>),
+            NamedMutexOutcome::Failed => {
+                FileSingleInstanceLock::try_acquire_for_os(OsKind::Windows)
+                    .map(|lock| Box::new(lock) as Box<dyn Send>)
+            }
         }
     }
 

@@ -15,6 +15,8 @@ pub(crate) const MAINTENANCE_INTERVAL: Duration = Duration::from_secs(60);
 pub(crate) const DAEMON_UPDATE_INITIAL_DELAY: Duration = Duration::from_secs(30);
 pub(crate) const DAEMON_UPDATE_PERIODIC_INTERVAL: Duration = Duration::from_secs(12 * 60 * 60);
 pub(crate) const DAEMON_UPDATE_RETRY_DELAY: Duration = Duration::from_secs(10 * 60);
+/// Maximum time a retiring ephemeral UI worker may linger after standby handoff before forced kill.
+pub(crate) const WORKER_RETIRE_KILL_GRACE: Duration = Duration::from_secs(5);
 
 /// Returns `true` only when no native event-driven single-instance wakeup socket is active and
 /// the daemon must fall back to polling `data_dir/wakeup.signal`.
@@ -711,6 +713,86 @@ pub(crate) fn run_daemon_sync_once_subprocess(
     }
 }
 
+/// Internal lifecycle hook abstracting retiring child processes for deterministic unit tests.
+pub(crate) trait RetiringWorkerHandle {
+    fn worker_pid(&self) -> u32;
+    fn poll_exited(&mut self) -> std::io::Result<bool>;
+    fn force_kill_and_wait(&mut self);
+}
+
+impl RetiringWorkerHandle for std::process::Child {
+    fn worker_pid(&self) -> u32 {
+        self.id()
+    }
+
+    fn poll_exited(&mut self) -> std::io::Result<bool> {
+        self.try_wait().map(|status| status.is_some())
+    }
+
+    fn force_kill_and_wait(&mut self) {
+        let _ = self.kill();
+        let _ = self.wait();
+    }
+}
+
+/// Computes UI worker launch environment overrides while honoring GPU-affinity fallback.
+pub(crate) fn resolve_worker_env_overrides(
+    platform: &cbx_platform::PlatformBundle,
+    gpu_affinity_disabled: bool,
+) -> Vec<(String, String)> {
+    if gpu_affinity_disabled {
+        return Vec::new();
+    }
+    platform.system.ui_worker_launch_env_overrides()
+}
+
+/// Reaps retiring UI workers: removes already-exited children and forcefully terminates any
+/// worker still alive past `grace` so duplicate `ClipboardX-ui` processes can never accumulate.
+pub(crate) fn reap_retiring_workers<W: RetiringWorkerHandle>(
+    retiring: &mut Vec<(W, Instant)>,
+    now: Instant,
+    grace: Duration,
+) -> usize {
+    let mut force_killed = 0usize;
+    retiring.retain_mut(|(worker, retired_at)| match worker.poll_exited() {
+        Ok(true) => false,
+        Ok(false) => {
+            if now.saturating_duration_since(*retired_at) >= grace {
+                tracing::warn!(
+                    pid = worker.worker_pid(),
+                    grace_ms = u64::try_from(grace.as_millis()).unwrap_or(u64::MAX),
+                    "retiring UI worker exceeded exit grace window; forcing termination"
+                );
+                worker.force_kill_and_wait();
+                force_killed = force_killed.saturating_add(1);
+                false
+            } else {
+                true
+            }
+        }
+        Err(err) => {
+            tracing::warn!(
+                pid = worker.worker_pid(),
+                error = %err,
+                "failed to poll retiring UI worker status; forcing termination"
+            );
+            worker.force_kill_and_wait();
+            force_killed = force_killed.saturating_add(1);
+            false
+        }
+    });
+    force_killed
+}
+
+/// Forcefully terminates and reaps every remaining retiring UI worker during daemon shutdown.
+pub(crate) fn terminate_all_retiring_workers<W: RetiringWorkerHandle>(
+    retiring: &mut Vec<(W, Instant)>,
+) {
+    for (mut worker, _) in retiring.drain(..) {
+        worker.force_kill_and_wait();
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1254,5 +1336,123 @@ mod tests {
             compute_main_thread_daemon_pump_timeout(false, false, false),
             DAEMON_PUMP_DEEP_IDLE_INTERVAL
         );
+    }
+
+    struct FakeRetiringWorker {
+        pid: u32,
+        exited: bool,
+        poll_err: bool,
+        killed: bool,
+    }
+
+    impl RetiringWorkerHandle for FakeRetiringWorker {
+        fn worker_pid(&self) -> u32 {
+            self.pid
+        }
+
+        fn poll_exited(&mut self) -> std::io::Result<bool> {
+            if self.poll_err {
+                return Err(std::io::Error::other("simulated poll failure"));
+            }
+            Ok(self.exited)
+        }
+
+        fn force_kill_and_wait(&mut self) {
+            self.killed = true;
+            self.exited = true;
+        }
+    }
+
+    #[test]
+    fn counterexample_stalled_retiring_ui_worker_is_force_killed_after_grace_window() {
+        let t0 = Instant::now();
+        let mut retiring = vec![
+            (
+                FakeRetiringWorker {
+                    pid: 1001,
+                    exited: false,
+                    poll_err: false,
+                    killed: false,
+                },
+                t0,
+            ),
+            (
+                FakeRetiringWorker {
+                    pid: 1002,
+                    exited: true,
+                    poll_err: false,
+                    killed: false,
+                },
+                t0,
+            ),
+        ];
+
+        // Before grace expires: exited worker is reaped cleanly, stalled worker waits politely.
+        let killed_early = reap_retiring_workers(
+            &mut retiring,
+            t0 + WORKER_RETIRE_KILL_GRACE - Duration::from_millis(1),
+            WORKER_RETIRE_KILL_GRACE,
+        );
+        assert_eq!(killed_early, 0);
+        assert_eq!(retiring.len(), 1);
+        assert_eq!(retiring[0].0.pid, 1001);
+
+        // Once grace elapses: stalled worker is force-killed so two UI processes cannot coexist.
+        let killed_late = reap_retiring_workers(
+            &mut retiring,
+            t0 + WORKER_RETIRE_KILL_GRACE,
+            WORKER_RETIRE_KILL_GRACE,
+        );
+        assert_eq!(killed_late, 1);
+        assert!(retiring.is_empty());
+    }
+
+    #[test]
+    fn property_reap_retiring_workers_never_retains_overdue_or_errored_children() {
+        let t0 = Instant::now();
+        let grace = Duration::from_secs(5);
+        for elapsed_secs in [0u64, 2, 4, 5, 10, 30] {
+            let mut retiring = vec![
+                (
+                    FakeRetiringWorker {
+                        pid: 1,
+                        exited: true,
+                        poll_err: false,
+                        killed: false,
+                    },
+                    t0,
+                ),
+                (
+                    FakeRetiringWorker {
+                        pid: 2,
+                        exited: false,
+                        poll_err: true,
+                        killed: false,
+                    },
+                    t0,
+                ),
+                (
+                    FakeRetiringWorker {
+                        pid: 3,
+                        exited: false,
+                        poll_err: false,
+                        killed: false,
+                    },
+                    t0,
+                ),
+            ];
+            let killed =
+                reap_retiring_workers(&mut retiring, t0 + Duration::from_secs(elapsed_secs), grace);
+            if elapsed_secs >= 5 {
+                assert_eq!(killed, 2);
+                assert!(retiring.is_empty());
+            } else {
+                assert_eq!(killed, 1);
+                assert_eq!(retiring.len(), 1);
+                assert_eq!(retiring[0].0.pid, 3);
+            }
+            terminate_all_retiring_workers(&mut retiring);
+            assert!(retiring.is_empty());
+        }
     }
 }

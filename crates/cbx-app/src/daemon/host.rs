@@ -40,10 +40,11 @@ use super::ipc::{
 use super::state::{
     AutoWebDavSyncScheduler, DAEMON_MIN_IDLE_WAIT, DaemonIdleWaitInputs,
     DaemonUpdateCheckScheduler, DaemonVaultDekCache, RetentionPruneReason, RetentionPruneTracker,
-    WorkerDispatchPlan, WorkerSlotState, build_daemon_tray_labels, compute_daemon_idle_wait,
-    compute_main_thread_daemon_pump_timeout, decide_worker_dispatch,
-    run_daemon_sync_once_subprocess, should_poll_wakeup_signal_file,
-    should_retry_without_gpu_affinity,
+    WORKER_RETIRE_KILL_GRACE, WorkerDispatchPlan, WorkerSlotState, build_daemon_tray_labels,
+    compute_daemon_idle_wait, compute_main_thread_daemon_pump_timeout, decide_worker_dispatch,
+    reap_retiring_workers, resolve_worker_env_overrides, run_daemon_sync_once_subprocess,
+    should_poll_wakeup_signal_file, should_retry_without_gpu_affinity,
+    terminate_all_retiring_workers,
 };
 use super::{
     CHECK_UPDATE_ONCE_CLI_FLAG, ISOLATED_SECRET_CLI_FLAG, OPEN_SETTINGS_CLI_FLAG,
@@ -155,16 +156,6 @@ fn apply_daemon_paused(
     }
 }
 
-fn resolve_worker_env_overrides(
-    platform: &PlatformBundle,
-    gpu_affinity_disabled: bool,
-) -> Vec<(String, String)> {
-    if gpu_affinity_disabled {
-        return Vec::new();
-    }
-    platform.system.ui_worker_launch_env_overrides()
-}
-
 fn send_daemon_event(platform: &PlatformBundle, tx: &Sender<DaemonEvent>, ev: DaemonEvent) {
     let _ = tx.send(ev);
     platform.desktop.wake_resident_daemon_event_pump();
@@ -197,7 +188,7 @@ fn spawn_next_ui_worker(
 
 fn dispatch_or_spawn_worker(
     active_worker: &mut Option<ActiveUiWorker>,
-    retiring_workers: &mut Vec<Child>,
+    retiring_workers: &mut Vec<(Child, Instant)>,
     next_worker_id: &mut u64,
     spawn_ctx: &WorkerSpawnContext<'_>,
     msg: &DaemonToWorkerMsg,
@@ -230,7 +221,7 @@ fn dispatch_or_spawn_worker(
         }
         WorkerDispatchPlan::RetireExitingAndSpawnNew => {
             if let Some(old_worker) = active_worker.take() {
-                retiring_workers.push(old_worker.child);
+                retiring_workers.push((old_worker.child, Instant::now()));
             }
             spawn_ctx.platform.window_focus.set_companion_ui_pid(None);
             *active_worker = spawn_next_ui_worker(next_worker_id, spawn_ctx, initial_settings_tab);
@@ -625,7 +616,7 @@ pub fn run_thin_daemon(
 
     let mut next_worker_id: u64 = 1;
     let mut active_worker: Option<ActiveUiWorker> = None;
-    let mut retiring_workers: Vec<Child> = Vec::new();
+    let mut retiring_workers: Vec<(Child, Instant)> = Vec::new();
     let mut gpu_affinity_disabled = false;
 
     if smoke_mode {
@@ -717,14 +708,18 @@ pub fn run_thin_daemon(
     let mut running = true;
 
     while running {
-        retiring_workers.retain_mut(|child| matches!(child.try_wait(), Ok(None)));
+        reap_retiring_workers(
+            &mut retiring_workers,
+            Instant::now(),
+            WORKER_RETIRE_KILL_GRACE,
+        );
         let mut pending_events: Vec<DaemonEvent> = Vec::new();
         if caps.daemon_requires_main_thread_event_pump() {
             let cfg_now = shared_config.load();
             let pump_timeout = compute_main_thread_daemon_pump_timeout(
                 capsule_host.needs_fast_poll(&cfg_now),
                 capsule_host.is_visible(&cfg_now, &caps),
-                active_worker.is_some(),
+                active_worker.is_some() || !retiring_workers.is_empty(),
             );
             platform.desktop.pump_resident_daemon_events(pump_timeout);
             while let Ok(ev) = event_rx.try_recv() {
@@ -752,6 +747,9 @@ pub fn run_thin_daemon(
                 }),
                 next_scrubber_in: confidential_scrubber.time_until_due(loop_now),
             });
+            if !retiring_workers.is_empty() {
+                idle_wait = idle_wait.min(Duration::from_millis(500));
+            }
             if cfg_now.show_tray_icon && tray.is_none() && platform.desktop.has_tray_session_bus() {
                 const TRAY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
                 let retry_in = TRAY_RETRY_INTERVAL
@@ -1484,10 +1482,7 @@ pub fn run_thin_daemon(
     if let Some(mut worker) = active_worker.take() {
         shutdown_worker_gracefully(&mut worker);
     }
-    for mut child in retiring_workers {
-        let _ = child.kill();
-        let _ = child.wait();
-    }
+    terminate_all_retiring_workers(&mut retiring_workers);
     drop(capsule_host);
     drop(hotkey_sub);
     drop(tray);

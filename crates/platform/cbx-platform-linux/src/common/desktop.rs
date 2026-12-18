@@ -496,7 +496,8 @@ mod unix_wakeup {
 
 impl DesktopBackend for LinuxDesktopBackend {
     fn try_acquire_single_instance(&self) -> Option<Box<dyn Send>> {
-        FileSingleInstanceLock::try_acquire_default().map(|lock| Box::new(lock) as Box<dyn Send>)
+        FileSingleInstanceLock::try_acquire_for_os(OsKind::Linux)
+            .map(|lock| Box::new(lock) as Box<dyn Send>)
     }
 
     fn send_wakeup_fast(&self, data_dir: &Path, signal: SingleInstanceWakeup) -> bool {
