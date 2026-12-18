@@ -11,7 +11,6 @@ use gpui_kit::{AnyElement, Context, FontWeight, Window, div, px};
 
 use crate::focus_driver::focus_text_input;
 use crate::platform_bridge::ui_weight_bold;
-use crate::runtime::UiEvent;
 
 use super::SettingsView;
 use super::shared::{
@@ -32,36 +31,11 @@ impl SettingsView {
             zeroize::Zeroizing::new(self.vault_old_pass_input.read(cx).value().to_string());
         let new_pass =
             zeroize::Zeroizing::new(self.vault_new_pass_input.read(cx).value().to_string());
-        if new_pass.len() < 4 {
-            self.vault_pass_status =
-                Some((crate::t!("vault.passphrase_too_short").into_owned(), false));
-            cx.notify();
-            return;
-        }
-
-        let snap = self.runtime.render_snapshot();
-        let res = if snap.vault_has_passphrase {
-            self.runtime
-                .engine
-                .change_vault_passphrase(old_pass.as_bytes(), new_pass.as_bytes())
-        } else {
-            let cfg = self.runtime.snapshot_config();
-            let cache_trusted = self.cached_capabilities.secret_store_state().is_supported()
-                && cfg.local.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt;
-            if snap.vault_unlocked {
-                self.runtime
-                    .engine
-                    .attach_vault_passphrase_while_unlocked(new_pass.as_bytes())
-            } else {
-                self.runtime
-                    .engine
-                    .init_vault_with_passphrase(new_pass.as_bytes(), cache_trusted)
-            }
-        };
-
-        match res {
+        match self
+            .runtime
+            .change_or_attach_vault_passphrase(old_pass.as_bytes(), new_pass.as_bytes())
+        {
             Ok(()) => {
-                self.runtime.sync_daemon_vault_dek_after_unlock();
                 self.vault_old_pass_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
                 self.vault_new_pass_input
@@ -72,10 +46,26 @@ impl SettingsView {
                 self.focus_self(window, cx);
                 self.show_feedback_toast(msg, false, cx);
             }
-            Err(_) => {
-                let msg = crate::t!("vault.wrong_passphrase").into_owned();
+            Err(kind) => {
+                let msg = match kind {
+                    cbx_engine::VaultFailureKind::PassphraseTooShort => {
+                        crate::t!("vault.passphrase_too_short").into_owned()
+                    }
+                    cbx_engine::VaultFailureKind::KeyMismatch => {
+                        crate::t!("vault.key_mismatch").into_owned()
+                    }
+                    cbx_engine::VaultFailureKind::Locked => {
+                        crate::t!("vault.status_locked_pill").into_owned()
+                    }
+                    cbx_engine::VaultFailureKind::WrongPassphrase
+                    | cbx_engine::VaultFailureKind::Other(_) => {
+                        crate::t!("vault.wrong_passphrase").into_owned()
+                    }
+                };
                 self.vault_pass_status = Some((msg.clone(), false));
-                self.show_feedback_toast(msg, true, cx);
+                if kind != cbx_engine::VaultFailureKind::PassphraseTooShort {
+                    self.show_feedback_toast(msg, true, cx);
+                }
             }
         }
         cx.notify();
@@ -202,9 +192,7 @@ impl SettingsView {
                         false,
                         s,
                         cx.listener(move |this, _, _, cx| {
-                            let _ = rt_lock.engine.lock_vault();
-                            rt_lock.notify_daemon_vault_locked();
-                            rt_lock.notify_ui(UiEvent::HistoryUpdated);
+                            rt_lock.lock_vault_session();
                             let msg =
                                 crate::t!("settings.vault_privacy.locked_wiped_toast").into_owned();
                             this.show_feedback_toast(msg, false, cx);
@@ -246,10 +234,8 @@ impl SettingsView {
                         let cur_snap = rt.render_snapshot();
                         if cur_snap.vault_unlocked {
                             let _ = rt.engine.enable_vault_trusted_while_unlocked();
-                        } else if cur_snap.vault_exists
-                            && rt.engine.try_unlock_vault_trusted().unwrap_or(false)
-                        {
-                            rt.sync_daemon_vault_dek_after_unlock();
+                        } else if cur_snap.vault_exists {
+                            let _ = rt.try_unlock_vault_trusted_session();
                         }
                         rt.update_config(|c| {
                             c.local.vault_unlock_policy = VaultUnlockPolicy::TrustedDeviceNoPrompt;

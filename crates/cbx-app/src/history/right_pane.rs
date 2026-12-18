@@ -77,9 +77,7 @@ impl HistoryPanel {
     }
 
     pub(super) fn lock_vault_now(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
-        let _ = self.runtime.engine.lock_vault();
-        self.runtime.notify_daemon_vault_locked();
-        let _ = self.runtime.engine.sync_barrier();
+        self.runtime.lock_vault_session();
         self.selected_vault = None;
         self.revealed_vault_secret = None;
         self.vault_ui.clear_sensitive_editor(window, cx);
@@ -151,37 +149,11 @@ impl HistoryPanel {
         cx: &mut Context<'_, Self>,
     ) {
         let pass = Zeroizing::new(self.vault_ui.passphrase_input.read(cx).value().to_string());
-        if pass.len() < 4 {
-            self.vault_ui.unlock_key_mismatch = false;
-            self.vault_ui.unlock_error = Some(crate::t!("vault.passphrase_too_short").to_string());
-            cx.notify();
-            return;
-        }
-
-        let cfg = self.runtime.snapshot_config();
-        let snap = self.runtime.render_snapshot();
-        let cache_trusted = supports_trusted_vault_keyring()
-            && cfg.local.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt;
-
-        let res = if !snap.vault_exists || !snap.vault_has_passphrase {
-            if snap.vault_unlocked {
-                self.runtime
-                    .engine
-                    .attach_vault_passphrase_while_unlocked(pass.as_bytes())
-            } else {
-                self.runtime
-                    .engine
-                    .init_vault_with_passphrase(pass.as_bytes(), cache_trusted)
-            }
-        } else {
-            self.runtime
-                .engine
-                .unlock_vault_with_passphrase(pass.as_bytes(), cache_trusted)
-        };
-
-        match res {
+        match self
+            .runtime
+            .unlock_or_init_vault_with_passphrase(pass.as_bytes())
+        {
             Ok(()) => {
-                self.runtime.sync_daemon_vault_dek_after_unlock();
                 self.vault_ui.unlock_error = None;
                 self.vault_ui.unlock_key_mismatch = false;
                 self.vault_ui
@@ -194,17 +166,22 @@ impl HistoryPanel {
                 );
                 self.refresh_items(cx);
             }
-            Err(err) => {
-                let msg = err.to_string();
-                tracing::warn!(error = %msg, "vault passphrase unlock failed");
-                let is_mismatch = msg.contains("verify vault.db key failed")
-                    || msg.contains("unlock encrypted vault.db failed");
+            Err(kind) => {
+                let (is_mismatch, message) = match kind {
+                    cbx_engine::VaultFailureKind::PassphraseTooShort => {
+                        (false, crate::t!("vault.passphrase_too_short").to_string())
+                    }
+                    cbx_engine::VaultFailureKind::KeyMismatch => {
+                        (true, crate::t!("vault.key_mismatch").to_string())
+                    }
+                    cbx_engine::VaultFailureKind::WrongPassphrase
+                    | cbx_engine::VaultFailureKind::Locked
+                    | cbx_engine::VaultFailureKind::Other(_) => {
+                        (false, crate::t!("vault.wrong_passphrase").to_string())
+                    }
+                };
                 self.vault_ui.unlock_key_mismatch = is_mismatch;
-                self.vault_ui.unlock_error = Some(if is_mismatch {
-                    crate::t!("vault.key_mismatch").to_string()
-                } else {
-                    crate::t!("vault.wrong_passphrase").to_string()
-                });
+                self.vault_ui.unlock_error = Some(message);
                 cx.notify();
             }
         }
@@ -701,9 +678,8 @@ impl HistoryPanel {
                     p.runtime.update_config(|c| {
                         c.local.vault_unlock_policy = VaultUnlockPolicy::TrustedDeviceNoPrompt
                     });
-                    match p.runtime.engine.try_unlock_vault_trusted() {
+                    match p.runtime.try_unlock_vault_trusted_session() {
                         Ok(true) => {
-                            p.runtime.sync_daemon_vault_dek_after_unlock();
                             p.vault_ui.unlock_error = None;
                             p.vault_ui.unlock_key_mismatch = false;
                             p.focus_for_trigger(
@@ -730,9 +706,7 @@ impl HistoryPanel {
                             }
                             cx.notify();
                         }
-                        Err(err) => {
-                            let msg = err.to_string();
-                            tracing::warn!(error = %msg, "trusted vault unlock failed");
+                        Err(_) => {
                             p.vault_ui.unlock_key_mismatch = true;
                             p.vault_ui.unlock_error =
                                 Some(crate::t!("vault.key_mismatch").to_string());
@@ -746,13 +720,12 @@ impl HistoryPanel {
                     return;
                 }
                 let _ = weak_reset.update(cx, |p, cx| {
-                    if let Err(err) = p.runtime.engine.reset_vault() {
+                    if let Err(err) = p.runtime.reset_vault_session() {
                         tracing::warn!(error = %err, "vault reset failed");
                         p.vault_ui.unlock_error = Some(err.to_string());
                         cx.notify();
                         return;
                     }
-                    p.runtime.notify_daemon_vault_locked();
                     p.revealed_vault_secret = None;
                     p.vault_ui.unlock_error = None;
                     p.vault_ui.unlock_key_mismatch = false;

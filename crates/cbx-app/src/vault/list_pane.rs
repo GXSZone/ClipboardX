@@ -16,7 +16,7 @@ use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, FontWeight, MouseButton, SharedString, div, px};
 
 use crate::history::preview::format_relative_time;
-use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
+use crate::platform_bridge::ui_weight_bold;
 
 use super::{VaultEntryActionCb, VaultRowActions, normalize_ui_scale};
 
@@ -103,7 +103,7 @@ pub(crate) fn resolve_vault_row_metrics(spec: VaultRowRenderSpec) -> (f32, f32) 
 }
 
 /// Renders a single vault credential row according to [`VaultRowRenderSpec`] from password-free metadata.
-pub fn render_vault_list_row_v2(
+pub fn render_vault_list_row(
     spec: VaultRowRenderSpec,
     entry: &VaultRowMeta,
     palette: &ThemePalette,
@@ -124,7 +124,6 @@ pub fn render_vault_list_row_v2(
     let on_activate = Rc::clone(&actions.on_activate);
     let on_hover = Rc::clone(&actions.on_hover);
     let on_ctx = Rc::clone(&actions.on_context_menu);
-    let _ = &actions.on_quick_delete;
 
     div()
         .id(SharedString::from(format!("vault-row-{}", entry.id.0)))
@@ -153,33 +152,6 @@ pub fn render_vault_list_row_v2(
         })
         .child(inner_row)
         .into_any_element()
-}
-
-/// Backward-compatible dual-pane vault row renderer forwarding to [`render_vault_list_row_v2`].
-pub fn render_vault_list_row(
-    ix: usize,
-    entry: &VaultRowMeta,
-    is_active: bool,
-    is_pointer_hovered: bool,
-    ui_scale: f32,
-    palette: &ThemePalette,
-    actions: VaultRowActions,
-) -> AnyElement {
-    render_vault_list_row_v2(
-        VaultRowRenderSpec {
-            ix,
-            is_active,
-            is_pointer_hovered,
-            is_slim: false,
-            vault_unlocked: true,
-            list_item_style: ListItemStyle::DefaultTwoLine,
-            ui_scale,
-            primary_modifier_is_command: primary_modifier_is_command(),
-        },
-        entry,
-        palette,
-        actions,
-    )
 }
 
 pub(crate) fn shortcut_keycap_label(ix: usize, primary_is_cmd: bool) -> String {

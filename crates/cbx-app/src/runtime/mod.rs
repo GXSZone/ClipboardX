@@ -441,6 +441,12 @@ impl AppRuntime {
                 Arc::new(move || active_client.touch_vault_activity()),
                 Arc::new(move || expired_client.lock_vault_session()),
             );
+            let unlock_client = Arc::clone(&client);
+            let lock_client = Arc::clone(&client);
+            let _ = engine.set_vault_sync_hooks(Some(cbx_engine::VaultSyncHooks {
+                on_unlocked: Arc::new(move |dek| unlock_client.cache_vault_dek(dek)),
+                on_locked: Arc::new(move || lock_client.lock_vault_session()),
+            }));
             if let Some((dek, remaining_ttl_ms)) = client.query_vault_dek() {
                 let _ = engine.restore_vault_dek(dek, remaining_ttl_ms);
             }

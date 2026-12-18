@@ -29,9 +29,7 @@ struct PassphraseEnvelope {
 
 pub(crate) fn validate_passphrase(passphrase: &[u8]) -> Result<(), StorageError> {
     if passphrase.len() < 4 {
-        return Err(StorageError::Crypto(
-            "vault passphrase must be at least 4 bytes".to_owned(),
-        ));
+        return Err(StorageError::VaultPassphraseTooShort);
     }
     Ok(())
 }
@@ -130,7 +128,7 @@ pub(crate) fn unwrap_passphrase_envelope(
                     aad: ENVELOPE_AAD,
                 },
             )
-            .map_err(|_| StorageError::Crypto("invalid vault passphrase".to_owned()))?,
+            .map_err(|_| StorageError::InvalidMasterPassword)?,
     );
 
     if plain.len() != DEK_LEN {
