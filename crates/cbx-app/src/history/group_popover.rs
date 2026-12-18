@@ -384,7 +384,7 @@ impl HistoryPanel {
     }
 
     /// Renders the zero-border floating group filter & management popover
-    /// (`w=236 r=12 p=8 gap=3`) anchored below the dual-pane top toolbar group icon button.
+    /// (`w=236 r=12 p=8 gap=3`) anchored below the top toolbar in both slim and dual-pane modes.
     pub(super) fn render_group_popover_overlay(
         &self,
         slim_visual: bool,
@@ -392,7 +392,7 @@ impl HistoryPanel {
         palette: &ThemePalette,
         cx: &mut Context<'_, Self>,
     ) -> Option<AnyElement> {
-        if !self.group_popover.open || slim_visual || self.active_tab == FilterTab::Accounts {
+        if !self.group_popover.open || self.active_tab == FilterTab::Accounts {
             return None;
         }
 
@@ -407,15 +407,17 @@ impl HistoryPanel {
             palette.text_muted,
         ];
 
+        let (popover_top, popover_right, popover_width) =
+            compute_group_popover_geometry(slim_visual);
         let all_active = self.active_group.is_none();
         let mut card = div()
             .id("group-popover-card")
             .debug_selector(|| "group-popover-card".to_owned())
             .occlude()
             .absolute()
-            .right(px(spx(ui_scale, 12.0)))
-            .top(px(spx(ui_scale, 48.0)))
-            .w(px(spx(ui_scale, 236.0)))
+            .right(px(spx(ui_scale, popover_right)))
+            .top(px(spx(ui_scale, popover_top)))
+            .w(px(spx(ui_scale, popover_width)))
             .rounded(px(spx(ui_scale, 12.0)))
             .bg(palette.bg_window)
             .shadow(palette.popover_shadows())
@@ -1106,9 +1108,39 @@ impl HistoryPanel {
     }
 }
 
+/// Computes `(top, right, width)` logical offsets for the floating group filter popover so it
+/// aligns cleanly beneath the toolbox trigger in slim mode and fits inside the slim window width.
+pub(crate) const fn compute_group_popover_geometry(slim_visual: bool) -> (f32, f32, f32) {
+    if slim_visual {
+        (40.0, 10.0, 236.0)
+    } else {
+        (48.0, 12.0, 236.0)
+    }
+}
+
 #[cfg(test)]
 mod tests {
+    use cbx_model::LayoutSpec;
+
     use super::*;
+
+    #[test]
+    fn property_group_popover_geometry_fits_inside_slim_and_dual_windows() {
+        for slim in [true, false] {
+            let (top, right, width) = compute_group_popover_geometry(slim);
+            assert!(top >= 36.0);
+            assert!(right >= 8.0);
+            let host_width = if slim {
+                LayoutSpec::WINDOW_SLIM_WIDTH
+            } else {
+                LayoutSpec::WINDOW_DUAL_WIDTH
+            };
+            assert!(
+                right + width + 10.0 <= host_width,
+                "group popover (right={right}, width={width}) must stay within host width {host_width} (slim={slim})"
+            );
+        }
+    }
 
     fn sample_groups() -> Vec<Group> {
         vec![
