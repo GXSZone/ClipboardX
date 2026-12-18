@@ -1,15 +1,12 @@
 //! Atomic TOML configuration persistence with transient permission-conflict retries
 //! and automatic corrupt-file backup before default recovery.
 
-use std::fs::{self, File};
-use std::io::Write;
+use std::fs;
 use std::path::{Path, PathBuf};
-use std::sync::atomic::{AtomicU64, Ordering};
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_model::{AppConfig, ClipboardXError, OsKind};
-
-static CONFIG_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
+use cbx_storage::write_bytes_atomic;
 
 /// Fills omitted top-level hotkey fields in a partial `config.toml` using `os`-native defaults
 /// rather than serde's platform-agnostic struct default so partial macOS configs keep `Cmd+...`.
@@ -85,44 +82,11 @@ impl ConfigStore {
     }
 
     pub fn save(&self, config: &AppConfig) -> Result<(), ClipboardXError> {
-        if let Some(parent) = self.path.parent() {
-            fs::create_dir_all(parent).map_err(|err| {
-                ClipboardXError::Config(format!("create config dir failed: {err}"))
-            })?;
-        }
         let encoded = toml::to_string_pretty(config)
             .map_err(|err| ClipboardXError::Config(format!("serialize config failed: {err}")))?;
-        let tmp = unique_temp_path(&self.path);
-        let write_res = (|| -> std::io::Result<()> {
-            let mut file = File::create(&tmp)?;
-            file.write_all(encoded.as_bytes())?;
-            file.sync_all()?;
-            Ok(())
-        })();
-        if let Err(err) = write_res {
-            let _ = fs::remove_file(&tmp);
-            return Err(ClipboardXError::Config(format!(
-                "write temp config failed: {err}"
-            )));
-        }
-
-        if let Err(err) = rename_replacing_with_retry(&tmp, &self.path) {
-            let _ = fs::remove_file(&tmp);
-            return Err(ClipboardXError::Config(format!(
-                "replace config.toml failed: {err}"
-            )));
-        }
-        Ok(())
+        write_bytes_atomic(&self.path, encoded.as_bytes())
+            .map_err(|err| ClipboardXError::Config(format!("persist config.toml failed: {err}")))
     }
-}
-
-fn unique_temp_path(target: &Path) -> PathBuf {
-    let seq = CONFIG_TEMP_SEQ.fetch_add(1, Ordering::Relaxed);
-    let base = target
-        .file_name()
-        .and_then(|name| name.to_str())
-        .unwrap_or("config.toml");
-    target.with_file_name(format!(".{base}.{}.{seq}.tmp", std::process::id()))
 }
 
 fn corrupt_backup_path(target: &Path) -> PathBuf {
@@ -145,24 +109,6 @@ fn corrupt_backup_path(target: &Path) -> PathBuf {
         }
     }
     primary
-}
-
-fn rename_replacing_with_retry(src: &Path, dst: &Path) -> std::io::Result<()> {
-    const RETRY_DELAYS_MS: &[u64] = &[5, 15, 30, 50];
-    let mut attempt = 0usize;
-    loop {
-        match fs::rename(src, dst) {
-            Ok(()) => return Ok(()),
-            Err(err)
-                if err.kind() == std::io::ErrorKind::PermissionDenied
-                    && attempt < RETRY_DELAYS_MS.len() =>
-            {
-                std::thread::sleep(Duration::from_millis(RETRY_DELAYS_MS[attempt]));
-                attempt += 1;
-            }
-            Err(err) => return Err(err),
-        }
-    }
 }
 
 #[cfg(test)]

@@ -12,6 +12,7 @@
 pub mod compress;
 pub mod crypto;
 pub mod ditto;
+pub mod fs_atomic;
 pub mod history_eviction_pool;
 pub mod history_formats;
 pub mod history_maintenance;
@@ -45,6 +46,10 @@ pub use ditto::{
     DittoClip, DittoDatabaseExport, DittoGroup, DittoStreamItem, convert_dib_to_png,
     detect_default_ditto_db_path, export_ditto_database, read_ditto_database,
     stream_ditto_database,
+};
+pub use fs_atomic::{
+    rename_replacing_with_retry, unique_temp_path, write_bytes_atomic,
+    write_bytes_atomic_if_absent, write_bytes_atomic_owner_only,
 };
 pub use history_eviction_pool::{
     MAX_PENDING_EVICTION_POOL_BYTES, MAX_PENDING_EVICTION_POOL_ITEMS, PENDING_EVICTION_GRACE_MS,
