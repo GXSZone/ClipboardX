@@ -25,7 +25,7 @@ use gpui_kit::{
 use zeroize::Zeroizing;
 
 use crate::runtime::AppRuntime;
-use crate::shell::tray_menu::{TRAY_MENU_HEIGHT, TRAY_MENU_WIDTH, TrayMenuCommand, TrayMenuView};
+use crate::shell::tray_menu::{TrayMenuCommand, TrayMenuView, tray_menu_scaled_size};
 use crate::shell::{AppWorkspaceView, window_shadow_margin};
 
 static HEADLESS_DIR_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -104,10 +104,12 @@ fn open_tray_menu_for_test(
     received: Rc<RefCell<Vec<TrayMenuCommand>>>,
 ) -> Option<(VisualTestContext, gpui_kit::AnyWindowHandle)> {
     let pad = window_shadow_margin() * 2.0;
+    let ui_scale = runtime.snapshot_config().ui_scale_factor();
+    let (menu_w, menu_h) = tray_menu_scaled_size(ui_scale);
     cx.update(gpui_kit::init);
     let sink = Rc::clone(&received);
     let handle = cx.open_window(
-        size(px(TRAY_MENU_WIDTH + pad), px(TRAY_MENU_HEIGHT + pad)),
+        size(px(menu_w + pad), px(menu_h + pad)),
         move |window, cx| {
             let view = cx.new(|cx| {
                 TrayMenuView::new(
@@ -146,9 +148,12 @@ fn tray_menu_headless_layout_click_actions_shadow_outside_and_escape(cx: &mut Te
     else {
         return;
     };
+    let card_bounds = vcx.debug_bounds("tray-menu-card");
+    assert!(card_bounds.is_some(), "missing tray-menu-card bounds");
     for selector in [
         "tray-menu-shadow-host",
         "tray-menu-card",
+        "tray-menu-status",
         "tray-item-show",
         "tray-item-pause",
         "tray-item-ignore-next",
@@ -162,6 +167,20 @@ fn tray_menu_headless_layout_click_actions_shadow_outside_and_escape(cx: &mut Te
                 f32::from(b.size.width) > 0.0 && f32::from(b.size.height) > 0.0,
                 "selector `{selector}` rendered with zero dimensions: {b:?}"
             );
+            if selector != "tray-menu-shadow-host"
+                && selector != "tray-menu-card"
+                && let Some(card) = card_bounds
+            {
+                assert!(
+                    f32::from(b.origin.x) >= f32::from(card.origin.x) - 0.5
+                        && f32::from(b.origin.x + b.size.width)
+                            <= f32::from(card.origin.x + card.size.width) + 0.5
+                        && f32::from(b.origin.y) >= f32::from(card.origin.y) - 0.5
+                        && f32::from(b.origin.y + b.size.height)
+                            <= f32::from(card.origin.y + card.size.height) + 0.5,
+                    "selector `{selector}` overflowed tray-menu-card: item={b:?}, card={card:?}"
+                );
+            }
         }
     }
 
@@ -235,6 +254,56 @@ fn tray_menu_headless_layout_click_actions_shadow_outside_and_escape(cx: &mut Te
             cx.update(|cx| handle.update(cx, |_, _, _| {}).is_err()),
             "clicking transparent shadow host margin must dismiss tray menu immediately"
         );
+    }
+
+    // 5. Verify 140% UI scaling in both Chinese and English keeps every row and header status
+    //    strictly inside `tray-menu-card` without clipping or horizontal overflow.
+    for locale in [cbx_model::Locale::ZhCn, cbx_model::Locale::EnUs] {
+        runtime.update_config(|cfg| {
+            cfg.locale = locale;
+            cfg.ui_scale_percent = 140;
+            cfg.toggle_hotkey = "Ctrl+Shift+V".to_owned();
+        });
+        let Some((mut vcx, handle)) =
+            open_tray_menu_for_test(cx, Rc::clone(&runtime), Rc::clone(&received))
+        else {
+            return;
+        };
+        let (expected_w, expected_h) = tray_menu_scaled_size(1.4);
+        let card = vcx.debug_bounds("tray-menu-card");
+        assert!(card.is_some(), "missing scaled tray-menu-card bounds");
+        if let Some(card) = card {
+            assert!(
+                (f32::from(card.size.width) - expected_w).abs() <= 1.0
+                    && (f32::from(card.size.height) - expected_h).abs() <= 1.0,
+                "scaled tray card mismatch for {locale:?}: got={card:?}, expected=({expected_w}, {expected_h})"
+            );
+            for selector in [
+                "tray-menu-status",
+                "tray-item-show",
+                "tray-item-pause",
+                "tray-item-ignore-next",
+                "tray-item-settings",
+                "tray-item-quit",
+            ] {
+                let b = vcx.debug_bounds(selector);
+                assert!(b.is_some(), "missing `{selector}` at 140% scale");
+                if let Some(b) = b {
+                    assert!(
+                        f32::from(b.origin.x) >= f32::from(card.origin.x) - 0.5
+                            && f32::from(b.origin.x + b.size.width)
+                                <= f32::from(card.origin.x + card.size.width) + 0.5
+                            && f32::from(b.origin.y) >= f32::from(card.origin.y) - 0.5
+                            && f32::from(b.origin.y + b.size.height)
+                                <= f32::from(card.origin.y + card.size.height) + 0.5,
+                        "scaled selector `{selector}` overflowed card under {locale:?}: item={b:?}, card={card:?}"
+                    );
+                }
+            }
+        }
+        vcx.simulate_keystrokes("escape");
+        vcx.run_until_parked();
+        let _ = cx.update(|cx| handle.update(cx, |_, window, _| window.remove_window()));
     }
 
     runtime.shutdown_gracefully();
