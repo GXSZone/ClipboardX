@@ -176,7 +176,11 @@ impl HistoryPanel {
             Ok(now_favorited) => {
                 self.item_cache.remove(&id);
                 self.refresh_items(cx);
-                let hide_fav = self.runtime.snapshot_config().hide_favorites_in_all;
+                let hide_fav = self
+                    .runtime
+                    .snapshot_config()
+                    .portable
+                    .hide_favorites_in_all;
                 let still_visible = self
                     .rows
                     .iter()

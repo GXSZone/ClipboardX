@@ -131,7 +131,7 @@ fn perf_hot_index_and_config_read_smoke_budget() {
     for _ in 0..cfg_iters {
         if let Ok(g) = cfg_mutex.lock() {
             let cloned = g.clone();
-            cfg_sink = cfg_sink.wrapping_add(u64::from(cloned.retention.max_items));
+            cfg_sink = cfg_sink.wrapping_add(u64::from(cloned.portable.retention.max_items));
         }
     }
     let mutex_clone_ns = t3.elapsed().as_nanos() / u128::from(cfg_iters);
@@ -139,7 +139,7 @@ fn perf_hot_index_and_config_read_smoke_budget() {
     let t4 = Instant::now();
     for _ in 0..cfg_iters {
         let loaded = cfg_swap.load();
-        cfg_sink = cfg_sink.wrapping_add(u64::from(loaded.retention.max_items));
+        cfg_sink = cfg_sink.wrapping_add(u64::from(loaded.portable.retention.max_items));
     }
     let arcswap_ns = t4.elapsed().as_nanos() / u128::from(cfg_iters);
 

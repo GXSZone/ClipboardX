@@ -1,12 +1,16 @@
-//! Atomic TOML configuration persistence with transient permission-conflict retries
-//! and automatic corrupt-file backup before default recovery.
+//! Atomic TOML configuration persistence splitting static preferences/machine-local settings
+//! (`config.toml`) from high-frequency transient window geometry (`window-state.toml`), with
+//! transient permission-conflict retries and automatic corrupt-file backup before recovery.
 
 use std::fs;
 use std::path::{Path, PathBuf};
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::{AppConfig, ClipboardXError, OsKind};
+use cbx_model::{AppConfig, ClipboardXError, OsKind, WindowGeometryState};
 use cbx_storage::write_bytes_atomic;
+
+/// Filename storing transient per-machine window coordinates, sizes, and compact-mode state.
+pub const WINDOW_STATE_FILE_NAME: &str = "window-state.toml";
 
 /// Fills omitted top-level hotkey fields in a partial `config.toml` using `os`-native defaults
 /// rather than serde's platform-agnostic struct default so partial macOS configs keep `Cmd+...`.
@@ -16,32 +20,71 @@ pub fn apply_os_hotkey_defaults_for_missing_keys(cfg: &mut AppConfig, raw_toml: 
     };
     let os_defaults = AppConfig::default_for_os(os);
     if !table.contains_key("toggle_hotkey") {
-        cfg.toggle_hotkey = os_defaults.toggle_hotkey;
+        cfg.portable.toggle_hotkey = os_defaults.portable.toggle_hotkey;
     }
     if !table.contains_key("compact_hotkey") {
-        cfg.compact_hotkey = os_defaults.compact_hotkey;
+        cfg.portable.compact_hotkey = os_defaults.portable.compact_hotkey;
     }
     if !table.contains_key("pause_hotkey") {
-        cfg.pause_hotkey = os_defaults.pause_hotkey;
+        cfg.portable.pause_hotkey = os_defaults.portable.pause_hotkey;
     }
     if !table.contains_key("queue_paste_hotkey") {
-        cfg.queue_paste_hotkey = os_defaults.queue_paste_hotkey;
+        cfg.portable.queue_paste_hotkey = os_defaults.portable.queue_paste_hotkey;
     }
 }
 
-/// Loads and persists [`AppConfig`] atomically as TOML.
+/// Migrates retired `ui_font_scale` presets from legacy `config.toml` files into
+/// `portable.ui_scale_percent` when the user has not explicitly customized `ui_scale_percent`.
+pub fn migrate_legacy_ui_font_scale(cfg: &mut AppConfig, raw_toml: &str) {
+    let Ok(toml::Value::Table(table)) = toml::from_str::<toml::Value>(raw_toml) else {
+        return;
+    };
+    let Some(legacy_font) = table.get("ui_font_scale").and_then(toml::Value::as_str) else {
+        return;
+    };
+    let explicit_custom_scale = table
+        .get("ui_scale_percent")
+        .and_then(toml::Value::as_integer)
+        .is_some_and(|v| v != i64::from(AppConfig::UI_SCALE_DEFAULT));
+    if explicit_custom_scale || cfg.portable.ui_scale_percent != AppConfig::UI_SCALE_DEFAULT {
+        return;
+    }
+    match legacy_font {
+        "standard" => cfg.portable.ui_scale_percent = 110,
+        "comfortable" => cfg.portable.ui_scale_percent = 125,
+        _ => {}
+    }
+}
+
+/// Loads and persists [`AppConfig`] atomically as TOML (`config.toml` + `window-state.toml`).
 #[derive(Debug, Clone)]
 pub struct ConfigStore {
     path: PathBuf,
+    window_state_path: PathBuf,
 }
 
 impl ConfigStore {
     pub fn new(path: PathBuf) -> Self {
-        Self { path }
+        let window_state_path = path.with_file_name(WINDOW_STATE_FILE_NAME);
+        Self {
+            path,
+            window_state_path,
+        }
+    }
+
+    pub fn with_window_state_path(path: PathBuf, window_state_path: PathBuf) -> Self {
+        Self {
+            path,
+            window_state_path,
+        }
     }
 
     pub fn path(&self) -> &Path {
         &self.path
+    }
+
+    pub fn window_state_path(&self) -> &Path {
+        &self.window_state_path
     }
 
     pub fn load_or_default(&self) -> Result<AppConfig, ClipboardXError> {
@@ -49,39 +92,98 @@ impl ConfigStore {
     }
 
     pub fn load_or_default_for_os(&self, os: OsKind) -> Result<AppConfig, ClipboardXError> {
-        if !self.path.exists() {
+        let mut cfg = if !self.path.exists() {
             let defaults = AppConfig::default_for_os(os);
-            self.save(&defaults)?;
-            return Ok(defaults);
+            self.save_config_file(&defaults)?;
+            defaults
+        } else {
+            let raw = fs::read_to_string(&self.path)
+                .map_err(|err| ClipboardXError::Config(format!("read config failed: {err}")))?;
+            match toml::from_str::<AppConfig>(&raw) {
+                Ok(mut parsed) => {
+                    apply_os_hotkey_defaults_for_missing_keys(&mut parsed, &raw, os);
+                    migrate_legacy_ui_font_scale(&mut parsed, &raw);
+                    parsed
+                }
+                Err(err) => {
+                    let backup_path = corrupt_backup_path(&self.path);
+                    fs::rename(&self.path, &backup_path).map_err(|backup_err| {
+                        ClipboardXError::Config(format!(
+                            "config.toml parse failed ({err}); failed to back up corrupt file to {}: {backup_err}",
+                            backup_path.display()
+                        ))
+                    })?;
+                    tracing::warn!(
+                        error = %err,
+                        backup_path = %backup_path.display(),
+                        "config.toml parse failed; backed up corrupt config and resetting to defaults"
+                    );
+                    let defaults = AppConfig::default_for_os(os);
+                    self.save_config_file(&defaults)?;
+                    defaults
+                }
+            }
+        };
+
+        if self.window_state_path.exists() {
+            cfg.window = self.load_window_state()?;
+        } else if !cfg.window.is_default() {
+            // Migrate legacy window geometry out of `config.toml` into `window-state.toml`.
+            let _ = self.save_window_state(&cfg.window);
         }
-        let raw = fs::read_to_string(&self.path)
-            .map_err(|err| ClipboardXError::Config(format!("read config failed: {err}")))?;
-        match toml::from_str::<AppConfig>(&raw) {
-            Ok(mut cfg) => {
-                apply_os_hotkey_defaults_for_missing_keys(&mut cfg, &raw, os);
-                Ok(cfg)
+
+        Ok(cfg)
+    }
+
+    /// Loads transient window geometry state from `window-state.toml`, backing up and resetting
+    /// corrupt files independently without touching `config.toml`.
+    pub fn load_window_state(&self) -> Result<WindowGeometryState, ClipboardXError> {
+        if !self.window_state_path.exists() {
+            return Ok(WindowGeometryState::default());
+        }
+        let raw = fs::read_to_string(&self.window_state_path)
+            .map_err(|err| ClipboardXError::Config(format!("read window-state failed: {err}")))?;
+        match toml::from_str::<WindowGeometryState>(&raw) {
+            Ok(mut state) => {
+                state.normalize_legacy_fields();
+                Ok(state)
             }
             Err(err) => {
-                let backup_path = corrupt_backup_path(&self.path);
-                fs::rename(&self.path, &backup_path).map_err(|backup_err| {
-                    ClipboardXError::Config(format!(
-                        "config.toml parse failed ({err}); failed to back up corrupt file to {}: {backup_err}",
-                        backup_path.display()
-                    ))
-                })?;
+                let backup_path = corrupt_backup_path(&self.window_state_path);
+                let _ = fs::rename(&self.window_state_path, &backup_path);
                 tracing::warn!(
                     error = %err,
                     backup_path = %backup_path.display(),
-                    "config.toml parse failed; backed up corrupt config and resetting to defaults"
+                    "window-state.toml parse failed; backed up corrupt state and resetting window geometry"
                 );
-                let defaults = AppConfig::default_for_os(os);
-                self.save(&defaults)?;
+                let defaults = WindowGeometryState::default();
+                let _ = self.save_window_state(&defaults);
                 Ok(defaults)
             }
         }
     }
 
+    /// Atomically persists `config.toml` (static preferences and machine-local settings) and
+    /// synchronizes `window-state.toml` when non-default window geometry exists.
     pub fn save(&self, config: &AppConfig) -> Result<(), ClipboardXError> {
+        self.save_config_file(config)?;
+        if !config.window.is_default() || self.window_state_path.exists() {
+            self.save_window_state(&config.window)?;
+        }
+        Ok(())
+    }
+
+    /// Atomically persists only `window-state.toml`, never rewriting `config.toml`.
+    pub fn save_window_state(&self, state: &WindowGeometryState) -> Result<(), ClipboardXError> {
+        let encoded = toml::to_string_pretty(state).map_err(|err| {
+            ClipboardXError::Config(format!("serialize window-state failed: {err}"))
+        })?;
+        write_bytes_atomic(&self.window_state_path, encoded.as_bytes()).map_err(|err| {
+            ClipboardXError::Config(format!("persist window-state.toml failed: {err}"))
+        })
+    }
+
+    fn save_config_file(&self, config: &AppConfig) -> Result<(), ClipboardXError> {
         let encoded = toml::to_string_pretty(config)
             .map_err(|err| ClipboardXError::Config(format!("serialize config failed: {err}")))?;
         write_bytes_atomic(&self.path, encoded.as_bytes())
@@ -126,11 +228,18 @@ mod tests {
         ));
         let store = ConfigStore::new(dir.join("config.toml"));
         let mut cfg = store.load_or_default()?;
-        cfg.retention.max_items = 5000;
+        cfg.portable.retention.max_items = 5000;
+        cfg.window.remembered_window_origin = Some((120, 340));
         store.save(&cfg)?;
 
         let reloaded = store.load_or_default()?;
-        assert_eq!(reloaded.retention.max_items, 5000);
+        assert_eq!(reloaded.portable.retention.max_items, 5000);
+        assert_eq!(reloaded.window.remembered_window_origin, Some((120, 340)));
+        assert!(store.window_state_path().exists());
+
+        let config_raw = fs::read_to_string(store.path())?;
+        assert!(!config_raw.contains("remembered_window_origin"));
+
         let _ = fs::remove_dir_all(dir);
         Ok(())
     }
@@ -144,10 +253,10 @@ mod tests {
             max_days = 90
             "#,
         )?;
-        assert_eq!(partial.locale, cbx_model::Locale::EnUs);
-        assert_eq!(partial.retention.max_days, 90);
-        assert_eq!(partial.retention.max_items, 2000);
-        assert_eq!(partial.vault_timeout_minutes, 10);
+        assert_eq!(partial.portable.locale, cbx_model::Locale::EnUs);
+        assert_eq!(partial.portable.retention.max_days, 90);
+        assert_eq!(partial.portable.retention.max_items, 2000);
+        assert_eq!(partial.local.vault_timeout_minutes, 10);
         Ok(())
     }
 
@@ -167,8 +276,8 @@ mod tests {
         let store = ConfigStore::new(config_path);
         let loaded = store.load_or_default()?;
         assert_eq!(
-            loaded.retention.max_items,
-            AppConfig::default().retention.max_items
+            loaded.portable.retention.max_items,
+            AppConfig::default().portable.retention.max_items
         );
 
         let mut backups = Vec::new();
@@ -187,11 +296,10 @@ mod tests {
         let backed_up_content = fs::read_to_string(&backups[0])?;
         assert_eq!(backed_up_content, original_corrupt);
 
-        // Newly written default config.toml must be valid TOML.
         let reloaded = store.load_or_default()?;
         assert_eq!(
-            reloaded.retention.max_items,
-            AppConfig::default().retention.max_items
+            reloaded.portable.retention.max_items,
+            AppConfig::default().portable.retention.max_items
         );
 
         let _ = fs::remove_dir_all(dir);
@@ -220,7 +328,7 @@ mod tests {
                     b.wait();
                     for iter in 0..10usize {
                         let mut cfg = AppConfig::default();
-                        cfg.retention.max_items = 1000 + (tid * 100 + iter) as u32;
+                        cfg.portable.retention.max_items = 1000 + (tid * 100 + iter) as u32;
                         s.save(&cfg)?;
                     }
                     Ok(())
@@ -234,7 +342,7 @@ mod tests {
         }
 
         let reloaded = store.load_or_default()?;
-        assert!(reloaded.retention.max_items >= 1000);
+        assert!(reloaded.portable.retention.max_items >= 1000);
         for entry in fs::read_dir(&dir)? {
             let entry = entry?;
             let name = entry.file_name().to_string_lossy().into_owned();
@@ -266,12 +374,125 @@ mod tests {
         let macos_defaults = AppConfig::default_for_os(OsKind::MacOs);
         let store = ConfigStore::new(config_path);
         let loaded = store.load_or_default_for_os(OsKind::MacOs)?;
-        assert_eq!(loaded.toggle_hotkey, "Cmd+Shift+V");
-        assert_eq!(loaded.queue_paste_hotkey, "Cmd+Shift+G");
-        assert_eq!(loaded.compact_hotkey, macos_defaults.compact_hotkey);
-        assert_eq!(loaded.pause_hotkey, macos_defaults.pause_hotkey);
+        assert_eq!(loaded.portable.toggle_hotkey, "Cmd+Shift+V");
+        assert_eq!(loaded.portable.queue_paste_hotkey, "Cmd+Shift+G");
+        assert_eq!(
+            loaded.portable.compact_hotkey,
+            macos_defaults.portable.compact_hotkey
+        );
+        assert_eq!(
+            loaded.portable.pause_hotkey,
+            macos_defaults.portable.pause_hotkey
+        );
 
         let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn counterexample_legacy_ui_font_scale_migrates_once_without_overriding_custom_ui_scale()
+    -> TestResult {
+        let dir = std::env::temp_dir().join(format!(
+            "cbx_cfg_font_migrate_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&dir)?;
+        let config_path = dir.join("config.toml");
+        let store = ConfigStore::new(config_path.clone());
+
+        fs::write(&config_path, "ui_font_scale = \"standard\"\n")?;
+        let std_loaded = store.load_or_default()?;
+        assert_eq!(std_loaded.portable.ui_scale_percent, 110);
+
+        fs::write(&config_path, "ui_font_scale = \"comfortable\"\n")?;
+        let comfort_loaded = store.load_or_default()?;
+        assert_eq!(comfort_loaded.portable.ui_scale_percent, 125);
+
+        // Explicit non-default ui_scale_percent must never be overwritten or double-scaled.
+        fs::write(
+            &config_path,
+            "ui_font_scale = \"comfortable\"\nui_scale_percent = 140\n",
+        )?;
+        let custom_loaded = store.load_or_default()?;
+        assert_eq!(custom_loaded.portable.ui_scale_percent, 140);
+
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn counterexample_save_window_state_never_clobbers_concurrent_config_toml_edits() -> TestResult
+    {
+        let dir = std::env::temp_dir().join(format!(
+            "cbx_cfg_win_isolation_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&dir)?;
+        let store = ConfigStore::new(dir.join("config.toml"));
+
+        let mut cfg = store.load_or_default()?;
+        cfg.portable.locale = cbx_model::Locale::EnUs;
+        cfg.local.external_editor_command = "nvim --remote".to_owned();
+        store.save(&cfg)?;
+
+        // Simulate daemon persisting a dragged capsule origin without touching config.toml.
+        let mut window_state = store.load_window_state()?;
+        window_state.remembered_capsule_origin = Some((1900, 320));
+        window_state.is_compact_mode = true;
+        store.save_window_state(&window_state)?;
+
+        let reloaded = store.load_or_default()?;
+        assert_eq!(reloaded.portable.locale, cbx_model::Locale::EnUs);
+        assert_eq!(reloaded.local.external_editor_command, "nvim --remote");
+        assert_eq!(reloaded.window.remembered_capsule_origin, Some((1900, 320)));
+        assert!(reloaded.window.is_compact_mode);
+
+        let _ = fs::remove_dir_all(dir);
+        Ok(())
+    }
+
+    #[test]
+    fn property_legacy_config_window_geometry_migrates_to_separate_window_state_file() -> TestResult
+    {
+        for (origin, compact) in [((10, 20), false), ((1280, 640), true), ((-400, 150), false)] {
+            let dir = std::env::temp_dir().join(format!(
+                "cbx_cfg_win_mig_{}_{}",
+                std::process::id(),
+                rand::random::<u64>()
+            ));
+            fs::create_dir_all(&dir)?;
+            let config_path = dir.join("config.toml");
+            fs::write(
+                &config_path,
+                format!(
+                    "locale = \"zh-CN\"\nremembered_window_origin = [{}, {}]\nis_compact_mode = {compact}\n",
+                    origin.0, origin.1
+                ),
+            )?;
+            let store = ConfigStore::new(config_path);
+            let loaded = store.load_or_default()?;
+            assert_eq!(loaded.window.remembered_window_origin, Some(origin));
+            assert_eq!(loaded.window.is_compact_mode, compact);
+            assert!(
+                store.window_state_path().exists(),
+                "legacy embedded window geometry should migrate to window-state.toml"
+            );
+
+            // Saving config.toml subsequently must strip window geometry from config.toml while
+            // keeping it intact inside window-state.toml.
+            store.save(&loaded)?;
+            let cfg_raw = fs::read_to_string(store.path())?;
+            assert!(!cfg_raw.contains("remembered_window_origin"));
+            assert!(!cfg_raw.contains("is_compact_mode"));
+
+            let reloaded = store.load_or_default()?;
+            assert_eq!(reloaded.window.remembered_window_origin, Some(origin));
+            assert_eq!(reloaded.window.is_compact_mode, compact);
+
+            let _ = fs::remove_dir_all(dir);
+        }
         Ok(())
     }
 
@@ -298,35 +519,35 @@ mod tests {
                 apply_os_hotkey_defaults_for_missing_keys(&mut parsed, &raw, os);
 
                 assert_eq!(
-                    parsed.toggle_hotkey,
+                    parsed.portable.toggle_hotkey,
                     if (mask & 1) != 0 {
                         "Ctrl+Alt+1"
                     } else {
-                        os_defaults.toggle_hotkey.as_str()
+                        os_defaults.portable.toggle_hotkey.as_str()
                     }
                 );
                 assert_eq!(
-                    parsed.compact_hotkey,
+                    parsed.portable.compact_hotkey,
                     if (mask & 2) != 0 {
                         "Ctrl+Alt+2"
                     } else {
-                        os_defaults.compact_hotkey.as_str()
+                        os_defaults.portable.compact_hotkey.as_str()
                     }
                 );
                 assert_eq!(
-                    parsed.pause_hotkey,
+                    parsed.portable.pause_hotkey,
                     if (mask & 4) != 0 {
                         "Ctrl+Alt+3"
                     } else {
-                        os_defaults.pause_hotkey.as_str()
+                        os_defaults.portable.pause_hotkey.as_str()
                     }
                 );
                 assert_eq!(
-                    parsed.queue_paste_hotkey,
+                    parsed.portable.queue_paste_hotkey,
                     if (mask & 8) != 0 {
                         "Ctrl+Alt+4"
                     } else {
-                        os_defaults.queue_paste_hotkey.as_str()
+                        os_defaults.portable.queue_paste_hotkey.as_str()
                     }
                 );
             }

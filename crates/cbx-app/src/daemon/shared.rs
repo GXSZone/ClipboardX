@@ -42,10 +42,11 @@ pub fn should_skip_captured_payload(payload: &ClipboardPayload, cfg: &AppConfig)
     if text.is_empty() {
         return false;
     }
-    if cfg.filter_sensitive_secrets && is_high_confidence_secret_text(text) {
+    if cfg.portable.filter_sensitive_secrets && is_high_confidence_secret_text(text) {
         return true;
     }
-    if !cfg.ignore_regex_rules.is_empty() && matches_any_ignore_regex(text, &cfg.ignore_regex_rules)
+    if !cfg.portable.ignore_regex_rules.is_empty()
+        && matches_any_ignore_regex(text, &cfg.portable.ignore_regex_rules)
     {
         return true;
     }

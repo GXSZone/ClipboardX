@@ -301,50 +301,32 @@ fn default_mouse_hold_threshold_ms() -> u64 {
     320
 }
 
-/// Three-tier UI typography and row-density scale preset.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
-#[serde(rename_all = "snake_case")]
-pub enum UiFontScale {
-    #[default]
-    Compact,
-    Standard,
-    Comfortable,
+fn default_vault_timeout_minutes() -> u32 {
+    10
 }
 
-impl UiFontScale {
-    pub const ALL: &'static [Self] = &[Self::Compact, Self::Standard, Self::Comfortable];
+fn default_hold_threshold_ms() -> u64 {
+    AppConfig::DEFAULT_HOLD_THRESHOLD_MS
+}
 
-    pub const fn factor(self) -> f32 {
-        match self {
-            Self::Compact => 1.0,
-            Self::Standard => 1.12,
-            Self::Comfortable => 1.25,
-        }
-    }
+fn default_toggle_hotkey() -> String {
+    "Alt+V".to_owned()
+}
 
-    pub const fn list_row_height(self) -> f32 {
-        match self {
-            Self::Compact => 46.0,
-            Self::Standard => 51.0,
-            Self::Comfortable => 57.0,
-        }
-    }
+fn default_compact_hotkey() -> String {
+    "Ctrl+\\".to_owned()
+}
 
-    pub const fn list_row_stride(self) -> f32 {
-        self.list_row_height() + 2.0
-    }
+fn default_pause_hotkey() -> String {
+    "Ctrl+Alt+P".to_owned()
+}
 
-    pub fn px(self, base: f32) -> f32 {
-        ((base * self.factor()) * 2.0).round() / 2.0
-    }
+fn default_dark_theme() -> ThemeId {
+    ThemeId::ZedOneDark
+}
 
-    pub const fn i18n_key(self) -> &'static str {
-        match self {
-            Self::Compact => "settings.appearance.font_compact",
-            Self::Standard => "settings.appearance.font_standard",
-            Self::Comfortable => "settings.appearance.font_comfortable",
-        }
-    }
+fn default_light_theme() -> ThemeId {
+    ThemeId::MinimalLight
 }
 
 /// Automatic background E2EE WebDAV synchronization cadence preset balancing cross-device
@@ -417,135 +399,276 @@ fn default_webdav_remote_dir() -> String {
     "ClipboardX-Sync".to_owned()
 }
 
-/// Persistent application configuration schema (100% backward-compatible with `v0.7.4` `config.toml`).
-#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+/// Machine-local settings that are never exported into portable `.cbx` archives and never
+/// overwritten by imported archives (local executable hooks, vault unlock policy, OCR plugin
+/// selection, update channel state, and remote WebDAV sync endpoints).
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(default)]
-pub struct AppConfig {
+pub struct LocalMachineConfig {
+    pub external_editor_command: String,
+    pub launch_at_startup: bool,
+    pub vault_unlock_policy: VaultUnlockPolicy,
+    #[serde(default = "default_vault_timeout_minutes")]
+    pub vault_timeout_minutes: u32,
+    pub active_ocr_plugin: Option<String>,
+    #[serde(default = "default_true")]
+    pub background_auto_update: bool,
+    pub update_channel: UpdateChannel,
+    pub ignored_update_version: Option<String>,
+    pub webdav_sync_enabled: bool,
+    pub webdav_sync_cadence: WebDavSyncCadence,
+    #[serde(default = "default_true")]
+    pub webdav_pull_on_summon: bool,
+    pub webdav_endpoint_url: String,
+    pub webdav_username: String,
+    #[serde(default = "default_webdav_remote_dir")]
+    pub webdav_remote_dir: String,
+    pub sync_device_name: String,
+}
+
+impl Default for LocalMachineConfig {
+    fn default() -> Self {
+        Self {
+            external_editor_command: String::new(),
+            launch_at_startup: false,
+            vault_unlock_policy: VaultUnlockPolicy::PromptWithTimeout,
+            vault_timeout_minutes: default_vault_timeout_minutes(),
+            active_ocr_plugin: None,
+            background_auto_update: true,
+            update_channel: UpdateChannel::Stable,
+            ignored_update_version: None,
+            webdav_sync_enabled: false,
+            webdav_sync_cadence: WebDavSyncCadence::PowerSaver,
+            webdav_pull_on_summon: true,
+            webdav_endpoint_url: String::new(),
+            webdav_username: String::new(),
+            webdav_remote_dir: default_webdav_remote_dir(),
+            sync_device_name: String::new(),
+        }
+    }
+}
+
+/// Transient per-machine window coordinates, resized dimensions, and compact-mode state
+/// persisted independently in `window-state.toml` so dragging or resizing never rewrites
+/// `config.toml` or leaks into portable `.cbx` archives.
+#[derive(Debug, Clone, PartialEq, Default, Serialize, Deserialize)]
+#[serde(default)]
+pub struct WindowGeometryState {
+    pub remembered_window_origin: Option<(i32, i32)>,
+    pub remembered_capsule_origin: Option<(i32, i32)>,
+    pub remembered_window_height: Option<f32>,
+    pub remembered_slim_width: Option<f32>,
+    pub remembered_dual_width: Option<f32>,
+    pub hover_preview_height: Option<f32>,
+    pub is_compact_mode: bool,
+}
+
+impl WindowGeometryState {
+    /// Returns `true` when every remembered coordinate, dimension, and compact toggle is at its
+    /// fresh-install default.
+    pub fn is_default(&self) -> bool {
+        *self == Self::default()
+    }
+
+    /// Normalizes invalid or obsolete pre-drawer dual-pane widths without overriding custom values.
+    pub fn normalize_legacy_fields(&mut self) {
+        if let Some(w) = self.remembered_dual_width
+            && (!w.is_finite() || (w - 700.0).abs() <= 0.5)
+        {
+            self.remembered_dual_width = None;
+        }
+    }
+}
+
+/// Cross-machine portable user preferences safely bundled inside `.cbx` archives.
+///
+/// Table-serialized fields (`retention` and `app_paste_rules`) are placed at the end of the struct
+/// so flat TOML serialization always emits all scalar keys before any `[table]` headers.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct PortablePreferences {
     pub locale: Locale,
+    #[serde(default = "default_toggle_hotkey")]
     pub toggle_hotkey: String,
+    #[serde(default = "default_compact_hotkey")]
     pub compact_hotkey: String,
+    #[serde(default = "default_pause_hotkey")]
     pub pause_hotkey: String,
     #[serde(default = "default_queue_paste_hotkey")]
     pub queue_paste_hotkey: String,
     pub hotkey_trigger_mode: HotkeyTriggerMode,
+    #[serde(default = "default_hold_threshold_ms")]
     pub hold_threshold_ms: u64,
-    #[serde(default)]
     pub mouse_trigger_button: MouseTriggerButton,
     #[serde(default = "default_mouse_hold_threshold_ms")]
     pub mouse_hold_threshold_ms: u64,
     pub paste_mode: PasteActionMode,
-    #[serde(default)]
     pub paste_plain_text_by_default: bool,
-    #[serde(default)]
     pub sound_on_copy: bool,
-    #[serde(default)]
     pub sound_on_paste: bool,
     #[serde(default = "default_true")]
     pub dual_channel_image_paste: bool,
-    #[serde(default)]
-    pub external_editor_command: String,
-    #[serde(default)]
-    pub app_paste_rules: Vec<AppPasteRule>,
     #[serde(default = "default_true")]
     pub show_tray_icon: bool,
     #[serde(default = "default_true")]
     pub hide_capsule_in_fullscreen: bool,
     #[serde(default = "default_true")]
     pub move_to_top_on_use: bool,
-    #[serde(default)]
     pub blur_behavior: WindowBlurBehavior,
-    #[serde(default)]
     pub popup_position: WindowPopupPosition,
-    #[serde(default)]
-    pub remembered_window_origin: Option<(i32, i32)>,
-    #[serde(default)]
-    pub remembered_capsule_origin: Option<(i32, i32)>,
-    #[serde(default)]
-    pub remembered_window_height: Option<f32>,
-    #[serde(default)]
-    pub remembered_slim_width: Option<f32>,
-    #[serde(default)]
-    pub remembered_dual_width: Option<f32>,
-    #[serde(default)]
-    pub hover_preview_height: Option<f32>,
     #[serde(default = "default_true")]
     pub pin_double_click_close: bool,
     #[serde(default = "default_true")]
     pub pin_hide_panel_after_pin: bool,
     #[serde(default = "default_pin_opacity_percent")]
     pub pin_default_opacity_percent: u8,
-    #[serde(default)]
     pub capsule_expand_trigger: CapsuleExpandTrigger,
     #[serde(default = "default_capsule_collapse_delay_ms")]
     pub capsule_collapse_delay_ms: u64,
     #[serde(default = "default_true")]
     pub auto_edge_snap: bool,
-    pub launch_at_startup: bool,
+    #[serde(default = "default_true")]
     pub remember_compact_mode: bool,
-    pub is_compact_mode: bool,
+    #[serde(default = "default_true")]
     pub smooth_collapse_animation: bool,
     #[serde(default = "default_true")]
     pub hide_favorites_in_all: bool,
     pub theme_mode: ThemeMode,
+    #[serde(default = "default_dark_theme")]
     pub dark_theme: ThemeId,
+    #[serde(default = "default_light_theme")]
     pub light_theme: ThemeId,
-    #[serde(default)]
     pub custom_surface_hex: Option<String>,
-    #[serde(default)]
     pub custom_accent_hex: Option<String>,
-    #[serde(default)]
     pub list_item_style: ListItemStyle,
-    #[serde(default)]
-    pub ui_font_scale: UiFontScale,
     #[serde(default = "default_ui_scale_percent")]
     pub ui_scale_percent: u16,
     pub window_vibrancy: bool,
-    pub vault_unlock_policy: VaultUnlockPolicy,
-    pub vault_timeout_minutes: u32,
     #[serde(default = "default_true")]
     pub ignore_confidential_clipboard: bool,
-    #[serde(default)]
     pub hide_from_screen_capture: bool,
     #[serde(default = "default_true")]
     pub filter_sensitive_secrets: bool,
     #[serde(default = "default_true")]
     pub ignore_private_browsing: bool,
-    #[serde(default)]
     pub ignored_window_titles: Vec<String>,
-    #[serde(default)]
     pub ignore_regex_rules: Vec<String>,
+    #[serde(default = "default_true")]
     pub restore_clipboard_after_autofill: bool,
-    #[serde(default)]
     pub auto_expire_otp_seconds: u32,
     #[serde(default = "default_true")]
     pub mask_sensitive_preview: bool,
     #[serde(default = "default_true")]
     pub capture_file_manager_files: bool,
-    #[serde(default)]
     pub app_blacklist: Vec<String>,
-    pub retention: RetentionPolicy,
-    pub auto_ocr_native: bool,
-    #[serde(default)]
-    pub ocr_language_strategy: OcrLanguageStrategy,
-    pub active_ocr_plugin: Option<String>,
-    pub background_auto_update: bool,
-    pub update_channel: UpdateChannel,
-    #[serde(default)]
-    pub ignored_update_version: Option<String>,
-    #[serde(default)]
-    pub webdav_sync_enabled: bool,
-    #[serde(default)]
-    pub webdav_sync_cadence: WebDavSyncCadence,
     #[serde(default = "default_true")]
-    pub webdav_pull_on_summon: bool,
-    #[serde(default)]
-    pub webdav_endpoint_url: String,
-    #[serde(default)]
-    pub webdav_username: String,
-    #[serde(default = "default_webdav_remote_dir")]
-    pub webdav_remote_dir: String,
-    #[serde(default)]
-    pub sync_device_name: String,
+    pub auto_ocr_native: bool,
+    pub ocr_language_strategy: OcrLanguageStrategy,
+    pub retention: RetentionPolicy,
+    pub app_paste_rules: Vec<AppPasteRule>,
+}
+
+impl Default for PortablePreferences {
+    fn default() -> Self {
+        Self::default_for_os(OsKind::Windows)
+    }
+}
+
+impl PortablePreferences {
+    /// Returns the default portable preferences tailored to `os`.
+    pub fn default_for_os(os: OsKind) -> Self {
+        let toggle_hotkey = if os.is_macos() {
+            "Cmd+Shift+V".to_owned()
+        } else {
+            default_toggle_hotkey()
+        };
+        let queue_paste_hotkey = if os.is_macos() {
+            "Cmd+Shift+G".to_owned()
+        } else {
+            default_queue_paste_hotkey()
+        };
+
+        Self {
+            locale: Locale::ZhCn,
+            toggle_hotkey,
+            compact_hotkey: default_compact_hotkey(),
+            pause_hotkey: default_pause_hotkey(),
+            queue_paste_hotkey,
+            hotkey_trigger_mode: HotkeyTriggerMode::SmartHybrid,
+            hold_threshold_ms: AppConfig::DEFAULT_HOLD_THRESHOLD_MS,
+            mouse_trigger_button: MouseTriggerButton::Disabled,
+            mouse_hold_threshold_ms: default_mouse_hold_threshold_ms(),
+            paste_mode: PasteActionMode::AutoPaste,
+            paste_plain_text_by_default: false,
+            sound_on_copy: false,
+            sound_on_paste: false,
+            dual_channel_image_paste: true,
+            show_tray_icon: true,
+            hide_capsule_in_fullscreen: true,
+            move_to_top_on_use: true,
+            blur_behavior: WindowBlurBehavior::DockRightCapsule,
+            popup_position: WindowPopupPosition::AutoEdge,
+            pin_double_click_close: true,
+            pin_hide_panel_after_pin: true,
+            pin_default_opacity_percent: 100,
+            capsule_expand_trigger: CapsuleExpandTrigger::Hover,
+            capsule_collapse_delay_ms: default_capsule_collapse_delay_ms(),
+            auto_edge_snap: true,
+            remember_compact_mode: true,
+            smooth_collapse_animation: true,
+            hide_favorites_in_all: true,
+            theme_mode: ThemeMode::System,
+            dark_theme: ThemeId::ZedOneDark,
+            light_theme: ThemeId::MinimalLight,
+            custom_surface_hex: None,
+            custom_accent_hex: None,
+            list_item_style: ListItemStyle::DefaultTwoLine,
+            ui_scale_percent: AppConfig::UI_SCALE_DEFAULT,
+            window_vibrancy: false,
+            ignore_confidential_clipboard: true,
+            hide_from_screen_capture: false,
+            filter_sensitive_secrets: true,
+            ignore_private_browsing: true,
+            ignored_window_titles: Vec::new(),
+            ignore_regex_rules: Vec::new(),
+            restore_clipboard_after_autofill: true,
+            auto_expire_otp_seconds: 0,
+            mask_sensitive_preview: true,
+            capture_file_manager_files: true,
+            app_blacklist: Vec::new(),
+            auto_ocr_native: true,
+            ocr_language_strategy: OcrLanguageStrategy::MixedZhEn,
+            retention: RetentionPolicy::default(),
+            app_paste_rules: Vec::new(),
+        }
+    }
+
+    /// Normalizes obsolete default thresholds loaded from legacy config files without overriding
+    /// custom user settings.
+    pub fn normalize_legacy_fields(&mut self) {
+        if self.capsule_collapse_delay_ms == 300 {
+            self.capsule_collapse_delay_ms = 0;
+        }
+        if self.hold_threshold_ms == AppConfig::LEGACY_HOLD_THRESHOLD_MS {
+            self.hold_threshold_ms = AppConfig::DEFAULT_HOLD_THRESHOLD_MS;
+        }
+    }
+}
+
+/// Composite application configuration partitioned into machine-local settings, portable user
+/// preferences, and transient window geometry state.
+///
+/// Uses flat serde layout for backward-compatible reading of existing `config.toml` files while
+/// omitting `window` from `config.toml` serialization (persisted separately in `window-state.toml`).
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct AppConfig {
+    #[serde(flatten)]
+    pub local: LocalMachineConfig,
+    #[serde(flatten)]
+    pub portable: PortablePreferences,
+    #[serde(flatten, skip_serializing)]
+    pub window: WindowGeometryState,
 }
 
 impl Default for AppConfig {
@@ -577,92 +700,10 @@ impl AppConfig {
 
     /// Returns the default configuration tailored to `os` without `target_os` conditional compilation.
     pub fn default_for_os(os: OsKind) -> Self {
-        let toggle_hotkey = if os.is_macos() {
-            "Cmd+Shift+V".to_owned()
-        } else {
-            "Alt+V".to_owned()
-        };
-        let queue_paste_hotkey = if os.is_macos() {
-            "Cmd+Shift+G".to_owned()
-        } else {
-            "Ctrl+Shift+G".to_owned()
-        };
-
         Self {
-            locale: Locale::ZhCn,
-            toggle_hotkey,
-            compact_hotkey: "Ctrl+\\".to_owned(),
-            pause_hotkey: "Ctrl+Alt+P".to_owned(),
-            queue_paste_hotkey,
-            hotkey_trigger_mode: HotkeyTriggerMode::SmartHybrid,
-            hold_threshold_ms: Self::DEFAULT_HOLD_THRESHOLD_MS,
-            mouse_trigger_button: MouseTriggerButton::Disabled,
-            mouse_hold_threshold_ms: default_mouse_hold_threshold_ms(),
-            paste_mode: PasteActionMode::AutoPaste,
-            paste_plain_text_by_default: false,
-            sound_on_copy: false,
-            sound_on_paste: false,
-            dual_channel_image_paste: true,
-            external_editor_command: String::new(),
-            app_paste_rules: Vec::new(),
-            show_tray_icon: true,
-            hide_capsule_in_fullscreen: true,
-            move_to_top_on_use: true,
-            blur_behavior: WindowBlurBehavior::DockRightCapsule,
-            popup_position: WindowPopupPosition::AutoEdge,
-            remembered_window_origin: None,
-            remembered_capsule_origin: None,
-            remembered_window_height: None,
-            remembered_slim_width: None,
-            remembered_dual_width: None,
-            hover_preview_height: None,
-            pin_double_click_close: true,
-            pin_hide_panel_after_pin: true,
-            pin_default_opacity_percent: 100,
-            capsule_expand_trigger: CapsuleExpandTrigger::Hover,
-            capsule_collapse_delay_ms: default_capsule_collapse_delay_ms(),
-            auto_edge_snap: true,
-            launch_at_startup: false,
-            remember_compact_mode: true,
-            is_compact_mode: false,
-            smooth_collapse_animation: true,
-            hide_favorites_in_all: true,
-            theme_mode: ThemeMode::System,
-            dark_theme: ThemeId::ZedOneDark,
-            light_theme: ThemeId::MinimalLight,
-            custom_surface_hex: None,
-            custom_accent_hex: None,
-            list_item_style: ListItemStyle::DefaultTwoLine,
-            ui_font_scale: UiFontScale::Compact,
-            ui_scale_percent: Self::UI_SCALE_DEFAULT,
-            window_vibrancy: false,
-            vault_unlock_policy: VaultUnlockPolicy::PromptWithTimeout,
-            vault_timeout_minutes: 10,
-            ignore_confidential_clipboard: true,
-            hide_from_screen_capture: false,
-            filter_sensitive_secrets: true,
-            ignore_private_browsing: true,
-            ignored_window_titles: Vec::new(),
-            ignore_regex_rules: Vec::new(),
-            restore_clipboard_after_autofill: true,
-            auto_expire_otp_seconds: 0,
-            mask_sensitive_preview: true,
-            capture_file_manager_files: true,
-            app_blacklist: Vec::new(),
-            retention: RetentionPolicy::default(),
-            auto_ocr_native: true,
-            ocr_language_strategy: OcrLanguageStrategy::MixedZhEn,
-            active_ocr_plugin: None,
-            background_auto_update: true,
-            update_channel: UpdateChannel::Stable,
-            ignored_update_version: None,
-            webdav_sync_enabled: false,
-            webdav_sync_cadence: WebDavSyncCadence::PowerSaver,
-            webdav_pull_on_summon: true,
-            webdav_endpoint_url: String::new(),
-            webdav_username: String::new(),
-            webdav_remote_dir: default_webdav_remote_dir(),
-            sync_device_name: String::new(),
+            local: LocalMachineConfig::default(),
+            portable: PortablePreferences::default_for_os(os),
+            window: WindowGeometryState::default(),
         }
     }
 
@@ -690,19 +731,20 @@ impl AppConfig {
     pub fn default_for_capabilities(caps: &PlatformCapabilities) -> Self {
         let mut cfg = Self::default_for_os(caps.os_kind());
         if caps.primary_modifier_is_command {
-            cfg.toggle_hotkey = "Cmd+Shift+V".to_owned();
-            cfg.queue_paste_hotkey = "Cmd+Shift+G".to_owned();
+            cfg.portable.toggle_hotkey = "Cmd+Shift+V".to_owned();
+            cfg.portable.queue_paste_hotkey = "Cmd+Shift+G".to_owned();
         }
         cfg
     }
 
     pub const fn normalized_ui_scale_percent(&self) -> u16 {
-        if self.ui_scale_percent < Self::UI_SCALE_MIN {
+        let raw = self.portable.ui_scale_percent;
+        if raw < Self::UI_SCALE_MIN {
             Self::UI_SCALE_MIN
-        } else if self.ui_scale_percent > Self::UI_SCALE_MAX {
+        } else if raw > Self::UI_SCALE_MAX {
             Self::UI_SCALE_MAX
         } else {
-            self.ui_scale_percent
+            raw
         }
     }
 
@@ -768,7 +810,7 @@ impl AppConfig {
     }
 
     pub fn effective_slim_width(&self) -> f32 {
-        match self.remembered_slim_width {
+        match self.window.remembered_slim_width {
             Some(w) if w.is_finite() => Self::clamp_slim_width(w),
             _ => self.scaled_slim_width(),
         }
@@ -776,7 +818,7 @@ impl AppConfig {
 
     pub fn effective_dual_width(&self) -> f32 {
         let min_for_slim = self.effective_slim_width() + self.scale_px(340.0);
-        let candidate = match self.remembered_dual_width {
+        let candidate = match self.window.remembered_dual_width {
             Some(w) if w.is_finite() && (w - 700.0).abs() > 0.5 => Self::clamp_dual_width(w),
             _ => self.scaled_dual_width(),
         };
@@ -786,7 +828,7 @@ impl AppConfig {
     }
 
     pub fn effective_window_height(&self) -> f32 {
-        match self.remembered_window_height {
+        match self.window.remembered_window_height {
             Some(h) if h.is_finite() => Self::clamp_window_height(h),
             _ => self.scaled_window_height(),
         }
@@ -795,30 +837,19 @@ impl AppConfig {
     /// Resolves the effective focus-loss behavior for `caps`, degrading `DockRightCapsule` to
     /// `AutoHide` on sessions (such as native Wayland) where client-driven screen-edge capsule
     /// docking is unsupported so idle panels tear down their GPU swapchain instead of retaining
-    /// ~200 MB of Vulkan/Mesa surface memory without preserving or mutating `self.blur_behavior`.
+    /// ~200 MB of Vulkan/Mesa surface memory without mutating `self.portable.blur_behavior`.
     pub const fn effective_blur_behavior(&self, caps: &PlatformCapabilities) -> WindowBlurBehavior {
         if caps.edge_capsule_docking {
-            self.blur_behavior
+            self.portable.blur_behavior
         } else {
             WindowBlurBehavior::AutoHide
         }
     }
 
-    /// Normalizes legacy configuration fields loaded from disk (such as retired `300ms`
-    /// pointer-leave collapse delay, `260ms` hybrid hotkey hold threshold, or narrow pre-drawer
-    /// dual-pane widths) without overriding custom user values.
+    /// Normalizes legacy configuration fields loaded from disk without overriding custom values.
     pub fn normalize_legacy_fields(&mut self) {
-        if self.capsule_collapse_delay_ms == 300 {
-            self.capsule_collapse_delay_ms = 0;
-        }
-        if self.hold_threshold_ms == Self::LEGACY_HOLD_THRESHOLD_MS {
-            self.hold_threshold_ms = Self::DEFAULT_HOLD_THRESHOLD_MS;
-        }
-        if let Some(w) = self.remembered_dual_width
-            && (!w.is_finite() || (w - 700.0).abs() <= 0.5)
-        {
-            self.remembered_dual_width = None;
-        }
+        self.portable.normalize_legacy_fields();
+        self.window.normalize_legacy_fields();
     }
 
     /// Computes the left list column logical width so that the left column in dual-pane mode
@@ -847,16 +878,15 @@ impl AppConfig {
     pub fn compute_damped_row_height(
         base_height: f32,
         text_core_height: f32,
-        font_factor: f32,
         ui_scale: f32,
     ) -> f32 {
         let s = ui_scale.clamp(0.5, 2.0);
         if s <= 1.001 {
-            return (base_height * font_factor * s).round();
+            return (base_height * s).round();
         }
         let core = text_core_height.clamp(12.0, base_height);
         let chrome = (base_height - core).max(0.0);
-        (core * font_factor * s + chrome * font_factor).round()
+        (core * s + chrome).round()
     }
 
     /// Computes a damped logical inter-row gap so `UiScale >= 115%` keeps the same crisp
@@ -871,26 +901,20 @@ impl AppConfig {
     }
 
     /// Computes the exact logical row height for a list view whose two-line base height is
-    /// `two_line_base` (`46.0` dual history, `45.0` dual vault, `44.0` slim quick-paste,
-    /// `46.0` slim account), switching seamlessly to `31.0` when `CompactSingleLine` is active.
+    /// `two_line_base`, switching seamlessly to `31.0` when `CompactSingleLine` is active.
     ///
     /// Serves as the single source of truth shared between row rendering and virtual scroll hit-testing.
     pub fn scaled_list_row_height_for(&self, two_line_base: f32) -> f32 {
-        let (base, core) = match self.list_item_style {
+        let (base, core) = match self.portable.list_item_style {
             ListItemStyle::DefaultTwoLine => (two_line_base, 30.0),
             ListItemStyle::CompactSingleLine => (LayoutSpec::LIST_ROW_COMPACT_SINGLE_HEIGHT, 17.0),
         };
-        Self::compute_damped_row_height(
-            base,
-            core,
-            self.ui_font_scale.factor(),
-            self.ui_scale_factor(),
-        )
+        Self::compute_damped_row_height(base, core, self.ui_scale_factor())
     }
 
     /// Computes the exact logical row gap for a list view whose two-line base gap is `two_line_gap`.
     pub fn scaled_list_row_gap_for(&self, two_line_gap: f32) -> f32 {
-        let base_gap = match self.list_item_style {
+        let base_gap = match self.portable.list_item_style {
             ListItemStyle::DefaultTwoLine => two_line_gap,
             ListItemStyle::CompactSingleLine => LayoutSpec::LIST_ROW_COMPACT_GAP,
         };
@@ -922,25 +946,25 @@ impl AppConfig {
     pub fn apply_ui_scale_percent(&mut self, next_pct: u16) {
         let old_pct = self.normalized_ui_scale_percent();
         let clamped_next = next_pct.clamp(Self::UI_SCALE_MIN, Self::UI_SCALE_MAX);
-        self.ui_scale_percent = clamped_next;
+        self.portable.ui_scale_percent = clamped_next;
         if old_pct == clamped_next {
             return;
         }
         let ratio = f32::from(clamped_next) / f32::from(old_pct);
-        if let Some(w) = self.remembered_slim_width
+        if let Some(w) = self.window.remembered_slim_width
             && w.is_finite()
         {
-            self.remembered_slim_width = Some(Self::clamp_slim_width(w * ratio));
+            self.window.remembered_slim_width = Some(Self::clamp_slim_width(w * ratio));
         }
-        if let Some(w) = self.remembered_dual_width
+        if let Some(w) = self.window.remembered_dual_width
             && w.is_finite()
         {
-            self.remembered_dual_width = Some(Self::clamp_dual_width(w * ratio));
+            self.window.remembered_dual_width = Some(Self::clamp_dual_width(w * ratio));
         }
-        if let Some(h) = self.remembered_window_height
+        if let Some(h) = self.window.remembered_window_height
             && h.is_finite()
         {
-            self.remembered_window_height = Some(Self::clamp_window_height(h * ratio));
+            self.window.remembered_window_height = Some(Self::clamp_window_height(h * ratio));
         }
     }
 }
@@ -952,31 +976,37 @@ mod tests {
     #[test]
     fn default_config_is_valid_and_capability_aware() {
         let cfg = AppConfig::default();
-        assert_eq!(cfg.toggle_hotkey, "Alt+V");
+        assert_eq!(cfg.portable.toggle_hotkey, "Alt+V");
         assert_eq!(
-            AppConfig::default_for_os(OsKind::MacOs).toggle_hotkey,
+            AppConfig::default_for_os(OsKind::MacOs)
+                .portable
+                .toggle_hotkey,
             "Cmd+Shift+V"
         );
         assert_eq!(
             AppConfig::default_for_capabilities(&PlatformCapabilities::macos_cocoa(true))
+                .portable
                 .toggle_hotkey,
             "Cmd+Shift+V"
         );
-        assert_eq!(cfg.retention.max_days, 30);
-        assert_eq!(cfg.retention.max_items, 2000);
-        assert!(cfg.ignore_confidential_clipboard);
-        assert!(!cfg.hide_from_screen_capture);
-        assert!(cfg.filter_sensitive_secrets);
-        assert!(cfg.ignore_private_browsing);
-        assert!(cfg.ignored_window_titles.is_empty());
-        assert!(cfg.ignore_regex_rules.is_empty());
-        assert!(cfg.app_blacklist.is_empty());
-        assert_eq!(cfg.auto_expire_otp_seconds, 0);
+        assert_eq!(cfg.portable.retention.max_days, 30);
+        assert_eq!(cfg.portable.retention.max_items, 2000);
+        assert!(cfg.portable.ignore_confidential_clipboard);
+        assert!(!cfg.portable.hide_from_screen_capture);
+        assert!(cfg.portable.filter_sensitive_secrets);
+        assert!(cfg.portable.ignore_private_browsing);
+        assert!(cfg.portable.ignored_window_titles.is_empty());
+        assert!(cfg.portable.ignore_regex_rules.is_empty());
+        assert!(cfg.portable.app_blacklist.is_empty());
+        assert_eq!(cfg.portable.auto_expire_otp_seconds, 0);
         assert_eq!(AppConfig::preset_password_manager_blacklist().len(), 11);
-        assert_eq!(cfg.ui_scale_percent, 100);
-        assert_eq!(cfg.list_item_style, ListItemStyle::DefaultTwoLine);
-        assert_eq!(cfg.capsule_collapse_delay_ms, 0);
-        assert_eq!(cfg.ocr_language_strategy, OcrLanguageStrategy::MixedZhEn);
+        assert_eq!(cfg.portable.ui_scale_percent, 100);
+        assert_eq!(cfg.portable.list_item_style, ListItemStyle::DefaultTwoLine);
+        assert_eq!(cfg.portable.capsule_collapse_delay_ms, 0);
+        assert_eq!(
+            cfg.portable.ocr_language_strategy,
+            OcrLanguageStrategy::MixedZhEn
+        );
         assert_eq!(cfg.effective_window_height(), 440.0);
         assert_eq!(cfg.effective_dual_width(), 732.0);
         assert_eq!(cfg.effective_slim_width(), 300.0);
@@ -988,22 +1018,22 @@ mod tests {
     #[test]
     fn empty_toml_deserializes_with_privacy_protections_enabled_by_default() {
         let parsed: AppConfig = toml::from_str("").unwrap_or_default();
-        assert!(parsed.ignore_confidential_clipboard);
-        assert!(parsed.filter_sensitive_secrets);
-        assert!(parsed.ignore_private_browsing);
-        assert!(!parsed.hide_from_screen_capture);
-        assert!(parsed.ignored_window_titles.is_empty());
-        assert!(parsed.ignore_regex_rules.is_empty());
-        assert!(parsed.app_blacklist.is_empty());
-        assert_eq!(parsed.auto_expire_otp_seconds, 0);
+        assert!(parsed.portable.ignore_confidential_clipboard);
+        assert!(parsed.portable.filter_sensitive_secrets);
+        assert!(parsed.portable.ignore_private_browsing);
+        assert!(!parsed.portable.hide_from_screen_capture);
+        assert!(parsed.portable.ignored_window_titles.is_empty());
+        assert!(parsed.portable.ignore_regex_rules.is_empty());
+        assert!(parsed.portable.app_blacklist.is_empty());
+        assert_eq!(parsed.portable.auto_expire_otp_seconds, 0);
 
         let partial = r#"locale = "en-US""#;
         let parsed_partial: AppConfig = toml::from_str(partial).unwrap_or_default();
-        assert_eq!(parsed_partial.locale, Locale::EnUs);
-        assert!(parsed_partial.ignore_confidential_clipboard);
-        assert!(parsed_partial.ignore_private_browsing);
-        assert!(parsed_partial.filter_sensitive_secrets);
-        assert!(parsed_partial.app_blacklist.is_empty());
+        assert_eq!(parsed_partial.portable.locale, Locale::EnUs);
+        assert!(parsed_partial.portable.ignore_confidential_clipboard);
+        assert!(parsed_partial.portable.ignore_private_browsing);
+        assert!(parsed_partial.portable.filter_sensitive_secrets);
+        assert!(parsed_partial.portable.app_blacklist.is_empty());
     }
 
     #[test]
@@ -1016,9 +1046,9 @@ ignore_private_browsing = false
         let parsed: Option<AppConfig> = toml::from_str(raw).ok();
         assert!(parsed.is_some());
         if let Some(cfg) = parsed {
-            assert!(!cfg.ignore_confidential_clipboard);
-            assert!(!cfg.filter_sensitive_secrets);
-            assert!(!cfg.ignore_private_browsing);
+            assert!(!cfg.portable.ignore_confidential_clipboard);
+            assert!(!cfg.portable.filter_sensitive_secrets);
+            assert!(!cfg.portable.ignore_private_browsing);
         }
     }
 
@@ -1026,10 +1056,10 @@ ignore_private_browsing = false
     fn property_privacy_defaults_hold_across_all_platforms_and_explicit_opt_outs() {
         for os in [OsKind::Windows, OsKind::MacOs, OsKind::Linux] {
             let cfg = AppConfig::default_for_os(os);
-            assert!(cfg.ignore_confidential_clipboard);
-            assert!(cfg.filter_sensitive_secrets);
-            assert!(cfg.ignore_private_browsing);
-            assert!(!cfg.hide_from_screen_capture);
+            assert!(cfg.portable.ignore_confidential_clipboard);
+            assert!(cfg.portable.filter_sensitive_secrets);
+            assert!(cfg.portable.ignore_private_browsing);
+            assert!(!cfg.portable.hide_from_screen_capture);
         }
 
         for conf in [false, true] {
@@ -1041,9 +1071,9 @@ ignore_private_browsing = false
                     let parsed: Option<AppConfig> = toml::from_str(&raw).ok();
                     assert!(parsed.is_some());
                     if let Some(cfg) = parsed {
-                        assert_eq!(cfg.ignore_confidential_clipboard, conf);
-                        assert_eq!(cfg.filter_sensitive_secrets, secrets);
-                        assert_eq!(cfg.ignore_private_browsing, private_browse);
+                        assert_eq!(cfg.portable.ignore_confidential_clipboard, conf);
+                        assert_eq!(cfg.portable.filter_sensitive_secrets, secrets);
+                        assert_eq!(cfg.portable.ignore_private_browsing, private_browse);
                     }
                 }
             }
@@ -1051,57 +1081,110 @@ ignore_private_browsing = false
     }
 
     #[test]
+    fn counterexample_toml_serialization_emits_no_window_geometry_and_avoids_value_after_table() {
+        let mut cfg = AppConfig::default_for_os(OsKind::Windows);
+        cfg.local.external_editor_command = "code --wait".to_owned();
+        cfg.local.webdav_endpoint_url = "https://dav.example/root".to_owned();
+        cfg.portable
+            .app_paste_rules
+            .push(AppPasteRule::new("Terminal"));
+        cfg.window.remembered_window_origin = Some((120, 240));
+        cfg.window.is_compact_mode = true;
+
+        let encoded = toml::to_string_pretty(&cfg);
+        assert!(encoded.is_ok(), "toml serialization failed: {encoded:?}");
+        if let Ok(raw) = encoded {
+            assert!(!raw.contains("remembered_window_origin"));
+            assert!(!raw.contains("is_compact_mode"));
+            let roundtrip: Result<AppConfig, _> = toml::from_str(&raw);
+            assert!(roundtrip.is_ok(), "toml roundtrip failed: {roundtrip:?}");
+            if let Ok(parsed) = roundtrip {
+                assert_eq!(parsed.local, cfg.local);
+                assert_eq!(parsed.portable, cfg.portable);
+                assert!(parsed.window.is_default());
+            }
+        }
+    }
+
+    #[test]
+    fn counterexample_portable_preferences_json_never_contains_machine_local_or_window_keys() {
+        let mut cfg = AppConfig::default_for_os(OsKind::Windows);
+        cfg.local.external_editor_command = "evil.exe".to_owned();
+        cfg.local.webdav_endpoint_url = "https://secret.dav".to_owned();
+        cfg.local.active_ocr_plugin = Some("rapidocr".to_owned());
+        cfg.window.remembered_window_origin = Some((42, 84));
+
+        let portable_toml = toml::Value::try_from(&cfg.portable).ok();
+        assert!(portable_toml.is_some());
+        if let Some(toml::Value::Table(map)) = portable_toml {
+            for forbidden in [
+                "external_editor_command",
+                "launch_at_startup",
+                "vault_unlock_policy",
+                "vault_timeout_minutes",
+                "active_ocr_plugin",
+                "background_auto_update",
+                "update_channel",
+                "ignored_update_version",
+                "webdav_sync_enabled",
+                "webdav_sync_cadence",
+                "webdav_pull_on_summon",
+                "webdav_endpoint_url",
+                "webdav_username",
+                "webdav_remote_dir",
+                "sync_device_name",
+                "remembered_window_origin",
+                "remembered_capsule_origin",
+                "remembered_window_height",
+                "remembered_slim_width",
+                "remembered_dual_width",
+                "hover_preview_height",
+                "is_compact_mode",
+                "ui_font_scale",
+            ] {
+                assert!(
+                    !map.contains_key(forbidden),
+                    "PortablePreferences unexpectedly serialized forbidden key `{forbidden}`"
+                );
+            }
+        }
+    }
+
+    #[test]
     fn effective_window_dimensions_honor_and_clamp_custom_bounds() {
-        let mut cfg = AppConfig {
-            remembered_window_height: Some(640.0),
-            ..Default::default()
-        };
+        let mut cfg = AppConfig::default();
+        cfg.window.remembered_window_height = Some(640.0);
         assert_eq!(cfg.effective_window_height(), 640.0);
-        cfg.remembered_window_height = Some(180.0);
+        cfg.window.remembered_window_height = Some(180.0);
         assert_eq!(cfg.effective_window_height(), AppConfig::WINDOW_HEIGHT_MIN);
-        cfg.remembered_window_height = Some(2600.0);
+        cfg.window.remembered_window_height = Some(2600.0);
         assert_eq!(cfg.effective_window_height(), AppConfig::WINDOW_HEIGHT_MAX);
-        cfg.remembered_window_height = Some(f32::NAN);
+        cfg.window.remembered_window_height = Some(f32::NAN);
         assert_eq!(cfg.effective_window_height(), cfg.scaled_window_height());
 
-        cfg.remembered_slim_width = Some(412.6);
+        cfg.window.remembered_slim_width = Some(412.6);
         assert_eq!(cfg.effective_slim_width(), 413.0);
-        cfg.remembered_slim_width = Some(200.0);
+        cfg.window.remembered_slim_width = Some(200.0);
         assert_eq!(cfg.effective_slim_width(), 288.0);
-        cfg.remembered_slim_width = None;
-        cfg.remembered_dual_width = Some(820.2);
+        cfg.window.remembered_slim_width = None;
+        cfg.window.remembered_dual_width = Some(820.2);
         assert_eq!(cfg.effective_dual_width(), 820.0);
-        cfg.remembered_dual_width = Some(500.0);
+        cfg.window.remembered_dual_width = Some(500.0);
         assert_eq!(cfg.effective_dual_width(), 640.0);
     }
 
     #[test]
     fn ui_scale_and_list_item_style_maintain_exact_virtual_row_stride_invariants() {
-        let mut cfg = AppConfig {
-            ui_scale_percent: 100,
-            list_item_style: ListItemStyle::DefaultTwoLine,
-            ui_font_scale: UiFontScale::Compact,
-            ..Default::default()
-        };
-        assert_eq!(
-            cfg.scaled_list_row_height_for(LayoutSpec::LIST_ROW_HEIGHT),
-            46.0
-        );
-        assert_eq!(
-            cfg.scaled_list_row_height_for(LayoutSpec::LIST_ROW_HEIGHT),
-            46.0
-        );
+        let mut cfg = AppConfig::default();
+        cfg.portable.ui_scale_percent = 100;
+        cfg.portable.list_item_style = ListItemStyle::DefaultTwoLine;
         assert_eq!(
             cfg.scaled_list_row_height_for(LayoutSpec::LIST_ROW_HEIGHT),
             46.0
         );
         assert_eq!(cfg.scaled_list_row_stride(), 48.0);
 
-        cfg.list_item_style = ListItemStyle::CompactSingleLine;
-        assert_eq!(
-            cfg.scaled_list_row_height_for(LayoutSpec::LIST_ROW_HEIGHT),
-            31.0
-        );
+        cfg.portable.list_item_style = ListItemStyle::CompactSingleLine;
         assert_eq!(
             cfg.scaled_list_row_height_for(LayoutSpec::LIST_ROW_HEIGHT),
             31.0
@@ -1109,24 +1192,20 @@ ignore_private_browsing = false
         assert_eq!(cfg.scaled_list_row_stride(), 33.5);
 
         for &scale in &[90_u16, 100, 115, 125, 140, 150] {
-            for &font in UiFontScale::ALL {
-                for &style in ListItemStyle::ALL {
-                    cfg.ui_scale_percent = scale;
-                    cfg.ui_font_scale = font;
-                    cfg.list_item_style = style;
-                    for &base in &[31.0_f32, 44.0, 45.0, 46.0] {
-                        let h = cfg.scaled_list_row_height_for(base);
-                        let g = cfg.scaled_list_row_gap_for(2.0);
-                        let stride = cfg.scaled_list_row_stride_for(base, 2.0);
-                        assert!((stride - (h + g)).abs() < 1e-5);
-                    }
+            for &style in ListItemStyle::ALL {
+                cfg.portable.ui_scale_percent = scale;
+                cfg.portable.list_item_style = style;
+                for &base in &[31.0_f32, 44.0, 45.0, 46.0] {
+                    let h = cfg.scaled_list_row_height_for(base);
+                    let g = cfg.scaled_list_row_gap_for(2.0);
+                    let stride = cfg.scaled_list_row_stride_for(base, 2.0);
+                    assert!((stride - (h + g)).abs() < 1e-5);
                 }
             }
         }
 
-        cfg.ui_scale_percent = 125;
-        cfg.ui_font_scale = UiFontScale::Compact;
-        cfg.list_item_style = ListItemStyle::DefaultTwoLine;
+        cfg.portable.ui_scale_percent = 125;
+        cfg.portable.list_item_style = ListItemStyle::DefaultTwoLine;
         assert_eq!(cfg.scaled_dual_width(), 915.0);
         assert_eq!(cfg.scaled_slim_width(), 375.0);
         assert_eq!(cfg.scaled_window_height(), 550.0);
@@ -1140,14 +1219,12 @@ ignore_private_browsing = false
         assert!(!AppConfig::CAPSULE_COLLAPSE_DELAY_PRESETS_MS.contains(&300));
         assert_eq!(AppConfig::CAPSULE_COLLAPSE_DELAY_PRESETS_MS[0], 0);
 
-        let mut legacy_cfg = AppConfig {
-            capsule_collapse_delay_ms: 300,
-            remembered_dual_width: Some(700.0),
-            ..Default::default()
-        };
+        let mut legacy_cfg = AppConfig::default();
+        legacy_cfg.portable.capsule_collapse_delay_ms = 300;
+        legacy_cfg.window.remembered_dual_width = Some(700.0);
         legacy_cfg.normalize_legacy_fields();
-        assert_eq!(legacy_cfg.capsule_collapse_delay_ms, 0);
-        assert_eq!(legacy_cfg.remembered_dual_width, None);
+        assert_eq!(legacy_cfg.portable.capsule_collapse_delay_ms, 0);
+        assert_eq!(legacy_cfg.window.remembered_dual_width, None);
         assert_eq!(legacy_cfg.effective_dual_width(), 732.0);
     }
 
@@ -1160,7 +1237,7 @@ ignore_private_browsing = false
 
         for &scale_pct in &[115_u16, 125, 140, 150] {
             let s = f32::from(scale_pct) / 100.0;
-            let damped_h = AppConfig::compute_damped_row_height(base_h, core_h, 1.0, s);
+            let damped_h = AppConfig::compute_damped_row_height(base_h, core_h, s);
             let damped_gap = AppConfig::compute_damped_row_gap(baseline_gap, s);
             let naive_linear_h = (base_h * s).round();
 
@@ -1181,31 +1258,24 @@ ignore_private_browsing = false
     fn property_damped_row_height_and_left_column_width_invariants_hold_across_scales_and_slim_widths()
      {
         for scale_pct in (AppConfig::UI_SCALE_MIN..=AppConfig::UI_SCALE_MAX).step_by(5) {
-            for &font_scale in UiFontScale::ALL {
-                let mut prev_h = 0.0_f32;
-                for base_h in [31.0_f32, 44.0, 45.0, 46.0] {
-                    let cfg = AppConfig {
-                        ui_scale_percent: scale_pct,
-                        ui_font_scale: font_scale,
-                        list_item_style: if (base_h - 31.0).abs() < 0.1 {
-                            ListItemStyle::CompactSingleLine
-                        } else {
-                            ListItemStyle::DefaultTwoLine
-                        },
-                        ..Default::default()
-                    };
-                    let h = cfg.scaled_list_row_height_for(base_h);
-                    assert!(h >= prev_h, "row height must be monotonic in base height");
-                    prev_h = h;
-                }
+            let mut prev_h = 0.0_f32;
+            for base_h in [31.0_f32, 44.0, 45.0, 46.0] {
+                let mut cfg = AppConfig::default();
+                cfg.portable.ui_scale_percent = scale_pct;
+                cfg.portable.list_item_style = if (base_h - 31.0).abs() < 0.1 {
+                    ListItemStyle::CompactSingleLine
+                } else {
+                    ListItemStyle::DefaultTwoLine
+                };
+                let h = cfg.scaled_list_row_height_for(base_h);
+                assert!(h >= prev_h, "row height must be monotonic in base height");
+                prev_h = h;
             }
 
             for slim_px in [288.0_f32, 300.0, 360.0, 460.0, 640.0] {
-                let cfg = AppConfig {
-                    ui_scale_percent: scale_pct,
-                    remembered_slim_width: Some(slim_px),
-                    ..Default::default()
-                };
+                let mut cfg = AppConfig::default();
+                cfg.portable.ui_scale_percent = scale_pct;
+                cfg.window.remembered_slim_width = Some(slim_px);
                 let slim_inner = (cfg.effective_slim_width() - cfg.scale_px(10.0) * 2.0).round();
                 assert_eq!(
                     cfg.effective_left_column_width(),
@@ -1224,24 +1294,20 @@ ignore_private_browsing = false
     fn counterexample_legacy_260ms_hold_threshold_migrates_to_500ms_without_overwriting_custom_values()
      {
         assert_eq!(
-            AppConfig::default().hold_threshold_ms,
+            AppConfig::default().portable.hold_threshold_ms,
             AppConfig::DEFAULT_HOLD_THRESHOLD_MS
         );
 
-        let mut legacy = AppConfig {
-            hold_threshold_ms: 260,
-            ..Default::default()
-        };
+        let mut legacy = AppConfig::default();
+        legacy.portable.hold_threshold_ms = 260;
         legacy.normalize_legacy_fields();
-        assert_eq!(legacy.hold_threshold_ms, 500);
+        assert_eq!(legacy.portable.hold_threshold_ms, 500);
 
         for custom in [180_u64, 350, 500, 750] {
-            let mut user_cfg = AppConfig {
-                hold_threshold_ms: custom,
-                ..Default::default()
-            };
+            let mut user_cfg = AppConfig::default();
+            user_cfg.portable.hold_threshold_ms = custom;
             user_cfg.normalize_legacy_fields();
-            assert_eq!(user_cfg.hold_threshold_ms, custom);
+            assert_eq!(user_cfg.portable.hold_threshold_ms, custom);
         }
     }
 
@@ -1249,7 +1315,10 @@ ignore_private_browsing = false
     fn counterexample_wayland_default_capsule_config_resolves_to_auto_hide_for_zero_swapchain_standby()
      {
         let cfg = AppConfig::default();
-        assert_eq!(cfg.blur_behavior, WindowBlurBehavior::DockRightCapsule);
+        assert_eq!(
+            cfg.portable.blur_behavior,
+            WindowBlurBehavior::DockRightCapsule
+        );
 
         let wayland_pure =
             PlatformCapabilities::linux_wayland(false, crate::ClipboardWatchMode::EventDriven);
@@ -1263,7 +1332,10 @@ ignore_private_browsing = false
             cfg.effective_blur_behavior(&wayland_xw),
             WindowBlurBehavior::AutoHide
         );
-        assert_eq!(cfg.blur_behavior, WindowBlurBehavior::DockRightCapsule);
+        assert_eq!(
+            cfg.portable.blur_behavior,
+            WindowBlurBehavior::DockRightCapsule
+        );
     }
 
     #[test]
@@ -1280,10 +1352,8 @@ ignore_private_browsing = false
             WindowBlurBehavior::DockRightCapsule,
             WindowBlurBehavior::AutoHide,
         ] {
-            let cfg = AppConfig {
-                blur_behavior: configured,
-                ..Default::default()
-            };
+            let mut cfg = AppConfig::default();
+            cfg.portable.blur_behavior = configured;
             for caps in &all_caps {
                 let effective = cfg.effective_blur_behavior(caps);
                 if caps.edge_capsule_docking {
@@ -1291,7 +1361,7 @@ ignore_private_browsing = false
                 } else {
                     assert_eq!(effective, WindowBlurBehavior::AutoHide);
                 }
-                assert_eq!(cfg.blur_behavior, configured);
+                assert_eq!(cfg.portable.blur_behavior, configured);
             }
         }
     }
@@ -1300,8 +1370,8 @@ ignore_private_browsing = false
     fn sound_cues_default_to_disabled_across_all_platforms_and_legacy_toml() {
         for os in [OsKind::Windows, OsKind::MacOs, OsKind::Linux] {
             let cfg = AppConfig::default_for_os(os);
-            assert!(!cfg.sound_on_copy);
-            assert!(!cfg.sound_on_paste);
+            assert!(!cfg.portable.sound_on_copy);
+            assert!(!cfg.portable.sound_on_paste);
         }
         let mut serialized = toml::to_string(&AppConfig::default()).unwrap_or_default();
         serialized = serialized
@@ -1312,62 +1382,58 @@ ignore_private_browsing = false
         let parsed: Option<AppConfig> = toml::from_str(&serialized).ok();
         assert!(parsed.is_some());
         if let Some(cfg) = parsed {
-            assert!(!cfg.sound_on_copy);
-            assert!(!cfg.sound_on_paste);
+            assert!(!cfg.portable.sound_on_copy);
+            assert!(!cfg.portable.sound_on_paste);
         }
     }
 
     #[test]
     fn counterexample_apply_ui_scale_percent_rescales_user_resized_window_instead_of_pinning_old_size()
      {
-        let mut cfg = AppConfig {
-            ui_scale_percent: 100,
-            remembered_slim_width: Some(360.0),
-            remembered_dual_width: Some(820.0),
-            remembered_window_height: Some(540.0),
-            ..AppConfig::default()
-        };
+        let mut cfg = AppConfig::default();
+        cfg.portable.ui_scale_percent = 100;
+        cfg.window.remembered_slim_width = Some(360.0);
+        cfg.window.remembered_dual_width = Some(820.0);
+        cfg.window.remembered_window_height = Some(540.0);
         cfg.apply_ui_scale_percent(125);
-        assert_eq!(cfg.ui_scale_percent, 125);
-        assert_eq!(cfg.remembered_slim_width, Some(450.0));
-        assert_eq!(cfg.remembered_dual_width, Some(1025.0));
-        assert_eq!(cfg.remembered_window_height, Some(675.0));
+        assert_eq!(cfg.portable.ui_scale_percent, 125);
+        assert_eq!(cfg.window.remembered_slim_width, Some(450.0));
+        assert_eq!(cfg.window.remembered_dual_width, Some(1025.0));
+        assert_eq!(cfg.window.remembered_window_height, Some(675.0));
 
         cfg.apply_ui_scale_percent(125);
-        assert_eq!(cfg.remembered_slim_width, Some(450.0));
-        assert_eq!(cfg.remembered_dual_width, Some(1025.0));
-        assert_eq!(cfg.remembered_window_height, Some(675.0));
+        assert_eq!(cfg.window.remembered_slim_width, Some(450.0));
+        assert_eq!(cfg.window.remembered_dual_width, Some(1025.0));
+        assert_eq!(cfg.window.remembered_window_height, Some(675.0));
     }
 
     #[test]
     fn property_apply_ui_scale_percent_keeps_dimensions_bounded_and_monotone() {
         for &start in &[80_u16, 90, 100, 115, 130, 150] {
             for &target in &[70_u16, 80, 90, 100, 115, 125, 150, 180] {
-                let mut cfg = AppConfig {
-                    ui_scale_percent: start,
-                    remembered_slim_width: Some(350.0),
-                    remembered_dual_width: Some(800.0),
-                    remembered_window_height: Some(520.0),
-                    ..AppConfig::default()
-                };
+                let mut cfg = AppConfig::default();
+                cfg.portable.ui_scale_percent = start;
+                cfg.window.remembered_slim_width = Some(350.0);
+                cfg.window.remembered_dual_width = Some(800.0);
+                cfg.window.remembered_window_height = Some(520.0);
                 cfg.apply_ui_scale_percent(target);
                 assert!(
                     (AppConfig::UI_SCALE_MIN..=AppConfig::UI_SCALE_MAX)
-                        .contains(&cfg.ui_scale_percent)
+                        .contains(&cfg.portable.ui_scale_percent)
                 );
-                let slim = cfg.remembered_slim_width.unwrap_or_default();
-                let dual = cfg.remembered_dual_width.unwrap_or_default();
-                let height = cfg.remembered_window_height.unwrap_or_default();
+                let slim = cfg.window.remembered_slim_width.unwrap_or_default();
+                let dual = cfg.window.remembered_dual_width.unwrap_or_default();
+                let height = cfg.window.remembered_window_height.unwrap_or_default();
                 assert!((AppConfig::SLIM_WIDTH_MIN..=AppConfig::SLIM_WIDTH_MAX).contains(&slim));
                 assert!((AppConfig::DUAL_WIDTH_MIN..=AppConfig::DUAL_WIDTH_MAX).contains(&dual));
                 assert!(
                     (AppConfig::WINDOW_HEIGHT_MIN..=AppConfig::WINDOW_HEIGHT_MAX).contains(&height)
                 );
-                if cfg.ui_scale_percent > start {
+                if cfg.portable.ui_scale_percent > start {
                     assert!(slim >= 350.0);
                     assert!(dual >= 800.0);
                     assert!(height >= 520.0);
-                } else if cfg.ui_scale_percent < start {
+                } else if cfg.portable.ui_scale_percent < start {
                     assert!(slim <= 350.0);
                     assert!(dual <= 800.0);
                     assert!(height <= 520.0);

@@ -76,8 +76,8 @@ fn counterexample_headless_dual_pane_right_click_keeps_context_menu_disabled(
         return;
     };
     runtime.update_config(|c| {
-        c.is_compact_mode = false;
-        c.smooth_collapse_animation = false;
+        c.window.is_compact_mode = false;
+        c.portable.smooth_collapse_animation = false;
     });
 
     ingest_text(&runtime, "first-dual-clip", "Editor", 1_700_000_010_000);
@@ -161,8 +161,8 @@ fn counterexample_headless_slim_mode_right_click_keeps_external_popup_routing_wi
         return;
     };
     runtime.update_config(|c| {
-        c.is_compact_mode = true;
-        c.smooth_collapse_animation = false;
+        c.window.is_compact_mode = true;
+        c.portable.smooth_collapse_animation = false;
     });
     ingest_text(&runtime, "slim-context-clip", "Terminal", 1_700_000_030_000);
 
@@ -329,8 +329,8 @@ fn counterexample_headless_dual_pane_jump_to_timeline_from_search_loads_deep_his
         return;
     };
     runtime.update_config(|c| {
-        c.is_compact_mode = false;
-        c.smooth_collapse_animation = false;
+        c.window.is_compact_mode = false;
+        c.portable.smooth_collapse_animation = false;
     });
 
     // Ingest 150 items (> INITIAL_FETCH_LIMIT = 120) so the sentinel lives deep in history (index 145).
@@ -457,8 +457,8 @@ fn counterexample_headless_slim_mode_context_menu_jump_to_timeline_and_filter_vi
         return;
     };
     runtime.update_config(|c| {
-        c.is_compact_mode = true;
-        c.smooth_collapse_animation = false;
+        c.window.is_compact_mode = true;
+        c.portable.smooth_collapse_animation = false;
     });
 
     let mut deep_id = None;
@@ -581,9 +581,9 @@ fn counterexample_headless_source_window_title_renders_only_in_right_preview_and
         return;
     };
     runtime.update_config(|c| {
-        c.is_compact_mode = false;
-        c.smooth_collapse_animation = false;
-        c.mask_sensitive_preview = true;
+        c.window.is_compact_mode = false;
+        c.portable.smooth_collapse_animation = false;
+        c.portable.mask_sensitive_preview = true;
     });
 
     let ingest_with_title =
@@ -749,8 +749,8 @@ fn counterexample_headless_timeline_jump_protects_selection_highlight_against_im
         return;
     };
     runtime.update_config(|c| {
-        c.is_compact_mode = true;
-        c.smooth_collapse_animation = false;
+        c.window.is_compact_mode = true;
+        c.portable.smooth_collapse_animation = false;
     });
 
     let mut deep_id = None;
@@ -866,8 +866,8 @@ fn counterexample_headless_reclicking_active_filter_tab_scrolls_history_and_vaul
         return;
     };
     runtime.update_config(|c| {
-        c.is_compact_mode = false;
-        c.smooth_collapse_animation = false;
+        c.window.is_compact_mode = false;
+        c.portable.smooth_collapse_animation = false;
     });
 
     for i in 0..45 {
@@ -1001,8 +1001,8 @@ fn counterexample_headless_group_popover_supports_inline_create_rename_conflict_
         return;
     };
     runtime.update_config(|c| {
-        c.is_compact_mode = false;
-        c.smooth_collapse_animation = false;
+        c.window.is_compact_mode = false;
+        c.portable.smooth_collapse_animation = false;
     });
 
     cx.update(gpui_kit::init);
@@ -1226,10 +1226,10 @@ fn counterexample_headless_narrow_dual_pane_dock_and_clean_popover_stay_within_b
         return;
     };
     runtime.update_config(|c| {
-        c.is_compact_mode = false;
-        c.smooth_collapse_animation = false;
-        c.remembered_slim_width = Some(350.0);
-        c.remembered_dual_width = Some(640.0);
+        c.window.is_compact_mode = false;
+        c.portable.smooth_collapse_animation = false;
+        c.window.remembered_slim_width = Some(350.0);
+        c.window.remembered_dual_width = Some(640.0);
     });
 
     ingest_text(
@@ -1345,9 +1345,9 @@ fn counterexample_headless_border_resize_blocks_capsule_collapse_and_heals_overs
         return;
     };
     runtime.update_config(|c| {
-        c.is_compact_mode = false;
-        c.smooth_collapse_animation = false;
-        c.capsule_collapse_delay_ms = 0;
+        c.window.is_compact_mode = false;
+        c.portable.smooth_collapse_animation = false;
+        c.portable.capsule_collapse_delay_ms = 0;
     });
 
     cx.update(gpui_kit::init);

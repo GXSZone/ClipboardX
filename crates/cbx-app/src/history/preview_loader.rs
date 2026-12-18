@@ -796,7 +796,11 @@ impl HistoryPanel {
     /// Returns whether jumping a clip with `clip_is_favorited` to its unfiltered timeline should
     /// be offered under the current tab, group, and search filter state.
     pub(super) fn can_jump_clip_to_timeline(&self, clip_is_favorited: bool) -> bool {
-        let hide_fav = self.runtime.snapshot_config().hide_favorites_in_all;
+        let hide_fav = self
+            .runtime
+            .snapshot_config()
+            .portable
+            .hide_favorites_in_all;
         resolve_timeline_jump_target(
             self.active_tab,
             self.active_group,
@@ -825,7 +829,11 @@ impl HistoryPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) -> bool {
-        let hide_fav = self.runtime.snapshot_config().hide_favorites_in_all;
+        let hide_fav = self
+            .runtime
+            .snapshot_config()
+            .portable
+            .hide_favorites_in_all;
         let is_favorited = self
             .rows
             .iter()

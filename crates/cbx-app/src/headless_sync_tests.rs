@@ -314,7 +314,7 @@ fn headless_lan_drop_modal_lifecycle_http_ingest_and_immediate_port_release(
     let Some(runtime) = build_isolated_runtime(&dir) else {
         return;
     };
-    runtime.update_config(|c| c.paste_mode = PasteActionMode::CopyOnly);
+    runtime.update_config(|c| c.portable.paste_mode = PasteActionMode::CopyOnly);
     seed_text_clip(
         &runtime,
         "desktop-selected-shared-text-7788",
@@ -597,7 +597,7 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
     // 1. Toggle sync switch on, verify validation guards on empty endpoint / short passphrase,
     //    then populate valid endpoint, credentials, and E2EE master passphrase.
     click_selector(&mut vcx_a, "sync-enable-toggle");
-    assert!(runtime_a.snapshot_config().webdav_sync_enabled);
+    assert!(runtime_a.snapshot_config().local.webdav_sync_enabled);
 
     let Some(settings_a) = vcx_a.read(|cx| workspace_a.read(cx).test_settings()) else {
         return;
@@ -656,13 +656,13 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
     vcx_a.run_until_parked();
 
     // Verify locale switching refreshes sync input placeholders cleanly without losing values.
-    runtime_a.update_config(|c| c.locale = Locale::EnUs);
+    runtime_a.update_config(|c| c.portable.locale = Locale::EnUs);
     vcx_a.update(|window, cx| {
         settings_a.update(cx, |s, cx| s.refresh_locale_placeholders(window, cx));
         let _ = window.draw(cx);
     });
     vcx_a.run_until_parked();
-    runtime_a.update_config(|c| c.locale = Locale::ZhCn);
+    runtime_a.update_config(|c| c.portable.locale = Locale::ZhCn);
     vcx_a.update(|window, cx| {
         settings_a.update(cx, |s, cx| s.refresh_locale_placeholders(window, cx));
         let _ = window.draw(cx);
@@ -753,10 +753,10 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
             .is_ok()
     );
     runtime_b.update_config(|c| {
-        c.webdav_sync_enabled = true;
-        c.webdav_endpoint_url = dav.endpoint_url.clone();
-        c.webdav_username = "alice".to_owned();
-        c.webdav_remote_dir = "ClipboardX-E2EE-Test".to_owned();
+        c.local.webdav_sync_enabled = true;
+        c.local.webdav_endpoint_url = dav.endpoint_url.clone();
+        c.local.webdav_username = "alice".to_owned();
+        c.local.webdav_remote_dir = "ClipboardX-E2EE-Test".to_owned();
     });
 
     let ws_b_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
@@ -858,16 +858,16 @@ fn headless_settings_e2ee_webdav_sync_seals_credentials_and_roundtrips_zero_plai
             "WebDAV action buttons must share balanced equal widths: save={save_b:?}, test={test_b:?}, run={run_b:?}"
         );
     }
-    assert!(runtime_b.snapshot_config().webdav_pull_on_summon);
+    assert!(runtime_b.snapshot_config().local.webdav_pull_on_summon);
     click_selector(&mut vcx_b, "sync-cadence-seg-2");
     redraw(&mut vcx_b);
     assert_eq!(
-        runtime_b.snapshot_config().webdav_sync_cadence,
+        runtime_b.snapshot_config().local.webdav_sync_cadence,
         cbx_model::WebDavSyncCadence::Realtime
     );
     click_selector(&mut vcx_b, "sync-pull-on-summon-toggle");
     redraw(&mut vcx_b);
-    assert!(!runtime_b.snapshot_config().webdav_pull_on_summon);
+    assert!(!runtime_b.snapshot_config().local.webdav_pull_on_summon);
 
     runtime_a.shutdown_gracefully();
     runtime_a.engine.shutdown();
@@ -888,9 +888,9 @@ fn headless_main_panel_webdav_sync_entry_respects_visibility_dual_and_slim_modes
         return;
     };
     runtime.update_config(|c| {
-        c.is_compact_mode = false;
-        c.webdav_sync_enabled = false;
-        c.webdav_endpoint_url.clear();
+        c.window.is_compact_mode = false;
+        c.local.webdav_sync_enabled = false;
+        c.local.webdav_endpoint_url.clear();
     });
 
     cx.update(gpui_kit::init);
@@ -934,10 +934,10 @@ fn headless_main_panel_webdav_sync_entry_respects_visibility_dual_and_slim_modes
             .is_ok()
     );
     runtime.update_config(|c| {
-        c.webdav_sync_enabled = true;
-        c.webdav_endpoint_url = dav.endpoint_url.clone();
-        c.webdav_username = "alice".to_owned();
-        c.webdav_remote_dir = "ClipboardX-MainUI-Test".to_owned();
+        c.local.webdav_sync_enabled = true;
+        c.local.webdav_endpoint_url = dav.endpoint_url.clone();
+        c.local.webdav_username = "alice".to_owned();
+        c.local.webdav_remote_dir = "ClipboardX-MainUI-Test".to_owned();
     });
     redraw(&mut vcx);
 
@@ -981,7 +981,7 @@ fn headless_main_panel_webdav_sync_entry_respects_visibility_dual_and_slim_modes
 
     // 4. Switch to slim mode -> toolbox popover renders Sync Now row adjacent to LAN Quick Drop.
     runtime.update_config(|c| {
-        c.is_compact_mode = true;
+        c.window.is_compact_mode = true;
     });
     redraw(&mut vcx);
     click_selector(&mut vcx, "topbar-toolbox-btn");

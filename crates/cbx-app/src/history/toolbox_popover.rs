@@ -83,8 +83,9 @@ impl HistoryPanel {
         let group_active = self.active_group.is_some();
         let has_update = self.runtime.update_status().has_actionable_update();
 
-        let pause_badge = format_compact_hotkey_badge(&cfg.pause_hotkey, primary_is_cmd);
-        let queue_badge = format_compact_hotkey_badge(&cfg.queue_paste_hotkey, primary_is_cmd);
+        let pause_badge = format_compact_hotkey_badge(&cfg.portable.pause_hotkey, primary_is_cmd);
+        let queue_badge =
+            format_compact_hotkey_badge(&cfg.portable.queue_paste_hotkey, primary_is_cmd);
         let group_badge = ShortcutAction::ToggleGroupFilter
             .cheatsheet_label(primary_is_cmd)
             .to_owned();

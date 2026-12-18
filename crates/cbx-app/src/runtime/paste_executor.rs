@@ -244,12 +244,12 @@ impl AppRuntime {
             return shift_held;
         }
         let app_format = self.platform.resolve_foreground_app_paste_format(
-            &cfg.app_paste_rules,
+            &cfg.portable.app_paste_rules,
             self.last_foreground_app_name().as_deref(),
         );
         Self::resolve_app_rule_paste_plain_mode(
             app_format,
-            cfg.paste_plain_text_by_default,
+            cfg.portable.paste_plain_text_by_default,
             shift_held,
         )
     }
@@ -275,7 +275,7 @@ impl AppRuntime {
         let active_app = self.last_foreground_app_name();
         if self
             .engine
-            .record_paste_usage(id, active_app, cfg.move_to_top_on_use)
+            .record_paste_usage(id, active_app, cfg.portable.move_to_top_on_use)
             .unwrap_or(false)
         {
             self.notify_ui(UiEvent::HistoryUpdated);
@@ -298,7 +298,7 @@ impl AppRuntime {
         )?;
         attach_dual_channel_staged_image(
             &mut batch,
-            cfg.dual_channel_image_paste,
+            cfg.portable.dual_channel_image_paste,
             effective_plain,
             &self.data_dir.join("paste_staging"),
         );
@@ -307,7 +307,7 @@ impl AppRuntime {
         self.commit_clip_usage(id);
 
         self.emit_paste_or_copy_sound_cue(&cfg, copy_only);
-        self.handle_auto_paste_dispatch(copy_only, cfg.paste_mode, "auto-paste");
+        self.handle_auto_paste_dispatch(copy_only, cfg.portable.paste_mode, "auto-paste");
 
         Ok(())
     }
@@ -322,7 +322,7 @@ impl AppRuntime {
         }
         let cfg = self.snapshot_config();
         self.emit_paste_or_copy_sound_cue(&cfg, false);
-        self.handle_auto_paste_dispatch(false, cfg.paste_mode, "raw text auto-paste");
+        self.handle_auto_paste_dispatch(false, cfg.portable.paste_mode, "raw text auto-paste");
     }
 
     /// Writes an ad-hoc plain-text string to the OS clipboard without dispatching auto-paste.
@@ -357,7 +357,7 @@ impl AppRuntime {
         payload: &ClipboardPayload,
     ) -> Result<(), PlatformError> {
         self.write_clipboard_payload_checked(payload)?;
-        if self.snapshot_config().sound_on_copy {
+        if self.snapshot_config().portable.sound_on_copy {
             self.platform.system.play_sound_cue(SoundCue::CopyCaptured);
         }
         Ok(())
@@ -366,7 +366,7 @@ impl AppRuntime {
     /// Plays [`SoundCue::PasteDispatched`] when `sound_on_paste` is enabled (used for completed
     /// native drag-and-drop paste operations).
     pub fn emit_paste_sound_cue_if_enabled(&self) {
-        if self.snapshot_config().sound_on_paste {
+        if self.snapshot_config().portable.sound_on_paste {
             self.platform
                 .system
                 .play_sound_cue(SoundCue::PasteDispatched);
@@ -376,9 +376,9 @@ impl AppRuntime {
     pub(super) fn emit_paste_or_copy_sound_cue(&self, cfg: &AppConfig, copy_only: bool) {
         if let Some(cue) = resolve_sound_cue_for_action(
             copy_only,
-            cfg.paste_mode,
-            cfg.sound_on_copy,
-            cfg.sound_on_paste,
+            cfg.portable.paste_mode,
+            cfg.portable.sound_on_copy,
+            cfg.portable.sound_on_paste,
         ) {
             self.platform.system.play_sound_cue(cue);
         }
@@ -429,12 +429,12 @@ impl AppRuntime {
     /// with RAII prior-clipboard snapshot restoration so plaintext passwords never reside in list state.
     pub fn execute_vault_autofill(&self, id: VaultEntryId, action: AutofillAction) {
         let cfg = self.snapshot_config();
-        if cfg.sound_on_paste {
+        if cfg.portable.sound_on_paste {
             self.platform
                 .system
                 .play_sound_cue(SoundCue::PasteDispatched);
         }
-        let restore = cfg.restore_clipboard_after_autofill;
+        let restore = cfg.portable.restore_clipboard_after_autofill;
         let token = self.current_foreground_target();
         if let Some(ipc) = self.worker_ipc.as_ref().cloned() {
             let engine = self.engine.clone();

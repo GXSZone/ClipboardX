@@ -7,9 +7,9 @@
 //! spawning an ephemeral `--ui-worker` child process strictly while a window is needed.
 
 use std::collections::HashSet;
-use std::io::{BufRead, BufReader, Write};
+use std::io::Write;
 use std::path::Path;
-use std::process::{Child, ChildStdin, Command, ExitCode, Stdio};
+use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
 use std::sync::{Arc, Mutex};
@@ -30,12 +30,11 @@ use cbx_platform::{
 use cbx_platform_shared::ShutdownFlushHook;
 use cbx_shell_fsm::SequentialPasteQueue;
 use cbx_updater::prune_stale_updates_dir;
-use zeroize::Zeroize;
 
 use super::capsule_host::{CapsuleHostAction, NativeCapsuleHost};
 use super::ipc::{
     DaemonToWorkerMsg, WorkerToDaemonMsg, ZeroizedString, build_transient_autofill_secret,
-    decode_autofill_action, decode_dek_hex, decode_ipc_frame, encode_dek_hex, encode_ipc_frame,
+    decode_autofill_action, decode_dek_hex, encode_dek_hex,
 };
 use super::state::{
     AutoWebDavSyncScheduler, DAEMON_MIN_IDLE_WAIT, DaemonIdleWaitInputs,
@@ -46,10 +45,10 @@ use super::state::{
     should_poll_wakeup_signal_file, should_retry_without_gpu_affinity,
     terminate_all_retiring_workers,
 };
-use super::{
-    CHECK_UPDATE_ONCE_CLI_FLAG, ISOLATED_SECRET_CLI_FLAG, OPEN_SETTINGS_CLI_FLAG,
-    UI_WORKER_CLI_FLAG, resolve_sibling_ui_binary, settings_tab_cli_token,
+use super::worker_process::{
+    ActiveUiWorker, UiWorkerSpawnRequest, shutdown_worker_gracefully, spawn_ui_worker_process,
 };
+use super::{CHECK_UPDATE_ONCE_CLI_FLAG, resolve_sibling_ui_binary};
 use crate::daemon::paste_worker::PasteExecutor;
 use crate::daemon::shared::{ensure_runtime_dirs, request_relaunch_on_exit};
 use crate::runtime::UiEvent;
@@ -60,7 +59,6 @@ use crate::runtime::background_workers::{
 use crate::runtime::confidential_scrubber::ConfidentialClipboardScrubber;
 use crate::runtime::storage_worker::spawn_isolated_engine_actor_with_cap;
 
-const WORKER_SHUTDOWN_GRACE: Duration = Duration::from_millis(1_500);
 const OTP_PURGE_INTERVAL: Duration = Duration::from_secs(5);
 const VAULT_DEK_SWEEP_INTERVAL: Duration = Duration::from_secs(2);
 
@@ -88,41 +86,11 @@ enum DaemonEvent {
     ShutdownSignal,
 }
 
-struct ActiveUiWorker {
-    id: u64,
-    child: Child,
-    stdin: ChildStdin,
-    ready: bool,
-    exiting: bool,
-    used_gpu_affinity_overrides: bool,
-    initial_settings_tab: Option<SettingsTab>,
-}
-
 struct WorkerSpawnContext<'a> {
     platform: &'a PlatformBundle,
     cli_data_dir: Option<&'a Path>,
     event_tx: &'a Sender<DaemonEvent>,
     gpu_affinity_disabled: bool,
-}
-
-impl ActiveUiWorker {
-    fn send(&mut self, msg: &DaemonToWorkerMsg) -> bool {
-        let Ok(frame) = encode_ipc_frame(msg) else {
-            return false;
-        };
-        self.stdin
-            .write_all(frame.as_bytes())
-            .and_then(|()| self.stdin.flush())
-            .is_ok()
-    }
-
-    fn send_ack<E: std::fmt::Display>(&mut self, req_id: u64, res: Result<(), E>) {
-        let _ = self.send(&DaemonToWorkerMsg::Ack {
-            req_id,
-            ok: res.is_ok(),
-            error: res.err().map(|e| e.to_string()),
-        });
-    }
 }
 
 fn sync_daemon_tray_labels(
@@ -170,14 +138,23 @@ fn spawn_next_ui_worker(
     *next_worker_id = next_worker_id.wrapping_add(1);
     let env_overrides =
         resolve_worker_env_overrides(spawn_ctx.platform, spawn_ctx.gpu_affinity_disabled);
+    let msg_tx = spawn_ctx.event_tx.clone();
+    let exit_tx = spawn_ctx.event_tx.clone();
     let spawned = spawn_ui_worker_process(
-        wid,
-        spawn_ctx.cli_data_dir,
-        false,
-        initial_settings_tab,
-        &env_overrides,
-        spawn_ctx.event_tx.clone(),
-        Arc::clone(&spawn_ctx.platform.desktop),
+        UiWorkerSpawnRequest {
+            worker_id: wid,
+            data_dir_override: spawn_ctx.cli_data_dir,
+            isolated_secret: false,
+            initial_settings_tab,
+            env_overrides: &env_overrides,
+            desktop: Arc::clone(&spawn_ctx.platform.desktop),
+        },
+        move |worker_id, msg| {
+            let _ = msg_tx.send(DaemonEvent::WorkerMessage { worker_id, msg });
+        },
+        move |worker_id| {
+            let _ = exit_tx.send(DaemonEvent::WorkerExited { worker_id });
+        },
     );
     spawn_ctx
         .platform
@@ -234,119 +211,6 @@ fn dispatch_or_spawn_worker(
     }
 }
 
-fn spawn_ui_worker_process(
-    worker_id: u64,
-    data_dir_override: Option<&Path>,
-    isolated_secret: bool,
-    initial_settings_tab: Option<SettingsTab>,
-    env_overrides: &[(String, String)],
-    event_tx: Sender<DaemonEvent>,
-    desktop: Arc<dyn cbx_platform::DesktopBackend>,
-) -> Option<ActiveUiWorker> {
-    let exe = match std::env::current_exe() {
-        Ok(path) => resolve_sibling_ui_binary(&path),
-        Err(err) => {
-            tracing::error!(error = %err, "thin daemon could not resolve current executable");
-            return None;
-        }
-    };
-    let mut cmd = Command::new(exe);
-    cmd.arg(UI_WORKER_CLI_FLAG);
-    if isolated_secret {
-        cmd.arg(ISOLATED_SECRET_CLI_FLAG);
-    }
-    if let Some(dir) = data_dir_override {
-        cmd.arg("--data-dir").arg(dir);
-    }
-    if let Some(tab) = initial_settings_tab {
-        cmd.arg(OPEN_SETTINGS_CLI_FLAG)
-            .arg(settings_tab_cli_token(tab));
-    }
-    if !env_overrides.is_empty() {
-        for (k, v) in env_overrides {
-            cmd.env(k, v);
-        }
-        let applied_keys: Vec<&str> = env_overrides.iter().map(|(k, _)| k.as_str()).collect();
-        tracing::info!(
-            worker_id,
-            override_count = env_overrides.len(),
-            keys = %applied_keys.join(","),
-            "applied GPU affinity environment overrides to ephemeral UI worker"
-        );
-    }
-    cmd.stdin(Stdio::piped())
-        .stdout(Stdio::piped())
-        .stderr(Stdio::inherit());
-
-    let mut child = match cmd.spawn() {
-        Ok(child) => child,
-        Err(err) => {
-            tracing::error!(error = %err, "thin daemon failed to spawn ephemeral UI worker");
-            return None;
-        }
-    };
-    let Some(stdin) = child.stdin.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    };
-    let Some(stdout) = child.stdout.take() else {
-        let _ = child.kill();
-        let _ = child.wait();
-        return None;
-    };
-
-    let _ = thread::Builder::new()
-        .name(format!("clipboardx-worker-rx-{worker_id}"))
-        .spawn(move || {
-            let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
-            loop {
-                line.zeroize();
-                match reader.read_line(&mut line) {
-                    Ok(0) | Err(_) => {
-                        line.zeroize();
-                        break;
-                    }
-                    Ok(_) => {
-                        let decoded = decode_ipc_frame::<WorkerToDaemonMsg>(&line);
-                        line.zeroize();
-                        if let Some(msg) = decoded {
-                            let _ = event_tx.send(DaemonEvent::WorkerMessage { worker_id, msg });
-                            desktop.wake_resident_daemon_event_pump();
-                        }
-                    }
-                }
-            }
-            let _ = event_tx.send(DaemonEvent::WorkerExited { worker_id });
-            desktop.wake_resident_daemon_event_pump();
-        });
-
-    Some(ActiveUiWorker {
-        id: worker_id,
-        child,
-        stdin,
-        ready: false,
-        exiting: false,
-        used_gpu_affinity_overrides: !env_overrides.is_empty(),
-        initial_settings_tab,
-    })
-}
-
-fn shutdown_worker_gracefully(worker: &mut ActiveUiWorker) {
-    let _ = worker.send(&DaemonToWorkerMsg::Shutdown);
-    let deadline = Instant::now() + WORKER_SHUTDOWN_GRACE;
-    while Instant::now() < deadline {
-        match worker.child.try_wait() {
-            Ok(Some(_)) => return,
-            Ok(None) => thread::sleep(Duration::from_millis(15)),
-            Err(_) => break,
-        }
-    }
-    let _ = worker.child.kill();
-    let _ = worker.child.wait();
-}
-
 fn wire_tray_wakeup(
     tray: &Option<Box<dyn TrayController>>,
     platform: &Arc<PlatformBundle>,
@@ -401,10 +265,10 @@ fn register_daemon_hotkeys(
     });
     if async_portal {
         let input = Arc::clone(&platform.input);
-        let toggle = cfg.toggle_hotkey.clone();
-        let compact = cfg.compact_hotkey.clone();
-        let pause = cfg.pause_hotkey.clone();
-        let queue = cfg.queue_paste_hotkey.clone();
+        let toggle = cfg.portable.toggle_hotkey.clone();
+        let compact = cfg.portable.compact_hotkey.clone();
+        let pause = cfg.portable.pause_hotkey.clone();
+        let queue = cfg.portable.queue_paste_hotkey.clone();
         let proxy = WorkerOwnedHotkeySubscription::spawn(
             move || {
                 input.register_hotkeys_with_queue(
@@ -421,10 +285,10 @@ fn register_daemon_hotkeys(
         Some(Box::new(proxy))
     } else {
         match platform.input.register_hotkeys_with_queue(
-            &cfg.toggle_hotkey,
-            &cfg.compact_hotkey,
-            &cfg.pause_hotkey,
-            Some(&cfg.queue_paste_hotkey),
+            &cfg.portable.toggle_hotkey,
+            &cfg.portable.compact_hotkey,
+            &cfg.portable.pause_hotkey,
+            Some(&cfg.portable.queue_paste_hotkey),
             None,
             issue_cb,
         ) {
@@ -462,14 +326,14 @@ pub fn run_thin_daemon(
     let config_store = ConfigStore::new(paths.config_path.clone());
     let mut initial_config = config_store.load_or_default_for_os(caps.os_kind())?;
     initial_config.normalize_legacy_fields();
-    crate::i18n::set_locale(initial_config.locale.code());
+    crate::i18n::set_locale(initial_config.portable.locale.code());
 
     if !smoke_mode {
         let _ = prune_stale_updates_dir(&paths.updates_dir, Duration::from_secs(60 * 60));
         let _ = prune_transient_disk_caches(&paths.data_dir, &paths.updates_dir);
     }
 
-    platform.sync_user_app_paste_rules(&paths.data_dir, &initial_config.app_paste_rules);
+    platform.sync_user_app_paste_rules(&paths.data_dir, &initial_config.portable.app_paste_rules);
     if !smoke_mode && caps.daemon_requires_main_thread_event_pump() {
         platform.desktop.prepare_resident_daemon_host();
     }
@@ -532,7 +396,7 @@ pub fn run_thin_daemon(
         paths.plugins_dir.clone(),
         platform.system.native_ocr_provider(),
         Some(ocr_cmd_hook),
-        initial_config.active_ocr_plugin.as_deref(),
+        initial_config.local.active_ocr_plugin.as_deref(),
     ));
     let ocr_worker = if !smoke_mode {
         LazyOcrWorker::new(OcrWorkerDeps {
@@ -589,7 +453,7 @@ pub fn run_thin_daemon(
     };
     let mut hotkey_push_driven = wire_hotkey_wakeup(&hotkey_sub, &platform, &event_tx);
 
-    let mut tray: Option<Box<dyn TrayController>> = if initial_config.show_tray_icon {
+    let mut tray: Option<Box<dyn TrayController>> = if initial_config.portable.show_tray_icon {
         let labels = build_daemon_tray_labels(false, false);
         platform.desktop.create_tray(&labels).ok()
     } else {
@@ -601,7 +465,7 @@ pub fn run_thin_daemon(
     if !smoke_mode
         && let Err(err) = platform
             .desktop
-            .sync_launch_at_startup(initial_config.launch_at_startup)
+            .sync_launch_at_startup(initial_config.local.launch_at_startup)
     {
         tracing::warn!(error = %err, "daemon launch-at-startup synchronization failed");
     }
@@ -624,14 +488,23 @@ pub fn run_thin_daemon(
         let _ = engine.create_text_item("ClipboardX thin daemon smoke item", "", None)?;
         let smoke_worker_id = next_worker_id;
         let smoke_env_overrides = resolve_worker_env_overrides(&platform, false);
+        let msg_tx = event_tx.clone();
+        let exit_tx = event_tx.clone();
         let mut worker = spawn_ui_worker_process(
-            smoke_worker_id,
-            Some(&paths.data_dir),
-            true,
-            None,
-            &smoke_env_overrides,
-            event_tx.clone(),
-            Arc::clone(&platform.desktop),
+            UiWorkerSpawnRequest {
+                worker_id: smoke_worker_id,
+                data_dir_override: Some(&paths.data_dir),
+                isolated_secret: true,
+                initial_settings_tab: None,
+                env_overrides: &smoke_env_overrides,
+                desktop: Arc::clone(&platform.desktop),
+            },
+            move |worker_id, msg| {
+                let _ = msg_tx.send(DaemonEvent::WorkerMessage { worker_id, msg });
+            },
+            move |worker_id| {
+                let _ = exit_tx.send(DaemonEvent::WorkerExited { worker_id });
+            },
         )
         .ok_or_else(|| {
             ClipboardXError::Validation("daemon smoke test failed to spawn UI worker".to_owned())
@@ -697,14 +570,16 @@ pub fn run_thin_daemon(
 
     let start_instant = Instant::now();
     let mut last_otp_sweep = start_instant;
-    let mut otp_sweep_armed =
-        initial_config.auto_expire_otp_seconds > 0 && engine.has_active_otp_items().unwrap_or(true);
+    let mut otp_sweep_armed = initial_config.portable.auto_expire_otp_seconds > 0
+        && engine.has_active_otp_items().unwrap_or(true);
     let mut last_vault_sweep = start_instant;
     let mut last_tray_retry = start_instant;
     let mut retention_tracker = RetentionPruneTracker::new(start_instant);
     let mut update_scheduler = DaemonUpdateCheckScheduler::new(start_instant);
-    let mut auto_sync_scheduler =
-        AutoWebDavSyncScheduler::new(start_instant, shared_config.load().webdav_sync_cadence);
+    let mut auto_sync_scheduler = AutoWebDavSyncScheduler::new(
+        start_instant,
+        shared_config.load().local.webdav_sync_cadence,
+    );
     let mut running = true;
 
     while running {
@@ -734,13 +609,13 @@ pub fn run_thin_daemon(
                 hotkey_push_driven,
                 capsule_needs_fast_poll: capsule_host.needs_fast_poll(&cfg_now),
                 next_maintenance_in: retention_tracker
-                    .next_due_in(loop_now, cfg_now.retention.max_items > 0),
-                next_otp_sweep_in: (cfg_now.auto_expire_otp_seconds > 0 && otp_sweep_armed).then(
-                    || {
+                    .next_due_in(loop_now, cfg_now.portable.retention.max_items > 0),
+                next_otp_sweep_in: (cfg_now.portable.auto_expire_otp_seconds > 0
+                    && otp_sweep_armed)
+                    .then(|| {
                         OTP_PURGE_INTERVAL
                             .saturating_sub(loop_now.saturating_duration_since(last_otp_sweep))
-                    },
-                ),
+                    }),
                 next_vault_sweep_in: vault_dek_cache.is_populated().then(|| {
                     VAULT_DEK_SWEEP_INTERVAL
                         .saturating_sub(loop_now.saturating_duration_since(last_vault_sweep))
@@ -750,7 +625,10 @@ pub fn run_thin_daemon(
             if !retiring_workers.is_empty() {
                 idle_wait = idle_wait.min(Duration::from_millis(500));
             }
-            if cfg_now.show_tray_icon && tray.is_none() && platform.desktop.has_tray_session_bus() {
+            if cfg_now.portable.show_tray_icon
+                && tray.is_none()
+                && platform.desktop.has_tray_session_bus()
+            {
                 const TRAY_RETRY_INTERVAL: Duration = Duration::from_secs(5);
                 let retry_in = TRAY_RETRY_INTERVAL
                     .saturating_sub(loop_now.saturating_duration_since(last_tray_retry));
@@ -758,8 +636,8 @@ pub fn run_thin_daemon(
             }
             if let Some(sync_in) = auto_sync_scheduler.next_due_in(
                 loop_now,
-                cfg_now.webdav_sync_enabled,
-                !cfg_now.webdav_endpoint_url.trim().is_empty(),
+                cfg_now.local.webdav_sync_enabled,
+                !cfg_now.local.webdav_endpoint_url.trim().is_empty(),
             ) {
                 idle_wait = idle_wait.min(sync_in.max(DAEMON_MIN_IDLE_WAIT));
             }
@@ -803,9 +681,9 @@ pub fn run_thin_daemon(
                 }
                 DaemonEvent::HistoryMutated => {
                     let cfg_now = shared_config.load();
-                    otp_sweep_armed = cfg_now.auto_expire_otp_seconds > 0;
+                    otp_sweep_armed = cfg_now.portable.auto_expire_otp_seconds > 0;
                     auto_sync_scheduler
-                        .note_local_mutation(Instant::now(), cfg_now.webdav_sync_cadence);
+                        .note_local_mutation(Instant::now(), cfg_now.local.webdav_sync_cadence);
                     if let Some(worker) = active_worker.as_mut()
                         && !worker.exiting
                     {
@@ -879,7 +757,7 @@ pub fn run_thin_daemon(
                     pulled_events,
                     rate_limit_secs,
                 } => {
-                    let cadence = shared_config.load().webdav_sync_cadence;
+                    let cadence = shared_config.load().local.webdav_sync_cadence;
                     auto_sync_scheduler.mark_finished_with_backoff(
                         Instant::now(),
                         succeeded,
@@ -1035,23 +913,24 @@ pub fn run_thin_daemon(
                             {
                                 reloaded.normalize_legacy_fields();
                                 let prev = shared_config.load();
-                                crate::i18n::set_locale(reloaded.locale.code());
+                                crate::i18n::set_locale(reloaded.portable.locale.code());
                                 gate.update_from_config(&reloaded);
                                 platform.sync_user_app_paste_rules(
                                     &paths.data_dir,
-                                    &reloaded.app_paste_rules,
+                                    &reloaded.portable.app_paste_rules,
                                 );
                                 let _ = engine.update_config(reloaded.clone());
-                                if reloaded.active_ocr_plugin != prev.active_ocr_plugin
-                                    || reloaded.active_ocr_plugin.is_some()
+                                if reloaded.local.active_ocr_plugin != prev.local.active_ocr_plugin
+                                    || reloaded.local.active_ocr_plugin.is_some()
                                 {
                                     ocr_worker.release_warm_worker();
-                                    ocr_registry.refresh(reloaded.active_ocr_plugin.as_deref());
+                                    ocr_registry
+                                        .refresh(reloaded.local.active_ocr_plugin.as_deref());
                                 }
-                                if reloaded.launch_at_startup != prev.launch_at_startup
+                                if reloaded.local.launch_at_startup != prev.local.launch_at_startup
                                     && let Err(err) = platform
                                         .desktop
-                                        .sync_launch_at_startup(reloaded.launch_at_startup)
+                                        .sync_launch_at_startup(reloaded.local.launch_at_startup)
                                 {
                                     tracing::warn!(
                                         error = %err,
@@ -1064,31 +943,42 @@ pub fn run_thin_daemon(
                                     let _ = worker.send(&DaemonToWorkerMsg::VaultLocked);
                                 }
 
-                                let retention_tightened = reloaded.retention.max_items
-                                    != prev.retention.max_items
-                                    || reloaded.retention.max_days != prev.retention.max_days;
+                                let retention_tightened = reloaded.portable.retention.max_items
+                                    != prev.portable.retention.max_items
+                                    || reloaded.portable.retention.max_days
+                                        != prev.portable.retention.max_days;
                                 if retention_tightened {
                                     retention_tracker.force_startup_or_config_sweep();
                                 }
-                                if reloaded.auto_expire_otp_seconds != prev.auto_expire_otp_seconds
+                                if reloaded.portable.auto_expire_otp_seconds
+                                    != prev.portable.auto_expire_otp_seconds
                                 {
-                                    otp_sweep_armed = reloaded.auto_expire_otp_seconds > 0;
+                                    otp_sweep_armed = reloaded.portable.auto_expire_otp_seconds > 0;
                                 }
-                                if reloaded.webdav_sync_enabled && !prev.webdav_sync_enabled {
-                                    auto_sync_scheduler
-                                        .arm_soon(Instant::now(), reloaded.webdav_sync_cadence);
+                                if reloaded.local.webdav_sync_enabled
+                                    && !prev.local.webdav_sync_enabled
+                                {
+                                    auto_sync_scheduler.arm_soon(
+                                        Instant::now(),
+                                        reloaded.local.webdav_sync_cadence,
+                                    );
                                 }
-                                if reloaded.webdav_sync_cadence != prev.webdav_sync_cadence {
+                                if reloaded.local.webdav_sync_cadence
+                                    != prev.local.webdav_sync_cadence
+                                {
                                     auto_sync_scheduler.on_cadence_changed(
                                         Instant::now(),
-                                        reloaded.webdav_sync_cadence,
+                                        reloaded.local.webdav_sync_cadence,
                                     );
                                 }
 
-                                let hotkeys_changed = prev.toggle_hotkey != reloaded.toggle_hotkey
-                                    || prev.compact_hotkey != reloaded.compact_hotkey
-                                    || prev.pause_hotkey != reloaded.pause_hotkey
-                                    || prev.queue_paste_hotkey != reloaded.queue_paste_hotkey;
+                                let hotkeys_changed = prev.portable.toggle_hotkey
+                                    != reloaded.portable.toggle_hotkey
+                                    || prev.portable.compact_hotkey
+                                        != reloaded.portable.compact_hotkey
+                                    || prev.portable.pause_hotkey != reloaded.portable.pause_hotkey
+                                    || prev.portable.queue_paste_hotkey
+                                        != reloaded.portable.queue_paste_hotkey;
                                 if hotkeys_changed {
                                     // Drop the previous registration first so old OS bindings never
                                     // collide with the new subscription.
@@ -1110,7 +1000,7 @@ pub fn run_thin_daemon(
                                     hotkey_push_driven =
                                         wire_hotkey_wakeup(&hotkey_sub, &platform, &event_tx);
                                 }
-                                if reloaded.show_tray_icon {
+                                if reloaded.portable.show_tray_icon {
                                     let labels = build_daemon_tray_labels(
                                         paused.load(Ordering::Acquire),
                                         gate.is_ignore_next_once_armed(),
@@ -1259,7 +1149,7 @@ pub fn run_thin_daemon(
         }
 
         if tray.is_none()
-            && shared_config.load().show_tray_icon
+            && shared_config.load().portable.show_tray_icon
             && last_tray_retry.elapsed() >= Duration::from_secs(5)
             && platform.desktop.has_tray_session_bus()
         {
@@ -1340,17 +1230,15 @@ pub fn run_thin_daemon(
                         }
                     }
                     CapsuleHostAction::PersistOrigin { x, y } => {
-                        let mut updated = config_store
-                            .load_or_default_for_os(caps.os_kind())
-                            .map(|mut c| {
-                                c.normalize_legacy_fields();
-                                c
-                            })
-                            .unwrap_or_else(|_| (**shared_config.load()).clone());
-                        if updated.remembered_capsule_origin != Some((x, y)) {
-                            updated.remembered_capsule_origin = Some((x, y));
-                            shared_config.store(Arc::new(updated.clone()));
-                            if let Err(err) = config_store.save(&updated) {
+                        let mut window = config_store
+                            .load_window_state()
+                            .unwrap_or_else(|_| shared_config.load().window.clone());
+                        if window.remembered_capsule_origin != Some((x, y)) {
+                            window.remembered_capsule_origin = Some((x, y));
+                            let mut updated = (**shared_config.load()).clone();
+                            updated.window = window.clone();
+                            shared_config.store(Arc::new(updated));
+                            if let Err(err) = config_store.save_window_state(&window) {
                                 tracing::warn!(
                                     error = %err,
                                     "failed to persist dragged native capsule origin"
@@ -1373,8 +1261,10 @@ pub fn run_thin_daemon(
         let newly_written = writes_since_prune.swap(0, Ordering::AcqRel);
         if newly_written > 0 {
             retention_tracker.record_writes(newly_written);
-            auto_sync_scheduler
-                .note_local_mutation(Instant::now(), shared_config.load().webdav_sync_cadence);
+            auto_sync_scheduler.note_local_mutation(
+                Instant::now(),
+                shared_config.load().local.webdav_sync_cadence,
+            );
         }
 
         let now = Instant::now();
@@ -1391,7 +1281,7 @@ pub fn run_thin_daemon(
         }
         if otp_sweep_armed && now.saturating_duration_since(last_otp_sweep) >= OTP_PURGE_INTERVAL {
             last_otp_sweep = now;
-            let otp_ttl = shared_config.load().auto_expire_otp_seconds;
+            let otp_ttl = shared_config.load().portable.auto_expire_otp_seconds;
             if otp_ttl > 0 {
                 let _ = engine.purge_expired_otp();
                 otp_sweep_armed = engine.has_active_otp_items().unwrap_or(true);
@@ -1400,7 +1290,7 @@ pub fn run_thin_daemon(
             }
         }
         let cfg_for_jobs = shared_config.load();
-        let bg_update_enabled = cfg_for_jobs.background_auto_update;
+        let bg_update_enabled = cfg_for_jobs.local.background_auto_update;
         if active_worker.is_none() && update_scheduler.should_trigger(now, bg_update_enabled) {
             update_scheduler.mark_started();
             let data_dir_arg = cli_data_dir.map(Path::to_path_buf);
@@ -1425,8 +1315,8 @@ pub fn run_thin_daemon(
                     send_daemon_event(&plat, &tx, DaemonEvent::UpdateCheckFinished { succeeded });
                 });
         }
-        let auto_sync_enabled = cfg_for_jobs.webdav_sync_enabled;
-        let auto_sync_endpoint_ok = !cfg_for_jobs.webdav_endpoint_url.trim().is_empty();
+        let auto_sync_enabled = cfg_for_jobs.local.webdav_sync_enabled;
+        let auto_sync_endpoint_ok = !cfg_for_jobs.local.webdav_endpoint_url.trim().is_empty();
         if !auto_sync_scheduler.is_in_flight()
             && auto_sync_scheduler.should_trigger(now, auto_sync_enabled, auto_sync_endpoint_ok)
         {
@@ -1457,7 +1347,7 @@ pub fn run_thin_daemon(
                     );
                 });
         }
-        let max_items_enabled = shared_config.load().retention.max_items > 0;
+        let max_items_enabled = shared_config.load().portable.retention.max_items > 0;
         if let Some(reason) = retention_tracker.due_reason(now, max_items_enabled) {
             let pruned = engine.prune_retention().unwrap_or(0);
             retention_tracker.mark_completed(now, reason);

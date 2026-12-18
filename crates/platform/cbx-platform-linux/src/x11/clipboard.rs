@@ -201,10 +201,9 @@ mod tests {
             backend.has_confidential_marker(),
         ));
 
-        let opted_out_gate = CaptureGate::from_config(&AppConfig {
-            ignore_confidential_clipboard: false,
-            ..AppConfig::default()
-        });
+        let mut opted_out_cfg = AppConfig::default();
+        opted_out_cfg.portable.ignore_confidential_clipboard = false;
+        let opted_out_gate = CaptureGate::from_config(&opted_out_cfg);
         assert!(!opted_out_gate.should_skip_capture_with_os_marker(
             Some("KeePassXC"),
             Some("keepassxc"),

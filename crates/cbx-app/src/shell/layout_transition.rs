@@ -483,7 +483,7 @@ impl AppWorkspaceView {
             let phys_w = (dual_w * scale).round() as i32;
             let work_area = platform.display.main_window_monitor_work_area();
 
-            if dual_w < start_slim_w - 0.5 && cfg.smooth_collapse_animation {
+            if dual_w < start_slim_w - 0.5 && cfg.portable.smooth_collapse_animation {
                 let (target_origin, to_x, to_y) = if let Some(cur_origin) = pre_origin {
                     let (tx, ty, lx, ly) = compute_slim_collapse_target(
                         cur_origin,
@@ -533,7 +533,7 @@ impl AppWorkspaceView {
                 geom_token,
                 cur_h,
                 AtomicDrawerExpandTarget::HistoryDual {
-                    animate: cfg.smooth_collapse_animation,
+                    animate: cfg.portable.smooth_collapse_animation,
                 },
                 window,
                 cx,
@@ -566,7 +566,7 @@ impl AppWorkspaceView {
             self.history
                 .update(cx, |h, cx| h.apply_slim_mode(true, window, cx));
 
-            if !cfg.smooth_collapse_animation {
+            if !cfg.portable.smooth_collapse_animation {
                 self.pending_stage_transition = true;
                 let needs_curtain = to_x.abs() > 0.5
                     || to_y.abs() > 0.5

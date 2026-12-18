@@ -373,11 +373,11 @@ fn verify_full_dual_device_scenario(
 
     // Device A (Windows) and Device B (macOS) maintain distinct local AppConfig hotkeys & window coords.
     let mut cfg_win_a = AppConfig::default_for_os(OsKind::Windows);
-    cfg_win_a.remembered_window_origin = Some((180, 420));
+    cfg_win_a.window.remembered_window_origin = Some((180, 420));
     let mut cfg_mac_b = AppConfig::default_for_os(OsKind::MacOs);
-    cfg_mac_b.remembered_window_origin = Some((1240, 88));
-    assert_eq!(cfg_win_a.toggle_hotkey, "Alt+V");
-    assert_eq!(cfg_mac_b.toggle_hotkey, "Cmd+Shift+V");
+    cfg_mac_b.window.remembered_window_origin = Some((1240, 88));
+    assert_eq!(cfg_win_a.portable.toggle_hotkey, "Alt+V");
+    assert_eq!(cfg_mac_b.portable.toggle_hotkey, "Cmd+Shift+V");
 
     let e2ee_pass = b"zero-trust-multi-device-passphrase-2026";
 
@@ -403,8 +403,8 @@ fn verify_full_dual_device_scenario(
             "chars": rich_plain.len(),
             "has_html": true,
             "has_rtf": true,
-            "window_origin": cfg_win_a.remembered_window_origin,
-            "toggle_hotkey": cfg_win_a.toggle_hotkey,
+            "window_origin": cfg_win_a.window.remembered_window_origin,
+            "toggle_hotkey": cfg_win_a.portable.toggle_hotkey,
         })
         .to_string(),
         source_app_name: Some("Spreadsheet".to_owned()),
@@ -573,8 +573,8 @@ fn verify_full_dual_device_scenario(
     );
     assert!(!rich_sum_b.meta_json.contains("window_origin"));
     assert!(!rich_sum_b.meta_json.contains("toggle_hotkey"));
-    assert_eq!(cfg_mac_b.toggle_hotkey, "Cmd+Shift+V");
-    assert_eq!(cfg_mac_b.remembered_window_origin, Some((1240, 88)));
+    assert_eq!(cfg_mac_b.portable.toggle_hotkey, "Cmd+Shift+V");
+    assert_eq!(cfg_mac_b.window.remembered_window_origin, Some((1240, 88)));
 
     let rich_batch_b = store_b.load_write_batch(rich_sum_b.id, false, Some(OsKind::Windows))?;
     assert!(rich_batch_b.native_formats.is_empty());

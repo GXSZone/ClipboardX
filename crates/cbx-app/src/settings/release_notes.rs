@@ -56,7 +56,7 @@ impl SettingsView {
                 } else {
                     info.release_url.clone()
                 },
-                parse_release_notes(&info.notes, cfg.locale),
+                parse_release_notes(&info.notes, cfg.portable.locale),
             ),
             None => (
                 env!("CARGO_PKG_VERSION").to_owned(),
@@ -193,7 +193,10 @@ impl SettingsView {
 
         for section in parsed.sections {
             body_stack = body_stack.child(render_full_notes_section_card(
-                section, cfg.locale, s, palette,
+                section,
+                cfg.portable.locale,
+                s,
+                palette,
             ));
         }
 
@@ -777,8 +780,8 @@ mod headless_tests {
         };
         let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
         runtime.update_config(|c| {
-            c.smooth_collapse_animation = false;
-            c.locale = Locale::ZhCn;
+            c.portable.smooth_collapse_animation = false;
+            c.portable.locale = Locale::ZhCn;
         });
         runtime.test_set_update_status(UpdateStatus::Available(UpdateReleaseInfo {
             version: "0.8.17".to_owned(),

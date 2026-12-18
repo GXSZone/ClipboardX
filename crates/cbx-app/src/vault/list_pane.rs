@@ -4,9 +4,7 @@
 
 use std::rc::Rc;
 
-use cbx_model::{
-    AppConfig, DsType, LayoutSpec, ListItemStyle, UiFontScale, VaultFilterTab, VaultRowMeta,
-};
+use cbx_model::{AppConfig, DsType, LayoutSpec, ListItemStyle, VaultFilterTab, VaultRowMeta};
 use cbx_platform::AutofillAction;
 use cbx_ui_primitives::{
     AppIcon, KeycapTone, SeamlessRowGeometry, SegmentClickHandler, SegmentedTrackSpec,
@@ -32,7 +30,6 @@ pub struct VaultRowRenderSpec {
     pub is_slim: bool,
     pub vault_unlocked: bool,
     pub list_item_style: ListItemStyle,
-    pub font_scale: UiFontScale,
     pub ui_scale: f32,
     pub primary_modifier_is_command: bool,
 }
@@ -90,7 +87,6 @@ pub fn render_vault_category_tabs(
 /// Resolves `(scaled_row_height, scaled_row_gap)` for a vault row under `spec`.
 pub(crate) fn resolve_vault_row_metrics(spec: VaultRowRenderSpec) -> (f32, f32) {
     let s = normalize_ui_scale(spec.ui_scale);
-    let font_factor = spec.font_scale.factor();
     let (base_h, core_h, base_gap) = if spec.list_item_style == ListItemStyle::CompactSingleLine {
         (
             LayoutSpec::LIST_ROW_COMPACT_SINGLE_HEIGHT,
@@ -101,7 +97,7 @@ pub(crate) fn resolve_vault_row_metrics(spec: VaultRowRenderSpec) -> (f32, f32) 
         (LayoutSpec::LIST_ROW_HEIGHT, 30.0, LayoutSpec::LIST_ROW_GAP)
     };
     (
-        AppConfig::compute_damped_row_height(base_h, core_h, font_factor, s),
+        AppConfig::compute_damped_row_height(base_h, core_h, s),
         AppConfig::compute_damped_row_gap(base_gap, s),
     )
 }
@@ -177,7 +173,6 @@ pub fn render_vault_list_row(
             is_slim: false,
             vault_unlocked: true,
             list_item_style: ListItemStyle::DefaultTwoLine,
-            font_scale: UiFontScale::Compact,
             ui_scale,
             primary_modifier_is_command: primary_modifier_is_command(),
         },
@@ -226,8 +221,8 @@ fn render_compact_single_vault_row(
         div()
             .flex_1()
             .min_w_0()
-            .text_size(px(spx(s, spec.font_scale.px(10.8))))
-            .line_height(px(spx(s, spec.font_scale.px(14.0))))
+            .text_size(px(spx(s, 10.8)))
+            .line_height(px(spx(s, 14.0)))
             .font_weight(if spec.is_active {
                 ui_weight_bold()
             } else {
@@ -331,8 +326,8 @@ fn render_vault_text_col(
     let rel_time = format_relative_time(entry.updated_at_ms);
     let has_user = !entry.username.trim().is_empty();
     let has_time = !rel_time.is_empty();
-    let meta_px = spx(s, spec.font_scale.px(DsType::CAPTION_PX));
-    let meta_lh = spx(s, spec.font_scale.px(DsType::CAPTION_LH));
+    let meta_px = spx(s, DsType::CAPTION_PX);
+    let meta_lh = spx(s, DsType::CAPTION_LH);
     let tag_label = crate::t!("row_tag.account");
 
     div()
@@ -346,8 +341,8 @@ fn render_vault_text_col(
         .child(
             div()
                 .w_full()
-                .text_size(px(spx(s, spec.font_scale.px(DsType::BODY_PX))))
-                .line_height(px(spx(s, spec.font_scale.px(DsType::BODY_LH))))
+                .text_size(px(spx(s, DsType::BODY_PX)))
+                .line_height(px(spx(s, DsType::BODY_LH)))
                 .font_weight(FontWeight::MEDIUM)
                 .text_color(palette.text_primary)
                 .truncate()
@@ -569,7 +564,6 @@ mod tests {
             is_slim: false,
             vault_unlocked: true,
             list_item_style: ListItemStyle::DefaultTwoLine,
-            font_scale: UiFontScale::Compact,
             ui_scale: 1.0,
             primary_modifier_is_command: true,
         };
@@ -619,35 +613,31 @@ mod tests {
         ];
         for is_slim in [false, true] {
             for style in styles {
-                for &font_scale in UiFontScale::ALL {
-                    for ui_scale in ui_scales {
-                        let anchor = resolve_vault_row_metrics(VaultRowRenderSpec {
-                            ix: 0,
-                            is_active: false,
-                            is_pointer_hovered: false,
-                            is_slim,
-                            vault_unlocked: false,
-                            list_item_style: style,
-                            font_scale,
-                            ui_scale,
-                            primary_modifier_is_command: false,
-                        });
-                        for is_active in [false, true] {
-                            for is_hovered in [false, true] {
-                                for unlocked in [false, true] {
-                                    let cur = resolve_vault_row_metrics(VaultRowRenderSpec {
-                                        ix: 3,
-                                        is_active,
-                                        is_pointer_hovered: is_hovered,
-                                        is_slim,
-                                        vault_unlocked: unlocked,
-                                        list_item_style: style,
-                                        font_scale,
-                                        ui_scale,
-                                        primary_modifier_is_command: true,
-                                    });
-                                    assert_eq!(cur, anchor);
-                                }
+                for ui_scale in ui_scales {
+                    let anchor = resolve_vault_row_metrics(VaultRowRenderSpec {
+                        ix: 0,
+                        is_active: false,
+                        is_pointer_hovered: false,
+                        is_slim,
+                        vault_unlocked: false,
+                        list_item_style: style,
+                        ui_scale,
+                        primary_modifier_is_command: false,
+                    });
+                    for is_active in [false, true] {
+                        for is_hovered in [false, true] {
+                            for unlocked in [false, true] {
+                                let cur = resolve_vault_row_metrics(VaultRowRenderSpec {
+                                    ix: 3,
+                                    is_active,
+                                    is_pointer_hovered: is_hovered,
+                                    is_slim,
+                                    vault_unlocked: unlocked,
+                                    list_item_style: style,
+                                    ui_scale,
+                                    primary_modifier_is_command: true,
+                                });
+                                assert_eq!(cur, anchor);
                             }
                         }
                     }

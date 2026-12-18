@@ -78,12 +78,12 @@ impl SettingsView {
                 "toggle-bg-update",
                 &crate::t!("settings.about.bg_update"),
                 &crate::t!("settings.about.bg_update_sub"),
-                cfg.background_auto_update,
+                cfg.local.background_auto_update,
                 false,
                 s,
                 palette,
                 cx,
-                |c| c.background_auto_update = !c.background_auto_update,
+                |c| c.local.background_auto_update = !c.local.background_auto_update,
             ))
             .child(self.render_update_channel_card(cfg, s, bold, palette, cx))
             .when_some(
@@ -237,7 +237,7 @@ impl SettingsView {
                     ))
                     .child(self.render_credits_btn(
                         "about-notices-btn",
-                        cfg.locale,
+                        cfg.portable.locale,
                         s,
                         palette,
                         cx,
@@ -455,7 +455,7 @@ impl SettingsView {
                     ))
                     .child(self.render_credits_btn(
                         "about-compact-notices-btn",
-                        cfg.locale,
+                        cfg.portable.locale,
                         s,
                         palette,
                         cx,
@@ -466,7 +466,7 @@ impl SettingsView {
         let status_pill_label = if is_downloading {
             format!("● {}", crate::t!("settings.about.downloading"))
         } else if is_ready {
-            match cfg.locale {
+            match cfg.portable.locale {
                 Locale::ZhCn => format!("● v{} 已验签就绪", info.version),
                 Locale::EnUs => format!("● v{} Verified & Ready", info.version),
             }
@@ -482,11 +482,11 @@ impl SettingsView {
             (palette.accent_green_soft, palette.accent_green_ink)
         };
         let published_date = info.published_date().to_owned();
-        let parsed_notes = parse_release_notes(&info.notes, cfg.locale);
+        let parsed_notes = parse_release_notes(&info.notes, cfg.portable.locale);
 
         let summary_well = render_summary_changelog_well(
             &parsed_notes,
-            cfg.locale,
+            cfg.portable.locale,
             s,
             palette,
             cx.listener(|this, _, _, cx| {
@@ -691,7 +691,7 @@ impl SettingsView {
                 chan_spec,
                 bold_weight,
                 palette,
-                cfg.update_channel,
+                cfg.local.update_channel,
                 [
                     (
                         crate::t!("settings.about.channel_stable").into_owned(),
@@ -702,7 +702,7 @@ impl SettingsView {
                         UpdateChannel::Beta,
                     ),
                 ],
-                |c, ch| c.update_channel = ch,
+                |c, ch| c.local.update_channel = ch,
                 cx,
             ),
             SettingsTypography::CARD_PAD_Y,

@@ -194,7 +194,7 @@ impl DaemonVaultDekCache {
     ) -> Option<(Zeroizing<[u8; 32]>, Option<u64>)> {
         self.expire_if_due_at(cfg, now);
         let (dek, last_active) = self.slot.as_ref()?;
-        let remaining_ttl_ms = match cfg.vault_unlock_policy {
+        let remaining_ttl_ms = match cfg.local.vault_unlock_policy {
             VaultUnlockPolicy::PromptWithTimeout => {
                 let timeout = timeout_duration(cfg);
                 let elapsed = now.saturating_duration_since(*last_active);
@@ -237,7 +237,7 @@ impl DaemonVaultDekCache {
         let Some((_, last_active)) = self.slot.as_ref() else {
             return false;
         };
-        match cfg.vault_unlock_policy {
+        match cfg.local.vault_unlock_policy {
             VaultUnlockPolicy::PromptWithTimeout => {
                 if now.saturating_duration_since(*last_active) >= timeout_duration(cfg) {
                     self.clear();
@@ -259,7 +259,7 @@ impl DaemonVaultDekCache {
 }
 
 fn timeout_duration(cfg: &AppConfig) -> Duration {
-    let mins = u64::from(cfg.vault_timeout_minutes.clamp(1, 1_440));
+    let mins = u64::from(cfg.local.vault_timeout_minutes.clamp(1, 1_440));
     Duration::from_secs(mins.saturating_mul(60))
 }
 
@@ -451,10 +451,10 @@ impl AutoWebDavSyncScheduler {
     pub(crate) fn request_summon_pull_for_cfg(&mut self, now: Instant, cfg: &AppConfig) -> bool {
         self.request_summon_pull(
             now,
-            cfg.webdav_sync_enabled,
-            !cfg.webdav_endpoint_url.trim().is_empty(),
-            cfg.webdav_pull_on_summon,
-            cfg.webdav_sync_cadence,
+            cfg.local.webdav_sync_enabled,
+            !cfg.local.webdav_endpoint_url.trim().is_empty(),
+            cfg.local.webdav_pull_on_summon,
+            cfg.local.webdav_sync_cadence,
         )
     }
 
@@ -801,17 +801,15 @@ mod tests {
     fn daemon_vault_dek_cache_honors_timeout_and_manual_clear() {
         let mut cache = DaemonVaultDekCache::default();
         let t0 = Instant::now();
-        let mut cfg = AppConfig {
-            vault_unlock_policy: VaultUnlockPolicy::OncePerSession,
-            ..AppConfig::default()
-        };
+        let mut cfg = AppConfig::default();
+        cfg.local.vault_unlock_policy = VaultUnlockPolicy::OncePerSession;
         cache.put_at(Zeroizing::new([0xAB; 32]), t0);
         let first = cache.query_passive_at(&cfg, t0);
         assert_eq!(first.as_ref().map(|(d, _)| **d), Some([0xAB; 32]));
         assert_eq!(first.as_ref().and_then(|(_, rem)| *rem), None);
 
-        cfg.vault_unlock_policy = VaultUnlockPolicy::PromptWithTimeout;
-        cfg.vault_timeout_minutes = 15;
+        cfg.local.vault_unlock_policy = VaultUnlockPolicy::PromptWithTimeout;
+        cfg.local.vault_timeout_minutes = 15;
         cache.put_at(Zeroizing::new([0xCD; 32]), t0);
         let second = cache.query_passive_at(&cfg, t0 + Duration::from_secs(60));
         assert_eq!(second.as_ref().map(|(d, _)| **d), Some([0xCD; 32]));
@@ -830,11 +828,9 @@ mod tests {
     #[test]
     fn counterexample_passive_panel_summons_never_extend_vault_timeout_in_dual_process() {
         let t0 = Instant::now();
-        let cfg = AppConfig {
-            vault_unlock_policy: VaultUnlockPolicy::PromptWithTimeout,
-            vault_timeout_minutes: 1,
-            ..AppConfig::default()
-        };
+        let mut cfg = AppConfig::default();
+        cfg.local.vault_unlock_policy = VaultUnlockPolicy::PromptWithTimeout;
+        cfg.local.vault_timeout_minutes = 1;
         let mut cache = DaemonVaultDekCache::default();
         cache.put_at(Zeroizing::new([0x42; 32]), t0);
 
@@ -865,11 +861,9 @@ mod tests {
                 .wrapping_add(1442695040888963407);
             let timeout_mins = ((seed % 10) + 1) as u32;
             let timeout_secs = u64::from(timeout_mins) * 60;
-            let cfg = AppConfig {
-                vault_unlock_policy: VaultUnlockPolicy::PromptWithTimeout,
-                vault_timeout_minutes: timeout_mins,
-                ..AppConfig::default()
-            };
+            let mut cfg = AppConfig::default();
+            cfg.local.vault_unlock_policy = VaultUnlockPolicy::PromptWithTimeout;
+            cfg.local.vault_timeout_minutes = timeout_mins;
             let mut cache = DaemonVaultDekCache::default();
             cache.put_at(Zeroizing::new([0x7E; 32]), t0);
 

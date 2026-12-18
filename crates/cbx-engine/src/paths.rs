@@ -61,6 +61,7 @@ pub struct AppPaths {
     pub bootstrap_dir: PathBuf,
     pub source: DataDirSource,
     pub config_path: PathBuf,
+    pub window_state_path: PathBuf,
     pub history_db_path: PathBuf,
     pub vault_db_path: PathBuf,
     pub blobs_dir: PathBuf,
@@ -178,6 +179,7 @@ impl AppPaths {
     ) -> Self {
         Self {
             config_path: root.join("config.toml"),
+            window_state_path: root.join("window-state.toml"),
             history_db_path: root.join("history.db"),
             vault_db_path: root.join("vault.db"),
             blobs_dir: root.join("blobs"),

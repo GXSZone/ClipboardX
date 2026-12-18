@@ -335,7 +335,7 @@ pub(crate) fn start_background_clipboard_watcher(
                         trigger_ui_wakeup(&ui_wakeup);
                     }
                     if is_image_event
-                        && cfg_snap.auto_ocr_native
+                        && cfg_snap.portable.auto_ocr_native
                         && ocr_registry.is_available_fast()
                     {
                         if let Ok(mut set) = ocr_in_flight.lock() {
@@ -346,7 +346,7 @@ pub(crate) fn start_background_clipboard_watcher(
                     if should_trim_capture {
                         platform_for_watch.system.trim_allocator_caches();
                     }
-                    if cfg_snap.sound_on_copy {
+                    if cfg_snap.portable.sound_on_copy {
                         platform_for_watch
                             .system
                             .play_sound_cue(SoundCue::CopyCaptured);
@@ -722,8 +722,8 @@ fn process_ocr_item(
     {
         // Gate on engine availability BEFORE loading or decoding any image bytes.
         let cfg = deps.config.load();
-        let active_plugin = cfg.active_ocr_plugin.clone();
-        let lang_hint = cfg.ocr_language_strategy.ocr_lang_hint();
+        let active_plugin = cfg.local.active_ocr_plugin.clone();
+        let lang_hint = cfg.portable.ocr_language_strategy.ocr_lang_hint();
         let native = deps.platform.system.native_ocr_provider();
         let registry_gen = deps.ocr_registry.generation();
         let resolved_provider =

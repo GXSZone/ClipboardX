@@ -9,7 +9,7 @@ use std::time::Instant;
 
 use cbx_engine::{
     AppPaths, CbxExportStats, CbxImportStats, DEFAULT_HOT_INDEX_SOFT_CAP, DataDirSource,
-    DittoImportStats, MigrationNoticeKind, PlannedStorageSwitch, merge_imported_config_for_os,
+    DittoImportStats, MigrationNoticeKind, PlannedStorageSwitch, merge_imported_preferences_for_os,
     stage_pending_storage_switch, take_last_migration_notice,
 };
 use cbx_model::{
@@ -399,8 +399,12 @@ impl AppRuntime {
             let local_os = self.platform.capabilities().os_kind();
             let archive_source_os = stats.source_os;
             self.update_config(|current| {
-                *current =
-                    merge_imported_config_for_os(current, restored, archive_source_os, local_os);
+                *current = merge_imported_preferences_for_os(
+                    current,
+                    restored,
+                    archive_source_os,
+                    local_os,
+                );
             });
         }
         self.notify_ui(UiEvent::HistoryUpdated);
@@ -467,7 +471,7 @@ impl AppRuntime {
 
     /// Short label for whichever OCR engine is currently active (plugin or native).
     pub fn active_ocr_short_name(&self) -> String {
-        if let Some(plugin_id) = self.snapshot_config().active_ocr_plugin.clone() {
+        if let Some(plugin_id) = self.snapshot_config().local.active_ocr_plugin.clone() {
             if plugin_id.to_ascii_lowercase().contains("rapidocr") {
                 return "RapidOCR".to_owned();
             }
@@ -498,13 +502,13 @@ impl AppRuntime {
         let installed = match install_res {
             Ok(plugin) => plugin,
             Err(err) => {
-                let current_plugin = self.snapshot_config().active_ocr_plugin.clone();
+                let current_plugin = self.snapshot_config().local.active_ocr_plugin.clone();
                 self.ocr_registry.refresh(current_plugin.as_deref());
                 return Err(err.into());
             }
         };
         let plugin_id = installed.manifest.id.clone();
-        self.update_config(|c| c.active_ocr_plugin = Some(plugin_id.clone()));
+        self.update_config(|c| c.local.active_ocr_plugin = Some(plugin_id.clone()));
         self.ocr_registry.refresh(Some(&plugin_id));
         Ok(installed)
     }
@@ -513,15 +517,16 @@ impl AppRuntime {
         self.ocr_registry.invalidate();
         self.ocr_worker.release_warm_worker();
         if let Err(err) = self.ocr_plugins.uninstall(plugin_id) {
-            let current_plugin = self.snapshot_config().active_ocr_plugin.clone();
+            let current_plugin = self.snapshot_config().local.active_ocr_plugin.clone();
             self.ocr_registry.refresh(current_plugin.as_deref());
             return Err(err.into());
         }
         let cfg = self.snapshot_config();
-        if cfg.active_ocr_plugin.as_deref() == Some(plugin_id) {
-            self.update_config(|c| c.active_ocr_plugin = None);
+        if cfg.local.active_ocr_plugin.as_deref() == Some(plugin_id) {
+            self.update_config(|c| c.local.active_ocr_plugin = None);
         } else {
-            self.ocr_registry.refresh(cfg.active_ocr_plugin.as_deref());
+            self.ocr_registry
+                .refresh(cfg.local.active_ocr_plugin.as_deref());
         }
         Ok(())
     }
@@ -607,7 +612,7 @@ impl AppRuntime {
         let normalized = height
             .filter(|h| h.is_finite())
             .map(cbx_model::AppConfig::clamp_hover_preview_height);
-        let unchanged = match (self.config.load().hover_preview_height, normalized) {
+        let unchanged = match (self.config.load().window.hover_preview_height, normalized) {
             (None, None) => true,
             (Some(a), Some(b)) => (a - b).abs() < 0.5,
             _ => false,
@@ -616,9 +621,9 @@ impl AppRuntime {
             return;
         }
         let _ = self.mutate_config_locked(|cfg| {
-            cfg.hover_preview_height = normalized;
+            cfg.window.hover_preview_height = normalized;
         });
-        self.save_config_and_sync_daemon(None);
+        self.save_window_state_and_sync_daemon();
     }
 
     /// Acquires a RAII guard indicating a WebDAV/LAN sync transfer is in progress.
@@ -664,7 +669,7 @@ impl AppRuntime {
     pub fn webdav_sync_ui_snapshot(&self) -> WebDavSyncUiSnapshot {
         let cfg = self.config.load();
         let enabled_and_configured =
-            cfg.webdav_sync_enabled && !cfg.webdav_endpoint_url.trim().is_empty();
+            cfg.local.webdav_sync_enabled && !cfg.local.webdav_endpoint_url.trim().is_empty();
         let is_syncing = self.has_in_flight_sync();
         let last_status = if self.is_ephemeral_ui_worker() {
             self.load_last_webdav_sync_status()
@@ -760,21 +765,21 @@ impl AppRuntime {
                 Some((ov.password, ov.e2ee_passphrase)),
             ),
             None => {
-                let endpoint = cfg.webdav_endpoint_url.trim().to_owned();
+                let endpoint = cfg.local.webdav_endpoint_url.trim().to_owned();
                 if endpoint.is_empty() {
                     if emit_toast {
                         self.push_toast(crate::t!("sync.missing_endpoint_err").into_owned());
                     }
                     return false;
                 }
-                let remote = if cfg.webdav_remote_dir.trim().is_empty() {
+                let remote = if cfg.local.webdav_remote_dir.trim().is_empty() {
                     "ClipboardX-Sync".to_owned()
                 } else {
-                    cfg.webdav_remote_dir.trim().to_owned()
+                    cfg.local.webdav_remote_dir.trim().to_owned()
                 };
                 (
                     endpoint,
-                    cfg.webdav_username.trim().to_owned(),
+                    cfg.local.webdav_username.trim().to_owned(),
                     remote,
                     None,
                 )
@@ -940,7 +945,7 @@ impl AppRuntime {
         let normalized = version.trim().trim_start_matches(['v', 'V']).to_owned();
         if !normalized.is_empty() {
             self.update_config(|cfg| {
-                cfg.ignored_update_version = Some(normalized);
+                cfg.local.ignored_update_version = Some(normalized);
             });
         }
         if let Ok(mut s) = self.update_status.lock() {
@@ -961,7 +966,7 @@ impl AppRuntime {
         self.notify_ui(UiEvent::UpdateStateChanged);
 
         spawn_manual_update_check(
-            self.snapshot_config().update_channel,
+            self.snapshot_config().local.update_channel,
             Arc::clone(&self.update_status),
             self.ui_tx.clone(),
             Arc::clone(&self.ui_wakeup),
@@ -993,7 +998,7 @@ impl AppRuntime {
             _ => return Ok(UpdateApplyOutcome::AppliedManualRestartRequired),
         };
 
-        let locale = self.snapshot_config().locale.code().to_owned();
+        let locale = self.snapshot_config().portable.locale.code().to_owned();
         let staged = staged.with_locale(locale);
         match cbx_updater::apply_staged_update(
             staged,

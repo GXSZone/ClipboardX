@@ -106,7 +106,7 @@ impl ShellController {
 
         let effective_blur = crate::platform_bridge::effective_blur_behavior(cfg);
         if !self.capsule_hidden_for_fullscreen
-            && (!cfg.hide_capsule_in_fullscreen
+            && (!cfg.portable.hide_capsule_in_fullscreen
                 || effective_blur != WindowBlurBehavior::DockRightCapsule
                 || !is_capsule_idle)
         {
@@ -121,7 +121,7 @@ impl ShellController {
         }
         self.last_fullscreen_check_at = Some(now);
 
-        let fullscreen_active = if cfg.hide_capsule_in_fullscreen
+        let fullscreen_active = if cfg.portable.hide_capsule_in_fullscreen
             && effective_blur == WindowBlurBehavior::DockRightCapsule
         {
             self.runtime
@@ -133,7 +133,7 @@ impl ShellController {
         };
 
         match evaluate_fullscreen_capsule_action(
-            cfg.hide_capsule_in_fullscreen,
+            cfg.portable.hide_capsule_in_fullscreen,
             effective_blur,
             is_capsule_idle,
             self.capsule_hidden_for_fullscreen,
@@ -170,7 +170,11 @@ impl ShellController {
 
         if let Some((handle, view)) = self.active_window.as_ref().cloned() {
             let cursor_pos = self.runtime.platform.display.cursor_screen_pos();
-            let hide_capture = self.runtime.snapshot_config().hide_from_screen_capture;
+            let hide_capture = self
+                .runtime
+                .snapshot_config()
+                .portable
+                .hide_from_screen_capture;
             let platform = Arc::clone(&self.runtime.platform);
             let mut capsule_bounds = None;
             let alive = handle
@@ -1144,7 +1148,7 @@ impl ShellController {
                     (Ok(handle), Some(view)) => {
                         shell.pin_stickers.push((sticker_id, handle.into(), view));
                         schedule_pin_sticker_window_config(cx);
-                        if shell.runtime.snapshot_config().pin_hide_panel_after_pin {
+                        if shell.runtime.snapshot_config().portable.pin_hide_panel_after_pin {
                             shell.handle_after_paste(cx);
                         }
                     }

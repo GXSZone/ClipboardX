@@ -457,10 +457,6 @@ settings:
     win_v_active_hint: "DisabledHotkeys('V') applied and Win+V bound; low-level hook seamlessly bridges until Explorer restarts"
   appearance:
     theme_mode: "Theme Polarity Mode"
-    font_scale: "Font & Row Density"
-    font_compact: "Compact 100%"
-    font_standard: "Standard 112%"
-    font_comfortable: "Comfort 125%"
     row_style_title: "List Row Style (Slim / Dual)"
     row_style_sub: "Two-line shows full metadata & badges; 31px compact single-line fits 9~10 items"
     row_style_two_line: "Default 2-Line"

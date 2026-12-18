@@ -187,21 +187,21 @@ impl SettingsView {
         );
         let surface_hex_input = make_input(
             "#FFFFFF".to_owned(),
-            cfg.custom_surface_hex.as_deref(),
+            cfg.portable.custom_surface_hex.as_deref(),
             false,
             window,
             cx,
         );
         let accent_hex_input = make_input(
             "#2563EB".to_owned(),
-            cfg.custom_accent_hex.as_deref(),
+            cfg.portable.custom_accent_hex.as_deref(),
             false,
             window,
             cx,
         );
         let external_editor_input = make_input(
             crate::t!("settings.general.external_editor_placeholder").into_owned(),
-            Some(&cfg.external_editor_command),
+            Some(&cfg.local.external_editor_command),
             false,
             window,
             cx,
@@ -219,7 +219,7 @@ impl SettingsView {
             let trimmed = state.read(cx).value().trim().to_owned();
             if !trimmed.is_empty() {
                 this.runtime.update_config(|cfg| {
-                    push_unique_blacklist_app(&mut cfg.app_blacklist, trimmed);
+                    push_unique_blacklist_app(&mut cfg.portable.app_blacklist, trimmed);
                 });
                 state.update(cx, |s, cx| s.set_value("", win, cx));
                 this.blacklist_adding = false;
@@ -256,9 +256,9 @@ impl SettingsView {
                 ) && !state.read(cx).is_composing()
                 {
                     let val = state.read(cx).value().trim().to_owned();
-                    if this.runtime.snapshot_config().external_editor_command != val {
+                    if this.runtime.snapshot_config().local.external_editor_command != val {
                         this.runtime
-                            .update_config(|c| c.external_editor_command = val);
+                            .update_config(|c| c.local.external_editor_command = val);
                         cx.notify();
                     }
                 }
@@ -499,9 +499,9 @@ impl SettingsView {
             .value()
             .trim()
             .to_owned();
-        if self.runtime.snapshot_config().external_editor_command != val {
+        if self.runtime.snapshot_config().local.external_editor_command != val {
             self.runtime
-                .update_config(|c| c.external_editor_command = val);
+                .update_config(|c| c.local.external_editor_command = val);
         }
     }
 
@@ -942,22 +942,22 @@ impl SettingsView {
                             .child(sidebar_locale_seg(
                                 "lang-zh",
                                 "中文",
-                                cfg.locale == Locale::ZhCn,
+                                cfg.portable.locale == Locale::ZhCn,
                                 s,
                                 palette,
                                 cx.listener(move |this, _, win, cx| {
-                                    rt_zh.update_config(|c| c.locale = Locale::ZhCn);
+                                    rt_zh.update_config(|c| c.portable.locale = Locale::ZhCn);
                                     this.refresh_locale_placeholders(win, cx);
                                 }),
                             ))
                             .child(sidebar_locale_seg(
                                 "lang-en",
                                 "EN",
-                                cfg.locale == Locale::EnUs,
+                                cfg.portable.locale == Locale::EnUs,
                                 s,
                                 palette,
                                 cx.listener(move |this, _, win, cx| {
-                                    rt_en.update_config(|c| c.locale = Locale::EnUs);
+                                    rt_en.update_config(|c| c.portable.locale = Locale::EnUs);
                                     this.refresh_locale_placeholders(win, cx);
                                 }),
                             )),

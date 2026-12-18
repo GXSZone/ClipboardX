@@ -260,9 +260,9 @@ fn tray_menu_headless_layout_click_actions_shadow_outside_and_escape(cx: &mut Te
     //    strictly inside `tray-menu-card` without clipping or horizontal overflow.
     for locale in [cbx_model::Locale::ZhCn, cbx_model::Locale::EnUs] {
         runtime.update_config(|cfg| {
-            cfg.locale = locale;
-            cfg.ui_scale_percent = 140;
-            cfg.toggle_hotkey = "Ctrl+Shift+V".to_owned();
+            cfg.portable.locale = locale;
+            cfg.portable.ui_scale_percent = 140;
+            cfg.portable.toggle_hotkey = "Ctrl+Shift+V".to_owned();
         });
         let Some((mut vcx, handle)) =
             open_tray_menu_for_test(cx, Rc::clone(&runtime), Rc::clone(&received))
@@ -391,7 +391,7 @@ fn workspace_headless_renders_history_filters_search_and_settings(cx: &mut TestA
     assert_eq!(vcx.read(|cx| history.read(cx).test_visible_row_count()), 1);
 
     // Toggle CompactSingleLine (31px) row density and verify headless draw succeeds.
-    runtime.update_config(|cfg| cfg.list_item_style = ListItemStyle::CompactSingleLine);
+    runtime.update_config(|cfg| cfg.portable.list_item_style = ListItemStyle::CompactSingleLine);
     vcx.update(|window, cx| {
         history.update(cx, |h, cx| {
             h.test_set_search_query("", cx);
@@ -400,7 +400,7 @@ fn workspace_headless_renders_history_filters_search_and_settings(cx: &mut TestA
     });
     vcx.run_until_parked();
     assert_eq!(vcx.read(|cx| history.read(cx).test_visible_row_count()), 3);
-    runtime.update_config(|cfg| cfg.list_item_style = ListItemStyle::DefaultTwoLine);
+    runtime.update_config(|cfg| cfg.portable.list_item_style = ListItemStyle::DefaultTwoLine);
 
     // Open Settings and cycle through all 9 tabs across the 3 navigation groups, then exit cleanly.
     for &tab in SettingsTab::ALL {
@@ -695,12 +695,12 @@ fn workspace_headless_general_settings_and_lossless_derived_edit_restore_cycle(
     assert!(vcx.debug_bounds("top-restore-original-chip").is_some());
 
     // Verify 31px compact single-line row rendering with derived badge also draws cleanly.
-    runtime.update_config(|cfg| cfg.list_item_style = ListItemStyle::CompactSingleLine);
+    runtime.update_config(|cfg| cfg.portable.list_item_style = ListItemStyle::CompactSingleLine);
     vcx.update(|window, cx| {
         let _ = window.draw(cx);
     });
     vcx.run_until_parked();
-    runtime.update_config(|cfg| cfg.list_item_style = ListItemStyle::DefaultTwoLine);
+    runtime.update_config(|cfg| cfg.portable.list_item_style = ListItemStyle::DefaultTwoLine);
 
     // Re-open editor while derived_text is active -> restore button appears in editor header.
     vcx.update(|window, cx| {
@@ -757,7 +757,7 @@ fn workspace_headless_general_settings_and_lossless_derived_edit_restore_cycle(
         editor_card_bounds.is_some(),
         "expected `external-editor-card` input card in General & Paste settings"
     );
-    assert!(runtime.snapshot_config().dual_channel_image_paste);
+    assert!(runtime.snapshot_config().portable.dual_channel_image_paste);
 
     if let Some(b) = dual_bounds {
         let pt = b.center();
@@ -765,7 +765,7 @@ fn workspace_headless_general_settings_and_lossless_derived_edit_restore_cycle(
         vcx.simulate_mouse_up(pt, MouseButton::Left, Modifiers::none());
         vcx.run_until_parked();
     }
-    assert!(!runtime.snapshot_config().dual_channel_image_paste);
+    assert!(!runtime.snapshot_config().portable.dual_channel_image_paste);
 
     let settings_entity = vcx.read(|cx| workspace.read(cx).test_settings());
     assert!(settings_entity.is_some());
@@ -782,7 +782,7 @@ fn workspace_headless_general_settings_and_lossless_derived_edit_restore_cycle(
         vcx.run_until_parked();
     }
     assert_eq!(
-        runtime.snapshot_config().external_editor_command,
+        runtime.snapshot_config().local.external_editor_command,
         "code --reuse-window"
     );
 
@@ -798,7 +798,7 @@ fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut
         return;
     };
     runtime.update_config(|c| {
-        c.paste_mode = PasteActionMode::CopyOnly;
+        c.portable.paste_mode = PasteActionMode::CopyOnly;
     });
 
     ingest_text(&runtime, "cell-alpha", "Excel", 1_700_000_101_000);
@@ -1066,9 +1066,9 @@ fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut
         vcx.simulate_keystrokes("enter");
         vcx.run_until_parked();
     }
-    assert_eq!(runtime.snapshot_config().app_paste_rules.len(), 1);
+    assert_eq!(runtime.snapshot_config().portable.app_paste_rules.len(), 1);
     assert_eq!(
-        runtime.snapshot_config().app_paste_rules[0].app_pattern,
+        runtime.snapshot_config().portable.app_paste_rules[0].app_pattern,
         "wezterm"
     );
 
@@ -1106,7 +1106,7 @@ fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut
         vcx.simulate_mouse_up(pt, MouseButton::Left, Modifiers::none());
         vcx.run_until_parked();
     }
-    let updated_rule = runtime.snapshot_config().app_paste_rules[0].clone();
+    let updated_rule = runtime.snapshot_config().portable.app_paste_rules[0].clone();
     assert_eq!(updated_rule.format_mode, AppPasteFormatMode::ForcePlainText);
     assert_eq!(updated_rule.shortcut_mode, AppPasteShortcutMode::PrimaryV);
     assert_eq!(updated_rule.extra_delay_ms, 35);
@@ -1137,9 +1137,15 @@ fn workspace_headless_sequential_queue_transforms_app_rules_and_hotkeys(cx: &mut
     );
 
     runtime.update_config(|c| {
-        c.mouse_trigger_button = MouseTriggerButton::MiddleClickHold;
+        c.portable.mouse_trigger_button = MouseTriggerButton::MiddleClickHold;
     });
-    assert!(runtime.snapshot_config().mouse_trigger_button.is_enabled());
+    assert!(
+        runtime
+            .snapshot_config()
+            .portable
+            .mouse_trigger_button
+            .is_enabled()
+    );
 
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();
@@ -1174,7 +1180,7 @@ fn workspace_headless_word_explode_color_picker_tags_and_eviction_pool(cx: &mut 
         return;
     };
     let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
-    runtime.update_config(|c| c.paste_mode = PasteActionMode::CopyOnly);
+    runtime.update_config(|c| c.portable.paste_mode = PasteActionMode::CopyOnly);
 
     // Seed three distinct history items with ascending timestamps (`id_old` -> `id_mid` -> `id_top`).
     ingest_text(
@@ -1315,7 +1321,7 @@ fn workspace_headless_word_explode_color_picker_tags_and_eviction_pool(cx: &mut 
 
     // 4. Settings -> Storage & Backup: 72h Pending Eviction Buffer (over-limit stage -> restore all -> purge now).
     // Tightening `retention.max_items` triggers immediate pruning in `CoreEngine::update_config`.
-    runtime.update_config(|c| c.retention.max_items = 1);
+    runtime.update_config(|c| c.portable.retention.max_items = 1);
     let _ = runtime.engine.sync_barrier();
     assert_eq!(runtime.render_snapshot().pending_eviction.item_count, 1);
     assert_eq!(runtime.render_snapshot().total_clip_count, 3);

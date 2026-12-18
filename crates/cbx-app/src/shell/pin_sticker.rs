@@ -475,7 +475,8 @@ impl PinStickerView {
     ) -> Self {
         let cfg = runtime.snapshot_config();
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
-        let initial_opacity = (f32::from(cfg.pin_default_opacity_percent.clamp(30, 100)) / 100.0)
+        let initial_opacity = (f32::from(cfg.portable.pin_default_opacity_percent.clamp(30, 100))
+            / 100.0)
             .clamp(PIN_OPACITY_MIN, PIN_OPACITY_MAX);
         let initial_text = initial_pin_note_text(&payload);
         let note_textarea = cx.new(|cx| {
@@ -725,7 +726,12 @@ impl PinStickerView {
         cx: &mut Context<'_, Self>,
     ) {
         if ev.click_count >= 2 {
-            if self.runtime.snapshot_config().pin_double_click_close {
+            if self
+                .runtime
+                .snapshot_config()
+                .portable
+                .pin_double_click_close
+            {
                 self.close_self(window, cx);
             }
             cx.stop_propagation();

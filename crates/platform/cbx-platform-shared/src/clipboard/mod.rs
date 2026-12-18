@@ -1436,10 +1436,8 @@ mod tests {
             let backend = Arc::new(NoopClip);
             let events: Arc<Mutex<Vec<CapturedClipboardEvent>>> = Arc::new(Mutex::new(Vec::new()));
             let events_sink = Arc::clone(&events);
-            let cfg = AppConfig {
-                ignore_private_browsing: false,
-                ..AppConfig::default()
-            };
+            let mut cfg = AppConfig::default();
+            cfg.portable.ignore_private_browsing = false;
             let app_owned = app.to_owned();
             let title_owned = raw_title.to_owned();
             let processor = NativeChangeProcessor::new(

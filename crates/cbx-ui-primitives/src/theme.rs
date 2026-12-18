@@ -205,8 +205,8 @@ impl ThemeSignature {
     pub fn from_config(config: &AppConfig, appearance: WindowAppearance) -> Self {
         Self {
             theme_id: resolve_theme_id(config, appearance),
-            custom_surface_hex: config.custom_surface_hex.clone(),
-            custom_accent_hex: config.custom_accent_hex.clone(),
+            custom_surface_hex: config.portable.custom_surface_hex.clone(),
+            custom_accent_hex: config.portable.custom_accent_hex.clone(),
         }
     }
 }
@@ -223,8 +223,8 @@ impl ThemePalette {
         let theme_id = resolve_theme_id(config, appearance);
         let (tokens, is_dark) = theme_id.tokens().with_custom_colors(
             theme_id.is_dark(),
-            config.custom_surface_hex.as_deref(),
-            config.custom_accent_hex.as_deref(),
+            config.portable.custom_surface_hex.as_deref(),
+            config.portable.custom_accent_hex.as_deref(),
         );
         Self::from_tokens(tokens, is_dark)
     }
@@ -542,16 +542,16 @@ pub fn resolve_theme_id(config: &AppConfig, appearance: WindowAppearance) -> The
         appearance,
         WindowAppearance::Dark | WindowAppearance::VibrantDark
     );
-    match config.theme_mode {
+    match config.portable.theme_mode {
         ThemeMode::System => {
             if os_is_dark {
-                config.dark_theme
+                config.portable.dark_theme
             } else {
-                config.light_theme
+                config.portable.light_theme
             }
         }
-        ThemeMode::AlwaysDark => config.dark_theme,
-        ThemeMode::AlwaysLight => config.light_theme,
+        ThemeMode::AlwaysDark => config.portable.dark_theme,
+        ThemeMode::AlwaysLight => config.portable.light_theme,
     }
 }
 

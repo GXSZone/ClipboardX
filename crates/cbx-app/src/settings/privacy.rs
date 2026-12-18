@@ -45,11 +45,19 @@ impl SettingsView {
         cx: &mut Context<'_, Self>,
     ) {
         let raw = self.ignore_regex_input.read(cx).value().to_string();
-        let mut candidate_list = self.runtime.snapshot_config().ignore_regex_rules.clone();
+        let mut candidate_list = self
+            .runtime
+            .snapshot_config()
+            .portable
+            .ignore_regex_rules
+            .clone();
         match validate_and_push_ignore_regex(&mut candidate_list, &raw) {
             Ok(added) => {
                 self.runtime.update_config(|cfg| {
-                    let _ = validate_and_push_ignore_regex(&mut cfg.ignore_regex_rules, &added);
+                    let _ = validate_and_push_ignore_regex(
+                        &mut cfg.portable.ignore_regex_rules,
+                        &added,
+                    );
                 });
                 self.ignore_regex_input
                     .update(cx, |s, cx| s.set_value("", window, cx));
@@ -72,7 +80,7 @@ impl SettingsView {
         let trimmed = raw.trim().to_owned();
         if !trimmed.is_empty() {
             self.runtime.update_config(|cfg| {
-                push_unique_ignored_window_title(&mut cfg.ignored_window_titles, trimmed);
+                push_unique_ignored_window_title(&mut cfg.portable.ignored_window_titles, trimmed);
             });
             self.ignore_title_input
                 .update(cx, |s, cx| s.set_value("", window, cx));
@@ -92,7 +100,7 @@ impl SettingsView {
                     let name = stem.trim().to_owned();
                     if !name.is_empty() {
                         view.runtime.update_config(|cfg| {
-                            push_unique_blacklist_app(&mut cfg.app_blacklist, name);
+                            push_unique_blacklist_app(&mut cfg.portable.app_blacklist, name);
                         });
                         view.blacklist_adding = false;
                         cx.notify();
@@ -127,7 +135,7 @@ impl SettingsView {
                 "toggle-hide-screen-capture",
                 &crate::t!("settings.vault_privacy.screen_capture_label"),
                 &capture_sub,
-                supports_capture && cfg.hide_from_screen_capture,
+                supports_capture && cfg.portable.hide_from_screen_capture,
                 !supports_capture,
                 s,
                 palette,
@@ -136,12 +144,14 @@ impl SettingsView {
                         return;
                     }
                     let updated = rt_capture.update_config(|c| {
-                        c.hide_from_screen_capture = !c.hide_from_screen_capture;
+                        c.portable.hide_from_screen_capture = !c.portable.hide_from_screen_capture;
                     });
                     let _ = rt_capture
                         .platform
                         .window_frame
-                        .set_main_window_capture_protection(updated.hide_from_screen_capture);
+                        .set_main_window_capture_protection(
+                            updated.portable.hide_from_screen_capture,
+                        );
                     cx.notify();
                 }),
             ),
@@ -149,12 +159,12 @@ impl SettingsView {
                 "toggle-filter-sensitive-secrets",
                 &crate::t!("settings.vault_privacy.skip_secrets_label"),
                 &crate::t!("settings.vault_privacy.skip_secrets_short_sub"),
-                cfg.filter_sensitive_secrets,
+                cfg.portable.filter_sensitive_secrets,
                 false,
                 s,
                 palette,
                 cx,
-                |c| c.filter_sensitive_secrets = !c.filter_sensitive_secrets,
+                |c| c.portable.filter_sensitive_secrets = !c.portable.filter_sensitive_secrets,
             ),
             8.0,
             s,
@@ -165,23 +175,26 @@ impl SettingsView {
                 "toggle-ignore-confidential",
                 &crate::t!("settings.vault_privacy.confidential_flag_label"),
                 &crate::t!("settings.vault_privacy.confidential_flag_sub"),
-                cfg.ignore_confidential_clipboard,
+                cfg.portable.ignore_confidential_clipboard,
                 false,
                 s,
                 palette,
                 cx,
-                |c| c.ignore_confidential_clipboard = !c.ignore_confidential_clipboard,
+                |c| {
+                    c.portable.ignore_confidential_clipboard =
+                        !c.portable.ignore_confidential_clipboard
+                },
             ),
             self.config_switch_card(
                 "toggle-ignore-private-browsing",
                 &crate::t!("settings.vault_privacy.private_browsing_label"),
                 &crate::t!("settings.vault_privacy.private_browsing_short_sub"),
-                cfg.ignore_private_browsing,
+                cfg.portable.ignore_private_browsing,
                 false,
                 s,
                 palette,
                 cx,
-                |c| c.ignore_private_browsing = !c.ignore_private_browsing,
+                |c| c.portable.ignore_private_browsing = !c.portable.ignore_private_browsing,
             ),
             8.0,
             s,
@@ -193,13 +206,13 @@ impl SettingsView {
                 "toggle-mask-sensitive-preview",
                 &crate::t!("settings.vault_privacy.mask_preview_label"),
                 &crate::t!("settings.vault_privacy.mask_sensitive_sub"),
-                cfg.mask_sensitive_preview,
+                cfg.portable.mask_sensitive_preview,
                 false,
                 s,
                 palette,
                 cx.listener(move |_, _, _, cx| {
                     rt_mask.update_config(|c| {
-                        c.mask_sensitive_preview = !c.mask_sensitive_preview;
+                        c.portable.mask_sensitive_preview = !c.portable.mask_sensitive_preview;
                     });
                     rt_mask.notify_ui(UiEvent::HistoryUpdated);
                     cx.notify();
@@ -209,12 +222,12 @@ impl SettingsView {
                 "toggle-capture-file-manager-files",
                 &crate::t!("settings.vault_privacy.capture_file_manager_files"),
                 &crate::t!("settings.vault_privacy.capture_file_manager_files_sub"),
-                cfg.capture_file_manager_files,
+                cfg.portable.capture_file_manager_files,
                 false,
                 s,
                 palette,
                 cx,
-                |c| c.capture_file_manager_files = !c.capture_file_manager_files,
+                |c| c.portable.capture_file_manager_files = !c.portable.capture_file_manager_files,
             ),
             8.0,
             s,
@@ -234,12 +247,12 @@ impl SettingsView {
                 otp_spec,
                 bold,
                 palette,
-                cfg.auto_expire_otp_seconds,
+                cfg.portable.auto_expire_otp_seconds,
                 OTP_EXPIRE_OPTIONS
                     .iter()
                     .copied()
                     .map(|(secs, key)| (crate::t!(key).into_owned(), secs)),
-                |c, secs| c.auto_expire_otp_seconds = secs,
+                |c, secs| c.portable.auto_expire_otp_seconds = secs,
                 cx,
             ),
             SettingsTypography::CARD_PAD_Y,
@@ -296,32 +309,36 @@ impl SettingsView {
                     .child(err),
             )
         })
-        .when(!cfg.ignore_regex_rules.is_empty(), |el| {
+        .when(!cfg.portable.ignore_regex_rules.is_empty(), |el| {
             el.child(
                 div()
                     .w_full()
                     .flex()
                     .flex_wrap()
                     .gap(px(spx(s, 6.0)))
-                    .children(cfg.ignore_regex_rules.iter().enumerate().map(|(idx, pat)| {
-                        let pat_cmp = pat.clone();
-                        let rt_rm = Rc::clone(&self.runtime);
-                        colored_removable_chip(
-                            SharedString::from(format!("regex-chip-{idx}")),
-                            format!("{pat}  ×"),
-                            palette.accent_purple_soft,
-                            palette.accent_purple,
-                            true,
-                            SettingsTypography::BADGE_PX,
-                            s,
-                            cx.listener(move |_, _, _, cx| {
-                                rt_rm.update_config(|c| {
-                                    c.ignore_regex_rules.retain(|item| item != &pat_cmp);
-                                });
-                                cx.notify();
-                            }),
-                        )
-                    })),
+                    .children(cfg.portable.ignore_regex_rules.iter().enumerate().map(
+                        |(idx, pat)| {
+                            let pat_cmp = pat.clone();
+                            let rt_rm = Rc::clone(&self.runtime);
+                            colored_removable_chip(
+                                SharedString::from(format!("regex-chip-{idx}")),
+                                format!("{pat}  ×"),
+                                palette.accent_purple_soft,
+                                palette.accent_purple,
+                                true,
+                                SettingsTypography::BADGE_PX,
+                                s,
+                                cx.listener(move |_, _, _, cx| {
+                                    rt_rm.update_config(|c| {
+                                        c.portable
+                                            .ignore_regex_rules
+                                            .retain(|item| item != &pat_cmp);
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                        },
+                    )),
             )
         })
         .into_any_element();
@@ -363,37 +380,36 @@ impl SettingsView {
             s,
             palette,
         ))
-        .when(!cfg.ignored_window_titles.is_empty(), |el| {
+        .when(!cfg.portable.ignored_window_titles.is_empty(), |el| {
             el.child(
                 div()
                     .w_full()
                     .flex()
                     .flex_wrap()
                     .gap(px(spx(s, 6.0)))
-                    .children(
-                        cfg.ignored_window_titles
-                            .iter()
-                            .enumerate()
-                            .map(|(idx, kw)| {
-                                let kw_cmp = kw.clone();
-                                let rt_rm = Rc::clone(&self.runtime);
-                                colored_removable_chip(
-                                    SharedString::from(format!("title-chip-{idx}")),
-                                    format!("{kw}  ×"),
-                                    palette.accent_amber_soft,
-                                    palette.accent_amber_ink,
-                                    false,
-                                    SettingsTypography::BADGE_PX,
-                                    s,
-                                    cx.listener(move |_, _, _, cx| {
-                                        rt_rm.update_config(|c| {
-                                            c.ignored_window_titles.retain(|item| item != &kw_cmp);
-                                        });
-                                        cx.notify();
-                                    }),
-                                )
-                            }),
-                    ),
+                    .children(cfg.portable.ignored_window_titles.iter().enumerate().map(
+                        |(idx, kw)| {
+                            let kw_cmp = kw.clone();
+                            let rt_rm = Rc::clone(&self.runtime);
+                            colored_removable_chip(
+                                SharedString::from(format!("title-chip-{idx}")),
+                                format!("{kw}  ×"),
+                                palette.accent_amber_soft,
+                                palette.accent_amber_ink,
+                                false,
+                                SettingsTypography::BADGE_PX,
+                                s,
+                                cx.listener(move |_, _, _, cx| {
+                                    rt_rm.update_config(|c| {
+                                        c.portable
+                                            .ignored_window_titles
+                                            .retain(|item| item != &kw_cmp);
+                                    });
+                                    cx.notify();
+                                }),
+                            )
+                        },
+                    )),
             )
         })
         .into_any_element();
@@ -413,7 +429,7 @@ impl SettingsView {
                 cx.listener(move |_, _, _, cx| {
                     rt_preset.update_config(|c| {
                         for app in AppConfig::preset_password_manager_blacklist() {
-                            push_unique_blacklist_app(&mut c.app_blacklist, app);
+                            push_unique_blacklist_app(&mut c.portable.app_blacklist, app);
                         }
                     });
                     cx.notify();
@@ -432,7 +448,7 @@ impl SettingsView {
             ))
             .into_any_element();
 
-        let available_apps = filter_available_apps(&self.running_apps, &cfg.app_blacklist);
+        let available_apps = filter_available_apps(&self.running_apps, &cfg.portable.app_blacklist);
         let blacklist_card =
             bento_subcard(9.0, 11.0, 7.0, LayoutSpec::SETTINGS_CARD_RADIUS, s, palette)
                 .child(
@@ -442,25 +458,29 @@ impl SettingsView {
                         .flex_wrap()
                         .items_center()
                         .gap(px(spx(s, 6.0)))
-                        .children(cfg.app_blacklist.iter().enumerate().map(|(idx, app)| {
-                            let app_cmp = app.clone();
-                            let rt_rm = Rc::clone(&self.runtime);
-                            colored_removable_chip(
-                                SharedString::from(format!("bl-chip-{idx}")),
-                                format!("{app} ×"),
-                                palette.bg_selected,
-                                palette.accent_blue,
-                                false,
-                                SettingsTypography::BADGE_PX,
-                                s,
-                                cx.listener(move |_, _, _, cx| {
-                                    rt_rm.update_config(|c| {
-                                        c.app_blacklist.retain(|item| item != &app_cmp);
-                                    });
-                                    cx.notify();
-                                }),
-                            )
-                        }))
+                        .children(cfg.portable.app_blacklist.iter().enumerate().map(
+                            |(idx, app)| {
+                                let app_cmp = app.clone();
+                                let rt_rm = Rc::clone(&self.runtime);
+                                colored_removable_chip(
+                                    SharedString::from(format!("bl-chip-{idx}")),
+                                    format!("{app} ×"),
+                                    palette.bg_selected,
+                                    palette.accent_blue,
+                                    false,
+                                    SettingsTypography::BADGE_PX,
+                                    s,
+                                    cx.listener(move |_, _, _, cx| {
+                                        rt_rm.update_config(|c| {
+                                            c.portable
+                                                .app_blacklist
+                                                .retain(|item| item != &app_cmp);
+                                        });
+                                        cx.notify();
+                                    }),
+                                )
+                            },
+                        ))
                         .child(sec_pill_btn(
                             "bl-toggle-add-btn",
                             &crate::t!("settings.vault_privacy.add_btn"),
@@ -517,7 +537,10 @@ impl SettingsView {
                                         this.blacklist_input.read(cx).value().trim().to_owned();
                                     if !raw.is_empty() {
                                         rt_submit.update_config(|c| {
-                                            push_unique_blacklist_app(&mut c.app_blacklist, raw);
+                                            push_unique_blacklist_app(
+                                                &mut c.portable.app_blacklist,
+                                                raw,
+                                            );
                                         });
                                         this.blacklist_input
                                             .update(cx, |st, cx| st.set_value("", win, cx));
@@ -556,7 +579,7 @@ impl SettingsView {
                                                 let name = app.clone();
                                                 rt_add.update_config(|c| {
                                                     push_unique_blacklist_app(
-                                                        &mut c.app_blacklist,
+                                                        &mut c.portable.app_blacklist,
                                                         name,
                                                     );
                                                 });

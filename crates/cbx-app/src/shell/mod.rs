@@ -414,7 +414,7 @@ impl ShellController {
         let effective_popup_mode = if cursor_summon_override.is_some() {
             WindowPopupPosition::FollowCursor
         } else {
-            cfg.popup_position
+            cfg.portable.popup_position
         };
         let platform = Arc::clone(&self.runtime.platform);
         let caps = static_capabilities();
@@ -429,7 +429,7 @@ impl ShellController {
             let mut was_capsule_standby = false;
             let mut live_scale = 1.0_f32;
             let plat_in_win = Arc::clone(&platform);
-            let hide_capture = cfg.hide_from_screen_capture;
+            let hide_capture = cfg.portable.hide_from_screen_capture;
 
             let primary_logical = cx.primary_display().map(|d| {
                 let b = d.bounds();
@@ -452,12 +452,14 @@ impl ShellController {
             platform
                 .input
                 .set_passive_overlay_key_capture(use_passive_key_hook);
-            let desired_visual_w =
-                if open_settings_immediately || currently_on_settings || !cfg.is_compact_mode {
-                    cfg.effective_dual_width()
-                } else {
-                    cfg.effective_slim_width()
-                };
+            let desired_visual_w = if open_settings_immediately
+                || currently_on_settings
+                || !cfg.window.is_compact_mode
+            {
+                cfg.effective_dual_width()
+            } else {
+                cfg.effective_slim_width()
+            };
 
             // Flush deferred snapshots before updating UI so waking from hidden/capsule never renders stale data.
             self.runtime.engine.set_ui_visible(true);
@@ -532,15 +534,16 @@ impl ShellController {
                     let placement = resolve_panel_placement_with_platform(
                         platform.as_ref(),
                         effective_popup_mode,
-                        cfg.remembered_window_origin,
+                        cfg.window.remembered_window_origin,
                         desired_visual_w,
                         cfg.effective_window_height(),
                         cursor_summon_override,
                         live_scale,
                         primary_logical,
                     );
-                    let target_is_dual =
-                        open_settings_immediately || currently_on_settings || !cfg.is_compact_mode;
+                    let target_is_dual = open_settings_immediately
+                        || currently_on_settings
+                        || !cfg.window.is_compact_mode;
                     let restore_min = Some(AppWorkspaceView::stage_min_visual_size_for_slim(
                         false,
                         target_is_dual,
@@ -622,7 +625,7 @@ impl ShellController {
         self.pending_open_settings = settings_target;
         self.pending_open_standby = false;
 
-        let visual_w = if open_settings_immediately || !cfg.is_compact_mode {
+        let visual_w = if open_settings_immediately || !cfg.window.is_compact_mode {
             cfg.effective_dual_width()
         } else {
             cfg.effective_slim_width()
@@ -634,7 +637,7 @@ impl ShellController {
         let initial_placement = resolve_panel_placement_with_platform(
             platform.as_ref(),
             effective_popup_mode,
-            cfg.remembered_window_origin,
+            cfg.window.remembered_window_origin,
             visual_w,
             cfg.effective_window_height(),
             cursor_summon_override,
@@ -739,7 +742,7 @@ impl ShellController {
                         let latest_cfg = shell.runtime.snapshot_config();
                         platform.window_frame.remember_main_window();
                         let _ = platform.window_frame.set_main_window_capture_protection(
-                            latest_cfg.hide_from_screen_capture,
+                            latest_cfg.portable.hide_from_screen_capture,
                         );
                         let settled_focus_mode = initial_panel_focus_mode(
                             latest_settings.is_some() || open_settings_immediately,
@@ -792,7 +795,7 @@ impl ShellController {
 
                         let effective_w = if latest_settings.is_some()
                             || open_settings_immediately
-                            || !latest_cfg.is_compact_mode
+                            || !latest_cfg.window.is_compact_mode
                         {
                             latest_cfg.effective_dual_width()
                         } else {
@@ -801,12 +804,12 @@ impl ShellController {
                         let post_open_mode = if cursor_summon_override.is_some() {
                             WindowPopupPosition::FollowCursor
                         } else {
-                            latest_cfg.popup_position
+                            latest_cfg.portable.popup_position
                         };
                         let settled_placement = resolve_panel_placement_with_platform(
                             platform.as_ref(),
                             post_open_mode,
-                            latest_cfg.remembered_window_origin,
+                            latest_cfg.window.remembered_window_origin,
                             effective_w,
                             latest_cfg.effective_window_height(),
                             cursor_summon_override,
@@ -831,7 +834,7 @@ impl ShellController {
                         };
                         let target_is_dual = latest_settings.is_some()
                             || open_settings_immediately
-                            || !latest_cfg.is_compact_mode;
+                            || !latest_cfg.window.is_compact_mode;
                         let restore_min = Some(AppWorkspaceView::stage_min_visual_size_for_slim(
                             false,
                             target_is_dual,
@@ -1236,7 +1239,7 @@ impl ShellController {
         let now = Instant::now();
         let cfg = self.runtime.snapshot_config();
         if !self.runtime.is_ephemeral_ui_worker() {
-            self.sync_tray_visibility_and_retry(cfg.show_tray_icon, now, cx);
+            self.sync_tray_visibility_and_retry(cfg.portable.show_tray_icon, now, cx);
         }
         self.sync_fullscreen_capsule_visibility(&cfg, now, cx);
         self.poll_mouse_hold_trigger(&cfg, now, cx);
@@ -1271,8 +1274,8 @@ impl ShellController {
                             .runtime
                             .platform
                             .input
-                            .is_hotkey_main_key_held(&cfg.toggle_hotkey)
-                            && arm_hotkey_hold(&cfg.toggle_hotkey);
+                            .is_hotkey_main_key_held(&cfg.portable.toggle_hotkey)
+                            && arm_hotkey_hold(&cfg.portable.toggle_hotkey);
                         self.show_panel(cx);
                         if armed_hotkey_hold
                             && let Some((handle, view)) = self.active_window.as_ref().cloned()
@@ -1323,17 +1326,17 @@ impl ShellController {
             .unwrap_or(false);
         if needs_poll {
             let input = &self.runtime.platform.input;
-            let held = input.is_hotkey_modifier_held(&cfg.toggle_hotkey)
-                || input.is_hotkey_main_key_held(&cfg.toggle_hotkey);
+            let held = input.is_hotkey_modifier_held(&cfg.portable.toggle_hotkey)
+                || input.is_hotkey_main_key_held(&cfg.portable.toggle_hotkey);
             let outcome = self
                 .runtime
                 .trigger_sm
                 .lock()
                 .map(|mut sm| {
                     sm.on_modifier_tick(
-                        cfg.hotkey_trigger_mode,
+                        cfg.portable.hotkey_trigger_mode,
                         held,
-                        cfg.hold_threshold_ms,
+                        cfg.portable.hold_threshold_ms,
                         Instant::now(),
                     )
                 })
@@ -1348,7 +1351,7 @@ impl ShellController {
                 self.runtime
                     .platform
                     .input
-                    .is_hotkey_main_key_held(&cfg.toggle_hotkey),
+                    .is_hotkey_main_key_held(&cfg.portable.toggle_hotkey),
             )
             && let Some((handle, view)) = self.active_window.as_ref().cloned()
         {
@@ -1416,10 +1419,12 @@ impl ShellController {
                     .runtime
                     .platform
                     .window_frame
-                    .set_main_window_capture_protection(latest_cfg.hide_from_screen_capture);
+                    .set_main_window_capture_protection(
+                        latest_cfg.portable.hide_from_screen_capture,
+                    );
                 if !self.runtime.is_ephemeral_ui_worker() {
                     self.sync_tray_visibility_and_retry(
-                        latest_cfg.show_tray_icon,
+                        latest_cfg.portable.show_tray_icon,
                         Instant::now(),
                         cx,
                     );

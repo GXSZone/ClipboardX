@@ -334,7 +334,7 @@ impl HistoryPanel {
         let cfg = runtime.snapshot_config();
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
 
-        let is_slim = cfg.is_compact_mode;
+        let is_slim = cfg.window.is_compact_mode;
 
         let focus_handle = cx.focus_handle();
         let search_input = cx.new(|cx| {
@@ -792,7 +792,12 @@ impl HistoryPanel {
 
     pub(super) fn retarget_tab_spring(&mut self, tab: FilterTab) {
         let target_idx = filter_tab_index(tab) as f32;
-        if self.runtime.snapshot_config().smooth_collapse_animation {
+        if self
+            .runtime
+            .snapshot_config()
+            .portable
+            .smooth_collapse_animation
+        {
             self.tab_spring.retarget(target_idx);
             if self.tab_spring_last_tick.is_none() {
                 self.tab_spring_last_tick = Some(Instant::now());
@@ -894,7 +899,7 @@ impl Render for HistoryPanel {
             && let (Some(item), Some(prep)) = (&self.selected_item, &self.prepared_preview)
             && matches!(item.summary.kind, ClipKind::Text | ClipKind::RichText)
         {
-            let text_opt = if cfg.mask_sensitive_preview
+            let text_opt = if cfg.portable.mask_sensitive_preview
                 && self.revealed_sensitive_id != Some(item.summary.id)
                 && let Some(sens) = prep.semantic.sensitive.as_ref()
             {
@@ -1063,11 +1068,12 @@ impl Render for HistoryPanel {
             slim_visual,
             is_accounts,
             vault_unlocked,
-            vault_policy: cfg.vault_unlock_policy,
-            vault_timeout_minutes: cfg.vault_timeout_minutes,
+            vault_policy: cfg.local.vault_unlock_policy,
+            vault_timeout_minutes: cfg.local.vault_timeout_minutes,
             is_paused,
-            mask_sensitive: cfg.mask_sensitive_preview,
-            is_compact_single_line: cfg.list_item_style == ListItemStyle::CompactSingleLine,
+            mask_sensitive: cfg.portable.mask_sensitive_preview,
+            is_compact_single_line: cfg.portable.list_item_style
+                == ListItemStyle::CompactSingleLine,
             has_update_badge,
             ui_scale,
             left_list_width: drawer_layout.map_or(left_list_width, |l| l.left_w),

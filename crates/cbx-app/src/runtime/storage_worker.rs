@@ -127,7 +127,7 @@ pub(crate) fn spawn_isolated_engine_actor_with_cap(
             if !isolated_local_secret
                 && caps.secret_store_state().is_supported()
                 && vault.exists()
-                && let Err(err) = vault.try_unlock_trusted(config.vault_unlock_policy)
+                && let Err(err) = vault.try_unlock_trusted(config.local.vault_unlock_policy)
             {
                 tracing::warn!(error = %err, "trusted vault unlock skipped during bootstrap");
             }
@@ -152,8 +152,8 @@ pub fn run_webdav_sync_once_headless(
     trigger: cbx_sync::WebDavSyncTrigger,
     direction: cbx_sync::SyncDirection,
 ) -> Result<Option<cbx_sync::SyncRunReport>, cbx_sync::SyncError> {
-    let endpoint = config.webdav_endpoint_url.trim();
-    if !config.webdav_sync_enabled || endpoint.is_empty() {
+    let endpoint = config.local.webdav_endpoint_url.trim();
+    if !config.local.webdav_sync_enabled || endpoint.is_empty() {
         return Ok(None);
     }
 
@@ -182,14 +182,14 @@ pub fn run_webdav_sync_once_headless(
         Arc::new(BlobStore::new(paths.blobs_dir.clone()).map_err(cbx_sync::SyncError::Storage)?);
     let history_store =
         HistoryStore::open(&paths.history_db_path, blobs).map_err(cbx_sync::SyncError::Storage)?;
-    let remote_dir = if config.webdav_remote_dir.trim().is_empty() {
+    let remote_dir = if config.local.webdav_remote_dir.trim().is_empty() {
         "ClipboardX-Sync"
     } else {
-        config.webdav_remote_dir.trim()
+        config.local.webdav_remote_dir.trim()
     };
     let transport = cbx_sync::WebDavTransport::new(
         endpoint,
-        config.webdav_username.trim(),
+        config.local.webdav_username.trim(),
         webdav_password,
         remote_dir,
     )?;
@@ -202,7 +202,7 @@ pub fn run_webdav_sync_once_headless(
         cached_key.as_ref(),
     );
 
-    let device_name = config.sync_device_name.trim();
+    let device_name = config.local.sync_device_name.trim();
     let result = cbx_sync::E2eeSyncCoordinator::sync_once_cached(
         &history_store,
         &transport,

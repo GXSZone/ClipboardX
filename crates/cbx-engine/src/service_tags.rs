@@ -301,13 +301,11 @@ mod tests {
             Arc::new(DummySecretStore),
         );
 
-        let cfg = AppConfig {
-            retention: RetentionPolicy {
-                max_days: 0,
-                max_items: 1,
-                max_item_bytes: 1024 * 1024,
-            },
-            ..Default::default()
+        let mut cfg = AppConfig::default();
+        cfg.portable.retention = RetentionPolicy {
+            max_days: 0,
+            max_items: 1,
+            max_item_bytes: 1024 * 1024,
         };
 
         let engine = CoreEngine::with_options(service, vault, cfg, 4, None)?;

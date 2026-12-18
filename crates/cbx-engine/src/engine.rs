@@ -90,9 +90,12 @@ impl CoreEngine {
         hot_soft_cap: usize,
         wakeup: Option<EngineWakeup>,
     ) -> Result<Self, ClipboardXError> {
-        vault.set_lock_config(config.vault_unlock_policy, config.vault_timeout_minutes);
-        if config.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt {
-            let _ = vault.try_unlock_trusted(config.vault_unlock_policy);
+        vault.set_lock_config(
+            config.local.vault_unlock_policy,
+            config.local.vault_timeout_minutes,
+        );
+        if config.local.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt {
+            let _ = vault.try_unlock_trusted(config.local.vault_unlock_policy);
         }
 
         let groups_cache: Arc<[Group]> = Arc::from(service.list_groups()?);
@@ -137,7 +140,10 @@ impl CoreEngine {
         config: AppConfig,
         wakeup: Option<EngineWakeup>,
     ) -> Result<Self, ClipboardXError> {
-        vault.set_lock_config(config.vault_unlock_policy, config.vault_timeout_minutes);
+        vault.set_lock_config(
+            config.local.vault_unlock_policy,
+            config.local.vault_timeout_minutes,
+        );
         let last_observed_data_version = service.store().data_version().unwrap_or(0);
         let snapshot_cell = Arc::new(ArcSwap::from_pointee(RenderSnapshot::empty()));
         service.shrink_memory();
@@ -282,7 +288,7 @@ impl CoreEngine {
             active_app,
             now_ms: current_unix_ms(),
         };
-        let hide = self.config.hide_favorites_in_all;
+        let hide = self.config.portable.hide_favorites_in_all;
         let complete = self.hot_index.is_complete_mirror();
         if complete
             || (query.trim().is_empty() && group_id.is_none() && tab != FilterTab::Favorites)
@@ -312,7 +318,7 @@ impl CoreEngine {
         if tab == FilterTab::Accounts {
             return Ok(None);
         }
-        let hide = self.config.hide_favorites_in_all;
+        let hide = self.config.portable.hide_favorites_in_all;
         if self.hot_index.is_complete_mirror() {
             return Ok(self.hot_index.locate_timeline_index(id, tab, hide));
         }
@@ -796,15 +802,15 @@ impl CoreEngine {
         let prev = self.config.clone();
         self.config = config;
         let _ = self.vault.set_lock_config(
-            self.config.vault_unlock_policy,
-            self.config.vault_timeout_minutes,
+            self.config.local.vault_unlock_policy,
+            self.config.local.vault_timeout_minutes,
         );
-        if self.config.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt
-            && prev.vault_unlock_policy != VaultUnlockPolicy::TrustedDeviceNoPrompt
+        if self.config.local.vault_unlock_policy == VaultUnlockPolicy::TrustedDeviceNoPrompt
+            && prev.local.vault_unlock_policy != VaultUnlockPolicy::TrustedDeviceNoPrompt
         {
             let _ = self
                 .vault
-                .try_unlock_trusted(self.config.vault_unlock_policy);
+                .try_unlock_trusted(self.config.local.vault_unlock_policy);
         }
         if should_prune_retention_on_config_change(&prev, &self.config) {
             let _ = self.prune_retention();
@@ -830,7 +836,7 @@ impl CoreEngine {
     pub fn purge_expired_otp(&mut self) -> Result<usize, ClipboardXError> {
         let deleted = self
             .service
-            .purge_expired_otp(self.config.auto_expire_otp_seconds)?;
+            .purge_expired_otp(self.config.portable.auto_expire_otp_seconds)?;
         if deleted > 0 {
             if self.daemon_headless {
                 self.service.shrink_memory();
@@ -851,7 +857,7 @@ impl CoreEngine {
     pub fn prune_retention(&mut self) -> Result<usize, ClipboardXError> {
         let outcome = self
             .service
-            .prune_retention_returning_ids(&self.config.retention)?;
+            .prune_retention_returning_ids(&self.config.portable.retention)?;
         if outcome.affected_count > 0 {
             if self.daemon_headless {
                 self.service.shrink_memory();
@@ -921,7 +927,7 @@ impl CoreEngine {
     pub fn try_unlock_vault_trusted(&mut self) -> Result<bool, ClipboardXError> {
         let unlocked = self
             .vault
-            .try_unlock_trusted(self.config.vault_unlock_policy)?;
+            .try_unlock_trusted(self.config.local.vault_unlock_policy)?;
         self.invalidate_vault_cache();
         self.publish_snapshot()?;
         Ok(unlocked)
@@ -1204,7 +1210,13 @@ impl CoreEngine {
         &mut self,
         path: &std::path::Path,
         passphrase: Option<&[u8]>,
-    ) -> Result<(crate::archive::CbxImportStats, Option<AppConfig>), ClipboardXError> {
+    ) -> Result<
+        (
+            crate::archive::CbxImportStats,
+            Option<cbx_model::PortablePreferences>,
+        ),
+        ClipboardXError,
+    > {
         let vault_opt = self.vault.is_unlocked().then_some(&self.vault);
         let outcome = crate::archive::CbxArchive::import_from_path_with_config(
             path,
@@ -1401,17 +1413,19 @@ fn current_unix_ms() -> i64 {
 /// Returns `true` when updating configuration tightened or newly enabled `retention.max_items`
 /// or `retention.max_days`, requiring an immediate retention prune pass.
 pub fn should_prune_retention_on_config_change(prev: &AppConfig, next: &AppConfig) -> bool {
-    let items_tightened = next.retention.max_items > 0
-        && (prev.retention.max_items == 0 || next.retention.max_items < prev.retention.max_items);
-    let days_tightened = next.retention.max_days > 0
-        && (prev.retention.max_days == 0 || next.retention.max_days < prev.retention.max_days);
+    let items_tightened = next.portable.retention.max_items > 0
+        && (prev.portable.retention.max_items == 0
+            || next.portable.retention.max_items < prev.portable.retention.max_items);
+    let days_tightened = next.portable.retention.max_days > 0
+        && (prev.portable.retention.max_days == 0
+            || next.portable.retention.max_days < prev.portable.retention.max_days);
     items_tightened || days_tightened
 }
 
 /// Returns `true` when updating configuration tightened or newly enabled `auto_expire_otp_seconds`,
 /// requiring an immediate OTP purge pass.
 pub fn should_purge_otp_on_config_change(prev: &AppConfig, next: &AppConfig) -> bool {
-    next.auto_expire_otp_seconds > 0
-        && (prev.auto_expire_otp_seconds == 0
-            || next.auto_expire_otp_seconds < prev.auto_expire_otp_seconds)
+    next.portable.auto_expire_otp_seconds > 0
+        && (prev.portable.auto_expire_otp_seconds == 0
+            || next.portable.auto_expire_otp_seconds < prev.portable.auto_expire_otp_seconds)
 }

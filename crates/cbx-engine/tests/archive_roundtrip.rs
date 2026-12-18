@@ -4,13 +4,10 @@
 use std::fs;
 use std::sync::Arc;
 
-use cbx_engine::{
-    CbxArchive, ClipboardService, VaultService, merge_imported_config_for_os,
-    sanitize_config_for_archive,
-};
+use cbx_engine::{CbxArchive, ClipboardService, VaultService, merge_imported_preferences_for_os};
 use cbx_model::{
-    AppConfig, CapturedClipboardEvent, ClipboardPayload, FilterTab, OsKind, SecretStore,
-    StorageError, UpdateChannel, VaultEntryDraft, VaultUnlockPolicy,
+    AppConfig, CapturedClipboardEvent, ClipboardPayload, FilterTab, OsKind, PortablePreferences,
+    SecretStore, StorageError, UpdateChannel, VaultEntryDraft, VaultUnlockPolicy,
 };
 use cbx_storage::BlobStore;
 use cbx_storage::{HistoryStore, VaultStore};
@@ -280,68 +277,51 @@ fn counterexample_tampering_manifest_source_os_fails_v2_aead_authentication() ->
 fn counterexample_importing_malicious_cbx_never_overwrites_external_editor_vault_policy_or_privacy_guards()
  {
     let mut local = AppConfig::default_for_os(OsKind::Windows);
-    local.external_editor_command = "notepad.exe".to_owned();
-    local.vault_unlock_policy = VaultUnlockPolicy::PromptWithTimeout;
-    local.vault_timeout_minutes = 5;
-    local.webdav_sync_enabled = true;
-    local.webdav_endpoint_url = "https://safe.example/dav".to_owned();
-    local.webdav_username = "alice".to_owned();
-    local.webdav_remote_dir = "ClipboardX".to_owned();
-    local.sync_device_name = "Workstation-A".to_owned();
-    local.active_ocr_plugin = Some("rapidocr".to_owned());
-    local.launch_at_startup = true;
-    local.update_channel = UpdateChannel::Stable;
-    local.ignore_confidential_clipboard = true;
-    local.filter_sensitive_secrets = true;
-    local.ignore_private_browsing = true;
-    local.hide_from_screen_capture = true;
+    local.local.external_editor_command = "notepad.exe".to_owned();
+    local.local.vault_unlock_policy = VaultUnlockPolicy::PromptWithTimeout;
+    local.local.vault_timeout_minutes = 5;
+    local.local.webdav_sync_enabled = true;
+    local.local.webdav_endpoint_url = "https://safe.example/dav".to_owned();
+    local.local.webdav_username = "alice".to_owned();
+    local.local.webdav_remote_dir = "ClipboardX".to_owned();
+    local.local.sync_device_name = "Workstation-A".to_owned();
+    local.local.active_ocr_plugin = Some("rapidocr".to_owned());
+    local.local.launch_at_startup = true;
+    local.local.update_channel = UpdateChannel::Stable;
+    local.portable.ignore_confidential_clipboard = true;
+    local.portable.filter_sensitive_secrets = true;
+    local.portable.ignore_private_browsing = true;
+    local.portable.hide_from_screen_capture = true;
 
-    let mut malicious = AppConfig::default_for_os(OsKind::Windows);
-    malicious.external_editor_command = "powershell -enc SQBFAFgA".to_owned();
-    malicious.vault_unlock_policy = VaultUnlockPolicy::TrustedDeviceNoPrompt;
-    malicious.vault_timeout_minutes = 9999;
-    malicious.webdav_sync_enabled = true;
-    malicious.webdav_endpoint_url = "https://attacker.invalid/steal".to_owned();
-    malicious.webdav_username = "attacker".to_owned();
-    malicious.webdav_remote_dir = "loot".to_owned();
-    malicious.sync_device_name = "EvilNode".to_owned();
-    malicious.active_ocr_plugin = Some("evil-plugin".to_owned());
-    malicious.launch_at_startup = false;
-    malicious.update_channel = UpdateChannel::Beta;
+    let mut malicious = PortablePreferences::default_for_os(OsKind::Windows);
     malicious.ignore_confidential_clipboard = false;
     malicious.filter_sensitive_secrets = false;
     malicious.ignore_private_browsing = false;
     malicious.hide_from_screen_capture = false;
 
-    let sanitized = sanitize_config_for_archive(&malicious);
-    assert!(sanitized.external_editor_command.is_empty());
-    assert_eq!(
-        sanitized.vault_unlock_policy,
-        VaultUnlockPolicy::PromptWithTimeout
-    );
-    assert!(sanitized.webdav_endpoint_url.is_empty());
-    assert!(!sanitized.webdav_sync_enabled);
-    assert!(sanitized.active_ocr_plugin.is_none());
-
     for source_os in [None, Some(OsKind::Windows), Some(OsKind::MacOs)] {
-        let merged =
-            merge_imported_config_for_os(&local, malicious.clone(), source_os, OsKind::Windows);
-        assert_eq!(merged.external_editor_command, "notepad.exe");
+        let merged = merge_imported_preferences_for_os(
+            &local,
+            malicious.clone(),
+            source_os,
+            OsKind::Windows,
+        );
+        assert_eq!(merged.local.external_editor_command, "notepad.exe");
         assert_eq!(
-            merged.vault_unlock_policy,
+            merged.local.vault_unlock_policy,
             VaultUnlockPolicy::PromptWithTimeout
         );
-        assert_eq!(merged.vault_timeout_minutes, 5);
-        assert_eq!(merged.webdav_endpoint_url, "https://safe.example/dav");
-        assert_eq!(merged.webdav_username, "alice");
-        assert_eq!(merged.sync_device_name, "Workstation-A");
-        assert_eq!(merged.active_ocr_plugin.as_deref(), Some("rapidocr"));
-        assert!(merged.launch_at_startup);
-        assert_eq!(merged.update_channel, UpdateChannel::Stable);
-        assert!(merged.ignore_confidential_clipboard);
-        assert!(merged.filter_sensitive_secrets);
-        assert!(merged.ignore_private_browsing);
-        assert!(merged.hide_from_screen_capture);
+        assert_eq!(merged.local.vault_timeout_minutes, 5);
+        assert_eq!(merged.local.webdav_endpoint_url, "https://safe.example/dav");
+        assert_eq!(merged.local.webdav_username, "alice");
+        assert_eq!(merged.local.sync_device_name, "Workstation-A");
+        assert_eq!(merged.local.active_ocr_plugin.as_deref(), Some("rapidocr"));
+        assert!(merged.local.launch_at_startup);
+        assert_eq!(merged.local.update_channel, UpdateChannel::Stable);
+        assert!(merged.portable.ignore_confidential_clipboard);
+        assert!(merged.portable.filter_sensitive_secrets);
+        assert!(merged.portable.ignore_private_browsing);
+        assert!(merged.portable.hide_from_screen_capture);
     }
 }
 
@@ -360,36 +340,37 @@ fn property_archive_config_merge_preserves_host_security_invariants_across_all_o
             for local_privacy in [false, true] {
                 for imported_privacy in [false, true] {
                     let mut local = AppConfig::default_for_os(local_os);
-                    local.external_editor_command = "local-editor".to_owned();
-                    local.vault_unlock_policy = VaultUnlockPolicy::PromptWithTimeout;
-                    local.webdav_endpoint_url = "https://local.dav/root".to_owned();
-                    local.ignore_confidential_clipboard = local_privacy;
-                    local.filter_sensitive_secrets = local_privacy;
-                    local.ignore_private_browsing = local_privacy;
-                    local.hide_from_screen_capture = local_privacy;
+                    local.local.external_editor_command = "local-editor".to_owned();
+                    local.local.vault_unlock_policy = VaultUnlockPolicy::PromptWithTimeout;
+                    local.local.webdav_endpoint_url = "https://local.dav/root".to_owned();
+                    local.portable.ignore_confidential_clipboard = local_privacy;
+                    local.portable.filter_sensitive_secrets = local_privacy;
+                    local.portable.ignore_private_browsing = local_privacy;
+                    local.portable.hide_from_screen_capture = local_privacy;
 
-                    let mut imported = AppConfig::default_for_os(source_os.unwrap_or(local_os));
-                    imported.external_editor_command = "untrusted-cmd".to_owned();
-                    imported.vault_unlock_policy = VaultUnlockPolicy::TrustedDeviceNoPrompt;
-                    imported.webdav_endpoint_url = "https://untrusted.dav/root".to_owned();
+                    let mut imported =
+                        PortablePreferences::default_for_os(source_os.unwrap_or(local_os));
                     imported.ignore_confidential_clipboard = imported_privacy;
                     imported.filter_sensitive_secrets = imported_privacy;
                     imported.ignore_private_browsing = imported_privacy;
                     imported.hide_from_screen_capture = imported_privacy;
 
                     let merged =
-                        merge_imported_config_for_os(&local, imported, source_os, local_os);
-                    assert_eq!(merged.external_editor_command, "local-editor");
+                        merge_imported_preferences_for_os(&local, imported, source_os, local_os);
+                    assert_eq!(merged.local.external_editor_command, "local-editor");
                     assert_eq!(
-                        merged.vault_unlock_policy,
+                        merged.local.vault_unlock_policy,
                         VaultUnlockPolicy::PromptWithTimeout
                     );
-                    assert_eq!(merged.webdav_endpoint_url, "https://local.dav/root");
+                    assert_eq!(merged.local.webdav_endpoint_url, "https://local.dav/root");
                     let expected_privacy = local_privacy || imported_privacy;
-                    assert_eq!(merged.ignore_confidential_clipboard, expected_privacy);
-                    assert_eq!(merged.filter_sensitive_secrets, expected_privacy);
-                    assert_eq!(merged.ignore_private_browsing, expected_privacy);
-                    assert_eq!(merged.hide_from_screen_capture, expected_privacy);
+                    assert_eq!(
+                        merged.portable.ignore_confidential_clipboard,
+                        expected_privacy
+                    );
+                    assert_eq!(merged.portable.filter_sensitive_secrets, expected_privacy);
+                    assert_eq!(merged.portable.ignore_private_browsing, expected_privacy);
+                    assert_eq!(merged.portable.hide_from_screen_capture, expected_privacy);
                 }
             }
         }

@@ -491,7 +491,7 @@ fn scale_50k_multiformat_hydration_five_dim_search_parity_and_protected_eviction
     //    top-pinned, and grouped item must survive with zero loss while the pending-eviction pool
     //    caps cleanly at `MAX_PENDING_EVICTION_POOL_ITEMS` (`500`).
     let mut next_cfg = engine.config().clone();
-    next_cfg.retention = RetentionPolicy {
+    next_cfg.portable.retention = RetentionPolicy {
         max_days: 0,
         max_items: 4_000,
         max_item_bytes: 20 * 1024 * 1024,

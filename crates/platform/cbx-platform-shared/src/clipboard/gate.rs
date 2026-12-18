@@ -239,13 +239,17 @@ impl CaptureGate {
     pub fn from_config(config: &AppConfig) -> Self {
         Self {
             paused_until: Arc::new(Mutex::new(None)),
-            blacklist: Arc::new(Mutex::new(config.app_blacklist.clone())),
-            ignore_confidential: Arc::new(Mutex::new(config.ignore_confidential_clipboard)),
-            ignore_private_browsing: Arc::new(Mutex::new(config.ignore_private_browsing)),
-            capture_file_manager_files: Arc::new(AtomicBool::new(
-                config.capture_file_manager_files,
+            blacklist: Arc::new(Mutex::new(config.portable.app_blacklist.clone())),
+            ignore_confidential: Arc::new(Mutex::new(
+                config.portable.ignore_confidential_clipboard,
             )),
-            ignored_window_titles: Arc::new(Mutex::new(config.ignored_window_titles.clone())),
+            ignore_private_browsing: Arc::new(Mutex::new(config.portable.ignore_private_browsing)),
+            capture_file_manager_files: Arc::new(AtomicBool::new(
+                config.portable.capture_file_manager_files,
+            )),
+            ignored_window_titles: Arc::new(Mutex::new(
+                config.portable.ignored_window_titles.clone(),
+            )),
             ignore_next_once: Arc::new(AtomicBool::new(false)),
             resume_baseline_epoch: Arc::new(AtomicU64::new(0)),
             read_backoff_hook: Arc::new(Mutex::new(ReadBackoffHook::default())),
@@ -271,18 +275,20 @@ impl CaptureGate {
 
     pub fn update_from_config(&self, config: &AppConfig) {
         if let Ok(mut bl) = self.blacklist.lock() {
-            *bl = config.app_blacklist.clone();
+            *bl = config.portable.app_blacklist.clone();
         }
         if let Ok(mut ic) = self.ignore_confidential.lock() {
-            *ic = config.ignore_confidential_clipboard;
+            *ic = config.portable.ignore_confidential_clipboard;
         }
         if let Ok(mut ipb) = self.ignore_private_browsing.lock() {
-            *ipb = config.ignore_private_browsing;
+            *ipb = config.portable.ignore_private_browsing;
         }
-        self.capture_file_manager_files
-            .store(config.capture_file_manager_files, Ordering::Release);
+        self.capture_file_manager_files.store(
+            config.portable.capture_file_manager_files,
+            Ordering::Release,
+        );
         if let Ok(mut titles) = self.ignored_window_titles.lock() {
-            *titles = config.ignored_window_titles.clone();
+            *titles = config.portable.ignored_window_titles.clone();
         }
     }
 
@@ -538,11 +544,9 @@ mod tests {
             false,
         ));
 
-        let permissive_cfg = AppConfig {
-            ignore_confidential_clipboard: false,
-            ignore_private_browsing: false,
-            ..Default::default()
-        };
+        let mut permissive_cfg = AppConfig::default();
+        permissive_cfg.portable.ignore_confidential_clipboard = false;
+        permissive_cfg.portable.ignore_private_browsing = false;
         let permissive_gate = CaptureGate::from_config(&permissive_cfg);
         assert!(!permissive_gate.ignores_confidential());
         assert!(!permissive_gate.should_skip_capture_with_os_marker(
@@ -560,13 +564,12 @@ mod tests {
 
     #[test]
     fn capture_gate_skips_blacklisted_confidential_private_browsers_and_custom_titles() {
-        let cfg = AppConfig {
-            app_blacklist: vec!["SecretVaultApp".to_owned()],
-            ignore_confidential_clipboard: true,
-            ignore_private_browsing: true,
-            ignored_window_titles: vec!["Corp Admin Console".to_owned(), "银行网银".to_owned()],
-            ..Default::default()
-        };
+        let mut cfg = AppConfig::default();
+        cfg.portable.app_blacklist = vec!["SecretVaultApp".to_owned()];
+        cfg.portable.ignore_confidential_clipboard = true;
+        cfg.portable.ignore_private_browsing = true;
+        cfg.portable.ignored_window_titles =
+            vec!["Corp Admin Console".to_owned(), "银行网银".to_owned()];
         let gate = CaptureGate::from_config(&cfg);
         assert!(gate.should_skip_capture_with_os_marker(
             Some("SecretVaultApp"),
@@ -643,11 +646,9 @@ mod tests {
 
     #[test]
     fn disabling_ignore_confidential_allows_exclude_markers_while_preserving_app_blacklist() {
-        let cfg = AppConfig {
-            ignore_confidential_clipboard: false,
-            app_blacklist: AppConfig::preset_password_manager_blacklist(),
-            ..Default::default()
-        };
+        let mut cfg = AppConfig::default();
+        cfg.portable.ignore_confidential_clipboard = false;
+        cfg.portable.app_blacklist = AppConfig::preset_password_manager_blacklist();
         let gate = CaptureGate::from_config(&cfg);
         assert!(!gate.ignores_confidential());
 

@@ -33,7 +33,7 @@ pub(crate) enum CapsuleHostAction {
 
 /// Resolves whether the native standby capsule should render with its dark optical-glass palette.
 pub(crate) fn resolve_native_capsule_is_dark(cfg: &AppConfig, explicit_hint: Option<bool>) -> bool {
-    match cfg.theme_mode {
+    match cfg.portable.theme_mode {
         ThemeMode::AlwaysDark => true,
         ThemeMode::AlwaysLight => false,
         ThemeMode::System => explicit_hint.unwrap_or(false),
@@ -70,12 +70,12 @@ fn build_capsule_style_from_state(
         visual_y: bounds.1,
         visual_w: bounds.2.max(24),
         visual_h: bounds.3.max(24),
-        expand_on_hover: cfg.capsule_expand_trigger == CapsuleExpandTrigger::Hover,
+        expand_on_hover: cfg.portable.capsule_expand_trigger == CapsuleExpandTrigger::Hover,
         hover_open_delay_ms: CAPSULE_HOVER_OPEN_DELAY_MS,
         queue_remaining,
         paused,
         ui_scale_percent: cfg.normalized_ui_scale_percent(),
-        hide_from_screen_capture: cfg.hide_from_screen_capture,
+        hide_from_screen_capture: cfg.portable.hide_from_screen_capture,
     }
 }
 
@@ -134,8 +134,9 @@ impl NativeCapsuleHost {
             mouse_hold_epoch: Instant::now(),
         };
         if let Some((rx, ry)) = cfg
+            .window
             .remembered_capsule_origin
-            .or(cfg.remembered_window_origin)
+            .or(cfg.window.remembered_window_origin)
         {
             let scale = platform
                 .display
@@ -145,7 +146,7 @@ impl NativeCapsuleHost {
             if let Some(work_tuple) = platform.display.monitor_work_area_at(rx, ry) {
                 let work = ScreenRect::from_tuple(work_tuple);
                 let (w, h) = host.placement.capsule_physical_size(scale);
-                if cfg.auto_edge_snap {
+                if cfg.portable.auto_edge_snap {
                     let phys_margin = (CAPSULE_DOCK_MARGIN_LOGICAL * scale).round() as i32;
                     let snap_phys = (CAPSULE_SNAP_THRESHOLD_LOGICAL * scale).round() as i32;
                     let restored = compute_capsule_snap_after_drag_with_velocity(
@@ -190,7 +191,8 @@ impl NativeCapsuleHost {
     /// Returns `true` when the native capsule is currently being dragged or a mouse-hold gesture
     /// is armed so the daemon event loop polls at interactive cadence.
     pub(crate) fn needs_fast_poll(&self, cfg: &AppConfig) -> bool {
-        self.dragging || (!self.worker_panel_active && cfg.mouse_trigger_button.is_enabled())
+        self.dragging
+            || (!self.worker_panel_active && cfg.portable.mouse_trigger_button.is_enabled())
     }
 
     pub(crate) fn set_worker_panel_active(
@@ -293,7 +295,7 @@ impl NativeCapsuleHost {
             && now.saturating_duration_since(self.last_fullscreen_check) >= FULLSCREEN_POLL_INTERVAL
         {
             self.last_fullscreen_check = now;
-            let should_hide = cfg.hide_capsule_in_fullscreen
+            let should_hide = cfg.portable.hide_capsule_in_fullscreen
                 && cfg.effective_blur_behavior(caps) == WindowBlurBehavior::DockRightCapsule
                 && platform.window_focus.is_fullscreen_app_active();
             if should_hide != self.hidden_for_fullscreen {
@@ -303,10 +305,10 @@ impl NativeCapsuleHost {
         }
 
         // Poll mouse-hold summon trigger while the UI worker is exited.
-        if !self.worker_panel_active && cfg.mouse_trigger_button.is_enabled() {
+        if !self.worker_panel_active && cfg.portable.mouse_trigger_button.is_enabled() {
             let button_down = platform
                 .input
-                .is_mouse_trigger_button_down(cfg.mouse_trigger_button);
+                .is_mouse_trigger_button_down(cfg.portable.mouse_trigger_button);
             let other_active = platform.input.is_left_mouse_button_down();
             let cursor = button_down
                 .then(|| platform.display.cursor_screen_pos())
@@ -324,7 +326,7 @@ impl NativeCapsuleHost {
                     other_active,
                     cursor,
                     now_ms,
-                    cfg.mouse_hold_threshold_ms,
+                    cfg.portable.mouse_hold_threshold_ms,
                     scale,
                 ),
                 MouseHoldOutcome::SummonAtCursor { .. }
@@ -401,7 +403,7 @@ impl NativeCapsuleHost {
             .handoff_bounds
             .map(|(_, _, w, h)| (w, h))
             .unwrap_or_else(|| self.placement.capsule_physical_size(scale));
-        let (final_x, final_y, final_w, final_h) = if cfg.auto_edge_snap {
+        let (final_x, final_y, final_w, final_h) = if cfg.portable.auto_edge_snap {
             let cur_rect = ScreenRect::new(
                 vis_x,
                 vis_y,
@@ -496,14 +498,10 @@ mod tests {
     fn native_standby_capsule_visibility_tracks_capability_blur_mode_worker_and_fullscreen() {
         let mac = PlatformCapabilities::macos_cocoa(true);
         let linux = PlatformCapabilities::linux_x11();
-        let dock_cfg = AppConfig {
-            blur_behavior: WindowBlurBehavior::DockRightCapsule,
-            ..AppConfig::default()
-        };
-        let hide_cfg = AppConfig {
-            blur_behavior: WindowBlurBehavior::AutoHide,
-            ..AppConfig::default()
-        };
+        let mut dock_cfg = AppConfig::default();
+        dock_cfg.portable.blur_behavior = WindowBlurBehavior::DockRightCapsule;
+        let mut hide_cfg = AppConfig::default();
+        hide_cfg.portable.blur_behavior = WindowBlurBehavior::AutoHide;
 
         assert!(should_show_native_standby_capsule(
             &dock_cfg, &mac, false, false
@@ -524,16 +522,14 @@ mod tests {
 
     #[test]
     fn native_capsule_theme_resolution_respects_explicit_and_system_modes() {
-        let mut cfg = AppConfig {
-            theme_mode: ThemeMode::AlwaysDark,
-            ..AppConfig::default()
-        };
+        let mut cfg = AppConfig::default();
+        cfg.portable.theme_mode = ThemeMode::AlwaysDark;
         assert!(resolve_native_capsule_is_dark(&cfg, Some(false)));
 
-        cfg.theme_mode = ThemeMode::AlwaysLight;
+        cfg.portable.theme_mode = ThemeMode::AlwaysLight;
         assert!(!resolve_native_capsule_is_dark(&cfg, Some(true)));
 
-        cfg.theme_mode = ThemeMode::System;
+        cfg.portable.theme_mode = ThemeMode::System;
         assert!(resolve_native_capsule_is_dark(&cfg, Some(true)));
         assert!(!resolve_native_capsule_is_dark(&cfg, Some(false)));
         assert!(!resolve_native_capsule_is_dark(&cfg, None));
