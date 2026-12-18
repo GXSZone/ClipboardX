@@ -350,7 +350,7 @@ impl HistoryPanel {
                 palette,
                 cx.listener(|this, _, _, cx| {
                     this.toolbox_popover_open = false;
-                    let _ = this.runtime.trigger_manual_webdav_sync(None, true);
+                    let _ = this.runtime.trigger_manual_webdav_sync(true);
                     cx.notify();
                 }),
             ));

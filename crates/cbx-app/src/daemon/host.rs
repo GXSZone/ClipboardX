@@ -18,6 +18,7 @@ use std::time::{Duration, Instant};
 
 use arc_swap::ArcSwap;
 use cbx_engine::{AppPaths, ConfigStore, EngineWakeup};
+use cbx_model::AutoWebDavSyncScheduler;
 use cbx_model::{
     AppConfig, ClipItemId, ClipboardXError, HotkeyEventKind, SettingsTab, SingleInstanceWakeup,
     TrayAction,
@@ -37,13 +38,12 @@ use super::ipc::{
     decode_autofill_action, decode_dek_hex, encode_dek_hex,
 };
 use super::state::{
-    AutoWebDavSyncScheduler, DAEMON_MIN_IDLE_WAIT, DaemonIdleWaitInputs,
-    DaemonUpdateCheckScheduler, DaemonVaultDekCache, RetentionPruneReason, RetentionPruneTracker,
-    WORKER_RETIRE_KILL_GRACE, WorkerDispatchPlan, WorkerSlotState, build_daemon_tray_labels,
-    compute_daemon_idle_wait, compute_main_thread_daemon_pump_timeout, decide_worker_dispatch,
-    reap_retiring_workers, resolve_worker_env_overrides, run_daemon_sync_once_subprocess,
-    should_poll_wakeup_signal_file, should_retry_without_gpu_affinity,
-    terminate_all_retiring_workers,
+    DAEMON_MIN_IDLE_WAIT, DaemonIdleWaitInputs, DaemonUpdateCheckScheduler, DaemonVaultDekCache,
+    RetentionPruneReason, RetentionPruneTracker, WORKER_RETIRE_KILL_GRACE, WorkerDispatchPlan,
+    WorkerSlotState, build_daemon_tray_labels, compute_daemon_idle_wait,
+    compute_main_thread_daemon_pump_timeout, decide_worker_dispatch, reap_retiring_workers,
+    resolve_worker_env_overrides, run_daemon_sync_once_subprocess, should_poll_wakeup_signal_file,
+    should_retry_without_gpu_affinity, terminate_all_retiring_workers,
 };
 use super::worker_process::{
     ActiveUiWorker, UiWorkerSpawnRequest, shutdown_worker_gracefully, spawn_ui_worker_process,

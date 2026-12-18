@@ -23,6 +23,7 @@ pub use cache::{
     clear_persisted_sync_cache, compute_sync_scope_hash, load_persisted_sync_cache,
     save_persisted_sync_cache, webdav_sync_cache_path, webdav_sync_lock_path,
 };
+pub use cbx_model::{AutoSyncDirectionToken, AutoSyncTriggerKind, AutoWebDavSyncScheduler};
 pub use e2ee::{
     E2EE_ENVELOPE_MAGIC, E2EE_REPO_SALT_LEN, E2eeMasterKey, generate_repo_salt, open_e2ee_payload,
     seal_e2ee_payload,
@@ -42,8 +43,8 @@ pub use qr::{
 };
 pub use status::{
     WEBDAV_SYNC_STATUS_FILENAME, WebDavSyncStatusRecord, WebDavSyncTrigger,
-    load_webdav_sync_status, sanitize_sync_error_summary, save_webdav_sync_status,
-    webdav_sync_status_path,
+    extract_rate_limit_secs, load_webdav_sync_status, persist_webdav_sync_outcome,
+    sanitize_sync_error_summary, save_webdav_sync_status, webdav_sync_status_path,
 };
 pub use webdav::{
     ConditionalGetResult, InMemorySyncTransport, RemoteFileMeta, SyncTransport, WebDavTransport,

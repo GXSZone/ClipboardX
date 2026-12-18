@@ -491,7 +491,8 @@ impl WebDavTransport {
         let remote_root = normalize_rel_path(&remote_dir.into(), true)?;
         let user = username.into();
         let credentials = Zeroizing::new(format!("{user}:{}", password.as_str()));
-        let encoded_creds = Zeroizing::new(encode_base64_standard(credentials.as_bytes()));
+        let encoded_creds =
+            Zeroizing::new(cbx_model::encode_base64_standard(credentials.as_bytes()));
         let auth_header = Zeroizing::new(format!("Basic {}", encoded_creds.as_str()));
 
         // Loopback endpoints connect directly; all other endpoints strictly honor configured proxy
@@ -540,33 +541,54 @@ impl WebDavTransport {
         url
     }
 
-    fn run_mkcol_url(&self, url: &str) -> Result<(), SyncError> {
-        let req = ureq::http::Request::builder()
-            .method("MKCOL")
-            .uri(url)
-            .header("Authorization", self.auth_header.as_str())
-            .body(())
-            .map_err(|err| SyncError::Transport(format!("build WebDAV MKCOL failed: {err}")))?;
-        let resp = self
-            .agent
-            .run(req)
-            .map_err(|err| SyncError::Transport(format!("WebDAV MKCOL failed: {err}")))?;
-        let status = resp.status().as_u16();
-        let retry_after = resp
-            .headers()
-            .get("Retry-After")
-            .and_then(|v| v.to_str().ok());
-
+    fn map_webdav_error_status(
+        op: &str,
+        status: u16,
+        headers: &ureq::http::HeaderMap,
+    ) -> SyncError {
+        let retry_after = headers.get("Retry-After").and_then(|v| v.to_str().ok());
         match status {
-            200..=299 | 405 => Ok(()),
-            401 | 403 => Err(SyncError::Unauthorized(format!("MKCOL HTTP {status}"))),
-            429 | 503 => Err(SyncError::RateLimited {
+            401 | 403 => SyncError::Unauthorized(format!("{op} HTTP {status}")),
+            429 | 503 => SyncError::RateLimited {
                 retry_after_secs: parse_retry_after_secs(retry_after),
-                message: format!("MKCOL HTTP {status}"),
-            }),
-            other => Err(SyncError::Transport(format!(
-                "MKCOL unexpected HTTP {other}"
-            ))),
+                message: format!("{op} HTTP {status}"),
+            },
+            other => SyncError::Transport(format!("{op} unexpected HTTP {other}")),
+        }
+    }
+
+    fn execute_webdav_request(
+        &self,
+        op: &str,
+        method: &str,
+        url: &str,
+        extra_headers: &[(&str, &str)],
+        body: &[u8],
+    ) -> Result<ureq::http::Response<ureq::Body>, SyncError> {
+        let mut builder = ureq::http::Request::builder()
+            .method(method)
+            .uri(url)
+            .header("Authorization", self.auth_header.as_str());
+        for &(name, value) in extra_headers {
+            builder = builder.header(name, value);
+        }
+        let req = builder
+            .body(body)
+            .map_err(|err| SyncError::Transport(format!("build WebDAV {op} failed: {err}")))?;
+        self.agent
+            .run(req)
+            .map_err(|err| SyncError::Transport(format!("WebDAV {op} failed: {err}")))
+    }
+
+    fn run_mkcol_url(&self, url: &str) -> Result<(), SyncError> {
+        let resp = self.execute_webdav_request("MKCOL", "MKCOL", url, &[], &[])?;
+        match resp.status().as_u16() {
+            200..=299 | 405 => Ok(()),
+            status => Err(Self::map_webdav_error_status(
+                "MKCOL",
+                status,
+                resp.headers(),
+            )),
         }
     }
 }
@@ -603,31 +625,16 @@ impl SyncTransport for WebDavTransport {
         let norm = normalize_rel_path(rel_path, false)?;
         let segments = self.combined_rel_segments(&norm)?;
         let url = self.build_url(&segments, false);
-
-        let resp = self
-            .agent
-            .head(&url)
-            .header("Authorization", self.auth_header.as_str())
-            .call()
-            .map_err(|err| SyncError::Transport(format!("WebDAV HEAD failed: {err}")))?;
-
-        let status = resp.status().as_u16();
-        let retry_after = resp
-            .headers()
-            .get("Retry-After")
-            .and_then(|v| v.to_str().ok());
-        match status {
+        let resp = self.execute_webdav_request("HEAD", "HEAD", &url, &[], &[])?;
+        match resp.status().as_u16() {
             200..=299 => Ok(true),
             404 => Ok(false),
             405 | 501 => Ok(self.get_optional(&norm)?.is_some()),
-            401 | 403 => Err(SyncError::Unauthorized(format!("HEAD HTTP {status}"))),
-            429 | 503 => Err(SyncError::RateLimited {
-                retry_after_secs: parse_retry_after_secs(retry_after),
-                message: format!("HEAD HTTP {status}"),
-            }),
-            other => Err(SyncError::Transport(format!(
-                "HEAD unexpected HTTP {other}"
-            ))),
+            status => Err(Self::map_webdav_error_status(
+                "HEAD",
+                status,
+                resp.headers(),
+            )),
         }
     }
 
@@ -646,17 +653,11 @@ impl SyncTransport for WebDavTransport {
         let norm = normalize_rel_path(rel_path, false)?;
         let segments = self.combined_rel_segments(&norm)?;
         let url = self.build_url(&segments, false);
-
-        let mut req = self
-            .agent
-            .get(&url)
-            .header("Authorization", self.auth_header.as_str());
+        let mut extra = Vec::with_capacity(1);
         if let Some(etag) = if_none_match.map(str::trim).filter(|s| !s.is_empty()) {
-            req = req.header("If-None-Match", etag);
+            extra.push(("If-None-Match", etag));
         }
-        let resp = req
-            .call()
-            .map_err(|err| SyncError::Transport(format!("WebDAV GET failed: {err}")))?;
+        let resp = self.execute_webdav_request("GET", "GET", &url, &extra, &[])?;
 
         let status = resp.status().as_u16();
         let etag = resp
@@ -671,11 +672,6 @@ impl SyncTransport for WebDavTransport {
             .and_then(|v| v.to_str().ok())
             .map(|s| s.trim().to_owned())
             .filter(|s| !s.is_empty());
-        let retry_after = resp
-            .headers()
-            .get("Retry-After")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
 
         match status {
             200..=299 => {
@@ -697,12 +693,7 @@ impl SyncTransport for WebDavTransport {
             }
             304 => Ok(ConditionalGetResult::NotModified),
             404 => Ok(ConditionalGetResult::NotFound),
-            401 | 403 => Err(SyncError::Unauthorized(format!("GET HTTP {status}"))),
-            429 | 503 => Err(SyncError::RateLimited {
-                retry_after_secs: parse_retry_after_secs(retry_after.as_deref()),
-                message: format!("GET HTTP {status}"),
-            }),
-            other => Err(SyncError::Transport(format!("GET unexpected HTTP {other}"))),
+            other => Err(Self::map_webdav_error_status("GET", other, resp.headers())),
         }
     }
 
@@ -713,31 +704,18 @@ impl SyncTransport for WebDavTransport {
         } else {
             self.ensure_dir("")?;
         }
-
         let segments = self.combined_rel_segments(&norm)?;
         let url = self.build_url(&segments, false);
-
-        let resp = self
-            .agent
-            .put(&url)
-            .header("Authorization", self.auth_header.as_str())
-            .header("Content-Type", "application/octet-stream")
-            .send(bytes)
-            .map_err(|err| SyncError::Transport(format!("WebDAV PUT failed: {err}")))?;
-
-        let status = resp.status().as_u16();
-        let retry_after = resp
-            .headers()
-            .get("Retry-After")
-            .and_then(|v| v.to_str().ok());
-        match status {
+        let resp = self.execute_webdav_request(
+            "PUT",
+            "PUT",
+            &url,
+            &[("Content-Type", "application/octet-stream")],
+            bytes,
+        )?;
+        match resp.status().as_u16() {
             200..=299 => Ok(()),
-            401 | 403 => Err(SyncError::Unauthorized(format!("PUT HTTP {status}"))),
-            429 | 503 => Err(SyncError::RateLimited {
-                retry_after_secs: parse_retry_after_secs(retry_after),
-                message: format!("PUT HTTP {status}"),
-            }),
-            other => Err(SyncError::Transport(format!("PUT unexpected HTTP {other}"))),
+            status => Err(Self::map_webdav_error_status("PUT", status, resp.headers())),
         }
     }
 
@@ -745,29 +723,17 @@ impl SyncTransport for WebDavTransport {
         let norm = normalize_rel_path(rel_path, false)?;
         let segments = self.combined_rel_segments(&norm)?;
         let url = self.build_url(&segments, false);
-
-        let resp = self
-            .agent
-            .put(&url)
-            .header("Authorization", self.auth_header.as_str())
-            .header("Content-Type", "application/octet-stream")
-            .send(bytes)
-            .map_err(|err| SyncError::Transport(format!("WebDAV PUT failed: {err}")))?;
-
-        let status = resp.status().as_u16();
-        let retry_after = resp
-            .headers()
-            .get("Retry-After")
-            .and_then(|v| v.to_str().ok());
-        match status {
+        let resp = self.execute_webdav_request(
+            "PUT",
+            "PUT",
+            &url,
+            &[("Content-Type", "application/octet-stream")],
+            bytes,
+        )?;
+        match resp.status().as_u16() {
             200..=299 => Ok(true),
             404 | 409 => Ok(false),
-            401 | 403 => Err(SyncError::Unauthorized(format!("PUT HTTP {status}"))),
-            429 | 503 => Err(SyncError::RateLimited {
-                retry_after_secs: parse_retry_after_secs(retry_after),
-                message: format!("PUT HTTP {status}"),
-            }),
-            other => Err(SyncError::Transport(format!("PUT unexpected HTTP {other}"))),
+            status => Err(Self::map_webdav_error_status("PUT", status, resp.headers())),
         }
     }
 
@@ -778,37 +744,26 @@ impl SyncTransport for WebDavTransport {
         } else {
             self.ensure_dir("")?;
         }
-
         let segments = self.combined_rel_segments(&norm)?;
         let url = self.build_url(&segments, false);
-
-        let resp = self
-            .agent
-            .put(&url)
-            .header("Authorization", self.auth_header.as_str())
-            .header("Content-Type", "application/octet-stream")
-            .header("If-None-Match", "*")
-            .send(bytes)
-            .map_err(|err| SyncError::Transport(format!("WebDAV conditional PUT failed: {err}")))?;
-
-        let status = resp.status().as_u16();
-        let retry_after = resp
-            .headers()
-            .get("Retry-After")
-            .and_then(|v| v.to_str().ok());
-        match status {
+        let resp = self.execute_webdav_request(
+            "conditional PUT",
+            "PUT",
+            &url,
+            &[
+                ("Content-Type", "application/octet-stream"),
+                ("If-None-Match", "*"),
+            ],
+            bytes,
+        )?;
+        match resp.status().as_u16() {
             200..=299 => Ok(true),
             412 => Ok(false),
-            401 | 403 => Err(SyncError::Unauthorized(format!(
-                "conditional PUT HTTP {status}"
-            ))),
-            429 | 503 => Err(SyncError::RateLimited {
-                retry_after_secs: parse_retry_after_secs(retry_after),
-                message: format!("conditional PUT HTTP {status}"),
-            }),
-            other => Err(SyncError::Transport(format!(
-                "conditional PUT unexpected HTTP {other}"
-            ))),
+            status => Err(Self::map_webdav_error_status(
+                "conditional PUT",
+                status,
+                resp.headers(),
+            )),
         }
     }
 
@@ -824,27 +779,17 @@ impl SyncTransport for WebDavTransport {
         let segments = self.combined_rel_segments(rel_dir)?;
         let dir_url = self.build_url(&segments, true);
         let dir_leaf = segments.last().map(String::as_str).unwrap_or("");
-
-        let req = ureq::http::Request::builder()
-            .method("PROPFIND")
-            .uri(&dir_url)
-            .header("Authorization", self.auth_header.as_str())
-            .header("Depth", "1")
-            .header("Content-Type", "application/xml; charset=utf-8")
-            .body(PROPFIND_NODE_META_XML.as_bytes())
-            .map_err(|err| SyncError::Transport(format!("build WebDAV PROPFIND failed: {err}")))?;
-        let resp = self
-            .agent
-            .run(req)
-            .map_err(|err| SyncError::Transport(format!("WebDAV PROPFIND failed: {err}")))?;
-        let status = resp.status().as_u16();
-        let retry_after = resp
-            .headers()
-            .get("Retry-After")
-            .and_then(|v| v.to_str().ok())
-            .map(str::to_owned);
-
-        match status {
+        let resp = self.execute_webdav_request(
+            "PROPFIND",
+            "PROPFIND",
+            &dir_url,
+            &[
+                ("Depth", "1"),
+                ("Content-Type", "application/xml; charset=utf-8"),
+            ],
+            PROPFIND_NODE_META_XML.as_bytes(),
+        )?;
+        match resp.status().as_u16() {
             200 | 207 => {
                 let xml_bytes = resp
                     .into_body()
@@ -855,11 +800,11 @@ impl SyncTransport for WebDavTransport {
                 let xml = String::from_utf8_lossy(&xml_bytes);
                 Ok(extract_webdav_propfind_entries(&xml, dir_leaf))
             }
-            401 | 403 => Err(SyncError::Unauthorized(format!("PROPFIND HTTP {status}"))),
-            429 | 503 => Err(SyncError::RateLimited {
-                retry_after_secs: parse_retry_after_secs(retry_after.as_deref()),
-                message: format!("PROPFIND HTTP {status}"),
-            }),
+            status @ (401 | 403 | 429 | 503) => Err(Self::map_webdav_error_status(
+                "PROPFIND",
+                status,
+                resp.headers(),
+            )),
             _ => Ok(Vec::new()),
         }
     }
@@ -973,40 +918,10 @@ fn percent_encode_path_segment(segment: &str) -> String {
     out
 }
 
-/// Pure-safe Base64 encoder using `as_chunks::<3>()` for HTTP Basic Auth headers.
-pub(crate) fn encode_base64_standard(input: &[u8]) -> String {
-    const ALPHABET: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut out = String::with_capacity(input.len().div_ceil(3) * 4);
-    let (triples, rem) = input.as_chunks::<3>();
-    for &[b0, b1, b2] in triples {
-        let n = (u32::from(b0) << 16) | (u32::from(b1) << 8) | u32::from(b2);
-        out.push(ALPHABET[((n >> 18) & 0x3F) as usize] as char);
-        out.push(ALPHABET[((n >> 12) & 0x3F) as usize] as char);
-        out.push(ALPHABET[((n >> 6) & 0x3F) as usize] as char);
-        out.push(ALPHABET[(n & 0x3F) as usize] as char);
-    }
-    match *rem {
-        [b0] => {
-            let n = u32::from(b0) << 16;
-            out.push(ALPHABET[((n >> 18) & 0x3F) as usize] as char);
-            out.push(ALPHABET[((n >> 12) & 0x3F) as usize] as char);
-            out.push('=');
-            out.push('=');
-        }
-        [b0, b1] => {
-            let n = (u32::from(b0) << 16) | (u32::from(b1) << 8);
-            out.push(ALPHABET[((n >> 18) & 0x3F) as usize] as char);
-            out.push(ALPHABET[((n >> 12) & 0x3F) as usize] as char);
-            out.push(ALPHABET[((n >> 6) & 0x3F) as usize] as char);
-            out.push('=');
-        }
-        _ => {}
-    }
-    out
-}
-
 #[cfg(test)]
 mod tests {
+    use cbx_model::encode_base64_standard;
+
     use super::*;
 
     #[test]

@@ -11,6 +11,7 @@ use std::path::{Path, PathBuf};
 use serde::{Deserialize, Serialize};
 
 use crate::engine::SyncRunReport;
+use crate::error::SyncError;
 
 /// Filename persisted inside `data_dir` holding the latest sanitized WebDAV sync summary.
 pub const WEBDAV_SYNC_STATUS_FILENAME: &str = "webdav_sync_status.json";
@@ -153,6 +154,54 @@ pub fn webdav_sync_status_path(data_dir: &Path) -> PathBuf {
 pub fn load_webdav_sync_status(data_dir: &Path) -> Option<WebDavSyncStatusRecord> {
     let raw = fs::read_to_string(webdav_sync_status_path(data_dir)).ok()?;
     serde_json::from_str(&raw).ok()
+}
+
+/// Extracts the server-specified `Retry-After` cooldown seconds from a [`SyncError::RateLimited`].
+pub const fn extract_rate_limit_secs(err: &SyncError) -> Option<u64> {
+    match err {
+        SyncError::RateLimited {
+            retry_after_secs, ..
+        } => Some(*retry_after_secs),
+        _ => None,
+    }
+}
+
+/// Builds and persists a sanitized [`WebDavSyncStatusRecord`] for either a succeeded or failed
+/// WebDAV sync attempt, returning `(persisted_record, rate_limit_secs)`.
+pub fn persist_webdav_sync_outcome(
+    data_dir: &Path,
+    previous: Option<&WebDavSyncStatusRecord>,
+    now_ms: i64,
+    trigger: WebDavSyncTrigger,
+    result: Result<SyncRunReport, &SyncError>,
+) -> (WebDavSyncStatusRecord, Option<u64>) {
+    let (record, rl_secs) = match result {
+        Ok(report) => (
+            WebDavSyncStatusRecord::from_success(now_ms, trigger, report),
+            None,
+        ),
+        Err(err) => {
+            let rl = extract_rate_limit_secs(err);
+            let loaded_prev = if previous.is_none() {
+                load_webdav_sync_status(data_dir)
+            } else {
+                None
+            };
+            let prev_ref = previous.or(loaded_prev.as_ref());
+            (
+                WebDavSyncStatusRecord::from_failure_with_rate_limit(
+                    prev_ref,
+                    now_ms,
+                    trigger,
+                    &err.to_string(),
+                    rl,
+                ),
+                rl,
+            )
+        }
+    };
+    let _ = save_webdav_sync_status(data_dir, &record);
+    (record, rl_secs)
 }
 
 /// Atomically persists `record` to `<data_dir>/webdav_sync_status.json`.

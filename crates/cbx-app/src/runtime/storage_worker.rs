@@ -211,31 +211,14 @@ pub fn run_webdav_sync_once_headless(
         let _ = secret_store.update_cached_sync_derived_key(Some(&new_key));
     }
 
-    match result {
-        Ok(report) => {
-            let record = cbx_sync::WebDavSyncStatusRecord::from_success(now_ms, trigger, report);
-            let _ = cbx_sync::save_webdav_sync_status(&paths.data_dir, &record);
-            Ok(Some(report))
-        }
-        Err(err) => {
-            let retry_after = match &err {
-                cbx_sync::SyncError::RateLimited {
-                    retry_after_secs, ..
-                } => Some(*retry_after_secs),
-                _ => None,
-            };
-            let prev = cbx_sync::load_webdav_sync_status(&paths.data_dir);
-            let record = cbx_sync::WebDavSyncStatusRecord::from_failure_with_rate_limit(
-                prev.as_ref(),
-                now_ms,
-                trigger,
-                &err.to_string(),
-                retry_after,
-            );
-            let _ = cbx_sync::save_webdav_sync_status(&paths.data_dir, &record);
-            Err(err)
-        }
-    }
+    let _ = cbx_sync::persist_webdav_sync_outcome(
+        &paths.data_dir,
+        None,
+        now_ms,
+        trigger,
+        result.as_ref().copied(),
+    );
+    result.map(Some)
 }
 
 #[cfg(test)]
