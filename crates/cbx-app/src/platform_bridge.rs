@@ -23,10 +23,25 @@ use gpui_kit::{
     WindowOptions,
 };
 
-/// Returns a process-lifetime shared [`PlatformBundle`] for read-only OS queries and window actions.
+/// Returns a process-lifetime shared [`PlatformBundle`] for OS queries, runtime services,
+/// and window actions so the production process maintains a single [`SelfWriteSuppressor`]
+/// and [`QuirkEngine`] instance.
 pub fn global_platform_bundle() -> &'static Arc<PlatformBundle> {
     static BUNDLE: OnceLock<Arc<PlatformBundle>> = OnceLock::new();
     BUNDLE.get_or_init(|| Arc::new(PlatformBundle::detect()))
+}
+
+/// Resolves the [`PlatformBundle`] for [`crate::runtime::AppRuntime`].
+///
+/// Production runtimes (`isolated = false`) share the process-wide [`global_platform_bundle`]
+/// instance; isolated smoke/headless test runtimes (`isolated = true`) allocate a fresh bundle
+/// so parallel tests do not share mutable quirk or suppressor state.
+pub fn resolve_runtime_platform_bundle(isolated: bool) -> Arc<PlatformBundle> {
+    if isolated {
+        Arc::new(PlatformBundle::detect())
+    } else {
+        Arc::clone(global_platform_bundle())
+    }
 }
 
 /// Process-lifetime immutable subset of desktop capabilities cached on first access.
@@ -342,5 +357,14 @@ mod tests {
             WindowBackgroundAppearance::Transparent
         );
         assert!(x11_opts.titlebar.is_none());
+    }
+
+    #[test]
+    fn counterexample_production_runtime_shares_single_global_platform_bundle() {
+        let shared = resolve_runtime_platform_bundle(false);
+        assert!(Arc::ptr_eq(&shared, global_platform_bundle()));
+
+        let isolated = resolve_runtime_platform_bundle(true);
+        assert!(!Arc::ptr_eq(&isolated, global_platform_bundle()));
     }
 }

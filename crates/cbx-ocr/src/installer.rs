@@ -13,6 +13,10 @@ use cbx_model::{OcrError, OsKind};
 use ureq::{Agent, Error as UreqError};
 use zip::ZipArchive;
 
+#[cfg(any(feature = "network", test))]
+use crate::catalog::resolve_rapidocr_download_sources;
+#[cfg(test)]
+use crate::catalog::verify_downloaded_rapidocr_archive;
 pub use crate::catalog::{
     DEFAULT_OCR_MANIFEST_PUBLIC_KEY_HEX, canonical_ocr_plugin_signing_bytes,
     verify_ocr_manifest_ed25519_hex,
@@ -20,15 +24,14 @@ pub use crate::catalog::{
 use crate::catalog::{
     MAX_PLUGIN_MANIFEST_BYTES, RAPIDOCR_PLUGIN_ID, RAPIDOCR_RELEASE_VERSION,
     extract_7z_via_system_tool, find_file_recursive, is_7z_archive, read_file_with_limit,
-    validate_plugin_id, verify_file_sha256,
+    replace_plugin_dir_atomically, validate_plugin_id, verify_file_sha256,
 };
 #[cfg(feature = "network")]
 use crate::catalog::{
-    build_http_agent, parse_and_verify_manifest_asset, stream_download_to_file, validate_https_url,
-    validate_sha256_hex,
+    build_http_agent, is_zip_archive, parse_and_verify_manifest_asset,
+    resolve_rapidocr_manifest_override, stream_download_to_file, validate_https_url,
+    validate_sha256_hex, verify_archive_magic_or_remove,
 };
-#[cfg(any(feature = "network", test))]
-use crate::catalog::{resolve_rapidocr_download_sources, verify_downloaded_rapidocr_archive};
 use crate::plugin::{
     ChildCommandConfigurator, JsonRpcOcrProvider, OcrPluginManifest, OcrPluginProtocol,
     validate_plugin_executable,
@@ -419,7 +422,11 @@ impl OcrPluginManager {
                 .map_err(OcrError::PluginInvalid)?;
 
         on_progress(downloaded, Some(downloaded), "verifying");
-        verify_file_sha256(tmp_zip.path(), expected)?;
+        if !is_zip_archive(tmp_zip.path())? {
+            return Err(OcrError::PluginInvalid(
+                "downloaded plugin package is not a valid ZIP archive".to_owned(),
+            ));
+        }
 
         on_progress(downloaded, Some(downloaded), "extracting");
         self.extract_verified_zip(tmp_zip.path())
@@ -462,18 +469,24 @@ impl OcrPluginManager {
         &self,
         mut on_progress: impl FnMut(u64, Option<u64>, &'static str),
     ) -> Result<InstalledOcrPlugin, OcrError> {
-        #[cfg(test)]
-        if let Ok(manifest_url) = std::env::var("CLIPBOARDX_RAPIDOCR_MANIFEST_URL")
-            && !manifest_url.trim().is_empty()
-        {
+        let env_manifest_url = std::env::var("CLIPBOARDX_RAPIDOCR_MANIFEST_URL").ok();
+        let (allow_custom_pub_key, env_custom_pub_key): (bool, Option<String>) = {
+            #[cfg(test)]
+            {
+                (true, std::env::var("CLIPBOARDX_RAPIDOCR_PUBLIC_KEY").ok())
+            }
+            #[cfg(not(test))]
+            {
+                (false, None)
+            }
+        };
+        if let Some((manifest_url, verifying_key)) = resolve_rapidocr_manifest_override(
+            env_manifest_url.as_deref(),
+            allow_custom_pub_key,
+            env_custom_pub_key.as_deref(),
+        ) {
             let trimmed_url =
-                validate_https_url(manifest_url.trim(), "CLIPBOARDX_RAPIDOCR_MANIFEST_URL")?;
-            let custom_key = std::env::var("CLIPBOARDX_RAPIDOCR_PUBLIC_KEY")
-                .ok()
-                .filter(|s| !s.trim().is_empty());
-            let verifying_key = custom_key
-                .as_deref()
-                .unwrap_or(DEFAULT_OCR_MANIFEST_PUBLIC_KEY_HEX);
+                validate_https_url(&manifest_url, "CLIPBOARDX_RAPIDOCR_MANIFEST_URL")?;
             let manifest_agent =
                 build_http_agent(Duration::from_secs(10), Duration::from_secs(20), None, true);
             let download_agent = build_http_agent(
@@ -487,7 +500,7 @@ impl OcrPluginManager {
                 &download_agent,
                 trimmed_url,
                 ManifestVerifyPolicy {
-                    verifying_key_hex: Some(verifying_key),
+                    verifying_key_hex: Some(&verifying_key),
                     require_signature: true,
                     enforce_https_asset: true,
                 },
@@ -546,10 +559,7 @@ impl OcrPluginManager {
             ) {
                 Ok(total) => {
                     on_progress(total, Some(total), "verifying");
-                    match verify_downloaded_rapidocr_archive(
-                        tmp_archive.path(),
-                        &source.expected_sha256,
-                    ) {
+                    match verify_archive_magic_or_remove(tmp_archive.path()) {
                         Ok(()) => {
                             downloaded_ok = true;
                             break;
@@ -710,13 +720,7 @@ impl OcrPluginManager {
         record_installed_executable_sha256(&package_root, &manifest.executable)?;
 
         let target_dir = self.plugins_dir.join(RAPIDOCR_PLUGIN_ID);
-        if target_dir.exists() {
-            fs::remove_dir_all(&target_dir).map_err(|err| {
-                OcrError::PluginInvalid(format!("replace existing rapidocr plugin: {err}"))
-            })?;
-        }
-        fs::rename(&package_root, &target_dir)
-            .map_err(|err| OcrError::PluginInvalid(format!("finalize rapidocr install: {err}")))?;
+        replace_plugin_dir_atomically(&package_root, &target_dir, &next_temp_suffix())?;
 
         Ok(InstalledOcrPlugin {
             manifest,
@@ -861,13 +865,7 @@ impl OcrPluginManager {
         let _ = staged_exe;
         record_installed_executable_sha256(staging_dir.path(), &manifest.executable)?;
 
-        if target_dir.exists() {
-            fs::remove_dir_all(&target_dir).map_err(|err| {
-                OcrError::PluginInvalid(format!("replace existing plugin: {err}"))
-            })?;
-        }
-        fs::rename(staging_dir.path(), &target_dir)
-            .map_err(|err| OcrError::PluginInvalid(format!("finalize plugin install: {err}")))?;
+        replace_plugin_dir_atomically(staging_dir.path(), &target_dir, &next_temp_suffix())?;
         staging_dir.disarm();
 
         Ok(InstalledOcrPlugin {

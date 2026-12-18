@@ -202,6 +202,17 @@ pub(crate) fn resolve_rapidocr_download_sources(
 }
 
 #[cfg(any(feature = "network", test))]
+pub(crate) fn verify_archive_magic_or_remove(archive_path: &Path) -> Result<(), OcrError> {
+    if !(is_7z_archive(archive_path)? || is_zip_archive(archive_path)?) {
+        let _ = fs::remove_file(archive_path);
+        return Err(OcrError::PluginInvalid(
+            "unexpected non-archive response after download".to_owned(),
+        ));
+    }
+    Ok(())
+}
+
+#[cfg(test)]
 pub(crate) fn verify_downloaded_rapidocr_archive(
     archive_path: &Path,
     expected_sha256: &str,
@@ -210,13 +221,7 @@ pub(crate) fn verify_downloaded_rapidocr_archive(
         let _ = fs::remove_file(archive_path);
         return Err(err);
     }
-    if !(is_7z_archive(archive_path)? || is_zip_archive(archive_path)?) {
-        let _ = fs::remove_file(archive_path);
-        return Err(OcrError::PluginInvalid(
-            "unexpected non-archive response after download".to_owned(),
-        ));
-    }
-    Ok(())
+    verify_archive_magic_or_remove(archive_path)
 }
 
 pub(crate) fn read_file_with_limit(path: &Path, max_bytes: u64) -> Result<Vec<u8>, OcrError> {
@@ -472,6 +477,80 @@ pub(crate) fn extract_7z_via_system_tool(
     ))
 }
 
+#[cfg(any(feature = "network", test))]
+pub(crate) fn resolve_rapidocr_manifest_override(
+    manifest_url: Option<&str>,
+    allow_custom_public_key: bool,
+    custom_public_key: Option<&str>,
+) -> Option<(String, String)> {
+    let url = manifest_url.map(str::trim).filter(|s| !s.is_empty())?;
+    let key = if allow_custom_public_key {
+        custom_public_key
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(DEFAULT_OCR_MANIFEST_PUBLIC_KEY_HEX)
+    } else {
+        DEFAULT_OCR_MANIFEST_PUBLIC_KEY_HEX
+    };
+    Some((url.to_owned(), key.to_owned()))
+}
+
+/// Replaces `target_dir` with `staged_dir` atomically by moving any existing installation
+/// to a sibling backup directory first and rolling it back if finalizing `staged_dir` fails.
+pub(crate) fn replace_plugin_dir_atomically(
+    staged_dir: &Path,
+    target_dir: &Path,
+    backup_suffix: &str,
+) -> Result<(), OcrError> {
+    let base_name = target_dir
+        .file_name()
+        .and_then(|n| n.to_str())
+        .filter(|n| !n.is_empty())
+        .unwrap_or("plugin");
+    let backup_dir = target_dir.with_file_name(format!(".backup_{base_name}_{backup_suffix}"));
+    replace_plugin_dir_with_ops(
+        staged_dir,
+        target_dir,
+        &backup_dir,
+        || target_dir.exists(),
+        |from, to| fs::rename(from, to),
+        |dir| fs::remove_dir_all(dir),
+    )
+}
+
+fn replace_plugin_dir_with_ops(
+    staged_dir: &Path,
+    target_dir: &Path,
+    backup_dir: &Path,
+    target_exists: impl Fn() -> bool,
+    mut rename_dir: impl FnMut(&Path, &Path) -> std::io::Result<()>,
+    mut remove_dir: impl FnMut(&Path) -> std::io::Result<()>,
+) -> Result<(), OcrError> {
+    let had_existing = target_exists();
+    if had_existing {
+        if backup_dir.exists() {
+            let _ = remove_dir(backup_dir);
+        }
+        rename_dir(target_dir, backup_dir).map_err(|err| {
+            OcrError::PluginInvalid(format!("stage backup of existing plugin failed: {err}"))
+        })?;
+    }
+
+    if let Err(err) = rename_dir(staged_dir, target_dir) {
+        if had_existing {
+            let _ = rename_dir(backup_dir, target_dir);
+        }
+        return Err(OcrError::PluginInvalid(format!(
+            "finalize plugin install failed: {err}"
+        )));
+    }
+
+    if had_existing {
+        let _ = remove_dir(backup_dir);
+    }
+    Ok(())
+}
+
 pub(crate) fn find_file_recursive(
     dir: &Path,
     file_name: &str,
@@ -498,4 +577,153 @@ pub(crate) fn find_file_recursive(
         }
     }
     None
+}
+
+#[cfg(test)]
+mod tests {
+    use std::sync::atomic::{AtomicU64, Ordering};
+
+    use super::*;
+
+    static CATALOG_TEST_SEQ: AtomicU64 = AtomicU64::new(1);
+
+    fn temp_dir(tag: &str) -> PathBuf {
+        let seq = CATALOG_TEST_SEQ.fetch_add(1, Ordering::Relaxed);
+        let dir = std::env::temp_dir().join(format!(
+            "cbx_ocr_catalog_{tag}_{}_{seq}",
+            std::process::id()
+        ));
+        let _ = fs::remove_dir_all(&dir);
+        assert!(fs::create_dir_all(&dir).is_ok());
+        dir
+    }
+
+    #[test]
+    fn counterexample_manifest_override_pins_production_public_key() {
+        let url = "https://mirror.example.com/rapidocr-manifest.json";
+        let custom_key = "11".repeat(32);
+
+        // Production mode always pins the compiled-in trusted public key even if an env var exists.
+        assert_eq!(
+            resolve_rapidocr_manifest_override(Some(url), false, Some(&custom_key)),
+            Some((
+                url.to_owned(),
+                DEFAULT_OCR_MANIFEST_PUBLIC_KEY_HEX.to_owned()
+            ))
+        );
+
+        // Test mode may inject a test signing key while empty values fall back to default.
+        assert_eq!(
+            resolve_rapidocr_manifest_override(Some(url), true, Some(&custom_key)),
+            Some((url.to_owned(), custom_key))
+        );
+        assert_eq!(
+            resolve_rapidocr_manifest_override(Some("   "), true, None),
+            None
+        );
+    }
+
+    #[test]
+    fn counterexample_plugin_reinstall_rolls_back_existing_dir_on_finalize_failure() {
+        let root = temp_dir("rollback");
+        let target = root.join("rapidocr.official");
+        let staged = root.join(".staging_rapidocr");
+        let backup = root.join(".backup_rapidocr");
+        assert!(fs::create_dir_all(&target).is_ok());
+        assert!(fs::create_dir_all(&staged).is_ok());
+        assert!(fs::write(target.join("version.txt"), b"v1-good").is_ok());
+        assert!(fs::write(staged.join("version.txt"), b"v2-new").is_ok());
+
+        let mut rename_step = 0usize;
+        let res = replace_plugin_dir_with_ops(
+            &staged,
+            &target,
+            &backup,
+            || target.exists(),
+            |from, to| {
+                rename_step += 1;
+                if rename_step == 2 {
+                    Err(std::io::Error::new(
+                        std::io::ErrorKind::PermissionDenied,
+                        "simulated finalize rename failure",
+                    ))
+                } else {
+                    fs::rename(from, to)
+                }
+            },
+            |dir| fs::remove_dir_all(dir),
+        );
+
+        assert!(res.is_err());
+        assert_eq!(
+            fs::read(target.join("version.txt")).ok().as_deref(),
+            Some(&b"v1-good"[..]),
+            "existing working plugin must be restored intact when finalize rename fails"
+        );
+        assert!(
+            !backup.exists(),
+            "backup directory must be restored and gone"
+        );
+        assert!(staged.exists());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn property_plugin_dir_replacement_preserves_valid_state_across_failure_matrix() {
+        for has_existing in [false, true] {
+            for fail_step in [0usize, 1, 2] {
+                let root = temp_dir("matrix");
+                let target = root.join("demo.ocr");
+                let staged = root.join(".staging_demo");
+                let backup = root.join(".backup_demo");
+                assert!(fs::create_dir_all(&staged).is_ok());
+                assert!(fs::write(staged.join("marker.txt"), b"new").is_ok());
+                if has_existing {
+                    assert!(fs::create_dir_all(&target).is_ok());
+                    assert!(fs::write(target.join("marker.txt"), b"old").is_ok());
+                }
+
+                let mut step = 0usize;
+                let res = replace_plugin_dir_with_ops(
+                    &staged,
+                    &target,
+                    &backup,
+                    || target.exists(),
+                    |from, to| {
+                        step += 1;
+                        if fail_step != 0 && step == fail_step {
+                            Err(std::io::Error::new(
+                                std::io::ErrorKind::PermissionDenied,
+                                "injected failure",
+                            ))
+                        } else {
+                            fs::rename(from, to)
+                        }
+                    },
+                    |dir| fs::remove_dir_all(dir),
+                );
+
+                let expected_ok = fail_step == 0 || (!has_existing && fail_step == 2);
+                assert_eq!(res.is_ok(), expected_ok);
+                if expected_ok {
+                    assert_eq!(
+                        fs::read(target.join("marker.txt")).ok().as_deref(),
+                        Some(&b"new"[..])
+                    );
+                    assert!(!backup.exists());
+                } else if has_existing {
+                    assert_eq!(
+                        fs::read(target.join("marker.txt")).ok().as_deref(),
+                        Some(&b"old"[..])
+                    );
+                    assert!(!backup.exists());
+                } else {
+                    assert!(!target.exists());
+                }
+
+                let _ = fs::remove_dir_all(&root);
+            }
+        }
+    }
 }

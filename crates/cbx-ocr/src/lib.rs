@@ -9,6 +9,7 @@
 mod catalog;
 pub mod installer;
 pub mod plugin;
+pub mod registry;
 
 use std::path::Path;
 use std::sync::Arc;
@@ -27,6 +28,7 @@ pub use plugin::{
     OcrPluginProtocol, cleanup_stale_ocr_temp_pngs, cleanup_stale_ocr_temp_pngs_in,
     validate_plugin_executable,
 };
+pub use registry::OcrRuntimeRegistry;
 
 /// Fallback no-op native OCR provider on platforms without built-in OS OCR APIs,
 /// guiding users toward downloadable JSON-RPC plugins in Settings.

@@ -16,10 +16,7 @@ use cbx_model::{
     ClipItemId, ClipboardPayload, ClipboardWriteBatch, ClipboardXError, PlatformCapabilities,
     PlatformError, SelfUpdateStrategy, StorageError, UpdateReleaseInfo,
 };
-use cbx_ocr::{
-    ChildCommandConfigurator, InstalledOcrPlugin, resolve_active_provider_with_configurator,
-    supports_automatic_rapidocr_download,
-};
+use cbx_ocr::{InstalledOcrPlugin, supports_automatic_rapidocr_download};
 use cbx_updater::{UpdateApplyOutcome, detect_self_update_strategy};
 use zeroize::Zeroizing;
 
@@ -445,18 +442,7 @@ impl AppRuntime {
 
     /// Returns whether either the selected OCR plugin or the OS native OCR engine is available.
     pub fn has_available_ocr_engine(&self) -> bool {
-        let active_plugin = self.snapshot_config().active_ocr_plugin.clone();
-        let system_for_hook = Arc::clone(&self.platform.system);
-        let hook: ChildCommandConfigurator = Arc::new(move |cmd| {
-            system_for_hook.configure_background_child_command(cmd);
-        });
-        resolve_active_provider_with_configurator(
-            active_plugin.as_deref(),
-            self.ocr_plugins.plugins_dir(),
-            self.platform.system.native_ocr_provider(),
-            Some(hook),
-        )
-        .is_available()
+        self.ocr_registry.is_available_fast()
     }
 
     /// Returns whether one-click RapidOCR download is supported on this platform/environment.
@@ -500,23 +486,42 @@ impl AppRuntime {
         expected_sha256: Option<&str>,
     ) -> Result<InstalledOcrPlugin, ClipboardXError> {
         let trimmed = source.trim();
-        let installed = if trimmed.to_ascii_lowercase().starts_with("https://") {
+        self.ocr_registry.invalidate();
+        self.ocr_worker.release_warm_worker();
+        let install_res = if trimmed.to_ascii_lowercase().starts_with("https://") {
             let sha = expected_sha256.unwrap_or("").trim();
-            self.ocr_plugins.install_from_url(trimmed, sha)?
+            self.ocr_plugins.install_from_url(trimmed, sha)
         } else {
             self.ocr_plugins
-                .install_from_local_zip(Path::new(trimmed), expected_sha256)?
+                .install_from_local_zip(Path::new(trimmed), expected_sha256)
+        };
+        let installed = match install_res {
+            Ok(plugin) => plugin,
+            Err(err) => {
+                let current_plugin = self.snapshot_config().active_ocr_plugin.clone();
+                self.ocr_registry.refresh(current_plugin.as_deref());
+                return Err(err.into());
+            }
         };
         let plugin_id = installed.manifest.id.clone();
-        self.update_config(|c| c.active_ocr_plugin = Some(plugin_id));
+        self.update_config(|c| c.active_ocr_plugin = Some(plugin_id.clone()));
+        self.ocr_registry.refresh(Some(&plugin_id));
         Ok(installed)
     }
 
     pub fn uninstall_ocr_plugin(&self, plugin_id: &str) -> Result<(), ClipboardXError> {
-        self.ocr_plugins.uninstall(plugin_id)?;
+        self.ocr_registry.invalidate();
+        self.ocr_worker.release_warm_worker();
+        if let Err(err) = self.ocr_plugins.uninstall(plugin_id) {
+            let current_plugin = self.snapshot_config().active_ocr_plugin.clone();
+            self.ocr_registry.refresh(current_plugin.as_deref());
+            return Err(err.into());
+        }
         let cfg = self.snapshot_config();
         if cfg.active_ocr_plugin.as_deref() == Some(plugin_id) {
             self.update_config(|c| c.active_ocr_plugin = None);
+        } else {
+            self.ocr_registry.refresh(cfg.active_ocr_plugin.as_deref());
         }
         Ok(())
     }
@@ -552,6 +557,8 @@ impl AppRuntime {
 
         spawn_rapidocr_download(RapidOcrDownloadDeps {
             manager: self.ocr_plugins.clone(),
+            ocr_registry: Arc::clone(&self.ocr_registry),
+            ocr_worker: self.ocr_worker.clone(),
             status_arc: Arc::clone(&self.ocr_download_status),
             config_arc: Arc::clone(&self.config),
             config_write_lock: Arc::clone(&self.config_write_lock),

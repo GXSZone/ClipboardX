@@ -22,6 +22,7 @@ use cbx_model::{
     AppConfig, ClipItemId, ClipboardXError, HotkeyEventKind, SettingsTab, SingleInstanceWakeup,
     TrayAction,
 };
+use cbx_ocr::{ChildCommandConfigurator, OcrRuntimeRegistry};
 use cbx_platform::{
     CaptureGate, HotkeySubscription, PlatformBundle, SelfWriteSuppressor, TrayController,
     clear_stale_single_instance_wakeup, poll_single_instance_wakeup,
@@ -532,12 +533,22 @@ pub fn run_thin_daemon(
     let dummy_ui_wakeup = Arc::new(Mutex::new(None));
     let ocr_in_flight = Arc::new(Mutex::new(HashSet::<ClipItemId>::new()));
     let writes_since_prune = Arc::new(AtomicUsize::new(0));
+    let system_for_ocr = Arc::clone(&platform.system);
+    let ocr_cmd_hook: ChildCommandConfigurator = Arc::new(move |cmd| {
+        system_for_ocr.configure_background_child_command(cmd);
+    });
+    let ocr_registry = Arc::new(OcrRuntimeRegistry::new(
+        paths.plugins_dir.clone(),
+        platform.system.native_ocr_provider(),
+        Some(ocr_cmd_hook),
+        initial_config.active_ocr_plugin.as_deref(),
+    ));
     let ocr_worker = if !smoke_mode {
         LazyOcrWorker::new(OcrWorkerDeps {
             platform: Arc::clone(&platform),
             engine: engine.clone(),
             config: Arc::clone(&shared_config),
-            plugins_dir: paths.plugins_dir.clone(),
+            ocr_registry: Arc::clone(&ocr_registry),
             ocr_in_flight: Arc::clone(&ocr_in_flight),
             ui_tx: dummy_ui_tx.clone(),
             ui_wakeup: Arc::clone(&dummy_ui_wakeup),
@@ -555,8 +566,8 @@ pub fn run_thin_daemon(
             engine: engine.clone(),
             config: Arc::clone(&shared_config),
             paused: Arc::clone(&paused),
-            plugins_dir: paths.plugins_dir.clone(),
-            ocr_worker,
+            ocr_registry: Arc::clone(&ocr_registry),
+            ocr_worker: ocr_worker.clone(),
             ocr_in_flight,
             writes_since_prune: Arc::clone(&writes_since_prune),
             paste_queue: Arc::clone(&paste_queue),
@@ -1033,6 +1044,12 @@ pub fn run_thin_daemon(
                                     &reloaded.app_paste_rules,
                                 );
                                 let _ = engine.update_config(reloaded.clone());
+                                if reloaded.active_ocr_plugin != prev.active_ocr_plugin
+                                    || reloaded.active_ocr_plugin.is_some()
+                                {
+                                    ocr_worker.release_warm_worker();
+                                    ocr_registry.refresh(reloaded.active_ocr_plugin.as_deref());
+                                }
                                 if reloaded.launch_at_startup != prev.launch_at_startup
                                     && let Err(err) = platform
                                         .desktop
