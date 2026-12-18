@@ -8,13 +8,14 @@ use std::sync::{Arc, Mutex};
 use std::time::Instant;
 
 use cbx_engine::{
-    AppPaths, CbxExportStats, CbxImportStats, DEFAULT_HOT_INDEX_SOFT_CAP, DataDirSource,
-    DittoImportStats, MigrationNoticeKind, PlannedStorageSwitch, VaultFailureKind,
+    AppPaths, CbxExportStats, CbxImportStats, CoreEngineActor, DEFAULT_HOT_INDEX_SOFT_CAP,
+    DataDirSource, DittoImportStats, MigrationNoticeKind, PlannedStorageSwitch, VaultFailureKind,
     merge_imported_preferences_for_os, stage_pending_storage_switch, take_last_migration_notice,
 };
 use cbx_model::{
     ClipItemId, ClipboardPayload, ClipboardWriteBatch, ClipboardXError, PlatformCapabilities,
-    PlatformError, SelfUpdateStrategy, StorageError, UpdateReleaseInfo, VaultUnlockPolicy,
+    PlatformError, PortablePreferences, SelfUpdateStrategy, StorageError, UpdateReleaseInfo,
+    VaultUnlockPolicy,
 };
 use cbx_ocr::{InstalledOcrPlugin, supports_automatic_rapidocr_download};
 use cbx_updater::{UpdateApplyOutcome, detect_self_update_strategy};
@@ -31,6 +32,37 @@ use super::{
 
 /// Decrypted `(webdav_password, e2ee_master_passphrase)` pair loaded from the active secret store.
 pub type LoadedSyncCredentials = (Zeroizing<String>, Zeroizing<Vec<u8>>);
+
+/// `Send`-safe plan capturing which vault passphrase mutation to run on a background thread.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct VaultPassphraseChangePlan {
+    pub has_passphrase: bool,
+    pub unlocked: bool,
+    pub cache_trusted: bool,
+}
+
+/// Runs a vault passphrase rotation, attachment, or initialization against `engine`.
+pub fn execute_vault_passphrase_change(
+    engine: &CoreEngineActor,
+    plan: VaultPassphraseChangePlan,
+    current: &[u8],
+    next: &[u8],
+) -> Result<(), VaultFailureKind> {
+    if next.len() < 4 {
+        return Err(VaultFailureKind::PassphraseTooShort);
+    }
+    let res = if plan.has_passphrase {
+        engine.change_vault_passphrase(current, next)
+    } else if plan.unlocked {
+        engine.attach_vault_passphrase_while_unlocked(next)
+    } else {
+        engine.init_vault_with_passphrase(next, plan.cache_trusted)
+    };
+    res.map_err(|err| {
+        tracing::warn!(error = %err, "vault passphrase update failed");
+        VaultFailureKind::classify(&err)
+    })
+}
 
 impl SyncCredentialsStore {
     /// Persists the WebDAV application password and E2EE master passphrase into the active secret store.
@@ -309,28 +341,24 @@ impl AppRuntime {
         })
     }
 
+    /// Snapshots the required vault passphrase mutation path so Argon2id can run off the UI thread.
+    pub fn prepare_vault_passphrase_change(&self) -> VaultPassphraseChangePlan {
+        let snap = self.render_snapshot();
+        VaultPassphraseChangePlan {
+            has_passphrase: snap.vault_has_passphrase,
+            unlocked: snap.vault_unlocked,
+            cache_trusted: self.should_cache_trusted_vault_dek(),
+        }
+    }
+
     /// Rotates an existing vault passphrase or initializes/attaches one when no envelope exists yet.
     pub fn change_or_attach_vault_passphrase(
         &self,
         current: &[u8],
         next: &[u8],
     ) -> Result<(), VaultFailureKind> {
-        if next.len() < 4 {
-            return Err(VaultFailureKind::PassphraseTooShort);
-        }
-        let snap = self.render_snapshot();
-        let res = if snap.vault_has_passphrase {
-            self.engine.change_vault_passphrase(current, next)
-        } else if snap.vault_unlocked {
-            self.engine.attach_vault_passphrase_while_unlocked(next)
-        } else {
-            let cache_trusted = self.should_cache_trusted_vault_dek();
-            self.engine.init_vault_with_passphrase(next, cache_trusted)
-        };
-        res.map_err(|err| {
-            tracing::warn!(error = %err, "vault passphrase update failed");
-            VaultFailureKind::classify(&err)
-        })
+        let plan = self.prepare_vault_passphrase_change();
+        execute_vault_passphrase_change(&self.engine, plan, current, next)
     }
 
     /// Attempts silent unlock via the OS keyring when the current policy permits it.
@@ -422,25 +450,29 @@ impl AppRuntime {
         self.sync_credentials.clear()
     }
 
+    /// Applies optional portable preferences restored from a `.cbx` import and notifies the UI.
+    pub fn apply_imported_cbx_preferences(
+        &self,
+        source_os: Option<cbx_model::OsKind>,
+        restored_cfg_opt: Option<PortablePreferences>,
+    ) {
+        if let Some(restored) = restored_cfg_opt {
+            let local_os = self.platform.capabilities().os_kind();
+            self.update_config(|current| {
+                *current =
+                    merge_imported_preferences_for_os(current, restored, source_os, local_os);
+            });
+        }
+        self.notify_ui(UiEvent::HistoryUpdated);
+    }
+
     pub fn import_cbx(
         &self,
         path: &Path,
         passphrase: Option<&[u8]>,
     ) -> Result<CbxImportStats, ClipboardXError> {
         let (stats, restored_cfg_opt) = self.engine.import_cbx(path, passphrase)?;
-        if let Some(restored) = restored_cfg_opt {
-            let local_os = self.platform.capabilities().os_kind();
-            let archive_source_os = stats.source_os;
-            self.update_config(|current| {
-                *current = merge_imported_preferences_for_os(
-                    current,
-                    restored,
-                    archive_source_os,
-                    local_os,
-                );
-            });
-        }
-        self.notify_ui(UiEvent::HistoryUpdated);
+        self.apply_imported_cbx_preferences(stats.source_os, restored_cfg_opt);
         Ok(stats)
     }
 
@@ -517,14 +549,38 @@ impl AppRuntime {
         self.ocr_plugins.list_installed().unwrap_or_default()
     }
 
+    /// Releases the warm OCR worker and invalidates the availability registry before modifying files.
+    pub fn begin_ocr_plugin_change(&self) {
+        self.ocr_registry.invalidate();
+        self.ocr_worker.release_warm_worker();
+    }
+
+    /// Commits the outcome of an OCR plugin installation on the UI thread, activating the plugin on success.
+    pub fn finish_ocr_plugin_install(
+        &self,
+        install_res: Result<InstalledOcrPlugin, ClipboardXError>,
+    ) -> Result<InstalledOcrPlugin, ClipboardXError> {
+        let installed = match install_res {
+            Ok(plugin) => plugin,
+            Err(err) => {
+                let current_plugin = self.snapshot_config().local.active_ocr_plugin.clone();
+                self.ocr_registry.refresh(current_plugin.as_deref());
+                return Err(err);
+            }
+        };
+        let plugin_id = installed.manifest.id.clone();
+        self.update_config(|c| c.local.active_ocr_plugin = Some(plugin_id.clone()));
+        self.ocr_registry.refresh(Some(&plugin_id));
+        Ok(installed)
+    }
+
     pub fn install_ocr_plugin(
         &self,
         source: &str,
         expected_sha256: Option<&str>,
     ) -> Result<InstalledOcrPlugin, ClipboardXError> {
         let trimmed = source.trim();
-        self.ocr_registry.invalidate();
-        self.ocr_worker.release_warm_worker();
+        self.begin_ocr_plugin_change();
         let install_res = if trimmed.to_ascii_lowercase().starts_with("https://") {
             let sha = expected_sha256.unwrap_or("").trim();
             self.ocr_plugins.install_from_url(trimmed, sha)
@@ -532,18 +588,7 @@ impl AppRuntime {
             self.ocr_plugins
                 .install_from_local_zip(Path::new(trimmed), expected_sha256)
         };
-        let installed = match install_res {
-            Ok(plugin) => plugin,
-            Err(err) => {
-                let current_plugin = self.snapshot_config().local.active_ocr_plugin.clone();
-                self.ocr_registry.refresh(current_plugin.as_deref());
-                return Err(err.into());
-            }
-        };
-        let plugin_id = installed.manifest.id.clone();
-        self.update_config(|c| c.local.active_ocr_plugin = Some(plugin_id.clone()));
-        self.ocr_registry.refresh(Some(&plugin_id));
-        Ok(installed)
+        self.finish_ocr_plugin_install(install_res.map_err(Into::into))
     }
 
     pub fn uninstall_ocr_plugin(&self, plugin_id: &str) -> Result<(), ClipboardXError> {

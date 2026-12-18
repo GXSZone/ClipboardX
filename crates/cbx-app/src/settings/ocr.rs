@@ -28,26 +28,37 @@ impl SettingsView {
             crate::t!("settings.ocr.choose_zip_prompt").into_owned(),
             cx,
             |view, path, cx| {
-                let path_str = path.to_string_lossy();
-                match view.runtime.install_ocr_plugin(&path_str, None) {
-                    Ok(p) => {
-                        let msg = crate::t!(
-                            "settings.ocr.installed_ok",
-                            name = p.manifest.name,
-                            version = p.manifest.version
-                        )
-                        .into_owned();
-                        view.ocr_status = Some(msg.clone());
-                        view.cached_ocr_plugins = view.runtime.list_ocr_plugins();
-                        view.show_feedback_toast(msg, false, cx);
-                    }
-                    Err(err) => {
-                        let msg = err.to_string();
-                        view.ocr_status = Some(msg.clone());
-                        view.show_feedback_toast(msg, true, cx);
-                    }
-                }
-                cx.notify();
+                view.runtime.begin_ocr_plugin_change();
+                let plugins = view.runtime.ocr_plugins.clone();
+                view.run_settings_background_job(
+                    cx,
+                    move || {
+                        plugins
+                            .install_from_local_zip(&path, None)
+                            .map_err(cbx_model::ClipboardXError::from)
+                    },
+                    |view, install_res, cx| {
+                        match view.runtime.finish_ocr_plugin_install(install_res) {
+                            Ok(p) => {
+                                let msg = crate::t!(
+                                    "settings.ocr.installed_ok",
+                                    name = p.manifest.name,
+                                    version = p.manifest.version
+                                )
+                                .into_owned();
+                                view.ocr_status = Some(msg.clone());
+                                view.cached_ocr_plugins = view.runtime.list_ocr_plugins();
+                                view.show_feedback_toast(msg, false, cx);
+                            }
+                            Err(err) => {
+                                let msg = err.to_string();
+                                view.ocr_status = Some(msg.clone());
+                                view.show_feedback_toast(msg, true, cx);
+                            }
+                        }
+                        cx.notify();
+                    },
+                );
             },
         );
     }

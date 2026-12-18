@@ -7,8 +7,8 @@ use std::sync::Arc;
 
 use cbx_model::{AppConfig, LayoutSpec, Locale};
 use cbx_ui_primitives::{
-    AppIcon, ThemePalette, app_icon, inter_font_family, settings_close_button,
-    was_blind_drag_consumed,
+    AppIcon, ThemePalette, app_icon, inter_font_family, reset_blind_drag_click_guard,
+    settings_close_button, was_blind_drag_consumed,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -111,6 +111,9 @@ impl SettingsView {
                             .items_center()
                             .justify_center()
                             .flex_shrink_0()
+                            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                reset_blind_drag_click_guard();
+                            })
                             .on_click(cx.listener(|this, _, _, cx| {
                                 if !was_blind_drag_consumed() {
                                     this.release_notes_expanded = false;
@@ -174,7 +177,7 @@ impl SettingsView {
                         true,
                         palette,
                         cx.listener(|this, _, window, cx| {
-                            (this.on_close)(window, cx);
+                            this.close_settings(window, cx);
                         }),
                     )),
             )
@@ -214,16 +217,10 @@ impl SettingsView {
         let rt_apply = Rc::clone(&self.runtime);
         let rt_dl = Rc::clone(&self.runtime);
         let rt_ignore = Rc::clone(&self.runtime);
-        let on_close_later = Rc::clone(&self.on_close);
 
         let left_actions: AnyElement = if let Some(info) = info_opt {
-            let primary_label = if is_downloading {
-                crate::t!("settings.ocr.connecting_btn").into_owned()
-            } else if is_ready {
-                crate::t!("settings.about.restart_install").into_owned()
-            } else {
-                crate::t!("settings.about.download_btn").into_owned()
-            };
+            let primary_label =
+                super::shared::update_primary_action_label(is_downloading, is_ready);
             let ignore_ver = info.version.clone();
 
             div()
@@ -266,8 +263,8 @@ impl SettingsView {
                         false,
                         false,
                         s,
-                        cx.listener(move |_, _, win, cx| {
-                            on_close_later(win, cx);
+                        cx.listener(|this, _, win, cx| {
+                            this.close_settings(win, cx);
                         }),
                     ))
                     .child(card_action_btn(

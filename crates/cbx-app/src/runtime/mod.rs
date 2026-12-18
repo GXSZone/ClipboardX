@@ -9,7 +9,7 @@ mod maintenance_worker;
 mod ocr_download_worker;
 pub(crate) mod paste_executor;
 mod paste_queue_runtime;
-mod services;
+pub(crate) mod services;
 mod sync_worker;
 mod update_worker;
 

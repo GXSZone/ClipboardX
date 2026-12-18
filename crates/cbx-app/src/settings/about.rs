@@ -316,7 +316,7 @@ impl SettingsView {
 
         let rt_check = Rc::clone(&self.runtime);
         let check_label = if is_checking {
-            crate::t!("settings.ocr.connecting_btn").into_owned()
+            crate::t!("settings.about.connecting_btn").into_owned()
         } else {
             crate::t!("settings.about.check_now").into_owned()
         };
@@ -503,13 +503,7 @@ impl SettingsView {
         let ignore_ver = info.version.clone();
         let dl_info = info;
 
-        let primary_label = if is_downloading {
-            crate::t!("settings.ocr.connecting_btn").into_owned()
-        } else if is_ready {
-            crate::t!("settings.about.restart_install").into_owned()
-        } else {
-            crate::t!("settings.about.download_btn").into_owned()
-        };
+        let primary_label = super::shared::update_primary_action_label(is_downloading, is_ready);
 
         let update_card = div()
             .w_full()
@@ -1242,6 +1236,9 @@ fn external_pill_btn(
             FontWeight::MEDIUM
         })
         .text_color(palette.text_secondary)
+        .on_mouse_down(MouseButton::Left, |_, _, _| {
+            reset_blind_drag_click_guard();
+        })
         .on_click(move |_, _, _| {
             if !was_blind_drag_consumed() {
                 let _ = system.open_external_url(url);

@@ -11,6 +11,7 @@ mod privacy;
 mod release_notes;
 mod release_notes_md;
 mod shared;
+mod state;
 mod storage;
 mod storage_location;
 mod sync_card;
@@ -19,7 +20,6 @@ mod window_sticker;
 
 pub(crate) use sync_card::{format_last_sync_summary, format_relative_sync_age};
 
-use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;
 
@@ -28,9 +28,7 @@ use cbx_model::{
     AppConfig, LayoutSpec, Locale, PlatformCapabilities, SelfUpdateStrategy, SettingsTab,
 };
 use cbx_ocr::InstalledOcrPlugin;
-use cbx_platform::{
-    CapturedHotkeyEvent, HotkeyCaptureSubscription, is_reserved_system_hotkey, parse_hotkey,
-};
+use cbx_platform::{CapturedHotkeyEvent, is_reserved_system_hotkey, parse_hotkey};
 use cbx_ui_primitives::{
     AppIcon, KitIcon, SettingsTypography, ThemePalette, app_icon, brand_app_icon,
     inter_font_family, kit_icon, reset_blind_drag_click_guard, settings_close_button,
@@ -49,7 +47,11 @@ use crate::runtime::{AppRuntime, HotkeySlot, StorageBreakdown};
 
 use self::privacy::push_unique_blacklist_app;
 use self::shared::{CloseCallback, set_input_placeholder, spx, subscribe_enter_submit};
-use self::sync_card::{SyncBusyAction, build_sync_input_entities};
+use self::state::{
+    AppearancePageState, HotkeyPageState, PrivacyPageState, StoragePageState, SyncPageState,
+    VaultPageState,
+};
+use self::sync_card::build_sync_input_entities;
 
 /// Borderless nine-page settings center with a three-group navigation rail and `L1` content island.
 pub struct SettingsView {
@@ -60,50 +62,21 @@ pub struct SettingsView {
     pub(super) release_notes_expanded: bool,
     pub(super) credits_expanded: bool,
     palette: ThemePalette,
-    pub(super) blacklist_input: Entity<InputState>,
-    pub(super) blacklist_adding: bool,
-    pub(super) ignore_regex_input: Entity<InputState>,
-    pub(super) ignore_regex_adding: bool,
-    pub(super) ignore_regex_error: Option<String>,
-    pub(super) ignore_title_input: Entity<InputState>,
-    pub(super) ignore_title_adding: bool,
-    pub(super) running_apps: Vec<String>,
-    pub(super) recording_hotkey: Option<HotkeySlot>,
-    hotkey_capture_guard: Option<Box<dyn HotkeyCaptureSubscription>>,
-    hotkey_capture_epoch: u64,
-    pub(super) hotkey_error: Option<String>,
-    pub(super) vault_old_pass_input: Entity<InputState>,
-    pub(super) vault_new_pass_input: Entity<InputState>,
-    pub(super) vault_pass_changing: bool,
-    pub(super) vault_pass_status: Option<(String, bool)>,
-    pub(super) cbx_pass_input: Entity<InputState>,
-    pub(super) sync_endpoint_input: Entity<InputState>,
-    pub(super) sync_username_input: Entity<InputState>,
-    pub(super) sync_remote_dir_input: Entity<InputState>,
-    pub(super) sync_webdav_pass_input: Entity<InputState>,
-    pub(super) sync_e2ee_pass_input: Entity<InputState>,
-    pub(super) sync_in_progress: bool,
-    pub(in crate::settings) sync_busy_action: Option<SyncBusyAction>,
-    pub(super) sync_activity_guard: Option<crate::runtime::ModalDialogGuard>,
-    pub(super) sync_status: Option<(String, bool)>,
-    pub(super) cached_last_sync_status: Option<cbx_sync::WebDavSyncStatusRecord>,
-    pub(super) retention_action_status: Option<(String, bool)>,
-    pub(super) storage_status: Option<(String, bool)>,
+    pending_secret_sync: bool,
+    privacy: PrivacyPageState,
+    hotkeys: HotkeyPageState,
+    vault: VaultPageState,
+    sync: SyncPageState,
+    storage: StoragePageState,
+    appearance: AppearancePageState,
     pub(super) ocr_status: Option<String>,
     pub(super) feedback_toast: Option<(String, bool)>,
     pub(super) feedback_toast_epoch: u64,
-    pub(super) cached_total_count: u64,
-    pub(super) cached_storage_usage: StorageBreakdown,
-    pub(super) cached_ditto_path: Option<PathBuf>,
-    pub(super) ditto_importing: bool,
     pub(super) cached_ocr_plugins: Vec<InstalledOcrPlugin>,
     pub(super) cached_capabilities: PlatformCapabilities,
     pub(super) cached_update_strategy: SelfUpdateStrategy,
-    pub(super) surface_hex_input: Entity<InputState>,
-    pub(super) accent_hex_input: Entity<InputState>,
     pub(super) external_editor_input: Entity<InputState>,
     pub(super) app_rule_input: Entity<InputState>,
-    pub(super) custom_color_error: Option<String>,
     _subscriptions: Vec<Subscription>,
 }
 
@@ -213,7 +186,7 @@ impl SettingsView {
             window,
             cx,
         );
-        let sync_inputs = build_sync_input_entities(&runtime, &cfg, window, cx);
+        let sync_inputs = build_sync_input_entities(&cfg, window, cx);
 
         let sub = subscribe_enter_submit(&blacklist_input, window, cx, |this, state, win, cx| {
             let trimmed = state.read(cx).value().trim().to_owned();
@@ -222,7 +195,7 @@ impl SettingsView {
                     push_unique_blacklist_app(&mut cfg.portable.app_blacklist, trimmed);
                 });
                 state.update(cx, |s, cx| s.set_value("", win, cx));
-                this.blacklist_adding = false;
+                this.privacy.blacklist_adding = false;
                 cx.notify();
             }
         });
@@ -282,50 +255,60 @@ impl SettingsView {
             release_notes_expanded: false,
             credits_expanded: false,
             palette,
-            blacklist_input,
-            blacklist_adding: false,
-            ignore_regex_input,
-            ignore_regex_adding: false,
-            ignore_regex_error: None,
-            ignore_title_input,
-            ignore_title_adding: false,
-            running_apps,
-            recording_hotkey: None,
-            hotkey_capture_guard: None,
-            hotkey_capture_epoch: 0,
-            hotkey_error: None,
-            vault_old_pass_input,
-            vault_new_pass_input,
-            vault_pass_changing: false,
-            vault_pass_status: None,
-            cbx_pass_input,
-            sync_endpoint_input: sync_inputs.endpoint,
-            sync_username_input: sync_inputs.username,
-            sync_remote_dir_input: sync_inputs.remote_dir,
-            sync_webdav_pass_input: sync_inputs.webdav_pass,
-            sync_e2ee_pass_input: sync_inputs.e2ee_pass,
-            sync_in_progress: false,
-            sync_busy_action: None,
-            sync_activity_guard: None,
-            sync_status: None,
-            cached_last_sync_status,
-            retention_action_status: None,
-            storage_status: None,
+            pending_secret_sync: false,
+            privacy: PrivacyPageState {
+                blacklist_input,
+                blacklist_adding: false,
+                ignore_regex_input,
+                ignore_regex_adding: false,
+                ignore_regex_error: None,
+                ignore_title_input,
+                ignore_title_adding: false,
+                running_apps,
+            },
+            hotkeys: HotkeyPageState::new(),
+            vault: VaultPageState {
+                old_pass_input: vault_old_pass_input,
+                new_pass_input: vault_new_pass_input,
+                pass_changing: false,
+                pass_submitting: false,
+                pass_status: None,
+            },
+            sync: SyncPageState {
+                endpoint_input: sync_inputs.endpoint,
+                username_input: sync_inputs.username,
+                remote_dir_input: sync_inputs.remote_dir,
+                webdav_pass_input: sync_inputs.webdav_pass,
+                e2ee_pass_input: sync_inputs.e2ee_pass,
+                credentials_loaded: false,
+                in_progress: false,
+                busy_action: None,
+                activity_guard: None,
+                status: None,
+                cached_last_status: cached_last_sync_status,
+            },
+            storage: StoragePageState {
+                cbx_pass_input,
+                retention_action_status: None,
+                status: None,
+                cached_total_count: 0,
+                cached_usage: StorageBreakdown::default(),
+                cached_ditto_path: detect_default_ditto_db_path(),
+                ditto_importing: false,
+            },
+            appearance: AppearancePageState {
+                surface_hex_input,
+                accent_hex_input,
+                custom_color_error: None,
+            },
             ocr_status: None,
             feedback_toast: None,
             feedback_toast_epoch: 0,
-            cached_total_count: 0,
-            cached_storage_usage: StorageBreakdown::default(),
-            cached_ditto_path: detect_default_ditto_db_path(),
-            ditto_importing: false,
             cached_ocr_plugins: Vec::new(),
             cached_capabilities,
             cached_update_strategy,
-            surface_hex_input,
-            accent_hex_input,
             external_editor_input,
             app_rule_input,
-            custom_color_error: None,
             _subscriptions: vec![
                 sub,
                 sub_ignore_regex,
@@ -351,7 +334,7 @@ impl SettingsView {
 
     /// Lightweight refresh of the persisted latest WebDAV sync summary (zero disk tree scan).
     pub fn refresh_last_sync_status(&mut self) {
-        self.cached_last_sync_status = self.runtime.load_last_webdav_sync_status();
+        self.sync.cached_last_status = self.runtime.load_last_webdav_sync_status();
     }
 
     /// Displays a transient floating notification pill anchored at the bottom of the Settings
@@ -383,26 +366,48 @@ impl SettingsView {
     /// Switches the settings center to `tab`, clearing transient inline forms and full-island reader mode.
     pub fn select_tab(&mut self, tab: SettingsTab, cx: &mut Context<'_, Self>) {
         self.sync_external_editor_input(cx);
+        let tab_changed = self.active_tab != tab;
         self.active_tab = tab;
         self.release_notes_expanded = false;
         self.credits_expanded = false;
-        self.retention_action_status = None;
-        self.storage_status = None;
         self.feedback_toast = None;
-        if !self.sync_in_progress {
-            self.sync_status = None;
-        }
         self.ocr_status = None;
-        self.blacklist_adding = false;
-        self.ignore_regex_adding = false;
-        self.ignore_regex_error = None;
-        self.ignore_title_adding = false;
-        self.stop_hotkey_recording();
-        self.hotkey_error = None;
-        self.vault_pass_changing = false;
-        self.vault_pass_status = None;
+        self.privacy.clear_transient();
+        self.hotkeys.clear_transient();
+        self.vault.clear_transient();
+        self.sync.clear_transient();
+        self.storage.clear_transient();
+        self.appearance.clear_transient();
+        if tab_changed || tab == SettingsTab::StorageBackup {
+            self.pending_secret_sync = true;
+        }
         self.refresh_tab_metrics(tab);
         cx.notify();
+    }
+
+    fn sync_sensitive_inputs_for_tab(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        if !self.pending_secret_sync {
+            return;
+        }
+        self.pending_secret_sync = false;
+        if self.active_tab == SettingsTab::StorageBackup {
+            self.load_sync_secret_inputs_if_needed(window, cx);
+        } else {
+            self.sync.clear_secrets(window, cx);
+            self.storage.clear_secrets(window, cx);
+        }
+        if self.active_tab != SettingsTab::AccountVault {
+            self.vault.clear_secrets(window, cx);
+        }
+    }
+
+    /// Wipes every resident password input before closing the settings view.
+    pub(super) fn close_settings(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
+        self.sync.clear_secrets(window, cx);
+        self.storage.clear_secrets(window, cx);
+        self.vault.clear_secrets(window, cx);
+        self.pending_secret_sync = false;
+        (self.on_close)(window, cx);
     }
 
     /// Switches directly into the full-island Markdown release notes reader on the About page.
@@ -416,10 +421,10 @@ impl SettingsView {
         self.cached_capabilities = self.runtime.capabilities();
         match tab {
             SettingsTab::StorageBackup => {
-                self.cached_total_count = self.runtime.render_snapshot().total_clip_count;
-                self.cached_storage_usage = self.runtime.storage_breakdown();
-                self.cached_ditto_path = detect_default_ditto_db_path();
-                self.cached_last_sync_status = self.runtime.load_last_webdav_sync_status();
+                self.storage.cached_total_count = self.runtime.render_snapshot().total_clip_count;
+                self.storage.cached_usage = self.runtime.storage_breakdown();
+                self.storage.cached_ditto_path = detect_default_ditto_db_path();
+                self.sync.cached_last_status = self.runtime.load_last_webdav_sync_status();
             }
             SettingsTab::OcrPlugins => {
                 self.cached_ocr_plugins = self.runtime.list_ocr_plugins();
@@ -428,7 +433,7 @@ impl SettingsView {
                 self.cached_update_strategy = self.runtime.self_update_strategy();
             }
             SettingsTab::GeneralPaste | SettingsTab::PrivacyFilter => {
-                self.running_apps = self
+                self.privacy.running_apps = self
                     .runtime
                     .platform
                     .window_focus
@@ -451,27 +456,27 @@ impl SettingsView {
     pub fn refresh_locale_placeholders(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) {
         for (input, text) in [
             (
-                &self.blacklist_input,
+                &self.privacy.blacklist_input,
                 crate::t!("settings.vault_privacy.blacklist_placeholder").into_owned(),
             ),
             (
-                &self.ignore_regex_input,
+                &self.privacy.ignore_regex_input,
                 crate::t!("settings.vault_privacy.ignore_regex_placeholder").into_owned(),
             ),
             (
-                &self.ignore_title_input,
+                &self.privacy.ignore_title_input,
                 crate::t!("settings.vault_privacy.ignore_titles_placeholder").into_owned(),
             ),
             (
-                &self.cbx_pass_input,
+                &self.storage.cbx_pass_input,
                 crate::t!("settings.storage.cbx_pass_placeholder").into_owned(),
             ),
             (
-                &self.vault_old_pass_input,
+                &self.vault.old_pass_input,
                 crate::t!("settings.vault_privacy.old_pass_placeholder").into_owned(),
             ),
             (
-                &self.vault_new_pass_input,
+                &self.vault.new_pass_input,
                 crate::t!("settings.vault_privacy.new_pass_placeholder").into_owned(),
             ),
             (
@@ -510,27 +515,35 @@ impl SettingsView {
         crate::focus_driver::focus_text_input(&self.external_editor_input, None, window, cx);
     }
 
-    fn has_active_ime_composition(&self, cx: &App) -> bool {
+    /// Single source of truth listing every text input inside the settings center.
+    fn all_inputs(&self) -> [&Entity<InputState>; 15] {
         [
-            &self.blacklist_input,
-            &self.ignore_regex_input,
-            &self.cbx_pass_input,
-            &self.vault_old_pass_input,
-            &self.vault_new_pass_input,
-            &self.surface_hex_input,
-            &self.accent_hex_input,
+            &self.privacy.blacklist_input,
+            &self.privacy.ignore_regex_input,
+            &self.privacy.ignore_title_input,
+            &self.vault.old_pass_input,
+            &self.vault.new_pass_input,
+            &self.sync.endpoint_input,
+            &self.sync.username_input,
+            &self.sync.remote_dir_input,
+            &self.sync.webdav_pass_input,
+            &self.sync.e2ee_pass_input,
+            &self.storage.cbx_pass_input,
+            &self.appearance.surface_hex_input,
+            &self.appearance.accent_hex_input,
             &self.external_editor_input,
             &self.app_rule_input,
         ]
-        .into_iter()
-        .any(|input| input.read(cx).is_composing())
-            || self.has_sync_ime_composition(cx)
+    }
+
+    fn has_active_ime_composition(&self, cx: &App) -> bool {
+        self.all_inputs()
+            .into_iter()
+            .any(|input| input.read(cx).is_composing())
     }
 
     pub(super) fn stop_hotkey_recording(&mut self) {
-        self.recording_hotkey = None;
-        self.hotkey_capture_guard = None;
-        self.hotkey_capture_epoch = self.hotkey_capture_epoch.wrapping_add(1);
+        self.hotkeys.stop_recording();
     }
 
     pub(super) fn begin_hotkey_recording(
@@ -539,8 +552,8 @@ impl SettingsView {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        self.hotkey_error = None;
-        if self.recording_hotkey == Some(slot) {
+        self.hotkeys.error = None;
+        if self.hotkeys.recording_hotkey == Some(slot) {
             self.stop_hotkey_recording();
             self.focus_self(window, cx);
             cx.notify();
@@ -548,12 +561,12 @@ impl SettingsView {
         }
 
         self.stop_hotkey_recording();
-        self.recording_hotkey = Some(slot);
+        self.hotkeys.recording_hotkey = Some(slot);
         self.focus_self(window, cx);
 
         if let Some(guard) = self.runtime.start_hotkey_capture() {
-            self.hotkey_capture_guard = Some(guard);
-            let epoch = self.hotkey_capture_epoch;
+            self.hotkeys.capture_guard = Some(guard);
+            let epoch = self.hotkeys.capture_epoch;
             cx.spawn(async move |this, cx| {
                 loop {
                     cx.background_executor()
@@ -561,10 +574,10 @@ impl SettingsView {
                         .await;
                     let keep_running = this
                         .update(cx, |view, cx| {
-                            if view.hotkey_capture_epoch != epoch {
+                            if view.hotkeys.capture_epoch != epoch {
                                 return false;
                             }
-                            let Some(active_slot) = view.recording_hotkey else {
+                            let Some(active_slot) = view.hotkeys.recording_hotkey else {
                                 view.stop_hotkey_recording();
                                 return false;
                             };
@@ -579,7 +592,7 @@ impl SettingsView {
                                 return false;
                             }
                             let mut captured = None;
-                            if let Some(guard) = view.hotkey_capture_guard.as_ref() {
+                            if let Some(guard) = view.hotkeys.capture_guard.as_ref() {
                                 while let Some(ev) = guard.try_recv() {
                                     captured = Some(ev);
                                 }
@@ -590,7 +603,8 @@ impl SettingsView {
                                 view.apply_captured_hotkey_event(active_slot, ev);
                                 cx.notify();
                             }
-                            view.recording_hotkey.is_some() && view.hotkey_capture_guard.is_some()
+                            view.hotkeys.recording_hotkey.is_some()
+                                && view.hotkeys.capture_guard.is_some()
                         })
                         .unwrap_or(false);
                     if !keep_running {
@@ -608,20 +622,20 @@ impl SettingsView {
         match event {
             CapturedHotkeyEvent::Cancelled => {
                 self.stop_hotkey_recording();
-                self.hotkey_error = None;
+                self.hotkeys.error = None;
             }
             CapturedHotkeyEvent::MissingModifier => {
-                self.hotkey_error =
+                self.hotkeys.error =
                     Some(crate::t!("settings.general.hotkey_err_missing_modifier").into_owned());
             }
             CapturedHotkeyEvent::ReservedBlocked(spec) => {
                 self.stop_hotkey_recording();
-                self.hotkey_error = Some(
+                self.hotkeys.error = Some(
                     crate::t!("settings.general.hotkey_err_reserved", hotkey = spec).into_owned(),
                 );
             }
             CapturedHotkeyEvent::Unsupported(raw) => {
-                self.hotkey_error = Some(
+                self.hotkeys.error = Some(
                     crate::t!("settings.general.hotkey_err_unsupported", key = raw).into_owned(),
                 );
             }
@@ -629,7 +643,7 @@ impl SettingsView {
                 // Release the capture hook before registering the new runtime hotkey or hook.
                 self.stop_hotkey_recording();
                 if is_reserved_system_hotkey(&spec) {
-                    self.hotkey_error = Some(
+                    self.hotkeys.error = Some(
                         crate::t!("settings.general.hotkey_err_reserved", hotkey = spec)
                             .into_owned(),
                     );
@@ -637,10 +651,10 @@ impl SettingsView {
                 }
                 match self.runtime.update_hotkey(slot, spec) {
                     Ok(()) => {
-                        self.hotkey_error = None;
+                        self.hotkeys.error = None;
                     }
                     Err(err) => {
-                        self.hotkey_error = Some(
+                        self.hotkeys.error = Some(
                             crate::t!("settings.general.hotkey_err_conflict", reason = err)
                                 .into_owned(),
                         );
@@ -660,15 +674,15 @@ impl SettingsView {
             return;
         }
 
-        if let Some(slot) = self.recording_hotkey {
-            if self.hotkey_capture_guard.is_some() {
+        if let Some(slot) = self.hotkeys.recording_hotkey {
+            if self.hotkeys.capture_guard.is_some() {
                 cx.stop_propagation();
                 return;
             }
             let key = ev.keystroke.key.as_str();
             if key == "escape" {
                 self.stop_hotkey_recording();
-                self.hotkey_error = None;
+                self.hotkeys.error = None;
                 cx.notify();
                 cx.stop_propagation();
                 return;
@@ -678,14 +692,14 @@ impl SettingsView {
                     cx.stop_propagation();
                 }
                 RecordedHotkeyOutcome::MissingModifier => {
-                    self.hotkey_error = Some(
+                    self.hotkeys.error = Some(
                         crate::t!("settings.general.hotkey_err_missing_modifier").into_owned(),
                     );
                     cx.notify();
                     cx.stop_propagation();
                 }
                 RecordedHotkeyOutcome::Unsupported(raw) => {
-                    self.hotkey_error = Some(
+                    self.hotkeys.error = Some(
                         crate::t!("settings.general.hotkey_err_unsupported", key = raw)
                             .into_owned(),
                     );
@@ -702,17 +716,11 @@ impl SettingsView {
         }
 
         if ev.keystroke.key.as_str() == "escape" {
-            let dismissed_inline = if self.blacklist_adding
-                || self.ignore_regex_adding
-                || self.ignore_title_adding
-            {
-                self.blacklist_adding = false;
-                self.ignore_regex_adding = false;
-                self.ignore_regex_error = None;
-                self.ignore_title_adding = false;
+            let dismissed_inline = if self.privacy.has_open_inline_form() {
+                self.privacy.clear_transient();
                 true
-            } else if self.vault_pass_changing {
-                self.vault_pass_changing = false;
+            } else if self.vault.pass_changing {
+                self.vault.pass_changing = false;
                 true
             } else if self.active_tab == SettingsTab::AboutUpdates && self.credits_expanded {
                 self.credits_expanded = false;
@@ -727,7 +735,7 @@ impl SettingsView {
                 self.focus_self(window, cx);
                 cx.notify();
             } else {
-                (self.on_close)(window, cx);
+                self.close_settings(window, cx);
             }
             cx.stop_propagation();
         }
@@ -785,7 +793,7 @@ impl SettingsView {
                                     })
                                     .on_click(cx.listener(|this, _, window, cx| {
                                         if !was_blind_drag_consumed() {
-                                            (this.on_close)(window, cx);
+                                            this.close_settings(window, cx);
                                         }
                                     }))
                                     .child(kit_icon(
@@ -864,6 +872,9 @@ impl SettingsView {
                                                 .items_center()
                                                 .justify_between()
                                                 .gap(px(spx(s, 7.0)))
+                                                .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                                    reset_blind_drag_click_guard();
+                                                })
                                                 .on_click(cx.listener(move |this, _, _, cx| {
                                                     if !was_blind_drag_consumed()
                                                         && (this.active_tab != tab
@@ -983,7 +994,8 @@ impl SettingsView {
 
 impl Render for SettingsView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
-        if self.recording_hotkey.is_some() && !window.is_window_active() {
+        self.sync_sensitive_inputs_for_tab(window, cx);
+        if self.hotkeys.recording_hotkey.is_some() && !window.is_window_active() {
             self.stop_hotkey_recording();
         }
         let palette = self.palette.clone();
@@ -1071,7 +1083,7 @@ impl Render for SettingsView {
                             true,
                             &palette,
                             cx.listener(|this, _, window, cx| {
-                                (this.on_close)(window, cx);
+                                this.close_settings(window, cx);
                             }),
                         )),
                 )
@@ -1211,6 +1223,9 @@ fn sidebar_locale_seg(
             palette.accent_blue
         } else {
             palette.text_tertiary
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, _| {
+            reset_blind_drag_click_guard();
         })
         .on_click(move |ev, win, cx| {
             if !was_blind_drag_consumed() {

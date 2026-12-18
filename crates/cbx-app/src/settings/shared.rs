@@ -401,6 +401,17 @@ pub(super) fn vertical_seg_subcard(
         .into_any_element()
 }
 
+/// Shared localized label for the primary self-update action button across About and Release Notes.
+pub(super) fn update_primary_action_label(is_downloading: bool, is_ready: bool) -> String {
+    if is_downloading {
+        crate::t!("settings.about.connecting_btn").into_owned()
+    } else if is_ready {
+        crate::t!("settings.about.restart_install").into_owned()
+    } else {
+        crate::t!("settings.about.download_btn").into_owned()
+    }
+}
+
 /// Updates the localized placeholder text on a single `InputState` entity.
 pub(super) fn set_input_placeholder(
     input: &Entity<InputState>,
@@ -499,6 +510,46 @@ impl SettingsView {
             })
             .collect();
         segmented_track_bar(id, spec, bold_weight, items, palette)
+    }
+
+    /// Runs a blocking storage, OCR, or cryptographic task on the background executor while holding
+    /// a modal guard so ephemeral UI workers never exit before completion, then delivers the result
+    /// back to the UI thread.
+    pub(super) fn run_settings_background_job<T: Send + 'static>(
+        &self,
+        cx: &mut Context<'_, Self>,
+        work: impl FnOnce() -> T + Send + 'static,
+        on_done: impl FnOnce(&mut Self, T, &mut Context<'_, Self>) + 'static,
+    ) {
+        let modal_guard = self.runtime.enter_modal_dialog();
+        cx.spawn(async move |this, cx| {
+            let _modal_guard = modal_guard;
+            let result = cx.background_executor().spawn(async move { work() }).await;
+            let _ = this.update(cx, |view, cx| {
+                on_done(view, result, cx);
+            });
+        })
+        .detach();
+    }
+
+    /// Variant of [`Self::run_settings_background_job`] that preserves `&mut Window` access on
+    /// completion so callers can clear inputs or move keyboard focus.
+    pub(super) fn run_settings_background_job_in<T: Send + 'static>(
+        &self,
+        window: &mut Window,
+        cx: &mut Context<'_, Self>,
+        work: impl FnOnce() -> T + Send + 'static,
+        on_done: impl FnOnce(&mut Self, T, &mut Window, &mut Context<'_, Self>) + 'static,
+    ) {
+        let modal_guard = self.runtime.enter_modal_dialog();
+        cx.spawn_in(window, async move |this, cx| {
+            let _modal_guard = modal_guard;
+            let result = cx.background_executor().spawn(async move { work() }).await;
+            let _ = this.update_in(cx, |view, window, cx| {
+                on_done(view, result, window, cx);
+            });
+        })
+        .detach();
     }
 
     /// Opens a modal-guarded single-path OS picker and runs `on_selected` on the UI thread if confirmed.

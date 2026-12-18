@@ -682,6 +682,7 @@ settings:
     release_notes_title: "Release Changelog"
     check_now: "Check Updates"
     checking: "Checking GitHub Releases..."
+    connecting_btn: "Connecting..."
     download_btn: "Download"
     downloading: "Downloading & verifying Ed25519 + SHA-256..."
     restart_install: "Restart"
