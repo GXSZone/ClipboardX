@@ -833,9 +833,10 @@ impl SyncTransport for WebDavTransport {
             .header("Content-Type", "application/xml; charset=utf-8")
             .body(PROPFIND_NODE_META_XML.as_bytes())
             .map_err(|err| SyncError::Transport(format!("build WebDAV PROPFIND failed: {err}")))?;
-        let Ok(resp) = self.agent.run(req) else {
-            return Ok(Vec::new());
-        };
+        let resp = self
+            .agent
+            .run(req)
+            .map_err(|err| SyncError::Transport(format!("WebDAV PROPFIND failed: {err}")))?;
         let status = resp.status().as_u16();
         let retry_after = resp
             .headers()
@@ -1246,7 +1247,7 @@ mod tests {
     fn counterexample_webdav_429_parses_retry_after_into_rate_limited_error()
     -> Result<(), Box<dyn std::error::Error>> {
         use std::io::{Read, Write};
-        use std::net::TcpListener;
+        use std::net::{Shutdown, TcpListener};
 
         assert_eq!(parse_retry_after_secs(Some("42")), 42);
         assert_eq!(parse_retry_after_secs(Some("0")), MIN_RATE_LIMIT_RETRY_SECS);
@@ -1261,10 +1262,42 @@ mod tests {
         let server = std::thread::spawn(move || {
             if let Ok((mut stream, _)) = listener.accept() {
                 let _ = stream.set_read_timeout(Some(Duration::from_secs(2)));
-                let mut buf = [0u8; 1024];
-                let _ = stream.read(&mut buf);
+                // Drain full HTTP headers and Content-Length body before responding/closing so
+                // Windows loopback Winsock never sends TCP RST on unread request payload bytes.
+                let mut req_buf = Vec::new();
+                let mut tmp = [0u8; 1024];
+                let mut header_end = None;
+                let mut content_len = 0usize;
+                while req_buf.len() < 16 * 1024 {
+                    match stream.read(&mut tmp) {
+                        Ok(0) | Err(_) => break,
+                        Ok(n) => {
+                            req_buf.extend_from_slice(&tmp[..n]);
+                            if header_end.is_none()
+                                && let Some(pos) = req_buf.windows(4).position(|w| w == b"\r\n\r\n")
+                            {
+                                header_end = Some(pos + 4);
+                                let head = String::from_utf8_lossy(&req_buf[..pos]);
+                                for line in head.lines() {
+                                    if let Some((k, v)) = line.split_once(':')
+                                        && k.trim().eq_ignore_ascii_case("content-length")
+                                    {
+                                        content_len = v.trim().parse::<usize>().unwrap_or(0);
+                                    }
+                                }
+                            }
+                            if let Some(end) = header_end
+                                && req_buf.len() >= end + content_len
+                            {
+                                break;
+                            }
+                        }
+                    }
+                }
                 let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 75\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
                 let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.flush();
+                let _ = stream.shutdown(Shutdown::Write);
             }
         });
 
@@ -1276,13 +1309,34 @@ mod tests {
         )?;
         let err = transport.list_dir_entries("nodes").err();
         let _ = server.join();
-        assert!(matches!(
-            err,
-            Some(SyncError::RateLimited {
-                retry_after_secs: 75,
-                ..
-            })
-        ));
+        assert!(
+            matches!(
+                err,
+                Some(SyncError::RateLimited {
+                    retry_after_secs: 75,
+                    ..
+                })
+            ),
+            "expected RateLimited(75), got {err:?}"
+        );
         Ok(())
+    }
+
+    #[test]
+    fn property_parse_retry_after_secs_always_clamps_to_safe_bounds() {
+        use proptest::prelude::*;
+        let mut runner = proptest::test_runner::TestRunner::new(proptest::test_runner::Config {
+            cases: 128,
+            failure_persistence: None,
+            ..Default::default()
+        });
+        let strat = proptest::option::of(any::<String>());
+        let result = runner.run(&strat, |raw| {
+            let secs = parse_retry_after_secs(raw.as_deref());
+            prop_assert!(secs >= MIN_RATE_LIMIT_RETRY_SECS);
+            prop_assert!(secs <= MAX_RATE_LIMIT_RETRY_SECS);
+            Ok(())
+        });
+        assert!(result.is_ok(), "proptest failed: {result:?}");
     }
 }
