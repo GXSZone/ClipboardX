@@ -62,12 +62,16 @@ fn insert_text(store: &HistoryStore, text: &str, app: &str, ts: i64) -> cbx_mode
             text.as_bytes().to_vec(),
         )],
     };
-    store.upsert_item(&rec).unwrap_or(cbx_model::ClipItemId(0))
+    store
+        .clips()
+        .upsert_item(&rec)
+        .unwrap_or(cbx_model::ClipItemId(0))
 }
 
 fn active_state_projection(store: &HistoryStore) -> BTreeMap<String, (String, String, bool)> {
     let mut map = BTreeMap::new();
     for item in store
+        .clips()
         .query_summary_rows_only(FilterTab::All, None, false, 128)
         .unwrap_or_default()
     {
@@ -96,8 +100,8 @@ fn formal_three_node_sync_converges_identically_under_reordered_and_repeated_syn
         "AlphaEditor",
         1_750_000_010_000,
     );
-    let _ = node_a.update_alias(id_a1, "AlphaAliasMarker");
-    let _ = node_a.toggle_favorite(id_a1);
+    let _ = node_a.clips().update_alias(id_a1, "AlphaAliasMarker");
+    let _ = node_a.clips().toggle_favorite(id_a1);
 
     let id_b1 = insert_text(
         &node_b,
@@ -111,7 +115,7 @@ fn formal_three_node_sync_converges_identically_under_reordered_and_repeated_syn
         "BetaTerminal",
         1_750_000_025_000,
     );
-    let _ = node_b.delete_item(id_b2);
+    let _ = node_b.clips().delete_item(id_b2);
 
     let _id_c1 = insert_text(
         &node_c,

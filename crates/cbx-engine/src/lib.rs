@@ -12,7 +12,9 @@
 
 pub mod actor;
 pub mod archive;
+pub mod clip_ops;
 pub mod coalescer;
+pub mod cold_query;
 pub mod config;
 pub mod ditto;
 pub mod engine;
@@ -29,11 +31,8 @@ pub mod redaction;
 pub mod search;
 mod search_match;
 pub mod semantic;
-pub mod service;
-mod service_ingest;
 #[cfg(feature = "sync")]
 pub mod service_sync;
-pub mod service_tags;
 pub mod snapshot;
 pub mod storage_migration;
 pub mod text_hygiene;
@@ -50,7 +49,13 @@ pub use cbx_sync::{
     LanSharedClip, QrEcLevel, QrMatrix, SyncDirection, SyncError, SyncRunReport, SyncTransport,
     WebDavTransport, encode_qr_code,
 };
+pub use clip_ops::{
+    DeletedClipSnapshot, UndoCaptureBudget, capture_item_for_undo, capture_items_for_undo_bounded,
+    create_text_item, ingest_event, ingest_event_detailed, load_merged_plain_text,
+    purge_expired_otp_at, restore_deleted_item, update_item_text,
+};
 pub use coalescer::{ClipboardCoalescer, CoalesceDecision};
+pub use cold_query::{query_summaries, query_summaries_with_search_context};
 pub use config::ConfigStore;
 pub use ditto::{DittoImportStats, convert_dib_to_png_isolated, import_ditto_database};
 pub use engine::{
@@ -99,7 +104,6 @@ pub use semantic::{
     is_curl_command, is_email, is_ip_address, is_sql_statement, is_tracking_query_key,
     mask_sensitive_text, parse_cron_expression, shannon_entropy,
 };
-pub use service::{ClipboardService, DeletedClipSnapshot, UndoCaptureBudget};
 #[cfg(feature = "sync")]
 pub use service_sync::LAN_QUICK_DROP_SOURCE_APP;
 #[cfg(feature = "sync")]

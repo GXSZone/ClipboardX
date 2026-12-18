@@ -4,7 +4,7 @@
 use std::fs;
 use std::sync::Arc;
 
-use cbx_engine::{CbxArchive, ClipboardService, VaultService, merge_imported_preferences_for_os};
+use cbx_engine::{CbxArchive, VaultService, merge_imported_preferences_for_os};
 use cbx_model::{
     AppConfig, CapturedClipboardEvent, ClipboardPayload, FilterTab, OsKind, PortablePreferences,
     SecretStore, StorageError, UpdateChannel, VaultEntryDraft, VaultUnlockPolicy,
@@ -58,29 +58,29 @@ fn encrypted_cbx_archive_roundtrip_preserves_history_groups_and_vault_without_pl
 
     let src_blobs = BlobStore::new(src_dir.join("blobs"))?;
     let src_history = HistoryStore::open(&src_dir.join("history.db"), Arc::new(src_blobs))?;
-    let src_svc = ClipboardService::new(src_history.clone());
+    let src_svc = src_history.clone();
 
-    let gid = src_svc.create_group("DesignTokens")?;
+    let gid = src_svc.taxonomy().create_group("DesignTokens", 0)?;
     let cfg = AppConfig::default();
     let clip_secret = "SecretArchiveContent#9988";
-    let clip_id = src_svc
-        .ingest_event(
-            CapturedClipboardEvent {
-                payload: ClipboardPayload::Text {
-                    plain: clip_secret.to_owned(),
-                },
-                native_formats: Vec::new(),
-                source_app_name: Some("Editor".to_owned()),
-                source_app_id: None,
-                source_window_title: None,
-                captured_at_ms: 123_456,
+    let clip_id = cbx_engine::ingest_event(
+        &src_svc,
+        CapturedClipboardEvent {
+            payload: ClipboardPayload::Text {
+                plain: clip_secret.to_owned(),
             },
-            &cfg,
-        )?
-        .ok_or("expected ingested clip id")?;
-    src_svc.toggle_favorite(clip_id)?;
-    src_svc.update_alias(clip_id, "Brand Color")?;
-    src_svc.assign_group(clip_id, Some(gid))?;
+            native_formats: Vec::new(),
+            source_app_name: Some("Editor".to_owned()),
+            source_app_id: None,
+            source_window_title: None,
+            captured_at_ms: 123_456,
+        },
+        &cfg,
+    )?
+    .ok_or("expected ingested clip id")?;
+    src_svc.clips().toggle_favorite(clip_id)?;
+    src_svc.clips().update_alias(clip_id, "Brand Color")?;
+    src_svc.taxonomy().assign_group(clip_id, Some(gid))?;
 
     let src_vault = VaultService::new(
         VaultStore::new(src_dir.join("vault.db")),
@@ -146,8 +146,9 @@ fn encrypted_cbx_archive_roundtrip_preserves_history_groups_and_vault_without_pl
     assert_eq!(import_stats.groups_created, 1);
     assert_eq!(import_stats.vault_imported, 1);
 
-    let dst_svc = ClipboardService::new(dst_history.clone());
-    let imported_items = dst_svc.query_summaries(FilterTab::Favorites, None, "", true, 10)?;
+    let dst_svc = dst_history.clone();
+    let imported_items =
+        cbx_engine::query_summaries(&dst_svc, FilterTab::Favorites, None, "", true, 10)?;
     assert_eq!(imported_items.len(), 1);
     assert_eq!(imported_items[0].alias, "Brand Color");
     assert!(imported_items[0].group_id.is_some());
@@ -387,7 +388,7 @@ fn counterexample_cbx_v2_archive_roundtrips_large_richtext_formats_tags_and_deri
 
     let src_blobs = BlobStore::new(src_dir.join("blobs"))?;
     let src_history = HistoryStore::open(&src_dir.join("history.db"), Arc::new(src_blobs))?;
-    let src_svc = ClipboardService::new(src_history.clone());
+    let src_svc = src_history.clone();
 
     let large_html = format!(
         "<section>{}</section>",
@@ -401,29 +402,31 @@ fn counterexample_cbx_v2_archive_roundtrips_large_richtext_formats_tags_and_deri
     assert!(large_html.len() > 64 * 1024);
     assert!(large_rtf.len() > 64 * 1024);
 
-    let clip_id = src_svc
-        .ingest_event(
-            CapturedClipboardEvent {
-                payload: ClipboardPayload::RichText {
-                    plain: plain.to_owned(),
-                    html: Some(large_html.clone()),
-                    rtf: Some(large_rtf.clone()),
-                },
-                native_formats: Vec::new(),
-                source_app_name: Some("Docs".to_owned()),
-                source_app_id: None,
-                source_window_title: None,
-                captured_at_ms: 99_000,
+    let clip_id = cbx_engine::ingest_event(
+        &src_svc,
+        CapturedClipboardEvent {
+            payload: ClipboardPayload::RichText {
+                plain: plain.to_owned(),
+                html: Some(large_html.clone()),
+                rtf: Some(large_rtf.clone()),
             },
-            &AppConfig::default(),
-        )?
-        .ok_or("expected ingested large richtext clip")?;
-    src_history.set_item_tags(
+            native_formats: Vec::new(),
+            source_app_name: Some("Docs".to_owned()),
+            source_app_id: None,
+            source_window_title: None,
+            captured_at_ms: 99_000,
+        },
+        &AppConfig::default(),
+    )?
+    .ok_or("expected ingested large richtext clip")?;
+    src_history.taxonomy().set_item_tags(
         clip_id,
         &["#quarterly".to_owned(), "#finance".to_owned()],
         99_100,
     )?;
-    src_svc.set_derived_text(clip_id, Some("Cleaned Quarterly Summary"))?;
+    src_svc
+        .clips()
+        .set_derived_text(clip_id, Some("Cleaned Quarterly Summary"), 0)?;
 
     let exp = CbxArchive::export_to_path(&cbx_path, &src_history, None, Some(b"v2-pass-2026"))?;
     assert_eq!(exp.history_exported, 1);
@@ -434,11 +437,11 @@ fn counterexample_cbx_v2_archive_roundtrips_large_richtext_formats_tags_and_deri
     let imp = CbxArchive::import_from_path(&cbx_path, &dst_history, None, Some(b"v2-pass-2026"))?;
     assert_eq!(imp.history_imported, 1);
 
-    let dst_svc = ClipboardService::new(dst_history);
-    let rows = dst_svc.query_summaries(FilterTab::All, None, "", false, 10)?;
+    let dst_svc = dst_history;
+    let rows = cbx_engine::query_summaries(&dst_svc, FilterTab::All, None, "", false, 10)?;
     assert_eq!(rows.len(), 1);
     let imported_id = rows[0].id;
-    let imported = dst_svc.get_item(imported_id)?;
+    let imported = dst_svc.clips().get_item(imported_id)?;
     assert_eq!(
         imported.summary.tags,
         vec!["finance".to_owned(), "quarterly".to_owned()]
@@ -448,16 +451,22 @@ fn counterexample_cbx_v2_archive_roundtrips_large_richtext_formats_tags_and_deri
         Some("Cleaned Quarterly Summary")
     );
     assert_eq!(
-        dst_svc.load_payload_for_paste(imported_id, false)?,
+        dst_svc
+            .clips()
+            .load_write_batch(imported_id, false, None)?
+            .primary,
         ClipboardPayload::Text {
             plain: "Cleaned Quarterly Summary".to_owned(),
         }
     );
 
     // Clearing derived_text reveals the intact >64 KiB HTML and RTF representations restored via CAS blobs.
-    dst_svc.set_derived_text(imported_id, None)?;
+    dst_svc.clips().set_derived_text(imported_id, None, 0)?;
     assert_eq!(
-        dst_svc.load_payload_for_paste(imported_id, false)?,
+        dst_svc
+            .clips()
+            .load_write_batch(imported_id, false, None)?
+            .primary,
         ClipboardPayload::RichText {
             plain: plain.to_owned(),
             html: Some(large_html),

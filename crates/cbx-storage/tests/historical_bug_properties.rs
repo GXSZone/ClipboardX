@@ -118,13 +118,13 @@ proptest! {
                 created_at_ms: rec.timestamp_ms,
             };
             if op == 0 {
-                store.import_item_with_options(&rec, &opts)?;
+                store.clips().import_item_with_options(&rec, &opts)?;
             }
-            let id = store.upsert_item(&rec)?;
+            let id = store.clips().upsert_item(&rec)?;
             let pos = expected.iter().position(|&p| p == id);
             match op {
                 0 | 1 => {
-                    store.import_item_with_options(&rec, &opts)?;
+                    store.clips().import_item_with_options(&rec, &opts)?;
                     if pos.is_none() {
                         expected.insert(((rank.max(1) - 1) as usize).min(expected.len()), id);
                     }
@@ -133,10 +133,10 @@ proptest! {
                     if pos.is_none() {
                         expected.push(id);
                     }
-                    prop_assert_eq!(store.pin_item(id)?, pos.map_or(expected.len(), |p| p + 1) as i64);
+                    prop_assert_eq!(store.clips().pin_item(id)?, pos.map_or(expected.len(), |p| p + 1) as i64);
                 }
                 3 => {
-                    prop_assert_eq!(store.unpin_item(id)?, pos.is_some());
+                    prop_assert_eq!(store.clips().unpin_item(id)?, pos.is_some());
                     expected.retain(|&p| p != id);
                 }
                 4 => {
@@ -147,21 +147,21 @@ proptest! {
                         expected.insert(slot, id);
                         (slot + 1) as i64
                     });
-                    prop_assert_eq!(store.move_pinned_to(id, target)?, moved);
+                    prop_assert_eq!(store.clips().move_pinned_to(id, target)?, moved);
                 }
                 _ => {
                     let victim = expected.get(key % expected.len().max(1)).copied().unwrap_or(id);
                     if op == 5 {
-                        store.delete_item(victim)?;
+                        store.clips().delete_item(victim)?;
                         expected.retain(|&p| p != victim);
                     } else {
-                        store.delete_items_batch(&[id, victim, id])?;
+                        store.clips().delete_items_batch(&[id, victim, id])?;
                         expected.retain(|&p| p != victim && p != id);
                     }
                 }
             }
-            prop_assert_eq!(store.list_pinned_ids()?, expected.as_slice());
-            let visible = store.query_summaries(FilterTab::All, None, "", 10)?;
+            prop_assert_eq!(store.clips().list_pinned_ids()?, expected.as_slice());
+            let visible = store.clips().query_summaries(FilterTab::All, None, "", 10)?;
             prop_assert!(visible.len() >= expected.len());
             for (i, row) in visible.iter().enumerate() {
                 prop_assert_eq!(row.pin_order, expected.get(i).map(|_| (i + 1) as i64));
@@ -221,7 +221,7 @@ fn pin_migration_repairs_sparse_duplicate_and_extreme_legacy_ranks() -> TestResu
     let store = dir.open("history.db")?;
     let mut ids = Vec::new();
     for key in 0..4 {
-        ids.push(store.upsert_item(&record(key))?);
+        ids.push(store.clips().upsert_item(&record(key))?);
     }
     drop(store);
     rusqlite::Connection::open(dir.0.join("history.db"))?.execute_batch(
@@ -229,9 +229,12 @@ fn pin_migration_repairs_sparse_duplicate_and_extreme_legacy_ranks() -> TestResu
             WHEN 2 THEN -2 WHEN 3 THEN -2 ELSE NULL END",
     )?;
     let store = dir.open("history.db")?;
-    assert_eq!(store.list_pinned_ids()?, vec![ids[1], ids[2], ids[0]]);
-    assert_eq!(store.get_item(ids[0])?.summary.pin_order, Some(3));
-    assert_eq!(store.pin_item(ids[3])?, 4);
+    assert_eq!(
+        store.clips().list_pinned_ids()?,
+        vec![ids[1], ids[2], ids[0]]
+    );
+    assert_eq!(store.clips().get_item(ids[0])?.summary.pin_order, Some(3));
+    assert_eq!(store.clips().pin_item(ids[3])?, 4);
     Ok(())
 }
 
@@ -242,35 +245,37 @@ fn pin_sync_honors_each_target_rank_in_both_directions() -> TestResult {
     let dst = dir.open("dst.db")?;
     let mut seq = 0;
     let mut transfer = || -> TestResult {
-        let (events, next) = src.export_sync_events_since(seq, 100)?;
+        let (events, next) = src.sync_oplog().export_sync_events_since(seq, 100)?;
         seq = next;
         for event in events {
-            assert!(dst.apply_remote_sync_event(&event, 2_000)?);
-            assert!(!dst.apply_remote_sync_event(&event, 2_000)?);
+            assert!(dst.sync_oplog().apply_remote_sync_event(&event, 2_000)?);
+            assert!(!dst.sync_oplog().apply_remote_sync_event(&event, 2_000)?);
         }
         let order = |store: &HistoryStore| -> Result<Vec<_>, cbx_model::StorageError> {
             store
+                .clips()
                 .list_pinned_ids()?
                 .into_iter()
-                .map(|id| Ok(store.get_item(id)?.summary.preview_text))
+                .map(|id| Ok(store.clips().get_item(id)?.summary.preview_text))
                 .collect()
         };
         assert_eq!(order(&src)?, order(&dst)?);
-        assert!(dst.list_sync_oplog_since(0, 100)?.is_empty());
+        assert!(dst.sync_oplog().list_sync_oplog_since(0, 100)?.is_empty());
         Ok(())
     };
     for key in 0..4 {
-        src.pin_item(src.upsert_item(&record(key))?)?;
+        src.clips()
+            .pin_item(src.clips().upsert_item(&record(key))?)?;
         transfer()?;
     }
-    for id in src.list_pinned_ids()? {
+    for id in src.clips().list_pinned_ids()? {
         for target in (0..4).rev().chain(0..4) {
-            src.move_pinned_to(id, target)?;
+            src.clips().move_pinned_to(id, target)?;
             transfer()?;
         }
     }
-    for id in src.list_pinned_ids()? {
-        src.delete_item(id)?;
+    for id in src.clips().list_pinned_ids()? {
+        src.clips().delete_item(id)?;
         transfer()?;
     }
     Ok(())
@@ -281,18 +286,22 @@ fn pin_sync_retires_a_conflicting_pinned_hash_without_leaving_a_gap() -> TestRes
     let dir = TestDir(unique_temp_dir("pin_conflict"));
     let src = dir.open("src.db")?;
     let dst = dir.open("dst.db")?;
-    let src_id = src.upsert_item(&record(0))?;
-    let (events, seq) = src.export_sync_events_since(0, 10)?;
-    dst.apply_remote_sync_event(&events[0], 2_000)?;
-    let conflicting = dst.upsert_item(&record(1))?;
-    let surviving = dst.upsert_item(&record(2))?;
-    dst.pin_item(conflicting)?;
-    dst.pin_item(surviving)?;
-    src.update_text_record(src_id, &record(1))?;
-    let (events, _) = src.export_sync_events_since(seq, 10)?;
-    assert!(dst.apply_remote_sync_event(&events[0], 3_000)?);
-    assert_eq!(dst.list_pinned_ids()?, vec![surviving]);
-    assert_eq!(dst.get_item(surviving)?.summary.pin_order, Some(1));
+    let src_id = src.clips().upsert_item(&record(0))?;
+    let (events, seq) = src.sync_oplog().export_sync_events_since(0, 10)?;
+    dst.sync_oplog()
+        .apply_remote_sync_event(&events[0], 2_000)?;
+    let conflicting = dst.clips().upsert_item(&record(1))?;
+    let surviving = dst.clips().upsert_item(&record(2))?;
+    dst.clips().pin_item(conflicting)?;
+    dst.clips().pin_item(surviving)?;
+    src.clips().update_text_record(src_id, &record(1))?;
+    let (events, _) = src.sync_oplog().export_sync_events_since(seq, 10)?;
+    assert!(
+        dst.sync_oplog()
+            .apply_remote_sync_event(&events[0], 3_000)?
+    );
+    assert_eq!(dst.clips().list_pinned_ids()?, vec![surviving]);
+    assert_eq!(dst.clips().get_item(surviving)?.summary.pin_order, Some(1));
     Ok(())
 }
 
@@ -314,14 +323,18 @@ fn benchmark_pin_and_paste_moves_in_50k_history() -> TestResult {
         let start = Instant::now();
         for i in 0..32 {
             assert_eq!(
-                store.move_pinned_to(ClipItemId(1), i % 2)?,
+                store.clips().move_pinned_to(ClipItemId(1), i % 2)?,
                 Some((i % 2 + 1) as i64)
             );
         }
         let pin = start.elapsed() / 32;
         let start = Instant::now();
         for i in 0..32 {
-            assert!(store.record_paste_usage(ClipItemId(2_000 + i), None, i, true)?);
+            assert!(
+                store
+                    .clips()
+                    .record_paste_usage(ClipItemId(2_000 + i), None, i, true)?
+            );
         }
         eprintln!("pin move {pin:?}, paste move {:?}", start.elapsed() / 32);
     }

@@ -10,7 +10,7 @@ use serde_json::Value;
 
 use crate::crypto::sha256_hex;
 use crate::history_formats::append_sync_oplog_tx;
-use crate::history_repo::{HistoryStore, current_unix_ms};
+use crate::history_repo::{SyncOplogRepo, current_unix_ms};
 
 /// Maximum inline byte budget (`64 KiB`) for canonical text/rich-text representations inside a
 /// [`SyncFormatPayload`]; larger payloads and all `image/png` representations reference CAS blobs.
@@ -167,7 +167,7 @@ pub fn sanitize_meta_json_for_sync(raw: &str) -> String {
     Value::Object(map).to_string()
 }
 
-impl HistoryStore {
+impl SyncOplogRepo<'_> {
     /// Reads the stable 16-character lowercase hex synchronization node ID from `schema_meta`,
     /// generating and persisting one via [`UuidV7`] if not yet initialized.
     pub fn local_sync_node_id(&self) -> Result<String, StorageError> {
@@ -284,6 +284,7 @@ impl HistoryStore {
 
 #[cfg(test)]
 mod tests {
+    use crate::history_repo::HistoryStore;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -335,15 +336,27 @@ mod tests {
         let store_a = HistoryStore::open(&dir_a.path().join("history.db"), blobs_a)?;
         let store_b = HistoryStore::open(&dir_b.path().join("history.db"), blobs_b)?;
 
-        let node_a1 = store_a.local_sync_node_id()?;
-        let node_a2 = store_a.local_sync_node_id()?;
+        let node_a1 = store_a.sync_oplog().local_sync_node_id()?;
+        let node_a2 = store_a.sync_oplog().local_sync_node_id()?;
         assert_eq!(node_a1.len(), 16);
         assert_eq!(node_a1, node_a2);
-        assert_ne!(node_a1, store_b.local_sync_node_id()?);
+        assert_ne!(node_a1, store_b.sync_oplog().local_sync_node_id()?);
 
-        assert_eq!(store_a.get_sync_watermark("sync_local_pushed_seq")?, 0);
-        store_a.set_sync_watermark("sync_local_pushed_seq", 42)?;
-        assert_eq!(store_a.get_sync_watermark("sync_local_pushed_seq")?, 42);
+        assert_eq!(
+            store_a
+                .sync_oplog()
+                .get_sync_watermark("sync_local_pushed_seq")?,
+            0
+        );
+        store_a
+            .sync_oplog()
+            .set_sync_watermark("sync_local_pushed_seq", 42)?;
+        assert_eq!(
+            store_a
+                .sync_oplog()
+                .get_sync_watermark("sync_local_pushed_seq")?,
+            42
+        );
 
         let plain = "cross-device synced rich snippet";
         let html = "<b>cross-device synced rich snippet</b>";
@@ -384,13 +397,15 @@ mod tests {
                 ),
             ],
         };
-        let id_a = store_a.upsert_item(&rec)?;
-        let grp_a = store_a.create_group("Architecture", 1_010)?;
-        store_a.assign_group(id_a, Some(grp_a))?;
-        store_a.set_item_tags(id_a, &["#sync".to_owned(), "#rust".to_owned()], 1_020)?;
-        store_a.update_alias(id_a, "important note")?;
+        let id_a = store_a.clips().upsert_item(&rec)?;
+        let grp_a = store_a.taxonomy().create_group("Architecture", 1_010)?;
+        store_a.taxonomy().assign_group(id_a, Some(grp_a))?;
+        store_a
+            .taxonomy()
+            .set_item_tags(id_a, &["#sync".to_owned(), "#rust".to_owned()], 1_020)?;
+        store_a.clips().update_alias(id_a, "important note")?;
 
-        let (exported, max_seq) = store_a.export_sync_events_since(0, 100)?;
+        let (exported, max_seq) = store_a.sync_oplog().export_sync_events_since(0, 100)?;
         assert!(max_seq >= 4);
         assert_eq!(exported.len(), 2);
         assert!(exported.iter().any(|e| {
@@ -413,20 +428,27 @@ mod tests {
         assert_eq!(clip.group_name.as_deref(), Some("Architecture"));
         assert_eq!(clip.tags, vec!["rust".to_owned(), "sync".to_owned()]);
 
-        assert!(store_b.apply_remote_sync_event(ev, 2_000)?);
-        assert!(!store_b.apply_remote_sync_event(ev, 2_001)?);
-        assert!(store_b.list_sync_oplog_since(0, 10)?.is_empty());
+        assert!(store_b.sync_oplog().apply_remote_sync_event(ev, 2_000)?);
+        assert!(!store_b.sync_oplog().apply_remote_sync_event(ev, 2_001)?);
+        assert!(
+            store_b
+                .sync_oplog()
+                .list_sync_oplog_since(0, 10)?
+                .is_empty()
+        );
 
-        let rows_b = store_b.query_summary_rows_only(FilterTab::All, None, false, 10)?;
+        let rows_b = store_b
+            .clips()
+            .query_summary_rows_only(FilterTab::All, None, false, 10)?;
         assert_eq!(rows_b.len(), 1);
         assert_eq!(rows_b[0].alias, "important note");
         assert_eq!(rows_b[0].tags, vec!["rust".to_owned(), "sync".to_owned()]);
         assert!(!rows_b[0].has_native_formats);
-        assert_eq!(store_b.list_groups()?[0].name, "Architecture");
+        assert_eq!(store_b.taxonomy().list_groups()?[0].name, "Architecture");
 
-        store_b.delete_item(rows_b[0].id)?;
-        assert!(!store_b.apply_remote_sync_event(ev, 3_000)?);
-        assert_eq!(store_b.total_count()?, 0);
+        store_b.clips().delete_item(rows_b[0].id)?;
+        assert!(!store_b.sync_oplog().apply_remote_sync_event(ev, 3_000)?);
+        assert_eq!(store_b.clips().total_count()?, 0);
         Ok(())
     }
 
@@ -456,7 +478,7 @@ mod tests {
                 b"482910".to_vec(),
             )],
         };
-        store.upsert_item(&otp_rec)?;
+        store.clips().upsert_item(&otp_rec)?;
 
         // 2. Machine-local file paths: must never leak to remote WebDAV.
         let files_rec = NewClipRecord {
@@ -478,7 +500,7 @@ mod tests {
                 b"C:\\Users\\Alice\\secret.docx".to_vec(),
             )],
         };
-        store.upsert_item(&files_rec)?;
+        store.clips().upsert_item(&files_rec)?;
 
         // 3. Regular text item moved to PendingEviction by retention pruning: must not export.
         let pruned_rec = NewClipRecord {
@@ -500,7 +522,7 @@ mod tests {
                 b"old-pruned-item".to_vec(),
             )],
         };
-        store.upsert_item(&pruned_rec)?;
+        store.clips().upsert_item(&pruned_rec)?;
 
         // 4. Eligible normal text item: MUST export.
         let ok_rec = NewClipRecord {
@@ -522,7 +544,7 @@ mod tests {
                 b"sync-eligible-note".to_vec(),
             )],
         };
-        store.upsert_item(&ok_rec)?;
+        store.clips().upsert_item(&ok_rec)?;
 
         // Prune items older than 1 day relative to `now_ms = 200_000_000`, pushing `old-pruned-item`
         // into `pending_eviction`.
@@ -531,9 +553,9 @@ mod tests {
             max_days: 1,
             ..RetentionPolicy::default()
         };
-        let _ = store.prune_retention(&policy, 200_000_000)?;
+        let _ = store.retention().prune_retention(&policy, 200_000_000)?;
 
-        let (exported, _) = store.export_sync_events_since(0, 100)?;
+        let (exported, _) = store.sync_oplog().export_sync_events_since(0, 100)?;
         assert_eq!(
             exported.len(),
             1,

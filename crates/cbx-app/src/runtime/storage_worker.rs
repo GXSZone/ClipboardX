@@ -10,9 +10,7 @@ use std::sync::mpsc::{self, RecvTimeoutError, SyncSender};
 use std::thread;
 use std::time::Duration;
 
-use cbx_engine::{
-    AppPaths, ClipboardService, CoreEngine, CoreEngineActor, EngineWakeup, VaultService,
-};
+use cbx_engine::{AppPaths, CoreEngine, CoreEngineActor, EngineWakeup, VaultService};
 use cbx_model::{AppConfig, ClipboardXError, PlatformCapabilities, SecretStorePolicy};
 use cbx_storage::{BlobStore, HistoryStore, OsSecretStore, VaultStore};
 
@@ -108,7 +106,6 @@ pub(crate) fn spawn_isolated_engine_actor_with_cap(
 
     let blobs = Arc::new(BlobStore::new(paths.blobs_dir.clone())?);
     let history_store = HistoryStore::open(&paths.history_db_path, blobs)?;
-    let service = ClipboardService::new(history_store);
 
     let sync_credentials = SyncCredentialsStore(Arc::clone(&secret_store));
     let vault_store = VaultStore::new(paths.vault_db_path.clone());
@@ -123,9 +120,9 @@ pub(crate) fn spawn_isolated_engine_actor_with_cap(
             {
                 tracing::warn!(error = %err, "trusted vault unlock skipped during bootstrap");
             }
-            CoreEngine::with_options(service, vault, config, soft_cap, wakeup)?
+            CoreEngine::with_options(history_store, vault, config, soft_cap, wakeup)?
         }
-        None => CoreEngine::daemon_headless(service, vault, config, wakeup)?,
+        None => CoreEngine::daemon_headless(history_store, vault, config, wakeup)?,
     };
     let actor = CoreEngineActor::spawn(engine)?;
     Ok((actor, sync_credentials))

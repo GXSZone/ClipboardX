@@ -119,7 +119,7 @@ impl CoreEngine {
     ) -> Result<SyncRunReport, ClipboardXError> {
         let device_name = self.config().local.sync_device_name.trim();
         let report = E2eeSyncCoordinator::sync_once_with_device_name(
-            self.service().store(),
+            self.store(),
             transport,
             e2ee_passphrase,
             now_unix_ms(),
@@ -209,7 +209,7 @@ impl CoreEngineActor {
             let device_name = e.config().local.sync_device_name.trim().to_owned();
             let device_opt = (!device_name.is_empty()).then_some(device_name.as_str());
             Ok(E2eeSyncCoordinator::prepare_local_snapshot(
-                e.service().store(),
+                e.store(),
                 device_opt,
                 false,
             )?)
@@ -227,7 +227,7 @@ impl CoreEngineActor {
                     let device_name = e.config().local.sync_device_name.trim().to_owned();
                     let device_opt = (!device_name.is_empty()).then_some(device_name.as_str());
                     Ok(E2eeSyncCoordinator::prepare_local_snapshot(
-                        e.service().store(),
+                        e.store(),
                         device_opt,
                         true,
                     )?)
@@ -251,8 +251,7 @@ impl CoreEngineActor {
 
         let commit_now = now_unix_ms();
         self.exec(move |e| {
-            let report =
-                E2eeSyncCoordinator::commit_remote_stage(e.service().store(), plan, commit_now)?;
+            let report = E2eeSyncCoordinator::commit_remote_stage(e.store(), plan, commit_now)?;
             if report.pulled_events > 0 {
                 e.reload_from_storage()?;
             }
@@ -330,7 +329,7 @@ impl CoreEngineActor {
                 let device_name = e.config().local.sync_device_name.trim().to_owned();
                 let device_opt = (!device_name.is_empty()).then_some(device_name.as_str());
                 Ok(E2eeSyncCoordinator::prepare_local_snapshot_for_direction(
-                    e.service().store(),
+                    e.store(),
                     device_opt,
                     false,
                     direction,
@@ -355,7 +354,7 @@ impl CoreEngineActor {
                         let device_name = e.config().local.sync_device_name.trim().to_owned();
                         let device_opt = (!device_name.is_empty()).then_some(device_name.as_str());
                         Ok(E2eeSyncCoordinator::prepare_local_snapshot_for_direction(
-                            e.service().store(),
+                            e.store(),
                             device_opt,
                             true,
                             SyncDirection::Bidirectional,
@@ -402,11 +401,7 @@ impl CoreEngineActor {
         let report = if needs_sqlite_commit {
             let commit_now = now_unix_ms();
             self.exec(move |e| {
-                let report = E2eeSyncCoordinator::commit_remote_stage(
-                    e.service().store(),
-                    plan,
-                    commit_now,
-                )?;
+                let report = E2eeSyncCoordinator::commit_remote_stage(e.store(), plan, commit_now)?;
                 if report.pulled_events > 0 {
                     e.reload_from_storage()?;
                 }
@@ -456,7 +451,7 @@ mod tests {
     use image::{DynamicImage, ImageFormat, Rgba, RgbaImage};
 
     use super::*;
-    use crate::{ClipboardService, VaultService};
+    use crate::VaultService;
 
     type TestResult = Result<(), Box<dyn std::error::Error>>;
 
@@ -704,7 +699,7 @@ mod tests {
     ) -> Result<CoreEngineActor, Box<dyn std::error::Error>> {
         let blobs = BlobStore::new(dir.0.join("blobs"))?;
         let store = HistoryStore::open(&dir.0.join("history.db"), Arc::new(blobs))?;
-        let service = ClipboardService::new(store);
+        let service = store;
         let vault = VaultService::new(
             VaultStore::new(dir.0.join("vault.db")),
             Arc::new(DummySecretStore),

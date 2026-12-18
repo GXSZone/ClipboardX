@@ -1,4 +1,4 @@
-use cbx_engine::{ClipboardService, VaultService};
+use cbx_engine::VaultService;
 use cbx_model::{SecretStore, StorageError};
 use cbx_storage::{BlobStore, HistoryStore, VaultStore};
 use std::path::Path;
@@ -27,12 +27,12 @@ impl SecretStore for MemorySecretStore {
 
 pub fn open_services(
     dir: &Path,
-) -> Result<(ClipboardService, VaultService), Box<dyn std::error::Error>> {
+) -> Result<(HistoryStore, VaultService), Box<dyn std::error::Error>> {
     let blobs = BlobStore::new(dir.join("blobs"))?;
     let history = HistoryStore::open(&dir.join("history.db"), Arc::new(blobs))?;
     let vault = VaultService::new(
         VaultStore::new(dir.join("vault.db")),
         Arc::new(MemorySecretStore),
     );
-    Ok((ClipboardService::new(history), vault))
+    Ok((history, vault))
 }

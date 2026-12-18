@@ -122,19 +122,22 @@ fn formal_cas_blob_reference_conservation_across_dedup_pending_eviction_and_gc()
     let hash_fmt = hash_fmt.unwrap_or_default();
 
     let id_a = store
+        .clips()
         .upsert_item(&rec_a)
         .unwrap_or(cbx_model::ClipItemId(0));
     let id_b = store
+        .clips()
         .upsert_item(&rec_b)
         .unwrap_or(cbx_model::ClipItemId(0));
     let id_c = store
+        .clips()
         .upsert_item(&rec_c)
         .unwrap_or(cbx_model::ClipItemId(0));
     assert!(id_a.0 > 0 && id_b.0 > 0 && id_c.0 > 0);
 
     // Deleting A while B still shares `hash_shared` must keep `hash_shared` alive,
     // while `hash_fmt` (exclusively referenced by A) is eligible for GC.
-    assert!(store.delete_item(id_a).is_ok());
+    assert!(store.clips().delete_item(id_a).is_ok());
     assert_eq!(
         blobs.get_bytes(&hash_shared).ok().as_deref(),
         Some(shared_payload.as_slice()),
@@ -147,7 +150,7 @@ fn formal_cas_blob_reference_conservation_across_dedup_pending_eviction_and_gc()
 
     // Favorite B and prune by max_days so unpinned C enters pending_eviction while its CAS blob
     // remains conserved until final purge.
-    assert!(store.toggle_favorite(id_b).is_ok());
+    assert!(store.clips().toggle_favorite(id_b).is_ok());
     let policy = RetentionPolicy {
         max_days: 1,
         max_items: 100,
@@ -155,6 +158,7 @@ fn formal_cas_blob_reference_conservation_across_dedup_pending_eviction_and_gc()
     };
     let two_days_later_ms = 3_000 + 2 * 86_400_000;
     let demoted = store
+        .retention()
         .prune_retention(&policy, two_days_later_ms)
         .unwrap_or(0);
     assert!(demoted >= 1);
@@ -166,6 +170,7 @@ fn formal_cas_blob_reference_conservation_across_dedup_pending_eviction_and_gc()
 
     // Restore C from pending_eviction and verify blob remains intact.
     let restored = store
+        .retention()
         .restore_all_pending_eviction(two_days_later_ms + 1_000)
         .unwrap_or(0);
     assert_eq!(restored, 1);
@@ -175,8 +180,8 @@ fn formal_cas_blob_reference_conservation_across_dedup_pending_eviction_and_gc()
     );
 
     // Delete both B and C, then verify both blobs are reclaimed.
-    assert!(store.delete_item(id_b).is_ok());
-    assert!(store.delete_item(id_c).is_ok());
+    assert!(store.clips().delete_item(id_b).is_ok());
+    assert!(store.clips().delete_item(id_c).is_ok());
     assert!(blobs.get_bytes(&hash_shared).is_err());
     assert!(blobs.get_bytes(&hash_unique).is_err());
 
@@ -258,6 +263,7 @@ fn formal_dual_connection_sqlite_data_version_tracks_cross_process_writes() {
         )],
     };
     let daemon_id = daemon_store
+        .clips()
         .upsert_item(&rec_from_daemon)
         .unwrap_or(cbx_model::ClipItemId(0));
     assert!(daemon_id.0 > 0);
@@ -268,16 +274,17 @@ fn formal_dual_connection_sqlite_data_version_tracks_cross_process_writes() {
         v1, v0,
         "PRAGMA data_version must change on sibling connection after external commit"
     );
-    assert_eq!(worker_store.total_count().unwrap_or(0), 1);
+    assert_eq!(worker_store.clips().total_count().unwrap_or(0), 1);
 
     // Local write on the worker connection must NOT mutate worker's own PRAGMA data_version,
     // while Daemon's sibling connection DOES observe a newer data_version.
     let d_before = daemon_store.data_version().unwrap_or(0);
-    assert!(worker_store.toggle_favorite(daemon_id).is_ok());
+    assert!(worker_store.clips().toggle_favorite(daemon_id).is_ok());
     let d_after = daemon_store.data_version().unwrap_or(0);
     assert_ne!(d_after, d_before);
     assert_eq!(
         daemon_store
+            .clips()
             .get_item(daemon_id)
             .ok()
             .map(|it| it.summary.is_favorite),

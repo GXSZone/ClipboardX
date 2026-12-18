@@ -16,9 +16,9 @@ use crossbeam_channel::{Receiver, Sender};
 use zeroize::Zeroizing;
 
 use crate::archive::{CbxExportStats, CbxImportStats};
+use crate::clip_ops::{DeletedClipSnapshot, UndoCaptureBudget, load_merged_plain_text};
 use crate::ditto::DittoImportStats;
 pub use crate::engine::{CoreEngine, DEFAULT_SNAPSHOT_QUERY_LIMIT, EngineWakeup, ViewFilterState};
-use crate::service::DeletedClipSnapshot;
 use crate::snapshot::{RenderSnapshot, SnapshotReadHandle};
 
 pub type BatchDeleteOutcome = (usize, Vec<DeletedClipSnapshot>);
@@ -323,7 +323,7 @@ impl CoreEngineActor {
     pub fn delete_items_batch(
         &self,
         ids: Vec<ClipItemId>,
-        undo_budget: Option<crate::service::UndoCaptureBudget>,
+        undo_budget: Option<UndoCaptureBudget>,
     ) -> Result<BatchDeleteOutcome, ClipboardXError> {
         self.exec(move |e| e.delete_items_batch(&ids, undo_budget))
     }
@@ -506,6 +506,15 @@ impl CoreEngineActor {
         self.exec(move |e| e.load_cold_clip(id))
     }
 
+    /// Returns all unprotected (neither favorited nor top-pinned) clip IDs matching `filter`
+    /// without mutating the actor's active view filter or publishing a snapshot.
+    pub fn query_unprotected_ids_for_filter(
+        &self,
+        filter: ViewFilterState,
+    ) -> Result<Vec<ClipItemId>, ClipboardXError> {
+        self.exec(move |e| e.query_unprotected_ids_for_filter(&filter))
+    }
+
     /// Resolves the exact 0-based index of `id` in the unfiltered timeline for `tab`.
     pub fn locate_clip_timeline_index(
         &self,
@@ -526,12 +535,12 @@ impl CoreEngineActor {
                 if engine.hot_index().contains(id) {
                     continue;
                 }
-                match engine.service().load_hot_candidate_by_id(id) {
+                match engine.store().clips().load_hot_candidate_by_id(id) {
                     Ok(_) => {}
-                    Err(ClipboardXError::Storage(StorageError::NotFound(_))) => {
+                    Err(StorageError::NotFound(_)) => {
                         missing.insert(id);
                     }
-                    Err(err) => return Err(err),
+                    Err(err) => return Err(err.into()),
                 }
             }
             Ok(missing)
@@ -591,7 +600,7 @@ impl CoreEngineActor {
 
     pub fn load_blob_png(&self, blob_ref: impl Into<String>) -> Result<Vec<u8>, ClipboardXError> {
         let blob_ref = blob_ref.into();
-        self.exec(move |e| e.service().load_blob_png_bytes(&blob_ref))
+        self.exec(move |e| Ok(e.store().blobs().get_image_png_bytes(&blob_ref)?))
     }
 
     pub fn load_merged_plain_text(
@@ -600,7 +609,7 @@ impl CoreEngineActor {
         separator: impl Into<String>,
     ) -> Result<String, ClipboardXError> {
         let separator = separator.into();
-        self.exec(move |e| e.service().load_merged_plain_text(&ids, &separator))
+        self.exec(move |e| load_merged_plain_text(e.store(), &ids, &separator))
     }
 
     pub fn reclaim_disk_space(&self) -> Result<(), ClipboardXError> {

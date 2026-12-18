@@ -438,30 +438,16 @@ impl HistoryPanel {
         if self.active_tab == FilterTab::Accounts || self.active_tab == FilterTab::Favorites {
             return Vec::new();
         }
-        let _ = self.runtime.engine.set_filter(ViewFilterState {
-            active_tab: self.active_tab,
-            active_group_id: self.active_group,
-            search_query: self.search_query.clone(),
-            active_app: self.runtime.last_foreground_app_name(),
-            limit: MAX_FETCH_LIMIT,
-        });
-        let _ = self.runtime.engine.sync_barrier();
-        let snap = self.runtime.render_snapshot();
-        let ids: Vec<ClipItemId> = snap
-            .clips
-            .iter()
-            .filter(|clip| MultiSelection::is_clip_unprotected(clip))
-            .map(|clip| clip.id)
-            .collect();
-        let _ = self.runtime.engine.set_filter(ViewFilterState {
-            active_tab: self.active_tab,
-            active_group_id: self.active_group,
-            search_query: self.search_query.clone(),
-            active_app: self.runtime.last_foreground_app_name(),
-            limit: self.fetch_limit,
-        });
-        let _ = self.runtime.engine.sync_barrier();
-        ids
+        self.runtime
+            .engine
+            .query_unprotected_ids_for_filter(ViewFilterState {
+                active_tab: self.active_tab,
+                active_group_id: self.active_group,
+                search_query: self.search_query.clone(),
+                active_app: self.runtime.last_foreground_app_name(),
+                limit: MAX_FETCH_LIMIT,
+            })
+            .unwrap_or_default()
     }
 
     /// Opens the unpinned-clear confirmation modal, adapting automatically between global clear

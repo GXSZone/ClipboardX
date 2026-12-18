@@ -9,7 +9,7 @@ use cbx_model::{
 use rusqlite::{Connection, OptionalExtension, Row, params};
 
 use crate::history_formats::load_format_descriptors_conn;
-use crate::history_repo::HistoryStore;
+use crate::history_repo::{ClipRepo, RetentionRepo};
 
 /// Shared 22-column SQL projection (`0..=21`) mapping `clip_items c` onto [`ClipSummary`].
 pub(crate) const SUMMARY_SELECT_COLUMNS: &str = "
@@ -164,7 +164,7 @@ pub fn estimate_search_candidate_bytes(cand: &SearchCandidate) -> usize {
         .saturating_add(256)
 }
 
-impl HistoryStore {
+impl ClipRepo<'_> {
     /// Efficiently loads up to `limit` active hot-index candidates ordered by independent top-pin
     /// order first and then `updated_at DESC`, omitting `item_formats` joins for fast
     /// startup hydration.
@@ -441,7 +441,9 @@ impl HistoryStore {
             })?;
         Ok(Some(before_count.max(0) as usize))
     }
+}
 
+impl RetentionRepo<'_> {
     /// Returns `true` when at least one unprotected active OTP item currently exists, allowing
     /// background maintenance loops to skip periodic OTP expiration scans during idle periods.
     pub fn has_active_otp_items(&self) -> Result<bool, StorageError> {
@@ -465,7 +467,9 @@ impl HistoryStore {
             .map_err(|err| StorageError::Database(format!("has_active_otp_items failed: {err}")))?;
         Ok(exists != 0)
     }
+}
 
+impl ClipRepo<'_> {
     /// Queries full active search candidates (including full `search_text` and `pinyin_index`)
     /// using direct SQL FTS5 prefix matching and escaped multi-token `LIKE` recall.
     ///
@@ -1018,6 +1022,7 @@ fn build_fts5_match_expr(tokens: &[&str]) -> Option<String> {
 
 #[cfg(test)]
 mod tests {
+    use crate::history_repo::HistoryStore;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -1083,37 +1088,60 @@ mod tests {
         let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
         let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
 
-        let id_ru = store.upsert_item(&sample_text_rec("h_ru", "Привет Мир", 100))?;
-        let id_de = store.upsert_item(&sample_text_rec("h_de", "Äpfel und Öl", 200))?;
-        let id_fr = store.upsert_item(&sample_text_rec("h_fr", "Éclair Café", 300))?;
-        let id_gr = store.upsert_item(&sample_text_rec("h_gr", "ΩMEGA Signal", 400))?;
+        let id_ru = store
+            .clips()
+            .upsert_item(&sample_text_rec("h_ru", "Привет Мир", 100))?;
+        let id_de = store
+            .clips()
+            .upsert_item(&sample_text_rec("h_de", "Äpfel und Öl", 200))?;
+        let id_fr = store
+            .clips()
+            .upsert_item(&sample_text_rec("h_fr", "Éclair Café", 300))?;
+        let id_gr = store
+            .clips()
+            .upsert_item(&sample_text_rec("h_gr", "ΩMEGA Signal", 400))?;
 
         // Insert newer noise entries beyond small query limit to verify streaming filter recall.
         for i in 0..15 {
-            store.upsert_item(&sample_text_rec(
+            store.clips().upsert_item(&sample_text_rec(
                 &format!("h_noise_{i}"),
                 &format!("unrelated ascii entry {i}"),
                 1_000 + i,
             ))?;
         }
 
-        let ru_hits = store.query_search_candidates(FilterTab::All, None, "привет", false, 5)?;
+        let ru_hits =
+            store
+                .clips()
+                .query_search_candidates(FilterTab::All, None, "привет", false, 5)?;
         assert_eq!(ru_hits.len(), 1);
         assert_eq!(ru_hits[0].summary.id, id_ru);
 
-        let ru_sub = store.query_search_candidates(FilterTab::All, None, "РИВЕТ", false, 5)?;
+        let ru_sub =
+            store
+                .clips()
+                .query_search_candidates(FilterTab::All, None, "РИВЕТ", false, 5)?;
         assert_eq!(ru_sub.len(), 1);
         assert_eq!(ru_sub[0].summary.id, id_ru);
 
-        let de_hits = store.query_search_candidates(FilterTab::All, None, "äpfel", false, 5)?;
+        let de_hits =
+            store
+                .clips()
+                .query_search_candidates(FilterTab::All, None, "äpfel", false, 5)?;
         assert_eq!(de_hits.len(), 1);
         assert_eq!(de_hits[0].summary.id, id_de);
 
-        let fr_hits = store.query_search_candidates(FilterTab::All, None, "éclair", false, 5)?;
+        let fr_hits =
+            store
+                .clips()
+                .query_search_candidates(FilterTab::All, None, "éclair", false, 5)?;
         assert_eq!(fr_hits.len(), 1);
         assert_eq!(fr_hits[0].summary.id, id_fr);
 
-        let gr_hits = store.query_search_candidates(FilterTab::All, None, "ωmega", false, 5)?;
+        let gr_hits =
+            store
+                .clips()
+                .query_search_candidates(FilterTab::All, None, "ωmega", false, 5)?;
         assert_eq!(gr_hits.len(), 1);
         assert_eq!(gr_hits[0].summary.id, id_gr);
 
@@ -1127,23 +1155,34 @@ mod tests {
         let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
         let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
 
-        assert!(store.load_hot_candidates(0)?.is_empty());
+        assert!(store.clips().load_hot_candidates(0)?.is_empty());
 
-        let id_old_pin = store.upsert_item(&sample_text_rec("h_old_pin", "pinned old", 100))?;
-        let id_fav = store.upsert_item(&sample_text_rec("h_fav", "favorite item", 200))?;
-        let id_recent = store.upsert_item(&sample_text_rec("h_recent", "recent item", 300))?;
-        let id_new_pin = store.upsert_item(&sample_text_rec("h_new_pin", "pinned second", 150))?;
+        let id_old_pin =
+            store
+                .clips()
+                .upsert_item(&sample_text_rec("h_old_pin", "pinned old", 100))?;
+        let id_fav = store
+            .clips()
+            .upsert_item(&sample_text_rec("h_fav", "favorite item", 200))?;
+        let id_recent =
+            store
+                .clips()
+                .upsert_item(&sample_text_rec("h_recent", "recent item", 300))?;
+        let id_new_pin =
+            store
+                .clips()
+                .upsert_item(&sample_text_rec("h_new_pin", "pinned second", 150))?;
 
-        store.pin_item(id_old_pin)?;
-        store.pin_item(id_new_pin)?;
-        store.toggle_favorite(id_fav)?;
+        store.clips().pin_item(id_old_pin)?;
+        store.clips().pin_item(id_new_pin)?;
+        store.clips().toggle_favorite(id_fav)?;
 
-        let hot = store.load_hot_candidates(3)?;
+        let hot = store.clips().load_hot_candidates(3)?;
         assert_eq!(hot.len(), 3);
         let ids: Vec<ClipItemId> = hot.iter().map(|c| c.summary.id).collect();
         assert_eq!(ids, vec![id_old_pin, id_new_pin, id_recent]);
 
-        let all_hot = store.load_hot_candidates(10)?;
+        let all_hot = store.clips().load_hot_candidates(10)?;
         let all_ids: Vec<ClipItemId> = all_hot.iter().map(|c| c.summary.id).collect();
         assert_eq!(all_ids, vec![id_old_pin, id_new_pin, id_recent, id_fav]);
         assert!(all_hot[3].summary.is_favorite);
@@ -1158,12 +1197,19 @@ mod tests {
         let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
         let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
 
-        let _ = store.upsert_item(&sample_text_rec("h1", "Quantum Xylophone Zebra", 100))?;
-        let _ = store.upsert_item(&sample_text_rec("h2", "plain unrelated note", 200))?;
+        let _ =
+            store
+                .clips()
+                .upsert_item(&sample_text_rec("h1", "Quantum Xylophone Zebra", 100))?;
+        let _ = store
+            .clips()
+            .upsert_item(&sample_text_rec("h2", "plain unrelated note", 200))?;
 
         // Direct storage query must not fabricate a truncated recent-row sample for short queries
         // with zero direct FTS/LIKE hits; global fuzzy recall belongs to cbx-engine.
-        let hits = store.query_search_candidates(FilterTab::All, None, "qxz", false, 10)?;
+        let hits = store
+            .clips()
+            .query_search_candidates(FilterTab::All, None, "qxz", false, 10)?;
         assert!(hits.is_empty());
         Ok(())
     }
@@ -1176,7 +1222,7 @@ mod tests {
 
         let huge_payload = "A".repeat(16 * 1024);
         for i in 1..=20_i64 {
-            store.upsert_item(&sample_text_rec(
+            store.clips().upsert_item(&sample_text_rec(
                 &format!("h_big_{i}"),
                 &format!("{i:04}_{huge_payload}"),
                 1_000 + i,
@@ -1184,7 +1230,7 @@ mod tests {
         }
 
         // Budget of 40 KiB allows at most two ~16 KiB candidates while streaming stops early.
-        let budgeted = store.load_hot_candidates_budgeted(100, 40 * 1024)?;
+        let budgeted = store.clips().load_hot_candidates_budgeted(100, 40 * 1024)?;
         assert!(
             budgeted.len() <= 3 && !budgeted.is_empty(),
             "expected streaming byte cap to stop early, got {} rows",
@@ -1205,7 +1251,7 @@ mod tests {
         for i in 0..48_i64 {
             // Deliberately create tied timestamps across multiple rows to exercise `id DESC`.
             let ts = 10_000 + (i / 3) * 100;
-            let id = store.upsert_item(&sample_text_rec(
+            let id = store.clips().upsert_item(&sample_text_rec(
                 &format!("h_tl_{i}"),
                 &format!("timeline entry {i}"),
                 ts,
@@ -1213,11 +1259,11 @@ mod tests {
             ids.push(id);
         }
         // Pin three rows to the top and favorite four rows (including one top-pinned favorite).
-        store.pin_item(ids[5])?;
-        store.pin_item(ids[22])?;
-        store.pin_item(ids[37])?;
+        store.clips().pin_item(ids[5])?;
+        store.clips().pin_item(ids[22])?;
+        store.clips().pin_item(ids[37])?;
         for &fav_idx in &[5_usize, 11, 29, 44] {
-            store.toggle_favorite(ids[fav_idx])?;
+            store.clips().toggle_favorite(ids[fav_idx])?;
         }
 
         for (tab, exclude_favorites) in [
@@ -1226,10 +1272,15 @@ mod tests {
             (FilterTab::Favorites, false),
             (FilterTab::Text, false),
         ] {
-            let ordered = store.query_summary_rows_only(tab, None, exclude_favorites, 200)?;
+            let ordered =
+                store
+                    .clips()
+                    .query_summary_rows_only(tab, None, exclude_favorites, 200)?;
             for (expected_idx, summary) in ordered.iter().enumerate() {
                 let located =
-                    store.locate_clip_timeline_index(summary.id, tab, exclude_favorites)?;
+                    store
+                        .clips()
+                        .locate_clip_timeline_index(summary.id, tab, exclude_favorites)?;
                 assert_eq!(
                     located,
                     Some(expected_idx),
@@ -1240,18 +1291,24 @@ mod tests {
             for &id in &ids {
                 if !ordered.iter().any(|s| s.id == id) {
                     assert_eq!(
-                        store.locate_clip_timeline_index(id, tab, exclude_favorites)?,
+                        store
+                            .clips()
+                            .locate_clip_timeline_index(id, tab, exclude_favorites)?,
                         None
                     );
                 }
             }
         }
         assert_eq!(
-            store.locate_clip_timeline_index(ClipItemId(999_999), FilterTab::All, false)?,
+            store
+                .clips()
+                .locate_clip_timeline_index(ClipItemId(999_999), FilterTab::All, false)?,
             None
         );
         assert_eq!(
-            store.locate_clip_timeline_index(ids[0], FilterTab::Accounts, false)?,
+            store
+                .clips()
+                .locate_clip_timeline_index(ids[0], FilterTab::Accounts, false)?,
             None
         );
         Ok(())
@@ -1266,19 +1323,19 @@ mod tests {
 
         let mut otp_rec = sample_text_rec("otp-tagged-hash", "123456", 1_000);
         otp_rec.meta_json = r#"{"is_otp":true}"#.to_owned();
-        let otp_id = store.upsert_item(&otp_rec)?;
-        assert!(store.has_active_otp_items()?);
+        let otp_id = store.clips().upsert_item(&otp_rec)?;
+        assert!(store.retention().has_active_otp_items()?);
 
         // Once tagged, `purge_expired_otp` protects the item; `has_active_otp_items`
         // must also return `false` so idle maintenance loops do not spin forever.
-        store.add_item_tag(otp_id, "keep", 2_000)?;
-        assert!(!store.has_active_otp_items()?);
-        assert_eq!(store.purge_expired_otp(10_000)?, 0);
+        store.taxonomy().add_item_tag(otp_id, "keep", 2_000)?;
+        assert!(!store.retention().has_active_otp_items()?);
+        assert_eq!(store.retention().purge_expired_otp(10_000)?, 0);
 
-        store.remove_item_tag(otp_id, "keep", 3_000)?;
-        assert!(store.has_active_otp_items()?);
-        assert_eq!(store.purge_expired_otp(10_000)?, 1);
-        assert!(!store.has_active_otp_items()?);
+        store.taxonomy().remove_item_tag(otp_id, "keep", 3_000)?;
+        assert!(store.retention().has_active_otp_items()?);
+        assert_eq!(store.retention().purge_expired_otp(10_000)?, 1);
+        assert!(!store.retention().has_active_otp_items()?);
         Ok(())
     }
 }

@@ -57,7 +57,10 @@ pub use history_formats::{NewFormatRecord, SyncOplogRecord};
 pub use history_maintenance::validate_group_name;
 pub use history_merge::{IngestWriteOutcome, SAME_PLAIN_MERGE_WINDOW_MS, source_apps_compatible};
 pub use history_queries::{ColdSearchQuery, SearchCandidate, estimate_search_candidate_bytes};
-pub use history_repo::{HistoryStore, ImportClipOptions, NewClipRecord, SQLITE3_PLAINTEXT_HEADER};
+pub use history_repo::{
+    ClipRepo, HistoryStore, ImportClipOptions, NewClipRecord, RetentionRepo,
+    SQLITE3_PLAINTEXT_HEADER, SyncOplogRepo, TaxonomyRepo,
+};
 pub use history_sync::{
     GROUP_SYNC_OP_UUID_PREFIX, SYNC_INLINE_FORMAT_MAX_BYTES, SyncBatchEvent, SyncClipEnvelope,
     SyncFormatPayload, SyncGroupOp, collect_sync_batch_blob_hashes, sanitize_meta_json_for_sync,

@@ -1,0 +1,184 @@
+//! Encrypted account vault lifecycle and credential CRUD operations on [`CoreEngine`].
+
+use std::sync::Arc;
+
+use cbx_model::{ClipboardXError, StorageError, VaultEntryDraft, VaultEntryId, VaultSecretDetail};
+use zeroize::Zeroizing;
+
+use super::{CoreEngine, MutationEffects};
+
+impl CoreEngine {
+    /// Exports a zeroizing copy of the unlocked vault DEK without renewing idle expiration.
+    pub fn export_vault_dek(&self) -> Option<Zeroizing<[u8; 32]>> {
+        self.vault.export_unlocked_dek()
+    }
+
+    /// Registers lifecycle callbacks triggered on explicit user vault activity and timeout lock.
+    pub fn set_vault_session_hooks(
+        &self,
+        on_active_activity: Arc<dyn Fn() + Send + Sync>,
+        on_timeout_expired: Arc<dyn Fn() + Send + Sync>,
+    ) {
+        self.vault
+            .set_session_lifecycle_hooks(on_active_activity, on_timeout_expired);
+    }
+
+    /// Restores an unlocked vault session from a zeroizing DEK handed over by the thin daemon,
+    /// preserving the remaining idle TTL without extending timeout expiration.
+    pub fn restore_vault_dek(
+        &mut self,
+        dek: Zeroizing<[u8; 32]>,
+        remaining_ttl_ms: Option<u64>,
+    ) -> Result<(), ClipboardXError> {
+        self.vault
+            .restore_unlocked_session_with_dek(dek, remaining_ttl_ms)?;
+        let effects = if self.daemon_headless {
+            MutationEffects::VAULT_CACHE
+        } else {
+            MutationEffects::VAULT_AND_SNAPSHOT
+        };
+        self.apply_effects(effects)
+    }
+
+    /// Passively checks whether the active vault session has timed out, zeroing its DEK and
+    /// publishing a locked snapshot immediately when an unlocked session transitions to locked.
+    pub fn expire_vault_if_timed_out(&mut self) -> Result<bool, ClipboardXError> {
+        let expired = self.vault.expire_if_timed_out();
+        if expired || (self.snapshot_cell.load().vault_unlocked && !self.vault.is_unlocked()) {
+            self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)?;
+            return Ok(true);
+        }
+        Ok(false)
+    }
+
+    pub fn try_unlock_vault_trusted(&mut self) -> Result<bool, ClipboardXError> {
+        let unlocked = self
+            .vault
+            .try_unlock_trusted(self.config.local.vault_unlock_policy)?;
+        self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)?;
+        Ok(unlocked)
+    }
+
+    pub fn init_vault_with_passphrase(
+        &mut self,
+        passphrase: &[u8],
+        cache_trusted: bool,
+    ) -> Result<(), ClipboardXError> {
+        self.vault.init_with_passphrase(passphrase, cache_trusted)?;
+        self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)
+    }
+
+    pub fn unlock_vault_with_passphrase(
+        &mut self,
+        passphrase: &[u8],
+        cache_trusted: bool,
+    ) -> Result<(), ClipboardXError> {
+        self.vault
+            .unlock_with_passphrase(passphrase, cache_trusted)?;
+        self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)
+    }
+
+    pub fn lock_vault(&mut self) -> Result<(), ClipboardXError> {
+        self.vault.lock();
+        self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)
+    }
+
+    pub fn reset_vault(&mut self) -> Result<(), ClipboardXError> {
+        self.vault.reset_vault()?;
+        self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)
+    }
+
+    pub fn change_vault_passphrase(
+        &mut self,
+        current: &[u8],
+        next: &[u8],
+    ) -> Result<(), ClipboardXError> {
+        self.vault.change_passphrase(current, next)?;
+        self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)
+    }
+
+    fn sync_snapshot_if_vault_locked<T>(&mut self, res: &Result<T, ClipboardXError>) {
+        if matches!(
+            res,
+            Err(ClipboardXError::Storage(StorageError::VaultLocked))
+        ) && self.snapshot_cell.load().vault_unlocked
+        {
+            let _ = self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT);
+        }
+    }
+
+    fn run_vault_mutation<T>(
+        &mut self,
+        res: Result<T, ClipboardXError>,
+    ) -> Result<T, ClipboardXError> {
+        self.sync_snapshot_if_vault_locked(&res);
+        let value = res?;
+        self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)?;
+        Ok(value)
+    }
+
+    pub fn attach_vault_passphrase_while_unlocked(
+        &mut self,
+        next: &[u8],
+    ) -> Result<(), ClipboardXError> {
+        let res = self.vault.attach_passphrase_while_unlocked(next);
+        self.run_vault_mutation(res)
+    }
+
+    pub fn enable_vault_trusted_while_unlocked(&mut self) -> Result<(), ClipboardXError> {
+        let res = self.vault.enable_trusted_while_unlocked();
+        self.sync_snapshot_if_vault_locked(&res);
+        res
+    }
+
+    pub fn clear_vault_trusted_cache(&mut self) -> Result<(), ClipboardXError> {
+        self.vault.clear_trusted_cache()
+    }
+
+    pub fn create_vault_entry(
+        &mut self,
+        draft: &VaultEntryDraft,
+    ) -> Result<VaultEntryId, ClipboardXError> {
+        let res = self.vault.create_entry(draft);
+        self.run_vault_mutation(res)
+    }
+
+    pub fn update_vault_entry(
+        &mut self,
+        id: VaultEntryId,
+        draft: &VaultEntryDraft,
+    ) -> Result<(), ClipboardXError> {
+        let res = self.vault.update_entry(id, draft);
+        self.run_vault_mutation(res)
+    }
+
+    pub fn toggle_vault_auto_submit(&mut self, id: VaultEntryId) -> Result<bool, ClipboardXError> {
+        let res = self.vault.toggle_auto_submit(id);
+        self.run_vault_mutation(res)
+    }
+
+    pub fn delete_vault_entry(&mut self, id: VaultEntryId) -> Result<(), ClipboardXError> {
+        let res = self.vault.delete_entry(id);
+        self.run_vault_mutation(res)
+    }
+
+    pub fn load_vault_secret(
+        &mut self,
+        id: VaultEntryId,
+    ) -> Result<VaultSecretDetail, ClipboardXError> {
+        let res = self.vault.get_secret_detail(id);
+        self.sync_snapshot_if_vault_locked(&res);
+        res
+    }
+
+    /// Passively loads a single decrypted vault entry for UI TOTP countdown rendering without
+    /// renewing the session idle timer, immediately syncing a locked snapshot on timeout.
+    pub fn load_vault_secret_passive(
+        &mut self,
+        id: VaultEntryId,
+    ) -> Result<VaultSecretDetail, ClipboardXError> {
+        let res = self.vault.get_secret_detail_passive(id);
+        self.sync_snapshot_if_vault_locked(&res);
+        res
+    }
+}

@@ -5,7 +5,7 @@ use std::fs;
 use std::io::Cursor;
 use std::sync::Arc;
 
-use cbx_engine::{ClipboardService, import_ditto_database};
+use cbx_engine::import_ditto_database;
 use cbx_model::{ClipKind, FilterTab};
 use cbx_storage::BlobStore;
 use cbx_storage::HistoryStore;
@@ -163,17 +163,17 @@ fn imports_ditto_groups_text_richtext_images_favorites_and_deduplicates_idempote
     assert_eq!(stats2.skipped_duplicates, 4);
 
     // 4. Verify favorites, group mapping, aliases, rich text, and converted images.
-    let svc = ClipboardService::new(store);
-    let favs = svc.query_summaries(FilterTab::Favorites, None, "", true, 10)?;
+    let svc = store;
+    let favs = cbx_engine::query_summaries(&svc, FilterTab::Favorites, None, "", true, 10)?;
     assert_eq!(favs.len(), 1);
     assert_eq!(favs[0].alias, "prod-users");
     assert!(favs[0].group_id.is_some());
 
-    let images = svc.query_summaries(FilterTab::Image, None, "", true, 10)?;
+    let images = cbx_engine::query_summaries(&svc, FilterTab::Image, None, "", true, 10)?;
     assert_eq!(images.len(), 2);
     assert!(images.iter().all(|it| it.kind == ClipKind::Image));
 
-    let all_with_favs = svc.query_summaries(FilterTab::All, None, "", false, 20)?;
+    let all_with_favs = cbx_engine::query_summaries(&svc, FilterTab::All, None, "", false, 20)?;
     assert_eq!(all_with_favs.len(), 4);
     assert!(all_with_favs.iter().any(|it| it.kind == ClipKind::RichText));
 

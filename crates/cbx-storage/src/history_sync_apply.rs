@@ -16,7 +16,7 @@ use crate::history_formats::{
     merge_missing_item_formats_tx, replace_item_formats_tx,
 };
 use crate::history_maintenance::{shift_pin_neighbors, validate_group_name};
-use crate::history_repo::HistoryStore;
+use crate::history_repo::SyncOplogRepo;
 use crate::history_sync::{
     SyncBatchEvent, SyncClipEnvelope, SyncGroupOp, sanitize_meta_json_for_sync,
 };
@@ -37,7 +37,7 @@ struct MaterializedRemoteClip {
     formats: Vec<NewFormatRecord>,
 }
 
-impl HistoryStore {
+impl SyncOplogRepo<'_> {
     /// Applies an incoming remote [`SyncBatchEvent`] causally and idempotently without writing
     /// echo entries back into `sync_oplog`:
     /// - Advances the local [`cbx_model::HlcClock`] past `event.hlc_clock`.
@@ -64,7 +64,7 @@ impl HistoryStore {
             ))
         })?;
         let canonical_remote_hlc = remote_ts.encode_sortable();
-        let _ = self.hlc_clock().observe_remote(remote_ts, now_ms);
+        let _ = self.0.hlc_clock().observe_remote(remote_ts, now_ms);
 
         if let Some(ref group_op) = event.group_op {
             return self.apply_remote_group_op(group_op, now_ms);

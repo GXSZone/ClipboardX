@@ -81,73 +81,84 @@ fn clear_unpinned_update_text_record_and_otp_purge_preserve_protected_items() ->
 
     let b_unpinned = store.blobs().put_bytes(b"unpinned blob payload")?;
     let b_pinned = store.blobs().put_bytes(b"pinned blob payload")?;
-    let _unpinned_id = store.upsert_item(&sample_rec(
+    let _unpinned_id = store.clips().upsert_item(&sample_rec(
         "h_unp",
         "unpinned",
         1_000,
         Some(b_unpinned.clone()),
         "{}",
     ))?;
-    let pinned_id = store.upsert_item(&sample_rec(
+    let pinned_id = store.clips().upsert_item(&sample_rec(
         "h_pin",
         "pinned",
         2_000,
         Some(b_pinned.clone()),
         "{}",
     ))?;
-    store.pin_item(pinned_id)?;
+    store.clips().pin_item(pinned_id)?;
 
-    assert_eq!(store.clear_unprotected()?, 1);
+    assert_eq!(store.retention().clear_unprotected()?, 1);
     assert!(store.blobs().get_bytes(&b_unpinned).is_err());
     assert_eq!(store.blobs().get_bytes(&b_pinned)?, b"pinned blob payload");
 
     // update_text_record duplicate merge commits UPDATE + tombstone in a single transaction,
     // compacts remaining pin_order, and GCs the replaced blob.
     let b_merge = store.blobs().put_bytes(b"merge source blob")?;
-    let id_target = store.upsert_item(&sample_rec("h_dup_target", "target", 3_000, None, "{}"))?;
-    let id_source = store.upsert_item(&sample_rec(
+    let id_target =
+        store
+            .clips()
+            .upsert_item(&sample_rec("h_dup_target", "target", 3_000, None, "{}"))?;
+    let id_source = store.clips().upsert_item(&sample_rec(
         "h_dup_src",
         "source",
         4_000,
         Some(b_merge.clone()),
         "{}",
     ))?;
-    store.pin_item(id_source)?;
-    let id_pin_tail = store.upsert_item(&sample_rec("h_tail", "tail", 5_000, None, "{}"))?;
-    store.pin_item(id_pin_tail)?;
+    store.clips().pin_item(id_source)?;
+    let id_pin_tail = store
+        .clips()
+        .upsert_item(&sample_rec("h_tail", "tail", 5_000, None, "{}"))?;
+    store.clips().pin_item(id_pin_tail)?;
 
-    let merged_id = store.update_text_record(
+    let merged_id = store.clips().update_text_record(
         id_source,
         &sample_rec("h_dup_target", "target", 9_000, None, "{}"),
     )?;
     assert_eq!(merged_id, id_target);
-    assert!(store.get_item(id_source).is_err());
+    assert!(store.clips().get_item(id_source).is_err());
     assert!(store.blobs().get_bytes(&b_merge).is_err());
-    let target_item = store.get_item(id_target)?;
+    let target_item = store.clips().get_item(id_target)?;
     assert_eq!(target_item.summary.use_count, 2);
     assert_eq!(target_item.summary.updated_at_ms, 9_000);
-    assert_eq!(store.list_pinned_ids()?, vec![pinned_id, id_pin_tail]);
-    assert_eq!(store.get_item(id_pin_tail)?.summary.pin_order, Some(2));
+    assert_eq!(
+        store.clips().list_pinned_ids()?,
+        vec![pinned_id, id_pin_tail]
+    );
+    assert_eq!(
+        store.clips().get_item(id_pin_tail)?.summary.pin_order,
+        Some(2)
+    );
 
     // Grouped OTP item survives purge_expired_otp while ungrouped expired OTP is removed.
-    let grp = store.create_group("Ops", 10_000)?;
-    let otp_grouped = store.upsert_item(&sample_rec(
+    let grp = store.taxonomy().create_group("Ops", 10_000)?;
+    let otp_grouped = store.clips().upsert_item(&sample_rec(
         "h_otp_grp",
         "123456",
         1_000,
         None,
         "{\"is_otp\":true}",
     ))?;
-    store.assign_group(otp_grouped, Some(grp))?;
-    let _otp_ephemeral = store.upsert_item(&sample_rec(
+    store.taxonomy().assign_group(otp_grouped, Some(grp))?;
+    let _otp_ephemeral = store.clips().upsert_item(&sample_rec(
         "h_otp_tmp",
         "654321",
         1_000,
         None,
         "{\"is_otp\":true}",
     ))?;
-    assert_eq!(store.purge_expired_otp(2_000)?, 1);
-    assert!(store.get_item(otp_grouped).is_ok());
+    assert_eq!(store.retention().purge_expired_otp(2_000)?, 1);
+    assert!(store.clips().get_item(otp_grouped).is_ok());
 
     Ok(())
 }
@@ -179,7 +190,7 @@ fn counterexample_batch_delete_624_images_uses_covering_indexes_without_table_sc
     let shared_blob = store.blobs().put_bytes(b"shared-protected-png")?;
     let protected_pin_blob = store.blobs().put_bytes(b"pinned-only-png")?;
 
-    let fav_id = store.upsert_item(&NewClipRecord {
+    let fav_id = store.clips().upsert_item(&NewClipRecord {
         kind: ClipKind::Image,
         thumb_ref: Some(shared_blob.clone()),
         ..sample_rec(
@@ -190,9 +201,9 @@ fn counterexample_batch_delete_624_images_uses_covering_indexes_without_table_sc
             "{}",
         )
     })?;
-    store.toggle_favorite(fav_id)?;
+    store.clips().toggle_favorite(fav_id)?;
 
-    let top_pin_id = store.upsert_item(&NewClipRecord {
+    let top_pin_id = store.clips().upsert_item(&NewClipRecord {
         kind: ClipKind::Image,
         ..sample_rec(
             "img_top_pin",
@@ -202,7 +213,7 @@ fn counterexample_batch_delete_624_images_uses_covering_indexes_without_table_sc
             "{}",
         )
     })?;
-    store.pin_item(top_pin_id)?;
+    store.clips().pin_item(top_pin_id)?;
 
     let mut target_ids = Vec::with_capacity(624);
     let mut unique_blobs = Vec::with_capacity(624);
@@ -218,7 +229,7 @@ fn counterexample_batch_delete_624_images_uses_covering_indexes_without_table_sc
                 .blobs()
                 .put_bytes(format!("ephemeral-thumb-payload-{idx}").as_bytes())?
         };
-        let id = store.upsert_item(&NewClipRecord {
+        let id = store.clips().upsert_item(&NewClipRecord {
             kind: ClipKind::Image,
             thumb_ref: Some(t_hash),
             ..sample_rec(
@@ -233,11 +244,11 @@ fn counterexample_batch_delete_624_images_uses_covering_indexes_without_table_sc
         unique_blobs.push(b_hash);
     }
 
-    let deleted = store.delete_items_batch(&target_ids)?;
+    let deleted = store.clips().delete_items_batch(&target_ids)?;
     assert_eq!(deleted, 624);
-    assert_eq!(store.total_count()?, 2);
-    assert!(store.get_item(fav_id).is_ok());
-    assert!(store.get_item(top_pin_id).is_ok());
+    assert_eq!(store.clips().total_count()?, 2);
+    assert!(store.clips().get_item(fav_id).is_ok());
+    assert!(store.clips().get_item(top_pin_id).is_ok());
     assert!(store.blobs().get_bytes(&shared_blob).is_ok());
     assert!(store.blobs().get_bytes(&protected_pin_blob).is_ok());
     for dead_hash in &unique_blobs {
@@ -252,7 +263,7 @@ fn property_batch_delete_and_group_assign_match_sequential_invariants() -> TestR
     let dir = TempDirGuard::new("prop_batch_invariants")?;
     let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
     let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
-    let grp = store.create_group("BatchGroup", 500)?;
+    let grp = store.taxonomy().create_group("BatchGroup", 500)?;
 
     let mut state = 0x9E37_79B9_7F4A_7C15u64;
     let mut next_u64 = || {
@@ -269,7 +280,7 @@ fn property_batch_delete_and_group_assign_match_sequential_invariants() -> TestR
     let mut live_items: Vec<(ClipItemId, usize)> = Vec::new();
     for i in 0..48usize {
         let b_idx = (next_u64() as usize) % blob_pool.len();
-        let id = store.upsert_item(&sample_rec(
+        let id = store.clips().upsert_item(&sample_rec(
             &format!("prop_h_{i}"),
             &format!("prop_text_{i}"),
             10_000 + i as i64,
@@ -277,10 +288,10 @@ fn property_batch_delete_and_group_assign_match_sequential_invariants() -> TestR
             "{}",
         ))?;
         if next_u64() % 3 == 0 {
-            store.pin_item(id)?;
+            store.clips().pin_item(id)?;
         }
         if next_u64() % 4 == 0 {
-            store.toggle_favorite(id)?;
+            store.clips().toggle_favorite(id)?;
         }
         live_items.push((id, b_idx));
     }
@@ -296,11 +307,16 @@ fn property_batch_delete_and_group_assign_match_sequential_invariants() -> TestR
         .filter(|id| live_items.iter().any(|(lid, _)| lid == id))
         .collect();
     assert_eq!(
-        store.assign_group_batch(&assign_batch, Some(grp))?,
+        store
+            .taxonomy()
+            .assign_group_batch(&assign_batch, Some(grp))?,
         expected_unique_assign.len()
     );
     for &gid_item in &expected_unique_assign {
-        assert_eq!(store.get_item(gid_item)?.summary.group_id, Some(grp));
+        assert_eq!(
+            store.clips().get_item(gid_item)?.summary.group_id,
+            Some(grp)
+        );
     }
 
     // Random batch deletions maintain contiguous 1..=K `pin_order` and exact blob reference GC.
@@ -321,15 +337,15 @@ fn property_batch_delete_and_group_assign_match_sequential_invariants() -> TestR
             .copied()
             .filter(|id| live_items.iter().any(|(lid, _)| lid == id))
             .collect();
-        let deleted = store.delete_items_batch(&to_delete)?;
+        let deleted = store.clips().delete_items_batch(&to_delete)?;
         assert_eq!(deleted, del_set.len());
         live_items.retain(|(id, _)| !del_set.contains(id));
 
         // Invariant 1: surviving top-pinned items retain contiguous 1..=K `pin_order`.
-        let pinned_ids = store.list_pinned_ids()?;
+        let pinned_ids = store.clips().list_pinned_ids()?;
         for (idx, pid) in pinned_ids.iter().enumerate() {
             assert_eq!(
-                store.get_item(*pid)?.summary.pin_order,
+                store.clips().get_item(*pid)?.summary.pin_order,
                 Some((idx + 1) as i64)
             );
         }
@@ -350,10 +366,14 @@ fn counterexample_noop_pin_move_writes_zero_sync_oplog_entries() -> TestResult {
     let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
     let store = HistoryStore::open(&dir.path().join("history.db"), blobs)?;
 
-    let id1 = store.upsert_item(&sample_rec("noop_h1", "first", 1_000, None, "{}"))?;
-    let id2 = store.upsert_item(&sample_rec("noop_h2", "second", 2_000, None, "{}"))?;
-    assert_eq!(store.pin_item(id1)?, 1);
-    assert_eq!(store.pin_item(id2)?, 2);
+    let id1 = store
+        .clips()
+        .upsert_item(&sample_rec("noop_h1", "first", 1_000, None, "{}"))?;
+    let id2 = store
+        .clips()
+        .upsert_item(&sample_rec("noop_h2", "second", 2_000, None, "{}"))?;
+    assert_eq!(store.clips().pin_item(id1)?, 1);
+    assert_eq!(store.clips().pin_item(id2)?, 2);
 
     let oplog_count = || -> Result<i64, StorageError> {
         let conn = store.lock_conn()?;
@@ -374,24 +394,35 @@ fn counterexample_noop_pin_move_writes_zero_sync_oplog_entries() -> TestResult {
     let baseline_hlc_1 = hlc_of(id1)?;
     let baseline_hlc_2 = hlc_of(id2)?;
 
-    assert_eq!(store.move_pinned_item(id1, PinMoveDirection::Up)?, Some(1));
-    assert_eq!(store.move_pinned_item(id1, PinMoveDirection::Top)?, Some(1));
-    assert_eq!(store.move_pinned_to(id1, 0)?, Some(1));
     assert_eq!(
-        store.move_pinned_item(id2, PinMoveDirection::Down)?,
+        store.clips().move_pinned_item(id1, PinMoveDirection::Up)?,
+        Some(1)
+    );
+    assert_eq!(
+        store.clips().move_pinned_item(id1, PinMoveDirection::Top)?,
+        Some(1)
+    );
+    assert_eq!(store.clips().move_pinned_to(id1, 0)?, Some(1));
+    assert_eq!(
+        store
+            .clips()
+            .move_pinned_item(id2, PinMoveDirection::Down)?,
         Some(2)
     );
-    assert_eq!(store.move_pinned_to(id2, 99)?, Some(2));
-    assert_eq!(store.pin_item(id1)?, 1);
+    assert_eq!(store.clips().move_pinned_to(id2, 99)?, Some(2));
+    assert_eq!(store.clips().pin_item(id1)?, 1);
 
-    assert_eq!(store.list_pinned_ids()?, vec![id1, id2]);
+    assert_eq!(store.clips().list_pinned_ids()?, vec![id1, id2]);
     assert_eq!(oplog_count()?, baseline_ops);
     assert_eq!(hlc_of(id1)?, baseline_hlc_1);
     assert_eq!(hlc_of(id2)?, baseline_hlc_2);
 
     // An actual slot swap still emits exactly one metadata sync_oplog record.
-    assert_eq!(store.move_pinned_item(id2, PinMoveDirection::Up)?, Some(1));
-    assert_eq!(store.list_pinned_ids()?, vec![id2, id1]);
+    assert_eq!(
+        store.clips().move_pinned_item(id2, PinMoveDirection::Up)?,
+        Some(1)
+    );
+    assert_eq!(store.clips().list_pinned_ids()?, vec![id2, id1]);
     assert_eq!(oplog_count()?, baseline_ops + 1);
 
     Ok(())
@@ -405,7 +436,7 @@ fn property_pin_and_paste_promote_queries_use_partial_indexes_without_hard_hint(
 
     let mut ids = Vec::new();
     for idx in 0..32usize {
-        let id = store.upsert_item(&sample_rec(
+        let id = store.clips().upsert_item(&sample_rec(
             &format!("idx_h_{idx}"),
             &format!("idx_text_{idx}"),
             10_000 + idx as i64,
@@ -413,7 +444,7 @@ fn property_pin_and_paste_promote_queries_use_partial_indexes_without_hard_hint(
             "{}",
         ))?;
         if idx < 4 {
-            store.pin_item(id)?;
+            store.clips().pin_item(id)?;
         }
         ids.push(id);
     }
@@ -480,20 +511,28 @@ fn property_pin_and_paste_promote_queries_use_partial_indexes_without_hard_hint(
     }
 
     assert_eq!(
-        store.move_pinned_item(ids[2], PinMoveDirection::Top)?,
+        store
+            .clips()
+            .move_pinned_item(ids[2], PinMoveDirection::Top)?,
         Some(1)
     );
     assert_eq!(
-        store.list_pinned_ids()?,
+        store.clips().list_pinned_ids()?,
         vec![ids[2], ids[0], ids[1], ids[3]]
     );
-    assert!(store.unpin_item(ids[0])?);
-    assert_eq!(store.list_pinned_ids()?, vec![ids[2], ids[1], ids[3]]);
+    assert!(store.clips().unpin_item(ids[0])?);
+    assert_eq!(
+        store.clips().list_pinned_ids()?,
+        vec![ids[2], ids[1], ids[3]]
+    );
 
     let oldest_unpinned = ids[4];
-    let promoted = store.record_paste_usage(oldest_unpinned, Some("Editor"), 50_000, true)?;
+    let promoted =
+        store
+            .clips()
+            .record_paste_usage(oldest_unpinned, Some("Editor"), 50_000, true)?;
     assert!(promoted);
-    let item = store.get_item(oldest_unpinned)?;
+    let item = store.clips().get_item(oldest_unpinned)?;
     assert_eq!(item.summary.updated_at_ms, 50_000);
 
     // Simulate a legacy database carrying old partial index definitions without leading

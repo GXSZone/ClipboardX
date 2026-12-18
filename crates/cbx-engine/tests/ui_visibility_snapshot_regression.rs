@@ -5,7 +5,7 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicU64, Ordering};
 
-use cbx_engine::{ClipboardService, CoreEngine, VaultService, ViewFilterState};
+use cbx_engine::{CoreEngine, VaultService, ViewFilterState};
 use cbx_model::{
     AppConfig, CapturedClipboardEvent, ClipboardPayload, FilterTab, VaultCategory, VaultEntryDraft,
     VaultUnlockPolicy,
@@ -41,7 +41,7 @@ fn open_test_engine(
 ) -> Result<CoreEngine, Box<dyn std::error::Error>> {
     let blobs = Arc::new(BlobStore::new(root.join("blobs"))?);
     let store = HistoryStore::open(&root.join("history.db"), blobs)?;
-    let service = ClipboardService::new(store);
+    let service = store;
     let vault_store = VaultStore::new(root.join("vault.db"));
     vault_store.set_lock_config(VaultUnlockPolicy::OncePerSession, 15);
     vault_store.init_with_passphrase(passphrase, None)?;

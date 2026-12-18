@@ -23,7 +23,7 @@ use crate::history_formats::{
     resolve_effective_formats,
 };
 use crate::history_queries::{SUMMARY_SELECT_COLUMNS, SearchCandidate, map_summary_row};
-use crate::history_repo::{HistoryStore, NewClipRecord, tombstone_item_tx};
+use crate::history_repo::{ClipRepo, NewClipRecord, tombstone_item_tx};
 
 /// Default time window (`650ms`) within which consecutive compatible text/rich-text captures
 /// carrying byte-identical untrimmed plain text are progressively merged into one logical item.
@@ -96,7 +96,7 @@ fn merge_source_window_title_meta_json(
     Some(Value::Object(map).to_string())
 }
 
-impl HistoryStore {
+impl ClipRepo<'_> {
     /// Persists an ingested clipboard record inside a single `IMMEDIATE` SQLite transaction,
     /// combining exact `content_hash` deduplication, short-window (`<= merge_window_ms`)
     /// progressive same-plain rich-format merging, tombstone resurrection, and fresh insertion.
@@ -760,6 +760,7 @@ fn apply_progressive_plain_merge_tx(
 
 #[cfg(test)]
 mod tests {
+    use crate::history_repo::HistoryStore;
     use std::path::{Path, PathBuf};
     use std::sync::Arc;
 
@@ -884,22 +885,27 @@ mod tests {
             vec![0x11, 0x22],
         ));
 
-        let out1 = store.ingest_record(&step1, Some(indented_code), SAME_PLAIN_MERGE_WINDOW_MS)?;
+        let out1 =
+            store
+                .clips()
+                .ingest_record(&step1, Some(indented_code), SAME_PLAIN_MERGE_WINDOW_MS)?;
         assert!(out1.was_newly_created);
         let id = out1.id;
 
         // Attach every user-managed attribute before step 2 arrives.
-        let gid = store.create_group("Snippets", 1_010)?;
-        store.toggle_favorite(id)?;
-        let pin_slot = store.pin_item(id)?;
-        store.assign_group(id, Some(gid))?;
-        store.update_alias(id, "core helper")?;
-        store.update_ocr_text(id, "ocr-marker")?;
-        store.set_derived_text(id, Some("derived-override"), 1_020)?;
-        store.add_item_tag(id, "rust", 1_025)?;
-        store.add_item_tag(id, "critical", 1_026)?;
+        let gid = store.taxonomy().create_group("Snippets", 1_010)?;
+        store.clips().toggle_favorite(id)?;
+        let pin_slot = store.clips().pin_item(id)?;
+        store.taxonomy().assign_group(id, Some(gid))?;
+        store.clips().update_alias(id, "core helper")?;
+        store.clips().update_ocr_text(id, "ocr-marker")?;
+        store
+            .clips()
+            .set_derived_text(id, Some("derived-override"), 1_020)?;
+        store.taxonomy().add_item_tag(id, "rust", 1_025)?;
+        store.taxonomy().add_item_tag(id, "critical", 1_026)?;
 
-        let oplog_before = store.list_sync_oplog_since(0, 100)?.len();
+        let oplog_before = store.sync_oplog().list_sync_oplog_since(0, 100)?.len();
 
         // Step 2 arrives 80ms after step 1 from case-differing same app (`code.exe`) with HTML + Biff12.
         let step2 = make_rich_rec(
@@ -914,12 +920,15 @@ mod tests {
             Some("code.exe"),
             1_080,
         );
-        let out2 = store.ingest_record(&step2, Some(indented_code), SAME_PLAIN_MERGE_WINDOW_MS)?;
+        let out2 =
+            store
+                .clips()
+                .ingest_record(&step2, Some(indented_code), SAME_PLAIN_MERGE_WINDOW_MS)?;
         assert_eq!(out2.id, id);
         assert!(!out2.was_newly_created);
-        assert_eq!(store.total_count()?, 1);
+        assert_eq!(store.clips().total_count()?, 1);
 
-        let merged = store.get_item(id)?;
+        let merged = store.clips().get_item(id)?;
         assert_eq!(merged.summary.kind, ClipKind::RichText);
         assert!(merged.summary.is_favorite);
         assert_eq!(merged.summary.pin_order, Some(pin_slot));
@@ -937,8 +946,10 @@ mod tests {
         assert_eq!(merged.summary.updated_at_ms, 1_080);
 
         // Clear `derived_text` so `load_write_batch` reconstructs the underlying merged RichText + NativeRaw.
-        store.set_derived_text(id, None, 1_090)?;
-        let batch = store.load_write_batch(id, false, Some(OsKind::Windows))?;
+        store.clips().set_derived_text(id, None, 1_090)?;
+        let batch = store
+            .clips()
+            .load_write_batch(id, false, Some(OsKind::Windows))?;
         assert_eq!(
             batch.primary,
             ClipboardPayload::RichText {
@@ -949,7 +960,7 @@ mod tests {
         );
         assert_eq!(batch.native_formats.len(), 2);
 
-        let oplogs = store.list_sync_oplog_since(0, 100)?;
+        let oplogs = store.sync_oplog().list_sync_oplog_since(0, 100)?;
         assert!(oplogs.len() > oplog_before);
 
         Ok(())
@@ -971,7 +982,11 @@ mod tests {
             Some("Browser"),
             2_000,
         );
-        let out1 = store.ingest_record(&rich_first, Some(raw_plain), SAME_PLAIN_MERGE_WINDOW_MS)?;
+        let out1 = store.clips().ingest_record(
+            &rich_first,
+            Some(raw_plain),
+            SAME_PLAIN_MERGE_WINDOW_MS,
+        )?;
         assert!(out1.was_newly_created);
 
         // 1. Follow-up plain `Text` with `None` source app within 120ms must NOT downgrade `RichText`.
@@ -981,8 +996,11 @@ mod tests {
             "Custom.Extra",
             vec![0x77],
         ));
-        let out2 =
-            store.ingest_record(&plain_second, Some(raw_plain), SAME_PLAIN_MERGE_WINDOW_MS)?;
+        let out2 = store.clips().ingest_record(
+            &plain_second,
+            Some(raw_plain),
+            SAME_PLAIN_MERGE_WINDOW_MS,
+        )?;
         assert_eq!(out2.id, out1.id);
         assert!(!out2.was_newly_created);
 
@@ -995,13 +1013,18 @@ mod tests {
             Some("browser"),
             2_200,
         );
-        let out3 = store.ingest_record(&rtf_third, Some(raw_plain), SAME_PLAIN_MERGE_WINDOW_MS)?;
+        let out3 =
+            store
+                .clips()
+                .ingest_record(&rtf_third, Some(raw_plain), SAME_PLAIN_MERGE_WINDOW_MS)?;
         assert_eq!(out3.id, out1.id);
         assert!(!out3.was_newly_created);
 
-        let item = store.get_item(out1.id)?;
+        let item = store.clips().get_item(out1.id)?;
         assert_eq!(item.summary.kind, ClipKind::RichText);
-        let batch = store.load_write_batch(out1.id, false, Some(OsKind::Windows))?;
+        let batch = store
+            .clips()
+            .load_write_batch(out1.id, false, Some(OsKind::Windows))?;
         assert_eq!(
             batch.primary,
             ClipboardPayload::RichText {
@@ -1015,7 +1038,7 @@ mod tests {
         // 3. Trimmed variant (`"SELECT * FROM items;"`) differs in whitespace and MUST NOT merge!
         let trimmed_plain = raw_plain.trim();
         let trimmed_rec = make_plain_rec(trimmed_plain, Some("Browser"), 2_250);
-        let out_trimmed = store.ingest_record(
+        let out_trimmed = store.clips().ingest_record(
             &trimmed_rec,
             Some(trimmed_plain),
             SAME_PLAIN_MERGE_WINDOW_MS,
@@ -1025,12 +1048,12 @@ mod tests {
 
         // 4. Different source app (`"Terminal"` vs `"Browser"`) MUST NOT merge!
         let diff_app_plain = "unique-cross-app-line";
-        let app_a = store.ingest_record(
+        let app_a = store.clips().ingest_record(
             &make_plain_rec(diff_app_plain, Some("Browser"), 3_000),
             Some(diff_app_plain),
             SAME_PLAIN_MERGE_WINDOW_MS,
         )?;
-        let app_b = store.ingest_record(
+        let app_b = store.clips().ingest_record(
             &make_rich_rec(
                 diff_app_plain,
                 Some("<i>x</i>"),
@@ -1047,12 +1070,12 @@ mod tests {
 
         // 5. Capture outside 650ms window (`3_050 + 651 = 3_701`) MUST NOT merge into `app_b`!
         let late_plain = "window-expiry-line";
-        let early = store.ingest_record(
+        let early = store.clips().ingest_record(
             &make_plain_rec(late_plain, Some("Editor"), 4_000),
             Some(late_plain),
             SAME_PLAIN_MERGE_WINDOW_MS,
         )?;
-        let expired = store.ingest_record(
+        let expired = store.clips().ingest_record(
             &make_rich_rec(
                 late_plain,
                 Some("<em>late</em>"),
@@ -1093,8 +1116,7 @@ mod tests {
                 );
                 let store = HistoryStore::open(&dir.path().join("history.db"), blobs)
                     .map_err(|e| TestCaseError::fail(e.to_string()))?;
-                let gid = store
-                    .create_group("PropGroup", 100)
+                let gid = store.taxonomy().create_group("PropGroup", 100)
                     .map_err(|e| TestCaseError::fail(e.to_string()))?;
 
                 let mut clock = 10_000i64;
@@ -1121,8 +1143,7 @@ mod tests {
                         make_rich_rec(&plain, Some("<b>rich</b>"), None, Vec::new(), app1, clock)
                     };
 
-                    let out1 = store
-                        .ingest_record(&rec1, Some(&plain), SAME_PLAIN_MERGE_WINDOW_MS)
+                    let out1 = store.clips().ingest_record(&rec1, Some(&plain), SAME_PLAIN_MERGE_WINDOW_MS)
                         .map_err(|e| TestCaseError::fail(e.to_string()))?;
                     let id1 = out1.id;
 
@@ -1134,33 +1155,27 @@ mod tests {
                     let want_tag = (attr_mask & 32) != 0;
 
                     if want_fav {
-                        store
-                            .toggle_favorite(id1)
+                        store.clips().toggle_favorite(id1)
                             .map_err(|e| TestCaseError::fail(e.to_string()))?;
                     }
                     if want_top_pin {
-                        store
-                            .pin_item(id1)
+                        store.clips().pin_item(id1)
                             .map_err(|e| TestCaseError::fail(e.to_string()))?;
                     }
                     if want_group {
-                        store
-                            .assign_group(id1, Some(gid))
+                        store.taxonomy().assign_group(id1, Some(gid))
                             .map_err(|e| TestCaseError::fail(e.to_string()))?;
                     }
                     if want_alias {
-                        store
-                            .update_alias(id1, "prop-alias")
+                        store.clips().update_alias(id1, "prop-alias")
                             .map_err(|e| TestCaseError::fail(e.to_string()))?;
                     }
                     if want_derived {
-                        store
-                            .set_derived_text(id1, Some("prop-derived"), clock + 1)
+                        store.clips().set_derived_text(id1, Some("prop-derived"), clock + 1)
                             .map_err(|e| TestCaseError::fail(e.to_string()))?;
                     }
                     if want_tag {
-                        store
-                            .add_item_tag(id1, "prop-tag", clock + 2)
+                        store.taxonomy().add_item_tag(id1, "prop-tag", clock + 2)
                             .map_err(|e| TestCaseError::fail(e.to_string()))?;
                     }
 
@@ -1172,8 +1187,7 @@ mod tests {
                         make_plain_rec(&plain, app2, ts2)
                     };
 
-                    let out2 = store
-                        .ingest_record(&rec2, Some(&plain), SAME_PLAIN_MERGE_WINDOW_MS)
+                    let out2 = store.clips().ingest_record(&rec2, Some(&plain), SAME_PLAIN_MERGE_WINDOW_MS)
                         .map_err(|e| TestCaseError::fail(e.to_string()))?;
 
                     let should_merge =
@@ -1190,8 +1204,7 @@ mod tests {
                         )));
                     }
 
-                    let after = store
-                        .get_item(id1)
+                    let after = store.clips().get_item(id1)
                         .map_err(|e| TestCaseError::fail(e.to_string()))?;
                     if should_merge && after.summary.kind != ClipKind::RichText {
                         return Err(TestCaseError::fail(
@@ -1239,8 +1252,11 @@ mod tests {
             META_KEY_SOURCE_WINDOW_TITLE: "Page A"
         })
         .to_string();
-        let out1 =
-            store.ingest_record(&rec1, Some("shared snippet"), SAME_PLAIN_MERGE_WINDOW_MS)?;
+        let out1 = store.clips().ingest_record(
+            &rec1,
+            Some("shared snippet"),
+            SAME_PLAIN_MERGE_WINDOW_MS,
+        )?;
 
         // Re-copying the exact same snippet from Page B refreshes `source_window_title` while
         // keeping `chars` and `lines` intact.
@@ -1251,12 +1267,15 @@ mod tests {
             META_KEY_SOURCE_WINDOW_TITLE: "Page B"
         })
         .to_string();
-        let out2 =
-            store.ingest_record(&rec2, Some("shared snippet"), SAME_PLAIN_MERGE_WINDOW_MS)?;
+        let out2 = store.clips().ingest_record(
+            &rec2,
+            Some("shared snippet"),
+            SAME_PLAIN_MERGE_WINDOW_MS,
+        )?;
         assert_eq!(out2.id, out1.id);
         assert!(!out2.was_newly_created);
 
-        let item_after_b = store.get_item(out1.id)?;
+        let item_after_b = store.clips().get_item(out1.id)?;
         let meta_b: Value = serde_json::from_str(&item_after_b.summary.meta_json)?;
         assert_eq!(meta_b[META_KEY_SOURCE_WINDOW_TITLE], "Page B");
         assert_eq!(meta_b["chars"], 14);
@@ -1265,10 +1284,13 @@ mod tests {
         // Re-copying from an environment without window title (e.g. Wayland) keeps Page B intact.
         let mut rec3 = make_plain_rec("shared snippet", Some("Chrome"), 9_000);
         rec3.meta_json = json!({ "chars": 14, "lines": 1 }).to_string();
-        let out3 =
-            store.ingest_record(&rec3, Some("shared snippet"), SAME_PLAIN_MERGE_WINDOW_MS)?;
+        let out3 = store.clips().ingest_record(
+            &rec3,
+            Some("shared snippet"),
+            SAME_PLAIN_MERGE_WINDOW_MS,
+        )?;
         assert_eq!(out3.id, out1.id);
-        let item_after_c = store.get_item(out1.id)?;
+        let item_after_c = store.clips().get_item(out1.id)?;
         let meta_c: Value = serde_json::from_str(&item_after_c.summary.meta_json)?;
         assert_eq!(meta_c[META_KEY_SOURCE_WINDOW_TITLE], "Page B");
         Ok(())

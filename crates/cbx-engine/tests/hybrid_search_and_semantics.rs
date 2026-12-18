@@ -5,8 +5,8 @@ use std::fs;
 use std::path::PathBuf;
 use std::sync::Arc;
 
+use cbx_engine::CbxArchive;
 use cbx_engine::search::{SearchContext, filter_and_rank_candidates_with_context, parse_query};
-use cbx_engine::{CbxArchive, ClipboardService};
 use cbx_model::{
     AppConfig, CapturedClipboardEvent, ClipItemId, ClipKind, ClipSummary, ClipboardPayload,
     FilterTab, SmartSubtype,
@@ -16,7 +16,7 @@ use cbx_storage::{HistoryStore, SearchCandidate};
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
 
-fn make_service(name: &str) -> Result<(PathBuf, ClipboardService), Box<dyn std::error::Error>> {
+fn make_service(name: &str) -> Result<(PathBuf, HistoryStore), Box<dyn std::error::Error>> {
     let dir = std::env::temp_dir().join(format!(
         "cbx_engine_feat_{name}_{}_{}",
         std::process::id(),
@@ -28,7 +28,7 @@ fn make_service(name: &str) -> Result<(PathBuf, ClipboardService), Box<dyn std::
     fs::create_dir_all(&dir)?;
     let blobs = BlobStore::new(dir.join("blobs"))?;
     let store = HistoryStore::open(&dir.join("history.db"), Arc::new(blobs))?;
-    Ok((dir, ClipboardService::new(store)))
+    Ok((dir, store))
 }
 
 fn candidate(
@@ -182,7 +182,8 @@ fn ingestion_enriches_semantics_masks_secrets_and_auto_expires_otps() -> TestRes
     // 1. Sensitive token keeps clean persisted preview_text while dynamic redaction masks display
     //    text and preserves semantic metadata.
     let secret_token = "ghp_AbCdEfGhIjKlMnOpQrStUvWxYz1234567890";
-    let Some(secret_id) = svc.ingest_event(
+    let Some(secret_id) = cbx_engine::ingest_event(
+        &svc,
         CapturedClipboardEvent {
             payload: ClipboardPayload::Text {
                 plain: secret_token.to_owned(),
@@ -198,7 +199,7 @@ fn ingestion_enriches_semantics_masks_secrets_and_auto_expires_otps() -> TestRes
     else {
         return Err("expected secret item".into());
     };
-    let secret_item = svc.get_item(secret_id)?;
+    let secret_item = svc.clips().get_item(secret_id)?;
     assert_eq!(secret_item.summary.preview_text, secret_token);
     assert_eq!(secret_item.full_text, secret_token);
     let secret_redaction = cbx_engine::redact_preview_text(&secret_item.summary.preview_text)
@@ -210,7 +211,8 @@ fn ingestion_enriches_semantics_masks_secrets_and_auto_expires_otps() -> TestRes
     assert!(secret_meta.get("masked_preview").is_none());
 
     // 2. Cron and Tracking URL store structured insights in meta_json.
-    let Some(cron_id) = svc.ingest_event(
+    let Some(cron_id) = cbx_engine::ingest_event(
+        &svc,
         CapturedClipboardEvent {
             payload: ClipboardPayload::Text {
                 plain: "0 9 * * 1-5".to_owned(),
@@ -227,14 +229,15 @@ fn ingestion_enriches_semantics_masks_secrets_and_auto_expires_otps() -> TestRes
         return Err("expected cron item".into());
     };
     let cron_meta: serde_json::Value =
-        serde_json::from_str(&svc.get_item(cron_id)?.summary.meta_json)?;
+        serde_json::from_str(&svc.clips().get_item(cron_id)?.summary.meta_json)?;
     assert!(
         cron_meta["cron_zh"]
             .as_str()
             .is_some_and(|s| s.contains("09:00"))
     );
 
-    let Some(url_id) = svc.ingest_event(
+    let Some(url_id) = cbx_engine::ingest_event(
+        &svc,
         CapturedClipboardEvent {
             payload: ClipboardPayload::Text {
                 plain: "https://example.com/p?id=7&utm_source=x&igsh=abc".to_owned(),
@@ -251,14 +254,15 @@ fn ingestion_enriches_semantics_masks_secrets_and_auto_expires_otps() -> TestRes
         return Err("expected url item".into());
     };
     let url_meta: serde_json::Value =
-        serde_json::from_str(&svc.get_item(url_id)?.summary.meta_json)?;
+        serde_json::from_str(&svc.clips().get_item(url_id)?.summary.meta_json)?;
     assert_eq!(
         url_meta["cleaned_url"].as_str(),
         Some("https://example.com/p?id=7")
     );
 
     // 3. OTP auto-burn deletes expired OTPs while sparing fresh or pinned OTPs.
-    let Some(old_otp_id) = svc.ingest_event(
+    let Some(old_otp_id) = cbx_engine::ingest_event(
+        &svc,
         CapturedClipboardEvent {
             payload: ClipboardPayload::Text {
                 plain: "验证码 482910".to_owned(),
@@ -274,7 +278,8 @@ fn ingestion_enriches_semantics_masks_secrets_and_auto_expires_otps() -> TestRes
     else {
         return Err("expected old otp".into());
     };
-    let Some(pinned_otp_id) = svc.ingest_event(
+    let Some(pinned_otp_id) = cbx_engine::ingest_event(
+        &svc,
         CapturedClipboardEvent {
             payload: ClipboardPayload::Text {
                 plain: "739204".to_owned(),
@@ -290,9 +295,10 @@ fn ingestion_enriches_semantics_masks_secrets_and_auto_expires_otps() -> TestRes
     else {
         return Err("expected pinned otp".into());
     };
-    svc.pin_item(pinned_otp_id)?;
+    svc.clips().pin_item(pinned_otp_id)?;
 
-    let Some(fresh_otp_id) = svc.ingest_event(
+    let Some(fresh_otp_id) = cbx_engine::ingest_event(
+        &svc,
         CapturedClipboardEvent {
             payload: ClipboardPayload::Text {
                 plain: "619042".to_owned(),
@@ -311,12 +317,12 @@ fn ingestion_enriches_semantics_masks_secrets_and_auto_expires_otps() -> TestRes
 
     // At t = 600_000 with TTL = 300s (cutoff = 300_000): only old_otp_id expires.
     assert_eq!(
-        svc.purge_expired_otp_at(cfg.portable.auto_expire_otp_seconds, 600_000)?,
+        cbx_engine::purge_expired_otp_at(&svc, cfg.portable.auto_expire_otp_seconds, 600_000)?,
         1
     );
-    assert!(svc.get_item(old_otp_id).is_err());
-    assert!(svc.get_item(pinned_otp_id).is_ok());
-    assert!(svc.get_item(fresh_otp_id).is_ok());
+    assert!(svc.clips().get_item(old_otp_id).is_err());
+    assert!(svc.clips().get_item(pinned_otp_id).is_ok());
+    assert!(svc.clips().get_item(fresh_otp_id).is_ok());
 
     let _ = fs::remove_dir_all(dir);
     Ok(())
@@ -330,7 +336,8 @@ fn cbx_archive_preserves_pin_order_and_deserializes_legacy_summary_without_pin_o
     let cbx_path = src_dir.join("pinned_order.cbx");
     let cfg = AppConfig::default();
 
-    let Some(id1) = src_svc.ingest_event(
+    let Some(id1) = cbx_engine::ingest_event(
+        &src_svc,
         CapturedClipboardEvent {
             payload: ClipboardPayload::Text {
                 plain: "pinned-first".to_owned(),
@@ -346,7 +353,8 @@ fn cbx_archive_preserves_pin_order_and_deserializes_legacy_summary_without_pin_o
     else {
         return Err("expected id1".into());
     };
-    let Some(id2) = src_svc.ingest_event(
+    let Some(id2) = cbx_engine::ingest_event(
+        &src_svc,
         CapturedClipboardEvent {
             payload: ClipboardPayload::Text {
                 plain: "pinned-second".to_owned(),
@@ -362,13 +370,13 @@ fn cbx_archive_preserves_pin_order_and_deserializes_legacy_summary_without_pin_o
     else {
         return Err("expected id2".into());
     };
-    src_svc.pin_item(id2)?;
-    src_svc.pin_item(id1)?;
+    src_svc.clips().pin_item(id2)?;
+    src_svc.clips().pin_item(id1)?;
 
-    CbxArchive::export_to_path(&cbx_path, src_svc.store(), None, None)?;
-    CbxArchive::import_from_path(&cbx_path, dst_svc.store(), None, None)?;
+    CbxArchive::export_to_path(&cbx_path, &src_svc, None, None)?;
+    CbxArchive::import_from_path(&cbx_path, &dst_svc, None, None)?;
 
-    let restored = dst_svc.query_summaries(FilterTab::All, None, "", false, 10)?;
+    let restored = cbx_engine::query_summaries(&dst_svc, FilterTab::All, None, "", false, 10)?;
     assert_eq!(restored.len(), 2);
     assert_eq!(restored[0].preview_text, "pinned-second");
     assert_eq!(restored[0].pin_order, Some(1));
@@ -424,7 +432,8 @@ fn oversized_png_slims_to_webp_at_rest_but_load_payload_returns_lossless_png() -
     let png_bytes = png_cursor.into_inner();
     assert!(png_bytes.len() > 256 * 1024);
 
-    let Some(img_id) = svc.ingest_event(
+    let Some(img_id) = cbx_engine::ingest_event(
+        &svc,
         CapturedClipboardEvent {
             payload: ClipboardPayload::Image {
                 png_bytes,
@@ -443,12 +452,12 @@ fn oversized_png_slims_to_webp_at_rest_but_load_payload_returns_lossless_png() -
         return Err("expected image item to be inserted".into());
     };
 
-    let stored_item = svc.get_item(img_id)?;
+    let stored_item = svc.clips().get_item(img_id)?;
     let meta: serde_json::Value = serde_json::from_str(&stored_item.summary.meta_json)?;
     assert_eq!(meta["format"].as_str(), Some("WEBP"));
 
     // Downstream paste, OCR, and drag contract: load_payload_for_paste returns valid PNG bytes with identical pixels.
-    let loaded = svc.load_payload_for_paste(img_id, false)?;
+    let loaded = svc.clips().load_write_batch(img_id, false, None)?.primary;
     match loaded {
         ClipboardPayload::Image {
             png_bytes: out_png,
