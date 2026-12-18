@@ -4,6 +4,31 @@
 
 发版时，[`.github/workflows/release.yml`](.github/workflows/release.yml) 会优先提取本文件中对应版本标签（如 `## [v0.3.2]`）下的内容作为 GitHub Release 正文与应用内更新说明；若未手动编写，则自动基于两次标签之间的提交历史按类别生成变更列表。
 
+## [v0.8.17] - 2026-12-18
+
+> 唤窗与单栏交互闭环修复、软件内结构化 Markdown 更新日志阅读器与 WebDAV 同步设置页 Bento 设计系统统一版本：主面板从隐藏态或边缘胶囊唤出时默认复位至顶部最新条目，彻底修复单栏工具箱点击「分组筛选与管理」无响应问题，并全面升级软件内更新日志富文本渲染与设置页视觉一致性。
+
+### ✨ 软件内更新日志富文本阅读器与设置页设计规范对齐
+- **结构化双语 Markdown 更新日志**：升级发版说明提取脚本与客户端解析器（`release_notes_md`），完整保留版本导语（`>`）、语义分类标题、分级/有序列表、`**加粗**`、`` `行内代码` `` 高亮、链接与 `#Issue` 引用，按当前软件语言自动筛选中英文内容并向下兼容旧版清单格式；将「关于与更新」摘要卡与全岛更新日志阅读器重构为无边框模块化 Bento 卡片流与悬挂缩进排版，支持点击摘要底部直接展开完整阅读器。
+- **WebDAV 同步设置卡片对齐项目 Bento 规范**：移除同步设置中的嵌套灰底容器、手绘分割线与不统一字号，将「自动同步节奏」与「唤出主面板时自动拉取」拆分为同级无边框 Bento 卡片与全宽三等分凹槽分段轨道，统一标题字阶（`SettingsTypography`）、27px 控件高度与等宽三按钮视觉层级，与下方 `.cbx` 归档及全设置页严格对齐。
+
+### 🐛 唤窗默认归顶与单栏分组筛选修复
+- **唤出主面板默认复位至顶部最新条目**：主面板从隐藏态或边缘胶囊待机态重新唤出时，同步将列表滚动位置、选中条目、右侧预览与分页限额复位至顶部最新第 0 条，并激活 6px 静止鼠标死区守卫防止静止指针抢焦；保留当前搜索词，同时在常显/置顶实时刷新、双栏批量多选与行内编辑期间维持原有锚点与滚动位置。
+- **修复单栏模式「分组筛选与管理」无响应并统一快捷键**：解除分组筛选弹窗对单栏视图的历史渲染屏蔽并校准单栏安全定位（300px 视口零裁切），统一 `Ctrl/Cmd+K` 在单栏与双栏均打开分组筛选与管理弹窗；单栏激活分组筛选后点击底栏分组状态条可直接重开面板切换或管理分组。
+
+### 🙏 社区致谢
+- 感谢 Linux.do 社区用户（含 `@coffeeha` 等）反馈唤窗列表定位与单栏分组管理入口问题，推动本次交互修复与界面打磨。
+
+---
+
+### ✨ Rich In-App Markdown Release Notes, Bento Sync Settings Alignment & Slim/Summon UX Fixes (English)
+> Resets the history list to the top latest entry whenever waking from hidden or mini-capsule standby, fixes the unresponsive slim-mode Group Filter & Manage toolbox entry, upgrades in-app release notes to localized rich Markdown Bento cards, and aligns the WebDAV sync settings layout with the workspace Bento design system.
+
+- **Localized Rich Markdown Release Notes Reader**: Preserves structured bilingual Markdown (`>` summary quotes, section headings, nested/ordered lists, `**bold**`, `` `inline code` ``, links, and `#issue` refs) in signed release manifests and fallback bodies; introduces `release_notes_md` to filter notes by active `Locale` (with backward compatibility for legacy flat manifests) and renders modular zero-border Bento cards with hanging indents, GPUI `StyledText` spans, and clickable summary expansion.
+- **Bento Design System Alignment for WebDAV Sync Settings**: Replaces the nested recessed box, hand-drawn 1px divider, and custom `10.2px` buttons with flush sibling zero-border Bento cards (credentials card, full-width 3-segment cadence track, and standard `bento_switch_card` pull-on-summon toggle), unifying `SettingsTypography`, 27px control heights, and balanced 3-column action buttons.
+- **Auto-Reset History List to Top on Panel Summon**: Resets scroll offset, active selection, preview payload, and expanded pagination back to row 0 (`INITIAL_FETCH_LIMIT`) when waking from hidden or mini-capsule standby, arming the 6px stationary-cursor deadzone guard while preserving active search queries, live-visible anchors, batch multi-select, and inline editing.
+- **Slim-Mode Group Filter Popover & Unified `Ctrl/Cmd+K` Shortcut**: Removes the legacy `slim_visual` render block on the group filter popover with slim-safe geometry, unifies `ShortcutAction::ToggleGroupFilter` across slim and dual-pane modes, and lets clicking the active group footer pill reopen the group popover.
+
 ## [v0.8.16] - 2026-12-18
 
 > E2EE WebDAV 同步引擎 10× 瘦身与主界面极简主动同步入口版本（#57 深度根治）：彻底消除稳态重复 `Argon2id`（64 MiB/次）与 10 次串行无缓存 HTTP 开销，将空闲探测压缩至单次 1-RTT `PROPFIND`、未开启同步唤醒降至 0 次/小时，并在主面板双栏顶栏与单栏工具箱落地零侵入式一键双向同步与状态联动（100% 兼容现有 `v1` 远端仓库，零新增依赖）。
