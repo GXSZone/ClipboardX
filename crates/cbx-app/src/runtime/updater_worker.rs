@@ -11,14 +11,14 @@ use std::time::{Duration, Instant, SystemTime, UNIX_EPOCH};
 use arc_swap::ArcSwap;
 use cbx_engine::CoreEngineActor;
 use cbx_model::{AppConfig, SingleInstanceWakeup, UpdateChannel, UpdateClient, UpdateReleaseInfo};
-use cbx_ocr::{InstalledOcrPlugin, OcrPluginManager};
+use cbx_ocr::{InstalledOcrPlugin, OcrPluginManager, OcrRuntimeRegistry};
 use cbx_platform::{
     PlatformBundle, clear_stale_single_instance_wakeup, poll_single_instance_wakeup,
 };
 use cbx_updater::{GitHubUpdateClient, current_platform_key, download_and_verify_release};
 use serde::{Deserialize, Serialize};
 
-use super::background_workers::prune_transient_disk_caches;
+use super::background_workers::{LazyOcrWorker, prune_transient_disk_caches};
 use super::confidential_scrubber::ConfidentialClipboardScrubber;
 use super::config_persister::ConfigPersister;
 use super::storage_worker::SyncCredentialsStore;
@@ -567,6 +567,8 @@ pub(super) fn spawn_background_maintenance(deps: BackgroundMaintenanceDeps) {
 
 pub(super) struct RapidOcrDownloadDeps {
     pub(super) manager: OcrPluginManager,
+    pub(super) ocr_registry: Arc<OcrRuntimeRegistry>,
+    pub(super) ocr_worker: LazyOcrWorker,
     pub(super) status_arc: Arc<Mutex<OcrDownloadStatus>>,
     pub(super) config_arc: Arc<ArcSwap<AppConfig>>,
     pub(super) config_write_lock: Arc<Mutex<()>>,
@@ -580,6 +582,8 @@ pub(super) struct RapidOcrDownloadDeps {
 pub(super) fn spawn_rapidocr_download(deps: RapidOcrDownloadDeps) {
     let RapidOcrDownloadDeps {
         manager,
+        ocr_registry,
+        ocr_worker,
         status_arc,
         config_arc,
         config_write_lock,
@@ -592,6 +596,8 @@ pub(super) fn spawn_rapidocr_download(deps: RapidOcrDownloadDeps) {
     thread::Builder::new()
         .name("clipboardx-rapidocr-download".to_owned())
         .spawn(move || {
+            ocr_registry.invalidate();
+            ocr_worker.release_warm_worker();
             let result =
                 download_rapidocr_manifest_and_install(&manager, &status_arc, &ui_tx, &ui_wakeup);
             match result {
@@ -600,11 +606,12 @@ pub(super) fn spawn_rapidocr_download(deps: RapidOcrDownloadDeps) {
                     let updated = {
                         let _guard = config_write_lock.lock();
                         let mut next = (**config_arc.load()).clone();
-                        next.active_ocr_plugin = Some(plugin_id);
+                        next.active_ocr_plugin = Some(plugin_id.clone());
                         config_arc.store(Arc::new(next.clone()));
                         next
                     };
                     let _ = engine.update_config(updated);
+                    ocr_registry.refresh(Some(&plugin_id));
                     config_persister.schedule_save(None);
                     if let Some(ipc) = worker_ipc.as_ref() {
                         config_persister.flush_now();
@@ -617,6 +624,8 @@ pub(super) fn spawn_rapidocr_download(deps: RapidOcrDownloadDeps) {
                     trigger_ui_wakeup(&ui_wakeup);
                 }
                 Err(err) => {
+                    let current_plugin = config_arc.load().active_ocr_plugin.clone();
+                    ocr_registry.refresh(current_plugin.as_deref());
                     if let Ok(mut s) = status_arc.lock() {
                         *s = OcrDownloadStatus::Error(err);
                     }

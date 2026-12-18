@@ -31,7 +31,7 @@ use cbx_model::{
     NativeTrayLabels, PlatformCapabilities, SettingsTab, SingleInstanceWakeup, TrayAction,
     UpdateReleaseInfo,
 };
-use cbx_ocr::OcrPluginManager;
+use cbx_ocr::{ChildCommandConfigurator, OcrPluginManager, OcrRuntimeRegistry};
 use cbx_platform::{
     CaptureGate, ClipboardWatchSubscription, HotkeyCaptureSubscription,
     HotkeyRegistrationIssueCallback, HotkeySubscription, HotkeyTriggerStateMachine, PlatformBundle,
@@ -218,7 +218,8 @@ pub struct AppRuntime {
     pub(super) sync_credentials: SyncCredentialsStore,
     snapshot: SnapshotReadHandle,
     pub ocr_plugins: OcrPluginManager,
-    ocr_worker: LazyOcrWorker,
+    pub(super) ocr_registry: Arc<OcrRuntimeRegistry>,
+    pub(super) ocr_worker: LazyOcrWorker,
     ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
     ocr_download_status: Arc<Mutex<OcrDownloadStatus>>,
     update_status: Arc<Mutex<UpdateStatus>>,
@@ -363,8 +364,9 @@ impl AppRuntime {
         config.normalize_legacy_fields();
         crate::i18n::set_locale(config.locale.code());
 
-        let suppressor = SelfWriteSuppressor::new();
-        let platform = Arc::new(PlatformBundle::detect_with_suppressor(suppressor.clone()));
+        let platform =
+            crate::platform_bridge::resolve_runtime_platform_bundle(isolated_local_secret);
+        let suppressor = platform.suppressor.clone();
         platform.sync_user_app_paste_rules(&paths.data_dir, &config.app_paste_rules);
         let caps = platform.capabilities();
         let async_portal_hotkey_init = start_background_workers && caps.portal_global_shortcuts;
@@ -485,18 +487,24 @@ impl AppRuntime {
 
         let plugins_dir = paths.plugins_dir.clone();
         let system_for_plugins = Arc::clone(&platform.system);
-        let ocr_plugins = OcrPluginManager::new(plugins_dir.clone()).with_command_configurator(
-            Arc::new(move |cmd| {
-                system_for_plugins.configure_background_child_command(cmd);
-            }),
-        );
+        let ocr_cmd_hook: ChildCommandConfigurator = Arc::new(move |cmd| {
+            system_for_plugins.configure_background_child_command(cmd);
+        });
+        let ocr_plugins = OcrPluginManager::new(plugins_dir.clone())
+            .with_command_configurator(Arc::clone(&ocr_cmd_hook));
+        let ocr_registry = Arc::new(OcrRuntimeRegistry::new(
+            plugins_dir,
+            platform.system.native_ocr_provider(),
+            Some(ocr_cmd_hook),
+            shared_config.load().active_ocr_plugin.as_deref(),
+        ));
         let ocr_in_flight = Arc::new(Mutex::new(HashSet::new()));
         let writes_since_prune = Arc::new(AtomicUsize::new(0));
         let ocr_worker = LazyOcrWorker::new(OcrWorkerDeps {
             platform: Arc::clone(&platform),
             engine: engine.clone(),
             config: Arc::clone(&shared_config),
-            plugins_dir: plugins_dir.clone(),
+            ocr_registry: Arc::clone(&ocr_registry),
             ocr_in_flight: Arc::clone(&ocr_in_flight),
             ui_tx: ui_tx.clone(),
             ui_wakeup: Arc::clone(&ui_wakeup),
@@ -510,7 +518,7 @@ impl AppRuntime {
                 engine: engine.clone(),
                 config: Arc::clone(&shared_config),
                 paused: Arc::clone(&paused),
-                plugins_dir,
+                ocr_registry: Arc::clone(&ocr_registry),
                 ocr_worker: ocr_worker.clone(),
                 ocr_in_flight: Arc::clone(&ocr_in_flight),
                 writes_since_prune: Arc::clone(&writes_since_prune),
@@ -615,6 +623,7 @@ impl AppRuntime {
             sync_credentials,
             snapshot,
             ocr_plugins,
+            ocr_registry,
             ocr_worker,
             ocr_in_flight,
             ocr_download_status,
@@ -992,16 +1001,26 @@ impl AppRuntime {
     /// Mutates persistent settings atomically, updates runtime locale/autostart/engine config,
     /// schedules a serial `config.toml` save off the UI thread, and notifies open UI windows.
     pub fn update_config(&self, mutator: impl FnOnce(&mut AppConfig)) -> AppConfig {
-        let (snapshot_arc, (prev_locale, prev_startup)) = self.mutate_config_locked(|cfg| {
-            let prev = (cfg.locale, cfg.launch_at_startup);
-            mutator(cfg);
-            prev
-        });
+        let (snapshot_arc, (prev_locale, prev_startup, prev_ocr_plugin)) = self
+            .mutate_config_locked(|cfg| {
+                let prev = (
+                    cfg.locale,
+                    cfg.launch_at_startup,
+                    cfg.active_ocr_plugin.clone(),
+                );
+                mutator(cfg);
+                prev
+            });
         let snapshot = (*snapshot_arc).clone();
 
         if snapshot.locale != prev_locale {
             crate::i18n::set_locale(snapshot.locale.code());
             self.sync_tray_labels();
+        }
+        if snapshot.active_ocr_plugin != prev_ocr_plugin {
+            self.ocr_worker.release_warm_worker();
+            self.ocr_registry
+                .refresh(snapshot.active_ocr_plugin.as_deref());
         }
         self.capture_gate.update_from_config(&snapshot);
         self.platform

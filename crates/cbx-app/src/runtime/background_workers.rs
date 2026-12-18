@@ -3,7 +3,7 @@
 //! and single-instance wakeup / OTP / retention / dual-channel image staging maintenance.
 
 use std::collections::{HashSet, VecDeque};
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Sender};
 use std::sync::{Arc, Condvar, Mutex};
@@ -19,9 +19,7 @@ use cbx_model::{
     AppConfig, CapturedNativeFormat, ClipItemId, ClipKind, ClipboardPayload, HotkeyEventKind,
     OcrProvider, SoundCue,
 };
-use cbx_ocr::{
-    ChildCommandConfigurator, resolve_active_provider, resolve_active_provider_with_configurator,
-};
+use cbx_ocr::OcrRuntimeRegistry;
 use cbx_platform::{
     CaptureGate, ClipboardWatchSubscription, HotkeySubscription, PlatformBundle,
     load_image_file_as_png_bytes, single_image_file_path_from_payload,
@@ -256,32 +254,13 @@ pub(crate) fn select_ocr_dispatch_mode(
     }
 }
 
-/// Fast zero-image-I/O check returning whether any configured OCR plugin or native OS OCR engine
-/// is currently available before queueing or loading image payloads.
-pub(crate) fn has_available_ocr_engine_for(
-    platform: &PlatformBundle,
-    active_plugin: Option<&str>,
-    plugins_dir: &Path,
-) -> bool {
-    let native = platform.system.native_ocr_provider();
-    let trimmed_plugin = active_plugin.map(str::trim).filter(|s| !s.is_empty());
-    let plugin_available = if let Some(plugin_id) = trimmed_plugin {
-        let resolved = resolve_active_provider(Some(plugin_id), plugins_dir, Arc::clone(&native));
-        resolved.is_available() && resolved.id() != native.id()
-    } else {
-        false
-    };
-    select_ocr_dispatch_mode(trimmed_plugin, plugin_available, native.is_available())
-        != OcrDispatchMode::Unavailable
-}
-
 pub(crate) struct ClipboardWatcherDeps {
     pub(crate) platform: Arc<PlatformBundle>,
     pub(crate) gate: CaptureGate,
     pub(crate) engine: CoreEngineActor,
     pub(crate) config: Arc<ArcSwap<AppConfig>>,
     pub(crate) paused: Arc<AtomicBool>,
-    pub(crate) plugins_dir: PathBuf,
+    pub(crate) ocr_registry: Arc<OcrRuntimeRegistry>,
     pub(crate) ocr_worker: LazyOcrWorker,
     pub(crate) ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
     pub(crate) writes_since_prune: Arc<AtomicUsize>,
@@ -303,7 +282,7 @@ pub(crate) fn start_background_clipboard_watcher(
         engine,
         config,
         paused,
-        plugins_dir,
+        ocr_registry,
         ocr_worker,
         ocr_in_flight,
         writes_since_prune,
@@ -357,11 +336,7 @@ pub(crate) fn start_background_clipboard_watcher(
                     }
                     if is_image_event
                         && cfg_snap.auto_ocr_native
-                        && has_available_ocr_engine_for(
-                            &platform_for_watch,
-                            cfg_snap.active_ocr_plugin.as_deref(),
-                            &plugins_dir,
-                        )
+                        && ocr_registry.is_available_fast()
                     {
                         if let Ok(mut set) = ocr_in_flight.lock() {
                             set.insert(id);
@@ -512,7 +487,7 @@ pub(crate) struct OcrWorkerDeps {
     pub(crate) platform: Arc<PlatformBundle>,
     pub(crate) engine: CoreEngineActor,
     pub(crate) config: Arc<ArcSwap<AppConfig>>,
-    pub(crate) plugins_dir: PathBuf,
+    pub(crate) ocr_registry: Arc<OcrRuntimeRegistry>,
     pub(crate) ocr_in_flight: Arc<Mutex<HashSet<ClipItemId>>>,
     pub(crate) ui_tx: Sender<UiEvent>,
     pub(crate) ui_wakeup: UiWakeupSlot,
@@ -526,7 +501,7 @@ pub(crate) struct OcrWorkerDeps {
 /// terminates and reaps any warm plugin child process.
 #[derive(Default)]
 struct OcrProviderCache {
-    active_key: Option<Option<String>>,
+    active_key: Option<(Option<String>, u64)>,
     provider: Option<Arc<dyn OcrProvider>>,
 }
 
@@ -534,12 +509,16 @@ impl OcrProviderCache {
     fn resolve_or_reuse(
         &mut self,
         active_plugin: Option<&str>,
+        generation: u64,
         build_provider: impl FnOnce() -> Arc<dyn OcrProvider>,
     ) -> Arc<dyn OcrProvider> {
-        let normalized_key = active_plugin
-            .map(str::trim)
-            .filter(|s| !s.is_empty())
-            .map(str::to_owned);
+        let normalized_key = (
+            active_plugin
+                .map(str::trim)
+                .filter(|s| !s.is_empty())
+                .map(str::to_owned),
+            generation,
+        );
         if self.active_key.as_ref() == Some(&normalized_key)
             && let Some(cached) = self.provider.as_ref()
             && cached.is_available()
@@ -558,6 +537,7 @@ type OcrTaskRunner = Arc<dyn Fn(&mut OcrProviderCache, ClipItemId) + Send + Sync
 struct LazyOcrQueueState {
     pending: VecDeque<ClipItemId>,
     worker_running: bool,
+    release_requested: bool,
 }
 
 struct LazyOcrWorkerInner {
@@ -578,23 +558,13 @@ pub(crate) struct LazyOcrWorker {
 impl LazyOcrWorker {
     /// Creates an enabled lazy OCR worker with the default 60-second idle reclamation timeout.
     pub(crate) fn new(deps: OcrWorkerDeps) -> Self {
-        let system_for_hook = Arc::clone(&deps.platform.system);
-        let cmd_hook: ChildCommandConfigurator = Arc::new(move |cmd| {
-            system_for_hook.configure_background_child_command(cmd);
-        });
         let last_logged_unavailable: Arc<Mutex<Option<Option<String>>>> =
             Arc::new(Mutex::new(None));
         let deps = Arc::new(deps);
         Self::with_runner(
             DEFAULT_OCR_WORKER_IDLE_TIMEOUT,
             Arc::new(move |provider_cache, item_id| {
-                process_ocr_item(
-                    &deps,
-                    &cmd_hook,
-                    provider_cache,
-                    &last_logged_unavailable,
-                    item_id,
-                );
+                process_ocr_item(&deps, provider_cache, &last_logged_unavailable, item_id);
             }),
         )
     }
@@ -604,12 +574,27 @@ impl LazyOcrWorker {
         Self { inner: None }
     }
 
+    /// Signals any idle warm worker thread to exit promptly so external plugin binaries are
+    /// unlocked before plugin reinstallation or removal.
+    pub(crate) fn release_warm_worker(&self) {
+        let Some(inner) = self.inner.as_ref() else {
+            return;
+        };
+        if let Ok(mut state) = inner.queue.lock()
+            && state.worker_running
+        {
+            state.release_requested = true;
+            inner.wake.notify_one();
+        }
+    }
+
     fn with_runner(idle_timeout: Duration, runner: OcrTaskRunner) -> Self {
         Self {
             inner: Some(Arc::new(LazyOcrWorkerInner {
                 queue: Mutex::new(LazyOcrQueueState {
                     pending: VecDeque::new(),
                     worker_running: false,
+                    release_requested: false,
                 }),
                 wake: Condvar::new(),
                 idle_timeout,
@@ -627,6 +612,7 @@ impl LazyOcrWorker {
             let Ok(mut state) = inner.queue.lock() else {
                 return;
             };
+            state.release_requested = false;
             state.pending.push_back(item_id);
             if state.worker_running {
                 inner.wake.notify_one();
@@ -686,11 +672,17 @@ fn run_lazy_ocr_loop(inner: Arc<LazyOcrWorkerInner>) {
             };
             if let Some(id) = state.pending.pop_front() {
                 Some(id)
+            } else if state.release_requested {
+                state.release_requested = false;
+                state.worker_running = false;
+                guard.armed = false;
+                None
             } else {
                 let deadline = Instant::now() + inner.idle_timeout;
                 loop {
                     let remaining = deadline.saturating_duration_since(Instant::now());
-                    if remaining.is_zero() {
+                    if remaining.is_zero() || state.release_requested {
+                        state.release_requested = false;
                         state.worker_running = false;
                         guard.armed = false;
                         break None;
@@ -703,7 +695,8 @@ fn run_lazy_ocr_loop(inner: Arc<LazyOcrWorkerInner>) {
                     if let Some(id) = state.pending.pop_front() {
                         break Some(id);
                     }
-                    if wait_res.timed_out() {
+                    if state.release_requested || wait_res.timed_out() {
+                        state.release_requested = false;
                         state.worker_running = false;
                         guard.armed = false;
                         break None;
@@ -721,7 +714,6 @@ fn run_lazy_ocr_loop(inner: Arc<LazyOcrWorkerInner>) {
 
 fn process_ocr_item(
     deps: &OcrWorkerDeps,
-    cmd_hook: &ChildCommandConfigurator,
     provider_cache: &mut OcrProviderCache,
     last_logged_unavailable: &Mutex<Option<Option<String>>>,
     item_id: ClipItemId,
@@ -733,14 +725,12 @@ fn process_ocr_item(
         let active_plugin = cfg.active_ocr_plugin.clone();
         let lang_hint = cfg.ocr_language_strategy.ocr_lang_hint();
         let native = deps.platform.system.native_ocr_provider();
-        let resolved_provider = provider_cache.resolve_or_reuse(active_plugin.as_deref(), || {
-            resolve_active_provider_with_configurator(
-                active_plugin.as_deref(),
-                &deps.plugins_dir,
-                Arc::clone(&native),
-                Some(Arc::clone(cmd_hook)),
-            )
-        });
+        let registry_gen = deps.ocr_registry.generation();
+        let resolved_provider =
+            provider_cache.resolve_or_reuse(active_plugin.as_deref(), registry_gen, || {
+                deps.ocr_registry
+                    .resolve_provider_for_worker(active_plugin.as_deref())
+            });
         let plugin_available =
             resolved_provider.is_available() && resolved_provider.id() != native.id();
         let mode = select_ocr_dispatch_mode(
@@ -1047,7 +1037,7 @@ mod tests {
         let first_dropped = Arc::new(AtomicBool::new(false));
         let second_dropped = Arc::new(AtomicBool::new(false));
 
-        let p1 = cache.resolve_or_reuse(Some("rapidocr.onnx"), || {
+        let p1 = cache.resolve_or_reuse(Some("rapidocr.onnx"), 1, || {
             build_count.fetch_add(1, Ordering::AcqRel);
             Arc::new(CountingProvider {
                 id: "rapidocr.onnx".to_owned(),
@@ -1055,7 +1045,7 @@ mod tests {
                 dropped: Arc::clone(&first_dropped),
             })
         });
-        let p2 = cache.resolve_or_reuse(Some(" rapidocr.onnx "), || {
+        let p2 = cache.resolve_or_reuse(Some(" rapidocr.onnx "), 1, || {
             build_count.fetch_add(1, Ordering::AcqRel);
             Arc::new(CountingProvider {
                 id: "should-not-build".to_owned(),
@@ -1073,18 +1063,18 @@ mod tests {
         drop(p2);
         assert!(!first_dropped.load(Ordering::Acquire));
 
-        // Switching plugin drops the old warm provider and builds the new one.
-        let p3 = cache.resolve_or_reuse(None, || {
+        // Bumping registry generation (e.g. plugin reinstall) drops the old warm provider.
+        let p3 = cache.resolve_or_reuse(Some("rapidocr.onnx"), 2, || {
             build_count.fetch_add(1, Ordering::AcqRel);
             Arc::new(CountingProvider {
-                id: "native".to_owned(),
+                id: "rapidocr.onnx".to_owned(),
                 available: true,
                 dropped: Arc::clone(&second_dropped),
             })
         });
         assert_eq!(build_count.load(Ordering::Acquire), 2);
         assert!(first_dropped.load(Ordering::Acquire));
-        assert_eq!(p3.id(), "native");
+        assert_eq!(p3.id(), "rapidocr.onnx");
         drop(p3);
         drop(cache);
         assert!(second_dropped.load(Ordering::Acquire));
