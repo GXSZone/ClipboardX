@@ -1,8 +1,9 @@
-//! Standard plaintext SQLite 3 clipboard history write repository, one-time legacy encrypted
-//! database migration hook, deduplication, tombstone soft-deletion, in-place record updates,
-//! synchronization oplog recording, and archive imports.
+//! Standard plaintext SQLite 3 clipboard history write repository, deduplication,
+//! tombstone soft-deletion, in-place record updates, synchronization oplog recording,
+//! and archive imports.
 
 use std::collections::{BTreeSet, HashMap};
+use std::io::Read;
 use std::path::Path;
 use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::{Duration, SystemTime, UNIX_EPOCH};
@@ -14,7 +15,6 @@ use cbx_model::{
 use rusqlite::{Connection, OptionalExtension, Transaction, TransactionBehavior, params};
 use serde_json::json;
 
-use crate::crypto::{BlobStore, CryptoKeys};
 pub use crate::history_formats::NewFormatRecord;
 use crate::history_formats::{
     append_sync_oplog_tx, collect_item_format_blob_hashes_tx, merge_missing_item_formats_tx,
@@ -22,13 +22,35 @@ use crate::history_formats::{
 };
 use crate::history_maintenance::shift_pin_neighbors;
 use crate::history_queries::{SUMMARY_SELECT_COLUMNS, map_summary_row};
-use crate::legacy_decrypt::{
-    is_plaintext_or_new_sqlite_file, migrate_legacy_history_db_to_plaintext,
-};
 use crate::migrations::migrate_history_db;
+
+/// Standard 16-byte header magic present at offset 0 of every plaintext SQLite 3 database file.
+pub const SQLITE3_PLAINTEXT_HEADER: &[u8; 16] = b"SQLite format 3\0";
 
 const MAX_TRACKED_PASTE_APPS: usize = 32;
 const SQLITE_BUSY_TIMEOUT_MS: u64 = 5_000;
+
+fn ensure_plaintext_or_new_sqlite_file(db_path: &Path) -> Result<(), StorageError> {
+    let Ok(meta) = std::fs::metadata(db_path) else {
+        return Ok(());
+    };
+    if meta.len() == 0 {
+        return Ok(());
+    }
+    let mut file = std::fs::File::open(db_path).map_err(|err| {
+        StorageError::Database(format!("open history.db header check failed: {err}"))
+    })?;
+    let mut header = [0u8; 16];
+    let n = file
+        .read(&mut header)
+        .map_err(|err| StorageError::Database(format!("read history.db header failed: {err}")))?;
+    if n < 16 || &header != SQLITE3_PLAINTEXT_HEADER {
+        return Err(StorageError::Database(
+            "history.db is not a valid plaintext SQLite 3 database".to_owned(),
+        ));
+    }
+    Ok(())
+}
 
 /// Input record produced by the content parser engine before persistence.
 #[derive(Debug, Clone)]
@@ -73,9 +95,6 @@ pub struct HistoryStore {
 impl HistoryStore {
     /// Opens (or creates) a standard plaintext SQLite 3 `history.db` directly with zero OS keyring
     /// involvement and strict in-memory temporary tables (`PRAGMA temp_store = MEMORY`).
-    ///
-    /// Rejects non-plaintext legacy encrypted files; production startup should call
-    /// [`Self::open_with_legacy_migration`] to perform automatic one-time shadow decryption.
     pub fn open(db_path: &Path, blobs: Arc<dyn BlobStorePort>) -> Result<Self, StorageError> {
         if let Some(parent) = db_path.parent() {
             std::fs::create_dir_all(parent).map_err(|err| {
@@ -83,12 +102,7 @@ impl HistoryStore {
             })?;
         }
 
-        if !is_plaintext_or_new_sqlite_file(db_path)? {
-            return Err(StorageError::Crypto(
-                "history.db is a legacy encrypted database; open via open_with_legacy_migration"
-                    .to_owned(),
-            ));
-        }
+        ensure_plaintext_or_new_sqlite_file(db_path)?;
 
         let conn = Connection::open(db_path)
             .map_err(|err| StorageError::Database(format!("open sqlite failed: {err}")))?;
@@ -124,35 +138,6 @@ impl HistoryStore {
             blobs,
             hlc,
         })
-    }
-
-    /// Opens a standard plaintext `history.db` directly in 0ms without invoking `load_legacy_keys`,
-    /// or performs a one-time crash-safe shadow decryption migration when `db_path` lacks the
-    /// 16-byte `"SQLite format 3\0"` plaintext header.
-    ///
-    /// Returns `(store, migrated_from_legacy_encrypted)`.
-    pub fn open_with_legacy_migration(
-        db_path: &Path,
-        blobs: Arc<BlobStore>,
-        load_legacy_keys: impl FnOnce() -> Result<CryptoKeys, StorageError>,
-    ) -> Result<(Self, bool), StorageError> {
-        if let Some(parent) = db_path.parent() {
-            std::fs::create_dir_all(parent).map_err(|err| {
-                StorageError::Database(format!("create db directory failed: {err}"))
-            })?;
-        }
-
-        let migrated = if is_plaintext_or_new_sqlite_file(db_path)? {
-            false
-        } else {
-            let legacy_keys = load_legacy_keys()?;
-            migrate_legacy_history_db_to_plaintext(db_path, &blobs, &legacy_keys)?;
-            true
-        };
-
-        let blobs_port: Arc<dyn BlobStorePort> = blobs;
-        let store = Self::open(db_path, blobs_port)?;
-        Ok((store, migrated))
     }
 
     /// Returns the attached content-addressed blob store port.

@@ -4,22 +4,14 @@ use std::collections::HashMap;
 use std::path::Path;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::{ClipKind, ClipboardPayload, ClipboardXError, GroupId, SmartSubtype};
-use cbx_storage::sha256_hex;
+use cbx_model::{ClipboardPayload, ClipboardXError, GroupId};
 use cbx_storage::{
     DittoStreamItem, HistoryStore, ImportClipOptions, NewClipRecord, stream_ditto_database,
 };
-use serde_json::json;
 
-use crate::inspector::inspect_text;
 use crate::isolation_bulkhead::run_isolated_parser;
-use crate::pinyin_index::build_pinyin_index;
-use crate::text_hygiene::{
-    SEARCH_TEXT_INDEX_LIMIT_BYTES, format_bytes, sanitize_preview_text, truncate_preview,
-    truncate_utf8_bytes,
-};
-
-const INLINE_TEXT_LIMIT_BYTES: usize = 64 * 1024;
+use crate::record_builder::{ClipBuildRequest, build_clip_record};
+use crate::text_hygiene::sanitize_preview_text;
 
 /// Summary statistics returned after importing a Ditto SQLite database.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -142,184 +134,21 @@ fn build_ditto_clip_record(
     payload: ClipboardPayload,
     timestamp_ms: i64,
 ) -> Result<Option<NewClipRecord>, ClipboardXError> {
-    let source_app_name = Some("Ditto".to_owned());
-
-    match payload {
-        ClipboardPayload::Text { plain } => {
-            if plain.trim().is_empty() {
-                return Ok(None);
-            }
-            let byte_size = plain.len() as u64;
-            let hash = sha256_hex(plain.as_bytes());
-            let inspected = run_isolated_parser("ditto_text_inspector", || inspect_text(&plain))?;
-            let preview = truncate_preview(&plain);
-            let indexed_text = truncate_utf8_bytes(&plain, SEARCH_TEXT_INDEX_LIMIT_BYTES);
-            let pinyin_idx = build_pinyin_index(indexed_text);
-
-            let (payload_inline, blob_ref) = if plain.len() <= INLINE_TEXT_LIMIT_BYTES {
-                (Some(plain.clone()), None)
-            } else {
-                let href = history.blobs().put_bytes(plain.as_bytes())?;
-                (None, Some(href))
-            };
-
-            let meta = json!({
-                "chars": plain.chars().count(),
-                "lines": plain.lines().count().max(1),
-                "color_hex": inspected.color_hex,
-            });
-
-            Ok(Some(NewClipRecord {
-                content_hash: hash,
-                kind: ClipKind::Text,
-                subtype: inspected.subtype,
-                detected_lang: inspected.detected_lang,
-                preview_text: preview,
-                search_text: indexed_text.to_owned(),
-                pinyin_index: pinyin_idx,
-                payload_inline,
-                blob_ref,
-                thumb_ref: None,
-                meta_json: meta.to_string(),
-                source_app_name,
-                source_app_id: None,
-                byte_size,
-                timestamp_ms,
-                formats: Vec::new(),
-            }))
-        }
-        ClipboardPayload::RichText { plain, html, rtf } => {
-            if plain.trim().is_empty() {
-                return Ok(None);
-            }
-            let serialized = serde_json::to_string(&json!({
-                "plain": plain,
-                "html": html,
-                "rtf": rtf,
-            }))
-            .map_err(|err| ClipboardXError::Validation(err.to_string()))?;
-
-            let byte_size = serialized.len() as u64;
-            let hash = sha256_hex(serialized.as_bytes());
-            let inspected =
-                run_isolated_parser("ditto_richtext_inspector", || inspect_text(&plain))?;
-            let preview = truncate_preview(&plain);
-            let indexed_text = truncate_utf8_bytes(&plain, SEARCH_TEXT_INDEX_LIMIT_BYTES);
-            let pinyin_idx = build_pinyin_index(indexed_text);
-
-            let (payload_inline, blob_ref) = if serialized.len() <= INLINE_TEXT_LIMIT_BYTES {
-                (Some(serialized), None)
-            } else {
-                let href = history.blobs().put_bytes(serialized.as_bytes())?;
-                (None, Some(href))
-            };
-
-            let meta = json!({
-                "chars": plain.chars().count(),
-                "lines": plain.lines().count().max(1),
-                "has_html": html.is_some(),
-                "has_rtf": rtf.is_some(),
-            });
-
-            Ok(Some(NewClipRecord {
-                content_hash: hash,
-                kind: ClipKind::RichText,
-                subtype: inspected.subtype,
-                detected_lang: inspected.detected_lang,
-                preview_text: preview,
-                search_text: indexed_text.to_owned(),
-                pinyin_index: pinyin_idx,
-                payload_inline,
-                blob_ref,
-                thumb_ref: None,
-                meta_json: meta.to_string(),
-                source_app_name,
-                source_app_id: None,
-                byte_size,
-                timestamp_ms,
-                formats: Vec::new(),
-            }))
-        }
-        ClipboardPayload::Image {
-            png_bytes,
-            width,
-            height,
-        } => {
-            let byte_size = png_bytes.len() as u64;
-            if byte_size == 0 {
-                return Ok(None);
-            }
-            let hash = sha256_hex(&png_bytes);
-            let blob_ref = history.blobs().put_bytes(&png_bytes)?;
-            let thumb_ref = run_isolated_parser("ditto_image_thumbnail", || {
-                history.blobs().put_image_thumbnail(&png_bytes)
-            })
-            .ok()
-            .and_then(Result::ok);
-
-            let preview = format!("截图 {width}×{height} · {}", format_bytes(byte_size));
-            let meta = json!({ "width": width, "height": height, "format": "PNG" });
-
-            Ok(Some(NewClipRecord {
-                content_hash: hash,
-                kind: ClipKind::Image,
-                subtype: SmartSubtype::Plain,
-                detected_lang: None,
-                preview_text: preview,
-                search_text: format!("image {width}x{height}"),
-                pinyin_index: String::new(),
-                payload_inline: None,
-                blob_ref: Some(blob_ref),
-                thumb_ref,
-                meta_json: meta.to_string(),
-                source_app_name,
-                source_app_id: None,
-                byte_size,
-                timestamp_ms,
-                formats: Vec::new(),
-            }))
-        }
-        ClipboardPayload::Files { paths } => {
-            if paths.is_empty() {
-                return Ok(None);
-            }
-            let joined = paths.join("\n");
-            let serialized = serde_json::to_string(&paths)
-                .map_err(|err| ClipboardXError::Validation(err.to_string()))?;
-            let hash = sha256_hex(serialized.as_bytes());
-            let first_name = Path::new(&paths[0])
-                .file_name()
-                .and_then(|n| n.to_str())
-                .unwrap_or(&paths[0]);
-            let preview = if paths.len() == 1 {
-                first_name.to_owned()
-            } else {
-                format!("{} 个文件 · {first_name}", paths.len())
-            };
-            let indexed_text = truncate_utf8_bytes(&joined, SEARCH_TEXT_INDEX_LIMIT_BYTES);
-            let pinyin_idx = build_pinyin_index(indexed_text);
-            let meta = json!({ "file_count": paths.len(), "paths": paths });
-
-            Ok(Some(NewClipRecord {
-                content_hash: hash,
-                kind: ClipKind::Files,
-                subtype: SmartSubtype::Plain,
-                detected_lang: None,
-                preview_text: preview,
-                search_text: indexed_text.to_owned(),
-                pinyin_index: pinyin_idx,
-                payload_inline: Some(serialized),
-                blob_ref: None,
-                thumb_ref: None,
-                meta_json: meta.to_string(),
-                source_app_name,
-                source_app_id: None,
-                byte_size: 0,
-                timestamp_ms,
-                formats: Vec::new(),
-            }))
-        }
-    }
+    Ok(build_clip_record(
+        history.blobs().as_ref(),
+        ClipBuildRequest {
+            payload,
+            native_formats: Vec::new(),
+            source_app_name: Some("Ditto".to_owned()),
+            source_app_id: None,
+            source_window_title: None,
+            timestamp_ms,
+            max_item_bytes: None,
+            mask_sensitive_title: false,
+            optimize_images: false,
+        },
+    )?
+    .map(|built| built.record))
 }
 
 #[cfg(test)]

@@ -1,5 +1,4 @@
-//! HKDF-SHA256 subkey derivation (retained for legacy `v0.7.x` history decryption migration),
-//! keyless content-addressed plaintext/LZ77-compressed `BlobStore` (`blobs/<2-hex>/<sha256>.blob`),
+//! Keyless content-addressed plaintext/LZ77-compressed `BlobStore` (`blobs/<2-hex>/<sha256>.blob`),
 //! lossless WebP image slimming, thumbnail generation, and strong password generation.
 
 use std::fs;
@@ -7,55 +6,20 @@ use std::io::Cursor;
 use std::path::{Path, PathBuf};
 
 use cbx_model::{BlobStorePort, StorageError};
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use hkdf::Hkdf;
 use image::codecs::png::{CompressionType, FilterType as PngFilterType, PngEncoder};
 use image::imageops::FilterType;
 use image::{ImageDecoder, ImageEncoder, ImageFormat, ImageReader};
-use rand::{Rng, RngExt};
+use rand::RngExt;
 use sha2::{Digest, Sha256};
-use zeroize::Zeroizing;
 
 use crate::compress::{compress_lz77, decompress_lz77, is_likely_precompressed};
 use crate::fs_atomic::write_bytes_atomic_if_absent;
 
-const LEGACY_BLOB_MAGIC_V1: &[u8; 4] = b"CXB1";
-const LEGACY_BLOB_MAGIC_V2_COMPRESSED: &[u8; 4] = b"CXB2";
 const PLAIN_COMPRESSED_MAGIC: &[u8; 4] = b"CXPZ";
-const NONCE_LEN: usize = 24;
 const THUMB_MAX_EDGE: u32 = 256;
 const COMPRESS_MIN_BYTES: usize = 512;
 const COMPRESS_MIN_SAVINGS_BYTES: usize = 16;
 const IMAGE_SLIM_MIN_BYTES: usize = 256 * 1024;
-
-/// Derived subkeys expanded from a legacy 32-byte master key via HKDF-SHA256
-/// for one-time decryption migration of `v0.7.x` encrypted history databases and `.enc` blobs.
-pub struct CryptoKeys {
-    pub db_key_hex: Zeroizing<String>,
-    pub blob_key: Zeroizing<[u8; 32]>,
-}
-
-impl CryptoKeys {
-    /// Expands distinct domain-separated subkeys from a 32-byte master key.
-    pub fn derive_from_master(master_key: &[u8]) -> Result<Self, StorageError> {
-        let hk = Hkdf::<Sha256>::new(Some(b"clipboardx.hkdf.salt.v1"), master_key);
-
-        let mut db_raw = Zeroizing::new([0u8; 32]);
-        hk.expand(b"clipboardx.db.key.v1", db_raw.as_mut())
-            .map_err(|err| StorageError::Crypto(format!("HKDF db key expand failed: {err}")))?;
-
-        let mut blob_key = Zeroizing::new([0u8; 32]);
-        hk.expand(b"clipboardx.blob.key.v1", blob_key.as_mut())
-            .map_err(|err| StorageError::Crypto(format!("HKDF blob key expand failed: {err}")))?;
-
-        let db_key_hex = Zeroizing::new(hex::encode(*db_raw));
-        Ok(Self {
-            db_key_hex,
-            blob_key,
-        })
-    }
-}
 
 /// Result of preparing an image payload for bounded GPU texture upload.
 #[derive(Debug, Clone)]
@@ -314,87 +278,6 @@ impl BlobStore {
         )))
     }
 
-    /// Decrypts all legacy `v0.7.x` `<2-hex>/<sha256>.enc` (`CXB1`/`CXB2`) blobs under `root_dir`
-    /// into verified `.blob` files without deleting `.enc` originals yet, keeping migration crash-safe.
-    pub fn stage_legacy_encrypted_blobs_to_plaintext(
-        &self,
-        legacy_key: &[u8; 32],
-    ) -> Result<usize, StorageError> {
-        let mut converted = 0usize;
-        let Ok(shards) = fs::read_dir(&self.root_dir) else {
-            return Ok(0);
-        };
-        for shard_entry in shards {
-            let shard_entry = shard_entry.map_err(|err| {
-                StorageError::BlobIo(format!("read blob shard dir failed: {err}"))
-            })?;
-            let shard_path = shard_entry.path();
-            if !shard_path.is_dir() {
-                continue;
-            }
-            for file_entry in fs::read_dir(&shard_path).map_err(|err| {
-                StorageError::BlobIo(format!("list blob shard entries failed: {err}"))
-            })? {
-                let file_entry = file_entry.map_err(|err| {
-                    StorageError::BlobIo(format!("read blob shard file entry failed: {err}"))
-                })?;
-                let file_path = file_entry.path();
-                if file_path.extension().and_then(|e| e.to_str()) != Some("enc") {
-                    continue;
-                }
-                let Some(hash) = file_path.file_stem().and_then(|s| s.to_str()) else {
-                    continue;
-                };
-                if hash.len() != 64 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-                    continue;
-                }
-                if self.blob_path(hash)?.exists() && self.get_bytes(hash).is_ok() {
-                    continue;
-                }
-                let enc_raw = fs::read(&file_path).map_err(|err| {
-                    StorageError::BlobIo(format!("read legacy encrypted blob {hash} failed: {err}"))
-                })?;
-                let plaintext = decrypt_legacy_cxb_bytes(&enc_raw, hash, legacy_key)?;
-                let written_hash = self.put_bytes(&plaintext)?;
-                if written_hash != hash {
-                    return Err(StorageError::Crypto(format!(
-                        "legacy blob {hash} re-hash mismatch ({written_hash})"
-                    )));
-                }
-                converted += 1;
-            }
-        }
-        Ok(converted)
-    }
-
-    /// Removes legacy `.enc` blob files whose corresponding `.blob` plaintext counterpart
-    /// has already been staged and verified on disk.
-    pub fn cleanup_migrated_legacy_enc_files(&self) {
-        let Ok(shards) = fs::read_dir(&self.root_dir) else {
-            return;
-        };
-        for shard_entry in shards.flatten() {
-            let shard_path = shard_entry.path();
-            if !shard_path.is_dir() {
-                continue;
-            }
-            let Ok(files) = fs::read_dir(&shard_path) else {
-                continue;
-            };
-            for file_entry in files.flatten() {
-                let file_path = file_entry.path();
-                if file_path.extension().and_then(|e| e.to_str()) != Some("enc") {
-                    continue;
-                }
-                if let Some(hash) = file_path.file_stem().and_then(|s| s.to_str())
-                    && self.blob_path(hash).is_ok_and(|p| p.is_file())
-                {
-                    let _ = fs::remove_file(&file_path);
-                }
-            }
-        }
-    }
-
     /// Slims oversized PNG images (> 256 KB) into lossless WebP when doing so reduces size
     /// by at least 10%, keeping the original bytes otherwise.
     pub fn optimize_image_bytes(png_bytes: &[u8]) -> (Vec<u8>, &'static str) {
@@ -507,16 +390,12 @@ impl BlobStore {
         self.put_bytes(&encoded)
     }
 
-    /// Deletes a blob file (and any leftover legacy `.enc` file) if present on disk.
+    /// Deletes a blob file if present on disk.
     pub fn remove_if_exists(&self, hash: &str) -> Result<(), StorageError> {
         let path = self.blob_path(hash)?;
         if path.exists() {
             fs::remove_file(&path)
                 .map_err(|err| StorageError::BlobIo(format!("remove blob failed: {err}")))?;
-        }
-        let legacy_path = self.legacy_enc_blob_path(hash)?;
-        if legacy_path.exists() {
-            let _ = fs::remove_file(&legacy_path);
         }
         Ok(())
     }
@@ -544,120 +423,6 @@ impl BlobStore {
         }
         Ok(self.root_dir.join(&hash[..2]).join(format!("{hash}.blob")))
     }
-
-    fn legacy_enc_blob_path(&self, hash: &str) -> Result<PathBuf, StorageError> {
-        if hash.len() < 4 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
-            return Err(StorageError::BlobIo("malformed content hash".to_owned()));
-        }
-        Ok(self.root_dir.join(&hash[..2]).join(format!("{hash}.enc")))
-    }
-}
-
-/// Authenticates and decrypts a legacy `v0.7.x` `CXB1`/`CXB2` XChaCha20-Poly1305 encrypted blob.
-pub fn decrypt_legacy_cxb_bytes(
-    raw: &[u8],
-    expected_hash: &str,
-    legacy_key: &[u8; 32],
-) -> Result<Vec<u8>, StorageError> {
-    let header_len = LEGACY_BLOB_MAGIC_V1.len() + NONCE_LEN;
-    if raw.len() <= header_len {
-        return Err(StorageError::Crypto(
-            "invalid legacy encrypted blob header".to_owned(),
-        ));
-    }
-    let magic = &raw[..LEGACY_BLOB_MAGIC_V1.len()];
-    let is_compressed = if magic == LEGACY_BLOB_MAGIC_V1 {
-        false
-    } else if magic == LEGACY_BLOB_MAGIC_V2_COMPRESSED {
-        true
-    } else {
-        return Err(StorageError::Crypto(
-            "invalid legacy encrypted blob magic".to_owned(),
-        ));
-    };
-
-    let nonce = XNonce::try_from(&raw[LEGACY_BLOB_MAGIC_V1.len()..header_len])
-        .map_err(|_| StorageError::Crypto("invalid legacy blob nonce length".to_owned()))?;
-    let ciphertext = &raw[header_len..];
-
-    let cipher = XChaCha20Poly1305::new(legacy_key.into());
-    let decrypted = cipher
-        .decrypt(
-            &nonce,
-            Payload {
-                msg: ciphertext,
-                aad: expected_hash.as_bytes(),
-            },
-        )
-        .map_err(|err| StorageError::Crypto(format!("legacy blob decrypt failed: {err}")))?;
-
-    let plaintext = if is_compressed {
-        decompress_lz77(&decrypted).map_err(|err| {
-            StorageError::Crypto(format!(
-                "compressed legacy blob integrity check failed: {err}"
-            ))
-        })?
-    } else {
-        decrypted
-    };
-
-    if sha256_hex(&plaintext) != expected_hash {
-        return Err(StorageError::Crypto(
-            "legacy blob content digest mismatch".to_owned(),
-        ));
-    }
-
-    Ok(plaintext)
-}
-
-/// Writes a byte-authentic legacy `v0.7.x` `CXB1`/`CXB2` XChaCha20-Poly1305 `.enc` blob
-/// for migration fixtures and cross-version decryption tests.
-pub fn write_legacy_encrypted_blob_fixture(
-    root_dir: &Path,
-    legacy_key: &[u8; 32],
-    plaintext: &[u8],
-    allow_compress: bool,
-) -> Result<String, StorageError> {
-    let hash = sha256_hex(plaintext);
-    let shard_dir = root_dir.join(&hash[..2]);
-    fs::create_dir_all(&shard_dir)
-        .map_err(|err| StorageError::BlobIo(format!("create fixture shard dir failed: {err}")))?;
-    let enc_path = shard_dir.join(format!("{hash}.enc"));
-
-    let (encoded, magic): (Vec<u8>, &[u8; 4]) = if allow_compress
-        && plaintext.len() > COMPRESS_MIN_BYTES
-        && !is_likely_precompressed(plaintext)
-        && let Some(compressed) = compress_lz77(plaintext)
-        && compressed.len().saturating_add(COMPRESS_MIN_SAVINGS_BYTES) < plaintext.len()
-    {
-        (compressed, LEGACY_BLOB_MAGIC_V2_COMPRESSED)
-    } else {
-        (plaintext.to_vec(), LEGACY_BLOB_MAGIC_V1)
-    };
-
-    let mut nonce_bytes = [0u8; NONCE_LEN];
-    rand::rng().fill_bytes(&mut nonce_bytes);
-    let cipher = XChaCha20Poly1305::new(legacy_key.into());
-    let nonce = XNonce::from(nonce_bytes);
-    let ciphertext = cipher
-        .encrypt(
-            &nonce,
-            Payload {
-                msg: &encoded,
-                aad: hash.as_bytes(),
-            },
-        )
-        .map_err(|err| {
-            StorageError::Crypto(format!("encrypt legacy blob fixture failed: {err}"))
-        })?;
-
-    let mut out = Vec::with_capacity(magic.len() + NONCE_LEN + ciphertext.len());
-    out.extend_from_slice(magic);
-    out.extend_from_slice(&nonce_bytes);
-    out.extend_from_slice(&ciphertext);
-    fs::write(&enc_path, out)
-        .map_err(|err| StorageError::BlobIo(format!("write legacy blob fixture failed: {err}")))?;
-    Ok(hash)
 }
 
 impl BlobStorePort for BlobStore {
@@ -736,10 +501,6 @@ pub fn generate_strong_password(length: usize) -> String {
 #[cfg(test)]
 mod tests {
     use std::sync::{Arc, Barrier};
-
-    use proptest::collection::vec as prop_vec;
-    use proptest::prelude::any;
-    use proptest::test_runner::{Config, TestCaseError, TestRunner};
 
     use super::*;
 
@@ -907,69 +668,6 @@ mod tests {
         assert!(pwd.chars().any(|c| c.is_ascii_uppercase()));
         assert!(pwd.chars().any(|c| c.is_ascii_lowercase()));
         assert!(pwd.chars().any(|c| c.is_ascii_digit()));
-
-        Ok(())
-    }
-
-    #[test]
-    fn proptest_legacy_cxb_blob_decryption_migrates_losslessly_and_rejects_tamper() -> TestResult {
-        let dir = TempDirGuard::new("proptest_legacy_cxb")?;
-        let keys = CryptoKeys::derive_from_master(&[0xA5u8; 32])?;
-        let store = BlobStore::new(dir.path().to_path_buf())?;
-
-        let mut config = Config::with_cases(48);
-        config.failure_persistence = None;
-        let mut runner = TestRunner::new(config);
-
-        let strategy = (prop_vec(any::<u8>(), 0..2048), any::<usize>(), 1u8..=255u8);
-        runner
-            .run(&strategy, |(plaintext, tamper_seed, bit_mask)| {
-                let hash = write_legacy_encrypted_blob_fixture(
-                    dir.path(),
-                    &keys.blob_key,
-                    &plaintext,
-                    true,
-                )
-                .map_err(|err| TestCaseError::fail(format!("write legacy fixture: {err}")))?;
-                let enc_path = dir.path().join(&hash[..2]).join(format!("{hash}.enc"));
-                let on_disk = fs::read(&enc_path)
-                    .map_err(|err| TestCaseError::fail(format!("read encrypted blob: {err}")))?;
-
-                // Tampered legacy ciphertext must be rejected before staging any `.blob` file.
-                let tamper_idx = tamper_seed % on_disk.len();
-                let mut tampered = on_disk.clone();
-                tampered[tamper_idx] ^= bit_mask;
-                if decrypt_legacy_cxb_bytes(&tampered, &hash, &keys.blob_key).is_ok() {
-                    let _ = fs::remove_file(&enc_path);
-                    return Err(TestCaseError::fail(
-                        "expected tampered legacy blob to fail AEAD authentication",
-                    ));
-                }
-
-                // Authentic legacy `.enc` stages cleanly into verified `.blob` and cleans up `.enc`.
-                store
-                    .stage_legacy_encrypted_blobs_to_plaintext(&keys.blob_key)
-                    .map_err(|err| TestCaseError::fail(format!("stage legacy blobs: {err}")))?;
-                let restored = store
-                    .get_bytes(&hash)
-                    .map_err(|err| TestCaseError::fail(format!("get migrated blob: {err}")))?;
-                store.cleanup_migrated_legacy_enc_files();
-
-                let enc_still_exists = enc_path.exists();
-                let _ = store.remove_if_exists(&hash);
-
-                if restored != plaintext {
-                    return Err(TestCaseError::fail("migrated plaintext mismatch"));
-                }
-                if enc_still_exists {
-                    return Err(TestCaseError::fail(
-                        "legacy .enc file should be removed after cleanup",
-                    ));
-                }
-
-                Ok(())
-            })
-            .map_err(|err| std::io::Error::other(err.to_string()))?;
 
         Ok(())
     }

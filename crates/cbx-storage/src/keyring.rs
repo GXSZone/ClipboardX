@@ -6,12 +6,12 @@ use std::path::{Path, PathBuf};
 use cbx_model::{SecretStore, SecretStorePolicy, StorageError};
 use chacha20poly1305::XChaCha20Poly1305;
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
+use hkdf::Hkdf;
 use keyring::Entry;
 use rand::Rng;
 use serde::{Deserialize, Serialize};
+use sha2::Sha256;
 use zeroize::{Zeroize, ZeroizeOnDrop, Zeroizing};
-
-use crate::crypto::CryptoKeys;
 
 const KEYRING_SERVICE: &str = "io.clipboardx.app";
 const MASTER_KEY_ACCOUNT: &str = "master_key_v1";
@@ -19,7 +19,21 @@ const VAULT_DEK_ACCOUNT: &str = "vault_trusted_dek_v1";
 const SYNC_CREDENTIALS_ACCOUNT: &str = "webdav_e2ee_sync_v1";
 const LOCAL_SYNC_CREDENTIALS_FILE: &str = ".sync_credentials.enc";
 const SYNC_CREDENTIALS_AAD: &[u8] = b"clipboardx.sync.credentials.v1";
+const SYNC_CREDENTIALS_HKDF_SALT: &[u8] = b"clipboardx.hkdf.salt.v1";
+const SYNC_CREDENTIALS_HKDF_INFO: &[u8] = b"clipboardx.blob.key.v1";
 const MASTER_KEY_LEN: usize = 32;
+
+fn derive_local_sync_credentials_key(
+    master_key: &[u8],
+) -> Result<Zeroizing<[u8; 32]>, StorageError> {
+    let hk = Hkdf::<Sha256>::new(Some(SYNC_CREDENTIALS_HKDF_SALT), master_key);
+    let mut subkey = Zeroizing::new([0u8; 32]);
+    hk.expand(SYNC_CREDENTIALS_HKDF_INFO, subkey.as_mut())
+        .map_err(|err| {
+            StorageError::Crypto(format!("HKDF sync credentials key expand failed: {err}"))
+        })?;
+    Ok(subkey)
+}
 
 /// Zeroizing `(webdav_password, e2ee_passphrase)` credential pair loaded from [`OsSecretStore`].
 pub type StoredSyncCredentialPair = (Zeroizing<String>, Zeroizing<Vec<u8>>);
@@ -158,8 +172,8 @@ impl OsSecretStore {
                     )
                 })?;
                 let master_key = self.get_or_create_master_key()?;
-                let subkeys = CryptoKeys::derive_from_master(&master_key)?;
-                let cipher = XChaCha20Poly1305::new((&*subkeys.blob_key).into());
+                let sync_key = derive_local_sync_credentials_key(&master_key)?;
+                let cipher = XChaCha20Poly1305::new((&*sync_key).into());
                 let mut nonce = [0u8; 24];
                 rand::rng().fill_bytes(&mut nonce);
                 let ct = cipher
@@ -217,8 +231,8 @@ impl OsSecretStore {
                     return Ok(None);
                 };
                 let master_key = self.get_or_create_master_key()?;
-                let subkeys = CryptoKeys::derive_from_master(&master_key)?;
-                let cipher = XChaCha20Poly1305::new((&*subkeys.blob_key).into());
+                let sync_key = derive_local_sync_credentials_key(&master_key)?;
+                let cipher = XChaCha20Poly1305::new((&*sync_key).into());
                 let pt = cipher
                     .decrypt(
                         (&nonce_arr).into(),
@@ -347,45 +361,6 @@ impl OsSecretStore {
 
     /// Reads an already-existing legacy `v0.7.x` master key for one-time `history.db` decryption
     /// migration without ever generating or persisting a random replacement key when absent.
-    pub fn load_existing_legacy_master_key(&self) -> Result<Zeroizing<Vec<u8>>, StorageError> {
-        match self.policy {
-            SecretStorePolicy::OsKeyring => {
-                let entry = Self::entry(MASTER_KEY_ACCOUNT)?;
-                match entry.get_secret() {
-                    Ok(secret) if !secret.is_empty() => decode_master_key_bytes(Zeroizing::new(
-                        secret,
-                    ))
-                    .ok_or_else(|| {
-                        StorageError::Keyring(
-                            "stored legacy master key has unexpected length".to_owned(),
-                        )
-                    }),
-                    Ok(_) | Err(keyring::Error::NoEntry) => Err(StorageError::Keyring(
-                        "legacy master key not found in OS credential store for encrypted history.db"
-                            .to_owned(),
-                    )),
-                    Err(err) => Err(StorageError::Keyring(format!(
-                        "read legacy master key from OS credential store failed: {err}"
-                    ))),
-                }
-            }
-            SecretStorePolicy::LocalProtectedFileWithKeyringMigration => {
-                let data_dir = self.data_dir.as_deref().ok_or_else(|| {
-                    StorageError::Keyring(
-                        "local protected key file policy requires a configured data_dir".to_owned(),
-                    )
-                })?;
-                if self.allow_legacy_keyring_migration {
-                    file_migration::FileMasterKeyMigration::new(data_dir)
-                        .resolve_existing_only(read_legacy_keychain_master_key)
-                } else {
-                    file_migration::FileMasterKeyMigration::new(data_dir)
-                        .resolve_existing_only(|| file_migration::LegacyKeyLookup::NotFound)
-                }
-            }
-        }
-    }
-
     fn entry(account: &str) -> Result<Entry, StorageError> {
         Entry::new(KEYRING_SERVICE, account)
             .map_err(|err| StorageError::Keyring(format!("create keyring entry failed: {err}")))
@@ -556,7 +531,6 @@ mod file_migration {
     use super::{decode_master_key_bytes, generate_random_master_key};
 
     pub(super) const MASTER_KEY_FILE_NAME: &str = ".master.key";
-    const LEGACY_HISTORY_DB_NAME: &str = "history.db";
 
     #[derive(Debug)]
     pub(super) enum LegacyKeyLookup {
@@ -564,14 +538,6 @@ mod file_migration {
         NotFound,
         StoreUnavailable(String),
         Error(String),
-    }
-
-    fn has_existing_encrypted_history_db(data_dir: &Path) -> bool {
-        let history_path = data_dir.join(LEGACY_HISTORY_DB_NAME);
-        matches!(
-            crate::legacy_decrypt::is_plaintext_or_new_sqlite_file(&history_path),
-            Ok(false)
-        )
     }
 
     pub(super) struct FileMasterKeyMigration<'a> {
@@ -615,16 +581,14 @@ mod file_migration {
                     }
                 },
                 LegacyKeyLookup::NotFound => generate_random_master_key(),
-                LegacyKeyLookup::StoreUnavailable(reason)
-                    if !has_existing_encrypted_history_db(self.data_dir) =>
-                {
+                LegacyKeyLookup::StoreUnavailable(reason) => {
                     tracing::info!(
                         reason = %reason,
-                        "no OS keyring backend configured on fresh install; generating local protected master key"
+                        "no OS keyring backend configured; generating local protected master key"
                     );
                     generate_random_master_key()
                 }
-                LegacyKeyLookup::StoreUnavailable(err) | LegacyKeyLookup::Error(err) => {
+                LegacyKeyLookup::Error(err) => {
                     return Err(StorageError::Keyring(format!(
                         "read legacy OS keyring master key failed ({err}). \
                          Please allow one-time credential store access for ClipboardX so your \
@@ -636,40 +600,6 @@ mod file_migration {
 
             write_master_key_file_atomic(&key_path, &key)?;
             Ok(key)
-        }
-
-        pub(super) fn resolve_existing_only<F>(
-            &self,
-            read_legacy_keychain: F,
-        ) -> Result<Zeroizing<Vec<u8>>, StorageError>
-        where
-            F: FnOnce() -> LegacyKeyLookup,
-        {
-            let key_path = self.key_path();
-            if let Some(existing) = read_master_key_file(&key_path)? {
-                return Ok(existing);
-            }
-
-            match read_legacy_keychain() {
-                LegacyKeyLookup::Found(raw) => {
-                    let decoded = decode_master_key_bytes(raw).ok_or_else(|| {
-                        StorageError::Keyring(
-                            "legacy OS keyring master key has unexpected length or encoding"
-                                .to_owned(),
-                        )
-                    })?;
-                    let _ = write_master_key_file_atomic(&key_path, &decoded);
-                    Ok(decoded)
-                }
-                LegacyKeyLookup::NotFound => Err(StorageError::Keyring(format!(
-                    "legacy master key file ({MASTER_KEY_FILE_NAME}) not found for encrypted history.db"
-                ))),
-                LegacyKeyLookup::StoreUnavailable(err) | LegacyKeyLookup::Error(err) => {
-                    Err(StorageError::Keyring(format!(
-                        "read legacy OS keyring master key failed ({err})"
-                    )))
-                }
-            }
         }
     }
 
@@ -1032,9 +962,9 @@ mod tests {
     }
 
     #[test]
-    fn store_unavailable_creates_local_key_on_fresh_install_but_protects_existing_db() -> TestResult
-    {
-        // Fresh data directory with no history.db: missing OS keyring backend is safe to initialize.
+    fn store_unavailable_creates_local_key_cleanly() -> TestResult {
+        // Fresh data directory or existing plaintext history.db: missing OS keyring backend falls
+        // back directly to a local 0o600 protected key file for sync credentials.
         let fresh = TempDirGuard::new("fresh_no_store")?;
         let created = FileMasterKeyMigration::new(fresh.path()).resolve(|| {
             LegacyKeyLookup::StoreUnavailable("No default store has been set".to_owned())
@@ -1042,8 +972,6 @@ mod tests {
         assert_eq!(created.len(), MASTER_KEY_LEN);
         assert!(fresh.path().join(MASTER_KEY_FILE_NAME).exists());
 
-        // Plaintext history.db (current format): no legacy encryption key is needed, so missing
-        // OS keyring must not block generating a fresh local protected key file.
         let plaintext = TempDirGuard::new("plaintext_db_no_store")?;
         fs::write(plaintext.path().join("history.db"), b"SQLite format 3\0")?;
         let plain_key = FileMasterKeyMigration::new(plaintext.path()).resolve(|| {
@@ -1051,16 +979,6 @@ mod tests {
         })?;
         assert_eq!(plain_key.len(), MASTER_KEY_LEN);
         assert!(plaintext.path().join(MASTER_KEY_FILE_NAME).exists());
-
-        // Legacy encrypted history.db (non-plaintext header): refuse to overwrite key when OS
-        // keyring backend is unavailable so user data cannot become unreadable.
-        let existing = TempDirGuard::new("existing_encrypted_db_no_store")?;
-        fs::write(existing.path().join("history.db"), vec![0x8F; 64])?;
-        let err = FileMasterKeyMigration::new(existing.path()).resolve(|| {
-            LegacyKeyLookup::StoreUnavailable("No default store has been set".to_owned())
-        });
-        assert!(matches!(err, Err(StorageError::Keyring(_))));
-        assert!(!existing.path().join(MASTER_KEY_FILE_NAME).exists());
         Ok(())
     }
 
