@@ -671,6 +671,17 @@ impl AppWorkspaceView {
         }));
     }
 
+    /// Resets the history list back to the top latest entry when the floating panel wakes from
+    /// hidden or mini-capsule standby state.
+    pub(crate) fn reset_history_for_panel_summon(&mut self, cx: &mut Context<'_, Self>) {
+        if self.page != ActivePage::History {
+            return;
+        }
+        let dirty = std::mem::replace(&mut self.history_snapshot_dirty, false);
+        self.history
+            .update(cx, |h, cx| h.reset_to_top_on_summon(dirty, cx));
+    }
+
     /// Expands cleanly from the floating mini-capsule directly into the full slim or dual-pane
     /// floating panel using pre-committed local `(from_x, from_y) -> (0, 0)` coordinates before
     /// resizing the OS window, eliminating first-frame flashing.
@@ -700,6 +711,7 @@ impl AppWorkspaceView {
                 || self.locked_shell_rect.is_some())
         {
             self.suppress_hover_until_leave = false;
+            self.reset_history_for_panel_summon(cx);
             let from_rect = if let Some(m) = self.shell_morph {
                 let (x, y, w, h, r, _, _) = m.sample(now);
                 (x, y, w, h, r)
@@ -753,6 +765,7 @@ impl AppWorkspaceView {
         let geom_token = self.cancel_pending_geometry();
         self.pending_stage_transition = true;
         self.hover_expanded_panel = from_hover;
+        self.reset_history_for_panel_summon(cx);
         if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
             sm.mark_shown();
         }

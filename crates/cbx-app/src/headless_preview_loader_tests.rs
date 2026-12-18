@@ -472,3 +472,266 @@ fn headless_url_preview_wraps_long_unbroken_links_without_overflow_or_clipping_a
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();
 }
+
+#[gpui_kit::test]
+fn counterexample_panel_summon_resets_scroll_selection_and_fetch_limit_to_top(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("panel_summon_reset_to_top");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
+    runtime.update_config(|c| {
+        c.smooth_collapse_animation = false;
+        c.hide_favorites_in_all = false;
+        c.is_compact_mode = false;
+    });
+
+    let ingest_text_id = |body: &str, app: &str, ts_ms: i64| -> cbx_model::ClipItemId {
+        let res = runtime.engine.ingest_event(CapturedClipboardEvent {
+            payload: ClipboardPayload::Text {
+                plain: body.to_owned(),
+            },
+            native_formats: Vec::new(),
+            source_app_name: Some(app.to_owned()),
+            source_app_id: None,
+            source_window_title: None,
+            captured_at_ms: ts_ms,
+        });
+        assert!(res.is_ok(), "ingest_text_id failed: {res:?}");
+        let Some(id) = res.ok().flatten() else {
+            panic!("expected ClipItemId for `{body}`");
+        };
+        id
+    };
+
+    let mut seeded_ids = Vec::new();
+    for i in 0..35usize {
+        let body = if i % 5 == 0 {
+            format!("alpha-query-clip-{i:02}")
+        } else {
+            format!("history-clip-{i:02}")
+        };
+        let id = ingest_text_id(&body, "Editor", 1_700_200_000_000 + (i as i64) * 1_000);
+        seeded_ids.push(id);
+    }
+    let _ = runtime.engine.sync_barrier();
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(760.0), px(520.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+
+    let history = vcx.read(|cx| workspace.read(cx).test_history());
+    let initial_fetch_limit = vcx.read(|cx| history.read(cx).test_fetch_limit());
+    let old_clip_id = seeded_ids[8];
+    let latest_initial_id = seeded_ids[34];
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_selected_clip_id()),
+        Some(latest_initial_id)
+    );
+
+    // Scroll deep into history, expand pagination, and select an older clip.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.test_set_fetch_limit(240, cx);
+            h.test_select_clip_by_id(old_clip_id, cx);
+            h.test_scroll_to_item(20, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_selected_clip_id()),
+        Some(old_clip_id)
+    );
+    assert!(
+        vcx.read(|cx| history.read(cx).test_logical_scroll_top_item()) >= 15,
+        "precondition: list must be scrolled well past row 0 before testing summon reset"
+    );
+
+    // Reverse invariant 1: live refresh while the panel stays visible preserves anchor and scroll.
+    let live_new_id = ingest_text_id("live-visible-clip", "Browser", 1_700_200_100_000);
+    let _ = runtime.engine.sync_barrier();
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| h.refresh_items(cx));
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_selected_clip_id()),
+        Some(old_clip_id),
+        "live refresh while panel remains visible must anchor the currently selected older clip"
+    );
+    assert!(
+        vcx.read(|cx| history.read(cx).test_logical_scroll_top_item()) >= 15,
+        "live refresh while panel remains visible must preserve scroll offset"
+    );
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_first_clip_id()),
+        Some(live_new_id)
+    );
+
+    // Explicit counterexample: waking the panel after copying newer clips must reset scroll,
+    // active selection, preview, and fetch_limit back to the newest top item (index 0).
+    let wake_newest_id = ingest_text_id("wake-newest-clip", "Terminal", 1_700_200_200_000);
+    let _ = runtime.engine.sync_barrier();
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| ws.reset_history_for_panel_summon(cx));
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_index()),
+        Some(0),
+        "panel summon must select index 0"
+    );
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_selected_clip_id()),
+        Some(wake_newest_id),
+        "panel summon must select the newest top clip"
+    );
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_prepared_preview_item_id()),
+        Some(wake_newest_id),
+        "panel summon must synchronize the right-pane preview to the newest top clip"
+    );
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_logical_scroll_top_item()),
+        0,
+        "panel summon must reset scroll viewport to top item 0"
+    );
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_fetch_limit()),
+        initial_fetch_limit,
+        "panel summon must collapse expanded pagination back to initial fetch limit"
+    );
+
+    // Passive hover delivered under a stationary cursor right after summon must not hijack index 0.
+    let now = std::time::Instant::now();
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.test_simulate_pointer_move((40.0, 200.0));
+            h.test_simulate_row_hover(6, true, now, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_index()),
+        Some(0),
+        "stationary pointer hover immediately after summon must not steal selection from row 0"
+    );
+
+    // Active search query is preserved on summon while still resetting scroll and selection to row 0.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.test_set_search_query("alpha-query", cx);
+            h.test_select_clip_by_id(seeded_ids[5], cx);
+            h.test_scroll_to_item(4, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_selected_clip_id()),
+        Some(seeded_ids[5])
+    );
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| ws.reset_history_for_panel_summon(cx));
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_search_query().to_owned()),
+        "alpha-query",
+        "panel summon must keep an active search query intact"
+    );
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_active_index()),
+        Some(0),
+        "panel summon with active search query must select the top matching row"
+    );
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_selected_clip_id()),
+        Some(seeded_ids[30]),
+        "top matching alpha-query clip should be selected on summon"
+    );
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_logical_scroll_top_item()),
+        0
+    );
+
+    // Reverse invariant 2: batch multi-select mode protects selection and scroll from summon reset.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.test_set_search_query("", cx);
+            h.test_select_clip_by_id(old_clip_id, cx);
+            h.test_scroll_to_item(12, cx);
+            let _ = h.test_select_all_visible_clips(cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(vcx.read(|cx| history.read(cx).test_is_batch_manage_mode()));
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| ws.reset_history_for_panel_summon(cx));
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_selected_clip_id()),
+        Some(old_clip_id),
+        "batch multi-select mode must not lose current selection on summon"
+    );
+    assert!(
+        vcx.read(|cx| history.read(cx).test_logical_scroll_top_item()) >= 10,
+        "batch multi-select mode must not reset scroll viewport on summon"
+    );
+
+    // Reverse invariant 3: active inline content editing also protects selection and scroll.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| {
+            h.test_exit_batch_manage_mode(cx);
+            h.test_select_clip_by_id(old_clip_id, cx);
+            h.test_scroll_to_item(12, cx);
+            h.test_begin_content_edit(window, cx);
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| ws.reset_history_for_panel_summon(cx));
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(
+        vcx.read(|cx| history.read(cx).test_selected_clip_id()),
+        Some(old_clip_id),
+        "inline content editing must not lose current selection on summon"
+    );
+    assert!(
+        vcx.read(|cx| history.read(cx).test_logical_scroll_top_item()) >= 10,
+        "inline content editing must not reset scroll viewport on summon"
+    );
+
+    if let Some(prev) = prior_clip {
+        let _ = runtime.platform.write_clipboard(&prev);
+    }
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}

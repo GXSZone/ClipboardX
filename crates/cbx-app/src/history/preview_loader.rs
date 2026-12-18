@@ -100,6 +100,29 @@ impl HistoryPanel {
         self.refresh_items_with_scroll(cx, false);
     }
 
+    /// Resets the history list back to the top item (`index 0`, `INITIAL_FETCH_LIMIT`) when the
+    /// panel is summoned from hidden or mini-capsule standby state.
+    ///
+    /// Preserves the user's current selection and scroll offset when batch multi-select mode or an
+    /// inline editing form is open (refreshing in place only when `snapshot_dirty` is true). Active
+    /// search queries stay intact while still resetting scroll and selection to the top match.
+    pub fn reset_to_top_on_summon(&mut self, snapshot_dirty: bool, cx: &mut Context<'_, Self>) {
+        if !should_reset_history_on_summon(self.is_dual_batch_mode(), self.is_editing_inline_form())
+        {
+            if snapshot_dirty {
+                self.refresh_items(cx);
+            }
+            return;
+        }
+        self.fetch_limit = INITIAL_FETCH_LIMIT;
+        self.active_index = None;
+        self.pointer_hovered_index = None;
+        self.multi_selection.clear();
+        (self.on_request)(PanelRequest::HoverPreview(None));
+        self.arm_hover_selection_deadzone(Instant::now());
+        self.refresh_items_with_scroll(cx, true);
+    }
+
     pub(super) fn refresh_items_with_scroll(
         &mut self,
         cx: &mut Context<'_, Self>,
@@ -911,7 +934,7 @@ impl HistoryPanel {
             self.sync_lan_drop_shared_clip();
         }
         cx.notify();
-        self.arm_timeline_jump_hover_guard(Instant::now());
+        self.arm_hover_selection_deadzone(Instant::now());
         self.focus_panel_host(window, cx);
         true
     }
@@ -1037,5 +1060,36 @@ impl HistoryPanel {
                 }
             });
         }));
+    }
+}
+
+/// Returns whether summoning the floating panel from hidden or mini-capsule standby should reset
+/// the history list back to the latest top item (`index 0`).
+///
+/// Active dual-pane batch multi-select or inline editing sessions are preserved so mid-edit state
+/// is never discarded unexpectedly.
+pub(crate) const fn should_reset_history_on_summon(
+    in_batch_mode: bool,
+    editing_inline: bool,
+) -> bool {
+    !in_batch_mode && !editing_inline
+}
+
+#[cfg(test)]
+mod summon_reset_tests {
+    use super::should_reset_history_on_summon;
+
+    #[test]
+    fn summon_reset_truth_table_enforces_edit_and_batch_guards() {
+        for in_batch in [false, true] {
+            for editing_inline in [false, true] {
+                let expected = !in_batch && !editing_inline;
+                assert_eq!(
+                    should_reset_history_on_summon(in_batch, editing_inline),
+                    expected,
+                    "summon reset decision mismatch for in_batch={in_batch}, editing_inline={editing_inline}"
+                );
+            }
+        }
     }
 }
