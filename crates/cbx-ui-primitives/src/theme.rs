@@ -6,7 +6,7 @@ use std::rc::Rc;
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cbx_model::{AppConfig, BadgeTone, RgbHex, ThemeId, ThemeMode, ThemeTokens};
+use cbx_model::{AppConfig, BadgeTone, RgbColor, ThemeId, ThemeMode, ThemeTokens};
 use gpui_kit::component::{
     Theme as ComponentTheme, ThemeConfig as ComponentThemeConfig, ThemeMode as ComponentThemeMode,
 };
@@ -134,14 +134,10 @@ pub struct ThemePalette {
     pub bg_subcard: Hsla,
     pub bg_recessed: Hsla,
     pub bg_control_secondary: Hsla,
-    pub bg_elevated: Hsla,
     pub bg_hover: Hsla,
     pub bg_selected: Hsla,
     pub bg_selected_keycap: Hsla,
     pub bg_keycap: Hsla,
-    pub bg_keycap_muted: Hsla,
-    pub bg_input: Hsla,
-    pub bg_code: Hsla,
     pub divider_subtle: Hsla,
     pub toggle_off: Hsla,
     pub scrollbar_track: Hsla,
@@ -192,7 +188,7 @@ impl GlassTokensCache {
             opacity_factor: alpha,
             bg_window_glass: with_alpha(palette.bg_window, 1.0),
             bg_surface_glass: with_alpha(palette.bg_surface, 1.02),
-            bg_elevated_glass: with_alpha(palette.bg_elevated, 1.04),
+            bg_elevated_glass: with_alpha(palette.bg_control_secondary, 1.04),
         }
     }
 }
@@ -242,14 +238,10 @@ impl ThemePalette {
             bg_subcard: hex_to_hsla(tokens.bg_subcard, 1.0),
             bg_recessed: hex_to_hsla(tokens.bg_recessed, 1.0),
             bg_control_secondary: hex_to_hsla(tokens.bg_control_secondary, 1.0),
-            bg_elevated: hex_to_hsla(tokens.bg_elevated, 1.0),
             bg_hover: hex_to_hsla(tokens.bg_hover, 1.0),
             bg_selected: hex_to_hsla(tokens.bg_selected, 1.0),
             bg_selected_keycap: hex_to_hsla(tokens.bg_selected_keycap, 1.0),
             bg_keycap: hex_to_hsla(tokens.bg_keycap, 1.0),
-            bg_keycap_muted: hex_to_hsla(tokens.bg_keycap_muted, 1.0),
-            bg_input: hex_to_hsla(tokens.bg_input, 1.0),
-            bg_code: hex_to_hsla(tokens.bg_code, 1.0),
             divider_subtle: hex_to_hsla(tokens.divider_subtle, 1.0),
             toggle_off: hex_to_hsla(tokens.toggle_off, 1.0),
             scrollbar_track: hex_to_hsla(tokens.scrollbar_track, 1.0),
@@ -291,13 +283,13 @@ impl ThemePalette {
             BadgeTone::Ink => {
                 if self.is_dark {
                     (
-                        hex_to_hsla(RgbHex(0x0F172A), 1.0),
-                        hex_to_hsla(RgbHex(0xF8FAFC), 1.0),
+                        hex_to_hsla(RgbColor::from_hex(0x0F172A), 1.0),
+                        hex_to_hsla(RgbColor::from_hex(0xF8FAFC), 1.0),
                     )
                 } else {
                     (
-                        hex_to_hsla(RgbHex(0x0F172A), 1.0),
-                        hex_to_hsla(RgbHex(0xFFFFFF), 1.0),
+                        hex_to_hsla(RgbColor::from_hex(0x0F172A), 1.0),
+                        hex_to_hsla(RgbColor::from_hex(0xFFFFFF), 1.0),
                     )
                 }
             }
@@ -329,14 +321,14 @@ impl ThemePalette {
         } else {
             vec![
                 BoxShadow {
-                    color: hex_to_hsla(RgbHex(0x0F1729), 0.10),
+                    color: hex_to_hsla(RgbColor::from_hex(0x0F1729), 0.10),
                     offset: point(px(0.0), px(3.0)),
                     blur_radius: px(9.5),
                     spread_radius: px(-2.0),
                     inset: false,
                 },
                 BoxShadow {
-                    color: hex_to_hsla(RgbHex(0x0F1729), 0.045),
+                    color: hex_to_hsla(RgbColor::from_hex(0x0F1729), 0.045),
                     offset: point(px(0.0), px(1.0)),
                     blur_radius: px(2.5),
                     spread_radius: px(0.0),
@@ -352,14 +344,14 @@ impl ThemePalette {
         let tight_alpha = if self.is_dark { 0.15 } else { 0.04 };
         vec![
             BoxShadow {
-                color: hex_to_hsla(RgbHex(0x0F172A), base_alpha),
+                color: hex_to_hsla(RgbColor::from_hex(0x0F172A), base_alpha),
                 offset: point(px(0.0), px(3.0)),
                 blur_radius: px(9.0),
                 spread_radius: px(-2.0),
                 inset: false,
             },
             BoxShadow {
-                color: hex_to_hsla(RgbHex(0x0F172A), tight_alpha),
+                color: hex_to_hsla(RgbColor::from_hex(0x0F172A), tight_alpha),
                 offset: point(px(0.0), px(1.0)),
                 blur_radius: px(2.5),
                 spread_radius: px(0.0),
@@ -374,14 +366,14 @@ impl ThemePalette {
         let tight_alpha = if self.is_dark { 0.14 } else { 0.04 };
         vec![
             BoxShadow {
-                color: hex_to_hsla(RgbHex(0x0F1729), base_alpha),
+                color: hex_to_hsla(RgbColor::from_hex(0x0F1729), base_alpha),
                 offset: point(px(0.0), px(3.0)),
                 blur_radius: px(9.0),
                 spread_radius: px(-2.0),
                 inset: false,
             },
             BoxShadow {
-                color: hex_to_hsla(RgbHex(0x0F1729), tight_alpha),
+                color: hex_to_hsla(RgbColor::from_hex(0x0F1729), tight_alpha),
                 offset: point(px(0.0), px(1.0)),
                 blur_radius: px(2.5),
                 spread_radius: px(0.0),
@@ -394,7 +386,7 @@ impl ThemePalette {
     pub fn segmented_pill_shadows(&self) -> Vec<BoxShadow> {
         let alpha = if self.is_dark { 0.22 } else { 0.06 };
         vec![BoxShadow {
-            color: hex_to_hsla(RgbHex(0x0F1729), alpha),
+            color: hex_to_hsla(RgbColor::from_hex(0x0F1729), alpha),
             offset: point(px(0.0), px(1.0)),
             blur_radius: px(2.0),
             spread_radius: px(0.0),
@@ -419,14 +411,10 @@ impl ThemePalette {
             bg_subcard: lerp_hsla(from.bg_subcard, to.bg_subcard, p),
             bg_recessed: lerp_hsla(from.bg_recessed, to.bg_recessed, p),
             bg_control_secondary: lerp_hsla(from.bg_control_secondary, to.bg_control_secondary, p),
-            bg_elevated: lerp_hsla(from.bg_elevated, to.bg_elevated, p),
             bg_hover: lerp_hsla(from.bg_hover, to.bg_hover, p),
             bg_selected: lerp_hsla(from.bg_selected, to.bg_selected, p),
             bg_selected_keycap: lerp_hsla(from.bg_selected_keycap, to.bg_selected_keycap, p),
             bg_keycap: lerp_hsla(from.bg_keycap, to.bg_keycap, p),
-            bg_keycap_muted: lerp_hsla(from.bg_keycap_muted, to.bg_keycap_muted, p),
-            bg_input: lerp_hsla(from.bg_input, to.bg_input, p),
-            bg_code: lerp_hsla(from.bg_code, to.bg_code, p),
             divider_subtle: lerp_hsla(from.divider_subtle, to.divider_subtle, p),
             toggle_off: lerp_hsla(from.toggle_off, to.toggle_off, p),
             scrollbar_track: lerp_hsla(from.scrollbar_track, to.scrollbar_track, p),
@@ -640,9 +628,9 @@ pub fn sync_component_theme(palette: &ThemePalette, window: Option<&mut Window>,
     };
 }
 
-/// Converts a 24-bit `RgbHex` plus alpha into a GPUI `Hsla` color.
-pub fn hex_to_hsla(hex: RgbHex, alpha: f32) -> Hsla {
-    let [r, g, b, a] = hex.as_rgba_f32(alpha);
+/// Converts a 24-bit [`RgbColor`] plus alpha into a GPUI `Hsla` color.
+pub fn hex_to_hsla(color: RgbColor, alpha: f32) -> Hsla {
+    let [r, g, b, a] = color.as_rgba_f32(alpha);
     Rgba { r, g, b, a }.into()
 }
 
@@ -653,7 +641,7 @@ pub fn parse_hex_str_hsla(raw: &str) -> Option<Hsla> {
         return None;
     }
     let val = u32::from_str_radix(trimmed, 16).ok()?;
-    Some(hex_to_hsla(RgbHex(val), 1.0))
+    Some(hex_to_hsla(RgbColor::from_hex(val), 1.0))
 }
 
 /// Extracts a color swatch `Hsla` from `preview_text` or `meta_json` without allocating a JSON DOM.
@@ -671,19 +659,19 @@ pub fn extract_color_swatch_hsla(preview_text: &str, meta_json: &str) -> Option<
 /// Picks crisp readable foreground text (dark or white) for a color swatch background.
 pub fn contrasting_fg_for_hex(raw: &str) -> Hsla {
     let Some(trimmed) = raw.trim().strip_prefix('#') else {
-        return hex_to_hsla(RgbHex(0xFFFFFF), 1.0);
+        return hex_to_hsla(RgbColor::from_hex(0xFFFFFF), 1.0);
     };
     let Ok(val) = u32::from_str_radix(&trimmed[..trimmed.len().min(6)], 16) else {
-        return hex_to_hsla(RgbHex(0xFFFFFF), 1.0);
+        return hex_to_hsla(RgbColor::from_hex(0xFFFFFF), 1.0);
     };
-    let hex = RgbHex(val);
-    let lum = 0.2126 * (f32::from(hex.r_u8()) / 255.0)
-        + 0.7152 * (f32::from(hex.g_u8()) / 255.0)
-        + 0.0722 * (f32::from(hex.b_u8()) / 255.0);
+    let color = RgbColor::from_hex(val);
+    let lum = 0.2126 * (f32::from(color.r) / 255.0)
+        + 0.7152 * (f32::from(color.g) / 255.0)
+        + 0.0722 * (f32::from(color.b) / 255.0);
     if lum > 0.56 {
-        hex_to_hsla(RgbHex(0x0F172A), 1.0)
+        hex_to_hsla(RgbColor::from_hex(0x0F172A), 1.0)
     } else {
-        hex_to_hsla(RgbHex(0xF8FAFC), 1.0)
+        hex_to_hsla(RgbColor::from_hex(0xF8FAFC), 1.0)
     }
 }
 

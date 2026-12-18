@@ -1,4 +1,5 @@
-//! Borderless tonal-layering color tokens, custom palette derivation, and layout constants.
+//! Borderless tonal-layering color tokens, unified 24-bit sRGB color math, custom palette
+//! derivation, and shared layout constants.
 
 use serde::{Deserialize, Serialize};
 
@@ -63,16 +64,37 @@ pub struct ThemeSignature {
     pub window_vibrancy: bool,
 }
 
-/// 24-bit sRGB color constant with zero heap allocation.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
-pub struct RgbHex(pub u32);
+/// Unified 24-bit sRGB color shared across theme tokens, custom color derivation, and screen
+/// magnifier pixel grids.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
+pub struct RgbColor {
+    pub r: u8,
+    pub g: u8,
+    pub b: u8,
+}
 
-impl RgbHex {
-    /// Parses `#RRGGBB`, `RRGGBB`, or shorthand `#RGB` / `RGB` strings into a 24-bit `RgbHex`.
+impl RgbColor {
+    pub const fn new(r: u8, g: u8, b: u8) -> Self {
+        Self { r, g, b }
+    }
+
+    pub const fn from_hex(hex: u32) -> Self {
+        Self {
+            r: ((hex >> 16) & 0xFF) as u8,
+            g: ((hex >> 8) & 0xFF) as u8,
+            b: (hex & 0xFF) as u8,
+        }
+    }
+
+    pub const fn to_u32(self) -> u32 {
+        ((self.r as u32) << 16) | ((self.g as u32) << 8) | (self.b as u32)
+    }
+
+    /// Parses `#RRGGBB`, `RRGGBB`, or shorthand `#RGB` / `RGB` strings into an [`RgbColor`].
     pub fn parse_hex(raw: &str) -> Option<Self> {
         let cleaned = raw.trim().trim_start_matches('#');
         match cleaned.len() {
-            6 => u32::from_str_radix(cleaned, 16).ok().map(Self),
+            6 => u32::from_str_radix(cleaned, 16).ok().map(Self::from_hex),
             3 => {
                 let mut expanded = String::with_capacity(6);
                 for ch in cleaned.chars() {
@@ -82,31 +104,25 @@ impl RgbHex {
                     expanded.push(ch);
                     expanded.push(ch);
                 }
-                u32::from_str_radix(&expanded, 16).ok().map(Self)
+                u32::from_str_radix(&expanded, 16).ok().map(Self::from_hex)
             }
             _ => None,
         }
     }
 
     /// Formats the color as an uppercase `#RRGGBB` string.
-    pub fn to_hex_string(self) -> String {
-        format!("#{:06X}", self.0 & 0x00FF_FFFF)
+    pub fn to_hex_uppercase(self) -> String {
+        format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
     }
 
-    pub const fn r_u8(self) -> u8 {
-        ((self.0 >> 16) & 0xFF) as u8
+    /// Formats the color as CSS `rgb(r, g, b)`.
+    pub fn to_rgb_css(self) -> String {
+        format!("rgb({}, {}, {})", self.r, self.g, self.b)
     }
 
-    pub const fn g_u8(self) -> u8 {
-        ((self.0 >> 8) & 0xFF) as u8
-    }
-
-    pub const fn b_u8(self) -> u8 {
-        (self.0 & 0xFF) as u8
-    }
-
-    pub const fn from_rgb(r: u8, g: u8, b: u8) -> Self {
-        Self(((r as u32) << 16) | ((g as u32) << 8) | (b as u32))
+    /// Fast integer luma (`0..=255`) for picking high-contrast reticle outlines.
+    pub const fn luma_u8(self) -> u8 {
+        ((299 * (self.r as u32) + 587 * (self.g as u32) + 114 * (self.b as u32)) / 1000) as u8
     }
 
     /// Computes standard WCAG 2.1 sRGB relative luminance in `[0.0, 1.0]`.
@@ -119,7 +135,7 @@ impl RgbHex {
                 ((v + 0.055) / 1.055).powf(2.4)
             }
         };
-        0.2126 * lin(self.r_u8()) + 0.7152 * lin(self.g_u8()) + 0.0722 * lin(self.b_u8())
+        0.2126 * lin(self.r) + 0.7152 * lin(self.g) + 0.0722 * lin(self.b)
     }
 
     /// Computes WCAG contrast ratio against `other` in `[1.0, 21.0]`.
@@ -142,18 +158,18 @@ impl RgbHex {
                 .round()
                 .clamp(0.0, 255.0)) as u8
         };
-        Self::from_rgb(
-            blend(self.r_u8(), other.r_u8()),
-            blend(self.g_u8(), other.g_u8()),
-            blend(self.b_u8(), other.b_u8()),
+        Self::new(
+            blend(self.r, other.r),
+            blend(self.g, other.g),
+            blend(self.b, other.b),
         )
     }
 
     pub const fn as_rgba_f32(self, alpha: f32) -> [f32; 4] {
         [
-            self.r_u8() as f32 / 255.0,
-            self.g_u8() as f32 / 255.0,
-            self.b_u8() as f32 / 255.0,
+            self.r as f32 / 255.0,
+            self.g as f32 / 255.0,
+            self.b as f32 / 255.0,
             alpha,
         ]
     }
@@ -166,44 +182,40 @@ impl RgbHex {
 /// - `L3` (`bg_selected`): borderless soft-blue selection highlight without vertical bars
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct ThemeTokens {
-    pub bg_window: RgbHex,
-    pub bg_surface: RgbHex,
-    pub bg_subcard: RgbHex,
-    pub bg_recessed: RgbHex,
-    pub bg_control_secondary: RgbHex,
-    pub bg_elevated: RgbHex,
-    pub bg_hover: RgbHex,
-    pub bg_selected: RgbHex,
-    pub bg_selected_keycap: RgbHex,
-    pub bg_keycap: RgbHex,
-    pub bg_keycap_muted: RgbHex,
-    pub bg_input: RgbHex,
-    pub bg_code: RgbHex,
-    pub divider_subtle: RgbHex,
-    pub toggle_off: RgbHex,
-    pub scrollbar_track: RgbHex,
-    pub scrollbar_thumb: RgbHex,
-    pub text_primary: RgbHex,
-    pub text_secondary: RgbHex,
-    pub text_tertiary: RgbHex,
-    pub text_muted: RgbHex,
-    pub text_placeholder: RgbHex,
-    pub accent_blue: RgbHex,
-    pub accent_blue_soft: RgbHex,
-    pub accent_blue_ink: RgbHex,
-    pub accent_green: RgbHex,
-    pub accent_green_soft: RgbHex,
-    pub accent_green_ink: RgbHex,
-    pub accent_amber: RgbHex,
-    pub accent_amber_soft: RgbHex,
-    pub accent_amber_ink: RgbHex,
-    pub accent_purple: RgbHex,
-    pub accent_purple_soft: RgbHex,
-    pub accent_purple_ink: RgbHex,
-    pub accent_red: RgbHex,
-    pub accent_red_soft: RgbHex,
-    pub accent_red_ink: RgbHex,
-    pub accent_on_primary: RgbHex,
+    pub bg_window: RgbColor,
+    pub bg_surface: RgbColor,
+    pub bg_subcard: RgbColor,
+    pub bg_recessed: RgbColor,
+    pub bg_control_secondary: RgbColor,
+    pub bg_hover: RgbColor,
+    pub bg_selected: RgbColor,
+    pub bg_selected_keycap: RgbColor,
+    pub bg_keycap: RgbColor,
+    pub divider_subtle: RgbColor,
+    pub toggle_off: RgbColor,
+    pub scrollbar_track: RgbColor,
+    pub scrollbar_thumb: RgbColor,
+    pub text_primary: RgbColor,
+    pub text_secondary: RgbColor,
+    pub text_tertiary: RgbColor,
+    pub text_muted: RgbColor,
+    pub text_placeholder: RgbColor,
+    pub accent_blue: RgbColor,
+    pub accent_blue_soft: RgbColor,
+    pub accent_blue_ink: RgbColor,
+    pub accent_green: RgbColor,
+    pub accent_green_soft: RgbColor,
+    pub accent_green_ink: RgbColor,
+    pub accent_amber: RgbColor,
+    pub accent_amber_soft: RgbColor,
+    pub accent_amber_ink: RgbColor,
+    pub accent_purple: RgbColor,
+    pub accent_purple_soft: RgbColor,
+    pub accent_purple_ink: RgbColor,
+    pub accent_red: RgbColor,
+    pub accent_red_soft: RgbColor,
+    pub accent_red_ink: RgbColor,
+    pub accent_on_primary: RgbColor,
     pub shadow_primary_alpha: u8,
     pub shadow_tight_alpha: u8,
 }
@@ -217,89 +229,83 @@ impl ThemeTokens {
         custom_surface_hex: Option<&str>,
         custom_accent_hex: Option<&str>,
     ) -> (Self, bool) {
-        let surface_opt = custom_surface_hex.and_then(RgbHex::parse_hex);
-        let accent_opt = custom_accent_hex.and_then(RgbHex::parse_hex);
-        let is_dark = surface_opt.map_or(base_is_dark, RgbHex::is_dark);
+        let surface_opt = custom_surface_hex.and_then(RgbColor::parse_hex);
+        let accent_opt = custom_accent_hex.and_then(RgbColor::parse_hex);
+        let is_dark = surface_opt.map_or(base_is_dark, RgbColor::is_dark);
 
         if let Some(surface) = surface_opt {
             if is_dark {
+                let white = RgbColor::from_hex(0xFFFFFF);
                 self.bg_window = surface;
-                self.bg_surface = surface.mix(RgbHex(0xFFFFFF), 0.055);
-                self.bg_subcard = surface.mix(RgbHex(0xFFFFFF), 0.105);
-                self.bg_recessed = surface.mix(RgbHex(0xFFFFFF), 0.075);
-                self.bg_hover = surface.mix(RgbHex(0xFFFFFF), 0.12);
-                self.bg_input = self.bg_recessed;
-                self.bg_control_secondary = surface.mix(RgbHex(0xFFFFFF), 0.145);
-                self.bg_elevated = self.bg_control_secondary;
-                self.bg_code = self.bg_subcard;
-                self.bg_keycap = surface.mix(RgbHex(0xFFFFFF), 0.13);
-                self.bg_keycap_muted = surface.mix(RgbHex(0xFFFFFF), 0.13);
-                self.divider_subtle = surface.mix(RgbHex(0xFFFFFF), 0.15);
-                self.toggle_off = surface.mix(RgbHex(0xFFFFFF), 0.22);
+                self.bg_surface = surface.mix(white, 0.055);
+                self.bg_subcard = surface.mix(white, 0.105);
+                self.bg_recessed = surface.mix(white, 0.075);
+                self.bg_hover = surface.mix(white, 0.12);
+                self.bg_control_secondary = surface.mix(white, 0.145);
+                self.bg_keycap = surface.mix(white, 0.13);
+                self.divider_subtle = surface.mix(white, 0.15);
+                self.toggle_off = surface.mix(white, 0.22);
                 self.scrollbar_track = self.bg_recessed;
                 self.scrollbar_thumb = self.toggle_off;
-                self.text_primary = RgbHex(0xF1F4F9);
-                self.text_secondary = RgbHex(0xCBD5E1);
-                self.text_tertiary = RgbHex(0x94A3B8);
-                self.text_muted = RgbHex(0x94A3B8);
-                self.text_placeholder = RgbHex(0x64748B);
-                self.accent_green = RgbHex(0x22C55E);
+                self.text_primary = RgbColor::from_hex(0xF1F4F9);
+                self.text_secondary = RgbColor::from_hex(0xCBD5E1);
+                self.text_tertiary = RgbColor::from_hex(0x94A3B8);
+                self.text_muted = RgbColor::from_hex(0x94A3B8);
+                self.text_placeholder = RgbColor::from_hex(0x64748B);
+                self.accent_green = RgbColor::from_hex(0x22C55E);
                 self.accent_green_soft = surface.mix(self.accent_green, 0.20);
-                self.accent_green_ink = RgbHex(0x86EFAC);
-                self.accent_amber = RgbHex(0xF59E0B);
+                self.accent_green_ink = RgbColor::from_hex(0x86EFAC);
+                self.accent_amber = RgbColor::from_hex(0xF59E0B);
                 self.accent_amber_soft = surface.mix(self.accent_amber, 0.20);
-                self.accent_amber_ink = RgbHex(0xFCD34D);
-                self.accent_purple = RgbHex(0xA78BFA);
+                self.accent_amber_ink = RgbColor::from_hex(0xFCD34D);
+                self.accent_purple = RgbColor::from_hex(0xA78BFA);
                 self.accent_purple_soft = surface.mix(self.accent_purple, 0.22);
-                self.accent_purple_ink = RgbHex(0xDDD6FE);
-                self.accent_red = RgbHex(0xEF4444);
+                self.accent_purple_ink = RgbColor::from_hex(0xDDD6FE);
+                self.accent_red = RgbColor::from_hex(0xEF4444);
                 self.accent_red_soft = surface.mix(self.accent_red, 0.20);
-                self.accent_red_ink = RgbHex(0xFCA5A5);
+                self.accent_red_ink = RgbColor::from_hex(0xFCA5A5);
                 self.shadow_primary_alpha = 102;
                 self.shadow_tight_alpha = 41;
             } else {
                 let win = surface;
-                let island = win.mix(RgbHex(0x0F172A), 0.036);
+                let ink = RgbColor::from_hex(0x0F172A);
+                let white = RgbColor::from_hex(0xFFFFFF);
+                let island = win.mix(ink, 0.036);
                 let subcard = if win.relative_luminance() > 0.96 {
-                    RgbHex(0xFFFFFF)
+                    white
                 } else {
-                    win.mix(RgbHex(0xFFFFFF), 0.72)
+                    win.mix(white, 0.72)
                 };
-                let recessed = win.mix(RgbHex(0x0F172A), 0.045);
-                let hover = recessed;
-                let secondary = win.mix(RgbHex(0x0F172A), 0.068);
+                let recessed = win.mix(ink, 0.045);
+                let secondary = win.mix(ink, 0.068);
                 self.bg_window = win;
                 self.bg_surface = island;
                 self.bg_subcard = subcard;
                 self.bg_recessed = recessed;
-                self.bg_hover = hover;
-                self.bg_input = recessed;
+                self.bg_hover = recessed;
                 self.bg_control_secondary = secondary;
-                self.bg_elevated = secondary;
-                self.bg_code = subcard;
-                self.bg_keycap = win.mix(RgbHex(0x0F172A), 0.055);
-                self.bg_keycap_muted = self.bg_keycap;
-                self.divider_subtle = RgbHex(0xCBD5E1);
-                self.toggle_off = RgbHex(0xCBD5E1);
+                self.bg_keycap = win.mix(ink, 0.055);
+                self.divider_subtle = RgbColor::from_hex(0xCBD5E1);
+                self.toggle_off = RgbColor::from_hex(0xCBD5E1);
                 self.scrollbar_track = self.bg_keycap;
                 self.scrollbar_thumb = self.toggle_off;
-                self.text_primary = RgbHex(0x0F172A);
-                self.text_secondary = RgbHex(0x475569);
-                self.text_tertiary = RgbHex(0x475569);
-                self.text_muted = RgbHex(0x64748B);
-                self.text_placeholder = RgbHex(0x94A3B8);
-                self.accent_green = RgbHex(0x16A34A);
+                self.text_primary = ink;
+                self.text_secondary = RgbColor::from_hex(0x475569);
+                self.text_tertiary = RgbColor::from_hex(0x475569);
+                self.text_muted = RgbColor::from_hex(0x64748B);
+                self.text_placeholder = RgbColor::from_hex(0x94A3B8);
+                self.accent_green = RgbColor::from_hex(0x16A34A);
                 self.accent_green_soft = win.mix(self.accent_green, 0.13);
-                self.accent_green_ink = RgbHex(0x15803D);
-                self.accent_amber = RgbHex(0xD97706);
+                self.accent_green_ink = RgbColor::from_hex(0x15803D);
+                self.accent_amber = RgbColor::from_hex(0xD97706);
                 self.accent_amber_soft = win.mix(self.accent_amber, 0.15);
-                self.accent_amber_ink = RgbHex(0xB45309);
-                self.accent_purple = RgbHex(0x7C3AED);
+                self.accent_amber_ink = RgbColor::from_hex(0xB45309);
+                self.accent_purple = RgbColor::from_hex(0x7C3AED);
                 self.accent_purple_soft = win.mix(self.accent_purple, 0.12);
-                self.accent_purple_ink = RgbHex(0x6D28D9);
-                self.accent_red = RgbHex(0xDC2626);
+                self.accent_purple_ink = RgbColor::from_hex(0x6D28D9);
+                self.accent_red = RgbColor::from_hex(0xDC2626);
                 self.accent_red_soft = win.mix(self.accent_red, 0.12);
-                self.accent_red_ink = RgbHex(0xB91C1C);
+                self.accent_red_ink = RgbColor::from_hex(0xB91C1C);
                 self.shadow_primary_alpha = 61;
                 self.shadow_tight_alpha = 26;
             }
@@ -314,7 +320,7 @@ impl ThemeTokens {
                 self.bg_window.mix(accent, 0.11)
             };
             self.accent_blue_ink = if is_dark {
-                accent.mix(RgbHex(0xFFFFFF), 0.45)
+                accent.mix(RgbColor::from_hex(0xFFFFFF), 0.45)
             } else {
                 accent
             };
@@ -328,8 +334,8 @@ impl ThemeTokens {
             } else {
                 self.bg_window.mix(accent, 0.18)
             };
-            let white = RgbHex(0xFFFFFF);
-            let dark_ink = RgbHex(0x0F172A);
+            let white = RgbColor::from_hex(0xFFFFFF);
+            let dark_ink = RgbColor::from_hex(0x0F172A);
             self.accent_on_primary =
                 if accent.contrast_ratio(white) >= accent.contrast_ratio(dark_ink) {
                     white
@@ -344,177 +350,160 @@ impl ThemeTokens {
 
 /// Color tokens for the default dark theme (`One Dark`), homologously mapped across L0..L3.
 pub const ONE_DARK_TOKENS: ThemeTokens = ThemeTokens {
-    bg_window: RgbHex(0x161920),
-    bg_surface: RgbHex(0x1D212B),
-    bg_subcard: RgbHex(0x222733),
-    bg_recessed: RgbHex(0x242936),
-    bg_control_secondary: RgbHex(0x2B313E),
-    bg_elevated: RgbHex(0x2B313E),
-    bg_hover: RgbHex(0x2A3140),
-    bg_selected: RgbHex(0x1E3356),
-    bg_selected_keycap: RgbHex(0x2B436B),
-    bg_keycap: RgbHex(0x2E3545),
-    bg_keycap_muted: RgbHex(0x2E3545),
-    bg_input: RgbHex(0x242936),
-    bg_code: RgbHex(0x222733),
-    divider_subtle: RgbHex(0x334155),
-    toggle_off: RgbHex(0x394150),
-    scrollbar_track: RgbHex(0x242936),
-    scrollbar_thumb: RgbHex(0x394150),
-    text_primary: RgbHex(0xF1F4F9),
-    text_secondary: RgbHex(0xCBD5E1),
-    text_tertiary: RgbHex(0x94A3B8),
-    text_muted: RgbHex(0x94A3B8),
-    text_placeholder: RgbHex(0x64748B),
-    accent_blue: RgbHex(0x3B82F6),
-    accent_blue_soft: RgbHex(0x1E3356),
-    accent_blue_ink: RgbHex(0x93C5FD),
-    accent_green: RgbHex(0x22C55E),
-    accent_green_soft: RgbHex(0x143322),
-    accent_green_ink: RgbHex(0x86EFAC),
-    accent_amber: RgbHex(0xF59E0B),
-    accent_amber_soft: RgbHex(0x3B2A12),
-    accent_amber_ink: RgbHex(0xFCD34D),
-    accent_purple: RgbHex(0xA78BFA),
-    accent_purple_soft: RgbHex(0x2B204A),
-    accent_purple_ink: RgbHex(0xDDD6FE),
-    accent_red: RgbHex(0xEF4444),
-    accent_red_soft: RgbHex(0x3D191B),
-    accent_red_ink: RgbHex(0xFCA5A5),
-    accent_on_primary: RgbHex(0xFFFFFF),
+    bg_window: RgbColor::from_hex(0x161920),
+    bg_surface: RgbColor::from_hex(0x1D212B),
+    bg_subcard: RgbColor::from_hex(0x222733),
+    bg_recessed: RgbColor::from_hex(0x242936),
+    bg_control_secondary: RgbColor::from_hex(0x2B313E),
+    bg_hover: RgbColor::from_hex(0x2A3140),
+    bg_selected: RgbColor::from_hex(0x1E3356),
+    bg_selected_keycap: RgbColor::from_hex(0x2B436B),
+    bg_keycap: RgbColor::from_hex(0x2E3545),
+    divider_subtle: RgbColor::from_hex(0x334155),
+    toggle_off: RgbColor::from_hex(0x394150),
+    scrollbar_track: RgbColor::from_hex(0x242936),
+    scrollbar_thumb: RgbColor::from_hex(0x394150),
+    text_primary: RgbColor::from_hex(0xF1F4F9),
+    text_secondary: RgbColor::from_hex(0xCBD5E1),
+    text_tertiary: RgbColor::from_hex(0x94A3B8),
+    text_muted: RgbColor::from_hex(0x94A3B8),
+    text_placeholder: RgbColor::from_hex(0x64748B),
+    accent_blue: RgbColor::from_hex(0x3B82F6),
+    accent_blue_soft: RgbColor::from_hex(0x1E3356),
+    accent_blue_ink: RgbColor::from_hex(0x93C5FD),
+    accent_green: RgbColor::from_hex(0x22C55E),
+    accent_green_soft: RgbColor::from_hex(0x143322),
+    accent_green_ink: RgbColor::from_hex(0x86EFAC),
+    accent_amber: RgbColor::from_hex(0xF59E0B),
+    accent_amber_soft: RgbColor::from_hex(0x3B2A12),
+    accent_amber_ink: RgbColor::from_hex(0xFCD34D),
+    accent_purple: RgbColor::from_hex(0xA78BFA),
+    accent_purple_soft: RgbColor::from_hex(0x2B204A),
+    accent_purple_ink: RgbColor::from_hex(0xDDD6FE),
+    accent_red: RgbColor::from_hex(0xEF4444),
+    accent_red_soft: RgbColor::from_hex(0x3D191B),
+    accent_red_ink: RgbColor::from_hex(0xFCA5A5),
+    accent_on_primary: RgbColor::from_hex(0xFFFFFF),
     shadow_primary_alpha: 102,
     shadow_tight_alpha: 41,
 };
 
-/// Color tokens for the primary light theme (`Minimal Light`):
-/// `L0=#FFFFFF` outer shell + `L1=#F5F7FB` cool-gray island + `L2=#FFFFFF` Bento subcards / `#F3F6FA` recessed & hover + `L3=#E8F1FF` selection.
+/// Color tokens for the primary light theme (`Minimal Light`).
 pub const MINIMAL_LIGHT_TOKENS: ThemeTokens = ThemeTokens {
-    bg_window: RgbHex(0xFFFFFF),
-    bg_surface: RgbHex(0xF5F7FB),
-    bg_subcard: RgbHex(0xFFFFFF),
-    bg_recessed: RgbHex(0xF3F6FA),
-    bg_control_secondary: RgbHex(0xEFF2F7),
-    bg_elevated: RgbHex(0xEFF2F7),
-    bg_hover: RgbHex(0xF3F6FA),
-    bg_selected: RgbHex(0xE8F1FF),
-    bg_selected_keycap: RgbHex(0xD6E6FF),
-    bg_keycap: RgbHex(0xF1F5F9),
-    bg_keycap_muted: RgbHex(0xF1F5F9),
-    bg_input: RgbHex(0xF3F6FA),
-    bg_code: RgbHex(0xFFFFFF),
-    divider_subtle: RgbHex(0xCBD5E1),
-    toggle_off: RgbHex(0xCBD5E1),
-    scrollbar_track: RgbHex(0xE5EAF2),
-    scrollbar_thumb: RgbHex(0xCBD5E1),
-    text_primary: RgbHex(0x0F172A),
-    text_secondary: RgbHex(0x475569),
-    text_tertiary: RgbHex(0x475569),
-    text_muted: RgbHex(0x64748B),
-    text_placeholder: RgbHex(0x94A3B8),
-    accent_blue: RgbHex(0x2563EB),
-    accent_blue_soft: RgbHex(0xE8F1FF),
-    accent_blue_ink: RgbHex(0x2563EB),
-    accent_green: RgbHex(0x16A34A),
-    accent_green_soft: RgbHex(0xE6F7ED),
-    accent_green_ink: RgbHex(0x15803D),
-    accent_amber: RgbHex(0xD97706),
-    accent_amber_soft: RgbHex(0xFEF3DC),
-    accent_amber_ink: RgbHex(0xB45309),
-    accent_purple: RgbHex(0x7C3AED),
-    accent_purple_soft: RgbHex(0xF1EAFF),
-    accent_purple_ink: RgbHex(0x6D28D9),
-    accent_red: RgbHex(0xDC2626),
-    accent_red_soft: RgbHex(0xFEECEB),
-    accent_red_ink: RgbHex(0xB91C1C),
-    accent_on_primary: RgbHex(0xFFFFFF),
+    bg_window: RgbColor::from_hex(0xFFFFFF),
+    bg_surface: RgbColor::from_hex(0xF5F7FB),
+    bg_subcard: RgbColor::from_hex(0xFFFFFF),
+    bg_recessed: RgbColor::from_hex(0xF3F6FA),
+    bg_control_secondary: RgbColor::from_hex(0xEFF2F7),
+    bg_hover: RgbColor::from_hex(0xF3F6FA),
+    bg_selected: RgbColor::from_hex(0xE8F1FF),
+    bg_selected_keycap: RgbColor::from_hex(0xD6E6FF),
+    bg_keycap: RgbColor::from_hex(0xF1F5F9),
+    divider_subtle: RgbColor::from_hex(0xCBD5E1),
+    toggle_off: RgbColor::from_hex(0xCBD5E1),
+    scrollbar_track: RgbColor::from_hex(0xE5EAF2),
+    scrollbar_thumb: RgbColor::from_hex(0xCBD5E1),
+    text_primary: RgbColor::from_hex(0x0F172A),
+    text_secondary: RgbColor::from_hex(0x475569),
+    text_tertiary: RgbColor::from_hex(0x475569),
+    text_muted: RgbColor::from_hex(0x64748B),
+    text_placeholder: RgbColor::from_hex(0x94A3B8),
+    accent_blue: RgbColor::from_hex(0x2563EB),
+    accent_blue_soft: RgbColor::from_hex(0xE8F1FF),
+    accent_blue_ink: RgbColor::from_hex(0x2563EB),
+    accent_green: RgbColor::from_hex(0x16A34A),
+    accent_green_soft: RgbColor::from_hex(0xE6F7ED),
+    accent_green_ink: RgbColor::from_hex(0x15803D),
+    accent_amber: RgbColor::from_hex(0xD97706),
+    accent_amber_soft: RgbColor::from_hex(0xFEF3DC),
+    accent_amber_ink: RgbColor::from_hex(0xB45309),
+    accent_purple: RgbColor::from_hex(0x7C3AED),
+    accent_purple_soft: RgbColor::from_hex(0xF1EAFF),
+    accent_purple_ink: RgbColor::from_hex(0x6D28D9),
+    accent_red: RgbColor::from_hex(0xDC2626),
+    accent_red_soft: RgbColor::from_hex(0xFEECEB),
+    accent_red_ink: RgbColor::from_hex(0xB91C1C),
+    accent_on_primary: RgbColor::from_hex(0xFFFFFF),
     shadow_primary_alpha: 61,
     shadow_tight_alpha: 26,
 };
 
 /// Soft dark theme: `Catppuccin Mocha`, homologously mapped across L0..L3.
 pub const CATPPUCCIN_MOCHA_TOKENS: ThemeTokens = ThemeTokens {
-    bg_window: RgbHex(0x1E1E2E),
-    bg_surface: RgbHex(0x24273A),
-    bg_subcard: RgbHex(0x313244),
-    bg_recessed: RgbHex(0x282B3E),
-    bg_control_secondary: RgbHex(0x3B3E54),
-    bg_elevated: RgbHex(0x3B3E54),
-    bg_hover: RgbHex(0x30344B),
-    bg_selected: RgbHex(0x363A59),
-    bg_selected_keycap: RgbHex(0x454A70),
-    bg_keycap: RgbHex(0x36394E),
-    bg_keycap_muted: RgbHex(0x36394E),
-    bg_input: RgbHex(0x282B3E),
-    bg_code: RgbHex(0x313244),
-    divider_subtle: RgbHex(0x45475A),
-    toggle_off: RgbHex(0x45475A),
-    scrollbar_track: RgbHex(0x282B3E),
-    scrollbar_thumb: RgbHex(0x45475A),
-    text_primary: RgbHex(0xCDD6F4),
-    text_secondary: RgbHex(0xBAC2DE),
-    text_tertiary: RgbHex(0xA6ADC8),
-    text_muted: RgbHex(0x9399B2),
-    text_placeholder: RgbHex(0x6C7086),
-    accent_blue: RgbHex(0x89B4FA),
-    accent_blue_soft: RgbHex(0x2A324B),
-    accent_blue_ink: RgbHex(0xB4D0FB),
-    accent_green: RgbHex(0xA6E3A1),
-    accent_green_soft: RgbHex(0x23382C),
-    accent_green_ink: RgbHex(0xA6E3A1),
-    accent_amber: RgbHex(0xF9E2AF),
-    accent_amber_soft: RgbHex(0x3A3222),
-    accent_amber_ink: RgbHex(0xF9E2AF),
-    accent_purple: RgbHex(0xCBA6F7),
-    accent_purple_soft: RgbHex(0x352B49),
-    accent_purple_ink: RgbHex(0xDFC7FA),
-    accent_red: RgbHex(0xF38BA8),
-    accent_red_soft: RgbHex(0x3E2635),
-    accent_red_ink: RgbHex(0xF7B0C4),
-    accent_on_primary: RgbHex(0x11111B),
+    bg_window: RgbColor::from_hex(0x1E1E2E),
+    bg_surface: RgbColor::from_hex(0x24273A),
+    bg_subcard: RgbColor::from_hex(0x313244),
+    bg_recessed: RgbColor::from_hex(0x282B3E),
+    bg_control_secondary: RgbColor::from_hex(0x3B3E54),
+    bg_hover: RgbColor::from_hex(0x30344B),
+    bg_selected: RgbColor::from_hex(0x363A59),
+    bg_selected_keycap: RgbColor::from_hex(0x454A70),
+    bg_keycap: RgbColor::from_hex(0x36394E),
+    divider_subtle: RgbColor::from_hex(0x45475A),
+    toggle_off: RgbColor::from_hex(0x45475A),
+    scrollbar_track: RgbColor::from_hex(0x282B3E),
+    scrollbar_thumb: RgbColor::from_hex(0x45475A),
+    text_primary: RgbColor::from_hex(0xCDD6F4),
+    text_secondary: RgbColor::from_hex(0xBAC2DE),
+    text_tertiary: RgbColor::from_hex(0xA6ADC8),
+    text_muted: RgbColor::from_hex(0x9399B2),
+    text_placeholder: RgbColor::from_hex(0x6C7086),
+    accent_blue: RgbColor::from_hex(0x89B4FA),
+    accent_blue_soft: RgbColor::from_hex(0x2A324B),
+    accent_blue_ink: RgbColor::from_hex(0xB4D0FB),
+    accent_green: RgbColor::from_hex(0xA6E3A1),
+    accent_green_soft: RgbColor::from_hex(0x23382C),
+    accent_green_ink: RgbColor::from_hex(0xA6E3A1),
+    accent_amber: RgbColor::from_hex(0xF9E2AF),
+    accent_amber_soft: RgbColor::from_hex(0x3A3222),
+    accent_amber_ink: RgbColor::from_hex(0xF9E2AF),
+    accent_purple: RgbColor::from_hex(0xCBA6F7),
+    accent_purple_soft: RgbColor::from_hex(0x352B49),
+    accent_purple_ink: RgbColor::from_hex(0xDFC7FA),
+    accent_red: RgbColor::from_hex(0xF38BA8),
+    accent_red_soft: RgbColor::from_hex(0x3E2635),
+    accent_red_ink: RgbColor::from_hex(0xF7B0C4),
+    accent_on_primary: RgbColor::from_hex(0x11111B),
     shadow_primary_alpha: 102,
     shadow_tight_alpha: 41,
 };
 
 /// Warm light theme: `Catppuccin Latte`, homologously mapped across L0..L3.
 pub const CATPPUCCIN_LATTE_TOKENS: ThemeTokens = ThemeTokens {
-    bg_window: RgbHex(0xFCFCFE),
-    bg_surface: RgbHex(0xF1F3F8),
-    bg_subcard: RgbHex(0xFFFFFF),
-    bg_recessed: RgbHex(0xEFF1F6),
-    bg_control_secondary: RgbHex(0xE6E9F0),
-    bg_elevated: RgbHex(0xE6E9F0),
-    bg_hover: RgbHex(0xEFF1F6),
-    bg_selected: RgbHex(0xE4ECFE),
-    bg_selected_keycap: RgbHex(0xD2E0FD),
-    bg_keycap: RgbHex(0xECEEF4),
-    bg_keycap_muted: RgbHex(0xECEEF4),
-    bg_input: RgbHex(0xEFF1F6),
-    bg_code: RgbHex(0xFFFFFF),
-    divider_subtle: RgbHex(0xCCD0DA),
-    toggle_off: RgbHex(0xBCC0CC),
-    scrollbar_track: RgbHex(0xE2E5EE),
-    scrollbar_thumb: RgbHex(0xBCC0CC),
-    text_primary: RgbHex(0x4C4F69),
-    text_secondary: RgbHex(0x5C5F77),
-    text_tertiary: RgbHex(0x66697F),
-    text_muted: RgbHex(0x7E8296),
-    text_placeholder: RgbHex(0x9CA0B0),
-    accent_blue: RgbHex(0x1E66F5),
-    accent_blue_soft: RgbHex(0xDCE6FD),
-    accent_blue_ink: RgbHex(0x1E66F5),
-    accent_green: RgbHex(0x40A02B),
-    accent_green_soft: RgbHex(0xDDF4D9),
-    accent_green_ink: RgbHex(0x2D7A1E),
-    accent_amber: RgbHex(0xDF8E1D),
-    accent_amber_soft: RgbHex(0xFCECD4),
-    accent_amber_ink: RgbHex(0xAD6B0E),
-    accent_purple: RgbHex(0x8839EF),
-    accent_purple_soft: RgbHex(0xEDE0FD),
-    accent_purple_ink: RgbHex(0x7226D8),
-    accent_red: RgbHex(0xD20F39),
-    accent_red_soft: RgbHex(0xFADCE3),
-    accent_red_ink: RgbHex(0xB10C30),
-    accent_on_primary: RgbHex(0xFFFFFF),
+    bg_window: RgbColor::from_hex(0xFCFCFE),
+    bg_surface: RgbColor::from_hex(0xF1F3F8),
+    bg_subcard: RgbColor::from_hex(0xFFFFFF),
+    bg_recessed: RgbColor::from_hex(0xEFF1F6),
+    bg_control_secondary: RgbColor::from_hex(0xE6E9F0),
+    bg_hover: RgbColor::from_hex(0xEFF1F6),
+    bg_selected: RgbColor::from_hex(0xE4ECFE),
+    bg_selected_keycap: RgbColor::from_hex(0xD2E0FD),
+    bg_keycap: RgbColor::from_hex(0xECEEF4),
+    divider_subtle: RgbColor::from_hex(0xCCD0DA),
+    toggle_off: RgbColor::from_hex(0xBCC0CC),
+    scrollbar_track: RgbColor::from_hex(0xE2E5EE),
+    scrollbar_thumb: RgbColor::from_hex(0xBCC0CC),
+    text_primary: RgbColor::from_hex(0x4C4F69),
+    text_secondary: RgbColor::from_hex(0x5C5F77),
+    text_tertiary: RgbColor::from_hex(0x66697F),
+    text_muted: RgbColor::from_hex(0x7E8296),
+    text_placeholder: RgbColor::from_hex(0x9CA0B0),
+    accent_blue: RgbColor::from_hex(0x1E66F5),
+    accent_blue_soft: RgbColor::from_hex(0xDCE6FD),
+    accent_blue_ink: RgbColor::from_hex(0x1E66F5),
+    accent_green: RgbColor::from_hex(0x40A02B),
+    accent_green_soft: RgbColor::from_hex(0xDDF4D9),
+    accent_green_ink: RgbColor::from_hex(0x2D7A1E),
+    accent_amber: RgbColor::from_hex(0xDF8E1D),
+    accent_amber_soft: RgbColor::from_hex(0xFCECD4),
+    accent_amber_ink: RgbColor::from_hex(0xAD6B0E),
+    accent_purple: RgbColor::from_hex(0x8839EF),
+    accent_purple_soft: RgbColor::from_hex(0xEDE0FD),
+    accent_purple_ink: RgbColor::from_hex(0x7226D8),
+    accent_red: RgbColor::from_hex(0xD20F39),
+    accent_red_soft: RgbColor::from_hex(0xFADCE3),
+    accent_red_ink: RgbColor::from_hex(0xB10C30),
+    accent_on_primary: RgbColor::from_hex(0xFFFFFF),
     shadow_primary_alpha: 71,
     shadow_tight_alpha: 34,
 };
@@ -571,30 +560,20 @@ impl LayoutSpec {
     pub const STICKER_RADIUS: f32 = 13.0;
     pub const STICKER_SLOT_RADIUS: f32 = 9.0;
 
-    pub const TOPBAR_DUAL_HEIGHT: f32 = 26.0;
-    pub const TOPBAR_SLIM_HEIGHT: f32 = 26.0;
+    pub const TOPBAR_HEIGHT: f32 = 26.0;
     pub const FILTER_STRIP_HEIGHT: f32 = 26.0;
-    pub const FILTER_STRIP_SLIM_HEIGHT: f32 = 26.0;
     pub const FOOTER_HEIGHT: f32 = 18.0;
-    pub const FOOTER_SLIM_HEIGHT: f32 = 18.0;
 
     pub const LEFT_LIST_WIDTH: f32 = 280.0;
-    pub const VAULT_LEFT_LIST_WIDTH: f32 = 280.0;
     pub const DUAL_COLUMN_GAP: f32 = 10.0;
     pub const RIGHT_PREVIEW_WIDTH: f32 = 422.0;
-    pub const VAULT_RIGHT_DETAIL_WIDTH: f32 = 422.0;
     pub const RIGHT_SURFACE_RADIUS: f32 = DsRadius::PANEL;
     pub const SUBCARD_RADIUS: f32 = DsRadius::CARD;
 
     pub const LIST_ROW_HEIGHT: f32 = 46.0;
-    pub const LIST_ROW_VAULT_HEIGHT: f32 = 46.0;
-    pub const LIST_ROW_SLIM_HEIGHT: f32 = 46.0;
-    pub const LIST_ROW_SLIM_ACCOUNT_HEIGHT: f32 = 46.0;
     pub const LIST_ROW_COMPACT_SINGLE_HEIGHT: f32 = 31.0;
     pub const LIST_ROW_GAP: f32 = 2.0;
-    pub const LIST_ROW_VAULT_GAP: f32 = 2.0;
     pub const LIST_ROW_COMPACT_GAP: f32 = 2.5;
-    pub const IMAGE_ROW_HEIGHT: f32 = 46.0;
     pub const IMAGE_THUMB_HEIGHT: f32 = 26.0;
     pub const LIST_ROW_RADIUS: f32 = DsRadius::ROW;
     pub const LIST_ROW_COMPACT_RADIUS: f32 = DsRadius::CONTROL;
@@ -651,37 +630,64 @@ mod tests {
                 "primary CTA contrast too low for {id:?}: {ratio:.2}"
             );
         }
-        assert_eq!(MINIMAL_LIGHT_TOKENS.bg_window, RgbHex(0xFFFFFF));
-        assert_eq!(MINIMAL_LIGHT_TOKENS.bg_surface, RgbHex(0xF5F7FB));
-        assert_eq!(MINIMAL_LIGHT_TOKENS.bg_subcard, RgbHex(0xFFFFFF));
-        assert_eq!(MINIMAL_LIGHT_TOKENS.bg_recessed, RgbHex(0xF3F6FA));
-        assert_eq!(MINIMAL_LIGHT_TOKENS.bg_control_secondary, RgbHex(0xEFF2F7));
-        assert_eq!(MINIMAL_LIGHT_TOKENS.bg_selected, RgbHex(0xE8F1FF));
-        assert_eq!(MINIMAL_LIGHT_TOKENS.accent_green, RgbHex(0x16A34A));
-        assert_eq!(MINIMAL_LIGHT_TOKENS.toggle_off, RgbHex(0xCBD5E1));
+        assert_eq!(MINIMAL_LIGHT_TOKENS.bg_window, RgbColor::from_hex(0xFFFFFF));
+        assert_eq!(
+            MINIMAL_LIGHT_TOKENS.bg_surface,
+            RgbColor::from_hex(0xF5F7FB)
+        );
+        assert_eq!(
+            MINIMAL_LIGHT_TOKENS.bg_subcard,
+            RgbColor::from_hex(0xFFFFFF)
+        );
+        assert_eq!(
+            MINIMAL_LIGHT_TOKENS.bg_recessed,
+            RgbColor::from_hex(0xF3F6FA)
+        );
+        assert_eq!(
+            MINIMAL_LIGHT_TOKENS.bg_control_secondary,
+            RgbColor::from_hex(0xEFF2F7)
+        );
+        assert_eq!(
+            MINIMAL_LIGHT_TOKENS.bg_selected,
+            RgbColor::from_hex(0xE8F1FF)
+        );
+        assert_eq!(
+            MINIMAL_LIGHT_TOKENS.accent_green,
+            RgbColor::from_hex(0x16A34A)
+        );
+        assert_eq!(
+            MINIMAL_LIGHT_TOKENS.toggle_off,
+            RgbColor::from_hex(0xCBD5E1)
+        );
     }
 
     #[test]
     fn custom_surface_and_accent_derive_accessible_tonal_hierarchy() {
-        assert_eq!(RgbHex::parse_hex("#f3f1ec"), Some(RgbHex(0xF3F1EC)));
-        assert_eq!(RgbHex::parse_hex("abc"), Some(RgbHex(0xAABBCC)));
-        assert!(RgbHex::parse_hex("not-hex").is_none());
+        assert_eq!(
+            RgbColor::parse_hex("#f3f1ec"),
+            Some(RgbColor::from_hex(0xF3F1EC))
+        );
+        assert_eq!(
+            RgbColor::parse_hex("abc"),
+            Some(RgbColor::from_hex(0xAABBCC))
+        );
+        assert!(RgbColor::parse_hex("not-hex").is_none());
 
         let (light_tokens, light_dark) =
             MINIMAL_LIGHT_TOKENS.with_custom_colors(false, Some("#F3F1EC"), Some("#475569"));
         assert!(!light_dark);
-        assert_eq!(light_tokens.bg_window, RgbHex(0xF3F1EC));
+        assert_eq!(light_tokens.bg_window, RgbColor::from_hex(0xF3F1EC));
         assert_ne!(light_tokens.bg_window, light_tokens.bg_surface);
         assert_ne!(light_tokens.bg_surface, light_tokens.bg_subcard);
-        assert_eq!(light_tokens.accent_blue, RgbHex(0x475569));
-        assert_eq!(light_tokens.accent_on_primary, RgbHex(0xFFFFFF));
+        assert_eq!(light_tokens.accent_blue, RgbColor::from_hex(0x475569));
+        assert_eq!(light_tokens.accent_on_primary, RgbColor::from_hex(0xFFFFFF));
 
         let (dark_tokens, is_dark) =
             ONE_DARK_TOKENS.with_custom_colors(true, Some("#1C1E24"), Some("#FACC15"));
         assert!(is_dark);
-        assert_eq!(dark_tokens.bg_window, RgbHex(0x1C1E24));
+        assert_eq!(dark_tokens.bg_window, RgbColor::from_hex(0x1C1E24));
         assert_ne!(dark_tokens.bg_window, dark_tokens.bg_surface);
         assert_ne!(dark_tokens.bg_surface, dark_tokens.bg_subcard);
-        assert_eq!(dark_tokens.accent_on_primary, RgbHex(0x0F172A));
+        assert_eq!(dark_tokens.accent_on_primary, RgbColor::from_hex(0x0F172A));
     }
 }

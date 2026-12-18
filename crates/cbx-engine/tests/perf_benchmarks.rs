@@ -59,7 +59,7 @@ fn build_large_hot_index(count: usize) -> HotIndex {
                 } else {
                     "Chrome".to_owned()
                 }),
-                is_pinned: i % 50 == 0,
+                is_favorite: i % 50 == 0,
                 pin_order: (i < 5).then_some((i + 1) as i64),
                 group_id: None,
                 tags: if i % 10 == 0 {

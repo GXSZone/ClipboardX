@@ -6,9 +6,8 @@ use std::path::{Path, PathBuf};
 use std::thread;
 use std::time::Duration;
 
-use cbx_model::{
-    ClipboardPayload, PlatformError, extract_visible_text_from_html, is_network_unc_path,
-};
+use crate::is_network_unc_path;
+use cbx_model::{ClipboardPayload, PlatformError, extract_visible_text_from_html};
 use image::ImageFormat;
 use sha2::{Digest, Sha256};
 

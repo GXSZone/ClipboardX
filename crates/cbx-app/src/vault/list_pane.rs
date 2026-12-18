@@ -97,18 +97,8 @@ pub(crate) fn resolve_vault_row_metrics(spec: VaultRowRenderSpec) -> (f32, f32) 
             17.0,
             LayoutSpec::LIST_ROW_COMPACT_GAP,
         )
-    } else if spec.is_slim {
-        (
-            LayoutSpec::LIST_ROW_SLIM_ACCOUNT_HEIGHT,
-            30.0,
-            LayoutSpec::LIST_ROW_VAULT_GAP,
-        )
     } else {
-        (
-            LayoutSpec::LIST_ROW_VAULT_HEIGHT,
-            30.0,
-            LayoutSpec::LIST_ROW_VAULT_GAP,
-        )
+        (LayoutSpec::LIST_ROW_HEIGHT, 30.0, LayoutSpec::LIST_ROW_GAP)
     };
     (
         AppConfig::compute_damped_row_height(base_h, core_h, font_factor, s),

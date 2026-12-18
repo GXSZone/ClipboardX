@@ -2,31 +2,30 @@
 //! multi-monitor display geometry, configuration clamping, and window input arbitration.
 
 use cbx_model::{
-    AppConfig, BlindDragOrigin, CocoaMultiDisplaySpace, CocoaScreenMetrics, RgbHex, RoundedBox,
-    WindowInputArbiter, WindowInputPhase, clamp_origin_in_work_area, logical_x100_to_phys,
-    phys_to_logical_x100,
+    AppConfig, BlindDragOrigin, RgbColor, RoundedBox, WindowInputArbiter, WindowInputPhase,
+    clamp_origin_in_work_area, logical_x100_to_phys, phys_to_logical_x100,
 };
 use proptest::prelude::*;
 
 proptest! {
     #[test]
-    fn rgb_hex_format_and_parse_roundtrip_and_wcag_bounds(
+    fn rgb_color_format_and_parse_roundtrip_and_wcag_bounds(
         raw in 0u32..=0x00FF_FFFFu32,
         other in 0u32..=0x00FF_FFFFu32,
         t in -0.5f32..=1.5f32,
     ) {
-        let color = RgbHex(raw);
-        let hex = color.to_hex_string();
-        prop_assert_eq!(RgbHex::parse_hex(&hex), Some(color));
+        let color = RgbColor::from_hex(raw);
+        let hex = color.to_hex_uppercase();
+        prop_assert_eq!(RgbColor::parse_hex(&hex), Some(color));
 
         let lum = color.relative_luminance();
         prop_assert!((0.0..=1.0).contains(&lum));
 
-        let ratio = color.contrast_ratio(RgbHex(other));
+        let ratio = color.contrast_ratio(RgbColor::from_hex(other));
         prop_assert!((1.0..=21.0001).contains(&ratio));
 
-        let mixed = color.mix(RgbHex(other), t);
-        prop_assert!(mixed.0 <= 0x00FF_FFFF);
+        let mixed = color.mix(RgbColor::from_hex(other), t);
+        prop_assert!(mixed.to_u32() <= 0x00FF_FFFF);
     }
 
     #[test]
@@ -114,34 +113,6 @@ proptest! {
         prop_assert!(!rbox.contains_point(l + w, t + h / 2, true));
         prop_assert!(!rbox.contains_point(l + w / 2, t - 1, true));
         prop_assert!(!rbox.contains_point(l + w / 2, t + h, true));
-    }
-
-    #[test]
-    fn cocoa_adjacent_displays_stitch_without_physical_overlap(
-        w1 in 800i32..=2560i32,
-        h1 in 600i32..=1600i32,
-        w2 in 800i32..=2560i32,
-        h2 in 600i32..=1600i32,
-        s1_idx in 0usize..3usize,
-        s2_idx in 0usize..3usize,
-    ) {
-        let scales = [1.0, 1.5, 2.0];
-        let s1 = scales[s1_idx];
-        let s2 = scales[s2_idx];
-        let primary = CocoaScreenMetrics {
-            frame_pts: (0, 0, w1, h1),
-            visible_frame_pts: (0, 24, w1, h1),
-            backing_scale: s1,
-        };
-        let right = CocoaScreenMetrics {
-            frame_pts: (w1, 0, w1 + w2, h2),
-            visible_frame_pts: (w1, 24, w1 + w2, h2),
-            backing_scale: s2,
-        };
-        let space = CocoaMultiDisplaySpace::new(&[primary, right]);
-        let frames = space.all_frames_phys();
-        prop_assert_eq!(frames.len(), 2);
-        prop_assert_eq!(frames[0].2, frames[1].0);
     }
 
     #[test]

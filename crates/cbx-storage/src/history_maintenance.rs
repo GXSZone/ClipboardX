@@ -83,7 +83,7 @@ impl HistoryStore {
 
     /// Toggles the favorite (`is_pinned`) status of an active item, updating `hlc_clock` and
     /// appending a `Metadata` synchronization oplog entry in the same transaction.
-    pub fn toggle_pin(&self, id: ClipItemId) -> Result<bool, StorageError> {
+    pub fn toggle_favorite(&self, id: ClipItemId) -> Result<bool, StorageError> {
         let now_ms = current_unix_ms();
         let hlc = self.next_hlc_sortable(now_ms);
         let mut conn = self.lock_conn()?;
@@ -638,7 +638,7 @@ impl HistoryStore {
     /// Tombstones all unprotected active history items (non-favorited, non-top-pinned, ungrouped,
     /// and untagged) atomically inside a single transaction, records `Tombstone` oplog rows,
     /// garbage-collects unreferenced `.blob` files, and reclaims freed SQLite disk space.
-    pub fn clear_unpinned(&self) -> Result<usize, StorageError> {
+    pub fn clear_unprotected(&self) -> Result<usize, StorageError> {
         let now_ms = current_unix_ms();
         let (orphaned, deleted) = {
             let mut conn = self.lock_conn()?;
@@ -1056,7 +1056,7 @@ mod tests {
         ))?;
         store.pin_item(pinned_id)?;
 
-        assert_eq!(store.clear_unpinned()?, 1);
+        assert_eq!(store.clear_unprotected()?, 1);
         assert!(store.blobs().get_bytes(&b_unpinned).is_err());
         assert_eq!(store.blobs().get_bytes(&b_pinned)?, b"pinned blob payload");
 
@@ -1152,7 +1152,7 @@ mod tests {
                 "{}",
             )
         })?;
-        store.toggle_pin(fav_id)?;
+        store.toggle_favorite(fav_id)?;
 
         let top_pin_id = store.upsert_item(&NewClipRecord {
             kind: ClipKind::Image,
@@ -1242,7 +1242,7 @@ mod tests {
                 store.pin_item(id)?;
             }
             if next_u64() % 4 == 0 {
-                store.toggle_pin(id)?;
+                store.toggle_favorite(id)?;
             }
             live_items.push((id, b_idx));
         }

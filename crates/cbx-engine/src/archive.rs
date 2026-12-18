@@ -644,7 +644,7 @@ impl CbxArchive {
             let inserted = history.import_item_with_options(
                 &rec,
                 &ImportClipOptions {
-                    is_pinned: item.summary.is_pinned,
+                    is_favorite: item.summary.is_favorite,
                     pin_order: item.summary.pin_order,
                     group_id: mapped_group,
                     alias: &item.summary.alias,

@@ -6,7 +6,7 @@ use std::sync::Arc;
 
 use cbx_engine::{parse_data_image_uri, parse_query};
 use cbx_model::{
-    ClipItem, ClipItemId, ClipKind, ClipRowMeta, FilterTab, GroupId, SmartSubtype, VaultFilterTab,
+    ClipItem, ClipItemId, ClipKind, ClipSummary, FilterTab, GroupId, SmartSubtype, VaultFilterTab,
     VaultRowMeta,
 };
 use cbx_storage::{decode_image_to_bgra_for_gpu, downscale_image_for_gpu_budget};
@@ -111,7 +111,7 @@ impl ImageViewportState {
     }
 }
 
-fn clean_summary_text(summary: &ClipRowMeta) -> String {
+fn clean_summary_text(summary: &ClipSummary) -> String {
     if let Some(dt) = summary.derived_text.as_deref().filter(|s| !s.is_empty()) {
         let (window, _) = slice_utf8_preview_window(dt, 1024);
         let sanitized = cbx_engine::sanitize_preview_text(window);
@@ -130,7 +130,7 @@ fn clean_summary_text(summary: &ClipRowMeta) -> String {
 /// Resolves the display-time list row title and sensitivity flag for `summary`, applying dynamic
 /// span-level redaction when `mask_sensitive` is active while keeping user aliases readable.
 pub(crate) fn resolve_display_preview(
-    summary: &ClipRowMeta,
+    summary: &ClipSummary,
     mask_sensitive: bool,
 ) -> (String, bool) {
     let raw = clean_summary_text(summary);
@@ -151,7 +151,7 @@ pub(crate) fn resolve_display_preview(
 }
 
 /// Resolves the concise `14px` micro-tag label placed at the start of a clip row's metadata line.
-pub(crate) fn resolve_micro_type_tag_label(summary: &ClipRowMeta) -> String {
+pub(crate) fn resolve_micro_type_tag_label(summary: &ClipSummary) -> String {
     if summary.kind == ClipKind::Image {
         let lower = summary.preview_text.to_ascii_lowercase();
         if lower.ends_with(".jpg") || lower.ends_with(".jpeg") {
@@ -207,7 +207,7 @@ pub(crate) fn resolve_micro_type_tag_label(summary: &ClipRowMeta) -> String {
 /// - `meta_body` holds deduplicated source / size / OCR / group details that truncate gracefully.
 /// - `rel_time` holds the compact relative timestamp pinned cleanly at the trailing edge.
 pub(crate) fn build_two_line_meta_parts(
-    summary: &ClipRowMeta,
+    summary: &ClipSummary,
     group_label: Option<&str>,
     mask_sensitive: bool,
     is_sensitive_row: bool,
@@ -261,7 +261,7 @@ pub(crate) fn build_two_line_meta_parts(
 /// render over it without leaking redacted search snippets.
 #[cfg(test)]
 pub(crate) fn build_two_line_subtitle(
-    summary: &ClipRowMeta,
+    summary: &ClipSummary,
     group_label: Option<&str>,
     mask_sensitive: bool,
     is_sensitive_row: bool,
@@ -623,14 +623,14 @@ fn search_placeholder_in_locale(tab: FilterTab, locale: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::{ClipKind, ClipRowMeta, SmartSubtype, VaultCategory, VaultEntryId};
+    use cbx_model::{ClipKind, ClipSummary, SmartSubtype, VaultCategory, VaultEntryId};
 
     use super::*;
 
     #[test]
     fn anchored_active_index_tracks_clip_id_across_move_to_top_reorder() {
         let make_row = |id: i64| {
-            RowEntry::Clip(Box::new(ClipRowMeta {
+            RowEntry::Clip(Box::new(ClipSummary {
                 id: ClipItemId(id),
                 content_hash: format!("h-{id}"),
                 kind: ClipKind::Text,
@@ -641,7 +641,7 @@ mod tests {
                 ocr_text: String::new(),
                 thumb_ref: None,
                 source_app_name: None,
-                is_pinned: false,
+                is_favorite: false,
                 pin_order: None,
                 group_id: None,
                 use_count: 1,
@@ -763,7 +763,7 @@ mod tests {
                 source_app_name: None,
                 use_count: 0,
                 byte_size: text_len as u64,
-                is_pinned: false,
+                is_favorite: false,
                 pin_order: None,
                 group_id: None,
                 created_at_ms: id,

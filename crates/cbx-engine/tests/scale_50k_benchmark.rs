@@ -278,7 +278,7 @@ fn scale_50k_multiformat_hydration_five_dim_search_parity_and_protected_eviction
                 let uuid = UuidV7::deterministic_from_legacy_row(ts, id, &hash).to_string();
                 let hlc = HlcTimestamp::new(ts as u64, 0, 0x00C0_FFEE).encode_sortable();
 
-                let is_pinned = i64::from(id == 7);
+                let is_favorite = i64::from(id == 7);
                 let pin_order: Option<i64> = match id {
                     3 => Some(1),
                     4 => Some(2),
@@ -297,7 +297,7 @@ fn scale_50k_multiformat_hydration_five_dim_search_parity_and_protected_eviction
                     spec.search_text,
                     spec.pinyin_index,
                     spec.payload_inline,
-                    is_pinned,
+                    is_favorite,
                     pin_order,
                     row_group,
                     byte_size,

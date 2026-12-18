@@ -4,11 +4,14 @@
 use std::ffi::c_void;
 use std::sync::atomic::{AtomicBool, Ordering};
 
-use cbx_model::{
-    CocoaMultiDisplaySpace, CocoaScreenMetrics, ScreenPoint, ScreenRect, SoundCue, WindowRole,
-    cocoa_rect_to_top_left, expand_visual_bounds_by_shadow_margin, global_window_chrome,
-    global_window_roles, inset_visual_rect_by_shadow_margin, sanitize_backing_scale,
-    select_work_area_for_point, top_left_to_cocoa_origin,
+use crate::ffi::cocoa_display::{
+    CocoaMultiDisplaySpace, CocoaScreenMetrics, cocoa_rect_to_top_left, sanitize_backing_scale,
+    top_left_to_cocoa_origin,
+};
+use cbx_model::{ScreenPoint, ScreenRect, SoundCue, WindowRole, select_work_area_for_point};
+use cbx_platform_shared::{
+    expand_visual_bounds_by_shadow_margin, global_window_chrome, global_window_roles,
+    inset_visual_rect_by_shadow_margin,
 };
 use cbx_platform_shared::{sound_cue_wav_bytes, try_acquire_global_audio_cue_slot};
 

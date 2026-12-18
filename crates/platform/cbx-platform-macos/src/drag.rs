@@ -122,7 +122,8 @@ mod macos_impl {
     use std::sync::OnceLock;
     use std::sync::atomic::{AtomicBool, Ordering};
 
-    use cbx_model::{WindowRole, global_window_roles};
+    use cbx_model::WindowRole;
+    use cbx_platform_shared::global_window_roles;
     use cbx_platform_shared::{
         DRAG_BADGE_BITMAP_DIM, DragBackend, NativeDragBadgeVisual, NativeDragData,
         NativeDragOutcome, is_http_url, mark_native_drag_finished, mark_native_drag_started,
@@ -446,7 +447,7 @@ mod macos_impl {
                                 continue;
                             }
                             let contents = badge_nsimage.unwrap_or_else(|| {
-                                if cbx_model::is_network_unc_path(&raw)
+                                if cbx_platform_shared::is_network_unc_path(&raw)
                                     || raw.starts_with("/Volumes/")
                                 {
                                     if let Some(uti) = rust_to_nsstring("public.data") {

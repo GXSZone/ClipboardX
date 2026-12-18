@@ -8,7 +8,7 @@ use std::sync::Arc;
 
 use arc_swap::{ArcSwap, Guard};
 use cbx_model::{
-    ClipRowMeta, FilterTab, Group, GroupId, PendingEvictionStats, TagSummary, VaultRowMeta,
+    ClipSummary, FilterTab, Group, GroupId, PendingEvictionStats, TagSummary, VaultRowMeta,
 };
 
 /// Immutable UI render state atomically published by [`crate::actor::CoreEngine`] after each mutation.
@@ -19,7 +19,7 @@ pub struct RenderSnapshot {
     pub active_group_id: Option<GroupId>,
     pub search_query: Arc<str>,
     pub active_app: Option<Arc<str>>,
-    pub clips: Arc<[ClipRowMeta]>,
+    pub clips: Arc<[ClipSummary]>,
     pub groups: Arc<[Group]>,
     pub all_tags: Arc<[TagSummary]>,
     pub pending_eviction: PendingEvictionStats,

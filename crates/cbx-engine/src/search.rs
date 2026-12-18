@@ -608,8 +608,8 @@ pub fn filter_and_rank_candidate_refs_top_k(
         Vec::with_capacity(direct_pending.len().min(limit.saturating_mul(2).max(64)));
 
     for item in direct_pending {
-        let is_pinned = item.cand.summary.pin_order.is_some();
-        if !is_pinned
+        let is_favorite = item.cand.summary.pin_order.is_some();
+        if !is_favorite
             && let Some(cutoff) = prune_cutoff
             && item.det_score.saturating_add(max_fuzzy_upper) < cutoff
         {
@@ -635,8 +635,8 @@ pub fn filter_and_rank_candidate_refs_top_k(
         && !parsed.free_text.contains('!')
         && !parsed.free_text.contains('\\');
     for cand in fuzzy_fallback {
-        let is_pinned = cand.summary.pin_order.is_some();
-        if !is_pinned
+        let is_favorite = cand.summary.pin_order.is_some();
+        if !is_favorite
             && let Some(cutoff) = prune_cutoff
             && max_non_direct_total < cutoff
         {
@@ -972,7 +972,7 @@ fn extract_byte_window_snippet(text: &str, match_start: usize, match_end: usize)
 pub const fn columns_match_filter_tab(
     kind: ClipKind,
     subtype: SmartSubtype,
-    is_pinned: bool,
+    is_favorite: bool,
     tab: FilterTab,
 ) -> bool {
     match tab {
@@ -985,13 +985,13 @@ pub const fn columns_match_filter_tab(
         ),
         FilterTab::Color => matches!(subtype, SmartSubtype::Color),
         FilterTab::Files => matches!(kind, ClipKind::Files),
-        FilterTab::Favorites => is_pinned,
+        FilterTab::Favorites => is_favorite,
     }
 }
 
 /// Returns whether a clipboard summary satisfies the category predicate of `tab`.
 pub fn matches_filter_tab(item: &ClipSummary, tab: FilterTab) -> bool {
-    columns_match_filter_tab(item.kind, item.subtype, item.is_pinned, tab)
+    columns_match_filter_tab(item.kind, item.subtype, item.is_favorite, tab)
 }
 
 #[cfg(test)]
@@ -1013,7 +1013,7 @@ mod tests {
                 ocr_text: String::new(),
                 thumb_ref: None,
                 source_app_name: Some("Editor".to_owned()),
-                is_pinned: false,
+                is_favorite: false,
                 pin_order: None,
                 group_id: None,
                 use_count: 1,

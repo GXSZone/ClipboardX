@@ -8,9 +8,8 @@ use std::ptr::null_mut;
 use std::sync::{Mutex, OnceLock};
 use std::time::{Duration, Instant};
 
-use cbx_model::{
-    CUSTOM_SHADOW_MARGIN_LOGICAL, PlatformError, cocoa_rect_to_top_left, sanitize_backing_scale,
-};
+use crate::ffi::cocoa_display::{cocoa_rect_to_top_left, sanitize_backing_scale};
+use cbx_model::{CUSTOM_SHADOW_MARGIN_LOGICAL, PlatformError};
 use cbx_platform_shared::{
     BRAND_TRAY_ICON_PNG, NATIVE_CAPSULE_PULSE_DURATION_MS, NativeCapsuleController,
     NativeCapsuleEvent, NativeCapsuleStyle, compute_native_capsule_layout_pts,

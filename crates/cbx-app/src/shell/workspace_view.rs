@@ -5,10 +5,8 @@ use std::rc::Rc;
 use std::sync::atomic::Ordering;
 use std::time::{Duration, Instant};
 
-use cbx_model::{
-    AppConfig, CapsuleExpandTrigger, LayoutSpec, ResizeHandleLayout, WindowResizeEdge,
-    compute_resize_handle_layout, global_window_chrome,
-};
+use cbx_model::{AppConfig, CapsuleExpandTrigger, LayoutSpec, WindowResizeEdge};
+use cbx_platform_shared::{ResizeHandleLayout, compute_resize_handle_layout, global_window_chrome};
 use cbx_shell_fsm::{
     CapsulePlacement, DragVelocityTracker, ScreenRect, clamp_height_to_work_area,
     compute_capsule_snap_after_drag_with_velocity, snap_to_physical_px,
@@ -589,7 +587,7 @@ impl AppWorkspaceView {
     /// Reads the resting viewport dimensions after a user border-resize drag completes,
     /// commits modified width and height independently for slim/dual modes, and disarms `USER_RESIZE_ARMED`.
     pub fn commit_user_resize_if_armed(&mut self, window: &Window, cx: &App) {
-        if cbx_model::global_window_chrome().is_main_os_size_move_active() {
+        if cbx_platform_shared::global_window_chrome().is_main_os_size_move_active() {
             return;
         }
         if !USER_RESIZE_ARMED.swap(false, Ordering::AcqRel) {

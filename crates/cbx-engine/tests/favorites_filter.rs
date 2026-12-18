@@ -51,7 +51,7 @@ fn all_tab_hides_favorites_by_default_while_search_types_and_groups_include_them
     else {
         return Err("expected fav_old_id to be inserted".into());
     };
-    svc.toggle_pin(fav_old_id)?;
+    svc.toggle_favorite(fav_old_id)?;
 
     let Some(normal_mid_id) = svc.ingest_event(
         CapturedClipboardEvent {
@@ -132,7 +132,7 @@ fn all_tab_hides_favorites_by_default_while_search_types_and_groups_include_them
     assert_eq!(group_ids, vec![normal_mid_id, fav_old_id]);
 
     // 6. Unfavoriting restores the item to "All" and removes it from "Favorites".
-    assert!(!svc.toggle_pin(fav_old_id)?);
+    assert!(!svc.toggle_favorite(fav_old_id)?);
     let all_after_unfav = svc.query_summaries(FilterTab::All, None, "", true, 20)?;
     assert_eq!(all_after_unfav.len(), 3);
     assert!(

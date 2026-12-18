@@ -88,7 +88,7 @@ pub fn resolve_windows_reveal_path_with_base(
     base_dir: &Path,
 ) -> Result<String, PlatformError> {
     let normalized = normalize_windows_explorer_path(raw_path)?;
-    if cbx_model::is_network_unc_path(&normalized)
+    if cbx_platform_shared::is_network_unc_path(&normalized)
         || is_windows_drive_prefixed(&normalized)
         || normalized.starts_with(r"\\")
     {
@@ -361,7 +361,7 @@ mod win_impl {
 
     pub(super) fn reveal_file_in_os(raw_path: &str) -> Result<(), PlatformError> {
         let normalized = normalize_windows_explorer_path(raw_path)?;
-        if cbx_model::is_network_unc_path(&normalized) {
+        if cbx_platform_shared::is_network_unc_path(&normalized) {
             let select_arg = format_windows_explorer_select_raw_arg(&normalized)?;
             let mut cmd = Command::new("explorer.exe");
             cmd.raw_arg(select_arg).creation_flags(CREATE_NO_WINDOW);

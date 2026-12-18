@@ -113,7 +113,7 @@ proptest! {
         for (op, key, rank) in ops {
             let rec = record(key);
             let opts = ImportClipOptions {
-                is_pinned: false, pin_order: Some(rank), group_id: None,
+                is_favorite: false, pin_order: Some(rank), group_id: None,
                 alias: "", ocr_text: "", created_at_ms: rec.timestamp_ms,
             };
             if op == 0 {

@@ -154,7 +154,7 @@ fn headless_refresh_rows_preserves_image_zoom_pan_and_reloads_metadata_updates(
     assert_eq!(updated_img.summary.id, img_id);
     assert_eq!(updated_img.summary.alias, "screenshot-alias");
     assert_eq!(updated_img.summary.ocr_text, "recognized-ocr-line");
-    assert!(updated_img.summary.is_pinned);
+    assert!(updated_img.summary.is_favorite);
     assert_eq!(updated_img.summary.tags, vec!["design".to_owned()]);
     assert_eq!(
         vcx.read(|cx| history.read(cx).test_image_zoom_pan_state()),

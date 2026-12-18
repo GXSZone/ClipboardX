@@ -837,7 +837,7 @@ mod tests {
                 ocr_text: String::new(),
                 thumb_ref: None,
                 source_app_name: Some("Notepad".to_owned()),
-                is_pinned: false,
+                is_favorite: false,
                 pin_order: None,
                 group_id: None,
                 use_count: 1,

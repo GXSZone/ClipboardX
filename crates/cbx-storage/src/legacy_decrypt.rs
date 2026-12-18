@@ -340,7 +340,7 @@ fn build_verified_plaintext_shadow_db(
                 let source_app_id: Option<String> = row
                     .get(15)
                     .map_err(|e| StorageError::Database(e.to_string()))?;
-                let is_pinned: i64 = row
+                let is_favorite: i64 = row
                     .get(16)
                     .map_err(|e| StorageError::Database(e.to_string()))?;
                 let group_id: Option<i64> = row
@@ -400,7 +400,7 @@ fn build_verified_plaintext_shadow_db(
                         meta_json,
                         source_app_name,
                         source_app_id,
-                        is_pinned,
+                        is_favorite,
                         group_id,
                         use_count,
                         byte_size,

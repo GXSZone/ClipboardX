@@ -205,7 +205,7 @@ impl HistoryStore {
         for row in rows {
             let cand = row.map_err(|err| StorageError::Database(err.to_string()))?;
             let is_ordinary = cand.summary.pin_order.is_none()
-                && !cand.summary.is_pinned
+                && !cand.summary.is_favorite
                 && cand.summary.group_id.is_none()
                 && cand.summary.tags.is_empty();
             let est = estimate_search_candidate_bytes(&cand);
@@ -732,7 +732,7 @@ pub(crate) fn map_summary_row(row: &Row<'_>) -> rusqlite::Result<ClipSummary> {
     let kind_str: String = row.get(2)?;
     let subtype_str: String = row.get(3)?;
     let group_id_opt: Option<i64> = row.get(11)?;
-    let is_pinned: i64 = row.get(10)?;
+    let is_favorite: i64 = row.get(10)?;
     let use_count: i64 = row.get(12)?;
     let byte_size: i64 = row.get(13)?;
     let pin_order: Option<i64> = row.get(17)?;
@@ -760,7 +760,7 @@ pub(crate) fn map_summary_row(row: &Row<'_>) -> rusqlite::Result<ClipSummary> {
         ocr_text: row.get(7)?,
         thumb_ref: row.get(8)?,
         source_app_name: row.get(9)?,
-        is_pinned: is_pinned != 0,
+        is_favorite: is_favorite != 0,
         pin_order,
         group_id: group_id_opt.map(GroupId),
         use_count: use_count.max(0) as u32,
@@ -1114,7 +1114,7 @@ mod tests {
 
         store.pin_item(id_old_pin)?;
         store.pin_item(id_new_pin)?;
-        store.toggle_pin(id_fav)?;
+        store.toggle_favorite(id_fav)?;
 
         let hot = store.load_hot_candidates(3)?;
         assert_eq!(hot.len(), 3);
@@ -1124,7 +1124,7 @@ mod tests {
         let all_hot = store.load_hot_candidates(10)?;
         let all_ids: Vec<ClipItemId> = all_hot.iter().map(|c| c.summary.id).collect();
         assert_eq!(all_ids, vec![id_old_pin, id_new_pin, id_recent, id_fav]);
-        assert!(all_hot[3].summary.is_pinned);
+        assert!(all_hot[3].summary.is_favorite);
 
         Ok(())
     }
@@ -1195,7 +1195,7 @@ mod tests {
         store.pin_item(ids[22])?;
         store.pin_item(ids[37])?;
         for &fav_idx in &[5_usize, 11, 29, 44] {
-            store.toggle_pin(ids[fav_idx])?;
+            store.toggle_favorite(ids[fav_idx])?;
         }
 
         for (tab, exclude_favorites) in [

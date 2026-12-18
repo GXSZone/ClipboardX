@@ -26,8 +26,8 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use cbx_model::{
-    AppWindowRole, ForegroundWindowToken, HotkeyEventKind, LayoutSpec, SettingsTab,
-    WindowBlurBehavior, WindowPopupPosition,
+    ForegroundWindowToken, HotkeyEventKind, LayoutSpec, SettingsTab, WindowBlurBehavior,
+    WindowPopupPosition, WindowRole,
 };
 use cbx_platform::TriggerOutcome;
 use cbx_shell_fsm::{
@@ -425,7 +425,7 @@ impl ShellController {
             self.main_window_hidden = false;
             self.pending_open_standby = false;
             let view = view.clone();
-            let mut is_pinned = false;
+            let mut is_favorite = false;
             let mut was_capsule_standby = false;
             let mut live_scale = 1.0_f32;
             let plat_in_win = Arc::clone(&platform);
@@ -466,7 +466,7 @@ impl ShellController {
             let res = handle.update(cx, |_, window, cx| {
                 live_scale = window.scale_factor().max(0.5);
                 view.update(cx, |ws, cx| {
-                    is_pinned = ws.is_window_pinned();
+                    is_favorite = ws.is_window_pinned();
                     let started_in_capsule = ws.stage != FloatingStage::FullPanel;
                     if reposition_to_cursor && started_in_capsule {
                         let _ = ws.cancel_pending_geometry();
@@ -519,7 +519,7 @@ impl ShellController {
                 let keep_topmost = resolve_visible_panel_topmost(
                     target_on_settings,
                     self.runtime.has_active_modal_dialog(),
-                    is_pinned,
+                    is_favorite,
                 );
                 self.last_applied_topmost = Some(keep_topmost);
                 let show_act = match focus_mode {
@@ -660,7 +660,7 @@ impl ShellController {
         let options = apply_borderless_window_chrome(
             WindowOptions {
                 window_bounds: Some(bounds),
-                app_id: resolve_window_role_app_id(compositor, AppWindowRole::MainPanel),
+                app_id: resolve_window_role_app_id(compositor, WindowRole::Main),
                 focus: request_toolkit_focus,
                 show: true,
                 kind: main_panel_window_kind(),
@@ -931,12 +931,12 @@ impl ShellController {
         if self.is_full_panel_visible(cx) {
             self.close_hover_preview(cx);
             self.runtime.restore_foreground_now();
-            let is_pinned = !self.main_window_hidden
+            let is_favorite = !self.main_window_hidden
                 && self
                     .active_window
                     .as_ref()
                     .is_some_and(|(_, view)| view.read(cx).is_window_pinned());
-            if !is_pinned {
+            if !is_favorite {
                 self.dismiss_panel_explicitly(420, cx);
             } else {
                 self.runtime
@@ -1390,20 +1390,20 @@ impl ShellController {
             let toast_changed = updates.contains(&UiEvent::ToastUpdated);
             if config_changed {
                 let latest_cfg = self.runtime.snapshot_config();
-                let mut is_pinned = false;
+                let mut is_favorite = false;
                 let mut on_settings = false;
                 if !self.main_window_hidden
                     && let Some((_, view)) = &self.active_window
                 {
                     let ws = view.read(cx);
-                    is_pinned = ws.is_window_pinned();
+                    is_favorite = ws.is_window_pinned();
                     on_settings = ws.is_on_settings();
                 }
                 if !self.main_window_hidden {
                     let topmost = resolve_visible_panel_topmost(
                         on_settings,
                         self.runtime.has_active_modal_dialog(),
-                        is_pinned,
+                        is_favorite,
                     );
                     self.last_applied_topmost = Some(topmost);
                     self.schedule_placement(

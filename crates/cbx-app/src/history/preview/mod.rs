@@ -650,7 +650,8 @@ pub(crate) fn truncate_preview_block(input: &str, max_lines: usize, max_chars: u
 /// Checks local file existence for the first 128 preview entries while bypassing synchronous
 /// SMB/UNC network probes so selecting an offline NAS history entry never stalls the UI thread.
 fn probe_preview_file_entry_exists(idx: usize, raw_path: &str) -> bool {
-    idx < 128 && (cbx_model::is_network_unc_path(raw_path) || Path::new(raw_path).exists())
+    idx < 128
+        && (cbx_platform_shared::is_network_unc_path(raw_path) || Path::new(raw_path).exists())
 }
 
 #[cfg(test)]
@@ -672,7 +673,7 @@ mod tests {
                 ocr_text: String::new(),
                 source_app_name: None,
                 byte_size: 7,
-                is_pinned: false,
+                is_favorite: false,
                 pin_order: None,
                 group_id: None,
                 created_at_ms: 0,
@@ -738,7 +739,7 @@ mod tests {
                 ocr_text: String::new(),
                 source_app_name: None,
                 byte_size: huge_cjk.len() as u64,
-                is_pinned: false,
+                is_favorite: false,
                 pin_order: None,
                 group_id: None,
                 created_at_ms: 0,
@@ -777,7 +778,7 @@ mod tests {
                 ocr_text: String::new(),
                 source_app_name: None,
                 byte_size: text.len() as u64,
-                is_pinned: false,
+                is_favorite: false,
                 pin_order: None,
                 group_id: None,
                 created_at_ms: 0,

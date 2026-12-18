@@ -102,7 +102,7 @@ pub fn import_ditto_database(
                     let inserted = history.import_item_with_options(
                         &record,
                         &ImportClipOptions {
-                            is_pinned: clip.is_favorite,
+                            is_favorite: clip.is_favorite,
                             pin_order: None,
                             group_id: mapped_group,
                             alias: &clip.alias,

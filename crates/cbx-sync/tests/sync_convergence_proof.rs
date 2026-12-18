@@ -72,7 +72,7 @@ fn active_state_projection(store: &HistoryStore) -> BTreeMap<String, (String, St
     {
         map.insert(
             item.sync_uuid,
-            (item.preview_text, item.alias, item.is_pinned),
+            (item.preview_text, item.alias, item.is_favorite),
         );
     }
     map
@@ -96,7 +96,7 @@ fn formal_three_node_sync_converges_identically_under_reordered_and_repeated_syn
         1_750_000_010_000,
     );
     let _ = node_a.update_alias(id_a1, "AlphaAliasMarker");
-    let _ = node_a.toggle_pin(id_a1);
+    let _ = node_a.toggle_favorite(id_a1);
 
     let id_b1 = insert_text(
         &node_b,

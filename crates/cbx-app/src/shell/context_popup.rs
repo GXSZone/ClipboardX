@@ -8,7 +8,8 @@ use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
-use cbx_model::{AppWindowRole, ScreenRect, TextTransformKind, global_window_chrome};
+use cbx_model::{ScreenRect, TextTransformKind, WindowRole};
+use cbx_platform_shared::global_window_chrome;
 use cbx_shell_fsm::{
     ExternalContextHoverAction, ExternalContextMenuCloseInput, HoverCardRect, PanelFocusMode,
     should_close_external_context_menu,
@@ -902,7 +903,7 @@ impl ShellController {
         let options = apply_borderless_window_chrome(
             WindowOptions {
                 window_bounds: Some(bounds),
-                app_id: resolve_window_role_app_id(compositor, AppWindowRole::TrayMenu),
+                app_id: resolve_window_role_app_id(compositor, WindowRole::TrayMenu),
                 focus: activate_popup,
                 show: true,
                 kind: WindowKind::PopUp,

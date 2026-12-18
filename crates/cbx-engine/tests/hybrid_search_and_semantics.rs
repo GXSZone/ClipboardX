@@ -51,7 +51,7 @@ fn candidate(
             ocr_text: ocr.to_owned(),
             thumb_ref: None,
             source_app_name: Some(source_app.to_owned()),
-            is_pinned: false,
+            is_favorite: false,
             pin_order: None,
             group_id: None,
             use_count: 1,

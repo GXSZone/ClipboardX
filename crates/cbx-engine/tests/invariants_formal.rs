@@ -41,7 +41,7 @@ fn make_candidate(
             derived_text: derived.map(str::to_owned),
             thumb_ref: None,
             source_app_name: app.map(str::to_owned),
-            is_pinned: false,
+            is_favorite: false,
             pin_order: None,
             group_id: None,
             tags,
@@ -145,7 +145,7 @@ proptest! {
             row.summary.updated_at_ms = ts;
             match mode {
                 1 => row.summary.pin_order = Some(id + 1),
-                2 => row.summary.is_pinned = true,
+                2 => row.summary.is_favorite = true,
                 3 => row.summary.group_id = Some(cbx_model::GroupId(1)),
                 4 => row.summary.tags.push("keep".to_owned()),
                 _ => {}
@@ -191,7 +191,7 @@ proptest! {
                 if mode == 4 { vec!["keep".to_owned()] } else { Vec::new() },
             );
             match mode {
-                1 => cand.summary.is_pinned = true,
+                1 => cand.summary.is_favorite = true,
                 2 => cand.summary.pin_order = Some(i as i64),
                 3 => cand.summary.group_id = Some(cbx_model::GroupId(1)),
                 _ => {}
@@ -290,7 +290,7 @@ fn formal_differential_hot_index_matches_cold_sqlite_query_across_mixed_filters(
             service.pin_item(id)?;
         }
         if *fav {
-            service.toggle_pin(id)?;
+            service.toggle_favorite(id)?;
         }
         if *in_group {
             service.assign_group(id, Some(group_id))?;

@@ -164,8 +164,8 @@ impl ClipboardService {
         Ok(())
     }
 
-    pub fn toggle_pin(&self, id: ClipItemId) -> Result<bool, ClipboardXError> {
-        Ok(self.store.toggle_pin(id)?)
+    pub fn toggle_favorite(&self, id: ClipItemId) -> Result<bool, ClipboardXError> {
+        Ok(self.store.toggle_favorite(id)?)
     }
 
     pub fn pin_item(&self, id: ClipItemId) -> Result<i64, ClipboardXError> {
@@ -495,7 +495,7 @@ impl ClipboardService {
             formats: Vec::new(),
         };
         let opts = ImportClipOptions {
-            is_pinned: item.summary.is_pinned,
+            is_favorite: item.summary.is_favorite,
             pin_order: item.summary.pin_order,
             group_id: valid_group_id,
             alias: &item.summary.alias,
@@ -551,8 +551,8 @@ impl ClipboardService {
             .prune_retention_returning_ids(policy, current_unix_ms())?)
     }
 
-    pub fn clear_unpinned(&self) -> Result<usize, ClipboardXError> {
-        Ok(self.store.clear_unpinned()?)
+    pub fn clear_unprotected(&self) -> Result<usize, ClipboardXError> {
+        Ok(self.store.clear_unprotected()?)
     }
 
     /// Loads an image CAS blob (WebP or PNG), normalizing it to PNG bytes.
@@ -997,7 +997,7 @@ mod tests {
             .ok_or("expected ingested clip")?;
         svc.update_alias(orig_id, "Important Note")?;
         svc.assign_group(orig_id, Some(gid))?;
-        svc.toggle_pin(orig_id)?;
+        svc.toggle_favorite(orig_id)?;
         svc.pin_item(orig_id)?;
 
         let snapshot = svc.capture_item_for_undo(orig_id, 16 * 1024 * 1024)?;
@@ -1011,7 +1011,7 @@ mod tests {
         let restored = svc.get_item(restored_id)?;
         assert_eq!(restored.summary.alias, "Important Note");
         assert_eq!(restored.summary.group_id, Some(gid));
-        assert!(restored.summary.is_pinned);
+        assert!(restored.summary.is_favorite);
         assert!(restored.summary.is_top_pinned());
         assert_eq!(
             svc.load_payload_for_paste(restored_id, true)?,

@@ -204,7 +204,7 @@ fn legacy_v07_encrypted_history_and_enc_blobs_migrate_losslessly_via_shadow_db()
     assert_eq!(groups[0].name, "Backend Secrets");
 
     let item = store.get_item(ClipItemId(10))?;
-    assert!(item.summary.is_pinned);
+    assert!(item.summary.is_favorite);
     assert_eq!(item.summary.pin_order, Some(1));
     assert_eq!(item.summary.alias, "important-note");
     assert_eq!(item.summary.ocr_text, "OCR_HEADER");
@@ -280,7 +280,7 @@ fn deduplication_and_retention_exempt_pinned_items() -> TestResult {
         formats: Vec::new(),
     })?;
 
-    assert!(store.toggle_pin(id1)?);
+    assert!(store.toggle_favorite(id1)?);
     store.update_alias(id1, "keep-forever")?;
 
     // Duplicate insertion bumps timestamp while preserving pin and alias.
@@ -333,7 +333,7 @@ fn deduplication_and_retention_exempt_pinned_items() -> TestResult {
     assert_eq!(pruned, 1);
 
     let loaded = store.get_item(id1)?;
-    assert!(loaded.summary.is_pinned);
+    assert!(loaded.summary.is_favorite);
     assert_eq!(loaded.summary.alias, "keep-forever");
     assert_eq!(loaded.summary.use_count, 2);
 

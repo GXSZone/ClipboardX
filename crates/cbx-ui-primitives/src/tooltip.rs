@@ -31,7 +31,7 @@ impl Render for CompactTooltipView {
                     .px(px(spx(s, 8.5)))
                     .py(px(spx(s, 4.5)))
                     .rounded(px(spx(s, 7.0)))
-                    .bg(self.palette.bg_elevated)
+                    .bg(self.palette.bg_control_secondary)
                     .shadow(self.palette.popover_shadows())
                     .flex()
                     .items_center()

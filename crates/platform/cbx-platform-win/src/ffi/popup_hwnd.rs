@@ -17,10 +17,10 @@ pub(crate) const fn effective_popup_capture_exclusion(
 mod imp {
     use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
-    use cbx_model::{
-        HoverPopupPlacement, RoundedBox, WindowRole, compute_transient_popup_origin,
-        global_subclass_chain_table, global_window_chrome, global_window_roles,
-        main_window_interactive_box,
+    use crate::ffi::subclass_table::global_subclass_chain_table;
+    use cbx_model::{HoverPopupPlacement, RoundedBox, WindowRole, compute_transient_popup_origin};
+    use cbx_platform_shared::{
+        global_window_chrome, global_window_roles, main_window_interactive_box,
     };
     use windows::Win32::Foundation::{HWND, LPARAM, LRESULT, POINT, RECT, WPARAM};
     use windows::Win32::System::Threading::GetCurrentThreadId;

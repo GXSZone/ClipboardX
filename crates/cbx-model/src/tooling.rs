@@ -3,40 +3,13 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::RgbColor;
+
 /// Default pixel radius around the cursor for the screen color picker magnifier (`4` => `9x9` grid).
 pub const DEFAULT_COLOR_PICKER_GRID_RADIUS: u32 = 4;
 
 /// Maximum supported pixel radius for screen color picker sampling (`8` => `17x17` grid).
 pub const MAX_COLOR_PICKER_GRID_RADIUS: u32 = 8;
-
-/// 24-bit sRGB pixel color sampled from the desktop screen.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Default, Serialize, Deserialize)]
-pub struct RgbColor {
-    pub r: u8,
-    pub g: u8,
-    pub b: u8,
-}
-
-impl RgbColor {
-    pub const fn new(r: u8, g: u8, b: u8) -> Self {
-        Self { r, g, b }
-    }
-
-    /// Formats the color as uppercase `#RRGGBB` suitable for direct history ingestion and WCAG cards.
-    pub fn to_hex_uppercase(self) -> String {
-        format!("#{:02X}{:02X}{:02X}", self.r, self.g, self.b)
-    }
-
-    /// Formats the color as CSS `rgb(r, g, b)`.
-    pub fn to_rgb_css(self) -> String {
-        format!("rgb({}, {}, {})", self.r, self.g, self.b)
-    }
-
-    /// Fast integer luma (`0..=255`) for picking high-contrast reticle outlines.
-    pub const fn luma_u8(self) -> u8 {
-        ((299 * (self.r as u32) + 587 * (self.g as u32) + 114 * (self.b as u32)) / 1000) as u8
-    }
-}
 
 /// Square `(2 * radius + 1) x (2 * radius + 1)` pixel grid sampled around `(center_x, center_y)`
 /// in global physical virtual-desktop coordinates (preserving negative coordinates on secondary

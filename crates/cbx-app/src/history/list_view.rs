@@ -8,7 +8,7 @@ use std::sync::atomic::Ordering;
 use std::time::Instant;
 
 use cbx_model::{
-    ClipItemId, ClipKind, ClipRowMeta, DsRadius, DsType, LayoutSpec, ListItemStyle, SmartSubtype,
+    ClipItemId, ClipKind, ClipSummary, DsRadius, DsType, LayoutSpec, ListItemStyle, SmartSubtype,
     UiFontScale,
 };
 use cbx_platform::AutofillAction;
@@ -64,7 +64,7 @@ pub(super) struct ClipRowActions {
 
 pub(super) struct ClipRowProps<'a> {
     ix: usize,
-    summary: &'a ClipRowMeta,
+    summary: &'a ClipSummary,
     thumb: Option<CachedGpuImage>,
     group_label: Option<&'a str>,
     search_query: &'a str,
@@ -92,7 +92,7 @@ fn slot_keycap_label(ix: usize, use_command_mod: bool) -> String {
     }
 }
 
-fn compact_source_pill_text(summary: &ClipRowMeta) -> String {
+fn compact_source_pill_text(summary: &ClipSummary) -> String {
     if summary.kind == ClipKind::Image && !summary.ocr_text.trim().is_empty() {
         return "OCR".to_owned();
     }
@@ -507,12 +507,7 @@ impl HistoryPanel {
             shared_ctx,
         );
 
-        let base_clip_h = if slim_visual {
-            LayoutSpec::LIST_ROW_SLIM_HEIGHT
-        } else {
-            LayoutSpec::LIST_ROW_HEIGHT
-        };
-        let clip_row_height = cfg.scaled_list_row_height_for(base_clip_h);
+        let clip_row_height = cfg.scaled_list_row_height_for(LayoutSpec::LIST_ROW_HEIGHT);
         let clip_row_gap = cfg.scaled_list_row_gap_for(LayoutSpec::LIST_ROW_GAP);
 
         let virtual_list = list(self.list_state.clone(), move |ix, _window, cx| {
@@ -842,7 +837,7 @@ fn render_clip_row(
     let id = summary.id;
     let ix = props.ix;
     let ui_scale = props.ui_scale;
-    let is_pinned = summary.is_pinned;
+    let is_favorite = summary.is_favorite;
     let is_top_pinned = summary.is_top_pinned();
     let has_alias = !summary.alias.trim().is_empty();
     let is_color = summary.subtype == SmartSubtype::Color;
@@ -1054,23 +1049,23 @@ fn render_clip_row(
                 RowMicroBtnStyle {
                     size: btn_sz,
                     radius: btn_r,
-                    bg: if is_pinned {
+                    bg: if is_favorite {
                         palette.accent_amber_soft
                     } else {
                         palette.bg_subcard
                     },
                     hover_bg: palette.accent_amber_soft,
-                    elevated: !is_pinned,
+                    elevated: !is_favorite,
                 },
                 palette,
                 kit_icon(
-                    if is_pinned {
+                    if is_favorite {
                         KitIcon::StarFill
                     } else {
                         KitIcon::Star
                     },
                     btn_ic_sz,
-                    if is_pinned {
+                    if is_favorite {
                         palette.accent_amber
                     } else {
                         palette.text_muted
@@ -1099,7 +1094,7 @@ fn render_clip_row(
                         )),
                 )
             })
-            .when(is_pinned, |el| {
+            .when(is_favorite, |el| {
                 el.child(
                     div()
                         .opacity(0.8)

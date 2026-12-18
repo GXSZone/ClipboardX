@@ -31,7 +31,7 @@ use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::{Duration, Instant};
 
 use cbx_model::{
-    ClipItem, ClipItemId, ClipKind, ClipRowMeta, FilterTab, Group, GroupId, ListItemStyle,
+    ClipItem, ClipItemId, ClipKind, ClipSummary, FilterTab, Group, GroupId, ListItemStyle,
     SmartSubtype, TextTransformKind, VaultEntryId, VaultRowMeta,
 };
 use cbx_platform::is_native_drag_active;
@@ -98,7 +98,7 @@ pub enum HoverPreviewContent {
 
 #[derive(Debug, Clone)]
 pub(super) enum RowEntry {
-    Clip(Box<ClipRowMeta>),
+    Clip(Box<ClipSummary>),
     Vault(VaultRowMeta),
 }
 
@@ -407,14 +407,8 @@ impl HistoryPanel {
 
         focus_raw_handle(&focus_handle, window, cx);
 
-        let initial_stride = cfg.scaled_list_row_stride_for(
-            if is_slim {
-                cbx_model::LayoutSpec::LIST_ROW_SLIM_HEIGHT
-            } else {
-                cbx_model::LayoutSpec::LIST_ROW_HEIGHT
-            },
-            2.0,
-        );
+        let initial_stride =
+            cfg.scaled_list_row_stride_for(cbx_model::LayoutSpec::LIST_ROW_HEIGHT, 2.0);
 
         let mut panel = Self {
             runtime,
@@ -775,7 +769,7 @@ impl HistoryPanel {
         }
         self.runtime.set_compact_mode(target_slim);
 
-        if target_slim && !FilterTab::ALL_SLIM.contains(&self.active_tab) {
+        if target_slim && !FilterTab::ALL_FULL.contains(&self.active_tab) {
             self.active_tab = FilterTab::All;
             let idx = filter_tab_index(self.active_tab) as f32;
             self.tab_spring.position = idx;
@@ -843,30 +837,10 @@ impl HistoryPanel {
     }
 
     pub(super) fn current_list_row_stride(&self, cfg: &cbx_model::AppConfig) -> f32 {
-        let (base_h, base_gap) = if self.active_tab == FilterTab::Accounts {
-            if self.is_slim {
-                (
-                    cbx_model::LayoutSpec::LIST_ROW_SLIM_ACCOUNT_HEIGHT,
-                    cbx_model::LayoutSpec::LIST_ROW_VAULT_GAP,
-                )
-            } else {
-                (
-                    cbx_model::LayoutSpec::LIST_ROW_VAULT_HEIGHT,
-                    cbx_model::LayoutSpec::LIST_ROW_VAULT_GAP,
-                )
-            }
-        } else if self.is_slim {
-            (
-                cbx_model::LayoutSpec::LIST_ROW_SLIM_HEIGHT,
-                cbx_model::LayoutSpec::LIST_ROW_GAP,
-            )
-        } else {
-            (
-                cbx_model::LayoutSpec::LIST_ROW_HEIGHT,
-                cbx_model::LayoutSpec::LIST_ROW_GAP,
-            )
-        };
-        cfg.scaled_list_row_stride_for(base_h, base_gap)
+        cfg.scaled_list_row_stride_for(
+            cbx_model::LayoutSpec::LIST_ROW_HEIGHT,
+            cbx_model::LayoutSpec::LIST_ROW_GAP,
+        )
     }
 
     /// Coalesces a deferred OS allocator trim after new image textures enter the render pipeline

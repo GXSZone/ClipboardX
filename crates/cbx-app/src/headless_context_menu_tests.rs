@@ -1369,7 +1369,7 @@ fn counterexample_headless_border_resize_blocks_capsule_collapse_and_heals_overs
 
     // 1. Hover-expanded panel with an active OS border resize loop must NEVER collapse to capsule
     //    even when the cursor swings outside the right edge or `enter_mini_capsule_idle` is called.
-    cbx_model::global_window_chrome().set_main_os_size_move_active(true);
+    cbx_platform_shared::global_window_chrome().set_main_os_size_move_active(true);
     vcx.update(|window, cx| {
         workspace.update(cx, |ws, cx| {
             ws.test_simulate_hover_expanded_with_passive_focus(cx);
@@ -1385,12 +1385,12 @@ fn counterexample_headless_border_resize_blocks_capsule_collapse_and_heals_overs
             );
         });
     });
-    cbx_model::global_window_chrome().set_main_os_size_move_active(false);
+    cbx_platform_shared::global_window_chrome().set_main_os_size_move_active(false);
 
     // 2. Render self-healing invariant: if `MiniCapsuleIdle` is ever paired with a full 700x440
     //    viewport while the user is holding an OS border resize, rendering immediately heals it
     //    back to `FullPanel` instead of stretching a white capsule across the entire window.
-    cbx_model::global_window_chrome().set_main_os_size_move_active(true);
+    cbx_platform_shared::global_window_chrome().set_main_os_size_move_active(true);
     vcx.update(|_, cx| {
         workspace.update(cx, |ws, cx| {
             ws.test_enter_capsule_stage_immediate(cx);
@@ -1398,7 +1398,7 @@ fn counterexample_headless_border_resize_blocks_capsule_collapse_and_heals_overs
         });
     });
     redraw_headless(&mut vcx);
-    cbx_model::global_window_chrome().set_main_os_size_move_active(false);
+    cbx_platform_shared::global_window_chrome().set_main_os_size_move_active(false);
     vcx.read(|cx| {
         assert!(
             !workspace.read(cx).test_is_mini_capsule_idle(),

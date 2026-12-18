@@ -99,7 +99,7 @@ mod tests {
                     ocr_text: String::new(),
                     thumb_ref: None,
                     source_app_name: Some("Editor".to_owned()),
-                    is_pinned: id % 2 == 0,
+                    is_favorite: id % 2 == 0,
                     pin_order: (id == 1).then_some(10),
                     group_id: None,
                     use_count: 1,

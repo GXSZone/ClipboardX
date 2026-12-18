@@ -936,7 +936,7 @@ mod tests {
 
         // Attach every user-managed attribute before step 2 arrives.
         let gid = store.create_group("Snippets", 1_010)?;
-        store.toggle_pin(id)?;
+        store.toggle_favorite(id)?;
         let pin_slot = store.pin_item(id)?;
         store.assign_group(id, Some(gid))?;
         store.update_alias(id, "core helper")?;
@@ -967,7 +967,7 @@ mod tests {
 
         let merged = store.get_item(id)?;
         assert_eq!(merged.summary.kind, ClipKind::RichText);
-        assert!(merged.summary.is_pinned);
+        assert!(merged.summary.is_favorite);
         assert_eq!(merged.summary.pin_order, Some(pin_slot));
         assert_eq!(merged.summary.group_id, Some(gid));
         assert_eq!(merged.summary.alias, "core helper");
@@ -1181,7 +1181,7 @@ mod tests {
 
                     if want_fav {
                         store
-                            .toggle_pin(id1)
+                            .toggle_favorite(id1)
                             .map_err(|e| TestCaseError::fail(e.to_string()))?;
                     }
                     if want_top_pin {
@@ -1245,7 +1245,7 @@ mod tests {
                                 .to_owned(),
                         ));
                     }
-                    if after.summary.is_pinned != want_fav
+                    if after.summary.is_favorite != want_fav
                         || after.summary.pin_order.is_some() != want_top_pin
                         || after.summary.group_id != want_group.then_some(gid)
                         || after.summary.alias != (if want_alias { "prop-alias" } else { "" })

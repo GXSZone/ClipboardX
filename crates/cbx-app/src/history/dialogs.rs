@@ -285,7 +285,7 @@ impl HistoryPanel {
         cx.spawn(async move |this, cx| {
             let removed = cx
                 .background_executor()
-                .spawn(async move { engine.clear_unpinned().unwrap_or(0) })
+                .spawn(async move { engine.clear_unprotected().unwrap_or(0) })
                 .await;
             let _ = this.update(cx, |panel, cx| {
                 panel.runtime.reconcile_paste_queue();

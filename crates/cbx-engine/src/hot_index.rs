@@ -164,7 +164,7 @@ pub struct HotIndex {
     ids: Vec<ClipItemId>,
     kinds: Vec<ClipKind>,
     subtypes: Vec<SmartSubtype>,
-    is_pinned: Vec<bool>,
+    is_favorite: Vec<bool>,
     pin_orders: Vec<Option<i64>>,
     group_ids: Vec<Option<GroupId>>,
     updated_at_ms: Vec<i64>,
@@ -188,7 +188,7 @@ fn recency(row: &ClipSummary) -> (i64, i64) {
 }
 
 fn evictable(row: &ClipSummary) -> bool {
-    row.pin_order.is_none() && !row.is_pinned && row.group_id.is_none() && row.tags.is_empty()
+    row.pin_order.is_none() && !row.is_favorite && row.group_id.is_none() && row.tags.is_empty()
 }
 
 impl HotIndex {
@@ -240,7 +240,7 @@ impl HotIndex {
             ids: Vec::with_capacity(cap_hint),
             kinds: Vec::with_capacity(cap_hint),
             subtypes: Vec::with_capacity(cap_hint),
-            is_pinned: Vec::with_capacity(cap_hint),
+            is_favorite: Vec::with_capacity(cap_hint),
             pin_orders: Vec::with_capacity(cap_hint),
             group_ids: Vec::with_capacity(cap_hint),
             updated_at_ms: Vec::with_capacity(cap_hint),
@@ -350,7 +350,7 @@ impl HotIndex {
     }
 
     /// Removes all unprotected entries (neither top-pinned, nor favorited, nor grouped, nor tagged).
-    pub fn clear_unpinned(&mut self) {
+    pub fn clear_unprotected(&mut self) {
         let mut i = self.ids.len();
         while i > 0 {
             i -= 1;
@@ -419,8 +419,8 @@ impl HotIndex {
         let Some(&slot) = self.id_to_slot.get(&id) else {
             return false;
         };
-        self.is_pinned[slot] = pinned;
-        self.candidates[slot].summary.is_pinned = pinned;
+        self.is_favorite[slot] = pinned;
+        self.candidates[slot].summary.is_favorite = pinned;
         if !pinned {
             self.evict_to_soft_cap();
         }
@@ -549,7 +549,7 @@ impl HotIndex {
         self.ids.shrink_to_fit();
         self.kinds.shrink_to_fit();
         self.subtypes.shrink_to_fit();
-        self.is_pinned.shrink_to_fit();
+        self.is_favorite.shrink_to_fit();
         self.pin_orders.shrink_to_fit();
         self.group_ids.shrink_to_fit();
         self.updated_at_ms.shrink_to_fit();
@@ -628,11 +628,11 @@ impl HotIndex {
                 columns_match_filter_tab(
                     self.kinds[slot],
                     self.subtypes[slot],
-                    self.is_pinned[slot],
+                    self.is_favorite[slot],
                     tab,
                 )
             };
-            (!exclude_favorites || !self.is_pinned[slot])
+            (!exclude_favorites || !self.is_favorite[slot])
                 && group_id.is_none_or(|gid| self.group_ids[slot] == Some(gid))
                 && fits(effective_tab)
                 && parsed
@@ -718,11 +718,11 @@ impl HotIndex {
         let exclude_favorites = hide_favorites_in_all && tab == FilterTab::All;
         let mut pos = 0usize;
         for &slot in &self.sorted_slots {
-            if (exclude_favorites && self.is_pinned[slot])
+            if (exclude_favorites && self.is_favorite[slot])
                 || !columns_match_filter_tab(
                     self.kinds[slot],
                     self.subtypes[slot],
-                    self.is_pinned[slot],
+                    self.is_favorite[slot],
                     tab,
                 )
             {
@@ -742,7 +742,7 @@ impl HotIndex {
         let n = self.ids.len();
         if self.kinds.len() != n
             || self.subtypes.len() != n
-            || self.is_pinned.len() != n
+            || self.is_favorite.len() != n
             || self.pin_orders.len() != n
             || self.group_ids.len() != n
             || self.updated_at_ms.len() != n
@@ -756,7 +756,7 @@ impl HotIndex {
                 "SoA column length mismatch: ids={n}, kinds={}, subtypes={}, is_pinned={}, pin_orders={}, group_ids={}, updated_at_ms={}, char_masks={}, pair_masks={}, candidates={}, map={}, sorted={}",
                 self.kinds.len(),
                 self.subtypes.len(),
-                self.is_pinned.len(),
+                self.is_favorite.len(),
                 self.pin_orders.len(),
                 self.group_ids.len(),
                 self.updated_at_ms.len(),
@@ -782,7 +782,7 @@ impl HotIndex {
             if sum.id != id
                 || sum.kind != self.kinds[slot]
                 || sum.subtype != self.subtypes[slot]
-                || sum.is_pinned != self.is_pinned[slot]
+                || sum.is_favorite != self.is_favorite[slot]
                 || sum.pin_order != self.pin_orders[slot]
                 || sum.group_id != self.group_ids[slot]
                 || sum.updated_at_ms != self.updated_at_ms[slot]
@@ -876,7 +876,7 @@ impl HotIndex {
             }
             self.kinds[slot] = candidate.summary.kind;
             self.subtypes[slot] = candidate.summary.subtype;
-            self.is_pinned[slot] = candidate.summary.is_pinned;
+            self.is_favorite[slot] = candidate.summary.is_favorite;
             self.pin_orders[slot] = candidate.summary.pin_order;
             self.group_ids[slot] = candidate.summary.group_id;
             self.updated_at_ms[slot] = candidate.summary.updated_at_ms;
@@ -893,7 +893,7 @@ impl HotIndex {
         self.ids.push(id);
         self.kinds.push(candidate.summary.kind);
         self.subtypes.push(candidate.summary.subtype);
-        self.is_pinned.push(candidate.summary.is_pinned);
+        self.is_favorite.push(candidate.summary.is_favorite);
         self.pin_orders.push(candidate.summary.pin_order);
         self.group_ids.push(candidate.summary.group_id);
         self.updated_at_ms.push(candidate.summary.updated_at_ms);
@@ -957,7 +957,7 @@ impl HotIndex {
         let removed_id = self.ids.swap_remove(slot);
         let _ = self.kinds.swap_remove(slot);
         let _ = self.subtypes.swap_remove(slot);
-        let _ = self.is_pinned.swap_remove(slot);
+        let _ = self.is_favorite.swap_remove(slot);
         let _ = self.pin_orders.swap_remove(slot);
         let _ = self.group_ids.swap_remove(slot);
         let _ = self.updated_at_ms.swap_remove(slot);
@@ -997,7 +997,7 @@ mod tests {
                 ocr_text: String::new(),
                 thumb_ref: None,
                 source_app_name: Some("Editor".to_owned()),
-                is_pinned: false,
+                is_favorite: false,
                 pin_order: None,
                 group_id: None,
                 use_count: 1,
@@ -1025,7 +1025,7 @@ mod tests {
         let mut hot = HotIndex::new(3);
 
         let mut fav = make_candidate(1, "fav", 10);
-        fav.summary.is_pinned = true;
+        fav.summary.is_favorite = true;
 
         let mut top_pin = make_candidate(2, "top-pin", 20);
         top_pin.summary.pin_order = Some(1);
@@ -1085,7 +1085,7 @@ mod tests {
         let mut c1 = make_candidate(1, "older plain", 100);
         c1.summary.subtype = SmartSubtype::Code;
         let mut c2 = make_candidate(2, "favorite code", 200);
-        c2.summary.is_pinned = true;
+        c2.summary.is_favorite = true;
         c2.summary.subtype = SmartSubtype::Code;
         let c3 = make_candidate(3, "newest plain", 300);
         let mut c4 = make_candidate(4, "pinned top", 50);
@@ -1229,12 +1229,12 @@ mod tests {
         let mut hot = HotIndex::from_prefix(pinned_prefix, Vec::new(), 10, 3);
         assert_eq!(hot.cold_ceiling, Some((i64::MAX, i64::MAX)));
 
-        hot.clear_unpinned();
+        hot.clear_unprotected();
         assert_eq!(hot.cold_ceiling, None);
 
         // Unpin items so ordinary rows can evict cleanly under soft_cap = 3.
         hot.sync_pin_orders(&[]);
-        hot.clear_unpinned();
+        hot.clear_unprotected();
         hot.set_total_db_count(0);
 
         for id in 10..=15 {
@@ -1258,13 +1258,13 @@ mod tests {
                 for i in 1..=total {
                     let mut cand = make_candidate(i as i64, &format!("item-{i}"), (i as i64) * 50);
                     if i == 1 {
-                        cand.summary.is_pinned = true;
+                        cand.summary.is_favorite = true;
                     }
                     rows.push(cand);
                 }
                 let mut hot = HotIndex::from_candidates(rows, total as u64, soft_cap);
                 assert!(hot.cold_ceiling.is_some());
-                hot.clear_unpinned();
+                hot.clear_unprotected();
                 assert_eq!(hot.cold_ceiling, None);
                 assert!(hot.validate_invariants().is_ok());
             }
@@ -1278,7 +1278,7 @@ mod tests {
         for id in 1..=20_i64 {
             let mut cand = make_candidate(id, &format!("{id:03}-{big_chunk}"), id * 100);
             if id == 1 {
-                cand.summary.is_pinned = true;
+                cand.summary.is_favorite = true;
             }
             if id == 2 {
                 cand.summary.pin_order = Some(1);
@@ -1310,7 +1310,7 @@ mod tests {
                 match op {
                     0 | 1 => {
                         let mut cand = make_candidate(id, &"z".repeat(payload_len), (step as i64 + 1) * 10);
-                        cand.summary.is_pinned = pinned;
+                        cand.summary.is_favorite = pinned;
                         hot.upsert(cand);
                     }
                     2 => {

@@ -29,7 +29,7 @@ pub struct IngestEventOutcome {
 /// Returns `true` iff `summary` carries zero user-assigned protection or enrichment attributes
 /// and is therefore safe to retract as an ephemeral flash-borrowed capture.
 pub fn is_safe_to_retract_transient(summary: &ClipSummary) -> bool {
-    !summary.is_pinned
+    !summary.is_favorite
         && summary.pin_order.is_none()
         && summary.group_id.is_none()
         && summary.alias.is_empty()
@@ -612,7 +612,7 @@ mod tests {
             .get_summary(id1)
             .ok_or("expected item in HotIndex")?;
         assert_eq!(hot_sum.kind, ClipKind::RichText);
-        assert!(hot_sum.is_pinned);
+        assert!(hot_sum.is_favorite);
         assert_eq!(hot_sum.pin_order, Some(1));
         assert_eq!(hot_sum.group_id, Some(grp));
         assert_eq!(hot_sum.alias, "adder");

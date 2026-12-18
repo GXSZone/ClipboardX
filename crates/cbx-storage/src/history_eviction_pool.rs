@@ -1138,7 +1138,7 @@ mod tests {
                 10_000 + idx as i64,
             ))?;
             if idx == 0 {
-                store.toggle_pin(id)?;
+                store.toggle_favorite(id)?;
                 protected_id = id;
             }
         }
@@ -1193,7 +1193,7 @@ mod tests {
                 };
                 match protection_kind {
                     1 => {
-                        let _ = store.toggle_pin(id);
+                        let _ = store.toggle_favorite(id);
                         protected_ids.insert(id);
                     }
                     2 => {

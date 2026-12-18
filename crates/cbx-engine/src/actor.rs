@@ -8,9 +8,9 @@ use std::thread::{self, JoinHandle};
 use std::time::Duration;
 
 use cbx_model::{
-    AppConfig, CapturedClipboardEvent, ClipItemId, ClipboardPayload, ClipboardWriteBatch,
-    ClipboardXError, ColdClipDetail, FilterTab, GroupId, OsKind, PinMoveDirection, StorageError,
-    VaultEntryDraft, VaultEntryId, VaultSecretDetail,
+    AppConfig, CapturedClipboardEvent, ClipItem, ClipItemId, ClipboardPayload, ClipboardWriteBatch,
+    ClipboardXError, FilterTab, GroupId, OsKind, PinMoveDirection, StorageError, VaultEntryDraft,
+    VaultEntryId, VaultSecretDetail,
 };
 use crossbeam_channel::{Receiver, Sender};
 use zeroize::Zeroizing;
@@ -342,8 +342,8 @@ impl CoreEngineActor {
         self.exec(move |e| e.restore_deleted_items_batch(&snapshots))
     }
 
-    pub fn clear_unpinned(&self) -> Result<usize, ClipboardXError> {
-        self.exec(CoreEngine::clear_unpinned)
+    pub fn clear_unprotected(&self) -> Result<usize, ClipboardXError> {
+        self.exec(CoreEngine::clear_unprotected)
     }
 
     pub fn update_config(&self, config: AppConfig) -> Result<(), ClipboardXError> {
@@ -502,7 +502,7 @@ impl CoreEngineActor {
         self.exec(move |e| e.delete_vault_entry(id))
     }
 
-    pub fn load_cold_clip(&self, id: ClipItemId) -> Result<ColdClipDetail, ClipboardXError> {
+    pub fn load_cold_clip(&self, id: ClipItemId) -> Result<ClipItem, ClipboardXError> {
         self.exec(move |e| e.load_cold_clip(id))
     }
 

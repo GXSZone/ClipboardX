@@ -2,12 +2,11 @@
 //! CoreGraphics RGBA8 screen pixel-grid sampling (`DisplayBackend`).
 //!
 //! Reads each `NSScreen`'s independent `backingScaleFactor`, `frame`, and `visibleFrame`,
-//! stitching them via [`cbx_model::CocoaMultiDisplaySpace`] alongside `NSEvent::mouseLocation`
+//! stitching them via [`crate::ffi::cocoa_display::CocoaMultiDisplaySpace`] alongside `NSEvent::mouseLocation`
 //! so mixed Retina (2x) and external (1x) monitors map without overlap or coordinate drift.
 
-use cbx_model::{
-    CocoaMultiDisplaySpace, ScreenPixelGrid, ScreenPoint, ScreenRect, select_work_area_for_point,
-};
+use crate::ffi::cocoa_display::CocoaMultiDisplaySpace;
+use cbx_model::{ScreenPixelGrid, ScreenPoint, ScreenRect, select_work_area_for_point};
 use cbx_platform_shared::{DisplayBackend, clamp_color_picker_grid_radius};
 
 #[cfg(target_os = "macos")]
@@ -374,7 +373,8 @@ impl DisplayBackend for MacosDisplayBackend {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::{CocoaScreenMetrics, DEFAULT_COLOR_PICKER_GRID_RADIUS};
+    use crate::ffi::cocoa_display::CocoaScreenMetrics;
+    use cbx_model::DEFAULT_COLOR_PICKER_GRID_RADIUS;
 
     use super::*;
 

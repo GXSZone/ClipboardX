@@ -5,7 +5,7 @@ use std::collections::HashSet;
 use std::path::PathBuf;
 use std::sync::Arc;
 
-use cbx_model::{ClipItemId, ClipKind, RgbHex, SmartSubtype};
+use cbx_model::{ClipItemId, ClipKind, RgbColor, SmartSubtype};
 use cbx_platform::{NativeDragData, NativeDragOutcome, write_temp_drag_png};
 use cbx_platform_shared::NativeDragBadgeVisual;
 use cbx_ui_primitives::{ThemePalette, extract_color_swatch_hsla};
@@ -61,8 +61,8 @@ impl MultiSelection {
 
     /// Returns `true` when a clip row is neither top-pinned nor starred as a favorite,
     /// making it eligible for `Select All Unpinned` and `Clear Unpinned` bulk operations.
-    pub(crate) fn is_clip_unprotected(summary: &cbx_model::ClipRowMeta) -> bool {
-        !summary.is_pinned && !summary.is_top_pinned()
+    pub(crate) fn is_clip_unprotected(summary: &cbx_model::ClipSummary) -> bool {
+        !summary.is_favorite && !summary.is_top_pinned()
     }
 
     /// Counts how many clip rows in `rows` are neither top-pinned nor favorited.
@@ -288,7 +288,7 @@ pub(crate) fn build_native_drag_badge(
             SmartSubtype::Color => {
                 if let Some(swatch) = extract_color_swatch_hsla(preview_text, meta_json) {
                     let bg_rgb = hsla_to_rgb24(swatch);
-                    let fg_rgb = if RgbHex(bg_rgb).is_dark() {
+                    let fg_rgb = if RgbColor::from_hex(bg_rgb).is_dark() {
                         0xFFFFFF
                     } else {
                         0x0F172A
@@ -349,7 +349,7 @@ fn filter_draggable_file_paths(raw_paths: Vec<String>) -> Vec<PathBuf> {
     raw_paths
         .into_iter()
         .filter_map(|raw| {
-            if cbx_model::is_network_unc_path(&raw) {
+            if cbx_platform_shared::is_network_unc_path(&raw) {
                 Some(PathBuf::from(raw))
             } else {
                 let p = PathBuf::from(raw);
@@ -526,12 +526,12 @@ impl HistoryPanel {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::{ClipRowMeta, SmartSubtype};
+    use cbx_model::{ClipSummary, SmartSubtype};
 
     use super::*;
 
     fn row_clip(id: i64) -> RowEntry {
-        RowEntry::Clip(Box::new(ClipRowMeta {
+        RowEntry::Clip(Box::new(ClipSummary {
             id: ClipItemId(id),
             content_hash: format!("h-{id}"),
             kind: ClipKind::Text,
@@ -542,7 +542,7 @@ mod tests {
             ocr_text: String::new(),
             thumb_ref: None,
             source_app_name: None,
-            is_pinned: false,
+            is_favorite: false,
             pin_order: None,
             group_id: None,
             use_count: 1,
@@ -634,7 +634,7 @@ mod tests {
             RowEntry::Clip(c) => c,
             RowEntry::Vault(_) => unreachable!(),
         };
-        fav.is_pinned = true;
+        fav.is_favorite = true;
         let mut top_pin = match row_clip(20) {
             RowEntry::Clip(c) => c,
             RowEntry::Vault(_) => unreachable!(),

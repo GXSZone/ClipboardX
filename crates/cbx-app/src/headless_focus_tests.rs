@@ -441,7 +441,7 @@ fn counterexample_headless_ctrl_t_pins_to_screen_ctrl_p_pins_top_and_ctrl_s_favo
             history
                 .read(cx)
                 .test_first_clip_summary()
-                .is_some_and(|s| s.is_top_pinned() && !s.is_pinned)
+                .is_some_and(|s| s.is_top_pinned() && !s.is_favorite)
         }),
         "Ctrl/Cmd+P must pin the item to the top without marking it as a favorite"
     );

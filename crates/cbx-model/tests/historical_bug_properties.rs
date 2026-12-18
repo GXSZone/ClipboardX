@@ -1,10 +1,9 @@
 //! Property-based invariant tests and counterexample regressions for `cbx-model` domain rules:
-//! `Ctrl+T` vs `Ctrl+S` shortcut orthogonality, `SubclassChainTable` per-HWND isolation until
-//! `WM_NCDESTROY`, multi-monitor popup upward flip containment, TOTP invariants, and safe HTML
-//! visible-text extraction.
+//! `Ctrl+T` vs `Ctrl+S` shortcut orthogonality, multi-monitor popup upward flip containment,
+//! TOTP invariants, and safe HTML visible-text extraction.
 
 use cbx_model::{
-    ShortcutAction, SubclassChainTable, compute_transient_popup_origin, evaluate_totp_at,
+    ShortcutAction, compute_transient_popup_origin, evaluate_totp_at,
     extract_visible_text_from_html, has_valid_totp_secret, resolve_panel_shortcut,
 };
 use proptest::prelude::*;
@@ -35,29 +34,6 @@ fn counterexample_taskbar_anchor_below_work_area_clamps_popup_inside_work_area()
     let (x, y) = compute_transient_popup_origin(320, 495, 120, 100, work, 4);
     assert!(x >= 0 && x + 120 <= 640);
     assert!(y >= 0 && y + 100 <= 480);
-}
-
-#[test]
-fn counterexample_subclass_chain_table_isolates_hwnds_until_ncdestroy() {
-    let table = SubclassChainTable::new();
-    let hwnd_main = 0x1001usize;
-    let hwnd_popup = 0x2002usize;
-
-    // Install two independent HWNDs concurrently; neither interferes with the other.
-    assert!(table.try_begin_install(hwnd_main, 0x1111, 0xAAAA));
-    table.finalize_install(hwnd_main, 0x1111, 0x1111);
-    assert!(table.try_begin_install(hwnd_popup, 0x2222, 0xBBBB));
-    table.finalize_install(hwnd_popup, 0x2222, 0x2222);
-
-    assert_eq!(table.lookup(hwnd_main), Some(0x1111));
-    assert_eq!(table.lookup(hwnd_popup), Some(0x2222));
-
-    // Only WM_NCDESTROY removes the mapping for its exact HWND.
-    assert_eq!(table.take_on_ncdestroy(hwnd_popup), Some(0x2222));
-    assert_eq!(table.lookup(hwnd_popup), None);
-    assert_eq!(table.lookup(hwnd_main), Some(0x1111));
-    assert_eq!(table.take_on_ncdestroy(hwnd_main), Some(0x1111));
-    assert_eq!(table.lookup(hwnd_main), None);
 }
 
 #[test]
@@ -120,32 +96,6 @@ proptest! {
             prop_assert_eq!(s.digits.len(), 6);
             prop_assert!(s.digits.bytes().all(|b| b.is_ascii_digit()));
             prop_assert!((1..=30).contains(&s.remaining_secs));
-        }
-    }
-
-    /// Proves `SubclassChainTable` maintains strict per-HWND isolation across arbitrary interleaved
-    /// registrations and `WM_NCDESTROY` teardowns.
-    #[test]
-    fn property_subclass_chain_table_preserves_hwnd_isolation(
-        entries in prop::collection::vec((1usize..500, 1isize..100_000), 1..25),
-    ) {
-        let table = SubclassChainTable::new();
-        let mut expected = std::collections::HashMap::<usize, isize>::new();
-        for (hwnd, orig) in entries {
-            if expected.contains_key(&hwnd) {
-                continue;
-            }
-            let wrapper = orig.saturating_add(1_000_000);
-            prop_assert!(table.try_begin_install(hwnd, orig, wrapper));
-            table.finalize_install(hwnd, orig, orig);
-            expected.insert(hwnd, orig);
-        }
-        for (&hwnd, &orig) in &expected {
-            prop_assert_eq!(table.lookup(hwnd), Some(orig));
-        }
-        for (hwnd, orig) in expected {
-            prop_assert_eq!(table.take_on_ncdestroy(hwnd), Some(orig));
-            prop_assert_eq!(table.lookup(hwnd), None);
         }
     }
 
