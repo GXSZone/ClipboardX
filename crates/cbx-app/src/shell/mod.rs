@@ -13,6 +13,7 @@ mod layout_transition;
 pub mod pin_sticker;
 mod popup_coordinator;
 mod sticker_view;
+mod transient_slot;
 pub mod tray_menu;
 pub mod workspace_view;
 
@@ -32,8 +33,8 @@ use cbx_model::{
 use cbx_platform::TriggerOutcome;
 use cbx_shell_fsm::{
     ExternalContextHoverTracker, HoverAimTracker, IdleReclaimTier, MouseHoldTriggerFsm,
-    PanelFocusMode, SearchFocusTrigger, TrayRetryState, estimate_display_scale_factor,
-    initial_panel_focus_mode, resolve_visible_panel_topmost,
+    PanelFocusMode, SearchFocusTrigger, ShellInput, ShellMachine, TrayRetryState,
+    estimate_display_scale_factor, initial_panel_focus_mode, resolve_visible_panel_topmost,
 };
 use cbx_ui_primitives::{
     MotionSpec, arm_hotkey_hold, ensure_embedded_fonts_registered, is_blind_dragging,
@@ -77,24 +78,7 @@ pub(super) const CAPSULE_IDLE_RADIUS: f32 = CAPSULE_IDLE_WIDTH * 0.5;
 pub(super) const HOVER_OPEN_DEBOUNCE_MS: u64 = MotionSpec::IMAGE_HOVER_DELAY_MS;
 pub(super) const HOVER_SCRUB_COALESCE_MS: u64 = 20;
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum SettingsOpenTarget {
-    Default,
-    Tab(SettingsTab),
-    ReleaseNotesExpanded,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum ActivePage {
-    History,
-    Settings,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(super) enum FloatingStage {
-    FullPanel,
-    MiniCapsuleIdle,
-}
+use self::transient_slot::{ActivePage, FloatingStage, SettingsOpenTarget};
 
 pub(super) enum ShellAction {
     Panel(PanelRequest),
@@ -112,6 +96,7 @@ pub(super) enum ShellAction {
 pub struct ShellController {
     pub(super) weak_self: Weak<RefCell<Self>>,
     pub(super) runtime: Rc<AppRuntime>,
+    machine: ShellMachine,
     pub(super) active_window: Option<(AnyWindowHandle, Entity<AppWorkspaceView>)>,
     pub(super) main_window_hidden: bool,
     pub(super) main_window_opening: bool,
@@ -275,6 +260,7 @@ impl ShellController {
             mouse_hold_epoch: Instant::now(),
             mouse_hold_active: false,
             last_vault_unlocked: false,
+            machine: ShellMachine::new(),
         }));
         controller.borrow_mut().weak_self = Rc::downgrade(&controller);
 
@@ -400,10 +386,9 @@ impl ShellController {
     ) {
         let open_settings_immediately = settings_target.is_some();
         self.runtime.remember_foreground_window();
-        self.capsule_hidden_for_fullscreen = false;
+        self.transition_machine(ShellInput::PanelShown);
         self.quiet_idle_since = None;
         self.standby_background_dirty_since = None;
-        self.idle_reclaim_tier = IdleReclaimTier::Active;
         self.close_hover_preview(cx);
         self.close_tray_menu(cx);
         self.close_external_context_menu(cx);
@@ -912,6 +897,7 @@ impl ShellController {
         }
         self.show_panel(cx);
         self.pending_open_standby = true;
+        self.transition_machine(ShellInput::CapsuleParked);
     }
 
     pub(super) fn summon_panel_at_cursor(&mut self, cursor_pos: (i32, i32), cx: &mut App) {
@@ -969,6 +955,7 @@ impl ShellController {
             return;
         }
         reset_window_input_arbiter();
+        self.transition_machine(ShellInput::PanelHidden);
         self.close_hover_preview(cx);
         self.close_external_context_menu(cx);
         if self

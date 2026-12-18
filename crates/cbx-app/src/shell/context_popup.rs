@@ -719,6 +719,7 @@ impl Render for ExternalContextPopupView {
 
 impl ShellController {
     pub(super) fn close_external_context_menu(&mut self, cx: &mut App) {
+        self.release_transient_popup_slot(cbx_shell_fsm::TransientPopupSlotKind::ContextMenu);
         let _ = bump_effect_gen(&self.context_popup_gen);
         self.context_popup_opening = false;
         self.context_popup_non_activating = false;
@@ -780,9 +781,8 @@ impl ShellController {
         if !had_visible_preview {
             let _ = bump_effect_gen(&self.hover_op_gen);
         }
-        self.close_tray_menu(cx);
-        self.close_color_loupe_picker(cx);
         self.close_external_context_menu(cx);
+        self.claim_transient_popup_slot(cbx_shell_fsm::TransientPopupSlotKind::ContextMenu, cx);
         self.last_any_mouse_down = self.runtime.platform.input.is_any_mouse_button_down();
 
         let Some((_, ws_view)) = self.active_window.as_ref().cloned() else {
