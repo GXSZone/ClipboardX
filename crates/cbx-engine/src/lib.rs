@@ -126,7 +126,7 @@ pub use text_transforms::{
     apply_text_transform, deduplicate_and_sort_lines, escape_string_quotes,
     merge_pdf_hard_wrapped_lines, split_identifier_words, unescape_string_quotes,
 };
-pub use vault_service::VaultService;
+pub use vault_service::{VaultFailureKind, VaultService, VaultSyncHooks};
 pub use word_segmenter::{
     MAX_WORD_EXPLODE_BYTES, MAX_WORD_EXPLODE_TOKENS, explode_text_tokens, join_exploded_tokens,
     join_selected_token_indices,

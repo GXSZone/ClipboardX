@@ -24,9 +24,7 @@ use crate::platform_bridge::ui_weight_bold;
 use self::detail_editor::{DetailCardProps, render_editor_card, render_entry_detail_card};
 use self::unlock_panel::{LockedCardProps, render_locked_card};
 
-pub use self::list_pane::{
-    VaultRowRenderSpec, render_vault_category_tabs, render_vault_list_row, render_vault_list_row_v2,
-};
+pub use self::list_pane::{VaultRowRenderSpec, render_vault_category_tabs, render_vault_list_row};
 
 /// Local UI state managing vault unlock prompts, inline credential editor fields,
 /// category selection, and password masking visibility.
@@ -338,7 +336,6 @@ pub struct VaultRowActions {
     pub on_activate: RowIndexCb,
     pub on_hover: RowHoverCb,
     pub on_context_menu: RowContextMenuCb,
-    pub on_quick_delete: VaultEntryActionCb,
     pub on_autofill_inline: Option<Rc<dyn Fn(VaultEntryId, AutofillAction)>>,
     pub on_copy_username_inline: Option<VaultEntryActionCb>,
     pub on_copy_password_inline: Option<VaultEntryActionCb>,

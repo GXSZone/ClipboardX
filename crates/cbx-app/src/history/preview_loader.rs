@@ -159,13 +159,8 @@ impl HistoryPanel {
         if tab == FilterTab::Accounts
             && supports_trusted_vault_keyring()
             && !pre_snap.vault_unlocked
-            && self
-                .runtime
-                .engine
-                .try_unlock_vault_trusted()
-                .unwrap_or(false)
         {
-            self.runtime.sync_daemon_vault_dek_after_unlock();
+            let _ = self.runtime.try_unlock_vault_trusted_session();
         }
 
         if !query.trim().is_empty() || self.fetch_limit > 200 {

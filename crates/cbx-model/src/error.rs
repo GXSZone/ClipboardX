@@ -48,6 +48,12 @@ pub enum StorageError {
     #[error("invalid master password")]
     InvalidMasterPassword,
 
+    #[error("vault passphrase is shorter than the minimum length")]
+    VaultPassphraseTooShort,
+
+    #[error("vault database key mismatch: {0}")]
+    VaultKeyMismatch(String),
+
     #[error("record not found: {0}")]
     NotFound(String),
 

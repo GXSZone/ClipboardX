@@ -461,7 +461,7 @@ impl VaultStore {
             ));
         }
         if self.db_path.exists() {
-            return Err(StorageError::Crypto(
+            return Err(StorageError::VaultKeyMismatch(
                 "verify vault.db key failed: existing vault.db requires its original key"
                     .to_owned(),
             ));
@@ -502,7 +502,7 @@ impl VaultStore {
         }
 
         let raw_dek = secret_store.load_vault_trusted_dek()?.ok_or_else(|| {
-            StorageError::Crypto(
+            StorageError::VaultKeyMismatch(
                 "verify vault.db key failed: trusted keyring DEK missing for existing vault.db"
                     .to_owned(),
             )
@@ -903,12 +903,14 @@ impl VaultStore {
             crate::SQLITE_JOURNAL_SIZE_LIMIT_BYTES
         ));
         conn.execute_batch(&pragma_sql).map_err(|err| {
-            StorageError::Crypto(format!("unlock encrypted vault.db failed: {err}"))
+            StorageError::VaultKeyMismatch(format!("unlock encrypted vault.db failed: {err}"))
         })?;
 
         let _: i64 = conn
             .query_row("SELECT count(*) FROM sqlite_master", [], |r| r.get(0))
-            .map_err(|err| StorageError::Crypto(format!("verify vault.db key failed: {err}")))?;
+            .map_err(|err| {
+                StorageError::VaultKeyMismatch(format!("verify vault.db key failed: {err}"))
+            })?;
 
         migrate_vault_db(&conn)?;
 

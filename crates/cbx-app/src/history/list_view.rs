@@ -29,7 +29,7 @@ use crate::history::preview::{build_query_highlights, format_bytes};
 use crate::image_registry::CachedGpuImage;
 use crate::platform_bridge::{primary_modifier_is_command, ui_weight_bold};
 use crate::vault::{
-    VaultRowActions, VaultRowRenderSpec, render_vault_category_tabs, render_vault_list_row_v2,
+    VaultRowActions, VaultRowRenderSpec, render_vault_category_tabs, render_vault_list_row,
 };
 
 use super::preview_cache::{
@@ -265,21 +265,6 @@ fn build_vault_row_actions(
         });
     });
 
-    let weak_del = list_weak.clone();
-    let on_quick_delete = Rc::new(move |id, cx: &mut App| {
-        let _ = weak_del.update(cx, |panel, cx| {
-            let _ = panel.runtime.engine.delete_vault_entry(id);
-            if panel
-                .revealed_vault_secret
-                .as_ref()
-                .is_some_and(|(vid, _)| *vid == id)
-            {
-                panel.revealed_vault_secret = None;
-            }
-            panel.refresh_items(cx);
-        });
-    });
-
     let rt_af = Rc::clone(runtime);
     let req_af = Rc::clone(on_request);
     let on_autofill_inline: Rc<dyn Fn(cbx_model::VaultEntryId, AutofillAction)> =
@@ -306,7 +291,6 @@ fn build_vault_row_actions(
         on_activate,
         on_hover,
         on_context_menu,
-        on_quick_delete,
         on_autofill_inline: Some(on_autofill_inline),
         on_copy_username_inline: Some(on_copy_username_inline),
         on_copy_password_inline: Some(on_copy_password_inline),
@@ -581,7 +565,7 @@ impl HistoryPanel {
                         &clip_actions_proto,
                     )
                 }
-                RowEntry::Vault(v_entry) => render_vault_list_row_v2(
+                RowEntry::Vault(v_entry) => render_vault_list_row(
                     VaultRowRenderSpec {
                         ix,
                         is_active,
@@ -598,7 +582,6 @@ impl HistoryPanel {
                         on_activate: Rc::clone(&vault_actions_proto.on_activate),
                         on_hover: Rc::clone(&vault_actions_proto.on_hover),
                         on_context_menu: Rc::clone(&vault_actions_proto.on_context_menu),
-                        on_quick_delete: Rc::clone(&vault_actions_proto.on_quick_delete),
                         on_autofill_inline: vault_actions_proto
                             .on_autofill_inline
                             .as_ref()

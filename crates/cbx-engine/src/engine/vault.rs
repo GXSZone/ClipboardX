@@ -5,6 +5,8 @@ use std::sync::Arc;
 use cbx_model::{ClipboardXError, StorageError, VaultEntryDraft, VaultEntryId, VaultSecretDetail};
 use zeroize::Zeroizing;
 
+use crate::vault_service::VaultSyncHooks;
+
 use super::{CoreEngine, MutationEffects};
 
 impl CoreEngine {
@@ -21,6 +23,11 @@ impl CoreEngine {
     ) {
         self.vault
             .set_session_lifecycle_hooks(on_active_activity, on_timeout_expired);
+    }
+
+    /// Registers callbacks invoked after local unlock/passphrase-init and explicit lock/reset.
+    pub fn set_vault_sync_hooks(&self, hooks: Option<VaultSyncHooks>) {
+        self.vault.set_session_sync_hooks(hooks);
     }
 
     /// Restores an unlocked vault session from a zeroizing DEK handed over by the thin daemon,
@@ -80,6 +87,12 @@ impl CoreEngine {
 
     pub fn lock_vault(&mut self) -> Result<(), ClipboardXError> {
         self.vault.lock();
+        self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)
+    }
+
+    /// Locks only this process's vault session without emitting a lock sync hook.
+    pub fn lock_vault_local_only(&mut self) -> Result<(), ClipboardXError> {
+        self.vault.lock_local_only();
         self.apply_effects(MutationEffects::VAULT_AND_SNAPSHOT)
     }
 

@@ -9,12 +9,12 @@ use std::time::Instant;
 
 use cbx_engine::{
     AppPaths, CbxExportStats, CbxImportStats, DEFAULT_HOT_INDEX_SOFT_CAP, DataDirSource,
-    DittoImportStats, MigrationNoticeKind, PlannedStorageSwitch, merge_imported_preferences_for_os,
-    stage_pending_storage_switch, take_last_migration_notice,
+    DittoImportStats, MigrationNoticeKind, PlannedStorageSwitch, VaultFailureKind,
+    merge_imported_preferences_for_os, stage_pending_storage_switch, take_last_migration_notice,
 };
 use cbx_model::{
     ClipItemId, ClipboardPayload, ClipboardWriteBatch, ClipboardXError, PlatformCapabilities,
-    PlatformError, SelfUpdateStrategy, StorageError, UpdateReleaseInfo,
+    PlatformError, SelfUpdateStrategy, StorageError, UpdateReleaseInfo, VaultUnlockPolicy,
 };
 use cbx_ocr::{InstalledOcrPlugin, supports_automatic_rapidocr_download};
 use cbx_updater::{UpdateApplyOutcome, detect_self_update_strategy};
@@ -293,22 +293,86 @@ impl AppRuntime {
         }
     }
 
-    /// Exports the freshly unlocked vault DEK to the parent thin daemon's zeroizing handoff cache
-    /// so subsequent ephemeral UI workers resume the session until timeout or manual lock.
-    pub fn sync_daemon_vault_dek_after_unlock(&self) {
-        let Some(ipc) = self.worker_ipc.as_ref() else {
-            return;
-        };
-        if let Ok(Some(dek)) = self.engine.export_vault_dek() {
-            ipc.cache_vault_dek(&dek);
-        }
+    fn should_cache_trusted_vault_dek(&self) -> bool {
+        self.capabilities().secret_store_state().is_supported()
+            && self.snapshot_config().local.vault_unlock_policy
+                == VaultUnlockPolicy::TrustedDeviceNoPrompt
     }
 
-    /// Clears the parent thin daemon's cached vault DEK immediately on manual lock or vault reset.
-    pub fn notify_daemon_vault_locked(&self) {
-        if let Some(ipc) = self.worker_ipc.as_ref() {
-            ipc.lock_vault_session();
+    /// Initializes, attaches a passphrase to, or unlocks the account vault using `passphrase`.
+    /// Cross-process DEK mirroring runs automatically inside [`cbx_engine::VaultService`].
+    pub fn unlock_or_init_vault_with_passphrase(
+        &self,
+        passphrase: &[u8],
+    ) -> Result<(), VaultFailureKind> {
+        if passphrase.len() < 4 {
+            return Err(VaultFailureKind::PassphraseTooShort);
         }
+        let snap = self.render_snapshot();
+        let cache_trusted = self.should_cache_trusted_vault_dek();
+        let res = if !snap.vault_exists || !snap.vault_has_passphrase {
+            if snap.vault_unlocked {
+                self.engine
+                    .attach_vault_passphrase_while_unlocked(passphrase)
+            } else {
+                self.engine
+                    .init_vault_with_passphrase(passphrase, cache_trusted)
+            }
+        } else {
+            self.engine
+                .unlock_vault_with_passphrase(passphrase, cache_trusted)
+        };
+        res.map_err(|err| {
+            tracing::warn!(error = %err, "vault passphrase unlock failed");
+            VaultFailureKind::classify(&err)
+        })
+    }
+
+    /// Rotates an existing vault passphrase or initializes/attaches one when no envelope exists yet.
+    pub fn change_or_attach_vault_passphrase(
+        &self,
+        current: &[u8],
+        next: &[u8],
+    ) -> Result<(), VaultFailureKind> {
+        if next.len() < 4 {
+            return Err(VaultFailureKind::PassphraseTooShort);
+        }
+        let snap = self.render_snapshot();
+        let res = if snap.vault_has_passphrase {
+            self.engine.change_vault_passphrase(current, next)
+        } else if snap.vault_unlocked {
+            self.engine.attach_vault_passphrase_while_unlocked(next)
+        } else {
+            let cache_trusted = self.should_cache_trusted_vault_dek();
+            self.engine.init_vault_with_passphrase(next, cache_trusted)
+        };
+        res.map_err(|err| {
+            tracing::warn!(error = %err, "vault passphrase update failed");
+            VaultFailureKind::classify(&err)
+        })
+    }
+
+    /// Attempts silent unlock via the OS keyring when the current policy permits it.
+    pub fn try_unlock_vault_trusted_session(&self) -> Result<bool, VaultFailureKind> {
+        if !self.capabilities().secret_store_state().is_supported() {
+            return Ok(false);
+        }
+        self.engine.try_unlock_vault_trusted().map_err(|err| {
+            tracing::warn!(error = %err, "trusted vault unlock failed");
+            VaultFailureKind::classify(&err)
+        })
+    }
+
+    /// Locks the account vault, waits for the snapshot update, and notifies UI views.
+    pub fn lock_vault_session(&self) {
+        let _ = self.engine.lock_vault();
+        let _ = self.engine.sync_barrier();
+        self.notify_ui(UiEvent::HistoryUpdated);
+    }
+
+    /// Resets the encrypted vault database and notifies registered lock hooks automatically.
+    pub fn reset_vault_session(&self) -> Result<(), ClipboardXError> {
+        self.engine.reset_vault()
     }
 
     /// Asks the parent thin daemon to terminate the entire resident application.

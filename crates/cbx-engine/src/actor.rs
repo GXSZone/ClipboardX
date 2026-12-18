@@ -20,6 +20,7 @@ use crate::clip_ops::{DeletedClipSnapshot, UndoCaptureBudget, load_merged_plain_
 use crate::ditto::DittoImportStats;
 pub use crate::engine::{CoreEngine, DEFAULT_SNAPSHOT_QUERY_LIMIT, EngineWakeup, ViewFilterState};
 use crate::snapshot::{RenderSnapshot, SnapshotReadHandle};
+use crate::vault_service::VaultSyncHooks;
 
 pub type BatchDeleteOutcome = (usize, Vec<DeletedClipSnapshot>);
 pub type BatchRestoreOutcome = (usize, Option<ClipItemId>);
@@ -406,6 +407,13 @@ impl CoreEngineActor {
         self.exec_val(move |e| e.set_vault_session_hooks(on_active_activity, on_timeout_expired))
     }
 
+    pub fn set_vault_sync_hooks(
+        &self,
+        hooks: Option<VaultSyncHooks>,
+    ) -> Result<(), ClipboardXError> {
+        self.exec_val(move |e| e.set_vault_sync_hooks(hooks))
+    }
+
     pub fn restore_vault_dek(
         &self,
         dek: Zeroizing<[u8; 32]>,
@@ -447,6 +455,10 @@ impl CoreEngineActor {
 
     pub fn lock_vault(&self) -> Result<(), ClipboardXError> {
         self.fire_logged("lock_vault", CoreEngine::lock_vault)
+    }
+
+    pub fn lock_vault_local_only(&self) -> Result<(), ClipboardXError> {
+        self.fire_logged("lock_vault_local_only", CoreEngine::lock_vault_local_only)
     }
 
     pub fn reset_vault(&self) -> Result<(), ClipboardXError> {

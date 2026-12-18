@@ -547,7 +547,7 @@ pub(super) fn handle_worker_ui_events(
                 state_changed = true;
             }
             UiEvent::WorkerVaultLocked => {
-                let _ = shell.runtime.engine.lock_vault();
+                let _ = shell.runtime.engine.lock_vault_local_only();
                 shell.on_vault_locked_cleanup(cx);
                 state_changed = true;
             }
