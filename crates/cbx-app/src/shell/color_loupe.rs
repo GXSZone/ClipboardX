@@ -553,6 +553,7 @@ impl Render for ColorLoupePopupView {
 
 impl ShellController {
     pub(super) fn close_color_loupe_picker(&mut self, cx: &mut App) {
+        self.release_transient_popup_slot(cbx_shell_fsm::TransientPopupSlotKind::ColorLoupe);
         let _ = bump_effect_gen(&self.color_loupe_gen);
         self.color_loupe_opening = false;
         if let Some(handle) = self.color_loupe_window.take() {
@@ -565,12 +566,12 @@ impl ShellController {
 
     pub(super) fn start_color_loupe_picker(&mut self, cx: &mut App) {
         self.close_hover_preview(cx);
-        self.close_tray_menu(cx);
-        self.close_external_context_menu(cx);
         self.close_color_loupe_picker(cx);
+        self.claim_transient_popup_slot(cbx_shell_fsm::TransientPopupSlotKind::ColorLoupe, cx);
 
         let platform = Arc::clone(&self.runtime.platform);
         if !platform.supports_screen_color_picker() {
+            self.release_transient_popup_slot(cbx_shell_fsm::TransientPopupSlotKind::ColorLoupe);
             if let Some((handle, view)) = self.active_window.as_ref().cloned() {
                 let _ = handle.update(cx, |_, _, cx| {
                     view.update(cx, |ws, cx| {

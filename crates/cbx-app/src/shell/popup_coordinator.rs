@@ -141,8 +141,8 @@ impl ShellController {
         ) {
             FullscreenCapsuleAction::None => {}
             FullscreenCapsuleAction::HideCapsule => {
+                self.transition_machine(cbx_shell_fsm::ShellInput::FullscreenHidden);
                 self.hide_panel(cx);
-                self.capsule_hidden_for_fullscreen = true;
             }
             FullscreenCapsuleAction::RestoreCapsule => {
                 self.restore_capsule_from_fullscreen(cx);
@@ -153,7 +153,7 @@ impl ShellController {
     /// Silently restores the docked mini-capsule in-place without expanding to `FullPanel` or
     /// stealing OS foreground focus after a fullscreen session or screen-capture overlay exits.
     pub(super) fn restore_capsule_from_fullscreen(&mut self, cx: &mut App) {
-        self.capsule_hidden_for_fullscreen = false;
+        self.transition_machine(cbx_shell_fsm::ShellInput::FullscreenRestored);
         self.close_hover_preview(cx);
         self.close_external_context_menu(cx);
         self.runtime
@@ -213,6 +213,7 @@ impl ShellController {
     }
 
     pub(super) fn close_tray_menu(&mut self, cx: &mut App) {
+        self.release_transient_popup_slot(cbx_shell_fsm::TransientPopupSlotKind::TrayMenu);
         let _ = bump_effect_gen(&self.tray_menu_gen);
         self.tray_menu_opening = false;
         if let Some((handle, _)) = self.tray_menu_window.take() {
@@ -921,6 +922,7 @@ impl ShellController {
     pub(super) fn open_tray_menu(&mut self, anchor_x: i32, anchor_y: i32, cx: &mut App) {
         self.close_hover_preview(cx);
         self.close_tray_menu(cx);
+        self.claim_transient_popup_slot(cbx_shell_fsm::TransientPopupSlotKind::TrayMenu, cx);
         self.tray_menu_opening = true;
 
         let pad = window_shadow_margin() * 2.0;

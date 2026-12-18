@@ -898,7 +898,7 @@ impl Render for AppWorkspaceView {
         } else {
             None
         };
-        if crate::shell::should_guard_oversized_capsule_render(
+        if super::transient_slot::WindowGeometryPipeline::should_heal_oversized_capsule(
             self.stage,
             self.shell_morph.is_some(),
             self.locked_shell_rect.is_some(),
