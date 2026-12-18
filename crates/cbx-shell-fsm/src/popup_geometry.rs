@@ -599,14 +599,50 @@ pub fn compute_initial_popup_logical_rect(
     })
 }
 
+/// Resolves the logical `(width, height)` of the custom tray context menu scaled by `ui_scale`.
+pub fn tray_menu_scaled_size(ui_scale: f32) -> (f32, f32) {
+    let factor = if ui_scale.is_finite() {
+        ui_scale.clamp(
+            f32::from(AppConfig::UI_SCALE_MIN) / 100.0,
+            f32::from(AppConfig::UI_SCALE_MAX) / 100.0,
+        )
+    } else {
+        1.0
+    };
+    (
+        (TRAY_MENU_WIDTH * factor).round(),
+        (TRAY_MENU_HEIGHT * factor).round(),
+    )
+}
+
 /// Pre-computes toolkit-agnostic logical outer window bounds for opening the custom tray context
-/// menu directly beside the tray anchor `(anchor_x, anchor_y)`.
+/// menu directly beside the tray anchor `(anchor_x, anchor_y)` at `100%` UI scale.
 pub fn compute_initial_tray_menu_logical_rect(
     anchor_x: i32,
     anchor_y: i32,
     work_area: Option<(i32, i32, i32, i32)>,
     scale: f32,
     shadow_margin: f32,
+) -> Option<LogicalRect> {
+    compute_initial_tray_menu_logical_rect_scaled(
+        anchor_x,
+        anchor_y,
+        work_area,
+        scale,
+        shadow_margin,
+        1.0,
+    )
+}
+
+/// Pre-computes toolkit-agnostic logical outer window bounds for opening the custom tray context
+/// menu directly beside `(anchor_x, anchor_y)`, scaling visual dimensions by `ui_scale`.
+pub fn compute_initial_tray_menu_logical_rect_scaled(
+    anchor_x: i32,
+    anchor_y: i32,
+    work_area: Option<(i32, i32, i32, i32)>,
+    scale: f32,
+    shadow_margin: f32,
+    ui_scale: f32,
 ) -> Option<LogicalRect> {
     let work = work_area?;
     let scale = if scale.is_finite() {
@@ -619,8 +655,9 @@ pub fn compute_initial_tray_menu_logical_rect(
     } else {
         0.0
     };
-    let phys_w = (TRAY_MENU_WIDTH * scale).round() as i32;
-    let phys_h = (TRAY_MENU_HEIGHT * scale).round() as i32;
+    let (menu_w, menu_h) = tray_menu_scaled_size(ui_scale);
+    let phys_w = (menu_w * scale).round() as i32;
+    let phys_h = (menu_h * scale).round() as i32;
     let margin = (8.0 * scale).round() as i32;
     let (vis_x, vis_y) =
         compute_transient_popup_origin(anchor_x, anchor_y, phys_w, phys_h, work, margin);
@@ -628,8 +665,8 @@ pub fn compute_initial_tray_menu_logical_rect(
     Some(LogicalRect {
         x: vis_x as f32 / scale - shadow,
         y: vis_y as f32 / scale - shadow,
-        width: TRAY_MENU_WIDTH + pad,
-        height: TRAY_MENU_HEIGHT + pad,
+        width: menu_w + pad,
+        height: menu_h + pad,
     })
 }
 
@@ -680,23 +717,49 @@ mod tests {
     fn tray_menu_initial_visual_bounds_stay_above_taskbar_at_all_scales() {
         for work in [(0, 0, 1920, 1040), (-1920, -1080, 0, -40)] {
             for scale in [1.0, 1.25, 1.5, 1.75, 2.0, 3.0, 4.0] {
-                for y in work.3..=work.3 + 40 {
-                    let rect = compute_initial_tray_menu_logical_rect(
-                        work.2 - 16,
-                        y,
-                        Some(work),
-                        scale,
-                        52.0,
-                    );
-                    assert!(
-                        rect.is_some_and(|r| ((r.y + 52.0) * scale).round()
-                            + (TRAY_MENU_HEIGHT * scale).round()
-                            <= work.3 as f32),
-                        "anchor={y}, scale={scale}, rect={rect:?}"
-                    );
+                for ui_scale in [0.9_f32, 1.0, 1.25, 1.5] {
+                    let (menu_w, menu_h) = tray_menu_scaled_size(ui_scale);
+                    let phys_h = (menu_h * scale).round();
+                    let work_h = (work.3 - work.1) as f32;
+                    for y in work.3..=work.3 + 40 {
+                        let rect = compute_initial_tray_menu_logical_rect_scaled(
+                            work.2 - 16,
+                            y,
+                            Some(work),
+                            scale,
+                            52.0,
+                            ui_scale,
+                        );
+                        assert!(
+                            rect.is_some_and(|r| {
+                                let vis_top = ((r.y + 52.0) * scale).round();
+                                let fits_above_taskbar = if work_h >= phys_h {
+                                    vis_top + phys_h <= work.3 as f32
+                                } else {
+                                    vis_top >= work.1 as f32 - 1.0
+                                };
+                                (r.width - (menu_w + 104.0)).abs() < 0.01
+                                    && (r.height - (menu_h + 104.0)).abs() < 0.01
+                                    && fits_above_taskbar
+                            }),
+                            "anchor={y}, scale={scale}, ui_scale={ui_scale}, rect={rect:?}"
+                        );
+                    }
                 }
             }
         }
+    }
+
+    #[test]
+    fn counterexample_tray_menu_scales_monotonically_with_ui_scale_and_clamps_bounds() {
+        let (w_min, h_min) = tray_menu_scaled_size(0.5);
+        let (w_100, h_100) = tray_menu_scaled_size(1.0);
+        let (w_125, h_125) = tray_menu_scaled_size(1.25);
+        let (w_max, h_max) = tray_menu_scaled_size(2.5);
+        assert_eq!((w_100, h_100), (TRAY_MENU_WIDTH, TRAY_MENU_HEIGHT));
+        assert!(w_min < w_100 && w_100 < w_125 && w_125 < w_max);
+        assert!(h_min < h_100 && h_100 < h_125 && h_125 < h_max);
+        assert_eq!(tray_menu_scaled_size(f32::NAN), (w_100, h_100));
     }
 
     #[test]

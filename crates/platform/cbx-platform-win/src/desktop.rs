@@ -1093,7 +1093,30 @@ mod tests {
         let decoded = image::load_from_memory(BRAND_TRAY_ICON_PNG);
         assert!(decoded.is_ok());
         if let Ok(img) = decoded {
-            assert_eq!(img.to_rgba8().dimensions(), (64, 64));
+            let rgba = img.to_rgba8();
+            assert_eq!(rgba.dimensions(), (64, 64));
+            // Corners must stay fully transparent (no opaque white square frame).
+            for (cx, cy) in [(0, 0), (63, 0), (0, 63), (63, 63)] {
+                assert_eq!(
+                    rgba.get_pixel(cx, cy).0[3],
+                    0,
+                    "tray icon corner ({cx}, {cy}) must be transparent"
+                );
+            }
+            // Brand mark must span at least 80% of the canvas width so 16-32px taskbar icons stay crisp.
+            let mut min_x = 64u32;
+            let mut max_x = 0u32;
+            for (x, _y, p) in rgba.enumerate_pixels() {
+                if p.0[3] > 24 {
+                    min_x = min_x.min(x);
+                    max_x = max_x.max(x);
+                }
+            }
+            let span_w = max_x.saturating_sub(min_x).saturating_add(1);
+            assert!(
+                span_w >= 52,
+                "tray icon foreground width ({span_w}px) is too small for 64x64 canvas"
+            );
         }
 
         assert_eq!(

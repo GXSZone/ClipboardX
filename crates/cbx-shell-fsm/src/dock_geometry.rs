@@ -25,11 +25,11 @@ pub const DOCK_MARGIN_LOGICAL: f32 = 12.0;
 /// Logical gap separating the main slim panel from the external hover preview card.
 pub const HOVER_CARD_GAP: f32 = 8.0;
 
-/// Logical visual width of the borderless tray context menu.
-pub const TRAY_MENU_WIDTH: f32 = 204.0;
+/// Logical baseline width of the borderless tray context menu at `100%` UI scale.
+pub const TRAY_MENU_WIDTH: f32 = 252.0;
 
-/// Logical visual height of the borderless tray context menu.
-pub const TRAY_MENU_HEIGHT: f32 = 210.0;
+/// Logical baseline height of the borderless tray context menu at `100%` UI scale.
+pub const TRAY_MENU_HEIGHT: f32 = 214.0;
 
 /// Minimum release speed (logical px/s) required before flick velocity projection activates.
 const VELOCITY_FLICK_MIN_LOGICAL_PX_PER_SEC: f32 = 340.0;

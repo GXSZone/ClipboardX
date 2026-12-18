@@ -44,7 +44,7 @@ use crate::shell::pin_sticker::{
     PinStickerPayload, PinStickerView, compute_pin_base_size, decode_sticker_data_uri_image,
     next_cascade_offset, pin_window_total_size, scale_pin_base_size_for_ui_scale,
 };
-use crate::shell::tray_menu::{TRAY_MENU_HEIGHT, TRAY_MENU_WIDTH, TrayMenuCommand, TrayMenuView};
+use crate::shell::tray_menu::{TrayMenuCommand, TrayMenuView, tray_menu_scaled_size};
 use crate::shell::{
     FloatingStage, HOVER_OPEN_DEBOUNCE_MS, HOVER_SCRUB_COALESCE_MS, ShellController,
 };
@@ -920,21 +920,20 @@ impl ShellController {
         self.tray_menu_opening = true;
 
         let pad = window_shadow_margin() * 2.0;
+        let ui_scale = self.runtime.snapshot_config().ui_scale_factor();
+        let (menu_w, menu_h) = tray_menu_scaled_size(ui_scale);
         let platform = Arc::clone(&self.runtime.platform);
         let work_area = platform
             .display
             .cursor_monitor_work_area()
             .or_else(|| platform.display.main_window_monitor_work_area());
         let scale_est = self.estimated_target_scale(work_area, cx);
-        let bounds = compute_initial_tray_menu_bounds(anchor_x, anchor_y, work_area, scale_est)
-            .map(WindowBounds::Windowed)
-            .unwrap_or_else(|| {
-                WindowBounds::centered(
-                    None,
-                    size(px(TRAY_MENU_WIDTH + pad), px(TRAY_MENU_HEIGHT + pad)),
-                    cx,
-                )
-            });
+        let bounds =
+            compute_initial_tray_menu_bounds(anchor_x, anchor_y, work_area, scale_est, ui_scale)
+                .map(WindowBounds::Windowed)
+                .unwrap_or_else(|| {
+                    WindowBounds::centered(None, size(px(menu_w + pad), px(menu_h + pad)), cx)
+                });
         let compositor = cx.compositor_name();
         let options = apply_borderless_window_chrome(
             WindowOptions {
@@ -961,8 +960,8 @@ impl ShellController {
             restore_borderless_window_decorations(window, cx.compositor_name());
             plat_register.window_focus.register_tray_popup_window();
             let scale = window.scale_factor();
-            let phys_w = (TRAY_MENU_WIDTH * scale).round() as i32;
-            let phys_h = (TRAY_MENU_HEIGHT * scale).round() as i32;
+            let phys_w = (menu_w * scale).round() as i32;
+            let phys_h = (menu_h * scale).round() as i32;
             let phys_margin = (window_shadow_margin() * scale).round() as i32;
             schedule_transient_tray_popup_config(
                 anchor_x,

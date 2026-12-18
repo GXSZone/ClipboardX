@@ -55,7 +55,6 @@ footer:
   vault_hint: "单击一键连填 · 右键复制密码"
   vault_unlocked_timeout: "vault.db 已解锁 · %{mins} 分钟后自动锁"
   vault_unlocked_session: "vault.db 已解锁 · 会话有效"
-  encrypted_local: "SQLite 极速存储 · Vault 独立加密"
   key_paste: "粘贴"
   paste: "直贴"
   paste_plain: "纯文本"

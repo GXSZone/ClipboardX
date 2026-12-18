@@ -4,10 +4,10 @@ use std::rc::Rc;
 use std::time::Instant;
 
 use cbx_model::{LayoutSpec, TrayAction};
-pub use cbx_shell_fsm::{TRAY_MENU_HEIGHT, TRAY_MENU_WIDTH};
+pub use cbx_shell_fsm::{TRAY_MENU_HEIGHT, TRAY_MENU_WIDTH, tray_menu_scaled_size};
 use cbx_ui_primitives::{
     AppIcon, MotionSpec, ThemePalette, app_icon, brand_app_icon, ease_out_expo_cubic, lerp_f32,
-    mono_font_family, ui_font_family,
+    mono_font_family, spx, ui_font_family,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
@@ -80,6 +80,7 @@ impl TrayMenuView {
 impl Render for TrayMenuView {
     fn render(&mut self, window: &mut Window, cx: &mut Context<'_, Self>) -> impl IntoElement {
         let cfg = self.runtime.snapshot_config();
+        let ui_scale = cfg.ui_scale_factor();
         let palette = ThemePalette::resolve_for_config(&cfg, window.appearance());
         let is_paused = self.runtime.is_paused();
         let ignore_next_armed = self.runtime.is_ignore_next_copy_armed();
@@ -98,7 +99,7 @@ impl Render for TrayMenuView {
         } else {
             1.0
         };
-        let offset_y = lerp_f32(MotionSpec::TRAY_MENU_SLIDE_Y, 0.0, p);
+        let offset_y = lerp_f32(spx(ui_scale, MotionSpec::TRAY_MENU_SLIDE_Y), 0.0, p);
 
         let pause_label = if is_paused {
             t!("tray.resume").into_owned()
@@ -120,7 +121,7 @@ impl Render for TrayMenuView {
         } else if ignore_next_armed {
             t!("tray.ignore_next_short").into_owned()
         } else {
-            t!("footer.encrypted_local").into_owned()
+            t!("topbar.listening_active").into_owned()
         };
         let show_hide_label = t!("tray.show_hide");
         let settings_label = t!("tray.settings");
@@ -153,35 +154,39 @@ impl Render for TrayMenuView {
                     .relative()
                     .top(px(offset_y))
                     .size_full()
+                    .overflow_hidden()
                     .opacity(p)
                     .font_family(ui_font_family())
-                    .rounded(px(LayoutSpec::MODAL_RADIUS))
+                    .rounded(px(spx(ui_scale, LayoutSpec::MODAL_RADIUS)))
                     .bg(palette.bg_window)
                     .shadow(palette.modal_menu_shadows())
-                    .p(px(6.0))
+                    .p(px(spx(ui_scale, 6.0)))
                     .flex()
                     .flex_col()
-                    .gap(px(2.0))
+                    .gap(px(spx(ui_scale, 2.0)))
                     // Borderless brand and live capture status header
                     .child(
                         div()
                             .w_full()
-                            .px(px(8.0))
-                            .pt(px(4.0))
-                            .pb(px(6.0))
+                            .min_w_0()
+                            .px(px(spx(ui_scale, 8.0)))
+                            .pt(px(spx(ui_scale, 4.0)))
+                            .pb(px(spx(ui_scale, 6.0)))
                             .flex()
                             .items_center()
                             .justify_between()
+                            .gap(px(spx(ui_scale, 8.0)))
                             .child(
                                 div()
+                                    .flex_shrink_0()
                                     .flex()
                                     .items_center()
-                                    .gap(px(6.0))
-                                    .child(brand_app_icon(18.0))
+                                    .gap(px(spx(ui_scale, 6.0)))
+                                    .child(brand_app_icon(spx(ui_scale, 18.0)))
                                     .child(
                                         div()
-                                            .text_size(px(11.5))
-                                            .line_height(px(14.0))
+                                            .text_size(px(spx(ui_scale, 11.5)))
+                                            .line_height(px(spx(ui_scale, 14.0)))
                                             .font_weight(ui_weight_bold())
                                             .text_color(palette.text_primary)
                                             .child("ClipboardX"),
@@ -189,15 +194,28 @@ impl Render for TrayMenuView {
                             )
                             .child(
                                 div()
+                                    .debug_selector(|| "tray-menu-status".to_owned())
+                                    .flex_1()
+                                    .min_w_0()
+                                    .overflow_hidden()
                                     .flex()
                                     .items_center()
-                                    .gap(px(4.0))
-                                    .child(div().size(px(5.5)).rounded(px(999.0)).bg(status_dot))
+                                    .justify_end()
+                                    .gap(px(spx(ui_scale, 4.0)))
                                     .child(
                                         div()
-                                            .text_size(px(9.5))
-                                            .line_height(px(12.0))
+                                            .flex_shrink_0()
+                                            .size(px(spx(ui_scale, 5.5)))
+                                            .rounded(px(999.0))
+                                            .bg(status_dot),
+                                    )
+                                    .child(
+                                        div()
+                                            .min_w_0()
+                                            .text_size(px(spx(ui_scale, 9.5)))
+                                            .line_height(px(spx(ui_scale, 12.0)))
                                             .text_color(palette.text_muted)
+                                            .truncate()
                                             .child(status_text),
                                     ),
                             ),
@@ -210,6 +228,7 @@ impl Render for TrayMenuView {
                             shortcut: Some(cfg.toggle_hotkey.as_str()),
                             icon_color: palette.accent_blue,
                             label_color: palette.text_primary,
+                            ui_scale,
                         },
                         &palette,
                         cx.listener(|this, _, window, _| {
@@ -232,6 +251,7 @@ impl Render for TrayMenuView {
                             } else {
                                 palette.text_primary
                             },
+                            ui_scale,
                         },
                         &palette,
                         cx.listener(|this, _, window, _| {
@@ -257,6 +277,7 @@ impl Render for TrayMenuView {
                             } else {
                                 palette.text_primary
                             },
+                            ui_scale,
                         },
                         &palette,
                         cx.listener(|this, _, window, _| {
@@ -271,6 +292,7 @@ impl Render for TrayMenuView {
                             shortcut: None,
                             icon_color: palette.text_secondary,
                             label_color: palette.text_primary,
+                            ui_scale,
                         },
                         &palette,
                         cx.listener(|this, _, window, _| {
@@ -281,7 +303,7 @@ impl Render for TrayMenuView {
                         }),
                     ))
                     // Tonal breathing gap separating destructive quit action
-                    .child(div().h(px(4.0)).w_full())
+                    .child(div().h(px(spx(ui_scale, 4.0))).w_full())
                     .child(tray_menu_row(
                         TrayRowSpec {
                             id: "tray-item-quit",
@@ -290,6 +312,7 @@ impl Render for TrayMenuView {
                             shortcut: None,
                             icon_color: palette.accent_red,
                             label_color: palette.accent_red,
+                            ui_scale,
                         },
                         &palette,
                         cx.listener(|this, _, window, _| {
@@ -307,6 +330,7 @@ struct TrayRowSpec<'a> {
     shortcut: Option<&'a str>,
     icon_color: Hsla,
     label_color: Hsla,
+    ui_scale: f32,
 }
 
 fn tray_menu_row(
@@ -315,31 +339,40 @@ fn tray_menu_row(
     on_click: impl Fn(&MouseDownEvent, &mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let row_id = spec.id;
+    let s = spec.ui_scale;
     div()
         .id(spec.id)
         .debug_selector(move || row_id.to_owned())
         .cursor_pointer()
         .w_full()
-        .h(px(30.0))
-        .px(px(8.0))
-        .rounded(px(8.0))
-        .hover(|s| s.bg(palette.bg_hover))
+        .min_w_0()
+        .h(px(spx(s, 30.0)))
+        .px(px(spx(s, 8.0)))
+        .rounded(px(spx(s, 8.0)))
+        .hover(|st| st.bg(palette.bg_hover))
         .on_mouse_down(MouseButton::Left, on_click)
         .flex()
         .items_center()
         .justify_between()
-        .gap(px(8.0))
+        .gap(px(spx(s, 8.0)))
         .child(
             div()
+                .flex_1()
+                .min_w_0()
                 .flex()
                 .items_center()
-                .gap(px(8.0))
-                .min_w_0()
-                .child(app_icon(spec.icon, 13.0, spec.icon_color))
+                .gap(px(spx(s, 8.0)))
+                .child(div().flex_shrink_0().flex().items_center().child(app_icon(
+                    spec.icon,
+                    spx(s, 13.0),
+                    spec.icon_color,
+                )))
                 .child(
                     div()
-                        .text_size(px(11.5))
-                        .line_height(px(15.0))
+                        .flex_1()
+                        .min_w_0()
+                        .text_size(px(spx(s, 11.5)))
+                        .line_height(px(spx(s, 15.0)))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(spec.label_color)
                         .truncate()
@@ -351,8 +384,8 @@ fn tray_menu_row(
                 div()
                     .flex_shrink_0()
                     .font_family(mono_font_family())
-                    .text_size(px(9.5))
-                    .line_height(px(12.0))
+                    .text_size(px(spx(s, 9.5)))
+                    .line_height(px(spx(s, 12.0)))
                     .text_color(palette.text_muted)
                     .child(sc.to_owned()),
             )

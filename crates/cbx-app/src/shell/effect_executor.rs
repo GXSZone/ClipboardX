@@ -16,8 +16,7 @@ use cbx_model::{
 };
 use cbx_shell_fsm::{
     DOCK_MARGIN_LOGICAL, LogicalRect, ResolvedPopupPlacement, TargetMonitorInput,
-    compute_drawer_expand_origin, compute_initial_tray_menu_logical_rect,
-    compute_logical_hover_popup_rect, estimate_display_scale_factor,
+    compute_drawer_expand_origin, compute_logical_hover_popup_rect, estimate_display_scale_factor,
     resolve_popup_physical_placement,
 };
 use cbx_ui_primitives::{
@@ -189,19 +188,21 @@ pub(super) fn resolve_panel_placement_with_platform(
 }
 
 /// Pre-computes logical `Bounds<Pixels>` for opening the custom tray context menu directly
-/// beside the tray anchor `(anchor_x, anchor_y)`.
+/// beside the tray anchor `(anchor_x, anchor_y)`, respecting `ui_scale`.
 pub(super) fn compute_initial_tray_menu_bounds(
     anchor_x: i32,
     anchor_y: i32,
     work_area: Option<(i32, i32, i32, i32)>,
     scale: f32,
+    ui_scale: f32,
 ) -> Option<Bounds<Pixels>> {
-    compute_initial_tray_menu_logical_rect(
+    cbx_shell_fsm::compute_initial_tray_menu_logical_rect_scaled(
         anchor_x,
         anchor_y,
         work_area,
         scale,
         window_shadow_margin(),
+        ui_scale,
     )
     .map(logical_rect_to_bounds)
 }

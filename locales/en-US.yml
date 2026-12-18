@@ -55,7 +55,6 @@ footer:
   vault_hint: "Click to autofill · Right-click for password"
   vault_unlocked_timeout: "vault.db unlocked · auto-locks in %{mins}m"
   vault_unlocked_session: "vault.db unlocked · session active"
-  encrypted_local: "Fast SQLite · Encrypted Vault"
   key_paste: "Paste"
   paste: "Paste"
   paste_plain: "Plain"

@@ -2,7 +2,7 @@
 //! bounds reconciliation, oversized capsule self-healing, and dynamic dual-pane width floors.
 
 use cbx_model::WindowPopupPosition;
-use cbx_shell_fsm::{TRAY_MENU_HEIGHT, TRAY_MENU_WIDTH};
+use cbx_shell_fsm::{TRAY_MENU_HEIGHT, TRAY_MENU_WIDTH, tray_menu_scaled_size};
 
 use super::*;
 
@@ -56,11 +56,19 @@ fn initial_popup_and_tray_bounds_include_active_shadow_padding() {
         assert_eq!(f32::from(b.size.height), 420.0 + pad);
     }
 
-    let tray = compute_initial_tray_menu_bounds(2600, 1700, work, scale);
+    let tray = compute_initial_tray_menu_bounds(2600, 1700, work, scale, 1.0);
     assert!(tray.is_some());
     if let Some(tb) = tray {
         assert_eq!(f32::from(tb.size.width), TRAY_MENU_WIDTH + pad);
         assert_eq!(f32::from(tb.size.height), TRAY_MENU_HEIGHT + pad);
+    }
+
+    let (scaled_w, scaled_h) = tray_menu_scaled_size(1.25);
+    let tray_scaled = compute_initial_tray_menu_bounds(2600, 1700, work, scale, 1.25);
+    assert!(tray_scaled.is_some());
+    if let Some(tb) = tray_scaled {
+        assert_eq!(f32::from(tb.size.width), scaled_w + pad);
+        assert_eq!(f32::from(tb.size.height), scaled_h + pad);
     }
 }
 
