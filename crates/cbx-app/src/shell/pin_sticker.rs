@@ -858,8 +858,6 @@ mod tests {
                 match_snippet: None,
             },
             full_text: text.to_owned(),
-            payload_inline: None,
-            blob_ref: None,
             formats: Vec::new(),
         }
     }

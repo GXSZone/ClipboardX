@@ -149,18 +149,7 @@ pub(crate) fn build_plain_text_record(
     let indexed_text = truncate_utf8_bytes(plain, SEARCH_TEXT_INDEX_LIMIT_BYTES);
     let pinyin_idx = build_pinyin_index(indexed_text);
     let byte_size = plain.len() as u64;
-    let (payload_inline, blob_ref, canonical_fmt) = if plain.len() <= INLINE_TEXT_LIMIT_BYTES {
-        (
-            Some(plain.to_owned()),
-            None,
-            NewFormatRecord::canonical_inline(CANONICAL_MIME_TEXT_PLAIN, plain.as_bytes().to_vec()),
-        )
-    } else {
-        let href = blobs.put_bytes(plain.as_bytes())?;
-        let fmt =
-            NewFormatRecord::canonical_blob(CANONICAL_MIME_TEXT_PLAIN, href.clone(), byte_size);
-        (None, Some(href), fmt)
-    };
+    let canonical_fmt = stage_canonical_bytes(blobs, CANONICAL_MIME_TEXT_PLAIN, plain.as_bytes())?;
     let mut meta = Map::new();
     meta.insert("chars".to_owned(), json!(plain.chars().count()));
     meta.insert("lines".to_owned(), json!(plain.lines().count().max(1)));
@@ -175,8 +164,6 @@ pub(crate) fn build_plain_text_record(
         preview_text: preview,
         search_text: indexed_text.to_owned(),
         pinyin_index: pinyin_idx,
-        payload_inline,
-        blob_ref,
         thumb_ref: None,
         meta_json: Value::Object(meta).to_string(),
         source_app_name,
@@ -221,25 +208,8 @@ pub(crate) fn build_clip_record(
             let preview = truncate_preview(&plain);
             let indexed_text = truncate_utf8_bytes(&plain, SEARCH_TEXT_INDEX_LIMIT_BYTES);
             let pinyin_idx = build_pinyin_index(indexed_text);
-            let (payload_inline, blob_ref, canonical_fmt) =
-                if plain.len() <= INLINE_TEXT_LIMIT_BYTES {
-                    (
-                        Some(plain.clone()),
-                        None,
-                        NewFormatRecord::canonical_inline(
-                            CANONICAL_MIME_TEXT_PLAIN,
-                            plain.as_bytes().to_vec(),
-                        ),
-                    )
-                } else {
-                    let href = blobs.put_bytes(plain.as_bytes())?;
-                    let fmt = NewFormatRecord::canonical_blob(
-                        CANONICAL_MIME_TEXT_PLAIN,
-                        href.clone(),
-                        byte_size,
-                    );
-                    (None, Some(href), fmt)
-                };
+            let canonical_fmt =
+                stage_canonical_bytes(blobs, CANONICAL_MIME_TEXT_PLAIN, plain.as_bytes())?;
 
             let mut formats = vec![canonical_fmt];
             formats.extend(stage_native_formats(blobs, native_formats)?);
@@ -260,8 +230,6 @@ pub(crate) fn build_clip_record(
                 preview_text: preview,
                 search_text: indexed_text.to_owned(),
                 pinyin_index: pinyin_idx,
-                payload_inline,
-                blob_ref,
                 thumb_ref: None,
                 meta_json: Value::Object(meta).to_string(),
                 source_app_name,
@@ -303,13 +271,6 @@ pub(crate) fn build_clip_record(
             let preview = truncate_preview(&plain);
             let indexed_text = truncate_utf8_bytes(&plain, SEARCH_TEXT_INDEX_LIMIT_BYTES);
             let pinyin_idx = build_pinyin_index(indexed_text);
-
-            let (payload_inline, blob_ref) = if serialized.len() <= INLINE_TEXT_LIMIT_BYTES {
-                (Some(serialized), None)
-            } else {
-                let href = blobs.put_bytes(serialized.as_bytes())?;
-                (None, Some(href))
-            };
 
             let mut formats = Vec::with_capacity(3 + native_formats.len());
             formats.push(stage_canonical_bytes(
@@ -354,8 +315,6 @@ pub(crate) fn build_clip_record(
                 preview_text: preview,
                 search_text: indexed_text.to_owned(),
                 pinyin_index: pinyin_idx,
-                payload_inline,
-                blob_ref,
                 thumb_ref: None,
                 meta_json: Value::Object(meta).to_string(),
                 source_app_name,
@@ -392,7 +351,7 @@ pub(crate) fn build_clip_record(
 
             let mut formats = vec![NewFormatRecord::canonical_blob(
                 CANONICAL_MIME_IMAGE_PNG,
-                blob_ref.clone(),
+                blob_ref,
                 stored_size,
             )];
             formats.extend(stage_native_formats(blobs, native_formats)?);
@@ -413,8 +372,6 @@ pub(crate) fn build_clip_record(
                 preview_text: preview,
                 search_text: format!("image {width}x{height}"),
                 pinyin_index: String::new(),
-                payload_inline: None,
-                blob_ref: Some(blob_ref),
                 thumb_ref,
                 meta_json: Value::Object(meta).to_string(),
                 source_app_name,
@@ -464,8 +421,6 @@ pub(crate) fn build_clip_record(
                 preview_text: preview,
                 search_text: indexed_text.to_owned(),
                 pinyin_index: pinyin_idx,
-                payload_inline: Some(serialized),
-                blob_ref: None,
                 thumb_ref: None,
                 meta_json: Value::Object(meta).to_string(),
                 source_app_name,

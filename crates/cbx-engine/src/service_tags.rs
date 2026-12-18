@@ -128,14 +128,12 @@ impl ClipboardService {
             && parsed.tag_filters.is_empty()
             && !type_conflict
         {
-            let mut rows = self.store().query_summary_rows_only(
+            return Ok(self.store().query_summary_rows_only(
                 effective_tab,
                 group_id,
                 exclude_favorites,
                 limit,
-            )?;
-            self.restore_legacy_summary_previews(&mut rows)?;
-            return Ok(rows);
+            )?);
         }
 
         let spec = ColdSearchQuery {
@@ -163,9 +161,8 @@ impl ClipboardService {
                 free_text: &parsed.free_text,
                 ..spec
             })?;
-            let mut ranked_direct = rank_cold_candidates(direct, &parsed, ctx, limit);
+            let ranked_direct = rank_cold_candidates(direct, &parsed, ctx, limit);
             if !ranked_direct.is_empty() || parsed.free_text.trim().chars().count() > 24 {
-                self.restore_legacy_summary_previews(&mut ranked_direct)?;
                 return Ok(ranked_direct);
             }
 
@@ -195,9 +192,7 @@ impl ClipboardService {
             })?
         };
 
-        let mut ranked = rank_cold_candidates(candidates, &parsed, ctx, limit);
-        self.restore_legacy_summary_previews(&mut ranked)?;
-        Ok(ranked)
+        Ok(rank_cold_candidates(candidates, &parsed, ctx, limit))
     }
 }
 

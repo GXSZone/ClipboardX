@@ -114,11 +114,10 @@ mod tests {
                     match_snippet: None,
                 },
                 full_text: format!("full-{id}"),
-                payload_inline: Some(format!("full-{id}")),
-                blob_ref: None,
                 formats: Vec::new(),
             },
-            blob_bytes: None,
+            formats: Vec::new(),
+            format_blobs: Vec::new(),
             thumb_bytes: None,
         }
     }

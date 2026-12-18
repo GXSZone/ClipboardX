@@ -254,15 +254,15 @@ fn scale_50k_multiformat_hydration_five_dim_search_parity_and_protected_eviction
                 "INSERT INTO clip_items (
                     id, content_hash, kind, detected_subtype, detected_lang,
                     preview_text, search_text, pinyin_index, ocr_text, alias,
-                    payload_inline, meta_json, source_app_name,
+                    meta_json, source_app_name,
                     is_pinned, pin_order, group_id, use_count, byte_size,
                     created_at, updated_at, sync_uuid, lifecycle_state, hlc_clock
                 ) VALUES (
                     ?1, ?2, ?3, ?4, ?5,
                     ?6, ?7, ?8, '', '',
-                    ?9, '{}', 'BenchEditor',
-                    ?10, ?11, ?12, 1, ?13,
-                    ?14, ?14, ?15, 'active', ?16
+                    '{}', 'BenchEditor',
+                    ?9, ?10, ?11, 1, ?12,
+                    ?13, ?13, ?14, 'active', ?15
                 )",
             )?;
             let mut ins_fmt = tx.prepare(
@@ -296,7 +296,6 @@ fn scale_50k_multiformat_hydration_five_dim_search_parity_and_protected_eviction
                     spec.preview_text,
                     spec.search_text,
                     spec.pinyin_index,
-                    spec.payload_inline,
                     is_favorite,
                     pin_order,
                     row_group,

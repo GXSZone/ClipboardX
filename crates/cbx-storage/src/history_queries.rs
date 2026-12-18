@@ -166,7 +166,7 @@ pub fn estimate_search_candidate_bytes(cand: &SearchCandidate) -> usize {
 
 impl HistoryStore {
     /// Efficiently loads up to `limit` active hot-index candidates ordered by independent top-pin
-    /// order first and then `updated_at DESC`, omitting cold `payload_inline` columns for fast
+    /// order first and then `updated_at DESC`, omitting `item_formats` joins for fast
     /// startup hydration.
     pub fn load_hot_candidates(&self, limit: usize) -> Result<Vec<SearchCandidate>, StorageError> {
         self.load_hot_candidates_budgeted(limit, usize::MAX)
@@ -665,12 +665,12 @@ impl HistoryStore {
         Ok(count.max(0) as u64)
     }
 
-    /// Loads a full active item by ID, reading inline/blob metadata and `1:N` format descriptors.
+    /// Loads a full active item by ID together with its `1:N` format descriptors.
     pub fn get_item(&self, id: ClipItemId) -> Result<ClipItem, StorageError> {
         let conn = self.lock_conn()?;
         let sql = format!(
             "SELECT {SUMMARY_SELECT_COLUMNS},
-                    c.search_text, c.payload_inline, c.blob_ref
+                    c.search_text
              FROM clip_items c
              WHERE c.id = ?1 AND c.lifecycle_state = 'active'"
         );
@@ -703,12 +703,24 @@ impl HistoryStore {
         )
     }
 
-    /// Exports all active stored history items with inline payloads, blob references, and format descriptors.
+    /// Exports all active stored history items with their format descriptors.
     pub fn export_all_items(&self) -> Result<Vec<ClipItem>, StorageError> {
+        Ok(self
+            .export_all_items_with_formats()?
+            .into_iter()
+            .map(|(item, _)| item)
+            .collect())
+    }
+
+    /// Exports all active stored history items together with their full `1:N` `item_formats` rows
+    /// (inline payloads and CAS blob references) for lossless `.cbx` v2 archiving.
+    pub fn export_all_items_with_formats(
+        &self,
+    ) -> Result<Vec<(ClipItem, Vec<crate::history_formats::NewFormatRecord>)>, StorageError> {
         let conn = self.lock_conn()?;
         let sql = format!(
             "SELECT {SUMMARY_SELECT_COLUMNS},
-                    c.search_text, c.payload_inline, c.blob_ref
+                    c.search_text
              FROM clip_items c
              WHERE c.lifecycle_state = 'active'
              ORDER BY (c.pin_order IS NULL) ASC, c.pin_order ASC, c.updated_at ASC"
@@ -724,8 +736,18 @@ impl HistoryStore {
         let mut out = Vec::new();
         for row in rows {
             let mut item = row.map_err(|err| StorageError::Database(err.to_string()))?;
-            item.formats = load_format_descriptors_conn(&conn, item.summary.id.0)?;
-            out.push(item);
+            let formats = crate::history_formats::load_item_formats_conn(&conn, item.summary.id.0)?;
+            item.formats = formats
+                .iter()
+                .map(|f| cbx_model::ClipFormatDescriptor {
+                    tier: f.tier,
+                    os_kind: f.os_kind,
+                    format_name: f.format_name.clone(),
+                    byte_size: f.byte_size,
+                    blob_hash: f.blob_hash.clone(),
+                })
+                .collect();
+            out.push((item, formats));
         }
         Ok(out)
     }
@@ -800,13 +822,9 @@ fn map_clip_item_row(row: &Row<'_>) -> rusqlite::Result<ClipItem> {
     let summary = map_summary_row(row)?;
     let search_text: String = row.get(22)?;
     let full_text = summary.derived_text.clone().unwrap_or(search_text);
-    let payload_inline: Option<String> = row.get(23)?;
-    let blob_ref: Option<String> = row.get(24)?;
     Ok(ClipItem {
         summary,
         full_text,
-        payload_inline,
-        blob_ref,
         formats: Vec::new(),
     })
 }
@@ -1046,15 +1064,16 @@ mod tests {
             preview_text: text.to_owned(),
             search_text: text.to_owned(),
             pinyin_index: String::new(),
-            payload_inline: Some(format!("cold-inline-{text}")),
-            blob_ref: None,
             thumb_ref: None,
             meta_json: "{}".to_owned(),
             source_app_name: Some("Editor".to_owned()),
             source_app_id: None,
             byte_size: text.len() as u64,
             timestamp_ms: ts,
-            formats: Vec::new(),
+            formats: vec![crate::history_formats::NewFormatRecord::canonical_inline(
+                cbx_model::CANONICAL_MIME_TEXT_PLAIN,
+                text.as_bytes().to_vec(),
+            )],
         }
     }
 

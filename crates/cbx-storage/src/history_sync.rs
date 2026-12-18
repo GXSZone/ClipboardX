@@ -356,8 +356,6 @@ mod tests {
             preview_text: plain.to_owned(),
             search_text: plain.to_owned(),
             pinyin_index: String::new(),
-            payload_inline: Some(rich_json),
-            blob_ref: None,
             thumb_ref: None,
             meta_json: json!({
                 "chars": plain.len(),
@@ -447,15 +445,16 @@ mod tests {
             preview_text: "482910".to_owned(),
             search_text: "482910".to_owned(),
             pinyin_index: String::new(),
-            payload_inline: Some("482910".to_owned()),
-            blob_ref: None,
             thumb_ref: None,
             meta_json: json!({ "is_otp": true, "otp_code": "482910" }).to_string(),
             source_app_name: None,
             source_app_id: None,
             byte_size: 6,
             timestamp_ms: 1_000,
-            formats: Vec::new(),
+            formats: vec![NewFormatRecord::canonical_inline(
+                CANONICAL_MIME_TEXT_PLAIN,
+                b"482910".to_vec(),
+            )],
         };
         store.upsert_item(&otp_rec)?;
 
@@ -468,15 +467,16 @@ mod tests {
             preview_text: "secret.docx".to_owned(),
             search_text: "C:\\Users\\Alice\\secret.docx".to_owned(),
             pinyin_index: String::new(),
-            payload_inline: Some("[\"C:\\\\Users\\\\Alice\\\\secret.docx\"]".to_owned()),
-            blob_ref: None,
             thumb_ref: None,
             meta_json: "{}".to_owned(),
             source_app_name: None,
             source_app_id: None,
             byte_size: 30,
             timestamp_ms: 2_000,
-            formats: Vec::new(),
+            formats: vec![NewFormatRecord::canonical_inline(
+                cbx_model::CANONICAL_MIME_URI_LIST,
+                b"C:\\Users\\Alice\\secret.docx".to_vec(),
+            )],
         };
         store.upsert_item(&files_rec)?;
 
@@ -489,15 +489,16 @@ mod tests {
             preview_text: "old-pruned-item".to_owned(),
             search_text: "old-pruned-item".to_owned(),
             pinyin_index: String::new(),
-            payload_inline: Some("old-pruned-item".to_owned()),
-            blob_ref: None,
             thumb_ref: None,
             meta_json: "{}".to_owned(),
             source_app_name: None,
             source_app_id: None,
             byte_size: 15,
             timestamp_ms: 3_000,
-            formats: Vec::new(),
+            formats: vec![NewFormatRecord::canonical_inline(
+                CANONICAL_MIME_TEXT_PLAIN,
+                b"old-pruned-item".to_vec(),
+            )],
         };
         store.upsert_item(&pruned_rec)?;
 
@@ -510,15 +511,16 @@ mod tests {
             preview_text: "sync-eligible-note".to_owned(),
             search_text: "sync-eligible-note".to_owned(),
             pinyin_index: String::new(),
-            payload_inline: Some("sync-eligible-note".to_owned()),
-            blob_ref: None,
             thumb_ref: None,
             meta_json: "{}".to_owned(),
             source_app_name: None,
             source_app_id: None,
             byte_size: 18,
             timestamp_ms: 199_000_000,
-            formats: Vec::new(),
+            formats: vec![NewFormatRecord::canonical_inline(
+                CANONICAL_MIME_TEXT_PLAIN,
+                b"sync-eligible-note".to_vec(),
+            )],
         };
         store.upsert_item(&ok_rec)?;
 

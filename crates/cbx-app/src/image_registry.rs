@@ -569,7 +569,7 @@ impl AppRuntime {
                 self.engine
                     .load_cold_clip(summary.id)
                     .ok()
-                    .and_then(|it| it.blob_ref)
+                    .and_then(|it| it.primary_blob_ref().map(str::to_owned))
                     .and_then(|r| self.engine.load_blob_png(r).ok())
             })?;
         let entry = self.prepare_gpu_bounded_png(bytes, orig_w, orig_h, THUMB_GPU_MAX_EDGE, false);
@@ -597,8 +597,7 @@ impl AppRuntime {
             .as_deref()
             .and_then(|r| self.engine.load_blob_png(r).ok())
             .or_else(|| {
-                item.blob_ref
-                    .as_deref()
+                item.primary_blob_ref()
                     .and_then(|r| self.engine.load_blob_png(r).ok())
             })?;
         let entry = self.prepare_gpu_bounded_png(bytes, orig_w, orig_h, THUMB_GPU_MAX_EDGE, false);
@@ -654,7 +653,7 @@ impl AppRuntime {
         let orig_h = meta["height"].as_u64().unwrap_or(0) as u32;
 
         let bytes = resolve_full_image_bytes(
-            item.blob_ref.as_deref(),
+            item.primary_blob_ref(),
             item.summary.thumb_ref.as_deref(),
             |hash| self.engine.load_blob_png(hash).ok(),
         )?;

@@ -489,8 +489,6 @@ fn empty_hover_preview_content() -> HoverPreviewContent {
             match_snippet: None,
         },
         full_text: String::new(),
-        payload_inline: None,
-        blob_ref: None,
         formats: Vec::new(),
     };
     let prepared = PreparedPreview::from_item(&item);

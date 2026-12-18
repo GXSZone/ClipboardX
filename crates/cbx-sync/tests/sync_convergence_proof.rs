@@ -51,15 +51,16 @@ fn insert_text(store: &HistoryStore, text: &str, app: &str, ts: i64) -> cbx_mode
         preview_text: text.to_owned(),
         search_text: text.to_owned(),
         pinyin_index: String::new(),
-        payload_inline: Some(text.to_owned()),
-        blob_ref: None,
         thumb_ref: None,
         meta_json: "{}".to_owned(),
         source_app_name: Some(app.to_owned()),
         source_app_id: None,
         byte_size: text.len() as u64,
         timestamp_ms: ts,
-        formats: Vec::new(),
+        formats: vec![cbx_storage::NewFormatRecord::canonical_inline(
+            cbx_model::CANONICAL_MIME_TEXT_PLAIN,
+            text.as_bytes().to_vec(),
+        )],
     };
     store.upsert_item(&rec).unwrap_or(cbx_model::ClipItemId(0))
 }

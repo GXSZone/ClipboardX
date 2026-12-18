@@ -417,6 +417,8 @@ pub struct ClipFormatDescriptor {
     pub os_kind: Option<OsKind>,
     pub format_name: String,
     pub byte_size: u64,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub blob_hash: Option<String>,
 }
 
 /// Confidentiality level governing whether OS clipboard write transactions attach
@@ -764,14 +766,38 @@ impl SemanticInsights {
 }
 
 /// Full history item loaded on demand for right-pane preview and paste write-back.
+///
+/// All canonical and OS-native payloads live exclusively in `item_formats` (summarized via
+/// `formats` and materialized on demand through `load_write_batch`).
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ClipItem {
     pub summary: ClipSummary,
     pub full_text: String,
-    pub payload_inline: Option<String>,
-    pub blob_ref: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub formats: Vec<ClipFormatDescriptor>,
+}
+
+impl ClipItem {
+    /// Returns the CAS blob hash backing this item's primary canonical payload (for example
+    /// `image/png` for screenshots or a blob-backed large text format), if any.
+    pub fn primary_blob_ref(&self) -> Option<&str> {
+        if self.summary.kind == ClipKind::Image
+            && let Some(hash) = self
+                .formats
+                .iter()
+                .find(|f| {
+                    f.tier == FormatTier::Canonical && f.format_name == CANONICAL_MIME_IMAGE_PNG
+                })
+                .and_then(|f| f.blob_hash.as_deref())
+        {
+            return Some(hash);
+        }
+        self.formats
+            .iter()
+            .find(|f| f.tier == FormatTier::Canonical)
+            .and_then(|f| f.blob_hash.as_deref())
+            .or_else(|| self.formats.iter().find_map(|f| f.blob_hash.as_deref()))
+    }
 }
 
 /// Password-free and TOTP-secret-free vault row projection safe to retain inside lock-free UI snapshots.

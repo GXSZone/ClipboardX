@@ -5,10 +5,10 @@
 use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
-use cbx_model::{ClipKind, FilterTab, SmartSubtype};
+use cbx_model::{CANONICAL_MIME_TEXT_PLAIN, ClipKind, FilterTab, SmartSubtype};
 use cbx_storage::{
-    BlobStore, HistoryStore, ImportClipOptions, NewClipRecord, SQLITE_JOURNAL_SIZE_LIMIT_BYTES,
-    compress_lz77, decompress_lz77, sha256_hex,
+    BlobStore, HistoryStore, ImportClipOptions, NewClipRecord, NewFormatRecord,
+    SQLITE_JOURNAL_SIZE_LIMIT_BYTES, compress_lz77, decompress_lz77, sha256_hex,
 };
 use proptest::prelude::*;
 
@@ -114,7 +114,8 @@ proptest! {
             let rec = record(key);
             let opts = ImportClipOptions {
                 is_favorite: false, pin_order: Some(rank), group_id: None,
-                alias: "", ocr_text: "", created_at_ms: rec.timestamp_ms,
+                alias: "", ocr_text: "", derived_text: None, tags: &[],
+                created_at_ms: rec.timestamp_ms,
             };
             if op == 0 {
                 store.import_item_with_options(&rec, &opts)?;
@@ -200,14 +201,15 @@ fn record(key: usize) -> NewClipRecord {
         search_text: text.clone(),
         pinyin_index: String::new(),
         byte_size: text.len() as u64,
-        payload_inline: Some(text),
-        blob_ref: None,
         thumb_ref: None,
         meta_json: "{}".to_owned(),
         source_app_name: None,
         source_app_id: None,
         timestamp_ms: 1_750_000_000_000 + key as i64,
-        formats: Vec::new(),
+        formats: vec![NewFormatRecord::canonical_inline(
+            CANONICAL_MIME_TEXT_PLAIN,
+            text.into_bytes(),
+        )],
     }
 }
 

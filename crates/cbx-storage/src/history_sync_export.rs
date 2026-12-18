@@ -12,7 +12,7 @@ use rusqlite::{Connection, OptionalExtension, params};
 
 use serde_json::Value;
 
-use crate::history_formats::{NewFormatRecord, derive_canonical_formats_from_columns};
+use crate::history_formats::NewFormatRecord;
 use crate::history_repo::HistoryStore;
 use crate::history_sync::{
     GROUP_SYNC_OP_UUID_PREFIX, SYNC_INLINE_FORMAT_MAX_BYTES, SyncBatchEvent, SyncClipEnvelope,
@@ -40,9 +40,6 @@ struct ExportItemRow {
     ocr_text: String,
     alias: String,
     derived_text: Option<String>,
-    payload_inline: Option<String>,
-    blob_ref: Option<String>,
-    byte_size: u64,
     is_favorite: bool,
     pin_order: Option<i64>,
     group_name: Option<String>,
@@ -363,14 +360,11 @@ impl HistoryStore {
             });
         }
 
-        if raw_formats.is_empty() {
-            raw_formats = derive_canonical_formats_from_columns(
-                item.kind,
-                item.payload_inline.as_deref(),
-                item.blob_ref.as_deref(),
-                item.byte_size,
-                &item.search_text,
-            );
+        if raw_formats.is_empty() && matches!(item.kind, ClipKind::Text | ClipKind::RichText) {
+            raw_formats.push(NewFormatRecord::canonical_inline(
+                cbx_model::CANONICAL_MIME_TEXT_PLAIN,
+                item.search_text.as_bytes().to_vec(),
+            ));
         }
 
         let mut out = Vec::with_capacity(raw_formats.len());
@@ -419,7 +413,7 @@ fn load_export_item_by_uuid_conn(
     conn.query_row(
         "SELECT c.id, c.content_hash, c.kind, c.detected_subtype, c.detected_lang,
                 c.preview_text, c.search_text, c.pinyin_index, c.ocr_text, c.alias,
-                c.derived_text, c.payload_inline, c.blob_ref, c.byte_size,
+                c.derived_text,
                 c.is_pinned, c.pin_order, g.name, c.meta_json,
                 c.created_at, c.updated_at, c.lifecycle_state, c.hlc_clock
          FROM clip_items c
@@ -429,9 +423,8 @@ fn load_export_item_by_uuid_conn(
         |r| {
             let kind_raw: String = r.get(2)?;
             let subtype_raw: String = r.get(3)?;
-            let byte_size_i64: i64 = r.get(13)?;
-            let pinned_i64: i64 = r.get(14)?;
-            let lifecycle_raw: String = r.get(20)?;
+            let pinned_i64: i64 = r.get(11)?;
+            let lifecycle_raw: String = r.get(17)?;
             Ok(ExportItemRow {
                 id: r.get(0)?,
                 content_hash: r.get(1)?,
@@ -444,17 +437,14 @@ fn load_export_item_by_uuid_conn(
                 ocr_text: r.get(8)?,
                 alias: r.get(9)?,
                 derived_text: r.get(10)?,
-                payload_inline: r.get(11)?,
-                blob_ref: r.get(12)?,
-                byte_size: byte_size_i64.max(0) as u64,
                 is_favorite: pinned_i64 != 0,
-                pin_order: r.get(15)?,
-                group_name: r.get(16)?,
-                meta_json: r.get(17)?,
-                created_at: r.get(18)?,
-                updated_at: r.get(19)?,
+                pin_order: r.get(12)?,
+                group_name: r.get(13)?,
+                meta_json: r.get(14)?,
+                created_at: r.get(15)?,
+                updated_at: r.get(16)?,
                 lifecycle: ClipLifecycleState::parse(&lifecycle_raw),
-                hlc_clock: r.get(21)?,
+                hlc_clock: r.get(18)?,
             })
         },
     )

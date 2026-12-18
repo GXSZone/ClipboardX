@@ -7,10 +7,12 @@ use std::path::{Path, PathBuf};
 use std::sync::Arc;
 
 use cbx_model::{
-    BlobStorePort, ClipKind, FilterTab, GroupId, MAX_GROUP_NAME_CHARS, PinMoveDirection,
-    RetentionPolicy, SmartSubtype, StorageError,
+    BlobStorePort, CANONICAL_MIME_TEXT_PLAIN, ClipKind, FilterTab, GroupId, MAX_GROUP_NAME_CHARS,
+    PinMoveDirection, RetentionPolicy, SmartSubtype, StorageError,
 };
-use cbx_storage::{BlobStore, HistoryStore, NewClipRecord, sha256_hex, validate_group_name};
+use cbx_storage::{
+    BlobStore, HistoryStore, NewClipRecord, NewFormatRecord, sha256_hex, validate_group_name,
+};
 use rusqlite::Connection;
 
 type TestResult = Result<(), Box<dyn std::error::Error>>;
@@ -50,15 +52,16 @@ fn make_text_record(text: &str, ts: i64) -> NewClipRecord {
         preview_text: text.to_owned(),
         search_text: text.to_owned(),
         pinyin_index: String::new(),
-        payload_inline: Some(text.to_owned()),
-        blob_ref: None,
         thumb_ref: None,
         meta_json: "{}".to_owned(),
         source_app_name: Some("Editor".to_owned()),
         source_app_id: None,
         byte_size: text.len() as u64,
         timestamp_ms: ts,
-        formats: Vec::new(),
+        formats: vec![NewFormatRecord::canonical_inline(
+            CANONICAL_MIME_TEXT_PLAIN,
+            text.as_bytes().to_vec(),
+        )],
     }
 }
 
@@ -372,7 +375,11 @@ fn counterexample_touch_promotes_monotonically_and_orphan_blob_sweep_protects_li
     // Seed one live CAS blob referenced by an item and one unreferenced orphan `.blob` on disk.
     let live_hash = blobs.put_bytes(b"live-payload-bytes")?;
     let mut live_rec = make_text_record("live blob holder", 20_000);
-    live_rec.blob_ref = Some(live_hash.clone());
+    live_rec.formats = vec![NewFormatRecord::canonical_blob(
+        CANONICAL_MIME_TEXT_PLAIN,
+        live_hash.clone(),
+        b"live-payload-bytes".len() as u64,
+    )];
     store.upsert_item(&live_rec)?;
 
     let orphan_hash = "ab".repeat(32);

@@ -50,8 +50,6 @@ struct RecentActiveTextRow {
     id: i64,
     cur_uuid: String,
     kind: ClipKind,
-    payload_inline: Option<String>,
-    blob_ref: Option<String>,
     source_app_name: Option<String>,
     updated_at_ms: i64,
 }
@@ -165,8 +163,11 @@ impl HistoryStore {
                 .map_err(|err| StorageError::Database(format!("dedup bump failed: {err}")))?;
 
                 merge_missing_item_formats_tx(&tx, id, &effective_formats)?;
-                if let Some(ref unused_blob) = rec.blob_ref {
-                    stale.insert(unused_blob.clone());
+                for h in effective_formats
+                    .iter()
+                    .filter_map(|f| f.blob_hash.as_ref())
+                {
+                    stale.insert(h.clone());
                 }
                 append_upsert_oplog_tx(&tx, &sync_uuid, &hlc, rec)?;
                 IngestWriteOutcome {
@@ -233,8 +234,11 @@ impl HistoryStore {
                     })?;
 
                     merge_missing_item_formats_tx(&tx, id, &effective_formats)?;
-                    if let Some(ref unused_blob) = rec.blob_ref {
-                        stale.insert(unused_blob.clone());
+                    for h in effective_formats
+                        .iter()
+                        .filter_map(|f| f.blob_hash.as_ref())
+                    {
+                        stale.insert(h.clone());
                     }
                     append_upsert_oplog_tx(&tx, &sync_uuid, &hlc, rec)?;
                     IngestWriteOutcome {
@@ -242,22 +246,22 @@ impl HistoryStore {
                         was_newly_created: true,
                     }
                 } else {
-                    let tomb_row: Option<(i64, String, Option<String>, Option<String>)> = tx
+                    let tomb_row: Option<(i64, String, Option<String>)> = tx
                         .query_row(
-                            "SELECT id, COALESCE(sync_uuid, ''), blob_ref, thumb_ref
+                            "SELECT id, COALESCE(sync_uuid, ''), thumb_ref
                          FROM clip_items
                          WHERE content_hash = ?1 AND lifecycle_state = 'tombstone'",
                             params![rec.content_hash],
-                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?, row.get(3)?)),
+                            |row| Ok((row.get(0)?, row.get(1)?, row.get(2)?)),
                         )
                         .optional()
                         .map_err(|err| {
                             StorageError::Database(format!("tombstone dedup lookup failed: {err}"))
                         })?;
 
-                    if let Some((id, cur_uuid, old_blob, old_thumb)) = tomb_row {
+                    if let Some((id, cur_uuid, old_thumb)) = tomb_row {
                         let sync_uuid = ensure_sync_uuid(cur_uuid, rec.timestamp_ms);
-                        for h in old_blob.into_iter().chain(old_thumb) {
+                        if let Some(h) = old_thumb {
                             stale.insert(h);
                         }
                         for h in collect_item_format_blob_hashes_tx(&tx, id)? {
@@ -278,17 +282,15 @@ impl HistoryStore {
                              ocr_text = '',
                              alias = '',
                              derived_text = NULL,
-                             payload_inline = ?8,
-                             blob_ref = ?9,
-                             thumb_ref = ?10,
-                             meta_json = ?11,
-                             source_app_name = ?12,
-                             source_app_id = ?13,
+                             thumb_ref = ?8,
+                             meta_json = ?9,
+                             source_app_name = ?10,
+                             source_app_id = ?11,
                              use_count = 1,
-                             byte_size = ?14,
-                             updated_at = ?15,
-                             hlc_clock = ?16
-                         WHERE id = ?17",
+                             byte_size = ?12,
+                             updated_at = ?13,
+                             hlc_clock = ?14
+                         WHERE id = ?15",
                             params![
                                 sync_uuid,
                                 rec.kind.as_str(),
@@ -297,8 +299,6 @@ impl HistoryStore {
                                 rec.preview_text,
                                 rec.search_text,
                                 rec.pinyin_index,
-                                rec.payload_inline,
-                                rec.blob_ref,
                                 rec.thumb_ref,
                                 rec.meta_json,
                                 rec.source_app_name,
@@ -325,15 +325,15 @@ impl HistoryStore {
                             "INSERT INTO clip_items (
                             content_hash, kind, detected_subtype, detected_lang,
                             preview_text, search_text, pinyin_index,
-                            payload_inline, blob_ref, thumb_ref, meta_json,
+                            thumb_ref, meta_json,
                             source_app_name, source_app_id, byte_size, created_at, updated_at,
                             sync_uuid, lifecycle_state, hlc_clock
                         ) VALUES (
                             ?1, ?2, ?3, ?4,
                             ?5, ?6, ?7,
-                            ?8, ?9, ?10, ?11,
-                            ?12, ?13, ?14, ?15, ?15,
-                            ?16, 'active', ?17
+                            ?8, ?9,
+                            ?10, ?11, ?12, ?13, ?13,
+                            ?14, 'active', ?15
                         )",
                             params![
                                 rec.content_hash,
@@ -343,8 +343,6 @@ impl HistoryStore {
                                 rec.preview_text,
                                 rec.search_text,
                                 rec.pinyin_index,
-                                rec.payload_inline,
-                                rec.blob_ref,
                                 rec.thumb_ref,
                                 rec.meta_json,
                                 rec.source_app_name,
@@ -409,8 +407,7 @@ impl HistoryStore {
 
             let row: Option<RecentActiveTextRow> = tx
                 .query_row(
-                    "SELECT id, COALESCE(sync_uuid, ''), kind, payload_inline, blob_ref,
-                            source_app_name, updated_at
+                    "SELECT id, COALESCE(sync_uuid, ''), kind, source_app_name, updated_at
                      FROM clip_items
                      WHERE id = ?1 AND lifecycle_state = 'active' AND kind IN ('text', 'rich_text')",
                     params![target_id.0],
@@ -455,7 +452,7 @@ impl HistoryStore {
         Ok(merged)
     }
 
-    /// Loads a single active [`SearchCandidate`] by `id` without reading cold `payload_inline`
+    /// Loads a single active [`SearchCandidate`] by `id` without loading `item_formats` blobs.
     /// columns, matching the exact projection of [`Self::load_hot_candidates`].
     pub fn load_hot_candidate_by_id(
         &self,
@@ -512,8 +509,7 @@ impl HistoryStore {
 
         let latest: Option<RecentActiveTextRow> = tx
             .query_row(
-                "SELECT id, COALESCE(sync_uuid, ''), kind, payload_inline, blob_ref,
-                        source_app_name, updated_at
+                "SELECT id, COALESCE(sync_uuid, ''), kind, source_app_name, updated_at
                  FROM clip_items
                  WHERE lifecycle_state = 'active' AND kind IN ('text', 'rich_text')
                  ORDER BY updated_at DESC, id DESC
@@ -559,36 +555,7 @@ impl HistoryStore {
         prev: &RecentActiveTextRow,
     ) -> Result<Option<String>, StorageError> {
         match prev.kind {
-            ClipKind::Text => {
-                if let Some(ref inline) = prev.payload_inline {
-                    return Ok(Some(inline.clone()));
-                }
-                if let Some(ref hash) = prev.blob_ref {
-                    let bytes = self.blobs().get_bytes(hash)?;
-                    return Ok(Some(String::from_utf8_lossy(&bytes).into_owned()));
-                }
-                self.load_canonical_plain_format_tx(tx, prev.id)
-            }
-            ClipKind::RichText => {
-                if let Some(plain_fmt) = self.load_canonical_plain_format_tx(tx, prev.id)? {
-                    return Ok(Some(plain_fmt));
-                }
-                let raw_json_opt = if let Some(ref inline) = prev.payload_inline {
-                    Some(inline.clone())
-                } else if let Some(ref hash) = prev.blob_ref {
-                    let bytes = self.blobs().get_bytes(hash)?;
-                    Some(String::from_utf8_lossy(&bytes).into_owned())
-                } else {
-                    None
-                };
-                if let Some(raw_json) = raw_json_opt
-                    && let Ok(val) = serde_json::from_str::<serde_json::Value>(&raw_json)
-                    && let Some(plain) = val.get("plain").and_then(serde_json::Value::as_str)
-                {
-                    return Ok(Some(plain.to_owned()));
-                }
-                Ok(None)
-            }
+            ClipKind::Text | ClipKind::RichText => self.load_canonical_plain_format_tx(tx, prev.id),
             ClipKind::Image | ClipKind::Files => Ok(None),
         }
     }
@@ -632,10 +599,8 @@ fn map_recent_active_text_row(row: &rusqlite::Row<'_>) -> rusqlite::Result<Recen
         id: row.get(0)?,
         cur_uuid: row.get(1)?,
         kind: ClipKind::parse(&kind_raw).unwrap_or(ClipKind::Text),
-        payload_inline: row.get(3)?,
-        blob_ref: row.get(4)?,
-        source_app_name: row.get(5)?,
-        updated_at_ms: row.get(6)?,
+        source_app_name: row.get(3)?,
+        updated_at_ms: row.get(4)?,
     })
 }
 
@@ -712,12 +677,6 @@ fn apply_progressive_plain_merge_tx(
             })?;
         }
 
-        if let Some(ref old_blob) = prev.blob_ref
-            && prev.blob_ref.as_deref() != rec.blob_ref.as_deref()
-        {
-            stale.insert(old_blob.clone());
-        }
-
         // Upgrade `Text` -> `RichText` in place while strictly preserving `is_pinned`,
         // `pin_order`, `group_id`, `alias`, `ocr_text`, `derived_text`, and `item_tags`.
         tx.execute(
@@ -730,15 +689,13 @@ fn apply_progressive_plain_merge_tx(
                  preview_text = ?6,
                  search_text = ?7,
                  pinyin_index = ?8,
-                 payload_inline = ?9,
-                 blob_ref = ?10,
-                 meta_json = ?11,
-                 source_app_name = COALESCE(source_app_name, ?12),
-                 source_app_id = COALESCE(source_app_id, ?13),
-                 byte_size = ?14,
-                 updated_at = ?15,
-                 hlc_clock = ?16
-             WHERE id = ?17",
+                 meta_json = ?9,
+                 source_app_name = COALESCE(source_app_name, ?10),
+                 source_app_id = COALESCE(source_app_id, ?11),
+                 byte_size = ?12,
+                 updated_at = ?13,
+                 hlc_clock = ?14
+             WHERE id = ?15",
             params![
                 sync_uuid,
                 rec.content_hash,
@@ -748,8 +705,6 @@ fn apply_progressive_plain_merge_tx(
                 rec.preview_text,
                 rec.search_text,
                 rec.pinyin_index,
-                rec.payload_inline,
-                rec.blob_ref,
                 rec.meta_json,
                 rec.source_app_name,
                 rec.source_app_id,
@@ -766,8 +721,11 @@ fn apply_progressive_plain_merge_tx(
     } else {
         // `prev` is already `RichText` (never downgrade back to `Text`!), or both are `Text`:
         // only merge missing `item_formats` and refresh `updated_at` / `hlc_clock` + `sync_oplog`.
-        if let Some(ref unused_blob) = rec.blob_ref {
-            stale.insert(unused_blob.clone());
+        for h in effective_formats
+            .iter()
+            .filter_map(|f| f.blob_hash.as_ref())
+        {
+            stale.insert(h.clone());
         }
         let use_delta: i64 = i64::from(bump_use_count_on_keep);
         tx.execute(
@@ -853,8 +811,6 @@ mod tests {
             preview_text: plain.trim().to_owned(),
             search_text: plain.to_owned(),
             pinyin_index: String::new(),
-            payload_inline: Some(plain.to_owned()),
-            blob_ref: None,
             thumb_ref: None,
             meta_json: json!({ "chars": plain.chars().count() }).to_string(),
             source_app_name: app.map(str::to_owned),
@@ -903,8 +859,6 @@ mod tests {
             preview_text: plain.trim().to_owned(),
             search_text: plain.to_owned(),
             pinyin_index: String::new(),
-            payload_inline: Some(serialized.clone()),
-            blob_ref: None,
             thumb_ref: None,
             meta_json: json!({ "has_html": html.is_some(), "has_rtf": rtf.is_some() }).to_string(),
             source_app_name: app.map(str::to_owned),

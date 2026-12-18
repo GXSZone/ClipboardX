@@ -99,6 +99,8 @@ pub fn import_ditto_database(
                             group_id: mapped_group,
                             alias: &clip.alias,
                             ocr_text: "",
+                            derived_text: None,
+                            tags: &[],
                             created_at_ms: created_ms,
                         },
                     )?;

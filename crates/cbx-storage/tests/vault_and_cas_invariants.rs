@@ -6,8 +6,8 @@ use std::sync::Arc;
 use std::time::{SystemTime, UNIX_EPOCH};
 
 use cbx_model::{
-    ClipKind, RetentionPolicy, SmartSubtype, StorageError, VaultCategory, VaultEntryDraft,
-    VaultUnlockPolicy,
+    CANONICAL_MIME_TEXT_PLAIN, ClipKind, RetentionPolicy, SmartSubtype, StorageError,
+    VaultCategory, VaultEntryDraft, VaultUnlockPolicy,
 };
 use cbx_storage::{
     BlobStore, HistoryStore, NewClipRecord, NewFormatRecord, VaultStore, sha256_hex,
@@ -33,7 +33,11 @@ fn make_blob_record(
     ts: i64,
 ) -> Result<(NewClipRecord, String, Option<String>), StorageError> {
     let main_hash = blobs.put_bytes(blob_payload)?;
-    let mut formats = Vec::new();
+    let mut formats = vec![NewFormatRecord::canonical_blob(
+        CANONICAL_MIME_TEXT_PLAIN,
+        main_hash.clone(),
+        blob_payload.len() as u64,
+    )];
     let mut fmt_hash_out = None;
     if let Some(fp) = format_payload {
         let fh = blobs.put_bytes(fp)?;
@@ -52,8 +56,6 @@ fn make_blob_record(
         preview_text: format!("clip-{tag}"),
         search_text: format!("clip-{tag}"),
         pinyin_index: String::new(),
-        payload_inline: None,
-        blob_ref: Some(main_hash.clone()),
         thumb_ref: None,
         meta_json: "{}".to_owned(),
         source_app_name: Some("TestApp".to_owned()),
@@ -244,15 +246,16 @@ fn formal_dual_connection_sqlite_data_version_tracks_cross_process_writes() {
         preview_text: "captured-by-thin-daemon".to_owned(),
         search_text: "captured-by-thin-daemon".to_owned(),
         pinyin_index: String::new(),
-        payload_inline: Some("captured-by-thin-daemon".to_owned()),
-        blob_ref: None,
         thumb_ref: None,
         meta_json: "{}".to_owned(),
         source_app_name: Some("Terminal".to_owned()),
         source_app_id: None,
         byte_size: 23,
         timestamp_ms: 1_750_000_001_000,
-        formats: Vec::new(),
+        formats: vec![NewFormatRecord::canonical_inline(
+            CANONICAL_MIME_TEXT_PLAIN,
+            b"captured-by-thin-daemon".to_vec(),
+        )],
     };
     let daemon_id = daemon_store
         .upsert_item(&rec_from_daemon)
