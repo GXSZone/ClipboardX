@@ -572,6 +572,11 @@ impl BlobStore {
             .unwrap_or(0)
     }
 
+    /// Returns `true` when the CAS blob exists on disk without reading its contents into memory.
+    pub fn exists(&self, hash: &str) -> bool {
+        self.blob_path(hash).map(|p| p.is_file()).unwrap_or(false)
+    }
+
     fn blob_path(&self, hash: &str) -> Result<PathBuf, StorageError> {
         if hash.len() < 4 || !hash.bytes().all(|b| b.is_ascii_hexdigit()) {
             return Err(StorageError::BlobIo("malformed content hash".to_owned()));
@@ -735,6 +740,10 @@ impl BlobStorePort for BlobStore {
 
     fn blob_file_len(&self, hash: &str) -> u64 {
         Self::blob_file_len(self, hash)
+    }
+
+    fn exists(&self, hash: &str) -> bool {
+        Self::exists(self, hash)
     }
 }
 

@@ -303,6 +303,58 @@ impl HistoryPanel {
             ));
         }
 
+        // 4b. E2EE WebDAV Sync Now (only rendered when WebDAV sync is enabled & configured)
+        let sync_ui = self.runtime.webdav_sync_ui_snapshot();
+        if !is_accounts && sync_ui.enabled_and_configured {
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let sync_failed = sync_ui
+                .last_status
+                .as_ref()
+                .is_some_and(|s| s.last_error.is_some());
+            let sync_badge = if sync_ui.is_syncing {
+                Some(crate::t!("sync.toolbox_badge_syncing").into_owned())
+            } else if sync_failed {
+                Some(crate::t!("sync.toolbox_badge_failed").into_owned())
+            } else {
+                sync_ui.last_status.as_ref().map(|s| {
+                    crate::settings::format_relative_sync_age(s.last_attempt_at_ms, now_ms)
+                })
+            };
+            let icon_color = if sync_ui.is_syncing {
+                palette.accent_blue_ink
+            } else if sync_failed {
+                palette.accent_red
+            } else {
+                palette.text_secondary
+            };
+            let label_color = if sync_failed {
+                palette.accent_red
+            } else if sync_ui.is_syncing {
+                palette.accent_blue_ink
+            } else {
+                palette.text_primary
+            };
+            card = card.child(toolbox_menu_row(
+                "topbar-webdav-sync-toolbox-btn",
+                kit_icon(KitIcon::RefreshCw, icon_sz, icon_color),
+                crate::t!("sync.toolbox_sync_now").into_owned(),
+                sync_ui.is_syncing.then_some(palette.accent_blue_soft),
+                label_color,
+                sync_badge,
+                sync_failed,
+                ui_scale,
+                palette,
+                cx.listener(|this, _, _, cx| {
+                    this.toolbox_popover_open = false;
+                    let _ = this.runtime.trigger_manual_webdav_sync(None, true);
+                    cx.notify();
+                }),
+            ));
+        }
+
         // 5. Group filter & management
         if !is_accounts {
             card = card.child(toolbox_menu_row(

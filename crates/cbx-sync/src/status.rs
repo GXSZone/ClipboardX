@@ -40,6 +40,8 @@ pub struct WebDavSyncStatusRecord {
     pub pulled_blobs: usize,
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub last_error: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rate_limited_until_ms: Option<i64>,
     #[serde(default)]
     pub trigger: WebDavSyncTrigger,
 }
@@ -55,6 +57,7 @@ impl WebDavSyncStatusRecord {
             pushed_blobs: report.pushed_blobs,
             pulled_blobs: report.pulled_blobs,
             last_error: None,
+            rate_limited_until_ms: None,
             trigger,
         }
     }
@@ -66,6 +69,21 @@ impl WebDavSyncStatusRecord {
         trigger: WebDavSyncTrigger,
         raw_error: &str,
     ) -> Self {
+        Self::from_failure_with_rate_limit(previous, now_ms, trigger, raw_error, None)
+    }
+
+    /// Builds a failed sync record with an optional server-requested `Retry-After` cooldown deadline.
+    pub fn from_failure_with_rate_limit(
+        previous: Option<&Self>,
+        now_ms: i64,
+        trigger: WebDavSyncTrigger,
+        raw_error: &str,
+        retry_after_secs: Option<u64>,
+    ) -> Self {
+        let rate_limited_until_ms = retry_after_secs.map(|secs| {
+            let delta = i64::try_from(secs.saturating_mul(1_000)).unwrap_or(i64::MAX);
+            now_ms.saturating_add(delta)
+        });
         Self {
             last_attempt_at_ms: now_ms,
             last_success_at_ms: previous.and_then(|p| p.last_success_at_ms),
@@ -74,6 +92,7 @@ impl WebDavSyncStatusRecord {
             pushed_blobs: 0,
             pulled_blobs: 0,
             last_error: Some(sanitize_sync_error_summary(raw_error)),
+            rate_limited_until_ms,
             trigger,
         }
     }

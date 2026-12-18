@@ -16,6 +16,8 @@ mod sync_card;
 mod vault;
 mod window_sticker;
 
+pub(crate) use sync_card::{format_last_sync_summary, format_relative_sync_age};
+
 use std::path::PathBuf;
 use std::rc::Rc;
 use std::time::Duration;

@@ -49,8 +49,8 @@ pub use cbx_storage::detect_default_ditto_db_path;
 #[cfg(feature = "sync")]
 pub use cbx_sync::{
     E2eeSyncCoordinator, InMemorySyncTransport, LanDropConfig, LanDropServer, LanReceivedItem,
-    LanSharedClip, QrEcLevel, QrMatrix, SyncError, SyncRunReport, SyncTransport, WebDavTransport,
-    encode_qr_code,
+    LanSharedClip, QrEcLevel, QrMatrix, SyncDirection, SyncError, SyncRunReport, SyncTransport,
+    WebDavTransport, encode_qr_code,
 };
 pub use coalescer::{ClipboardCoalescer, CoalesceDecision};
 pub use config::ConfigStore;
@@ -104,6 +104,8 @@ pub use semantic::{
 pub use service::{ClipboardService, DeletedClipSnapshot, UndoCaptureBudget};
 #[cfg(feature = "sync")]
 pub use service_sync::LAN_QUICK_DROP_SOURCE_APP;
+#[cfg(feature = "sync")]
+pub use service_sync::{WebDavSyncExecutionResult, WebDavSyncOptions};
 pub use snapshot::{RenderSnapshot, SnapshotReadHandle};
 pub use storage_migration::{
     MigrationNotice, MigrationNoticeKind, PendingStorageMigration, PlannedStorageSwitch,

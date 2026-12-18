@@ -47,10 +47,44 @@ impl SyncCredentialsStore {
         self.0.load_sync_credentials()
     }
 
+    /// Loads previously saved credentials together with any cached Argon2id-derived AEAD key.
+    pub fn load_with_cache(
+        &self,
+    ) -> Result<Option<cbx_storage::StoredSyncCredentialsWithCache>, StorageError> {
+        self.0.load_sync_credentials_with_cache()
+    }
+
+    /// Persists or clears the cached Argon2id-derived AEAD key inside the sealed credentials entry.
+    pub fn update_cached_derived_key(
+        &self,
+        cached: Option<&cbx_storage::CachedDerivedSyncKey>,
+    ) -> Result<(), StorageError> {
+        self.0.update_cached_sync_derived_key(cached)
+    }
+
     /// Clears stored WebDAV and E2EE sync credentials from the active secret store.
     pub fn clear(&self) -> Result<(), StorageError> {
         self.0.clear_sync_credentials()
     }
+}
+
+/// Read-only snapshot of live E2EE WebDAV synchronization state for the main panel chrome,
+/// slim toolbox popover, and Settings Sync card.
+#[derive(Debug, Clone)]
+pub struct WebDavSyncUiSnapshot {
+    pub enabled_and_configured: bool,
+    pub is_syncing: bool,
+    pub last_status: Option<cbx_sync::WebDavSyncStatusRecord>,
+}
+
+/// Optional explicit endpoint/credential overrides supplied by Settings Sync card inputs when
+/// triggering a manual sync directly from the form before saving.
+pub struct ManualWebDavSyncOverride {
+    pub endpoint_url: String,
+    pub username: String,
+    pub password: Zeroizing<String>,
+    pub remote_dir: String,
+    pub e2ee_passphrase: Zeroizing<Vec<u8>>,
 }
 
 /// `Send + Sync` event sink allowing background HTTP or sync workers to enqueue Toast banners
@@ -554,45 +588,329 @@ impl AppRuntime {
         }
     }
 
-    /// Signals the background auto-sync worker to immediately apply updated WebDAV cadence settings.
+    /// Silently persists the user's preferred hover preview card height without broadcasting `ConfigUpdated`.
+    pub fn persist_hover_preview_height(&self, height: Option<f32>) {
+        let normalized = height
+            .filter(|h| h.is_finite())
+            .map(cbx_model::AppConfig::clamp_hover_preview_height);
+        let unchanged = match (self.config.load().hover_preview_height, normalized) {
+            (None, None) => true,
+            (Some(a), Some(b)) => (a - b).abs() < 0.5,
+            _ => false,
+        };
+        if unchanged {
+            return;
+        }
+        let _ = self.mutate_config_locked(|cfg| {
+            cfg.hover_preview_height = normalized;
+        });
+        self.save_config_and_sync_daemon(None);
+    }
+
+    /// Acquires a RAII guard indicating a WebDAV/LAN sync transfer is in progress.
+    pub fn enter_sync_operation(&self) -> super::ModalDialogGuard {
+        super::ModalDialogGuard::acquire(Arc::clone(&self.sync_in_flight_depth))
+    }
+
+    /// Returns `true` while any WebDAV/LAN sync operation is running in this process.
+    pub fn has_in_flight_sync(&self) -> bool {
+        self.sync_in_flight_depth.load(Ordering::Acquire) > 0
+    }
+
+    /// Signals the background auto-sync worker to immediately apply updated WebDAV settings and
+    /// clears in-memory derived key / transport caches when endpoint or credentials may have changed.
     pub fn notify_sync_config_changed(&self) {
+        self.engine.invalidate_sync_session_cache();
         if let Some(ref tx) = self.auto_sync_wake_tx {
             let _ = tx.send(super::updater_worker::AutoSyncSignal::ConfigChanged);
         }
     }
 
-    /// Loads the latest persisted cross-process WebDAV sync status summary from `data_dir`.
-    pub fn load_last_webdav_sync_status(&self) -> Option<cbx_sync::WebDavSyncStatusRecord> {
-        cbx_sync::load_webdav_sync_status(&self.data_dir)
+    /// Invalidates both in-memory and on-disk WebDAV sync metadata caches (e.g. after updating
+    /// credentials or disabling sync).
+    pub fn invalidate_webdav_sync_caches(&self) {
+        self.engine.invalidate_sync_session_cache();
+        cbx_sync::clear_persisted_sync_cache(&self.data_dir);
+        let _ = self.sync_credentials.update_cached_derived_key(None);
+        self.notify_sync_config_changed();
     }
 
-    /// Records the sanitized outcome of a manual WebDAV sync run into `data_dir`.
+    /// Loads the latest persisted cross-process WebDAV sync status summary from `data_dir` and
+    /// refreshes the in-memory UI snapshot cache.
+    pub fn load_last_webdav_sync_status(&self) -> Option<cbx_sync::WebDavSyncStatusRecord> {
+        let loaded = cbx_sync::load_webdav_sync_status(&self.data_dir);
+        if let Ok(mut slot) = self.last_webdav_sync_status.lock() {
+            *slot = loaded.clone();
+        }
+        loaded
+    }
+
+    /// Returns a fast, zero-disk-I/O UI snapshot of live WebDAV sync state for top-bar chrome
+    /// and toolbox rendering.
+    pub fn webdav_sync_ui_snapshot(&self) -> WebDavSyncUiSnapshot {
+        let cfg = self.config.load();
+        let enabled_and_configured =
+            cfg.webdav_sync_enabled && !cfg.webdav_endpoint_url.trim().is_empty();
+        let is_syncing = self.has_in_flight_sync();
+        let last_status = if self.is_ephemeral_ui_worker() {
+            self.load_last_webdav_sync_status()
+        } else {
+            self.last_webdav_sync_status
+                .lock()
+                .ok()
+                .and_then(|g| g.clone())
+        };
+        WebDavSyncUiSnapshot {
+            enabled_and_configured,
+            is_syncing,
+            last_status,
+        }
+    }
+
+    /// Records the sanitized outcome of a manual WebDAV sync run into `data_dir`, updates the
+    /// in-memory status cache, and notifies the auto-sync scheduler to refresh its cooldown.
     pub fn record_manual_webdav_sync_result(
         &self,
         result: &Result<cbx_sync::SyncRunReport, ClipboardXError>,
+    ) -> cbx_sync::WebDavSyncStatusRecord {
+        self.record_manual_webdav_sync_outcome(
+            result.as_ref().copied().map_err(|e| e.to_string()),
+            None,
+        )
+    }
+
+    pub(crate) fn record_manual_webdav_sync_outcome(
+        &self,
+        result: Result<cbx_sync::SyncRunReport, String>,
+        rate_limit_secs: Option<u64>,
     ) -> cbx_sync::WebDavSyncStatusRecord {
         let now_ms = std::time::SystemTime::now()
             .duration_since(std::time::UNIX_EPOCH)
             .map(|d| d.as_millis() as i64)
             .unwrap_or(0);
+        let succeeded = result.is_ok();
         let record = match result {
             Ok(report) => cbx_sync::WebDavSyncStatusRecord::from_success(
                 now_ms,
                 cbx_sync::WebDavSyncTrigger::Manual,
-                *report,
+                report,
             ),
-            Err(err) => {
-                let prev = cbx_sync::load_webdav_sync_status(&self.data_dir);
-                cbx_sync::WebDavSyncStatusRecord::from_failure(
+            Err(err_msg) => {
+                let prev = self
+                    .last_webdav_sync_status
+                    .lock()
+                    .ok()
+                    .and_then(|g| g.clone())
+                    .or_else(|| cbx_sync::load_webdav_sync_status(&self.data_dir));
+                cbx_sync::WebDavSyncStatusRecord::from_failure_with_rate_limit(
                     prev.as_ref(),
                     now_ms,
                     cbx_sync::WebDavSyncTrigger::Manual,
-                    &err.to_string(),
+                    &err_msg,
+                    rate_limit_secs,
                 )
             }
         };
         let _ = cbx_sync::save_webdav_sync_status(&self.data_dir, &record);
+        if let Ok(mut slot) = self.last_webdav_sync_status.lock() {
+            *slot = Some(record.clone());
+        }
+        if let Some(ref tx) = self.auto_sync_wake_tx {
+            let _ = tx.send(super::updater_worker::AutoSyncSignal::ManualSyncCompleted {
+                succeeded,
+                rate_limit_secs,
+            });
+        }
         record
+    }
+
+    /// Unified non-blocking entry point shared by the main panel chrome, slim toolbox popover,
+    /// and Settings Sync card to trigger an immediate bidirectional E2EE WebDAV sync:
+    /// - Re-entrancy guarded via `sync_in_flight_depth`
+    /// - Skips background cooldowns and executes off-actor on a dedicated background thread
+    /// - Persists sanitized status & derived key cache, updates scheduler cooldown, and refreshes UI
+    pub fn trigger_manual_webdav_sync(
+        &self,
+        override_form: Option<ManualWebDavSyncOverride>,
+        emit_toast: bool,
+    ) -> bool {
+        if self.has_in_flight_sync() {
+            return false;
+        }
+        let cfg = self.config.load();
+        let (endpoint_url, username, remote_dir, creds_override) = match override_form {
+            Some(ov) => (
+                ov.endpoint_url,
+                ov.username,
+                ov.remote_dir,
+                Some((ov.password, ov.e2ee_passphrase)),
+            ),
+            None => {
+                let endpoint = cfg.webdav_endpoint_url.trim().to_owned();
+                if endpoint.is_empty() {
+                    if emit_toast {
+                        self.push_toast(crate::t!("sync.missing_endpoint_err").into_owned());
+                    }
+                    return false;
+                }
+                let remote = if cfg.webdav_remote_dir.trim().is_empty() {
+                    "ClipboardX-Sync".to_owned()
+                } else {
+                    cfg.webdav_remote_dir.trim().to_owned()
+                };
+                (
+                    endpoint,
+                    cfg.webdav_username.trim().to_owned(),
+                    remote,
+                    None,
+                )
+            }
+        };
+
+        let busy_guard = self.enter_sync_operation();
+        self.notify_ui(UiEvent::UpdateStateChanged);
+
+        let engine = self.engine.clone();
+        let data_dir = self.data_dir.clone();
+        let creds_store = self.sync_credentials.clone();
+        let last_status_slot = Arc::clone(&self.last_webdav_sync_status);
+        let wake_tx = self.auto_sync_wake_tx.clone();
+        let sink = self.event_sink();
+
+        let _ = std::thread::Builder::new()
+            .name("clipboardx-manual-webdav-sync".to_owned())
+            .spawn(move || {
+                let _guard = busy_guard;
+                let now_ms = std::time::SystemTime::now()
+                    .duration_since(std::time::UNIX_EPOCH)
+                    .map(|d| d.as_millis() as i64)
+                    .unwrap_or(0);
+
+                let (password, e2ee_passphrase, seeded_key) = match creds_override {
+                    Some((pw, pass)) => {
+                        let cached = creds_store
+                            .load_with_cache()
+                            .ok()
+                            .flatten()
+                            .and_then(|(_, _, k)| k);
+                        (pw, pass, cached)
+                    }
+                    None => match creds_store.load_with_cache() {
+                        Ok(Some((pw, pass, cached))) if !pass.is_empty() => (pw, pass, cached),
+                        _ => {
+                            let msg = crate::t!("sync.missing_e2ee_pass_err").into_owned();
+                            let prev = last_status_slot.lock().ok().and_then(|g| g.clone());
+                            let rec = cbx_sync::WebDavSyncStatusRecord::from_failure(
+                                prev.as_ref(),
+                                now_ms,
+                                cbx_sync::WebDavSyncTrigger::Manual,
+                                &msg,
+                            );
+                            let _ = cbx_sync::save_webdav_sync_status(&data_dir, &rec);
+                            if let Ok(mut slot) = last_status_slot.lock() {
+                                *slot = Some(rec);
+                            }
+                            if emit_toast {
+                                sink.push_toast(msg);
+                            }
+                            sink.notify_ui(UiEvent::UpdateStateChanged);
+                            return;
+                        }
+                    },
+                };
+
+                let exec_res = engine.sync_webdav_with_options(cbx_engine::WebDavSyncOptions {
+                    endpoint_url,
+                    username,
+                    password,
+                    remote_dir,
+                    e2ee_passphrase,
+                    direction: cbx_sync::SyncDirection::Bidirectional,
+                    data_dir: &data_dir,
+                    seeded_derived_key: seeded_key,
+                });
+
+                match exec_res {
+                    Ok(exec) => {
+                        if let Some(new_key) = exec.updated_derived_key {
+                            let _ = creds_store.update_cached_derived_key(Some(&new_key));
+                        }
+                        if !exec.skipped_busy {
+                            let report = exec.report;
+                            let rec = cbx_sync::WebDavSyncStatusRecord::from_success(
+                                now_ms,
+                                cbx_sync::WebDavSyncTrigger::Manual,
+                                report,
+                            );
+                            let _ = cbx_sync::save_webdav_sync_status(&data_dir, &rec);
+                            if let Ok(mut slot) = last_status_slot.lock() {
+                                *slot = Some(rec);
+                            }
+                            if let Some(ref tx) = wake_tx {
+                                let _ = tx.send(
+                                    super::updater_worker::AutoSyncSignal::ManualSyncCompleted {
+                                        succeeded: true,
+                                        rate_limit_secs: None,
+                                    },
+                                );
+                            }
+                            if report.pulled_events > 0 {
+                                sink.notify_ui(UiEvent::HistoryUpdated);
+                            }
+                            if emit_toast {
+                                sink.push_toast(
+                                    crate::t!(
+                                        "sync.sync_ok",
+                                        pushed = report.pushed_events,
+                                        pulled = report.pulled_events
+                                    )
+                                    .into_owned(),
+                                );
+                            }
+                        }
+                        sink.notify_ui(UiEvent::UpdateStateChanged);
+                    }
+                    Err(err) => {
+                        let rl_secs = match &err {
+                            cbx_sync::SyncError::RateLimited {
+                                retry_after_secs, ..
+                            } => Some(*retry_after_secs),
+                            _ => None,
+                        };
+                        let prev = last_status_slot
+                            .lock()
+                            .ok()
+                            .and_then(|g| g.clone())
+                            .or_else(|| cbx_sync::load_webdav_sync_status(&data_dir));
+                        let rec = cbx_sync::WebDavSyncStatusRecord::from_failure_with_rate_limit(
+                            prev.as_ref(),
+                            now_ms,
+                            cbx_sync::WebDavSyncTrigger::Manual,
+                            &err.to_string(),
+                            rl_secs,
+                        );
+                        let _ = cbx_sync::save_webdav_sync_status(&data_dir, &rec);
+                        if let Ok(mut slot) = last_status_slot.lock() {
+                            *slot = Some(rec);
+                        }
+                        if let Some(ref tx) = wake_tx {
+                            let _ = tx.send(
+                                super::updater_worker::AutoSyncSignal::ManualSyncCompleted {
+                                    succeeded: false,
+                                    rate_limit_secs: rl_secs,
+                                },
+                            );
+                        }
+                        if emit_toast {
+                            sink.push_toast(cbx_sync::sanitize_sync_error_summary(
+                                &err.to_string(),
+                            ));
+                        }
+                        sink.notify_ui(UiEvent::UpdateStateChanged);
+                    }
+                }
+            });
+        true
     }
 
     pub fn is_update_banner_dismissed(&self) -> bool {

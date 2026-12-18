@@ -88,6 +88,10 @@ pub trait BlobStorePort: Send + Sync {
     fn put_image_thumbnail(&self, png_bytes: &[u8]) -> Result<String, StorageError>;
     fn remove_if_exists(&self, hash: &str) -> Result<(), StorageError>;
     fn blob_file_len(&self, hash: &str) -> u64;
+    /// Checks whether a CAS blob with `hash` exists locally without reading its payload into RAM.
+    fn exists(&self, hash: &str) -> bool {
+        self.blob_file_len(hash) > 0
+    }
 }
 
 /// Recognized text payload returned by an OCR provider.

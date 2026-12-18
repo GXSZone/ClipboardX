@@ -24,10 +24,33 @@ const MASTER_KEY_LEN: usize = 32;
 /// Zeroizing `(webdav_password, e2ee_passphrase)` credential pair loaded from [`OsSecretStore`].
 pub type StoredSyncCredentialPair = (Zeroizing<String>, Zeroizing<Vec<u8>>);
 
+/// Derived E2EE AEAD master key cached alongside [`StoredSyncCredentials`] inside the sealed
+/// OS keyring / encrypted local credential store so short-lived headless `--sync-webdav-once`
+/// runs skip repeated 64 MiB Argon2id derivations.
+#[derive(Clone, PartialEq, Eq)]
+pub struct CachedDerivedSyncKey {
+    pub passphrase_sha256_hex: String,
+    pub repo_salt_hex: String,
+    pub aead_key: Zeroizing<[u8; 32]>,
+}
+
+/// Full sync credential record loaded from [`OsSecretStore`] with optional pre-derived AEAD key.
+pub type StoredSyncCredentialsWithCache = (
+    Zeroizing<String>,
+    Zeroizing<Vec<u8>>,
+    Option<CachedDerivedSyncKey>,
+);
+
 #[derive(Serialize, Deserialize, Zeroize, ZeroizeOnDrop)]
 struct StoredSyncCredentials {
     webdav_password: String,
     e2ee_passphrase_hex: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cached_passphrase_sha256_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cached_repo_salt_hex: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    cached_aead_key_hex: Option<String>,
 }
 
 /// Production `SecretStore` driven entirely by the platform-detected [`SecretStorePolicy`].
@@ -106,9 +129,19 @@ impl OsSecretStore {
         let record = StoredSyncCredentials {
             webdav_password: webdav_password.to_owned(),
             e2ee_passphrase_hex: hex::encode(e2ee_passphrase),
+            cached_passphrase_sha256_hex: None,
+            cached_repo_salt_hex: None,
+            cached_aead_key_hex: None,
         };
+        self.write_sync_credentials_record(&record)
+    }
+
+    fn write_sync_credentials_record(
+        &self,
+        record: &StoredSyncCredentials,
+    ) -> Result<(), StorageError> {
         let serialized = Zeroizing::new(
-            serde_json::to_vec(&record)
+            serde_json::to_vec(record)
                 .map_err(|err| StorageError::Crypto(format!("encode sync credentials: {err}")))?,
         );
         match self.policy {
@@ -151,8 +184,7 @@ impl OsSecretStore {
         }
     }
 
-    /// Loads previously saved `(webdav_password, e2ee_passphrase)` from the active secret store.
-    pub fn load_sync_credentials(&self) -> Result<Option<StoredSyncCredentialPair>, StorageError> {
+    fn read_sync_credentials_record(&self) -> Result<Option<StoredSyncCredentials>, StorageError> {
         let raw_json: Zeroizing<Vec<u8>> = match self.policy {
             SecretStorePolicy::OsKeyring => {
                 let entry = Self::entry(SYNC_CREDENTIALS_ACCOUNT)?;
@@ -202,15 +234,91 @@ impl OsSecretStore {
             }
         };
 
-        let mut parsed: StoredSyncCredentials = serde_json::from_slice(&raw_json)
+        let parsed: StoredSyncCredentials = serde_json::from_slice(&raw_json)
             .map_err(|err| StorageError::Crypto(format!("parse sync credentials: {err}")))?;
+        Ok(Some(parsed))
+    }
+
+    /// Loads previously saved `(webdav_password, e2ee_passphrase)` from the active secret store.
+    pub fn load_sync_credentials(&self) -> Result<Option<StoredSyncCredentialPair>, StorageError> {
+        Ok(self
+            .load_sync_credentials_with_cache()?
+            .map(|(pw, pass, _)| (pw, pass)))
+    }
+
+    /// Loads previously saved credentials together with any cached Argon2id-derived AEAD key.
+    pub fn load_sync_credentials_with_cache(
+        &self,
+    ) -> Result<Option<StoredSyncCredentialsWithCache>, StorageError> {
+        let Some(mut parsed) = self.read_sync_credentials_record()? else {
+            return Ok(None);
+        };
         let e2ee_bytes = hex::decode(&parsed.e2ee_passphrase_hex)
             .map_err(|err| StorageError::Crypto(format!("decode sync passphrase hex: {err}")))?;
         let webdav_pw = std::mem::take(&mut parsed.webdav_password);
+        let cached_key = match (
+            parsed.cached_passphrase_sha256_hex.take(),
+            parsed.cached_repo_salt_hex.take(),
+            parsed.cached_aead_key_hex.take(),
+        ) {
+            (Some(pass_fp), Some(salt_hex), Some(key_hex)) => {
+                let raw_key = Zeroizing::new(hex::decode(key_hex.trim()).unwrap_or_default());
+                if raw_key.len() == 32 && !pass_fp.is_empty() && !salt_hex.is_empty() {
+                    let mut arr = Zeroizing::new([0u8; 32]);
+                    arr.copy_from_slice(&raw_key);
+                    Some(CachedDerivedSyncKey {
+                        passphrase_sha256_hex: pass_fp,
+                        repo_salt_hex: salt_hex,
+                        aead_key: arr,
+                    })
+                } else {
+                    None
+                }
+            }
+            _ => None,
+        };
         Ok(Some((
             Zeroizing::new(webdav_pw),
             Zeroizing::new(e2ee_bytes),
+            cached_key,
         )))
+    }
+
+    /// Persists or clears the cached Argon2id-derived AEAD key inside the existing sealed
+    /// sync credentials entry without altering the stored WebDAV password or E2EE passphrase.
+    pub fn update_cached_sync_derived_key(
+        &self,
+        cached: Option<&CachedDerivedSyncKey>,
+    ) -> Result<(), StorageError> {
+        let Some(mut record) = self.read_sync_credentials_record()? else {
+            return Ok(());
+        };
+        match cached {
+            Some(c) => {
+                let next_key_hex = Zeroizing::new(hex::encode(*c.aead_key));
+                if record.cached_passphrase_sha256_hex.as_deref() == Some(&c.passphrase_sha256_hex)
+                    && record.cached_repo_salt_hex.as_deref() == Some(&c.repo_salt_hex)
+                    && record.cached_aead_key_hex.as_deref() == Some(next_key_hex.as_str())
+                {
+                    return Ok(());
+                }
+                record.cached_passphrase_sha256_hex = Some(c.passphrase_sha256_hex.clone());
+                record.cached_repo_salt_hex = Some(c.repo_salt_hex.clone());
+                record.cached_aead_key_hex = Some(next_key_hex.as_str().to_owned());
+            }
+            None => {
+                if record.cached_passphrase_sha256_hex.is_none()
+                    && record.cached_repo_salt_hex.is_none()
+                    && record.cached_aead_key_hex.is_none()
+                {
+                    return Ok(());
+                }
+                record.cached_passphrase_sha256_hex = None;
+                record.cached_repo_salt_hex = None;
+                record.cached_aead_key_hex = None;
+            }
+        }
+        self.write_sync_credentials_record(&record)
     }
 
     /// Removes stored WebDAV and E2EE sync credentials from the active secret store.

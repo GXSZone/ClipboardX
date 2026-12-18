@@ -268,12 +268,15 @@ impl SettingsView {
                 })
                 .await;
             let _ = this.update(cx, |view, cx| match result {
-                Ok(()) => view.finish_sync_action(
-                    crate::t!("sync.creds_saved_ok").into_owned(),
-                    false,
-                    true,
-                    cx,
-                ),
+                Ok(()) => {
+                    view.runtime.invalidate_webdav_sync_caches();
+                    view.finish_sync_action(
+                        crate::t!("sync.creds_saved_ok").into_owned(),
+                        false,
+                        true,
+                        cx,
+                    );
+                }
                 Err(err) => view.finish_sync_action(err.to_string(), true, true, cx),
             });
         })
@@ -333,27 +336,59 @@ impl SettingsView {
 
         self.begin_sync_action(SyncBusyAction::SyncingBidirectional, &vals, cx);
         let engine = self.runtime.engine.clone();
+        let data_dir = self.runtime.data_dir().to_path_buf();
+        let creds_store = self.runtime.sync_credentials_store();
         let e2ee_bytes = Zeroizing::new(vals.e2ee_passphrase.as_bytes().to_vec());
         cx.spawn(async move |this, cx| {
             let result = cx
                 .background_executor()
                 .spawn(async move {
-                    engine.sync_webdav_now(
-                        vals.endpoint_url,
-                        vals.username,
-                        vals.webdav_password,
-                        vals.remote_dir,
-                        e2ee_bytes,
-                    )
+                    let seeded_derived_key = creds_store
+                        .load_with_cache()
+                        .ok()
+                        .flatten()
+                        .and_then(|(_, _, k)| k);
+                    let res = engine.sync_webdav_with_options(cbx_engine::WebDavSyncOptions {
+                        endpoint_url: vals.endpoint_url,
+                        username: vals.username,
+                        password: vals.webdav_password,
+                        remote_dir: vals.remote_dir,
+                        e2ee_passphrase: e2ee_bytes,
+                        direction: cbx_sync::SyncDirection::Bidirectional,
+                        data_dir: &data_dir,
+                        seeded_derived_key,
+                    });
+                    if let Ok(ref exec) = res
+                        && let Some(ref new_key) = exec.updated_derived_key
+                    {
+                        let _ = creds_store.update_cached_derived_key(Some(new_key));
+                    }
+                    res
                 })
                 .await;
             let _ = this.update(cx, |view, cx| {
-                let record = view.runtime.record_manual_webdav_sync_result(&result);
+                let (mapped, rl_secs) = match &result {
+                    Ok(exec) => (Ok(exec.report), None),
+                    Err(err) => {
+                        let rl = match err {
+                            cbx_sync::SyncError::RateLimited {
+                                retry_after_secs, ..
+                            } => Some(*retry_after_secs),
+                            _ => None,
+                        };
+                        (Err(err.to_string()), rl)
+                    }
+                };
+                let record = view
+                    .runtime
+                    .record_manual_webdav_sync_outcome(mapped, rl_secs);
                 view.cached_last_sync_status = Some(record);
                 match result {
-                    Ok(report) => {
+                    Ok(exec) => {
+                        let report = exec.report;
                         view.refresh_tab_metrics(SettingsTab::StorageBackup);
                         view.runtime.notify_ui(UiEvent::HistoryUpdated);
+                        view.runtime.notify_ui(UiEvent::UpdateStateChanged);
                         view.finish_sync_action(
                             crate::t!(
                                 "sync.sync_ok",
@@ -366,7 +401,10 @@ impl SettingsView {
                             cx,
                         );
                     }
-                    Err(err) => view.finish_sync_action(err.to_string(), true, false, cx),
+                    Err(err) => {
+                        view.runtime.notify_ui(UiEvent::UpdateStateChanged);
+                        view.finish_sync_action(err.to_string(), true, false, cx);
+                    }
                 }
             });
         })
@@ -423,8 +461,8 @@ impl SettingsView {
             .copied()
             .map(|preset| {
                 let label = match preset {
+                    WebDavSyncCadence::OnDemand => crate::t!("sync.cadence_on_demand"),
                     WebDavSyncCadence::PowerSaver => crate::t!("sync.cadence_power_saver"),
-                    WebDavSyncCadence::Balanced => crate::t!("sync.cadence_balanced"),
                     WebDavSyncCadence::Realtime => crate::t!("sync.cadence_realtime"),
                 }
                 .into_owned();
@@ -439,8 +477,8 @@ impl SettingsView {
             .collect();
 
         let cadence_sub = match cfg.webdav_sync_cadence {
+            WebDavSyncCadence::OnDemand => crate::t!("sync.cadence_on_demand_sub"),
             WebDavSyncCadence::PowerSaver => crate::t!("sync.cadence_power_saver_sub"),
-            WebDavSyncCadence::Balanced => crate::t!("sync.cadence_balanced_sub"),
             WebDavSyncCadence::Realtime => crate::t!("sync.cadence_realtime_sub"),
         }
         .into_owned();
@@ -775,7 +813,7 @@ impl SettingsView {
     }
 }
 
-fn format_relative_sync_age(timestamp_ms: i64, now_ms: i64) -> String {
+pub(crate) fn format_relative_sync_age(timestamp_ms: i64, now_ms: i64) -> String {
     let diff_secs = now_ms.saturating_sub(timestamp_ms).max(0) / 1000;
     if diff_secs < 10 {
         crate::t!("sync.time_just_now").into_owned()
@@ -790,7 +828,7 @@ fn format_relative_sync_age(timestamp_ms: i64, now_ms: i64) -> String {
     }
 }
 
-fn format_last_sync_summary(record: &WebDavSyncStatusRecord) -> (String, bool) {
+pub(crate) fn format_last_sync_summary(record: &WebDavSyncStatusRecord) -> (String, bool) {
     let now_ms = SystemTime::now()
         .duration_since(UNIX_EPOCH)
         .map(|d| d.as_millis() as i64)

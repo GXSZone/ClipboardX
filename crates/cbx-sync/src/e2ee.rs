@@ -4,13 +4,17 @@
 //! - Authenticated encryption with `XChaCha20-Poly1305` (24-byte random nonce) binding explicit
 //!   contextual path `aad` bytes to defeat server-side file-swap and replay attacks
 
+use std::sync::atomic::{AtomicUsize, Ordering};
+
 use argon2::{Algorithm, Argon2, Params, Version};
 use chacha20poly1305::aead::{Aead, KeyInit, Payload};
 use chacha20poly1305::{XChaCha20Poly1305, XNonce};
 use hkdf::Hkdf;
 use rand::Rng;
-use sha2::Sha256;
+use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
+
+static ARGON2_DERIVE_CALLS: AtomicUsize = AtomicUsize::new(0);
 
 use crate::error::SyncError;
 
@@ -61,6 +65,7 @@ impl E2eeMasterKey {
             .map_err(|err| SyncError::Crypto(format!("invalid Argon2id parameters: {err}")))?;
         let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
 
+        ARGON2_DERIVE_CALLS.fetch_add(1, Ordering::AcqRel);
         let mut ikm = Zeroizing::new([0u8; E2EE_KEY_LEN]);
         argon2
             .hash_password_into(passphrase, repo_salt, &mut *ikm)
@@ -72,6 +77,31 @@ impl E2eeMasterKey {
             .map_err(|err| SyncError::Crypto(format!("HKDF-SHA256 expand failed: {err}")))?;
 
         Ok(Self { key: aead_key })
+    }
+
+    /// Reconstructs an [`E2eeMasterKey`] directly from a previously derived and sealed 256-bit
+    /// AEAD key without re-running `Argon2id`.
+    pub fn from_raw_key(raw: [u8; E2EE_KEY_LEN]) -> Self {
+        Self {
+            key: Zeroizing::new(raw),
+        }
+    }
+
+    /// Exports a zeroizing copy of the 256-bit derived AEAD key for sealed credential caching.
+    pub fn to_raw_key(&self) -> Zeroizing<[u8; E2EE_KEY_LEN]> {
+        Zeroizing::new(*self.key)
+    }
+
+    /// Computes a deterministic SHA-256 fingerprint of `passphrase` used strictly as an in-memory
+    /// or sealed cache-key binding (never exposing the raw passphrase).
+    pub fn passphrase_fingerprint_hex(passphrase: &[u8]) -> String {
+        let digest = Sha256::digest(passphrase);
+        hex::encode(digest)
+    }
+
+    /// Total number of `Argon2id` key derivations executed in this process (diagnostic/test metric).
+    pub fn argon2_derive_count() -> usize {
+        ARGON2_DERIVE_CALLS.load(Ordering::Acquire)
     }
 
     pub(crate) fn as_bytes(&self) -> &[u8; E2EE_KEY_LEN] {

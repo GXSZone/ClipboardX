@@ -221,7 +221,13 @@ impl HistoryPanel {
         } else {
             (palette.bg_recessed, palette.text_muted)
         };
-        let show_toolbox_dot = (slim_visual && has_update_badge)
+        let sync_ui = self.runtime.webdav_sync_ui_snapshot();
+        let sync_has_error = sync_ui.enabled_and_configured
+            && sync_ui
+                .last_status
+                .as_ref()
+                .is_some_and(|s| s.last_error.is_some());
+        let show_toolbox_dot = (slim_visual && (has_update_badge || sync_has_error))
             || q_snap.capture_recording
             || self.lan_drop.is_some();
         let toolbox_icon = div()
@@ -238,7 +244,9 @@ impl HistoryPanel {
                         .right(px(spx(ui_scale, -2.0)))
                         .size(px(spx(ui_scale, 5.0)))
                         .rounded_full()
-                        .bg(if q_snap.capture_recording {
+                        .bg(if slim_visual && sync_has_error {
+                            palette.accent_red
+                        } else if q_snap.capture_recording {
                             palette.accent_amber
                         } else {
                             palette.accent_green
@@ -448,6 +456,108 @@ impl HistoryPanel {
                                 .child(status_text),
                         ),
                 )
+                .when(sync_ui.enabled_and_configured, |row| {
+                    let now_ms = std::time::SystemTime::now()
+                        .duration_since(std::time::UNIX_EPOCH)
+                        .map(|d| d.as_millis() as i64)
+                        .unwrap_or(0);
+                    let is_rate_limited = sync_ui
+                        .last_status
+                        .as_ref()
+                        .and_then(|s| s.rate_limited_until_ms)
+                        .is_some_and(|until| until > now_ms);
+                    let (fg_color, dot_opt, label_text) = if sync_ui.is_syncing {
+                        (
+                            palette.accent_blue_ink,
+                            None,
+                            crate::t!("sync.topbar_syncing").into_owned(),
+                        )
+                    } else if is_rate_limited {
+                        (
+                            palette.accent_amber_ink,
+                            Some(palette.accent_amber),
+                            crate::t!("sync.topbar_rate_limited").into_owned(),
+                        )
+                    } else if sync_has_error {
+                        (
+                            palette.accent_red,
+                            Some(palette.accent_red),
+                            crate::t!("sync.topbar_error").into_owned(),
+                        )
+                    } else if sync_ui.last_status.is_some() {
+                        (
+                            palette.text_placeholder,
+                            None,
+                            crate::t!("sync.topbar_synced").into_owned(),
+                        )
+                    } else {
+                        (
+                            palette.text_placeholder,
+                            None,
+                            crate::t!("sync.topbar_ready").into_owned(),
+                        )
+                    };
+                    let tooltip_label = if sync_ui.is_syncing {
+                        crate::t!("sync.topbar_tooltip_syncing").into_owned()
+                    } else if let Some(ref rec) = sync_ui.last_status {
+                        let (summary, _) = crate::settings::format_last_sync_summary(rec);
+                        format!(
+                            "{summary} · {}",
+                            crate::t!("sync.topbar_tooltip_click_hint")
+                        )
+                    } else {
+                        crate::t!("sync.topbar_tooltip_idle").into_owned()
+                    };
+                    let pill = div()
+                        .id("topbar-webdav-sync-pill")
+                        .debug_selector(|| "topbar-webdav-sync-pill".to_owned())
+                        .cursor_pointer()
+                        .flex()
+                        .items_center()
+                        .gap(px(spx(ui_scale, 4.0)))
+                        .flex_shrink_0()
+                        .px(px(spx(ui_scale, 4.0)))
+                        .py(px(spx(ui_scale, 2.0)))
+                        .rounded(px(spx(ui_scale, DsRadius::MICRO_BTN)))
+                        .hover(|s| s.bg(palette.bg_recessed))
+                        .on_mouse_down(MouseButton::Left, |_, _, _| {
+                            reset_blind_drag_click_guard();
+                        })
+                        .on_click(cx.listener(|this, _, _, cx| {
+                            if !was_blind_drag_consumed() {
+                                let _ = this.runtime.trigger_manual_webdav_sync(None, true);
+                                cx.notify();
+                            }
+                        }))
+                        .when_some(dot_opt, |el, dot_color| {
+                            el.child(
+                                div()
+                                    .size(px(spx(ui_scale, 5.0)))
+                                    .rounded_full()
+                                    .bg(dot_color),
+                            )
+                        })
+                        .when(dot_opt.is_none(), |el| {
+                            el.child(kit_icon(KitIcon::RefreshCw, spx(ui_scale, 10.5), fg_color))
+                        })
+                        .child(
+                            div()
+                                .text_size(px(spx(ui_scale, DsType::CAPTION_PX)))
+                                .line_height(px(spx(ui_scale, DsType::CAPTION_LH)))
+                                .font_weight(FontWeight::NORMAL)
+                                .text_color(fg_color)
+                                .child(label_text),
+                        );
+                    row.child(attach_topbar_tooltip(
+                        pill,
+                        TopbarTooltipSpec {
+                            label: tooltip_label,
+                            shortcut: None,
+                        },
+                        ui_scale,
+                        palette,
+                    ))
+                })
                 .when_some(active_group_name, |row, gname| {
                     row.child(
                         div()

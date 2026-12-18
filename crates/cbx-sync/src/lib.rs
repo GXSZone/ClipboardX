@@ -6,6 +6,7 @@
 //! - Client-side `Argon2id` + `HKDF-SHA256` + `XChaCha20-Poly1305` AEAD envelope encryption ([`e2ee`])
 //! - Incremental `sync_oplog` WebDAV push/pull coordinator with `UUIDv7` + `HLC` causality merge ([`engine`], [`webdav`])
 
+pub mod cache;
 pub mod e2ee;
 pub mod engine;
 pub mod error;
@@ -14,14 +15,21 @@ mod lan_drop_page;
 pub mod qr;
 pub mod status;
 pub mod webdav;
+mod webdav_xml;
 
+pub use cache::{
+    CachedKeySession, CachedNodeBatchDescriptor, CachedNodeFingerprint, PersistedSyncCache,
+    SyncRuntimeCache, WEBDAV_SYNC_CACHE_FILENAME, WEBDAV_SYNC_LOCK_FILENAME, WebDavSyncProcessLock,
+    clear_persisted_sync_cache, compute_sync_scope_hash, load_persisted_sync_cache,
+    save_persisted_sync_cache, webdav_sync_cache_path, webdav_sync_lock_path,
+};
 pub use e2ee::{
     E2EE_ENVELOPE_MAGIC, E2EE_REPO_SALT_LEN, E2eeMasterKey, generate_repo_salt, open_e2ee_payload,
     seal_e2ee_payload,
 };
 pub use engine::{
     E2eeSyncCoordinator, LocalSyncSnapshot, PulledPeerBatch, StagedPushBatch, SyncCommitPlan,
-    SyncNetworkPhaseResult, SyncRunReport,
+    SyncDirection, SyncNetworkPhaseResult, SyncRunReport,
 };
 pub use error::SyncError;
 pub use lan_drop::{
@@ -38,5 +46,6 @@ pub use status::{
     webdav_sync_status_path,
 };
 pub use webdav::{
-    InMemorySyncTransport, SyncTransport, WebDavTransport, extract_webdav_propfind_filenames,
+    ConditionalGetResult, InMemorySyncTransport, RemoteFileMeta, SyncTransport, WebDavTransport,
+    extract_webdav_propfind_entries, extract_webdav_propfind_filenames, parse_retry_after_secs,
 };

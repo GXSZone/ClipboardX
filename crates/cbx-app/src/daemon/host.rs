@@ -19,8 +19,8 @@ use std::time::{Duration, Instant};
 use arc_swap::ArcSwap;
 use cbx_engine::{AppPaths, ConfigStore, EngineWakeup};
 use cbx_model::{
-    AppConfig, ClipItemId, ClipboardXError, HotkeyEventKind, NativeTrayLabels, SettingsTab,
-    SingleInstanceWakeup, TrayAction,
+    AppConfig, ClipItemId, ClipboardXError, HotkeyEventKind, SettingsTab, SingleInstanceWakeup,
+    TrayAction,
 };
 use cbx_platform::{
     CaptureGate, HotkeySubscription, PlatformBundle, SelfWriteSuppressor, TrayController,
@@ -39,14 +39,14 @@ use super::ipc::{
 use super::state::{
     AutoWebDavSyncScheduler, DAEMON_MIN_IDLE_WAIT, DaemonIdleWaitInputs,
     DaemonUpdateCheckScheduler, DaemonVaultDekCache, RetentionPruneReason, RetentionPruneTracker,
-    WorkerDispatchPlan, WorkerSlotState, compute_daemon_idle_wait,
-    compute_main_thread_daemon_pump_timeout, decide_worker_dispatch, parse_sync_once_pulled_count,
-    should_poll_wakeup_signal_file, should_retry_without_gpu_affinity,
+    WorkerDispatchPlan, WorkerSlotState, build_daemon_tray_labels, compute_daemon_idle_wait,
+    compute_main_thread_daemon_pump_timeout, decide_worker_dispatch,
+    run_daemon_sync_once_subprocess, should_poll_wakeup_signal_file,
+    should_retry_without_gpu_affinity,
 };
 use super::{
     CHECK_UPDATE_ONCE_CLI_FLAG, ISOLATED_SECRET_CLI_FLAG, OPEN_SETTINGS_CLI_FLAG,
-    SYNC_WEBDAV_ONCE_CLI_FLAG, UI_WORKER_CLI_FLAG, resolve_sibling_ui_binary,
-    settings_tab_cli_token,
+    UI_WORKER_CLI_FLAG, resolve_sibling_ui_binary, settings_tab_cli_token,
 };
 use crate::daemon::paste_worker::PasteExecutor;
 use crate::daemon::shared::{ensure_runtime_dirs, request_relaunch_on_exit};
@@ -81,6 +81,7 @@ enum DaemonEvent {
     AutoSyncFinished {
         succeeded: bool,
         pulled_events: usize,
+        rate_limit_secs: Option<u64>,
     },
     ShutdownSignal,
 }
@@ -200,7 +201,7 @@ fn dispatch_or_spawn_worker(
     spawn_ctx: &WorkerSpawnContext<'_>,
     msg: &DaemonToWorkerMsg,
     initial_settings_tab: Option<SettingsTab>,
-) {
+) -> bool {
     let slot_state = match active_worker.as_ref() {
         None => WorkerSlotState::Absent,
         Some(w) if w.exiting => WorkerSlotState::ExitingStandbyHandoff,
@@ -212,17 +213,19 @@ fn dispatch_or_spawn_worker(
         DaemonToWorkerMsg::ShowPanel | DaemonToWorkerMsg::TogglePanel
     );
     match decide_worker_dispatch(slot_state, is_panel_show_or_toggle) {
-        WorkerDispatchPlan::SuppressDuplicateWhileStarting => {}
+        WorkerDispatchPlan::SuppressDuplicateWhileStarting => false,
         WorkerDispatchPlan::ForwardToActive => {
-            if let Some(worker) = active_worker.as_mut()
-                && !worker.send(msg)
-            {
+            if let Some(worker) = active_worker.as_mut() {
+                if worker.send(msg) {
+                    return is_panel_show_or_toggle;
+                }
                 shutdown_worker_gracefully(worker);
                 *active_worker = None;
                 spawn_ctx.platform.window_focus.set_companion_ui_pid(None);
                 *active_worker =
                     spawn_next_ui_worker(next_worker_id, spawn_ctx, initial_settings_tab);
             }
+            false
         }
         WorkerDispatchPlan::RetireExitingAndSpawnNew => {
             if let Some(old_worker) = active_worker.take() {
@@ -230,30 +233,12 @@ fn dispatch_or_spawn_worker(
             }
             spawn_ctx.platform.window_focus.set_companion_ui_pid(None);
             *active_worker = spawn_next_ui_worker(next_worker_id, spawn_ctx, initial_settings_tab);
+            false
         }
         WorkerDispatchPlan::SpawnNew => {
             *active_worker = spawn_next_ui_worker(next_worker_id, spawn_ctx, initial_settings_tab);
+            false
         }
-    }
-}
-
-fn build_daemon_tray_labels(paused: bool, ignore_next_armed: bool) -> NativeTrayLabels {
-    let pause_toggle = if paused {
-        crate::t!("tray.resume").into_owned()
-    } else {
-        crate::t!("tray.pause_manual").into_owned()
-    };
-    let ignore_next_copy = if ignore_next_armed {
-        crate::t!("tray.ignore_next_copy_armed").into_owned()
-    } else {
-        crate::t!("tray.ignore_next_copy").into_owned()
-    };
-    NativeTrayLabels {
-        show_hide: crate::t!("tray.show_hide").into_owned(),
-        pause_toggle,
-        ignore_next_copy,
-        settings: crate::t!("tray.settings").into_owned(),
-        quit: crate::t!("tray.quit").into_owned(),
     }
 }
 
@@ -795,14 +780,17 @@ pub fn run_thin_daemon(
                         event_tx: &event_tx,
                         gpu_affinity_disabled,
                     };
-                    dispatch_or_spawn_worker(
+                    if dispatch_or_spawn_worker(
                         &mut active_worker,
                         &mut retiring_workers,
                         &mut next_worker_id,
                         &spawn_ctx,
                         &msg,
                         None,
-                    );
+                    ) {
+                        auto_sync_scheduler
+                            .request_summon_pull_for_cfg(Instant::now(), &shared_config.load());
+                    }
                 }
                 DaemonEvent::HistoryMutated => {
                     let cfg_now = shared_config.load();
@@ -880,9 +868,15 @@ pub fn run_thin_daemon(
                 DaemonEvent::AutoSyncFinished {
                     succeeded,
                     pulled_events,
+                    rate_limit_secs,
                 } => {
                     let cadence = shared_config.load().webdav_sync_cadence;
-                    auto_sync_scheduler.mark_finished(Instant::now(), succeeded, cadence);
+                    auto_sync_scheduler.mark_finished_with_backoff(
+                        Instant::now(),
+                        succeeded,
+                        rate_limit_secs,
+                        cadence,
+                    );
                     if pulled_events > 0 {
                         let _ = engine.reload_from_storage();
                         if let Some(worker) = active_worker.as_mut() {
@@ -900,13 +894,8 @@ pub fn run_thin_daemon(
                             if is_current && let Some(worker) = active_worker.as_mut() {
                                 worker.ready = true;
                                 let cfg_now = shared_config.load();
-                                auto_sync_scheduler.request_summon_pull(
-                                    Instant::now(),
-                                    cfg_now.webdav_sync_enabled,
-                                    !cfg_now.webdav_endpoint_url.trim().is_empty(),
-                                    cfg_now.webdav_pull_on_summon,
-                                    cfg_now.webdav_sync_cadence,
-                                );
+                                auto_sync_scheduler
+                                    .request_summon_pull_for_cfg(Instant::now(), &cfg_now);
                                 capsule_host
                                     .set_worker_panel_active(true, &platform, &cfg_now, &caps);
                                 if paused.load(Ordering::Acquire) {
@@ -1071,7 +1060,8 @@ pub fn run_thin_daemon(
                                     otp_sweep_armed = reloaded.auto_expire_otp_seconds > 0;
                                 }
                                 if reloaded.webdav_sync_enabled && !prev.webdav_sync_enabled {
-                                    auto_sync_scheduler.arm_soon(Instant::now());
+                                    auto_sync_scheduler
+                                        .arm_soon(Instant::now(), reloaded.webdav_sync_cadence);
                                 }
                                 if reloaded.webdav_sync_cadence != prev.webdav_sync_cadence {
                                     auto_sync_scheduler.on_cadence_changed(
@@ -1322,14 +1312,17 @@ pub fn run_thin_daemon(
                             event_tx: &event_tx,
                             gpu_affinity_disabled,
                         };
-                        dispatch_or_spawn_worker(
+                        if dispatch_or_spawn_worker(
                             &mut active_worker,
                             &mut retiring_workers,
                             &mut next_worker_id,
                             &spawn_ctx,
                             &DaemonToWorkerMsg::ShowPanel,
                             None,
-                        );
+                        ) {
+                            auto_sync_scheduler
+                                .request_summon_pull_for_cfg(Instant::now(), &shared_config.load());
+                        }
                     }
                     CapsuleHostAction::PersistOrigin { x, y } => {
                         let mut updated = config_store
@@ -1422,40 +1415,29 @@ pub fn run_thin_daemon(
         if !auto_sync_scheduler.is_in_flight()
             && auto_sync_scheduler.should_trigger(now, auto_sync_enabled, auto_sync_endpoint_ok)
         {
-            let trigger_token = auto_sync_scheduler.mark_started().cli_token();
+            let (trigger_kind, dir_kind) = auto_sync_scheduler.mark_started_plan();
+            let trigger_token = trigger_kind.cli_token();
+            let dir_token = dir_kind.cli_token();
             let data_dir_arg = cli_data_dir.map(Path::to_path_buf);
             let tx = event_tx.clone();
             let plat = Arc::clone(&platform);
             let _ = thread::Builder::new()
                 .name("clipboardx-daemon-auto-sync".to_owned())
                 .spawn(move || {
-                    let (succeeded, pulled_events) =
-                        std::env::current_exe().ok().map_or((false, 0), |cur| {
-                            let ui_bin = resolve_sibling_ui_binary(&cur);
-                            let mut cmd = Command::new(ui_bin);
-                            cmd.arg(SYNC_WEBDAV_ONCE_CLI_FLAG)
-                                .arg(format!("--sync-trigger={trigger_token}"));
-                            if let Some(dir) = data_dir_arg.as_deref() {
-                                cmd.arg("--data-dir").arg(dir);
-                            }
-                            cmd.stdin(Stdio::null())
-                                .stdout(Stdio::piped())
-                                .stderr(Stdio::null());
-                            plat.system.configure_background_child_command(&mut cmd);
-                            match cmd.output() {
-                                Ok(out) if out.status.success() => {
-                                    let stdout = String::from_utf8_lossy(&out.stdout);
-                                    (true, parse_sync_once_pulled_count(&stdout))
-                                }
-                                _ => (false, 0),
-                            }
-                        });
+                    let (succeeded, pulled_events, rate_limit_secs) =
+                        run_daemon_sync_once_subprocess(
+                            &plat,
+                            data_dir_arg.as_deref(),
+                            trigger_token,
+                            dir_token,
+                        );
                     send_daemon_event(
                         &plat,
                         &tx,
                         DaemonEvent::AutoSyncFinished {
                             succeeded,
                             pulled_events,
+                            rate_limit_secs,
                         },
                     );
                 });

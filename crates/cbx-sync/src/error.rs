@@ -20,6 +20,11 @@ pub enum SyncError {
     Transport(String),
     /// HTTP 401/403 authentication or authorization rejection from WebDAV endpoint.
     Unauthorized(String),
+    /// HTTP 429/503 server-side throttling with recommended backoff seconds (`Retry-After`).
+    RateLimited {
+        retry_after_secs: u64,
+        message: String,
+    },
     /// QR Code capacity, encoding, or PNG rasterization error.
     QrEncode(String),
     /// LAN quick-drop socket binding or payload validation failure.
@@ -39,6 +44,13 @@ impl fmt::Display for SyncError {
             Self::InvalidPassphrase(msg) => write!(f, "invalid sync E2EE passphrase: {msg}"),
             Self::Transport(msg) => write!(f, "sync transport error: {msg}"),
             Self::Unauthorized(msg) => write!(f, "sync endpoint unauthorized: {msg}"),
+            Self::RateLimited {
+                retry_after_secs,
+                message,
+            } => write!(
+                f,
+                "WebDAV rate limited (retry after {retry_after_secs}s): {message}"
+            ),
             Self::QrEncode(msg) => write!(f, "QR encoding error: {msg}"),
             Self::LanDrop(msg) => write!(f, "LAN quick-drop error: {msg}"),
             Self::InvalidConfig(msg) => write!(f, "invalid sync configuration: {msg}"),
@@ -63,6 +75,12 @@ impl From<SyncError> for ClipboardXError {
             SyncError::InvalidPassphrase(msg) => Self::Storage(StorageError::Crypto(msg)),
             SyncError::Transport(msg) => Self::Storage(StorageError::BlobIo(msg)),
             SyncError::Unauthorized(msg) => Self::Config(format!("WebDAV unauthorized: {msg}")),
+            SyncError::RateLimited {
+                retry_after_secs,
+                message,
+            } => Self::Storage(StorageError::BlobIo(format!(
+                "WebDAV rate limited (retry after {retry_after_secs}s): {message}"
+            ))),
             SyncError::QrEncode(msg) => Self::Validation(msg),
             SyncError::LanDrop(msg) => Self::Validation(msg),
             SyncError::InvalidConfig(msg) => Self::Config(msg),

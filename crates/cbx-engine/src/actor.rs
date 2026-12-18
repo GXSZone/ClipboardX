@@ -41,6 +41,8 @@ pub struct CoreEngineActor {
     worker: Arc<Mutex<Option<JoinHandle<()>>>>,
     #[cfg(feature = "sync")]
     sync_mutex: Arc<Mutex<()>>,
+    #[cfg(feature = "sync")]
+    sync_session: Arc<Mutex<crate::service_sync::EngineSyncSessionState>>,
 }
 
 impl CoreEngineActor {
@@ -62,6 +64,10 @@ impl CoreEngineActor {
             worker: Arc::new(Mutex::new(Some(handle))),
             #[cfg(feature = "sync")]
             sync_mutex: Arc::new(Mutex::new(())),
+            #[cfg(feature = "sync")]
+            sync_session: Arc::new(Mutex::new(
+                crate::service_sync::EngineSyncSessionState::default(),
+            )),
         })
     }
 
@@ -71,6 +77,23 @@ impl CoreEngineActor {
         self.sync_mutex
             .lock()
             .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Acquires the engine-owned reusable WebDAV transport and derived-key cache state.
+    #[cfg(feature = "sync")]
+    pub(crate) fn lock_sync_session(
+        &self,
+    ) -> std::sync::MutexGuard<'_, crate::service_sync::EngineSyncSessionState> {
+        self.sync_session
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+    }
+
+    /// Immediately clears and zeroizes the in-memory cached `WebDavTransport` and `E2eeMasterKey`
+    /// session (called when WebDAV URL/directory/passphrase changes or sync is disabled).
+    #[cfg(feature = "sync")]
+    pub fn invalidate_sync_session_cache(&self) {
+        self.lock_sync_session().clear();
     }
 
     /// Returns a wait-free [`SnapshotReadHandle`] for UI rendering.

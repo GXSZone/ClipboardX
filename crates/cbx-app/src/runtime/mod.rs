@@ -225,7 +225,8 @@ pub struct AppRuntime {
     update_banner_dismissed: AtomicBool,
     modal_dialog_depth: Arc<AtomicUsize>,
     pub(super) external_editor_depth: Arc<AtomicUsize>,
-    sync_in_flight_depth: Arc<AtomicUsize>,
+    pub(super) sync_in_flight_depth: Arc<AtomicUsize>,
+    pub(super) last_webdav_sync_status: Arc<Mutex<Option<cbx_sync::WebDavSyncStatusRecord>>>,
     pub(super) auto_sync_wake_tx: Option<Sender<updater_worker::AutoSyncSignal>>,
     pub platform: Arc<PlatformBundle>,
     pub cached_capabilities: PlatformCapabilities,
@@ -371,10 +372,20 @@ impl AppRuntime {
         let (ui_tx, ui_rx) = mpsc::channel();
         let ui_wakeup: UiWakeupSlot = Arc::new(Mutex::new(None));
 
+        let (sync_wake_tx, sync_wake_rx) = if start_background_workers {
+            let (tx, rx) = mpsc::channel();
+            (Some(tx), Some(rx))
+        } else {
+            (None, None)
+        };
         let engine_tx = ui_tx.clone();
         let engine_wakeup_slot = Arc::clone(&ui_wakeup);
+        let engine_sync_tx = sync_wake_tx.clone();
         let engine_wakeup: EngineWakeup = Arc::new(move |_rev| {
             let _ = engine_tx.send(UiEvent::HistoryUpdated);
+            if let Some(ref tx) = engine_sync_tx {
+                let _ = tx.send(updater_worker::AutoSyncSignal::LocalMutation);
+            }
             trigger_ui_wakeup(&engine_wakeup_slot);
         });
 
@@ -526,10 +537,13 @@ impl AppRuntime {
         };
         let update_status = Arc::new(Mutex::new(initial_update_status));
         let sync_in_flight_depth = Arc::new(AtomicUsize::new(0));
+        let last_webdav_sync_status = Arc::new(Mutex::new(cbx_sync::load_webdav_sync_status(
+            &paths.data_dir,
+        )));
         let updates_dir = paths.updates_dir.clone();
         let confidential_scrubber = ConfidentialClipboardScrubber::new();
 
-        let (wakeup_guard, auto_sync_wake_tx) = if start_background_workers {
+        let wakeup_guard = if start_background_workers {
             let wakeup_ui_tx = ui_tx.clone();
             let wakeup_slot = Arc::clone(&ui_wakeup);
             let guard = platform.desktop.start_wakeup_listener(
@@ -553,18 +567,20 @@ impl AppRuntime {
                 Arc::clone(&ui_wakeup),
             );
 
-            let (sync_wake_tx, sync_wake_rx) = mpsc::channel();
-            spawn_periodic_webdav_sync(PeriodicWebDavSyncDeps {
-                platform: Arc::clone(&platform),
-                engine: engine.clone(),
-                config: Arc::clone(&shared_config),
-                data_dir: paths.data_dir.clone(),
-                sync_credentials: sync_credentials.clone(),
-                sync_in_flight_depth: Arc::clone(&sync_in_flight_depth),
-                wake_rx: sync_wake_rx,
-                ui_tx: ui_tx.clone(),
-                ui_wakeup: Arc::clone(&ui_wakeup),
-            });
+            if let Some(wake_rx) = sync_wake_rx {
+                spawn_periodic_webdav_sync(PeriodicWebDavSyncDeps {
+                    platform: Arc::clone(&platform),
+                    engine: engine.clone(),
+                    config: Arc::clone(&shared_config),
+                    data_dir: paths.data_dir.clone(),
+                    sync_credentials: sync_credentials.clone(),
+                    sync_in_flight_depth: Arc::clone(&sync_in_flight_depth),
+                    last_sync_status: Arc::clone(&last_webdav_sync_status),
+                    wake_rx,
+                    ui_tx: ui_tx.clone(),
+                    ui_wakeup: Arc::clone(&ui_wakeup),
+                });
+            }
 
             spawn_background_maintenance(updater_worker::BackgroundMaintenanceDeps {
                 platform: Arc::clone(&platform),
@@ -577,9 +593,9 @@ impl AppRuntime {
                 ui_tx: ui_tx.clone(),
                 ui_wakeup: Arc::clone(&ui_wakeup),
             });
-            (guard, Some(sync_wake_tx))
+            guard
         } else {
-            (None, None)
+            None
         };
 
         let thumbs_dir = paths.data_dir.join("thumbs");
@@ -607,7 +623,8 @@ impl AppRuntime {
             modal_dialog_depth: Arc::new(AtomicUsize::new(0)),
             external_editor_depth: Arc::new(AtomicUsize::new(0)),
             sync_in_flight_depth,
-            auto_sync_wake_tx,
+            last_webdav_sync_status,
+            auto_sync_wake_tx: sync_wake_tx,
             platform,
             cached_capabilities: caps,
             async_portal_hotkey_init,
@@ -1089,25 +1106,6 @@ impl AppRuntime {
         self.save_config_and_sync_daemon(None);
     }
 
-    /// Silently persists the user's preferred hover preview card height without broadcasting `ConfigUpdated`.
-    pub fn persist_hover_preview_height(&self, height: Option<f32>) {
-        let normalized = height
-            .filter(|h| h.is_finite())
-            .map(AppConfig::clamp_hover_preview_height);
-        let unchanged = match (self.config.load().hover_preview_height, normalized) {
-            (None, None) => true,
-            (Some(a), Some(b)) => (a - b).abs() < 0.5,
-            _ => false,
-        };
-        if unchanged {
-            return;
-        }
-        let _ = self.mutate_config_locked(|cfg| {
-            cfg.hover_preview_height = normalized;
-        });
-        self.save_config_and_sync_daemon(None);
-    }
-
     /// Acquires a RAII guard indicating an OS modal dialog (open/save file picker) is active.
     pub fn enter_modal_dialog(&self) -> ModalDialogGuard {
         ModalDialogGuard::acquire(Arc::clone(&self.modal_dialog_depth))
@@ -1116,16 +1114,6 @@ impl AppRuntime {
     /// Returns `true` while any OS modal file dialog initiated by the panel is currently open.
     pub fn has_active_modal_dialog(&self) -> bool {
         self.modal_dialog_depth.load(Ordering::Acquire) > 0
-    }
-
-    /// Acquires a RAII guard indicating a WebDAV/LAN sync transfer is in progress.
-    pub fn enter_sync_operation(&self) -> ModalDialogGuard {
-        ModalDialogGuard::acquire(Arc::clone(&self.sync_in_flight_depth))
-    }
-
-    /// Returns `true` while any manual sync operation is running in this process.
-    pub fn has_in_flight_sync(&self) -> bool {
-        self.sync_in_flight_depth.load(Ordering::Acquire) > 0
     }
 
     /// Returns `true` while any background OCR task is active in this process.
