@@ -35,7 +35,7 @@ use cbx_model::{
     SmartSubtype, TextTransformKind, VaultEntryId, VaultRowMeta,
 };
 use cbx_platform::is_native_drag_active;
-use cbx_shell_fsm::{SearchFocusTrigger, should_focus_search_input};
+use cbx_shell_fsm::{FocusStack, FocusTarget, SearchFocusTrigger, should_focus_search_input};
 use cbx_ui_primitives::{
     SpringConfig, SpringState, ThemePalette, allows_search_focus, lerp_f32, spx,
     sync_readonly_textarea, ui_font_family,
@@ -227,6 +227,8 @@ fn compute_drawer_layout(
     }
 }
 
+use self::shared_ui::{ActiveOverlay, preview_text_fingerprint};
+
 pub(super) fn filter_tab_index(tab: FilterTab) -> usize {
     FilterTab::ALL_FULL
         .iter()
@@ -242,6 +244,7 @@ pub struct HistoryPanel {
     pub(super) runtime: Rc<AppRuntime>,
     pub(super) on_request: Rc<dyn Fn(PanelRequest)>,
     pub(super) focus_handle: FocusHandle,
+    pub(super) focus_stack: FocusStack,
     pub(super) search_input: Entity<InputState>,
     pub(super) alias_input: Entity<InputState>,
     pub(super) alias_editing_id: Option<ClipItemId>,
@@ -251,7 +254,7 @@ pub struct HistoryPanel {
     pub(super) content_input: Entity<TextareaState>,
     pub(super) content_editing_id: Option<ClipItemId>,
     pub(super) preview_textarea: Entity<TextareaState>,
-    pub(super) last_synced_preview_sig: Option<(ClipItemId, usize, usize)>,
+    pub(super) last_synced_preview_sig: Option<(ClipItemId, u64, usize)>,
     pub(super) color_picker: Option<ColorPickerOverlayState>,
     pub(super) lan_drop: Option<LanDropModalState>,
     pub(super) group_popover: GroupPopoverState,
@@ -414,6 +417,7 @@ impl HistoryPanel {
             runtime,
             on_request,
             focus_handle,
+            focus_stack: FocusStack::new(FocusTarget::ClipList),
             search_input,
             alias_input,
             alias_editing_id: None,
@@ -546,16 +550,70 @@ impl HistoryPanel {
         (self.on_request)(PanelRequest::HideWindow);
     }
 
+    /// Closes every active inline editor (`alias`, `group`, `content`) in one place so tab
+    /// switches and row selection never leave a stale editing form open.
+    pub(super) fn close_inline_editors(&mut self) {
+        self.alias_editing_id = None;
+        self.group_editing_id = None;
+        self.content_editing_id = None;
+    }
+
+    /// Closes every modal dialog and transient popover (stopping any active LAN drop port).
+    pub(super) fn close_all_modals_and_popovers(&mut self) {
+        self.close_transient_overlays_for_open();
+        self.confirm_clear_open = false;
+        self.scoped_clear_ids = None;
+        self.batch_group_modal_open = false;
+        self.color_picker = None;
+        let _ = self.stop_lan_drop_server();
+    }
+
+    /// Returns the single highest-priority active overlay or inline editor surface, unifying
+    /// `Escape` dismissal priority, blur-exemption checks, and [`FocusStack`] synchronization.
+    fn active_overlay(&self) -> ActiveOverlay {
+        if self.is_lan_drop_open() {
+            ActiveOverlay::LanDrop
+        } else if self.is_color_picker_open() {
+            ActiveOverlay::ColorPicker
+        } else if self.batch_group_modal_open {
+            ActiveOverlay::BatchGroup
+        } else if self.confirm_clear_open {
+            ActiveOverlay::ConfirmClear
+        } else if self.is_toolbox_popover_open() {
+            ActiveOverlay::ToolboxPopover
+        } else if self.text_clean_popover_open {
+            ActiveOverlay::TextCleanPopover
+        } else if self.is_group_popover_open() {
+            ActiveOverlay::GroupPopover
+        } else if self.external_context_anchor_row.is_some() {
+            ActiveOverlay::ExternalContextMenu
+        } else if self.vault_ui.editor_open {
+            ActiveOverlay::VaultEditor
+        } else if self.content_editing_id.is_some() {
+            ActiveOverlay::ContentEditor
+        } else if self.alias_editing_id.is_some() || self.group_editing_id.is_some() {
+            ActiveOverlay::OrganizeEditor
+        } else {
+            ActiveOverlay::None
+        }
+    }
+
+    /// Synchronizes the embedded [`FocusStack`] with the active tab and topmost overlay layer.
+    pub(super) fn sync_focus_stack(&mut self) {
+        let vault_unlocked = self.runtime.render_snapshot().vault_unlocked;
+        self.focus_stack
+            .reset_for_panel_open(self.active_tab, vault_unlocked);
+        if let Some(layer) = self.active_overlay().focus_target() {
+            self.focus_stack.push(layer);
+        }
+    }
+
     /// Returns `true` while an inline form or context popover is open and blur-auto-hide must pause.
     pub fn is_editing_inline(&self) -> bool {
-        self.is_editing_inline_form()
-            || self.is_group_popover_open()
-            || self.is_toolbox_popover_open()
-            || self.text_clean_popover_open
-            || self.confirm_clear_open
-            || self.batch_group_modal_open
-            || self.is_color_picker_open()
-            || self.is_lan_drop_open()
+        !matches!(
+            self.active_overlay(),
+            ActiveOverlay::None | ActiveOverlay::ExternalContextMenu
+        )
     }
 
     /// Returns `true` while the user is dragging a clip row (pin reorder or OS native drag-out).
@@ -912,7 +970,7 @@ impl Render for HistoryPanel {
                 }
             };
             if let Some(text) = text_opt {
-                let sig = (item.summary.id, text.as_ptr() as usize, text.len());
+                let sig = (item.summary.id, preview_text_fingerprint(text), text.len());
                 if self.last_synced_preview_sig != Some(sig) {
                     self.last_synced_preview_sig = Some(sig);
                     let bounded = clamp_textarea_preview_text(text);
@@ -921,8 +979,17 @@ impl Render for HistoryPanel {
             }
         }
 
-        if self.lan_drop.is_some() {
-            let _ = self.sync_lan_drop_received(cx);
+        if self
+            .lan_drop
+            .as_ref()
+            .is_some_and(LanDropModalState::has_pending_received)
+        {
+            let weak = cx.weak_entity();
+            cx.defer(move |cx| {
+                let _ = weak.update(cx, |this, cx| {
+                    let _ = this.sync_lan_drop_received(cx);
+                });
+            });
         }
         self.sync_pending_toast(cx);
         let copied_badge = self.current_copied_label();

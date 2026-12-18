@@ -17,13 +17,15 @@ use cbx_ui_primitives::{
 };
 use gpui_kit::component::input::{Input, InputState};
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, Entity, FontWeight, Hsla, MouseButton, SharedString, div, px};
+use gpui_kit::{
+    AnyElement, App, Entity, FontWeight, Hsla, MouseButton, SharedString, Window, div, px,
+};
 
 use crate::history::preview::format_relative_time;
 use crate::platform_bridge::ui_weight_bold;
 
 use super::{
-    VaultCallbacks, VaultEntryActionCb, VaultUiState, evaluate_password_strength, is_english_locale,
+    VaultAction, VaultActionHandler, VaultUiState, evaluate_password_strength, is_english_locale,
 };
 
 const MASKED_PASSWORD_DOTS: &str = "••••••••••••••••••••";
@@ -45,7 +47,7 @@ pub(super) struct DetailCardProps<'a> {
 pub(super) fn render_entry_detail_card(
     props: DetailCardProps<'_>,
     palette: &ThemePalette,
-    callbacks: &VaultCallbacks,
+    on_action: &VaultActionHandler,
 ) -> AnyElement {
     let s = props.ui_scale;
     let entry = props.entry;
@@ -71,11 +73,11 @@ pub(super) fn render_entry_detail_card(
         "登录密码（ChaCha20 透明加密）"
     };
 
-    let on_copy_user = Rc::clone(&callbacks.on_copy_username);
-    let on_copy_pass = Rc::clone(&callbacks.on_copy_password);
-    let on_copy_totp = Rc::clone(&callbacks.on_copy_totp);
-    let on_reveal = Rc::clone(&callbacks.on_toggle_reveal);
-    let on_toggle_submit = Rc::clone(&callbacks.on_toggle_entry_submit);
+    let on_copy_user = Rc::clone(on_action);
+    let on_copy_pass = Rc::clone(on_action);
+    let on_copy_totp = Rc::clone(on_action);
+    let on_reveal = Rc::clone(on_action);
+    let on_toggle_submit = Rc::clone(on_action);
 
     let copy_label = crate::t!("preview.copy").into_owned();
     let reveal_label = if props.reveal_password {
@@ -101,7 +103,7 @@ pub(super) fn render_entry_detail_card(
             palette.text_secondary,
             s,
             palette,
-            move |cx| on_copy_user(entry_id, cx),
+            move |w, cx| on_copy_user(VaultAction::CopyUsername(entry_id), w, cx),
         )],
         s,
         palette,
@@ -125,7 +127,7 @@ pub(super) fn render_entry_detail_card(
                 palette.text_muted,
                 s,
                 palette,
-                move |cx| on_reveal(cx),
+                move |w, cx| on_reveal(VaultAction::ToggleReveal, w, cx),
             ),
             detail_subcard_action_btn(
                 "vault-copy-pass",
@@ -133,7 +135,7 @@ pub(super) fn render_entry_detail_card(
                 palette.text_secondary,
                 s,
                 palette,
-                move |cx| on_copy_pass(entry_id, cx),
+                move |w, cx| on_copy_pass(VaultAction::CopyPassword(entry_id), w, cx),
             ),
         ],
         s,
@@ -172,7 +174,7 @@ pub(super) fn render_entry_detail_card(
             palette.text_secondary,
             s,
             palette,
-            move |cx| on_copy_totp(entry_id, cx),
+            move |w, cx| on_copy_totp(VaultAction::CopyTotp(entry_id), w, cx),
         ));
 
         render_detail_field_subcard(
@@ -256,7 +258,7 @@ pub(super) fn render_entry_detail_card(
             dock_tier,
             s,
             palette,
-            callbacks,
+            on_action,
         ))
         .into_any_element()
 }
@@ -304,7 +306,7 @@ fn render_detail_header(
     subtitle: String,
     s: f32,
     palette: &ThemePalette,
-    on_toggle_submit: VaultEntryActionCb,
+    on_toggle_submit: VaultActionHandler,
 ) -> AnyElement {
     let (cat_bg, cat_fg) = category_pill_colors(entry.category, palette);
     let cat_label = crate::t!(entry.category.i18n_key()).into_owned();
@@ -402,9 +404,9 @@ fn render_detail_header(
                         .on_mouse_down(MouseButton::Left, |_, _, _| {
                             reset_blind_drag_click_guard();
                         })
-                        .on_click(move |_, _, cx| {
+                        .on_click(move |_, w, cx| {
                             if !was_blind_drag_consumed() {
-                                on_toggle_submit(entry_id, cx);
+                                on_toggle_submit(VaultAction::ToggleEntrySubmit(entry_id), w, cx);
                             }
                         })
                         .child(submit_label),
@@ -463,7 +465,7 @@ fn detail_subcard_action_btn(
     fg: Hsla,
     s: f32,
     palette: &ThemePalette,
-    on_click: impl Fn(&mut App) + 'static,
+    on_click: impl Fn(&mut Window, &mut App) + 'static,
 ) -> AnyElement {
     let hover_bg = palette.bg_keycap;
     div()
@@ -485,9 +487,9 @@ fn detail_subcard_action_btn(
         .on_mouse_down(MouseButton::Left, |_, _, _| {
             reset_blind_drag_click_guard();
         })
-        .on_click(move |_, _, cx| {
+        .on_click(move |_, w, cx| {
             if !was_blind_drag_consumed() {
-                on_click(cx);
+                on_click(w, cx);
             }
         })
         .child(label)
@@ -500,12 +502,12 @@ fn render_responsive_vault_action_dock(
     tier: ActionDockTier,
     s: f32,
     palette: &ThemePalette,
-    callbacks: &VaultCallbacks,
+    on_action: &VaultActionHandler,
 ) -> AnyElement {
-    let on_autofill = Rc::clone(&callbacks.on_autofill);
-    let on_edit = Rc::clone(&callbacks.on_edit_entry);
-    let on_lock = Rc::clone(&callbacks.on_lock);
-    let on_delete = Rc::clone(&callbacks.on_delete_entry);
+    let on_autofill = Rc::clone(on_action);
+    let on_edit = Rc::clone(on_action);
+    let on_lock = Rc::clone(on_action);
+    let on_delete = Rc::clone(on_action);
 
     let autofill_label = crate::t!("vault.autofill_short").into_owned();
     let edit_label = crate::t!("preview.edit").into_owned();
@@ -528,8 +530,12 @@ fn render_responsive_vault_action_dock(
         s,
         ui_weight_bold(),
         palette,
-        move |_, _, _| {
-            on_autofill(entry_id, AutofillAction::FullSequence);
+        move |_, w, cx| {
+            on_autofill(
+                VaultAction::Autofill(entry_id, AutofillAction::FullSequence),
+                w,
+                cx,
+            );
         },
     );
 
@@ -546,7 +552,7 @@ fn render_responsive_vault_action_dock(
                 false,
                 s,
                 palette,
-                move |_, w, cx| on_edit(entry_id, w, cx),
+                move |_, w, cx| on_edit(VaultAction::EditEntry(entry_id), w, cx),
             ),
             action_dock_secondary_btn(
                 "vault-lock-btn",
@@ -559,7 +565,7 @@ fn render_responsive_vault_action_dock(
                 false,
                 s,
                 palette,
-                move |_, w, cx| on_lock(w, cx),
+                move |_, w, cx| on_lock(VaultAction::Lock, w, cx),
             ),
             action_dock_secondary_btn(
                 "vault-del-btn",
@@ -568,7 +574,7 @@ fn render_responsive_vault_action_dock(
                 true,
                 s,
                 palette,
-                move |_, _, cx| on_delete(entry_id, cx),
+                move |_, w, cx| on_delete(VaultAction::DeleteEntry(entry_id), w, cx),
             ),
         ),
         ActionDockTier::Compact | ActionDockTier::Standard => {
@@ -579,7 +585,7 @@ fn render_responsive_vault_action_dock(
                 None,
                 s,
                 palette,
-                move |_, w, cx| on_edit(entry_id, w, cx),
+                move |_, w, cx| on_edit(VaultAction::EditEntry(entry_id), w, cx),
             );
             let lock_icon_btn = action_dock_icon_btn(
                 "vault-lock-btn",
@@ -588,7 +594,7 @@ fn render_responsive_vault_action_dock(
                 None,
                 s,
                 palette,
-                move |_, w, cx| on_lock(w, cx),
+                move |_, w, cx| on_lock(VaultAction::Lock, w, cx),
             );
             let del_btn = if confirm_delete {
                 action_dock_secondary_btn(
@@ -598,7 +604,7 @@ fn render_responsive_vault_action_dock(
                     true,
                     s,
                     palette,
-                    move |_, _, cx| on_delete(entry_id, cx),
+                    move |_, w, cx| on_delete(VaultAction::DeleteEntry(entry_id), w, cx),
                 )
             } else {
                 action_dock_icon_btn(
@@ -608,7 +614,7 @@ fn render_responsive_vault_action_dock(
                     None,
                     s,
                     palette,
-                    move |_, _, cx| on_delete(entry_id, cx),
+                    move |_, w, cx| on_delete(VaultAction::DeleteEntry(entry_id), w, cx),
                 )
             };
             (edit_icon_btn, lock_icon_btn, del_btn)
@@ -643,7 +649,7 @@ pub(super) fn render_editor_card(
     password_value: &str,
     ui_scale: f32,
     palette: &ThemePalette,
-    callbacks: &VaultCallbacks,
+    on_action: &VaultActionHandler,
 ) -> AnyElement {
     let s = ui_scale;
     let en = is_english_locale();
@@ -675,12 +681,12 @@ pub(super) fn render_editor_card(
         "支持 16 位强随机密码".to_owned()
     };
 
-    let on_save = Rc::clone(&callbacks.on_save_editor);
-    let on_cancel = Rc::clone(&callbacks.on_cancel_editor);
-    let on_toggle_submit = Rc::clone(&callbacks.on_toggle_editor_submit);
-    let on_gen = Rc::clone(&callbacks.on_generate_password);
-    let on_mask = Rc::clone(&callbacks.on_toggle_editor_pass_mask);
-    let on_set_cat = Rc::clone(&callbacks.on_set_editor_category);
+    let on_save = Rc::clone(on_action);
+    let on_cancel = Rc::clone(on_action);
+    let on_toggle_submit = Rc::clone(on_action);
+    let on_gen = Rc::clone(on_action);
+    let on_mask = Rc::clone(on_action);
+    let on_set_cat = Rc::clone(on_action);
 
     let category_pills = div()
         .flex_shrink_0()
@@ -727,9 +733,9 @@ pub(super) fn render_editor_card(
                 .on_mouse_down(MouseButton::Left, |_, _, _| {
                     reset_blind_drag_click_guard();
                 })
-                .on_click(move |_, _, cx| {
+                .on_click(move |_, w, cx| {
                     if !was_blind_drag_consumed() {
-                        cb(cat, cx);
+                        cb(VaultAction::SetEditorCategory(cat), w, cx);
                     }
                 })
                 .child(label)
@@ -766,7 +772,7 @@ pub(super) fn render_editor_card(
                 })
                 .on_click(move |_, w, cx| {
                     if !was_blind_drag_consumed() {
-                        on_gen(w, cx);
+                        on_gen(VaultAction::GeneratePassword, w, cx);
                     }
                 })
                 .child(crate::t!("vault.generate_strong_short").into_owned()),
@@ -793,7 +799,7 @@ pub(super) fn render_editor_card(
         })
         .on_click(move |_, w, cx| {
             if !was_blind_drag_consumed() {
-                on_mask(w, cx);
+                on_mask(VaultAction::ToggleEditorPassMask, w, cx);
             }
         })
         .child(kit_icon(eye_icon, spx(s, 12.5), palette.text_muted))
@@ -829,9 +835,9 @@ pub(super) fn render_editor_card(
         .on_mouse_down(MouseButton::Left, |_, _, _| {
             reset_blind_drag_click_guard();
         })
-        .on_click(move |_, _, cx| {
+        .on_click(move |_, w, cx| {
             if !was_blind_drag_consumed() {
-                on_toggle_submit(cx);
+                on_toggle_submit(VaultAction::ToggleEditorSubmit, w, cx);
             }
         })
         .child(
@@ -1013,7 +1019,7 @@ pub(super) fn render_editor_card(
                         })
                         .on_click(move |_, w, cx| {
                             if !was_blind_drag_consumed() {
-                                on_cancel(w, cx);
+                                on_cancel(VaultAction::CancelEditor, w, cx);
                             }
                         })
                         .child(crate::t!("vault.cancel_btn").into_owned()),
@@ -1040,7 +1046,7 @@ pub(super) fn render_editor_card(
                         })
                         .on_click(move |_, w, cx| {
                             if !was_blind_drag_consumed() {
-                                on_save(w, cx);
+                                on_save(VaultAction::SaveEditor, w, cx);
                             }
                         })
                         .child(crate::t!("vault.save_encrypted_btn").into_owned()),

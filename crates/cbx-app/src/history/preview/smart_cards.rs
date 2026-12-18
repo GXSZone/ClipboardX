@@ -7,21 +7,18 @@ use cbx_engine::{compute_color_formats, parse_url_parts};
 use cbx_model::{ClipItem, ClipItemId, DsRadius, DsType};
 use cbx_ui_primitives::{
     ThemePalette, bento_subcard, contrasting_fg_for_hex, inter_font_family, mono_font_family,
-    parse_hex_str_hsla, spx, was_blind_drag_consumed,
+    parse_hex_str_hsla, reset_blind_drag_click_guard, spx, was_blind_drag_consumed,
 };
 use gpui_kit::prelude::*;
-use gpui_kit::{AnyElement, App, FontWeight, Hsla, SharedString, StyledText, div, hsla, px};
+use gpui_kit::{
+    AnyElement, App, FontWeight, Hsla, MouseButton, SharedString, StyledText, div, hsla, px,
+};
 
+use crate::i18n::is_zh_locale;
 use crate::platform_bridge::ui_weight_bold;
 
 use super::text_code::tokens_to_highlights;
 use super::{PreparedPreview, PreviewCallbacks, SnippetCopyAction};
-
-pub(super) fn is_zh_locale() -> bool {
-    crate::i18n::current_locale()
-        .to_ascii_lowercase()
-        .starts_with("zh")
-}
 
 pub(super) fn smart_card_header(
     title: &str,
@@ -92,6 +89,9 @@ pub(super) fn smart_card_primary_btn(
         .line_height(px(spx(ui_scale, 14.0)))
         .font_weight(ui_weight_bold())
         .text_color(palette.accent_on_primary)
+        .on_mouse_down(MouseButton::Left, |_, _, _| {
+            reset_blind_drag_click_guard();
+        })
         .on_click(move |_, _, cx| {
             if !was_blind_drag_consumed() {
                 on_click(cx);
@@ -133,6 +133,9 @@ pub(super) fn smart_card_secondary_btn(
             palette.accent_green_ink
         } else {
             palette.text_secondary
+        })
+        .on_mouse_down(MouseButton::Left, |_, _, _| {
+            reset_blind_drag_click_guard();
         })
         .on_click(move |_, _, cx| {
             if !was_blind_drag_consumed() {
@@ -240,6 +243,9 @@ pub(super) fn render_color_main(
                 .flex_col()
                 .justify_center()
                 .gap(px(spx(ui_scale, 2.0)))
+                .on_mouse_down(MouseButton::Left, |_, _, _| {
+                    reset_blind_drag_click_guard();
+                })
                 .on_click(move |_, _, cx| {
                     if !was_blind_drag_consumed() {
                         cb(cell_key_click.clone(), copy_val.clone(), cx);

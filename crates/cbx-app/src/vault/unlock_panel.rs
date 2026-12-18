@@ -14,7 +14,7 @@ use gpui_kit::{AnyElement, FontWeight, MouseButton, div, px};
 
 use crate::platform_bridge::ui_weight_bold;
 
-use super::{VaultCallbacks, VaultUiState, is_english_locale};
+use super::{VaultAction, VaultActionHandler, VaultUiState, is_english_locale};
 
 /// Properties governing the vault lock and passphrase initialization surface.
 #[derive(Clone, Copy, Debug)]
@@ -32,7 +32,7 @@ pub(super) fn render_locked_card(
     props: LockedCardProps,
     state: &VaultUiState,
     palette: &ThemePalette,
-    callbacks: &VaultCallbacks,
+    on_action: &VaultActionHandler,
 ) -> AnyElement {
     let s = props.ui_scale;
     let _ = props.policy;
@@ -62,10 +62,10 @@ pub(super) fn render_locked_card(
         "离线零上传 · 密钥内存经 Zeroizing 自动擦除"
     };
 
-    let on_unlock = Rc::clone(&callbacks.on_unlock_passphrase);
-    let on_trusted = Rc::clone(&callbacks.on_unlock_trusted);
-    let on_reset = Rc::clone(&callbacks.on_reset_vault);
-    let on_toggle_mask = Rc::clone(&callbacks.on_toggle_passphrase_mask);
+    let on_unlock = Rc::clone(on_action);
+    let on_trusted = Rc::clone(on_action);
+    let on_reset = Rc::clone(on_action);
+    let on_toggle_mask = Rc::clone(on_action);
 
     let eye_icon = if state.reveal_unlock_passphrase {
         KitIcon::EyeOff
@@ -135,7 +135,7 @@ pub(super) fn render_locked_card(
                 })
                 .on_click(move |_, win, cx| {
                     if !was_blind_drag_consumed() {
-                        on_toggle_mask(win, cx);
+                        on_toggle_mask(VaultAction::TogglePassphraseMask, win, cx);
                     }
                 })
                 .child(kit_icon(eye_icon, spx(s, 13.0), palette.text_muted)),
@@ -236,7 +236,7 @@ pub(super) fn render_locked_card(
                 })
                 .on_click(move |_, window, cx| {
                     if !was_blind_drag_consumed() {
-                        on_unlock(window, cx);
+                        on_unlock(VaultAction::UnlockPassphrase, window, cx);
                     }
                 })
                 .child(btn_label),
@@ -260,7 +260,7 @@ pub(super) fn render_locked_card(
                     })
                     .on_click(move |_, window, cx| {
                         if !was_blind_drag_consumed() {
-                            on_trusted(window, cx);
+                            on_trusted(VaultAction::UnlockTrusted, window, cx);
                         }
                     })
                     .child(crate::t!("vault.trusted_unlock_btn").into_owned()),
@@ -299,7 +299,7 @@ pub(super) fn render_locked_card(
                     })
                     .on_click(move |_, window, cx| {
                         if !was_blind_drag_consumed() {
-                            on_reset(window, cx);
+                            on_reset(VaultAction::ResetVault, window, cx);
                         }
                     })
                     .child(crate::t!("vault.reset_vault_btn").into_owned()),

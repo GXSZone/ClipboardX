@@ -1001,6 +1001,9 @@ impl HistoryPanel {
                     .line_height(px(spx(ui_scale, 14.0)))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(palette.text_secondary)
+                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                        reset_blind_drag_click_guard();
+                    })
                     .on_click(cx.listener(|this, _, win, cx| {
                         if !was_blind_drag_consumed() {
                             this.assign_multi_selected_group(None, win, cx);
@@ -1025,6 +1028,9 @@ impl HistoryPanel {
                     .line_height(px(spx(ui_scale, 14.0)))
                     .font_weight(ui_weight_bold())
                     .text_color(palette.accent_blue)
+                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                        reset_blind_drag_click_guard();
+                    })
                     .on_click(cx.listener(move |this, _, win, cx| {
                         if !was_blind_drag_consumed() {
                             this.assign_multi_selected_group(Some(gid), win, cx);

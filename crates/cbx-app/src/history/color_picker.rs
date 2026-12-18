@@ -350,6 +350,9 @@ impl HistoryPanel {
                     .line_height(px(spx(ui_scale, 13.0)))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(palette.text_secondary)
+                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                        reset_blind_drag_click_guard();
+                    })
                     .on_click(cx.listener(|this, _, _, cx| {
                         if !was_blind_drag_consumed() {
                             this.refresh_color_picker_at_cursor(cx);
@@ -439,6 +442,9 @@ impl HistoryPanel {
                             .line_height(px(spx(ui_scale, 14.0)))
                             .font_weight(FontWeight::MEDIUM)
                             .text_color(palette.text_secondary)
+                            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                reset_blind_drag_click_guard();
+                            })
                             .on_click(cx.listener(|this, _, win, cx| {
                                 if !was_blind_drag_consumed() {
                                     this.close_color_picker(win, cx);
@@ -463,6 +469,9 @@ impl HistoryPanel {
                             .line_height(px(spx(ui_scale, 14.0)))
                             .font_weight(ui_weight_bold())
                             .text_color(palette.accent_on_primary)
+                            .on_mouse_down(MouseButton::Left, |_, _, _| {
+                                reset_blind_drag_click_guard();
+                            })
                             .on_click(cx.listener(|this, _, win, cx| {
                                 if !was_blind_drag_consumed() {
                                     this.commit_active_color_picker(win, cx);

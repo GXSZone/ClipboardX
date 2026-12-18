@@ -363,6 +363,9 @@ impl HistoryPanel {
                     } else {
                         palette.text_muted
                     })
+                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                        reset_blind_drag_click_guard();
+                    })
                     .on_click(cx.listener(|this, _, win, cx| {
                         if !was_blind_drag_consumed() {
                             this.clear_tag_search_filters(Some(win), cx);
@@ -405,6 +408,9 @@ impl HistoryPanel {
                         palette.accent_blue
                     } else {
                         palette.text_secondary
+                    })
+                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                        reset_blind_drag_click_guard();
                     })
                     .on_click(cx.listener(move |this, _, win, cx| {
                         if !was_blind_drag_consumed() {
@@ -536,6 +542,9 @@ impl HistoryPanel {
                         .line_height(px(spx(ui_scale, 13.0)))
                         .font_weight(FontWeight::MEDIUM)
                         .text_color(palette.accent_blue_ink)
+                        .on_mouse_down(MouseButton::Left, |_, _, _| {
+                            reset_blind_drag_click_guard();
+                        })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !was_blind_drag_consumed() {
                                 this.remove_tag_from_item(target_item_id, &tag_name, cx);
@@ -583,6 +592,9 @@ impl HistoryPanel {
                     .line_height(px(spx(ui_scale, 13.0)))
                     .font_weight(FontWeight::MEDIUM)
                     .text_color(palette.accent_blue_ink)
+                    .on_mouse_down(MouseButton::Left, |_, _, _| {
+                        reset_blind_drag_click_guard();
+                    })
                     .on_click(cx.listener(|this, _, win, cx| {
                         if !was_blind_drag_consumed() {
                             this.commit_tag_input_add(win, cx);
@@ -637,6 +649,9 @@ impl HistoryPanel {
                             palette.accent_blue_ink
                         } else {
                             palette.text_secondary
+                        })
+                        .on_mouse_down(MouseButton::Left, |_, _, _| {
+                            reset_blind_drag_click_guard();
                         })
                         .on_click(cx.listener(move |this, _, _, cx| {
                             if !was_blind_drag_consumed() {

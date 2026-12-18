@@ -301,16 +301,11 @@ impl HistoryPanel {
         self.vault_ui.reveal_password = false;
         self.vault_ui.confirm_delete_id = None;
         self.revealed_vault_secret = None;
-        self.alias_editing_id = None;
-        self.group_editing_id = None;
-        self.confirm_clear_open = false;
-        self.scoped_clear_ids = None;
-        self.batch_group_modal_open = false;
+        self.close_inline_editors();
+        self.close_all_modals_and_popovers();
         if tab == FilterTab::Accounts {
             self.batch_manage_mode = false;
         }
-        self.color_picker = None;
-        let _ = self.stop_lan_drop_server();
         self.active_index = None;
         self.pointer_hovered_index = None;
         self.multi_selection.clear();
@@ -761,7 +756,7 @@ impl HistoryPanel {
             || (self.selected_item.is_none() && self.selected_vault.is_none())
         {
             self.active_index = Some(clamped);
-            self.alias_editing_id = None;
+            self.close_inline_editors();
             self.text_clean_popover_open = false;
             self.text_clean_hovered_kind = None;
             self.list_state.scroll_to_reveal_item(clamped);

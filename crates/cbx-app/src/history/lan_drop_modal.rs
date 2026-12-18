@@ -47,7 +47,17 @@ pub(crate) struct LanDropModalState {
     _countdown_task: Option<Task<()>>,
 }
 
+impl Drop for LanDropModalState {
+    fn drop(&mut self) {
+        self.server.stop();
+    }
+}
+
 impl LanDropModalState {
+    pub(super) fn has_pending_received(&self) -> bool {
+        self.received_count.load(Ordering::Acquire) > self.last_synced_received
+    }
+
     fn remaining_seconds(&self, now: Instant) -> u64 {
         let rem = self.server.expires_at().saturating_duration_since(now);
         let millis = rem.as_millis();
