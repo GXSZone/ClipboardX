@@ -68,6 +68,7 @@ fn governance_files_brand_assets_and_forbidden_dirs_check() {
         "assets/brand/app_icon.svg",
         "assets/brand/app_icon_256.png",
         "assets/brand/app_icon_1024.png",
+        "assets/brand/app_icon_macos_1024.png",
         "assets/brand/clipboardx.ico",
         "assets/brand/tray_icon_64.png",
         "assets/brand/tray_icon_macos_template.svg",
@@ -78,6 +79,13 @@ fn governance_files_brand_assets_and_forbidden_dirs_check() {
             "required governance or brand file missing: {required}"
         );
     }
+
+    let release_workflow =
+        fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap_or_default();
+    assert!(
+        release_workflow.contains("BASE_PNG=\"assets/brand/app_icon_macos_1024.png\""),
+        "macOS release packaging must generate AppIcon.icns from assets/brand/app_icon_macos_1024.png"
+    );
 
     assert!(
         !root.join("docs/superpowers").exists(),

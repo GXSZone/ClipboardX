@@ -248,7 +248,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p dist ClipboardX.iconset
-          BASE_PNG="assets/brand/app_icon_1024.png"
+          BASE_PNG="assets/brand/app_icon_macos_1024.png"
           for sz in 16 32 128 256 512; do
             sips -z $sz $sz "$BASE_PNG" --out "ClipboardX.iconset/icon_${sz}x${sz}.png"
             sz2=$((sz * 2))
