@@ -367,4 +367,58 @@ mod tests {
         assert_eq!(map_macos_tray_menu_id(MENU_ID_QUIT), Some(TrayAction::Quit));
         assert_eq!(map_macos_tray_menu_id("unknown"), None);
     }
+
+    #[test]
+    fn macos_app_icon_asset_respects_apple_hig_safe_area_padding() -> Result<(), PlatformError> {
+        let icon_bytes = include_bytes!("../../../../assets/brand/app_icon_macos_1024.png");
+        let rgba = image::load_from_memory(icon_bytes)
+            .map_err(|err| {
+                PlatformError::Tray(format!("failed to decode macOS app icon PNG: {err}"))
+            })?
+            .to_rgba8();
+        let (width, height) = rgba.dimensions();
+        assert_eq!((width, height), (1024, 1024));
+
+        let mut min_x = width;
+        let mut min_y = height;
+        let mut max_x = 0u32;
+        let mut max_y = 0u32;
+        let mut opaque_found = false;
+
+        for (x, y, pixel) in rgba.enumerate_pixels() {
+            if pixel[3] > 0 {
+                opaque_found = true;
+                min_x = min_x.min(x);
+                min_y = min_y.min(y);
+                max_x = max_x.max(x);
+                max_y = max_y.max(y);
+            }
+        }
+
+        assert!(opaque_found, "macOS app icon must contain visible pixels");
+
+        let left_margin = min_x;
+        let top_margin = min_y;
+        let right_margin = width - 1 - max_x;
+        let bottom_margin = height - 1 - max_y;
+        assert!(
+            left_margin >= 90 && top_margin >= 90 && right_margin >= 90 && bottom_margin >= 90,
+            "macOS app icon must keep >= 90px transparent HIG safe-area padding on all sides; got L={left_margin}, T={top_margin}, R={right_margin}, B={bottom_margin}"
+        );
+
+        let content_width = max_x - min_x + 1;
+        let content_height = max_y - min_y + 1;
+        assert!(
+            (800..=844).contains(&content_width) && (800..=844).contains(&content_height),
+            "macOS app icon foreground span should match the 824x824 Apple HIG grid; got {content_width}x{content_height}"
+        );
+
+        let horiz_diff = left_margin.abs_diff(right_margin);
+        let vert_diff = top_margin.abs_diff(bottom_margin);
+        assert!(
+            horiz_diff <= 2 && vert_diff <= 2,
+            "macOS app icon foreground must remain centered; horizontal diff={horiz_diff}, vertical diff={vert_diff}"
+        );
+        Ok(())
+    }
 }
