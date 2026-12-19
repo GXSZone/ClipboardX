@@ -227,8 +227,11 @@ pub(super) fn compute_logical_popup_bounds(
     (logical_rect_to_bounds(rect), on_left)
 }
 
-/// Synchronizes the native custom shadow hit-test region for `window` at `visual_radius`.
-pub(super) fn sync_native_shadow_region(window: &Window, visual_radius: f32) {
+/// Synchronizes the native custom shadow hit-test region and Wayland client corner radii for
+/// `window` at `visual_radius`.
+pub(super) fn sync_native_shadow_region(window: &mut Window, visual_radius: f32) {
+    window.set_client_inset(gpui_kit::px(0.0));
+    window.set_client_corner_radii(gpui_kit::Corners::all(gpui_kit::px(visual_radius.max(0.0))));
     sync_native_shadow_region_scaled(window.scale_factor(), visual_radius);
 }
 

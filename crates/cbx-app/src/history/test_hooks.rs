@@ -163,7 +163,7 @@ mod regression_tests {
 
     use cbx_model::{ClipItemId, FilterTab};
     use cbx_shell_fsm::FocusTarget;
-    use gpui_kit::{AppContext, Entity, Styled, VisualTestContext, px, size};
+    use gpui_kit::{AppContext, Entity, VisualTestContext, px, size};
 
     use super::*;
     use crate::headless_ui_tests::{IsolatedTestDir, acquire_headless_ui_test_lock, ingest_text};
@@ -216,7 +216,7 @@ mod regression_tests {
         let handle = cx.open_window(size(px(760.0), px(520.0)), move |window, cx| {
             let panel = cx.new(|cx| HistoryPanel::new(rt, Rc::new(|_| {}), window, cx));
             *capture.borrow_mut() = Some(panel.clone());
-            gpui_kit::base::Root::new(panel, window, cx).bg(gpui_kit::transparent_black())
+            cbx_ui_primitives::BorderlessWindowRoot::new(panel, window, cx)
         });
         let mut vcx = VisualTestContext::from_window(handle.into(), cx);
         let Some(panel) = slot.borrow().clone() else {

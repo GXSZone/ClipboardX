@@ -447,6 +447,18 @@ fn cbx_app_enforces_single_focus_driver_single_storage_boundary_and_binary_name(
                     );
                 }
             }
+            if !rel.starts_with("headless_") {
+                assert!(
+                    !line.contains("request_decorations(WindowDecorations::Server)"),
+                    "requesting Wayland server decorations reintroduces KWin titlebars/borders at {rel}:{}",
+                    idx + 1
+                );
+                assert!(
+                    !line.contains("gpui_kit::base::Root::new"),
+                    "use `mount_borderless_window_root` / `BorderlessWindowRoot` instead of `gpui_kit::base::Root::new` (avoids 20px Linux WindowBorder inset) at {rel}:{}",
+                    idx + 1
+                );
+            }
         }
     }
 }

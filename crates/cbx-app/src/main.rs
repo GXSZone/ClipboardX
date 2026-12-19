@@ -47,14 +47,12 @@ use cbx_engine::{AppPaths, ConfigStore};
 use cbx_model::{CapturedClipboardEvent, ClipboardPayload, LayoutSpec, UpdateClient, WindowRole};
 use cbx_ui_primitives::{AppAssets, ensure_embedded_fonts_registered, init_gpui_kit_with_fonts};
 use cbx_updater::{GitHubUpdateClient, begin_startup_session, handle_updater_cli_args};
-use gpui_kit::{
-    AppContext, Bounds, QuitMode, Styled, WindowBounds, WindowOptions, point, px, size,
-};
+use gpui_kit::{AppContext, Bounds, QuitMode, WindowBounds, WindowOptions, point, px, size};
 
 use crate::daemon::launch;
 use crate::platform_bridge::{
-    apply_borderless_window_chrome, global_platform_bundle, resolve_window_role_app_id,
-    restore_borderless_window_decorations, should_remember_window_on_launch, window_shadow_margin,
+    apply_borderless_window_chrome, global_platform_bundle, mount_borderless_window_root,
+    resolve_window_role_app_id, should_remember_window_on_launch, window_shadow_margin,
 };
 use crate::runtime::AppRuntime;
 use crate::shell::{AppWorkspaceView, ShellController};
@@ -301,7 +299,6 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
             let first_task = cx.update(|cx| {
                 ensure_embedded_fonts_registered(cx);
                 cx.open_window(make_smoke_options(&compositor), move |window, cx| {
-                    restore_borderless_window_decorations(window, cx.compositor_name());
                     frame_first.remember_main_window();
                     let scale = window.scale_factor().max(0.5);
                     frame_first.configure_custom_shadow_window(
@@ -309,10 +306,7 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
                         (LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
                     );
                     let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt_first, window, cx));
-                    cx.new(|cx| {
-                        gpui_kit::base::Root::new(view, window, cx)
-                            .bg(gpui_kit::transparent_black())
-                    })
+                    mount_borderless_window_root(view, LayoutSpec::WINDOW_RADIUS, window, cx)
                 })
             });
 
@@ -377,7 +371,6 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
                 let frame_second = Arc::clone(&rt_for_cycle.platform.window_frame);
                 let comp = cx.compositor_name().to_owned();
                 cx.open_window(make_smoke_options(&comp), move |window, cx| {
-                    restore_borderless_window_decorations(window, cx.compositor_name());
                     frame_second.remember_main_window();
                     let scale = window.scale_factor().max(0.5);
                     frame_second.configure_custom_shadow_window(
@@ -385,10 +378,7 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
                         (LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
                     );
                     let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt_second, window, cx));
-                    cx.new(|cx| {
-                        gpui_kit::base::Root::new(view, window, cx)
-                            .bg(gpui_kit::transparent_black())
-                    })
+                    mount_borderless_window_root(view, LayoutSpec::WINDOW_RADIUS, window, cx)
                 })
             });
 

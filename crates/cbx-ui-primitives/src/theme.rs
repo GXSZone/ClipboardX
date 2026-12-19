@@ -586,6 +586,7 @@ pub fn init_gpui_kit_with_fonts(cx: &mut App) {
         cx.set_global(theme);
     }
     gpui_kit::init(cx);
+    crate::init_borderless_window_root_keybindings(cx);
 }
 
 /// Synchronizes `gpui-component` global theme tokens so embedded controls

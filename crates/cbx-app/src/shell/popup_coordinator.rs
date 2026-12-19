@@ -17,7 +17,6 @@ use cbx_shell_fsm::{
     evaluate_fullscreen_capsule_action, next_hover_bridge_action,
 };
 use cbx_ui_primitives::is_blind_dragging;
-use gpui_kit::prelude::*;
 use gpui_kit::{
     AnyWindowHandle, App, AppContext, Bounds, Entity, WindowBounds, WindowKind, WindowOptions,
     point, px, size,
@@ -28,7 +27,7 @@ use crate::history::preview::PreparedPreview;
 use crate::image_registry::release_gpu_image;
 use crate::platform_bridge::{
     apply_borderless_window_chrome, hover_popup_canvas_size, hover_popup_shadow_margin,
-    resolve_window_role_app_id, restore_borderless_window_decorations, window_shadow_margin,
+    mount_borderless_window_root, resolve_window_role_app_id, window_shadow_margin,
 };
 use crate::runtime::UiEvent;
 use crate::shell::effect_executor::{
@@ -816,15 +815,12 @@ impl ShellController {
         };
         cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
         let open_task = cx.open_window(options, move |window, cx| {
-            restore_borderless_window_decorations(window, cx.compositor_name());
             plat_register.window_focus.register_hover_preview_window();
             let view = cx.new(|cx| {
                 HoverPreviewPopupView::new(runtime, initial_spec, hover_op_gen, window, cx)
             });
             *built_view_capture.borrow_mut() = Some(view.clone());
-            cx.new(|cx| {
-                gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
-            })
+            mount_borderless_window_root(view, 12.0, window, cx)
         });
 
         let weak_ctrl = self.weak_self.clone();
@@ -963,7 +959,6 @@ impl ShellController {
         let plat_register = Arc::clone(&platform);
         cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
         let open_task = cx.open_window(options, move |window, cx| {
-            restore_borderless_window_decorations(window, cx.compositor_name());
             plat_register.window_focus.register_tray_popup_window();
             let scale = window.scale_factor();
             let phys_w = (menu_w * scale).round() as i32;
@@ -989,9 +984,7 @@ impl ShellController {
                     cx,
                 )
             });
-            cx.new(|cx| {
-                gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
-            })
+            mount_borderless_window_root(view, 12.0, window, cx)
         });
 
         let weak_ctrl = self.weak_self.clone();
@@ -1118,7 +1111,6 @@ impl ShellController {
 
         cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
         let open_task = cx.open_window(options, move |window, cx| {
-            restore_borderless_window_decorations(window, cx.compositor_name());
             schedule_pin_sticker_window_config(cx);
             let on_close = Rc::new(move |sid: u64, _cx: &mut App| {
                 let _ = close_tx.send(sid);
@@ -1126,9 +1118,7 @@ impl ShellController {
             });
             let view = cx.new(|cx| PinStickerView::new(runtime, payload, on_close, window, cx));
             *built_view_capture.borrow_mut() = Some(view.clone());
-            cx.new(|cx| {
-                gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
-            })
+            mount_borderless_window_root(view, cbx_model::LayoutSpec::WINDOW_RADIUS, window, cx)
         });
 
         let weak_ctrl = self.weak_self.clone();
