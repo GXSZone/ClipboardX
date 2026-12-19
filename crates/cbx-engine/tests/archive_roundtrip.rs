@@ -242,7 +242,7 @@ fn counterexample_tampering_manifest_source_os_fails_v2_aead_authentication() ->
     std::io::Read::read_to_end(&mut orig_zip.by_name("payload.enc")?, &mut payload_enc)?;
 
     let mut manifest_json: serde_json::Value = serde_json::from_slice(&manifest_raw)?;
-    assert_eq!(manifest_json["format_version"], serde_json::json!(2));
+    assert_eq!(manifest_json["format_version"], serde_json::json!(3));
     manifest_json["source_os"] = serde_json::Value::Null;
     let tampered_manifest = serde_json::to_vec(&manifest_json)?;
 
@@ -431,6 +431,18 @@ fn counterexample_cbx_v2_archive_roundtrips_large_richtext_formats_tags_and_deri
     let exp = CbxArchive::export_to_path(&cbx_path, &src_history, None, Some(b"v2-pass-2026"))?;
     assert_eq!(exp.history_exported, 1);
     assert!(exp.blobs_exported >= 2);
+    {
+        let zf = fs::File::open(&cbx_path)?;
+        let mut z = zip::ZipArchive::new(zf)?;
+        let mut enc_blob_entries = 0usize;
+        for idx in 0..z.len() {
+            let name = z.by_index(idx)?.name().to_owned();
+            if name.starts_with("blobs/") && name.ends_with(".enc") {
+                enc_blob_entries += 1;
+            }
+        }
+        assert_eq!(enc_blob_entries, exp.blobs_exported);
+    }
 
     let dst_blobs = BlobStore::new(dst_dir.join("blobs"))?;
     let dst_history = HistoryStore::open(&dst_dir.join("history.db"), Arc::new(dst_blobs))?;

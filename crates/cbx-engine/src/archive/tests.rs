@@ -1,0 +1,451 @@
+use super::codec::SALT_LEN;
+
+use std::io::Cursor;
+use std::path::PathBuf;
+use std::sync::Arc;
+
+use cbx_model::{SecretStore, StorageError};
+use cbx_storage::BlobStore;
+use cbx_storage::VaultStore;
+
+use super::*;
+
+struct TestSecretStore;
+
+impl SecretStore for TestSecretStore {
+    fn get_or_create_master_key(&self) -> Result<Zeroizing<Vec<u8>>, StorageError> {
+        Ok(Zeroizing::new(vec![0x11; 32]))
+    }
+
+    fn save_vault_trusted_dek(&self, _: &[u8]) -> Result<(), StorageError> {
+        Ok(())
+    }
+
+    fn load_vault_trusted_dek(&self) -> Result<Option<Zeroizing<Vec<u8>>>, StorageError> {
+        Ok(None)
+    }
+
+    fn clear_vault_trusted_dek(&self) -> Result<(), StorageError> {
+        Ok(())
+    }
+}
+
+fn temp_archive_dir(label: &str) -> Result<PathBuf, std::io::Error> {
+    let dir = std::env::temp_dir().join(format!(
+        "cbx_archive_unit_{label}_{}_{}",
+        std::process::id(),
+        rand::random::<u64>()
+    ));
+    fs::create_dir_all(&dir)?;
+    Ok(dir)
+}
+
+fn open_test_history(dir: &Path) -> Result<HistoryStore, Box<dyn std::error::Error>> {
+    let blobs = BlobStore::new(dir.join("blobs"))?;
+    Ok(HistoryStore::open(
+        &dir.join("history.db"),
+        Arc::new(blobs),
+    )?)
+}
+
+fn write_test_zip(
+    path: &Path,
+    entries: &[(&str, &[u8])],
+) -> Result<(), Box<dyn std::error::Error>> {
+    let file = File::create(path)?;
+    let mut zip = ZipWriter::new(file);
+    let opts = SimpleFileOptions::default().compression_method(CompressionMethod::Deflated);
+    for (name, content) in entries {
+        zip.start_file(*name, opts)?;
+        zip.write_all(content)?;
+    }
+    zip.finish()?;
+    Ok(())
+}
+
+#[test]
+fn read_zip_entry_bounded_rejects_oversized_stream_and_allows_exact_limit()
+-> Result<(), Box<dyn std::error::Error>> {
+    let exact = vec![b'x'; 4096];
+    let mut exact_cursor = Cursor::new(exact.clone());
+    let ok = read_zip_entry_bounded(&mut exact_cursor, "payload.json", 4096)?;
+    assert_eq!(ok, exact);
+
+    // An infinite stream must terminate immediately at max_bytes + 1 without OOM.
+    let mut infinite = std::io::repeat(b'A');
+    let err = read_zip_entry_bounded(&mut infinite, "payload.json", 4096);
+    assert!(matches!(err, Err(ArchiveError::InvalidFormat(_))));
+    Ok(())
+}
+
+#[test]
+fn import_rejects_oversized_manifest_and_payload_zip_bombs()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = temp_archive_dir("zip_bomb")?;
+    let history = open_test_history(&dir.join("db"))?;
+
+    // 1. Oversized manifest.json (> 1 MiB uncompressed, highly compressed in ZIP).
+    let huge_manifest_path = dir.join("manifest_bomb.cbx");
+    let huge_manifest = vec![b' '; (MAX_MANIFEST_BYTES as usize) + 64];
+    write_test_zip(&huge_manifest_path, &[("manifest.json", &huge_manifest)])?;
+    let manifest_err = CbxArchive::import_from_path(&huge_manifest_path, &history, None, None);
+    assert!(matches!(
+        manifest_err,
+        Err(ClipboardXError::Archive(ArchiveError::InvalidFormat(ref msg)))
+            if msg.contains("exceeds maximum allowed size")
+    ));
+
+    // 2. Oversized plaintext payload.json rejected via configurable payload limit.
+    let plain_manifest = serde_json::to_vec(&CbxManifest {
+        format_version: 1,
+        created_at_ms: 0,
+        encrypted: false,
+        history_count: 0,
+        group_count: 0,
+        vault_count: 0,
+        blob_count: 0,
+        includes_config: false,
+        source_os: None,
+        salt_hex: None,
+        nonce_hex: None,
+    })?;
+    let huge_plain = vec![b' '; 64 * 1024];
+    let plain_bomb_path = dir.join("plain_payload_bomb.cbx");
+    write_test_zip(
+        &plain_bomb_path,
+        &[
+            ("manifest.json", &plain_manifest),
+            ("payload.json", &huge_plain),
+        ],
+    )?;
+    let plain_err = CbxArchive::import_from_path_with_limits(
+        &plain_bomb_path,
+        &history,
+        None,
+        None,
+        MAX_MANIFEST_BYTES,
+        1024,
+    );
+    assert!(matches!(
+        plain_err,
+        Err(ClipboardXError::Archive(ArchiveError::InvalidFormat(ref msg)))
+            if msg.contains("exceeds maximum allowed size")
+    ));
+
+    // 3. Oversized encrypted payload.enc rejected before AEAD decryption.
+    let enc_manifest = serde_json::to_vec(&CbxManifest {
+        format_version: 1,
+        created_at_ms: 0,
+        encrypted: true,
+        history_count: 0,
+        group_count: 0,
+        vault_count: 0,
+        blob_count: 0,
+        includes_config: false,
+        source_os: None,
+        salt_hex: Some(hex::encode([0xAAu8; SALT_LEN])),
+        nonce_hex: Some(hex::encode([0xBBu8; NONCE_LEN])),
+    })?;
+    let enc_bomb_path = dir.join("enc_payload_bomb.cbx");
+    write_test_zip(
+        &enc_bomb_path,
+        &[
+            ("manifest.json", &enc_manifest),
+            ("payload.enc", &huge_plain),
+        ],
+    )?;
+    let enc_err = CbxArchive::import_from_path_with_limits(
+        &enc_bomb_path,
+        &history,
+        None,
+        Some(b"test-pass"),
+        MAX_MANIFEST_BYTES,
+        1024,
+    );
+    assert!(matches!(
+        enc_err,
+        Err(ClipboardXError::Archive(ArchiveError::InvalidFormat(ref msg)))
+            if msg.contains("exceeds maximum allowed size")
+    ));
+
+    let _ = fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[test]
+fn export_uses_unique_temp_and_exports_over_2000_vault_entries_cleanly()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = temp_archive_dir("vault_over_2000")?;
+    let src_dir = dir.join("src");
+    let dst_dir = dir.join("dst");
+    let cbx_path = dir.join("all_vault.cbx");
+
+    let src_history = open_test_history(&src_dir)?;
+    let src_vault = VaultService::new(
+        VaultStore::new(src_dir.join("vault.db")),
+        Arc::new(TestSecretStore),
+    );
+    src_vault.init_with_passphrase(b"pass-2026", false)?;
+
+    const TOTAL_VAULT: usize = 2_005;
+    for i in 0..TOTAL_VAULT {
+        src_vault.create_entry(&VaultEntryDraft::basic(
+            format!("Site-{i:04}"),
+            format!("user-{i:04}@example.com"),
+            format!("pw-{i:04}"),
+            "",
+            false,
+        ))?;
+    }
+
+    let export_stats = CbxArchive::export_to_path(
+        &cbx_path,
+        &src_history,
+        Some(&src_vault),
+        Some(b"vault-bulk-pass-2026"),
+    )?;
+    assert!(export_stats.encrypted);
+    assert!(!export_stats.vault_skipped_unencrypted);
+    assert_eq!(export_stats.vault_exported, TOTAL_VAULT);
+
+    for entry in fs::read_dir(&dir)? {
+        let entry = entry?;
+        let name = entry.file_name().to_string_lossy().into_owned();
+        assert!(
+            !name.ends_with(".tmp"),
+            "unexpected leftover temp archive file: {name}"
+        );
+    }
+
+    let dst_history = open_test_history(&dst_dir)?;
+    let dst_vault = VaultService::new(
+        VaultStore::new(dst_dir.join("vault.db")),
+        Arc::new(TestSecretStore),
+    );
+    dst_vault.init_with_passphrase(b"pass-2026", false)?;
+
+    let import_stats = CbxArchive::import_from_path(
+        &cbx_path,
+        &dst_history,
+        Some(&dst_vault),
+        Some(b"vault-bulk-pass-2026"),
+    )?;
+    assert_eq!(import_stats.vault_imported, TOTAL_VAULT);
+    assert_eq!(dst_vault.export_all_entries()?.len(), TOTAL_VAULT);
+
+    // Second import must deduplicate all 2005 entries cleanly.
+    let second = CbxArchive::import_from_path(
+        &cbx_path,
+        &dst_history,
+        Some(&dst_vault),
+        Some(b"vault-bulk-pass-2026"),
+    )?;
+    assert_eq!(second.vault_imported, 0);
+
+    let _ = fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[test]
+fn cbx_archive_roundtrips_portable_config_strips_machine_fields_and_is_fault_tolerant()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = temp_archive_dir("portable_config")?;
+    let src_history = open_test_history(&dir.join("src"))?;
+    let dst_history = open_test_history(&dir.join("dst"))?;
+
+    let mut cfg = AppConfig::default();
+    cfg.portable.locale = cbx_model::Locale::EnUs;
+    cfg.portable.ui_scale_percent = 125;
+    cfg.portable.mask_sensitive_preview = false;
+    cfg.window.remembered_window_origin = Some((1920, 420));
+    cfg.window.remembered_window_height = Some(680.0);
+    cfg.window.remembered_slim_width = Some(380.0);
+    cfg.window.remembered_dual_width = Some(860.0);
+    cfg.window.hover_preview_height = Some(300.0);
+    cfg.local.ignored_update_version = Some("9.9.9".to_owned());
+
+    // 1. Encrypted archive bundles PortablePreferences only and restores them cleanly.
+    let enc_path = dir.join("with_config_enc.cbx");
+    let exp = CbxArchive::export_to_path_with_config(
+        &enc_path,
+        &src_history,
+        None,
+        Some(&cfg),
+        Some(b"cfg-pass-2026"),
+    )?;
+    assert!(exp.config_exported);
+    assert!(exp.encrypted);
+
+    let (imp, restored_opt) = CbxArchive::import_from_path_with_config(
+        &enc_path,
+        &dst_history,
+        None,
+        Some(b"cfg-pass-2026"),
+    )?;
+    assert!(imp.config_imported);
+    let restored = restored_opt.ok_or("expected restored PortablePreferences")?;
+    assert_eq!(restored.locale, cbx_model::Locale::EnUs);
+    assert_eq!(restored.ui_scale_percent, 125);
+    assert!(!restored.mask_sensitive_preview);
+
+    // 2. Legacy archive without `includes_config` or `app_config` stays compatible.
+    let legacy_path = dir.join("legacy.cbx");
+    let legacy_manifest = br#"{"format_version":1,"created_at_ms":1,"encrypted":false,"history_count":0,"group_count":0,"vault_count":0,"salt_hex":null,"nonce_hex":null}"#;
+    let legacy_payload = br#"{"groups":[],"history_items":[],"vault_entries":[],"blobs_raw":{}}"#;
+    write_test_zip(
+        &legacy_path,
+        &[
+            ("manifest.json", legacy_manifest),
+            ("payload.json", legacy_payload),
+        ],
+    )?;
+    let (legacy_stats, legacy_cfg) =
+        CbxArchive::import_from_path_with_config(&legacy_path, &dst_history, None, None)?;
+    assert!(!legacy_stats.config_imported);
+    assert!(legacy_cfg.is_none());
+
+    // 3. Partially corrupt `app_config` degrades gracefully without failing import.
+    let partial_corrupt_path = dir.join("partial_corrupt_cfg.cbx");
+    let partial_payload = serde_json::to_vec(&serde_json::json!({
+        "groups": [],
+        "history_items": [],
+        "vault_entries": [],
+        "blobs_raw": {},
+        "app_config": {
+            "locale": "en-US",
+            "mask_sensitive_preview": false,
+            "ui_scale_percent": "not-a-number",
+            "theme_mode": "unknown_future_variant",
+            "remembered_window_origin": [100, 200],
+            "ignored_update_version": "1.2.3"
+        }
+    }))?;
+    write_test_zip(
+        &partial_corrupt_path,
+        &[
+            ("manifest.json", legacy_manifest),
+            ("payload.json", &partial_payload),
+        ],
+    )?;
+    let (partial_stats, partial_cfg_opt) =
+        CbxArchive::import_from_path_with_config(&partial_corrupt_path, &dst_history, None, None)?;
+    assert!(partial_stats.config_imported);
+    let partial_cfg = partial_cfg_opt.ok_or("expected partial restored preferences")?;
+    assert_eq!(partial_cfg.locale, cbx_model::Locale::EnUs);
+    assert!(!partial_cfg.mask_sensitive_preview);
+    assert_eq!(partial_cfg.ui_scale_percent, AppConfig::UI_SCALE_DEFAULT);
+
+    // 4. Completely malformed non-object `app_config` is ignored without failing import.
+    let non_obj_path = dir.join("non_object_cfg.cbx");
+    let non_obj_payload = serde_json::to_vec(&serde_json::json!({
+        "groups": [],
+        "history_items": [],
+        "vault_entries": [],
+        "blobs_raw": {},
+        "app_config": 12345
+    }))?;
+    write_test_zip(
+        &non_obj_path,
+        &[
+            ("manifest.json", legacy_manifest),
+            ("payload.json", &non_obj_payload),
+        ],
+    )?;
+    let (non_obj_stats, non_obj_cfg) =
+        CbxArchive::import_from_path_with_config(&non_obj_path, &dst_history, None, None)?;
+    assert!(!non_obj_stats.config_imported);
+    assert!(non_obj_cfg.is_none());
+
+    let _ = fs::remove_dir_all(dir);
+    Ok(())
+}
+
+#[test]
+fn cross_os_archive_config_merge_preserves_local_hotkeys_and_allows_same_os_custom_hotkeys()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = temp_archive_dir("cross_os_hotkeys")?;
+    let src_history = open_test_history(&dir.join("src"))?;
+    let dst_history = open_test_history(&dir.join("dst"))?;
+
+    // 1. Archive exported on macOS (`Cmd+Shift+V`) imported onto Windows preserves Windows hotkeys.
+    let mut mac_cfg = AppConfig::default_for_os(OsKind::MacOs);
+    mac_cfg.portable.locale = cbx_model::Locale::EnUs;
+    mac_cfg.portable.ui_scale_percent = 120;
+    mac_cfg.portable.compact_hotkey = "Cmd+\\".to_owned();
+    mac_cfg.portable.pause_hotkey = "Cmd+Opt+P".to_owned();
+
+    let mac_cbx = dir.join("from_macos.cbx");
+    CbxArchive::export_to_path_with_config_for_os(
+        &mac_cbx,
+        &src_history,
+        None,
+        Some(&mac_cfg),
+        None,
+        OsKind::MacOs,
+    )?;
+    let (mac_stats, mac_imported_opt) =
+        CbxArchive::import_from_path_with_config(&mac_cbx, &dst_history, None, None)?;
+    assert_eq!(mac_stats.source_os, Some(OsKind::MacOs));
+    let mac_imported = mac_imported_opt.ok_or("expected imported preferences")?;
+
+    let mut win_local = AppConfig::default_for_os(OsKind::Windows);
+    win_local.window.remembered_window_origin = Some((300, 180));
+    win_local.local.ignored_update_version = Some("0.7.4".to_owned());
+
+    let merged_on_win = merge_imported_preferences_for_os(
+        &win_local,
+        mac_imported.clone(),
+        mac_stats.source_os,
+        OsKind::Windows,
+    );
+    assert_eq!(merged_on_win.portable.locale, cbx_model::Locale::EnUs);
+    assert_eq!(merged_on_win.portable.ui_scale_percent, 120);
+    assert_eq!(merged_on_win.portable.toggle_hotkey, "Alt+V");
+    assert_eq!(merged_on_win.portable.compact_hotkey, "Ctrl+\\");
+    assert_eq!(merged_on_win.portable.pause_hotkey, "Ctrl+Alt+P");
+    assert_eq!(
+        merged_on_win.window.remembered_window_origin,
+        Some((300, 180))
+    );
+    assert_eq!(
+        merged_on_win.local.ignored_update_version.as_deref(),
+        Some("0.7.4")
+    );
+
+    // 2. Same-OS import (macOS -> macOS) applies customized macOS hotkeys cleanly.
+    let mac_local = AppConfig::default_for_os(OsKind::MacOs);
+    let merged_same_mac = merge_imported_preferences_for_os(
+        &mac_local,
+        mac_imported,
+        mac_stats.source_os,
+        OsKind::MacOs,
+    );
+    assert_eq!(merged_same_mac.portable.toggle_hotkey, "Cmd+Shift+V");
+    assert_eq!(merged_same_mac.portable.compact_hotkey, "Cmd+\\");
+    assert_eq!(merged_same_mac.portable.pause_hotkey, "Cmd+Opt+P");
+
+    // 3. Legacy archive without `source_os` carrying Windows `Alt+V` or `Win+V` imported onto macOS
+    //    preserves local macOS `Cmd+Shift+V`; legacy `Cmd+Shift+V` imported onto Linux preserves `Alt+V`.
+    let mut legacy_win_prefs = PortablePreferences::default_for_os(OsKind::Windows);
+    legacy_win_prefs.pause_hotkey = "Win+Alt+P".to_owned();
+    let merged_legacy_on_mac =
+        merge_imported_preferences_for_os(&mac_local, legacy_win_prefs, None, OsKind::MacOs);
+    assert_eq!(merged_legacy_on_mac.portable.toggle_hotkey, "Cmd+Shift+V");
+    assert_eq!(merged_legacy_on_mac.portable.pause_hotkey, "Ctrl+Alt+P");
+
+    let linux_local = AppConfig::default_for_os(OsKind::Linux);
+    let merged_legacy_mac_on_linux =
+        merge_imported_preferences_for_os(&linux_local, mac_cfg.portable, None, OsKind::Linux);
+    assert_eq!(merged_legacy_mac_on_linux.portable.toggle_hotkey, "Alt+V");
+    assert_eq!(
+        merged_legacy_mac_on_linux.portable.compact_hotkey,
+        "Ctrl+\\"
+    );
+    assert_eq!(
+        merged_legacy_mac_on_linux.portable.pause_hotkey,
+        "Ctrl+Alt+P"
+    );
+
+    let _ = fs::remove_dir_all(dir);
+    Ok(())
+}

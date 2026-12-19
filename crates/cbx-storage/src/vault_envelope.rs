@@ -1,23 +1,21 @@
 //! Argon2id + XChaCha20-Poly1305 passphrase envelope sealing and owner-only permission helpers
-//! for the encrypted account vault (`vault.key.json`).
+//! for the encrypted account vault (`vault.key.json`), backed by [`crate::aead_envelope`].
 
 use std::fs;
 use std::path::Path;
 
-use argon2::{Algorithm, Argon2, Params, Version};
 use cbx_model::StorageError;
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use rand::Rng;
 use serde::{Deserialize, Serialize};
 use zeroize::Zeroizing;
 
+use crate::aead_envelope::{
+    AEAD_KEY_LEN, AEAD_NONCE_LEN, AeadEnvelope, AeadEnvelopeKey, generate_aead_nonce,
+    generate_aead_salt, validate_aead_passphrase,
+};
 use crate::fs_atomic::write_bytes_atomic_owner_only;
 
-pub(crate) const DEK_LEN: usize = 32;
+pub(crate) const DEK_LEN: usize = AEAD_KEY_LEN;
 const ENVELOPE_AAD: &[u8] = b"clipboardx.vault.envelope.v1";
-const SALT_LEN: usize = 16;
-const NONCE_LEN: usize = 24;
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 struct PassphraseEnvelope {
@@ -28,21 +26,7 @@ struct PassphraseEnvelope {
 }
 
 pub(crate) fn validate_passphrase(passphrase: &[u8]) -> Result<(), StorageError> {
-    if passphrase.len() < 4 {
-        return Err(StorageError::VaultPassphraseTooShort);
-    }
-    Ok(())
-}
-
-fn derive_kek(passphrase: &[u8], salt: &[u8]) -> Result<Zeroizing<[u8; DEK_LEN]>, StorageError> {
-    let params = Params::new(64 * 1024, 3, 1, Some(DEK_LEN))
-        .map_err(|err| StorageError::Crypto(format!("invalid argon2 params: {err}")))?;
-    let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-    let mut kek = Zeroizing::new([0u8; DEK_LEN]);
-    argon2
-        .hash_password_into(passphrase, salt, &mut *kek)
-        .map_err(|err| StorageError::Crypto(format!("argon2id KDF failed: {err}")))?;
-    Ok(kek)
+    validate_aead_passphrase(passphrase)
 }
 
 pub(crate) fn write_passphrase_envelope(
@@ -55,23 +39,10 @@ pub(crate) fn write_passphrase_envelope(
             .map_err(|err| StorageError::BlobIo(format!("create vault envelope dir: {err}")))?;
     }
 
-    let mut salt = [0u8; SALT_LEN];
-    rand::rng().fill_bytes(&mut salt);
-    let mut nonce_bytes = [0u8; NONCE_LEN];
-    rand::rng().fill_bytes(&mut nonce_bytes);
-
-    let kek = derive_kek(passphrase, &salt)?;
-    let cipher = XChaCha20Poly1305::new((&*kek).into());
-    let nonce = XNonce::from(nonce_bytes);
-    let wrapped = cipher
-        .encrypt(
-            &nonce,
-            Payload {
-                msg: dek,
-                aad: ENVELOPE_AAD,
-            },
-        )
-        .map_err(|err| StorageError::Crypto(format!("encrypt vault DEK failed: {err}")))?;
+    let salt = generate_aead_salt();
+    let nonce_bytes = generate_aead_nonce();
+    let kek = AeadEnvelopeKey::derive_argon2id(passphrase, &salt)?;
+    let wrapped = AeadEnvelope::seal_detached(&kek, &nonce_bytes, ENVELOPE_AAD, dek)?;
 
     let envelope = PassphraseEnvelope {
         version: 1,
@@ -109,28 +80,16 @@ pub(crate) fn unwrap_passphrase_envelope(
     let wrapped = hex::decode(&envelope.wrapped_dek_hex)
         .map_err(|err| StorageError::Crypto(format!("decode wrapped DEK failed: {err}")))?;
 
-    if nonce_raw.len() != NONCE_LEN {
+    if nonce_raw.len() != AEAD_NONCE_LEN {
         return Err(StorageError::Crypto(
             "invalid vault envelope nonce length".to_owned(),
         ));
     }
-    let mut nonce_arr = [0u8; NONCE_LEN];
+    let mut nonce_arr = [0u8; AEAD_NONCE_LEN];
     nonce_arr.copy_from_slice(&nonce_raw);
 
-    let kek = derive_kek(passphrase, &salt)?;
-    let cipher = XChaCha20Poly1305::new((&*kek).into());
-    let plain = Zeroizing::new(
-        cipher
-            .decrypt(
-                &XNonce::from(nonce_arr),
-                Payload {
-                    msg: &wrapped,
-                    aad: ENVELOPE_AAD,
-                },
-            )
-            .map_err(|_| StorageError::InvalidMasterPassword)?,
-    );
-
+    let kek = AeadEnvelopeKey::derive_argon2id(passphrase, &salt)?;
+    let plain = AeadEnvelope::open_detached(&kek, &nonce_arr, ENVELOPE_AAD, &wrapped)?;
     if plain.len() != DEK_LEN {
         return Err(StorageError::Crypto(
             "decrypted vault DEK has invalid length".to_owned(),
