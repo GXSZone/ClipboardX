@@ -155,10 +155,7 @@ impl ShellController {
         self.transition_machine(cbx_shell_fsm::ShellInput::FullscreenRestored);
         self.close_hover_preview(cx);
         self.close_external_context_menu(cx);
-        self.runtime
-            .platform
-            .input
-            .set_passive_overlay_key_capture(false);
+        self.runtime.platform.input.disarm_passive_overlay_capture();
         self.panel_focus_mode = PanelFocusMode::PassiveOverlay;
         self.passive_anchor_target = None;
         self.last_window_focused = false;
@@ -198,7 +195,10 @@ impl ShellController {
                     &self.window_bounds_gen,
                     &self.window_focus_gen,
                     capsule_bounds,
-                    Some(MainWindowShowAction::ShowNoActivate { keep_topmost: true }),
+                    Some(MainWindowShowAction::ShowNoActivate {
+                        keep_topmost: true,
+                        passive_epoch: 0,
+                    }),
                     cx,
                 );
                 return;

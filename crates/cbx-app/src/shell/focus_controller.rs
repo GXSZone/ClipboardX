@@ -152,10 +152,7 @@ impl ShellController {
         {
             self.runtime.restore_foreground_now();
         }
-        self.runtime
-            .platform
-            .input
-            .set_passive_overlay_key_capture(false);
+        self.runtime.platform.input.disarm_passive_overlay_capture();
         self.panel_focus_mode = PanelFocusMode::PassiveOverlay;
         self.passive_anchor_target = None;
         self.runtime
@@ -434,10 +431,7 @@ impl ShellController {
         if !is_favorite {
             self.dismiss_panel_explicitly(420, cx);
         } else {
-            self.runtime
-                .platform
-                .input
-                .set_passive_overlay_key_capture(false);
+            self.runtime.platform.input.disarm_passive_overlay_capture();
             self.runtime
                 .platform
                 .window_frame
@@ -456,10 +450,7 @@ impl ShellController {
         if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
             sm.mark_interacted();
         }
-        self.runtime
-            .platform
-            .input
-            .set_passive_overlay_key_capture(false);
+        self.runtime.platform.input.disarm_passive_overlay_capture();
         self.runtime
             .platform
             .window_frame
@@ -516,10 +507,7 @@ impl ShellController {
 
         while let Some(pev) = self.runtime.platform.input.poll_passive_overlay_key() {
             if self.main_window_hidden || !self.is_full_panel_visible(cx) {
-                self.runtime
-                    .platform
-                    .input
-                    .set_passive_overlay_key_capture(false);
+                self.runtime.platform.input.disarm_passive_overlay_capture();
                 break;
             }
             if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
@@ -1098,10 +1086,7 @@ impl ShellController {
                     anchor_switch_grace_elapsed,
                 };
                 if should_dismiss_passive_overlay(dismiss_input) {
-                    self.runtime
-                        .platform
-                        .input
-                        .set_passive_overlay_key_capture(false);
+                    self.runtime.platform.input.disarm_passive_overlay_capture();
                     self.passive_anchor_target = None;
                     if effective_blur_behavior(&cfg) == WindowBlurBehavior::DockRightCapsule {
                         self.enter_standby_for_config(cx);
@@ -1109,10 +1094,7 @@ impl ShellController {
                         self.hide_panel(cx);
                     }
                 } else if should_release_passive_overlay_key_on_external_activity(dismiss_input) {
-                    self.runtime
-                        .platform
-                        .input
-                        .set_passive_overlay_key_capture(false);
+                    self.runtime.platform.input.disarm_passive_overlay_capture();
                     self.runtime
                         .platform
                         .window_frame

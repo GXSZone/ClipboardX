@@ -56,7 +56,7 @@ use crate::shell::effect_executor::{
     compute_initial_popup_window_bounds, handle_worker_ui_events,
     handoff_and_exit_ephemeral_ui_worker, passive_panel_show_action,
     resolve_panel_placement_with_platform, schedule_main_window_hide,
-    schedule_main_window_placement, sync_native_shadow_region,
+    schedule_main_window_placement, sync_native_shadow_region, sync_passive_overlay_for_summon,
 };
 use crate::shell::hover_preview::HoverPreviewPopupView;
 use crate::shell::pin_sticker::PinStickerView;
@@ -433,9 +433,7 @@ impl ShellController {
             platform
                 .window_frame
                 .set_main_window_no_activate_click(use_passive_key_hook);
-            platform
-                .input
-                .set_passive_overlay_key_capture(use_passive_key_hook);
+            let passive_epoch = sync_passive_overlay_for_summon(&platform, use_passive_key_hook);
             let desired_visual_w = if open_settings_immediately
                 || currently_on_settings
                 || !cfg.window.is_compact_mode
@@ -511,7 +509,7 @@ impl ShellController {
                 let show_act = match focus_mode {
                     PanelFocusMode::ActiveInput => MainWindowShowAction::Activate { keep_topmost },
                     PanelFocusMode::PassiveOverlay => {
-                        passive_panel_show_action(keep_topmost, false)
+                        passive_panel_show_action(keep_topmost, false, passive_epoch)
                     }
                 };
                 if was_hidden || reposition_to_cursor {
@@ -602,9 +600,7 @@ impl ShellController {
         platform
             .window_frame
             .set_main_window_no_activate_click(initial_passive_key_hook);
-        platform
-            .input
-            .set_passive_overlay_key_capture(initial_passive_key_hook);
+        let _ = sync_passive_overlay_for_summon(&platform, initial_passive_key_hook);
         self.main_window_opening = true;
         self.pending_open_settings = settings_target;
         self.pending_open_standby = false;
@@ -738,9 +734,8 @@ impl ShellController {
                         platform
                             .window_frame
                             .set_main_window_no_activate_click(settled_passive_key_hook);
-                        platform
-                            .input
-                            .set_passive_overlay_key_capture(settled_passive_key_hook);
+                        let settled_epoch =
+                            sync_passive_overlay_for_summon(&platform, settled_passive_key_hook);
                         let mut scale = 1.0_f32;
                         let _ = any_handle.update(cx, |_, window, cx| {
                             scale = window.scale_factor().max(0.5);
@@ -763,7 +758,7 @@ impl ShellController {
                         shell.main_window_hidden = false;
 
                         if should_standby {
-                            platform.input.set_passive_overlay_key_capture(false);
+                            platform.input.disarm_passive_overlay_capture();
                             if effective_blur_behavior(&latest_cfg)
                                 == WindowBlurBehavior::DockRightCapsule
                             {
@@ -810,7 +805,7 @@ impl ShellController {
                                 MainWindowShowAction::Activate { keep_topmost }
                             }
                             PanelFocusMode::PassiveOverlay => {
-                                passive_panel_show_action(keep_topmost, false)
+                                passive_panel_show_action(keep_topmost, false, settled_epoch)
                             }
                         };
                         let target_is_dual = latest_settings.is_some()
@@ -862,9 +857,11 @@ impl ShellController {
                         }
                     }
                     (Err(err), _) => {
+                        platform.input.disarm_passive_overlay_capture();
                         tracing::error!(error = %err, "failed to open ClipboardX floating panel");
                     }
                     (Ok(_), None) => {
+                        platform.input.disarm_passive_overlay_capture();
                         tracing::error!(
                             "floating panel opened without constructing workspace view"
                         );
@@ -924,10 +921,7 @@ impl ShellController {
             if !is_favorite {
                 self.dismiss_panel_explicitly(420, cx);
             } else {
-                self.runtime
-                    .platform
-                    .input
-                    .set_passive_overlay_key_capture(false);
+                self.runtime.platform.input.disarm_passive_overlay_capture();
                 self.runtime
                     .platform
                     .window_frame
@@ -1011,10 +1005,7 @@ impl ShellController {
         }
         self.panel_focus_mode = PanelFocusMode::PassiveOverlay;
         self.passive_anchor_target = None;
-        self.runtime
-            .platform
-            .input
-            .set_passive_overlay_key_capture(false);
+        self.runtime.platform.input.disarm_passive_overlay_capture();
         self.runtime
             .platform
             .window_frame
@@ -1060,10 +1051,7 @@ impl ShellController {
         self.runtime.platform.window_frame.reset_main_window();
         self.panel_focus_mode = PanelFocusMode::PassiveOverlay;
         self.passive_anchor_target = None;
-        self.runtime
-            .platform
-            .input
-            .set_passive_overlay_key_capture(false);
+        self.runtime.platform.input.disarm_passive_overlay_capture();
         self.runtime
             .platform
             .window_frame

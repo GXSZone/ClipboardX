@@ -314,10 +314,28 @@ pub(super) enum MainWindowShowAction {
     Activate { keep_topmost: bool },
     /// Shows the panel for passive keyboard navigation without activating the app process.
     ShowPassiveKey { keep_topmost: bool },
-    /// Shows and raises the window above external popups without stealing OS or key-window focus.
-    ShowNoActivate { keep_topmost: bool },
+    /// Shows and raises the window above external popups without stealing OS or key-window focus,
+    /// committing the passive-overlay keyboard capture lease once the OS window is visible.
+    ShowNoActivate {
+        keep_topmost: bool,
+        passive_epoch: cbx_platform_shared::PassiveOverlayEpoch,
+    },
     /// Updates topmost state without changing visibility or focus.
     TopmostOnly(bool),
+}
+
+/// Arms a generation-bound passive-overlay summon lease when `arm` is `true`, or disarms any
+/// active passive-overlay capture and returns `0` otherwise.
+pub(super) fn sync_passive_overlay_for_summon(
+    platform: &PlatformBundle,
+    arm: bool,
+) -> cbx_platform_shared::PassiveOverlayEpoch {
+    if arm {
+        platform.input.arm_passive_overlay_summon()
+    } else {
+        platform.input.disarm_passive_overlay_capture();
+        0
+    }
 }
 
 /// Resolves the [`MainWindowShowAction`] for summoning the floating history panel in
@@ -325,9 +343,13 @@ pub(super) enum MainWindowShowAction {
 pub(super) fn passive_panel_show_action(
     keep_topmost: bool,
     from_hover: bool,
+    passive_epoch: cbx_platform_shared::PassiveOverlayEpoch,
 ) -> MainWindowShowAction {
     if from_hover || static_capabilities().supports_passive_overlay_key_hook() {
-        MainWindowShowAction::ShowNoActivate { keep_topmost }
+        MainWindowShowAction::ShowNoActivate {
+            keep_topmost,
+            passive_epoch,
+        }
     } else {
         MainWindowShowAction::ShowPassiveKey { keep_topmost }
     }
@@ -391,10 +413,16 @@ pub(super) fn schedule_main_window_placement(
                         .window_frame
                         .show_main_window_passive_key(keep_topmost);
                 }
-                Some(MainWindowShowAction::ShowNoActivate { keep_topmost }) => {
+                Some(MainWindowShowAction::ShowNoActivate {
+                    keep_topmost,
+                    passive_epoch,
+                }) => {
                     platform
                         .window_frame
                         .show_main_window_no_activate(keep_topmost);
+                    if passive_epoch != 0 {
+                        platform.input.commit_passive_overlay_visible(passive_epoch);
+                    }
                 }
                 Some(MainWindowShowAction::TopmostOnly(topmost)) => {
                     platform.window_frame.set_main_window_topmost(topmost);
