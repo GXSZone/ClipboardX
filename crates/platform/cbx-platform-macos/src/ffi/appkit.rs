@@ -35,6 +35,11 @@ struct DispatchQueueOpaque {
     _private: [u8; 0],
 }
 
+#[cfg_attr(target_vendor = "apple", link(name = "AppKit", kind = "framework"))]
+unsafe extern "C" {
+    static NSApp: *mut c_void;
+}
+
 unsafe extern "C" {
     static _dispatch_main_q: DispatchQueueOpaque;
     fn dispatch_async_f(
@@ -53,6 +58,18 @@ unsafe extern "C" {
 pub(crate) fn is_main_thread() -> bool {
     // SAFETY: `+[NSThread isMainThread]` is thread-safe and callable from any thread.
     unsafe { msg_bool0(cls(c"NSThread"), sel(c"isMainThread")) }
+}
+
+/// Returns `true` when AppKit's main runloop is actively pumping (`[NSApp isRunning]` or the
+/// thin-daemon `NSApplication` pump has launched), without lazily allocating `NSApplication`
+/// off the main thread.
+pub(crate) fn is_appkit_main_runloop_active() -> bool {
+    if super::daemon_host::is_daemon_app_launched() {
+        return true;
+    }
+    // SAFETY: Reads the global `NSApp` pointer directly without calling `+sharedApplication`,
+    // querying `isRunning` only when `NSApp` has already been initialized on the main thread.
+    unsafe { !NSApp.is_null() && msg_bool0(NSApp, sel(c"isRunning")) }
 }
 
 /// Schedules a non-reentrant callback on the macOS main GCD queue so AppKit modal tracking loops

@@ -358,10 +358,11 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
                 .timer(Duration::from_millis(160))
                 .await;
 
-            // Exercise the live OS allocator and working-set reclaim paths (macOS `mi_collect` +
-            // `malloc_zone_pressure_relief`, Linux `/proc/self/smaps` `MADV_DONTNEED`/`MADV_PAGEOUT`,
-            // and Windows `mi_collect` + `K32EmptyWorkingSet`) before reopening a second native
-            // window so any RELRO/GOT/ABI/heap corruption fails CI immediately.
+            // Exercise the live OS allocator and working-set reclaim paths (macOS
+            // `std::alloc::System` `malloc_zone_pressure_relief(NULL, 0)`, Linux `/proc/self/smaps`
+            // `MADV_DONTNEED`/`MADV_PAGEOUT`, and Windows `mi_collect` + `K32EmptyWorkingSet`)
+            // before reopening a second native window so any RELRO/GOT/ABI/heap corruption fails CI
+            // immediately.
             rt_for_cycle.reclaim_storage_memory();
             rt_for_cycle.platform.system.trim_allocator_caches();
             rt_for_cycle.platform.system.trim_process_working_set();

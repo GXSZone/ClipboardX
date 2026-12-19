@@ -35,6 +35,12 @@ pub use ffi::cocoa_display::{
     CocoaMultiDisplaySpace, CocoaScreenMetrics, cocoa_rect_to_top_left, sanitize_backing_scale,
     top_left_to_cocoa_origin,
 };
+pub use ffi::objc_abi::{
+    CURRENT_ARCH_ACCEPTS_FIRST_MOUSE_ENCODING, MacosPasteboardThreadRoute,
+    MacosPasteboardWritePlan, MainThreadHandoffClaim, NS_PASTEBOARD_CONTENTS_CURRENT_HOST_ONLY,
+    NS_PASTEBOARD_CONTENTS_OPTIONS_NONE, ObjcBool, objc_accepts_first_mouse_encoding,
+    objc_bool_return_encoding, plan_macos_pasteboard_thread_route, plan_macos_pasteboard_write,
+};
 pub use focus::{
     MacosWindowFocusBackend, POPUP_HIDDEN_COLLECTION_BEHAVIOR, POPUP_VISIBLE_COLLECTION_BEHAVIOR,
     compute_hover_popup_outer_frame_phys, is_macos_target_ready_for_paste, is_valid_ax_caret_size,

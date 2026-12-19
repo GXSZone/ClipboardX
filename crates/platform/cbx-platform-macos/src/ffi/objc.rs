@@ -6,6 +6,8 @@ use std::ptr::null_mut;
 
 use cbx_platform_shared::{MacosBoundedReadOutcome, is_macos_nsstring_within_byte_budget};
 
+pub(crate) use super::objc_abi::{CURRENT_ARCH_ACCEPTS_FIRST_MOUSE_ENCODING, ObjcBool};
+
 const NS_UTF8_STRING_ENCODING: usize = 4;
 
 #[repr(C)]
@@ -55,7 +57,7 @@ unsafe extern "C" {
         name: *mut c_void,
         imp: *const c_void,
         types: *const c_char,
-    ) -> u8;
+    ) -> ObjcBool;
     fn objc_autoreleasePoolPush() -> *mut c_void;
     fn objc_autoreleasePoolPop(pool: *mut c_void);
     fn objc_msgSend();
@@ -170,7 +172,7 @@ pub(crate) unsafe fn msg_next_event_matching_mask(
         usize,
         *mut c_void,
         *mut c_void,
-        u8,
+        ObjcBool,
     ) -> *mut c_void;
     // SAFETY: Exact non-variadic signature for
     // `-[NSApplication nextEventMatchingMask:untilDate:inMode:dequeue:]`.
@@ -184,7 +186,7 @@ pub(crate) unsafe fn msg_next_event_matching_mask(
             mask,
             until_date,
             in_mode,
-            u8::from(dequeue),
+            ObjcBool::from_bool(dequeue),
         )
     }
 }
@@ -314,11 +316,11 @@ pub(crate) unsafe fn msg_bool0(obj: *mut c_void, s: *mut c_void) -> bool {
     if obj.is_null() {
         return false;
     }
-    // SAFETY: On both arm64 (`bool`) and x86_64 (`signed char`), `u8 != 0` safely reads ObjC `BOOL`.
-    let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> u8 =
+    // SAFETY: `ObjcBool` matches `<objc/objc.h>` `BOOL` (`bool` on arm64, `i8` on x86_64).
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void) -> ObjcBool =
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
     // SAFETY: Caller guarantees `obj` and `s` return `BOOL`.
-    unsafe { f(obj, s) != 0 }
+    unsafe { f(obj, s).into_bool() }
 }
 
 /// Returns `true` when executing on the AppKit main thread (`[NSThread isMainThread]`).
@@ -366,33 +368,33 @@ pub(crate) unsafe fn msg_bool1_ptr(obj: *mut c_void, s: *mut c_void, a1: *mut c_
     if obj.is_null() {
         return false;
     }
-    // SAFETY: On both arm64 (`bool`) and x86_64 (`signed char`), `u8 != 0` safely reads ObjC `BOOL`.
-    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> u8 =
+    // SAFETY: `ObjcBool` matches `<objc/objc.h>` `BOOL` (`bool` on arm64, `i8` on x86_64).
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void) -> ObjcBool =
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
     // SAFETY: Caller guarantees `obj` and `s` match `(id, SEL, id) -> BOOL`.
-    unsafe { f(obj, s, a1) != 0 }
+    unsafe { f(obj, s, a1).into_bool() }
 }
 
 pub(crate) unsafe fn msg_bool1_usize(obj: *mut c_void, s: *mut c_void, a1: usize) -> bool {
     if obj.is_null() {
         return false;
     }
-    // SAFETY: On both arm64 (`bool`) and x86_64 (`signed char`), `u8 != 0` safely reads ObjC `BOOL`.
-    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> u8 =
+    // SAFETY: `ObjcBool` matches `<objc/objc.h>` `BOOL` (`bool` on arm64, `i8` on x86_64).
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, usize) -> ObjcBool =
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
     // SAFETY: Caller guarantees `obj` and `s` match `(NSUInteger) -> BOOL`.
-    unsafe { f(obj, s, a1) != 0 }
+    unsafe { f(obj, s, a1).into_bool() }
 }
 
 pub(crate) unsafe fn msg_bool1_isize(obj: *mut c_void, s: *mut c_void, a1: isize) -> bool {
     if obj.is_null() {
         return false;
     }
-    // SAFETY: On both arm64 (`bool`) and x86_64 (`signed char`), `u8 != 0` safely reads ObjC `BOOL`.
-    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) -> u8 =
+    // SAFETY: `ObjcBool` matches `<objc/objc.h>` `BOOL` (`bool` on arm64, `i8` on x86_64).
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, isize) -> ObjcBool =
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
     // SAFETY: Caller guarantees `obj` and `s` match `(NSInteger) -> BOOL`.
-    unsafe { f(obj, s, a1) != 0 }
+    unsafe { f(obj, s, a1).into_bool() }
 }
 
 pub(crate) unsafe fn msg_bool2_ptr_ptr(
@@ -404,11 +406,11 @@ pub(crate) unsafe fn msg_bool2_ptr_ptr(
     if obj.is_null() {
         return false;
     }
-    // SAFETY: On both arm64 (`bool`) and x86_64 (`signed char`), `u8 != 0` safely reads ObjC `BOOL`.
-    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> u8 =
+    // SAFETY: `ObjcBool` matches `<objc/objc.h>` `BOOL` (`bool` on arm64, `i8` on x86_64).
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, *mut c_void) -> ObjcBool =
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
     // SAFETY: Caller guarantees `obj`, `s`, `a1`, `a2` match `(id, id) -> BOOL`.
-    unsafe { f(obj, s, a1, a2) != 0 }
+    unsafe { f(obj, s, a1, a2).into_bool() }
 }
 
 pub(crate) unsafe fn msg_void0(obj: *mut c_void, s: *mut c_void) {
@@ -459,11 +461,11 @@ pub(crate) unsafe fn msg_void1_bool(obj: *mut c_void, s: *mut c_void, a1: bool) 
     if obj.is_null() {
         return;
     }
-    // SAFETY: Exact non-variadic Objective-C message send `(BOOL) -> void`.
-    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, bool) =
+    // SAFETY: Exact non-variadic Objective-C message send `(BOOL) -> void` via `ObjcBool`.
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, ObjcBool) =
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
     // SAFETY: Caller guarantees `obj` and `s` match `(BOOL) -> void`.
-    unsafe { f(obj, s, a1) };
+    unsafe { f(obj, s, ObjcBool::from_bool(a1)) };
 }
 
 pub(crate) unsafe fn msg_void1_size(obj: *mut c_void, s: *mut c_void, size: CgSize) {
@@ -533,7 +535,7 @@ pub(crate) unsafe fn msg_void_set_frame(
         return;
     }
     // SAFETY: Exact non-variadic Objective-C message send for `setFrame:display:animate:`.
-    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, CgRect, bool, bool) =
+    let f: unsafe extern "C" fn(*mut c_void, *mut c_void, CgRect, ObjcBool, ObjcBool) =
         unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
     // SAFETY: Caller guarantees `obj` is a live `NSWindow` instance.
     unsafe {
@@ -541,8 +543,8 @@ pub(crate) unsafe fn msg_void_set_frame(
             obj,
             sel(c"setFrame:display:animate:"),
             frame,
-            display,
-            animate,
+            ObjcBool::from_bool(display),
+            ObjcBool::from_bool(animate),
         );
     }
 }
@@ -612,8 +614,8 @@ pub(crate) unsafe fn msg_init_rgba_bitmap_rep(
         isize,
         isize,
         isize,
-        bool,
-        bool,
+        ObjcBool,
+        ObjcBool,
         *mut c_void,
         isize,
         isize,
@@ -634,8 +636,8 @@ pub(crate) unsafe fn msg_init_rgba_bitmap_rep(
             height,
             8,
             4,
-            true,
-            false,
+            ObjcBool::YES,
+            ObjcBool::NO,
             color_space_name,
             bytes_per_row,
             32,
