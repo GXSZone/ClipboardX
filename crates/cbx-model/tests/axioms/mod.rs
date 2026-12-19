@@ -2,6 +2,7 @@
 
 mod dag;
 mod design_system;
+mod docs_sync;
 mod hygiene;
 mod platform;
 mod privacy;

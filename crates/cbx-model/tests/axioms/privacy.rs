@@ -3,7 +3,7 @@
 
 use std::fs;
 
-use crate::{collect_rs_files, strip_production_code, workspace_root};
+use crate::{collect_rs_files, extract_balanced_fn_body, strip_production_code, workspace_root};
 
 #[test]
 fn vault_session_gate_is_sole_accessor_and_legacy_plaintext_apis_are_removed() {
@@ -41,17 +41,20 @@ fn vault_secret_clipboard_writes_and_totp_renders_use_guarded_channels() {
         "TOTP UI render path must use load_vault_secret_passive so countdown repaints never renew vault timeout"
     );
 
+    let right_pane_prod = strip_production_code(&right_pane);
     for fn_name in ["fn copy_vault_password_by_id(", "fn copy_vault_totp_by_id("] {
-        let start_opt = right_pane.find(fn_name);
-        assert!(start_opt.is_some(), "expected `{fn_name}` in right_pane.rs");
-        if let Some(start) = start_opt {
-            let snippet = &right_pane[start..(start + 450).min(right_pane.len())];
+        let fn_body = extract_balanced_fn_body(&right_pane_prod, fn_name);
+        assert!(
+            fn_body.is_some(),
+            "expected `{fn_name}` in production right_pane.rs"
+        );
+        if let Some(body) = fn_body {
             assert!(
-                snippet.contains("write_vault_secret_to_clipboard("),
+                body.contains("write_vault_secret_to_clipboard("),
                 "`{fn_name}` must write secrets via write_vault_secret_to_clipboard"
             );
             assert!(
-                !snippet.contains("write_clipboard_with_copy_cue("),
+                !body.contains("write_clipboard_with_copy_cue("),
                 "`{fn_name}` must never use unmarked standard write_clipboard_with_copy_cue"
             );
         }
@@ -61,22 +64,18 @@ fn vault_secret_clipboard_writes_and_totp_renders_use_guarded_channels() {
         root.join("crates/platform/cbx-platform-shared/src/clipboard/autofill.rs"),
     )
     .unwrap_or_default();
-    let autofill_prod = autofill
-        .split("#[cfg(test)]")
-        .next()
-        .unwrap_or(autofill.as_str());
+    let autofill_prod = strip_production_code(&autofill);
     assert!(
         autofill_prod.contains("fn write_confidential_text(")
             && autofill_prod.contains("driver.write_confidential_text(&secret.password)")
             && autofill_prod.contains("driver.write_confidential_text(&secret.username)"),
         "all autofill credential writes (password and username) must route through AutofillTargetDriver::write_confidential_text"
     );
-    let autofill_fn_body = autofill_prod
-        .split("pub fn execute_secret_autofill(")
-        .nth(1)
-        .unwrap_or("");
+    let autofill_fn_body =
+        extract_balanced_fn_body(&autofill_prod, "pub fn execute_secret_autofill(")
+            .unwrap_or_default();
     assert!(
-        !autofill_fn_body.contains("write_clipboard("),
+        !autofill_fn_body.is_empty() && !autofill_fn_body.contains("write_clipboard("),
         "execute_secret_autofill must never write vault credentials through unmarked write_clipboard"
     );
 }

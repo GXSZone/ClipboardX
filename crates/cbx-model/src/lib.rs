@@ -9,6 +9,7 @@
 
 pub mod base64;
 pub mod capabilities;
+pub mod cli_spec;
 pub mod clip;
 mod clip_title;
 pub mod display_space;
@@ -30,6 +31,7 @@ pub mod workflow;
 
 pub use base64::*;
 pub use capabilities::*;
+pub use cli_spec::*;
 pub use clip::*;
 pub use display_space::*;
 pub use error::*;

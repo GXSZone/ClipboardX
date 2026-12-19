@@ -195,14 +195,11 @@ impl AppPaths {
     }
 }
 
-/// Launch option taking a settings tab as a separate or inline value.
-pub const OPEN_SETTINGS_CLI_FLAG: &str = "--open-settings";
-/// Launch option taking a 1-based history slot (`1..=9`) for headless direct paste.
-pub const PASTE_SLOT_CLI_FLAG: &str = "--paste-slot";
-/// Internal updater helper flag consuming all trailing positional installer arguments.
-const INSTALL_MACOS_UPDATE_CLI_FLAG: &str = "--install-macos-update";
-/// Internal updater handoff flag taking a single staged bundle path value.
-const START_MACOS_UPDATE_CLI_FLAG: &str = "--start-macos-update";
+use cbx_model::{CliValueArity, cli_option_arity};
+pub use cbx_model::{
+    DATA_DIR_CLI_FLAG, INSTALL_MACOS_UPDATE_CLI_FLAG, OPEN_SETTINGS_CLI_FLAG, PASTE_SLOT_CLI_FLAG,
+    START_MACOS_UPDATE_CLI_FLAG,
+};
 
 /// Walks options after argv[0] up to the first unbound `--` or positional updater-helper command.
 /// Separate option values travel with their flag even if they resemble another flag, while inline
@@ -215,20 +212,17 @@ pub fn cli_options(args: &[String]) -> impl Iterator<Item = (&str, Option<&str>)
             return None;
         }
         let arg = tokens.next()?;
-        let value = match arg {
-            "--" => {
-                terminated = true;
-                return None;
-            }
-            INSTALL_MACOS_UPDATE_CLI_FLAG => {
+        if arg == "--" {
+            terminated = true;
+            return None;
+        }
+        let value = match cli_option_arity(arg) {
+            CliValueArity::Terminator => {
                 terminated = true;
                 None
             }
-            "--data-dir"
-            | OPEN_SETTINGS_CLI_FLAG
-            | PASTE_SLOT_CLI_FLAG
-            | START_MACOS_UPDATE_CLI_FLAG => tokens.next(),
-            _ => None,
+            CliValueArity::SingleValue => tokens.next(),
+            CliValueArity::None => None,
         };
         Some((arg, value))
     })

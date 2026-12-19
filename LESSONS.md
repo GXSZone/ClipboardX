@@ -16,7 +16,7 @@
 ### 1. macOS 后台线程严禁调用依赖 HIToolbox 主队列断言的按键模拟库
 - **规则**：macOS 的粘贴与按键模拟必须直接使用线程安全的原生 `CoreGraphics`（`CGEventCreateKeyboardEvent` + `CGEventPost`，显式附带 `NX_DEVICELCMDKEYMASK`），全仓严禁引入 `enigo`。
 - **原因**：`enigo` 在解析 `Key::Unicode('v')` 时会调用 `TISCopyCurrentKeyboardInputSource()`，在后台粘贴线程执行会直接触发 HIToolbox `_dispatch_assert_queue_fail` 导致 `EXC_BREAKPOINT (SIGTRAP)` 闪退。
-- **铁证**：Issue `#2`、commit `a480885`、`569180b`、`e4640dc`（已固化为架构公理 `axiom_no_enigo_dependency_in_workspace`）。
+- **铁证**：Issue `#2`、commit `a480885`、`569180b`、`e4640dc`（已固化为架构公理 `lean_dependencies_and_app_zero_rusqlite`）。
 - **Seen**：2（2026-12-03, 2026-12-04）
 
 ### 2. macOS 菜单栏常驻应用必须在 `[NSApp run]` 前后全程维持 `Accessory` 激活策略
@@ -36,7 +36,7 @@
   1. 严禁在 `crates/cbx-storage` 或 `crates/cbx-app` 里用 `#[cfg(target_os)]` 硬编码凭据存储差异；必须由三端 OS crate 在 `PlatformCapabilities.secret_store_policy` 动态探测（Windows 凭据库 / macOS 检测稳定 `TeamIdentifier` 区分正式签名与 ad-hoc / Linux 检测 D-Bus Secret Service 可用性）。当前 `history.db` 已解耦为无密钥明文 SQLite（冷启动零 Keyring 阻塞），`SecretStorePolicy` 专用于旧库自动迁移、密码保险箱受信解锁与 E2EE 同步凭据密封。
   2. `AppRuntime::bootstrap()` 失败时必须弹出跨平台原生错误框（`show_native_confirm_dialog`）展示具体原因与日志目录路径，严禁仅 `eprintln!` 后静默退出。
 - **原因**：macOS ad-hoc 签名每次发版 `cdhash` 变化会导致 `login.keychain-db` 反复弹窗授权，Linux 极简 WM（Niri/Hyprland）可能无 keyring daemon；任何引导异常静默退出都会让桌面用户无从排查。
-- **铁证**：Issue `#10`、commit `d13de46`、`0668986`（已固化为 `axiom_no_target_os_leak_in_storage`）。
+- **铁证**：Issue `#10`、commit `d13de46`、`0668986`（已固化为 `non_platform_crates_contain_zero_target_os_conditionals`）。
 - **Seen**：2（2026-12-04）
 
 ### 5. UI 状态展示必须消费真实后端能力探针，严禁“假就绪”
@@ -57,7 +57,7 @@
 - **规则**：修改 `crates/platform/cbx-platform-{macos,linux}`、`crates/cbx-updater` 或条件编译分支后，必须在提交前交叉验证对应分支编译；固定大小切片分块（含测试代码）统一使用 `as_chunks::<N>()`（禁用 `chunks_exact(N)`），C 字符串统一用 `c"..."` 字面量。
 - **原因**：仅在本机跑默认目标会跳过其他 OS 条件分支；Rust `1.100+` 新增的 `clippy::chunks_exact_to_as_chunks` 在 CI `-D warnings` 下直接报错。
 - **铁证**：commit `86eeda5`、`50f6dd1`、`569180b`、`4f8a2b2`。
-- **Seen**：3（2026-12-04；已固化为 `axiom_no_constant_chunks_exact_in_workspace`）
+- **Seen**：3（2026-12-04；已固化为 `zero_clippy_allows_zero_const_chunks_exact_and_high_cohesion_line_budget`）
 
 ### 8. 多 Agent 并行协作与 Windows PowerShell 命令行纪律
 - **规则**：
@@ -96,11 +96,11 @@
   1. Linux 托盘在 `crates/platform/cbx-platform-linux` 中直接使用纯 Rust D-Bus `ksni` + `zbus`（`async-io`，零 `tokio`、零 `dbus-send`），严禁引入依赖 GTK 主循环的 `libappindicator` / `gtk`。
   2. `--smoke-test` 必须执行与真实启动一致的托盘创建、状态切换与窗口复用/重开双循环路径，严禁绕过 `ensure_tray_created()` 造成假绿。
 - **原因**：GPUI 进程不初始化 GTK3 运行时，挂载 `libappindicator` 会直接触发 `GTK has not been initialized` `SIGABRT`。
-- **铁证**：Issue `#15`、PR `#16`（commit `480649c`）（已固化为 `axiom_linux_tray_uses_ksni_without_gtk_appindicator`）。
+- **铁证**：Issue `#15`、PR `#16`（commit `480649c`）（已固化为 `lean_dependencies_and_app_zero_rusqlite`）。
 - **Seen**：1（2026-12-07）
 
 ### 13. Windows `GWLP_WNDPROC` 子类化必须按 HWND 独立映射并保留至 `WM_NCDESTROY` 完成
-- **规则**：对 GPUI 窗口安装 `GWLP_WNDPROC` 子类化时，必须统一接入 `cbx_model::global_subclass_chain_table()` 按 `hwnd` 独立记录原始 `WNDPROC`，在 `reset_*_window()` 时仅注销角色槽位，严禁提前删除子类化映射；仅在 `WM_NCDESTROY` 完整转发回原始 GPUI `WNDPROC` 返回后调用 `take_on_ncdestroy`。
+- **规则**：对 GPUI 窗口安装 `GWLP_WNDPROC` 子类化时，必须统一接入 `cbx_platform_win::ffi::subclass_table::global_subclass_chain_table()` 按 `hwnd` 独立记录原始 `WNDPROC`，在 `reset_*_window()` 时仅注销角色槽位，严禁提前删除子类化映射；仅在 `WM_NCDESTROY` 完整转发回原始 GPUI `WNDPROC` 返回后调用 `take_on_ncdestroy`。
 - **原因**：`gpui-pre-windows`（含 `0.3.12` 与 `0.3.16`）将 `DestroyWindow(hwnd)` 延后在异步任务中执行并在 `WM_NCDESTROY` 回收 `GWLP_USERDATA`；提前清零 `ORIG_WNDPROC` 会导致 GPUI 漏接销毁消息、死句柄滞留 `raw_window_handles` 引发 `0x80070578` 刷屏与崩溃。
 - **铁证**：Windows 11 崩溃诊断报告、commit `0d1a0b8`、`crates/platform/cbx-platform-win/src/ffi/win32_hwnd.rs`。
 - **Seen**：1（2026-12-07）
