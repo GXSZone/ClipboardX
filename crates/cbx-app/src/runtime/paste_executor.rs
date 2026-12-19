@@ -123,7 +123,7 @@ impl AppRuntime {
     /// key-window / passive-overlay focus, and restores OS foreground focus to the last captured
     /// external application on the UI thread.
     pub fn restore_foreground_now(&self) {
-        self.platform.input.set_passive_overlay_key_capture(false);
+        self.platform.input.disarm_passive_overlay_capture();
         self.platform.window_focus.hide_hover_preview_popup();
         self.platform.window_focus.relinquish_own_window_focus();
         if let Some(target) = self.current_foreground_target() {

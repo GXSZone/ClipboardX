@@ -20,7 +20,8 @@ use crate::platform_bridge::{static_capabilities, window_shadow_margin};
 use crate::shell::capsule::{CAPSULE_IDLE_HEIGHT, CAPSULE_IDLE_WIDTH};
 use crate::shell::effect_executor::{
     MainWindowPlacement, resize_visual_window, resolve_panel_placement_with_platform,
-    sync_native_shadow_region, sync_native_shadow_region_scaled, wait_for_render_advance,
+    sync_native_shadow_region, sync_native_shadow_region_scaled, sync_passive_overlay_for_summon,
+    wait_for_render_advance,
 };
 use crate::shell::layout_transition::{AtomicDrawerExpandTarget, MorphCompletion, ShellMorphAnim};
 use crate::shell::{
@@ -204,10 +205,7 @@ impl AppWorkspaceView {
         self.hover_left_at = None;
         self.suppress_hover_until_leave = self.is_pointer_over;
         self.capsule_hover_pop_start = None;
-        self.runtime
-            .platform
-            .input
-            .set_passive_overlay_key_capture(false);
+        self.runtime.platform.input.disarm_passive_overlay_capture();
         self.capsule_collapse_task = None;
         self.page_transition = None;
         let prev_morph = self.shell_morph;
@@ -341,10 +339,7 @@ impl AppWorkspaceView {
             h.focus_panel_host(window, cx);
             h.set_drawer_transition(None, cx);
         });
-        self.runtime
-            .platform
-            .input
-            .set_passive_overlay_key_capture(false);
+        self.runtime.platform.input.disarm_passive_overlay_capture();
         self.runtime
             .platform
             .window_frame
@@ -432,10 +427,7 @@ impl AppWorkspaceView {
         self.is_focused = false;
         self.pending_stage_transition = true;
         self.capsule_hover_pop_start = None;
-        self.runtime
-            .platform
-            .input
-            .set_passive_overlay_key_capture(false);
+        self.runtime.platform.input.disarm_passive_overlay_capture();
         self.runtime
             .platform
             .window_frame
@@ -744,6 +736,16 @@ impl AppWorkspaceView {
             if from_hover {
                 self.hover_expanded_panel = true;
             }
+            let rearm_passive = self.page != ActivePage::Settings
+                && static_capabilities().supports_passive_overlay_key_hook();
+            let rearm_epoch =
+                sync_passive_overlay_for_summon(&self.runtime.platform, rearm_passive);
+            if rearm_epoch != 0 {
+                self.runtime
+                    .platform
+                    .input
+                    .commit_passive_overlay_visible(rearm_epoch);
+            }
             self.shell_morph = Some(
                 ShellMorphAnim::new(
                     from_rect,
@@ -791,9 +793,7 @@ impl AppWorkspaceView {
         platform
             .window_frame
             .set_main_window_no_activate_click(no_activate_clicks);
-        platform
-            .input
-            .set_passive_overlay_key_capture(use_passive_key_hook);
+        let passive_epoch = sync_passive_overlay_for_summon(&platform, use_passive_key_hook);
         if opening_settings {
             request_active_input_promotion();
         } else if use_passive_key_hook {
@@ -981,6 +981,9 @@ impl AppWorkspaceView {
                     platform
                         .window_frame
                         .show_main_window_no_activate(keep_topmost);
+                    if passive_epoch != 0 {
+                        platform.input.commit_passive_overlay_visible(passive_epoch);
+                    }
                 } else {
                     platform
                         .window_frame
@@ -1033,10 +1036,7 @@ impl AppWorkspaceView {
         }
         self.commit_user_resize_if_armed(window, cx);
         request_active_input_promotion();
-        self.runtime
-            .platform
-            .input
-            .set_passive_overlay_key_capture(false);
+        self.runtime.platform.input.disarm_passive_overlay_capture();
         self.runtime
             .platform
             .window_frame

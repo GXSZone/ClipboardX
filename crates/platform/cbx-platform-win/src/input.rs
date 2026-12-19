@@ -833,8 +833,8 @@ mod win_hotkey {
     use cbx_platform_shared::{
         CapturedHotkeyEvent, GlobalHotkeyDispatchSlot, GlobalHotkeySlots,
         HotkeyCaptureSubscription, HotkeyRegistrationIssueCallback, HotkeySubscription,
-        PassiveOverlayWakeupCallback, PlannedHookBinding, plan_and_register_global_hotkeys,
-        resolve_hotkey_event,
+        PassiveOverlayEpoch, PassiveOverlayLease, PassiveOverlayWakeupCallback, PlannedHookBinding,
+        plan_and_register_global_hotkeys, resolve_hotkey_event,
     };
     use global_hotkey::hotkey::HotKey;
     use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -842,24 +842,30 @@ mod win_hotkey {
     use super::hook_engine::{CaptureDecisionEngine, HookDecisionEngine};
     use crate::ffi::kbd_hook::{
         LockFreePassiveKeyRing, LowLevelHookAction, LowLevelKeyHandler, LowLevelKeyboardHook,
-        PowerAwareMessagePump, PowerResumePumpState, RawKeyInput, set_passive_wake_callback,
-        signal_passive_wake_lock_free,
+        PowerAwareMessagePump, PowerResumePumpState, RawKeyInput, current_tick_ms,
+        set_passive_wake_callback, signal_passive_wake_lock_free,
     };
     use crate::ffi::win32_hwnd::is_registered_main_hwnd_visible;
 
     static DISPATCH_SLOT: GlobalHotkeyDispatchSlot = GlobalHotkeyDispatchSlot::new();
-    static PASSIVE_OVERLAY_KEYS_ARMED: AtomicBool = AtomicBool::new(false);
+    static PASSIVE_OVERLAY_LEASE: PassiveOverlayLease = PassiveOverlayLease::new();
     static PASSIVE_OVERLAY_KEY_RING: LockFreePassiveKeyRing = LockFreePassiveKeyRing::new();
 
     pub(super) fn set_passive_overlay_wakeup(wakeup: Option<PassiveOverlayWakeupCallback>) {
         set_passive_wake_callback(wakeup);
     }
 
-    pub(super) fn set_passive_overlay_key_capture(enabled: bool) {
-        PASSIVE_OVERLAY_KEYS_ARMED.store(enabled, Ordering::Release);
-        if !enabled {
-            PASSIVE_OVERLAY_KEY_RING.clear();
-        }
+    pub(super) fn arm_passive_overlay_summon() -> PassiveOverlayEpoch {
+        PASSIVE_OVERLAY_LEASE.arm_summon_at(current_tick_ms())
+    }
+
+    pub(super) fn commit_passive_overlay_visible(epoch: PassiveOverlayEpoch) {
+        let _ = PASSIVE_OVERLAY_LEASE.commit_visible(epoch);
+    }
+
+    pub(super) fn disarm_passive_overlay_capture() {
+        let _ = PASSIVE_OVERLAY_LEASE.disarm();
+        PASSIVE_OVERLAY_KEY_RING.clear();
     }
 
     pub(super) fn poll_passive_overlay_key() -> Option<PassivePanelKeyEvent> {
@@ -935,13 +941,15 @@ mod win_hotkey {
 
     impl LowLevelKeyHandler for RuntimeHookHandler {
         fn on_key(&mut self, input: RawKeyInput) -> LowLevelHookAction {
-            let mut passive_active = PASSIVE_OVERLAY_KEYS_ARMED.load(Ordering::Acquire);
-            if passive_active && !is_registered_main_hwnd_visible() {
-                // Fail-open hardware safety guard: never swallow keys if the main panel HWND is hidden.
-                PASSIVE_OVERLAY_KEYS_ARMED.store(false, Ordering::Release);
-                passive_active = false;
+            let lease_eval = PASSIVE_OVERLAY_LEASE.evaluate_hook_tick(
+                input.is_injected_self,
+                is_registered_main_hwnd_visible,
+                current_tick_ms,
+            );
+            if lease_eval.fail_open_disarmed {
+                PASSIVE_OVERLAY_KEY_RING.clear();
             }
-            let dec = self.engine.process(input, passive_active);
+            let dec = self.engine.process(input, lease_eval.active);
             if let Some(ev) = dec.emit {
                 let _ = self.tx.try_send(ev);
             }
@@ -1231,8 +1239,16 @@ impl InputBackend for WinInputBackend {
         win_hotkey::set_passive_overlay_wakeup(wakeup);
     }
 
-    fn set_passive_overlay_key_capture(&self, enabled: bool) {
-        win_hotkey::set_passive_overlay_key_capture(enabled);
+    fn arm_passive_overlay_summon(&self) -> cbx_platform_shared::PassiveOverlayEpoch {
+        win_hotkey::arm_passive_overlay_summon()
+    }
+
+    fn commit_passive_overlay_visible(&self, epoch: cbx_platform_shared::PassiveOverlayEpoch) {
+        win_hotkey::commit_passive_overlay_visible(epoch);
+    }
+
+    fn disarm_passive_overlay_capture(&self) {
+        win_hotkey::disarm_passive_overlay_capture();
     }
 
     fn poll_passive_overlay_key(&self) -> Option<PassivePanelKeyEvent> {

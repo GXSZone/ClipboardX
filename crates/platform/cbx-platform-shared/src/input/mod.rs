@@ -2,6 +2,7 @@
 //! state queries, global hotkey registration, and `Toggle`/`HoldToPeek`/`SmartHybrid` trigger FSM.
 
 pub mod keymap;
+pub mod passive_lease;
 pub mod quirks;
 
 use std::sync::Arc;
@@ -14,6 +15,7 @@ use cbx_model::{
 };
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 pub use keymap::*;
+pub use passive_lease::*;
 pub use quirks::*;
 
 const VK_DELETE: u32 = 0x2E;
@@ -255,8 +257,19 @@ pub trait InputBackend: Send + Sync {
     /// Registers the UI wakeup callback invoked whenever a passive-overlay keystroke arrives.
     fn set_passive_overlay_wakeup(&self, _wakeup: Option<PassiveOverlayWakeupCallback>) {}
 
-    /// Enables or disables low-level keyboard routing for [`cbx_shell_fsm::PanelFocusMode::PassiveOverlay`].
-    fn set_passive_overlay_key_capture(&self, _enabled: bool) {}
+    /// Arms low-level passive-overlay keyboard capture for a newly initiated panel summon or
+    /// capsule expansion, returning a monotonic lease epoch that survives summon-key release
+    /// while asynchronous native window creation/showing completes.
+    fn arm_passive_overlay_summon(&self) -> PassiveOverlayEpoch {
+        0
+    }
+
+    /// Commits that the native panel window for `epoch` is now visible on screen, activating
+    /// immediate fail-open disarming whenever the native window subsequently hides.
+    fn commit_passive_overlay_visible(&self, _epoch: PassiveOverlayEpoch) {}
+
+    /// Immediately disarms passive-overlay keyboard capture and drains any unread queued keys.
+    fn disarm_passive_overlay_capture(&self) {}
 
     /// Non-blocking poll draining the next routed keystroke while in passive-overlay mode.
     fn poll_passive_overlay_key(&self) -> Option<PassivePanelKeyEvent> {

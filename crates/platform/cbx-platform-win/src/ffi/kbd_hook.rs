@@ -36,7 +36,7 @@ unsafe extern "system" {
     fn GetTickCount64() -> u64;
 }
 
-fn current_tick_ms() -> u64 {
+pub(crate) fn current_tick_ms() -> u64 {
     // SAFETY: `GetTickCount64` is a thread-safe kernel monotonic millisecond counter.
     unsafe { GetTickCount64() }
 }

@@ -135,12 +135,20 @@ fn stage_min_visual_size_locks_slim_and_dual_while_freeing_capsule_morphs() {
 fn counterexample_passive_panel_show_action_respects_always_on_top_false() {
     for from_hover in [false, true] {
         for keep_topmost in [false, true] {
-            let action = passive_panel_show_action(keep_topmost, from_hover);
+            let epoch = if from_hover { 0 } else { 7 };
+            let action = passive_panel_show_action(keep_topmost, from_hover, epoch);
             match action {
                 MainWindowShowAction::ShowNoActivate {
                     keep_topmost: actual,
+                    passive_epoch,
+                } => {
+                    assert_eq!(
+                        actual, keep_topmost,
+                        "keep_topmost={keep_topmost}, from_hover={from_hover}"
+                    );
+                    assert_eq!(passive_epoch, epoch);
                 }
-                | MainWindowShowAction::ShowPassiveKey {
+                MainWindowShowAction::ShowPassiveKey {
                     keep_topmost: actual,
                 } => assert_eq!(
                     actual, keep_topmost,
