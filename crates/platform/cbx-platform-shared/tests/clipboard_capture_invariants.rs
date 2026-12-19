@@ -1,0 +1,269 @@
+//! Property-based invariant tests and explicit counterexample regressions for cross-platform
+//! clipboard capture outcomes, Win32 sequence-number reconciliation, and privacy marker semantics.
+
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Mutex};
+
+use cbx_model::{
+    ActiveWindowInfo, AppConfig, ClipboardPayload, ClipboardWriteBatch, PlatformError,
+};
+use cbx_platform_shared::{
+    CaptureGate, ClipboardBackend, ClipboardCaptureOutcome, ClipboardReadOutcome,
+    ClipboardSequenceTracker, ClipboardWatchSubscription, ForegroundWindowProbe,
+    NativeChangeProcessor, NativeClipboardProbe, SelfWriteSuppressor,
+    WIN_FORMAT_CAN_INCLUDE_IN_HISTORY, WIN_FORMAT_CAN_UPLOAD_TO_CLOUD,
+    is_forbidden_native_raw_format, is_windows_confidential_format_value, payload_hash,
+    windows_emitted_confidential_markers,
+};
+use proptest::prelude::*;
+
+struct StubClipboardBackend {
+    seq: AtomicU64,
+}
+
+impl StubClipboardBackend {
+    fn new(initial: u64) -> Self {
+        Self {
+            seq: AtomicU64::new(initial),
+        }
+    }
+}
+
+impl ClipboardBackend for StubClipboardBackend {
+    fn native_png_format_name(&self) -> &'static str {
+        "PNG"
+    }
+
+    fn sequence_number(&self) -> Option<u64> {
+        let value = self.seq.load(Ordering::Acquire);
+        (value != 0).then_some(value)
+    }
+
+    fn has_confidential_marker(&self) -> bool {
+        false
+    }
+
+    fn has_deferred_word_link_object(&self) -> bool {
+        false
+    }
+
+    fn read_snapshot(&self) -> Result<Option<ClipboardPayload>, PlatformError> {
+        Ok(None)
+    }
+
+    fn write_payload(
+        &self,
+        _payload: &ClipboardPayload,
+        _suppressor: &SelfWriteSuppressor,
+    ) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn write_batch(
+        &self,
+        _batch: &ClipboardWriteBatch,
+        _suppressor: &SelfWriteSuppressor,
+    ) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn clear(&self, _suppressor: &SelfWriteSuppressor) -> Result<(), PlatformError> {
+        Ok(())
+    }
+
+    fn start_watcher(
+        &self,
+        _gate: CaptureGate,
+        _suppressor: SelfWriteSuppressor,
+        _foreground_probe: ForegroundWindowProbe,
+        _on_event: cbx_model::ClipboardEventHandler,
+    ) -> Result<Box<dyn ClipboardWatchSubscription>, PlatformError> {
+        Err(PlatformError::Clipboard("stub".to_owned()))
+    }
+}
+
+#[derive(Debug, Clone)]
+enum TrackerStep {
+    Capture(u64),
+    Skip(u64),
+    FailSame(u64),
+    FailSuperseded(u64, u64),
+}
+
+fn tracker_step_strategy() -> impl Strategy<Value = TrackerStep> {
+    prop_oneof![
+        (1u64..100).prop_map(TrackerStep::Capture),
+        (1u64..100).prop_map(TrackerStep::Skip),
+        (1u64..100).prop_map(TrackerStep::FailSame),
+        ((1u64..100), (1u64..100)).prop_map(|(a, b)| TrackerStep::FailSuperseded(a, b)),
+    ]
+}
+
+proptest! {
+    #[test]
+    fn prop_sequence_tracker_settles_and_bounds_retries(
+        initial_seq in prop::option::of(0u64..50),
+        max_retries in 1u8..=8,
+        steps in prop::collection::vec(tracker_step_strategy(), 1..40),
+    ) {
+        let mut tracker = ClipboardSequenceTracker::new(initial_seq, max_retries);
+        prop_assert!(!tracker.should_process(None));
+        prop_assert!(!tracker.should_process(Some(0)));
+
+        for step in steps {
+            match step {
+                TrackerStep::Capture(seq) => {
+                    tracker.record_outcome(Some(seq), Some(seq), ClipboardCaptureOutcome::Captured);
+                    prop_assert_eq!(tracker.settled_seq(), Some(seq));
+                    prop_assert_eq!(tracker.retry_count(), 0);
+                    prop_assert!(!tracker.should_process(Some(seq)));
+                }
+                TrackerStep::Skip(seq) => {
+                    tracker.record_outcome(Some(seq), Some(seq), ClipboardCaptureOutcome::SkippedByPolicy);
+                    prop_assert_eq!(tracker.settled_seq(), Some(seq));
+                    prop_assert_eq!(tracker.retry_count(), 0);
+                    prop_assert!(!tracker.should_process(Some(seq)));
+                }
+                TrackerStep::FailSame(seq) => {
+                    let prev_settled = tracker.settled_seq();
+                    tracker.record_outcome(Some(seq), Some(seq), ClipboardCaptureOutcome::RetryableFailure);
+                    prop_assert!(tracker.retry_count() < max_retries);
+                    if prev_settled != Some(seq) && tracker.settled_seq() != Some(seq) {
+                        prop_assert!(tracker.should_process(Some(seq)));
+                    }
+                }
+                TrackerStep::FailSuperseded(obs, cur) => {
+                    tracker.record_outcome(Some(obs), Some(cur), ClipboardCaptureOutcome::RetryableFailure);
+                    if obs != cur {
+                        prop_assert_eq!(tracker.retry_count(), 0);
+                    }
+                }
+            }
+        }
+    }
+
+    #[test]
+    fn prop_windows_cloud_upload_flag_never_blocks_local_capture_while_emitted_markers_stay_complete(
+        dword in any::<u32>(),
+    ) {
+        prop_assert!(!is_windows_confidential_format_value(
+            WIN_FORMAT_CAN_UPLOAD_TO_CLOUD,
+            Some(dword),
+        ));
+        prop_assert!(!is_windows_confidential_format_value(
+            "canuploadtocloudclipboard",
+            Some(dword),
+        ));
+        prop_assert!(is_forbidden_native_raw_format(WIN_FORMAT_CAN_UPLOAD_TO_CLOUD));
+        prop_assert_eq!(
+            is_windows_confidential_format_value(WIN_FORMAT_CAN_INCLUDE_IN_HISTORY, Some(dword)),
+            dword == 0,
+        );
+        let emitted = windows_emitted_confidential_markers();
+        prop_assert_eq!(emitted.len(), 4);
+        prop_assert!(emitted.iter().any(|m| m.format_name == WIN_FORMAT_CAN_UPLOAD_TO_CLOUD));
+        prop_assert!(emitted.iter().any(|m| m.format_name == WIN_FORMAT_CAN_INCLUDE_IN_HISTORY));
+    }
+}
+
+#[test]
+fn counterexample_cross_device_burst_seq_16283_to_16292_recovers_after_transient_busy() {
+    let mut tracker = ClipboardSequenceTracker::new(Some(16_283), 5);
+    assert!(!tracker.should_process(Some(16_283)));
+
+    // Cross-device phone sync advances Win32 clipboard sequence by +9 (16283 -> 16292).
+    assert!(tracker.should_process(Some(16_292)));
+
+    // First attempt fails transiently (e.g. burst contention / delayed render not ready yet).
+    tracker.record_outcome(
+        Some(16_292),
+        Some(16_292),
+        ClipboardCaptureOutcome::RetryableFailure,
+    );
+    assert_eq!(tracker.settled_seq(), Some(16_283));
+    assert_eq!(tracker.retry_count(), 1);
+    assert!(tracker.should_process(Some(16_292)));
+
+    // Watchdog picks up the unsettled sequence and captures the payload cleanly.
+    tracker.record_outcome(
+        Some(16_292),
+        Some(16_292),
+        ClipboardCaptureOutcome::Captured,
+    );
+    assert_eq!(tracker.settled_seq(), Some(16_292));
+    assert_eq!(tracker.retry_count(), 0);
+    assert!(!tracker.should_process(Some(16_292)));
+
+    // A permanently failing sequence still settles once retries hit max_retries (no hot loop).
+    for attempt in 1..=4 {
+        assert!(tracker.should_process(Some(16_300)));
+        tracker.record_outcome(
+            Some(16_300),
+            Some(16_300),
+            ClipboardCaptureOutcome::RetryableFailure,
+        );
+        assert_eq!(tracker.retry_count(), attempt);
+        assert_eq!(tracker.settled_seq(), Some(16_292));
+    }
+    tracker.record_outcome(
+        Some(16_300),
+        Some(16_300),
+        ClipboardCaptureOutcome::RetryableFailure,
+    );
+    assert_eq!(tracker.settled_seq(), Some(16_300));
+    assert!(!tracker.should_process(Some(16_300)));
+}
+
+#[test]
+fn counterexample_native_processor_returns_retryable_failure_when_busy_and_captured_on_recovery() {
+    let backend = Arc::new(StubClipboardBackend::new(16_292));
+    let gate = CaptureGate::from_config(&AppConfig::default());
+    let suppressor = SelfWriteSuppressor::new();
+    let foreground: ForegroundWindowProbe = Arc::new(ActiveWindowInfo::default);
+    let captured_texts: Arc<Mutex<Vec<String>>> = Arc::new(Mutex::new(Vec::new()));
+    let captured_clone = Arc::clone(&captured_texts);
+
+    let processor = NativeChangeProcessor::new(
+        backend,
+        gate.clone(),
+        suppressor,
+        foreground,
+        Box::new(move |ev| {
+            if let ClipboardPayload::Text { plain } = ev.payload
+                && let Ok(mut guard) = captured_clone.lock()
+            {
+                guard.push(plain);
+            }
+        }),
+    );
+
+    let busy_outcome = processor.process_change(0, |_, _, _| {
+        NativeClipboardProbe::Busy("contended".to_owned())
+    });
+    assert_eq!(busy_outcome, ClipboardCaptureOutcome::RetryableFailure);
+
+    let payload = ClipboardPayload::Text {
+        plain: "phone_new".to_owned(),
+    };
+    let hash = payload_hash(&payload);
+    let ok_outcome = processor.process_change(0, |_, _, _| NativeClipboardProbe::Ready {
+        formats: vec!["CF_UNICODETEXT".to_owned()],
+        native_formats: Vec::new(),
+        os_confidential: false,
+        outcome: ClipboardReadOutcome::Captured(payload.clone(), hash.clone()),
+    });
+    assert_eq!(ok_outcome, ClipboardCaptureOutcome::Captured);
+    assert_eq!(
+        captured_texts.lock().map(|g| g.clone()).unwrap_or_default(),
+        vec!["phone_new".to_owned()]
+    );
+
+    gate.pause_indefinitely();
+    let paused_outcome = processor.process_change(0, |_, _, _| NativeClipboardProbe::Ready {
+        formats: vec!["CF_UNICODETEXT".to_owned()],
+        native_formats: Vec::new(),
+        os_confidential: false,
+        outcome: ClipboardReadOutcome::Captured(payload.clone(), hash.clone()),
+    });
+    assert_eq!(paused_outcome, ClipboardCaptureOutcome::SkippedByPolicy);
+}
