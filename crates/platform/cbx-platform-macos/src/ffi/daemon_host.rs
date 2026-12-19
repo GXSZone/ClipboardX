@@ -18,8 +18,9 @@ use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use super::appkit::{ensure_accessory_activation_policy, shared_application};
 #[cfg(target_os = "macos")]
 use super::objc::{
-    AutoreleasePool, CgPoint, class_addMethod, cls, msg_next_event_matching_mask, msg_ptr0,
-    msg_ptr1_f64, msg_void0, msg_void1_ptr, objc_allocateClassPair, objc_registerClassPair, sel,
+    AutoreleasePool, CgPoint, ObjcBool, class_addMethod, cls, msg_next_event_matching_mask,
+    msg_ptr0, msg_ptr1_f64, msg_void0, msg_void1_ptr, objc_allocateClassPair,
+    objc_registerClassPair, sel,
 };
 
 #[cfg(target_os = "macos")]
@@ -154,8 +155,13 @@ unsafe fn make_wakeup_application_defined_event() -> *mut c_void {
 }
 
 #[cfg(target_os = "macos")]
+pub(crate) fn is_daemon_app_launched() -> bool {
+    DAEMON_APP_LAUNCHED.load(Ordering::Acquire)
+}
+
+#[cfg(target_os = "macos")]
 unsafe fn post_event_at_start(app: *mut c_void, event: *mut c_void, at_start: bool) {
-    type PostEventFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, bool);
+    type PostEventFn = unsafe extern "C" fn(*mut c_void, *mut c_void, *mut c_void, ObjcBool);
 
     #[cfg_attr(target_vendor = "apple", link(name = "objc"))]
     unsafe extern "C" {
@@ -168,7 +174,14 @@ unsafe fn post_event_at_start(app: *mut c_void, event: *mut c_void, at_start: bo
     // SAFETY: Exact non-variadic signature for `-[NSApplication postEvent:atStart:]`.
     let f: PostEventFn = unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
     // SAFETY: `app` is `NSApplication` and `event` is a valid `NSEvent`.
-    unsafe { f(app, sel(c"postEvent:atStart:"), event, at_start) };
+    unsafe {
+        f(
+            app,
+            sel(c"postEvent:atStart:"),
+            event,
+            ObjcBool::from_bool(at_start),
+        )
+    };
 }
 
 /// Initializes `[NSApplication sharedApplication]` in `Accessory` activation policy (no Dock icon),

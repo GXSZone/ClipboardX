@@ -15,6 +15,7 @@ pub(crate) mod daemon_host;
 pub(crate) mod memory;
 #[cfg(target_os = "macos")]
 pub(crate) mod objc;
+pub(crate) mod objc_abi;
 #[cfg(target_os = "macos")]
 pub(crate) mod pasteboard;
 #[cfg(target_os = "macos")]

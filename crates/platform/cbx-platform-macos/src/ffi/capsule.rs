@@ -24,10 +24,11 @@ use crate::ffi::appkit::{
     snapshot_display_space,
 };
 use crate::ffi::objc::{
-    AutoreleasePool, CgPoint, CgRect, CgSize, class_addMethod, cls, msg_f64_0, msg_ptr0,
-    msg_ptr1_ptr, msg_rect0, msg_void_set_frame, msg_void0, msg_void1_bool, msg_void1_isize,
-    msg_void1_point, msg_void1_ptr, msg_void1_size, msg_void1_usize, objc_allocateClassPair,
-    objc_registerClassPair, rust_to_nsstring, sel, slice_to_nsdata,
+    AutoreleasePool, CURRENT_ARCH_ACCEPTS_FIRST_MOUSE_ENCODING, CgPoint, CgRect, CgSize, ObjcBool,
+    class_addMethod, cls, msg_f64_0, msg_ptr0, msg_ptr1_ptr, msg_rect0, msg_void_set_frame,
+    msg_void0, msg_void1_bool, msg_void1_isize, msg_void1_point, msg_void1_ptr, msg_void1_size,
+    msg_void1_usize, objc_allocateClassPair, objc_registerClassPair, rust_to_nsstring, sel,
+    slice_to_nsdata,
 };
 
 const NS_WINDOW_STYLE_MASK_BORDERLESS: usize = 0;
@@ -92,8 +93,14 @@ unsafe fn msg_init_panel(
     backing: usize,
     defer: bool,
 ) -> *mut c_void {
-    type FnType =
-        unsafe extern "C" fn(*mut c_void, *mut c_void, CgRect, usize, usize, bool) -> *mut c_void;
+    type FnType = unsafe extern "C" fn(
+        *mut c_void,
+        *mut c_void,
+        CgRect,
+        usize,
+        usize,
+        ObjcBool,
+    ) -> *mut c_void;
     // SAFETY: Exact non-variadic signature for
     // `-[NSPanel initWithContentRect:styleMask:backing:defer:]`.
     let f: FnType = unsafe { std::mem::transmute(objc_msgSend as *const c_void) };
@@ -105,7 +112,7 @@ unsafe fn msg_init_panel(
             rect,
             style,
             backing,
-            defer,
+            ObjcBool::from_bool(defer),
         )
     }
 }
@@ -232,8 +239,8 @@ unsafe extern "C" fn capsule_accepts_first_mouse(
     _this: *mut c_void,
     _cmd: *mut c_void,
     _event: *mut c_void,
-) -> bool {
-    true
+) -> ObjcBool {
+    ObjcBool::YES
 }
 
 unsafe extern "C" fn capsule_mouse_entered(
@@ -397,7 +404,7 @@ fn ensure_capsule_view_class() -> *mut c_void {
                 pair,
                 sel(c"acceptsFirstMouse:"),
                 capsule_accepts_first_mouse as *const c_void,
-                c"B@:@".as_ptr(),
+                CURRENT_ARCH_ACCEPTS_FIRST_MOUSE_ENCODING.as_ptr(),
             );
             let _ = class_addMethod(
                 pair,
