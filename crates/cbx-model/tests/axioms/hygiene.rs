@@ -5,7 +5,8 @@ use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
 
 use crate::{
-    MAX_SOURCE_FILE_LINES, collect_rs_files, is_axioms_test_file, strip_rust_comments_and_strings,
+    MAX_SOURCE_FILE_LINES, collect_rs_files, extract_balanced_fn_body, is_axioms_test_file,
+    parse_crate_manifest_str, strip_production_code, strip_rust_comments_and_strings,
     strip_rust_comments_for_scan, workspace_root,
 };
 
@@ -294,4 +295,97 @@ fn counterexample_lexical_scanner_handles_nested_block_comments_urls_and_raw_str
         extract_t_macro_keys_from_code(&kept),
         vec!["toast.moved_to_favorites".to_owned()]
     );
+}
+
+#[test]
+fn counterexample_scope_aware_strip_production_code_scans_past_inline_cfg_test_items() {
+    let sample = concat!(
+        "#[cfg(test)]\n",
+        "use crate::fake_only::{Alpha, Beta};\n",
+        "\n",
+        "#[cfg(all(unix, test))]\n",
+        "fn test_helper() -> u32 {\n",
+        "    let x = OsKind::Windows;\n",
+        "    x as u32\n",
+        "}\n",
+        "\n",
+        "#[cfg(any(target_os = \"linux\", test))]\n",
+        "pub fn shared_linux_prod_fn() {\n",
+        "    let must_survive = trailing_prod_call();\n",
+        "}\n",
+        "\n",
+        "#[cfg(test)]\n",
+        "mod tests {\n",
+        "    fn inside_test_mod() { OsKind::MacOs; }\n",
+        "}\n",
+        "\n",
+        "pub fn prod_after_test_mod() {\n",
+        "    /* UTF-8 中文注释不会造成切片越界 */\n",
+        "    post_test_mod_violation_probe();\n",
+        "}\n",
+    );
+
+    let stripped = strip_production_code(sample);
+    assert_eq!(stripped.lines().count(), sample.lines().count());
+    assert!(!stripped.contains("fake_only"));
+    assert!(!stripped.contains("OsKind::Windows"));
+    assert!(!stripped.contains("OsKind::MacOs"));
+    assert!(
+        stripped.contains("trailing_prod_call()"),
+        "`cfg(any(..., test))` is compiled in production and must NOT be stripped"
+    );
+    assert!(
+        stripped.contains("post_test_mod_violation_probe()"),
+        "production items appearing AFTER `#[cfg(test)]` must remain visible to axioms"
+    );
+
+    let body = extract_balanced_fn_body(&stripped, "pub fn prod_after_test_mod(");
+    assert!(body.is_some_and(|b| b.contains("post_test_mod_violation_probe()")));
+}
+
+#[test]
+fn counterexample_manifest_parser_detects_subtable_dependencies_and_package_aliases() {
+    let manifest_toml = r#"
+[package]
+name = "cbx-sample"
+
+[lints]
+workspace = true
+
+[dependencies]
+cbx-model.workspace = true
+stealth_alias = { version = "0.1", package = "rusqlite" }
+
+[dependencies.subtable_dep]
+version = "1.0"
+package = "enigo"
+
+[build-dependencies]
+cc = "1.0"
+
+[target.'cfg(target_os = "linux")'.dependencies.linux_sub]
+version = "0.2"
+package = "libappindicator"
+"#;
+
+    let parsed = parse_crate_manifest_str(manifest_toml);
+    assert_eq!(parsed.name, "cbx-sample");
+    assert!(parsed.inherits_workspace_lints);
+    for expected_uncond in [
+        "cbx-model",
+        "stealth_alias",
+        "rusqlite",
+        "subtable_dep",
+        "enigo",
+        "cc",
+    ] {
+        assert!(
+            parsed.unconditional_deps.contains(expected_uncond),
+            "missing unconditional dep `{expected_uncond}` in {:?}",
+            parsed.unconditional_deps
+        );
+    }
+    assert!(parsed.all_deps.contains("linux_sub"));
+    assert!(parsed.all_deps.contains("libappindicator"));
+    assert!(!parsed.unconditional_deps.contains("libappindicator"));
 }

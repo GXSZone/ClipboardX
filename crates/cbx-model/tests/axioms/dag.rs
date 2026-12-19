@@ -442,7 +442,7 @@ fn cbx_app_enforces_single_focus_driver_single_storage_boundary_and_binary_name(
                 ] {
                     assert!(
                         !line.contains(store_ctor),
-                        "storage construction `{store_ctor}` outside `runtime/storage_worker.rs` is forbidden at {rel}:{}",
+                        "storage construction `{store_ctor}` outside `host/storage_worker.rs` is forbidden at {rel}:{}",
                         idx + 1
                     );
                 }

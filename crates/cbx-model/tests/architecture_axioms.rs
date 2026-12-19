@@ -1,7 +1,8 @@
 //! Workspace-wide architecture axiom gates enforcing the consolidated 14-crate strict DAG,
 //! three-layer OS platform isolation, zero lateral sibling capability references,
 //! capability-driven business layers, unsafe-code quarantine, zero-clippy-allow discipline,
-//! lean dependencies, high-cohesion file line budget, and bilingual locale symmetry.
+//! lean dependencies, high-cohesion file line budget, bilingual locale symmetry, and
+//! documentation / CLI single-source-of-truth synchronization.
 
 mod axioms;
 
@@ -104,7 +105,7 @@ pub(crate) fn parse_workspace_members(root: &Path) -> Vec<String> {
     members
 }
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, PartialEq, Eq)]
 pub(crate) struct CrateManifest {
     pub(crate) name: String,
     pub(crate) inherits_workspace_lints: bool,
@@ -112,25 +113,127 @@ pub(crate) struct CrateManifest {
     pub(crate) unconditional_deps: BTreeSet<String>,
 }
 
-pub(crate) fn parse_crate_manifest(crate_dir: &Path) -> CrateManifest {
-    let raw = fs::read_to_string(crate_dir.join("Cargo.toml")).unwrap_or_default();
+#[derive(Debug, Clone, PartialEq, Eq)]
+enum ManifestDepScope {
+    None,
+    Table {
+        unconditional: bool,
+    },
+    SubTable {
+        dep_key: String,
+        unconditional: bool,
+    },
+}
+
+fn classify_manifest_dep_section(section: &str) -> ManifestDepScope {
+    if section == "dependencies" || section == "build-dependencies" {
+        return ManifestDepScope::Table {
+            unconditional: true,
+        };
+    }
+    if let Some(dep) = section
+        .strip_prefix("dependencies.")
+        .or_else(|| section.strip_prefix("build-dependencies."))
+    {
+        let key = dep.trim().trim_matches('"').trim_matches('\'');
+        if !key.is_empty() {
+            return ManifestDepScope::SubTable {
+                dep_key: key.to_owned(),
+                unconditional: true,
+            };
+        }
+    }
+    if section.starts_with("target.") {
+        if section.ends_with(".dependencies") || section.ends_with(".build-dependencies") {
+            return ManifestDepScope::Table {
+                unconditional: false,
+            };
+        }
+        if let Some((_, dep)) = section
+            .rsplit_once(".dependencies.")
+            .or_else(|| section.rsplit_once(".build-dependencies."))
+        {
+            let key = dep.trim().trim_matches('"').trim_matches('\'');
+            if !key.is_empty() {
+                return ManifestDepScope::SubTable {
+                    dep_key: key.to_owned(),
+                    unconditional: false,
+                };
+            }
+        }
+    }
+    ManifestDepScope::None
+}
+
+fn extract_quoted_toml_string(val: &str) -> Option<&str> {
+    let trimmed = val.trim();
+    if let Some(rest) = trimmed.strip_prefix('"') {
+        return rest.split('"').next();
+    }
+    if let Some(rest) = trimmed.strip_prefix('\'') {
+        return rest.split('\'').next();
+    }
+    None
+}
+
+fn extract_inline_package_override(rhs: &str) -> Option<&str> {
+    let trimmed = rhs.trim();
+    let inside = trimmed.strip_prefix('{')?.strip_suffix('}')?;
+    for entry in inside.split(',') {
+        let Some((k, v)) = entry.split_once('=') else {
+            continue;
+        };
+        if k.trim() == "package" {
+            return extract_quoted_toml_string(v).filter(|s| !s.is_empty());
+        }
+    }
+    None
+}
+
+fn record_manifest_dep(out: &mut CrateManifest, dep_name: &str, unconditional: bool) {
+    let clean = dep_name.trim().trim_matches('"').trim_matches('\'');
+    if clean.is_empty() {
+        return;
+    }
+    out.all_deps.insert(clean.to_owned());
+    if unconditional {
+        out.unconditional_deps.insert(clean.to_owned());
+    }
+}
+
+pub(crate) fn parse_crate_manifest_str(raw: &str) -> CrateManifest {
     let mut out = CrateManifest::default();
     let mut section = String::new();
+    let mut dep_scope = ManifestDepScope::None;
 
     for raw_line in raw.lines() {
         let t = strip_toml_comment(raw_line).trim();
         if t.is_empty() {
             continue;
         }
-        if t.starts_with('[') && t.ends_with(']') {
+        if t.starts_with('[') && t.ends_with(']') && !t.starts_with("[[") {
             section = t[1..t.len() - 1].trim().to_owned();
+            dep_scope = classify_manifest_dep_section(&section);
+            if let ManifestDepScope::SubTable {
+                ref dep_key,
+                unconditional,
+            } = dep_scope
+            {
+                record_manifest_dep(&mut out, dep_key, unconditional);
+            }
+            continue;
+        }
+        if t.starts_with("[[") {
+            section.clear();
+            dep_scope = ManifestDepScope::None;
             continue;
         }
         if section == "package"
             && let Some(rest) = t.strip_prefix("name")
             && let Some(val) = rest.trim_start().strip_prefix('=')
+            && let Some(pkg_name) = extract_quoted_toml_string(val)
         {
-            out.name = val.trim().trim_matches('"').to_owned();
+            out.name = pkg_name.to_owned();
             continue;
         }
         if section == "lints"
@@ -141,25 +244,42 @@ pub(crate) fn parse_crate_manifest(crate_dir: &Path) -> CrateManifest {
             out.inherits_workspace_lints = true;
             continue;
         }
-        let is_prod_deps = section == "dependencies"
-            || (section.starts_with("target.") && section.ends_with(".dependencies"));
-        if is_prod_deps && let Some((lhs, _)) = t.split_once('=') {
-            let dep_name = lhs
-                .trim()
-                .split('.')
-                .next()
-                .unwrap_or_default()
-                .trim()
-                .trim_matches('"');
-            if !dep_name.is_empty() {
-                out.all_deps.insert(dep_name.to_owned());
-                if section == "dependencies" {
-                    out.unconditional_deps.insert(dep_name.to_owned());
+        if section.is_empty()
+            && let Some(rest) = t.strip_prefix("lints.workspace")
+            && let Some(val) = rest.trim_start().strip_prefix('=')
+            && val.trim() == "true"
+        {
+            out.inherits_workspace_lints = true;
+            continue;
+        }
+
+        match dep_scope {
+            ManifestDepScope::None => {}
+            ManifestDepScope::Table { unconditional } => {
+                if let Some((lhs, rhs)) = t.split_once('=') {
+                    let dep_key = lhs.trim().split('.').next().unwrap_or_default();
+                    record_manifest_dep(&mut out, dep_key, unconditional);
+                    if let Some(real_pkg) = extract_inline_package_override(rhs) {
+                        record_manifest_dep(&mut out, real_pkg, unconditional);
+                    }
+                }
+            }
+            ManifestDepScope::SubTable { unconditional, .. } => {
+                if let Some((lhs, rhs)) = t.split_once('=')
+                    && lhs.trim() == "package"
+                    && let Some(real_pkg) = extract_quoted_toml_string(rhs)
+                {
+                    record_manifest_dep(&mut out, real_pkg, unconditional);
                 }
             }
         }
     }
     out
+}
+
+pub(crate) fn parse_crate_manifest(crate_dir: &Path) -> CrateManifest {
+    let raw = fs::read_to_string(crate_dir.join("Cargo.toml")).unwrap_or_default();
+    parse_crate_manifest_str(&raw)
 }
 
 /// Lexical state-machine scanner stripping Rust line comments (`// ...`) and nested block
@@ -325,7 +445,6 @@ pub(crate) fn lex_strip_rust(raw: &str, mask_strings: bool) -> String {
                 if look < len {
                     let esc_ch = raw[look..].chars().next().unwrap_or(' ');
                     look += esc_ch.len_utf8();
-                    // Handle `\xNN` or `\u{...}` escapes cleanly.
                     while look < len
                         && bytes[look] != b'\''
                         && bytes[look] != b'\n'
@@ -375,11 +494,242 @@ pub(crate) fn strip_rust_comments_and_strings(raw: &str) -> String {
     lex_strip_rust(raw, true)
 }
 
-/// Returns the production code portion of a Rust source file (everything before the first
-/// `#[cfg(test)]` test-module block, stripped of comments and string interiors).
+fn is_test_only_cfg_predicate(compact_pred: &str) -> bool {
+    if compact_pred == "test" {
+        return true;
+    }
+    let Some(all_inner) = compact_pred
+        .strip_prefix("all(")
+        .and_then(|s| s.strip_suffix(')'))
+    else {
+        return false;
+    };
+    let mut depth = 0usize;
+    let mut clause_start = 0usize;
+    for (idx, b) in all_inner.bytes().enumerate() {
+        match b {
+            b'(' => depth += 1,
+            b')' => depth = depth.saturating_sub(1),
+            b',' if depth == 0 => {
+                if is_test_only_cfg_predicate(&all_inner[clause_start..idx]) {
+                    return true;
+                }
+                clause_start = idx + 1;
+            }
+            _ => {}
+        }
+    }
+    is_test_only_cfg_predicate(&all_inner[clause_start..])
+}
+
+fn is_test_only_cfg_attr(attr_inner: &str) -> bool {
+    let compact: String = attr_inner.chars().filter(|c| !c.is_whitespace()).collect();
+    let Some(pred) = compact
+        .strip_prefix("cfg(")
+        .and_then(|s| s.strip_suffix(')'))
+    else {
+        return false;
+    };
+    is_test_only_cfg_predicate(pred)
+}
+
+fn skip_ascii_ws(bytes: &[u8], mut pos: usize) -> usize {
+    while pos < bytes.len() && bytes[pos].is_ascii_whitespace() {
+        pos += 1;
+    }
+    pos
+}
+
+fn read_ascii_ident(bytes: &[u8], pos: usize) -> (&[u8], usize) {
+    let mut end = pos;
+    while end < bytes.len() && (bytes[end].is_ascii_alphanumeric() || bytes[end] == b'_') {
+        end += 1;
+    }
+    (&bytes[pos..end], end)
+}
+
+fn item_requires_semicolon_terminator(bytes: &[u8], start: usize) -> bool {
+    let mut cur = skip_ascii_ws(bytes, start);
+    let (kw1, next1) = read_ascii_ident(bytes, cur);
+    if kw1 == b"pub" {
+        cur = skip_ascii_ws(bytes, next1);
+        if cur < bytes.len() && bytes[cur] == b'(' {
+            let mut depth = 1usize;
+            cur += 1;
+            while cur < bytes.len() && depth > 0 {
+                if bytes[cur] == b'(' {
+                    depth += 1;
+                } else if bytes[cur] == b')' {
+                    depth -= 1;
+                }
+                cur += 1;
+            }
+            cur = skip_ascii_ws(bytes, cur);
+        }
+    }
+    let (kw, after_kw) = read_ascii_ident(bytes, cur);
+    match kw {
+        b"use" | b"type" | b"static" | b"let" => true,
+        b"const" => {
+            let after_const = skip_ascii_ws(bytes, after_kw);
+            let (next_kw, _) = read_ascii_ident(bytes, after_const);
+            !matches!(next_kw, b"fn" | b"unsafe" | b"extern")
+        }
+        _ => false,
+    }
+}
+
+fn find_annotated_rust_item_end(bytes: &[u8], item_start: usize) -> usize {
+    let len = bytes.len();
+    let semicolon_only = item_requires_semicolon_terminator(bytes, item_start);
+    let mut pos = item_start;
+    let mut paren = 0usize;
+    let mut bracket = 0usize;
+    let mut brace = 0usize;
+
+    while pos < len {
+        match bytes[pos] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'[' => bracket += 1,
+            b']' => bracket = bracket.saturating_sub(1),
+            b'{' => {
+                brace += 1;
+            }
+            b'}' => {
+                if brace > 0 {
+                    brace -= 1;
+                    if !semicolon_only && brace == 0 && paren == 0 && bracket == 0 {
+                        return pos + 1;
+                    }
+                }
+            }
+            b';' if paren == 0 && bracket == 0 && brace == 0 => {
+                return pos + 1;
+            }
+            _ => {}
+        }
+        pos += 1;
+    }
+    len
+}
+
+/// Strips comments, string interiors, and ONLY the specific Rust items gated by `#[cfg(test)]`
+/// or `#[cfg(all(..., test, ...))]`, preserving exact 1-based line numbers and keeping any
+/// production code that appears after inline test items or modules.
 pub(crate) fn strip_production_code(raw: &str) -> String {
-    let prod = raw.split("#[cfg(test)]").next().unwrap_or(raw);
-    strip_rust_comments_and_strings(prod)
+    let stripped = strip_rust_comments_and_strings(raw);
+    let mut bytes = stripped.into_bytes();
+    let len = bytes.len();
+    let mut i = 0usize;
+
+    // Handle whole-file `#![cfg(test)]` inner attribute if present near the top.
+    let top = skip_ascii_ws(&bytes, 0);
+    if top + 2 < len && bytes[top] == b'#' && bytes[top + 1] == b'!' && bytes[top + 2] == b'[' {
+        let mut depth = 1usize;
+        let mut cur = top + 3;
+        while cur < len && depth > 0 {
+            if bytes[cur] == b'[' {
+                depth += 1;
+            } else if bytes[cur] == b']' {
+                depth -= 1;
+            }
+            cur += 1;
+        }
+        if depth == 0
+            && let Ok(inner) = std::str::from_utf8(&bytes[top + 3..cur - 1])
+            && is_test_only_cfg_attr(inner)
+        {
+            for b in &mut bytes {
+                if *b != b'\n' {
+                    *b = b' ';
+                }
+            }
+            return String::from_utf8(bytes).unwrap_or_default();
+        }
+    }
+
+    while i < len {
+        if i + 1 < len && bytes[i] == b'#' && bytes[i + 1] == b'[' {
+            let group_start = i;
+            let mut cur = i;
+            let mut has_test_only_cfg = false;
+
+            while cur + 1 < len && bytes[cur] == b'#' && bytes[cur + 1] == b'[' {
+                let attr_body_start = cur + 2;
+                let mut depth = 1usize;
+                cur += 2;
+                while cur < len && depth > 0 {
+                    if bytes[cur] == b'[' {
+                        depth += 1;
+                    } else if bytes[cur] == b']' {
+                        depth -= 1;
+                    }
+                    cur += 1;
+                }
+                if depth == 0
+                    && let Ok(attr_inner) = std::str::from_utf8(&bytes[attr_body_start..cur - 1])
+                    && is_test_only_cfg_attr(attr_inner)
+                {
+                    has_test_only_cfg = true;
+                }
+                cur = skip_ascii_ws(&bytes, cur);
+            }
+
+            if has_test_only_cfg {
+                let item_end = find_annotated_rust_item_end(&bytes, cur);
+                for b in &mut bytes[group_start..item_end] {
+                    if *b != b'\n' {
+                        *b = b' ';
+                    }
+                }
+                i = item_end;
+                continue;
+            }
+            i = cur.max(group_start + 2);
+            continue;
+        }
+        i += 1;
+    }
+
+    String::from_utf8(bytes).unwrap_or_default()
+}
+
+/// Extracts the full balanced `{ ... }` body of the function matching `fn_signature_prefix` from
+/// comment/string-stripped Rust code without raw fixed-byte slicing across UTF-8 boundaries.
+pub(crate) fn extract_balanced_fn_body<'a>(
+    stripped_code: &'a str,
+    fn_signature_prefix: &str,
+) -> Option<&'a str> {
+    let start = stripped_code.find(fn_signature_prefix)?;
+    let bytes = stripped_code.as_bytes();
+    let mut pos = start + fn_signature_prefix.len();
+    let mut paren = usize::from(fn_signature_prefix.ends_with('('));
+
+    while pos < bytes.len() {
+        match bytes[pos] {
+            b'(' => paren += 1,
+            b')' => paren = paren.saturating_sub(1),
+            b'{' if paren == 0 => {
+                let body_open = pos;
+                let mut brace = 1usize;
+                pos += 1;
+                while pos < bytes.len() && brace > 0 {
+                    if bytes[pos] == b'{' {
+                        brace += 1;
+                    } else if bytes[pos] == b'}' {
+                        brace -= 1;
+                    }
+                    pos += 1;
+                }
+                return (brace == 0).then(|| &stripped_code[body_open..pos]);
+            }
+            b';' if paren == 0 => return None,
+            _ => {}
+        }
+        pos += 1;
+    }
+    None
 }
 
 pub(crate) fn is_ident_char(ch: char) -> bool {

@@ -28,9 +28,9 @@ fn platform_fault_domain_files_have_zero_lateral_sibling_references() {
     ];
     let domain_set: BTreeSet<&str> = eight_domains.into_iter().collect();
 
-    for os_crate in [
-        "crates/platform/cbx-platform-win",
-        "crates/platform/cbx-platform-macos",
+    for (os_crate, self_crate_prefix) in [
+        ("crates/platform/cbx-platform-win", "cbx_platform_win::"),
+        ("crates/platform/cbx-platform-macos", "cbx_platform_macos::"),
     ] {
         let src_dir = root.join(os_crate).join("src");
         for domain in eight_domains {
@@ -42,7 +42,7 @@ fn platform_fault_domain_files_have_zero_lateral_sibling_references() {
             );
             let code =
                 strip_rust_comments_and_strings(&fs::read_to_string(&file).unwrap_or_default());
-            for prefix in ["crate::", "super::"] {
+            for prefix in ["crate::", "super::", self_crate_prefix] {
                 for seg in extract_referenced_segments_after_prefix(&code, prefix) {
                     if seg.as_str() != domain && domain_set.contains(seg.as_str()) {
                         panic!(
@@ -105,18 +105,21 @@ fn platform_fault_domain_files_have_zero_lateral_sibling_references() {
                 strip_rust_comments_and_strings(&fs::read_to_string(&file).unwrap_or_default());
 
             for forbidden_group in forbidden_top_groups {
-                for seg in extract_referenced_segments_after_prefix(&code, "crate::") {
-                    assert_ne!(
-                        seg.as_str(),
-                        *forbidden_group,
-                        "cross-layer Linux reference forbidden: {:?} must not reference `crate::{forbidden_group}`",
-                        file
-                    );
+                for prefix in ["crate::", "cbx_platform_linux::"] {
+                    for seg in extract_referenced_segments_after_prefix(&code, prefix) {
+                        assert_ne!(
+                            seg.as_str(),
+                            *forbidden_group,
+                            "cross-layer Linux reference forbidden: {:?} must not reference `{prefix}{forbidden_group}`",
+                            file
+                        );
+                    }
                 }
             }
 
             let group_prefix = format!("crate::{group_name}::");
-            for prefix in [group_prefix.as_str(), "super::"] {
+            let ext_group_prefix = format!("cbx_platform_linux::{group_name}::");
+            for prefix in [group_prefix.as_str(), ext_group_prefix.as_str(), "super::"] {
                 for seg in extract_referenced_segments_after_prefix(&code, prefix) {
                     if seg.as_str() != module_name && member_set.contains(seg.as_str()) {
                         panic!(

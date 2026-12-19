@@ -15,21 +15,13 @@ pub(crate) mod worker_process;
 use std::path::{Path, PathBuf};
 
 use cbx_engine::paths::cli_options;
-pub use cbx_engine::paths::{OPEN_SETTINGS_CLI_FLAG, PASTE_SLOT_CLI_FLAG};
-use cbx_model::{PlatformCapabilities, SettingsTab, parse_quick_paste_slot};
+pub use cbx_model::{
+    CHECK_UPDATE_ONCE_CLI_FLAG, DAEMON_SMOKE_CLI_FLAG, INSTALL_GNOME_EXTENSION_CLI_FLAG,
+    ISOLATED_SECRET_CLI_FLAG, OPEN_SETTINGS_CLI_FLAG, PASTE_SLOT_CLI_FLAG,
+    SYNC_WEBDAV_ONCE_CLI_FLAG, UI_WORKER_CLI_FLAG,
+};
+use cbx_model::{PlatformCapabilities, SettingsTab, parse_quick_paste_slot, render_cli_help};
 
-/// CLI flag invoking the ephemeral GPUI UI worker spawned by the resident thin daemon.
-pub const UI_WORKER_CLI_FLAG: &str = "--ui-worker";
-/// CLI flag instructing the thin daemon to run an automated standby + worker-cycle memory check.
-pub const DAEMON_SMOKE_CLI_FLAG: &str = "--daemon-smoke-test";
-/// CLI flag instructing the ephemeral UI worker to use isolated local key storage (smoke tests).
-pub const ISOLATED_SECRET_CLI_FLAG: &str = "--isolated-secret";
-/// CLI flag invoking a headless one-shot update check that writes `pending_update.json` and exits.
-pub const CHECK_UPDATE_ONCE_CLI_FLAG: &str = "--check-update-once";
-/// CLI flag invoking a headless one-shot automatic E2EE WebDAV sync cycle and exiting immediately.
-pub const SYNC_WEBDAV_ONCE_CLI_FLAG: &str = "--sync-webdav-once";
-/// CLI flag installing or updating the optional GNOME Shell Wayland companion bridge extension.
-pub const INSTALL_GNOME_EXTENSION_CLI_FLAG: &str = "--install-gnome-extension";
 /// Environment override forcing single-process GPUI mode for diagnostics or benchmarking.
 pub const SINGLE_PROCESS_ENV_VAR: &str = "CLIPBOARDX_SINGLE_PROCESS";
 
@@ -243,31 +235,7 @@ pub fn format_cli_version(bin_name: &str, version: &str) -> String {
 
 /// Formats the user-facing `--help` reference shared by `clipboardx` and `clipboardx-daemon`.
 pub fn format_cli_help(bin_name: &str, version: &str) -> String {
-    format!(
-        "ClipboardX {version} — Offline-first cross-platform clipboard manager & encrypted vault\n\
-         \n\
-         USAGE:\n\
-         \x20   {bin_name} [OPTIONS]\n\
-         \n\
-         OPTIONS:\n\
-         \x20   -h, --help                Print this command-line usage guide and exit\n\
-         \x20   -V, --version             Print version information and exit\n\
-         \x20       --minimized           Start silently in the background without opening the main window\n\
-         \x20       --silent, --background\n\
-         \x20                             Aliases for `--minimized`\n\
-         \x20       --toggle              Toggle the main panel of an already-running instance\n\
-         \x20       --paste-slot <1-9>    Paste history slot 1-9 into the active window without opening UI\n\
-         \x20       --diagnose            Print a privacy-redacted Markdown environment diagnostic report and exit\n\
-         \x20       --install-gnome-extension\n\
-         \x20                             Install/update the GNOME Shell Wayland companion bridge extension and exit\n\
-         \x20       --data-dir <PATH>     Override the active data directory (or set `CLIPBOARDX_DATA_DIR`)\n\
-         \n\
-         EXAMPLES:\n\
-         \x20   # Autostart silently on standalone Wayland compositors (Niri / Hyprland / Sway):\n\
-         \x20   {bin_name} --minimized\n\
-         \x20   # Bind a compositor shortcut to paste the 1st history item directly:\n\
-         \x20   {bin_name} --paste-slot 1"
-    )
+    render_cli_help(bin_name, version)
 }
 
 #[cfg(test)]
