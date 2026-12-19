@@ -1,16 +1,17 @@
-//! Pure-Rust `zbus` client for the GNOME Shell Wayland companion bridge (`org.clipboardx.GnomeBridge`).
+//! Pure-Rust `zbus` client for the GNOME Shell Wayland companion bridge v2 (`org.clipboardx.GnomeBridge`).
 //!
-//! Communicates exclusively over the active user's local D-Bus session bus without spawning
-//! external D-Bus CLI subprocesses. Provides event-driven `ClipboardChanged` signal watching,
-//! bounded MIME transfers, single-MIME write/clear operations, and foreground window metadata
-//! queries (`app_name`, `wm_class`, `title`, `is_fullscreen`, `pid`, and running desktop apps).
+//! Communicates exclusively over the active user's local D-Bus session bus gated by a `0o600`
+//! 256-bit session authentication token (`gnome-bridge.token`). Provides event-driven
+//! `ClipboardChanged` signal watching, bounded MIME transfers, multi-MIME selection publishing
+//! (preserving `x-kde-passwordManagerHint` and secondary RichText/URI/native representations),
+//! and foreground window metadata queries.
 
 use std::collections::HashSet;
 
 use cbx_model::{ActiveWindowInfo, ClipboardPayload, ClipboardWriteBatch};
-use cbx_platform_shared::{encode_uri_list_paths, normalize_html_for_clipboard_write};
 
 use super::gnome_extension::GNOME_BRIDGE_PROTOCOL_VERSION;
+use super::wayland_wire::build_wayland_source_batch_mime_entries;
 
 const MAX_SANITARY_MIME_COUNT: usize = 256;
 const MAX_SANITARY_MIME_LEN: usize = 256;
@@ -26,7 +27,15 @@ pub struct GnomeActiveWindowRecord {
     pub pid: u32,
 }
 
-/// Validates whether a reported bridge protocol version is compatible with this client.
+/// Complete multi-MIME selection batch prepared for `org.clipboardx.GnomeBridge.WriteSelection`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct GnomeBridgeSelectionPayload {
+    pub primary_mime: String,
+    pub entries: Vec<(String, Vec<u8>)>,
+    pub confidential: bool,
+}
+
+/// Validates whether a reported bridge protocol version is compatible with this v2 client.
 pub const fn is_gnome_bridge_protocol_compatible(version: Option<u32>) -> bool {
     matches!(version, Some(ver) if ver >= GNOME_BRIDGE_PROTOCOL_VERSION)
 }
@@ -119,36 +128,41 @@ pub fn filter_gnome_running_apps(raw: Vec<String>) -> Vec<String> {
     apps
 }
 
-/// Selects the optimal single `(mime_type, bytes)` representation for GNOME Shell's
-/// `Meta.SelectionSourceMemory`, which serves one MIME per source instance.
+/// Builds the full multi-MIME GNOME bridge v2 `WriteSelection` payload from `batch`.
 ///
-/// For `RichText`, prefers `text/plain;charset=utf-8` whenever non-empty so pasting works
-/// universally across terminals, editors, and browsers instead of failing silently in plain-text
-/// targets when only `text/html` is advertised.
-pub fn select_gnome_single_mime_payload(batch: &ClipboardWriteBatch) -> (&'static str, Vec<u8>) {
-    match &batch.primary {
-        ClipboardPayload::Text { plain } => ("text/plain;charset=utf-8", plain.as_bytes().to_vec()),
-        ClipboardPayload::RichText { plain, html, rtf } => {
+/// Preserves every canonical representation (`text/plain;charset=utf-8`, `text/html`, `text/rtf`,
+/// `image/png`, `text/uri-list`), custom Linux formats, staged file URIs, and the confidential
+/// `x-kde-passwordManagerHint = "secret"` marker while choosing a universal `primary_mime` for
+/// Mutter's `Meta.SelectionSourceMemory` owner.
+pub fn build_gnome_bridge_selection_payload(
+    batch: &ClipboardWriteBatch,
+) -> GnomeBridgeSelectionPayload {
+    let mut entries = build_wayland_source_batch_mime_entries(batch);
+    let preferred_primary = match &batch.primary {
+        ClipboardPayload::Text { .. } => "text/plain;charset=utf-8",
+        ClipboardPayload::RichText { plain, .. } => {
             if !plain.is_empty() {
-                return ("text/plain;charset=utf-8", plain.as_bytes().to_vec());
+                "text/plain;charset=utf-8"
+            } else if entries.iter().any(|(m, _)| m == "text/html") {
+                "text/html"
+            } else if entries.iter().any(|(m, _)| m == "text/rtf") {
+                "text/rtf"
+            } else {
+                "text/plain;charset=utf-8"
             }
-            if let Some(h) = html {
-                let clean = normalize_html_for_clipboard_write(h);
-                if !clean.is_empty() {
-                    return ("text/html", clean.into_bytes());
-                }
-            }
-            if let Some(r) = rtf
-                && !r.is_empty()
-            {
-                return ("text/rtf", r.as_bytes().to_vec());
-            }
-            ("text/plain;charset=utf-8", Vec::new())
         }
-        ClipboardPayload::Image { png_bytes, .. } => ("image/png", png_bytes.clone()),
-        ClipboardPayload::Files { paths } => {
-            ("text/uri-list", encode_uri_list_paths(paths).into_bytes())
-        }
+        ClipboardPayload::Image { .. } => "image/png",
+        ClipboardPayload::Files { .. } => "text/uri-list",
+    };
+
+    if !entries.iter().any(|(m, _)| m == preferred_primary) {
+        entries.insert(0, (preferred_primary.to_owned(), Vec::new()));
+    }
+
+    GnomeBridgeSelectionPayload {
+        primary_mime: preferred_primary.to_owned(),
+        entries,
+        confidential: batch.sensitivity.is_confidential(),
     }
 }
 
@@ -171,12 +185,13 @@ mod linux_imp {
     use zbus::message::Type as MessageType;
 
     use super::{
-        GnomeActiveWindowRecord, is_gnome_bridge_protocol_compatible, sanitize_gnome_mime_list,
-        select_gnome_single_mime_payload,
+        GnomeActiveWindowRecord, build_gnome_bridge_selection_payload,
+        is_gnome_bridge_protocol_compatible, sanitize_gnome_mime_list,
     };
     use crate::ffi::dbus::has_live_dbus_session_bus;
     use crate::ffi::gnome_extension::{
         GNOME_BRIDGE_DBUS_IFACE, GNOME_BRIDGE_DBUS_NAME, GNOME_BRIDGE_DBUS_PATH,
+        default_gnome_bridge_token_path, ensure_or_create_gnome_bridge_token_at,
     };
 
     const BRIDGE_PROBE_TIMEOUT: Duration = Duration::from_millis(160);
@@ -214,6 +229,11 @@ mod linux_imp {
         }
     }
 
+    fn resolve_auth_token() -> Option<String> {
+        let path = default_gnome_bridge_token_path()?;
+        ensure_or_create_gnome_bridge_token_at(&path).ok()
+    }
+
     fn run_bridge_rpc<T, F>(timeout: Duration, op: F) -> Option<T>
     where
         T: Send + 'static,
@@ -245,9 +265,10 @@ mod linux_imp {
         .ok()
     }
 
-    /// Probes live availability of `org.clipboardx.GnomeBridge` without caching permanently so
-    /// newly enabled extensions become usable immediately upon re-check.
+    /// Probes live availability of `org.clipboardx.GnomeBridge` v2+ and ensures the user's
+    /// `0o600` session authentication token exists before subsequent RPC calls.
     pub(crate) fn probe_gnome_bridge_active() -> bool {
+        let _ = resolve_auth_token();
         let version = run_bridge_rpc(BRIDGE_PROBE_TIMEOUT, |conn| {
             let dbus = Proxy::new(
                 conn,
@@ -269,9 +290,12 @@ mod linux_imp {
     }
 
     pub(crate) fn gnome_bridge_list_mimes() -> Result<Vec<String>, PlatformError> {
-        run_bridge_rpc(BRIDGE_RPC_TIMEOUT, |conn| {
+        let token = resolve_auth_token().ok_or_else(|| {
+            PlatformError::Unsupported("GNOME bridge session token unavailable".to_owned())
+        })?;
+        run_bridge_rpc(BRIDGE_RPC_TIMEOUT, move |conn| {
             let proxy = make_bridge_proxy(conn)?;
-            let mimes: Vec<String> = proxy.call("ListMimeTypes", &()).ok()?;
+            let mimes: Vec<String> = proxy.call("ListMimeTypes", &(token,)).ok()?;
             Some(sanitize_gnome_mime_list(mimes))
         })
         .ok_or_else(|| {
@@ -280,11 +304,12 @@ mod linux_imp {
     }
 
     pub(crate) fn gnome_bridge_read_mime(mime: &str, max_bytes: usize) -> Option<Vec<u8>> {
+        let token = resolve_auth_token()?;
         let mime_owned = mime.to_owned();
         let bounded = u32::try_from(max_bytes).unwrap_or(u32::MAX);
         let mut bytes = run_bridge_rpc(BRIDGE_RPC_TIMEOUT, move |conn| {
             let proxy = make_bridge_proxy(conn)?;
-            let data: Vec<u8> = proxy.call("ReadMime", &(mime_owned, bounded)).ok()?;
+            let data: Vec<u8> = proxy.call("ReadMime", &(token, mime_owned, bounded)).ok()?;
             (!data.is_empty()).then_some(data)
         })?;
         if bytes.len() > max_bytes {
@@ -299,12 +324,22 @@ mod linux_imp {
     pub(crate) fn gnome_bridge_write_batch(
         batch: &ClipboardWriteBatch,
     ) -> Result<(), PlatformError> {
-        let (mime, payload) = select_gnome_single_mime_payload(batch);
-        let mime_owned = mime.to_owned();
+        let token = resolve_auth_token().ok_or_else(|| {
+            PlatformError::Unsupported("GNOME bridge session token unavailable".to_owned())
+        })?;
+        let payload = build_gnome_bridge_selection_payload(batch);
         let ok = run_bridge_rpc(BRIDGE_RPC_TIMEOUT, move |conn| {
             let proxy = make_bridge_proxy(conn)?;
             proxy
-                .call::<_, _, bool>("WriteMime", &(mime_owned, payload))
+                .call::<_, _, bool>(
+                    "WriteSelection",
+                    &(
+                        token,
+                        payload.primary_mime,
+                        payload.entries,
+                        payload.confidential,
+                    ),
+                )
                 .ok()
         })
         .unwrap_or(false);
@@ -318,9 +353,12 @@ mod linux_imp {
     }
 
     pub(crate) fn gnome_bridge_clear() -> Result<(), PlatformError> {
-        let ok = run_bridge_rpc(BRIDGE_RPC_TIMEOUT, |conn| {
+        let token = resolve_auth_token().ok_or_else(|| {
+            PlatformError::Unsupported("GNOME bridge session token unavailable".to_owned())
+        })?;
+        let ok = run_bridge_rpc(BRIDGE_RPC_TIMEOUT, move |conn| {
             let proxy = make_bridge_proxy(conn)?;
-            proxy.call::<_, _, bool>("Clear", &()).ok()
+            proxy.call::<_, _, bool>("Clear", &(token,)).ok()
         })
         .unwrap_or(false);
         if ok {
@@ -333,7 +371,8 @@ mod linux_imp {
     }
 
     pub(crate) fn gnome_bridge_query_active_window() -> Option<GnomeActiveWindowRecord> {
-        run_bridge_rpc(BRIDGE_PROBE_TIMEOUT, |conn| {
+        let token = resolve_auth_token()?;
+        run_bridge_rpc(BRIDGE_PROBE_TIMEOUT, move |conn| {
             let proxy = make_bridge_proxy(conn)?;
             let (app_name, wm_class, title, is_fullscreen, pid): (
                 String,
@@ -341,7 +380,7 @@ mod linux_imp {
                 String,
                 bool,
                 u32,
-            ) = proxy.call("GetActiveWindow", &()).ok()?;
+            ) = proxy.call("GetActiveWindow", &(token,)).ok()?;
             Some(GnomeActiveWindowRecord {
                 app_name,
                 wm_class,
@@ -353,9 +392,12 @@ mod linux_imp {
     }
 
     pub(crate) fn gnome_bridge_list_running_apps() -> Vec<String> {
-        run_bridge_rpc(BRIDGE_PROBE_TIMEOUT, |conn| {
+        let Some(token) = resolve_auth_token() else {
+            return Vec::new();
+        };
+        run_bridge_rpc(BRIDGE_PROBE_TIMEOUT, move |conn| {
             let proxy = make_bridge_proxy(conn)?;
-            let apps: Vec<String> = proxy.call("ListRunningApps", &()).ok()?;
+            let apps: Vec<String> = proxy.call("ListRunningApps", &(token,)).ok()?;
             Some(super::filter_gnome_running_apps(apps))
         })
         .unwrap_or_default()
@@ -374,7 +416,6 @@ mod linux_imp {
             if let Ok(mut slot) = self.conn.lock()
                 && let Some(conn) = slot.take()
             {
-                // Closing the dedicated D-Bus connection immediately wakes `MessageIterator::next`.
                 let _ = conn.close();
             }
             if let Ok(mut slot) = self.worker.lock()
@@ -437,10 +478,9 @@ mod linux_imp {
                     let Ok(msg) = msg_res else {
                         break;
                     };
-                    if let Ok((generation, raw_mimes)) =
-                        msg.body().deserialize::<(u64, Vec<String>)>()
+                    if let Ok((generation,)) = msg.body().deserialize::<(u64,)>()
+                        && let Ok(mimes) = gnome_bridge_list_mimes()
                     {
-                        let mimes = sanitize_gnome_mime_list(raw_mimes);
                         on_change(generation, mimes);
                     }
                 }
@@ -462,10 +502,22 @@ mod linux_imp {
 
 #[cfg(test)]
 mod tests {
-    use cbx_model::ClipboardSensitivity;
+    use cbx_model::{CapturedNativeFormat, ClipboardSensitivity, OsKind};
+    use cbx_platform_shared::{
+        LINUX_KDE_PASSWORD_MANAGER_HINT_TARGET, LINUX_KDE_PASSWORD_MANAGER_HINT_VALUE,
+    };
     use proptest::prelude::*;
 
     use super::*;
+
+    #[test]
+    fn counterexample_protocol_version_gate_rejects_unauthenticated_v1_bridge() {
+        assert!(!is_gnome_bridge_protocol_compatible(None));
+        assert!(!is_gnome_bridge_protocol_compatible(Some(0)));
+        assert!(!is_gnome_bridge_protocol_compatible(Some(1)));
+        assert!(is_gnome_bridge_protocol_compatible(Some(2)));
+        assert!(is_gnome_bridge_protocol_compatible(Some(3)));
+    }
 
     #[test]
     fn counterexample_gnome_active_window_mapping_handles_missing_names_and_own_process() {
@@ -520,20 +572,43 @@ mod tests {
     }
 
     #[test]
-    fn counterexample_gnome_single_mime_prefers_plain_text_for_rich_text_universal_paste() {
+    fn counterexample_gnome_selection_payload_preserves_multi_mime_and_confidential_hint() {
         let rich = ClipboardWriteBatch {
             primary: ClipboardPayload::RichText {
                 plain: "hello terminal".to_owned(),
                 html: Some("<b>hello terminal</b>".to_owned()),
-                rtf: None,
+                rtf: Some("{\\rtf1 hello}".to_owned()),
             },
-            native_formats: Vec::new(),
-            sensitivity: ClipboardSensitivity::Standard,
-            staged_file_paths: Vec::new(),
+            native_formats: vec![CapturedNativeFormat {
+                os_kind: OsKind::Linux,
+                format_name: "application/x-custom-note".to_owned(),
+                bytes: b"custom".to_vec(),
+            }],
+            sensitivity: ClipboardSensitivity::Confidential,
+            staged_file_paths: vec!["/tmp/report.pdf".to_owned()],
         };
-        let (mime, bytes) = select_gnome_single_mime_payload(&rich);
-        assert_eq!(mime, "text/plain;charset=utf-8");
-        assert_eq!(bytes, b"hello terminal");
+        let built = build_gnome_bridge_selection_payload(&rich);
+        assert_eq!(built.primary_mime, "text/plain;charset=utf-8");
+        assert!(built.confidential);
+        assert!(
+            built
+                .entries
+                .iter()
+                .any(|(m, b)| m == "text/plain;charset=utf-8" && b == b"hello terminal")
+        );
+        assert!(built.entries.iter().any(|(m, _)| m == "text/html"));
+        assert!(built.entries.iter().any(|(m, _)| m == "text/rtf"));
+        assert!(built.entries.iter().any(|(m, _)| m == "text/uri-list"));
+        assert!(
+            built
+                .entries
+                .iter()
+                .any(|(m, _)| m == "application/x-custom-note")
+        );
+        assert!(built.entries.iter().any(|(m, b)| {
+            m == LINUX_KDE_PASSWORD_MANAGER_HINT_TARGET
+                && b.as_slice() == LINUX_KDE_PASSWORD_MANAGER_HINT_VALUE
+        }));
 
         let html_only = ClipboardWriteBatch {
             primary: ClipboardPayload::RichText {
@@ -545,9 +620,15 @@ mod tests {
             sensitivity: ClipboardSensitivity::Standard,
             staged_file_paths: Vec::new(),
         };
-        let (mime_html, bytes_html) = select_gnome_single_mime_payload(&html_only);
-        assert_eq!(mime_html, "text/html");
-        assert!(String::from_utf8_lossy(&bytes_html).contains("rich"));
+        let built_html = build_gnome_bridge_selection_payload(&html_only);
+        assert_eq!(built_html.primary_mime, "text/html");
+        assert!(!built_html.confidential);
+        assert!(
+            !built_html
+                .entries
+                .iter()
+                .any(|(m, _)| m == LINUX_KDE_PASSWORD_MANAGER_HINT_TARGET)
+        );
     }
 
     #[test]

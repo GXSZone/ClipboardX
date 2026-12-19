@@ -214,10 +214,15 @@ pub fn select_data_control_globals(globals: &[WlGlobal]) -> Option<SelectedDataC
         (DataControlProtocolKind::WlrV1, wlr?)
     };
 
+    let max_manager_version = match protocol {
+        DataControlProtocolKind::ExtV1 => 1,
+        DataControlProtocolKind::WlrV1 => 2,
+    };
+
     Some(SelectedDataControlGlobals {
         protocol,
         manager_name: manager.name,
-        manager_version: manager.version.clamp(1, 2),
+        manager_version: manager.version.clamp(1, max_manager_version),
         seat_name: seat.name,
         seat_version: seat.version.clamp(1, 1),
     })
@@ -562,6 +567,33 @@ mod tests {
         assert_eq!(
             DataControlProtocolKind::WlrV1.interface_name(),
             WLR_DATA_CONTROL_MANAGER_IFACE
+        );
+
+        // Future compositors advertising `ext_data_control_manager_v1` > v1 must still clamp to
+        // v1 (the protocol revision implemented by this client), while `zwlr` clamps to v2.
+        let future_ext = vec![
+            both[0].clone(),
+            WlGlobal {
+                name: 31,
+                interface: EXT_DATA_CONTROL_MANAGER_IFACE.to_owned(),
+                version: 3,
+            },
+        ];
+        assert_eq!(
+            select_data_control_globals(&future_ext).map(|g| g.manager_version),
+            Some(1)
+        );
+        let future_wlr = vec![
+            both[0].clone(),
+            WlGlobal {
+                name: 21,
+                interface: WLR_DATA_CONTROL_MANAGER_IFACE.to_owned(),
+                version: 4,
+            },
+        ];
+        assert_eq!(
+            select_data_control_globals(&future_wlr).map(|g| g.manager_version),
+            Some(2)
         );
 
         // GNOME Wayland without data-control global must resolve to None (CompositorRestricted).

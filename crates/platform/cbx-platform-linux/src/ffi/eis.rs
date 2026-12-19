@@ -62,7 +62,8 @@ const EI_KEYBOARD_REQ_KEY: u32 = 1;
 const EI_KEYBOARD_EVT_DESTROYED: u32 = 0;
 #[cfg(target_os = "linux")]
 const EI_KEYBOARD_EVT_KEYMAP: u32 = 1;
-const EI_KEYBOARD_EVT_MODIFIERS: u32 = 2;
+const EI_KEYBOARD_EVT_KEY: u32 = 2;
+const EI_KEYBOARD_EVT_MODIFIERS: u32 = 3;
 #[cfg(target_os = "linux")]
 const EI_KEYMAP_TYPE_XKB: u32 = 1;
 
@@ -350,6 +351,7 @@ impl<S: Read + Write> EisKeyboardSession<S> {
                     EI_KEYBOARD_EVT_DESTROYED => {
                         keyboard_id = None;
                     }
+                    EI_KEYBOARD_EVT_KEY => {}
                     EI_KEYBOARD_EVT_MODIFIERS => {
                         let mut cur = EisPayloadCursor::new(&frame.payload);
                         if let Ok(serial) = cur.take_u32() {
@@ -464,6 +466,7 @@ impl<S: Read + Write> EisKeyboardSession<S> {
                         "EIS keyboard interface destroyed",
                     ));
                 }
+                EI_KEYBOARD_EVT_KEY => {}
                 EI_KEYBOARD_EVT_MODIFIERS => {
                     let mut cur = EisPayloadCursor::new(&frame.payload);
                     if let Ok(serial) = cur.take_u32() {
@@ -1294,6 +1297,48 @@ mod tests {
         })?;
         assert_eq!(session.last_serial(), 105);
         assert!(!session.into_inner().nonblocking);
+        Ok(())
+    }
+
+    #[test]
+    fn counterexample_eis_keyboard_opcode_2_key_never_clobbers_serial_while_opcode_3_modifiers_updates_serial()
+    -> io::Result<()> {
+        let mut script = build_standard_server_handshake_script();
+        // Server emits `ei_keyboard.key(keycode=47, state=1)` (event opcode 2) followed by
+        // `ei_keyboard.modifiers(serial=314, depressed=1, locked=0, latched=0, group=0)` (opcode 3).
+        let mut key_evt = EisPayloadBuilder::new();
+        key_evt.put_u32(EVDEV_KEY_V);
+        key_evt.put_u32(EI_KEY_STATE_PRESSED);
+        append_server_frame(&mut script, TEST_KBD_ID, 2, &key_evt.finish());
+
+        let mut session_after_key = EisKeyboardSession::connect_and_bind(
+            MemoryDuplexStream::new_nonblocking_tail(script.clone()),
+        )?;
+        session_after_key.pump_pending_events()?;
+        // Opcode 2 (`ei_keyboard.key`) carries `(key, state)` with no serial and must NOT
+        // overwrite `last_serial` (42) with `EVDEV_KEY_V` (47).
+        assert_eq!(session_after_key.last_serial(), 42);
+
+        let mut mod_evt = EisPayloadBuilder::new();
+        mod_evt.put_u32(314);
+        mod_evt.put_u32(1);
+        mod_evt.put_u32(0);
+        mod_evt.put_u32(0);
+        mod_evt.put_u32(0);
+        append_server_frame(&mut script, TEST_KBD_ID, 3, &mod_evt.finish());
+
+        let mut session_after_mods =
+            EisKeyboardSession::connect_and_bind(MemoryDuplexStream::new_nonblocking_tail(script))?;
+        session_after_mods.pump_pending_events()?;
+        assert_eq!(session_after_mods.last_serial(), 314);
+        session_after_mods.send_key_steps(&eis_key_tap_steps(SimulatedKey::Enter))?;
+
+        let frames = decode_all_frames(&session_after_mods.into_inner().tx)?;
+        let start_serial = frames
+            .iter()
+            .find(|f| f.object_id == TEST_DEV_ID && f.opcode == EI_DEVICE_REQ_START_EMULATING)
+            .and_then(|f| EisPayloadCursor::new(&f.payload).take_u32().ok());
+        assert_eq!(start_serial, Some(314));
         Ok(())
     }
 }

@@ -29,17 +29,20 @@ pub use crate::ffi::dbus::{
     parse_secret_collection_unlocked_reply,
 };
 pub use crate::ffi::gnome_bridge::{
-    GnomeActiveWindowRecord, filter_gnome_running_apps, is_gnome_bridge_protocol_compatible,
-    is_own_clipboardx_window, map_gnome_active_window, sanitize_gnome_mime_list,
-    select_gnome_single_mime_payload,
+    GnomeActiveWindowRecord, GnomeBridgeSelectionPayload, build_gnome_bridge_selection_payload,
+    filter_gnome_running_apps, is_gnome_bridge_protocol_compatible, is_own_clipboardx_window,
+    map_gnome_active_window, sanitize_gnome_mime_list,
 };
 pub use crate::ffi::gnome_extension::{
     GNOME_BRIDGE_DBUS_IFACE, GNOME_BRIDGE_DBUS_NAME, GNOME_BRIDGE_DBUS_PATH,
     GNOME_BRIDGE_EXTENSION_JS, GNOME_BRIDGE_EXTENSION_UUID, GNOME_BRIDGE_EXTENSION_VERSION,
-    GNOME_BRIDGE_METADATA_JSON, GNOME_BRIDGE_PROTOCOL_VERSION, GnomeExtensionDiskState,
-    classify_gnome_companion_bridge_status, classify_gnome_extensions_enable_result,
+    GNOME_BRIDGE_METADATA_JSON, GNOME_BRIDGE_PROTOCOL_VERSION, GNOME_BRIDGE_TOKEN_HEX_LEN,
+    GnomeExtensionDiskState, classify_gnome_companion_bridge_status,
+    classify_gnome_extensions_enable_result, constant_time_token_eq,
+    default_gnome_bridge_token_path, ensure_or_create_gnome_bridge_token_at,
     gnome_bridge_extension_dir, inspect_gnome_extension_files, install_gnome_bridge_extension_to,
-    is_gnome_desktop_env, resolve_gnome_extensions_root,
+    is_gnome_desktop_env, is_valid_gnome_bridge_token, read_gnome_bridge_token_at,
+    resolve_gnome_bridge_token_path_from_env, resolve_gnome_extensions_root,
 };
 pub use crate::ffi::gpu_affinity::{
     DrmGpuDevice, DrmRuntimeStatus, ExistingGpuEnv, GpuVendorClass, PCI_VENDOR_AMD,

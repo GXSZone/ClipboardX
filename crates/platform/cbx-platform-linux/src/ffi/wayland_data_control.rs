@@ -7,6 +7,10 @@
 pub(crate) use super::wayland_wire::NativeDataControlAvailability;
 
 #[cfg(target_os = "linux")]
+#[path = "wayland_data_control/state.rs"]
+mod state;
+
+#[cfg(target_os = "linux")]
 pub(crate) use linux_imp::{
     NativeWaylandWatcher, clear_native_selection, list_native_mimes, probe_native_availability,
     read_native_selection_mimes, start_native_watcher, write_native_selection_batch,
@@ -14,7 +18,7 @@ pub(crate) use linux_imp::{
 
 #[cfg(target_os = "linux")]
 mod linux_imp {
-    use std::collections::{HashMap, HashSet, VecDeque};
+    use std::collections::{HashMap, VecDeque};
     use std::ffi::{c_int, c_ulong, c_void};
     use std::io::{self, Read, Write};
     use std::os::fd::{AsRawFd, FromRawFd, OwnedFd, RawFd};
@@ -41,6 +45,7 @@ mod linux_imp {
         index_mime_entries, is_wayland_source_server_send_frame, next_wayland_client_object_id,
         resolve_wayland_socket_path, select_data_control_globals, try_decode_wl_frame,
     };
+    use super::state::{BoundedLiveSourceTracker, PersistentNativeReader};
 
     const SOL_SOCKET: c_int = 1;
     const SCM_RIGHTS: c_int = 1;
@@ -215,16 +220,16 @@ mod linux_imp {
     }
 
     pub(super) struct WlWireClient {
-        stream: UnixStream,
+        pub(super) stream: UnixStream,
         read_buf: Vec<u8>,
         received_fds: VecDeque<OwnedFd>,
         next_id: u32,
-        selected: SelectedDataControlGlobals,
+        pub(super) selected: SelectedDataControlGlobals,
         registry_id: u32,
         init_sync_id: u32,
         manager_id: u32,
         seat_id: u32,
-        device_id: u32,
+        pub(super) device_id: u32,
     }
 
     impl WlWireClient {
@@ -416,7 +421,7 @@ mod linux_imp {
             send_bytes_with_optional_fd(self.stream.as_raw_fd(), &frame, fd)
         }
 
-        fn send_sync(&mut self) -> io::Result<u32> {
+        pub(super) fn send_sync(&mut self) -> io::Result<u32> {
             let cb_id = self.alloc_id();
             let mut b = WlPayloadBuilder::new();
             b.put_u32(cb_id);
@@ -516,7 +521,7 @@ mod linux_imp {
             Ok(true)
         }
 
-        fn read_next_frame(&mut self, timeout: Duration) -> io::Result<Option<WlFrame>> {
+        pub(super) fn read_next_frame(&mut self, timeout: Duration) -> io::Result<Option<WlFrame>> {
             let deadline = Instant::now() + timeout;
             loop {
                 if let Some((frame, consumed)) = try_decode_wl_frame(&self.read_buf)? {
@@ -537,13 +542,13 @@ mod linux_imp {
             self.received_fds.pop_front()
         }
 
-        fn destroy_offer(&self, offer_id: u32) {
+        pub(super) fn destroy_offer(&self, offer_id: u32) {
             if offer_id != 0 {
                 let _ = self.send_request(offer_id, DC_OFFER_REQ_DESTROY, &[], None);
             }
         }
 
-        fn receive_offer_mime(
+        pub(super) fn receive_offer_mime(
             &self,
             offer_id: u32,
             mime: &str,
@@ -681,51 +686,96 @@ mod linux_imp {
         }
     }
 
+    fn global_native_reader() -> &'static Mutex<Option<PersistentNativeReader>> {
+        static READER: OnceLock<Mutex<Option<PersistentNativeReader>>> = OnceLock::new();
+        READER.get_or_init(|| Mutex::new(None))
+    }
+
+    fn sync_persistent_reader(
+        slot: &mut Option<PersistentNativeReader>,
+    ) -> Result<Option<(u32, Vec<String>)>, NativeDataControlAvailability> {
+        if let Some(existing) = slot.as_mut() {
+            match existing.sync_selection() {
+                Ok(active) => return Ok(active),
+                Err(_) => {
+                    *slot = None;
+                }
+            }
+        }
+        let client = WlWireClient::connect_and_bind()?;
+        let mut fresh = PersistentNativeReader::new(client);
+        match fresh.sync_selection() {
+            Ok(active) => {
+                *slot = Some(fresh);
+                Ok(active)
+            }
+            Err(_) => Err(NativeDataControlAvailability::CompositorRestricted),
+        }
+    }
+
     pub(crate) fn probe_native_availability() -> NativeDataControlAvailability {
+        let Ok(mut guard) = global_native_reader().lock() else {
+            return NativeDataControlAvailability::NoWaylandSocket;
+        };
+        if let Some(existing) = guard.as_mut() {
+            if existing.sync_selection().is_ok() {
+                return NativeDataControlAvailability::Available(existing.protocol());
+            }
+            *guard = None;
+        }
         match WlWireClient::connect_and_bind() {
-            Ok(client) => NativeDataControlAvailability::Available(client.selected.protocol),
+            Ok(client) => {
+                let proto = client.selected.protocol;
+                let mut reader = PersistentNativeReader::new(client);
+                if reader.sync_selection().is_ok() {
+                    *guard = Some(reader);
+                }
+                NativeDataControlAvailability::Available(proto)
+            }
             Err(status) => status,
         }
     }
 
     pub(crate) fn list_native_mimes() -> Result<Vec<String>, NativeDataControlAvailability> {
-        let mut client = WlWireClient::connect_and_bind()?;
-        match client.capture_current_selection_offer() {
-            Ok(Some((offer_id, mimes))) => {
-                client.destroy_offer(offer_id);
-                Ok(mimes)
-            }
-            Ok(None) => Ok(Vec::new()),
-            Err(_) => Err(NativeDataControlAvailability::CompositorRestricted),
-        }
+        let mut guard = global_native_reader()
+            .lock()
+            .map_err(|_| NativeDataControlAvailability::NoWaylandSocket)?;
+        Ok(sync_persistent_reader(&mut guard)?.map_or_else(Vec::new, |(_, mimes)| mimes))
     }
 
-    /// Connects once, captures the active selection offer, and invokes `read_fn` with the
-    /// advertised MIME list and a live closure to pull specific MIME payloads over pipes without
-    /// spawning external subprocesses.
+    /// Synchronizes the persistent Wayland data-control reader connection (connecting once and
+    /// reusing the warm socket across copies, reconnecting automatically on socket failure) and
+    /// invokes `read_fn` with the advertised MIME list and a live pipe reader closure.
     pub(crate) fn read_native_selection_mimes<T, F>(
         read_fn: F,
     ) -> Result<T, NativeDataControlAvailability>
     where
         F: FnOnce(&[String], &mut dyn FnMut(&str, usize) -> Option<Vec<u8>>) -> T,
     {
-        let mut client = WlWireClient::connect_and_bind()?;
-        let captured = client
-            .capture_current_selection_offer()
-            .map_err(|_| NativeDataControlAvailability::CompositorRestricted)?;
-        match captured {
-            Some((offer_id, mimes)) => {
-                let mut reader = |mime: &str, max_bytes: usize| -> Option<Vec<u8>> {
-                    client
-                        .receive_offer_mime(offer_id, mime, max_bytes)
-                        .ok()
-                        .filter(|b| !b.is_empty())
+        let mut guard = global_native_reader()
+            .lock()
+            .map_err(|_| NativeDataControlAvailability::NoWaylandSocket)?;
+        let captured = sync_persistent_reader(&mut guard)?;
+        match (captured, guard.as_ref()) {
+            (Some((offer_id, mimes)), Some(reader)) => {
+                let mut pipe_error = false;
+                let mut mime_reader = |mime: &str, max_bytes: usize| -> Option<Vec<u8>> {
+                    match reader.client.receive_offer_mime(offer_id, mime, max_bytes) {
+                        Ok(bytes) if !bytes.is_empty() => Some(bytes),
+                        Ok(_) => None,
+                        Err(_) => {
+                            pipe_error = true;
+                            None
+                        }
+                    }
                 };
-                let result = read_fn(&mimes, &mut reader);
-                client.destroy_offer(offer_id);
+                let result = read_fn(&mimes, &mut mime_reader);
+                if pipe_error {
+                    *guard = None;
+                }
                 Ok(result)
             }
-            None => {
+            _ => {
                 let mut empty_reader = |_mime: &str, _max_bytes: usize| -> Option<Vec<u8>> { None };
                 Ok(read_fn(&[], &mut empty_reader))
             }
@@ -868,7 +918,8 @@ mod linux_imp {
         let mut client_opt: Option<WlWireClient> = None;
         let mut active_source_id: u32 = 0;
         let mut active_mimes: HashMap<String, Arc<[u8]>> = HashMap::new();
-        let mut live_source_ids: HashSet<u32> = HashSet::with_capacity(64);
+        let mut live_source_ids =
+            BoundedLiveSourceTracker::with_capacity(MAX_TRACKED_LIVE_SOURCE_IDS);
         let mut wake_drain = [0u8; 64];
 
         loop {
@@ -993,9 +1044,6 @@ mod linux_imp {
                             }
                             match setup_res {
                                 Ok(()) => {
-                                    if live_source_ids.len() >= MAX_TRACKED_LIVE_SOURCE_IDS {
-                                        live_source_ids.clear();
-                                    }
                                     live_source_ids.insert(src_id);
                                     active_source_id = src_id;
                                     active_mimes = map;
@@ -1032,7 +1080,7 @@ mod linux_imp {
                             };
                             let fixed_ids = client.fixed_non_source_ids();
                             let known_source = frame.object_id == active_source_id
-                                || live_source_ids.contains(&frame.object_id);
+                                || live_source_ids.contains(frame.object_id);
                             if is_wayland_source_server_send_frame(
                                 frame.object_id,
                                 frame.opcode,
@@ -1080,7 +1128,7 @@ mod linux_imp {
                             {
                                 let mut cur = WlPayloadCursor::new(&frame.payload);
                                 if let Ok(deleted_id) = cur.take_u32() {
-                                    live_source_ids.remove(&deleted_id);
+                                    live_source_ids.remove(deleted_id);
                                 }
                             } else if frame.object_id == client.device_id {
                                 let mut cur = WlPayloadCursor::new(&frame.payload);
