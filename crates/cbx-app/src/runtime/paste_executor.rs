@@ -1,74 +1,27 @@
 //! Serial single-consumer paste and credential autofill executor preventing focus and keystroke
 //! interleaving races across rapid consecutive paste triggers.
 
-use std::path::Path;
 use std::sync::Arc;
 use std::sync::mpsc::Sender;
 
-use cbx_engine::{CoreEngineActor, ImagePasteStaging};
+use cbx_engine::CoreEngineActor;
 use cbx_model::{
-    AppConfig, AppPasteFormatMode, ClipItemId, ClipboardPayload, ClipboardWriteBatch,
-    ClipboardXError, ForegroundWindowToken, PasteActionMode, PlatformCapabilities, PlatformError,
-    SoundCue, VaultEntryId,
+    AppConfig, AppPasteFormatMode, ClipItemId, ClipboardPayload, ClipboardXError,
+    ForegroundWindowToken, PasteActionMode, PlatformError, SoundCue, VaultEntryId,
 };
 use cbx_platform::{AutofillAction, PlatformBundle};
 
 pub(crate) use crate::daemon::paste_worker::PasteExecutor;
+pub(crate) use crate::host::quick_paste::{
+    AutoPasteDispatch, HeadlessQuickPasteOutcome, QuickPasteTargetOverride,
+    attach_dual_channel_staged_image, classify_auto_paste_dispatch,
+    execute_headless_quick_paste_slot, resolve_app_rule_paste_plain_mode,
+    resolve_sound_cue_for_action,
+};
 
 use super::config_persister::{push_toast_to_slot, toast_message_for_platform_error};
 use super::{AppRuntime, PendingToastSlot, UiEvent, UiWakeupSlot};
 use crate::host::confidential_scrubber::ConfidentialClipboardScrubber;
-
-/// Pure dispatch decision for Stage-2 synthetic auto-paste after Stage-1 clipboard write succeeds.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub(crate) enum AutoPasteDispatch {
-    /// Explicit copy-only invocation or user selected `CopyOnly` paste mode.
-    SkipCopyOnly,
-    /// Platform supports auto-paste right now; enqueue focus verification and keystroke emission.
-    EnqueueVerifyAndPaste,
-    /// Auto-paste is blocked solely because OS Accessibility permission has not been granted yet.
-    BlockedMissingAccessibility,
-    /// Auto-paste is unsupported by the display server (for example pure Wayland without EIS).
-    DegradeSilentUnsupported,
-}
-
-/// Resolves which [`SoundCue`], if any, should play for an explicit clipboard copy or paste
-/// invocation across keyboard shortcuts, mouse clicks, sequential queues, and drag-out actions.
-pub(crate) const fn resolve_sound_cue_for_action(
-    copy_only: bool,
-    paste_mode: PasteActionMode,
-    sound_on_copy: bool,
-    sound_on_paste: bool,
-) -> Option<SoundCue> {
-    if copy_only || matches!(paste_mode, PasteActionMode::CopyOnly) {
-        if sound_on_copy {
-            Some(SoundCue::CopyCaptured)
-        } else {
-            None
-        }
-    } else if sound_on_paste {
-        Some(SoundCue::PasteDispatched)
-    } else {
-        None
-    }
-}
-
-/// Classifies how Stage-2 auto-paste should proceed without hiding missing Accessibility trust.
-pub(crate) const fn classify_auto_paste_dispatch(
-    copy_only: bool,
-    paste_mode: PasteActionMode,
-    caps: &PlatformCapabilities,
-) -> AutoPasteDispatch {
-    if copy_only || !matches!(paste_mode, PasteActionMode::AutoPaste) {
-        AutoPasteDispatch::SkipCopyOnly
-    } else if caps.auto_paste {
-        AutoPasteDispatch::EnqueueVerifyAndPaste
-    } else if caps.requires_accessibility_permission() {
-        AutoPasteDispatch::BlockedMissingAccessibility
-    } else {
-        AutoPasteDispatch::DegradeSilentUnsupported
-    }
-}
 
 pub(super) struct VaultAutofillRequest {
     pub(super) engine: CoreEngineActor,
@@ -214,12 +167,7 @@ impl AppRuntime {
         global_plain_by_default: bool,
         shift_held: bool,
     ) -> bool {
-        let base_plain = match app_format_mode {
-            AppPasteFormatMode::FollowDefault => global_plain_by_default,
-            AppPasteFormatMode::ForcePlainText => true,
-            AppPasteFormatMode::PreferRichAndNative => false,
-        };
-        base_plain ^ shift_held
+        resolve_app_rule_paste_plain_mode(app_format_mode, global_plain_by_default, shift_held)
     }
 
     /// Evaluates effective plain-text paste mode for the active target application and `shift_held`.
@@ -422,42 +370,52 @@ impl AppRuntime {
         self.host
             .dispatch_vault_autofill(id, token, action, restore);
     }
-}
-
-pub(super) fn attach_dual_channel_staged_image(
-    batch: &mut ClipboardWriteBatch,
-    dual_channel_enabled: bool,
-    effective_plain: bool,
-    staging_dir: &Path,
-) {
-    if !dual_channel_enabled || effective_plain {
-        return;
-    }
-    let ClipboardPayload::Image { ref png_bytes, .. } = batch.primary else {
-        return;
-    };
-    match ImagePasteStaging::stage_png(staging_dir, png_bytes) {
-        Ok(staged_path) => {
-            batch
-                .staged_file_paths
-                .push(staged_path.to_string_lossy().into_owned());
-        }
-        Err(err) => {
-            tracing::warn!(
-                error = %err,
-                "dual-channel image paste staging failed; continuing with image-only clipboard write"
-            );
+    /// Executes an out-of-panel `1..=9` history slot paste via the shared zero-GUI pipeline.
+    pub(crate) fn execute_quick_paste_slot(
+        &self,
+        slot: u8,
+        target_override: Option<QuickPasteTargetOverride>,
+    ) {
+        let cfg = self.snapshot_config();
+        match execute_headless_quick_paste_slot(
+            &self.engine,
+            &self.platform,
+            self.host.paste_executor(),
+            &cfg,
+            &self.data_dir.join("paste_staging"),
+            slot,
+            target_override,
+            || self.notify_ui(UiEvent::HistoryUpdated),
+        ) {
+            Ok(HeadlessQuickPasteOutcome::CopiedMissingAccessibility) => {
+                let _ = self
+                    .platform
+                    .input
+                    .request_accessibility_permission_prompt();
+                if let Some(msg) =
+                    toast_message_for_platform_error(&PlatformError::AccessibilityPermissionDenied)
+                {
+                    self.push_toast(msg);
+                }
+            }
+            Ok(_) => {}
+            Err(err) => {
+                tracing::warn!(slot, error = %err, "quick-paste slot execution failed");
+            }
         }
     }
 }
 
 #[cfg(test)]
 mod tests {
+    use std::path::Path;
     use std::sync::Mutex;
     use std::sync::atomic::{AtomicUsize, Ordering};
     use std::sync::mpsc;
     use std::thread;
     use std::time::Duration;
+
+    use cbx_model::{ClipboardWriteBatch, PlatformCapabilities};
 
     use super::*;
 

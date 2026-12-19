@@ -197,6 +197,8 @@ impl AppPaths {
 
 /// Launch option taking a settings tab as a separate or inline value.
 pub const OPEN_SETTINGS_CLI_FLAG: &str = "--open-settings";
+/// Launch option taking a 1-based history slot (`1..=9`) for headless direct paste.
+pub const PASTE_SLOT_CLI_FLAG: &str = "--paste-slot";
 /// Internal updater helper flag consuming all trailing positional installer arguments.
 const INSTALL_MACOS_UPDATE_CLI_FLAG: &str = "--install-macos-update";
 /// Internal updater handoff flag taking a single staged bundle path value.
@@ -222,7 +224,10 @@ pub fn cli_options(args: &[String]) -> impl Iterator<Item = (&str, Option<&str>)
                 terminated = true;
                 None
             }
-            "--data-dir" | OPEN_SETTINGS_CLI_FLAG | START_MACOS_UPDATE_CLI_FLAG => tokens.next(),
+            "--data-dir"
+            | OPEN_SETTINGS_CLI_FLAG
+            | PASTE_SLOT_CLI_FLAG
+            | START_MACOS_UPDATE_CLI_FLAG => tokens.next(),
             _ => None,
         };
         Some((arg, value))

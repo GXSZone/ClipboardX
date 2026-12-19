@@ -11,12 +11,12 @@ use std::time::{Duration, Instant};
 use cbx_model::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
 #[cfg(target_os = "macos")]
 use cbx_platform_shared::{
-    GlobalHotkeyDispatchSlot, HotkeyDispatchGenerationGuard, HotkeySlotSpecsWithQueue,
-    macos_virtual_keycode, parse_hotkey_spec, plan_and_register_hotkey_slots_with_queue,
+    GlobalHotkeyDispatchSlot, HotkeyDispatchGenerationGuard, macos_virtual_keycode,
+    parse_hotkey_spec, plan_and_register_global_hotkeys, resolve_hotkey_event,
 };
 use cbx_platform_shared::{
-    HotkeyModifiers, HotkeyRegistrationIssueCallback, HotkeySubscription, InputBackend,
-    MACOS_VK_RETURN, MACOS_VK_TAB, PasteShortcut,
+    GlobalHotkeySlots, HotkeyModifiers, HotkeyRegistrationIssueCallback, HotkeySubscription,
+    InputBackend, MACOS_VK_RETURN, MACOS_VK_TAB, PasteShortcut,
 };
 #[cfg(target_os = "macos")]
 use global_hotkey::hotkey::HotKey;
@@ -152,10 +152,7 @@ pub const fn check_macos_accessibility_for_input(trusted: bool) -> Result<(), Pl
 #[cfg(target_os = "macos")]
 struct MacosHotkeySubscription {
     manager: GlobalHotKeyManager,
-    toggle_id: u32,
-    compact_id: u32,
-    pause_id: u32,
-    queue_id: Option<u32>,
+    bindings: Vec<(u32, HotkeyEventKind)>,
     registered: Vec<HotKey>,
     guard: HotkeyDispatchGenerationGuard<'static>,
 }
@@ -170,17 +167,8 @@ impl HotkeySubscription for MacosHotkeySubscription {
             if ev.state != HotKeyState::Pressed {
                 continue;
             }
-            if ev.id == self.toggle_id {
-                return Some(HotkeyEventKind::TogglePanelPressed);
-            }
-            if ev.id == self.compact_id {
-                return Some(HotkeyEventKind::ToggleCompactPressed);
-            }
-            if ev.id == self.pause_id {
-                return Some(HotkeyEventKind::TogglePausePressed);
-            }
-            if self.queue_id == Some(ev.id) {
-                return Some(HotkeyEventKind::AdvancePasteQueuePressed);
+            if let Some(kind) = resolve_hotkey_event(&self.bindings, ev.id) {
+                return Some(kind);
             }
         }
         None
@@ -196,23 +184,15 @@ impl Drop for MacosHotkeySubscription {
 
 #[cfg(target_os = "macos")]
 fn register_hotkey_slots(
-    toggle_spec: &str,
-    compact_spec: &str,
-    pause_spec: &str,
-    queue_spec: Option<&str>,
+    slots: &GlobalHotkeySlots,
     required_slot: Option<HotkeyEventKind>,
     on_issue: HotkeyRegistrationIssueCallback,
 ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
     let manager = GlobalHotKeyManager::new()
         .map_err(|err| PlatformError::Hotkey(format!("init hotkey manager failed: {err}")))?;
 
-    let plan = plan_and_register_hotkey_slots_with_queue(
-        HotkeySlotSpecsWithQueue {
-            toggle: toggle_spec,
-            compact: compact_spec,
-            pause: pause_spec,
-            queue: queue_spec,
-        },
+    let plan = plan_and_register_global_hotkeys(
+        slots,
         required_slot,
         false,
         &on_issue,
@@ -235,10 +215,7 @@ fn register_hotkey_slots(
     );
     Ok(Box::new(MacosHotkeySubscription {
         manager,
-        toggle_id: plan.toggle_id,
-        compact_id: plan.compact_id,
-        pause_id: plan.pause_id,
-        queue_id: plan.queue_id,
+        bindings: plan.bindings,
         registered: plan.registered,
         guard,
     }))
@@ -380,41 +357,13 @@ impl InputBackend for MacosInputBackend {
         ))
     }
 
-    fn register_hotkeys(
+    fn register_global_hotkeys(
         &self,
-        toggle_spec: &str,
-        compact_spec: &str,
-        pause_spec: &str,
+        slots: &GlobalHotkeySlots,
         required_slot: Option<HotkeyEventKind>,
         on_issue: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
-        register_hotkey_slots(
-            toggle_spec,
-            compact_spec,
-            pause_spec,
-            None,
-            required_slot,
-            on_issue,
-        )
-    }
-
-    fn register_hotkeys_with_queue(
-        &self,
-        toggle_spec: &str,
-        compact_spec: &str,
-        pause_spec: &str,
-        queue_spec: Option<&str>,
-        required_slot: Option<HotkeyEventKind>,
-        on_issue: HotkeyRegistrationIssueCallback,
-    ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
-        register_hotkey_slots(
-            toggle_spec,
-            compact_spec,
-            pause_spec,
-            queue_spec,
-            required_slot,
-            on_issue,
-        )
+        register_hotkey_slots(slots, required_slot, on_issue)
     }
 }
 
@@ -463,25 +412,9 @@ impl InputBackend for MacosInputBackend {
         )))
     }
 
-    fn register_hotkeys(
+    fn register_global_hotkeys(
         &self,
-        _toggle_spec: &str,
-        _compact_spec: &str,
-        _pause_spec: &str,
-        _required_slot: Option<HotkeyEventKind>,
-        _on_issue: HotkeyRegistrationIssueCallback,
-    ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
-        Err(PlatformError::Unsupported(
-            "macOS input backend requires macOS".to_owned(),
-        ))
-    }
-
-    fn register_hotkeys_with_queue(
-        &self,
-        _toggle_spec: &str,
-        _compact_spec: &str,
-        _pause_spec: &str,
-        _queue_spec: Option<&str>,
+        _slots: &GlobalHotkeySlots,
         _required_slot: Option<HotkeyEventKind>,
         _on_issue: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
@@ -495,9 +428,10 @@ impl InputBackend for MacosInputBackend {
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use cbx_model::QuickPasteHotkeyPrefix;
     use cbx_platform_shared::{
-        HotkeyRegistrationIssue, HotkeySlotSpecsWithQueue, parse_hotkey,
-        plan_and_register_hotkey_slots_with_queue,
+        HotkeyRegistrationIssue, parse_hotkey, plan_and_register_global_hotkeys,
+        resolve_hotkey_event,
     };
 
     use super::*;
@@ -590,12 +524,13 @@ mod tests {
 
         let pause_id = parse_hotkey("Cmd+Alt+P")?.id();
         let queue_id = parse_hotkey("Cmd+Shift+G")?.id();
-        let plan = plan_and_register_hotkey_slots_with_queue(
-            HotkeySlotSpecsWithQueue {
-                toggle: "Cmd+Shift+V",
-                compact: "Cmd+\\",
-                pause: "Cmd+Alt+P",
-                queue: Some("Cmd+Shift+G"),
+        let plan = plan_and_register_global_hotkeys(
+            &GlobalHotkeySlots {
+                toggle: "Cmd+Shift+V".to_owned(),
+                compact: Some("Cmd+\\".to_owned()),
+                pause: Some("Cmd+Alt+P".to_owned()),
+                queue_paste: Some("Cmd+Shift+G".to_owned()),
+                quick_paste_prefix: QuickPasteHotkeyPrefix::Disabled,
             },
             Some(HotkeyEventKind::TogglePanelPressed),
             false,
@@ -609,7 +544,7 @@ mod tests {
             },
             |_| {},
         )?;
-        assert_eq!(plan.queue_id, Some(queue_id));
+        assert_eq!(resolve_hotkey_event(&plan.bindings, queue_id), None);
         assert_eq!(plan.registered.len(), 2);
         assert!(plan.hook_bindings.is_empty());
         assert_eq!(issues.lock().map(|g| g.len()).unwrap_or(0), 2);

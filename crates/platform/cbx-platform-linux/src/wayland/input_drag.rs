@@ -10,9 +10,9 @@ use std::sync::atomic::{AtomicBool, Ordering};
 
 use cbx_model::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
 use cbx_platform_shared::{
-    DragBackend, HotkeyRegistrationIssue, HotkeyRegistrationIssueCallback,
-    HotkeySlotSpecsWithQueue, HotkeySubscription, InputBackend, NativeDragBadgeVisual,
-    NativeDragData, NativeDragOutcome, PasteShortcut, validate_hotkey_slot_specs_with_queue,
+    DragBackend, GlobalHotkeySlots, HotkeyRegistrationIssue, HotkeyRegistrationIssueCallback,
+    HotkeySubscription, InputBackend, NativeDragBadgeVisual, NativeDragData, NativeDragOutcome,
+    PasteShortcut, validate_global_hotkey_slots,
 };
 
 pub use crate::ffi::eis::{
@@ -82,23 +82,39 @@ impl LinuxWaylandDragBackend {
     }
 }
 
-fn shortcut_for_requested_slot<'a>(
-    toggle_spec: &'a str,
-    compact_spec: &'a str,
-    pause_spec: &'a str,
-    queue_spec: Option<&'a str>,
+fn shortcut_for_requested_slot(
+    slots: &GlobalHotkeySlots,
     required_slot: Option<HotkeyEventKind>,
-) -> &'a str {
+) -> String {
     match required_slot {
         Some(HotkeyEventKind::TogglePanelPressed | HotkeyEventKind::TogglePanelReleased) | None => {
-            toggle_spec
+            slots.toggle.clone()
         }
-        Some(HotkeyEventKind::ToggleCompactPressed) => compact_spec,
-        Some(HotkeyEventKind::TogglePausePressed) => pause_spec,
-        Some(HotkeyEventKind::AdvancePasteQueuePressed) => queue_spec
+        Some(HotkeyEventKind::ToggleCompactPressed) => slots
+            .compact
+            .as_deref()
             .map(str::trim)
             .filter(|s| !s.is_empty())
-            .unwrap_or(toggle_spec),
+            .unwrap_or(&slots.toggle)
+            .to_owned(),
+        Some(HotkeyEventKind::TogglePausePressed) => slots
+            .pause
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&slots.toggle)
+            .to_owned(),
+        Some(HotkeyEventKind::AdvancePasteQueuePressed) => slots
+            .queue_paste
+            .as_deref()
+            .map(str::trim)
+            .filter(|s| !s.is_empty())
+            .unwrap_or(&slots.toggle)
+            .to_owned(),
+        Some(HotkeyEventKind::QuickPasteSlot(slot)) => slots
+            .quick_paste_prefix
+            .slot_hotkey_spec(slot)
+            .unwrap_or_else(|| slots.toggle.clone()),
     }
 }
 
@@ -159,45 +175,27 @@ impl InputBackend for LinuxWaylandInputBackend {
         )))
     }
 
-    fn register_hotkeys(
+    fn register_global_hotkeys(
         &self,
-        toggle_spec: &str,
-        compact_spec: &str,
-        pause_spec: &str,
+        slots: &GlobalHotkeySlots,
         required_slot: Option<HotkeyEventKind>,
         on_issue: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
-        self.register_hotkeys_with_queue(
-            toggle_spec,
-            compact_spec,
-            pause_spec,
-            None,
-            required_slot,
-            on_issue,
-        )
-    }
+        validate_global_hotkey_slots(slots)?;
 
-    fn register_hotkeys_with_queue(
-        &self,
-        toggle_spec: &str,
-        compact_spec: &str,
-        pause_spec: &str,
-        queue_spec: Option<&str>,
-        required_slot: Option<HotkeyEventKind>,
-        on_issue: HotkeyRegistrationIssueCallback,
-    ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
-        let queue_trimmed = queue_spec.map(str::trim).filter(|s| !s.is_empty());
-        validate_hotkey_slot_specs_with_queue(HotkeySlotSpecsWithQueue {
-            toggle: toggle_spec,
-            compact: compact_spec,
-            pause: pause_spec,
-            queue: queue_trimmed,
-        })?;
-
+        // Wayland Portal only registers the core shortcuts and deliberately omits expanded
+        // `1..=9` quick-paste slots so compositors never bombard the user with 9 extra prompts.
         #[cfg(target_os = "linux")]
         if self.portal_enabled {
+            let compact_spec = slots.compact.as_deref().unwrap_or("");
+            let pause_spec = slots.pause.as_deref().unwrap_or("");
+            let queue_trimmed = slots
+                .queue_paste
+                .as_deref()
+                .map(str::trim)
+                .filter(|s| !s.is_empty());
             match crate::ffi::portal::try_register_portal_hotkeys_with_queue(
-                toggle_spec,
+                &slots.toggle,
                 compact_spec,
                 pause_spec,
                 queue_trimmed,
@@ -212,17 +210,11 @@ impl InputBackend for LinuxWaylandInputBackend {
             }
         }
 
-        let shortcut = shortcut_for_requested_slot(
-            toggle_spec,
-            compact_spec,
-            pause_spec,
-            queue_trimmed,
-            required_slot,
-        );
+        let shortcut = shortcut_for_requested_slot(slots, required_slot);
         let reason = WAYLAND_HOTKEY_LIMITATION_REASON.to_owned();
         on_issue(HotkeyRegistrationIssue {
             slot: required_slot,
-            shortcut: shortcut.to_owned(),
+            shortcut,
             reason: reason.clone(),
         });
         Err(PlatformError::Unsupported(reason))
@@ -359,10 +351,14 @@ mod tests {
             }
         });
 
-        let reg_res = input.register_hotkeys(
-            "Alt+V",
-            "Ctrl+\\",
-            "Ctrl+Alt+P",
+        let reg_res = input.register_global_hotkeys(
+            &GlobalHotkeySlots {
+                toggle: "Alt+V".to_owned(),
+                compact: Some("Ctrl+\\".to_owned()),
+                pause: Some("Ctrl+Alt+P".to_owned()),
+                queue_paste: None,
+                quick_paste_prefix: cbx_model::QuickPasteHotkeyPrefix::Disabled,
+            },
             Some(HotkeyEventKind::ToggleCompactPressed),
             cb,
         );
@@ -375,11 +371,14 @@ mod tests {
         );
         assert_eq!(recorded[0].shortcut, "Ctrl+\\");
 
-        let dup_queue = input.register_hotkeys_with_queue(
-            "Alt+V",
-            "Ctrl+\\",
-            "Ctrl+Alt+P",
-            Some("alt+v"),
+        let dup_queue = input.register_global_hotkeys(
+            &GlobalHotkeySlots {
+                toggle: "Alt+V".to_owned(),
+                compact: Some("Ctrl+\\".to_owned()),
+                pause: Some("Ctrl+Alt+P".to_owned()),
+                queue_paste: Some("alt+v".to_owned()),
+                quick_paste_prefix: cbx_model::QuickPasteHotkeyPrefix::Disabled,
+            },
             Some(HotkeyEventKind::AdvancePasteQueuePressed),
             Arc::new(|_| {}),
         );
@@ -387,11 +386,14 @@ mod tests {
 
         let queue_issues = Arc::new(Mutex::new(Vec::new()));
         let queue_sink = Arc::clone(&queue_issues);
-        let queue_res = input.register_hotkeys_with_queue(
-            "Alt+V",
-            "Ctrl+\\",
-            "Ctrl+Alt+P",
-            Some("Ctrl+Shift+G"),
+        let queue_res = input.register_global_hotkeys(
+            &GlobalHotkeySlots {
+                toggle: "Alt+V".to_owned(),
+                compact: Some("Ctrl+\\".to_owned()),
+                pause: Some("Ctrl+Alt+P".to_owned()),
+                queue_paste: Some("Ctrl+Shift+G".to_owned()),
+                quick_paste_prefix: cbx_model::QuickPasteHotkeyPrefix::Disabled,
+            },
             Some(HotkeyEventKind::AdvancePasteQueuePressed),
             Arc::new(move |issue| {
                 if let Ok(mut g) = queue_sink.lock() {
@@ -671,11 +673,14 @@ mod tests {
             ("Alt+V", "Alt+C", "Alt+P", Some("Ctrl+Alt+Delete")),
             ("Ctrl+Alt+V", "Alt+Ctrl+V", "Alt+P", None),
         ] {
-            let res = backend.register_hotkeys_with_queue(
-                toggle,
-                compact,
-                pause,
-                queue,
+            let res = backend.register_global_hotkeys(
+                &GlobalHotkeySlots {
+                    toggle: toggle.to_owned(),
+                    compact: Some(compact.to_owned()),
+                    pause: Some(pause.to_owned()),
+                    queue_paste: queue.map(str::to_owned),
+                    quick_paste_prefix: cbx_model::QuickPasteHotkeyPrefix::Disabled,
+                },
                 Some(HotkeyEventKind::TogglePanelPressed),
                 make_cb(),
             );
@@ -692,11 +697,14 @@ mod tests {
 
         // Valid non-conflicting shortcuts pass validation and degrade to `Unsupported` when Portal
         // is disabled, recording a structured diagnostic issue.
-        let valid = backend.register_hotkeys_with_queue(
-            "Alt+V",
-            "Ctrl+Shift+C",
-            "Ctrl+Shift+P",
-            Some("Ctrl+Shift+Q"),
+        let valid = backend.register_global_hotkeys(
+            &GlobalHotkeySlots {
+                toggle: "Alt+V".to_owned(),
+                compact: Some("Ctrl+Shift+C".to_owned()),
+                pause: Some("Ctrl+Shift+P".to_owned()),
+                queue_paste: Some("Ctrl+Shift+Q".to_owned()),
+                quick_paste_prefix: cbx_model::QuickPasteHotkeyPrefix::Disabled,
+            },
             Some(HotkeyEventKind::TogglePanelPressed),
             make_cb(),
         );
@@ -730,18 +738,16 @@ mod tests {
             let p = POOL[((seed >> 16) as usize) % POOL.len()];
             let q = ((seed >> 24) & 1 == 0).then(|| POOL[((seed >> 25) as usize) % POOL.len()]);
 
-            let shared_ok = validate_hotkey_slot_specs_with_queue(HotkeySlotSpecsWithQueue {
-                toggle: t,
-                compact: c,
-                pause: p,
-                queue: q,
-            })
-            .is_ok();
-            let wayland_res = backend.register_hotkeys_with_queue(
-                t,
-                c,
-                p,
-                q,
+            let slots = GlobalHotkeySlots {
+                toggle: t.to_owned(),
+                compact: Some(c.to_owned()),
+                pause: Some(p.to_owned()),
+                queue_paste: q.map(str::to_owned),
+                quick_paste_prefix: cbx_model::QuickPasteHotkeyPrefix::Disabled,
+            };
+            let shared_ok = validate_global_hotkey_slots(&slots).is_ok();
+            let wayland_res = backend.register_global_hotkeys(
+                &slots,
                 Some(HotkeyEventKind::TogglePanelPressed),
                 Arc::clone(&noop_cb),
             );

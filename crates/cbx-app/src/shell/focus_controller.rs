@@ -595,6 +595,23 @@ impl ShellController {
         }
     }
 
+    /// Pastes 1-based history slot `1..=9` directly into the active external application without
+    /// opening the main panel; if the panel happens to be visible, dismisses it first and restores
+    /// the previously focused external target before pasting.
+    pub(super) fn trigger_quick_paste_slot(&mut self, slot: u8, cx: &mut App) {
+        let target_override = if !self.main_window_hidden && self.is_full_panel_visible(cx) {
+            let ov = crate::host::quick_paste::QuickPasteTargetOverride {
+                window: self.runtime.current_foreground_target(),
+                app_name: self.runtime.last_foreground_app_name(),
+            };
+            self.dismiss_panel_explicitly(0, cx);
+            Some(ov)
+        } else {
+            None
+        };
+        self.runtime.execute_quick_paste_slot(slot, target_override);
+    }
+
     pub(super) fn poll_mouse_hold_trigger(
         &mut self,
         cfg: &cbx_model::AppConfig,

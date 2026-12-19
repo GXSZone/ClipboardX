@@ -8,7 +8,8 @@ use cbx_model::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey
 use cbx_platform_shared::GlobalHotkeyDispatchSlot;
 pub use cbx_platform_shared::HotkeyDispatchGenerationGuard;
 use cbx_platform_shared::{
-    HotkeyRegistrationIssueCallback, HotkeySubscription, InputBackend, PasteShortcut,
+    GlobalHotkeySlots, HotkeyRegistrationIssueCallback, HotkeySubscription, InputBackend,
+    PasteShortcut,
 };
 
 /// Standard evdev X11 keycode (`KEY_V (47) + 8 = 55`) used when a non-Latin XKB keyboard layout
@@ -134,10 +135,10 @@ mod imp {
 
     use cbx_model::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey};
     use cbx_platform_shared::{
-        CanonicalKey, GlobalHotkeyDispatchSlot, HotkeyRegistrationIssueCallback,
-        HotkeySlotSpecsWithQueue, HotkeySubscription, PasteShortcut, XK_ALT_L, XK_ALT_R,
-        XK_CONTROL_L, XK_CONTROL_R, XK_SHIFT_L, XK_SHIFT_R, XK_SUPER_L, XK_SUPER_R,
-        parse_hotkey_spec, plan_and_register_hotkey_slots_with_queue,
+        CanonicalKey, GlobalHotkeyDispatchSlot, GlobalHotkeySlots, HotkeyRegistrationIssueCallback,
+        HotkeySubscription, PasteShortcut, XK_ALT_L, XK_ALT_R, XK_CONTROL_L, XK_CONTROL_R,
+        XK_SHIFT_L, XK_SHIFT_R, XK_SUPER_L, XK_SUPER_R, parse_hotkey_spec,
+        plan_and_register_global_hotkeys, resolve_hotkey_event,
         should_use_linux_wayland_backends_from_process, x11_keysym_for_key,
     };
     use crossbeam_channel::{Receiver, Sender};
@@ -157,10 +158,7 @@ mod imp {
 
     struct ActiveX11HotkeySink {
         generation: u64,
-        toggle_id: u32,
-        compact_id: u32,
-        pause_id: u32,
-        queue_id: Option<u32>,
+        bindings: Vec<(u32, HotkeyEventKind)>,
         tx: Sender<HotkeyEventKind>,
         wakeup: X11HotkeyWakeupSlot,
     }
@@ -187,17 +185,7 @@ mod imp {
                             if ACTIVE_HOTKEY_GEN.load(Ordering::Acquire) != sink.generation {
                                 return None;
                             }
-                            let mapped = if ev.id == sink.toggle_id {
-                                Some(HotkeyEventKind::TogglePanelPressed)
-                            } else if ev.id == sink.compact_id {
-                                Some(HotkeyEventKind::ToggleCompactPressed)
-                            } else if ev.id == sink.pause_id {
-                                Some(HotkeyEventKind::TogglePausePressed)
-                            } else if sink.queue_id == Some(ev.id) {
-                                Some(HotkeyEventKind::AdvancePasteQueuePressed)
-                            } else {
-                                None
-                            }?;
+                            let mapped = resolve_hotkey_event(&sink.bindings, ev.id)?;
                             let _ = sink.tx.try_send(mapped);
                             sink.wakeup.lock().ok().and_then(|w| w.clone())
                         });
@@ -421,10 +409,7 @@ mod imp {
         rx: Receiver<HotkeyEventKind>,
         wakeup: X11HotkeyWakeupSlot,
         relay_active: bool,
-        toggle_id: u32,
-        compact_id: u32,
-        pause_id: u32,
-        queue_id: Option<u32>,
+        bindings: Vec<(u32, HotkeyEventKind)>,
         registered: Vec<HotKey>,
         guard: HotkeyDispatchGenerationGuard<'static>,
     }
@@ -444,17 +429,8 @@ mod imp {
                 if ev.state != HotKeyState::Pressed {
                     continue;
                 }
-                if ev.id == self.toggle_id {
-                    return Some(HotkeyEventKind::TogglePanelPressed);
-                }
-                if ev.id == self.compact_id {
-                    return Some(HotkeyEventKind::ToggleCompactPressed);
-                }
-                if ev.id == self.pause_id {
-                    return Some(HotkeyEventKind::TogglePausePressed);
-                }
-                if self.queue_id == Some(ev.id) {
-                    return Some(HotkeyEventKind::AdvancePasteQueuePressed);
+                if let Some(kind) = resolve_hotkey_event(&self.bindings, ev.id) {
+                    return Some(kind);
                 }
             }
             None
@@ -484,11 +460,8 @@ mod imp {
         }
     }
 
-    pub(super) fn register_hotkeys_with_queue(
-        toggle_spec: &str,
-        compact_spec: &str,
-        pause_spec: &str,
-        queue_spec: Option<&str>,
+    pub(super) fn register_global_hotkeys(
+        slots: &GlobalHotkeySlots,
         required_slot: Option<HotkeyEventKind>,
         on_issue: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
@@ -497,13 +470,8 @@ mod imp {
             PlatformError::Hotkey(format!("init X11 hotkey manager failed: {err}"))
         })?;
 
-        let plan = plan_and_register_hotkey_slots_with_queue(
-            HotkeySlotSpecsWithQueue {
-                toggle: toggle_spec,
-                compact: compact_spec,
-                pause: pause_spec,
-                queue: queue_spec,
-            },
+        let plan = plan_and_register_global_hotkeys(
+            slots,
             required_slot,
             false,
             &on_issue,
@@ -525,10 +493,7 @@ mod imp {
         if let Ok(mut slot) = ACTIVE_X11_HOTKEY_SINK.lock() {
             *slot = Some(ActiveX11HotkeySink {
                 generation,
-                toggle_id: plan.toggle_id,
-                compact_id: plan.compact_id,
-                pause_id: plan.pause_id,
-                queue_id: plan.queue_id,
+                bindings: plan.bindings.clone(),
                 tx,
                 wakeup: Arc::clone(&wakeup),
             });
@@ -540,10 +505,7 @@ mod imp {
             rx,
             wakeup,
             relay_active,
-            toggle_id: plan.toggle_id,
-            compact_id: plan.compact_id,
-            pause_id: plan.pause_id,
-            queue_id: plan.queue_id,
+            bindings: plan.bindings,
             registered: plan.registered,
             guard,
         }))
@@ -655,54 +617,19 @@ impl InputBackend for LinuxX11InputBackend {
         }
     }
 
-    fn register_hotkeys(
+    fn register_global_hotkeys(
         &self,
-        toggle_spec: &str,
-        compact_spec: &str,
-        pause_spec: &str,
-        required_slot: Option<HotkeyEventKind>,
-        on_issue: HotkeyRegistrationIssueCallback,
-    ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
-        self.register_hotkeys_with_queue(
-            toggle_spec,
-            compact_spec,
-            pause_spec,
-            None,
-            required_slot,
-            on_issue,
-        )
-    }
-
-    fn register_hotkeys_with_queue(
-        &self,
-        toggle_spec: &str,
-        compact_spec: &str,
-        pause_spec: &str,
-        queue_spec: Option<&str>,
+        slots: &GlobalHotkeySlots,
         required_slot: Option<HotkeyEventKind>,
         on_issue: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
         #[cfg(target_os = "linux")]
         {
-            imp::register_hotkeys_with_queue(
-                toggle_spec,
-                compact_spec,
-                pause_spec,
-                queue_spec,
-                required_slot,
-                on_issue,
-            )
+            imp::register_global_hotkeys(slots, required_slot, on_issue)
         }
         #[cfg(not(target_os = "linux"))]
         {
-            let _ = (
-                toggle_spec,
-                compact_spec,
-                pause_spec,
-                queue_spec,
-                required_slot,
-                on_issue,
-            );
+            let _ = (slots, required_slot, on_issue);
             Err(PlatformError::Unsupported(
                 "Linux X11 global hotkeys are only available on Linux".to_owned(),
             ))
@@ -714,8 +641,9 @@ impl InputBackend for LinuxX11InputBackend {
 mod tests {
     use std::sync::{Arc, Mutex};
 
+    use cbx_model::QuickPasteHotkeyPrefix;
     use cbx_platform_shared::{
-        HotkeySlotSpecsWithQueue, parse_hotkey, plan_and_register_hotkey_slots_with_queue,
+        parse_hotkey, plan_and_register_global_hotkeys, resolve_hotkey_event,
     };
 
     use super::*;
@@ -806,12 +734,13 @@ mod tests {
 
         let pause_id = parse_hotkey("Ctrl+Alt+P")?.id();
         let queue_id = parse_hotkey("Ctrl+Shift+G")?.id();
-        let plan = plan_and_register_hotkey_slots_with_queue(
-            HotkeySlotSpecsWithQueue {
-                toggle: "Alt+V",
-                compact: "Ctrl+\\",
-                pause: "Ctrl+Alt+P",
-                queue: Some("Ctrl+Shift+G"),
+        let plan = plan_and_register_global_hotkeys(
+            &GlobalHotkeySlots {
+                toggle: "Alt+V".to_owned(),
+                compact: Some("Ctrl+\\".to_owned()),
+                pause: Some("Ctrl+Alt+P".to_owned()),
+                queue_paste: Some("Ctrl+Shift+G".to_owned()),
+                quick_paste_prefix: QuickPasteHotkeyPrefix::Disabled,
             },
             Some(HotkeyEventKind::TogglePanelPressed),
             false,
@@ -825,7 +754,7 @@ mod tests {
             },
             |_| {},
         )?;
-        assert_eq!(plan.queue_id, Some(queue_id));
+        assert_eq!(resolve_hotkey_event(&plan.bindings, queue_id), None);
         assert_eq!(plan.registered.len(), 2);
         assert!(plan.hook_bindings.is_empty());
         assert_eq!(issues.lock().map(|g| g.len()).unwrap_or(0), 2);

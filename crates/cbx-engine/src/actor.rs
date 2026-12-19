@@ -228,6 +228,13 @@ impl CoreEngineActor {
         self.exec(move |e| e.update_alias(id, &alias))
     }
 
+    pub fn resolve_quick_paste_slot_clip_id(
+        &self,
+        slot: u8,
+    ) -> Result<Option<ClipItemId>, ClipboardXError> {
+        self.exec(move |e| e.resolve_quick_paste_slot_clip_id(slot))
+    }
+
     pub fn update_ocr_text(
         &self,
         id: ClipItemId,

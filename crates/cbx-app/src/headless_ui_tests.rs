@@ -1379,3 +1379,65 @@ fn workspace_headless_word_explode_color_picker_tags_and_eviction_pool(cx: &mut 
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();
 }
+
+#[gpui_kit::test]
+fn headless_hotkeys_settings_quick_paste_prefix_selector_and_conflict_banner(
+    cx: &mut TestAppContext,
+) {
+    let _serial = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("quick_paste_settings_ui");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    assert_eq!(
+        runtime.snapshot_config().portable.quick_paste_hotkey_prefix,
+        cbx_model::QuickPasteHotkeyPrefix::Disabled
+    );
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(760.0), px(920.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    vcx.update(|window, cx| {
+        workspace.update(cx, |ws, cx| {
+            ws.open_settings(Some(SettingsTab::Hotkeys), window, cx)
+        });
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+
+    if runtime.capabilities().supports_quick_paste_hotkeys {
+        assert!(vcx.debug_bounds("quick-paste-hotkeys-section").is_some());
+        assert!(vcx.debug_bounds("quick-paste-conflict-banner").is_none());
+
+        // Selecting the high-conflict `Ctrl` prefix surfaces the warning banner.
+        runtime.update_config(|c| {
+            c.portable.quick_paste_hotkey_prefix = cbx_model::QuickPasteHotkeyPrefix::Ctrl;
+        });
+        redraw_headless(&mut vcx);
+        assert!(vcx.debug_bounds("quick-paste-conflict-banner").is_some());
+
+        // Switching to `CtrlAlt` or `Disabled` clears the high-conflict warning banner.
+        runtime.update_config(|c| {
+            c.portable.quick_paste_hotkey_prefix = cbx_model::QuickPasteHotkeyPrefix::CtrlAlt;
+        });
+        redraw_headless(&mut vcx);
+        assert!(vcx.debug_bounds("quick-paste-conflict-banner").is_none());
+    } else {
+        assert!(vcx.debug_bounds("quick-paste-wayland-banner").is_some());
+    }
+
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}

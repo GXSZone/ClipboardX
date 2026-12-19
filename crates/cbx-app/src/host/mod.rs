@@ -3,6 +3,7 @@
 
 pub(crate) mod background_workers;
 pub(crate) mod confidential_scrubber;
+pub(crate) mod quick_paste;
 pub mod storage_worker;
 
 use std::sync::Arc;

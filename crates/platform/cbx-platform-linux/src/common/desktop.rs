@@ -367,10 +367,12 @@ pub fn wakeup_socket_path_for_data_dir(
 }
 
 /// Encodes a [`SingleInstanceWakeup`] into its 1-byte Unix socket wire opcode.
-pub const fn encode_wakeup_byte(signal: SingleInstanceWakeup) -> u8 {
+pub const fn encode_wakeup_byte(signal: SingleInstanceWakeup) -> Option<u8> {
     match signal {
-        SingleInstanceWakeup::Toggle => b'T',
-        SingleInstanceWakeup::Wake => b'W',
+        SingleInstanceWakeup::Toggle => Some(b'T'),
+        SingleInstanceWakeup::Wake => Some(b'W'),
+        SingleInstanceWakeup::PasteSlot(slot @ 1..=9) => Some(b'0' + slot),
+        SingleInstanceWakeup::PasteSlot(_) => None,
     }
 }
 
@@ -379,6 +381,7 @@ pub const fn decode_wakeup_byte(byte: u8) -> Option<SingleInstanceWakeup> {
     match byte {
         b'T' | b't' => Some(SingleInstanceWakeup::Toggle),
         b'W' | b'w' => Some(SingleInstanceWakeup::Wake),
+        b'1'..=b'9' => Some(SingleInstanceWakeup::PasteSlot(byte - b'0')),
         _ => None,
     }
 }
@@ -418,8 +421,11 @@ mod unix_wakeup {
         let Ok(mut stream) = UnixStream::connect(&path) else {
             return false;
         };
+        let Some(opcode) = encode_wakeup_byte(signal) else {
+            return false;
+        };
         let _ = stream.set_write_timeout(Some(Duration::from_millis(250)));
-        stream.write_all(&[encode_wakeup_byte(signal)]).is_ok()
+        stream.write_all(&[opcode]).is_ok()
     }
 
     struct UnixWakeupListenerGuard {
@@ -717,14 +723,37 @@ mod tests {
             PathBuf::from("/run/user/1000/clipboardx-wakeup-alicebad.sock")
         );
         assert_eq!(
-            decode_wakeup_byte(encode_wakeup_byte(SingleInstanceWakeup::Toggle)),
+            encode_wakeup_byte(SingleInstanceWakeup::Toggle).and_then(decode_wakeup_byte),
             Some(SingleInstanceWakeup::Toggle)
         );
         assert_eq!(
-            decode_wakeup_byte(encode_wakeup_byte(SingleInstanceWakeup::Wake)),
+            encode_wakeup_byte(SingleInstanceWakeup::Wake).and_then(decode_wakeup_byte),
             Some(SingleInstanceWakeup::Wake)
         );
+        for slot in 1u8..=9 {
+            let signal = SingleInstanceWakeup::PasteSlot(slot);
+            assert_eq!(
+                encode_wakeup_byte(signal).and_then(decode_wakeup_byte),
+                Some(signal)
+            );
+        }
+        assert_eq!(encode_wakeup_byte(SingleInstanceWakeup::PasteSlot(0)), None);
+        assert_eq!(
+            encode_wakeup_byte(SingleInstanceWakeup::PasteSlot(10)),
+            None
+        );
+        assert_eq!(decode_wakeup_byte(b'0'), None);
         assert_eq!(decode_wakeup_byte(b'Q'), None);
+        for byte in 0u8..=255 {
+            let decoded = decode_wakeup_byte(byte);
+            let expected = match byte {
+                b'T' | b't' => Some(SingleInstanceWakeup::Toggle),
+                b'W' | b'w' => Some(SingleInstanceWakeup::Wake),
+                b'1'..=b'9' => Some(SingleInstanceWakeup::PasteSlot(byte - b'0')),
+                _ => None,
+            };
+            assert_eq!(decoded, expected);
+        }
     }
 
     #[test]

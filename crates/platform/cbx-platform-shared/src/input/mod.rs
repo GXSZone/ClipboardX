@@ -9,8 +9,8 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use cbx_model::{
-    HotkeyEventKind, HotkeyTriggerMode, MouseTriggerButton, PassivePanelKeyEvent, PlatformError,
-    SimulatedKey,
+    AppConfig, HotkeyEventKind, HotkeyTriggerMode, MouseTriggerButton, PassivePanelKeyEvent,
+    PlatformError, QuickPasteHotkeyPrefix, SimulatedKey,
 };
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 pub use keymap::*;
@@ -66,18 +66,34 @@ pub trait HotkeyCaptureSubscription {
     fn try_recv(&self) -> Option<CapturedHotkeyEvent>;
 }
 
-/// Canonical four-slot global hotkey specification bundle shared across platform backends.
+/// Canonical global hotkey specification bundle shared across all platform backends.
 #[derive(Debug, Clone, PartialEq, Eq, Default)]
 pub struct GlobalHotkeySlots {
     pub toggle: String,
     pub compact: Option<String>,
     pub pause: Option<String>,
     pub queue_paste: Option<String>,
+    pub quick_paste_prefix: QuickPasteHotkeyPrefix,
 }
 
 impl GlobalHotkeySlots {
-    /// Returns the non-empty `(kind, spec)` entries in canonical registration order.
-    pub fn configured_entries(&self) -> Vec<(HotkeyEventKind, &str)> {
+    /// Builds the full global hotkey slot table from persistent application configuration.
+    pub fn from_config(cfg: &AppConfig) -> Self {
+        let opt = |raw: &str| {
+            let trimmed = raw.trim();
+            (!trimmed.is_empty()).then(|| trimmed.to_owned())
+        };
+        Self {
+            toggle: cfg.portable.toggle_hotkey.trim().to_owned(),
+            compact: opt(&cfg.portable.compact_hotkey),
+            pause: opt(&cfg.portable.pause_hotkey),
+            queue_paste: opt(&cfg.portable.queue_paste_hotkey),
+            quick_paste_prefix: cfg.portable.quick_paste_hotkey_prefix,
+        }
+    }
+
+    /// Returns the non-empty primary `(kind, spec)` entries excluding expanded `1..=9` slots.
+    pub fn core_entries(&self) -> Vec<(HotkeyEventKind, &str)> {
         let mut out = Vec::with_capacity(4);
         if !self.toggle.trim().is_empty() {
             out.push((HotkeyEventKind::TogglePanelPressed, self.toggle.trim()));
@@ -105,6 +121,20 @@ impl GlobalHotkeySlots {
             .filter(|s| !s.is_empty())
         {
             out.push((HotkeyEventKind::AdvancePasteQueuePressed, spec));
+        }
+        out
+    }
+
+    /// Returns all active `(kind, spec)` entries in canonical registration order, including
+    /// expanded `QuickPasteSlot(1..=9)` bindings when [`Self::quick_paste_prefix`] is enabled.
+    pub fn configured_entries(&self) -> Vec<(HotkeyEventKind, String)> {
+        let quick_slots = self.quick_paste_prefix.expand_slot_specs();
+        let mut out = Vec::with_capacity(4 + quick_slots.len());
+        for (kind, spec) in self.core_entries() {
+            out.push((kind, spec.to_owned()));
+        }
+        for (slot, spec) in quick_slots {
+            out.push((HotkeyEventKind::QuickPasteSlot(slot), spec));
         }
         out
     }
@@ -202,32 +232,12 @@ pub trait InputBackend: Send + Sync {
 
     fn send_native_key_tap(&self, key: SimulatedKey) -> Option<Result<(), PlatformError>>;
 
-    fn register_hotkeys(
+    fn register_global_hotkeys(
         &self,
-        toggle_spec: &str,
-        compact_spec: &str,
-        pause_spec: &str,
+        slots: &GlobalHotkeySlots,
         required_slot: Option<HotkeyEventKind>,
         on_issue: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError>;
-
-    fn register_hotkeys_with_queue(
-        &self,
-        toggle_spec: &str,
-        compact_spec: &str,
-        pause_spec: &str,
-        _queue_spec: Option<&str>,
-        required_slot: Option<HotkeyEventKind>,
-        on_issue: HotkeyRegistrationIssueCallback,
-    ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
-        self.register_hotkeys(
-            toggle_spec,
-            compact_spec,
-            pause_spec,
-            required_slot,
-            on_issue,
-        )
-    }
 
     fn start_hotkey_capture(
         &self,
@@ -337,128 +347,81 @@ pub fn parse_hotkey(spec: &str) -> Result<HotKey, PlatformError> {
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HotkeySlotSpecs<'a> {
-    pub toggle: &'a str,
-    pub compact: &'a str,
-    pub pause: &'a str,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-pub struct HotkeySlotSpecsWithQueue<'a> {
-    pub toggle: &'a str,
-    pub compact: &'a str,
-    pub pause: &'a str,
-    pub queue: Option<&'a str>,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct PlannedHookBinding {
     pub event: HotkeyEventKind,
     pub modifiers: HotkeyModifiers,
     pub vk: u32,
 }
 
+/// Table-driven registration result mapping OS hotkey IDs and hook bindings to domain events.
 pub struct SlotRegistrationPlan {
-    pub toggle_id: u32,
-    pub compact_id: u32,
-    pub pause_id: u32,
-    pub queue_id: Option<u32>,
+    pub bindings: Vec<(u32, HotkeyEventKind)>,
     pub registered: Vec<HotKey>,
     pub hook_bindings: Vec<PlannedHookBinding>,
 }
 
-/// Shared pure-safe three-slot registration planner delegating to [`plan_and_register_hotkey_slots_with_queue`].
-pub fn plan_and_register_hotkey_slots<R, U>(
-    specs: HotkeySlotSpecs<'_>,
-    required_slot: Option<HotkeyEventKind>,
-    allow_windows_hook_fallback: bool,
-    on_issue: &HotkeyRegistrationIssueCallback,
-    register_fn: R,
-    rollback_fn: U,
-) -> Result<SlotRegistrationPlan, PlatformError>
-where
-    R: FnMut(HotKey) -> Result<(), String>,
-    U: FnMut(&[HotKey]),
-{
-    plan_and_register_hotkey_slots_with_queue(
-        HotkeySlotSpecsWithQueue {
-            toggle: specs.toggle,
-            compact: specs.compact,
-            pause: specs.pause,
-            queue: None,
-        },
-        required_slot,
-        allow_windows_hook_fallback,
-        on_issue,
-        register_fn,
-        rollback_fn,
-    )
+/// Resolves an OS hotkey registration `id` to its bound [`HotkeyEventKind`].
+pub fn resolve_hotkey_event(
+    bindings: &[(u32, HotkeyEventKind)],
+    id: u32,
+) -> Option<HotkeyEventKind> {
+    bindings
+        .iter()
+        .find_map(|&(bound_id, event)| (bound_id == id).then_some(event))
 }
 
-struct ValidatedHotkeySlots<'a> {
-    toggle: (&'a str, ParsedGlobalHotkey, HotKey),
-    compact: (&'a str, ParsedGlobalHotkey, HotKey),
-    pause: (&'a str, ParsedGlobalHotkey, HotKey),
-    queue: Option<(&'a str, ParsedGlobalHotkey, HotKey)>,
+struct ParsedSlotEntry {
+    event: HotkeyEventKind,
+    spec: String,
+    parsed: ParsedGlobalHotkey,
+    hotkey: HotKey,
 }
 
-fn parse_and_validate_hotkey_slots(
-    specs: HotkeySlotSpecsWithQueue<'_>,
-) -> Result<ValidatedHotkeySlots<'_>, PlatformError> {
-    let toggle_parsed = parse_global_hotkey_spec(specs.toggle)?;
-    let compact_parsed = parse_global_hotkey_spec(specs.compact)?;
-    let pause_parsed = parse_global_hotkey_spec(specs.pause)?;
-
-    validate_hotkey_policy(specs.toggle, &toggle_parsed)?;
-    validate_hotkey_policy(specs.compact, &compact_parsed)?;
-    validate_hotkey_policy(specs.pause, &pause_parsed)?;
-
-    let toggle_hk = toggle_parsed.to_global_hotkey();
-    let compact_hk = compact_parsed.to_global_hotkey();
-    let pause_hk = pause_parsed.to_global_hotkey();
-
-    let queue_slot = match specs.queue.map(str::trim).filter(|s| !s.is_empty()) {
-        Some(queue_spec) => {
-            let queue_parsed = parse_global_hotkey_spec(queue_spec)?;
-            validate_hotkey_policy(queue_spec, &queue_parsed)?;
-            let queue_hk = queue_parsed.to_global_hotkey();
-            Some((queue_spec, queue_parsed, queue_hk))
-        }
-        None => None,
-    };
-
-    let queue_id = queue_slot.map(|(_, _, hk)| hk.id());
-    let has_duplicate = toggle_hk.id() == compact_hk.id()
-        || toggle_hk.id() == pause_hk.id()
-        || compact_hk.id() == pause_hk.id()
-        || queue_id.is_some_and(|qid| {
-            qid == toggle_hk.id() || qid == compact_hk.id() || qid == pause_hk.id()
-        });
-    if has_duplicate {
+fn parse_and_validate_core_slots(
+    slots: &GlobalHotkeySlots,
+) -> Result<Vec<ParsedSlotEntry>, PlatformError> {
+    if slots.toggle.trim().is_empty() {
         return Err(PlatformError::Hotkey(
-            "duplicate shortcut assigned to multiple actions".to_owned(),
+            "toggle shortcut cannot be empty".to_owned(),
         ));
     }
-
-    Ok(ValidatedHotkeySlots {
-        toggle: (specs.toggle, toggle_parsed, toggle_hk),
-        compact: (specs.compact, compact_parsed, compact_hk),
-        pause: (specs.pause, pause_parsed, pause_hk),
-        queue: queue_slot,
-    })
+    let mut validated = Vec::with_capacity(4);
+    for (event, spec) in slots.core_entries() {
+        let parsed = parse_global_hotkey_spec(spec)?;
+        validate_hotkey_policy(spec, &parsed)?;
+        let hotkey = parsed.to_global_hotkey();
+        if validated
+            .iter()
+            .any(|existing: &ParsedSlotEntry| existing.hotkey.id() == hotkey.id())
+        {
+            return Err(PlatformError::Hotkey(
+                "duplicate shortcut assigned to multiple actions".to_owned(),
+            ));
+        }
+        validated.push(ParsedSlotEntry {
+            event,
+            spec: spec.to_owned(),
+            parsed,
+            hotkey,
+        });
+    }
+    Ok(validated)
 }
 
 /// Validates syntax, OS-reserved policy, and cross-slot uniqueness across all configured hotkey
 /// slots using the same canonical rules enforced by native OS hotkey registration backends.
-pub fn validate_hotkey_slot_specs_with_queue(
-    specs: HotkeySlotSpecsWithQueue<'_>,
-) -> Result<(), PlatformError> {
-    parse_and_validate_hotkey_slots(specs).map(|_| ())
+pub fn validate_global_hotkey_slots(slots: &GlobalHotkeySlots) -> Result<(), PlatformError> {
+    let _ = parse_and_validate_core_slots(slots)?;
+    for (_slot, spec) in slots.quick_paste_prefix.expand_slot_specs() {
+        let parsed = parse_global_hotkey_spec(&spec)?;
+        validate_hotkey_policy(&spec, &parsed)?;
+    }
+    Ok(())
 }
 
-/// Shared pure-safe four-slot registration planner used across OS hotkey implementations.
-pub fn plan_and_register_hotkey_slots_with_queue<R, U>(
-    specs: HotkeySlotSpecsWithQueue<'_>,
+/// Shared pure-safe table-driven registration planner used across OS hotkey implementations.
+pub fn plan_and_register_global_hotkeys<R, U>(
+    slots: &GlobalHotkeySlots,
     required_slot: Option<HotkeyEventKind>,
     allow_windows_hook_fallback: bool,
     on_issue: &HotkeyRegistrationIssueCallback,
@@ -469,73 +432,79 @@ where
     R: FnMut(HotKey) -> Result<(), String>,
     U: FnMut(&[HotKey]),
 {
-    let validated = parse_and_validate_hotkey_slots(specs)?;
-    let (toggle_spec, toggle_parsed, toggle_hk) = validated.toggle;
-    let (compact_spec, compact_parsed, compact_hk) = validated.compact;
-    let (pause_spec, pause_parsed, pause_hk) = validated.pause;
-    let queue_id = validated.queue.map(|(_, _, hk)| hk.id());
+    let core_entries = parse_and_validate_core_slots(slots)?;
+    let quick_specs = slots.quick_paste_prefix.expand_slot_specs();
 
-    let mut slots = Vec::with_capacity(4);
-    slots.push((
-        toggle_spec,
-        toggle_parsed,
-        toggle_hk,
-        HotkeyEventKind::TogglePanelPressed,
-    ));
-    slots.push((
-        compact_spec,
-        compact_parsed,
-        compact_hk,
-        HotkeyEventKind::ToggleCompactPressed,
-    ));
-    slots.push((
-        pause_spec,
-        pause_parsed,
-        pause_hk,
-        HotkeyEventKind::TogglePausePressed,
-    ));
-    if let Some((queue_spec, queue_parsed, queue_hk)) = validated.queue {
-        slots.push((
-            queue_spec,
-            queue_parsed,
-            queue_hk,
-            HotkeyEventKind::AdvancePasteQueuePressed,
-        ));
+    let mut entries = Vec::with_capacity(core_entries.len() + quick_specs.len());
+    entries.extend(core_entries);
+
+    for (slot, spec) in quick_specs {
+        let event = HotkeyEventKind::QuickPasteSlot(slot);
+        let parsed = parse_global_hotkey_spec(&spec)?;
+        validate_hotkey_policy(&spec, &parsed)?;
+        let hotkey = parsed.to_global_hotkey();
+        if entries
+            .iter()
+            .any(|existing| existing.hotkey.id() == hotkey.id())
+        {
+            tracing::warn!(
+                shortcut = %spec,
+                slot,
+                "quick-paste slot duplicates an existing primary hotkey; skipping slot"
+            );
+            on_issue(HotkeyRegistrationIssue {
+                slot: Some(event),
+                shortcut: spec,
+                reason: "duplicate shortcut with primary action".to_owned(),
+            });
+            continue;
+        }
+        entries.push(ParsedSlotEntry {
+            event,
+            spec,
+            parsed,
+            hotkey,
+        });
     }
 
-    let mut registered = Vec::with_capacity(slots.len());
+    let mut bindings = Vec::with_capacity(entries.len());
+    let mut registered = Vec::with_capacity(entries.len());
     let mut hook_bindings = Vec::new();
 
-    for (spec, parsed, hk, event) in slots {
-        let required = required_slot == Some(event);
-        match register_fn(hk) {
-            Ok(()) => registered.push(hk),
+    for entry in entries {
+        let required = required_slot == Some(entry.event);
+        match register_fn(entry.hotkey) {
+            Ok(()) => {
+                registered.push(entry.hotkey);
+                bindings.push((entry.hotkey.id(), entry.event));
+            }
             Err(err) => {
                 if allow_windows_hook_fallback
-                    && parsed.modifiers.meta
-                    && !is_reserved_system_key(parsed.modifiers, parsed.vk)
+                    && entry.parsed.modifiers.meta
+                    && !is_reserved_system_key(entry.parsed.modifiers, entry.parsed.vk)
                 {
                     hook_bindings.push(PlannedHookBinding {
-                        event,
-                        modifiers: parsed.modifiers,
-                        vk: parsed.vk,
+                        event: entry.event,
+                        modifiers: entry.parsed.modifiers,
+                        vk: entry.parsed.vk,
                     });
                     continue;
                 }
                 if required {
                     rollback_fn(&registered);
                     return Err(PlatformError::Hotkey(format!(
-                        "register {spec} failed: {err}"
+                        "register {} failed: {err}",
+                        entry.spec
                     )));
                 }
                 tracing::warn!(
-                    shortcut = spec,
+                    shortcut = %entry.spec,
                     error = %err,
                     "secondary global hotkey already claimed by another app; skipping slot"
                 );
                 on_issue(HotkeyRegistrationIssue {
-                    slot: Some(event),
-                    shortcut: spec.to_owned(),
+                    slot: Some(entry.event),
+                    shortcut: entry.spec,
                     reason: err,
                 });
             }
@@ -543,10 +512,7 @@ where
     }
 
     Ok(SlotRegistrationPlan {
-        toggle_id: toggle_hk.id(),
-        compact_id: compact_hk.id(),
-        pause_id: pause_hk.id(),
-        queue_id,
+        bindings,
         registered,
         hook_bindings,
     })
@@ -783,11 +749,13 @@ mod tests {
             }
         });
 
-        let plan = plan_and_register_hotkey_slots(
-            HotkeySlotSpecs {
-                toggle: "Win+V",
-                compact: "Ctrl+\\",
-                pause: "Ctrl+Alt+P",
+        let plan = plan_and_register_global_hotkeys(
+            &GlobalHotkeySlots {
+                toggle: "Win+V".to_owned(),
+                compact: Some("Ctrl+\\".to_owned()),
+                pause: Some("Ctrl+Alt+P".to_owned()),
+                queue_paste: None,
+                quick_paste_prefix: QuickPasteHotkeyPrefix::Disabled,
             },
             Some(HotkeyEventKind::TogglePanelPressed),
             true,
@@ -803,8 +771,12 @@ mod tests {
             },
             |_| {},
         )?;
-        assert_eq!(plan.queue_id, None);
         assert_eq!(plan.registered.len(), 1);
+        assert_eq!(plan.bindings.len(), 1);
+        assert_eq!(
+            resolve_hotkey_event(&plan.bindings, parse_hotkey("Ctrl+\\")?.id()),
+            Some(HotkeyEventKind::ToggleCompactPressed)
+        );
         assert_eq!(plan.hook_bindings.len(), 1);
         assert_eq!(issues.lock().map(|g| g.len()).unwrap_or(0), 1);
         Ok(())
@@ -821,12 +793,13 @@ mod tests {
             }
         });
 
-        let blank_plan = plan_and_register_hotkey_slots_with_queue(
-            HotkeySlotSpecsWithQueue {
-                toggle: "Alt+V",
-                compact: "Ctrl+\\",
-                pause: "Ctrl+Alt+P",
-                queue: Some("   "),
+        let blank_plan = plan_and_register_global_hotkeys(
+            &GlobalHotkeySlots {
+                toggle: "Alt+V".to_owned(),
+                compact: Some("Ctrl+\\".to_owned()),
+                pause: Some("Ctrl+Alt+P".to_owned()),
+                queue_paste: Some("   ".to_owned()),
+                quick_paste_prefix: QuickPasteHotkeyPrefix::Disabled,
             },
             Some(HotkeyEventKind::TogglePanelPressed),
             false,
@@ -834,15 +807,16 @@ mod tests {
             |_| Ok(()),
             |_| {},
         )?;
-        assert_eq!(blank_plan.queue_id, None);
         assert_eq!(blank_plan.registered.len(), 3);
+        assert_eq!(blank_plan.bindings.len(), 3);
 
-        let dup_err = plan_and_register_hotkey_slots_with_queue(
-            HotkeySlotSpecsWithQueue {
-                toggle: "Alt+V",
-                compact: "Ctrl+\\",
-                pause: "Ctrl+Alt+P",
-                queue: Some("ctrl+alt+p"),
+        let dup_err = plan_and_register_global_hotkeys(
+            &GlobalHotkeySlots {
+                toggle: "Alt+V".to_owned(),
+                compact: Some("Ctrl+\\".to_owned()),
+                pause: Some("Ctrl+Alt+P".to_owned()),
+                queue_paste: Some("ctrl+alt+p".to_owned()),
+                quick_paste_prefix: QuickPasteHotkeyPrefix::Disabled,
             },
             Some(HotkeyEventKind::TogglePanelPressed),
             false,
@@ -853,12 +827,13 @@ mod tests {
         assert!(dup_err.is_err());
 
         let queue_hk_id = parse_hotkey("Ctrl+Shift+G")?.id();
-        let occupied_plan = plan_and_register_hotkey_slots_with_queue(
-            HotkeySlotSpecsWithQueue {
-                toggle: "Alt+V",
-                compact: "Ctrl+\\",
-                pause: "Ctrl+Alt+P",
-                queue: Some("Ctrl+Shift+G"),
+        let occupied_plan = plan_and_register_global_hotkeys(
+            &GlobalHotkeySlots {
+                toggle: "Alt+V".to_owned(),
+                compact: Some("Ctrl+\\".to_owned()),
+                pause: Some("Ctrl+Alt+P".to_owned()),
+                queue_paste: Some("Ctrl+Shift+G".to_owned()),
+                quick_paste_prefix: QuickPasteHotkeyPrefix::Disabled,
             },
             Some(HotkeyEventKind::TogglePanelPressed),
             false,
@@ -872,7 +847,10 @@ mod tests {
             },
             |_| {},
         )?;
-        assert_eq!(occupied_plan.queue_id, Some(queue_hk_id));
+        assert_eq!(
+            resolve_hotkey_event(&occupied_plan.bindings, queue_hk_id),
+            None
+        );
         assert_eq!(occupied_plan.registered.len(), 3);
         let recorded = issues.lock().map(|g| g.clone()).unwrap_or_default();
         assert_eq!(recorded.len(), 1);
@@ -884,12 +862,13 @@ mod tests {
 
         let rolled_back = Arc::new(Mutex::new(0usize));
         let rb_sink = Arc::clone(&rolled_back);
-        let required_fail = plan_and_register_hotkey_slots_with_queue(
-            HotkeySlotSpecsWithQueue {
-                toggle: "Alt+V",
-                compact: "Ctrl+\\",
-                pause: "Ctrl+Alt+P",
-                queue: Some("Ctrl+Shift+G"),
+        let required_fail = plan_and_register_global_hotkeys(
+            &GlobalHotkeySlots {
+                toggle: "Alt+V".to_owned(),
+                compact: Some("Ctrl+\\".to_owned()),
+                pause: Some("Ctrl+Alt+P".to_owned()),
+                queue_paste: Some("Ctrl+Shift+G".to_owned()),
+                quick_paste_prefix: QuickPasteHotkeyPrefix::Disabled,
             },
             Some(HotkeyEventKind::AdvancePasteQueuePressed),
             false,
@@ -911,12 +890,13 @@ mod tests {
         assert_eq!(rolled_back.lock().map(|g| *g).unwrap_or(0), 3);
 
         let win_g_id = parse_hotkey("Win+Shift+G")?.id();
-        let hook_plan = plan_and_register_hotkey_slots_with_queue(
-            HotkeySlotSpecsWithQueue {
-                toggle: "Alt+V",
-                compact: "Ctrl+\\",
-                pause: "Ctrl+Alt+P",
-                queue: Some("Win+Shift+G"),
+        let hook_plan = plan_and_register_global_hotkeys(
+            &GlobalHotkeySlots {
+                toggle: "Alt+V".to_owned(),
+                compact: Some("Ctrl+\\".to_owned()),
+                pause: Some("Ctrl+Alt+P".to_owned()),
+                queue_paste: Some("Win+Shift+G".to_owned()),
+                quick_paste_prefix: QuickPasteHotkeyPrefix::Disabled,
             },
             Some(HotkeyEventKind::TogglePanelPressed),
             true,
@@ -930,7 +910,7 @@ mod tests {
             },
             |_| {},
         )?;
-        assert_eq!(hook_plan.queue_id, Some(win_g_id));
+        assert_eq!(resolve_hotkey_event(&hook_plan.bindings, win_g_id), None);
         assert_eq!(hook_plan.hook_bindings.len(), 1);
         assert_eq!(
             hook_plan.hook_bindings[0].event,

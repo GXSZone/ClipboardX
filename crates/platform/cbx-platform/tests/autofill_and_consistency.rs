@@ -268,11 +268,9 @@ impl InputBackend for MockBackend {
         }
         Some(Ok(()))
     }
-    fn register_hotkeys(
+    fn register_global_hotkeys(
         &self,
-        _: &str,
-        _: &str,
-        _: &str,
+        _: &cbx_platform_shared::GlobalHotkeySlots,
         _: Option<HotkeyEventKind>,
         _: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {

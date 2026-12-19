@@ -27,6 +27,9 @@ pub(crate) trait HostClient: Send + Sync {
     /// Returns `true` when backed by a separate resident thin daemon process.
     fn is_remote_daemon(&self) -> bool;
 
+    /// Returns the serial FIFO paste executor owned by this host client.
+    fn paste_executor(&self) -> &PasteExecutor;
+
     /// Notifies a remote daemon that the initial UI window has finished bootstrapping.
     fn signal_ready(&self);
 
@@ -105,6 +108,10 @@ pub(crate) struct DirectHostClient {
 impl HostClient for DirectHostClient {
     fn is_remote_daemon(&self) -> bool {
         false
+    }
+
+    fn paste_executor(&self) -> &PasteExecutor {
+        &self.paste_executor
     }
 
     fn signal_ready(&self) {}
@@ -212,6 +219,10 @@ pub(crate) struct PipeRpcHostClient {
 impl HostClient for PipeRpcHostClient {
     fn is_remote_daemon(&self) -> bool {
         true
+    }
+
+    fn paste_executor(&self) -> &PasteExecutor {
+        &self.paste_executor
     }
 
     fn signal_ready(&self) {

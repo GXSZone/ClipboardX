@@ -548,12 +548,24 @@ fn main() -> ExitCode {
         return exit_code;
     }
 
+    let paste_slot = match launch::parse_cli_paste_slot_or_report(&cli_args) {
+        Ok(slot) => slot,
+        Err(code) => return code,
+    };
     let toggle_requested = daemon::has_flag(&cli_args, "--toggle");
     let start_minimized = daemon::is_start_minimized_requested(&cli_args, toggle_requested);
 
-    let Some(instance_guard) = launch::acquire_or_wake(platform, toggle_requested) else {
+    let Some(instance_guard) = launch::acquire_or_wake(platform, toggle_requested, paste_slot)
+    else {
         return ExitCode::SUCCESS;
     };
+    if paste_slot.is_some() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "ClipboardX is not running; start it first (e.g. `clipboardx --minimized`) before using --paste-slot"
+        );
+        return ExitCode::FAILURE;
+    }
 
     let paths = match AppPaths::reconcile_startup_migration_and_resolve() {
         Ok((paths, _notice)) => paths,
@@ -727,13 +739,23 @@ mod tests {
     #[test]
     fn cli_wakeup_signal_and_helper_logging_heuristics_work() {
         assert_eq!(
-            super::launch::wakeup_signal_kind(false),
+            super::launch::wakeup_signal_kind(false, None),
             SingleInstanceWakeup::Wake
         );
         assert_eq!(
-            super::launch::wakeup_signal_kind(true),
+            super::launch::wakeup_signal_kind(true, None),
             SingleInstanceWakeup::Toggle
         );
+        for slot in 1u8..=9 {
+            assert_eq!(
+                super::launch::wakeup_signal_kind(false, Some(slot)),
+                SingleInstanceWakeup::PasteSlot(slot)
+            );
+            assert_eq!(
+                super::launch::wakeup_signal_kind(true, Some(slot)),
+                SingleInstanceWakeup::PasteSlot(slot)
+            );
+        }
 
         assert!(!super::should_preinit_logging_for_cli(&[
             "clipboardx".to_owned(),
