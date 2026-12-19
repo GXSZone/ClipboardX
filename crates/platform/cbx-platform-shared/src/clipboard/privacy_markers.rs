@@ -29,11 +29,14 @@ pub const WINDOWS_PRESENCE_CONFIDENTIAL_FORMATS: &[&str] = &[
     WIN_FORMAT_CLIPBOARD_VIEWER_IGNORE,
 ];
 
-/// Windows clipboard formats that mark content confidential when their `DWORD` payload equals `0`.
-pub const WINDOWS_DWORD_FLAG_CONFIDENTIAL_FORMATS: &[&str] = &[
-    WIN_FORMAT_CAN_INCLUDE_IN_HISTORY,
-    WIN_FORMAT_CAN_UPLOAD_TO_CLOUD,
-];
+/// Windows clipboard formats that mark content confidential for local history when their `DWORD`
+/// payload equals `0`.
+///
+/// `CanUploadToCloudClipboard == 0` only forbids uploading to Microsoft Cloud Clipboard and is
+/// commonly emitted by local cross-device sync bridges (e.g. phone-link utilities) to avoid cloud
+/// echo loops, so it must not block offline local clipboard history capture on read. Confidential
+/// writes still emit all four Windows markers via [`WINDOWS_EMITTED_CONFIDENTIAL_MARKERS`].
+pub const WINDOWS_DWORD_FLAG_CONFIDENTIAL_FORMATS: &[&str] = &[WIN_FORMAT_CAN_INCLUDE_IN_HISTORY];
 
 /// macOS `NSPasteboard` UTI / custom type names emitted by password managers and text expanders.
 pub const MACOS_CONFIDENTIAL_PASTEBOARD_TYPES: &[&str] = &[
@@ -586,6 +589,7 @@ fn is_forbidden_format_token(token: &str) -> bool {
 
     is_windows_presence_confidential_format(token)
         || is_windows_dword_flag_confidential_format(token)
+        || token.eq_ignore_ascii_case(WIN_FORMAT_CAN_UPLOAD_TO_CLOUD)
         || is_macos_confidential_pasteboard_type(token)
         || is_linux_confidential_target_name(token)
         || is_heavy_deferred_design_format(token)
@@ -1060,7 +1064,7 @@ mod tests {
         );
         assert_eq!(
             windows_privacy_rule_kind(WIN_FORMAT_CAN_UPLOAD_TO_CLOUD),
-            Some(WindowsPrivacyRuleKind::ZeroDwordMeansConfidential)
+            None
         );
         assert_eq!(windows_privacy_rule_kind("CF_UNICODETEXT"), None);
 
@@ -1084,7 +1088,7 @@ mod tests {
             WIN_FORMAT_CAN_INCLUDE_IN_HISTORY,
             None
         ));
-        assert!(is_windows_confidential_format_value(
+        assert!(!is_windows_confidential_format_value(
             WIN_FORMAT_CAN_UPLOAD_TO_CLOUD,
             Some(0)
         ));
@@ -1126,9 +1130,13 @@ mod tests {
                     marker.payload[3],
                 ])
             });
-            assert!(
+            let expected_read_confidential = !marker
+                .format_name
+                .eq_ignore_ascii_case(WIN_FORMAT_CAN_UPLOAD_TO_CLOUD);
+            assert_eq!(
                 is_windows_confidential_format_value(marker.format_name, dword),
-                "emitted Windows marker `{}` must be recognized as confidential by read side",
+                expected_read_confidential,
+                "emitted Windows marker `{}` read-side confidentiality must match policy",
                 marker.format_name
             );
             assert!(

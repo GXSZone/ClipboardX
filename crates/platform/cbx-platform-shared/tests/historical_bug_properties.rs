@@ -131,9 +131,13 @@ fn counterexample_emitted_confidential_markers_are_symmetrically_recognized_on_r
                 marker.payload[3],
             ])
         });
-        assert!(
+        let expected_read_block = !marker
+            .format_name
+            .eq_ignore_ascii_case(cbx_platform_shared::WIN_FORMAT_CAN_UPLOAD_TO_CLOUD);
+        assert_eq!(
             is_windows_confidential_format_value(marker.format_name, dword_val),
-            "Windows emitted confidential marker {} was not detected on read side",
+            expected_read_block,
+            "Windows emitted confidential marker {} read-side policy mismatch",
             marker.format_name
         );
     }

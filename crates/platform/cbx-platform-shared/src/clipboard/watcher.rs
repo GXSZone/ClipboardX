@@ -1,0 +1,393 @@
+//! Shared native clipboard change processor, strongly typed capture outcome contract,
+//! and pure-function sequence-number watchdog state machine.
+
+use std::sync::Arc;
+use std::thread;
+use std::time::{Duration, SystemTime, UNIX_EPOCH};
+
+use cbx_model::{CapturedClipboardEvent, ClipboardEventHandler, ClipboardPayload};
+
+use super::gate::{CaptureGate, SelfWriteSuppressor};
+use super::image_io::{ClipboardReadOutcome, secondary_payload_fingerprint};
+use super::privacy_markers::{has_delay_saving_format, is_private_browser_window_title};
+use super::{
+    ClipboardBackend, DELAY_SAVING_BACKOFF_MS, ForegroundWindowProbe, NativeClipboardProbe,
+    SEQUENCE_SUPPRESS_TTL, clipboard_backoff_ms_for_window, is_clipboard_sequence_superseded,
+    retry_clipboard_op, should_skip_file_list_capture,
+};
+
+/// Result of processing a single OS clipboard change notification.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ClipboardCaptureOutcome {
+    /// A payload was read, accepted by privacy/suppression gates, and dispatched.
+    Captured,
+    /// The change was intentionally ignored by pause, self-write, privacy, or empty-state rules.
+    SkippedByPolicy,
+    /// All bounded lock/read retries failed transiently; callers may retry up to their quota.
+    RetryableFailure,
+}
+
+/// Pure-function sequence-number reconciliation state machine for OS clipboard watchers.
+///
+/// Tracks the last settled sequence number and bounds retries per failing sequence number so
+/// bursty cross-device writes, delayed rendering, or dropped OS change messages recover cleanly
+/// without entering an unbounded retry loop.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ClipboardSequenceTracker {
+    settled_seq: Option<u64>,
+    retrying_seq: Option<u64>,
+    retry_count: u8,
+    max_retries: u8,
+}
+
+impl ClipboardSequenceTracker {
+    /// Creates a tracker initialized with the baseline OS sequence number observed at startup.
+    pub const fn new(initial_seq: Option<u64>, max_retries: u8) -> Self {
+        let settled_seq = match initial_seq {
+            Some(0) => None,
+            other => other,
+        };
+        Self {
+            settled_seq,
+            retrying_seq: None,
+            retry_count: 0,
+            max_retries: if max_retries == 0 { 1 } else { max_retries },
+        }
+    }
+
+    /// Returns `true` when `observed_seq` is non-zero and has not yet been settled.
+    pub const fn should_process(&self, observed_seq: Option<u64>) -> bool {
+        let Some(seq) = observed_seq else {
+            return false;
+        };
+        if seq == 0 {
+            return false;
+        }
+        match self.settled_seq {
+            Some(settled) => settled != seq,
+            None => true,
+        }
+    }
+
+    /// Advances or retains sequence tracking based on the capture outcome and post-read sequence.
+    pub fn record_outcome(
+        &mut self,
+        observed_seq: Option<u64>,
+        latest_seq: Option<u64>,
+        outcome: ClipboardCaptureOutcome,
+    ) {
+        let observed = observed_seq.filter(|&s| s != 0);
+        let latest = latest_seq.filter(|&s| s != 0);
+        let effective = latest.or(observed);
+
+        match outcome {
+            ClipboardCaptureOutcome::Captured | ClipboardCaptureOutcome::SkippedByPolicy => {
+                if let Some(seq) = effective {
+                    self.settled_seq = Some(seq);
+                }
+                self.retrying_seq = None;
+                self.retry_count = 0;
+            }
+            ClipboardCaptureOutcome::RetryableFailure => {
+                if let (Some(obs), Some(cur)) = (observed, latest)
+                    && obs != cur
+                {
+                    // A newer clipboard write arrived while reading the stale sequence; leave the
+                    // tracker unsettled so the next cycle captures the fresh sequence immediately.
+                    self.retrying_seq = None;
+                    self.retry_count = 0;
+                    return;
+                }
+                let Some(seq) = effective else {
+                    return;
+                };
+                if self.retrying_seq == Some(seq) {
+                    self.retry_count = self.retry_count.saturating_add(1);
+                } else {
+                    self.retrying_seq = Some(seq);
+                    self.retry_count = 1;
+                }
+                if self.retry_count >= self.max_retries {
+                    tracing::warn!(
+                        seq,
+                        attempts = self.retry_count,
+                        "clipboard sequence retry budget exhausted; settling sequence"
+                    );
+                    self.settled_seq = Some(seq);
+                    self.retrying_seq = None;
+                    self.retry_count = 0;
+                }
+            }
+        }
+    }
+
+    /// Returns the most recently settled non-zero sequence number, if any.
+    pub const fn settled_seq(&self) -> Option<u64> {
+        self.settled_seq
+    }
+
+    /// Returns the retry attempt counter for the currently failing sequence number.
+    pub const fn retry_count(&self) -> u8 {
+        self.retry_count
+    }
+}
+
+/// Pure-safe change processor shared across native Win32, macOS, X11, and Wayland watcher threads.
+#[derive(Clone)]
+pub struct NativeChangeProcessor {
+    pub backend: Arc<dyn ClipboardBackend>,
+    pub gate: CaptureGate,
+    pub suppressor: SelfWriteSuppressor,
+    pub foreground_probe: ForegroundWindowProbe,
+    pub on_event: Arc<ClipboardEventHandler>,
+}
+
+impl NativeChangeProcessor {
+    pub fn new(
+        backend: Arc<dyn ClipboardBackend>,
+        gate: CaptureGate,
+        suppressor: SelfWriteSuppressor,
+        foreground_probe: ForegroundWindowProbe,
+        on_event: ClipboardEventHandler,
+    ) -> Self {
+        Self {
+            backend,
+            gate,
+            suppressor,
+            foreground_probe,
+            on_event: Arc::new(on_event),
+        }
+    }
+
+    /// Processes an incoming OS clipboard notification using `probe_fn` to read formats and payload.
+    ///
+    /// `pre_coalesced_ms` specifies how many milliseconds the native watcher loop already waited
+    /// to coalesce rapid consecutive clipboard updates (e.g. Excel / WPS multi-step writes).
+    pub fn process_change<P>(
+        &self,
+        pre_coalesced_ms: u64,
+        mut probe_fn: P,
+    ) -> ClipboardCaptureOutcome
+    where
+        P: FnMut(bool, Option<&str>, Option<&str>) -> NativeClipboardProbe,
+    {
+        if self.gate.is_paused() {
+            return ClipboardCaptureOutcome::SkippedByPolicy;
+        }
+
+        let entry_seq = self.backend.sequence_number();
+        if self.suppressor.should_ignore_sequence(entry_seq) {
+            tracing::debug!(
+                seq = ?entry_seq,
+                "clipboard change ignored by self-write sequence suppressor"
+            );
+            return ClipboardCaptureOutcome::SkippedByPolicy;
+        }
+
+        if self.gate.take_ignore_next_once() {
+            if let Some(seq) = entry_seq {
+                self.suppressor
+                    .suppress_sequence(seq, SEQUENCE_SUPPRESS_TTL);
+            }
+            tracing::debug!(
+                seq = ?entry_seq,
+                "clipboard change ignored by one-shot ignore gate"
+            );
+            return ClipboardCaptureOutcome::SkippedByPolicy;
+        }
+
+        let win_info = (self.foreground_probe)();
+        let static_backoff = clipboard_backoff_ms_for_window(
+            win_info.app_name.as_deref(),
+            win_info.app_id.as_deref(),
+        );
+        let quirk_backoff = self
+            .gate
+            .resolve_read_backoff_ms(win_info.app_name.as_deref(), win_info.app_id.as_deref());
+        let app_backoff_ms = static_backoff.max(quirk_backoff);
+        let remaining_backoff_ms = app_backoff_ms.saturating_sub(pre_coalesced_ms);
+        if remaining_backoff_ms > 0 {
+            thread::sleep(Duration::from_millis(remaining_backoff_ms));
+            let after_seq = self.backend.sequence_number();
+            if self.suppressor.should_ignore_sequence(after_seq) {
+                return ClipboardCaptureOutcome::SkippedByPolicy;
+            }
+            if is_clipboard_sequence_superseded(entry_seq, after_seq) {
+                tracing::debug!(
+                    entry_seq = ?entry_seq,
+                    after_seq = ?after_seq,
+                    "clipboard sequence superseded during app backoff"
+                );
+                return ClipboardCaptureOutcome::RetryableFailure;
+            }
+        }
+
+        let mut delay_saving_backed_off =
+            app_backoff_ms > 0 || pre_coalesced_ms >= DELAY_SAVING_BACKOFF_MS;
+        let check_confidential = self.gate.ignores_confidential();
+        let mut last_format_count = 0usize;
+        let mut superseded_mid_backoff = false;
+
+        let captured = retry_clipboard_op(|| {
+            if self.gate.is_paused() {
+                return Ok(None);
+            }
+            match probe_fn(
+                check_confidential,
+                win_info.app_name.as_deref(),
+                win_info.app_id.as_deref(),
+            ) {
+                NativeClipboardProbe::ConfidentialBlocked => {
+                    tracing::debug!(
+                        seq = ?entry_seq,
+                        "clipboard change blocked by OS confidential marker"
+                    );
+                    Ok(None)
+                }
+                NativeClipboardProbe::Busy(reason) => Err(reason),
+                NativeClipboardProbe::Ready {
+                    formats,
+                    native_formats,
+                    os_confidential,
+                    outcome,
+                } => {
+                    last_format_count = formats.len();
+                    if !delay_saving_backed_off && has_delay_saving_format(&formats) {
+                        delay_saving_backed_off = true;
+                        thread::sleep(Duration::from_millis(DELAY_SAVING_BACKOFF_MS));
+                        let after_seq = self.backend.sequence_number();
+                        if self.suppressor.should_ignore_sequence(after_seq) {
+                            return Ok(None);
+                        }
+                        if is_clipboard_sequence_superseded(entry_seq, after_seq) {
+                            superseded_mid_backoff = true;
+                            return Ok(None);
+                        }
+                        return Err("delay-saving clipboard format backoff".to_owned());
+                    }
+                    if self.gate.should_skip_capture_with_os_marker(
+                        win_info.app_name.as_deref(),
+                        win_info.app_id.as_deref(),
+                        win_info.window_title.as_deref(),
+                        &formats,
+                        check_confidential && os_confidential,
+                    ) {
+                        tracing::debug!(
+                            seq = ?entry_seq,
+                            format_count = formats.len(),
+                            "clipboard change skipped by capture gate"
+                        );
+                        return Ok(None);
+                    }
+                    match outcome {
+                        ClipboardReadOutcome::Captured(payload, hash) => {
+                            if let ClipboardPayload::Files { ref paths } = payload
+                                && should_skip_file_list_capture(
+                                    self.gate.captures_file_manager_files(),
+                                    paths.len(),
+                                    win_info.app_name.as_deref(),
+                                    win_info.app_id.as_deref(),
+                                )
+                            {
+                                tracing::debug!(
+                                    seq = ?entry_seq,
+                                    file_count = paths.len(),
+                                    "clipboard file list skipped by file-manager policy"
+                                );
+                                return Ok(None);
+                            }
+                            Ok(Some((payload, hash, native_formats)))
+                        }
+                        ClipboardReadOutcome::Skipped => {
+                            tracing::debug!(
+                                seq = ?entry_seq,
+                                format_count = formats.len(),
+                                "clipboard payload skipped during resolution"
+                            );
+                            Ok(None)
+                        }
+                        ClipboardReadOutcome::TransientFailure => {
+                            Err("transient atomic clipboard snapshot drift".to_owned())
+                        }
+                        ClipboardReadOutcome::Empty => {
+                            if !formats.is_empty() {
+                                Err("transient empty clipboard read while formats advertised"
+                                    .to_owned())
+                            } else {
+                                Ok(None)
+                            }
+                        }
+                    }
+                }
+            }
+        });
+
+        let (payload, hash, native_formats) = match captured {
+            Ok(Some(item)) => item,
+            Ok(None) => {
+                return if superseded_mid_backoff {
+                    ClipboardCaptureOutcome::RetryableFailure
+                } else {
+                    ClipboardCaptureOutcome::SkippedByPolicy
+                };
+            }
+            Err(reason) => {
+                tracing::warn!(
+                    seq = ?entry_seq,
+                    format_count = last_format_count,
+                    reason = %reason,
+                    "clipboard capture retries exhausted"
+                );
+                return ClipboardCaptureOutcome::RetryableFailure;
+            }
+        };
+
+        if self.gate.is_paused()
+            || self
+                .suppressor
+                .should_ignore_sequence(self.backend.sequence_number())
+        {
+            return ClipboardCaptureOutcome::SkippedByPolicy;
+        }
+        let secondary_fp = secondary_payload_fingerprint(&payload);
+        let ignored = match secondary_fp.as_deref() {
+            Some(sec) => self.suppressor.should_ignore_any(&[hash.as_str(), sec]),
+            None => self.suppressor.should_ignore(&hash),
+        };
+        if ignored {
+            tracing::debug!(
+                seq = ?entry_seq,
+                "clipboard change ignored by self-write fingerprint suppressor"
+            );
+            return ClipboardCaptureOutcome::SkippedByPolicy;
+        }
+
+        let now_ms = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .map(|d| d.as_millis() as i64)
+            .unwrap_or(0);
+
+        let safe_window_title = win_info.window_title.filter(|title| {
+            let private_by_name = win_info
+                .app_name
+                .as_deref()
+                .is_some_and(|name| is_private_browser_window_title(name, Some(title)));
+            let private_by_id = win_info
+                .app_id
+                .as_deref()
+                .is_some_and(|id| is_private_browser_window_title(id, Some(title)));
+            let private_generic = is_private_browser_window_title("", Some(title));
+            !(private_by_name || private_by_id || private_generic)
+        });
+
+        (self.on_event)(CapturedClipboardEvent {
+            payload,
+            native_formats,
+            source_app_name: win_info.app_name,
+            source_app_id: win_info.app_id,
+            source_window_title: safe_window_title,
+            captured_at_ms: now_ms,
+        });
+        ClipboardCaptureOutcome::Captured
+    }
+}

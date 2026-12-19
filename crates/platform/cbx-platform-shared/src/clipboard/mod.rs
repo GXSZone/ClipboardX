@@ -9,15 +9,16 @@ pub mod html_codec;
 pub mod image_io;
 pub mod privacy_markers;
 pub mod utf8;
+pub mod watcher;
 
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::thread;
-use std::time::{Duration, SystemTime, UNIX_EPOCH};
+use std::time::Duration;
 
 use cbx_model::{
-    ActiveWindowInfo, CapturedClipboardEvent, CapturedNativeFormat, ClipboardEventHandler,
-    ClipboardPayload, ClipboardWatchMode, ClipboardWriteBatch, PlatformError,
+    ActiveWindowInfo, CapturedNativeFormat, ClipboardEventHandler, ClipboardPayload,
+    ClipboardWatchMode, ClipboardWriteBatch, PlatformError,
 };
 
 pub use autofill::{
@@ -74,6 +75,7 @@ pub use privacy_markers::{
     windows_emitted_confidential_markers, windows_privacy_rule_kind,
 };
 pub use utf8::trim_utf8_bytes_to_char_boundary;
+pub use watcher::{ClipboardCaptureOutcome, ClipboardSequenceTracker, NativeChangeProcessor};
 
 pub const CLIPBOARD_LOCK_MAX_ATTEMPTS: usize = 6;
 pub const CLIPBOARD_LOCK_RETRY_DELAY: Duration = Duration::from_millis(15);
@@ -715,202 +717,10 @@ where
     result
 }
 
-/// Pure-safe change processor shared across native Win32, macOS, X11, and Wayland watcher threads.
-#[derive(Clone)]
-pub struct NativeChangeProcessor {
-    pub backend: Arc<dyn ClipboardBackend>,
-    pub gate: CaptureGate,
-    pub suppressor: SelfWriteSuppressor,
-    pub foreground_probe: ForegroundWindowProbe,
-    pub on_event: Arc<ClipboardEventHandler>,
-}
-
-impl NativeChangeProcessor {
-    pub fn new(
-        backend: Arc<dyn ClipboardBackend>,
-        gate: CaptureGate,
-        suppressor: SelfWriteSuppressor,
-        foreground_probe: ForegroundWindowProbe,
-        on_event: ClipboardEventHandler,
-    ) -> Self {
-        Self {
-            backend,
-            gate,
-            suppressor,
-            foreground_probe,
-            on_event: Arc::new(on_event),
-        }
-    }
-
-    /// Processes an incoming OS clipboard notification using `probe_fn` to read formats and payload.
-    ///
-    /// `pre_coalesced_ms` specifies how many milliseconds the native watcher loop already waited
-    /// to coalesce rapid consecutive clipboard updates (e.g. Excel / WPS multi-step writes).
-    pub fn process_change<P>(&self, pre_coalesced_ms: u64, mut probe_fn: P)
-    where
-        P: FnMut(bool, Option<&str>, Option<&str>) -> NativeClipboardProbe,
-    {
-        if self.gate.is_paused() {
-            return;
-        }
-
-        let entry_seq = self.backend.sequence_number();
-        if self.suppressor.should_ignore_sequence(entry_seq) {
-            return;
-        }
-
-        if self.gate.take_ignore_next_once() {
-            if let Some(seq) = entry_seq {
-                self.suppressor
-                    .suppress_sequence(seq, SEQUENCE_SUPPRESS_TTL);
-            }
-            return;
-        }
-
-        let win_info = (self.foreground_probe)();
-        let static_backoff = clipboard_backoff_ms_for_window(
-            win_info.app_name.as_deref(),
-            win_info.app_id.as_deref(),
-        );
-        let quirk_backoff = self
-            .gate
-            .resolve_read_backoff_ms(win_info.app_name.as_deref(), win_info.app_id.as_deref());
-        let app_backoff_ms = static_backoff.max(quirk_backoff);
-        let remaining_backoff_ms = app_backoff_ms.saturating_sub(pre_coalesced_ms);
-        if remaining_backoff_ms > 0 {
-            thread::sleep(Duration::from_millis(remaining_backoff_ms));
-            let after_seq = self.backend.sequence_number();
-            if is_clipboard_sequence_superseded(entry_seq, after_seq)
-                || self.suppressor.should_ignore_sequence(after_seq)
-            {
-                return;
-            }
-        }
-
-        let mut delay_saving_backed_off =
-            app_backoff_ms > 0 || pre_coalesced_ms >= DELAY_SAVING_BACKOFF_MS;
-        let check_confidential = self.gate.ignores_confidential();
-
-        let captured = retry_clipboard_op(|| {
-            if self.gate.is_paused() {
-                return Ok(None);
-            }
-            match probe_fn(
-                check_confidential,
-                win_info.app_name.as_deref(),
-                win_info.app_id.as_deref(),
-            ) {
-                NativeClipboardProbe::ConfidentialBlocked => Ok(None),
-                NativeClipboardProbe::Busy(reason) => Err(reason),
-                NativeClipboardProbe::Ready {
-                    formats,
-                    native_formats,
-                    os_confidential,
-                    outcome,
-                } => {
-                    if !delay_saving_backed_off && has_delay_saving_format(&formats) {
-                        delay_saving_backed_off = true;
-                        thread::sleep(Duration::from_millis(DELAY_SAVING_BACKOFF_MS));
-                        let after_seq = self.backend.sequence_number();
-                        if is_clipboard_sequence_superseded(entry_seq, after_seq)
-                            || self.suppressor.should_ignore_sequence(after_seq)
-                        {
-                            return Ok(None);
-                        }
-                        return Err("delay-saving clipboard format backoff".to_owned());
-                    }
-                    if self.gate.should_skip_capture_with_os_marker(
-                        win_info.app_name.as_deref(),
-                        win_info.app_id.as_deref(),
-                        win_info.window_title.as_deref(),
-                        &formats,
-                        check_confidential && os_confidential,
-                    ) {
-                        return Ok(None);
-                    }
-                    match outcome {
-                        ClipboardReadOutcome::Captured(payload, hash) => {
-                            if let ClipboardPayload::Files { ref paths } = payload
-                                && should_skip_file_list_capture(
-                                    self.gate.captures_file_manager_files(),
-                                    paths.len(),
-                                    win_info.app_name.as_deref(),
-                                    win_info.app_id.as_deref(),
-                                )
-                            {
-                                return Ok(None);
-                            }
-                            Ok(Some((payload, hash, native_formats)))
-                        }
-                        ClipboardReadOutcome::Skipped => Ok(None),
-                        ClipboardReadOutcome::TransientFailure => {
-                            Err("transient atomic clipboard snapshot drift".to_owned())
-                        }
-                        ClipboardReadOutcome::Empty => {
-                            if !formats.is_empty() {
-                                Err("transient empty clipboard read while formats advertised"
-                                    .to_owned())
-                            } else {
-                                Ok(None)
-                            }
-                        }
-                    }
-                }
-            }
-        });
-
-        let Ok(Some((payload, hash, native_formats))) = captured else {
-            return;
-        };
-
-        if self.gate.is_paused()
-            || self
-                .suppressor
-                .should_ignore_sequence(self.backend.sequence_number())
-        {
-            return;
-        }
-        let secondary_fp = secondary_payload_fingerprint(&payload);
-        let ignored = match secondary_fp.as_deref() {
-            Some(sec) => self.suppressor.should_ignore_any(&[hash.as_str(), sec]),
-            None => self.suppressor.should_ignore(&hash),
-        };
-        if ignored {
-            return;
-        }
-
-        let now_ms = SystemTime::now()
-            .duration_since(UNIX_EPOCH)
-            .map(|d| d.as_millis() as i64)
-            .unwrap_or(0);
-
-        let safe_window_title = win_info.window_title.filter(|title| {
-            let private_by_name = win_info
-                .app_name
-                .as_deref()
-                .is_some_and(|name| is_private_browser_window_title(name, Some(title)));
-            let private_by_id = win_info
-                .app_id
-                .as_deref()
-                .is_some_and(|id| is_private_browser_window_title(id, Some(title)));
-            let private_generic = is_private_browser_window_title("", Some(title));
-            !(private_by_name || private_by_id || private_generic)
-        });
-
-        (self.on_event)(CapturedClipboardEvent {
-            payload,
-            native_formats,
-            source_app_name: win_info.app_name,
-            source_app_id: win_info.app_id,
-            source_window_title: safe_window_title,
-            captured_at_ms: now_ms,
-        });
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
+    use cbx_model::CapturedClipboardEvent;
 
     #[test]
     fn retry_backoff_and_deferred_image_helpers_behave_accurately() {

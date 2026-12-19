@@ -17,6 +17,7 @@ use cbx_platform_shared::{
     is_windows_confidential_format_value, windows_emitted_confidential_markers,
 };
 use windows::Win32::Foundation::{GlobalFree, HANDLE, HGLOBAL, HWND, LPARAM, LRESULT, WPARAM};
+use windows::Win32::Globalization::{CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS, MultiByteToWideChar};
 use windows::Win32::System::DataExchange::{
     CloseClipboard, EnumClipboardFormats, GetClipboardData, GetClipboardFormatNameW,
     GetClipboardOwner, IsClipboardFormatAvailable, OpenClipboard, RegisterClipboardFormatW,
@@ -34,6 +35,7 @@ use windows::core::PCWSTR;
 
 use super::win32_hwnd::encode_utf16_nul;
 
+pub(crate) const CF_TEXT_ID: u32 = 1;
 pub(crate) const CF_DIB_ID: u32 = 8;
 pub(crate) const CF_UNICODETEXT_ID: u32 = 13;
 pub(crate) const CF_HDROP_ID: u32 = 15;
@@ -319,21 +321,60 @@ const fn standard_format_label(fmt: u32) -> Option<&'static str> {
     }
 }
 
-/// Enumerates all advertised Win32 clipboard format names and optionally captures safe custom
-/// registered formats (`fmt >= 0xC000`) into a [`NativeFormatBudgetCollector`] within the same
-/// `OpenClipboard` lock.
+/// Decodes a NUL-terminated Win32 `CF_TEXT` byte buffer using the active system ANSI code page
+/// (`CP_ACP`), returning both UTF-16LE bytes and the decoded UTF-8 string.
+pub(crate) fn decode_win32_ansi_text_nul_terminated(raw: &[u8]) -> (Vec<u8>, String) {
+    let end = raw.iter().position(|&b| b == 0).unwrap_or(raw.len());
+    let slice = &raw[..end];
+    if slice.is_empty() {
+        return (Vec::new(), String::new());
+    }
+    // SAFETY: `slice` is a valid non-empty byte buffer; querying with `None` returns required UTF-16 units.
+    let needed =
+        unsafe { MultiByteToWideChar(CP_ACP, MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0), slice, None) };
+    if needed > 0 {
+        let mut wide = vec![0u16; needed as usize];
+        // SAFETY: `wide` has length `needed` as returned by `MultiByteToWideChar`.
+        let written = unsafe {
+            MultiByteToWideChar(
+                CP_ACP,
+                MULTI_BYTE_TO_WIDE_CHAR_FLAGS(0),
+                slice,
+                Some(&mut wide),
+            )
+        };
+        if written > 0 && (written as usize) <= wide.len() {
+            wide.truncate(written as usize);
+            let mut raw_le = Vec::with_capacity(wide.len() * 2);
+            for unit in &wide {
+                raw_le.extend_from_slice(&unit.to_le_bytes());
+            }
+            return (raw_le, String::from_utf16_lossy(&wide));
+        }
+    }
+    let fallback = String::from_utf8_lossy(slice).into_owned();
+    let mut raw_le = Vec::with_capacity(fallback.len() * 2);
+    for unit in fallback.encode_utf16() {
+        raw_le.extend_from_slice(&unit.to_le_bytes());
+    }
+    (raw_le, fallback)
+}
+
+/// Enumerates all advertised Win32 clipboard format names without invoking `GetClipboardData`.
+///
+/// Deferring custom format materialization until after canonical text/image formats are read
+/// prevents delayed-rendering custom formats from stalling or distorting primary payload reads.
 ///
 /// # Safety
 /// The calling thread must currently hold the Win32 clipboard open via `OpenClipboard`.
-pub(crate) unsafe fn enumerate_formats_and_native_raw_unlocked(
-    collect_native_raw: bool,
-) -> (Vec<String>, Vec<CapturedNativeFormat>) {
+pub(crate) unsafe fn enumerate_clipboard_format_names_unlocked(
+    collect_candidates: bool,
+) -> (Vec<String>, Vec<(u32, String)>) {
     let mut names = Vec::new();
     let mut custom_candidates: Vec<(u32, String)> = Vec::new();
     let mut fmt = 0u32;
     let mut name_buf = [0u16; 256];
 
-    // First pass: enumerate all advertised format names without materializing any clipboard payload.
     for _ in 0..MAX_ENUMERATED_FORMATS {
         // SAFETY: `EnumClipboardFormats` iterates registered formats while clipboard is open.
         fmt = unsafe { EnumClipboardFormats(fmt) };
@@ -354,14 +395,28 @@ pub(crate) unsafe fn enumerate_formats_and_native_raw_unlocked(
         }
         let name = String::from_utf16_lossy(&name_buf[..len as usize]);
         names.push(name.clone());
-        if collect_native_raw {
+        if collect_candidates {
             custom_candidates.push((fmt, name));
         }
     }
 
-    // Second pass: materialize safe custom registered formats only when not a deferred Word link
-    // object and the clipboard owner window is responsive (avoiding 5s `WM_RENDERFORMAT` stalls).
+    (names, custom_candidates)
+}
+
+/// Materializes safe custom registered formats (`fmt >= 0xC000`) into a [`NativeFormatBudgetCollector`]
+/// within an already-opened Win32 clipboard lock, skipping hung owners and deferred Word links.
+///
+/// # Safety
+/// The calling thread must currently hold the Win32 clipboard open via `OpenClipboard`.
+pub(crate) unsafe fn collect_native_raw_formats_unlocked(
+    names: &[String],
+    custom_candidates: &[(u32, String)],
+) -> Vec<CapturedNativeFormat> {
     let mut collector = NativeFormatBudgetCollector::new(OsKind::Windows);
+    if custom_candidates.is_empty() || cbx_platform_shared::has_deferred_word_link_formats(names) {
+        return collector.finish();
+    }
+
     // SAFETY: Read-only Win32 queries testing whether the clipboard owner window is currently hung.
     let owner_is_hung = unsafe {
         GetClipboardOwner()
@@ -371,45 +426,41 @@ pub(crate) unsafe fn enumerate_formats_and_native_raw_unlocked(
     };
     if owner_is_hung {
         tracing::debug!("skipping custom Win32 clipboard format materialization for hung owner");
+        return collector.finish();
     }
-    if collect_native_raw
-        && !owner_is_hung
-        && !cbx_platform_shared::has_deferred_word_link_formats(&names)
-    {
-        for (fmt, name) in custom_candidates {
-            if collector.remaining_budget_bytes() == 0 || !collector.can_accept_name(&name) {
-                continue;
-            }
 
-            // SAFETY: Clipboard is open and `name` passed `is_forbidden_native_raw_format`
-            // pre-check, avoiding hazardous OLE/GDI/Shell delayed-rendering handles.
-            let Ok(handle) = (unsafe { GetClipboardData(fmt) }) else {
-                continue;
-            };
-            if handle.0.is_null() {
-                continue;
-            }
-            let hglobal = HGLOBAL(handle.0);
-            // SAFETY: `hglobal` is a live clipboard global memory block while the clipboard lock is held.
-            let total_size = unsafe { GlobalSize(hglobal) };
-            if !collector.can_accept_len(total_size) {
-                continue;
-            }
-            // SAFETY: Locks `hglobal` only after confirming `1 <= total_size <= 16 MiB` and remaining
-            // batch budget sufficiency; `GlobalLockGuard` guarantees `GlobalUnlock`.
-            let locked = unsafe { GlobalLock(hglobal) };
-            if locked.is_null() {
-                continue;
-            }
-            let _unlock_guard = GlobalLockGuard { handle: hglobal };
-            // SAFETY: `total_size` bytes are valid and pinned for the lifetime of `_unlock_guard`.
-            let bytes =
-                unsafe { std::slice::from_raw_parts(locked.cast::<u8>(), total_size).to_vec() };
-            let _ = collector.try_push(name, bytes);
+    for (fmt, name) in custom_candidates {
+        if collector.remaining_budget_bytes() == 0 || !collector.can_accept_name(name) {
+            continue;
         }
+
+        // SAFETY: Clipboard is open and `name` passed `is_forbidden_native_raw_format`
+        // pre-check, avoiding hazardous OLE/GDI/Shell delayed-rendering handles.
+        let Ok(handle) = (unsafe { GetClipboardData(*fmt) }) else {
+            continue;
+        };
+        if handle.0.is_null() {
+            continue;
+        }
+        let hglobal = HGLOBAL(handle.0);
+        // SAFETY: `hglobal` is a live clipboard global memory block while the clipboard lock is held.
+        let total_size = unsafe { GlobalSize(hglobal) };
+        if !collector.can_accept_len(total_size) {
+            continue;
+        }
+        // SAFETY: Locks `hglobal` only after confirming `1 <= total_size <= 16 MiB` and remaining
+        // batch budget sufficiency; `GlobalLockGuard` guarantees `GlobalUnlock`.
+        let locked = unsafe { GlobalLock(hglobal) };
+        if locked.is_null() {
+            continue;
+        }
+        let _unlock_guard = GlobalLockGuard { handle: hglobal };
+        // SAFETY: `total_size` bytes are valid and pinned for the lifetime of `_unlock_guard`.
+        let bytes = unsafe { std::slice::from_raw_parts(locked.cast::<u8>(), total_size).to_vec() };
+        let _ = collector.try_push(name.clone(), bytes);
     }
 
-    (names, collector.finish())
+    collector.finish()
 }
 
 /// Checks OS confidential markers inside an already-opened Win32 clipboard session.

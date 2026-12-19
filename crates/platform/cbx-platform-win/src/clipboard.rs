@@ -60,6 +60,24 @@ pub(crate) fn decode_win32_utf16le_nul_terminated(raw: &[u8]) -> (Vec<u8>, Strin
     (raw_le, String::from_utf16_lossy(&units))
 }
 
+/// Resolves the authoritative clipboard sequence number observed across an exclusive `OpenClipboard`
+/// lock. While the calling thread holds the Win32 clipboard open, external processes cannot replace
+/// the clipboard; a sequence advance (`seq_before != seq_after`) indicates legitimate delayed
+/// rendering (`WM_RENDERFORMAT`) completing in place, so the latest non-zero sequence is adopted.
+#[cfg(any(target_os = "windows", test))]
+pub(crate) const fn resolve_locked_clipboard_sequence(
+    seq_before: u32,
+    seq_after: u32,
+) -> Option<u64> {
+    if seq_after != 0 {
+        Some(seq_after as u64)
+    } else if seq_before != 0 {
+        Some(seq_before as u64)
+    } else {
+        None
+    }
+}
+
 /// Decodes a NUL-terminated UTF-8 Win32 clipboard buffer (`HTML Format` / `Rich Text Format`).
 #[cfg(any(target_os = "windows", test))]
 pub(crate) fn decode_win32_nul_terminated_utf8(raw: &[u8]) -> String {
@@ -167,11 +185,11 @@ mod win_native {
     };
     use cbx_platform_shared::{
         AtomicClipboardTextSnapshot, AtomicTextSnapshotResult, CaptureGate, ClipboardBackend,
-        ClipboardReadOutcome, ClipboardWatchSubscription, ForegroundWindowProbe,
-        MAX_CLIP_TEXT_BYTES, NativeChangeProcessor, NativeClipboardProbe, RawClipboardData,
-        SelfWriteSuppressor, classify_raw_clipboard_data, decode_win32_dib_to_png,
-        encode_png_to_win32_dib, is_windows_confidential_format_value, sleep_interruptible,
-        wrap_windows_cf_html,
+        ClipboardReadOutcome, ClipboardSequenceTracker, ClipboardWatchSubscription,
+        ForegroundWindowProbe, MAX_CLIP_TEXT_BYTES, NativeChangeProcessor, NativeClipboardProbe,
+        RawClipboardData, SelfWriteSuppressor, classify_raw_clipboard_data,
+        decode_win32_dib_to_png, encode_png_to_win32_dib, is_windows_confidential_format_value,
+        sleep_interruptible, wrap_windows_cf_html,
     };
     use windows::Win32::Foundation::{HWND, LPARAM, WPARAM};
     use windows::Win32::System::DataExchange::{
@@ -180,23 +198,27 @@ mod win_native {
     };
     use windows::Win32::UI::Shell::{DragQueryFileW, HDROP};
     use windows::Win32::UI::WindowsAndMessaging::{
-        DispatchMessageW, GetMessageW, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
-        TranslateMessage, WM_CLIPBOARDUPDATE, WM_QUIT,
+        DispatchMessageW, GetMessageW, KillTimer, MSG, PM_REMOVE, PeekMessageW, PostMessageW,
+        SetTimer, TranslateMessage, WM_CLIPBOARDUPDATE, WM_QUIT, WM_TIMER,
     };
 
     use super::{
         decode_win32_nul_terminated_utf8, decode_win32_utf16le_nul_terminated,
-        encode_win32_dropfiles_wide, filter_valid_hdrop_paths,
+        encode_win32_dropfiles_wide, filter_valid_hdrop_paths, resolve_locked_clipboard_sequence,
     };
     use crate::ffi::win32_clip::{
-        CF_DIB_ID, CF_DIBV5_ID, CF_HDROP_ID, CF_LOCALE_ID, CF_UNICODETEXT_ID, ClipboardOpenGuard,
-        OwnedMessageWindow, cached_custom_formats, cached_privacy_formats,
-        check_confidential_unlocked, enumerate_formats_and_native_raw_unlocked,
+        CF_DIB_ID, CF_DIBV5_ID, CF_HDROP_ID, CF_LOCALE_ID, CF_TEXT_ID, CF_UNICODETEXT_ID,
+        ClipboardOpenGuard, OwnedMessageWindow, cached_custom_formats, cached_privacy_formats,
+        check_confidential_unlocked, collect_native_raw_formats_unlocked,
+        decode_win32_ansi_text_nul_terminated, enumerate_clipboard_format_names_unlocked,
         read_clipboard_bytes_unlocked, read_clipboard_dword_unlocked, set_clipboard_bytes_unlocked,
         write_confidential_markers_unlocked, write_registered_native_formats_unlocked,
     };
 
     const WIN32_COALESCE_DELAY_MS: u64 = 90;
+    const WIN32_SEQ_WATCHDOG_TIMER_ID: usize = 0xCB01;
+    const WIN32_SEQ_WATCHDOG_INTERVAL_MS: u32 = 600;
+    const WIN32_FAILED_SEQ_MAX_RETRIES: u8 = 5;
     const MAX_CLIP_IMAGE_RAW_BYTES: usize = 64 * 1024 * 1024;
 
     #[cfg(test)]
@@ -279,6 +301,20 @@ mod win_native {
                     snapshot.plain_text = Some(plain);
                 }
             }
+            if snapshot
+                .plain_text
+                .as_deref()
+                .is_none_or(|text| text.is_empty())
+                && IsClipboardFormatAvailable(CF_TEXT_ID).is_ok()
+                && let Some(raw_ansi) =
+                    read_clipboard_bytes_unlocked(CF_TEXT_ID, max_bytes.saturating_add(1), false)
+            {
+                let (raw_le, plain) = decode_win32_ansi_text_nul_terminated(&raw_ansi);
+                if !plain.is_empty() {
+                    snapshot.plain_utf16_le_bytes = Some(raw_le);
+                    snapshot.plain_text = Some(plain);
+                }
+            }
             if custom.html_id != 0
                 && IsClipboardFormatAvailable(custom.html_id).is_ok()
                 && let Some(raw_html) =
@@ -342,12 +378,10 @@ mod win_native {
         // SAFETY: Lock-free sequence query before reading formats.
         let seq_before = unsafe { GetClipboardSequenceNumber() };
         // SAFETY: `_guard` holds the Win32 clipboard open.
-        let snapshot = unsafe { read_atomic_text_unlocked(seq_before, max_bytes) };
-        // SAFETY: Lock-free sequence query after reading formats.
+        let mut snapshot = unsafe { read_atomic_text_unlocked(seq_before, max_bytes) };
+        // SAFETY: Lock-free sequence query after reading formats (may advance during `WM_RENDERFORMAT`).
         let seq_after = unsafe { GetClipboardSequenceNumber() };
-        if seq_before != 0 && seq_after != 0 && seq_before != seq_after {
-            return AtomicTextSnapshotResult::RetryableFailure;
-        }
+        snapshot.sequence = resolve_locked_clipboard_sequence(seq_before, seq_after);
         AtomicTextSnapshotResult::Snapshot(snapshot)
     }
 
@@ -374,78 +408,114 @@ mod win_native {
             return NativeClipboardProbe::ConfidentialBlocked;
         }
 
-        // SAFETY: `clip_guard` holds the clipboard open for single-lock multi-format extraction,
-        // including custom registered formats (`>= 0xC000`) when `collect_native_raw` is enabled.
-        let (formats, native_formats, deferred_word_link, files, atomic_text, native_png, raw_dib) = unsafe {
-            let (formats, native_formats) =
-                enumerate_formats_and_native_raw_unlocked(collect_native_raw);
-            let deferred_word_link = cbx_platform_shared::has_deferred_word_link_formats(&formats);
-            let files = if IsClipboardFormatAvailable(CF_HDROP_ID).is_ok() {
-                read_hdrop_paths_unlocked()
-            } else {
-                Vec::new()
-            };
+        // Three-stage single-lock extraction:
+        // 1. Side-effect-free format enumeration;
+        // 2. Canonical payload extraction (files, text, HTML, RTF, PNG/DIB);
+        // 3. Budget-bounded custom registered format capture (`>= 0xC000`) last so delayed
+        //    rendering of custom formats cannot stall or preempt canonical text/image reads.
+        let (
+            formats,
+            native_formats,
+            deferred_word_link,
+            files,
+            mut atomic_text,
+            native_png,
+            raw_dib,
+        ) = {
+            // SAFETY: `clip_guard` holds the Win32 clipboard open on this thread throughout this block.
+            unsafe {
+                let (formats, custom_candidates) =
+                    enumerate_clipboard_format_names_unlocked(collect_native_raw);
+                let deferred_word_link =
+                    cbx_platform_shared::has_deferred_word_link_formats(&formats);
+                let files = if IsClipboardFormatAvailable(CF_HDROP_ID).is_ok() {
+                    read_hdrop_paths_unlocked()
+                } else {
+                    Vec::new()
+                };
 
-            let custom = cached_custom_formats();
-            let atomic_text = read_atomic_text_unlocked(seq_before, MAX_CLIP_TEXT_BYTES);
+                let custom = cached_custom_formats();
+                let atomic_text = read_atomic_text_unlocked(seq_before, MAX_CLIP_TEXT_BYTES);
 
-            let native_png = if deferred_word_link {
-                None
-            } else if custom.png_id != 0 && IsClipboardFormatAvailable(custom.png_id).is_ok() {
-                read_clipboard_bytes_unlocked(custom.png_id, MAX_CLIP_IMAGE_RAW_BYTES, true)
-            } else if custom.mime_png_id != 0
-                && IsClipboardFormatAvailable(custom.mime_png_id).is_ok()
-            {
-                read_clipboard_bytes_unlocked(custom.mime_png_id, MAX_CLIP_IMAGE_RAW_BYTES, true)
-            } else {
-                None
-            };
-
-            let has_any_text = atomic_text
-                .plain_text
-                .as_deref()
-                .is_some_and(|s| !s.trim().is_empty())
-                || atomic_text.html_raw.is_some()
-                || atomic_text.rtf_raw.is_some();
-            let skip_dib = cbx_platform_shared::should_skip_win32_dib_fallback(
-                &formats,
-                deferred_word_link,
-                native_png.is_some(),
-                has_any_text,
-            );
-
-            let raw_dib = if !skip_dib {
-                if IsClipboardFormatAvailable(CF_DIBV5_ID).is_ok() {
-                    read_clipboard_bytes_unlocked(CF_DIBV5_ID, MAX_CLIP_IMAGE_RAW_BYTES, true)
-                        .or_else(|| {
-                            read_clipboard_bytes_unlocked(CF_DIB_ID, MAX_CLIP_IMAGE_RAW_BYTES, true)
-                        })
-                } else if IsClipboardFormatAvailable(CF_DIB_ID).is_ok() {
-                    read_clipboard_bytes_unlocked(CF_DIB_ID, MAX_CLIP_IMAGE_RAW_BYTES, true)
+                let native_png = if deferred_word_link {
+                    None
+                } else if custom.png_id != 0 && IsClipboardFormatAvailable(custom.png_id).is_ok() {
+                    read_clipboard_bytes_unlocked(custom.png_id, MAX_CLIP_IMAGE_RAW_BYTES, true)
+                } else if custom.mime_png_id != 0
+                    && IsClipboardFormatAvailable(custom.mime_png_id).is_ok()
+                {
+                    read_clipboard_bytes_unlocked(
+                        custom.mime_png_id,
+                        MAX_CLIP_IMAGE_RAW_BYTES,
+                        true,
+                    )
                 } else {
                     None
-                }
-            } else {
-                None
-            };
+                };
 
-            (
-                formats,
-                native_formats,
-                deferred_word_link,
-                files,
-                atomic_text,
-                native_png,
-                raw_dib,
-            )
+                let has_any_text = atomic_text
+                    .plain_text
+                    .as_deref()
+                    .is_some_and(|s| !s.trim().is_empty())
+                    || atomic_text.html_raw.is_some()
+                    || atomic_text.rtf_raw.is_some();
+                let skip_dib = cbx_platform_shared::should_skip_win32_dib_fallback(
+                    &formats,
+                    deferred_word_link,
+                    native_png.is_some(),
+                    has_any_text,
+                );
+
+                let raw_dib = if !skip_dib {
+                    if IsClipboardFormatAvailable(CF_DIBV5_ID).is_ok() {
+                        read_clipboard_bytes_unlocked(CF_DIBV5_ID, MAX_CLIP_IMAGE_RAW_BYTES, true)
+                            .or_else(|| {
+                                read_clipboard_bytes_unlocked(
+                                    CF_DIB_ID,
+                                    MAX_CLIP_IMAGE_RAW_BYTES,
+                                    true,
+                                )
+                            })
+                    } else if IsClipboardFormatAvailable(CF_DIB_ID).is_ok() {
+                        read_clipboard_bytes_unlocked(CF_DIB_ID, MAX_CLIP_IMAGE_RAW_BYTES, true)
+                    } else {
+                        None
+                    }
+                } else {
+                    None
+                };
+
+                let native_formats = if collect_native_raw {
+                    collect_native_raw_formats_unlocked(&formats, &custom_candidates)
+                } else {
+                    Vec::new()
+                };
+
+                (
+                    formats,
+                    native_formats,
+                    deferred_word_link,
+                    files,
+                    atomic_text,
+                    native_png,
+                    raw_dib,
+                )
+            }
         };
 
-        // SAFETY: Verifies the clipboard did not mutate mid-lock before releasing `clip_guard`.
+        // SAFETY: Captures any sequence advance triggered by in-lock delayed rendering (`WM_RENDERFORMAT`)
+        // before releasing `clip_guard`.
         let seq_after = unsafe { GetClipboardSequenceNumber() };
         drop(clip_guard);
         if seq_before != 0 && seq_after != 0 && seq_before != seq_after {
-            return NativeClipboardProbe::Busy("clipboard sequence drifted mid-read".to_owned());
+            tracing::debug!(
+                seq_before,
+                seq_after,
+                format_count = formats.len(),
+                "Win32 clipboard sequence advanced during locked delayed rendering"
+            );
         }
+        atomic_text.sequence = resolve_locked_clipboard_sequence(seq_before, seq_after);
 
         // Perform local-drive `exists()` filtering strictly AFTER releasing the Win32 clipboard lock.
         let files = filter_valid_hdrop_paths(files);
@@ -725,6 +795,19 @@ mod win_native {
                 }
                 let _ = init_tx.send(Ok(hwnd.0 as isize));
 
+                // SAFETY: Arms a lightweight lock-free sequence-number reconciliation timer on `hwnd`
+                // so dropped `WM_CLIPBOARDUPDATE` notifications or transient burst failures recover.
+                let timer_armed = unsafe {
+                    SetTimer(
+                        Some(hwnd),
+                        WIN32_SEQ_WATCHDOG_TIMER_ID,
+                        WIN32_SEQ_WATCHDOG_INTERVAL_MS,
+                        None,
+                    ) != 0
+                };
+                let mut seq_tracker =
+                    ClipboardSequenceTracker::new(sequence_number(), WIN32_FAILED_SEQ_MAX_RETRIES);
+
                 let mut msg = MSG::default();
                 while !worker_stop.load(Ordering::Acquire) {
                     // SAFETY: Blocks at 0% CPU until a message arrives for this thread or `WM_QUIT` is posted.
@@ -754,7 +837,8 @@ mod win_native {
                         if worker_stop.load(Ordering::Acquire) {
                             break;
                         }
-                        processor.process_change(
+                        let observed_seq = sequence_number();
+                        let outcome = processor.process_change(
                             WIN32_COALESCE_DELAY_MS,
                             |check_conf, app_name, app_id| {
                                 probe_transaction_with_optional_hwnd(
@@ -766,6 +850,28 @@ mod win_native {
                                 )
                             },
                         );
+                        seq_tracker.record_outcome(observed_seq, sequence_number(), outcome);
+                    } else if msg.message == WM_TIMER && msg.wParam.0 == WIN32_SEQ_WATCHDOG_TIMER_ID
+                    {
+                        let observed_seq = sequence_number();
+                        if seq_tracker.should_process(observed_seq) {
+                            tracing::debug!(
+                                observed_seq = ?observed_seq,
+                                settled_seq = ?seq_tracker.settled_seq(),
+                                "Win32 sequence watchdog detected unsettled clipboard sequence"
+                            );
+                            let outcome =
+                                processor.process_change(0, |check_conf, app_name, app_id| {
+                                    probe_transaction_with_optional_hwnd(
+                                        Some(hwnd),
+                                        check_conf,
+                                        true,
+                                        app_name,
+                                        app_id,
+                                    )
+                                });
+                            seq_tracker.record_outcome(observed_seq, sequence_number(), outcome);
+                        }
                     } else {
                         // SAFETY: Standard Win32 message translation and dispatch for `msg_win`.
                         unsafe {
@@ -775,6 +881,12 @@ mod win_native {
                     }
                 }
 
+                if timer_armed {
+                    // SAFETY: Disarms the watchdog timer owned by `hwnd` before teardown.
+                    unsafe {
+                        let _ = KillTimer(Some(hwnd), WIN32_SEQ_WATCHDOG_TIMER_ID);
+                    }
+                }
                 // SAFETY: Unregisters `hwnd` before `msg_win` drops and calls `DestroyWindow`.
                 unsafe {
                     let _ = RemoveClipboardFormatListener(hwnd);
@@ -821,7 +933,7 @@ impl ClipboardBackend for WinClipboardBackend {
         };
         // SAFETY: `_guard` holds the Win32 clipboard open on this thread.
         let (formats, _) =
-            unsafe { crate::ffi::win32_clip::enumerate_formats_and_native_raw_unlocked(false) };
+            unsafe { crate::ffi::win32_clip::enumerate_clipboard_format_names_unlocked(false) };
         cbx_platform_shared::has_deferred_word_link_formats(&formats)
     }
 
@@ -1037,7 +1149,7 @@ mod tests {
             WIN_FORMAT_CAN_INCLUDE_IN_HISTORY,
             one
         ));
-        assert!(is_windows_confidential_format_value(
+        assert!(!is_windows_confidential_format_value(
             WIN_FORMAT_CAN_UPLOAD_TO_CLOUD,
             zero
         ));
@@ -1127,5 +1239,38 @@ mod tests {
             None
         );
         assert_eq!(extract_windows_drive_root("relative/path.txt"), None);
+    }
+
+    #[test]
+    fn counterexample_locked_delayed_rendering_sequence_advance_is_adopted() {
+        assert_eq!(
+            resolve_locked_clipboard_sequence(16_283, 16_292),
+            Some(16_292)
+        );
+        assert_eq!(
+            resolve_locked_clipboard_sequence(16_292, 16_292),
+            Some(16_292)
+        );
+        assert_eq!(resolve_locked_clipboard_sequence(16_283, 0), Some(16_283));
+        assert_eq!(resolve_locked_clipboard_sequence(0, 16_292), Some(16_292));
+        assert_eq!(resolve_locked_clipboard_sequence(0, 0), None);
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn counterexample_cf_text_ansi_fallback_decodes_nul_terminated_payload() {
+        let (raw_le, decoded) =
+            crate::ffi::win32_clip::decode_win32_ansi_text_nul_terminated(b"phone_new\0ignored");
+        assert_eq!(decoded, "phone_new");
+        let expected_le: Vec<u8> = "phone_new"
+            .encode_utf16()
+            .flat_map(u16::to_le_bytes)
+            .collect();
+        assert_eq!(raw_le, expected_le);
+
+        let (empty_le, empty_str) =
+            crate::ffi::win32_clip::decode_win32_ansi_text_nul_terminated(b"\0trailing");
+        assert!(empty_le.is_empty());
+        assert!(empty_str.is_empty());
     }
 }
