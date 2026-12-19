@@ -207,7 +207,10 @@ fn run_external_editor_session(deps: ExternalEditorSessionDeps) {
             }
         };
 
-    match Command::new(&program).args(&args).status() {
+    let mut editor_cmd = Command::new(&program);
+    editor_cmd.args(&args);
+    system.configure_external_child_command(&mut editor_cmd);
+    match editor_cmd.status() {
         Ok(status) => {
             if !status.success() {
                 let code_desc = status

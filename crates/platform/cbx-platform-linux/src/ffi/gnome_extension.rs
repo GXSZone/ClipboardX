@@ -1008,7 +1008,9 @@ mod linux_imp {
     }
 
     fn try_enable_via_gnome_extensions_cli() -> (bool, bool) {
-        let Ok(mut child) = Command::new("gnome-extensions")
+        let mut cmd = Command::new("gnome-extensions");
+        cbx_platform_shared::apply_clean_room_external_child_env(&mut cmd);
+        let Ok(mut child) = cmd
             .args(["enable", GNOME_BRIDGE_EXTENSION_UUID])
             .stdin(Stdio::null())
             .stdout(Stdio::null())

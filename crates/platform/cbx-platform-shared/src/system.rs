@@ -88,8 +88,16 @@ pub trait SystemBackend: Send + Sync {
     }
 
     /// Applies OS-specific flags to a short-lived background helper child command (e.g. suppressing
-    /// transient console windows on Windows).
-    fn configure_background_child_command(&self, _cmd: &mut Command) {}
+    /// transient console windows on Windows or sanitizing bundled AppImage loader paths on Linux).
+    fn configure_background_child_command(&self, cmd: &mut Command) {
+        apply_clean_room_external_child_env(cmd);
+    }
+
+    /// Sanitizes inherited bundle/container loader variables (such as Linux AppImage
+    /// `LD_LIBRARY_PATH` overrides) before spawning an external interactive host binary.
+    fn configure_external_child_command(&self, cmd: &mut Command) {
+        apply_clean_room_external_child_env(cmd);
+    }
 
     /// Plays a non-blocking, short feedback sound cue when enabled by user preferences.
     fn play_sound_cue(&self, _cue: SoundCue) {}
@@ -460,10 +468,162 @@ fn enqueue_detached_unix_child_reaper(child: std::process::Child) {
         });
 }
 
+/// Marker exported by ClipboardX's `AppRun` launcher before mutating `LD_LIBRARY_PATH`.
+pub const CBX_APPIMAGE_LD_GUARD_ENV: &str = "CBX_APPIMAGE_LD_GUARD";
+/// Snapshot of the host's pre-AppImage `LD_LIBRARY_PATH` value captured by `AppRun`.
+pub const CBX_HOST_LD_LIBRARY_PATH_ENV: &str = "CBX_HOST_LD_LIBRARY_PATH";
+/// `"1"` if `LD_LIBRARY_PATH` was defined on the host prior to `AppRun`, `"0"` if unset.
+pub const CBX_HOST_LD_LIBRARY_PATH_SET_ENV: &str = "CBX_HOST_LD_LIBRARY_PATH_SET";
+/// Bundled fallback shared-library directory (`$APPDIR/usr/lib`) injected by `AppRun`.
+pub const CBX_APPIMAGE_LIB_DIR_ENV: &str = "CBX_APPIMAGE_LIB_DIR";
+
+/// Action describing how an external child command's `LD_LIBRARY_PATH` should be sanitized
+/// when spawned from inside a packaged bundle (such as a Linux AppImage).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum CleanRoomLdAction {
+    /// Host execution outside an AppImage bundle; leave `LD_LIBRARY_PATH` untouched.
+    Unchanged,
+    /// `LD_LIBRARY_PATH` was unset (or contained only bundled mount paths); remove it.
+    Remove,
+    /// Restore the pre-bundle host `LD_LIBRARY_PATH` value.
+    Restore(String),
+}
+
+/// Deterministic environment sanitization plan for an external host child command.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CleanRoomChildEnvPlan {
+    pub ld_action: CleanRoomLdAction,
+    pub strip_appimage_vars: bool,
+}
+
+fn filter_non_bundled_ld_segments(
+    raw_ld: &str,
+    clean_lib_dir: Option<&str>,
+    clean_appdir: Option<&str>,
+) -> Option<String> {
+    let appdir_prefix = clean_appdir.map(|ad| format!("{ad}/"));
+    let kept: Vec<&str> = raw_ld
+        .split(':')
+        .filter(|seg| !seg.is_empty())
+        .filter(|seg| clean_lib_dir.is_none_or(|lib| *seg != lib))
+        .filter(|seg| {
+            clean_appdir.is_none_or(|ad| *seg != ad)
+                && appdir_prefix
+                    .as_deref()
+                    .is_none_or(|prefix| !seg.starts_with(prefix))
+        })
+        .collect();
+    if kept.is_empty() {
+        None
+    } else {
+        Some(kept.join(":"))
+    }
+}
+
+/// Computes the clean-room `LD_LIBRARY_PATH` and AppImage variable stripping plan so external
+/// host binaries (`xdg-open`, browsers, file managers, `zenity`, `kdialog`, `tesseract`, editors)
+/// never inherit bundled AppImage shared libraries that conflict with newer host system libraries.
+pub fn plan_clean_room_child_env(
+    guard: Option<&str>,
+    host_ld_set: Option<&str>,
+    host_ld: Option<&str>,
+    current_ld: Option<&str>,
+    appimage_lib_dir: Option<&str>,
+    appdir: Option<&str>,
+) -> CleanRoomChildEnvPlan {
+    let has_cbx_guard = guard.is_some_and(|v| v.trim() == "1");
+    let clean_lib_dir = appimage_lib_dir.map(str::trim).filter(|s| !s.is_empty());
+    let clean_appdir = appdir
+        .map(|s| s.trim().trim_end_matches('/'))
+        .filter(|s| !s.is_empty());
+    let in_appimage = has_cbx_guard || clean_lib_dir.is_some() || clean_appdir.is_some();
+
+    if !in_appimage {
+        return CleanRoomChildEnvPlan {
+            ld_action: CleanRoomLdAction::Unchanged,
+            strip_appimage_vars: false,
+        };
+    }
+
+    let ld_action = if has_cbx_guard {
+        if host_ld_set.is_some_and(|v| v.trim() == "1") {
+            match host_ld
+                .and_then(|raw| filter_non_bundled_ld_segments(raw, clean_lib_dir, clean_appdir))
+            {
+                Some(restored) => CleanRoomLdAction::Restore(restored),
+                None => CleanRoomLdAction::Remove,
+            }
+        } else {
+            CleanRoomLdAction::Remove
+        }
+    } else {
+        match current_ld
+            .and_then(|raw| filter_non_bundled_ld_segments(raw, clean_lib_dir, clean_appdir))
+        {
+            Some(restored) => CleanRoomLdAction::Restore(restored),
+            None => CleanRoomLdAction::Remove,
+        }
+    };
+
+    CleanRoomChildEnvPlan {
+        ld_action,
+        strip_appimage_vars: true,
+    }
+}
+
+/// Applies a precomputed [`CleanRoomChildEnvPlan`] onto `cmd`.
+pub fn apply_clean_room_plan_to_command(cmd: &mut Command, plan: &CleanRoomChildEnvPlan) {
+    match &plan.ld_action {
+        CleanRoomLdAction::Unchanged => {}
+        CleanRoomLdAction::Remove => {
+            cmd.env_remove("LD_LIBRARY_PATH");
+        }
+        CleanRoomLdAction::Restore(restored) => {
+            cmd.env("LD_LIBRARY_PATH", restored);
+        }
+    }
+    if plan.strip_appimage_vars {
+        for key in [
+            CBX_APPIMAGE_LD_GUARD_ENV,
+            CBX_HOST_LD_LIBRARY_PATH_ENV,
+            CBX_HOST_LD_LIBRARY_PATH_SET_ENV,
+            CBX_APPIMAGE_LIB_DIR_ENV,
+            "APPIMAGE",
+            "APPDIR",
+            "ARGV0",
+            "OWD",
+        ] {
+            cmd.env_remove(key);
+        }
+    }
+}
+
+/// Restores the host's pre-AppImage `LD_LIBRARY_PATH` and strips AppImage mount variables on an
+/// external host child [`Command`]. No-op when running outside an AppImage bundle.
+pub fn apply_clean_room_external_child_env(cmd: &mut Command) {
+    let guard = std::env::var(CBX_APPIMAGE_LD_GUARD_ENV).ok();
+    let host_ld_set = std::env::var(CBX_HOST_LD_LIBRARY_PATH_SET_ENV).ok();
+    let host_ld = std::env::var(CBX_HOST_LD_LIBRARY_PATH_ENV).ok();
+    let current_ld = std::env::var("LD_LIBRARY_PATH").ok();
+    let appimage_lib_dir = std::env::var(CBX_APPIMAGE_LIB_DIR_ENV).ok();
+    let appdir = std::env::var("APPDIR").ok();
+
+    let plan = plan_clean_room_child_env(
+        guard.as_deref(),
+        host_ld_set.as_deref(),
+        host_ld.as_deref(),
+        current_ld.as_deref(),
+        appimage_lib_dir.as_deref(),
+        appdir.as_deref(),
+    );
+    apply_clean_room_plan_to_command(cmd, &plan);
+}
+
 /// Spawns a fire-and-forget desktop shell command (`explorer.exe`, `/usr/bin/open`, `xdg-open`)
-/// with detached null stdio handles and automatic background `waitpid` reaping on Unix so resident
-/// tray processes never leak `<defunct>` zombie children.
+/// with clean-room host loader environment, detached null stdio handles, and automatic background
+/// `waitpid` reaping on Unix so resident tray processes never leak `<defunct>` zombie children.
 pub fn spawn_detached_shell_command(cmd: &mut Command) -> io::Result<()> {
+    apply_clean_room_external_child_env(cmd);
     cmd.stdin(Stdio::null())
         .stdout(Stdio::null())
         .stderr(Stdio::null());
@@ -554,7 +714,10 @@ impl UtcOffsetCache {
 }
 
 fn query_unix_utc_offset_live() -> Option<i32> {
-    let out = Command::new("date").arg("+%z").output().ok()?;
+    let mut cmd = Command::new("date");
+    cmd.arg("+%z");
+    apply_clean_room_external_child_env(&mut cmd);
+    let out = cmd.output().ok()?;
     if !out.status.success() {
         return None;
     }
@@ -937,5 +1100,77 @@ mod tests {
         assert!(is_async_launcher_editor("/usr/bin/xdg-open"));
         assert!(!is_async_launcher_editor("code"));
         assert!(!is_async_launcher_editor("notepad.exe"));
+    }
+
+    #[test]
+    fn counterexample_appimage_clean_room_env_restores_host_ld_path_and_strips_bundle_vars() {
+        use std::ffi::OsStr;
+
+        // 1) Normal non-AppImage host process: leave LD_LIBRARY_PATH completely untouched.
+        let native =
+            plan_clean_room_child_env(None, None, None, Some("/opt/cuda/lib64"), None, None);
+        assert_eq!(native.ld_action, CleanRoomLdAction::Unchanged);
+        assert!(!native.strip_appimage_vars);
+
+        // 2) AppImage launched on a host where LD_LIBRARY_PATH was unset: remove LD_LIBRARY_PATH
+        //    and strip AppImage mount environment variables.
+        let unset_host = plan_clean_room_child_env(
+            Some("1"),
+            Some("0"),
+            None,
+            Some("/tmp/.mount_ClipboAbCdEf/usr/lib"),
+            Some("/tmp/.mount_ClipboAbCdEf/usr/lib"),
+            Some("/tmp/.mount_ClipboAbCdEf"),
+        );
+        assert_eq!(unset_host.ld_action, CleanRoomLdAction::Remove);
+        assert!(unset_host.strip_appimage_vars);
+
+        let mut cmd_remove = Command::new("xdg-open");
+        apply_clean_room_plan_to_command(&mut cmd_remove, &unset_host);
+        let envs_remove: Vec<(&OsStr, Option<&OsStr>)> = cmd_remove.get_envs().collect();
+        assert!(envs_remove.contains(&(OsStr::new("LD_LIBRARY_PATH"), None)));
+        assert!(envs_remove.contains(&(OsStr::new("APPDIR"), None)));
+        assert!(envs_remove.contains(&(OsStr::new("APPIMAGE"), None)));
+        assert!(envs_remove.contains(&(OsStr::new(CBX_APPIMAGE_LD_GUARD_ENV), None)));
+
+        // 3) AppImage launched on a host with custom LD_LIBRARY_PATH: restore only host segments.
+        let custom_host = plan_clean_room_child_env(
+            Some("1"),
+            Some("1"),
+            Some("/opt/rocm/lib:/usr/local/cuda/lib64"),
+            Some("/opt/rocm/lib:/usr/local/cuda/lib64:/tmp/.mount_ClipboAbCdEf/usr/lib"),
+            Some("/tmp/.mount_ClipboAbCdEf/usr/lib"),
+            Some("/tmp/.mount_ClipboAbCdEf/"),
+        );
+        assert_eq!(
+            custom_host.ld_action,
+            CleanRoomLdAction::Restore("/opt/rocm/lib:/usr/local/cuda/lib64".to_owned())
+        );
+        assert!(custom_host.strip_appimage_vars);
+
+        let mut cmd_restore = Command::new("code");
+        apply_clean_room_plan_to_command(&mut cmd_restore, &custom_host);
+        let envs_restore: Vec<(&OsStr, Option<&OsStr>)> = cmd_restore.get_envs().collect();
+        assert!(envs_restore.contains(&(
+            OsStr::new("LD_LIBRARY_PATH"),
+            Some(OsStr::new("/opt/rocm/lib:/usr/local/cuda/lib64"))
+        )));
+        assert!(envs_restore.contains(&(OsStr::new("OWD"), None)));
+
+        // 4) Fallback when only standard AppImage `APPDIR` is present without `CBX_APPIMAGE_LD_GUARD`:
+        //    strip every `$APPDIR/*` segment while preserving legitimate host paths.
+        let appdir_only = plan_clean_room_child_env(
+            None,
+            None,
+            None,
+            Some("/tmp/.mount_Clipbo999/usr/lib:/opt/vendor/lib:/tmp/.mount_Clipbo999/lib"),
+            None,
+            Some("/tmp/.mount_Clipbo999"),
+        );
+        assert_eq!(
+            appdir_only.ld_action,
+            CleanRoomLdAction::Restore("/opt/vendor/lib".to_owned())
+        );
+        assert!(appdir_only.strip_appimage_vars);
     }
 }

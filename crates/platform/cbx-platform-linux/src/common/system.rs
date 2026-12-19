@@ -121,6 +121,7 @@ fn invoke_tesseract_stdin(
     const TESSERACT_TIMEOUT: Duration = Duration::from_secs(30);
 
     let mut cmd = Command::new(bin);
+    cbx_platform_shared::apply_clean_room_external_child_env(&mut cmd);
     cmd.args(["stdin", "stdout", "--psm", "6"])
         .stdin(Stdio::piped())
         .stdout(Stdio::piped())
@@ -447,6 +448,7 @@ mod linux_imp {
         confirm_label: &str,
     ) -> io::Result<bool> {
         let mut zenity = Command::new("zenity");
+        cbx_platform_shared::apply_clean_room_external_child_env(&mut zenity);
         zenity.args(build_zenity_confirm_args(title, message, confirm_label));
         match zenity.status() {
             Ok(status) => return Ok(status.success()),
@@ -457,6 +459,7 @@ mod linux_imp {
         }
 
         let mut kdialog = Command::new("kdialog");
+        cbx_platform_shared::apply_clean_room_external_child_env(&mut kdialog);
         kdialog.args(build_kdialog_confirm_args(title, message, confirm_label));
         match kdialog.status() {
             Ok(status) => return Ok(status.success()),
@@ -571,7 +574,9 @@ mod linux_imp {
                 .spawn(move || {
                     while let Ok(next_cue) = rx.recv() {
                         let wav_bytes = cbx_platform_shared::sound_cue_wav_bytes(next_cue);
-                        let Ok(mut child) = Command::new(bin)
+                        let mut cmd = Command::new(bin);
+                        cbx_platform_shared::apply_clean_room_external_child_env(&mut cmd);
+                        let Ok(mut child) = cmd
                             .args(args)
                             .stdin(Stdio::piped())
                             .stdout(Stdio::null())
