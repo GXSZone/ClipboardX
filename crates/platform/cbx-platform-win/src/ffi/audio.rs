@@ -19,7 +19,6 @@ const CALLBACK_EVENT: u32 = 0x0005_0000;
 const WHDR_DONE: u32 = 0x0000_0001;
 const WHDR_PREPARED: u32 = 0x0000_0002;
 const MMSYSERR_NOERROR: u32 = 0;
-#[cfg(test)]
 const WAVERR_STILLPLAYING: u32 = 33;
 const AUDIO_DEVICE_IDLE_LEASE: Duration = Duration::from_secs(15);
 /// 12 ms silent lead-in (16-bit mono PCM) warming cold Bluetooth/USB DAC endpoints.
@@ -159,12 +158,32 @@ fn current_output_device_fingerprint() -> u64 {
     hash
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum WaveLeaseCloseDisposition {
+    /// All headers unprepared and `waveOutClose` succeeded; `done_event` may close safely.
+    ClosedCleanly,
+    /// Kernel driver refused `waveOutUnprepareHeader` or `waveOutClose`; keep pinned buffers
+    /// and `done_event` handle alive so late driver callbacks cannot hit freed/recycled handles.
+    PinResourcesDriverBusy,
+}
+
+const fn evaluate_wave_lease_close_disposition(
+    remaining_stuck_buffers: usize,
+    close_rc: u32,
+) -> WaveLeaseCloseDisposition {
+    if remaining_stuck_buffers == 0 && close_rc == MMSYSERR_NOERROR {
+        WaveLeaseCloseDisposition::ClosedCleanly
+    } else {
+        WaveLeaseCloseDisposition::PinResourcesDriverBusy
+    }
+}
+
 struct WaveOutLease {
     hwo: *mut c_void,
-    done_event: OwnedHandle,
+    done_event: Option<OwnedHandle>,
     device_fingerprint: u64,
     needs_lead_in: bool,
-    has_stuck_buffer: bool,
+    stuck_buffers: Vec<PreparedWaveBuffer>,
 }
 
 impl WaveOutLease {
@@ -204,10 +223,10 @@ impl WaveOutLease {
 
         Some(Self {
             hwo,
-            done_event,
+            done_event: Some(done_event),
             device_fingerprint,
             needs_lead_in: true,
-            has_stuck_buffer: false,
+            stuck_buffers: Vec::new(),
         })
     }
 
@@ -237,12 +256,15 @@ impl WaveOutLease {
         let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
         let hdr_ptr: *mut WaveHdr = &mut *prepared.hdr;
 
+        let Some(raw_done_event) = self.done_event.as_ref().map(OwnedHandle::as_raw) else {
+            return Err(());
+        };
+
         // SAFETY: Resets any stale `WOM_OPEN` signal before preparing and queuing heap-pinned
-        // `prepared.hdr` and `prepared._pcm`. Both heap allocations remain untouched until
-        // `waveOutUnprepareHeader` succeeds and clears `WHDR_PREPARED`; on a stalled driver
-        // (`WAVERR_STILLPLAYING`), `prepared` is intentionally retained pinned instead of freed.
+        // `prepared.hdr` and `prepared._pcm`. Stuck headers are queued in `self.stuck_buffers`
+        // so `Drop` retries `waveOutReset` + `waveOutUnprepareHeader` before `waveOutClose`.
         unsafe {
-            let _ = ResetEvent(self.done_event.as_raw());
+            let _ = ResetEvent(raw_done_event);
             if waveOutPrepareHeader(self.hwo, hdr_ptr, hdr_size) != MMSYSERR_NOERROR {
                 return Err(());
             }
@@ -253,8 +275,7 @@ impl WaveOutLease {
                 if evaluate_wave_unprepare_disposition(unprep_rc, flags_after)
                     != WaveBufferTeardownDisposition::SafeToFree
                 {
-                    self.has_stuck_buffer = true;
-                    std::mem::forget(prepared);
+                    self.stuck_buffers.push(prepared);
                 }
                 return Err(());
             }
@@ -273,7 +294,7 @@ impl WaveOutLease {
                     let _ = waveOutReset(self.hwo);
                     break;
                 }
-                let _ = WaitForSingleObject(self.done_event.as_raw(), 30);
+                let _ = WaitForSingleObject(raw_done_event, 30);
             }
 
             if (ptr::read_volatile(&(*hdr_ptr).dw_flags) & WHDR_DONE) == 0 {
@@ -294,19 +315,56 @@ impl WaveOutLease {
                     break;
                 }
                 let _ = waveOutReset(self.hwo);
-                let _ = WaitForSingleObject(self.done_event.as_raw(), 20);
+                let _ = WaitForSingleObject(raw_done_event, 20);
             }
 
             if disposition != WaveBufferTeardownDisposition::SafeToFree {
                 tracing::warn!(
-                    "WinMM audio driver kept WaveHdr prepared after reset; pinning buffer and retiring device lease"
+                    "WinMM audio driver kept WaveHdr prepared after reset; deferring unprepare to lease teardown"
                 );
-                self.has_stuck_buffer = true;
-                std::mem::forget(prepared);
+                self.stuck_buffers.push(prepared);
                 return Err(());
             }
 
             Ok(preempted_cue)
+        }
+    }
+
+    fn reclaim_stuck_buffers(&mut self) {
+        if self.hwo.is_null() || self.stuck_buffers.is_empty() {
+            return;
+        }
+        let hdr_size = std::mem::size_of::<WaveHdr>() as u32;
+        let raw_event = self.done_event.as_ref().map(OwnedHandle::as_raw);
+        for _ in 0..4 {
+            // SAFETY: `self.hwo` is a live WinMM handle; `waveOutReset` flushes pending DMA
+            // buffers before retrying `waveOutUnprepareHeader` on each retained heap `WaveHdr`.
+            unsafe {
+                let _ = waveOutReset(self.hwo);
+            }
+            self.stuck_buffers.retain_mut(|buf| {
+                let hdr_ptr: *mut WaveHdr = &mut *buf.hdr;
+                // SAFETY: `hdr_ptr` points to a heap-pinned `WaveHdr` owned by `buf`.
+                unsafe {
+                    let flags = ptr::read_volatile(&(*hdr_ptr).dw_flags);
+                    if (flags & WHDR_PREPARED) == 0 {
+                        return false;
+                    }
+                    let rc = waveOutUnprepareHeader(self.hwo, hdr_ptr, hdr_size);
+                    let flags_after = ptr::read_volatile(&(*hdr_ptr).dw_flags);
+                    evaluate_wave_unprepare_disposition(rc, flags_after)
+                        != WaveBufferTeardownDisposition::SafeToFree
+                }
+            });
+            if self.stuck_buffers.is_empty() {
+                break;
+            }
+            if let Some(ev) = raw_event {
+                // SAFETY: Waits briefly on our owned Win32 callback event for driver completion.
+                unsafe {
+                    let _ = WaitForSingleObject(ev, 15);
+                }
+            }
         }
     }
 }
@@ -314,11 +372,24 @@ impl WaveOutLease {
 impl Drop for WaveOutLease {
     fn drop(&mut self) {
         if !self.hwo.is_null() {
-            if !self.has_stuck_buffer {
-                // SAFETY: `self.hwo` was opened by `waveOutOpen` and has no prepared headers in flight.
+            self.reclaim_stuck_buffers();
+            let close_rc = if self.stuck_buffers.is_empty() {
+                // SAFETY: `self.hwo` was opened by `waveOutOpen` and all headers are unprepared.
                 unsafe {
                     let _ = waveOutReset(self.hwo);
-                    let _ = waveOutClose(self.hwo);
+                    waveOutClose(self.hwo)
+                }
+            } else {
+                WAVERR_STILLPLAYING
+            };
+            if evaluate_wave_lease_close_disposition(self.stuck_buffers.len(), close_rc)
+                != WaveLeaseCloseDisposition::ClosedCleanly
+            {
+                for pinned in self.stuck_buffers.drain(..) {
+                    std::mem::forget(pinned);
+                }
+                if let Some(ev) = self.done_event.take() {
+                    std::mem::forget(ev);
                 }
             }
             self.hwo = ptr::null_mut();
@@ -431,5 +502,17 @@ mod tests {
                 assert_eq!(disp, expected);
             }
         }
+        assert_eq!(
+            evaluate_wave_lease_close_disposition(0, MMSYSERR_NOERROR),
+            WaveLeaseCloseDisposition::ClosedCleanly
+        );
+        assert_eq!(
+            evaluate_wave_lease_close_disposition(1, MMSYSERR_NOERROR),
+            WaveLeaseCloseDisposition::PinResourcesDriverBusy
+        );
+        assert_eq!(
+            evaluate_wave_lease_close_disposition(0, WAVERR_STILLPLAYING),
+            WaveLeaseCloseDisposition::PinResourcesDriverBusy
+        );
     }
 }

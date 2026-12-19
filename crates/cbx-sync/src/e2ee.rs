@@ -6,11 +6,11 @@
 
 use std::sync::atomic::{AtomicUsize, Ordering};
 
-use argon2::{Algorithm, Argon2, Params, Version};
-use chacha20poly1305::aead::{Aead, KeyInit, Payload};
-use chacha20poly1305::{XChaCha20Poly1305, XNonce};
-use hkdf::Hkdf;
-use rand::Rng;
+use cbx_model::StorageError;
+use cbx_storage::{
+    AEAD_KEY_LEN, AEAD_SALT_LEN, AeadEnvelope, AeadEnvelopeKey, DEFAULT_ARGON2_M_COST_KIB,
+    DEFAULT_ARGON2_T_COST, MIN_AEAD_PASSPHRASE_BYTES, generate_aead_salt,
+};
 use sha2::{Digest, Sha256};
 use zeroize::Zeroizing;
 
@@ -22,21 +22,15 @@ use crate::error::SyncError;
 pub const E2EE_ENVELOPE_MAGIC: &[u8; 8] = b"CBXSYNC1";
 
 /// Required byte length of the per-repository KDF salt stored in `repo_meta.json`.
-pub const E2EE_REPO_SALT_LEN: usize = 16;
+pub const E2EE_REPO_SALT_LEN: usize = AEAD_SALT_LEN;
 
-const E2EE_KEY_LEN: usize = 32;
-const E2EE_NONCE_LEN: usize = 24;
-const E2EE_TAG_LEN: usize = 16;
-/// Lower cryptographic floor kept at 4 bytes for backward-compatible opening of existing sync
-/// repositories; the Settings UI enforces a stricter 6-character minimum for newly saved passphrases.
-const MIN_PASSPHRASE_BYTES: usize = 4;
 const HKDF_SYNC_AEAD_INFO: &[u8] = b"clipboardx.sync.e2ee.aead.v1";
 
 /// Zeroizing 256-bit symmetric master key derived once per synchronization session so multi-batch
 /// push/pull runs do not repeat expensive `Argon2id` hashing on every envelope.
 #[derive(Clone)]
 pub struct E2eeMasterKey {
-    key: Zeroizing<[u8; E2EE_KEY_LEN]>,
+    inner: AeadEnvelopeKey,
 }
 
 impl E2eeMasterKey {
@@ -46,7 +40,12 @@ impl E2eeMasterKey {
         passphrase: &[u8],
         repo_salt: &[u8; E2EE_REPO_SALT_LEN],
     ) -> Result<Self, SyncError> {
-        Self::derive_with_cost(passphrase, repo_salt, 64 * 1024, 3)
+        Self::derive_with_cost(
+            passphrase,
+            repo_salt,
+            DEFAULT_ARGON2_M_COST_KIB,
+            DEFAULT_ARGON2_T_COST,
+        )
     }
 
     fn derive_with_cost(
@@ -55,41 +54,34 @@ impl E2eeMasterKey {
         m_cost_kib: u32,
         t_cost: u32,
     ) -> Result<Self, SyncError> {
-        if passphrase.len() < MIN_PASSPHRASE_BYTES {
+        if passphrase.len() < MIN_AEAD_PASSPHRASE_BYTES {
             return Err(SyncError::InvalidPassphrase(format!(
-                "sync E2EE passphrase must be at least {MIN_PASSPHRASE_BYTES} bytes"
+                "sync E2EE passphrase must be at least {MIN_AEAD_PASSPHRASE_BYTES} bytes"
             )));
         }
-
-        let params = Params::new(m_cost_kib, t_cost, 1, Some(E2EE_KEY_LEN))
-            .map_err(|err| SyncError::Crypto(format!("invalid Argon2id parameters: {err}")))?;
-        let argon2 = Argon2::new(Algorithm::Argon2id, Version::V0x13, params);
-
         ARGON2_DERIVE_CALLS.fetch_add(1, Ordering::AcqRel);
-        let mut ikm = Zeroizing::new([0u8; E2EE_KEY_LEN]);
-        argon2
-            .hash_password_into(passphrase, repo_salt, &mut *ikm)
-            .map_err(|err| SyncError::Crypto(format!("Argon2id derivation failed: {err}")))?;
-
-        let hk = Hkdf::<Sha256>::new(Some(repo_salt), &*ikm);
-        let mut aead_key = Zeroizing::new([0u8; E2EE_KEY_LEN]);
-        hk.expand(HKDF_SYNC_AEAD_INFO, &mut *aead_key)
-            .map_err(|err| SyncError::Crypto(format!("HKDF-SHA256 expand failed: {err}")))?;
-
-        Ok(Self { key: aead_key })
+        let inner = AeadEnvelopeKey::derive_argon2id_hkdf_with_cost(
+            passphrase,
+            repo_salt,
+            HKDF_SYNC_AEAD_INFO,
+            m_cost_kib,
+            t_cost,
+        )
+        .map_err(|err| SyncError::Crypto(format!("E2EE key derivation failed: {err}")))?;
+        Ok(Self { inner })
     }
 
     /// Reconstructs an [`E2eeMasterKey`] directly from a previously derived and sealed 256-bit
     /// AEAD key without re-running `Argon2id`.
-    pub fn from_raw_key(raw: [u8; E2EE_KEY_LEN]) -> Self {
+    pub fn from_raw_key(raw: [u8; AEAD_KEY_LEN]) -> Self {
         Self {
-            key: Zeroizing::new(raw),
+            inner: AeadEnvelopeKey::from_raw(raw),
         }
     }
 
     /// Exports a zeroizing copy of the 256-bit derived AEAD key for sealed credential caching.
-    pub fn to_raw_key(&self) -> Zeroizing<[u8; E2EE_KEY_LEN]> {
-        Zeroizing::new(*self.key)
+    pub fn to_raw_key(&self) -> Zeroizing<[u8; AEAD_KEY_LEN]> {
+        self.inner.to_raw()
     }
 
     /// Computes a deterministic SHA-256 fingerprint of `passphrase` used strictly as an in-memory
@@ -104,48 +96,24 @@ impl E2eeMasterKey {
         ARGON2_DERIVE_CALLS.load(Ordering::Acquire)
     }
 
-    pub(crate) fn as_bytes(&self) -> &[u8; E2EE_KEY_LEN] {
-        &self.key
+    pub(crate) fn envelope_key(&self) -> &AeadEnvelopeKey {
+        &self.inner
     }
 }
 
 /// Generates a fresh 128-bit cryptographically random repository salt.
 pub fn generate_repo_salt() -> [u8; E2EE_REPO_SALT_LEN] {
-    let mut salt = [0u8; E2EE_REPO_SALT_LEN];
-    rand::rng().fill_bytes(&mut salt);
-    salt
+    generate_aead_salt()
 }
 
 /// Seals `plaintext` into a `CBXSYNC1 || 24B-Nonce || XChaCha20-Poly1305(plaintext, aad)` envelope.
-///
-/// Binding the logical storage path in `aad` (e.g. `b"batch:nodeA:12"` or `b"blob:<sha256>"`)
-/// prevents a malicious or compromised WebDAV server from renaming or swapping encrypted files.
 pub fn seal_e2ee_payload(
     key: &E2eeMasterKey,
     aad: &[u8],
     plaintext: &[u8],
 ) -> Result<Vec<u8>, SyncError> {
-    let mut nonce_bytes = [0u8; E2EE_NONCE_LEN];
-    rand::rng().fill_bytes(&mut nonce_bytes);
-
-    let cipher = XChaCha20Poly1305::new(key.as_bytes().into());
-    let nonce = XNonce::from(nonce_bytes);
-    let encrypted = cipher
-        .encrypt(
-            &nonce,
-            Payload {
-                msg: plaintext,
-                aad,
-            },
-        )
-        .map_err(|err| SyncError::Crypto(format!("XChaCha20-Poly1305 seal failed: {err}")))?;
-
-    let mut framed =
-        Vec::with_capacity(E2EE_ENVELOPE_MAGIC.len() + E2EE_NONCE_LEN + encrypted.len());
-    framed.extend_from_slice(E2EE_ENVELOPE_MAGIC);
-    framed.extend_from_slice(&nonce_bytes);
-    framed.extend_from_slice(&encrypted);
-    Ok(framed)
+    AeadEnvelope::seal_framed(E2EE_ENVELOPE_MAGIC, key.envelope_key(), aad, plaintext)
+        .map_err(|err| SyncError::Crypto(format!("XChaCha20-Poly1305 seal failed: {err}")))
 }
 
 /// Authenticates and decrypts a `CBXSYNC1` envelope against `key` and expected context `aad`.
@@ -154,33 +122,16 @@ pub fn open_e2ee_payload(
     aad: &[u8],
     ciphertext: &[u8],
 ) -> Result<Vec<u8>, SyncError> {
-    let header_len = E2EE_ENVELOPE_MAGIC.len() + E2EE_NONCE_LEN;
-    if ciphertext.len() < header_len + E2EE_TAG_LEN {
-        return Err(SyncError::AuthenticationFailed(
-            "E2EE envelope truncated below minimum header + tag length".to_owned(),
-        ));
-    }
-    if &ciphertext[..E2EE_ENVELOPE_MAGIC.len()] != E2EE_ENVELOPE_MAGIC {
-        return Err(SyncError::AuthenticationFailed(
-            "E2EE envelope header magic mismatch".to_owned(),
-        ));
-    }
-
-    let mut nonce_bytes = [0u8; E2EE_NONCE_LEN];
-    nonce_bytes.copy_from_slice(&ciphertext[E2EE_ENVELOPE_MAGIC.len()..header_len]);
-    let body = &ciphertext[header_len..];
-
-    let cipher = XChaCha20Poly1305::new(key.as_bytes().into());
-    cipher
-        .decrypt(
-            &XNonce::from(nonce_bytes),
-            Payload { msg: body, aad },
-        )
-        .map_err(|_| {
-            SyncError::AuthenticationFailed(
-                "AEAD authentication tag mismatch (wrong passphrase, corrupted payload, or mismatched AAD)"
-                    .to_owned(),
-            )
+    AeadEnvelope::open_framed(E2EE_ENVELOPE_MAGIC, key.envelope_key(), aad, ciphertext)
+        .map(|plain| plain.to_vec())
+        .map_err(|err| match err {
+            StorageError::InvalidMasterPassword | StorageError::Crypto(_) => {
+                SyncError::AuthenticationFailed(
+                    "AEAD authentication tag mismatch (wrong passphrase, corrupted payload, or mismatched AAD)"
+                        .to_owned(),
+                )
+            }
+            other => SyncError::Crypto(other.to_string()),
         })
 }
 
