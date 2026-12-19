@@ -390,7 +390,8 @@ fn workspace_headless_renders_history_filters_search_and_settings(cx: &mut TestA
     vcx.run_until_parked();
     assert_eq!(vcx.read(|cx| history.read(cx).test_visible_row_count()), 1);
 
-    // Toggle CompactSingleLine (31px) row density and verify headless draw succeeds.
+    // Toggle CompactSingleLine (31px) and ClassicBadgeTwoLine row styles and verify headless draws
+    // render the mutually exclusive type indicator without duplicating inline tags.
     runtime.update_config(|cfg| cfg.portable.list_item_style = ListItemStyle::CompactSingleLine);
     vcx.update(|window, cx| {
         history.update(cx, |h, cx| {
@@ -400,7 +401,23 @@ fn workspace_headless_renders_history_filters_search_and_settings(cx: &mut TestA
     });
     vcx.run_until_parked();
     assert_eq!(vcx.read(|cx| history.read(cx).test_visible_row_count()), 3);
+
+    runtime.update_config(|cfg| cfg.portable.list_item_style = ListItemStyle::ClassicBadgeTwoLine);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert_eq!(vcx.read(|cx| history.read(cx).test_visible_row_count()), 3);
+    assert!(vcx.debug_bounds("clip-row-classic-badge-ix-0").is_some());
+    assert!(vcx.debug_bounds("clip-row-micro-tag-ix-0").is_none());
+
     runtime.update_config(|cfg| cfg.portable.list_item_style = ListItemStyle::DefaultTwoLine);
+    vcx.update(|window, cx| {
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(vcx.debug_bounds("clip-row-micro-tag-ix-0").is_some());
+    assert!(vcx.debug_bounds("clip-row-classic-badge-ix-0").is_none());
 
     // Open Settings and cycle through all 9 tabs across the 3 navigation groups, then exit cleanly.
     for &tab in SettingsTab::ALL {

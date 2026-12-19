@@ -1,15 +1,83 @@
 //! Shared floating modal shells, dismissible backdrops, and tonal action buttons reused
 //! across history dialogs, batch operations, context menus, and the LAN quick-drop modal.
 
+use cbx_model::{BadgeTone, ClipKind, ClipSummary, ListItemStyle};
 use cbx_shell_fsm::FocusTarget;
 use cbx_ui_primitives::{
-    ThemePalette, is_blind_dragging, reset_blind_drag_click_guard, spx, was_blind_drag_consumed,
+    ThemePalette, is_blind_dragging, reset_blind_drag_click_guard, spx, type_badge_tile,
+    was_blind_drag_consumed,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{
-    AnyElement, App, ClickEvent, Div, FontWeight, Hsla, MouseButton, MouseDownEvent, SharedString,
-    Stateful, Window, div, px,
+    AnyElement, App, ClickEvent, Div, FontWeight, Hsla, MouseButton, MouseDownEvent, ObjectFit,
+    SharedString, Stateful, Window, div, img, px,
 };
+
+use crate::image_registry::CachedGpuImage;
+
+/// Placement of the content-type visual indicator on two-line list rows.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub(super) enum TwoLineTypeIndicator {
+    /// Minimal two-line mode: semantic low-saturation micro-tag at the start of line 2.
+    InlineMicroTag,
+    /// Classic badge mode: `26x26 r=7` colored badge tile or image thumbnail on the far left.
+    LeadingClassicTile,
+}
+
+/// Resolves the mutually exclusive type indicator placement for two-line rows so the classic
+/// leading tile and the inline micro-tag are never duplicated on the same row.
+pub(super) const fn resolve_two_line_type_indicator(style: ListItemStyle) -> TwoLineTypeIndicator {
+    if style.shows_leading_type_badge() {
+        TwoLineTypeIndicator::LeadingClassicTile
+    } else {
+        TwoLineTypeIndicator::InlineMicroTag
+    }
+}
+
+/// Renders the classic `26x26 r=7` leading visual anchor (image thumbnail, real color swatch, or
+/// colored semantic type tile) used when [`ListItemStyle::ClassicBadgeTwoLine`] is selected.
+pub(super) fn render_classic_clip_badge_anchor(
+    summary: &ClipSummary,
+    thumb: Option<CachedGpuImage>,
+    color_swatch: Option<Hsla>,
+    ui_scale: f32,
+    palette: &ThemePalette,
+) -> AnyElement {
+    let anchor_sz = spx(ui_scale, 26.0);
+    let anchor_r = spx(ui_scale, 7.0);
+    if summary.kind == ClipKind::Image {
+        if let Some(decoded) = thumb {
+            div()
+                .size(px(anchor_sz))
+                .rounded(px(anchor_r))
+                .overflow_hidden()
+                .flex_shrink_0()
+                .bg(palette.bg_recessed)
+                .child(
+                    img(decoded.into_image_source())
+                        .size_full()
+                        .object_fit(ObjectFit::Cover),
+                )
+                .into_any_element()
+        } else {
+            type_badge_tile("IMG", BadgeTone::Blue, 26.0, 7.0, 9.5, ui_scale, palette)
+                .into_any_element()
+        }
+    } else if let Some(swatch) = color_swatch {
+        div()
+            .size(px(anchor_sz))
+            .rounded(px(anchor_r))
+            .flex_shrink_0()
+            .bg(swatch)
+            .border_1()
+            .border_color(palette.divider_subtle)
+            .into_any_element()
+    } else {
+        let (badge_label, badge_tone) = summary.type_badge();
+        type_badge_tile(badge_label, badge_tone, 26.0, 7.0, 9.5, ui_scale, palette)
+            .into_any_element()
+    }
+}
 
 /// Single highest-priority transient overlay or inline editor active inside `HistoryPanel`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -172,4 +240,32 @@ pub(super) fn modal_action_btn(
         })
         .child(label.into())
         .into_any_element()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counterexample_classic_badge_mode_places_tile_on_left_without_duplicating_inline_tag() {
+        assert_eq!(
+            resolve_two_line_type_indicator(ListItemStyle::ClassicBadgeTwoLine),
+            TwoLineTypeIndicator::LeadingClassicTile
+        );
+        assert_eq!(
+            resolve_two_line_type_indicator(ListItemStyle::DefaultTwoLine),
+            TwoLineTypeIndicator::InlineMicroTag
+        );
+    }
+
+    #[test]
+    fn property_two_line_type_indicator_matches_leading_badge_capability_across_all_styles() {
+        for &style in ListItemStyle::ALL {
+            let indicator = resolve_two_line_type_indicator(style);
+            assert_eq!(
+                indicator == TwoLineTypeIndicator::LeadingClassicTile,
+                style.shows_leading_type_badge()
+            );
+        }
+    }
 }

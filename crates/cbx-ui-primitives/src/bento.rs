@@ -545,21 +545,51 @@ pub fn keycap_pill(
         .into_any_element()
 }
 
-/// Inline `14px` type micro-tag (`r=4, px=4, 9/12 Medium`) placed at the start of a list row's
-/// secondary metadata line. Elevates from `bg_recessed` to `bg_subcard` when the row is active
-/// or hovered so the tag never blends into tinted row fills.
+/// Resolves `(bg, fg)` for the `14px` inline secondary-line [`micro_type_tag`].
+///
+/// Preserves low-saturation Bento semantics so distinct content types (links, code, images,
+/// credentials, secrets) remain pre-attentively scannable while plain text stays neutral. When
+/// `elevated` is true (active/selected blue-tinted row), neutral and blue tags lift onto
+/// `bg_subcard` so the pill never blends into the row fill.
+pub fn micro_type_tag_colors(
+    tone: BadgeTone,
+    elevated: bool,
+    palette: &ThemePalette,
+) -> (Hsla, Hsla) {
+    let lifted_neutral_bg = if elevated {
+        palette.bg_subcard
+    } else {
+        palette.bg_recessed
+    };
+    match tone {
+        BadgeTone::Slate => (lifted_neutral_bg, palette.text_muted),
+        BadgeTone::Ink => (lifted_neutral_bg, palette.text_secondary),
+        BadgeTone::Blue => (
+            if elevated {
+                palette.bg_subcard
+            } else {
+                palette.accent_blue_soft
+            },
+            palette.accent_blue_ink,
+        ),
+        BadgeTone::Green => (palette.accent_green_soft, palette.accent_green_ink),
+        BadgeTone::Purple => (palette.accent_purple_soft, palette.accent_purple_ink),
+        BadgeTone::Amber => (palette.accent_amber_soft, palette.accent_amber_ink),
+        BadgeTone::Red => (palette.accent_red_soft, palette.accent_red_ink),
+    }
+}
+
+/// Inline `14px` semantic type micro-tag (`r=4, px=4, 9/12 Medium`) placed at the start of a list
+/// row's secondary metadata line.
 pub fn micro_type_tag(
     label: &str,
+    tone: BadgeTone,
     elevated: bool,
     swatch: Option<Hsla>,
     ui_scale: f32,
     palette: &ThemePalette,
 ) -> Div {
-    let bg = if elevated {
-        palette.bg_subcard
-    } else {
-        palette.bg_recessed
-    };
+    let (bg, fg) = micro_type_tag_colors(tone, elevated, palette);
     let is_ascii = label.is_ascii();
     let tag = div()
         .h(px(spx(ui_scale, 14.0)))
@@ -575,7 +605,7 @@ pub fn micro_type_tag(
         .text_size(px(spx(ui_scale, DsType::MICRO_PX)))
         .line_height(px(spx(ui_scale, DsType::MICRO_LH)))
         .font_weight(FontWeight::MEDIUM)
-        .text_color(palette.text_muted);
+        .text_color(fg);
 
     match swatch {
         Some(color) => tag
@@ -1142,6 +1172,53 @@ mod tests {
                 report.meets_wcag_aa(),
                 "custom theme ({surface_hex}, {accent_hex}) failed readability: {report:?}"
             );
+        }
+    }
+
+    #[test]
+    fn counterexample_semantic_micro_type_tags_distinguish_non_plain_types_and_lift_on_selected_row()
+     {
+        let palette = ThemePalette::from_theme_id(cbx_model::ThemeId::MinimalLight);
+        let (slate_bg, slate_fg) = micro_type_tag_colors(BadgeTone::Slate, false, &palette);
+        let (url_bg, url_fg) = micro_type_tag_colors(BadgeTone::Green, false, &palette);
+        let (jwt_bg, jwt_fg) = micro_type_tag_colors(BadgeTone::Purple, false, &palette);
+        let (code_bg, code_fg) = micro_type_tag_colors(BadgeTone::Blue, false, &palette);
+        let (code_elevated_bg, code_elevated_fg) =
+            micro_type_tag_colors(BadgeTone::Blue, true, &palette);
+
+        assert_ne!(url_fg, slate_fg);
+        assert_ne!(url_bg, slate_bg);
+        assert_ne!(jwt_fg, slate_fg);
+        assert_ne!(jwt_bg, slate_bg);
+        assert_ne!(code_fg, slate_fg);
+        assert_ne!(code_bg, slate_bg);
+        // On a selected/hovered blue-tinted row, Blue lifts to `bg_subcard` instead of blending in.
+        assert_eq!(code_elevated_bg, palette.bg_subcard);
+        assert_eq!(code_elevated_fg, palette.accent_blue_ink);
+    }
+
+    #[test]
+    fn property_micro_type_tag_colors_preserve_distinct_fg_bg_across_all_themes_and_tones() {
+        let tones = [
+            BadgeTone::Purple,
+            BadgeTone::Green,
+            BadgeTone::Amber,
+            BadgeTone::Blue,
+            BadgeTone::Slate,
+            BadgeTone::Ink,
+            BadgeTone::Red,
+        ];
+        for &id in cbx_model::ThemeId::ALL {
+            let palette = ThemePalette::from_theme_id(id);
+            for tone in tones {
+                for elevated in [false, true] {
+                    let (bg, fg) = micro_type_tag_colors(tone, elevated, &palette);
+                    assert_ne!(
+                        bg, fg,
+                        "micro_type_tag fg and bg collapsed for theme={id:?}, tone={tone:?}, elevated={elevated}"
+                    );
+                }
+            }
         }
     }
 }

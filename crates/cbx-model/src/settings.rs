@@ -167,19 +167,29 @@ impl OcrLanguageStrategy {
 pub enum ListItemStyle {
     #[default]
     DefaultTwoLine,
+    ClassicBadgeTwoLine,
     CompactSingleLine,
 }
 
 impl ListItemStyle {
-    pub const ALL: &'static [Self] = &[Self::DefaultTwoLine, Self::CompactSingleLine];
+    pub const ALL: &'static [Self] = &[
+        Self::DefaultTwoLine,
+        Self::ClassicBadgeTwoLine,
+        Self::CompactSingleLine,
+    ];
 
     pub const fn is_compact_single_line(self) -> bool {
         matches!(self, Self::CompactSingleLine)
     }
 
+    pub const fn shows_leading_type_badge(self) -> bool {
+        matches!(self, Self::ClassicBadgeTwoLine)
+    }
+
     pub const fn i18n_key(self) -> &'static str {
         match self {
             Self::DefaultTwoLine => "settings.appearance.row_style_two_line",
+            Self::ClassicBadgeTwoLine => "settings.appearance.row_style_classic_badge",
             Self::CompactSingleLine => "settings.appearance.row_style_compact_single",
         }
     }
@@ -906,7 +916,9 @@ impl AppConfig {
     /// Serves as the single source of truth shared between row rendering and virtual scroll hit-testing.
     pub fn scaled_list_row_height_for(&self, two_line_base: f32) -> f32 {
         let (base, core) = match self.portable.list_item_style {
-            ListItemStyle::DefaultTwoLine => (two_line_base, 30.0),
+            ListItemStyle::DefaultTwoLine | ListItemStyle::ClassicBadgeTwoLine => {
+                (two_line_base, 30.0)
+            }
             ListItemStyle::CompactSingleLine => (LayoutSpec::LIST_ROW_COMPACT_SINGLE_HEIGHT, 17.0),
         };
         Self::compute_damped_row_height(base, core, self.ui_scale_factor())
@@ -915,7 +927,7 @@ impl AppConfig {
     /// Computes the exact logical row gap for a list view whose two-line base gap is `two_line_gap`.
     pub fn scaled_list_row_gap_for(&self, two_line_gap: f32) -> f32 {
         let base_gap = match self.portable.list_item_style {
-            ListItemStyle::DefaultTwoLine => two_line_gap,
+            ListItemStyle::DefaultTwoLine | ListItemStyle::ClassicBadgeTwoLine => two_line_gap,
             ListItemStyle::CompactSingleLine => LayoutSpec::LIST_ROW_COMPACT_GAP,
         };
         Self::compute_damped_row_gap(base_gap, self.ui_scale_factor())
@@ -1183,6 +1195,13 @@ ignore_private_browsing = false
             46.0
         );
         assert_eq!(cfg.scaled_list_row_stride(), 48.0);
+        cfg.portable.list_item_style = ListItemStyle::ClassicBadgeTwoLine;
+        assert_eq!(
+            cfg.scaled_list_row_height_for(LayoutSpec::LIST_ROW_HEIGHT),
+            46.0
+        );
+        assert_eq!(cfg.scaled_list_row_stride(), 48.0);
+        assert!(cfg.portable.list_item_style.shows_leading_type_badge());
 
         cfg.portable.list_item_style = ListItemStyle::CompactSingleLine;
         assert_eq!(

@@ -458,8 +458,9 @@ settings:
   appearance:
     theme_mode: "色彩模式跟随策略"
     row_style_title: "列表条目样式（单栏 / 双栏）"
-    row_style_sub: "双行展示完整来源时间与徽章，极简单行 31px 一屏直达 9~10 条"
+    row_style_sub: "默认双行清爽高密度，经典图标恢复左侧彩色方块与缩略图，极简单行 31px 一屏直达 9~10 条"
     row_style_two_line: "默认双行"
+    row_style_classic_badge: "经典图标"
     row_style_compact_single: "极简单行"
     density_section_title: "列表密度、全局缩放与窗口动效"
     preset_section_title: "色彩模式与双主题预设"
