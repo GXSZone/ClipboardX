@@ -458,9 +458,10 @@ settings:
   appearance:
     theme_mode: "Theme Polarity Mode"
     row_style_title: "List Row Style (Slim / Dual)"
-    row_style_sub: "Two-line shows full metadata & badges; 31px compact single-line fits 9~10 items"
-    row_style_two_line: "Default 2-Line"
-    row_style_compact_single: "Compact 1-Line"
+    row_style_sub: "Default 2-line stays minimal, Classic restores left color tiles & thumbnails, Compact fits 9~10 rows"
+    row_style_two_line: "Default"
+    row_style_classic_badge: "Classic"
+    row_style_compact_single: "Compact"
     density_section_title: "Density, Global UI Scale & Motion"
     preset_section_title: "Polarity & Tonal Theme Presets"
     custom_colors_title: "Custom Palette (Any #HEX, Auto 4-Level Tonal Surfaces)"

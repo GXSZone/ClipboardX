@@ -35,6 +35,9 @@ use crate::vault::{
 use super::preview_cache::{
     build_two_line_meta_parts, resolve_display_preview, resolve_micro_type_tag_label,
 };
+use super::shared_ui::{
+    TwoLineTypeIndicator, render_classic_clip_badge_anchor, resolve_two_line_type_indicator,
+};
 use super::tag_editor::{RowTagClickCb, render_list_row_tag_pills};
 use super::{
     HistoryPanel, MAX_FETCH_LIMIT, PanelRequest, RowEntry, RowIconDragState, next_hover_state,
@@ -885,31 +888,63 @@ fn render_clip_row(
         .child(highlighted_styled_text(display_title, title_highlights));
 
     let tag_label = resolve_micro_type_tag_label(summary);
+    let (_, badge_tone) = summary.type_badge();
     let color_swatch = is_color.then(|| {
         extract_color_swatch_hsla(&summary.preview_text, &summary.meta_json)
             .unwrap_or(palette.accent_blue)
     });
     let on_icon_drag = Rc::clone(&actions.on_icon_drag_start);
-    let type_tag_handle = div()
-        .id(SharedString::from(format!("clip-row-drag-{}", id.0)))
-        .flex_shrink_0()
-        .when(!props.batch_mode, |el| {
-            el.cursor_grab()
-                .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
-                    if ev.modifiers.secondary(cx) {
-                        return;
-                    }
-                    cx.stop_propagation();
-                    on_icon_drag(ix, id, is_top_pinned, ev.position, cx);
-                })
-        })
-        .child(micro_type_tag(
-            &tag_label,
-            elevated_row,
-            color_swatch,
-            ui_scale,
-            palette,
-        ));
+    let wrap_drag_handle = |inner: AnyElement, debug_name: Option<&'static str>| {
+        div()
+            .id(SharedString::from(format!("clip-row-drag-{}", id.0)))
+            .when_some(debug_name, |el, name| {
+                el.debug_selector(move || format!("{name}-ix-{ix}"))
+            })
+            .flex_shrink_0()
+            .when(!props.batch_mode, |el| {
+                el.cursor_grab()
+                    .on_mouse_down(MouseButton::Left, move |ev, _, cx| {
+                        if ev.modifiers.secondary(cx) {
+                            return;
+                        }
+                        cx.stop_propagation();
+                        on_icon_drag(ix, id, is_top_pinned, ev.position, cx);
+                    })
+            })
+            .child(inner)
+            .into_any_element()
+    };
+    let (leading_classic_badge, inline_micro_tag) =
+        match resolve_two_line_type_indicator(props.list_item_style) {
+            TwoLineTypeIndicator::LeadingClassicTile => (
+                Some(wrap_drag_handle(
+                    render_classic_clip_badge_anchor(
+                        summary,
+                        props.thumb.clone(),
+                        color_swatch,
+                        ui_scale,
+                        palette,
+                    ),
+                    Some("clip-row-classic-badge"),
+                )),
+                None,
+            ),
+            TwoLineTypeIndicator::InlineMicroTag => (
+                None,
+                Some(wrap_drag_handle(
+                    micro_type_tag(
+                        &tag_label,
+                        badge_tone,
+                        elevated_row,
+                        color_swatch,
+                        ui_scale,
+                        palette,
+                    )
+                    .into_any_element(),
+                    Some("clip-row-micro-tag"),
+                )),
+            ),
+        };
 
     let tag_pills = render_list_row_tag_pills(
         id,
@@ -933,7 +968,7 @@ fn render_clip_row(
         .flex()
         .items_center()
         .gap(px(spx(ui_scale, 5.0)))
-        .child(type_tag_handle)
+        .when_some(inline_micro_tag, |el, tag| el.child(tag))
         .when(summary.has_derived_text(), |el| {
             el.child(derived_badge_pill(false, ui_scale, palette))
         })
@@ -1112,6 +1147,7 @@ fn render_clip_row(
         |shell| {
             shell
                 .when_some(left_checkbox, |el, cb| el.child(cb))
+                .when_some(leading_classic_badge, |el, badge| el.child(badge))
                 .child(
                     div()
                         .flex_1()

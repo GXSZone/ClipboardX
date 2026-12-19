@@ -4,13 +4,15 @@
 
 use std::rc::Rc;
 
-use cbx_model::{AppConfig, DsType, LayoutSpec, ListItemStyle, VaultFilterTab, VaultRowMeta};
+use cbx_model::{
+    AppConfig, BadgeTone, DsType, LayoutSpec, ListItemStyle, VaultFilterTab, VaultRowMeta,
+};
 use cbx_platform::AutofillAction;
 use cbx_ui_primitives::{
     AppIcon, KeycapTone, SeamlessRowGeometry, SegmentClickHandler, SegmentedTrackSpec,
     ThemePalette, app_icon, inter_font_family, is_blind_dragging, keycap_pill, micro_type_tag,
     reset_blind_drag_click_guard, seamless_list_row_shell, segmented_track_bar, spx,
-    was_blind_drag_consumed,
+    type_badge_tile, was_blind_drag_consumed,
 };
 use gpui_kit::prelude::*;
 use gpui_kit::{AnyElement, App, FontWeight, MouseButton, SharedString, div, px};
@@ -302,6 +304,8 @@ fn render_vault_text_col(
     let meta_lh = spx(s, DsType::CAPTION_LH);
     let tag_label = crate::t!("row_tag.account");
 
+    let show_inline_tag = !spec.list_item_style.shows_leading_type_badge();
+
     div()
         .flex_1()
         .min_w_0()
@@ -329,7 +333,16 @@ fn render_vault_text_col(
                 .flex()
                 .items_center()
                 .gap(px(spx(s, 5.0)))
-                .child(micro_type_tag(&tag_label, elevated, None, s, palette))
+                .when(show_inline_tag, |el| {
+                    el.child(micro_type_tag(
+                        &tag_label,
+                        BadgeTone::Purple,
+                        elevated,
+                        None,
+                        s,
+                        palette,
+                    ))
+                })
                 .child(
                     div()
                         .flex_1()
@@ -477,6 +490,17 @@ fn render_slim_vault_row(
         s,
         palette,
     )
+    .when(spec.list_item_style.shows_leading_type_badge(), |el| {
+        el.child(type_badge_tile(
+            "KEY",
+            BadgeTone::Purple,
+            26.0,
+            7.0,
+            9.5,
+            s,
+            palette,
+        ))
+    })
     .child(render_vault_text_col(spec, entry, s, palette))
     .child(right_node)
     .into_any_element()
@@ -498,6 +522,17 @@ fn render_dual_vault_row(
         s,
         palette,
     )
+    .when(spec.list_item_style.shows_leading_type_badge(), |el| {
+        el.child(type_badge_tile(
+            "KEY",
+            BadgeTone::Purple,
+            26.0,
+            7.0,
+            9.5,
+            s,
+            palette,
+        ))
+    })
     .child(render_vault_text_col(spec, entry, s, palette))
     .when(
         !spec.is_active && !spec.is_pointer_hovered && spec.ix < 9,
@@ -579,12 +614,8 @@ mod tests {
     #[test]
     fn property_vault_row_metrics_are_invariant_across_selection_hover_and_lock_states() {
         let ui_scales = [0.85_f32, 1.0, 1.15, 1.25, 1.4];
-        let styles = [
-            ListItemStyle::DefaultTwoLine,
-            ListItemStyle::CompactSingleLine,
-        ];
         for is_slim in [false, true] {
-            for style in styles {
+            for &style in ListItemStyle::ALL {
                 for ui_scale in ui_scales {
                     let anchor = resolve_vault_row_metrics(VaultRowRenderSpec {
                         ix: 0,
