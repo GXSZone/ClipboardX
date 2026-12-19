@@ -293,7 +293,9 @@ pub(crate) fn refresh_desktop_entry_caches_best_effort(apps_dir: &Path) {
     const CACHE_REFRESH_TIMEOUT: Duration = Duration::from_millis(1_200);
 
     fn run_bounded_silent(program: &str, args: &[&std::ffi::OsStr], timeout: Duration) -> bool {
-        let Ok(mut child) = Command::new(program)
+        let mut cmd = Command::new(program);
+        cbx_platform_shared::apply_clean_room_external_child_env(&mut cmd);
+        let Ok(mut child) = cmd
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::null())

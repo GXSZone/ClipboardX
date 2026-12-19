@@ -367,8 +367,23 @@ jobs:
           cat <<'EOF' > AppDir/AppRun
           #!/bin/sh
           HERE="$(dirname "$(readlink -f "$0")")"
+          if [ -z "${CBX_APPIMAGE_LD_GUARD:-}" ]; then
+            export CBX_APPIMAGE_LD_GUARD=1
+            if [ "${LD_LIBRARY_PATH+x}" = "x" ]; then
+              export CBX_HOST_LD_LIBRARY_PATH="$LD_LIBRARY_PATH"
+              export CBX_HOST_LD_LIBRARY_PATH_SET=1
+            else
+              unset CBX_HOST_LD_LIBRARY_PATH
+              export CBX_HOST_LD_LIBRARY_PATH_SET=0
+            fi
+          fi
           if [ -d "$HERE/usr/lib" ]; then
-            export LD_LIBRARY_PATH="${LD_LIBRARY_PATH:+${LD_LIBRARY_PATH}:}$HERE/usr/lib"
+            export CBX_APPIMAGE_LIB_DIR="$HERE/usr/lib"
+            if [ "${CBX_HOST_LD_LIBRARY_PATH_SET:-0}" = "1" ] && [ -n "${CBX_HOST_LD_LIBRARY_PATH:-}" ]; then
+              export LD_LIBRARY_PATH="${CBX_HOST_LD_LIBRARY_PATH}:$HERE/usr/lib"
+            else
+              export LD_LIBRARY_PATH="$HERE/usr/lib"
+            fi
           fi
           exec "$HERE/usr/bin/clipboardx-daemon" "$@"
           EOF

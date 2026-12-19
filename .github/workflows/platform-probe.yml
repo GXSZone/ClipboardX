@@ -7,6 +7,7 @@ on:
       - "crates/platform/**"
       - "crates/cbx-shell-fsm/**"
       - "crates/cbx-app/**"
+      - "tools/linux-build/**"
       - "tools/linux-sandbox/**"
       - ".github/workflows/platform-probe.yml"
 
@@ -23,28 +24,36 @@ env:
 
 jobs:
   linux-sessions:
-    name: Linux X11 + Headless Wayland Smoke
+    name: Linux X11 + Headless Wayland Smoke (GLIBC 2.35 Baseline)
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
 
-      - name: Install Linux X11 & Wayland sandbox packages
+      - name: Install Linux X11 & Wayland sandbox and runtime libraries
         run: |
           sudo apt-get update
-          sudo apt-get install -y \
-            pkg-config libfontconfig1-dev libfreetype-dev \
-            libx11-dev libxkbcommon-dev libxkbcommon-x11-dev \
-            libwayland-dev libxtst-dev \
-            xvfb xauth weston mesa-vulkan-drivers dbus-x11
+          sudo apt-get install -y --no-install-recommends \
+            binutils xvfb xauth x11-xkb-utils dbus-x11 weston mesa-vulkan-drivers libgl1-mesa-dri \
+            libxkbcommon0 libxkbcommon-x11-0 libxcb1 libx11-6 libx11-xcb1 libwayland-client0 \
+            libxtst6 libfontconfig1 libfreetype6
 
       - uses: dtolnay/rust-toolchain@stable
-      - uses: Swatinem/rust-cache@v2
 
-      - name: Build clipboardx and thin daemon binaries
+      - uses: Swatinem/rust-cache@v2
+        with:
+          prefix-key: v3-linux-glibc235-ci-profile
+          key: ${{ hashFiles('Cargo.toml') }}
+          cache-on-failure: true
+
+      - name: Build clipboardx and thin daemon binaries in GLIBC 2.35 baseline container
+        run: bash ./tools/linux-build/build-in-container.sh ci
+
+      - name: Verify Linux GLIBC compatibility ceiling (<= 2.35)
         run: |
-          cargo build -p cbx-app --bin clipboardx
-          cargo build -p cbx-app --bin clipboardx-daemon --no-default-features
+          python3 ./tools/linux-build/verify-glibc-ceiling.py --max 2.35 \
+            ./target/linux-compat/ci/clipboardx \
+            ./target/linux-compat/ci/clipboardx-daemon
 
       - name: Verify X11 and Wayland startup smoke sessions
         timeout-minutes: 5
-        run: bash tools/linux-sandbox/verify-linux-sessions.sh ./target/debug/clipboardx
+        run: bash ./tools/linux-sandbox/verify-linux-sessions.sh ./target/linux-compat/ci/clipboardx

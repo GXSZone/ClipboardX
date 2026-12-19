@@ -405,12 +405,9 @@ fn counterexample_persistent_native_reader_reuses_single_socket_across_selection
                 } else if frame.opcode == DC_OFFER_REQ_RECEIVE {
                     // Nothing needed here; FD test uses WlWireClient recvmsg separately.
                     let _ = frame;
-                } else if frame.opcode == DC_OFFER_REQ_DESTROY {
+                } else if frame.object_id >= 0xFF00_0000 && frame.opcode == DC_OFFER_REQ_DESTROY {
                     destroyed_offers.push(frame.object_id);
                 }
-            }
-            if sync_round >= 4 && destroyed_offers.len() >= 2 {
-                return Ok(destroyed_offers);
             }
             let n = server_sock.read(&mut chunk)?;
             if n == 0 {

@@ -54,7 +54,9 @@ mod linux_imp {
     }
 
     fn run_wl_cmd_bounded(bin: &str, args: &[&str], max_bytes: usize) -> Option<BoundedOutput> {
-        let mut child = Command::new(bin)
+        let mut cmd = Command::new(bin);
+        cbx_platform_shared::apply_clean_room_external_child_env(&mut cmd);
+        let mut child = cmd
             .args(args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
@@ -146,7 +148,9 @@ mod linux_imp {
         args: &[&str],
         payload_bytes: &[u8],
     ) -> Result<(), PlatformError> {
-        let mut child = Command::new("wl-copy")
+        let mut cmd = Command::new("wl-copy");
+        cbx_platform_shared::apply_clean_room_external_child_env(&mut cmd);
+        let mut child = cmd
             .args(args)
             .stdin(Stdio::piped())
             .stdout(Stdio::null())
@@ -216,7 +220,9 @@ mod linux_imp {
         if !wl_paste_supports_watch_flag() {
             return None;
         }
-        let mut child = Command::new("wl-paste")
+        let mut cmd = Command::new("wl-paste");
+        cbx_platform_shared::apply_clean_room_external_child_env(&mut cmd);
+        let mut child = cmd
             .args([
                 "--watch",
                 "sh",

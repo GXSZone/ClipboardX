@@ -463,6 +463,8 @@ fn windows_msvc_cargo_config_enforces_static_crt_and_pe_import_gate() {
 fn linux_appimage_release_workflow_packages_valid_png_diricon() {
     let root = workspace_root();
     let ci_yml = fs::read_to_string(root.join(".github/workflows/ci.yml")).unwrap_or_default();
+    let probe_yml =
+        fs::read_to_string(root.join(".github/workflows/platform-probe.yml")).unwrap_or_default();
     let release_yml =
         fs::read_to_string(root.join(".github/workflows/release.yml")).unwrap_or_default();
     let dockerfile =
@@ -488,12 +490,19 @@ fn linux_appimage_release_workflow_packages_valid_png_diricon() {
                 .is_file()
             && ci_yml.contains("tools/linux-build/build-in-container.sh ci")
             && ci_yml.contains("tools/linux-build/verify-glibc-ceiling.py --max 2.35")
+            && probe_yml.contains("tools/linux-build/build-in-container.sh ci")
+            && probe_yml.contains("tools/linux-build/verify-glibc-ceiling.py --max 2.35")
+            && probe_yml.contains("./target/linux-compat/ci/clipboardx")
             && release_yml.contains("tools/linux-build/build-in-container.sh release")
             && release_yml.contains("tools/linux-build/verify-glibc-ceiling.py --max 2.35")
+            && release_yml.contains("CBX_APPIMAGE_LD_GUARD=1")
+            && release_yml.contains("CBX_HOST_LD_LIBRARY_PATH")
+            && release_yml.contains("CBX_HOST_LD_LIBRARY_PATH_SET")
+            && release_yml.contains("CBX_APPIMAGE_LIB_DIR")
             && release_yml.contains("libxkbcommon-x11-0")
             && release_yml.contains("libxkbcommon0")
             && release_yml.contains("libxcb1"),
-        "Linux CI/Release workflows must build in ubuntu:22.04, enforce GLIBC <= 2.35, and install host smoke runtime libs"
+        "Linux CI, Platform Probe, and Release workflows must build in ubuntu:22.04, enforce GLIBC <= 2.35, preserve pre-AppImage host LD_LIBRARY_PATH, and install host smoke runtime libs"
     );
     assert!(
         release_yml.contains("NSAutoFillRequiresTextContentTypeForOneTimeCodeOnMac"),
