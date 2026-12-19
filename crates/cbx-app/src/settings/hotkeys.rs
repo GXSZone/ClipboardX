@@ -5,7 +5,9 @@
 
 use std::rc::Rc;
 
-use cbx_model::{AppConfig, HotkeyTriggerMode, LayoutSpec, MouseTriggerButton};
+use cbx_model::{
+    AppConfig, HotkeyTriggerMode, LayoutSpec, MouseTriggerButton, QuickPasteHotkeyPrefix,
+};
 use cbx_ui_primitives::{
     ThemePalette, inter_font_family, mono_font_family, reset_blind_drag_click_guard,
     was_blind_drag_consumed,
@@ -18,8 +20,9 @@ use crate::runtime::HotkeySlot;
 
 use super::SettingsView;
 use super::shared::{
-    SegmentedTrackSpec, SettingsTypography, bento_horizontal_card, bento_subcard,
-    bento_switch_card, sec_head, sec_pill_btn, spx, status_banner, two_col_row,
+    SegmentClickHandler, SegmentedTrackSpec, SettingsTypography, bento_horizontal_card,
+    bento_subcard, bento_switch_card, sec_head, sec_pill_btn, segmented_track_bar, spx,
+    status_banner, two_col_row,
 };
 
 impl SettingsView {
@@ -275,6 +278,93 @@ impl SettingsView {
         });
 
         let is_cmd_mod = self.cached_capabilities.primary_modifier_is_command;
+        let quick_paste_prefix = cfg.portable.quick_paste_hotkey_prefix;
+        let quick_paste_section: AnyElement = if self
+            .cached_capabilities
+            .supports_quick_paste_hotkeys
+        {
+            let qp_spec = SegmentedTrackSpec {
+                pill_pad_y: 3.5,
+                pill_pad_x: 6.5,
+                ..SegmentedTrackSpec::settings_compact(s)
+            };
+            let qp_items: Vec<(String, bool, SegmentClickHandler)> = QuickPasteHotkeyPrefix::ALL
+                .iter()
+                .copied()
+                .map(|prefix| {
+                    let label = prefix
+                        .display_label(is_cmd_mod)
+                        .map(str::to_owned)
+                        .unwrap_or_else(|| {
+                            crate::t!("settings.hotkeys.quick_paste_off").into_owned()
+                        });
+                    let handler: SegmentClickHandler =
+                        Rc::new(cx.listener(move |this, _, _, cx| {
+                            this.stop_hotkey_recording();
+                            this.hotkeys.error =
+                                this.runtime.update_quick_paste_hotkey_prefix(prefix).err();
+                            cx.notify();
+                        }));
+                    (label, quick_paste_prefix == prefix, handler)
+                })
+                .collect();
+            let high_conflict_chord = quick_paste_prefix
+                .is_high_conflict()
+                .then(|| quick_paste_prefix.example_chord_range(is_cmd_mod))
+                .flatten();
+            let recommended_chord = QuickPasteHotkeyPrefix::CtrlAlt
+                .example_chord_range(is_cmd_mod)
+                .unwrap_or("Ctrl+Alt+1~9");
+
+            div()
+                .w_full()
+                .debug_selector(|| "quick-paste-hotkeys-section".to_owned())
+                .flex()
+                .flex_col()
+                .gap(px(spx(s, 8.0)))
+                .child(bento_horizontal_card(
+                    &crate::t!("settings.hotkeys.quick_paste_title"),
+                    None,
+                    Some(&crate::t!("settings.hotkeys.quick_paste_sub")),
+                    segmented_track_bar("quick-paste-prefix-seg", qp_spec, bold, qp_items, palette),
+                    10.5,
+                    13.0,
+                    12.0,
+                    s,
+                    palette,
+                ))
+                .when_some(high_conflict_chord, |el, chord| {
+                    el.child(
+                        status_banner(
+                            crate::t!(
+                                "settings.hotkeys.quick_paste_high_conflict_hint",
+                                chord = chord,
+                                recommended = recommended_chord
+                            )
+                            .into_owned(),
+                            palette.accent_amber_soft,
+                            palette.accent_amber_ink,
+                            s,
+                            false,
+                        )
+                        .id("quick-paste-conflict-banner")
+                        .debug_selector(|| "quick-paste-conflict-banner".to_owned()),
+                    )
+                })
+                .into_any_element()
+        } else {
+            status_banner(
+                crate::t!("settings.hotkeys.quick_paste_wayland_hint").into_owned(),
+                palette.accent_blue_soft,
+                palette.accent_blue,
+                s,
+                false,
+            )
+            .id("quick-paste-wayland-banner")
+            .debug_selector(|| "quick-paste-wayland-banner".to_owned())
+            .into_any_element()
+        };
+
         let cheat_rows: &[(&str, &str, &str, &str)] = &[
             (
                 cbx_model::cheatsheet_filter_tab_cycle_label(),
@@ -360,6 +450,7 @@ impl SettingsView {
                 palette,
             ))
             .child(cards_grid)
+            .child(quick_paste_section)
             .when_some(self.hotkeys.error.clone(), |el, err| {
                 el.child(status_banner(
                     err,

@@ -1302,6 +1302,9 @@ impl ShellController {
                 HotkeyEventKind::AdvancePasteQueuePressed => {
                     self.trigger_advance_paste_queue(cx);
                 }
+                HotkeyEventKind::QuickPasteSlot(slot) => {
+                    self.trigger_quick_paste_slot(slot, cx);
+                }
             }
         }
 
@@ -1364,6 +1367,11 @@ impl ShellController {
                 return;
             }
             let worker_state_changed = handle_worker_ui_events(self, &updates, cx);
+            for ev in &updates {
+                if let UiEvent::QuickPasteSlotFromCli(slot) = *ev {
+                    self.trigger_quick_paste_slot(slot, cx);
+                }
+            }
             if updates.contains(&UiEvent::TogglePanelFromCli) {
                 if self.is_full_panel_visible(cx) {
                     self.dismiss_panel_explicitly(360, cx);

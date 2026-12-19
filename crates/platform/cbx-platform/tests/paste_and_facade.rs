@@ -295,11 +295,9 @@ impl InputBackend for MockAll {
     fn send_native_key_tap(&self, _: SimulatedKey) -> Option<Result<(), PlatformError>> {
         Some(Ok(()))
     }
-    fn register_hotkeys(
+    fn register_global_hotkeys(
         &self,
-        _: &str,
-        _: &str,
-        _: &str,
+        _: &cbx_platform_shared::GlobalHotkeySlots,
         _: Option<HotkeyEventKind>,
         _: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {

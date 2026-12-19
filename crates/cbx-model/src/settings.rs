@@ -3,7 +3,8 @@
 use serde::{Deserialize, Serialize};
 
 use crate::{
-    AppPasteRule, LayoutSpec, MouseTriggerButton, OsKind, PlatformCapabilities, ThemeId, ThemeMode,
+    AppPasteRule, LayoutSpec, MouseTriggerButton, OsKind, PlatformCapabilities,
+    QuickPasteHotkeyPrefix, ThemeId, ThemeMode,
 };
 
 /// Supported UI locales.
@@ -506,6 +507,8 @@ pub struct PortablePreferences {
     pub pause_hotkey: String,
     #[serde(default = "default_queue_paste_hotkey")]
     pub queue_paste_hotkey: String,
+    #[serde(default)]
+    pub quick_paste_hotkey_prefix: QuickPasteHotkeyPrefix,
     pub hotkey_trigger_mode: HotkeyTriggerMode,
     #[serde(default = "default_hold_threshold_ms")]
     pub hold_threshold_ms: u64,
@@ -604,6 +607,7 @@ impl PortablePreferences {
             compact_hotkey: default_compact_hotkey(),
             pause_hotkey: default_pause_hotkey(),
             queue_paste_hotkey,
+            quick_paste_hotkey_prefix: QuickPasteHotkeyPrefix::Disabled,
             hotkey_trigger_mode: HotkeyTriggerMode::SmartHybrid,
             hold_threshold_ms: AppConfig::DEFAULT_HOLD_THRESHOLD_MS,
             mouse_trigger_button: MouseTriggerButton::Disabled,

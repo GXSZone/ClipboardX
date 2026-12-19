@@ -17,6 +17,8 @@ pub enum HotkeyEventKind {
     ToggleCompactPressed,
     TogglePausePressed,
     AdvancePasteQueuePressed,
+    /// Out-of-panel global quick-paste shortcut targeting 1-based history slot `1..=9`.
+    QuickPasteSlot(u8),
 }
 
 /// Control keys used by the account vault autofill sequence.
@@ -52,6 +54,8 @@ pub struct NativeTrayLabels {
 pub enum SingleInstanceWakeup {
     Wake,
     Toggle,
+    /// Direct history slot paste (`1..=9`) triggered by CLI `--paste-slot` without opening UI.
+    PasteSlot(u8),
 }
 
 /// OS secret storage port supporting both real OS keyrings, `0o600` local key files, and test doubles.

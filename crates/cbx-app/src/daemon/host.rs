@@ -263,35 +263,19 @@ fn register_daemon_hotkeys(
             DaemonEvent::HotkeyIssueReported(Some(formatted)),
         );
     });
+    let slots = cbx_platform::GlobalHotkeySlots::from_config(cfg);
     if async_portal {
         let input = Arc::clone(&platform.input);
-        let toggle = cfg.portable.toggle_hotkey.clone();
-        let compact = cfg.portable.compact_hotkey.clone();
-        let pause = cfg.portable.pause_hotkey.clone();
-        let queue = cfg.portable.queue_paste_hotkey.clone();
         let proxy = WorkerOwnedHotkeySubscription::spawn(
-            move || {
-                input.register_hotkeys_with_queue(
-                    &toggle,
-                    &compact,
-                    &pause,
-                    Some(&queue),
-                    None,
-                    issue_cb,
-                )
-            },
+            move || input.register_global_hotkeys(&slots, None, issue_cb),
             || {},
         );
         Some(Box::new(proxy))
     } else {
-        match platform.input.register_hotkeys_with_queue(
-            &cfg.portable.toggle_hotkey,
-            &cfg.portable.compact_hotkey,
-            &cfg.portable.pause_hotkey,
-            Some(&cfg.portable.queue_paste_hotkey),
-            None,
-            issue_cb,
-        ) {
+        match platform
+            .input
+            .register_global_hotkeys(&slots, None, issue_cb)
+        {
             Ok(sub) => Some(sub),
             Err(err) => {
                 send_daemon_event(
@@ -656,6 +640,30 @@ pub fn run_thin_daemon(
                     let msg = match sig {
                         SingleInstanceWakeup::Toggle => DaemonToWorkerMsg::TogglePanel,
                         SingleInstanceWakeup::Wake => DaemonToWorkerMsg::ShowPanel,
+                        SingleInstanceWakeup::PasteSlot(slot) => {
+                            let cfg_now = shared_config.load();
+                            if let Err(err) =
+                                crate::host::quick_paste::execute_headless_quick_paste_slot(
+                                    &engine,
+                                    &platform,
+                                    &paste_executor,
+                                    &cfg_now,
+                                    &paths.paste_staging_dir,
+                                    slot,
+                                    None,
+                                    || {
+                                        let _ = event_tx.send(DaemonEvent::HistoryMutated);
+                                    },
+                                )
+                            {
+                                tracing::warn!(
+                                    slot,
+                                    error = %err,
+                                    "daemon CLI quick-paste slot failed"
+                                );
+                            }
+                            continue;
+                        }
                     };
                     let spawn_ctx = WorkerSpawnContext {
                         platform: &platform,
@@ -968,13 +976,9 @@ pub fn run_thin_daemon(
                                     );
                                 }
 
-                                let hotkeys_changed = prev.portable.toggle_hotkey
-                                    != reloaded.portable.toggle_hotkey
-                                    || prev.portable.compact_hotkey
-                                        != reloaded.portable.compact_hotkey
-                                    || prev.portable.pause_hotkey != reloaded.portable.pause_hotkey
-                                    || prev.portable.queue_paste_hotkey
-                                        != reloaded.portable.queue_paste_hotkey;
+                                let hotkeys_changed =
+                                    cbx_platform::GlobalHotkeySlots::from_config(&prev)
+                                        != cbx_platform::GlobalHotkeySlots::from_config(&reloaded);
                                 if hotkeys_changed {
                                     // Drop the previous registration first so old OS bindings never
                                     // collide with the new subscription.
@@ -1007,6 +1011,8 @@ pub fn run_thin_daemon(
                                             prev.portable.pause_hotkey.clone();
                                         reloaded.portable.queue_paste_hotkey =
                                             prev.portable.queue_paste_hotkey.clone();
+                                        reloaded.portable.quick_paste_hotkey_prefix =
+                                            prev.portable.quick_paste_hotkey_prefix;
                                         let _ = config_store.save(&reloaded);
                                     }
                                     hotkey_push_driven =
@@ -1213,6 +1219,27 @@ pub fn run_thin_daemon(
                         && !worker.exiting
                     {
                         let _ = worker.send(&DaemonToWorkerMsg::AdvancePasteQueue);
+                    }
+                }
+                HotkeyEventKind::QuickPasteSlot(slot) => {
+                    let cfg_now = shared_config.load();
+                    if let Err(err) = crate::host::quick_paste::execute_headless_quick_paste_slot(
+                        &engine,
+                        &platform,
+                        &paste_executor,
+                        &cfg_now,
+                        &paths.paste_staging_dir,
+                        slot,
+                        None,
+                        || {
+                            let _ = event_tx.send(DaemonEvent::HistoryMutated);
+                        },
+                    ) {
+                        tracing::warn!(
+                            slot,
+                            error = %err,
+                            "daemon global quick-paste slot failed"
+                        );
                     }
                 }
             }

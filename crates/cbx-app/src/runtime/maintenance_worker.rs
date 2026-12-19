@@ -158,6 +158,9 @@ pub(crate) fn spawn_event_driven_maintenance(deps: MaintenanceDeps) {
                     let ev = match signal {
                         SingleInstanceWakeup::Toggle => UiEvent::TogglePanelFromCli,
                         SingleInstanceWakeup::Wake => UiEvent::ActivateExistingInstance,
+                        SingleInstanceWakeup::PasteSlot(slot) => {
+                            UiEvent::QuickPasteSlotFromCli(slot)
+                        }
                     };
                     let _ = ui_tx.send(ev);
                     trigger_ui_wakeup(&ui_wakeup);

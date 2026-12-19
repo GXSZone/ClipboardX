@@ -262,15 +262,30 @@ pub(crate) fn run_daemon(
     .inspect_err(|err| guard.borrow_mut().mark_startup_failed(&err.to_string()))
 }
 
+pub(crate) fn parse_cli_paste_slot_or_report(args: &[String]) -> Result<Option<u8>, ExitCode> {
+    match daemon::parse_paste_slot_arg(args) {
+        daemon::PasteSlotCliArg::NotProvided => Ok(None),
+        daemon::PasteSlotCliArg::Slot(slot) => Ok(Some(slot)),
+        daemon::PasteSlotCliArg::Invalid => {
+            let _ = writeln!(
+                std::io::stderr(),
+                "ClipboardX: invalid --paste-slot value (expected an integer between 1 and 9)"
+            );
+            Err(ExitCode::FAILURE)
+        }
+    }
+}
+
 pub(crate) fn acquire_or_wake(
     platform: &PlatformBundle,
     toggle_requested: bool,
+    paste_slot: Option<u8>,
 ) -> Option<Box<dyn Send>> {
     let guard = platform.desktop.try_acquire_single_instance();
     if guard.is_none()
         && let Ok(paths) = AppPaths::resolve_default()
     {
-        let sig = wakeup_signal_kind(toggle_requested);
+        let sig = wakeup_signal_kind(toggle_requested, paste_slot);
         if !platform.desktop.send_wakeup_fast(&paths.data_dir, sig) {
             let _ = send_single_instance_wakeup(&paths.data_dir, sig);
         }
@@ -278,8 +293,13 @@ pub(crate) fn acquire_or_wake(
     guard
 }
 
-pub(crate) const fn wakeup_signal_kind(toggle_requested: bool) -> SingleInstanceWakeup {
-    if toggle_requested {
+pub(crate) const fn wakeup_signal_kind(
+    toggle_requested: bool,
+    paste_slot: Option<u8>,
+) -> SingleInstanceWakeup {
+    if let Some(slot) = paste_slot {
+        SingleInstanceWakeup::PasteSlot(slot)
+    } else if toggle_requested {
         SingleInstanceWakeup::Toggle
     } else {
         SingleInstanceWakeup::Wake

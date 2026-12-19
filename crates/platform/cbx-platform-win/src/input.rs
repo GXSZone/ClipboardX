@@ -1,4 +1,4 @@
-//! Windows physical key/mouse polling, atomic `SendInput` paste/key synthesis, four-slot
+//! Windows physical key/mouse polling, atomic `SendInput` paste/key synthesis, table-driven
 //! `global-hotkey` registration, and `WH_KEYBOARD_LL` low-level hook fallback for `Win+*` shortcuts.
 
 #[cfg(target_os = "windows")]
@@ -7,8 +7,8 @@ use cbx_model::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey
 #[cfg(target_os = "windows")]
 use cbx_platform_shared::PassiveOverlayWakeupCallback;
 use cbx_platform_shared::{
-    HotkeyCaptureSubscription, HotkeyRegistrationIssueCallback, HotkeySubscription, InputBackend,
-    PasteShortcut,
+    GlobalHotkeySlots, HotkeyCaptureSubscription, HotkeyRegistrationIssueCallback,
+    HotkeySubscription, InputBackend, PasteShortcut,
 };
 
 /// Windows native implementation of [`InputBackend`].
@@ -831,10 +831,10 @@ mod win_hotkey {
 
     use cbx_model::{HotkeyEventKind, PassivePanelKeyEvent, PlatformError};
     use cbx_platform_shared::{
-        CapturedHotkeyEvent, GlobalHotkeyDispatchSlot, HotkeyCaptureSubscription,
-        HotkeyRegistrationIssueCallback, HotkeySlotSpecsWithQueue, HotkeySubscription,
-        PassiveOverlayWakeupCallback, PlannedHookBinding,
-        plan_and_register_hotkey_slots_with_queue,
+        CapturedHotkeyEvent, GlobalHotkeyDispatchSlot, GlobalHotkeySlots,
+        HotkeyCaptureSubscription, HotkeyRegistrationIssueCallback, HotkeySubscription,
+        PassiveOverlayWakeupCallback, PlannedHookBinding, plan_and_register_global_hotkeys,
+        resolve_hotkey_event,
     };
     use global_hotkey::hotkey::HotKey;
     use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
@@ -1027,10 +1027,7 @@ mod win_hotkey {
 
     struct WinHotkeySubscription {
         _pump: PowerAwareMessagePump,
-        toggle_id: u32,
-        compact_id: u32,
-        pause_id: u32,
-        queue_id: Option<u32>,
+        bindings: Vec<(u32, HotkeyEventKind)>,
         has_hook_bindings: bool,
         hook: Option<WinHotkeyHook>,
         owns_dispatch: AtomicBool,
@@ -1057,17 +1054,8 @@ mod win_hotkey {
                     if ev.state != HotKeyState::Pressed {
                         continue;
                     }
-                    if ev.id == self.toggle_id {
-                        return Some(HotkeyEventKind::TogglePanelPressed);
-                    }
-                    if ev.id == self.compact_id {
-                        return Some(HotkeyEventKind::ToggleCompactPressed);
-                    }
-                    if ev.id == self.pause_id {
-                        return Some(HotkeyEventKind::TogglePausePressed);
-                    }
-                    if self.queue_id == Some(ev.id) {
-                        return Some(HotkeyEventKind::AdvancePasteQueuePressed);
+                    if let Some(kind) = resolve_hotkey_event(&self.bindings, ev.id) {
+                        return Some(kind);
                     }
                 }
             }
@@ -1089,37 +1077,23 @@ mod win_hotkey {
     }
 
     struct HotkeyPumpMeta {
-        toggle_id: u32,
-        compact_id: u32,
-        pause_id: u32,
-        queue_id: Option<u32>,
+        bindings: Vec<(u32, HotkeyEventKind)>,
         hook_bindings: Vec<PlannedHookBinding>,
     }
 
-    pub(super) fn register_hotkeys_with_queue(
-        toggle_spec: &str,
-        compact_spec: &str,
-        pause_spec: &str,
-        queue_spec: Option<&str>,
+    pub(super) fn register_global_hotkeys(
+        slots: &GlobalHotkeySlots,
         required_slot: Option<HotkeyEventKind>,
         on_issue: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
-        let toggle_owned = toggle_spec.to_owned();
-        let compact_owned = compact_spec.to_owned();
-        let pause_owned = pause_spec.to_owned();
-        let queue_owned = queue_spec.map(str::to_owned);
+        let slots_owned = slots.clone();
 
         let (pump, meta) = PowerAwareMessagePump::start("clipboardx-hotkey-pump", move || {
             let manager = GlobalHotKeyManager::new().map_err(|err| {
                 PlatformError::Hotkey(format!("init hotkey manager failed: {err}"))
             })?;
-            let plan = plan_and_register_hotkey_slots_with_queue(
-                HotkeySlotSpecsWithQueue {
-                    toggle: &toggle_owned,
-                    compact: &compact_owned,
-                    pause: &pause_owned,
-                    queue: queue_owned.as_deref(),
-                },
+            let plan = plan_and_register_global_hotkeys(
+                &slots_owned,
                 required_slot,
                 true,
                 &on_issue,
@@ -1133,10 +1107,7 @@ mod win_hotkey {
                 registered: plan.registered,
             });
             let meta = HotkeyPumpMeta {
-                toggle_id: plan.toggle_id,
-                compact_id: plan.compact_id,
-                pause_id: plan.pause_id,
-                queue_id: plan.queue_id,
+                bindings: plan.bindings,
                 hook_bindings: plan.hook_bindings,
             };
             Ok((state, meta))
@@ -1145,10 +1116,7 @@ mod win_hotkey {
         let has_hook_bindings = !meta.hook_bindings.is_empty();
         let sub = WinHotkeySubscription {
             _pump: pump,
-            toggle_id: meta.toggle_id,
-            compact_id: meta.compact_id,
-            pause_id: meta.pause_id,
-            queue_id: meta.queue_id,
+            bindings: meta.bindings,
             has_hook_bindings,
             hook: Some(WinHotkeyHook::start(meta.hook_bindings)?),
             owns_dispatch: AtomicBool::new(false),
@@ -1244,41 +1212,13 @@ impl InputBackend for WinInputBackend {
         Some(sim::send_native_key_tap(key))
     }
 
-    fn register_hotkeys(
+    fn register_global_hotkeys(
         &self,
-        toggle_spec: &str,
-        compact_spec: &str,
-        pause_spec: &str,
+        slots: &GlobalHotkeySlots,
         required_slot: Option<HotkeyEventKind>,
         on_issue: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
-        win_hotkey::register_hotkeys_with_queue(
-            toggle_spec,
-            compact_spec,
-            pause_spec,
-            None,
-            required_slot,
-            on_issue,
-        )
-    }
-
-    fn register_hotkeys_with_queue(
-        &self,
-        toggle_spec: &str,
-        compact_spec: &str,
-        pause_spec: &str,
-        queue_spec: Option<&str>,
-        required_slot: Option<HotkeyEventKind>,
-        on_issue: HotkeyRegistrationIssueCallback,
-    ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
-        win_hotkey::register_hotkeys_with_queue(
-            toggle_spec,
-            compact_spec,
-            pause_spec,
-            queue_spec,
-            required_slot,
-            on_issue,
-        )
+        win_hotkey::register_global_hotkeys(slots, required_slot, on_issue)
     }
 
     fn start_hotkey_capture(
@@ -1341,25 +1281,9 @@ impl InputBackend for WinInputBackend {
         None
     }
 
-    fn register_hotkeys(
+    fn register_global_hotkeys(
         &self,
-        _toggle_spec: &str,
-        _compact_spec: &str,
-        _pause_spec: &str,
-        _required_slot: Option<HotkeyEventKind>,
-        _on_issue: HotkeyRegistrationIssueCallback,
-    ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {
-        Err(PlatformError::Unsupported(
-            "Windows input backend is unavailable on non-Windows targets".to_owned(),
-        ))
-    }
-
-    fn register_hotkeys_with_queue(
-        &self,
-        _toggle_spec: &str,
-        _compact_spec: &str,
-        _pause_spec: &str,
-        _queue_spec: Option<&str>,
+        _slots: &GlobalHotkeySlots,
         _required_slot: Option<HotkeyEventKind>,
         _on_issue: HotkeyRegistrationIssueCallback,
     ) -> Result<Box<dyn HotkeySubscription>, PlatformError> {

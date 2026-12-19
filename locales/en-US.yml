@@ -444,6 +444,11 @@ settings:
     delay_label: "+%{ms}ms"
   hotkeys:
     queue_advance_card: "Advance Sequential Queue"
+    quick_paste_title: "Out-of-Panel Quick Paste (1–9)"
+    quick_paste_sub: "Off by default (zero extra hotkeys); when enabled, press prefix + 1–9 to paste top 9 history items directly (never touches Vault)"
+    quick_paste_off: "Off"
+    quick_paste_high_conflict_hint: "Note: %{chord} commonly collides with browser/editor tab switching; if some digits are occupied, switch to %{recommended}"
+    quick_paste_wayland_hint: "Wayland sessions do not register 9 global hotkeys automatically; bind clipboardx --paste-slot 1 through clipboardx --paste-slot 9 in your compositor shortcuts for instant headless paste"
     mouse_section_title: "Mouse Hold Invocation"
     mouse_trigger_title: "Hold Mouse Button to Summon Near Cursor"
     mouse_trigger_sub: "Triggers only when held stationary past threshold; normal clicks and canvas panning never misfire"

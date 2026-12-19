@@ -12,7 +12,7 @@ use std::time::Duration;
 use auto_launch::AutoLaunchBuilder;
 use cbx_model::{
     CUSTOM_SHADOW_MARGIN_LOGICAL, NativeTrayLabels, OsKind, PlatformError, SingleInstanceWakeup,
-    TrayAction,
+    TrayAction, is_valid_quick_paste_slot, parse_quick_paste_slot,
 };
 
 /// Embedded 64x64 color icon for desktop trays and the standby capsule.
@@ -677,10 +677,14 @@ fn parse_wakeup_payload(raw: &str) -> Option<SingleInstanceWakeup> {
         return None;
     }
     if normalized.eq_ignore_ascii_case("toggle") {
-        Some(SingleInstanceWakeup::Toggle)
-    } else {
-        Some(SingleInstanceWakeup::Wake)
+        return Some(SingleInstanceWakeup::Toggle);
     }
+    if let Some((prefix, rest)) = normalized.split_once(':')
+        && prefix.eq_ignore_ascii_case("paste-slot")
+    {
+        return parse_quick_paste_slot(rest).map(SingleInstanceWakeup::PasteSlot);
+    }
+    Some(SingleInstanceWakeup::Wake)
 }
 
 pub fn send_single_instance_wakeup(
@@ -689,9 +693,18 @@ pub fn send_single_instance_wakeup(
 ) -> io::Result<()> {
     static WAKEUP_TEMP_SEQ: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
     fs::create_dir_all(data_dir)?;
-    let payload = match signal {
-        SingleInstanceWakeup::Wake => "wake",
-        SingleInstanceWakeup::Toggle => "toggle",
+    let payload: String = match signal {
+        SingleInstanceWakeup::Wake => "wake".to_owned(),
+        SingleInstanceWakeup::Toggle => "toggle".to_owned(),
+        SingleInstanceWakeup::PasteSlot(slot) => {
+            if !is_valid_quick_paste_slot(slot) {
+                return Err(io::Error::new(
+                    io::ErrorKind::InvalidInput,
+                    format!("quick-paste slot {slot} out of range 1..=9"),
+                ));
+            }
+            format!("paste-slot:{slot}")
+        }
     };
     let target = wakeup_signal_path(data_dir);
     let seq = WAKEUP_TEMP_SEQ.fetch_add(1, std::sync::atomic::Ordering::Relaxed);

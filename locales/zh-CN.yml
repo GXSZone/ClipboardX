@@ -444,6 +444,11 @@ settings:
     delay_label: "+%{ms}ms"
   hotkeys:
     queue_advance_card: "顺序队列推进粘贴"
+    quick_paste_title: "面板外快捷直贴（1~9）"
+    quick_paste_sub: "默认关闭（零额外占用）；开启后按前缀 + 1~9 直接粘贴历史前 9 条，绝不触碰密码保险箱"
+    quick_paste_off: "关闭"
+    quick_paste_high_conflict_hint: "提示：%{chord} 常与浏览器及编辑器标签页切换快捷键冲突；若部分数字键被占用，建议改用 %{recommended}"
+    quick_paste_wayland_hint: "当前 Wayland 会话不自动注册 9 组全局快捷键；可在桌面合成器中绑定 clipboardx --paste-slot 1 至 clipboardx --paste-slot 9 实现零弹窗直贴"
     mouse_section_title: "鼠标长按快捷呼出"
     mouse_trigger_title: "原地长按鼠标按键呼出面板"
     mouse_trigger_sub: "仅在原地稳按达到阈值时在光标旁弹出，短按点击或拖拽画布零误触"

@@ -332,6 +332,22 @@ impl CoreEngine {
             .collect())
     }
 
+    /// Resolves a 1-based history quick-paste slot (`1..=9`) into its [`ClipItemId`] using the
+    /// canonical unfiltered `FilterTab::All` order (top-pinned first, then newest history),
+    /// strictly excluding encrypted vault entries.
+    pub fn resolve_quick_paste_slot_clip_id(
+        &self,
+        slot: u8,
+    ) -> Result<Option<ClipItemId>, ClipboardXError> {
+        if !cbx_model::is_valid_quick_paste_slot(slot) {
+            return Ok(None);
+        }
+        let idx = usize::from(slot - 1);
+        let rows =
+            self.query_summaries_hybrid(FilterTab::All, None, "", None, usize::from(slot))?;
+        Ok(rows.get(idx).map(|clip| clip.id))
+    }
+
     /// Resolves the exact 0-based index of `id` inside the unfiltered timeline for `tab`.
     pub fn locate_clip_timeline_index(
         &self,

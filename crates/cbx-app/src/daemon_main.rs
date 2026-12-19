@@ -92,12 +92,24 @@ fn main() -> ExitCode {
         return exit_code;
     }
 
+    let paste_slot = match launch::parse_cli_paste_slot_or_report(&cli_args) {
+        Ok(slot) => slot,
+        Err(code) => return code,
+    };
     let toggle_requested = daemon::has_flag(&cli_args, "--toggle");
     let start_minimized = daemon::is_start_minimized_requested(&cli_args, toggle_requested);
 
-    let Some(instance_guard) = launch::acquire_or_wake(&platform, toggle_requested) else {
+    let Some(instance_guard) = launch::acquire_or_wake(&platform, toggle_requested, paste_slot)
+    else {
         return ExitCode::SUCCESS;
     };
+    if paste_slot.is_some() {
+        let _ = writeln!(
+            std::io::stderr(),
+            "ClipboardX is not running; start it first (e.g. `clipboardx --minimized`) before using --paste-slot"
+        );
+        return ExitCode::FAILURE;
+    }
 
     let paths = match AppPaths::reconcile_startup_migration_and_resolve() {
         Ok((paths, _notice)) => paths,

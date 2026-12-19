@@ -14,9 +14,9 @@ pub(crate) mod worker_process;
 
 use std::path::{Path, PathBuf};
 
-pub use cbx_engine::paths::OPEN_SETTINGS_CLI_FLAG;
 use cbx_engine::paths::cli_options;
-use cbx_model::{PlatformCapabilities, SettingsTab};
+pub use cbx_engine::paths::{OPEN_SETTINGS_CLI_FLAG, PASTE_SLOT_CLI_FLAG};
+use cbx_model::{PlatformCapabilities, SettingsTab, parse_quick_paste_slot};
 
 /// CLI flag invoking the ephemeral GPUI UI worker spawned by the resident thin daemon.
 pub const UI_WORKER_CLI_FLAG: &str = "--ui-worker";
@@ -171,6 +171,34 @@ pub fn parse_settings_tab_arg(raw: &str) -> Option<SettingsTab> {
     }
 }
 
+/// Result of parsing `--paste-slot <1-9>` / `--paste-slot=<1-9>` from CLI arguments.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum PasteSlotCliArg {
+    NotProvided,
+    Slot(u8),
+    Invalid,
+}
+
+/// Extracts the last `--paste-slot <1-9>` or `--paste-slot=<1-9>` option in option position.
+pub fn parse_paste_slot_arg(args: &[String]) -> PasteSlotCliArg {
+    let mut last_raw: Option<Option<&str>> = None;
+    for (arg, value) in cli_options(args) {
+        if arg == PASTE_SLOT_CLI_FLAG {
+            last_raw = Some(value);
+        } else if let Some(inline) = arg.strip_prefix("--paste-slot=") {
+            last_raw = Some(Some(inline));
+        }
+    }
+    match last_raw {
+        None => PasteSlotCliArg::NotProvided,
+        Some(Some(raw)) => match parse_quick_paste_slot(raw) {
+            Some(slot) => PasteSlotCliArg::Slot(slot),
+            None => PasteSlotCliArg::Invalid,
+        },
+        Some(None) => PasteSlotCliArg::Invalid,
+    }
+}
+
 /// Immediate read-only CLI query handled before single-instance locking or GUI initialization.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum EarlyCliAction {
@@ -228,6 +256,7 @@ pub fn format_cli_help(bin_name: &str, version: &str) -> String {
          \x20       --silent, --background\n\
          \x20                             Aliases for `--minimized`\n\
          \x20       --toggle              Toggle the main panel of an already-running instance\n\
+         \x20       --paste-slot <1-9>    Paste history slot 1-9 into the active window without opening UI\n\
          \x20       --diagnose            Print a privacy-redacted Markdown environment diagnostic report and exit\n\
          \x20       --install-gnome-extension\n\
          \x20                             Install/update the GNOME Shell Wayland companion bridge extension and exit\n\
@@ -235,7 +264,9 @@ pub fn format_cli_help(bin_name: &str, version: &str) -> String {
          \n\
          EXAMPLES:\n\
          \x20   # Autostart silently on standalone Wayland compositors (Niri / Hyprland / Sway):\n\
-         \x20   {bin_name} --minimized"
+         \x20   {bin_name} --minimized\n\
+         \x20   # Bind a compositor shortcut to paste the 1st history item directly:\n\
+         \x20   {bin_name} --paste-slot 1"
     )
 }
 
@@ -492,5 +523,63 @@ mod tests {
                 "clipboardx-daemon"
             );
         }
+    }
+
+    #[test]
+    fn property_and_counterexample_paste_slot_cli_parsing_accepts_only_1_to_9() {
+        assert_eq!(
+            parse_paste_slot_arg(&["clipboardx".to_owned()]),
+            PasteSlotCliArg::NotProvided
+        );
+        for slot in 1u8..=9 {
+            let separate = vec![
+                "clipboardx".to_owned(),
+                PASTE_SLOT_CLI_FLAG.to_owned(),
+                slot.to_string(),
+            ];
+            assert_eq!(parse_paste_slot_arg(&separate), PasteSlotCliArg::Slot(slot));
+            let inline = vec!["clipboardx".to_owned(), format!("--paste-slot={slot}")];
+            assert_eq!(parse_paste_slot_arg(&inline), PasteSlotCliArg::Slot(slot));
+        }
+
+        // Counterexamples: out-of-range, missing value, or non-numeric values fail cleanly.
+        for bad in [
+            vec!["clipboardx".to_owned(), "--paste-slot".to_owned()],
+            vec![
+                "clipboardx".to_owned(),
+                "--paste-slot".to_owned(),
+                "0".to_owned(),
+            ],
+            vec![
+                "clipboardx".to_owned(),
+                "--paste-slot".to_owned(),
+                "10".to_owned(),
+            ],
+            vec!["clipboardx".to_owned(), "--paste-slot=abc".to_owned()],
+            vec!["clipboardx".to_owned(), "--paste-slot=-1".to_owned()],
+        ] {
+            assert_eq!(parse_paste_slot_arg(&bad), PasteSlotCliArg::Invalid);
+        }
+
+        // Option values after `--` or consumed by `--data-dir` must never trigger `--paste-slot`.
+        let after_terminator = vec![
+            "clipboardx".to_owned(),
+            "--".to_owned(),
+            "--paste-slot".to_owned(),
+            "2".to_owned(),
+        ];
+        assert_eq!(
+            parse_paste_slot_arg(&after_terminator),
+            PasteSlotCliArg::NotProvided
+        );
+        let as_data_dir_value = vec![
+            "clipboardx".to_owned(),
+            "--data-dir".to_owned(),
+            "--paste-slot=2".to_owned(),
+        ];
+        assert_eq!(
+            parse_paste_slot_arg(&as_data_dir_value),
+            PasteSlotCliArg::NotProvided
+        );
     }
 }
