@@ -757,7 +757,7 @@ mod headless_tests {
     use std::rc::Rc;
 
     use cbx_model::{Locale, SettingsTab, UpdateReleaseInfo};
-    use gpui_kit::{AppContext, Modifiers, Styled, TestAppContext, VisualTestContext, px, size};
+    use gpui_kit::{AppContext, Modifiers, TestAppContext, VisualTestContext, px, size};
 
     use crate::headless_ui_tests::{
         IsolatedTestDir, acquire_headless_ui_test_lock, build_test_runtime, click_debug_selector,
@@ -816,7 +816,7 @@ mod headless_tests {
         let handle = cx.open_window(size(px(860.0), px(620.0)), move |window, cx| {
             let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
             *ws_capture.borrow_mut() = Some(view.clone());
-            gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+            cbx_ui_primitives::BorderlessWindowRoot::new(view, window, cx)
         });
         let Some(workspace) = ws_slot.borrow_mut().take() else {
             return;

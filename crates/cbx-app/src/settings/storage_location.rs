@@ -492,7 +492,7 @@ mod tests {
 
         use cbx_engine::AppPaths;
         use cbx_model::SettingsTab;
-        use gpui_kit::{AppContext, Styled, VisualTestContext, px, size};
+        use gpui_kit::{AppContext, VisualTestContext, px, size};
 
         use crate::headless_ui_tests::{IsolatedTestDir, acquire_headless_ui_test_lock};
         use crate::runtime::AppRuntime;
@@ -528,7 +528,7 @@ mod tests {
                     v
                 });
                 *view_capture.borrow_mut() = Some(view.clone());
-                gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+                cbx_ui_primitives::BorderlessWindowRoot::new(view, window, cx)
             });
 
             let mut vcx = VisualTestContext::from_window(handle.into(), cx);

@@ -22,7 +22,7 @@ use crate::focus_driver::focus_raw_handle;
 use crate::history::color_picker::shift_static_pixel_grid;
 use crate::platform_bridge::{
     apply_borderless_window_chrome, capture_protection_supported, global_platform_bundle,
-    resolve_window_role_app_id, restore_borderless_window_decorations,
+    mount_borderless_window_root, resolve_window_role_app_id,
 };
 use crate::runtime::AppRuntime;
 use crate::shell::effect_executor::bump_effect_gen;
@@ -657,7 +657,6 @@ impl ShellController {
 
         cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
         let open_task = cx.open_window(options, move |window, cx| {
-            restore_borderless_window_decorations(window, cx.compositor_name());
             plat_reg.window_focus.register_tray_popup_window();
             let scale = window.scale_factor().max(0.5);
             let pw = (COLOR_LOUPE_VISUAL_WIDTH * scale).round() as i32;
@@ -710,9 +709,7 @@ impl ShellController {
             })
             .detach();
 
-            cx.new(|cx| {
-                gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
-            })
+            mount_borderless_window_root(view, 12.0, window, cx)
         });
 
         let weak_ctrl = self.weak_self.clone();

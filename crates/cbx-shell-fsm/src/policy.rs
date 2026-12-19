@@ -131,17 +131,14 @@ pub fn resolve_main_panel_app_id(compositor_name: &str) -> Option<String> {
 }
 
 /// Returns `true` when borderless transparent GPUI windows must request `WindowDecorations::Client`
-/// during initial `Window::new` construction to avoid Wayland `is_transparent()` bouncing
-/// (`true -> false -> true`) and rebuilding Wgpu/Vulkan pipelines twice on every window open.
-pub fn uses_wayland_initial_client_decorations(compositor_name: &str) -> bool {
-    compositor_name == "Wayland"
-}
-
-/// Returns `true` when `window.request_decorations(WindowDecorations::Server)` should run inside
-/// the `open_window` builder once `background_appearance` is already `Transparent`, keeping
-/// `is_transparent()` continuously `true` (zero pipeline rebuilds) while preventing
-/// `gpui-component`'s `WindowBorder` from adding a duplicate 20px Linux CSD inset.
-pub fn should_restore_server_decorations_after_open(compositor_name: &str) -> bool {
+/// throughout their lifetime on native Wayland.
+///
+/// Keeping `WindowDecorations::Client` permanently on Wayland guarantees two invariants:
+/// 1. `is_transparent()` stays continuously `true` during `Window::new`, preventing redundant
+///    Wgpu/Vulkan pipeline rebuilds.
+/// 2. Compositors implementing `xdg-decoration-unstable-v1` (such as KDE KWin, Hyprland, and Sway)
+///    never draw server-side titlebars or frames around ClipboardX's frameless surfaces.
+pub fn uses_wayland_client_decorations(compositor_name: &str) -> bool {
     compositor_name == "Wayland"
 }
 
@@ -740,12 +737,10 @@ mod tests {
 
     #[test]
     fn borderless_wayland_decoration_policy_scopes_strictly_to_native_wayland() {
-        assert!(uses_wayland_initial_client_decorations("Wayland"));
-        assert!(should_restore_server_decorations_after_open("Wayland"));
+        assert!(uses_wayland_client_decorations("Wayland"));
 
-        for other in ["X11", "headless", "", "Windows", "macOS"] {
-            assert!(!uses_wayland_initial_client_decorations(other));
-            assert!(!should_restore_server_decorations_after_open(other));
+        for other in ["X11", "headless", "", "Windows", "macOS", "wayland"] {
+            assert!(!uses_wayland_client_decorations(other));
         }
     }
 
@@ -1333,6 +1328,18 @@ mod tests {
             } else {
                 assert_eq!(dismiss, input.last_window_focused);
             }
+        }
+    }
+
+    proptest::proptest! {
+        #[test]
+        fn property_wayland_client_decorations_only_targets_exact_wayland_compositor(
+            compositor in "[A-Za-z0-9_\\- ]{0,24}"
+        ) {
+            proptest::prop_assert_eq!(
+                uses_wayland_client_decorations(&compositor),
+                compositor == "Wayland"
+            );
         }
     }
 }

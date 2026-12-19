@@ -31,8 +31,8 @@ use crate::history::overlays::{
     render_standalone_context_menu_card,
 };
 use crate::platform_bridge::{
-    apply_borderless_window_chrome, global_platform_bundle, resolve_window_role_app_id,
-    restore_borderless_window_decorations, uses_strict_os_foreground_focus, window_shadow_margin,
+    apply_borderless_window_chrome, global_platform_bundle, mount_borderless_window_root,
+    resolve_window_role_app_id, uses_strict_os_foreground_focus, window_shadow_margin,
 };
 use crate::runtime::AppRuntime;
 use crate::shell::effect_executor::{bump_effect_gen, schedule_hover_popup_restore_main_focus};
@@ -930,7 +930,6 @@ impl ShellController {
 
         cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
         let open_task = cx.open_window(options, move |window, cx| {
-            restore_borderless_window_decorations(window, cx.compositor_name());
             plat_register.window_focus.register_tray_popup_window();
             let scale = window.scale_factor().max(0.5);
             let pw = (vis_w_log * scale).round() as i32;
@@ -1027,9 +1026,7 @@ impl ShellController {
                     cx,
                 )
             });
-            cx.new(|cx| {
-                gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
-            })
+            mount_borderless_window_root(view, 12.0, window, cx)
         });
 
         let weak_ctrl = self.weak_self.clone();

@@ -175,7 +175,6 @@ mod tests {
     use std::rc::Rc;
 
     use cbx_model::SettingsTab;
-    use gpui_kit::prelude::Styled;
     use gpui_kit::{AppContext, VisualTestContext, px, size};
 
     use super::*;
@@ -208,7 +207,7 @@ mod tests {
         let handle = cx.open_window(size(px(860.0), px(640.0)), move |window, cx| {
             let view = cx.new(|cx| SettingsView::new(rt, Rc::new(|_, _| {}), window, cx));
             *view_capture.borrow_mut() = Some(view.clone());
-            gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+            cbx_ui_primitives::BorderlessWindowRoot::new(view, window, cx)
         });
         let mut vcx = VisualTestContext::from_window(handle.into(), cx);
         let Some(view) = view_slot.borrow().clone() else {

@@ -13,14 +13,14 @@ use cbx_shell_fsm::{
     hover_popup_canvas_size_for, hover_popup_shadow_margin_for, is_panel_initially_focused_for,
     needs_window_active_poll_for, platform_meta_key_label_for, primary_shortcut_modifier_label_for,
     resolve_main_panel_app_id, resolve_panel_focus_for, should_poll_hover_preview_activation_for,
-    should_remember_window_on_launch_for, should_restore_server_decorations_after_open,
-    should_use_toolkit_window_move_for_blind_drag, uses_custom_hover_popup_shadow_for,
-    uses_fixed_hover_popup_canvas_for, uses_wayland_initial_client_decorations,
+    should_remember_window_on_launch_for, should_use_toolkit_window_move_for_blind_drag,
+    uses_custom_hover_popup_shadow_for, uses_fixed_hover_popup_canvas_for,
+    uses_wayland_client_decorations,
 };
-use cbx_ui_primitives::ui_weight_bold_for;
+use cbx_ui_primitives::{BorderlessWindowRoot, ui_weight_bold_for};
 use gpui_kit::{
-    FontWeight, ResizeEdge, Window, WindowBackgroundAppearance, WindowDecorations, WindowKind,
-    WindowOptions,
+    AnyView, App, AppContext, Corners, Entity, FontWeight, ResizeEdge, Window,
+    WindowBackgroundAppearance, WindowDecorations, WindowKind, WindowOptions, px,
 };
 
 /// Returns a process-lifetime shared [`PlatformBundle`] for OS queries, runtime services,
@@ -228,21 +228,18 @@ pub fn resolve_window_role_app_id(compositor_name: &str, role: WindowRole) -> Op
     }
 }
 
-/// Resolves initial `WindowOptions::window_decorations` for borderless transparent GPUI windows.
+/// Resolves `WindowOptions::window_decorations` for borderless transparent GPUI windows.
 ///
-/// On native Wayland, `gpui-pre`'s `Window::new` initializes `WaylandWindowState` with
-/// `decorations = Client, background = Opaque` (building transparent Wgpu pipelines once) and then
-/// calls `request_decorations(options.window_decorations.unwrap_or(Server))` before
-/// `set_background_appearance(options.window_background)`. Requesting `Client` initially on
-/// Wayland keeps `is_transparent()` continuously `true` (avoiding two redundant Vulkan pipeline
-/// rebuilds), while leaving `None` on X11, Windows, and macOS avoids activating `gpui-component`'s
-/// 20px Linux CSD `WindowBorder` inset.
+/// On native Wayland, keeping `WindowDecorations::Client` throughout the window's lifetime both
+/// keeps `is_transparent()` continuously `true` (avoiding redundant Vulkan/Wgpu pipeline rebuilds)
+/// and ensures compositors supporting `xdg-decoration-unstable-v1` (KDE KWin, Hyprland, Sway)
+/// never attach server-side titlebars or window frames. X11, Windows, and macOS leave `None`.
 pub fn resolve_initial_borderless_decorations(compositor_name: &str) -> Option<WindowDecorations> {
-    uses_wayland_initial_client_decorations(compositor_name).then_some(WindowDecorations::Client)
+    uses_wayland_client_decorations(compositor_name).then_some(WindowDecorations::Client)
 }
 
 /// Applies shared borderless transparent chrome options (`titlebar = None`,
-/// `WindowBackgroundAppearance::Transparent`, and Wayland initial `WindowDecorations::Client`).
+/// `WindowBackgroundAppearance::Transparent`, and persistent Wayland `WindowDecorations::Client`).
 pub fn apply_borderless_window_chrome(
     mut options: WindowOptions,
     compositor_name: &str,
@@ -253,13 +250,18 @@ pub fn apply_borderless_window_chrome(
     options
 }
 
-/// Restores `WindowDecorations::Server` on native Wayland once `Window::new` has already applied
-/// `WindowBackgroundAppearance::Transparent`, keeping `is_transparent()` true (zero pipeline
-/// rebuilds) while keeping `gpui_kit::base::Root` on the frameless zero-inset passthrough path.
-pub fn restore_borderless_window_decorations(window: &Window, compositor_name: &str) {
-    if should_restore_server_decorations_after_open(compositor_name) {
-        window.request_decorations(WindowDecorations::Server);
-    }
+/// Mounts `view` inside ClipboardX's unified [`BorderlessWindowRoot`] with zero client inset and
+/// compositor corner radii, bypassing `gpui-component`'s `WindowBorder` 20px Linux CSD inset.
+pub fn mount_borderless_window_root(
+    view: impl Into<AnyView>,
+    corner_radius_logical: f32,
+    window: &mut Window,
+    cx: &mut App,
+) -> Entity<BorderlessWindowRoot> {
+    let clamped_radius = corner_radius_logical.max(0.0);
+    window.set_client_inset(px(0.0));
+    window.set_client_corner_radii(Corners::all(px(clamped_radius)));
+    cx.new(|cx| BorderlessWindowRoot::new(view, window, cx).corner_radius(clamped_radius))
 }
 
 /// Configures a short-lived background helper child process via [`SystemBackend`] without `target_os`.
@@ -363,5 +365,40 @@ mod tests {
 
         let isolated = resolve_runtime_platform_bundle(true);
         assert!(!Arc::ptr_eq(&isolated, global_platform_bundle()));
+    }
+
+    #[gpui_kit::test]
+    fn counterexample_borderless_window_root_keeps_zero_client_inset_without_window_border(
+        cx: &mut gpui_kit::TestAppContext,
+    ) {
+        use gpui_kit::prelude::*;
+        use gpui_kit::{Context, Render, VisualTestContext, div, size};
+
+        struct ProbeSurface;
+        impl Render for ProbeSurface {
+            fn render(&mut self, _: &mut Window, _: &mut Context<'_, Self>) -> impl IntoElement {
+                div()
+                    .debug_selector(|| "borderless-probe-surface".to_owned())
+                    .size_full()
+            }
+        }
+
+        cx.update(cbx_ui_primitives::init_gpui_kit_with_fonts);
+        let handle = cx.open_window(size(px(420.0), px(300.0)), move |window, cx| {
+            let view = cx.new(|_| ProbeSurface);
+            BorderlessWindowRoot::new(view, window, cx).corner_radius(14.0)
+        });
+        let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+        vcx.update(|window, cx| {
+            let _ = window.draw(cx);
+            assert_eq!(window.client_inset(), Some(px(0.0)));
+        });
+        let probe_bounds = vcx
+            .debug_bounds("borderless-probe-surface")
+            .expect("probe surface must render inside BorderlessWindowRoot");
+        assert_eq!(probe_bounds.origin.x, px(0.0));
+        assert_eq!(probe_bounds.origin.y, px(0.0));
+        assert_eq!(probe_bounds.size.width, px(420.0));
+        assert_eq!(probe_bounds.size.height, px(300.0));
     }
 }

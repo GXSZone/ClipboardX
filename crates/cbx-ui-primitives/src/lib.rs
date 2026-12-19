@@ -9,6 +9,7 @@ pub mod controls;
 pub mod spring;
 pub mod theme;
 pub mod tooltip;
+pub mod window_root;
 
 pub use assets::{
     AppAssets, AppIcon, KitIcon, app_icon, brand_app_icon, brand_capsule_mark, kit_icon,
@@ -39,3 +40,4 @@ pub use theme::{
     ui_weight_bold_for,
 };
 pub use tooltip::{COMPACT_TOOLTIP_SHOW_DELAY, CompactTooltipView, build_compact_tooltip};
+pub use window_root::{BorderlessWindowRoot, init_borderless_window_root_keybindings};

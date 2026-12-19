@@ -40,14 +40,13 @@ use cbx_ui_primitives::{
     MotionSpec, arm_hotkey_hold, ensure_embedded_fonts_registered, is_blind_dragging,
     is_hotkey_held, poll_hotkey_physical_release, reset_window_input_arbiter,
 };
-use gpui_kit::prelude::*;
 use gpui_kit::{AnyWindowHandle, App, AppContext, Entity, WindowBounds, WindowOptions, px, size};
 
 use crate::history::{HoverPreviewRequest, HoverPreviewTarget, PanelRequest};
 use crate::image_registry::release_gpu_image;
 use crate::platform_bridge::{
     apply_borderless_window_chrome, effective_blur_behavior, is_panel_initially_focused,
-    main_panel_window_kind, resolve_window_role_app_id, restore_borderless_window_decorations,
+    main_panel_window_kind, mount_borderless_window_root, resolve_window_role_app_id,
     static_capabilities,
 };
 use crate::runtime::{AppRuntime, UiEvent};
@@ -674,7 +673,6 @@ impl ShellController {
         let built_view_capture = Rc::clone(&built_view_slot);
         ensure_embedded_fonts_registered(cx);
         let open_task = cx.open_window(options, move |window, cx| {
-            restore_borderless_window_decorations(window, cx.compositor_name());
             plat_open.window_frame.remember_main_window();
             sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
             let rt = Rc::clone(&runtime);
@@ -696,9 +694,7 @@ impl ShellController {
                 ws
             });
             *built_view_capture.borrow_mut() = Some(view.clone());
-            cx.new(|cx| {
-                gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
-            })
+            mount_borderless_window_root(view, LayoutSpec::WINDOW_RADIUS, window, cx)
         });
 
         let weak_ctrl = self.weak_self.clone();
