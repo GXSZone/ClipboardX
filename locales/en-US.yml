@@ -269,6 +269,8 @@ toast:
   moved_to_favorites: "Moved to ★ Favorites tab"
   timeline_jump_too_deep: "Item sits beyond the %{limit}-item timeline window; current search was preserved"
   drag_skipped_missing_files: "Skipped %{count} missing local file(s) during drag-out"
+  drag_prepare_failed: "Failed to prepare drag-out payload: %{error}"
+  drag_image_thumb_fallback: "Full image unavailable; dragging thumbnail preview instead"
 multi_select:
   selected_count: "%{count} selected"
   select_all_unprotected: "Select Unpinned"
@@ -304,6 +306,7 @@ queue:
   failed_toast: "Could not copy this item to the clipboard. Queue progress was saved. Try again."
   auto_paste_failed_toast: "Auto-paste failed (%{error}). Queue progress was saved. Try again."
   cleared_toast: "Cleared sequential paste queue"
+  clear_failed_toast: "Failed to stop daemon queue recording; current queue kept: %{error}"
 transform:
   panel_title: "Clean & Transform"
   mode_paste: "Paste"

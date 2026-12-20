@@ -269,6 +269,8 @@ toast:
   moved_to_favorites: "已归入「★ 收藏」列表"
   timeline_jump_too_deep: "该记录位于超过 %{limit} 条的深层历史中，已保留当前搜索结果"
   drag_skipped_missing_files: "有 %{count} 个本地文件已移动或删除，已跳过缺失路径"
+  drag_prepare_failed: "准备拖出内容失败：%{error}"
+  drag_image_thumb_fallback: "原图数据不可用，已改用缩略图拖出"
 multi_select:
   selected_count: "已选 %{count} 条"
   select_all_unprotected: "全选未收藏"
@@ -304,6 +306,7 @@ queue:
   failed_toast: "未能将当前条目写入剪贴板，已保留队列进度。请重试。"
   auto_paste_failed_toast: "自动粘贴失败（%{error}），已保留队列进度。请重试。"
   cleared_toast: "已清空并退出顺序粘贴队列"
+  clear_failed_toast: "停止守护进程连续入队录制失败，已保留当前队列：%{error}"
 transform:
   panel_title: "文本清洗与转换"
   mode_paste: "直贴"

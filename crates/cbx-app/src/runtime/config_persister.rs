@@ -18,23 +18,106 @@ const CONFIG_FLUSH_TIMEOUT: Duration = Duration::from_secs(3);
 const SHUTDOWN_CONFIG_FLUSH_TIMEOUT: Duration = Duration::from_millis(1500);
 
 enum ConfigPersistMsg {
-    Save { sync_startup: Option<bool> },
-    SaveWindowState,
+    Wake,
     Flush(mpsc::SyncSender<Result<(), String>>),
+}
+
+#[derive(Debug, Default)]
+struct PersistGenerations {
+    desired_config_gen: u64,
+    persisted_config_gen: u64,
+    desired_window_gen: u64,
+    persisted_window_gen: u64,
+    pending_startup: Option<bool>,
+}
+
+impl PersistGenerations {
+    const fn has_dirty(&self) -> bool {
+        self.desired_config_gen > self.persisted_config_gen
+            || self.desired_window_gen > self.persisted_window_gen
+            || self.pending_startup.is_some()
+    }
+}
+
+/// Persists any unacknowledged config or window-state generations under `persist_lock`.
+/// Advances `persisted_*_gen` only after the corresponding disk write succeeds so transient write
+/// errors remain dirty and are retried/reported on the next flush or mutation.
+fn persist_dirty_generations(
+    config_store: &ConfigStore,
+    config: &Arc<ArcSwap<AppConfig>>,
+    startup_sync: &Arc<dyn Fn(bool) + Send + Sync>,
+    persist_lock: &Arc<Mutex<()>>,
+    generations: &Arc<Mutex<PersistGenerations>>,
+) -> Result<(), String> {
+    let _serial = persist_lock
+        .lock()
+        .map_err(|_| "config persistence lock poisoned".to_owned())?;
+    let (target_config_gen, persisted_config_gen, target_window_gen, persisted_window_gen, startup) = {
+        let mut g = generations
+            .lock()
+            .map_err(|_| "config persistence generation lock poisoned".to_owned())?;
+        let startup = g.pending_startup.take();
+        (
+            g.desired_config_gen,
+            g.persisted_config_gen,
+            g.desired_window_gen,
+            g.persisted_window_gen,
+            startup,
+        )
+    };
+
+    let mut persist_result: Result<(), String> = Ok(());
+    if target_config_gen > persisted_config_gen {
+        let latest = config.load();
+        match config_store.save(&latest) {
+            Ok(()) => {
+                if let Ok(mut g) = generations.lock() {
+                    g.persisted_config_gen = g.persisted_config_gen.max(target_config_gen);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "serial config.toml persistence failed");
+                persist_result = Err(err.to_string());
+            }
+        }
+    }
+    if target_window_gen > persisted_window_gen {
+        let latest = config.load();
+        match config_store.save_window_state(&latest.window) {
+            Ok(()) => {
+                if let Ok(mut g) = generations.lock() {
+                    g.persisted_window_gen = g.persisted_window_gen.max(target_window_gen);
+                }
+            }
+            Err(err) => {
+                tracing::warn!(error = %err, "serial window-state.toml persistence failed");
+                if persist_result.is_ok() {
+                    persist_result = Err(err.to_string());
+                }
+            }
+        }
+    }
+    if let Some(enabled) = startup {
+        startup_sync(enabled);
+    }
+    persist_result
 }
 
 /// Single-threaded serial `config.toml` writer that always snapshots the latest in-memory
 /// [`AppConfig`] before persisting, eliminating out-of-order stale overwrites across concurrent
 /// settings or window updates and supporting deterministic shutdown flushing.
 ///
-/// The background writer thread is spawned lazily on the first [`Self::schedule_save`] call so
-/// short-lived UI workers that never mutate settings incur zero resident writer thread overhead.
+/// Tracks monotonic desired vs. persisted generations so neither a failed worker spawn (`EAGAIN`)
+/// nor a transient disk write error in a prior worker batch can ever be masked as `Ok(())` on a
+/// subsequent [`Self::flush`].
 #[derive(Clone)]
 pub(crate) struct ConfigPersister {
     config_store: ConfigStore,
     config: Arc<ArcSwap<AppConfig>>,
     startup_sync: Arc<dyn Fn(bool) + Send + Sync>,
     tx: Arc<Mutex<Option<Sender<ConfigPersistMsg>>>>,
+    persist_lock: Arc<Mutex<()>>,
+    generations: Arc<Mutex<PersistGenerations>>,
 }
 
 impl ConfigPersister {
@@ -48,10 +131,24 @@ impl ConfigPersister {
             config,
             startup_sync,
             tx: Arc::new(Mutex::new(None)),
+            persist_lock: Arc::new(Mutex::new(())),
+            generations: Arc::new(Mutex::new(PersistGenerations::default())),
         }
     }
 
     fn ensure_worker_tx(&self) -> Option<Sender<ConfigPersistMsg>> {
+        self.ensure_worker_tx_with(|task| {
+            thread::Builder::new()
+                .name("clipboardx-config-writer".to_owned())
+                .spawn(task)
+                .map(|_| ())
+        })
+    }
+
+    fn ensure_worker_tx_with<F>(&self, spawn_worker: F) -> Option<Sender<ConfigPersistMsg>>
+    where
+        F: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    {
         let mut slot = self.tx.lock().ok()?;
         if let Some(existing) = slot.as_ref() {
             return Some(existing.clone());
@@ -60,77 +157,117 @@ impl ConfigPersister {
         let config_store = self.config_store.clone();
         let config = Arc::clone(&self.config);
         let startup_sync = Arc::clone(&self.startup_sync);
-        let spawned = thread::Builder::new()
-            .name("clipboardx-config-writer".to_owned())
-            .spawn(move || {
-                while let Ok(first) = rx.recv() {
-                    let mut should_save_config = false;
-                    let mut should_save_window = false;
-                    let mut pending_startup: Option<bool> = None;
-                    let mut flush_acks = Vec::new();
-
-                    let mut consume = |msg: ConfigPersistMsg| match msg {
-                        ConfigPersistMsg::Save { sync_startup } => {
-                            should_save_config = true;
-                            if sync_startup.is_some() {
-                                pending_startup = sync_startup;
-                            }
-                        }
-                        ConfigPersistMsg::SaveWindowState => {
-                            should_save_window = true;
-                        }
-                        ConfigPersistMsg::Flush(ack) => {
-                            flush_acks.push(ack);
-                        }
-                    };
-                    consume(first);
-                    while let Ok(extra) = rx.try_recv() {
-                        consume(extra);
+        let persist_lock = Arc::clone(&self.persist_lock);
+        let generations = Arc::clone(&self.generations);
+        let task: Box<dyn FnOnce() + Send> = Box::new(move || {
+            while let Ok(first) = rx.recv() {
+                let mut flush_acks = Vec::new();
+                let mut absorb = |msg: ConfigPersistMsg| {
+                    if let ConfigPersistMsg::Flush(ack) = msg {
+                        flush_acks.push(ack);
                     }
-
-                    let mut persist_result: Result<(), String> = Ok(());
-                    if should_save_config {
-                        let latest = config.load();
-                        if let Err(err) = config_store.save(&latest) {
-                            tracing::warn!(error = %err, "serial config.toml persistence failed");
-                            persist_result = Err(err.to_string());
-                        }
-                    } else if should_save_window {
-                        let latest = config.load();
-                        if let Err(err) = config_store.save_window_state(&latest.window) {
-                            tracing::warn!(
-                                error = %err,
-                                "serial window-state.toml persistence failed"
-                            );
-                            persist_result = Err(err.to_string());
-                        }
-                    }
-                    if let Some(enabled) = pending_startup {
-                        startup_sync(enabled);
-                    }
-                    for ack in flush_acks {
-                        let _ = ack.send(persist_result.clone());
-                    }
+                };
+                absorb(first);
+                while let Ok(extra) = rx.try_recv() {
+                    absorb(extra);
                 }
-            });
-        if spawned.is_ok() {
-            *slot = Some(tx.clone());
-            Some(tx)
-        } else {
-            None
+
+                let persist_result = persist_dirty_generations(
+                    &config_store,
+                    &config,
+                    &startup_sync,
+                    &persist_lock,
+                    &generations,
+                );
+                for ack in flush_acks {
+                    let _ = ack.send(persist_result.clone());
+                }
+            }
+        });
+        match spawn_worker(task) {
+            Ok(()) => {
+                *slot = Some(tx.clone());
+                Some(tx)
+            }
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    "failed to spawn config persistence worker thread; falling back to inline save"
+                );
+                None
+            }
         }
+    }
+
+    fn mark_dirty(&self, save_config: bool, save_window_state: bool, sync_startup: Option<bool>) {
+        if let Ok(mut g) = self.generations.lock() {
+            if save_config {
+                g.desired_config_gen = g.desired_config_gen.saturating_add(1);
+            }
+            if save_window_state {
+                g.desired_window_gen = g.desired_window_gen.saturating_add(1);
+            }
+            if sync_startup.is_some() {
+                g.pending_startup = sync_startup;
+            }
+        }
+    }
+
+    fn persist_dirty_inline(&self) -> Result<(), String> {
+        let needs_work = self.generations.lock().is_ok_and(|g| g.has_dirty());
+        if !needs_work {
+            return Ok(());
+        }
+        persist_dirty_generations(
+            &self.config_store,
+            &self.config,
+            &self.startup_sync,
+            &self.persist_lock,
+            &self.generations,
+        )
     }
 
     pub(crate) fn schedule_save(&self, sync_startup: Option<bool>) {
+        self.mark_dirty(true, false, sync_startup);
         if let Some(tx) = self.ensure_worker_tx() {
-            let _ = tx.send(ConfigPersistMsg::Save { sync_startup });
+            if tx.send(ConfigPersistMsg::Wake).is_ok() {
+                return;
+            }
+            if let Ok(mut slot) = self.tx.lock() {
+                *slot = None;
+            }
         }
+        let _ = self.persist_dirty_inline();
     }
 
     pub(crate) fn schedule_window_state_save(&self) {
+        self.mark_dirty(false, true, None);
         if let Some(tx) = self.ensure_worker_tx() {
-            let _ = tx.send(ConfigPersistMsg::SaveWindowState);
+            if tx.send(ConfigPersistMsg::Wake).is_ok() {
+                return;
+            }
+            if let Ok(mut slot) = self.tx.lock() {
+                *slot = None;
+            }
         }
+        let _ = self.persist_dirty_inline();
+    }
+
+    #[cfg(test)]
+    fn schedule_save_with_spawner<F>(&self, sync_startup: Option<bool>, spawn_worker: F)
+    where
+        F: FnOnce(Box<dyn FnOnce() + Send>) -> std::io::Result<()>,
+    {
+        self.mark_dirty(true, false, sync_startup);
+        if let Some(tx) = self.ensure_worker_tx_with(spawn_worker) {
+            if tx.send(ConfigPersistMsg::Wake).is_ok() {
+                return;
+            }
+            if let Ok(mut slot) = self.tx.lock() {
+                *slot = None;
+            }
+        }
+        let _ = self.persist_dirty_inline();
     }
 
     pub(crate) fn flush(&self) -> Result<(), String> {
@@ -144,21 +281,24 @@ impl ConfigPersister {
     }
 
     fn flush_with_timeout(&self, timeout: Duration) -> Result<(), String> {
-        let Some(tx) = self.tx.lock().ok().and_then(|slot| slot.clone()) else {
-            return Ok(());
-        };
-        let (ack_tx, ack_rx) = mpsc::sync_channel(1);
-        tx.send(ConfigPersistMsg::Flush(ack_tx))
-            .map_err(|_| "config persistence worker channel closed".to_owned())?;
-        match ack_rx.recv_timeout(timeout) {
-            Ok(res) => res,
-            Err(mpsc::RecvTimeoutError::Timeout) => {
-                Err("config persistence flush timed out".to_owned())
+        if let Some(tx) = self.tx.lock().ok().and_then(|slot| slot.clone()) {
+            let (ack_tx, ack_rx) = mpsc::sync_channel(1);
+            if tx.send(ConfigPersistMsg::Flush(ack_tx)).is_ok() {
+                return match ack_rx.recv_timeout(timeout) {
+                    Ok(res) => res,
+                    Err(mpsc::RecvTimeoutError::Timeout) => {
+                        Err("config persistence flush timed out".to_owned())
+                    }
+                    Err(mpsc::RecvTimeoutError::Disconnected) => {
+                        Err("config persistence worker disconnected".to_owned())
+                    }
+                };
             }
-            Err(mpsc::RecvTimeoutError::Disconnected) => {
-                Err("config persistence worker disconnected".to_owned())
+            if let Ok(mut slot) = self.tx.lock() {
+                *slot = None;
             }
         }
+        self.persist_dirty_inline()
     }
 
     #[cfg(test)]
@@ -252,6 +392,131 @@ mod tests {
             assert_eq!(cfg.local.vault_timeout_minutes, 25);
             assert!(cfg.portable.show_tray_icon);
         }
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn counterexample_config_persister_handles_worker_spawn_failure_without_silent_loss() {
+        let dir = std::env::temp_dir().join(format!(
+            "cbx_cfg_spawn_fail_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_path = dir.join("config.toml");
+        let store = ConfigStore::new(cfg_path.clone());
+        let shared = Arc::new(ArcSwap::from_pointee(AppConfig::default()));
+        let persister =
+            ConfigPersister::spawn(store.clone(), Arc::clone(&shared), Arc::new(|_| {}));
+
+        // 1. Spawn fails (EAGAIN), disk is writable: inline fallback persists immediately.
+        let mut next = (**shared.load()).clone();
+        next.local.vault_timeout_minutes = 42;
+        shared.store(Arc::new(next));
+        persister.schedule_save_with_spawner(None, |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "EAGAIN",
+            ))
+        });
+        assert!(!persister.is_worker_spawned());
+        assert!(persister.flush().is_ok());
+        assert_eq!(
+            store
+                .load_or_default()
+                .ok()
+                .map(|c| c.local.vault_timeout_minutes),
+            Some(42),
+            "inline fallback must persist config.toml when worker thread spawn fails"
+        );
+
+        // 2. Spawn fails AND config path is blocked by a directory: flush() must return Err, not Ok.
+        let _ = std::fs::remove_file(&cfg_path);
+        assert!(std::fs::create_dir(&cfg_path).is_ok());
+        let mut next2 = (**shared.load()).clone();
+        next2.local.vault_timeout_minutes = 77;
+        shared.store(Arc::new(next2));
+        persister.schedule_save_with_spawner(None, |_| {
+            Err(std::io::Error::new(
+                std::io::ErrorKind::WouldBlock,
+                "EAGAIN",
+            ))
+        });
+        assert!(
+            persister.flush().is_err(),
+            "flush() must report Err when neither worker thread nor inline save persisted changes"
+        );
+
+        // 3. Once path obstruction is cleared, flush() retries and persists cleanly.
+        assert!(std::fs::remove_dir(&cfg_path).is_ok());
+        assert!(persister.flush().is_ok());
+        assert_eq!(
+            store
+                .load_or_default()
+                .ok()
+                .map(|c| c.local.vault_timeout_minutes),
+            Some(77)
+        );
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn counterexample_running_worker_retains_dirty_generation_after_transient_save_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "cbx_cfg_worker_retry_test_{}_{}",
+            std::process::id(),
+            std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let _ = std::fs::create_dir_all(&dir);
+        let cfg_path = dir.join("config.toml");
+        let store = ConfigStore::new(cfg_path.clone());
+        let shared = Arc::new(ArcSwap::from_pointee(AppConfig::default()));
+        let persister =
+            ConfigPersister::spawn(store.clone(), Arc::clone(&shared), Arc::new(|_| {}));
+
+        // 1. Spawn the real worker with an initial successful save.
+        let mut init = (**shared.load()).clone();
+        init.local.vault_timeout_minutes = 11;
+        shared.store(Arc::new(init));
+        persister.schedule_save(None);
+        assert!(persister.flush().is_ok());
+        assert!(persister.is_worker_spawned());
+
+        // 2. Replace config.toml with a non-empty directory so the worker's Save batch fails.
+        assert!(std::fs::remove_file(&cfg_path).is_ok());
+        assert!(std::fs::create_dir(&cfg_path).is_ok());
+        assert!(std::fs::write(cfg_path.join("blocker"), b"x").is_ok());
+
+        let mut updated = (**shared.load()).clone();
+        updated.local.vault_timeout_minutes = 88;
+        shared.store(Arc::new(updated));
+        persister.schedule_save(None);
+
+        // Give the worker thread a moment to process the Save batch on its own, then flush:
+        // flush() must still observe the unpersisted generation and fail while blocked.
+        std::thread::sleep(Duration::from_millis(60));
+        assert!(
+            persister.flush().is_err(),
+            "subsequent flush() must not return Ok while a prior Save batch failed on disk"
+        );
+
+        // 3. Remove the blocking directory and flush again: worker must retry and persist 88.
+        assert!(std::fs::remove_dir_all(&cfg_path).is_ok());
+        assert!(persister.flush().is_ok());
+        assert_eq!(
+            store
+                .load_or_default()
+                .ok()
+                .map(|c| c.local.vault_timeout_minutes),
+            Some(88),
+            "flush() after clearing transient disk obstruction must persist the dirty generation"
+        );
         let _ = std::fs::remove_dir_all(&dir);
     }
 

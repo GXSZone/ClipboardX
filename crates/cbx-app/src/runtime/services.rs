@@ -688,7 +688,33 @@ impl AppRuntime {
     /// asynchronous, cooldown-gated pull can fetch fresh remote items without blocking UI open.
     pub fn notify_panel_summoned_for_sync(&self) {
         if let Some(ref tx) = self.auto_sync_wake_tx {
-            let _ = tx.send(super::sync_worker::AutoSyncSignal::SummonPull);
+            self.notify_panel_summoned_for_sync_via(tx);
+        }
+    }
+
+    pub(super) fn notify_panel_summoned_for_sync_via(
+        &self,
+        tx: &std::sync::mpsc::Sender<super::sync_worker::AutoSyncSignal>,
+    ) {
+        if tx
+            .send(super::sync_worker::AutoSyncSignal::SummonPull)
+            .is_err()
+        {
+            let cfg = self.config.load();
+            if cfg.local.webdav_sync_enabled
+                && cfg.local.webdav_pull_on_summon
+                && !cfg.local.webdav_endpoint_url.trim().is_empty()
+            {
+                tracing::warn!("background WebDAV auto-sync channel disconnected on panel summon");
+                super::sync_worker::record_auto_sync_worker_unavailable(
+                    &self.data_dir,
+                    &self.last_webdav_sync_status,
+                    &self.ui_tx,
+                    &self.ui_wakeup,
+                    cbx_sync::WebDavSyncTrigger::PanelSummon,
+                    "background auto-sync worker unavailable",
+                );
+            }
         }
     }
 
@@ -732,8 +758,23 @@ impl AppRuntime {
     /// clears in-memory derived key / transport caches when endpoint or credentials may have changed.
     pub fn notify_sync_config_changed(&self) {
         self.engine.invalidate_sync_session_cache();
-        if let Some(ref tx) = self.auto_sync_wake_tx {
-            let _ = tx.send(super::sync_worker::AutoSyncSignal::ConfigChanged);
+        if let Some(ref tx) = self.auto_sync_wake_tx
+            && tx
+                .send(super::sync_worker::AutoSyncSignal::ConfigChanged)
+                .is_err()
+        {
+            let cfg = self.config.load();
+            if cfg.local.webdav_sync_enabled && !cfg.local.webdav_endpoint_url.trim().is_empty() {
+                tracing::warn!("background WebDAV auto-sync channel disconnected on config update");
+                super::sync_worker::record_auto_sync_worker_unavailable(
+                    &self.data_dir,
+                    &self.last_webdav_sync_status,
+                    &self.ui_tx,
+                    &self.ui_wakeup,
+                    cbx_sync::WebDavSyncTrigger::AutoPeriodic,
+                    "background auto-sync worker unavailable",
+                );
+            }
         }
     }
 
@@ -847,7 +888,11 @@ impl AppRuntime {
         let wake_tx = self.auto_sync_wake_tx.clone();
         let sink = self.event_sink();
 
-        let _ = std::thread::Builder::new()
+        let last_status_on_err = Arc::clone(&self.last_webdav_sync_status);
+        let data_dir_on_err = self.data_dir.clone();
+        let sink_on_err = self.event_sink();
+
+        if let Err(err) = std::thread::Builder::new()
             .name("clipboardx-manual-webdav-sync".to_owned())
             .spawn(move || {
                 let _guard = busy_guard;
@@ -972,7 +1017,32 @@ impl AppRuntime {
                         sink.notify_ui(UiEvent::UpdateStateChanged);
                     }
                 }
-            });
+            })
+        {
+            tracing::warn!(error = %err, "failed to spawn manual WebDAV sync worker thread");
+            let now_ms = std::time::SystemTime::now()
+                .duration_since(std::time::UNIX_EPOCH)
+                .map(|d| d.as_millis() as i64)
+                .unwrap_or(0);
+            let sync_err =
+                cbx_sync::SyncError::Transport(format!("failed to start sync worker: {err}"));
+            let prev = last_status_on_err.lock().ok().and_then(|g| g.clone());
+            let outcome = cbx_sync::persist_webdav_sync_outcome(
+                &data_dir_on_err,
+                prev.as_ref(),
+                now_ms,
+                cbx_sync::WebDavSyncTrigger::Manual,
+                Err(&sync_err),
+            );
+            if let Ok(mut slot) = last_status_on_err.lock() {
+                *slot = Some(outcome.record);
+            }
+            if emit_toast {
+                sink_on_err.push_toast(cbx_sync::sanitize_sync_error_summary(&sync_err.to_string()));
+            }
+            sink_on_err.notify_ui(UiEvent::UpdateStateChanged);
+            return false;
+        }
         true
     }
 

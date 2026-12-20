@@ -354,6 +354,32 @@ pub(super) struct PreparedNativeDrag {
     data: NativeDragData,
     badge: NativeDragBadgeVisual,
     missing_file_count: usize,
+    used_thumb_fallback: bool,
+}
+
+/// Resolves image PNG bytes for native drag-out, trying `primary_ref` first and falling back to
+/// a distinct readable `thumb_ref` when the primary blob is unavailable on disk.
+fn resolve_image_drag_png_bytes(
+    primary_ref: Option<&str>,
+    thumb_ref: Option<&str>,
+    mut load_blob: impl FnMut(&str) -> Result<Vec<u8>, String>,
+) -> Result<(Vec<u8>, bool), String> {
+    let mut last_err: Option<String> = None;
+    if let Some(primary) = primary_ref {
+        match load_blob(primary) {
+            Ok(bytes) => return Ok((bytes, false)),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    if let Some(thumb) = thumb_ref
+        && primary_ref != Some(thumb)
+    {
+        match load_blob(thumb) {
+            Ok(bytes) => return Ok((bytes, primary_ref.is_some())),
+            Err(err) => last_err = Some(err),
+        }
+    }
+    Err(last_err.unwrap_or_else(|| "image blob reference missing".to_owned()))
 }
 
 /// Filters file paths for native drag-out, retaining remote UNC paths without synchronous
@@ -387,8 +413,15 @@ impl HistoryPanel {
             .count()
     }
 
-    pub(super) fn build_native_drag_payload(&self, id: ClipItemId) -> Option<PreparedNativeDrag> {
-        let item = self.runtime.engine.load_cold_clip(id).ok()?;
+    pub(super) fn build_native_drag_payload(
+        &self,
+        id: ClipItemId,
+    ) -> Result<PreparedNativeDrag, String> {
+        let item = self
+            .runtime
+            .engine
+            .load_cold_clip(id)
+            .map_err(|err| err.to_string())?;
         let badge = build_native_drag_badge(
             item.summary.kind,
             item.summary.subtype,
@@ -398,6 +431,7 @@ impl HistoryPanel {
             &self.palette,
         );
         let mut missing_file_count = 0_usize;
+        let mut used_thumb_fallback = false;
         let data = match item.summary.kind {
             ClipKind::Files => {
                 let filtered = filter_draggable_file_paths(extract_file_paths_from_item(&item));
@@ -409,19 +443,28 @@ impl HistoryPanel {
                 }
             }
             ClipKind::Image => {
-                let hash = item
-                    .primary_blob_ref()
-                    .or(item.summary.thumb_ref.as_deref())?;
-                let png_bytes = self.runtime.engine.load_blob_png(hash).ok()?;
-                let temp_path = write_temp_drag_png(&png_bytes, &format!("clip-{}", id.0)).ok()?;
+                let (png_bytes, fell_back) = resolve_image_drag_png_bytes(
+                    item.primary_blob_ref(),
+                    item.summary.thumb_ref.as_deref(),
+                    |hash| {
+                        self.runtime
+                            .engine
+                            .load_blob_png(hash)
+                            .map_err(|err| err.to_string())
+                    },
+                )?;
+                used_thumb_fallback = fell_back;
+                let temp_path = write_temp_drag_png(&png_bytes, &format!("clip-{}", id.0))
+                    .map_err(|err| err.to_string())?;
                 NativeDragData::Files(vec![temp_path])
             }
             ClipKind::Text | ClipKind::RichText => NativeDragData::Text(item.full_text),
         };
-        Some(PreparedNativeDrag {
+        Ok(PreparedNativeDrag {
             data,
             badge,
             missing_file_count,
+            used_thumb_fallback,
         })
     }
 
@@ -437,10 +480,22 @@ impl HistoryPanel {
             cx.notify();
             return;
         };
-        let Some(prepared) = self.build_native_drag_payload(id) else {
-            drop(guard);
-            cx.notify();
-            return;
+        let prepared = match self.build_native_drag_payload(id) {
+            Ok(prepared) => prepared,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    item_id = id.0,
+                    "failed to prepare native drag-out payload"
+                );
+                self.show_toast(
+                    crate::t!("toast.drag_prepare_failed", error = err).into_owned(),
+                    cx,
+                );
+                drop(guard);
+                cx.notify();
+                return;
+            }
         };
         if prepared.missing_file_count > 0 {
             self.show_toast(
@@ -449,6 +504,11 @@ impl HistoryPanel {
                     count = prepared.missing_file_count
                 )
                 .into_owned(),
+                cx,
+            );
+        } else if prepared.used_thumb_fallback {
+            self.show_toast(
+                crate::t!("toast.drag_image_thumb_fallback").into_owned(),
                 cx,
             );
         }
@@ -852,5 +912,34 @@ mod tests {
         }
 
         let _ = std::fs::remove_dir_all(&tmp_dir);
+    }
+
+    #[test]
+    fn counterexample_image_drag_resolution_falls_back_to_thumb_and_reports_unreadable_errors() {
+        // 1. Primary blob readable: uses primary bytes without fallback flag.
+        let ok_primary = resolve_image_drag_png_bytes(Some("primary"), Some("thumb"), |hash| {
+            Ok(hash.as_bytes().to_vec())
+        });
+        assert_eq!(ok_primary, Ok((b"primary".to_vec(), false)));
+
+        // 2. Primary blob unreadable while distinct thumb blob is readable: falls back explicitly.
+        let fallback = resolve_image_drag_png_bytes(Some("primary"), Some("thumb"), |hash| {
+            if hash == "primary" {
+                Err("primary blob missing".to_owned())
+            } else {
+                Ok(b"thumb-png".to_vec())
+            }
+        });
+        assert_eq!(fallback, Ok((b"thumb-png".to_vec(), true)));
+
+        // 3. Both primary and thumb unreadable: returns structured Err instead of silent None.
+        let both_failed = resolve_image_drag_png_bytes(Some("primary"), Some("thumb"), |hash| {
+            Err(format!("{hash} missing"))
+        });
+        assert!(matches!(both_failed, Err(ref msg) if msg.contains("thumb missing")));
+
+        // 4. Missing references altogether: returns explicit Err.
+        let no_refs = resolve_image_drag_png_bytes(None, None, |_| unreachable!());
+        assert!(no_refs.is_err());
     }
 }

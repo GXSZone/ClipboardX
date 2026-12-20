@@ -92,7 +92,31 @@ impl AppRuntime {
     }
 
     /// Clears all items and disarms continuous recording on the sequential paste queue.
+    /// When continuous recording is active, waits for authoritative host confirmation before
+    /// clearing local queue state so UI and daemon never diverge on IPC failure.
     pub fn clear_sequential_paste_queue(&self) {
+        let _ =
+            self.clear_sequential_paste_queue_with(|| self.host.set_paste_queue_recording(false));
+    }
+
+    pub(crate) fn clear_sequential_paste_queue_with(
+        &self,
+        stop_recording: impl FnOnce() -> Result<(), PlatformError>,
+    ) -> bool {
+        let snap = self.paste_queue_snapshot();
+        if snap.capture_recording
+            && let Err(err) = stop_recording()
+        {
+            tracing::warn!(
+                error = %err,
+                "failed to stop daemon paste queue recording while clearing queue"
+            );
+            self.push_toast(
+                crate::t!("queue.clear_failed_toast", error = err.to_string()).into_owned(),
+            );
+            self.notify_ui(UiEvent::HistoryUpdated);
+            return false;
+        }
         let was_active = self
             .paste_queue
             .lock()
@@ -101,15 +125,13 @@ impl AppRuntime {
                 q.clear();
                 active
             })
-            .unwrap_or(false);
-        if let Err(err) = self.host.set_paste_queue_recording(false) {
-            tracing::warn!(error = %err, "failed to clear daemon paste queue recording flag");
-        }
+            .unwrap_or(snap.is_active());
         self.host.notify_paste_queue_changed(0);
         if was_active {
             self.push_toast(crate::t!("queue.cleared_toast").into_owned());
         }
         self.notify_ui(UiEvent::HistoryUpdated);
+        true
     }
 
     /// Removes a deleted clip ID from the sequential paste queue while keeping its cursor aligned.
@@ -470,6 +492,40 @@ mod tests {
                     }) if item_id == id
                 ));
             }
+        })
+    }
+
+    #[test]
+    fn counterexample_clear_queue_preserves_state_when_stopping_host_recording_fails()
+    -> Result<(), ClipboardXError> {
+        with_queue(|rt| {
+            ingest_text(rt, "recorded-slot", "Editor", 1_700_000_250_000);
+            let id = rt.render_snapshot().clips[0].id;
+            assert!(rt.toggle_sequential_queue_recording_with(|_| Ok(())));
+            assert!(rt.enqueue_captured_clip_for_queue(id));
+            let _ = rt.take_pending_toast();
+
+            // Host fails to acknowledge stopping recording: local queue and recording flag must stay intact.
+            let cleared = rt.clear_sequential_paste_queue_with(|| {
+                Err(PlatformError::Clipboard("broken pipe".into()))
+            });
+            assert!(!cleared);
+            let snap = rt.paste_queue_snapshot();
+            assert!(snap.capture_recording);
+            assert_eq!(snap.badge_fraction(), (1, 1));
+            let toast = rt.take_pending_toast().unwrap_or_default();
+            assert!(toast.contains("broken pipe"), "{toast}");
+            assert_ne!(toast, crate::t!("queue.cleared_toast").into_owned());
+
+            // Control: once host acknowledges stop, queue and recording clear cleanly.
+            assert!(rt.clear_sequential_paste_queue_with(|| Ok(())));
+            let snap_after = rt.paste_queue_snapshot();
+            assert!(!snap_after.capture_recording);
+            assert_eq!(snap_after.total, 0);
+            assert_eq!(
+                rt.take_pending_toast(),
+                Some(crate::t!("queue.cleared_toast").into_owned())
+            );
         })
     }
 }
