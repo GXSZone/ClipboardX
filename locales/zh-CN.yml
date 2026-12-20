@@ -235,6 +235,7 @@ vault:
   totp_secret_placeholder: "Base32 密钥或 otpauth:// 链接..."
   note_card_label: "安全备注"
   autofill_short: "连填"
+  autofill_failed_toast: "自动填充失败：%{error}"
   generate_strong_short: "强 · 生成"
   save_encrypted_btn: "保存加密凭证"
   new_encrypted_title: "新建加密凭证"
@@ -297,8 +298,10 @@ queue:
   clear_btn: "退出队列"
   enqueued_toast: "已加入顺序粘贴队列（共 %{total} 条）· 按 %{hotkey} 逐格粘贴"
   recording_on_toast: "已开启连续复制入队：新复制的条目将自动按序入队"
+  recording_failed_toast: "切换连续复制入队状态失败：%{error}"
   completed_toast: "顺序粘贴队列已全部贴完（共 %{total} 条）"
   failed_toast: "未能将当前条目写入剪贴板，已保留队列进度。请重试。"
+  auto_paste_failed_toast: "自动粘贴失败（%{error}），已保留队列进度。请重试。"
   cleared_toast: "已清空并退出顺序粘贴队列"
 transform:
   panel_title: "文本清洗与转换"

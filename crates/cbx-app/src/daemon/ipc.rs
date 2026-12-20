@@ -156,6 +156,13 @@ pub enum WorkerToDaemonMsg {
         target: Option<ForegroundWindowToken>,
         label: String,
     },
+    /// Synchronously executes foreground verification and auto-paste, acknowledging success or
+    /// failure back to the UI worker so sequential paste queue advancement never outruns delivery.
+    AutoPasteChecked {
+        req_id: u64,
+        target: Option<ForegroundWindowToken>,
+        label: String,
+    },
     VaultAutofill {
         target: Option<ForegroundWindowToken>,
         username: ZeroizedString,
@@ -206,6 +213,7 @@ pub enum WorkerToDaemonMsg {
     },
     /// Synchronizes continuous copy-capture sequential paste queue recording with the daemon.
     SetPasteQueueRecording {
+        req_id: u64,
         enabled: bool,
     },
     /// Synchronously asks the resident thin daemon to exit cleanly so an external self-updater
@@ -462,7 +470,10 @@ mod tests {
             Some(queue_msg)
         );
 
-        let rec_msg = WorkerToDaemonMsg::SetPasteQueueRecording { enabled: true };
+        let rec_msg = WorkerToDaemonMsg::SetPasteQueueRecording {
+            req_id: 9,
+            enabled: true,
+        };
         let encoded_rec = encode_ipc_frame(&rec_msg).unwrap_or_default();
         assert_eq!(
             decode_ipc_frame::<WorkerToDaemonMsg>(&encoded_rec),

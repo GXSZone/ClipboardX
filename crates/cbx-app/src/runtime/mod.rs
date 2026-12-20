@@ -656,8 +656,10 @@ impl AppRuntime {
         let host: Arc<dyn HostClient> = match worker_ipc {
             Some(ipc) => Arc::new(PipeRpcHostClient {
                 ipc,
+                platform: Arc::clone(&platform),
                 engine: engine.clone(),
                 paste_executor: paste_executor.clone(),
+                pending_toast: Arc::clone(&pending_toast),
                 ui_tx: ui_tx.clone(),
                 ui_wakeup: Arc::clone(&ui_wakeup),
             }),

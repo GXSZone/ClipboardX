@@ -9,14 +9,15 @@ use std::sync::mpsc::Sender;
 
 use cbx_engine::CoreEngineActor;
 use cbx_model::{
-    ClipboardPayload, ClipboardWriteBatch, ForegroundWindowToken, PlatformError, VaultEntryId,
+    ClipboardPayload, ClipboardWriteBatch, ForegroundWindowToken, PlatformError, SoundCue,
+    VaultEntryId,
 };
 use cbx_platform::{AutofillAction, CaptureGate, PlatformBundle};
 
-use super::config_persister::ConfigPersister;
+use super::config_persister::{ConfigPersister, push_toast_to_slot};
 use super::maintenance_worker::MaintenanceSignal;
 use super::paste_executor::VaultAutofillRequest;
-use super::{PendingToastSlot, UiEvent, UiWakeupSlot, trigger_ui_wakeup};
+use super::{PendingToastSlot, UiEvent, UiWakeupSlot};
 use crate::daemon::paste_worker::PasteExecutor;
 use std::path::PathBuf;
 
@@ -47,6 +48,14 @@ pub(crate) trait HostClient: Send + Sync {
     /// Dispatches Stage-2 foreground verification and native paste keystroke injection.
     fn dispatch_auto_paste(&self, target: Option<ForegroundWindowToken>, label: &'static str);
 
+    /// Synchronously verifies target focus and dispatches auto-paste, returning an error if
+    /// IPC delivery or native keystroke injection fails.
+    fn dispatch_auto_paste_sync(
+        &self,
+        target: Option<ForegroundWindowToken>,
+        label: &'static str,
+    ) -> Result<(), PlatformError>;
+
     /// Loads `id`'s zeroizing secret off the UI thread and executes credential autofill.
     fn dispatch_vault_autofill(
         &self,
@@ -54,6 +63,7 @@ pub(crate) trait HostClient: Send + Sync {
         target: Option<ForegroundWindowToken>,
         action: AutofillAction,
         restore_clipboard: bool,
+        sound_on_paste: bool,
     );
 
     /// Applies a locally initiated capture pause/resume state transition.
@@ -73,7 +83,7 @@ pub(crate) trait HostClient: Send + Sync {
     ) -> Result<(), String>;
 
     /// Propagates continuous sequential paste-queue recording mode to the authoritative host.
-    fn set_paste_queue_recording(&self, enabled: bool);
+    fn set_paste_queue_recording(&self, enabled: bool) -> Result<(), PlatformError>;
 
     /// Reports the remaining sequential paste-queue badge count to a remote daemon's native capsule.
     fn notify_paste_queue_changed(&self, remaining: usize);
@@ -155,12 +165,26 @@ impl HostClient for DirectHostClient {
         );
     }
 
+    fn dispatch_auto_paste_sync(
+        &self,
+        target: Option<ForegroundWindowToken>,
+        _label: &'static str,
+    ) -> Result<(), PlatformError> {
+        let Some(tok) = target else {
+            return Err(PlatformError::InputSimulation(
+                "no foreground target window for auto-paste".to_owned(),
+            ));
+        };
+        self.platform.verify_and_paste(tok)
+    }
+
     fn dispatch_vault_autofill(
         &self,
         id: VaultEntryId,
         target: Option<ForegroundWindowToken>,
         action: AutofillAction,
         restore_clipboard: bool,
+        sound_on_paste: bool,
     ) {
         self.paste_executor
             .enqueue_vault_autofill(VaultAutofillRequest {
@@ -171,6 +195,7 @@ impl HostClient for DirectHostClient {
                 token: target,
                 action,
                 restore: restore_clipboard,
+                sound_on_paste,
                 toast_slot: Arc::clone(&self.pending_toast),
                 ui_tx: self.ui_tx.clone(),
                 ui_wakeup: Arc::clone(&self.ui_wakeup),
@@ -200,7 +225,9 @@ impl HostClient for DirectHostClient {
         Ok(())
     }
 
-    fn set_paste_queue_recording(&self, _enabled: bool) {}
+    fn set_paste_queue_recording(&self, _enabled: bool) -> Result<(), PlatformError> {
+        Ok(())
+    }
 
     fn notify_paste_queue_changed(&self, _remaining: usize) {}
 
@@ -240,8 +267,10 @@ impl HostClient for DirectHostClient {
 /// Pipe-RPC host implementation backing an ephemeral `--ui-worker` spawned by `clipboardx-daemon`.
 pub(crate) struct PipeRpcHostClient {
     pub(crate) ipc: Arc<WorkerIpcClient>,
+    pub(crate) platform: Arc<PlatformBundle>,
     pub(crate) engine: CoreEngineActor,
     pub(crate) paste_executor: PasteExecutor,
+    pub(crate) pending_toast: PendingToastSlot,
     pub(crate) ui_tx: Sender<UiEvent>,
     pub(crate) ui_wakeup: UiWakeupSlot,
 }
@@ -275,24 +304,58 @@ impl HostClient for PipeRpcHostClient {
         self.ipc.auto_paste(target, label);
     }
 
+    fn dispatch_auto_paste_sync(
+        &self,
+        target: Option<ForegroundWindowToken>,
+        label: &'static str,
+    ) -> Result<(), PlatformError> {
+        self.ipc.auto_paste_checked(target, label)
+    }
+
     fn dispatch_vault_autofill(
         &self,
         id: VaultEntryId,
         target: Option<ForegroundWindowToken>,
         action: AutofillAction,
         restore_clipboard: bool,
+        sound_on_paste: bool,
     ) {
         let ipc = Arc::clone(&self.ipc);
+        let platform = Arc::clone(&self.platform);
         let engine = self.engine.clone();
+        let toast_slot = Arc::clone(&self.pending_toast);
         let ui_tx = self.ui_tx.clone();
         let ui_wakeup = Arc::clone(&self.ui_wakeup);
         self.paste_executor
             .enqueue(move || match engine.load_vault_secret(id) {
-                Ok(secret) => ipc.vault_autofill(target, &secret, action, restore_clipboard),
+                Ok(secret) => {
+                    match ipc.vault_autofill(target, &secret, action, restore_clipboard) {
+                        Ok(()) => {
+                            if sound_on_paste {
+                                platform.system.play_sound_cue(SoundCue::PasteDispatched);
+                            }
+                        }
+                        Err(err) => {
+                            tracing::warn!(error = %err, "vault autofill IPC dispatch failed");
+                            push_toast_to_slot(
+                                &toast_slot,
+                                &ui_tx,
+                                &ui_wakeup,
+                                crate::t!("vault.autofill_failed_toast", error = err.to_string())
+                                    .into_owned(),
+                            );
+                        }
+                    }
+                }
                 Err(err) => {
                     tracing::warn!(error = %err, "vault secret on-demand lookup failed");
-                    let _ = ui_tx.send(UiEvent::HistoryUpdated);
-                    trigger_ui_wakeup(&ui_wakeup);
+                    push_toast_to_slot(
+                        &toast_slot,
+                        &ui_tx,
+                        &ui_wakeup,
+                        crate::t!("vault.autofill_failed_toast", error = err.to_string())
+                            .into_owned(),
+                    );
                 }
             });
     }
@@ -320,8 +383,8 @@ impl HostClient for PipeRpcHostClient {
             .map_err(|err| err.to_string())
     }
 
-    fn set_paste_queue_recording(&self, enabled: bool) {
-        self.ipc.set_paste_queue_recording(enabled);
+    fn set_paste_queue_recording(&self, enabled: bool) -> Result<(), PlatformError> {
+        self.ipc.set_paste_queue_recording(enabled)
     }
 
     fn notify_paste_queue_changed(&self, remaining: usize) {

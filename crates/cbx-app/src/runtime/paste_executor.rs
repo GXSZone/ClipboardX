@@ -31,6 +31,7 @@ pub(super) struct VaultAutofillRequest {
     pub(super) token: Option<ForegroundWindowToken>,
     pub(super) action: AutofillAction,
     pub(super) restore: bool,
+    pub(super) sound_on_paste: bool,
     pub(super) toast_slot: PendingToastSlot,
     pub(super) ui_tx: Sender<UiEvent>,
     pub(super) ui_wakeup: UiWakeupSlot,
@@ -79,6 +80,7 @@ impl PasteExecutor {
             token,
             action,
             restore,
+            sound_on_paste,
             toast_slot,
             ui_tx,
             ui_wakeup,
@@ -88,8 +90,13 @@ impl PasteExecutor {
                 Ok(secret) => secret,
                 Err(err) => {
                     tracing::warn!(error = %err, "vault secret on-demand lookup failed");
-                    let _ = ui_tx.send(UiEvent::HistoryUpdated);
-                    super::trigger_ui_wakeup(&ui_wakeup);
+                    push_toast_to_slot(
+                        &toast_slot,
+                        &ui_tx,
+                        &ui_wakeup,
+                        crate::t!("vault.autofill_failed_toast", error = err.to_string())
+                            .into_owned(),
+                    );
                     return;
                 }
             };
@@ -100,6 +107,9 @@ impl PasteExecutor {
                 );
             match platform.autofill_secret(token, &secret, action, restore) {
                 Ok(()) => {
+                    if sound_on_paste {
+                        platform.system.play_sound_cue(SoundCue::PasteDispatched);
+                    }
                     if degraded_password_copy {
                         confidential_scrubber
                             .arm(&secret.password, platform.clipboard.sequence_number());
@@ -107,11 +117,16 @@ impl PasteExecutor {
                 }
                 Err(err) => {
                     tracing::warn!(error = %err, "vault autofill failed");
-                    if let ClipboardXError::Platform(ref perr) = err
-                        && let Some(msg) = toast_message_for_platform_error(perr)
-                    {
-                        push_toast_to_slot(&toast_slot, &ui_tx, &ui_wakeup, msg);
-                    }
+                    let msg = if let ClipboardXError::Platform(ref perr) = err {
+                        toast_message_for_platform_error(perr).unwrap_or_else(|| {
+                            crate::t!("vault.autofill_failed_toast", error = perr.to_string())
+                                .into_owned()
+                        })
+                    } else {
+                        crate::t!("vault.autofill_failed_toast", error = err.to_string())
+                            .into_owned()
+                    };
+                    push_toast_to_slot(&toast_slot, &ui_tx, &ui_wakeup, msg);
                 }
             }
         });
@@ -360,15 +375,10 @@ impl AppRuntime {
     /// with RAII prior-clipboard snapshot restoration so plaintext passwords never reside in list state.
     pub fn execute_vault_autofill(&self, id: VaultEntryId, action: AutofillAction) {
         let cfg = self.snapshot_config();
-        if cfg.portable.sound_on_paste {
-            self.platform
-                .system
-                .play_sound_cue(SoundCue::PasteDispatched);
-        }
         let restore = cfg.portable.restore_clipboard_after_autofill;
         let token = self.current_foreground_target();
         self.host
-            .dispatch_vault_autofill(id, token, action, restore);
+            .dispatch_vault_autofill(id, token, action, restore, cfg.portable.sound_on_paste);
     }
     /// Executes an out-of-panel `1..=9` history slot paste via the shared zero-GUI pipeline.
     pub(crate) fn execute_quick_paste_slot(

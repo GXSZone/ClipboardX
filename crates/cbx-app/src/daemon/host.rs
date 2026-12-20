@@ -907,6 +907,28 @@ pub fn run_thin_daemon(
                                 }
                             });
                         }
+                        WorkerToDaemonMsg::AutoPasteChecked {
+                            req_id,
+                            target,
+                            label,
+                        } => {
+                            let res = match target {
+                                Some(tok) => platform.verify_and_paste(tok),
+                                None => Err(cbx_model::PlatformError::InputSimulation(
+                                    "no foreground target window for auto-paste".to_owned(),
+                                )),
+                            };
+                            if let Err(ref err) = res {
+                                tracing::warn!(
+                                    action = %label,
+                                    error = %err,
+                                    "daemon checked auto-paste failed"
+                                );
+                            }
+                            if is_current && let Some(worker) = active_worker.as_mut() {
+                                worker.send_ack(req_id, res);
+                            }
+                        }
                         WorkerToDaemonMsg::VaultAutofill {
                             target,
                             username,
@@ -1077,9 +1099,19 @@ pub fn run_thin_daemon(
                             let cfg_now = shared_config.load();
                             capsule_host.set_queue_remaining(remaining, &platform, &cfg_now, &caps);
                         }
-                        WorkerToDaemonMsg::SetPasteQueueRecording { enabled } => {
-                            if let Ok(mut q) = paste_queue.lock() {
-                                q.set_capture_recording(enabled);
+                        WorkerToDaemonMsg::SetPasteQueueRecording { req_id, enabled } => {
+                            let res = paste_queue
+                                .lock()
+                                .map(|mut q| {
+                                    q.set_capture_recording(enabled);
+                                })
+                                .map_err(|_| {
+                                    cbx_model::PlatformError::Clipboard(
+                                        "daemon paste queue lock poisoned".to_owned(),
+                                    )
+                                });
+                            if is_current && let Some(worker) = active_worker.as_mut() {
+                                worker.send_ack(req_id, res);
                             }
                         }
                         WorkerToDaemonMsg::QuitForUpdate { req_id } => {

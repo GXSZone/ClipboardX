@@ -38,17 +38,37 @@ impl AppRuntime {
         total
     }
 
-    /// Toggles continuous copy-capture enqueue mode, returning the new recording flag.
+    /// Toggles continuous copy-capture enqueue mode, updating local state and showing success
+    /// feedback only after the authoritative capture host acknowledges the change.
     pub fn toggle_sequential_queue_recording(&self) -> bool {
+        self.toggle_sequential_queue_recording_with(|enabled| {
+            self.host.set_paste_queue_recording(enabled)
+        })
+    }
+
+    pub(crate) fn toggle_sequential_queue_recording_with(
+        &self,
+        sync_host: impl FnOnce(bool) -> Result<(), PlatformError>,
+    ) -> bool {
+        let current = self.paste_queue_snapshot().capture_recording;
+        let target = !current;
+        if let Err(err) = sync_host(target) {
+            tracing::warn!(
+                error = %err,
+                target,
+                "failed to synchronize sequential paste queue recording state with host"
+            );
+            self.push_toast(
+                crate::t!("queue.recording_failed_toast", error = err.to_string()).into_owned(),
+            );
+            self.notify_ui(UiEvent::HistoryUpdated);
+            return current;
+        }
         let next = self
             .paste_queue
             .lock()
-            .map(|mut q| {
-                let target = !q.snapshot().capture_recording;
-                q.set_capture_recording(target)
-            })
-            .unwrap_or(false);
-        self.host.set_paste_queue_recording(next);
+            .map(|mut q| q.set_capture_recording(target))
+            .unwrap_or(target);
         if next {
             self.push_toast(crate::t!("queue.recording_on_toast").into_owned());
         }
@@ -81,7 +101,9 @@ impl AppRuntime {
                 active
             })
             .unwrap_or(false);
-        self.host.set_paste_queue_recording(false);
+        if let Err(err) = self.host.set_paste_queue_recording(false) {
+            tracing::warn!(error = %err, "failed to clear daemon paste queue recording flag");
+        }
         self.host.notify_paste_queue_changed(0);
         if was_active {
             self.push_toast(crate::t!("queue.cleared_toast").into_owned());
@@ -126,14 +148,33 @@ impl AppRuntime {
         }
     }
 
-    /// Commit progress only after the clipboard accepts the batch. OS paste verification is asynchronous.
+    /// Commit progress only after both clipboard write and (when auto-paste is enabled) target
+    /// paste delivery succeed, keeping the queue head intact for retry on any failure.
     pub fn advance_sequential_paste_queue(&self) -> Result<QueueAdvanceOutcome, ClipboardXError> {
-        self.advance_sequential_paste_queue_with(|batch| self.write_clipboard_batch_checked(batch))
+        self.advance_sequential_paste_queue_with_ops(
+            |batch| self.write_clipboard_batch_checked(batch),
+            |token| {
+                self.host
+                    .dispatch_auto_paste_sync(token, "sequential-queue-paste")
+            },
+        )
     }
 
+    #[cfg(test)]
     pub(crate) fn advance_sequential_paste_queue_with(
         &self,
         write: impl FnOnce(&ClipboardWriteBatch) -> Result<(), PlatformError>,
+    ) -> Result<QueueAdvanceOutcome, ClipboardXError> {
+        self.advance_sequential_paste_queue_with_ops(write, |token| {
+            self.host
+                .dispatch_auto_paste_sync(token, "sequential-queue-paste")
+        })
+    }
+
+    pub(crate) fn advance_sequential_paste_queue_with_ops(
+        &self,
+        write: impl FnOnce(&ClipboardWriteBatch) -> Result<(), PlatformError>,
+        auto_paste: impl FnOnce(Option<cbx_model::ForegroundWindowToken>) -> Result<(), PlatformError>,
     ) -> Result<QueueAdvanceOutcome, ClipboardXError> {
         let queue = || {
             self.paste_queue
@@ -187,6 +228,21 @@ impl AppRuntime {
                 self.push_toast(crate::t!("queue.failed_toast").into_owned());
             })?;
 
+        if cfg.portable.paste_mode == PasteActionMode::AutoPaste && self.capabilities().auto_paste {
+            auto_paste(token).inspect_err(|err| {
+                tracing::warn!(
+                    error = %err,
+                    item_id = item_id.0,
+                    "sequential queue auto-paste failed; keeping current slot"
+                );
+                self.push_toast(
+                    crate::t!("queue.auto_paste_failed_toast", error = err.to_string())
+                        .into_owned(),
+                );
+                self.notify_ui(UiEvent::HistoryUpdated);
+            })?;
+        }
+
         let outcome = {
             let mut q = queue()?;
             if q.peek() != Some(item_id) {
@@ -206,10 +262,6 @@ impl AppRuntime {
             cfg.portable.move_to_top_on_use,
         );
         self.emit_paste_or_copy_sound_cue(&cfg, false);
-        if cfg.portable.paste_mode == PasteActionMode::AutoPaste && self.capabilities().auto_paste {
-            self.host
-                .dispatch_auto_paste(token, "sequential-queue-paste");
-        }
         if let QueueAdvanceOutcome::Completed {
             completed_total, ..
         } = outcome
@@ -334,6 +386,61 @@ mod tests {
                     .lock()
                     .is_ok_and(|q| q.items().last() == Some(&next))
             );
+        })
+    }
+
+    #[test]
+    fn counterexample_recording_toggle_failure_keeps_previous_state_without_success_toast()
+    -> Result<(), ClipboardXError> {
+        with_queue(|rt| {
+            assert!(!rt.paste_queue_snapshot().capture_recording);
+            let after = rt.toggle_sequential_queue_recording_with(|_| {
+                Err(PlatformError::Clipboard("broken pipe".into()))
+            });
+            assert!(!after);
+            assert!(!rt.paste_queue_snapshot().capture_recording);
+            let toast = rt.take_pending_toast().unwrap_or_default();
+            assert!(
+                toast.contains("broken pipe"),
+                "expected error toast on recording IPC failure, got: {toast}"
+            );
+            assert_ne!(toast, crate::t!("queue.recording_on_toast").into_owned());
+        })
+    }
+
+    #[test]
+    fn counterexample_failed_auto_paste_preserves_queue_slot_and_skips_completed_toast()
+    -> Result<(), ClipboardXError> {
+        with_queue(|rt| {
+            rt.update_config(|c| c.portable.paste_mode = PasteActionMode::AutoPaste);
+            ingest_text(rt, "queue-slot-one", "Editor", 1_700_000_201_000);
+            let id = rt.render_snapshot().clips[0].id;
+            rt.enqueue_sequential_paste(vec![id]);
+            let _ = rt.take_pending_toast();
+
+            if rt.capabilities().auto_paste {
+                let err = rt.advance_sequential_paste_queue_with_ops(
+                    |_| Ok(()),
+                    |_| Err(PlatformError::InputSimulation("pipe closed".into())),
+                );
+                assert!(err.is_err());
+                assert_eq!(rt.paste_queue_snapshot().badge_fraction(), (1, 1));
+                let toast = rt.take_pending_toast().unwrap_or_default();
+                assert!(toast.contains("pipe closed"), "{toast}");
+                assert_ne!(
+                    toast,
+                    crate::t!("queue.completed_toast", total = 1).into_owned()
+                );
+
+                let ok = rt.advance_sequential_paste_queue_with_ops(|_| Ok(()), |_| Ok(()));
+                assert!(matches!(
+                    ok,
+                    Ok(QueueAdvanceOutcome::Completed {
+                        item_id,
+                        completed_total: 1
+                    }) if item_id == id
+                ));
+            }
         })
     }
 }

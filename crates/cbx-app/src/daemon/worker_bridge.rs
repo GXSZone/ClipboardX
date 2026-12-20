@@ -296,16 +296,30 @@ impl WorkerIpcClient {
         });
     }
 
+    /// Synchronously dispatches auto-paste to the resident daemon and waits for execution
+    /// acknowledgement so callers like the sequential paste queue only advance on confirmed delivery.
+    pub fn auto_paste_checked(
+        &self,
+        target: Option<ForegroundWindowToken>,
+        label: &str,
+    ) -> Result<(), PlatformError> {
+        self.request_ack(|req_id| WorkerToDaemonMsg::AutoPasteChecked {
+            req_id,
+            target,
+            label: label.to_owned(),
+        })
+    }
+
     pub fn vault_autofill(
         &self,
         target: Option<ForegroundWindowToken>,
         secret: &VaultSecretDetail,
         action: AutofillAction,
         restore_clipboard: bool,
-    ) {
+    ) -> Result<(), PlatformError> {
         let totp_code = (!secret.totp_secret.is_empty())
             .then(|| ZeroizedString::from(secret.totp_secret.as_str()));
-        let _ = self.send_msg(&WorkerToDaemonMsg::VaultAutofill {
+        self.send_msg(&WorkerToDaemonMsg::VaultAutofill {
             target,
             username: ZeroizedString::from(secret.username.as_str()),
             password: ZeroizedString::from(secret.password.as_str()),
@@ -313,7 +327,7 @@ impl WorkerIpcClient {
             auto_submit: secret.auto_submit,
             action_code: encode_autofill_action(action),
             restore_clipboard,
-        });
+        })
     }
 
     pub fn cache_vault_dek(&self, dek: &[u8; 32]) {
@@ -406,9 +420,10 @@ impl WorkerIpcClient {
         let _ = self.send_msg(&WorkerToDaemonMsg::PasteQueueChanged { remaining });
     }
 
-    /// Synchronizes continuous sequential paste-queue copy-capture recording with the resident daemon.
-    pub fn set_paste_queue_recording(&self, enabled: bool) {
-        let _ = self.send_msg(&WorkerToDaemonMsg::SetPasteQueueRecording { enabled });
+    /// Synchronizes continuous sequential paste-queue copy-capture recording with the resident daemon
+    /// and waits for acknowledgement so UI state never diverges from daemon capture behavior.
+    pub fn set_paste_queue_recording(&self, enabled: bool) -> Result<(), PlatformError> {
+        self.request_ack(|req_id| WorkerToDaemonMsg::SetPasteQueueRecording { req_id, enabled })
     }
 
     /// Requests the resident thin daemon to exit immediately after flushing state so a staged
@@ -802,6 +817,82 @@ mod tests {
         );
         assert_eq!(ok_client.relaunch_daemon(None), Ok(()));
         drop(ok_client);
+        let _ = t_ok.join();
+    }
+
+    #[test]
+    fn counterexample_recording_auto_paste_checked_and_vault_autofill_surface_ipc_errors() {
+        let (w2d_tx, w2d_rx) = mpsc::channel::<Vec<u8>>();
+        let (_d2w_tx, d2w_rx) = mpsc::channel::<Vec<u8>>();
+        drop(w2d_rx);
+        let broken = WorkerIpcClient::connect_streams(
+            BufReader::new(ChannelReader::new(d2w_rx)),
+            ChannelWriter { tx: w2d_tx },
+            Arc::new(|_| {}),
+        );
+        let sample_secret = VaultSecretDetail {
+            id: cbx_model::VaultEntryId(1),
+            title: "GitHub".to_owned(),
+            username: "alice".to_owned(),
+            password: "secret".to_owned(),
+            login_url: "https://github.com/login".to_owned(),
+            category: cbx_model::VaultCategory::Work,
+            totp_secret: String::new(),
+            note: String::new(),
+            auto_submit: false,
+        };
+        assert!(broken.set_paste_queue_recording(true).is_err());
+        assert!(broken.auto_paste_checked(None, "seq").is_err());
+        assert!(
+            broken
+                .vault_autofill(None, &sample_secret, AutofillAction::FullSequence, true)
+                .is_err()
+        );
+
+        let (w2d_tx2, w2d_rx2) = mpsc::channel::<Vec<u8>>();
+        let (d2w_tx2, d2w_rx2) = mpsc::channel::<Vec<u8>>();
+        let t_ok = thread::spawn(move || {
+            let mut reader = BufReader::new(ChannelReader::new(w2d_rx2));
+            let mut writer = ChannelWriter { tx: d2w_tx2 };
+            let mut scratch = Vec::new();
+            loop {
+                match read_next_ipc_frame::<_, WorkerToDaemonMsg>(&mut reader, &mut scratch) {
+                    Ok(IpcFrameRead::Frame(WorkerToDaemonMsg::SetPasteQueueRecording {
+                        req_id,
+                        ..
+                    })) => {
+                        let ack = encode_ipc_frame(&DaemonToWorkerMsg::Ack {
+                            req_id,
+                            ok: true,
+                            error: None,
+                        })
+                        .unwrap_or_default();
+                        let _ = writer.write_all(ack.as_bytes());
+                    }
+                    Ok(IpcFrameRead::Frame(WorkerToDaemonMsg::AutoPasteChecked {
+                        req_id, ..
+                    })) => {
+                        let ack = encode_ipc_frame(&DaemonToWorkerMsg::Ack {
+                            req_id,
+                            ok: false,
+                            error: Some("target window lost".to_owned()),
+                        })
+                        .unwrap_or_default();
+                        let _ = writer.write_all(ack.as_bytes());
+                    }
+                    Ok(IpcFrameRead::Eof) | Err(_) => break,
+                    _ => {}
+                }
+            }
+        });
+        let client = WorkerIpcClient::connect_streams(
+            BufReader::new(ChannelReader::new(d2w_rx2)),
+            ChannelWriter { tx: w2d_tx2 },
+            Arc::new(|_| {}),
+        );
+        assert!(client.set_paste_queue_recording(true).is_ok());
+        assert!(client.auto_paste_checked(None, "seq").is_err());
+        drop(client);
         let _ = t_ok.join();
     }
 }

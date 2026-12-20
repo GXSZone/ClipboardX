@@ -235,6 +235,7 @@ vault:
   totp_secret_placeholder: "Base32 secret or otpauth:// URI..."
   note_card_label: "Security Note"
   autofill_short: "Autofill"
+  autofill_failed_toast: "Autofill failed: %{error}"
   generate_strong_short: "Strong · Gen"
   save_encrypted_btn: "Save Encrypted Entry"
   new_encrypted_title: "New Encrypted Credential"
@@ -297,8 +298,10 @@ queue:
   clear_btn: "Exit Queue"
   enqueued_toast: "Queued %{total} items · Press %{hotkey} to paste sequentially"
   recording_on_toast: "Sequential copy-to-queue armed: newly copied items append in order"
+  recording_failed_toast: "Failed to update sequential copy-to-queue state: %{error}"
   completed_toast: "Sequential paste queue finished (%{total} items)"
   failed_toast: "Could not copy this item to the clipboard. Queue progress was saved. Try again."
+  auto_paste_failed_toast: "Auto-paste failed (%{error}). Queue progress was saved. Try again."
   cleared_toast: "Cleared sequential paste queue"
 transform:
   panel_title: "Clean & Transform"
