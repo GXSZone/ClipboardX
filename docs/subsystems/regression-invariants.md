@@ -30,9 +30,11 @@ cargo test --release -p cbx-engine --test perf_benchmarks perf_hot_mutations -- 
 
 [冷热差分测试](../../crates/cbx-engine/tests/invariants_formal.rs) 比较查询结果，并用 246 条记录验证窗口两端的子序列命中。测试范围不保证任意长词或混合直接与模糊命中时的全局等价。
 
-## 启动与重启
+## 启动、双进程 IPC 与重启
 
 [cli_options](../../crates/cbx-engine/src/paths.rs) 由声明式 [ALL_CLI_OPTION_SPECS](../../crates/cbx-model/src/cli_spec.rs) 驱动，跳过可执行文件名，独立的 `--data-dir`、`--open-settings`、`--paste-slot` 与 `--start-macos-update` 各绑定下一词，即使该词以连字符开头；未绑定的 `--` 与内部更新器命令 `--install-macos-update` 结束后续选项解析。目录采用最后一个非空覆盖值。[模式识别](../../crates/cbx-app/src/daemon/mod.rs) 与 [重启参数构造](../../crates/cbx-app/src/daemon/launch.rs) 共用该规则，两个可执行入口复用启动流程。
+
+双进程 stdio 管道在 [ipc.rs](../../crates/cbx-app/src/daemon/ipc.rs) 中统一经 `read_next_ipc_frame` 按原始字节流扫描（上限 `MAX_IPC_FRAME_BYTES = 32 MiB`，退出前零化缓冲），过滤图形/输入法驱动向 `stdout` 混入的任意非 UTF-8 字节而不切断管道。原地替换二进制或 Linux AppImage 的自更新统一返回 `UpdateApplyOutcome::SwappedPendingExitRelaunch`，由宿主在依次释放 `startup_guard`（`update-session.lock`）、`log_guard` 与 `instance_guard`（单实例锁）后，经 `relaunch_if_requested` 剥离 `.cbx-prev` 备份后缀并恢复 Clean-Room 宿主动态库环境再拉起继任进程。
 
 ## 顺序粘贴队列
 

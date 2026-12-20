@@ -6,6 +6,7 @@
 
 use std::collections::HashMap;
 use std::io::{self, BufRead, BufReader, Write};
+use std::path::Path;
 use std::sync::atomic::{AtomicU64, Ordering};
 use std::sync::mpsc::{self, SyncSender};
 use std::sync::{Arc, Mutex};
@@ -17,11 +18,11 @@ use cbx_model::{
     VaultSecretDetail,
 };
 use cbx_platform::AutofillAction;
-use zeroize::{Zeroize, Zeroizing};
+use zeroize::Zeroizing;
 
 use super::ipc::{
-    DaemonToWorkerMsg, WorkerToDaemonMsg, ZeroizedString, decode_dek_hex, decode_ipc_frame,
-    encode_autofill_action, encode_dek_hex, encode_ipc_frame,
+    DaemonToWorkerMsg, IpcFrameRead, WorkerToDaemonMsg, ZeroizedString, decode_dek_hex,
+    encode_autofill_action, encode_dek_hex, encode_ipc_frame, read_next_ipc_frame,
 };
 
 const RPC_ACK_TIMEOUT: Duration = Duration::from_millis(2_000);
@@ -88,12 +89,11 @@ impl WorkerIpcClient {
         let _ = thread::Builder::new()
             .name("clipboardx-worker-ipc-rx".to_owned())
             .spawn(move || {
-                let mut line = String::new();
+                let mut scratch = Vec::with_capacity(1024);
                 loop {
-                    line.zeroize();
-                    match reader.read_line(&mut line) {
-                        Ok(0) => {
-                            line.zeroize();
+                    match read_next_ipc_frame::<_, DaemonToWorkerMsg>(&mut reader, &mut scratch) {
+                        Ok(IpcFrameRead::IgnoredNoise) => continue,
+                        Ok(IpcFrameRead::Eof) | Err(_) => {
                             on_push(WorkerPushEvent::ParentDisconnected);
                             if let Ok(mut state) = pending_reader.lock() {
                                 state.disconnected = true;
@@ -101,97 +101,81 @@ impl WorkerIpcClient {
                             }
                             break;
                         }
-                        Ok(_) => {
-                            let decoded_msg = decode_ipc_frame::<DaemonToWorkerMsg>(&line);
-                            line.zeroize();
-                            let Some(msg) = decoded_msg else {
-                                continue;
-                            };
-                            match msg {
-                                DaemonToWorkerMsg::Ack { req_id, ok, error } => {
-                                    let reply = if ok {
-                                        Ok(())
-                                    } else {
-                                        Err(PlatformError::Clipboard(error.unwrap_or_else(|| {
-                                            "daemon clipboard operation failed".to_owned()
-                                        })))
-                                    };
-                                    if let Ok(mut state) = pending_reader.lock()
-                                        && let Some(tx) = state.waiters.remove(&req_id)
-                                    {
-                                        let _ = tx.send(PendingReply::Ack(reply));
-                                    }
-                                }
-                                DaemonToWorkerMsg::VaultDekReply {
-                                    req_id,
-                                    dek_hex,
-                                    remaining_ttl_ms,
-                                } => {
-                                    let decoded = dek_hex
-                                        .as_deref()
-                                        .and_then(decode_dek_hex)
-                                        .map(|dek| (dek, remaining_ttl_ms));
-                                    if let Ok(mut state) = pending_reader.lock()
-                                        && let Some(tx) = state.waiters.remove(&req_id)
-                                    {
-                                        let _ = tx.send(PendingReply::VaultDek(decoded));
-                                    }
-                                }
-                                DaemonToWorkerMsg::VaultLocked => {
-                                    on_push(WorkerPushEvent::VaultLocked);
-                                }
-                                DaemonToWorkerMsg::ShowPanel => {
-                                    on_push(WorkerPushEvent::ShowPanel);
-                                }
-                                DaemonToWorkerMsg::TogglePanel => {
-                                    on_push(WorkerPushEvent::TogglePanel);
-                                }
-                                DaemonToWorkerMsg::TogglePanelReleased => {
-                                    on_push(WorkerPushEvent::TogglePanelReleased);
-                                }
-                                DaemonToWorkerMsg::ToggleCompact => {
-                                    on_push(WorkerPushEvent::ToggleCompact);
-                                }
-                                DaemonToWorkerMsg::AdvancePasteQueue => {
-                                    on_push(WorkerPushEvent::AdvancePasteQueue);
-                                }
-                                DaemonToWorkerMsg::QueueClipCaptured { item_id } => {
-                                    on_push(WorkerPushEvent::QueueClipCaptured(item_id));
-                                }
-                                DaemonToWorkerMsg::HotkeyIssue { message } => {
-                                    on_push(WorkerPushEvent::HotkeyIssue(message));
-                                }
-                                DaemonToWorkerMsg::OpenSettings { tab } => {
-                                    on_push(WorkerPushEvent::OpenSettings(tab));
-                                }
-                                DaemonToWorkerMsg::HistoryUpdated => {
-                                    on_push(WorkerPushEvent::HistoryUpdated);
-                                }
-                                DaemonToWorkerMsg::PausedChanged { paused } => {
-                                    on_push(WorkerPushEvent::PausedChanged(paused));
-                                }
-                                DaemonToWorkerMsg::IgnoreNextCopyChanged { armed } => {
-                                    on_push(WorkerPushEvent::IgnoreNextCopyChanged(armed));
-                                }
-                                DaemonToWorkerMsg::Shutdown => {
-                                    on_push(WorkerPushEvent::Shutdown);
-                                    if let Ok(mut state) = pending_reader.lock() {
-                                        state.disconnected = true;
-                                        state.waiters.clear();
-                                    }
-                                    break;
+                        Ok(IpcFrameRead::Frame(msg)) => match msg {
+                            DaemonToWorkerMsg::Ack { req_id, ok, error } => {
+                                let reply = if ok {
+                                    Ok(())
+                                } else {
+                                    Err(PlatformError::Clipboard(error.unwrap_or_else(|| {
+                                        "daemon clipboard operation failed".to_owned()
+                                    })))
+                                };
+                                if let Ok(mut state) = pending_reader.lock()
+                                    && let Some(tx) = state.waiters.remove(&req_id)
+                                {
+                                    let _ = tx.send(PendingReply::Ack(reply));
                                 }
                             }
-                        }
-                        Err(_) => {
-                            line.zeroize();
-                            on_push(WorkerPushEvent::ParentDisconnected);
-                            if let Ok(mut state) = pending_reader.lock() {
-                                state.disconnected = true;
-                                state.waiters.clear();
+                            DaemonToWorkerMsg::VaultDekReply {
+                                req_id,
+                                dek_hex,
+                                remaining_ttl_ms,
+                            } => {
+                                let decoded = dek_hex
+                                    .as_deref()
+                                    .and_then(decode_dek_hex)
+                                    .map(|dek| (dek, remaining_ttl_ms));
+                                if let Ok(mut state) = pending_reader.lock()
+                                    && let Some(tx) = state.waiters.remove(&req_id)
+                                {
+                                    let _ = tx.send(PendingReply::VaultDek(decoded));
+                                }
                             }
-                            break;
-                        }
+                            DaemonToWorkerMsg::VaultLocked => {
+                                on_push(WorkerPushEvent::VaultLocked);
+                            }
+                            DaemonToWorkerMsg::ShowPanel => {
+                                on_push(WorkerPushEvent::ShowPanel);
+                            }
+                            DaemonToWorkerMsg::TogglePanel => {
+                                on_push(WorkerPushEvent::TogglePanel);
+                            }
+                            DaemonToWorkerMsg::TogglePanelReleased => {
+                                on_push(WorkerPushEvent::TogglePanelReleased);
+                            }
+                            DaemonToWorkerMsg::ToggleCompact => {
+                                on_push(WorkerPushEvent::ToggleCompact);
+                            }
+                            DaemonToWorkerMsg::AdvancePasteQueue => {
+                                on_push(WorkerPushEvent::AdvancePasteQueue);
+                            }
+                            DaemonToWorkerMsg::QueueClipCaptured { item_id } => {
+                                on_push(WorkerPushEvent::QueueClipCaptured(item_id));
+                            }
+                            DaemonToWorkerMsg::HotkeyIssue { message } => {
+                                on_push(WorkerPushEvent::HotkeyIssue(message));
+                            }
+                            DaemonToWorkerMsg::OpenSettings { tab } => {
+                                on_push(WorkerPushEvent::OpenSettings(tab));
+                            }
+                            DaemonToWorkerMsg::HistoryUpdated => {
+                                on_push(WorkerPushEvent::HistoryUpdated);
+                            }
+                            DaemonToWorkerMsg::PausedChanged { paused } => {
+                                on_push(WorkerPushEvent::PausedChanged(paused));
+                            }
+                            DaemonToWorkerMsg::IgnoreNextCopyChanged { armed } => {
+                                on_push(WorkerPushEvent::IgnoreNextCopyChanged(armed));
+                            }
+                            DaemonToWorkerMsg::Shutdown => {
+                                on_push(WorkerPushEvent::Shutdown);
+                                if let Ok(mut state) = pending_reader.lock() {
+                                    state.disconnected = true;
+                                    state.waiters.clear();
+                                }
+                                break;
+                            }
+                        },
                     }
                 }
             });
@@ -408,8 +392,15 @@ impl WorkerIpcClient {
         let _ = self.send_msg(&WorkerToDaemonMsg::QuitDaemon);
     }
 
-    pub fn relaunch_daemon(&self) {
-        let _ = self.send_msg(&WorkerToDaemonMsg::RelaunchDaemon);
+    /// Synchronously arms a clean post-lock-release relaunch on the resident thin daemon (with an
+    /// optional swapped target executable/AppImage path) and waits for daemon acknowledgment
+    /// before the worker exits.
+    pub fn relaunch_daemon(&self, target_exe: Option<&Path>) {
+        let target_str = target_exe.map(|p| p.to_string_lossy().into_owned());
+        let _ = self.request_ack(|req_id| WorkerToDaemonMsg::RelaunchDaemon {
+            req_id,
+            target_exe: target_str,
+        });
     }
 }
 
@@ -483,49 +474,44 @@ mod tests {
         let daemon_thread = thread::spawn(move || {
             let mut reader = BufReader::new(ChannelReader::new(w2d_rx));
             let mut writer = ChannelWriter { tx: d2w_tx };
-            let mut line = String::new();
-            // Inject stray Vulkan/Mesa driver noise before real replies.
-            let _ = writer.write_all(b"MESA-INTEL: warning: simulated stdout noise\n");
+            let mut scratch = Vec::new();
+            // Inject stray non-UTF-8 + Vulkan/Mesa driver noise before real replies.
+            let _ = writer.write_all(b"\xff\xfeMESA-INTEL: warning: non-utf8 stdout noise\n");
             let _ = writer.write_all(b"CBX_IPC_V1:{truncated-json\n");
             loop {
-                line.clear();
-                match reader.read_line(&mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let Some(msg) = decode_ipc_frame::<WorkerToDaemonMsg>(&line) else {
-                            continue;
-                        };
-                        match msg {
-                            WorkerToDaemonMsg::AutoPaste { label, .. } => {
-                                if let Ok(mut log) = daemon_log.lock() {
-                                    log.push(format!("auto_paste:{label}"));
-                                }
+                match read_next_ipc_frame::<_, WorkerToDaemonMsg>(&mut reader, &mut scratch) {
+                    Ok(IpcFrameRead::IgnoredNoise) => continue,
+                    Ok(IpcFrameRead::Eof) | Err(_) => break,
+                    Ok(IpcFrameRead::Frame(msg)) => match msg {
+                        WorkerToDaemonMsg::AutoPaste { label, .. } => {
+                            if let Ok(mut log) = daemon_log.lock() {
+                                log.push(format!("auto_paste:{label}"));
                             }
-                            WorkerToDaemonMsg::ReloadConfig => {
-                                if let Ok(mut log) = daemon_log.lock() {
-                                    log.push("reload_config".to_owned());
-                                }
-                            }
-                            WorkerToDaemonMsg::CacheVaultDek { .. } => {
-                                if let Ok(mut log) = daemon_log.lock() {
-                                    log.push("cache_dek".to_owned());
-                                }
-                            }
-                            WorkerToDaemonMsg::SyncBarrier { req_id } => {
-                                if let Ok(mut log) = daemon_log.lock() {
-                                    log.push(format!("barrier:{req_id}"));
-                                }
-                                let ack = encode_ipc_frame(&DaemonToWorkerMsg::Ack {
-                                    req_id,
-                                    ok: true,
-                                    error: None,
-                                })
-                                .unwrap_or_default();
-                                let _ = writer.write_all(ack.as_bytes());
-                            }
-                            _ => {}
                         }
-                    }
+                        WorkerToDaemonMsg::ReloadConfig => {
+                            if let Ok(mut log) = daemon_log.lock() {
+                                log.push("reload_config".to_owned());
+                            }
+                        }
+                        WorkerToDaemonMsg::CacheVaultDek { .. } => {
+                            if let Ok(mut log) = daemon_log.lock() {
+                                log.push("cache_dek".to_owned());
+                            }
+                        }
+                        WorkerToDaemonMsg::SyncBarrier { req_id } => {
+                            if let Ok(mut log) = daemon_log.lock() {
+                                log.push(format!("barrier:{req_id}"));
+                            }
+                            let ack = encode_ipc_frame(&DaemonToWorkerMsg::Ack {
+                                req_id,
+                                ok: true,
+                                error: None,
+                            })
+                            .unwrap_or_default();
+                            let _ = writer.write_all(ack.as_bytes());
+                        }
+                        _ => {}
+                    },
                 }
             }
         });
@@ -599,47 +585,42 @@ mod tests {
         let daemon_thread = thread::spawn(move || {
             let mut reader = BufReader::new(ChannelReader::new(w2d_rx));
             let mut writer = ChannelWriter { tx: d2w_tx };
-            let mut line = String::new();
+            let mut scratch = Vec::new();
             loop {
-                line.zeroize();
-                match reader.read_line(&mut line) {
-                    Ok(0) | Err(_) => break,
-                    Ok(_) => {
-                        let Some(msg) = decode_ipc_frame::<WorkerToDaemonMsg>(&line) else {
-                            continue;
-                        };
-                        match msg {
-                            WorkerToDaemonMsg::QueryVaultDek { req_id } => {
-                                let reply = encode_ipc_frame(&DaemonToWorkerMsg::VaultDekReply {
-                                    req_id,
-                                    dek_hex: Some(ZeroizedString::from_zeroizing(encode_dek_hex(
-                                        &[0x33; 32],
-                                    ))),
-                                    remaining_ttl_ms: Some(12_500),
-                                })
-                                .unwrap_or_default();
-                                let _ = writer.write_all(reply.as_bytes());
-                            }
-                            WorkerToDaemonMsg::TouchVaultActivity => {
-                                if let Ok(mut flag) = saw_touch_daemon.lock() {
-                                    *flag = true;
-                                }
-                                let push = encode_ipc_frame(&DaemonToWorkerMsg::VaultLocked)
-                                    .unwrap_or_default();
-                                let _ = writer.write_all(push.as_bytes());
-                            }
-                            WorkerToDaemonMsg::SyncBarrier { req_id } => {
-                                let ack = encode_ipc_frame(&DaemonToWorkerMsg::Ack {
-                                    req_id,
-                                    ok: true,
-                                    error: None,
-                                })
-                                .unwrap_or_default();
-                                let _ = writer.write_all(ack.as_bytes());
-                            }
-                            _ => {}
+                match read_next_ipc_frame::<_, WorkerToDaemonMsg>(&mut reader, &mut scratch) {
+                    Ok(IpcFrameRead::IgnoredNoise) => continue,
+                    Ok(IpcFrameRead::Eof) | Err(_) => break,
+                    Ok(IpcFrameRead::Frame(msg)) => match msg {
+                        WorkerToDaemonMsg::QueryVaultDek { req_id } => {
+                            let reply = encode_ipc_frame(&DaemonToWorkerMsg::VaultDekReply {
+                                req_id,
+                                dek_hex: Some(ZeroizedString::from_zeroizing(encode_dek_hex(
+                                    &[0x33; 32],
+                                ))),
+                                remaining_ttl_ms: Some(12_500),
+                            })
+                            .unwrap_or_default();
+                            let _ = writer.write_all(reply.as_bytes());
                         }
-                    }
+                        WorkerToDaemonMsg::TouchVaultActivity => {
+                            if let Ok(mut flag) = saw_touch_daemon.lock() {
+                                *flag = true;
+                            }
+                            let push = encode_ipc_frame(&DaemonToWorkerMsg::VaultLocked)
+                                .unwrap_or_default();
+                            let _ = writer.write_all(push.as_bytes());
+                        }
+                        WorkerToDaemonMsg::SyncBarrier { req_id } => {
+                            let ack = encode_ipc_frame(&DaemonToWorkerMsg::Ack {
+                                req_id,
+                                ok: true,
+                                error: None,
+                            })
+                            .unwrap_or_default();
+                            let _ = writer.write_all(ack.as_bytes());
+                        }
+                        _ => {}
+                    },
                 }
             }
         });

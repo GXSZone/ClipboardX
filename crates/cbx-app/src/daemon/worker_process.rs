@@ -1,20 +1,20 @@
 //! Ephemeral `--ui-worker` child process handle, pipe IPC reader thread, and graceful teardown.
 
-use std::io::{BufRead, BufReader, Write};
+use std::io::{BufReader, Write};
 use std::path::Path;
 use std::process::{Child, ChildStdin, Command, Stdio};
 use std::sync::Arc;
 use std::thread;
 use std::time::{Duration, Instant};
 
-use cbx_model::SettingsTab;
-use zeroize::Zeroize;
-
-use super::ipc::{DaemonToWorkerMsg, WorkerToDaemonMsg, decode_ipc_frame, encode_ipc_frame};
+use super::ipc::{
+    DaemonToWorkerMsg, IpcFrameRead, WorkerToDaemonMsg, encode_ipc_frame, read_next_ipc_frame,
+};
 use super::{
     ISOLATED_SECRET_CLI_FLAG, OPEN_SETTINGS_CLI_FLAG, UI_WORKER_CLI_FLAG,
     resolve_sibling_ui_binary, settings_tab_cli_token,
 };
+use cbx_model::SettingsTab;
 
 const WORKER_SHUTDOWN_GRACE: Duration = Duration::from_millis(1_500);
 
@@ -134,22 +134,15 @@ where
         .name(format!("clipboardx-worker-rx-{worker_id}"))
         .spawn(move || {
             let mut reader = BufReader::new(stdout);
-            let mut line = String::new();
+            let mut scratch = Vec::with_capacity(1024);
             loop {
-                line.zeroize();
-                match reader.read_line(&mut line) {
-                    Ok(0) | Err(_) => {
-                        line.zeroize();
-                        break;
+                match read_next_ipc_frame::<_, WorkerToDaemonMsg>(&mut reader, &mut scratch) {
+                    Ok(IpcFrameRead::Frame(msg)) => {
+                        on_message(worker_id, msg);
+                        desktop.wake_resident_daemon_event_pump();
                     }
-                    Ok(_) => {
-                        let decoded = decode_ipc_frame::<WorkerToDaemonMsg>(&line);
-                        line.zeroize();
-                        if let Some(msg) = decoded {
-                            on_message(worker_id, msg);
-                            desktop.wake_resident_daemon_event_pump();
-                        }
-                    }
+                    Ok(IpcFrameRead::IgnoredNoise) => {}
+                    Ok(IpcFrameRead::Eof) | Err(_) => break,
                 }
             }
             on_exit(worker_id);

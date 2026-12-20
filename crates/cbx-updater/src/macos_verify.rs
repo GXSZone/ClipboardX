@@ -367,10 +367,129 @@ pub fn audit_extracted_bundle_tree(
     Ok(())
 }
 
-/// Extracts a verified `.app` bundle ZIP archive into `stage_dir`, using `/usr/bin/ditto` when
-/// available on macOS to preserve extended metadata, or bounded `ZipArchive` extraction otherwise.
+fn normalize_enclosed_relative_target(
+    parent_rel: &Path,
+    raw_link_target: &str,
+) -> Result<PathBuf, UpdaterError> {
+    let target = raw_link_target.trim_matches(|c| c == '\r' || c == '\n');
+    if target.is_empty()
+        || target.chars().any(char::is_control)
+        || target.starts_with('/')
+        || target.starts_with('\\')
+        || target.contains(':')
+    {
+        return Err(install_error(
+            "absolute or malformed symbolic link target inside macOS update archive",
+        ));
+    }
+
+    let mut stack: Vec<String> = parent_rel
+        .components()
+        .filter_map(|c| match c {
+            std::path::Component::Normal(s) => Some(s.to_string_lossy().into_owned()),
+            _ => None,
+        })
+        .collect();
+
+    for seg in target.split(['/', '\\']) {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if stack.pop().is_none() {
+                return Err(install_error(
+                    "symbolic link target escapes macOS update staging directory",
+                ));
+            }
+        } else {
+            stack.push(seg.to_owned());
+        }
+    }
+
+    if stack.is_empty() {
+        return Err(install_error(
+            "symbolic link target points to staging root in macOS update archive",
+        ));
+    }
+    let mut out = PathBuf::new();
+    for part in stack {
+        out.push(part);
+    }
+    Ok(out)
+}
+
+/// Audits the ZIP central directory *before* invoking `/usr/bin/ditto` so archive bombs, path
+/// traversal entries, and escaping relative/chained symbolic links are rejected prior to writing
+/// any file onto disk.
+fn preflight_audit_bundle_zip_archive(
+    archive: &Path,
+    max_entries: usize,
+    max_total_bytes: u64,
+) -> Result<(), UpdaterError> {
+    let file = File::open(archive).map_err(install_error)?;
+    let mut zip = ZipArchive::new(file).map_err(install_error)?;
+    if zip.is_empty() {
+        return Err(install_error("bundle archive contains zero entries"));
+    }
+    if zip.len() > max_entries {
+        return Err(install_error(format!(
+            "bundle archive entry count exceeds limit ({} > {max_entries})",
+            zip.len()
+        )));
+    }
+
+    let mut total_uncompressed = 0u64;
+    let mut symlink_paths: Vec<PathBuf> = Vec::new();
+    let mut all_paths: Vec<PathBuf> = Vec::with_capacity(zip.len());
+
+    for idx in 0..zip.len() {
+        let entry = zip.by_index(idx).map_err(install_error)?;
+        let Some(rel_path) = entry.enclosed_name() else {
+            return Err(install_error("forbidden path traversal in bundle archive"));
+        };
+        total_uncompressed = total_uncompressed.saturating_add(entry.size());
+        if total_uncompressed > max_total_bytes {
+            return Err(install_error(format!(
+                "bundle archive uncompressed size exceeds limit ({total_uncompressed} > {max_total_bytes})"
+            )));
+        }
+
+        if entry.is_symlink() {
+            let mut raw_target = String::new();
+            entry
+                .take(4097)
+                .read_to_string(&mut raw_target)
+                .map_err(install_error)?;
+            if raw_target.len() > 4096 {
+                return Err(install_error("symbolic link target exceeds 4096 bytes"));
+            }
+            let parent_rel = rel_path.parent().unwrap_or_else(|| Path::new(""));
+            let _ = normalize_enclosed_relative_target(parent_rel, &raw_target)?;
+            symlink_paths.push(rel_path.clone());
+        }
+        all_paths.push(rel_path);
+    }
+
+    // Reject intra-archive directory-symlink pivot attacks (`dir_link -> ...` followed by `dir_link/payload`).
+    for syml in &symlink_paths {
+        for candidate in &all_paths {
+            if candidate != syml && candidate.starts_with(syml) {
+                return Err(install_error(
+                    "archive entry traverses through an intra-archive symbolic link directory",
+                ));
+            }
+        }
+    }
+
+    Ok(())
+}
+
+/// Extracts a verified `.app` bundle ZIP archive into `stage_dir`, enforcing a pre-extraction
+/// central-directory security gate before invoking `/usr/bin/ditto` (when available on macOS) or
+/// bounded `ZipArchive` fallback extraction.
 pub(crate) fn extract_bundle_archive(archive: &Path, stage_dir: &Path) -> Result<(), UpdaterError> {
     let max_total_bytes = MAX_EXTRACTED_BINARY_BYTES.saturating_mul(2);
+    preflight_audit_bundle_zip_archive(archive, MAX_BUNDLE_ARCHIVE_ENTRIES, max_total_bytes)?;
     if Path::new("/usr/bin/ditto").is_file() {
         run_tool(
             Command::new("/usr/bin/ditto")
@@ -625,6 +744,79 @@ mod tests {
         assert!(audit_extracted_bundle_tree(&root, 16, 1024).is_ok());
         assert!(audit_extracted_bundle_tree(&root, 16, 100).is_err());
         assert!(audit_extracted_bundle_tree(&root, 1, 1024).is_err());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn counterexample_preflight_bundle_zip_rejects_escaping_symlink_pivot_and_bomb_before_ditto() {
+        let root = make_verify_test_dir("preflight_zip");
+
+        // 1. Escaping relative symlink rejected before ditto runs.
+        let escaping_zip = root.join("escaping.zip");
+        if let Ok(f) = File::create(&escaping_zip) {
+            let mut zw = ZipWriter::new(f);
+            assert!(
+                zw.add_symlink(
+                    "ClipboardX.app/Contents/escape",
+                    "../../../etc/passwd",
+                    SimpleFileOptions::default()
+                )
+                .is_ok()
+            );
+            assert!(zw.finish().is_ok());
+        }
+        assert!(preflight_audit_bundle_zip_archive(&escaping_zip, 64, 1024 * 1024).is_err());
+
+        // 2. Intra-archive directory symlink pivot (`sub` -> `Resources` + `sub/payload`) rejected before extraction.
+        let pivot_zip = root.join("pivot.zip");
+        if let Ok(f) = File::create(&pivot_zip) {
+            let mut zw = ZipWriter::new(f);
+            assert!(
+                zw.add_symlink(
+                    "ClipboardX.app/Contents/sub",
+                    "Resources",
+                    SimpleFileOptions::default()
+                )
+                .is_ok()
+            );
+            assert!(
+                zw.start_file(
+                    "ClipboardX.app/Contents/sub/payload",
+                    SimpleFileOptions::default()
+                )
+                .is_ok()
+            );
+            assert!(zw.write_all(b"overwrite").is_ok());
+            assert!(zw.finish().is_ok());
+        }
+        assert!(preflight_audit_bundle_zip_archive(&pivot_zip, 64, 1024 * 1024).is_err());
+
+        // 3. Valid internal framework relative symlink passes preflight and byte cap blocks bombs.
+        let valid_zip = root.join("valid_framework.zip");
+        if let Ok(f) = File::create(&valid_zip) {
+            let mut zw = ZipWriter::new(f);
+            assert!(
+                zw.start_file(
+                    "ClipboardX.app/Contents/Frameworks/A/CurrentBin",
+                    SimpleFileOptions::default()
+                )
+                .is_ok()
+            );
+            assert!(zw.write_all(&vec![b'x'; 2048]).is_ok());
+            assert!(
+                zw.add_symlink(
+                    "ClipboardX.app/Contents/Frameworks/Latest",
+                    "A/CurrentBin",
+                    SimpleFileOptions::default()
+                )
+                .is_ok()
+            );
+            assert!(zw.finish().is_ok());
+        }
+        assert!(preflight_audit_bundle_zip_archive(&valid_zip, 64, 10_000).is_ok());
+        assert!(preflight_audit_bundle_zip_archive(&valid_zip, 64, 1024).is_err());
+        assert!(preflight_audit_bundle_zip_archive(&valid_zip, 1, 10_000).is_err());
 
         let _ = fs::remove_dir_all(&root);
     }

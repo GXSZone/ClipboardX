@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 use std::io::Write;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -1103,8 +1103,11 @@ pub fn run_thin_daemon(
                         WorkerToDaemonMsg::QuitDaemon => {
                             running = false;
                         }
-                        WorkerToDaemonMsg::RelaunchDaemon => {
-                            request_relaunch_on_exit();
+                        WorkerToDaemonMsg::RelaunchDaemon { req_id, target_exe } => {
+                            request_relaunch_on_exit(target_exe.map(PathBuf::from));
+                            if is_current && let Some(worker) = active_worker.as_mut() {
+                                worker.send_ack(req_id, Ok::<(), &str>(()));
+                            }
                             running = false;
                         }
                     }

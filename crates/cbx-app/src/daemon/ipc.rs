@@ -2,6 +2,7 @@
 //! coordinating the zero-GPU thin background daemon and ephemeral GPUI UI worker process.
 
 use std::fmt;
+use std::io::{self, BufRead};
 use std::ops::Deref;
 
 use cbx_model::{
@@ -10,7 +11,7 @@ use cbx_model::{
 };
 use cbx_platform::AutofillAction;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
-use zeroize::Zeroizing;
+use zeroize::{Zeroize, Zeroizing};
 
 /// Sensitive UTF-8 string wrapper that zeroes heap bytes on drop and redacts `Debug` formatting.
 #[derive(Clone, PartialEq, Eq, Default)]
@@ -183,7 +184,126 @@ pub enum WorkerToDaemonMsg {
         req_id: u64,
     },
     QuitDaemon,
-    RelaunchDaemon,
+    /// Synchronously arms a post-lock-release relaunch on the resident thin daemon (with an
+    /// optional swapped target executable/AppImage path) and exits the daemon loop cleanly.
+    RelaunchDaemon {
+        req_id: u64,
+        target_exe: Option<String>,
+    },
+}
+
+/// Hard ceiling (32 MiB) for a single newline-delimited IPC frame so malformed or newline-free
+/// streams can never trigger unbounded memory growth in the resident thin daemon.
+pub const MAX_IPC_FRAME_BYTES: usize = 32 * 1024 * 1024;
+
+/// Outcome of reading a single newline-delimited record from a dual-process IPC byte stream.
+#[derive(Debug, PartialEq, Eq)]
+pub enum IpcFrameRead<T> {
+    /// Decoded magic-prefixed JSON-RPC message.
+    Frame(T),
+    /// Non-framed C/GPU/driver stdout noise (including arbitrary non-UTF-8 bytes) or an oversized
+    /// record discarded cleanly without severing the IPC pipe.
+    IgnoredNoise,
+    /// Clean pipe EOF.
+    Eof,
+}
+
+fn find_magic_prefix(haystack: &[u8]) -> Option<usize> {
+    let needle = IPC_FRAME_PREFIX.as_bytes();
+    haystack.windows(needle.len()).position(|w| w == needle)
+}
+
+fn decode_ipc_bytes<T: for<'de> Deserialize<'de>>(raw_line: &[u8]) -> Option<T> {
+    let start = find_magic_prefix(raw_line)?;
+    let framed = &raw_line[start..];
+    let text = std::str::from_utf8(framed).ok()?;
+    decode_ipc_frame(text)
+}
+
+/// Reads the next newline-delimited IPC record from `reader` as raw bytes (never using
+/// `BufRead::read_line(&mut String)`), surviving arbitrary non-UTF-8 bytes emitted by native
+/// graphics/IM libraries, enforcing [`MAX_IPC_FRAME_BYTES`], and zeroizing `scratch` before return.
+pub fn read_next_ipc_frame<R, T>(
+    reader: &mut R,
+    scratch: &mut Vec<u8>,
+) -> io::Result<IpcFrameRead<T>>
+where
+    R: BufRead,
+    T: for<'de> Deserialize<'de>,
+{
+    scratch.zeroize();
+    scratch.clear();
+    let mut oversized = false;
+
+    loop {
+        let available = match reader.fill_buf() {
+            Ok(buf) => buf,
+            Err(err) if err.kind() == io::ErrorKind::Interrupted => continue,
+            Err(err) => {
+                scratch.zeroize();
+                scratch.clear();
+                return Err(err);
+            }
+        };
+
+        if available.is_empty() {
+            if !oversized && !scratch.is_empty() {
+                let parsed = decode_ipc_bytes::<T>(scratch);
+                scratch.zeroize();
+                scratch.clear();
+                return Ok(match parsed {
+                    Some(msg) => IpcFrameRead::Frame(msg),
+                    None => IpcFrameRead::IgnoredNoise,
+                });
+            }
+            scratch.zeroize();
+            scratch.clear();
+            return Ok(if oversized {
+                IpcFrameRead::IgnoredNoise
+            } else {
+                IpcFrameRead::Eof
+            });
+        }
+
+        if let Some(nl_pos) = available.iter().position(|&b| b == b'\n') {
+            let chunk = &available[..nl_pos];
+            if !oversized {
+                if scratch.len().saturating_add(chunk.len()) <= MAX_IPC_FRAME_BYTES {
+                    scratch.extend_from_slice(chunk);
+                } else {
+                    oversized = true;
+                    scratch.zeroize();
+                    scratch.clear();
+                }
+            }
+            reader.consume(nl_pos + 1);
+
+            if oversized {
+                scratch.zeroize();
+                scratch.clear();
+                return Ok(IpcFrameRead::IgnoredNoise);
+            }
+            let parsed = decode_ipc_bytes::<T>(scratch);
+            scratch.zeroize();
+            scratch.clear();
+            return Ok(match parsed {
+                Some(msg) => IpcFrameRead::Frame(msg),
+                None => IpcFrameRead::IgnoredNoise,
+            });
+        }
+
+        let chunk_len = available.len();
+        if !oversized {
+            if scratch.len().saturating_add(chunk_len) <= MAX_IPC_FRAME_BYTES {
+                scratch.extend_from_slice(available);
+            } else {
+                oversized = true;
+                scratch.zeroize();
+                scratch.clear();
+            }
+        }
+        reader.consume(chunk_len);
+    }
 }
 
 /// Encodes an IPC message into a single newline-terminated magic-prefixed zeroizing frame.
@@ -383,5 +503,49 @@ mod tests {
         ] {
             assert!(decode_dek_hex(bad).is_none());
         }
+    }
+
+    #[test]
+    fn counterexample_byte_frame_reader_survives_non_utf8_c_driver_noise_and_unterminated_prefix() {
+        let valid_ready = encode_ipc_frame(&WorkerToDaemonMsg::Ready).unwrap_or_default();
+        let valid_relaunch = encode_ipc_frame(&WorkerToDaemonMsg::RelaunchDaemon {
+            req_id: 7,
+            target_exe: Some("/opt/ClipboardX.AppImage".to_owned()),
+        })
+        .unwrap_or_default();
+
+        // Stream mixes:
+        // 1) Pure invalid UTF-8 line (0xFF 0xFE 0x80) which killed BufRead::read_line with InvalidData!
+        // 2) Unterminated invalid UTF-8 bytes immediately preceding a real CBX_IPC1: frame on the same line!
+        // 3) Valid second frame followed by EOF.
+        let mut wire: Vec<u8> = Vec::new();
+        wire.extend_from_slice(b"\xff\xfe\x80mesa-non-utf8-driver-warning\n");
+        wire.extend_from_slice(b"\xc3\x28gtk-im-noise");
+        wire.extend_from_slice(valid_ready.as_bytes());
+        wire.extend_from_slice(valid_relaunch.as_bytes());
+
+        let mut cursor = std::io::Cursor::new(wire);
+        let mut scratch = Vec::new();
+
+        assert_eq!(
+            read_next_ipc_frame::<_, WorkerToDaemonMsg>(&mut cursor, &mut scratch).ok(),
+            Some(IpcFrameRead::IgnoredNoise)
+        );
+        assert_eq!(
+            read_next_ipc_frame::<_, WorkerToDaemonMsg>(&mut cursor, &mut scratch).ok(),
+            Some(IpcFrameRead::Frame(WorkerToDaemonMsg::Ready))
+        );
+        assert_eq!(
+            read_next_ipc_frame::<_, WorkerToDaemonMsg>(&mut cursor, &mut scratch).ok(),
+            Some(IpcFrameRead::Frame(WorkerToDaemonMsg::RelaunchDaemon {
+                req_id: 7,
+                target_exe: Some("/opt/ClipboardX.AppImage".to_owned()),
+            }))
+        );
+        assert_eq!(
+            read_next_ipc_frame::<_, WorkerToDaemonMsg>(&mut cursor, &mut scratch).ok(),
+            Some(IpcFrameRead::Eof)
+        );
+        assert!(scratch.is_empty());
     }
 }

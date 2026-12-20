@@ -166,9 +166,10 @@ fn main() -> ExitCode {
         }
     };
 
+    drop(startup_guard);
     drop(log_guard);
     drop(instance_guard);
-    launch::relaunch_if_requested(&cli_args);
+    launch::relaunch_if_requested(&cli_args, platform.system.as_ref());
 
     exit_code
 }

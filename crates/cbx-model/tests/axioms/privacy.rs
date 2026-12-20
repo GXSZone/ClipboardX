@@ -3,7 +3,10 @@
 
 use std::fs;
 
-use crate::{collect_rs_files, extract_balanced_fn_body, strip_production_code, workspace_root};
+use crate::{
+    collect_rs_files, extract_balanced_fn_body, strip_production_code,
+    strip_rust_comments_and_strings, workspace_root,
+};
 
 #[test]
 fn vault_session_gate_is_sole_accessor_and_legacy_plaintext_apis_are_removed() {
@@ -153,4 +156,114 @@ fn production_app_forbids_cas_thumb_bytes_as_sync_barrier() {
             "production code `{rel}` must never call `cas_thumb_bytes()` as a synchronization barrier; use `engine.sync_barrier()` instead"
         );
     }
+}
+
+#[test]
+fn destructive_audit_invariants_lock_ipc_framing_archive_gates_relaunch_and_compositor_caps() {
+    let root = workspace_root();
+
+    // 1. Dual-process daemon stdio IPC must NEVER call raw BufRead::read_line(&mut String).
+    let mut daemon_files = Vec::new();
+    collect_rs_files(&root.join("crates/cbx-app/src/daemon"), &mut daemon_files);
+    assert!(!daemon_files.is_empty());
+    for file in daemon_files {
+        let code = strip_rust_comments_and_strings(&fs::read_to_string(&file).unwrap_or_default());
+        assert!(
+            !code.contains(".read_line("),
+            "daemon IPC source {:?} must use byte-safe read_next_ipc_frame instead of .read_line(",
+            file
+        );
+    }
+
+    // 2. Retired premature-relaunch and blind-7z extraction symbols must stay 100% zero-hit.
+    let mut all_crate_files = Vec::new();
+    collect_rs_files(&root.join("crates"), &mut all_crate_files);
+    let retired_symbols = [
+        "spawn_relaunch_process",
+        "AppliedManualRestartRequired",
+        "extract_7z_via_system_tool",
+    ];
+    for file in &all_crate_files {
+        if file.ends_with("tests/axioms/privacy.rs") {
+            continue;
+        }
+        let code = strip_rust_comments_and_strings(&fs::read_to_string(file).unwrap_or_default());
+        for sym in retired_symbols {
+            assert!(
+                !code.contains(sym),
+                "retired fragile symbol {sym} reappeared in {:?}",
+                file
+            );
+        }
+        assert!(
+            !code.contains("UpdateApplyOutcome::Relaunched"),
+            "retired UpdateApplyOutcome::Relaunched variant reappeared in {:?}",
+            file
+        );
+    }
+
+    // 3. Pre-extraction archive gates & strict 0o0777 executable permission mask.
+    assert!(
+        root.join("crates/cbx-ocr/src/archive_gate.rs").is_file(),
+        "cbx-ocr pre-extraction archive manifest gate module must exist"
+    );
+    let ocr_installer =
+        fs::read_to_string(root.join("crates/cbx-ocr/src/installer.rs")).unwrap_or_default();
+    assert!(
+        ocr_installer.contains("verify_and_extract_7z_archive("),
+        "cbx-ocr installer must route .7z extraction through verify_and_extract_7z_archive"
+    );
+    let macos_verify =
+        fs::read_to_string(root.join("crates/cbx-updater/src/macos_verify.rs")).unwrap_or_default();
+    let macos_verify_prod = strip_production_code(&macos_verify);
+    let extract_bundle_body =
+        extract_balanced_fn_body(&macos_verify_prod, "pub(crate) fn extract_bundle_archive(")
+            .unwrap_or_default();
+    assert!(
+        extract_bundle_body.contains("preflight_audit_bundle_zip_archive("),
+        "macos_verify::extract_bundle_archive must run preflight_audit_bundle_zip_archive before invoking ditto"
+    );
+    let updater_installer =
+        fs::read_to_string(root.join("crates/cbx-updater/src/installer.rs")).unwrap_or_default();
+    let updater_installer_prod = strip_production_code(&updater_installer);
+    let perm_body =
+        extract_balanced_fn_body(&updater_installer_prod, "fn ensure_executable_permissions(")
+            .unwrap_or_default();
+    assert!(
+        perm_body.contains("0o0777") && !perm_body.contains("0o7777"),
+        "ensure_executable_permissions must mask Unix mode strictly with 0o0777 (stripping setuid/setgid/sticky)"
+    );
+
+    // 4. GNOME Shell extension must cap Mutter transfer_async and trim UTF-8 on codepoint boundaries.
+    let gnome_ext = fs::read_to_string(
+        root.join("crates/platform/cbx-platform-linux/src/ffi/gnome_extension.rs"),
+    )
+    .unwrap_or_default();
+    assert!(
+        gnome_ext.contains("transferCap")
+            && gnome_ext.contains("trimUtf8Subarray(")
+            && !gnome_ext.contains("mimeType,\n                    -1,"),
+        "GNOME Shell companion bridge must enforce bounded Mutter transfer_async(transferCap) and UTF-8 boundary trimming"
+    );
+
+    // 5. --check-update-once fail-closed read-only config & Clean-Room post-lock-release relaunch.
+    let app_main = fs::read_to_string(root.join("crates/cbx-app/src/main.rs")).unwrap_or_default();
+    let app_main_prod = strip_production_code(&app_main);
+    let check_once_body =
+        extract_balanced_fn_body(&app_main_prod, "fn run_check_update_once(").unwrap_or_default();
+    assert!(
+        check_once_body.contains("load_existing_readonly_for_os(")
+            && !check_once_body.contains("unwrap_or_default"),
+        "run_check_update_once must fail closed via load_existing_readonly_for_os without unwrap_or_default"
+    );
+    let launch_src =
+        fs::read_to_string(root.join("crates/cbx-app/src/daemon/launch.rs")).unwrap_or_default();
+    let launch_prod = strip_production_code(&launch_src);
+    let relaunch_body =
+        extract_balanced_fn_body(&launch_prod, "pub(crate) fn relaunch_if_requested(")
+            .unwrap_or_default();
+    assert!(
+        relaunch_body.contains("configure_external_child_command("),
+        "relaunch_if_requested must sanitize inherited AppImage/bundle loader env via configure_external_child_command"
+    );
 }
