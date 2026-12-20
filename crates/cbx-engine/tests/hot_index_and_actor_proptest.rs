@@ -819,7 +819,24 @@ fn property_undo_capture_budget_enforces_item_and_aggregate_byte_ceilings() -> T
             if ids.len() > max_items {
                 assert!(captured.is_empty());
             } else {
-                assert_eq!(captured.len(), ids.len());
+                let expected_complete = ids.len().min(max_total / 2048);
+                assert_eq!(
+                    captured.len(),
+                    expected_complete,
+                    "only items whose full CAS blobs fit within max_total={max_total} may be captured"
+                );
+                for snap in &captured {
+                    let required_hashes: usize = snap
+                        .formats
+                        .iter()
+                        .filter(|f| f.blob_hash.is_some())
+                        .count();
+                    assert_eq!(
+                        snap.format_blobs.len(),
+                        required_hashes,
+                        "captured undo snapshot must never omit referenced blobs"
+                    );
+                }
                 let total_bytes: usize = captured
                     .iter()
                     .map(|s| {
