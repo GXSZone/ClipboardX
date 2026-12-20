@@ -1,9 +1,9 @@
 cask "clipboardx" do
   arch arm: "aarch64", intel: "x86_64"
 
-  version "0.8.21"
-  sha256 arm:   "c5b322bf7b72b0c3fac375a80b6997120c9061931ae563227bcb3efe504e4430",
-         intel: "588628400b28d6a4808cc716f126741a390a36c2733cb9c589e3f992c2deb433"
+  version "0.8.22"
+  sha256 arm:   "69039777c881c5e61f61c4994647e92c57bc750c49c36d71d79d818a2914c49f",
+         intel: "ffc9a24e2c0f60f7b05ceb948d70d36d332eb34043498738422bb0dc1d24a1b5"
 
   url "https://github.com/GXSZone/ClipboardX/releases/download/v#{version}/clipboardx-macos-#{arch}.zip"
   name "ClipboardX"
