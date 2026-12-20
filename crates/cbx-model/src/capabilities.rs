@@ -356,6 +356,7 @@ pub enum SelfUpdateStrategy {
     AtomicBinarySwap,
     MacOsAppBundleTransaction,
     LinuxAppImageSwap,
+    LinuxDualBinaryTarSwap,
     ExternalManual,
 }
 
@@ -981,6 +982,7 @@ mod tests {
         assert!(SelfUpdateStrategy::AtomicBinarySwap.supports_in_app_update());
         assert!(SelfUpdateStrategy::MacOsAppBundleTransaction.supports_in_app_update());
         assert!(SelfUpdateStrategy::LinuxAppImageSwap.supports_in_app_update());
+        assert!(SelfUpdateStrategy::LinuxDualBinaryTarSwap.supports_in_app_update());
         assert!(!SelfUpdateStrategy::ExternalManual.supports_in_app_update());
 
         assert!(SecretStorePolicy::OsKeyring.supports_trusted_vault_keyring());

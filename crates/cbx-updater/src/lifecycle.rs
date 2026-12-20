@@ -14,6 +14,7 @@ use cbx_model::{OsKind, SelfUpdateStrategy, UpdaterError};
 use cbx_platform_shared::SystemBackend;
 use serde::{Deserialize, Serialize};
 
+use crate::dual_tar::apply_atomic_dual_binary_replacement;
 use crate::installer::{
     StagedUpdate, apply_atomic_binary_replacement, cleanup_stale_backup, is_directory_writable,
 };
@@ -191,9 +192,13 @@ fn detect_linux_strategy(
         return SelfUpdateStrategy::ExternalManual;
     };
     if is_linux_dual_binary_dir(exe_path, |candidate| candidate.is_file()) {
-        // Never overwrite a dual-binary `.tar.gz` installation (`clipboardx` + `clipboardx-daemon`)
-        // with a single-file AppImage; defer to manual package upgrade to keep IPC schemas in lockstep.
-        return SelfUpdateStrategy::ExternalManual;
+        // Writable dual-binary `.tar.gz` directories (`clipboardx` + `clipboardx-daemon`) upgrade
+        // both executables atomically from the signed tarball asset so IPC schemas stay locked.
+        return if is_directory_writable(parent) {
+            SelfUpdateStrategy::LinuxDualBinaryTarSwap
+        } else {
+            SelfUpdateStrategy::ExternalManual
+        };
     }
     if is_directory_writable(parent) {
         SelfUpdateStrategy::AtomicBinarySwap
@@ -202,22 +207,38 @@ fn detect_linux_strategy(
     }
 }
 
+/// Derives the canonical `(primary_ui_path, daemon_path)` pair for a Linux dual-binary directory
+/// regardless of whether `exe_path` points to `clipboardx` or `clipboardx-daemon`.
+pub fn sibling_dual_binary_pair(exe_path: &Path) -> Option<(PathBuf, PathBuf)> {
+    let name = exe_path.file_name().and_then(|n| n.to_str())?;
+    if name.is_empty() {
+        return None;
+    }
+    if let Some(base) = name.strip_suffix("-daemon") {
+        if base.is_empty() {
+            return None;
+        }
+        Some((exe_path.with_file_name(base), exe_path.to_path_buf()))
+    } else {
+        Some((
+            exe_path.to_path_buf(),
+            exe_path.with_file_name(format!("{name}-daemon")),
+        ))
+    }
+}
+
 /// Returns `true` when `exe_path` belongs to a dual-binary Linux tarball directory containing
 /// sibling `clipboardx` and `clipboardx-daemon` executables.
 pub fn is_linux_dual_binary_dir(exe_path: &Path, sibling_exists: impl Fn(&Path) -> bool) -> bool {
-    let Some(name) = exe_path.file_name().and_then(|n| n.to_str()) else {
+    let Some((primary, daemon)) = sibling_dual_binary_pair(exe_path) else {
         return false;
     };
-    let sibling_name = if name.ends_with("-daemon") {
-        name.trim_end_matches("-daemon").to_owned()
+    let sibling = if exe_path == primary {
+        &daemon
     } else {
-        format!("{name}-daemon")
+        &primary
     };
-    if sibling_name.is_empty() {
-        return false;
-    }
-    let sibling = exe_path.with_file_name(sibling_name);
-    sibling_exists(&sibling)
+    sibling_exists(sibling)
 }
 
 fn is_writable_appimage_target(appimage_path: &Path) -> bool {
@@ -448,6 +469,15 @@ fn begin_startup_session_with_paths(
         let mut pending_backup_cleanup_paths = Vec::new();
         if let Some(exe) = current_exe {
             pending_backup_cleanup_paths.push(exe.to_path_buf());
+            if os.is_linux()
+                && let Some((primary, daemon)) = sibling_dual_binary_pair(exe)
+            {
+                for peer in [primary, daemon] {
+                    if !pending_backup_cleanup_paths.iter().any(|p| p == &peer) {
+                        pending_backup_cleanup_paths.push(peer);
+                    }
+                }
+            }
         }
         if os.is_linux()
             && let Some(appimage) = appimage_env
@@ -621,6 +651,28 @@ fn apply_staged_update_with(
             apply_atomic_binary_replacement(staged_binary, target_appimage)?;
             Ok(UpdateApplyOutcome::SwappedPendingExitRelaunch {
                 relaunch_target: target_appimage.to_path_buf(),
+            })
+        }
+        SelfUpdateStrategy::LinuxDualBinaryTarSwap => {
+            let (target_primary, target_daemon) = sibling_dual_binary_pair(current_exe)
+                .ok_or_else(|| {
+                    UpdaterError::Install(
+                        "cannot resolve paired Linux executables for dual-binary update".to_owned(),
+                    )
+                })?;
+            let (staged_primary, staged_daemon) = staged.dual_binary_pair().ok_or_else(|| {
+                UpdaterError::Install(
+                    "staged update is missing paired Linux dual-binary payload".to_owned(),
+                )
+            })?;
+            apply_atomic_dual_binary_replacement(
+                staged_primary,
+                staged_daemon,
+                &target_primary,
+                &target_daemon,
+            )?;
+            Ok(UpdateApplyOutcome::SwappedPendingExitRelaunch {
+                relaunch_target: target_primary,
             })
         }
         SelfUpdateStrategy::AtomicBinarySwap => {
@@ -1017,7 +1069,7 @@ mod tests {
     }
 
     #[test]
-    fn counterexample_linux_dual_binary_tarball_falls_back_to_external_manual() {
+    fn counterexample_linux_dual_binary_tarball_selects_paired_swap_and_replaces_both_atomically() {
         let root = std::env::temp_dir().join(format!(
             "cbx_updater_dual_bin_{}_{}",
             std::process::id(),
@@ -1028,19 +1080,93 @@ mod tests {
 
         let ui_exe = root.join("clipboardx");
         let daemon_exe = root.join("clipboardx-daemon");
-        assert!(fs::write(&ui_exe, b"ui").is_ok());
-        assert!(fs::write(&daemon_exe, b"daemon").is_ok());
+        assert!(fs::write(&ui_exe, b"UI-OLD").is_ok());
+        assert!(fs::write(&daemon_exe, b"DAEMON-OLD").is_ok());
 
         assert!(is_linux_dual_binary_dir(&ui_exe, |p| p.is_file()));
         assert!(is_linux_dual_binary_dir(&daemon_exe, |p| p.is_file()));
         assert_eq!(
+            sibling_dual_binary_pair(&ui_exe),
+            Some((ui_exe.clone(), daemon_exe.clone()))
+        );
+        assert_eq!(
+            sibling_dual_binary_pair(&daemon_exe),
+            Some((ui_exe.clone(), daemon_exe.clone()))
+        );
+        assert_eq!(
             detect_self_update_strategy_for_os(OsKind::Linux, &ui_exe),
-            SelfUpdateStrategy::ExternalManual
+            SelfUpdateStrategy::LinuxDualBinaryTarSwap
         );
         assert_eq!(
             detect_self_update_strategy_for_os(OsKind::Linux, &daemon_exe),
-            SelfUpdateStrategy::ExternalManual
+            SelfUpdateStrategy::LinuxDualBinaryTarSwap
         );
+        assert_eq!(
+            crate::release_asset_platform_key(
+                "linux-x86_64",
+                SelfUpdateStrategy::LinuxDualBinaryTarSwap
+            ),
+            "linux-x86_64-tarball"
+        );
+        assert_eq!(
+            crate::release_asset_platform_key(
+                "linux-x86_64",
+                SelfUpdateStrategy::LinuxAppImageSwap
+            ),
+            "linux-x86_64"
+        );
+
+        let stage_dir = root.join("staged-dual-0.8.23");
+        assert!(fs::create_dir_all(&stage_dir).is_ok());
+        let staged_ui = stage_dir.join("clipboardx");
+        let staged_daemon = stage_dir.join("clipboardx-daemon");
+        assert!(fs::write(&staged_ui, b"UI-NEW").is_ok());
+        assert!(fs::write(&staged_daemon, b"DAEMON-NEW").is_ok());
+        let staged = StagedUpdate::from_dual_pair_for_test(
+            "0.8.23",
+            "https://github.com/GXSZone/ClipboardX/releases/tag/v0.8.23",
+            stage_dir,
+            staged_ui,
+            staged_daemon,
+        );
+        let data_dir = root.join("data");
+        assert!(fs::create_dir_all(&data_dir).is_ok());
+        let system = TestSystem::new();
+        let outcome = apply_staged_update_with(
+            staged,
+            ApplyEnv {
+                data_dir: &data_dir,
+                current_exe: &daemon_exe,
+                strategy: SelfUpdateStrategy::LinuxDualBinaryTarSwap,
+                appimage_path: None,
+            },
+            &system,
+            |_| Ok(()),
+        );
+        assert_eq!(
+            outcome,
+            Ok(UpdateApplyOutcome::SwappedPendingExitRelaunch {
+                relaunch_target: ui_exe.clone(),
+            })
+        );
+        assert_eq!(
+            fs::read(&ui_exe).ok().as_deref(),
+            Some(b"UI-NEW".as_slice())
+        );
+        assert_eq!(
+            fs::read(&daemon_exe).ok().as_deref(),
+            Some(b"DAEMON-NEW".as_slice())
+        );
+
+        // Both `.old` backups survive early startup and are reclaimed only on `confirm_startup_ready`.
+        let ui_backup = root.join("clipboardx.old");
+        let daemon_backup = root.join("clipboardx-daemon.old");
+        assert!(ui_backup.exists() && daemon_backup.exists());
+        let mut guard =
+            begin_startup_session_with_paths(&data_dir, OsKind::Linux, Some(&ui_exe), None);
+        assert!(ui_backup.exists() && daemon_backup.exists());
+        guard.confirm_startup_ready();
+        assert!(!ui_backup.exists() && !daemon_backup.exists());
 
         let _ = fs::remove_dir_all(&root);
     }

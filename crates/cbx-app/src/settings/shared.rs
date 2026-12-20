@@ -658,6 +658,7 @@ mod tests {
             SelfUpdateStrategy::AtomicBinarySwap,
             SelfUpdateStrategy::MacOsAppBundleTransaction,
             SelfUpdateStrategy::LinuxAppImageSwap,
+            SelfUpdateStrategy::LinuxDualBinaryTarSwap,
             SelfUpdateStrategy::ExternalManual,
         ];
         let manual_primary = crate::t!("settings.about.open_download_page").into_owned();

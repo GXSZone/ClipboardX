@@ -26,6 +26,11 @@ pub const MAX_EXTRACTED_BINARY_BYTES: u64 = 256 * 1024 * 1024;
 enum StagedPayload {
     Executable(PathBuf),
     MacAppBundle(Arc<StagedBundle>),
+    LinuxDualBinaryPair {
+        staging_root: PathBuf,
+        primary_binary: PathBuf,
+        daemon_binary: PathBuf,
+    },
 }
 
 /// Opaque, platform-neutral handle representing a downloaded and cryptographically verified
@@ -49,11 +54,13 @@ impl StagedUpdate {
         &self.release_url
     }
 
-    /// Returns the on-disk path of the staged artifact (executable, AppImage, or `.app` bundle).
+    /// Returns the on-disk path of the staged artifact (executable, AppImage, dual-binary staging
+    /// root directory, or `.app` bundle).
     pub fn staged_path(&self) -> &Path {
         match &self.payload {
             StagedPayload::Executable(path) => path.as_path(),
             StagedPayload::MacAppBundle(bundle) => bundle.path(),
+            StagedPayload::LinuxDualBinaryPair { staging_root, .. } => staging_root.as_path(),
         }
     }
 
@@ -75,14 +82,25 @@ impl StagedUpdate {
     pub(crate) fn executable_path(&self) -> Option<&Path> {
         match &self.payload {
             StagedPayload::Executable(path) => Some(path.as_path()),
-            StagedPayload::MacAppBundle(_) => None,
+            StagedPayload::MacAppBundle(_) | StagedPayload::LinuxDualBinaryPair { .. } => None,
         }
     }
 
     pub(crate) fn macos_bundle(&self) -> Option<Arc<StagedBundle>> {
         match &self.payload {
             StagedPayload::MacAppBundle(bundle) => Some(Arc::clone(bundle)),
-            StagedPayload::Executable(_) => None,
+            StagedPayload::Executable(_) | StagedPayload::LinuxDualBinaryPair { .. } => None,
+        }
+    }
+
+    pub(crate) fn dual_binary_pair(&self) -> Option<(&Path, &Path)> {
+        match &self.payload {
+            StagedPayload::LinuxDualBinaryPair {
+                primary_binary,
+                daemon_binary,
+                ..
+            } => Some((primary_binary.as_path(), daemon_binary.as_path())),
+            StagedPayload::Executable(_) | StagedPayload::MacAppBundle(_) => None,
         }
     }
 
@@ -97,6 +115,26 @@ impl StagedUpdate {
             release_url: release_url.into(),
             locale: None,
             payload: StagedPayload::Executable(path),
+        }
+    }
+
+    #[cfg(test)]
+    pub(crate) fn from_dual_pair_for_test(
+        version: impl Into<String>,
+        release_url: impl Into<String>,
+        staging_root: PathBuf,
+        primary_binary: PathBuf,
+        daemon_binary: PathBuf,
+    ) -> Self {
+        Self {
+            version: version.into(),
+            release_url: release_url.into(),
+            locale: None,
+            payload: StagedPayload::LinuxDualBinaryPair {
+                staging_root,
+                primary_binary,
+                daemon_binary,
+            },
         }
     }
 }
@@ -253,6 +291,43 @@ fn stage_verified_artifact(
             locale: None,
             payload: StagedPayload::MacAppBundle(bundle),
         });
+    }
+
+    if platform_key.ends_with("-tarball") {
+        let (primary_target, daemon_target) =
+            crate::lifecycle::sibling_dual_binary_pair(current_exe).ok_or_else(|| {
+                UpdaterError::Install(
+                    "cannot derive dual-binary filenames from current executable path".to_owned(),
+                )
+            })?;
+        let primary_name = primary_target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| UpdaterError::Install("missing primary binary name".to_owned()))?;
+        let daemon_name = daemon_target
+            .file_name()
+            .and_then(|n| n.to_str())
+            .ok_or_else(|| UpdaterError::Install("missing daemon binary name".to_owned()))?;
+        let (staging_root, primary_binary, daemon_binary) =
+            crate::dual_tar::stage_dual_binary_tarball(
+                artifact_path,
+                staging_dir,
+                &info.version,
+                primary_name,
+                daemon_name,
+            )?;
+        let staged = StagedUpdate {
+            version: info.version.clone(),
+            release_url: info.release_url.clone(),
+            locale: None,
+            payload: StagedPayload::LinuxDualBinaryPair {
+                staging_root,
+                primary_binary,
+                daemon_binary,
+            },
+        };
+        mark_staged_update_protected(staging_dir, &staged);
+        return Ok(staged);
     }
 
     let executable_name = current_exe
@@ -534,7 +609,7 @@ pub(crate) fn is_directory_writable(dir: &Path) -> bool {
     }
 }
 
-fn next_temp_id() -> (u32, u64) {
+pub(crate) fn next_temp_id() -> (u32, u64) {
     static NEXT_TEMP_SEQ: AtomicU64 = AtomicU64::new(0);
     (
         std::process::id(),
@@ -654,7 +729,7 @@ fn stream_download_and_verify_sha256_with_limit<R: Read>(
     Ok(downloaded)
 }
 
-fn backup_path_for(target: &Path) -> PathBuf {
+pub(crate) fn backup_path_for(target: &Path) -> PathBuf {
     let name = target
         .file_name()
         .and_then(|n| n.to_str())
@@ -662,7 +737,7 @@ fn backup_path_for(target: &Path) -> PathBuf {
     target.with_file_name(format!("{name}.old"))
 }
 
-fn copy_then_atomic_rename(
+pub(crate) fn copy_then_atomic_rename(
     staged_binary: &Path,
     target_binary: &Path,
     original_mode: Option<u32>,
@@ -697,7 +772,7 @@ fn copy_then_atomic_rename(
     Ok(())
 }
 
-fn existing_unix_mode(path: &Path) -> Option<u32> {
+pub(crate) fn existing_unix_mode(path: &Path) -> Option<u32> {
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -821,7 +896,7 @@ fn extract_binary_from_zip_with_limit(
     )))
 }
 
-fn ensure_executable_permissions(
+pub(crate) fn ensure_executable_permissions(
     path: &Path,
     preserved_mode: Option<u32>,
 ) -> Result<(), UpdaterError> {
@@ -841,7 +916,7 @@ fn ensure_executable_permissions(
     Ok(())
 }
 
-fn sanitize_tag(raw: &str) -> String {
+pub(crate) fn sanitize_tag(raw: &str) -> String {
     raw.chars()
         .map(|c| {
             if c.is_ascii_alphanumeric() || c == '.' || c == '-' {

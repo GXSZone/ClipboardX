@@ -16,6 +16,7 @@ workspace = true
 cbx-model.workspace = true
 cbx-platform-shared.workspace = true
 ed25519-dalek.workspace = true
+flate2.workspace = true
 hex.workspace = true
 serde.workspace = true
 serde_json.workspace = true

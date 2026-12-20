@@ -10,7 +10,7 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use arc_swap::ArcSwap;
 use cbx_model::{AppConfig, UpdateChannel, UpdateClient, UpdateReleaseInfo};
 use cbx_platform::PlatformBundle;
-use cbx_updater::{GitHubUpdateClient, current_platform_key, download_and_verify_release};
+use cbx_updater::{GitHubUpdateClient, download_and_verify_release};
 use serde::{Deserialize, Serialize};
 
 use super::{UiEvent, UiWakeupSlot, UpdateStatus, trigger_ui_wakeup};
@@ -202,7 +202,7 @@ pub(super) fn spawn_update_download(
                         &info,
                         &staging_dir,
                         client.public_key_hex(),
-                        current_platform_key(),
+                        client.platform_key(),
                         &current_exe,
                     )
                 });

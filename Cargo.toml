@@ -146,6 +146,7 @@ ureq = { version = "3.5", default-features = false, features = [
     "gzip",
 ] }
 zip = { version = "2", default-features = false, features = ["deflate"] }
+flate2 = { version = "1", default-features = false, features = ["rust_backend"] }
 proptest = "1"
 
 # Optimize rendering, layout, text-shaping, and crypto dependencies even in dev builds

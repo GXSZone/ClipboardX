@@ -24,7 +24,9 @@ const PLATFORM_ASSETS: &[(&str, &str)] = &[
     ("macos-aarch64", "clipboardx-macos-aarch64.zip"),
     ("macos-x86_64", "clipboardx-macos-x86_64.zip"),
     ("linux-x86_64", "clipboardx-linux-x86_64.AppImage"),
+    ("linux-x86_64-tarball", "clipboardx-linux-x86_64.tar.gz"),
     ("linux-aarch64", "clipboardx-linux-aarch64.AppImage"),
+    ("linux-aarch64-tarball", "clipboardx-linux-aarch64.tar.gz"),
 ];
 
 fn sha256_file_hex(path: &Path) -> Result<(String, u64), Box<dyn Error>> {

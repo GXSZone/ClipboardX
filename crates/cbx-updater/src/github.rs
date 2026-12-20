@@ -9,7 +9,7 @@ use ureq::ResponseExt;
 use crate::http::{format_http_error, send_get_with_fallback};
 use crate::manifest::{
     DEFAULT_RELEASE_PUBLIC_KEY_HEX, RELEASE_MANIFEST_ASSET_NAME, SignedUpdateManifest,
-    canonical_asset_signing_bytes, current_platform_key, is_newer_semver, verify_ed25519_hex,
+    canonical_asset_signing_bytes, is_newer_semver, platform_key_for_strategy, verify_ed25519_hex,
 };
 
 const DEFAULT_GITHUB_RELEASES_URL: &str =
@@ -48,9 +48,10 @@ pub struct GitHubUpdateClient {
 
 impl GitHubUpdateClient {
     pub fn new(current_version: impl Into<String>) -> Self {
+        let strategy = crate::lifecycle::detect_self_update_strategy();
         Self {
             current_version: current_version.into(),
-            platform_key: current_platform_key().to_owned(),
+            platform_key: platform_key_for_strategy(strategy).to_owned(),
             public_key_hex: DEFAULT_RELEASE_PUBLIC_KEY_HEX.to_owned(),
             releases_api_url: DEFAULT_GITHUB_RELEASES_URL.to_owned(),
         }

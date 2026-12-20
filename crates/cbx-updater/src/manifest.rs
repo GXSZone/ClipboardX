@@ -122,6 +122,32 @@ pub fn current_platform_key() -> &'static str {
     cbx_model::current_release_platform_key().unwrap_or("unknown")
 }
 
+/// Maps a base platform key (`linux-x86_64`, `linux-aarch64`, etc.) and installation `strategy`
+/// to the signed manifest asset key expected for in-app updates.
+pub fn release_asset_platform_key(
+    base_key: &'static str,
+    strategy: cbx_model::SelfUpdateStrategy,
+) -> &'static str {
+    if matches!(
+        strategy,
+        cbx_model::SelfUpdateStrategy::LinuxDualBinaryTarSwap
+    ) {
+        match base_key {
+            "linux-x86_64" => "linux-x86_64-tarball",
+            "linux-aarch64" => "linux-aarch64-tarball",
+            other => other,
+        }
+    } else {
+        base_key
+    }
+}
+
+/// Returns the signed manifest asset key matching the active OS architecture and installation
+/// `strategy`.
+pub fn platform_key_for_strategy(strategy: cbx_model::SelfUpdateStrategy) -> &'static str {
+    release_asset_platform_key(current_platform_key(), strategy)
+}
+
 /// Parses a SemVer string such as `0.1.0`, `v0.2.1`, or `0.2.0-beta.1` and returns whether
 /// `candidate` is strictly newer than `current`.
 pub fn is_newer_semver(current: &str, candidate: &str) -> bool {
