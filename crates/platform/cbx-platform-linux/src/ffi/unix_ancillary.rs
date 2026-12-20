@@ -36,7 +36,7 @@ pub(crate) const fn cmsg_align_checked(len: usize) -> Option<usize> {
 /// `cmsg_len`, `close_on_abort` is invoked on **every** descriptor extracted from the control
 /// buffer before returning `Err(InvalidData)`.
 #[cfg_attr(
-    not(target_os = "linux"),
+    not(any(target_os = "linux", test)),
     expect(
         dead_code,
         reason = "Consumed by Linux Wayland and EIS Unix socket transports"
@@ -170,7 +170,7 @@ pub(crate) fn close_transferred_raw_fd(fd: c_int) {
 /// true oldest offer rather than an arbitrary hash-table bucket (which could evict the newest
 /// offer right before its `selection` event arrives).
 #[cfg_attr(
-    not(target_os = "linux"),
+    not(any(target_os = "linux", test)),
     expect(
         dead_code,
         reason = "Consumed by Linux Wayland native selection watcher"
@@ -183,7 +183,7 @@ pub(crate) struct BoundedOfferRing<V> {
 }
 
 #[cfg_attr(
-    not(target_os = "linux"),
+    not(any(target_os = "linux", test)),
     expect(
         dead_code,
         reason = "Consumed by Linux Wayland native selection watcher"

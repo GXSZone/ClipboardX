@@ -152,7 +152,7 @@ pub(crate) use linux_imp::{
 };
 
 #[cfg_attr(
-    not(target_os = "linux"),
+    not(any(target_os = "linux", test)),
     expect(dead_code, reason = "Consumed by Linux Portal Clipboard pipe I/O")
 )]
 fn poll_with_eintr_retry(
