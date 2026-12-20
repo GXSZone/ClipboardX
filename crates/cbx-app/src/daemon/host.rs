@@ -8,7 +8,7 @@
 
 use std::collections::HashSet;
 use std::io::Write;
-use std::path::{Path, PathBuf};
+use std::path::Path;
 use std::process::{Child, Command, ExitCode, Stdio};
 use std::sync::atomic::{AtomicBool, AtomicUsize, Ordering};
 use std::sync::mpsc::{self, Receiver, RecvTimeoutError, Sender};
@@ -33,11 +33,8 @@ use cbx_shell_fsm::SequentialPasteQueue;
 use cbx_updater::prune_stale_updates_dir;
 
 use super::capsule_host::{CapsuleHostAction, NativeCapsuleHost};
-use super::config_reload::{DaemonReloadCtx, apply_daemon_config_reload};
-use super::ipc::{
-    DaemonToWorkerMsg, WorkerToDaemonMsg, ZeroizedString, build_transient_autofill_secret,
-    decode_autofill_action, decode_dek_hex, encode_dek_hex,
-};
+use super::ipc::{DaemonNotice, DaemonToWorkerMsg, WorkerToDaemonMsg};
+use super::ipc_dispatch::{WorkerDispatchCtx, dispatch_worker_message};
 use super::state::{
     DAEMON_MIN_IDLE_WAIT, DaemonIdleWaitInputs, DaemonUpdateCheckScheduler, DaemonVaultDekCache,
     RetentionPruneReason, RetentionPruneTracker, WORKER_RETIRE_KILL_GRACE, WorkerDispatchPlan,
@@ -51,7 +48,7 @@ use super::worker_process::{
 };
 use super::{CHECK_UPDATE_ONCE_CLI_FLAG, resolve_sibling_ui_binary};
 use crate::daemon::paste_worker::PasteExecutor;
-use crate::daemon::shared::{ensure_runtime_dirs, request_relaunch_on_exit};
+use crate::daemon::shared::ensure_runtime_dirs;
 use crate::host::background_workers::{
     ClipboardWatcherDeps, LazyOcrWorker, OcrWorkerDeps, WorkerOwnedHotkeySubscription,
     prune_transient_disk_caches, start_background_clipboard_watcher,
@@ -94,7 +91,7 @@ struct WorkerSpawnContext<'a> {
     gpu_affinity_disabled: bool,
 }
 
-fn sync_daemon_tray_labels(
+pub(super) fn sync_daemon_tray_labels(
     tray: &Option<Box<dyn TrayController>>,
     paused: bool,
     ignore_next_armed: bool,
@@ -104,7 +101,7 @@ fn sync_daemon_tray_labels(
     }
 }
 
-fn apply_daemon_paused(
+pub(super) fn apply_daemon_paused(
     platform: &PlatformBundle,
     gate: &CaptureGate,
     paused: &AtomicBool,
@@ -125,7 +122,11 @@ fn apply_daemon_paused(
     }
 }
 
-fn send_daemon_event(platform: &PlatformBundle, tx: &Sender<DaemonEvent>, ev: DaemonEvent) {
+pub(super) fn send_daemon_event(
+    platform: &PlatformBundle,
+    tx: &Sender<DaemonEvent>,
+    ev: DaemonEvent,
+) {
     let _ = tx.send(ev);
     platform.desktop.wake_resident_daemon_event_pump();
 }
@@ -527,9 +528,12 @@ pub fn run_thin_daemon(
                 Ok(DaemonEvent::WorkerMessage {
                     worker_id,
                     msg:
-                        WorkerToDaemonMsg::Ready {
-                            app_version,
-                            protocol_version,
+                        WorkerToDaemonMsg::Notice {
+                            notice:
+                                DaemonNotice::Ready {
+                                    app_version,
+                                    protocol_version,
+                                },
                         },
                 }) if worker_id == smoke_worker_id
                     && super::ipc::worker_ready_matches_daemon(
@@ -826,334 +830,36 @@ pub fn run_thin_daemon(
                 }
                 DaemonEvent::WorkerMessage { worker_id, msg } => {
                     let is_current = active_worker.as_ref().is_some_and(|w| w.id == worker_id);
-                    match msg {
-                        WorkerToDaemonMsg::Ready {
-                            app_version,
-                            protocol_version,
-                        } => {
-                            if is_current && let Some(worker) = active_worker.as_mut() {
-                                worker.ready = true;
-                                if super::ipc::worker_ready_matches_daemon(
-                                    &app_version,
-                                    protocol_version,
-                                    env!("CARGO_PKG_VERSION"),
-                                    super::ipc::WORKER_IPC_PROTOCOL_VERSION,
-                                ) {
-                                    if let Some(confirm) = pending_startup_ready.take() {
-                                        confirm();
-                                    }
-                                } else if pending_startup_ready.is_some() {
-                                    tracing::error!(
-                                        daemon_version = env!("CARGO_PKG_VERSION"),
-                                        daemon_protocol = super::ipc::WORKER_IPC_PROTOCOL_VERSION,
-                                        worker_version = %app_version,
-                                        worker_protocol = protocol_version,
-                                        "UI worker version/protocol mismatch; keeping .old update backups on disk"
-                                    );
-                                }
-                                let cfg_now = shared_config.load();
-                                auto_sync_scheduler
-                                    .request_summon_pull_for_cfg(Instant::now(), &cfg_now);
-                                capsule_host
-                                    .set_worker_panel_active(true, &platform, &cfg_now, &caps);
-                                if paused.load(Ordering::Acquire) {
-                                    let _ = worker
-                                        .send(&DaemonToWorkerMsg::PausedChanged { paused: true });
-                                }
-                                if let Some(issue) = last_hotkey_issue.clone() {
-                                    let _ = worker.send(&DaemonToWorkerMsg::HotkeyIssue {
-                                        message: Some(issue),
-                                    });
-                                }
-                            }
-                        }
-                        WorkerToDaemonMsg::WriteClipboardBatch { req_id, batch } => {
-                            let res = platform.write_clipboard_batch(&batch);
-                            if res.is_ok() {
-                                confidential_scrubber.disarm();
-                            }
-                            if is_current && let Some(worker) = active_worker.as_mut() {
-                                worker.send_ack(req_id, res);
-                            }
-                        }
-                        WorkerToDaemonMsg::WriteClipboardPayload { req_id, payload } => {
-                            let res = platform.write_clipboard(&payload);
-                            if res.is_ok() {
-                                confidential_scrubber.disarm();
-                            }
-                            if is_current && let Some(worker) = active_worker.as_mut() {
-                                worker.send_ack(req_id, res);
-                            }
-                        }
-                        WorkerToDaemonMsg::WriteConfidentialText { req_id, secret } => {
-                            let res = platform.write_confidential_text(secret.as_str());
-                            if res.is_ok() {
-                                let seq = platform.clipboard.sequence_number();
-                                confidential_scrubber.arm(secret.as_str(), seq);
-                            }
-                            if is_current && let Some(worker) = active_worker.as_mut() {
-                                worker.send_ack(req_id, res);
-                            }
-                        }
-                        WorkerToDaemonMsg::AutoPaste { target, label } => {
-                            let plat = Arc::clone(&platform);
-                            if let Err(err) = paste_executor.enqueue(move || {
-                                if let Some(tok) = target
-                                    && let Err(err) = plat.verify_and_paste(tok)
-                                {
-                                    tracing::warn!(
-                                        action = %label,
-                                        error = %err,
-                                        "daemon auto-paste failed"
-                                    );
-                                }
-                            }) {
-                                tracing::warn!(error = %err, "failed to enqueue daemon auto-paste");
-                            }
-                        }
-                        WorkerToDaemonMsg::AutoPasteChecked {
-                            req_id,
-                            target,
-                            label,
-                        } => {
-                            let res = match target {
-                                Some(tok) => platform.verify_and_paste_rapid(tok),
-                                None => Err(cbx_model::PlatformError::InputSimulation(
-                                    "no foreground target window for auto-paste".to_owned(),
-                                )),
-                            };
-                            if let Err(ref err) = res {
-                                tracing::warn!(
-                                    action = %label,
-                                    error = %err,
-                                    "daemon checked auto-paste failed"
-                                );
-                            }
-                            if is_current && let Some(worker) = active_worker.as_mut() {
-                                worker.send_ack(req_id, res);
-                            }
-                        }
-                        WorkerToDaemonMsg::VaultAutofill {
-                            target,
-                            username,
-                            password,
-                            totp_code,
-                            auto_submit,
-                            action_code,
-                            restore_clipboard,
-                        } => {
-                            let plat = Arc::clone(&platform);
-                            let scrubber = confidential_scrubber.clone();
-                            let wake_tx = event_tx.clone();
-                            let action = decode_autofill_action(action_code);
-                            let secret = build_transient_autofill_secret(
-                                username,
-                                password,
-                                totp_code,
-                                auto_submit,
-                            );
-                            if let Err(err) = paste_executor.enqueue(move || {
-                                let degraded_copy = !plat.capabilities().auto_paste
-                                    && matches!(
-                                        action,
-                                        cbx_platform::AutofillAction::FullSequence
-                                            | cbx_platform::AutofillAction::PasswordOnly
-                                    );
-                                if let Err(err) =
-                                    plat.autofill_secret(target, &secret, action, restore_clipboard)
-                                {
-                                    tracing::warn!(error = %err, "daemon vault autofill failed");
-                                } else if degraded_copy {
-                                    scrubber
-                                        .arm(&secret.password, plat.clipboard.sequence_number());
-                                    // Wake the idle daemon loop immediately so `next_scrubber_in`
-                                    // shortens the sleep deadline from 60s down to the 30s scrub.
-                                    send_daemon_event(&plat, &wake_tx, DaemonEvent::PollSubsystems);
-                                }
-                            }) {
-                                tracing::warn!(error = %err, "failed to enqueue daemon autofill");
-                            }
-                        }
-                        WorkerToDaemonMsg::CacheVaultDek { dek_hex } => {
-                            if let Some(dek) = decode_dek_hex(&dek_hex) {
-                                let cfg = shared_config.load();
-                                vault_dek_cache.put(dek, &cfg);
-                            }
-                        }
-                        WorkerToDaemonMsg::QueryVaultDek { req_id } => {
-                            let cfg = shared_config.load();
-                            let (dek_hex, remaining_ttl_ms) =
-                                match vault_dek_cache.query_passive(&cfg) {
-                                    Some((dek, rem_ms)) => (
-                                        Some(ZeroizedString::from_zeroizing(encode_dek_hex(&dek))),
-                                        rem_ms,
-                                    ),
-                                    None => (None, None),
-                                };
-                            if is_current && let Some(worker) = active_worker.as_mut() {
-                                let _ = worker.send(&DaemonToWorkerMsg::VaultDekReply {
-                                    req_id,
-                                    dek_hex,
-                                    remaining_ttl_ms,
-                                });
-                            }
-                        }
-                        WorkerToDaemonMsg::TouchVaultActivity => {
-                            let cfg = shared_config.load();
-                            if !vault_dek_cache.touch_activity(&cfg)
-                                && is_current
-                                && let Some(worker) = active_worker.as_mut()
-                            {
-                                let _ = worker.send(&DaemonToWorkerMsg::VaultLocked);
-                            }
-                        }
-                        WorkerToDaemonMsg::LockVaultSession => {
-                            vault_dek_cache.clear();
-                        }
-                        WorkerToDaemonMsg::ReloadConfig {
-                            req_id,
-                            required_hotkey_slot,
-                        } => {
-                            let reload_res = apply_daemon_config_reload(
-                                DaemonReloadCtx {
-                                    config_store: &config_store,
-                                    shared_config: &shared_config,
-                                    caps: &caps,
-                                    paths: &paths,
-                                    platform: &platform,
-                                    gate: &gate,
-                                    paused: &paused,
-                                    engine: &engine,
-                                    ocr_worker: &ocr_worker,
-                                    ocr_registry: &ocr_registry,
-                                    vault_dek_cache: &mut vault_dek_cache,
-                                    retention_tracker: &mut retention_tracker,
-                                    otp_sweep_armed: &mut otp_sweep_armed,
-                                    auto_sync_scheduler: &mut auto_sync_scheduler,
-                                    hotkey_sub: &mut hotkey_sub,
-                                    hotkey_push_driven: &mut hotkey_push_driven,
-                                    last_hotkey_issue: &mut last_hotkey_issue,
-                                    tray: &mut tray,
-                                    tray_push_driven: &mut tray_push_driven,
-                                    capsule_host: &mut capsule_host,
-                                    active_worker: &mut active_worker,
-                                    event_tx: &event_tx,
-                                },
-                                required_hotkey_slot.as_deref(),
-                            );
-                            if is_current && let Some(worker) = active_worker.as_mut() {
-                                worker.send_ack(req_id, reload_res);
-                            }
-                        }
-                        WorkerToDaemonMsg::SetPaused {
-                            req_id,
-                            paused: next,
-                        } => {
-                            apply_daemon_paused(&platform, &gate, &paused, &tray, None, next);
-                            let cfg_now = shared_config.load();
-                            capsule_host.set_paused(next, &platform, &cfg_now, &caps);
-                            if is_current && let Some(worker) = active_worker.as_mut() {
-                                worker.send_ack(req_id, Ok::<(), &str>(()));
-                            }
-                        }
-                        WorkerToDaemonMsg::ArmIgnoreNextCopy { req_id } => {
-                            gate.ignore_next_once();
-                            sync_daemon_tray_labels(
-                                &tray,
-                                paused.load(Ordering::Acquire),
-                                gate.is_ignore_next_once_armed(),
-                            );
-                            if is_current && let Some(worker) = active_worker.as_mut() {
-                                worker.send_ack(req_id, Ok::<(), &str>(()));
-                            }
-                        }
-                        WorkerToDaemonMsg::SyncBarrier { req_id } => {
-                            if is_current && let Some(worker) = active_worker.as_mut() {
-                                worker.send_ack(req_id, Ok::<(), &str>(()));
-                            }
-                        }
-                        WorkerToDaemonMsg::PrepareStandbyHandoff {
-                            req_id,
-                            show_native_capsule,
-                            capsule_bounds,
-                            is_dark,
-                        } => {
-                            if let Ok(mut reloaded) =
-                                config_store.load_or_default_for_os(caps.os_kind())
-                            {
-                                reloaded.normalize_legacy_fields();
-                                shared_config.store(Arc::new(reloaded));
-                            }
-                            if show_native_capsule && let Some((bx, by, _, _)) = capsule_bounds {
-                                let mut window = config_store
-                                    .load_window_state()
-                                    .unwrap_or_else(|_| shared_config.load().window.clone());
-                                if window.remembered_capsule_origin != Some((bx, by)) {
-                                    window.remembered_capsule_origin = Some((bx, by));
-                                    let mut updated = (**shared_config.load()).clone();
-                                    updated.window = window.clone();
-                                    shared_config.store(Arc::new(updated));
-                                    if let Err(err) = config_store.save_window_state(&window) {
-                                        tracing::warn!(
-                                            error = %err,
-                                            "failed to persist handed-off native capsule origin"
-                                        );
-                                    }
-                                }
-                            }
-                            let cfg_now = shared_config.load();
-                            let handoff_res = capsule_host.accept_standby_handoff(
-                                show_native_capsule,
-                                capsule_bounds,
-                                is_dark,
-                                &platform,
-                                &cfg_now,
-                                &caps,
-                            );
-                            if is_current && let Some(worker) = active_worker.as_mut() {
-                                let ok = handoff_res.is_ok();
-                                worker.send_ack(req_id, handoff_res);
-                                if ok {
-                                    worker.exiting = true;
-                                }
-                            }
-                        }
-                        WorkerToDaemonMsg::PasteQueueChanged { remaining } => {
-                            let cfg_now = shared_config.load();
-                            capsule_host.set_queue_remaining(remaining, &platform, &cfg_now, &caps);
-                        }
-                        WorkerToDaemonMsg::SetPasteQueueRecording { req_id, enabled } => {
-                            let res = paste_queue
-                                .lock()
-                                .map(|mut q| {
-                                    q.set_capture_recording(enabled);
-                                })
-                                .map_err(|_| {
-                                    cbx_model::PlatformError::Clipboard(
-                                        "daemon paste queue lock poisoned".to_owned(),
-                                    )
-                                });
-                            if is_current && let Some(worker) = active_worker.as_mut() {
-                                worker.send_ack(req_id, res);
-                            }
-                        }
-                        WorkerToDaemonMsg::QuitForUpdate { req_id } => {
-                            if is_current && let Some(worker) = active_worker.as_mut() {
-                                worker.send_ack(req_id, Ok::<(), &str>(()));
-                            }
-                            running = false;
-                        }
-                        WorkerToDaemonMsg::QuitDaemon => {
-                            running = false;
-                        }
-                        WorkerToDaemonMsg::RelaunchDaemon { req_id, target_exe } => {
-                            request_relaunch_on_exit(target_exe.map(PathBuf::from));
-                            if is_current && let Some(worker) = active_worker.as_mut() {
-                                worker.send_ack(req_id, Ok::<(), &str>(()));
-                            }
-                            running = false;
-                        }
-                    }
+                    let mut dispatch_ctx = WorkerDispatchCtx {
+                        config_store: &config_store,
+                        shared_config: &shared_config,
+                        caps: &caps,
+                        paths: &paths,
+                        platform: &platform,
+                        gate: &gate,
+                        paused: &paused,
+                        engine: &engine,
+                        ocr_worker: &ocr_worker,
+                        ocr_registry: &ocr_registry,
+                        paste_executor: &paste_executor,
+                        confidential_scrubber: &confidential_scrubber,
+                        paste_queue: &paste_queue,
+                        vault_dek_cache: &mut vault_dek_cache,
+                        retention_tracker: &mut retention_tracker,
+                        otp_sweep_armed: &mut otp_sweep_armed,
+                        auto_sync_scheduler: &mut auto_sync_scheduler,
+                        hotkey_sub: &mut hotkey_sub,
+                        hotkey_push_driven: &mut hotkey_push_driven,
+                        last_hotkey_issue: &mut last_hotkey_issue,
+                        tray: &mut tray,
+                        tray_push_driven: &mut tray_push_driven,
+                        capsule_host: &mut capsule_host,
+                        active_worker: &mut active_worker,
+                        pending_startup_ready: &mut pending_startup_ready,
+                        event_tx: &event_tx,
+                        running: &mut running,
+                    };
+                    dispatch_worker_message(&mut dispatch_ctx, is_current, msg);
                 }
             }
         }

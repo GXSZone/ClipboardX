@@ -112,9 +112,9 @@ pub enum DaemonToWorkerMsg {
     Shutdown,
 }
 
-/// Wire protocol version exchanged in [`WorkerToDaemonMsg::Ready`] so the resident thin daemon
+/// Wire protocol version exchanged in [`DaemonNotice::Ready`] so the resident thin daemon
 /// can verify version/protocol parity with the UI worker before reclaiming `.old` update backups.
-pub const WORKER_IPC_PROTOCOL_VERSION: u32 = 1;
+pub const WORKER_IPC_PROTOCOL_VERSION: u32 = 2;
 
 /// Returns whether a worker's `Ready` handshake matches the running daemon's application version
 /// and IPC protocol version. Empty versions (legacy peers) or mismatched binaries return `false`
@@ -130,36 +130,71 @@ pub fn worker_ready_matches_daemon(
         && worker_protocol_version == daemon_protocol_version
 }
 
-/// Messages sent from the ephemeral UI worker to the resident thin daemon via child `stdout`.
+/// Request-response commands sent from the ephemeral UI worker to the resident thin daemon that
+/// always require a correlated [`DaemonToWorkerMsg::Ack`] reply before the UI commits local state.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
-#[serde(tag = "type", rename_all = "snake_case")]
-pub enum WorkerToDaemonMsg {
+#[serde(tag = "cmd", rename_all = "snake_case")]
+pub enum DaemonCommand {
+    WriteClipboardBatch {
+        batch: ClipboardWriteBatch,
+    },
+    WriteClipboardPayload {
+        payload: ClipboardPayload,
+    },
+    WriteConfidentialText {
+        secret: ZeroizedString,
+    },
+    /// Synchronously executes foreground verification and auto-paste, acknowledging success or
+    /// failure back to the UI worker so sequential paste queue advancement never outruns delivery.
+    AutoPasteChecked {
+        target: Option<ForegroundWindowToken>,
+        label: String,
+    },
+    ReloadConfig {
+        #[serde(default)]
+        required_hotkey_slot: Option<String>,
+    },
+    SetPaused {
+        paused: bool,
+    },
+    ArmIgnoreNextCopy,
+    /// Synchronous FIFO flush barrier acknowledged only after the daemon has processed all
+    /// preceding frames from this worker (including fire-and-forget paste/autofill/config ops).
+    SyncBarrier,
+    /// Synchronous zero-flicker handoff before an ephemeral UI worker exits after deep standby:
+    /// the daemon shows the native standby capsule (when `show_native_capsule` is true) at the
+    /// exact previous visual bounds before acknowledging so the worker can exit seamlessly.
+    PrepareStandbyHandoff {
+        show_native_capsule: bool,
+        capsule_bounds: Option<(i32, i32, i32, i32)>,
+        is_dark: bool,
+    },
+    /// Synchronizes continuous copy-capture sequential paste queue recording with the daemon.
+    SetPasteQueueRecording {
+        enabled: bool,
+    },
+    /// Synchronously asks the resident thin daemon to exit cleanly so an external self-updater
+    /// can replace binaries and relaunch without single-instance lock or file-handle contention.
+    QuitForUpdate,
+    /// Synchronously arms a post-lock-release relaunch on the resident thin daemon (with an
+    /// optional swapped target executable/AppImage path) and exits the daemon loop cleanly.
+    RelaunchDaemon {
+        target_exe: Option<String>,
+    },
+}
+
+/// One-way notifications sent from the ephemeral UI worker to the resident thin daemon that do
+/// not carry a correlated acknowledgement identifier.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "notice", rename_all = "snake_case")]
+pub enum DaemonNotice {
     Ready {
         #[serde(default)]
         app_version: String,
         #[serde(default)]
         protocol_version: u32,
     },
-    WriteClipboardBatch {
-        req_id: u64,
-        batch: ClipboardWriteBatch,
-    },
-    WriteClipboardPayload {
-        req_id: u64,
-        payload: ClipboardPayload,
-    },
-    WriteConfidentialText {
-        req_id: u64,
-        secret: ZeroizedString,
-    },
     AutoPaste {
-        target: Option<ForegroundWindowToken>,
-        label: String,
-    },
-    /// Synchronously executes foreground verification and auto-paste, acknowledging success or
-    /// failure back to the UI worker so sequential paste queue advancement never outruns delivery.
-    AutoPasteChecked {
-        req_id: u64,
         target: Option<ForegroundWindowToken>,
         label: String,
     },
@@ -175,59 +210,24 @@ pub enum WorkerToDaemonMsg {
     CacheVaultDek {
         dek_hex: ZeroizedString,
     },
-    QueryVaultDek {
-        req_id: u64,
-    },
     /// Renews the daemon vault DEK idle timeout strictly on explicit user vault interaction.
     TouchVaultActivity,
     LockVaultSession,
-    ReloadConfig {
-        req_id: u64,
-        #[serde(default)]
-        required_hotkey_slot: Option<String>,
-    },
-    SetPaused {
-        req_id: u64,
-        paused: bool,
-    },
-    ArmIgnoreNextCopy {
-        req_id: u64,
-    },
-    /// Synchronous FIFO flush barrier acknowledged only after the daemon has processed all
-    /// preceding frames from this worker (including fire-and-forget paste/autofill/config ops).
-    SyncBarrier {
-        req_id: u64,
-    },
-    /// Synchronous zero-flicker handoff before an ephemeral UI worker exits after deep standby:
-    /// the daemon shows the native standby capsule (when `show_native_capsule` is true) at the
-    /// exact previous visual bounds before acknowledging so the worker can exit seamlessly.
-    PrepareStandbyHandoff {
-        req_id: u64,
-        show_native_capsule: bool,
-        capsule_bounds: Option<(i32, i32, i32, i32)>,
-        is_dark: bool,
-    },
     /// Updates the remaining sequential paste-queue badge displayed on the native standby capsule.
     PasteQueueChanged {
         remaining: usize,
     },
-    /// Synchronizes continuous copy-capture sequential paste queue recording with the daemon.
-    SetPasteQueueRecording {
-        req_id: u64,
-        enabled: bool,
-    },
-    /// Synchronously asks the resident thin daemon to exit cleanly so an external self-updater
-    /// can replace binaries and relaunch without single-instance lock or file-handle contention.
-    QuitForUpdate {
-        req_id: u64,
-    },
     QuitDaemon,
-    /// Synchronously arms a post-lock-release relaunch on the resident thin daemon (with an
-    /// optional swapped target executable/AppImage path) and exits the daemon loop cleanly.
-    RelaunchDaemon {
-        req_id: u64,
-        target_exe: Option<String>,
-    },
+}
+
+/// Top-level wire envelope sent from the ephemeral UI worker to the resident thin daemon via
+/// child `stdout`, separating ACK-mandatory commands from one-way notifications at the type level.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum WorkerToDaemonMsg {
+    Command { req_id: u64, command: DaemonCommand },
+    QueryVaultDek { req_id: u64 },
+    Notice { notice: DaemonNotice },
 }
 
 /// Hard ceiling (32 MiB) for a single newline-delimited IPC frame so malformed or newline-free
@@ -441,9 +441,11 @@ mod tests {
 
     #[test]
     fn frame_codec_roundtrips_messages_and_ignores_driver_stdout_noise() {
-        let msg = WorkerToDaemonMsg::WriteConfidentialText {
+        let msg = WorkerToDaemonMsg::Command {
             req_id: 42,
-            secret: ZeroizedString::from("top-secret"),
+            command: DaemonCommand::WriteConfidentialText {
+                secret: ZeroizedString::from("top-secret"),
+            },
         };
         assert!(!format!("{msg:?}").contains("top-secret"));
         let encoded = encode_ipc_frame(&msg).unwrap_or_default();
@@ -451,11 +453,13 @@ mod tests {
         assert!(encoded.ends_with('\n'));
         assert_eq!(decode_ipc_frame::<WorkerToDaemonMsg>(&encoded), Some(msg));
 
-        let handoff = WorkerToDaemonMsg::PrepareStandbyHandoff {
+        let handoff = WorkerToDaemonMsg::Command {
             req_id: 99,
-            show_native_capsule: true,
-            capsule_bounds: Some((1872, 520, 38, 58)),
-            is_dark: true,
+            command: DaemonCommand::PrepareStandbyHandoff {
+                show_native_capsule: true,
+                capsule_bounds: Some((1872, 520, 38, 58)),
+                is_dark: true,
+            },
         };
         let encoded_handoff = encode_ipc_frame(&handoff).unwrap_or_default();
         assert_eq!(
@@ -463,16 +467,18 @@ mod tests {
             Some(handoff)
         );
 
-        let queue_msg = WorkerToDaemonMsg::PasteQueueChanged { remaining: 5 };
+        let queue_msg = WorkerToDaemonMsg::Notice {
+            notice: DaemonNotice::PasteQueueChanged { remaining: 5 },
+        };
         let encoded_queue = encode_ipc_frame(&queue_msg).unwrap_or_default();
         assert_eq!(
             decode_ipc_frame::<WorkerToDaemonMsg>(&encoded_queue),
             Some(queue_msg)
         );
 
-        let rec_msg = WorkerToDaemonMsg::SetPasteQueueRecording {
+        let rec_msg = WorkerToDaemonMsg::Command {
             req_id: 9,
-            enabled: true,
+            command: DaemonCommand::SetPasteQueueRecording { enabled: true },
         };
         let encoded_rec = encode_ipc_frame(&rec_msg).unwrap_or_default();
         assert_eq!(
@@ -548,14 +554,18 @@ mod tests {
 
     #[test]
     fn counterexample_byte_frame_reader_survives_non_utf8_c_driver_noise_and_unterminated_prefix() {
-        let ready_msg = WorkerToDaemonMsg::Ready {
-            app_version: env!("CARGO_PKG_VERSION").to_owned(),
-            protocol_version: WORKER_IPC_PROTOCOL_VERSION,
+        let ready_msg = WorkerToDaemonMsg::Notice {
+            notice: DaemonNotice::Ready {
+                app_version: env!("CARGO_PKG_VERSION").to_owned(),
+                protocol_version: WORKER_IPC_PROTOCOL_VERSION,
+            },
         };
         let valid_ready = encode_ipc_frame(&ready_msg).unwrap_or_default();
-        let valid_relaunch = encode_ipc_frame(&WorkerToDaemonMsg::RelaunchDaemon {
+        let valid_relaunch = encode_ipc_frame(&WorkerToDaemonMsg::Command {
             req_id: 7,
-            target_exe: Some("/opt/ClipboardX.AppImage".to_owned()),
+            command: DaemonCommand::RelaunchDaemon {
+                target_exe: Some("/opt/ClipboardX.AppImage".to_owned()),
+            },
         })
         .unwrap_or_default();
 
@@ -582,9 +592,11 @@ mod tests {
         );
         assert_eq!(
             read_next_ipc_frame::<_, WorkerToDaemonMsg>(&mut cursor, &mut scratch).ok(),
-            Some(IpcFrameRead::Frame(WorkerToDaemonMsg::RelaunchDaemon {
+            Some(IpcFrameRead::Frame(WorkerToDaemonMsg::Command {
                 req_id: 7,
-                target_exe: Some("/opt/ClipboardX.AppImage".to_owned()),
+                command: DaemonCommand::RelaunchDaemon {
+                    target_exe: Some("/opt/ClipboardX.AppImage".to_owned()),
+                },
             }))
         );
         assert_eq!(

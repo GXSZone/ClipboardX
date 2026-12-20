@@ -21,8 +21,9 @@ use cbx_platform::AutofillAction;
 use zeroize::Zeroizing;
 
 use super::ipc::{
-    DaemonToWorkerMsg, IpcFrameRead, WorkerToDaemonMsg, ZeroizedString, decode_dek_hex,
-    encode_autofill_action, encode_dek_hex, encode_ipc_frame, read_next_ipc_frame,
+    DaemonCommand, DaemonNotice, DaemonToWorkerMsg, IpcFrameRead, WorkerToDaemonMsg,
+    ZeroizedString, decode_dek_hex, encode_autofill_action, encode_dek_hex, encode_ipc_frame,
+    read_next_ipc_frame,
 };
 
 const RPC_ACK_TIMEOUT: Duration = Duration::from_millis(2_000);
@@ -234,10 +235,9 @@ impl WorkerIpcClient {
             .map_err(|err| PlatformError::Clipboard(format!("write worker IPC failed: {err}")))
     }
 
-    fn request_ack(
-        &self,
-        build: impl FnOnce(u64) -> WorkerToDaemonMsg,
-    ) -> Result<(), PlatformError> {
+    /// Sends an ACK-mandatory [`DaemonCommand`] over the pipe and waits for the correlated
+    /// `DaemonToWorkerMsg::Ack` reply.
+    pub fn send_command(&self, command: DaemonCommand) -> Result<(), PlatformError> {
         let req_id = self.next_req_id.fetch_add(1, Ordering::AcqRel);
         let (tx, rx) = mpsc::sync_channel::<PendingReply>(1);
         {
@@ -251,7 +251,7 @@ impl WorkerIpcClient {
             }
             state.waiters.insert(req_id, tx);
         }
-        let msg = build(req_id);
+        let msg = WorkerToDaemonMsg::Command { req_id, command };
         if let Err(err) = self.send_msg(&msg) {
             if let Ok(mut state) = self.pending.lock() {
                 state.waiters.remove(&req_id);
@@ -274,36 +274,38 @@ impl WorkerIpcClient {
         }
     }
 
+    /// Sends a one-way [`DaemonNotice`] over the pipe without awaiting an acknowledgement.
+    pub fn send_notice(&self, notice: DaemonNotice) -> Result<(), PlatformError> {
+        self.send_msg(&WorkerToDaemonMsg::Notice { notice })
+    }
+
     pub fn send_ready(&self) {
-        let _ = self.send_msg(&WorkerToDaemonMsg::Ready {
+        let _ = self.send_notice(DaemonNotice::Ready {
             app_version: env!("CARGO_PKG_VERSION").to_owned(),
             protocol_version: super::ipc::WORKER_IPC_PROTOCOL_VERSION,
         });
     }
 
     pub fn write_clipboard_batch(&self, batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
-        self.request_ack(|req_id| WorkerToDaemonMsg::WriteClipboardBatch {
-            req_id,
+        self.send_command(DaemonCommand::WriteClipboardBatch {
             batch: batch.clone(),
         })
     }
 
     pub fn write_clipboard_payload(&self, payload: &ClipboardPayload) -> Result<(), PlatformError> {
-        self.request_ack(|req_id| WorkerToDaemonMsg::WriteClipboardPayload {
-            req_id,
+        self.send_command(DaemonCommand::WriteClipboardPayload {
             payload: payload.clone(),
         })
     }
 
     pub fn write_confidential_text(&self, secret: &str) -> Result<(), PlatformError> {
-        self.request_ack(|req_id| WorkerToDaemonMsg::WriteConfidentialText {
-            req_id,
+        self.send_command(DaemonCommand::WriteConfidentialText {
             secret: ZeroizedString::from(secret),
         })
     }
 
     pub fn auto_paste(&self, target: Option<ForegroundWindowToken>, label: &str) {
-        let _ = self.send_msg(&WorkerToDaemonMsg::AutoPaste {
+        let _ = self.send_notice(DaemonNotice::AutoPaste {
             target,
             label: label.to_owned(),
         });
@@ -316,8 +318,7 @@ impl WorkerIpcClient {
         target: Option<ForegroundWindowToken>,
         label: &str,
     ) -> Result<(), PlatformError> {
-        self.request_ack(|req_id| WorkerToDaemonMsg::AutoPasteChecked {
-            req_id,
+        self.send_command(DaemonCommand::AutoPasteChecked {
             target,
             label: label.to_owned(),
         })
@@ -332,7 +333,7 @@ impl WorkerIpcClient {
     ) -> Result<(), PlatformError> {
         let totp_code = (!secret.totp_secret.is_empty())
             .then(|| ZeroizedString::from(secret.totp_secret.as_str()));
-        self.send_msg(&WorkerToDaemonMsg::VaultAutofill {
+        self.send_notice(DaemonNotice::VaultAutofill {
             target,
             username: ZeroizedString::from(secret.username.as_str()),
             password: ZeroizedString::from(secret.password.as_str()),
@@ -345,7 +346,7 @@ impl WorkerIpcClient {
 
     pub fn cache_vault_dek(&self, dek: &[u8; 32]) {
         let hex = encode_dek_hex(dek);
-        let _ = self.send_msg(&WorkerToDaemonMsg::CacheVaultDek {
+        let _ = self.send_notice(DaemonNotice::CacheVaultDek {
             dek_hex: ZeroizedString::from_zeroizing(hex),
         });
     }
@@ -381,34 +382,32 @@ impl WorkerIpcClient {
     }
 
     pub fn touch_vault_activity(&self) {
-        let _ = self.send_msg(&WorkerToDaemonMsg::TouchVaultActivity);
+        let _ = self.send_notice(DaemonNotice::TouchVaultActivity);
     }
 
     pub fn lock_vault_session(&self) {
-        let _ = self.send_msg(&WorkerToDaemonMsg::LockVaultSession);
+        let _ = self.send_notice(DaemonNotice::LockVaultSession);
     }
 
     pub fn reload_config(&self, required_hotkey_slot: Option<&str>) -> Result<(), PlatformError> {
-        let slot = required_hotkey_slot.map(str::to_owned);
-        self.request_ack(|req_id| WorkerToDaemonMsg::ReloadConfig {
-            req_id,
-            required_hotkey_slot: slot.clone(),
+        self.send_command(DaemonCommand::ReloadConfig {
+            required_hotkey_slot: required_hotkey_slot.map(str::to_owned),
         })
     }
 
     pub fn set_paused(&self, paused: bool) -> Result<(), PlatformError> {
-        self.request_ack(|req_id| WorkerToDaemonMsg::SetPaused { req_id, paused })
+        self.send_command(DaemonCommand::SetPaused { paused })
     }
 
     pub fn arm_ignore_next_copy(&self) -> Result<(), PlatformError> {
-        self.request_ack(|req_id| WorkerToDaemonMsg::ArmIgnoreNextCopy { req_id })
+        self.send_command(DaemonCommand::ArmIgnoreNextCopy)
     }
 
     /// Blocks until the parent daemon acknowledges that all previously written FIFO frames
     /// (`AutoPaste`, `VaultAutofill`, `ReloadConfig`, `CacheVaultDek`, etc.) have been received
     /// and processed, preventing tail-frame truncation right before ephemeral worker exit.
     pub fn sync_barrier(&self) -> Result<(), PlatformError> {
-        self.request_ack(|req_id| WorkerToDaemonMsg::SyncBarrier { req_id })
+        self.send_command(DaemonCommand::SyncBarrier)
     }
 
     /// Requests the resident thin daemon to take over standby duties (displaying the native
@@ -420,8 +419,7 @@ impl WorkerIpcClient {
         capsule_bounds: Option<(i32, i32, i32, i32)>,
         is_dark: bool,
     ) -> Result<(), PlatformError> {
-        self.request_ack(|req_id| WorkerToDaemonMsg::PrepareStandbyHandoff {
-            req_id,
+        self.send_command(DaemonCommand::PrepareStandbyHandoff {
             show_native_capsule,
             capsule_bounds,
             is_dark,
@@ -430,23 +428,23 @@ impl WorkerIpcClient {
 
     /// Pushes the active sequential paste-queue badge count to the resident daemon's native capsule.
     pub fn notify_paste_queue_changed(&self, remaining: usize) {
-        let _ = self.send_msg(&WorkerToDaemonMsg::PasteQueueChanged { remaining });
+        let _ = self.send_notice(DaemonNotice::PasteQueueChanged { remaining });
     }
 
     /// Synchronizes continuous sequential paste-queue copy-capture recording with the resident daemon
     /// and waits for acknowledgement so UI state never diverges from daemon capture behavior.
     pub fn set_paste_queue_recording(&self, enabled: bool) -> Result<(), PlatformError> {
-        self.request_ack(|req_id| WorkerToDaemonMsg::SetPasteQueueRecording { req_id, enabled })
+        self.send_command(DaemonCommand::SetPasteQueueRecording { enabled })
     }
 
     /// Requests the resident thin daemon to exit immediately after flushing state so a staged
     /// update installer can replace binaries without lock contention.
     pub fn quit_for_update(&self) -> Result<(), PlatformError> {
-        self.request_ack(|req_id| WorkerToDaemonMsg::QuitForUpdate { req_id })
+        self.send_command(DaemonCommand::QuitForUpdate)
     }
 
     pub fn quit_daemon(&self) {
-        let _ = self.send_msg(&WorkerToDaemonMsg::QuitDaemon);
+        let _ = self.send_notice(DaemonNotice::QuitDaemon);
     }
 
     /// Synchronously arms a clean post-lock-release relaunch on the resident thin daemon (with an
@@ -467,9 +465,11 @@ impl WorkerIpcClient {
             }
             state.waiters.insert(req_id, tx);
         }
-        let msg = WorkerToDaemonMsg::RelaunchDaemon {
+        let msg = WorkerToDaemonMsg::Command {
             req_id,
-            target_exe: target_str,
+            command: DaemonCommand::RelaunchDaemon {
+                target_exe: target_str,
+            },
         };
         if let Err(err) = self.send_msg(&msg) {
             if let Ok(mut state) = self.pending.lock() {
@@ -582,12 +582,17 @@ mod tests {
                     Ok(IpcFrameRead::IgnoredNoise) => continue,
                     Ok(IpcFrameRead::Eof) | Err(_) => break,
                     Ok(IpcFrameRead::Frame(msg)) => match msg {
-                        WorkerToDaemonMsg::AutoPaste { label, .. } => {
+                        WorkerToDaemonMsg::Notice {
+                            notice: DaemonNotice::AutoPaste { label, .. },
+                        } => {
                             if let Ok(mut log) = daemon_log.lock() {
                                 log.push(format!("auto_paste:{label}"));
                             }
                         }
-                        WorkerToDaemonMsg::ReloadConfig { req_id, .. } => {
+                        WorkerToDaemonMsg::Command {
+                            req_id,
+                            command: DaemonCommand::ReloadConfig { .. },
+                        } => {
                             if let Ok(mut log) = daemon_log.lock() {
                                 log.push("reload_config".to_owned());
                             }
@@ -599,12 +604,17 @@ mod tests {
                             .unwrap_or_default();
                             let _ = writer.write_all(ack.as_bytes());
                         }
-                        WorkerToDaemonMsg::CacheVaultDek { .. } => {
+                        WorkerToDaemonMsg::Notice {
+                            notice: DaemonNotice::CacheVaultDek { .. },
+                        } => {
                             if let Ok(mut log) = daemon_log.lock() {
                                 log.push("cache_dek".to_owned());
                             }
                         }
-                        WorkerToDaemonMsg::SyncBarrier { req_id } => {
+                        WorkerToDaemonMsg::Command {
+                            req_id,
+                            command: DaemonCommand::SyncBarrier,
+                        } => {
                             if let Ok(mut log) = daemon_log.lock() {
                                 log.push(format!("barrier:{req_id}"));
                             }
@@ -711,7 +721,9 @@ mod tests {
                             .unwrap_or_default();
                             let _ = writer.write_all(reply.as_bytes());
                         }
-                        WorkerToDaemonMsg::TouchVaultActivity => {
+                        WorkerToDaemonMsg::Notice {
+                            notice: DaemonNotice::TouchVaultActivity,
+                        } => {
                             if let Ok(mut flag) = saw_touch_daemon.lock() {
                                 *flag = true;
                             }
@@ -719,7 +731,10 @@ mod tests {
                                 .unwrap_or_default();
                             let _ = writer.write_all(push.as_bytes());
                         }
-                        WorkerToDaemonMsg::SyncBarrier { req_id } => {
+                        WorkerToDaemonMsg::Command {
+                            req_id,
+                            command: DaemonCommand::SyncBarrier,
+                        } => {
                             let ack = encode_ipc_frame(&DaemonToWorkerMsg::Ack {
                                 req_id,
                                 ok: true,
@@ -783,8 +798,10 @@ mod tests {
         let t_uncertain = thread::spawn(move || {
             let mut reader = BufReader::new(ChannelReader::new(w2d_rx2));
             let mut scratch = Vec::new();
-            if let Ok(IpcFrameRead::Frame(WorkerToDaemonMsg::RelaunchDaemon { .. })) =
-                read_next_ipc_frame::<_, WorkerToDaemonMsg>(&mut reader, &mut scratch)
+            if let Ok(IpcFrameRead::Frame(WorkerToDaemonMsg::Command {
+                command: DaemonCommand::RelaunchDaemon { .. },
+                ..
+            })) = read_next_ipc_frame::<_, WorkerToDaemonMsg>(&mut reader, &mut scratch)
                 && let Ok(mut flag) = saw_frame_bg.lock()
             {
                 *flag = true;
@@ -811,8 +828,10 @@ mod tests {
             let mut reader = BufReader::new(ChannelReader::new(w2d_rx3));
             let mut writer = ChannelWriter { tx: d2w_tx3 };
             let mut scratch = Vec::new();
-            if let Ok(IpcFrameRead::Frame(WorkerToDaemonMsg::RelaunchDaemon { req_id, .. })) =
-                read_next_ipc_frame::<_, WorkerToDaemonMsg>(&mut reader, &mut scratch)
+            if let Ok(IpcFrameRead::Frame(WorkerToDaemonMsg::Command {
+                req_id,
+                command: DaemonCommand::RelaunchDaemon { .. },
+            })) = read_next_ipc_frame::<_, WorkerToDaemonMsg>(&mut reader, &mut scratch)
             {
                 let ack = encode_ipc_frame(&DaemonToWorkerMsg::Ack {
                     req_id,
@@ -870,9 +889,9 @@ mod tests {
             let mut scratch = Vec::new();
             loop {
                 match read_next_ipc_frame::<_, WorkerToDaemonMsg>(&mut reader, &mut scratch) {
-                    Ok(IpcFrameRead::Frame(WorkerToDaemonMsg::SetPasteQueueRecording {
+                    Ok(IpcFrameRead::Frame(WorkerToDaemonMsg::Command {
                         req_id,
-                        ..
+                        command: DaemonCommand::SetPasteQueueRecording { .. },
                     })) => {
                         let ack = encode_ipc_frame(&DaemonToWorkerMsg::Ack {
                             req_id,
@@ -882,8 +901,9 @@ mod tests {
                         .unwrap_or_default();
                         let _ = writer.write_all(ack.as_bytes());
                     }
-                    Ok(IpcFrameRead::Frame(WorkerToDaemonMsg::AutoPasteChecked {
-                        req_id, ..
+                    Ok(IpcFrameRead::Frame(WorkerToDaemonMsg::Command {
+                        req_id,
+                        command: DaemonCommand::AutoPasteChecked { .. },
                     })) => {
                         let ack = encode_ipc_frame(&DaemonToWorkerMsg::Ack {
                             req_id,
