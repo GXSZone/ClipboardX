@@ -8,9 +8,9 @@ use std::time::{Duration, SystemTime, UNIX_EPOCH};
 use cbx_model::{CapturedClipboardEvent, ClipItemId, ClipboardPayload, ClipboardXError};
 use cbx_storage::{CachedDerivedSyncKey, sha256_hex};
 use cbx_sync::{
-    E2eeSyncCoordinator, LanReceivedItem, SyncDirection, SyncError, SyncNetworkPhaseResult,
-    SyncRunReport, SyncRuntimeCache, SyncTransport, WebDavSyncProcessLock, WebDavTransport,
-    compute_sync_scope_hash, load_persisted_sync_cache, save_persisted_sync_cache,
+    E2eeSyncCoordinator, LanDropIngestError, LanReceivedItem, SyncDirection, SyncError,
+    SyncNetworkPhaseResult, SyncRunReport, SyncRuntimeCache, SyncTransport, WebDavSyncProcessLock,
+    WebDavTransport, compute_sync_scope_hash, load_persisted_sync_cache, save_persisted_sync_cache,
 };
 use zeroize::Zeroizing;
 
@@ -147,10 +147,31 @@ impl CoreEngine {
 
     /// Ingests a mobile text or PNG image delivered by [`cbx_sync::LanDropServer`] under
     /// `source_app_name = Some("LAN Quick Drop")` and publishes an updated [`crate::RenderSnapshot`].
+    ///
+    /// Returns a strongly typed [`LanDropIngestError`] whenever the item is empty, exceeds the
+    /// configured single-item byte cap, is skipped by desktop capture policies, or fails storage
+    /// persistence so the LAN HTTP server never reports `200 OK` for unsaved items.
     pub fn ingest_lan_drop_item(
         &mut self,
         item: LanReceivedItem,
-    ) -> Result<Option<ClipItemId>, ClipboardXError> {
+    ) -> Result<ClipItemId, LanDropIngestError> {
+        let item_bytes = item.byte_len() as u64;
+        let max_item_bytes = self.config().portable.retention.max_item_bytes;
+        let is_empty = match &item {
+            LanReceivedItem::Text { plain } => plain.trim().is_empty(),
+            LanReceivedItem::Image { png_bytes, .. } => png_bytes.is_empty(),
+        };
+        if is_empty {
+            return Err(LanDropIngestError::Rejected(
+                "empty item cannot be saved".to_owned(),
+            ));
+        }
+        if max_item_bytes > 0 && item_bytes > max_item_bytes {
+            return Err(LanDropIngestError::PayloadTooLarge(format!(
+                "item size ({item_bytes} bytes) exceeds desktop single-item limit ({max_item_bytes} bytes)"
+            )));
+        }
+
         let payload = match item {
             LanReceivedItem::Text { plain } => ClipboardPayload::Text { plain },
             LanReceivedItem::Image {
@@ -171,7 +192,15 @@ impl CoreEngine {
             source_window_title: None,
             captured_at_ms: now_unix_ms(),
         };
-        self.ingest_event(event)
+        match self.ingest_event(event) {
+            Ok(Some(id)) => Ok(id),
+            Ok(None) => Err(LanDropIngestError::Rejected(
+                "item was skipped by desktop clipboard filters".to_owned(),
+            )),
+            Err(err) => Err(LanDropIngestError::StorageFailed(format!(
+                "desktop failed to save item: {err}"
+            ))),
+        }
     }
 }
 
@@ -429,8 +458,13 @@ impl CoreEngineActor {
     pub fn ingest_lan_drop_item(
         &self,
         item: LanReceivedItem,
-    ) -> Result<Option<ClipItemId>, ClipboardXError> {
-        self.exec(move |e| e.ingest_lan_drop_item(item))
+    ) -> Result<ClipItemId, LanDropIngestError> {
+        match self.exec(move |e| Ok(e.ingest_lan_drop_item(item))) {
+            Ok(res) => res,
+            Err(err) => Err(LanDropIngestError::StorageFailed(format!(
+                "desktop engine actor unavailable: {err}"
+            ))),
+        }
     }
 }
 
@@ -737,29 +771,23 @@ mod tests {
 
         // Ingest LAN Quick Drop regular text, an ephemeral OTP (must stay local-only), and a PNG
         // image on Actor A.
-        let id_txt = actor_a
-            .ingest_lan_drop_item(LanReceivedItem::Text {
-                plain: "mobile LAN drop project handoff notes".to_owned(),
-            })?
-            .ok_or("expected text item id")?;
+        let id_txt = actor_a.ingest_lan_drop_item(LanReceivedItem::Text {
+            plain: "mobile LAN drop project handoff notes".to_owned(),
+        })?;
 
-        let _id_otp = actor_a
-            .ingest_lan_drop_item(LanReceivedItem::Text {
-                plain: "mobile LAN drop verification code 739104".to_owned(),
-            })?
-            .ok_or("expected otp item id")?;
+        let _id_otp = actor_a.ingest_lan_drop_item(LanReceivedItem::Text {
+            plain: "mobile LAN drop verification code 739104".to_owned(),
+        })?;
 
         let mut img = RgbaImage::new(8, 8);
         img.put_pixel(2, 2, Rgba([10, 200, 120, 255]));
         let mut png_buf = Cursor::new(Vec::new());
         DynamicImage::ImageRgba8(img).write_to(&mut png_buf, ImageFormat::Png)?;
-        let _id_img = actor_a
-            .ingest_lan_drop_item(LanReceivedItem::Image {
-                png_bytes: png_buf.into_inner(),
-                width: 8,
-                height: 8,
-            })?
-            .ok_or("expected image item id")?;
+        let _id_img = actor_a.ingest_lan_drop_item(LanReceivedItem::Image {
+            png_bytes: png_buf.into_inner(),
+            width: 8,
+            height: 8,
+        })?;
 
         actor_a.add_item_tag(id_txt, "#mobile")?;
         let snap_a = actor_a.current_snapshot();
@@ -884,7 +912,7 @@ mod tests {
         let mid_clip_id = actor_a.ingest_lan_drop_item(LanReceivedItem::Text {
             plain: "mid-sync clip beta created while network blocked".to_owned(),
         })?;
-        assert!(mid_clip_id.is_some());
+        assert!(mid_clip_id.0 > 0);
         actor_a.sync_barrier()?;
         let mid_sync_elapsed = mid_sync_start.elapsed();
         assert!(
@@ -924,6 +952,68 @@ mod tests {
 
         actor_a.shutdown();
         actor_b.shutdown();
+        Ok(())
+    }
+
+    #[test]
+    fn counterexample_lan_drop_oversized_text_returns_413_and_does_not_persist()
+    -> Result<(), Box<dyn std::error::Error>> {
+        use cbx_sync::{LanDropConfig, LanDropServer};
+
+        let dir = TempDirGuard::new("lan-drop-cap")?;
+        let wakeup = Arc::new(AtomicU64::new(0));
+        let actor = spawn_test_actor(&dir, OsKind::Windows, wakeup)?;
+        let mut cfg = AppConfig::default_for_os(OsKind::Windows);
+        cfg.portable.retention.max_item_bytes = 1024;
+        actor.update_config(cfg)?;
+
+        let actor_for_cb = actor.clone();
+        let mut server = LanDropServer::start(
+            LanDropConfig {
+                bind_ip: "127.0.0.1".to_owned(),
+                port: 0,
+                advertise_host: Some("127.0.0.1".to_owned()),
+                ttl: Duration::from_secs(30),
+                qr_module_px: 4,
+            },
+            move |item| actor_for_cb.ingest_lan_drop_item(item).map(|_| ()),
+        )?;
+
+        let addr = server.local_addr();
+        let token = server.token().to_owned();
+        let post_text = |payload: &str| -> Result<String, Box<dyn std::error::Error>> {
+            let mut stream = TcpStream::connect(addr)?;
+            stream.set_read_timeout(Some(Duration::from_secs(3)))?;
+            let req = format!(
+                "POST /d/{token}/text HTTP/1.1\r\nHost: 127.0.0.1\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{}",
+                payload.len(),
+                payload
+            );
+            stream.write_all(req.as_bytes())?;
+            let mut resp = String::new();
+            stream.read_to_string(&mut resp)?;
+            Ok(resp)
+        };
+
+        // 1. Oversized text exceeding desktop single-item cap must receive 413, not 200 OK.
+        let oversized = "x".repeat(2048);
+        let resp_oversized = post_text(&oversized)?;
+        assert!(
+            resp_oversized.starts_with("HTTP/1.1 413 "),
+            "expected HTTP 413 for oversized LAN drop text, got: {resp_oversized}"
+        );
+        assert_eq!(actor.current_snapshot().total_clip_count, 0);
+
+        // 2. Normal text within cap succeeds with 200 OK and persists into SQLite.
+        let resp_small = post_text("hello from mobile")?;
+        assert!(
+            resp_small.starts_with("HTTP/1.1 200 "),
+            "expected HTTP 200 for valid LAN drop text, got: {resp_small}"
+        );
+        assert_eq!(actor.current_snapshot().total_clip_count, 1);
+
+        server.stop();
+        actor.shutdown();
         Ok(())
     }
 }

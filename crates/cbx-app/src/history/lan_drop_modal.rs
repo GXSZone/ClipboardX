@@ -150,9 +150,11 @@ impl HistoryPanel {
                     };
                     sink.push_toast(toast_msg);
                     sink.notify_ui(UiEvent::HistoryUpdated);
+                    Ok(())
                 }
                 Err(err) => {
-                    tracing::warn!(error = %err, "failed to ingest LAN quick-drop item");
+                    tracing::warn!(error = %err, "rejected or failed LAN quick-drop item");
+                    Err(err)
                 }
             }
         }) {

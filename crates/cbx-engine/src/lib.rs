@@ -45,9 +45,9 @@ pub use archive::{CbxArchive, CbxExportStats, CbxImportStats, merge_imported_pre
 pub use cbx_storage::detect_default_ditto_db_path;
 #[cfg(feature = "sync")]
 pub use cbx_sync::{
-    E2eeSyncCoordinator, InMemorySyncTransport, LanDropConfig, LanDropServer, LanReceivedItem,
-    LanSharedClip, QrEcLevel, QrMatrix, SyncDirection, SyncError, SyncRunReport, SyncTransport,
-    WebDavTransport, encode_qr_code,
+    E2eeSyncCoordinator, InMemorySyncTransport, LanDropConfig, LanDropIngestError, LanDropServer,
+    LanReceivedItem, LanSharedClip, QrEcLevel, QrMatrix, SyncDirection, SyncError, SyncRunReport,
+    SyncTransport, WebDavTransport, encode_qr_code,
 };
 pub use clip_ops::{
     DeletedClipSnapshot, UndoCaptureBudget, capture_item_for_undo, capture_items_for_undo_bounded,
