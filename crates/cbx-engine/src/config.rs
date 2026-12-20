@@ -87,6 +87,30 @@ impl ConfigStore {
         &self.window_state_path
     }
 
+    /// Loads an existing `config.toml` in strict read-only fail-closed mode without writing
+    /// defaults or mutating corrupt files on disk. Returns `Ok(None)` when `config.toml` does not
+    /// exist yet, and `Err(ClipboardXError::Config)` on any I/O or TOML parse error.
+    pub fn load_existing_readonly(&self) -> Result<Option<AppConfig>, ClipboardXError> {
+        self.load_existing_readonly_for_os(OsKind::from_std_env())
+    }
+
+    /// OS-parameterized variant of [`Self::load_existing_readonly`].
+    pub fn load_existing_readonly_for_os(
+        &self,
+        os: OsKind,
+    ) -> Result<Option<AppConfig>, ClipboardXError> {
+        if !self.path.exists() {
+            return Ok(None);
+        }
+        let raw = fs::read_to_string(&self.path)
+            .map_err(|err| ClipboardXError::Config(format!("read config failed: {err}")))?;
+        let mut parsed = toml::from_str::<AppConfig>(&raw)
+            .map_err(|err| ClipboardXError::Config(format!("parse config failed: {err}")))?;
+        apply_os_hotkey_defaults_for_missing_keys(&mut parsed, &raw, os);
+        migrate_legacy_ui_font_scale(&mut parsed, &raw);
+        Ok(Some(parsed))
+    }
+
     pub fn load_or_default(&self) -> Result<AppConfig, ClipboardXError> {
         self.load_or_default_for_os(OsKind::from_std_env())
     }
@@ -150,14 +174,19 @@ impl ConfigStore {
             }
             Err(err) => {
                 let backup_path = corrupt_backup_path(&self.window_state_path);
-                let _ = fs::rename(&self.window_state_path, &backup_path);
+                fs::rename(&self.window_state_path, &backup_path).map_err(|backup_err| {
+                    ClipboardXError::Config(format!(
+                        "window-state.toml parse failed ({err}); failed to back up corrupt file to {}: {backup_err}",
+                        backup_path.display()
+                    ))
+                })?;
                 tracing::warn!(
                     error = %err,
                     backup_path = %backup_path.display(),
                     "window-state.toml parse failed; backed up corrupt state and resetting window geometry"
                 );
                 let defaults = WindowGeometryState::default();
-                let _ = self.save_window_state(&defaults);
+                self.save_window_state(&defaults)?;
                 Ok(defaults)
             }
         }
@@ -552,6 +581,41 @@ mod tests {
                 );
             }
         }
+        Ok(())
+    }
+
+    #[test]
+    fn counterexample_readonly_config_load_is_fail_closed_and_never_creates_files() -> TestResult {
+        let dir = std::env::temp_dir().join(format!(
+            "cbx_cfg_readonly_{}_{}",
+            std::process::id(),
+            rand::random::<u64>()
+        ));
+        fs::create_dir_all(&dir)?;
+        let cfg_path = dir.join("config.toml");
+        let store = ConfigStore::new(cfg_path.clone());
+
+        // Missing config.toml returns Ok(None) without creating any file on disk.
+        assert_eq!(store.load_existing_readonly_for_os(OsKind::Linux)?, None);
+        assert!(!cfg_path.exists());
+
+        // Corrupt config.toml returns Err (fail-closed) without renaming or resetting to defaults!
+        fs::write(&cfg_path, "background_auto_update = [invalid toml")?;
+        assert!(store.load_existing_readonly_for_os(OsKind::Linux).is_err());
+        assert_eq!(
+            fs::read_to_string(&cfg_path)?,
+            "background_auto_update = [invalid toml"
+        );
+
+        // Explicit opt-out is preserved without creating window-state.toml.
+        fs::write(&cfg_path, "background_auto_update = false\n")?;
+        let loaded = store
+            .load_existing_readonly_for_os(OsKind::Linux)?
+            .ok_or("expected Some(AppConfig)")?;
+        assert!(!loaded.local.background_auto_update);
+        assert!(!store.window_state_path().exists());
+
+        let _ = fs::remove_dir_all(&dir);
         Ok(())
     }
 }

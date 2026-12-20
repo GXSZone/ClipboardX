@@ -53,6 +53,7 @@ const EXISTING_DATASET_MARKERS: &[&str] = &[
     "vault.key.json",
     "config.toml",
     ".master.key",
+    ".sync_credentials.enc",
 ];
 
 static PROBE_SEQ: AtomicU64 = AtomicU64::new(1);
@@ -1163,6 +1164,14 @@ mod tests {
             fs::read(bootstrap.join("history.db"))?,
             b"source-history-v1"
         );
+
+        let sync_only_dir = unique_temp_dir("sync_creds_marker");
+        fs::write(
+            sync_only_dir.join(".sync_credentials.enc"),
+            b"encrypted-webdav-creds",
+        )?;
+        assert!(directory_contains_existing_dataset(&sync_only_dir));
+        let _ = fs::remove_dir_all(&sync_only_dir);
 
         let _ = fs::remove_dir_all(&bootstrap);
         let _ = fs::remove_dir_all(&target);
