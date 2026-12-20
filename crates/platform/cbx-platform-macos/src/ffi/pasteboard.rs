@@ -1,12 +1,13 @@
 //! macOS AppKit `NSPasteboard` main-thread snapshot & atomic write FFI pipeline.
 //!
 //! Routes all `[NSPasteboard generalPasteboard]` operations onto the AppKit main thread whenever
-//! the main runloop is active (with a deadlock-safe claim-once timeout fallback if the main thread
-//! is joining a background watcher during teardown), while keeping HTML sanitization, UTF-16
-//! decoding, and `NSBitmapImageRep` TIFF-to-PNG transcoding off the main thread.
+//! the main runloop is active (cancelling fail-closed via a bounded claim-once timeout if the main
+//! thread is busy or joining a background watcher during teardown), while keeping HTML
+//! sanitization, UTF-16 decoding, and `NSBitmapImageRep` TIFF-to-PNG transcoding off the main
+//! thread.
 
 use std::ffi::c_void;
-use std::sync::{Arc, Mutex, MutexGuard, mpsc};
+use std::sync::{Arc, Mutex, MutexGuard};
 use std::time::Duration;
 
 use cbx_model::{
@@ -35,8 +36,8 @@ use super::objc::{
     rust_to_nsstring, sel, slice_to_nsdata,
 };
 use super::objc_abi::{
-    MacosPasteboardThreadRoute, MainThreadHandoffClaim, plan_macos_pasteboard_thread_route,
-    plan_macos_pasteboard_write,
+    MacosPasteboardThreadRoute, MainQueueHandoffJob, plan_macos_pasteboard_thread_route,
+    plan_macos_pasteboard_write, run_main_queue_handoff_bounded,
 };
 
 static GENERAL_PASTEBOARD_LOCK: Mutex<()> = Mutex::new(());
@@ -52,42 +53,23 @@ fn lock_general_pasteboard() -> MutexGuard<'static, ()> {
     }
 }
 
-struct MainQueuePasteboardJob<F, R> {
-    claim: MainThreadHandoffClaim,
-    func: Mutex<Option<F>>,
-    tx: mpsc::SyncSender<R>,
-}
-
 unsafe extern "C" fn execute_main_queue_pasteboard_job<F, R>(raw_ctx: *mut c_void)
 where
     F: FnOnce() -> R + Send + 'static,
     R: Send + 'static,
 {
     // SAFETY: `raw_ctx` was created via `Arc::into_raw` in `run_pasteboard_transaction`.
-    let job = unsafe { Arc::from_raw(raw_ctx.cast::<MainQueuePasteboardJob<F, R>>()) };
-    if !job.claim.try_claim() {
-        return;
-    }
-    let taken = job
-        .func
-        .lock()
-        .unwrap_or_else(|poisoned| poisoned.into_inner())
-        .take();
-    if let Some(op) = taken {
-        let outcome = std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| {
-            let _pb_lock = lock_general_pasteboard();
-            let _pool = AutoreleasePool::new();
-            op()
-        }));
-        if let Ok(value) = outcome {
-            let _ = job.tx.send(value);
-        }
-    }
+    let job = unsafe { Arc::from_raw(raw_ctx.cast::<MainQueueHandoffJob<F, R>>()) };
+    job.execute_on_main(|op| {
+        let _pb_lock = lock_general_pasteboard();
+        let _pool = AutoreleasePool::new();
+        op()
+    });
 }
 
 /// Executes an `NSPasteboard.generalPasteboard` closure on the AppKit main thread whenever the
-/// main runloop is active, falling back cleanly via `MainThreadHandoffClaim` if the main thread is
-/// blocked joining a worker thread during shutdown or running in a headless unit test.
+/// main runloop is active, failing closed (`None`) on timeout so non-thread-safe AppKit pasteboard
+/// APIs are never invoked off the main thread while still preventing shutdown `join()` deadlocks.
 fn run_pasteboard_transaction<R, F>(op: F) -> Option<R>
 where
     R: Send + 'static,
@@ -100,50 +82,12 @@ where
             let _pool = AutoreleasePool::new();
             Some(op())
         }
-        MacosPasteboardThreadRoute::DispatchToMainQueueWithFallback => {
-            let (tx, rx) = mpsc::sync_channel(1);
-            let job = Arc::new(MainQueuePasteboardJob {
-                claim: MainThreadHandoffClaim::new(),
-                func: Mutex::new(Some(op)),
-                tx,
-            });
-            let raw_ptr = Arc::into_raw(Arc::clone(&job)).cast_mut().cast::<c_void>();
-            dispatch_main_async(raw_ptr, execute_main_queue_pasteboard_job::<F, R>);
-            wake_appkit_event_pump();
-
-            match rx.recv_timeout(MAIN_QUEUE_PASTEBOARD_HANDOFF_TIMEOUT) {
-                Ok(result) => Some(result),
-                Err(_) => {
-                    if job.claim.try_claim() {
-                        let taken = job
-                            .func
-                            .lock()
-                            .unwrap_or_else(|poisoned| poisoned.into_inner())
-                            .take();
-                        if let Some(fallback_op) = taken {
-                            let _pb_lock = lock_general_pasteboard();
-                            let _pool = AutoreleasePool::new();
-                            return Some(fallback_op());
-                        }
-                    }
-                    // Main thread already won `try_claim()` right as the timeout elapsed; collect
-                    // the imminent completion value from the synchronous channel, or recover any
-                    // unclaimed closure without panicking.
-                    match rx.recv() {
-                        Ok(result) => Some(result),
-                        Err(_) => {
-                            let fallback_op = job
-                                .func
-                                .lock()
-                                .unwrap_or_else(|poisoned| poisoned.into_inner())
-                                .take()?;
-                            let _pb_lock = lock_general_pasteboard();
-                            let _pool = AutoreleasePool::new();
-                            Some(fallback_op())
-                        }
-                    }
-                }
-            }
+        MacosPasteboardThreadRoute::DispatchToMainQueueBounded => {
+            run_main_queue_handoff_bounded(MAIN_QUEUE_PASTEBOARD_HANDOFF_TIMEOUT, op, |job| {
+                let raw_ptr = Arc::into_raw(job).cast_mut().cast::<c_void>();
+                dispatch_main_async(raw_ptr, execute_main_queue_pasteboard_job::<F, R>);
+                wake_appkit_event_pump();
+            })
         }
     }
 }

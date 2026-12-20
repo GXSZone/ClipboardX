@@ -3,6 +3,10 @@
 
 use std::ffi::CStr;
 use std::sync::atomic::{AtomicBool, Ordering};
+#[cfg(any(target_os = "macos", test))]
+use std::sync::{Arc, Mutex, mpsc};
+#[cfg(any(target_os = "macos", test))]
+use std::time::Duration;
 
 use cbx_model::ClipboardSensitivity;
 
@@ -121,8 +125,9 @@ pub enum MacosPasteboardThreadRoute {
     /// Already on the AppKit main thread: execute inline inside an autorelease pool.
     ExecuteInlineOnMainThread,
     /// Called from a background watcher/paste thread while AppKit's main runloop is active:
-    /// hop onto `_dispatch_main_q` with a deadlock-safe claim-once timeout fallback.
-    DispatchToMainQueueWithFallback,
+    /// hop onto `_dispatch_main_q` with a bounded timeout that cancels fail-closed rather than
+    /// touching non-thread-safe `NSPasteboard` from a background thread.
+    DispatchToMainQueueBounded,
     /// Headless CLI / unit-test context without an active AppKit runloop: serialize directly.
     ExecuteSerializedNoRunLoop,
 }
@@ -135,15 +140,15 @@ pub const fn plan_macos_pasteboard_thread_route(
     if is_main_thread {
         MacosPasteboardThreadRoute::ExecuteInlineOnMainThread
     } else if main_runloop_active {
-        MacosPasteboardThreadRoute::DispatchToMainQueueWithFallback
+        MacosPasteboardThreadRoute::DispatchToMainQueueBounded
     } else {
         MacosPasteboardThreadRoute::ExecuteSerializedNoRunLoop
     }
 }
 
 /// Lock-free single-winner claim token coordinating `_dispatch_main_q` pasteboard callbacks
-/// against bounded caller timeouts so a transaction executes exactly once without deadlocking
-/// main-thread `join()` teardown.
+/// against bounded caller timeouts so a transaction either executes strictly once on the AppKit
+/// main thread or cancels cleanly without deadlocking main-thread `join()` teardown.
 #[derive(Debug, Default)]
 pub struct MainThreadHandoffClaim(AtomicBool);
 
@@ -152,7 +157,7 @@ impl MainThreadHandoffClaim {
         Self(AtomicBool::new(false))
     }
 
-    /// Attempts to claim exclusive ownership of executing the pasteboard closure.
+    /// Attempts to claim exclusive ownership of executing or cancelling the pasteboard closure.
     /// Returns `true` for strictly one caller across all threads.
     pub fn try_claim(&self) -> bool {
         self.0
@@ -162,6 +167,85 @@ impl MainThreadHandoffClaim {
 
     pub fn is_claimed(&self) -> bool {
         self.0.load(Ordering::Acquire)
+    }
+}
+
+/// Shared state for a single bounded handoff from a worker thread to the AppKit main queue.
+#[cfg(any(target_os = "macos", test))]
+pub struct MainQueueHandoffJob<F, R> {
+    claim: MainThreadHandoffClaim,
+    func: Mutex<Option<F>>,
+    tx: mpsc::SyncSender<R>,
+}
+
+#[cfg(any(target_os = "macos", test))]
+impl<F, R> MainQueueHandoffJob<F, R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    /// Claims and executes the closure on the main thread, invoking `run_on_main` so callers can
+    /// wrap execution in a pasteboard lock and autorelease pool.
+    pub fn execute_on_main(&self, run_on_main: impl FnOnce(F) -> R) {
+        if !self.claim.try_claim() {
+            return;
+        }
+        let taken = self
+            .func
+            .lock()
+            .unwrap_or_else(|poisoned| poisoned.into_inner())
+            .take();
+        if let Some(op) = taken {
+            let outcome =
+                std::panic::catch_unwind(std::panic::AssertUnwindSafe(|| run_on_main(op)));
+            if let Ok(value) = outcome {
+                let _ = self.tx.send(value);
+            }
+        }
+    }
+}
+
+/// Dispatches `op` onto the AppKit main queue via `enqueue_on_main` and waits up to `timeout`.
+///
+/// If the timeout expires before the main thread claims the job, the caller reclaims and drops the
+/// closure and returns `None` (fail-closed) rather than running non-thread-safe AppKit APIs on a
+/// background thread. If the main thread already won the claim right as the timeout elapsed, the
+/// caller waits for the in-flight main-thread completion value.
+#[cfg(any(target_os = "macos", test))]
+pub fn run_main_queue_handoff_bounded<R, F>(
+    timeout: Duration,
+    op: F,
+    enqueue_on_main: impl FnOnce(Arc<MainQueueHandoffJob<F, R>>),
+) -> Option<R>
+where
+    F: FnOnce() -> R + Send + 'static,
+    R: Send + 'static,
+{
+    let (tx, rx) = mpsc::sync_channel(1);
+    let job = Arc::new(MainQueueHandoffJob {
+        claim: MainThreadHandoffClaim::new(),
+        func: Mutex::new(Some(op)),
+        tx,
+    });
+    enqueue_on_main(Arc::clone(&job));
+
+    match rx.recv_timeout(timeout) {
+        Ok(result) => Some(result),
+        Err(_) => {
+            if job.claim.try_claim() {
+                // Main thread did not start the job before timeout: drop closure and fail closed
+                // so non-thread-safe AppKit pasteboard APIs never run off the main thread.
+                let _ = job
+                    .func
+                    .lock()
+                    .unwrap_or_else(|poisoned| poisoned.into_inner())
+                    .take();
+                return None;
+            }
+            // Main thread already won `try_claim()` right as the timeout elapsed; collect the
+            // imminent completion value (or `None` if the main-thread closure unwound).
+            rx.recv().ok()
+        }
     }
 }
 
@@ -207,7 +291,7 @@ mod tests {
         );
         assert_eq!(
             plan_macos_pasteboard_thread_route(false, true),
-            MacosPasteboardThreadRoute::DispatchToMainQueueWithFallback
+            MacosPasteboardThreadRoute::DispatchToMainQueueBounded
         );
         assert_eq!(
             plan_macos_pasteboard_thread_route(false, false),
@@ -226,6 +310,97 @@ mod tests {
             "MainThreadHandoffClaim must admit strictly 1 winner"
         );
         assert!(claim.is_claimed());
+    }
+
+    #[test]
+    fn counterexample_active_main_runloop_timeout_never_executes_closure_on_background_thread() {
+        use std::sync::atomic::AtomicUsize;
+
+        let calls = Arc::new(AtomicUsize::new(0));
+        let calls_closure = Arc::clone(&calls);
+        let parked_job = Arc::new(Mutex::new(None));
+        let parked_capture = Arc::clone(&parked_job);
+
+        let result = run_main_queue_handoff_bounded(
+            Duration::from_millis(15),
+            move || {
+                calls_closure.fetch_add(1, Ordering::AcqRel);
+                42u32
+            },
+            move |job| {
+                // Simulate a blocked AppKit main thread that never drains the queue before timeout.
+                if let Ok(mut slot) = parked_capture.lock() {
+                    *slot = Some(job);
+                }
+            },
+        );
+        assert_eq!(
+            result, None,
+            "timed-out handoff must fail closed with None instead of executing off-main"
+        );
+        assert_eq!(
+            calls.load(Ordering::Acquire),
+            0,
+            "closure must never execute on the background caller thread"
+        );
+
+        // Even if the main queue later drains the stale job, the reclaimed token prevents execution.
+        if let Ok(mut slot) = parked_job.lock()
+            && let Some(stale) = slot.take()
+        {
+            stale.execute_on_main(|op| op());
+        }
+        assert_eq!(calls.load(Ordering::Acquire), 0);
+    }
+
+    #[test]
+    fn property_main_queue_handoff_never_runs_closure_off_main_thread_or_twice() {
+        use std::sync::atomic::AtomicUsize;
+
+        let caller_tid = std::thread::current().id();
+        for round in 0..32u64 {
+            let main_execs = Arc::new(AtomicUsize::new(0));
+            let off_main_execs = Arc::new(AtomicUsize::new(0));
+            let m_exec = Arc::clone(&main_execs);
+            let o_exec = Arc::clone(&off_main_execs);
+            let delay_ms = (round % 5) * 4;
+            let timeout_ms = 6 + (round % 3) * 4;
+
+            let outcome = run_main_queue_handoff_bounded(
+                Duration::from_millis(timeout_ms),
+                move || {
+                    if std::thread::current().id() == caller_tid {
+                        o_exec.fetch_add(1, Ordering::AcqRel);
+                    } else {
+                        m_exec.fetch_add(1, Ordering::AcqRel);
+                    }
+                    round
+                },
+                move |job| {
+                    let _ = std::thread::spawn(move || {
+                        if delay_ms > 0 {
+                            std::thread::sleep(Duration::from_millis(delay_ms));
+                        }
+                        job.execute_on_main(|op| op());
+                    });
+                },
+            );
+
+            assert_eq!(
+                off_main_execs.load(Ordering::Acquire),
+                0,
+                "round {round}: closure ran on background caller thread"
+            );
+            let count = main_execs.load(Ordering::Acquire);
+            assert!(
+                count <= 1,
+                "round {round}: closure ran more than once ({count})"
+            );
+            if let Some(val) = outcome {
+                assert_eq!(val, round);
+                assert_eq!(count, 1);
+            }
+        }
     }
 
     #[test]
