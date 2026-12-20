@@ -36,7 +36,8 @@ use super::preview_cache::{
     build_two_line_meta_parts, resolve_display_preview, resolve_micro_type_tag_label,
 };
 use super::shared_ui::{
-    TwoLineTypeIndicator, render_classic_clip_badge_anchor, resolve_two_line_type_indicator,
+    TwoLineTypeIndicator, render_classic_clip_badge_anchor, resolve_inline_micro_tag_tone,
+    resolve_two_line_type_indicator,
 };
 use super::tag_editor::{RowTagClickCb, render_list_row_tag_pills};
 use super::{
@@ -899,7 +900,7 @@ fn render_clip_row(
         .child(highlighted_styled_text(display_title, title_highlights));
 
     let tag_label = resolve_micro_type_tag_label(summary);
-    let (_, badge_tone) = summary.type_badge();
+    let inline_badge_tone = resolve_inline_micro_tag_tone(summary);
     let color_swatch = is_color.then(|| {
         extract_color_swatch_hsla(&summary.preview_text, &summary.meta_json)
             .unwrap_or(palette.accent_blue)
@@ -945,7 +946,7 @@ fn render_clip_row(
                 Some(wrap_drag_handle(
                     micro_type_tag(
                         &tag_label,
-                        badge_tone,
+                        inline_badge_tone,
                         elevated_row,
                         color_swatch,
                         ui_scale,

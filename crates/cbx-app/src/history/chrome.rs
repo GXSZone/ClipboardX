@@ -729,6 +729,11 @@ impl HistoryPanel {
                         let show_static_pill = active && !spring_moving;
                         let pill_shadows = palette.segmented_pill_shadows();
 
+                        let active_ink =
+                            tab.semantic_tone().map_or(palette.accent_blue_ink, |tone| {
+                                palette.badge_tone_colors(tone).1
+                            });
+
                         div()
                             .id(SharedString::from(format!("tab-{}", tab.i18n_key())))
                             .debug_selector(move || format!("tab-{}", tab.i18n_key()))
@@ -754,7 +759,7 @@ impl HistoryPanel {
                                 FontWeight::NORMAL
                             })
                             .text_color(if active {
-                                palette.accent_blue_ink
+                                active_ink
                             } else {
                                 palette.text_muted
                             })

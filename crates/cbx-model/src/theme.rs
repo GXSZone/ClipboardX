@@ -3,6 +3,8 @@
 
 use serde::{Deserialize, Serialize};
 
+use crate::BadgeTone;
+
 /// Built-in high-contrast desktop theme identifiers.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -345,6 +347,79 @@ impl ThemeTokens {
         }
 
         (self, is_dark)
+    }
+
+    /// Computes vibrant yet WCAG-accessible `(background, foreground)` RGB pairs for classic
+    /// `26x26` type badge tiles across both light and dark themes (including custom surface/accent
+    /// palettes).
+    ///
+    /// Compared with ultra-soft row highlights (`accent_*_soft`), classic tiles carry higher
+    /// chromatic presence and remain visually distinct from both `bg_window` and `bg_selected`
+    /// while preserving `>= 4.5:1` foreground contrast.
+    pub fn classic_badge_colors(&self, is_dark: bool, tone: BadgeTone) -> (RgbColor, RgbColor) {
+        let white = RgbColor::from_hex(0xFFFFFF);
+        let dark_ink = RgbColor::from_hex(0x0F172A);
+        let vivid_pair =
+            |soft: RgbColor, accent: RgbColor, ink: RgbColor| -> (RgbColor, RgbColor) {
+                if is_dark {
+                    let bg = self.bg_window.mix(accent, 0.24);
+                    let mut fg = ink.mix(white, 0.18);
+                    if fg.contrast_ratio(bg) < 4.5 {
+                        fg = white;
+                    }
+                    (bg, fg)
+                } else {
+                    let bg = soft.mix(accent, 0.16);
+                    let mut fg = ink.mix(self.text_primary, 0.28);
+                    if fg.contrast_ratio(bg) < 4.5 {
+                        fg = dark_ink;
+                    }
+                    (bg, fg)
+                }
+            };
+
+        match tone {
+            BadgeTone::Purple => vivid_pair(
+                self.accent_purple_soft,
+                self.accent_purple,
+                self.accent_purple_ink,
+            ),
+            BadgeTone::Green => vivid_pair(
+                self.accent_green_soft,
+                self.accent_green,
+                self.accent_green_ink,
+            ),
+            BadgeTone::Amber => vivid_pair(
+                self.accent_amber_soft,
+                self.accent_amber,
+                self.accent_amber_ink,
+            ),
+            BadgeTone::Blue => vivid_pair(
+                self.accent_blue_soft,
+                self.accent_blue,
+                self.accent_blue_ink,
+            ),
+            BadgeTone::Red => {
+                vivid_pair(self.accent_red_soft, self.accent_red, self.accent_red_ink)
+            }
+            BadgeTone::Ink => {
+                if is_dark {
+                    (RgbColor::from_hex(0x0B1220), RgbColor::from_hex(0xF8FAFC))
+                } else {
+                    (RgbColor::from_hex(0x1E293B), white)
+                }
+            }
+            BadgeTone::Slate => {
+                if is_dark {
+                    (self.bg_control_secondary, self.text_primary)
+                } else {
+                    (
+                        self.bg_keycap.mix(self.text_secondary, 0.08),
+                        self.text_primary,
+                    )
+                }
+            }
+        }
     }
 }
 
@@ -689,5 +764,48 @@ mod tests {
         assert_ne!(dark_tokens.bg_window, dark_tokens.bg_surface);
         assert_ne!(dark_tokens.bg_surface, dark_tokens.bg_subcard);
         assert_eq!(dark_tokens.accent_on_primary, RgbColor::from_hex(0x0F172A));
+    }
+
+    #[test]
+    fn property_classic_badge_colors_meet_wcag_aa_and_stay_distinct_from_selected_rows() {
+        for &id in ThemeId::ALL {
+            let tokens = id.tokens();
+            let is_dark = id.is_dark();
+            for &tone in BadgeTone::ALL {
+                let (bg, fg) = tokens.classic_badge_colors(is_dark, tone);
+                let ratio = fg.contrast_ratio(bg);
+                assert!(
+                    ratio >= 4.5,
+                    "classic badge WCAG AA contrast too low for ({id:?}, {tone:?}): {ratio:.2}"
+                );
+                assert_ne!(
+                    bg, tokens.bg_window,
+                    "classic badge bg collided with bg_window for ({id:?}, {tone:?})"
+                );
+                assert_ne!(
+                    bg, tokens.bg_selected,
+                    "classic badge bg blended into bg_selected for ({id:?}, {tone:?})"
+                );
+            }
+        }
+
+        // Verify custom surface/accent combinations also satisfy WCAG AA contrast.
+        for (base_id, surface, accent) in [
+            (ThemeId::MinimalLight, "#F3F1EC", "#475569"),
+            (ThemeId::ZedOneDark, "#1C1E24", "#FACC15"),
+        ] {
+            let (custom, is_dark) =
+                base_id
+                    .tokens()
+                    .with_custom_colors(base_id.is_dark(), Some(surface), Some(accent));
+            for &tone in BadgeTone::ALL {
+                let (bg, fg) = custom.classic_badge_colors(is_dark, tone);
+                let ratio = fg.contrast_ratio(bg);
+                assert!(
+                    ratio >= 4.5,
+                    "custom theme classic badge contrast too low for ({surface}, {accent}, {tone:?}): {ratio:.2}"
+                );
+            }
+        }
     }
 }
