@@ -609,6 +609,8 @@ settings:
     cbx_export_with_config_ok: "已导出 %{clips} 条历史 · %{groups} 分组 · %{vault} 账号（含偏好设置）"
     cbx_export_plain_skipped_vault_ok: "已明文导出 %{clips} 条历史 · %{groups} 分组（未设口令，已跳过保险箱）"
     cbx_export_plain_skipped_vault_with_config_ok: "已明文导出 %{clips} 条历史 · %{groups} 分组（含偏好设置；未设口令，已跳过保险箱）"
+    cbx_export_locked_skipped_vault_ok: "已加密导出 %{clips} 条历史 · %{groups} 分组（密码保险箱当前已锁定，未包含 %{vault} 账号；如需备份请先解锁）"
+    cbx_export_locked_skipped_vault_with_config_ok: "已加密导出 %{clips} 条历史 · %{groups} 分组（含偏好设置；密码保险箱当前已锁定，未包含 %{vault} 账号，如需备份请先解锁）"
     cbx_import_ok: "已导入 %{imported} 条（跳过重复 %{skipped} 条）· %{vault} 账号"
     cbx_import_with_config_ok: "已导入 %{imported} 条（跳过重复 %{skipped} 条）· %{vault} 账号（已同步偏好设置）"
     ditto_title: "从 Ditto 数据库迁移 (Ditto.db)"

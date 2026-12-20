@@ -609,6 +609,8 @@ settings:
     cbx_export_with_config_ok: "Exported %{clips} clips · %{groups} groups · %{vault} accounts (with settings)"
     cbx_export_plain_skipped_vault_ok: "Exported %{clips} clips · %{groups} groups in plain mode (vault skipped without passphrase)"
     cbx_export_plain_skipped_vault_with_config_ok: "Exported %{clips} clips · %{groups} groups in plain mode (with settings; vault skipped without passphrase)"
+    cbx_export_locked_skipped_vault_ok: "Exported %{clips} clips · %{groups} groups encrypted (vault is locked, %{vault} accounts included; unlock vault first to back up accounts)"
+    cbx_export_locked_skipped_vault_with_config_ok: "Exported %{clips} clips · %{groups} groups encrypted with settings (vault is locked, %{vault} accounts included; unlock vault first to back up accounts)"
     cbx_import_ok: "Imported %{imported} clips (skipped %{skipped}) · %{vault} accounts"
     cbx_import_with_config_ok: "Imported %{imported} clips (skipped %{skipped}) · %{vault} accounts (settings restored)"
     ditto_title: "Migrate from Ditto (Ditto.db)"

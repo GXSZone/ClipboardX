@@ -382,7 +382,16 @@ impl CoreEngine {
                     effects = effects | MutationEffects::PIN_ORDERS;
                 }
             }
-            self.apply_effects(effects)?;
+            if let Err(err) = self.apply_effects(effects) {
+                tracing::warn!(
+                    error = %err,
+                    deleted,
+                    undo_snapshots = snapshots.len(),
+                    "post-delete cache refresh failed after committed deletion; preserving undo snapshots"
+                );
+                self.snapshot_dirty = true;
+                let _ = self.publish_snapshot();
+            }
         }
         Ok((deleted, snapshots))
     }
@@ -510,11 +519,10 @@ impl CoreEngine {
         path: &Path,
         passphrase: Option<&[u8]>,
     ) -> Result<CbxExportStats, ClipboardXError> {
-        let vault_opt = self.vault.is_unlocked().then_some(&self.vault);
         CbxArchive::export_to_path_with_config(
             path,
             &self.store,
-            vault_opt,
+            Some(&self.vault),
             Some(&self.config),
             passphrase,
         )

@@ -449,3 +449,61 @@ fn cross_os_archive_config_merge_preserves_local_hotkeys_and_allows_same_os_cust
     let _ = fs::remove_dir_all(dir);
     Ok(())
 }
+
+#[test]
+fn counterexample_encrypted_export_reports_locked_vault_and_fails_closed_on_vault_read_error()
+-> Result<(), Box<dyn std::error::Error>> {
+    let dir = temp_archive_dir("vault_export_safety")?;
+    let src_dir = dir.join("src");
+    fs::create_dir_all(&src_dir)?;
+    let history = open_test_history(&src_dir)?;
+    let vault_path = src_dir.join("vault.db");
+    let vault = VaultService::new(
+        VaultStore::new(vault_path.clone()),
+        Arc::new(TestSecretStore),
+    );
+    vault.init_with_passphrase(b"vault-master-2026", false)?;
+    vault.create_entry(&VaultEntryDraft {
+        title: "GitHub".to_owned(),
+        username: "dev@example.com".to_owned(),
+        password: "secret-password-value".to_owned(),
+        login_url: "https://github.com/login".to_owned(),
+        category: cbx_model::VaultCategory::Work,
+        totp_secret: String::new(),
+        note: String::new(),
+        auto_submit: false,
+    })?;
+
+    // 1. When vault exists and is locked, encrypted export explicitly marks `vault_skipped_locked`.
+    vault.lock();
+    let locked_cbx = dir.join("locked.cbx");
+    let locked_stats = CbxArchive::export_to_path(
+        &locked_cbx,
+        &history,
+        Some(&vault),
+        Some(b"archive-pass-2026"),
+    )?;
+    assert_eq!(locked_stats.vault_exported, 0);
+    assert!(locked_stats.vault_skipped_locked);
+    assert!(!locked_stats.vault_skipped_unencrypted);
+
+    // 2. When vault is unlocked but its database file is unreadable/corrupted, export must fail
+    //    closed rather than silently emitting a 0-account archive.
+    vault.unlock_with_passphrase(b"vault-master-2026", false)?;
+    fs::write(&vault_path, b"not-a-valid-sqlite-database-header")?;
+    let corrupt_cbx = dir.join("corrupt.cbx");
+    let err = CbxArchive::export_to_path(
+        &corrupt_cbx,
+        &history,
+        Some(&vault),
+        Some(b"archive-pass-2026"),
+    );
+    assert!(
+        err.is_err(),
+        "unlocked vault read error must fail closed instead of exporting 0 accounts"
+    );
+    assert!(!corrupt_cbx.exists());
+
+    let _ = fs::remove_dir_all(dir);
+    Ok(())
+}

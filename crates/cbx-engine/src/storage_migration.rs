@@ -17,10 +17,16 @@ use crate::paths::{AppPaths, STORAGE_LOCATION_POINTER_FILE};
 const POINTER_SCHEMA_VERSION: u32 = 1;
 const COPY_CHUNK_BYTES: usize = 128 * 1024;
 
+/// On-disk sentinel placed inside the destination directory before copying any files and removed
+/// only after the copy completes cleanly, preventing an interrupted migration from being mistaken
+/// for a complete existing ClipboardX dataset.
+pub const MIGRATION_IN_PROGRESS_MARKER: &str = ".cbx-migration-in-progress";
+
 /// Transient or bootstrap-owned entries inside a data directory that must never be copied
 /// as user payload during a storage directory migration.
 const TRANSIENT_OR_BOOTSTRAP_ENTRIES: &[&str] = &[
     STORAGE_LOCATION_POINTER_FILE,
+    MIGRATION_IN_PROGRESS_MARKER,
     "logs",
     "updates",
     "paste_staging",
@@ -248,8 +254,18 @@ pub fn take_last_migration_notice(bootstrap_dir: &Path) -> Option<MigrationNotic
     Some(notice)
 }
 
-/// Returns `true` when `dir` already contains an initialized ClipboardX dataset.
+/// Returns `true` when `dir` still carries an incomplete migration sentinel left behind by a
+/// previously interrupted migration run.
+pub fn directory_has_incomplete_migration(dir: &Path) -> bool {
+    dir.join(MIGRATION_IN_PROGRESS_MARKER).is_file()
+}
+
+/// Returns `true` when `dir` already contains a complete initialized ClipboardX dataset
+/// (never matching a directory marked with [`MIGRATION_IN_PROGRESS_MARKER`]).
 pub fn directory_contains_existing_dataset(dir: &Path) -> bool {
+    if directory_has_incomplete_migration(dir) {
+        return false;
+    }
     EXISTING_DATASET_MARKERS
         .iter()
         .any(|marker| dir.join(marker).is_file())
@@ -602,9 +618,16 @@ pub fn reconcile_pending_storage_migration_in(
 
     match pending.mode {
         StorageSwitchMode::AttachExisting => {
-            let verify_res = fs::create_dir_all(&pending.to_dir)
-                .map_err(|e| e.to_string())
-                .and_then(|()| probe_directory_writable(&pending.to_dir));
+            let verify_res = if directory_has_incomplete_migration(&pending.to_dir) {
+                Err(
+                    "target directory contains an interrupted migration sentinel; refusing to attach partial dataset"
+                        .to_owned(),
+                )
+            } else {
+                fs::create_dir_all(&pending.to_dir)
+                    .map_err(|e| e.to_string())
+                    .and_then(|()| probe_directory_writable(&pending.to_dir))
+            };
             match verify_res {
                 Ok(()) => {
                     let kind = if pending.target_is_default {
@@ -650,9 +673,16 @@ pub fn reconcile_pending_storage_migration_in(
             }
             let mut journal = RollbackJournal::default();
             let mut migrated_sources = Vec::new();
+            let in_progress_marker = pending.to_dir.join(MIGRATION_IN_PROGRESS_MARKER);
             let copy_res = fs::create_dir_all(&pending.to_dir)
                 .and_then(|()| {
                     probe_directory_writable(&pending.to_dir).map_err(std::io::Error::other)
+                })
+                .and_then(|()| {
+                    write_bytes_atomic(&in_progress_marker, b"in-progress")
+                        .map_err(|err| std::io::Error::other(err.to_string()))?;
+                    journal.created_files.push(in_progress_marker.clone());
+                    Ok(())
                 })
                 .and_then(|()| {
                     copy_tree_verified(
@@ -662,6 +692,10 @@ pub fn reconcile_pending_storage_migration_in(
                         &mut journal,
                         &mut migrated_sources,
                     )
+                })
+                .and_then(|bytes| {
+                    fs::remove_file(&in_progress_marker)?;
+                    Ok(bytes)
                 });
 
             match copy_res {
@@ -1175,6 +1209,94 @@ mod tests {
 
         let _ = fs::remove_dir_all(&bootstrap);
         let _ = fs::remove_dir_all(&target);
+        Ok(())
+    }
+
+    #[test]
+    fn counterexample_interrupted_migration_sentinel_is_never_treated_as_attachable_dataset()
+    -> TestResult {
+        let bootstrap = unique_temp_dir("interrupted_boot");
+        let target = unique_temp_dir("interrupted_target");
+        fs::write(bootstrap.join("history.db"), b"source-history-v1")?;
+
+        // Simulate an interrupted migration: partial `history.db` plus in-progress sentinel.
+        fs::write(target.join("history.db"), b"partial-copy")?;
+        fs::write(target.join(MIGRATION_IN_PROGRESS_MARKER), b"in-progress")?;
+
+        assert!(directory_has_incomplete_migration(&target));
+        assert!(
+            !directory_contains_existing_dataset(&target),
+            "interrupted migration directory must never be classified as a complete existing dataset"
+        );
+
+        // Selecting this target directory must plan `MigrateCurrent`, not `AttachExisting`.
+        let paths = AppPaths::from_root(bootstrap.clone());
+        let plan = inspect_and_plan_storage_switch(&paths, &target)
+            .map_err(|err| std::io::Error::other(err.to_string()))?;
+        assert_eq!(plan.mode, StorageSwitchMode::MigrateCurrent);
+
+        // Even if an explicit `AttachExisting` was staged against an interrupted target, startup
+        // reconciliation must fail closed instead of switching to the partial dataset.
+        let attach_cfg = StorageLocationConfig {
+            pending_migration: Some(PendingStorageMigration {
+                from_dir: bootstrap.clone(),
+                to_dir: target.clone(),
+                target_is_default: false,
+                mode: StorageSwitchMode::AttachExisting,
+            }),
+            ..StorageLocationConfig::default()
+        };
+        save_storage_location_config_atomic(&bootstrap, &attach_cfg)?;
+        let attach_notice = reconcile_pending_storage_migration_in(&bootstrap)?
+            .ok_or("expected RolledBackError notice")?;
+        assert_eq!(attach_notice.kind, MigrationNoticeKind::RolledBackError);
+        assert_eq!(
+            load_storage_location_config(&bootstrap)?.custom_data_dir,
+            None
+        );
+
+        // Re-running `MigrateCurrent` against the interrupted target overwrites the partial copy
+        // cleanly and removes the in-progress sentinel upon commit.
+        let retry_cfg = StorageLocationConfig {
+            pending_migration: Some(PendingStorageMigration {
+                from_dir: bootstrap.clone(),
+                to_dir: target.clone(),
+                target_is_default: false,
+                mode: StorageSwitchMode::MigrateCurrent,
+            }),
+            ..StorageLocationConfig::default()
+        };
+        save_storage_location_config_atomic(&bootstrap, &retry_cfg)?;
+        let retry_notice = reconcile_pending_storage_migration_in(&bootstrap)?
+            .ok_or("expected Migrated notice")?;
+        assert_eq!(retry_notice.kind, MigrationNoticeKind::Migrated);
+        assert!(!directory_has_incomplete_migration(&target));
+        assert!(directory_contains_existing_dataset(&target));
+        assert_eq!(fs::read(target.join("history.db"))?, b"source-history-v1");
+
+        let _ = fs::remove_dir_all(&bootstrap);
+        let _ = fs::remove_dir_all(&target);
+        Ok(())
+    }
+
+    #[test]
+    fn property_interrupted_migration_sentinel_overrides_every_dataset_marker() -> TestResult {
+        for (idx, marker) in EXISTING_DATASET_MARKERS.iter().enumerate() {
+            let dir = unique_temp_dir(&format!("sentinel_prop_{idx}"));
+            fs::write(dir.join(marker), b"marker-bytes")?;
+            assert!(directory_contains_existing_dataset(&dir));
+
+            fs::write(dir.join(MIGRATION_IN_PROGRESS_MARKER), b"in-progress")?;
+            assert!(directory_has_incomplete_migration(&dir));
+            assert!(
+                !directory_contains_existing_dataset(&dir),
+                "sentinel must override dataset marker `{marker}`"
+            );
+
+            fs::remove_file(dir.join(MIGRATION_IN_PROGRESS_MARKER))?;
+            assert!(directory_contains_existing_dataset(&dir));
+            let _ = fs::remove_dir_all(&dir);
+        }
         Ok(())
     }
 }

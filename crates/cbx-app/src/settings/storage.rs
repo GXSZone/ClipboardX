@@ -61,17 +61,26 @@ impl SettingsView {
                         |view, result, cx| match result {
                             Ok(stats) => {
                                 let key = match (
+                                    stats.vault_skipped_locked,
                                     stats.vault_skipped_unencrypted,
                                     stats.config_exported,
                                 ) {
-                                    (true, true) => {
+                                    (true, _, true) => {
+                                        "settings.storage.cbx_export_locked_skipped_vault_with_config_ok"
+                                    }
+                                    (true, _, false) => {
+                                        "settings.storage.cbx_export_locked_skipped_vault_ok"
+                                    }
+                                    (false, true, true) => {
                                         "settings.storage.cbx_export_plain_skipped_vault_with_config_ok"
                                     }
-                                    (true, false) => {
+                                    (false, true, false) => {
                                         "settings.storage.cbx_export_plain_skipped_vault_ok"
                                     }
-                                    (false, true) => "settings.storage.cbx_export_with_config_ok",
-                                    (false, false) => "settings.storage.cbx_export_ok",
+                                    (false, false, true) => {
+                                        "settings.storage.cbx_export_with_config_ok"
+                                    }
+                                    (false, false, false) => "settings.storage.cbx_export_ok",
                                 };
                                 let msg = crate::t!(
                                     key,
