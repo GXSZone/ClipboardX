@@ -4,7 +4,7 @@
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
-use std::num::{NonZeroU32, NonZeroUsize};
+use std::num::NonZeroUsize;
 
 use cbx_model::{
     AppConfig, NativeWindowHandle, PlatformCapabilities, WindowBlurBehavior, WindowResizeEdge,
@@ -171,15 +171,16 @@ pub fn extract_native_window_handle(window: &Window) -> Option<NativeWindowHandl
         RawWindowHandle::AppKit(appkit) => NonZeroUsize::new(appkit.ns_view.as_ptr() as usize)
             .map(NativeWindowHandle::AppKitNsView),
         RawWindowHandle::Xcb(xcb) => Some(NativeWindowHandle::X11Window(xcb.window)),
-        RawWindowHandle::Xlib(xlib) => u32::try_from(xlib.window)
-            .ok()
-            .and_then(NonZeroU32::new)
-            .map(NativeWindowHandle::X11Window),
+        RawWindowHandle::Xlib(xlib) => xlib_window_handle(xlib.window),
         RawWindowHandle::Wayland(wl) => {
             NonZeroUsize::new(wl.surface.as_ptr() as usize).map(NativeWindowHandle::WaylandSurface)
         }
         _ => None,
     }
+}
+
+fn xlib_window_handle(xid: impl TryInto<u32>) -> Option<NativeWindowHandle> {
+    NativeWindowHandle::from_x11_window(xid.try_into().ok()?)
 }
 
 /// Extracts `window`'s [`NativeWindowHandle`] and binds it explicitly to `role` on `window_frame`.
@@ -322,6 +323,15 @@ pub fn configure_background_child_command(cmd: &mut Command) {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn xlib_window_handles_accept_both_abi_widths_without_truncating() {
+        let expected = NativeWindowHandle::from_x11_window(u32::MAX);
+        assert_eq!(xlib_window_handle(u32::MAX), expected);
+        assert_eq!(xlib_window_handle(u64::from(u32::MAX)), expected);
+        assert_eq!(xlib_window_handle(0_u32), None);
+        assert_eq!(xlib_window_handle(u64::from(u32::MAX) + 1), None);
+    }
 
     #[test]
     fn shadow_margin_and_runtime_policy_match_capabilities_contract() {
