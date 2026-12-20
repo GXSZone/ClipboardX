@@ -7,17 +7,17 @@
 //! the user's private D-Bus session bus (`org.clipboardx.GnomeBridge`) gated by a per-user `0o600`
 //! 256-bit random session token (`gnome-bridge.token`).
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::fs::File;
 use std::fs::{self, OpenOptions};
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use std::io::Read;
 use std::io::{self, Write};
 use std::path::{Path, PathBuf};
 
 use cbx_model::DesktopCompanionBridgeStatus;
 
-#[cfg(target_os = "linux")]
+#[cfg(unix)]
 use super::portal_remote_desktop::is_private_portal_token_mode;
 
 /// Canonical GNOME Shell extension UUID installed under `$XDG_DATA_HOME/gnome-shell/extensions/`.
