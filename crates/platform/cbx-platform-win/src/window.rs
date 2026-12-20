@@ -115,23 +115,41 @@ mod frame {
     };
 
     pub(super) fn set_main_window_capture_protection(enabled: bool) -> bool {
-        global_window_chrome().set_desired_capture_protection(enabled);
-        let roles = global_window_roles();
-        roles.prune_pin_stickers(is_hwnd_live);
-        let mut handles = roles.all_registered_handles();
-        if let Some(main_hwnd) = resolve_main_hwnd() {
-            let main_raw = main_hwnd.0 as usize;
-            if main_raw != 0 && !handles.contains(&main_raw) {
-                handles.insert(0, main_raw);
-            }
-        }
+        apply_capture_protection(
+            global_window_chrome(),
+            enabled,
+            || {
+                let roles = global_window_roles();
+                roles.prune_pin_stickers(is_hwnd_live);
+                let mut handles = roles.all_registered_handles();
+                if let Some(main_hwnd) = resolve_main_hwnd() {
+                    let main_raw = main_hwnd.0 as usize;
+                    if main_raw != 0 && !handles.contains(&main_raw) {
+                        handles.insert(0, main_raw);
+                    }
+                }
+                handles
+            },
+            |raw| {
+                if !is_hwnd_live(raw) {
+                    return false;
+                }
+                let hwnd = HWND(raw as *mut core::ffi::c_void);
+                apply_capture_protection_to_hwnd(hwnd, enabled)
+            },
+        )
+    }
+
+    fn apply_capture_protection<H: IntoIterator<Item = usize>>(
+        chrome: &cbx_platform_shared::WindowChromeMetrics,
+        enabled: bool,
+        handles: impl FnOnce() -> H,
+        mut apply: impl FnMut(usize) -> bool,
+    ) -> bool {
+        chrome.set_desired_capture_protection(enabled);
         let mut any_applied = false;
-        for raw in handles {
-            if !is_hwnd_live(raw) {
-                continue;
-            }
-            let hwnd = HWND(raw as *mut core::ffi::c_void);
-            if apply_capture_protection_to_hwnd(hwnd, enabled) {
+        for raw in handles() {
+            if apply(raw) {
                 any_applied = true;
             }
         }
@@ -804,12 +822,22 @@ mod frame {
             );
             assert_eq!(display_affinity_for_capture_protection(false), WDA_NONE);
 
-            let backend = WinWindowFrameBackend::new();
-            backend.unbind_window_role(WindowRole::Main, None);
-            assert!(!backend.set_main_window_capture_protection(true));
-            assert!(global_window_chrome().desired_capture_protection());
-            assert!(!backend.set_main_window_capture_protection(false));
-            assert!(!global_window_chrome().desired_capture_protection());
+            let chrome = cbx_platform_shared::WindowChromeMetrics::new();
+            assert!(!apply_capture_protection(&chrome, true, || [], |_| false));
+            assert!(chrome.desired_capture_protection());
+            assert!(!apply_capture_protection(&chrome, false, || [], |_| false));
+            assert!(!chrome.desired_capture_protection());
+            let mut visited = Vec::new();
+            assert!(apply_capture_protection(
+                &chrome,
+                true,
+                || [1, 2, 3],
+                |raw| {
+                    visited.push(raw);
+                    raw == 2
+                }
+            ));
+            assert_eq!(visited, [1, 2, 3]);
         }
 
         #[test]
