@@ -112,6 +112,7 @@ pub fn clamp_remembered_origin_to_online_monitors(
 #[derive(Debug, Clone, Copy)]
 pub struct TargetMonitorInput<'a> {
     pub mode: WindowPopupPosition,
+    pub follow_cursor_monitor: bool,
     pub cursor_pos: Option<(i32, i32)>,
     pub cursor_work_area: Option<(i32, i32, i32, i32)>,
     pub caret_rect: Option<(i32, i32, i32, i32)>,
@@ -167,6 +168,7 @@ pub fn resolve_popup_target_work_area(
 ) -> Option<(i32, i32, i32, i32)> {
     let TargetMonitorInput {
         mode,
+        follow_cursor_monitor,
         cursor_pos,
         cursor_work_area,
         caret_rect,
@@ -176,46 +178,64 @@ pub fn resolve_popup_target_work_area(
         all_work_areas,
     } = input;
 
-    let active_cursor_work = cursor_work_area
+    let is_online =
+        |cand: &(i32, i32, i32, i32)| all_work_areas.is_empty() || all_work_areas.contains(cand);
+    let cursor_monitor = cursor_work_area
+        .filter(is_online)
         .or_else(|| {
             cursor_pos.and_then(|(cx, cy)| select_work_area_for_point(all_work_areas, cx, cy))
         })
+        .or_else(|| cursor_work_area.filter(|_| all_work_areas.is_empty()));
+    let stationary_monitor = fallback_work_area
+        .filter(is_online)
+        .or_else(|| all_work_areas.first().copied())
         .or(fallback_work_area)
-        .or_else(|| all_work_areas.first().copied());
+        .or(cursor_monitor);
+    let active_cursor_work = cursor_monitor
+        .or_else(|| fallback_work_area.filter(is_online))
+        .or_else(|| all_work_areas.first().copied())
+        .or(fallback_work_area);
+    let preferred_work = if follow_cursor_monitor {
+        active_cursor_work
+    } else {
+        stationary_monitor
+    };
 
     match mode {
         WindowPopupPosition::RememberLast => {
+            if follow_cursor_monitor && cursor_monitor.is_some() {
+                return cursor_monitor;
+            }
             if let Some(rem) = remembered_origin {
                 if let Some(matched) = find_monitor_for_remembered_origin(rem, all_work_areas) {
                     return Some(matched);
                 }
                 if all_work_areas.is_empty()
-                    && let Some(active) = active_cursor_work
+                    && let Some(active) = preferred_work
                     && find_monitor_for_remembered_origin(rem, &[active]).is_some()
                 {
                     return Some(active);
                 }
             }
-            active_cursor_work
+            preferred_work
         }
         WindowPopupPosition::FollowCaret => {
             if let Some((cl, ct, cr, cb)) = caret_rect {
-                let caret_match = caret_work_area
-                    .filter(|area| all_work_areas.is_empty() || all_work_areas.contains(area))
-                    .or_else(|| {
-                        select_work_area_for_point(
-                            all_work_areas,
-                            cl.saturating_add(cr.saturating_sub(cl) / 2),
-                            ct.saturating_add(cb.saturating_sub(ct) / 2),
-                        )
-                    });
+                let caret_match = caret_work_area.filter(is_online).or_else(|| {
+                    select_work_area_for_point(
+                        all_work_areas,
+                        cl.saturating_add(cr.saturating_sub(cl) / 2),
+                        ct.saturating_add(cb.saturating_sub(ct) / 2),
+                    )
+                });
                 if caret_match.is_some() {
                     return caret_match;
                 }
             }
-            active_cursor_work
+            preferred_work
         }
-        WindowPopupPosition::AutoEdge | WindowPopupPosition::FollowCursor => active_cursor_work,
+        WindowPopupPosition::FollowCursor => active_cursor_work,
+        WindowPopupPosition::AutoEdge | WindowPopupPosition::ScreenCenter => preferred_work,
     }
 }
 
@@ -259,8 +279,26 @@ where
     let mut phys_h = (logical_h * scale).round() as i32;
     let mut phys_margin = (DOCK_MARGIN_LOGICAL * scale).round() as i32;
 
+    let remembered_source_metrics = if target_input.mode == WindowPopupPosition::RememberLast
+        && target_input.follow_cursor_monitor
+        && let Some(rem) = target_input.remembered_origin
+        && let Some(src_work) = find_monitor_for_remembered_origin(rem, target_input.all_work_areas)
+        && Some(src_work) != target_work
+    {
+        let src_scale = sanitize_scale(scale_for_work_area(Some(src_work)));
+        let src_log_h = clamp_height_to_work_area(desired_logical_h, Some(src_work), src_scale);
+        Some((
+            (logical_w * src_scale).round() as i32,
+            (src_log_h * src_scale).round() as i32,
+            (DOCK_MARGIN_LOGICAL * src_scale).round() as i32,
+        ))
+    } else {
+        None
+    };
+
     let mut visual_origin = compute_popup_visual_origin(PopupPositionInput {
         mode: target_input.mode,
+        follow_cursor_monitor: target_input.follow_cursor_monitor,
         phys_w,
         phys_h,
         margin: phys_margin,
@@ -269,6 +307,7 @@ where
         caret_rect: target_input.caret_rect,
         caret_work_area: initial_work,
         remembered_origin: target_input.remembered_origin,
+        remembered_source_metrics,
         fallback_work_area: target_work.or(target_input.fallback_work_area),
         all_work_areas: target_input.all_work_areas,
     });
@@ -315,6 +354,7 @@ where
 #[derive(Debug, Clone, Copy)]
 pub struct PopupPositionInput<'a> {
     pub mode: WindowPopupPosition,
+    pub follow_cursor_monitor: bool,
     pub phys_w: i32,
     pub phys_h: i32,
     pub margin: i32,
@@ -323,16 +363,55 @@ pub struct PopupPositionInput<'a> {
     pub caret_rect: Option<(i32, i32, i32, i32)>,
     pub caret_work_area: Option<(i32, i32, i32, i32)>,
     pub remembered_origin: Option<(i32, i32)>,
+    pub remembered_source_metrics: Option<(i32, i32, i32)>,
     pub fallback_work_area: Option<(i32, i32, i32, i32)>,
     pub all_work_areas: &'a [(i32, i32, i32, i32)],
 }
 
+fn map_remembered_origin_to_target_work_area(
+    remembered: (i32, i32),
+    src_work: (i32, i32, i32, i32),
+    src_metrics: (i32, i32, i32),
+    dst_work: (i32, i32, i32, i32),
+    dst_metrics: (i32, i32, i32),
+) -> (i32, i32) {
+    let (rx, ry) = remembered;
+    let (src_w, src_h, src_m) = src_metrics;
+    let (dst_w, dst_h, dst_m) = dst_metrics;
+    let (smin_x, smax_x) = work_span_bounds(src_work.0, src_work.2, src_w, src_m);
+    let (smin_y, smax_y) = work_span_bounds(src_work.1, src_work.3, src_h, src_m);
+    let (dmin_x, dmax_x) = work_span_bounds(dst_work.0, dst_work.2, dst_w, dst_m);
+    let (dmin_y, dmax_y) = work_span_bounds(dst_work.1, dst_work.3, dst_h, dst_m);
+
+    let project_axis = |val: i32, smin: i32, smax: i32, dmin: i32, dmax: i32| -> i32 {
+        let s_span = i64::from(smax) - i64::from(smin);
+        let d_span = i64::from(dmax) - i64::from(dmin);
+        if d_span <= 0 {
+            return dmin;
+        }
+        if s_span <= 0 {
+            return (i64::from(dmin) + d_span / 2) as i32;
+        }
+        let clamped = i64::from(val).clamp(i64::from(smin), i64::from(smax));
+        let ratio = (clamped - i64::from(smin)) as f64 / s_span as f64;
+        (i64::from(dmin) + (ratio * d_span as f64).round() as i64)
+            .clamp(i64::from(dmin), i64::from(dmax)) as i32
+    };
+
+    (
+        project_axis(rx, smin_x, smax_x, dmin_x, dmax_x),
+        project_axis(ry, smin_y, smax_y, dmin_y, dmax_y),
+    )
+}
+
 /// Computes target physical visual `(x, y)` origin for invoking the main panel according to
-/// `WindowPopupPosition` (`AutoEdge` / `FollowCursor` / `FollowCaret` / `RememberLast`), always
-/// clamped strictly inside an active online monitor work area.
+/// `WindowPopupPosition` (`AutoEdge` / `ScreenCenter` / `FollowCursor` / `FollowCaret` /
+/// `RememberLast`) and `follow_cursor_monitor`, always clamped strictly inside an active online
+/// monitor work area.
 pub fn compute_popup_visual_origin(input: PopupPositionInput<'_>) -> Option<(i32, i32)> {
     let PopupPositionInput {
         mode,
+        follow_cursor_monitor,
         phys_w,
         phys_h,
         margin,
@@ -341,6 +420,7 @@ pub fn compute_popup_visual_origin(input: PopupPositionInput<'_>) -> Option<(i32
         caret_rect,
         caret_work_area,
         remembered_origin,
+        remembered_source_metrics,
         fallback_work_area,
         all_work_areas,
     } = input;
@@ -353,9 +433,21 @@ pub fn compute_popup_visual_origin(input: PopupPositionInput<'_>) -> Option<(i32
             && (!any_online_fits || monitor_fits_panel(*cand, phys_w, phys_h))
     };
 
-    let work = cursor_work_area
-        .filter(&is_valid_candidate)
-        .or_else(|| fallback_work_area.filter(&is_valid_candidate))
+    let prefer_cursor_display = mode == WindowPopupPosition::FollowCursor || follow_cursor_monitor;
+    let resolved_cursor_work = cursor_work_area.filter(&is_valid_candidate).or_else(|| {
+        cursor_pos
+            .and_then(|(cx, cy)| select_work_area_for_point(all_work_areas, cx, cy))
+            .filter(&is_valid_candidate)
+    });
+    let resolved_fallback_work = fallback_work_area.filter(&is_valid_candidate);
+    let (primary_work, secondary_work) = if prefer_cursor_display {
+        (resolved_cursor_work, resolved_fallback_work)
+    } else {
+        (resolved_fallback_work, resolved_cursor_work)
+    };
+
+    let work = primary_work
+        .or(secondary_work)
         .or_else(|| {
             if any_online_fits {
                 all_work_areas
@@ -366,8 +458,11 @@ pub fn compute_popup_visual_origin(input: PopupPositionInput<'_>) -> Option<(i32
                 all_work_areas.first().copied()
             }
         })
-        .or(cursor_work_area)
-        .or(fallback_work_area)?;
+        .or(if prefer_cursor_display {
+            cursor_work_area.or(fallback_work_area)
+        } else {
+            fallback_work_area.or(cursor_work_area)
+        })?;
 
     let (wl, wt, wr, wb) = work;
     let (min_x, max_x) = work_span_bounds(wl, wr, phys_w, margin);
@@ -389,6 +484,9 @@ pub fn compute_popup_visual_origin(input: PopupPositionInput<'_>) -> Option<(i32
             let (_, cy) = centered_origin_in_work_area(work, phys_w, phys_h, margin);
             Some((max_x, cy))
         }
+        WindowPopupPosition::ScreenCenter => {
+            Some(centered_origin_in_work_area(work, phys_w, phys_h, margin))
+        }
         WindowPopupPosition::FollowCursor => Some(follow_cursor_or_center()),
         WindowPopupPosition::FollowCaret => {
             if let Some((cl, ct, _cr, cb)) = caret_rect {
@@ -409,20 +507,45 @@ pub fn compute_popup_visual_origin(input: PopupPositionInput<'_>) -> Option<(i32
                     below.clamp(i64::from(cmin_y), i64::from(cmax_y)) as i32
                 };
                 Some((x, y))
-            } else {
+            } else if follow_cursor_monitor {
                 Some(follow_cursor_or_center())
+            } else {
+                Some(centered_origin_in_work_area(work, phys_w, phys_h, margin))
             }
         }
         WindowPopupPosition::RememberLast => {
             if let Some(remembered) = remembered_origin {
-                Some(clamp_remembered_origin_to_online_monitors(
-                    remembered,
-                    phys_w,
-                    phys_h,
-                    margin,
-                    all_work_areas,
-                    work,
-                ))
+                if follow_cursor_monitor {
+                    if find_monitor_for_remembered_origin(remembered, &[work]).is_some() {
+                        Some((
+                            remembered.0.clamp(min_x, max_x),
+                            remembered.1.clamp(min_y, max_y),
+                        ))
+                    } else if let Some(src_work) =
+                        find_monitor_for_remembered_origin(remembered, all_work_areas)
+                    {
+                        let src_metrics =
+                            remembered_source_metrics.unwrap_or((phys_w, phys_h, margin));
+                        Some(map_remembered_origin_to_target_work_area(
+                            remembered,
+                            src_work,
+                            src_metrics,
+                            work,
+                            (phys_w, phys_h, margin),
+                        ))
+                    } else {
+                        Some(centered_origin_in_work_area(work, phys_w, phys_h, margin))
+                    }
+                } else {
+                    Some(clamp_remembered_origin_to_online_monitors(
+                        remembered,
+                        phys_w,
+                        phys_h,
+                        margin,
+                        all_work_areas,
+                        work,
+                    ))
+                }
             } else {
                 Some(centered_origin_in_work_area(work, phys_w, phys_h, margin))
             }
@@ -772,6 +895,7 @@ mod tests {
                 let placement = resolve_popup_physical_placement(
                     TargetMonitorInput {
                         mode: WindowPopupPosition::FollowCaret,
+                        follow_cursor_monitor: false,
                         cursor_pos: Some((cursor.0 + 100, 500)),
                         cursor_work_area: Some(cursor),
                         caret_rect: Some((x, 400, x + 1, 422)),
@@ -839,6 +963,7 @@ mod tests {
         let monitors = [(0, 0, 1920, 1040)];
         let edge = compute_popup_visual_origin(PopupPositionInput {
             mode: WindowPopupPosition::AutoEdge,
+            follow_cursor_monitor: true,
             phys_w: 680,
             phys_h: 420,
             margin: 12,
@@ -847,13 +972,32 @@ mod tests {
             caret_rect: None,
             caret_work_area: None,
             remembered_origin: None,
+            remembered_source_metrics: None,
             fallback_work_area: work,
             all_work_areas: &monitors,
         });
         assert_eq!(edge, Some((1920 - 680 - 12, (1040 - 420) / 2)));
 
+        let center = compute_popup_visual_origin(PopupPositionInput {
+            mode: WindowPopupPosition::ScreenCenter,
+            follow_cursor_monitor: true,
+            phys_w: 680,
+            phys_h: 420,
+            margin: 12,
+            cursor_pos: Some((100, 900)),
+            cursor_work_area: work,
+            caret_rect: None,
+            caret_work_area: None,
+            remembered_origin: None,
+            remembered_source_metrics: None,
+            fallback_work_area: work,
+            all_work_areas: &monitors,
+        });
+        assert_eq!(center, Some(((1920 - 680) / 2, (1040 - 420) / 2)));
+
         let caret_above = compute_popup_visual_origin(PopupPositionInput {
             mode: WindowPopupPosition::FollowCaret,
+            follow_cursor_monitor: true,
             phys_w: 680,
             phys_h: 420,
             margin: 12,
@@ -862,6 +1006,7 @@ mod tests {
             caret_rect: Some((420, 820, 422, 840)),
             caret_work_area: work,
             remembered_origin: None,
+            remembered_source_metrics: None,
             fallback_work_area: work,
             all_work_areas: &monitors,
         });
@@ -876,6 +1021,7 @@ mod tests {
             52.0,
             PopupPositionInput {
                 mode: WindowPopupPosition::AutoEdge,
+                follow_cursor_monitor: true,
                 phys_w: 1020,
                 phys_h: 630,
                 margin: 18,
@@ -884,6 +1030,7 @@ mod tests {
                 caret_rect: None,
                 caret_work_area: None,
                 remembered_origin: None,
+                remembered_source_metrics: None,
                 fallback_work_area: None,
                 all_work_areas: &[(0, 0, 2880, 1728)],
             },
@@ -959,10 +1106,12 @@ mod tests {
         let all = [screen_a, screen_b];
 
         // Remembered position sits on Monitor A (`(400, 300)`), while the user presses `Win+V`
-        // with the mouse cursor resting on Monitor B (`(4500, 500)`).
+        // with the mouse cursor resting on Monitor B (`(4500, 500)`) and `follow_cursor_monitor`
+        // turned off so `RememberLast` stays anchored on Monitor A at 200% DPI.
         let resolved = resolve_popup_physical_placement(
             TargetMonitorInput {
                 mode: WindowPopupPosition::RememberLast,
+                follow_cursor_monitor: false,
                 cursor_pos: Some((4500, 500)),
                 cursor_work_area: Some(screen_b),
                 caret_rect: None,
@@ -985,6 +1134,81 @@ mod tests {
         assert_eq!(resolved.phys_w, 672);
         assert_eq!(resolved.phys_h, 880);
         assert_eq!(resolved.visual_origin, Some((400, 300)));
+
+        // When `follow_cursor_monitor` is enabled, summoning from Monitor B relocates onto
+        // Monitor B at 100% DPI while preserving the normalized relative placement from Monitor A.
+        let centered_on_a = ((3840 - 672) / 2, (2080 - 880) / 2);
+        let followed = resolve_popup_physical_placement(
+            TargetMonitorInput {
+                mode: WindowPopupPosition::RememberLast,
+                follow_cursor_monitor: true,
+                cursor_pos: Some((4500, 500)),
+                cursor_work_area: Some(screen_b),
+                caret_rect: None,
+                caret_work_area: None,
+                remembered_origin: Some(centered_on_a),
+                fallback_work_area: Some(screen_a),
+                all_work_areas: &all,
+            },
+            336.0,
+            440.0,
+            |work| match work {
+                Some(w) if w == screen_a => 2.0,
+                Some(w) if w == screen_b => 1.0,
+                _ => 1.0,
+            },
+        );
+        assert_eq!(followed.target_work_area, Some(screen_b));
+        assert!((followed.scale - 1.0).abs() < f32::EPSILON);
+        assert_eq!(followed.phys_w, 336);
+        assert_eq!(followed.phys_h, 440);
+        assert_eq!(
+            followed.visual_origin,
+            Some((3840 + (1920 - 336) / 2, (1040 - 440) / 2))
+        );
+
+        // `ScreenCenter` honors `follow_cursor_monitor` in both true (cursor display) and false
+        // (stationary current/primary display) configurations.
+        let center_follow = resolve_popup_physical_placement(
+            TargetMonitorInput {
+                mode: WindowPopupPosition::ScreenCenter,
+                follow_cursor_monitor: true,
+                cursor_pos: Some((4500, 500)),
+                cursor_work_area: Some(screen_b),
+                caret_rect: None,
+                caret_work_area: None,
+                remembered_origin: None,
+                fallback_work_area: Some(screen_a),
+                all_work_areas: &all,
+            },
+            336.0,
+            440.0,
+            |work| if work == Some(screen_a) { 2.0 } else { 1.0 },
+        );
+        assert_eq!(center_follow.target_work_area, Some(screen_b));
+        assert_eq!(
+            center_follow.visual_origin,
+            Some((3840 + (1920 - 336) / 2, (1040 - 440) / 2))
+        );
+
+        let center_stationary = resolve_popup_physical_placement(
+            TargetMonitorInput {
+                mode: WindowPopupPosition::ScreenCenter,
+                follow_cursor_monitor: false,
+                cursor_pos: Some((4500, 500)),
+                cursor_work_area: Some(screen_b),
+                caret_rect: None,
+                caret_work_area: None,
+                remembered_origin: None,
+                fallback_work_area: Some(screen_a),
+                all_work_areas: &all,
+            },
+            336.0,
+            440.0,
+            |work| if work == Some(screen_a) { 2.0 } else { 1.0 },
+        );
+        assert_eq!(center_stationary.target_work_area, Some(screen_a));
+        assert_eq!(center_stationary.visual_origin, Some(centered_on_a));
     }
 
     #[test]
@@ -1003,12 +1227,6 @@ mod tests {
             }
         };
 
-        let modes = [
-            WindowPopupPosition::AutoEdge,
-            WindowPopupPosition::FollowCursor,
-            WindowPopupPosition::FollowCaret,
-            WindowPopupPosition::RememberLast,
-        ];
         let cursors = [(-1400, 600), (1200, 800), (4600, 500)];
         let remembered_pts = [
             None,
@@ -1024,48 +1242,58 @@ mod tests {
             Some((4100, 260, 4102, 280)),
         ];
 
-        for mode in modes {
-            for &(cx, cy) in &cursors {
-                let c_work = select_work_area_for_point(&monitors, cx, cy);
-                for &rem in &remembered_pts {
-                    for &caret in &carets {
-                        let caret_work = caret
-                            .and_then(|(l, t, _, _)| select_work_area_for_point(&monitors, l, t));
-                        for &(want_w, want_h) in &[(336.0_f32, 440.0_f32), (700.0, 520.0)] {
-                            let res = resolve_popup_physical_placement(
-                                TargetMonitorInput {
-                                    mode,
-                                    cursor_pos: Some((cx, cy)),
-                                    cursor_work_area: c_work,
-                                    caret_rect: caret,
-                                    caret_work_area: caret_work,
-                                    remembered_origin: rem,
-                                    fallback_work_area: Some(screen_right_100),
-                                    all_work_areas: &monitors,
-                                },
-                                want_w,
-                                want_h,
-                                scale_lookup,
-                            );
+        for &mode in WindowPopupPosition::ALL {
+            for follow_cursor_monitor in [false, true] {
+                for &(cx, cy) in &cursors {
+                    let c_work = select_work_area_for_point(&monitors, cx, cy);
+                    for &rem in &remembered_pts {
+                        for &caret in &carets {
+                            let caret_work = caret.and_then(|(l, t, _, _)| {
+                                select_work_area_for_point(&monitors, l, t)
+                            });
+                            for &(want_w, want_h) in &[(336.0_f32, 440.0_f32), (700.0, 520.0)] {
+                                let res = resolve_popup_physical_placement(
+                                    TargetMonitorInput {
+                                        mode,
+                                        follow_cursor_monitor,
+                                        cursor_pos: Some((cx, cy)),
+                                        cursor_work_area: c_work,
+                                        caret_rect: caret,
+                                        caret_work_area: caret_work,
+                                        remembered_origin: rem,
+                                        fallback_work_area: Some(screen_right_100),
+                                        all_work_areas: &monitors,
+                                    },
+                                    want_w,
+                                    want_h,
+                                    scale_lookup,
+                                );
 
-                            let (ox, oy) = res.visual_origin.unwrap_or((0, 0));
-                            let landed = select_work_area_for_point(
-                                &monitors,
-                                ox + res.phys_w / 2,
-                                oy + res.phys_h / 2,
-                            );
-                            let expected_scale = scale_lookup(landed);
-                            assert!(
-                                (res.scale - expected_scale).abs() < 0.001,
-                                "mode={mode:?} cursor=({cx},{cy}) rem={rem:?} caret={caret:?}: scale {} != landed monitor scale {}",
-                                res.scale,
-                                expected_scale
-                            );
-                            assert_eq!(res.phys_w, (res.logical_w * expected_scale).round() as i32);
-                            assert_eq!(res.phys_h, (res.logical_h * expected_scale).round() as i32);
-                            if let Some((ml, mt, mr, mb)) = landed {
-                                assert!(ox >= ml && ox + res.phys_w <= mr);
-                                assert!(oy >= mt && oy + res.phys_h <= mb);
+                                let (ox, oy) = res.visual_origin.unwrap_or((0, 0));
+                                let landed = select_work_area_for_point(
+                                    &monitors,
+                                    ox + res.phys_w / 2,
+                                    oy + res.phys_h / 2,
+                                );
+                                let expected_scale = scale_lookup(landed);
+                                assert!(
+                                    (res.scale - expected_scale).abs() < 0.001,
+                                    "mode={mode:?} follow={follow_cursor_monitor} cursor=({cx},{cy}) rem={rem:?} caret={caret:?}: scale {} != landed monitor scale {}",
+                                    res.scale,
+                                    expected_scale
+                                );
+                                assert_eq!(
+                                    res.phys_w,
+                                    (res.logical_w * expected_scale).round() as i32
+                                );
+                                assert_eq!(
+                                    res.phys_h,
+                                    (res.logical_h * expected_scale).round() as i32
+                                );
+                                if let Some((ml, mt, mr, mb)) = landed {
+                                    assert!(ox >= ml && ox + res.phys_w <= mr);
+                                    assert!(oy >= mt && oy + res.phys_h <= mb);
+                                }
                             }
                         }
                     }

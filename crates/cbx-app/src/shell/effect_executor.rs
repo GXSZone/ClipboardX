@@ -127,15 +127,88 @@ pub(super) fn compute_initial_popup_window_bounds(
     }))
 }
 
+/// Returns `true` when `follow_cursor_monitor` is enabled and the OS mouse pointer currently rests
+/// on a different monitor work area than the resident main panel or docked mini-capsule.
+pub(super) fn is_cross_monitor_cursor_summon(
+    platform: &PlatformBundle,
+    follow_cursor_monitor: bool,
+) -> bool {
+    if !follow_cursor_monitor {
+        return false;
+    }
+    let Some(cursor_work) = platform.display.cursor_monitor_work_area() else {
+        return false;
+    };
+    platform
+        .display
+        .main_window_monitor_work_area()
+        .is_some_and(|win_work| win_work != cursor_work)
+}
+
+/// Returns `true` when the full panel is visible on the target summon monitor, returning `false`
+/// when `follow_cursor_monitor` should relocate an already-visible panel to the cursor's display
+/// instead of toggling it hidden.
+pub(super) fn is_panel_visible_on_target_monitor(
+    shell: &ShellController,
+    follow_cursor_monitor: bool,
+    cx: &App,
+) -> bool {
+    shell.is_full_panel_visible(cx)
+        && !is_cross_monitor_cursor_summon(shell.runtime.platform.as_ref(), follow_cursor_monitor)
+}
+
+/// Builds a [`MainWindowPlacement`] from a converged [`ResolvedPopupPlacement`].
+/// Resolves target-monitor-first physical placement and migrates `view`'s capsule placement
+/// whenever the target monitor differs from the resident main window's current monitor.
+#[expect(
+    clippy::too_many_arguments,
+    reason = "delegates to resolve_panel_placement_with_platform while migrating workspace capsule placement across displays"
+)]
+pub(super) fn resolve_and_sync_panel_placement(
+    platform: &PlatformBundle,
+    view: &gpui_kit::Entity<AppWorkspaceView>,
+    mode: WindowPopupPosition,
+    follow_cursor_monitor: bool,
+    remembered_origin: Option<(i32, i32)>,
+    desired_logical_w: f32,
+    desired_logical_h: f32,
+    cursor_override: Option<(i32, i32)>,
+    fallback_scale: f32,
+    primary_logical_size: Option<(f32, f32)>,
+    cx: &mut App,
+) -> ResolvedPopupPlacement {
+    let prev_win_work = platform.display.main_window_monitor_work_area();
+    let placement = resolve_panel_placement_with_platform(
+        platform,
+        mode,
+        follow_cursor_monitor,
+        remembered_origin,
+        desired_logical_w,
+        desired_logical_h,
+        cursor_override,
+        fallback_scale,
+        primary_logical_size,
+    );
+    if let Some(dst_work) = placement.target_work_area
+        && Some(dst_work) != prev_win_work
+    {
+        view.update(cx, |ws, _| {
+            let _ = ws.migrate_capsule_to_monitor(prev_win_work, dst_work, placement.scale);
+        });
+    }
+    placement
+}
+
 /// Resolves target-monitor-first physical placement across heterogeneous mixed-DPI monitors for
 /// every main-panel invocation path (cold open, hidden resident reuse, and cross-monitor capsule summon).
 #[expect(
     clippy::too_many_arguments,
-    reason = "popup placement unifies OS display queries, popup mode, persisted origin, desired logical dimensions, cursor override, and toolkit fallback metrics"
+    reason = "popup placement unifies OS display queries, popup mode, cursor-monitor policy, persisted origin, desired logical dimensions, cursor override, and toolkit fallback metrics"
 )]
 pub(super) fn resolve_panel_placement_with_platform(
     platform: &PlatformBundle,
     mode: WindowPopupPosition,
+    follow_cursor_monitor: bool,
     remembered_origin: Option<(i32, i32)>,
     desired_logical_w: f32,
     desired_logical_h: f32,
@@ -154,6 +227,7 @@ pub(super) fn resolve_panel_placement_with_platform(
     resolve_popup_physical_placement(
         TargetMonitorInput {
             mode,
+            follow_cursor_monitor: cursor_override.is_some() || follow_cursor_monitor,
             cursor_pos,
             cursor_work_area: cursor_work,
             caret_rect,
@@ -611,7 +685,11 @@ pub(super) fn handle_worker_ui_events(
             }
             UiEvent::WorkerTogglePanel => {
                 let cfg = shell.runtime.snapshot_config();
-                let visible = shell.is_full_panel_visible(cx);
+                let visible = is_panel_visible_on_target_monitor(
+                    shell,
+                    cfg.portable.follow_cursor_monitor,
+                    cx,
+                );
                 let outcome = shell
                     .runtime
                     .trigger_sm

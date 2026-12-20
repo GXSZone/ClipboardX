@@ -54,9 +54,11 @@ use crate::shell::capsule::CAPSULE_IDLE_WIDTH;
 use crate::shell::effect_executor::{
     MainWindowPlacement, MainWindowShowAction, bump_effect_gen, can_exit_ephemeral_ui_worker,
     compute_initial_popup_window_bounds, handle_worker_ui_events,
-    handoff_and_exit_ephemeral_ui_worker, passive_panel_show_action,
-    resolve_panel_placement_with_platform, schedule_main_window_hide,
-    schedule_main_window_placement, sync_native_shadow_region, sync_passive_overlay_for_summon,
+    handoff_and_exit_ephemeral_ui_worker, is_cross_monitor_cursor_summon,
+    is_panel_visible_on_target_monitor, passive_panel_show_action,
+    resolve_and_sync_panel_placement, resolve_panel_placement_with_platform,
+    schedule_main_window_hide, schedule_main_window_placement, sync_native_shadow_region,
+    sync_passive_overlay_for_summon,
 };
 use crate::shell::hover_preview::HoverPreviewPopupView;
 use crate::shell::pin_sticker::PinStickerView;
@@ -537,16 +539,26 @@ impl ShellController {
                         )
                     }
                 };
-                if was_hidden || reposition_to_cursor {
-                    let placement = resolve_panel_placement_with_platform(
+                let relocate_to_cursor = !was_hidden
+                    && !was_capsule_standby
+                    && !reposition_to_cursor
+                    && is_cross_monitor_cursor_summon(
                         platform.as_ref(),
+                        cfg.portable.follow_cursor_monitor,
+                    );
+                if was_hidden || reposition_to_cursor || relocate_to_cursor {
+                    let placement = resolve_and_sync_panel_placement(
+                        platform.as_ref(),
+                        &view,
                         effective_popup_mode,
+                        cfg.portable.follow_cursor_monitor,
                         cfg.window.remembered_window_origin,
                         desired_visual_w,
                         cfg.effective_window_height(),
                         cursor_summon_override,
                         live_scale,
                         primary_logical,
+                        cx,
                     );
                     let target_is_dual = open_settings_immediately
                         || currently_on_settings
@@ -557,20 +569,7 @@ impl ShellController {
                         cfg.effective_slim_width(),
                     ));
                     let target_bounds =
-                        placement
-                            .visual_origin
-                            .map(|(px_x, px_y)| MainWindowPlacement {
-                                x: px_x,
-                                y: px_y,
-                                phys_w: placement.phys_w,
-                                phys_h: placement.phys_h,
-                                shadow_scale_and_radius: Some((
-                                    placement.scale,
-                                    LayoutSpec::WINDOW_RADIUS,
-                                )),
-                                keep_topmost,
-                                restore_min_visual_size: restore_min,
-                            });
+                        build_main_window_placement(placement, keep_topmost, restore_min);
                     self.schedule_placement(target_bounds, Some(show_act), cx);
                 } else if !was_capsule_standby {
                     self.schedule_placement(None, Some(show_act), cx);
@@ -643,6 +642,7 @@ impl ShellController {
         let initial_placement = resolve_panel_placement_with_platform(
             platform.as_ref(),
             effective_popup_mode,
+            cfg.portable.follow_cursor_monitor,
             cfg.window.remembered_window_origin,
             visual_w,
             cfg.effective_window_height(),
@@ -826,6 +826,7 @@ impl ShellController {
                         let settled_placement = resolve_panel_placement_with_platform(
                             platform.as_ref(),
                             post_open_mode,
+                            latest_cfg.portable.follow_cursor_monitor,
                             latest_cfg.window.remembered_window_origin,
                             effective_w,
                             latest_cfg.effective_window_height(),
@@ -862,20 +863,11 @@ impl ShellController {
                             target_is_dual,
                             latest_cfg.effective_slim_width(),
                         ));
-                        let target_bounds = settled_placement.visual_origin.map(|(px_x, px_y)| {
-                            MainWindowPlacement {
-                                x: px_x,
-                                y: px_y,
-                                phys_w: settled_placement.phys_w,
-                                phys_h: settled_placement.phys_h,
-                                shadow_scale_and_radius: Some((
-                                    settled_placement.scale,
-                                    LayoutSpec::WINDOW_RADIUS,
-                                )),
-                                keep_topmost,
-                                restore_min_visual_size: restore_min,
-                            }
-                        });
+                        let target_bounds = build_main_window_placement(
+                            settled_placement,
+                            keep_topmost,
+                            restore_min,
+                        );
                         shell.schedule_placement(target_bounds, Some(show_act), cx);
                         if settled_passive_key_hook {
                             shell.last_window_focused = false;
@@ -1204,9 +1196,13 @@ impl ShellController {
             self.runtime.remember_foreground_window();
         }
 
-        let (hk_event, toggle_outcome) = self
-            .runtime
-            .handle_hotkey_tick(self.is_full_panel_visible(cx));
+        let (hk_event, toggle_outcome) =
+            self.runtime
+                .handle_hotkey_tick(is_panel_visible_on_target_monitor(
+                    self,
+                    cfg.portable.follow_cursor_monitor,
+                    cx,
+                ));
 
         if let Some(ev) = hk_event {
             match ev {
@@ -1328,7 +1324,8 @@ impl ShellController {
                 }
             }
             if updates.contains(&UiEvent::TogglePanelFromCli) {
-                if self.is_full_panel_visible(cx) {
+                if is_panel_visible_on_target_monitor(self, cfg.portable.follow_cursor_monitor, cx)
+                {
                     self.dismiss_panel_explicitly(360, cx);
                 } else {
                     self.show_panel(cx);
@@ -1446,4 +1443,22 @@ impl ShellController {
             handoff_and_exit_ephemeral_ui_worker(self, cx);
         }
     }
+}
+
+fn build_main_window_placement(
+    placement: cbx_shell_fsm::ResolvedPopupPlacement,
+    keep_topmost: bool,
+    restore_min_visual_size: Option<(f32, f32)>,
+) -> Option<MainWindowPlacement> {
+    placement
+        .visual_origin
+        .map(|(px_x, px_y)| MainWindowPlacement {
+            x: px_x,
+            y: px_y,
+            phys_w: placement.phys_w,
+            phys_h: placement.phys_h,
+            shadow_scale_and_radius: Some((placement.scale, LayoutSpec::WINDOW_RADIUS)),
+            keep_topmost,
+            restore_min_visual_size,
+        })
 }

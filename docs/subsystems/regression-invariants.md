@@ -48,7 +48,7 @@ cargo test --release -p cbx-engine --test perf_benchmarks perf_hot_mutations -- 
 
 [work_span_bounds](../../crates/cbx-model/src/display_space.rs) 在可容纳窗口时优先保持请求边距，空间不足则取剩余空间的一半向下取整。工作区为半开区间，最近像素按右端点和下端点减一计算。跨极端坐标使用无符号距离并扩宽累加。
 
-[停靠](../../crates/cbx-shell-fsm/src/dock_geometry.rs) 和 [弹窗](../../crates/cbx-shell-fsm/src/popup_geometry.rs) 共用边距规则。托盘初始视觉位置和物理位置须一致，插入点屏幕提示失效时使用在线显示器。240 像素工作区容纳 226 像素窗口时，两端各留 7 像素。
+[停靠](../../crates/cbx-shell-fsm/src/dock_geometry.rs) 和 [弹窗](../../crates/cbx-shell-fsm/src/popup_geometry.rs) 共用边距规则。托盘初始视觉位置和物理位置须一致，插入点屏幕提示失效时使用在线显示器。240 像素工作区容纳 226 像素窗口时，两端各留 7 像素。开启 `follow_cursor_monitor`（默认开启；`FollowCursor` 模式隐含开启且不覆写用户已保存值）时，多屏快捷键唤出优先以鼠标所在显示器为目标工作区并按目标屏真实缩放率求解物理尺寸；`ScreenCenter` 居中于目标工作区，`RememberLast` 跨屏时按源/目标屏各自缩放率与边距做比例重映射。跨屏唤出同步通过 `migrate_capsule_placement_to_monitor` 迁移 GPUI 胶囊停靠边或自由相对位置以原地折叠，并在 macOS 双进程 `PrepareStandbyHandoff` 交接与退回待机时同步更新原生胶囊 `placement` 与持久化坐标，确保不再回弹旧屏；已可见面板在另一块屏触发快捷键时原地重定位至鼠标所在屏。
 
 [菜单关闭策略](../../crates/cbx-shell-fsm/src/menu_policy.rs) 统一托盘菜单与单栏外置右键菜单的 80ms 外部点击宽限与 220ms 失焦宽限判定；本进程持有前台且无外部点击时绝不误关菜单。
 
