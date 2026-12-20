@@ -573,14 +573,13 @@ impl HistoryPanel {
                 self.vault_ui.reveal_password = false;
                 self.vault_ui.confirm_delete_id = None;
                 let id = summary.id;
-                let _ = self.image_viewport.sync_for_clip(id, &summary.content_hash);
                 if self.revealed_sensitive_id != Some(id) {
                     self.revealed_sensitive_id = None;
                 }
                 let tier =
                     resolve_image_preview_load_tier(self.is_slim, self.image_viewport.actual_size);
                 let want_full = tier == ImagePreviewLoadTier::FullResolutionOnDemand;
-                let image_ready = summary.kind != ClipKind::Image
+                let image_ready = !self.clip_shows_image_canvas(id, summary.kind)
                     || (self
                         .cached_image
                         .as_ref()
@@ -596,6 +595,15 @@ impl HistoryPanel {
                         .is_some_and(|p| p.item_id == id)
                     && image_ready
                 {
+                    let viewport_key = self
+                        .prepared_preview
+                        .as_ref()
+                        .and_then(|p| p.file_image.as_ref())
+                        .map(cbx_platform_shared::PreviewableImageFile::viewport_key);
+                    let _ = self.image_viewport.sync_for_clip(
+                        id,
+                        viewport_key.as_deref().unwrap_or(&summary.content_hash),
+                    );
                     return;
                 }
                 let resolved = if let Some((it, prep)) = self
@@ -613,12 +621,28 @@ impl HistoryPanel {
                 };
                 match resolved {
                     Some((item, mut prep)) => {
+                        let viewport_key = prep
+                            .file_image
+                            .as_ref()
+                            .map(cbx_platform_shared::PreviewableImageFile::viewport_key);
+                        let _ = self.image_viewport.sync_for_clip(
+                            id,
+                            viewport_key
+                                .as_deref()
+                                .unwrap_or(&item.summary.content_hash),
+                        );
+                        let tier = resolve_image_preview_load_tier(
+                            self.is_slim,
+                            self.image_viewport.actual_size,
+                        );
+                        let want_full = tier == ImagePreviewLoadTier::FullResolutionOnDemand;
+                        let shows_canvas =
+                            item.summary.kind == ClipKind::Image || prep.file_image.is_some();
                         let same_cached = self
                             .cached_image
                             .as_ref()
                             .is_some_and(|(cached_id, _)| *cached_id == id)
-                            && (item.summary.kind != ClipKind::Image
-                                || self.cached_image_full_res == want_full);
+                            && (!shows_canvas || self.cached_image_full_res == want_full);
                         if !same_cached {
                             if !want_full && self.cached_image_full_res {
                                 for img in self.runtime.drain_full_image_cache() {
@@ -647,6 +671,18 @@ impl HistoryPanel {
                                     }
                                     None => (None, false),
                                 }
+                            } else if let Some(file) = prep.file_image.as_ref() {
+                                match self.runtime.get_or_load_file_image_for_tier(id, file, tier) {
+                                    Some(entry) => (Some((id, entry.image)), entry.is_full_res),
+                                    None => {
+                                        // Moved, deleted, or truncated since the probe: fall back
+                                        // to the plain file list instead of retrying every frame.
+                                        prep.file_image = None;
+                                        prep.image_dims = (0, 0);
+                                        self.item_cache.insert(id, (item.clone(), prep.clone()));
+                                        (None, false)
+                                    }
+                                }
                             } else if item.summary.subtype == SmartSubtype::Base64 {
                                 let target_edge = if want_full {
                                     FULL_GPU_MAX_EDGE
@@ -670,6 +706,7 @@ impl HistoryPanel {
                         self.replace_selected_item(None);
                         self.prepared_preview = None;
                         self.replace_cached_image(None, false);
+                        self.image_viewport.reset();
                     }
                 }
             }
@@ -710,6 +747,16 @@ impl HistoryPanel {
         self.sync_lan_drop_shared_clip();
     }
 
+    /// Returns whether clip `id` renders the zoomable image preview canvas: image clips, plus
+    /// file clips whose prepared preview resolved a single previewable local image file.
+    pub(super) fn clip_shows_image_canvas(&self, id: ClipItemId, kind: ClipKind) -> bool {
+        kind == ClipKind::Image
+            || self
+                .prepared_preview
+                .as_ref()
+                .is_some_and(|p| p.item_id == id && p.file_image.is_some())
+    }
+
     /// Synchronizes the active right-pane preview texture between the lightweight thumbnail cache
     /// (fit-to-pane browsing) and on-demand full-resolution inspection (`1:1` / zoomed view in
     /// dual-pane mode), immediately releasing full-resolution textures when leaving inspection.
@@ -717,14 +764,36 @@ impl HistoryPanel {
         let Some(item) = self.selected_item.clone() else {
             return;
         };
-        if item.summary.kind != ClipKind::Image {
-            return;
-        }
         let id = item.summary.id;
-        match resolve_image_preview_load_tier(self.is_slim, self.image_viewport.actual_size) {
+        let file_image = if item.summary.kind == ClipKind::Image {
+            None
+        } else {
+            let Some(file) = self
+                .prepared_preview
+                .as_ref()
+                .filter(|p| p.item_id == id)
+                .and_then(|p| p.file_image.clone())
+            else {
+                return;
+            };
+            Some(file)
+        };
+        let tier = resolve_image_preview_load_tier(self.is_slim, self.image_viewport.actual_size);
+        let load = |t: ImagePreviewLoadTier| match file_image.as_ref() {
+            Some(file) => self.runtime.get_or_load_file_image_for_tier(id, file, t),
+            None => match t {
+                ImagePreviewLoadTier::ThumbnailCacheOnly => {
+                    self.runtime.warm_image_thumb_from_item(&item)
+                }
+                ImagePreviewLoadTier::FullResolutionOnDemand => {
+                    self.runtime.get_or_load_image_full_from_item(&item)
+                }
+            },
+        };
+        match tier {
             ImagePreviewLoadTier::FullResolutionOnDemand => {
                 if !self.cached_image_full_res
-                    && let Some(entry) = self.runtime.get_or_load_image_full_from_item(&item)
+                    && let Some(entry) = load(tier)
                 {
                     self.replace_cached_image(Some((id, entry.image)), entry.is_full_res);
                 }
@@ -734,7 +803,7 @@ impl HistoryPanel {
                     for img in self.runtime.drain_full_image_cache() {
                         self.runtime.enqueue_evicted_gpu_image(img);
                     }
-                    if let Some(entry) = self.runtime.warm_image_thumb_from_item(&item) {
+                    if let Some(entry) = load(tier) {
                         self.replace_cached_image(Some((id, entry.image)), entry.is_full_res);
                     } else {
                         self.replace_cached_image(None, false);

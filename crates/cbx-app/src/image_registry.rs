@@ -1,12 +1,16 @@
 //! Dual-bounded (entry count + decoded RGBA byte budget) UI-thread LRU image caches
 //! separating list thumbnails (`thumb_ref`) from full-resolution main preview and sticker
-//! bitmaps (`blob_ref`), with explicit GPU sprite atlas eviction.
+//! bitmaps (`blob_ref`, or the local image file a file clip points at), with explicit GPU sprite
+//! atlas eviction.
 
 use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
 use cbx_model::{ClipItem, ClipItemId, ClipKind, ClipSummary};
+use cbx_platform_shared::{
+    EncodedImageFormat, PreviewableImageFile, read_bounded_image_file_bytes,
+};
 use cbx_storage::{decode_image_to_bgra_for_gpu, downscale_image_for_gpu_budget};
 use gpui_kit::{Image, ImageFormat, ImageSource, RenderImage};
 use image::{Frame, RgbaImage};
@@ -308,6 +312,17 @@ fn resolve_full_image_bytes(
             bytes,
             is_full_res: true,
         })
+}
+
+/// Maps a sniffed local image container onto the matching GPUI decoder format.
+const fn gpui_image_format(format: EncodedImageFormat) -> ImageFormat {
+    match format {
+        EncodedImageFormat::Png => ImageFormat::Png,
+        EncodedImageFormat::Jpeg => ImageFormat::Jpeg,
+        EncodedImageFormat::Webp => ImageFormat::Webp,
+        EncodedImageFormat::Gif => ImageFormat::Gif,
+        EncodedImageFormat::Bmp => ImageFormat::Bmp,
+    }
 }
 
 impl AppRuntime {
@@ -616,6 +631,124 @@ impl AppRuntime {
         let item = self.engine.load_cold_clip(id).ok()?;
         self.get_or_load_image_full_from_item(&item)
     }
+
+    /// Resolves a preview texture for a `Files` clip pointing at a single local image file under
+    /// the same [`ImagePreviewLoadTier`] cache hierarchy as `ClipKind::Image`:
+    /// - [`ImagePreviewLoadTier::ThumbnailCacheOnly`] populates the shared `image_cache` bounded
+    ///   at [`THUMB_GPU_MAX_EDGE`] (`256px`), keeping dual-pane fit browsing lightweight.
+    /// - [`ImagePreviewLoadTier::FullResolutionOnDemand`] populates the single-slot
+    ///   `full_image_cache` bounded at [`FULL_GPU_MAX_EDGE`] (`2048px`) for `1:1` inspection.
+    ///
+    /// Files already within the tier's edge bound are handed to GPUI in their original encoding
+    /// (preserving animated GIFs with zero re-encoding); oversized files downscale into direct
+    /// BGRA (or PNG fallback). Returns `None` if the file can no longer be read or decoded.
+    pub fn get_or_load_file_image_for_tier(
+        &self,
+        id: ClipItemId,
+        file: &PreviewableImageFile,
+        tier: ImagePreviewLoadTier,
+    ) -> Option<CachedImageThumb> {
+        let (max_edge, is_full_res) = match tier {
+            ImagePreviewLoadTier::ThumbnailCacheOnly => {
+                if let Some(hit) = self.cached_image_thumb(id) {
+                    return Some(hit);
+                }
+                (THUMB_GPU_MAX_EDGE, false)
+            }
+            ImagePreviewLoadTier::FullResolutionOnDemand => {
+                if let Some(hit) = self.cached_image_full(id)
+                    && hit.is_full_res
+                {
+                    return Some(hit);
+                }
+                (FULL_GPU_MAX_EDGE, true)
+            }
+        };
+
+        let bytes = read_bounded_image_file_bytes(&file.path)?;
+        let raw_len = bytes.len();
+        let entry = if file.width <= max_edge && file.height <= max_edge {
+            let estimated_bytes = estimate_image_memory_bytes(&bytes, file.width, file.height);
+            if estimated_bytes >= DEFERRED_RENDER_TRIM_THRESHOLD_BYTES {
+                self.mark_deferred_allocator_trim();
+            }
+            CachedImageThumb {
+                image: CachedGpuImage::Encoded(Arc::new(Image::from_bytes(
+                    gpui_image_format(file.format),
+                    bytes,
+                ))),
+                orig_w: file.width,
+                orig_h: file.height,
+                estimated_bytes,
+                is_full_res,
+            }
+        } else if let Some(bounded) = decode_image_to_bgra_for_gpu(&bytes, max_edge) {
+            drop(bytes);
+            let orig_w = if bounded.orig_w > 0 {
+                bounded.orig_w
+            } else {
+                file.width
+            };
+            let orig_h = if bounded.orig_h > 0 {
+                bounded.orig_h
+            } else {
+                file.height
+            };
+            let estimated_bytes = bounded.bgra.len();
+            let image =
+                CachedGpuImage::from_bgra_image(bounded.out_w, bounded.out_h, bounded.bgra)?;
+            if should_trim_allocator_after_image_decode(
+                raw_len,
+                orig_w,
+                orig_h,
+                bounded.was_resized,
+            ) {
+                self.platform.system.trim_allocator_caches();
+            }
+            if estimated_bytes >= DEFERRED_RENDER_TRIM_THRESHOLD_BYTES {
+                self.mark_deferred_allocator_trim();
+            }
+            CachedImageThumb {
+                image,
+                orig_w,
+                orig_h,
+                estimated_bytes,
+                is_full_res,
+            }
+        } else {
+            let bounded = downscale_image_for_gpu_budget(&bytes, max_edge)?;
+            if should_trim_allocator_after_image_decode(
+                raw_len,
+                bounded.orig_w,
+                bounded.orig_h,
+                bounded.was_resized,
+            ) {
+                self.platform.system.trim_allocator_caches();
+            }
+            let estimated_bytes =
+                estimate_image_memory_bytes(&bounded.bytes, bounded.out_w, bounded.out_h);
+            if estimated_bytes >= DEFERRED_RENDER_TRIM_THRESHOLD_BYTES {
+                self.mark_deferred_allocator_trim();
+            }
+            CachedImageThumb {
+                image: CachedGpuImage::Encoded(Arc::new(Image::from_bytes(
+                    ImageFormat::Png,
+                    bounded.bytes,
+                ))),
+                orig_w: bounded.orig_w,
+                orig_h: bounded.orig_h,
+                estimated_bytes,
+                is_full_res,
+            }
+        };
+
+        if is_full_res {
+            self.insert_full_image_cache(id, entry.clone());
+        } else {
+            self.insert_image_cache(id, entry.clone());
+        }
+        Some(entry)
+    }
 }
 
 #[cfg(test)]
@@ -882,5 +1015,100 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn file_image_follows_preview_load_tiers_and_shares_cache_budgets() {
+        let dir = crate::headless_ui_tests::IsolatedTestDir::new("file_image_tier_cache");
+        let Some(runtime) = crate::headless_ui_tests::build_test_runtime(&dir) else {
+            return;
+        };
+
+        let large_path = dir.path().join("wide-shot.png");
+        let large_img = RgbaImage::from_pixel(2400, 1200, image::Rgba([30, 80, 160, 255]));
+        assert!(
+            large_img
+                .save_with_format(&large_path, image::ImageFormat::Png)
+                .is_ok()
+        );
+        let Some(probed) = cbx_platform_shared::probe_previewable_image_file(&large_path) else {
+            panic!("expected 2400x1200 local PNG to pass probe");
+        };
+        assert_eq!((probed.width, probed.height), (2400, 1200));
+
+        let file_clip_id = ClipItemId(7001);
+        let Some(thumb_tier) = runtime.get_or_load_file_image_for_tier(
+            file_clip_id,
+            &probed,
+            ImagePreviewLoadTier::ThumbnailCacheOnly,
+        ) else {
+            panic!("expected thumbnail-tier file image load to succeed");
+        };
+        assert_eq!((thumb_tier.orig_w, thumb_tier.orig_h), (2400, 1200));
+        assert!(!thumb_tier.is_full_res);
+        assert!(
+            thumb_tier.estimated_bytes
+                <= (THUMB_GPU_MAX_EDGE as usize) * (THUMB_GPU_MAX_EDGE as usize) * 4,
+            "thumbnail-tier file image must be downscaled to THUMB_GPU_MAX_EDGE budget"
+        );
+        assert!(runtime.cached_image_thumb(file_clip_id).is_some());
+        assert!(runtime.cached_image_full(file_clip_id).is_none());
+
+        // Re-requesting thumbnail tier hits the shared thumbnail LRU without re-decoding.
+        let Some(thumb_hit) = runtime.get_or_load_file_image_for_tier(
+            file_clip_id,
+            &probed,
+            ImagePreviewLoadTier::ThumbnailCacheOnly,
+        ) else {
+            panic!("expected cached thumbnail-tier hit");
+        };
+        assert!(thumb_hit.image.ptr_eq(&thumb_tier.image));
+
+        // Promoting to `FullResolutionOnDemand` populates the shared single-slot full cache
+        // bounded by `FULL_GPU_MAX_EDGE` (2048x1024 BGRA = 8 MiB max, vs 2400x1200).
+        let Some(full_res) = runtime.get_or_load_file_image_for_tier(
+            file_clip_id,
+            &probed,
+            ImagePreviewLoadTier::FullResolutionOnDemand,
+        ) else {
+            panic!("expected full-res file image load to succeed");
+        };
+        assert!(full_res.is_full_res);
+        assert!(
+            full_res.estimated_bytes
+                <= (FULL_GPU_MAX_EDGE as usize) * (FULL_GPU_MAX_EDGE as usize) * 4
+        );
+        assert!(runtime.cached_image_full(file_clip_id).is_some());
+
+        // Loading a normal `ClipKind::Image` at full resolution shares `full_image_cache` (cap = 1)
+        // and evicts the file-image handle through the exact same eviction queue.
+        let event = cbx_model::CapturedClipboardEvent {
+            payload: cbx_model::ClipboardPayload::Image {
+                png_bytes: include_bytes!("../../../assets/brand/tray_icon_64.png").to_vec(),
+                width: 64,
+                height: 64,
+            },
+            native_formats: Vec::new(),
+            source_app_name: Some("Test".to_owned()),
+            source_app_id: None,
+            source_window_title: None,
+            captured_at_ms: 1_700_000_700_000,
+        };
+        let Some(img_id) = runtime.engine.ingest_event(event).ok().flatten() else {
+            panic!("expected normal image clip ingest to succeed");
+        };
+        let Some(normal_img) = runtime.get_or_load_image_full(img_id) else {
+            panic!("expected normal image full load to succeed");
+        };
+        let evicted_file = runtime.take_evicted_gpu_images();
+        assert_eq!(evicted_file.len(), 1);
+        assert!(evicted_file[0].ptr_eq(&full_res.image));
+        assert!(runtime.cached_image_full(file_clip_id).is_none());
+        let drained = runtime.drain_full_image_cache();
+        assert_eq!(drained.len(), 1);
+        assert!(drained[0].ptr_eq(&normal_img.image));
+
+        runtime.shutdown_gracefully();
+        runtime.engine.shutdown();
     }
 }

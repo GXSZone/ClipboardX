@@ -20,6 +20,7 @@ pub use cbx_engine::parsers::{
 };
 use cbx_engine::{analyze_semantics, strip_tracking_params};
 use cbx_model::{ClipItem, ClipItemId, ClipKind, LayoutSpec, SemanticInsights, SmartSubtype};
+use cbx_platform_shared::{PreviewableImageFile, probe_previewable_image_file};
 use cbx_ui_primitives::{ThemePalette, mono_font_family, spx};
 use gpui_kit::component::input::TextareaState;
 use gpui_kit::prelude::*;
@@ -32,7 +33,7 @@ pub(crate) use self::action_dock::estimate_text_action_dock_height_unscaled;
 use self::action_dock::render_clean_action_bar;
 use self::header_footer::render_clean_top_meta;
 pub(crate) use self::media_file::{extract_file_paths_from_item, format_file_paths_for_copy};
-use self::media_file::{render_files_main, render_image_main};
+use self::media_file::{render_file_image_main, render_files_main, render_image_main};
 use self::semantic_cards::{
     render_base64_card, render_cron_card, render_masked_sensitive_body, render_otp_card,
     render_semantic_insights_strip, render_timestamp_card,
@@ -125,8 +126,9 @@ pub struct PreviewCallbacks {
 }
 
 /// Precomputed heavy preview artifacts (JSON formatting/minification, JWT decoding, URL parsing,
-/// color math, lexical token spans, and filesystem `Path::exists()` checks) cached once when a clip
-/// item is selected so VSync animations and rapid hover frames execute with zero disk I/O.
+/// color math, lexical token spans, filesystem `Path::exists()` checks, and header-only image file
+/// probes) cached once when a clip item is selected so VSync animations and rapid hover frames
+/// execute with zero disk I/O.
 #[derive(Clone)]
 pub struct PreparedPreview {
     pub item_id: ClipItemId,
@@ -136,6 +138,8 @@ pub struct PreparedPreview {
     pub color_hex: String,
     pub color_formats: Option<ColorFormats>,
     pub file_entries: Vec<(String, bool)>,
+    /// Single local image file a `Files` clip points at, previewed on the image canvas.
+    pub file_image: Option<PreviewableImageFile>,
     pub url_clean: String,
     pub url_parts: Option<UrlParts>,
     pub url_truncated: String,
@@ -192,6 +196,7 @@ impl PreparedPreview {
             color_hex: String::new(),
             color_formats: None,
             file_entries: Vec::new(),
+            file_image: None,
             url_clean: String::new(),
             url_parts: None,
             url_truncated: String::new(),
@@ -232,6 +237,13 @@ impl PreparedPreview {
                         (p, exists)
                     })
                     .collect();
+                prep.file_image = match prep.file_entries.as_slice() {
+                    [(path, true)] => probe_previewable_image_file(Path::new(path)),
+                    _ => None,
+                };
+                if let Some(file) = &prep.file_image {
+                    prep.image_dims = (u64::from(file.width), u64::from(file.height));
+                }
             }
             ClipKind::Text | ClipKind::RichText => match item.summary.subtype {
                 SmartSubtype::Color => {
@@ -543,14 +555,10 @@ fn render_main_section(
     let selectable_textarea = props.selectable_textarea;
     match item.summary.kind {
         ClipKind::Image => render_image_main(item, prep, props, palette, callbacks),
-        ClipKind::Files => render_files_main(
-            prep,
-            copied_badge,
-            ui_scale,
-            palette,
-            &callbacks.on_copy_snippet,
-            &callbacks.on_reveal_file,
-        ),
+        ClipKind::Files if prep.file_image.is_some() => {
+            render_file_image_main(item, prep, props, palette, callbacks)
+        }
+        ClipKind::Files => render_files_main(prep, copied_badge, ui_scale, palette, callbacks),
         ClipKind::Text | ClipKind::RichText => match item.summary.subtype {
             SmartSubtype::Color => render_color_main(
                 item.summary.id,
@@ -814,6 +822,81 @@ mod tests {
             SmartSubtype::Plain,
         ));
         assert!(secret_prep.semantic.sensitive.is_some());
+    }
+
+    #[test]
+    fn prepared_preview_probes_single_local_image_file_for_the_image_canvas() {
+        let dir =
+            std::env::temp_dir().join(format!("cbx-app-file-image-prep-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+        let png = include_bytes!("../../../../../assets/brand/tray_icon_64.png");
+        let shot = dir.join("shot.png");
+        let second = dir.join("second.png");
+        let notes = dir.join("notes.txt");
+        assert!(std::fs::write(&shot, png).is_ok());
+        assert!(std::fs::write(&second, png).is_ok());
+        assert!(std::fs::write(&notes, b"plain text").is_ok());
+
+        let files_item = |paths: &[&Path]| {
+            let paths: Vec<String> = paths
+                .iter()
+                .map(|p| p.to_string_lossy().into_owned())
+                .collect();
+            ClipItem {
+                summary: ClipSummary {
+                    id: ClipItemId(301),
+                    kind: ClipKind::Files,
+                    subtype: SmartSubtype::Plain,
+                    content_hash: "files".to_owned(),
+                    preview_text: paths.join("\n"),
+                    alias: String::new(),
+                    ocr_text: String::new(),
+                    source_app_name: None,
+                    byte_size: 0,
+                    is_favorite: false,
+                    pin_order: None,
+                    group_id: None,
+                    created_at_ms: 0,
+                    updated_at_ms: 0,
+                    use_count: 1,
+                    thumb_ref: None,
+                    detected_lang: None,
+                    meta_json: serde_json::json!({ "paths": paths }).to_string(),
+                    sync_uuid: String::new(),
+                    derived_text: None,
+                    has_native_formats: false,
+                    tags: Vec::new(),
+                    match_snippet: None,
+                },
+                full_text: paths.join("\n"),
+                formats: Vec::new(),
+            }
+        };
+
+        let single = PreparedPreview::from_item(&files_item(&[&shot]));
+        assert_eq!(
+            single
+                .file_image
+                .as_ref()
+                .map(|f| (f.width, f.height, f.byte_len)),
+            Some((64, 64, png.len() as u64))
+        );
+        assert_eq!(single.image_dims, (64, 64));
+
+        let several = PreparedPreview::from_item(&files_item(&[&shot, &second]));
+        assert!(several.file_image.is_none());
+        assert_eq!(several.image_dims, (0, 0));
+        assert!(
+            PreparedPreview::from_item(&files_item(&[&notes]))
+                .file_image
+                .is_none()
+        );
+        assert!(
+            PreparedPreview::from_item(&files_item(&[&dir.join("gone.png")]))
+                .file_image
+                .is_none()
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]

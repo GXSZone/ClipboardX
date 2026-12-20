@@ -233,16 +233,24 @@ pub(super) fn render_clean_top_meta(
     let (_, type_tone) = summary.type_badge();
     let (pill_bg, pill_fg) = palette.badge_tone_colors(type_tone);
 
-    let meta_summary = match summary.kind {
-        ClipKind::Image => {
-            let (w, h) = prep.image_dims;
-            if w > 0 && h > 0 {
-                format!("{w} × {h} · {size_bytes} · {time_str}")
-            } else {
-                format!("{size_bytes} · {time_str}")
+    let meta_summary = if let Some(file) = &prep.file_image {
+        let file_size = format_bytes(file.byte_len);
+        format!(
+            "{} × {} · {file_size} · {source} · {time_str}",
+            file.width, file.height
+        )
+    } else {
+        match summary.kind {
+            ClipKind::Image => {
+                let (w, h) = prep.image_dims;
+                if w > 0 && h > 0 {
+                    format!("{w} × {h} · {size_bytes} · {time_str}")
+                } else {
+                    format!("{size_bytes} · {time_str}")
+                }
             }
+            _ => format!("{size_bytes} · {source} · {time_str}"),
         }
-        _ => format!("{size_bytes} · {source} · {time_str}"),
     };
 
     let on_group = Rc::clone(&callbacks.on_edit_group);
