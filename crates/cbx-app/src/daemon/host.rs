@@ -913,7 +913,7 @@ pub fn run_thin_daemon(
                             label,
                         } => {
                             let res = match target {
-                                Some(tok) => platform.verify_and_paste(tok),
+                                Some(tok) => platform.verify_and_paste_rapid(tok),
                                 None => Err(cbx_model::PlatformError::InputSimulation(
                                     "no foreground target window for auto-paste".to_owned(),
                                 )),

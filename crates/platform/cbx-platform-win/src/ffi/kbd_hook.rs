@@ -10,7 +10,8 @@ use std::thread::{self, JoinHandle};
 
 use cbx_model::{KeyInjectionKind, PassivePanelKeyEvent, PlatformError, SimulatedKey};
 use cbx_platform_shared::{
-    HookStreamModifierTracker, HotkeyModifiers, PassiveOverlayWakeupCallback, PasteShortcut,
+    ChordKey, HeldModifierKeys, HookStreamModifierTracker, HotkeyModifiers,
+    PassiveOverlayWakeupCallback, PasteShortcut, plan_modifier_aware_paste_steps,
 };
 use windows::Win32::Foundation::{HINSTANCE, HWND, LPARAM, LRESULT, WPARAM};
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
@@ -19,8 +20,9 @@ use windows::Win32::System::Threading::{
 };
 use windows::Win32::UI::Input::KeyboardAndMouse::{
     GetLastInputInfo, INPUT, INPUT_0, INPUT_KEYBOARD, KEYBD_EVENT_FLAGS, KEYBDINPUT,
-    KEYEVENTF_KEYUP, LASTINPUTINFO, SendInput, VIRTUAL_KEY, VK_CONTROL, VK_LWIN, VK_MENU,
-    VK_RETURN, VK_RWIN, VK_SHIFT, VK_TAB, VK_V,
+    KEYEVENTF_EXTENDEDKEY, KEYEVENTF_KEYUP, LASTINPUTINFO, SendInput, VIRTUAL_KEY, VK_CONTROL,
+    VK_LCONTROL, VK_LMENU, VK_LSHIFT, VK_LWIN, VK_MENU, VK_RCONTROL, VK_RETURN, VK_RMENU,
+    VK_RSHIFT, VK_RWIN, VK_SHIFT, VK_TAB, VK_V,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     CallNextHookEx, CreateWindowExW, DefWindowProcW, DestroyWindow, DispatchMessageW, GetMessageW,
@@ -1199,18 +1201,21 @@ pub(crate) fn vk_to_panel_key(vk: u32) -> Option<&'static str> {
     }
 }
 
-fn make_keyboard_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
+fn make_keyboard_input_with_flags(vk: VIRTUAL_KEY, key_up: bool, extended: bool) -> INPUT {
+    let mut flags = KEYBD_EVENT_FLAGS(0);
+    if extended {
+        flags |= KEYEVENTF_EXTENDEDKEY;
+    }
+    if key_up {
+        flags |= KEYEVENTF_KEYUP;
+    }
     INPUT {
         r#type: INPUT_KEYBOARD,
         Anonymous: INPUT_0 {
             ki: KEYBDINPUT {
                 wVk: vk,
                 wScan: 0,
-                dwFlags: if key_up {
-                    KEYEVENTF_KEYUP
-                } else {
-                    KEYBD_EVENT_FLAGS(0)
-                },
+                dwFlags: flags,
                 time: 0,
                 dwExtraInfo: CLIPBOARDX_MASK_EXTRA_INFO,
             },
@@ -1218,24 +1223,45 @@ fn make_keyboard_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
     }
 }
 
-fn build_ctrl_v_inputs() -> [INPUT; 4] {
-    [
-        make_keyboard_input(VK_CONTROL, false),
-        make_keyboard_input(VK_V, false),
-        make_keyboard_input(VK_V, true),
-        make_keyboard_input(VK_CONTROL, true),
-    ]
+fn make_keyboard_input(vk: VIRTUAL_KEY, key_up: bool) -> INPUT {
+    make_keyboard_input_with_flags(vk, key_up, false)
 }
 
-fn build_ctrl_shift_v_inputs() -> [INPUT; 6] {
-    [
-        make_keyboard_input(VK_CONTROL, false),
-        make_keyboard_input(VK_SHIFT, false),
-        make_keyboard_input(VK_V, false),
-        make_keyboard_input(VK_V, true),
-        make_keyboard_input(VK_SHIFT, true),
-        make_keyboard_input(VK_CONTROL, true),
-    ]
+fn sample_held_modifier_keys() -> HeldModifierKeys {
+    HeldModifierKeys {
+        left_ctrl: is_vk_down(i32::from(VK_LCONTROL.0)),
+        right_ctrl: is_vk_down(i32::from(VK_RCONTROL.0)),
+        left_shift: is_vk_down(i32::from(VK_LSHIFT.0)),
+        right_shift: is_vk_down(i32::from(VK_RSHIFT.0)),
+        left_alt: is_vk_down(i32::from(VK_LMENU.0)),
+        right_alt: is_vk_down(i32::from(VK_RMENU.0)),
+        left_meta: is_vk_down(i32::from(VK_LWIN.0)),
+        right_meta: is_vk_down(i32::from(VK_RWIN.0)),
+    }
+}
+
+fn chord_key_to_win32_vk(key: ChordKey) -> (VIRTUAL_KEY, bool) {
+    match key {
+        ChordKey::LeftCtrl => (VK_LCONTROL, false),
+        ChordKey::RightCtrl => (VK_RCONTROL, true),
+        ChordKey::LeftShift => (VK_LSHIFT, false),
+        ChordKey::RightShift => (VK_RSHIFT, false),
+        ChordKey::LeftAlt => (VK_LMENU, false),
+        ChordKey::RightAlt => (VK_RMENU, true),
+        ChordKey::LeftMeta => (VK_LWIN, true),
+        ChordKey::RightMeta => (VK_RWIN, true),
+        ChordKey::KeyV => (VK_V, false),
+    }
+}
+
+fn build_paste_inputs_for_state(shortcut: PasteShortcut, held: HeldModifierKeys) -> Vec<INPUT> {
+    plan_modifier_aware_paste_steps(shortcut, held)
+        .into_iter()
+        .map(|step| {
+            let (vk, extended) = chord_key_to_win32_vk(step.key);
+            make_keyboard_input_with_flags(vk, !step.press, extended)
+        })
+        .collect()
 }
 
 fn build_key_tap_inputs(key: SimulatedKey) -> [INPUT; 2] {
@@ -1249,34 +1275,20 @@ fn build_key_tap_inputs(key: SimulatedKey) -> [INPUT; 2] {
     ]
 }
 
-/// Synthesizes an atomic Win32 `Ctrl+V` or `Ctrl+Shift+V` paste chord via `SendInput`.
+/// Synthesizes an atomic modifier-preserving Win32 `Ctrl+V` or `Ctrl+Shift+V` paste chord via
+/// `SendInput`, temporarily releasing conflicting held modifiers and restoring them afterward so
+/// physically held hotkey chords (such as `Ctrl+Shift+G`) stay armed across consecutive taps.
 pub(crate) fn send_native_paste_chord(shortcut: PasteShortcut) -> Result<(), PlatformError> {
-    match shortcut {
-        PasteShortcut::PrimaryV => {
-            let inputs = build_ctrl_v_inputs();
-            // SAFETY: `inputs` is a fully initialized 4-element `INPUT_KEYBOARD` stack array.
-            let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
-            if sent != inputs.len() as u32 {
-                return Err(PlatformError::InputSimulation(format!(
-                    "SendInput(Ctrl+V) injected {sent}/{} events",
-                    inputs.len()
-                )));
-            }
-            Ok(())
-        }
-        PasteShortcut::CtrlShiftV => {
-            let inputs = build_ctrl_shift_v_inputs();
-            // SAFETY: `inputs` is a fully initialized 6-element `INPUT_KEYBOARD` stack array.
-            let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
-            if sent != inputs.len() as u32 {
-                return Err(PlatformError::InputSimulation(format!(
-                    "SendInput(Ctrl+Shift+V) injected {sent}/{} events",
-                    inputs.len()
-                )));
-            }
-            Ok(())
-        }
+    let inputs = build_paste_inputs_for_state(shortcut, sample_held_modifier_keys());
+    // SAFETY: `inputs` is a contiguous slice of initialized `INPUT_KEYBOARD` structs.
+    let sent = unsafe { SendInput(&inputs, size_of::<INPUT>() as i32) };
+    if sent != inputs.len() as u32 {
+        return Err(PlatformError::InputSimulation(format!(
+            "SendInput({shortcut:?}) injected {sent}/{} events",
+            inputs.len()
+        )));
     }
+    Ok(())
 }
 
 /// Synthesizes an atomic Win32 `Tab` or `Enter` key tap via `SendInput`.
@@ -1314,38 +1326,40 @@ mod send_input_tests {
 
     #[test]
     fn native_ctrl_v_input_batch_is_atomic_and_uses_vk_codes() {
-        let inputs = build_ctrl_v_inputs();
+        let inputs =
+            build_paste_inputs_for_state(PasteShortcut::PrimaryV, HeldModifierKeys::default());
         assert_eq!(inputs.len(), 4);
-        // SAFETY: `build_ctrl_v_inputs` initializes all 4 entries as `INPUT_KEYBOARD` (`ki`).
+        // SAFETY: `build_paste_inputs_for_state` initializes all entries as `INPUT_KEYBOARD` (`ki`).
         unsafe {
             for input in &inputs {
                 assert_eq!(input.Anonymous.ki.dwExtraInfo, CLIPBOARDX_MASK_EXTRA_INFO);
             }
-            assert_eq!(inputs[0].Anonymous.ki.wVk, VK_CONTROL);
+            assert_eq!(inputs[0].Anonymous.ki.wVk, VK_LCONTROL);
             assert_eq!(inputs[0].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
             assert_eq!(inputs[1].Anonymous.ki.wVk, VK_V);
             assert_eq!(inputs[1].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
             assert_eq!(inputs[2].Anonymous.ki.wVk, VK_V);
             assert_eq!(inputs[2].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
-            assert_eq!(inputs[3].Anonymous.ki.wVk, VK_CONTROL);
+            assert_eq!(inputs[3].Anonymous.ki.wVk, VK_LCONTROL);
             assert_eq!(inputs[3].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
         }
     }
 
     #[test]
     fn native_ctrl_shift_v_input_batch_releases_modifiers_in_reverse_order() {
-        let inputs = build_ctrl_shift_v_inputs();
+        let inputs =
+            build_paste_inputs_for_state(PasteShortcut::CtrlShiftV, HeldModifierKeys::default());
         assert_eq!(inputs.len(), 6);
-        // SAFETY: `build_ctrl_shift_v_inputs` initializes all 6 entries as `INPUT_KEYBOARD` (`ki`).
+        // SAFETY: `build_paste_inputs_for_state` initializes all entries as `INPUT_KEYBOARD` (`ki`).
         unsafe {
-            assert_eq!(inputs[0].Anonymous.ki.wVk, VK_CONTROL);
-            assert_eq!(inputs[1].Anonymous.ki.wVk, VK_SHIFT);
+            assert_eq!(inputs[0].Anonymous.ki.wVk, VK_LCONTROL);
+            assert_eq!(inputs[1].Anonymous.ki.wVk, VK_LSHIFT);
             assert_eq!(inputs[2].Anonymous.ki.wVk, VK_V);
             assert_eq!(inputs[3].Anonymous.ki.wVk, VK_V);
             assert_eq!(inputs[3].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
-            assert_eq!(inputs[4].Anonymous.ki.wVk, VK_SHIFT);
+            assert_eq!(inputs[4].Anonymous.ki.wVk, VK_LSHIFT);
             assert_eq!(inputs[4].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
-            assert_eq!(inputs[5].Anonymous.ki.wVk, VK_CONTROL);
+            assert_eq!(inputs[5].Anonymous.ki.wVk, VK_LCONTROL);
             assert_eq!(inputs[5].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
         }
     }
@@ -1433,5 +1447,33 @@ mod send_input_tests {
         assert!(should_reinstall_silently_unhooked(
             true, 50_000, 47_000, 30_000
         ));
+    }
+
+    #[test]
+    fn counterexample_issue69_win32_send_input_preserves_held_ctrl_shift_for_repeated_queue_taps() {
+        let held = HeldModifierKeys {
+            left_ctrl: true,
+            left_shift: true,
+            ..HeldModifierKeys::default()
+        };
+        let inputs = build_paste_inputs_for_state(PasteShortcut::PrimaryV, held);
+        assert_eq!(inputs.len(), 4);
+        // SAFETY: `build_paste_inputs_for_state` initializes every `INPUT` entry as `INPUT_KEYBOARD`.
+        unsafe {
+            assert_eq!(inputs[0].Anonymous.ki.wVk, VK_LSHIFT);
+            assert_eq!(inputs[0].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+            assert_eq!(inputs[1].Anonymous.ki.wVk, VK_V);
+            assert_eq!(inputs[1].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
+            assert_eq!(inputs[2].Anonymous.ki.wVk, VK_V);
+            assert_eq!(inputs[2].Anonymous.ki.dwFlags, KEYEVENTF_KEYUP);
+            assert_eq!(inputs[3].Anonymous.ki.wVk, VK_LSHIFT);
+            assert_eq!(inputs[3].Anonymous.ki.dwFlags, KEYBD_EVENT_FLAGS(0));
+            for inp in &inputs {
+                assert_ne!(
+                    inp.Anonymous.ki.wVk, VK_LCONTROL,
+                    "held LCONTROL must never be released by SendInput while user keeps Ctrl+Shift held"
+                );
+            }
+        }
     }
 }

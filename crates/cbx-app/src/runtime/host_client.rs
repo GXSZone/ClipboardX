@@ -175,7 +175,7 @@ impl HostClient for DirectHostClient {
                 "no foreground target window for auto-paste".to_owned(),
             ));
         };
-        self.platform.verify_and_paste(tok)
+        self.platform.verify_and_paste_rapid(tok)
     }
 
     fn dispatch_vault_autofill(

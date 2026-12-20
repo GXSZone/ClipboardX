@@ -8,8 +8,8 @@ use cbx_model::{HotkeyEventKind, MouseTriggerButton, PlatformError, SimulatedKey
 use cbx_platform_shared::GlobalHotkeyDispatchSlot;
 pub use cbx_platform_shared::HotkeyDispatchGenerationGuard;
 use cbx_platform_shared::{
-    GlobalHotkeySlots, HotkeyRegistrationIssueCallback, HotkeySubscription, InputBackend,
-    PasteShortcut,
+    ChordKey, GlobalHotkeySlots, HeldModifierKeys, HotkeyRegistrationIssueCallback,
+    HotkeySubscription, InputBackend, PasteShortcut, plan_modifier_aware_paste_steps,
 };
 
 /// Standard evdev X11 keycode (`KEY_V (47) + 8 = 55`) used when a non-Latin XKB keyboard layout
@@ -42,79 +42,95 @@ pub const fn resolve_v_keycode(mapped: u8) -> u8 {
     }
 }
 
-/// Plans the ordered `(keycode, is_press)` XTest sequence for a paste chord.
-///
-/// Modifiers are pressed before `'v'` and released in strict reverse (LIFO) order so modifiers
-/// never remain stuck.
-pub fn plan_x11_paste_sequence(
-    shortcut: PasteShortcut,
-    ctrl_kc: u8,
-    shift_kc: Option<u8>,
-    v_kc: u8,
-) -> Vec<(u8, bool)> {
-    match (shortcut, shift_kc) {
-        (PasteShortcut::CtrlShiftV, Some(shift)) => vec![
-            (ctrl_kc, true),
-            (shift, true),
-            (v_kc, true),
-            (v_kc, false),
-            (shift, false),
-            (ctrl_kc, false),
-        ],
-        _ => vec![
-            (ctrl_kc, true),
-            (v_kc, true),
-            (v_kc, false),
-            (ctrl_kc, false),
-        ],
+/// Resolved X11 keycodes for modifier-aware XTest paste injection.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct X11PasteKeycodes {
+    pub left_ctrl: u8,
+    pub right_ctrl: u8,
+    pub left_shift: u8,
+    pub right_shift: u8,
+    pub left_alt: u8,
+    pub right_alt: u8,
+    pub left_meta: u8,
+    pub right_meta: u8,
+    pub key_v: u8,
+}
+
+impl X11PasteKeycodes {
+    fn keycode_for(&self, key: ChordKey) -> u8 {
+        match key {
+            ChordKey::LeftCtrl => {
+                if self.left_ctrl != 0 {
+                    self.left_ctrl
+                } else {
+                    self.right_ctrl
+                }
+            }
+            ChordKey::RightCtrl => self.right_ctrl,
+            ChordKey::LeftShift => {
+                if self.left_shift != 0 {
+                    self.left_shift
+                } else {
+                    self.right_shift
+                }
+            }
+            ChordKey::RightShift => self.right_shift,
+            ChordKey::LeftAlt => self.left_alt,
+            ChordKey::RightAlt => self.right_alt,
+            ChordKey::LeftMeta => self.left_meta,
+            ChordKey::RightMeta => self.right_meta,
+            ChordKey::KeyV => self.key_v,
+        }
     }
 }
 
-/// Executes a planned paste chord via `emit_key`, guaranteeing that every successfully pressed
-/// modifier key is released in LIFO reverse order even if an intermediate injection step fails.
+/// Plans the ordered `(keycode, is_press)` XTest sequence for `shortcut` preserving `held`
+/// physical modifier keys across consecutive hotkey taps.
+pub fn plan_x11_paste_sequence(
+    shortcut: PasteShortcut,
+    keycodes: X11PasteKeycodes,
+    held: HeldModifierKeys,
+) -> Vec<(u8, bool)> {
+    plan_modifier_aware_paste_steps(shortcut, held)
+        .into_iter()
+        .filter_map(|step| {
+            let kc = keycodes.keycode_for(step.key);
+            (kc != 0).then_some((kc, step.press))
+        })
+        .collect()
+}
+
+/// Executes a modifier-aware paste chord via `emit_key`, rolling back every already-emitted
+/// modifier transition in reverse order if an intermediate XTest call fails.
 pub fn execute_x11_paste_sequence_with<F>(
     shortcut: PasteShortcut,
-    ctrl_kc: u8,
-    shift_kc: Option<u8>,
-    v_kc: u8,
+    keycodes: X11PasteKeycodes,
+    held: HeldModifierKeys,
     mut emit_key: F,
 ) -> Result<(), PlatformError>
 where
     F: FnMut(u8, bool) -> bool,
 {
-    let sequence = plan_x11_paste_sequence(shortcut, ctrl_kc, shift_kc, v_kc);
-    let mut held_stack: Vec<u8> = Vec::with_capacity(3);
-    let mut failed = false;
+    let sequence = plan_x11_paste_sequence(shortcut, keycodes, held);
+    let mut applied: Vec<(u8, bool)> = Vec::with_capacity(sequence.len());
 
     for (kc, is_press) in sequence {
-        if is_press {
-            if failed {
-                continue;
+        if emit_key(kc, is_press) {
+            applied.push((kc, is_press));
+        } else {
+            for (prev_kc, prev_press) in applied.into_iter().rev() {
+                if prev_kc == keycodes.key_v && !prev_press {
+                    continue;
+                }
+                let _ = emit_key(prev_kc, !prev_press);
             }
-            if emit_key(kc, true) {
-                held_stack.push(kc);
-            } else {
-                failed = true;
-            }
-        } else if let Some(pos) = held_stack.iter().rposition(|&held| held == kc) {
-            held_stack.remove(pos);
-            if !emit_key(kc, false) {
-                failed = true;
-            }
+            return Err(PlatformError::InputSimulation(
+                "XTestFakeKeyEvent paste chord sequence failed".to_owned(),
+            ));
         }
     }
 
-    while let Some(stuck_kc) = held_stack.pop() {
-        let _ = emit_key(stuck_kc, false);
-    }
-
-    if failed {
-        Err(PlatformError::InputSimulation(
-            "XTestFakeKeyEvent paste chord sequence failed".to_owned(),
-        ))
-    } else {
-        Ok(())
-    }
+    Ok(())
 }
 
 /// Isolated Linux X11 physical input state, XTest synthetic paste, and global hotkey backend.
@@ -146,8 +162,8 @@ mod imp {
     use global_hotkey::{GlobalHotKeyEvent, GlobalHotKeyManager, HotKeyState};
 
     use super::{
-        HotkeyDispatchGenerationGuard, execute_x11_paste_sequence_with, resolve_v_keycode,
-        x11_pointer_mask_matches_trigger,
+        HotkeyDispatchGenerationGuard, X11PasteKeycodes, execute_x11_paste_sequence_with,
+        resolve_v_keycode, x11_pointer_mask_matches_trigger,
     };
     use crate::ffi::x11::{
         BUTTON1_MASK, BUTTON2_MASK, BUTTON3_MASK, init_x11_threads_if_available, u64_to_ulong,
@@ -299,30 +315,20 @@ mod imp {
                 ));
             }
 
-            let ctrl_kc = match conn.keysym_to_keycode(u64_to_ulong(XK_CONTROL_L)) {
-                0 => conn.keysym_to_keycode(u64_to_ulong(XK_CONTROL_R)),
-                kc => kc,
-            };
-            if ctrl_kc == 0 {
+            let left_ctrl = conn.keysym_to_keycode(u64_to_ulong(XK_CONTROL_L));
+            let right_ctrl = conn.keysym_to_keycode(u64_to_ulong(XK_CONTROL_R));
+            if left_ctrl == 0 && right_ctrl == 0 {
                 return Err(PlatformError::InputSimulation(
                     "failed to resolve X11 keycode for Control modifier".to_owned(),
                 ));
             }
-
-            let shift_kc = if shortcut == PasteShortcut::CtrlShiftV {
-                let kc = match conn.keysym_to_keycode(u64_to_ulong(XK_SHIFT_L)) {
-                    0 => conn.keysym_to_keycode(u64_to_ulong(XK_SHIFT_R)),
-                    kc => kc,
-                };
-                if kc == 0 {
-                    return Err(PlatformError::InputSimulation(
-                        "failed to resolve X11 keycode for Shift modifier".to_owned(),
-                    ));
-                }
-                Some(kc)
-            } else {
-                None
-            };
+            let left_shift = conn.keysym_to_keycode(u64_to_ulong(XK_SHIFT_L));
+            let right_shift = conn.keysym_to_keycode(u64_to_ulong(XK_SHIFT_R));
+            if shortcut == PasteShortcut::CtrlShiftV && left_shift == 0 && right_shift == 0 {
+                return Err(PlatformError::InputSimulation(
+                    "failed to resolve X11 keycode for Shift modifier".to_owned(),
+                ));
+            }
 
             let Some(v_sym) = x11_keysym_for_key(CanonicalKey::KeyV) else {
                 return Err(PlatformError::InputSimulation(
@@ -330,14 +336,33 @@ mod imp {
                 ));
             };
             let v_kc = resolve_v_keycode(conn.keysym_to_keycode(u64_to_ulong(v_sym)));
+            let km = conn.read_keymap();
+            let keycodes = X11PasteKeycodes {
+                left_ctrl,
+                right_ctrl,
+                left_shift,
+                right_shift,
+                left_alt: conn.keysym_to_keycode(u64_to_ulong(XK_ALT_L)),
+                right_alt: conn.keysym_to_keycode(u64_to_ulong(XK_ALT_R)),
+                left_meta: conn.keysym_to_keycode(u64_to_ulong(XK_SUPER_L)),
+                right_meta: conn.keysym_to_keycode(u64_to_ulong(XK_SUPER_R)),
+                key_v: v_kc,
+            };
+            let held = cbx_platform_shared::HeldModifierKeys {
+                left_ctrl: conn.keymap_is_any_sym_down(&km, &[XK_CONTROL_L]),
+                right_ctrl: conn.keymap_is_any_sym_down(&km, &[XK_CONTROL_R]),
+                left_shift: conn.keymap_is_any_sym_down(&km, &[XK_SHIFT_L]),
+                right_shift: conn.keymap_is_any_sym_down(&km, &[XK_SHIFT_R]),
+                left_alt: conn.keymap_is_any_sym_down(&km, &[XK_ALT_L]),
+                right_alt: conn.keymap_is_any_sym_down(&km, &[XK_ALT_R]),
+                left_meta: conn.keymap_is_any_sym_down(&km, &[XK_SUPER_L]),
+                right_meta: conn.keymap_is_any_sym_down(&km, &[XK_SUPER_R]),
+            };
 
-            let outcome = execute_x11_paste_sequence_with(
-                shortcut,
-                ctrl_kc,
-                shift_kc,
-                v_kc,
-                |kc, is_press| conn.xtest_fake_key(kc, is_press),
-            );
+            let outcome =
+                execute_x11_paste_sequence_with(shortcut, keycodes, held, |kc, is_press| {
+                    conn.xtest_fake_key(kc, is_press)
+                });
             conn.sync();
             outcome
         });
@@ -682,17 +707,21 @@ mod tests {
     }
 
     #[test]
-    fn paste_key_sequence_releases_modifiers_in_lifo_order_even_on_partial_failure() {
-        let ctrl = 37;
-        let shift = 50;
-        let v = resolve_v_keycode(0);
+    fn paste_key_sequence_preserves_held_modifiers_and_rolls_back_on_partial_failure() {
+        let keycodes = X11PasteKeycodes {
+            left_ctrl: 37,
+            left_shift: 50,
+            key_v: resolve_v_keycode(0),
+            ..X11PasteKeycodes::default()
+        };
+        let idle = HeldModifierKeys::default();
 
         assert_eq!(
-            plan_x11_paste_sequence(PasteShortcut::PrimaryV, ctrl, None, v),
+            plan_x11_paste_sequence(PasteShortcut::PrimaryV, keycodes, idle),
             vec![(37, true), (55, true), (55, false), (37, false)]
         );
         assert_eq!(
-            plan_x11_paste_sequence(PasteShortcut::CtrlShiftV, ctrl, Some(shift), v),
+            plan_x11_paste_sequence(PasteShortcut::CtrlShiftV, keycodes, idle),
             vec![
                 (37, true),
                 (50, true),
@@ -703,15 +732,24 @@ mod tests {
             ]
         );
 
+        let held_ctrl_shift = HeldModifierKeys {
+            left_ctrl: true,
+            left_shift: true,
+            ..HeldModifierKeys::default()
+        };
+        assert_eq!(
+            plan_x11_paste_sequence(PasteShortcut::PrimaryV, keycodes, held_ctrl_shift),
+            vec![(50, false), (55, true), (55, false), (50, true)]
+        );
+
         let mut events = Vec::new();
         let res = execute_x11_paste_sequence_with(
             PasteShortcut::CtrlShiftV,
-            ctrl,
-            Some(shift),
-            v,
+            keycodes,
+            idle,
             |kc, press| {
                 events.push((kc, press));
-                !(kc == v && press)
+                !(kc == keycodes.key_v && press)
             },
         );
         assert!(res.is_err());

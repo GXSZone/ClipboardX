@@ -173,6 +173,13 @@ impl ShellController {
     }
 
     pub(super) fn trigger_advance_paste_queue(&mut self, cx: &mut App) {
+        if !self.runtime.paste_queue_snapshot().has_pending_items() {
+            let _ = self.runtime.advance_sequential_paste_queue();
+            if !self.is_full_panel_visible(cx) {
+                self.show_panel(cx);
+            }
+            return;
+        }
         if self.is_full_panel_visible(cx) {
             self.close_hover_preview(cx);
             self.runtime.restore_foreground_now();

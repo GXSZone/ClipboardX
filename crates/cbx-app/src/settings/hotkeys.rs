@@ -121,6 +121,17 @@ impl SettingsView {
                 8.0,
                 s,
             ))
+            .child(status_banner(
+                crate::t!(
+                    "settings.hotkeys.queue_workflow_hint",
+                    hotkey = cfg.portable.queue_paste_hotkey
+                )
+                .into_owned(),
+                palette.bg_subcard,
+                palette.text_secondary,
+                s,
+                false,
+            ))
             .into_any_element();
 
         let trig_spec = SegmentedTrackSpec {

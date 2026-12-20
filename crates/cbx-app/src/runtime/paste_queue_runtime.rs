@@ -70,7 +70,8 @@ impl AppRuntime {
             .map(|mut q| q.set_capture_recording(target))
             .unwrap_or(target);
         if next {
-            self.push_toast(crate::t!("queue.recording_on_toast").into_owned());
+            let hotkey = self.snapshot_config().portable.queue_paste_hotkey.clone();
+            self.push_toast(crate::t!("queue.recording_on_toast", hotkey = hotkey).into_owned());
         }
         self.notify_ui(UiEvent::HistoryUpdated);
         next
@@ -183,6 +184,9 @@ impl AppRuntime {
         };
         // The UI owns the consumer. Capture may append or compact consumed slots during I/O.
         let Some(item_id) = queue()?.peek() else {
+            let hotkey = self.snapshot_config().portable.queue_paste_hotkey.clone();
+            self.push_toast(crate::t!("queue.empty_hint_toast", hotkey = hotkey).into_owned());
+            self.notify_ui(UiEvent::HistoryUpdated);
             return Ok(QueueAdvanceOutcome::Empty);
         };
         let token = if !self.platform.window_focus.is_own_process_foreground() {
@@ -404,7 +408,32 @@ mod tests {
                 toast.contains("broken pipe"),
                 "expected error toast on recording IPC failure, got: {toast}"
             );
-            assert_ne!(toast, crate::t!("queue.recording_on_toast").into_owned());
+            assert_ne!(
+                toast,
+                crate::t!(
+                    "queue.recording_on_toast",
+                    hotkey = rt.snapshot_config().portable.queue_paste_hotkey
+                )
+                .into_owned()
+            );
+        })
+    }
+
+    #[test]
+    fn counterexample_empty_queue_hotkey_emits_workflow_guidance_toast()
+    -> Result<(), ClipboardXError> {
+        with_queue(|rt| {
+            let outcome = rt.advance_sequential_paste_queue_with_ops(
+                |_| unreachable!("empty queue must not write clipboard"),
+                |_| unreachable!("empty queue must not dispatch auto-paste"),
+            );
+            assert!(matches!(outcome, Ok(QueueAdvanceOutcome::Empty)));
+            let hotkey = rt.snapshot_config().portable.queue_paste_hotkey.clone();
+            let toast = rt.take_pending_toast().unwrap_or_default();
+            assert!(
+                toast.contains(&hotkey),
+                "empty queue toast should guide user with active queue hotkey `{hotkey}`, got: {toast}"
+            );
         })
     }
 

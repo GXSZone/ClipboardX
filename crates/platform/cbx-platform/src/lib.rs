@@ -59,6 +59,19 @@ impl PasteTiming {
         modifier_max_wait: MODIFIER_RELEASE_MAX_WAIT,
         modifier_poll_interval: MODIFIER_RELEASE_POLL_INTERVAL,
     };
+
+    /// Timing profile for rapid repeated hotkey chords (such as holding `Ctrl+Shift` and tapping
+    /// `G` across a sequential paste queue). Skips waiting for modifier release because the native
+    /// paste backends now preserve and restore held modifiers via delta chord planning.
+    pub const RAPID_CHORD: Self = Self {
+        focus_max_wait: FOCUS_VERIFY_MAX_WAIT,
+        focus_poll_interval: FOCUS_VERIFY_POLL_INTERVAL,
+        focus_settle_delay: Duration::from_millis(10),
+        secure_input_grace_wait: SECURE_INPUT_GRACE_WAIT,
+        secure_input_poll_interval: SECURE_INPUT_POLL_INTERVAL,
+        modifier_max_wait: Duration::ZERO,
+        modifier_poll_interval: Duration::ZERO,
+    };
 }
 
 fn wait_for_modifiers_release(
@@ -584,6 +597,16 @@ impl PlatformBundle {
         self.verify_and_paste_with_timing(target, PasteTiming::DEFAULT, || {
             self.input.are_any_modifiers_held()
         })
+    }
+
+    /// Verifies an already-restored target window and dispatches a modifier-preserving paste
+    /// shortcut without waiting for held hotkey modifiers to be released (for rapid repeated
+    /// sequential-queue taps like holding `Ctrl+Shift` and tapping `G`).
+    pub fn verify_and_paste_rapid(
+        &self,
+        target: ForegroundWindowToken,
+    ) -> Result<(), PlatformError> {
+        self.verify_and_paste_with_timing(target, PasteTiming::RAPID_CHORD, || false)
     }
 
     pub fn restore_and_paste_with_timing(

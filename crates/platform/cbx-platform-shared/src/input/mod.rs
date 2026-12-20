@@ -3,6 +3,7 @@
 
 pub mod keymap;
 pub mod passive_session;
+pub mod paste_chord;
 pub mod quirks;
 
 use std::sync::Arc;
@@ -16,6 +17,7 @@ use cbx_model::{
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 pub use keymap::*;
 pub use passive_session::*;
+pub use paste_chord::*;
 pub use quirks::*;
 
 const VK_DELETE: u32 = 0x2E;
