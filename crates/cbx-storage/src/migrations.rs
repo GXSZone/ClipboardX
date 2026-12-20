@@ -278,7 +278,55 @@ fn ensure_sync_group_clocks_table(conn: &Connection) -> Result<(), StorageError>
             is_deleted INTEGER NOT NULL DEFAULT 0
         );",
     )
-    .map_err(|err| StorageError::Database(format!("ensure sync_group_clocks table failed: {err}")))
+    .map_err(|err| {
+        StorageError::Database(format!("ensure sync_group_clocks table failed: {err}"))
+    })?;
+
+    let checked: Option<String> = conn
+        .query_row(
+            "SELECT value FROM schema_meta WHERE key = 'group_hlc_backfill_checked'",
+            [],
+            |r| r.get(0),
+        )
+        .optional()
+        .map_err(|err| StorageError::Database(format!("read group_hlc_backfill_checked: {err}")))?;
+    if checked.as_deref() == Some("1") {
+        return Ok(());
+    }
+
+    let has_remote_cursors: i64 = conn
+        .query_row(
+            "SELECT EXISTS(
+                SELECT 1 FROM schema_meta
+                WHERE key LIKE 'sync_remote_seq:%' AND CAST(value AS INTEGER) > 0
+            )",
+            [],
+            |r| r.get(0),
+        )
+        .map_err(|err| {
+            StorageError::Database(format!("check legacy remote sync cursors: {err}"))
+        })?;
+    let has_group_clocks: i64 = conn
+        .query_row("SELECT EXISTS(SELECT 1 FROM sync_group_clocks)", [], |r| {
+            r.get(0)
+        })
+        .map_err(|err| StorageError::Database(format!("check sync_group_clocks rows: {err}")))?;
+
+    if has_remote_cursors != 0 && has_group_clocks == 0 {
+        conn.execute(
+            "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('sync_group_clock_replay_pending', '1')",
+            [],
+        )
+        .map_err(|err| {
+            StorageError::Database(format!("mark sync_group_clock_replay_pending: {err}"))
+        })?;
+    }
+    conn.execute(
+        "INSERT OR REPLACE INTO schema_meta(key, value) VALUES ('group_hlc_backfill_checked', '1')",
+        [],
+    )
+    .map_err(|err| StorageError::Database(format!("mark group_hlc_backfill_checked: {err}")))?;
+    Ok(())
 }
 
 fn read_clip_items_columns(conn: &Connection) -> Result<BTreeSet<String>, StorageError> {

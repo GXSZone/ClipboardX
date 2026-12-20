@@ -29,6 +29,7 @@ struct LocalMatchRow {
     hlc_clock: String,
     pin_order: Option<i64>,
     ocr_text: String,
+    meta_json: String,
 }
 
 struct MaterializedRemoteClip {
@@ -168,6 +169,12 @@ impl SyncOplogRepo<'_> {
                     for h in collect_item_format_blob_hashes_tx(&tx, existing.id)? {
                         stale_blobs.insert(h);
                     }
+                    let effective_remote_meta = crate::history_sync_export::reconcile_meta_json_otp(
+                        &sanitize_meta_json_for_sync(&clip.meta_json),
+                        clip.derived_text
+                            .as_deref()
+                            .or(Some(clip.search_text.as_str())),
+                    );
                     tx.execute(
                         "UPDATE clip_items
                          SET sync_uuid = ?1,
@@ -206,7 +213,7 @@ impl SyncOplogRepo<'_> {
                             clip.alias,
                             clip.derived_text,
                             materialized.thumb_ref,
-                            sanitize_meta_json_for_sync(&clip.meta_json),
+                            effective_remote_meta,
                             i64::from(clip.is_favorite),
                             next_pin,
                             group_id,
@@ -227,25 +234,33 @@ impl SyncOplogRepo<'_> {
                     } else {
                         clip.ocr_text.as_str()
                     };
+                    let merged_meta = crate::history_sync_export::reconcile_meta_json_otp(
+                        &existing.meta_json,
+                        clip.derived_text
+                            .as_deref()
+                            .or(Some(clip.search_text.as_str())),
+                    );
                     tx.execute(
                         "UPDATE clip_items
                          SET sync_uuid = ?1,
                              ocr_text = ?2,
                              alias = ?3,
                              derived_text = ?4,
-                             is_pinned = ?5,
-                             pin_order = ?6,
-                             group_id = ?7,
-                             updated_at = ?8,
+                             meta_json = ?5,
+                             is_pinned = ?6,
+                             pin_order = ?7,
+                             group_id = ?8,
+                             updated_at = ?9,
                              lifecycle_state = 'active',
                              deleted_at = NULL,
-                             hlc_clock = ?9
-                         WHERE id = ?10",
+                             hlc_clock = ?10
+                         WHERE id = ?11",
                         params![
                             sync_uuid,
                             merged_ocr,
                             clip.alias,
                             clip.derived_text,
+                            merged_meta,
                             i64::from(clip.is_favorite),
                             next_pin,
                             group_id,
@@ -315,7 +330,12 @@ impl SyncOplogRepo<'_> {
                         clip.alias,
                         clip.derived_text,
                         materialized.thumb_ref,
-                        sanitize_meta_json_for_sync(&clip.meta_json),
+                        crate::history_sync_export::reconcile_meta_json_otp(
+                            &sanitize_meta_json_for_sync(&clip.meta_json),
+                            clip.derived_text
+                                .as_deref()
+                                .or(Some(clip.search_text.as_str())),
+                        ),
                         i64::from(clip.is_favorite),
                         shift_pin_neighbors(&tx, None, clip.pin_order)?,
                         group_id,
@@ -691,7 +711,7 @@ fn find_local_item_by_uuid_tx(
     sync_uuid: &str,
 ) -> Result<Option<LocalMatchRow>, StorageError> {
     tx.query_row(
-        "SELECT id, COALESCE(sync_uuid, ''), content_hash, lifecycle_state, hlc_clock, pin_order, ocr_text
+        "SELECT id, COALESCE(sync_uuid, ''), content_hash, lifecycle_state, hlc_clock, pin_order, ocr_text, meta_json
          FROM clip_items
          WHERE sync_uuid = ?1",
         params![sync_uuid],
@@ -706,7 +726,7 @@ fn find_local_item_by_hash_tx(
     content_hash: &str,
 ) -> Result<Option<LocalMatchRow>, StorageError> {
     tx.query_row(
-        "SELECT id, COALESCE(sync_uuid, ''), content_hash, lifecycle_state, hlc_clock, pin_order, ocr_text
+        "SELECT id, COALESCE(sync_uuid, ''), content_hash, lifecycle_state, hlc_clock, pin_order, ocr_text, meta_json
          FROM clip_items
          WHERE content_hash = ?1",
         params![content_hash],
@@ -726,6 +746,7 @@ fn map_local_match_row(r: &rusqlite::Row<'_>) -> rusqlite::Result<LocalMatchRow>
         hlc_clock: r.get(4)?,
         pin_order: r.get(5)?,
         ocr_text: r.get(6)?,
+        meta_json: r.get(7)?,
     })
 }
 

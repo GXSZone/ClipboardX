@@ -30,6 +30,7 @@ const KEY_CHECK_MAGIC: &str = "clipboardx-e2ee-key-check-v1";
 const LOCAL_PUSHED_WATERMARK_KEY: &str = "sync_local_pushed_seq";
 const LOCAL_REPO_SALT_WATERMARK_PREFIX: &str = "sync_repo_epoch:";
 const REMOTE_PEER_WATERMARK_PREFIX: &str = "sync_remote_seq:";
+const GROUP_CLOCK_REPLAY_PENDING_KEY: &str = "sync_group_clock_replay_pending";
 const EXPORT_BATCH_LIMIT: usize = 200;
 const MAX_SNAPSHOT_PUSH_BATCHES: usize = 512;
 const MAX_UNCOMPACTED_NODE_BATCHES: usize = 32;
@@ -78,6 +79,7 @@ pub struct LocalSyncSnapshot {
     pub pending_batches: Vec<StagedPushBatch>,
     pub trailing_empty_max_seq: Option<i64>,
     pub reset_watermarks: bool,
+    pub replay_group_clocks: bool,
     pub blobs: Arc<dyn BlobStorePort>,
 }
 
@@ -94,6 +96,7 @@ pub struct PulledPeerBatch {
 pub struct SyncCommitPlan {
     pub repo_epoch: i64,
     pub repo_reset: bool,
+    pub replayed_group_clocks: bool,
     pub pushed_watermark_seq: Option<i64>,
     pub pulled_batches: Vec<PulledPeerBatch>,
     pub pushed_events: usize,
@@ -301,6 +304,12 @@ impl E2eeSyncCoordinator {
             }
         }
 
+        let replay_group_clocks = direction != SyncDirection::PushOnly
+            && store
+                .sync_oplog()
+                .get_sync_watermark(GROUP_CLOCK_REPLAY_PENDING_KEY)?
+                > 0;
+
         let normalized_device_name = device_name
             .map(str::trim)
             .filter(|s| !s.is_empty())
@@ -315,6 +324,7 @@ impl E2eeSyncCoordinator {
             pending_batches,
             trailing_empty_max_seq,
             reset_watermarks,
+            replay_group_clocks,
             blobs: Arc::clone(store.blobs()),
         })
     }
@@ -449,6 +459,12 @@ impl E2eeSyncCoordinator {
             }
         }
 
+        if plan.replayed_group_clocks {
+            store
+                .sync_oplog()
+                .set_sync_watermark(GROUP_CLOCK_REPLAY_PENDING_KEY, 0)?;
+        }
+
         Ok(SyncRunReport {
             pushed_events: plan.pushed_events,
             pulled_events,
@@ -569,6 +585,7 @@ fn execute_network_stage_attempt(
             SyncNetworkPhaseResult::ReadyToCommit(SyncCommitPlan {
                 repo_epoch,
                 repo_reset: false,
+                replayed_group_clocks: false,
                 pushed_watermark_seq: None,
                 pulled_batches: Vec::new(),
                 pushed_events: 0,
@@ -596,6 +613,7 @@ fn execute_network_stage_attempt(
             SyncNetworkPhaseResult::ReadyToCommit(SyncCommitPlan {
                 repo_epoch,
                 repo_reset: repo_changed || ctx.snapshot.reset_watermarks,
+                replayed_group_clocks: false,
                 pushed_watermark_seq: push_out.pushed_watermark_seq,
                 pulled_batches: Vec::new(),
                 pushed_events: push_out.pushed_events,
@@ -609,7 +627,7 @@ fn execute_network_stage_attempt(
         ctx,
         &master_key,
         cache,
-        push_out.need_root_manifest_reconcile,
+        push_out.need_root_manifest_reconcile || ctx.snapshot.replay_group_clocks,
     )?
     else {
         return Ok(StageAttemptOutcome::RetryAfterInvalidate);
@@ -627,6 +645,7 @@ fn execute_network_stage_attempt(
         SyncNetworkPhaseResult::ReadyToCommit(SyncCommitPlan {
             repo_epoch,
             repo_reset: repo_changed || ctx.snapshot.reset_watermarks,
+            replayed_group_clocks: ctx.snapshot.replay_group_clocks,
             pushed_watermark_seq: push_out.pushed_watermark_seq,
             pulled_batches,
             pushed_events: push_out.pushed_events,
@@ -988,17 +1007,19 @@ fn execute_pull_stage(
                 .unwrap_or(0)
         };
 
+        let replay_groups_only = ctx.snapshot.replay_group_clocks;
         let remote_fp = discovery.remote_meta_by_node.get(peer_node_id);
         let cached_fp = cache.persisted.node_fingerprints.get(peer_node_id);
         if ctx.using_cached_session
             && !force_full_pull
+            && !replay_groups_only
             && let (Some(rem), Some(prev)) = (remote_fp, cached_fp)
             && rem.matches(prev)
         {
             continue;
         }
 
-        let if_none_match = if ctx.using_cached_session && !force_full_pull {
+        let if_none_match = if ctx.using_cached_session && !force_full_pull && !replay_groups_only {
             cached_fp.and_then(|fp| fp.etag.as_deref())
         } else {
             None
@@ -1046,7 +1067,8 @@ fn execute_pull_stage(
         peer_manifest.batches.sort_by_key(|b| b.max_seq);
 
         for desc in peer_manifest.batches {
-            if desc.max_seq <= done_seq {
+            let already_consumed = desc.max_seq <= done_seq;
+            if already_consumed && !replay_groups_only {
                 continue;
             }
             let raw_batch = ctx.transport.get_optional(&desc.rel_path)?.ok_or_else(|| {
@@ -1072,7 +1094,16 @@ fn execute_pull_stage(
                 ));
             }
 
-            pulled_blobs += fetch_missing_peer_blobs(ctx, master_key, &batch.events)?;
+            if already_consumed {
+                // Upgrade self-heal: replay only lightweight group HLC operations from already
+                // consumed batches without re-downloading blobs or resurrecting deleted clips.
+                batch.events.retain(|ev| ev.group_op.is_some());
+                if batch.events.is_empty() {
+                    continue;
+                }
+            } else {
+                pulled_blobs += fetch_missing_peer_blobs(ctx, master_key, &batch.events)?;
+            }
             batch.events.sort_by(|a, b| a.hlc_clock.cmp(&b.hlc_clock));
             pulled_batches.push(PulledPeerBatch {
                 peer_node_id: peer_node_id.clone(),

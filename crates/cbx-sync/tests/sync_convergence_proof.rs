@@ -201,3 +201,147 @@ fn formal_three_node_sync_converges_identically_under_reordered_and_repeated_syn
 
     let _ = std::fs::remove_dir_all(&root);
 }
+
+#[test]
+fn counterexample_upgraded_diverged_peer_recovers_missing_group_via_one_shot_replay() {
+    let root = unique_temp_dir("legacy_group_self_heal");
+    let pass = b"GroupSelfHealPass#2026";
+    let transport = InMemorySyncTransport::new();
+
+    let node_a = open_node(&root, "node_a");
+    let node_b = open_node(&root, "node_b");
+    let node_legacy = open_node(&root, "node_legacy");
+
+    // A creates and deletes "SharedGroup"; B syncs, then recreates "SharedGroup" with a newer HLC.
+    let g_a = node_a
+        .taxonomy()
+        .create_group("SharedGroup", 1_760_000_005_000);
+    assert!(g_a.is_ok());
+    if let Ok(gid) = g_a {
+        assert!(node_a.taxonomy().delete_group(gid).is_ok());
+    }
+    assert!(E2eeSyncCoordinator::sync_once(&node_a, &transport, pass, 1_760_000_010_000).is_ok());
+    assert!(E2eeSyncCoordinator::sync_once(&node_b, &transport, pass, 1_760_000_020_000).is_ok());
+    assert!(
+        node_b
+            .taxonomy()
+            .create_group("SharedGroup", 1_760_000_025_000)
+            .is_ok()
+    );
+    assert!(E2eeSyncCoordinator::sync_once(&node_b, &transport, pass, 1_760_000_030_000).is_ok());
+
+    // Reference peer syncs cleanly to obtain exact consumed cursors for A and B.
+    assert!(
+        E2eeSyncCoordinator::sync_once(&node_legacy, &transport, pass, 1_760_000_040_000).is_ok()
+    );
+    let groups_before = node_legacy.taxonomy().list_groups().unwrap_or_default();
+    assert!(groups_before.iter().any(|g| g.name == "SharedGroup"));
+
+    // Cleaner exact simulation of upgraded legacy node: fresh DB with consumed remote cursors
+    // matching A and B, missing "SharedGroup", and `sync_group_clock_replay_pending = 1`.
+    let upgraded_peer = open_node(&root, "upgraded_peer");
+    let a_id = node_a.sync_oplog().local_sync_node_id().unwrap_or_default();
+    let b_id = node_b.sync_oplog().local_sync_node_id().unwrap_or_default();
+    let a_cursor = node_legacy
+        .sync_oplog()
+        .get_sync_watermark(&format!("sync_remote_seq:{a_id}"))
+        .unwrap_or(0);
+    let b_cursor = node_legacy
+        .sync_oplog()
+        .get_sync_watermark(&format!("sync_remote_seq:{b_id}"))
+        .unwrap_or(0);
+    assert!(a_cursor > 0 && b_cursor > 0);
+    assert!(
+        upgraded_peer
+            .sync_oplog()
+            .set_sync_watermark(&format!("sync_remote_seq:{a_id}"), a_cursor)
+            .is_ok()
+    );
+    assert!(
+        upgraded_peer
+            .sync_oplog()
+            .set_sync_watermark(&format!("sync_remote_seq:{b_id}"), b_cursor)
+            .is_ok()
+    );
+    assert!(
+        upgraded_peer
+            .sync_oplog()
+            .set_sync_watermark("sync_group_clock_replay_pending", 1)
+            .is_ok()
+    );
+    assert!(
+        upgraded_peer
+            .taxonomy()
+            .list_groups()
+            .unwrap_or_default()
+            .is_empty()
+    );
+
+    // One normal sync cycle must replay remote group ops across consumed batches and restore the group.
+    let rep = E2eeSyncCoordinator::sync_once(&upgraded_peer, &transport, pass, 1_760_000_050_000);
+    assert!(rep.is_ok(), "upgrade self-heal sync failed: {rep:?}");
+    let healed_groups = upgraded_peer.taxonomy().list_groups().unwrap_or_default();
+    assert!(
+        healed_groups.iter().any(|g| g.name == "SharedGroup"),
+        "upgraded peer must recover missing SharedGroup even when remote cursors were already consumed"
+    );
+    assert_eq!(
+        upgraded_peer
+            .sync_oplog()
+            .get_sync_watermark("sync_group_clock_replay_pending")
+            .unwrap_or(-1),
+        0,
+        "one-shot group clock replay flag must clear after convergence"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}
+
+#[test]
+fn counterexample_in_place_otp_edit_retracts_remote_copy_and_enables_local_expiry() {
+    let root = unique_temp_dir("otp_derived_edit_sync");
+    let pass = b"OtpEditGuardPass#2026";
+    let transport = InMemorySyncTransport::new();
+
+    let node_a = open_node(&root, "node_a");
+    let node_b = open_node(&root, "node_b");
+
+    // 1. Sync a normal non-OTP note from A to B.
+    let id_a = insert_text(&node_a, "ordinary meeting note", "Notes", 1_760_001_000_000);
+    assert!(E2eeSyncCoordinator::sync_once(&node_a, &transport, pass, 1_760_001_001_000).is_ok());
+    assert!(E2eeSyncCoordinator::sync_once(&node_b, &transport, pass, 1_760_001_002_000).is_ok());
+    assert_eq!(active_state_projection(&node_b).len(), 1);
+
+    // 2. Edit the clip in-place into a verification code on A.
+    let edit_ts = 1_760_001_010_000;
+    assert!(
+        node_a
+            .clips()
+            .set_derived_text(id_a, Some("您的验证码是 482910，请勿泄露"), edit_ts)
+            .is_ok()
+    );
+    assert!(
+        node_a.retention().has_active_otp_items().unwrap_or(false),
+        "editing a clip into an OTP must mark it active for local OTP expiry"
+    );
+
+    // 3. Sync A -> B: the OTP text must NEVER appear on B (A emits a retraction tombstone instead).
+    assert!(E2eeSyncCoordinator::sync_once(&node_a, &transport, pass, 1_760_001_011_000).is_ok());
+    assert!(E2eeSyncCoordinator::sync_once(&node_b, &transport, pass, 1_760_001_012_000).is_ok());
+    assert!(
+        active_state_projection(&node_b).is_empty(),
+        "peer B must not receive in-place edited OTP content and must retract the previous copy"
+    );
+
+    // 4. Local OTP auto-expiry on A purges the edited item once TTL elapses.
+    let purged = node_a
+        .retention()
+        .purge_expired_otp(edit_ts + 90_000)
+        .unwrap_or(0);
+    assert_eq!(
+        purged, 1,
+        "in-place edited OTP item must be purged by OTP auto-expiry"
+    );
+
+    let _ = std::fs::remove_dir_all(&root);
+}

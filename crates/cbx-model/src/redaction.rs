@@ -76,3 +76,62 @@ pub struct PreviewRedaction {
     pub masked_text: String,
     pub spans: Vec<RedactionSpan>,
 }
+
+/// Detects a 4-to-6 digit verification or OTP code, either standalone or embedded in a short
+/// verification message.
+///
+/// Defined in `cbx-model` as the single source of truth shared by capture classification,
+/// in-place text editing, OTP auto-expiry, and E2EE sync export/apply filters.
+pub fn detect_otp_code(raw: &str) -> Option<String> {
+    let trimmed = raw.trim();
+    if trimmed.is_empty() || trimmed.len() > 240 {
+        return None;
+    }
+
+    // Pure 4..=6 ASCII digits (excluding common 4-digit calendar years 1900..=2099).
+    if (4..=6).contains(&trimmed.len()) && trimmed.bytes().all(|b| b.is_ascii_digit()) {
+        if trimmed.len() == 4
+            && let Ok(year) = trimmed.parse::<u16>()
+            && (1900..=2099).contains(&year)
+        {
+            return None;
+        }
+        return Some(trimmed.to_owned());
+    }
+
+    // Short SMS or notification snippet with an explicit OTP keyword.
+    let lower = trimmed.to_ascii_lowercase();
+    let has_otp_keyword = trimmed.contains("验证码")
+        || trimmed.contains("动态码")
+        || trimmed.contains("校验码")
+        || trimmed.contains("安全码")
+        || lower.contains("verification code")
+        || lower.contains("verify code")
+        || lower.contains("security code")
+        || lower.contains("passcode")
+        || lower.contains("one-time")
+        || lower.contains("otp");
+
+    if !has_otp_keyword {
+        return None;
+    }
+
+    let bytes = trimmed.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        if bytes[i].is_ascii_digit() {
+            let start = i;
+            while i < bytes.len() && bytes[i].is_ascii_digit() {
+                i += 1;
+            }
+            let len = i - start;
+            if (4..=6).contains(&len) {
+                return Some(trimmed[start..i].to_owned());
+            }
+        } else {
+            i += 1;
+        }
+    }
+
+    None
+}

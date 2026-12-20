@@ -362,23 +362,29 @@ impl ClipRepo<'_> {
             .transaction_with_behavior(TransactionBehavior::Immediate)
             .map_err(|err| StorageError::Database(format!("set_derived_text tx failed: {err}")))?;
 
-        let sync_uuid: Option<String> = tx
+        let row: Option<(String, String, String)> = tx
             .query_row(
-                "SELECT sync_uuid FROM clip_items WHERE id = ?1 AND lifecycle_state = 'active'",
+                "SELECT sync_uuid, meta_json, search_text FROM clip_items WHERE id = ?1 AND lifecycle_state = 'active'",
                 params![id.0],
-                |r| r.get(0),
+                |r| Ok((r.get(0)?, r.get(1)?, r.get(2)?)),
             )
             .optional()
             .map_err(|err| StorageError::Database(format!("set_derived_text lookup: {err}")))?;
 
-        let Some(sync_uuid) = sync_uuid else {
+        let Some((sync_uuid, existing_meta_json, search_text)) = row else {
             return Err(StorageError::NotFound(id.to_string()));
         };
 
+        let effective_text = derived_text.or(Some(search_text.as_str()));
+        let updated_meta_json = crate::history_sync_export::reconcile_meta_json_otp(
+            &existing_meta_json,
+            effective_text,
+        );
+
         let hlc = self.next_hlc_sortable(now_ms);
         tx.execute(
-            "UPDATE clip_items SET derived_text = ?1, hlc_clock = ?2 WHERE id = ?3",
-            params![derived_text, hlc, id.0],
+            "UPDATE clip_items SET derived_text = ?1, meta_json = ?2, updated_at = ?3, hlc_clock = ?4 WHERE id = ?5",
+            params![derived_text, updated_meta_json, now_ms, hlc, id.0],
         )
         .map_err(|err| StorageError::Database(format!("set_derived_text update failed: {err}")))?;
 

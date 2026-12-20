@@ -565,4 +565,82 @@ mod tests {
         assert_eq!(clip.preview_text, "sync-eligible-note");
         Ok(())
     }
+
+    #[test]
+    fn counterexample_corrupt_outbound_group_oplog_fails_closed_until_repaired() -> TestResult {
+        let dir = TempDirGuard::new("corrupt_group_oplog")?;
+        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+        let db_path = dir.path().join("history.db");
+        let store = HistoryStore::open(&db_path, blobs)?;
+
+        let _gid = store
+            .taxonomy()
+            .create_group("OpsGroup", 1_760_000_000_000)?;
+        let like_pattern = format!("{GROUP_SYNC_OP_UUID_PREFIX}%");
+        let orig_payload: String = {
+            let conn = rusqlite::Connection::open(&db_path)?;
+            let raw: String = conn.query_row(
+                "SELECT payload_json FROM sync_oplog WHERE sync_uuid LIKE ?1 LIMIT 1",
+                rusqlite::params![&like_pattern],
+                |r| r.get(0),
+            )?;
+            conn.execute(
+                "UPDATE sync_oplog SET payload_json = '{corrupt' WHERE sync_uuid LIKE ?1",
+                rusqlite::params![&like_pattern],
+            )?;
+            raw
+        };
+
+        // Exporting a corrupt group op must return Err so callers never advance the pushed cursor.
+        let bad = store.sync_oplog().export_sync_events_since(0, 50);
+        assert!(
+            bad.is_err(),
+            "corrupt outbound group op JSON must fail closed instead of skipping"
+        );
+
+        // Repairing the JSON in place allows the exact same row to export cleanly.
+        {
+            let conn = rusqlite::Connection::open(&db_path)?;
+            conn.execute(
+                "UPDATE sync_oplog SET payload_json = ?1 WHERE sync_uuid LIKE ?2",
+                rusqlite::params![orig_payload, &like_pattern],
+            )?;
+        }
+        let (events, max_seq) = store.sync_oplog().export_sync_events_since(0, 50)?;
+        assert_eq!(events.len(), 1);
+        assert!(max_seq > 0);
+        assert!(events[0].group_op.is_some());
+        Ok(())
+    }
+
+    #[test]
+    fn counterexample_legacy_db_upgrade_arms_group_clock_replay_when_cursors_exist() -> TestResult {
+        let dir = TempDirGuard::new("legacy_group_replay_flag")?;
+        let blobs: Arc<dyn BlobStorePort> = Arc::new(BlobStore::new(dir.path().join("blobs"))?);
+        let db_path = dir.path().join("history.db");
+        {
+            let store = HistoryStore::open(&db_path, Arc::clone(&blobs))?;
+            store
+                .sync_oplog()
+                .set_sync_watermark("sync_remote_seq:peer-a", 4)?;
+        }
+        // Simulate pre-upgrade DB: remove backfill marker and empty sync_group_clocks.
+        {
+            let conn = rusqlite::Connection::open(&db_path)?;
+            conn.execute(
+                "DELETE FROM schema_meta WHERE key IN ('group_hlc_backfill_checked', 'sync_group_clock_replay_pending')",
+                [],
+            )?;
+            conn.execute("DELETE FROM sync_group_clocks", [])?;
+        }
+        let reopened = HistoryStore::open(&db_path, blobs)?;
+        assert_eq!(
+            reopened
+                .sync_oplog()
+                .get_sync_watermark("sync_group_clock_replay_pending")?,
+            1,
+            "upgrading a synced legacy DB with empty sync_group_clocks must arm one-shot replay"
+        );
+        Ok(())
+    }
 }

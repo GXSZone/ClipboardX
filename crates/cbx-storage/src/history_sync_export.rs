@@ -68,18 +68,46 @@ fn meta_json_is_otp(meta_json: &str) -> bool {
         .unwrap_or(false)
 }
 
+/// Reconciles the `is_otp` flag inside `meta_json` against `effective_text` using the canonical
+/// OTP detector so in-place derived-text edits and incoming remote sync updates always keep
+/// `meta_json.is_otp` accurate for both sync filtering and OTP auto-expiry pruning.
+pub(crate) fn reconcile_meta_json_otp(meta_json: &str, effective_text: Option<&str>) -> String {
+    let mut obj = serde_json::from_str::<Value>(meta_json)
+        .ok()
+        .and_then(|v| v.as_object().cloned())
+        .unwrap_or_default();
+    let is_otp = effective_text
+        .and_then(cbx_model::detect_otp_code)
+        .is_some();
+    if is_otp {
+        obj.insert("is_otp".to_owned(), Value::Bool(true));
+    } else {
+        obj.remove("is_otp");
+        obj.remove("otp_code");
+    }
+    Value::Object(obj).to_string()
+}
+
+/// Returns `true` when an item should be treated as an ephemeral OTP code for remote sync
+/// filtering (either already flagged in `meta_json` or carrying an OTP inside `derived_text`).
+pub(crate) fn item_is_otp_for_sync(meta_json: &str, derived_text: Option<&str>) -> bool {
+    meta_json_is_otp(meta_json) || derived_text.and_then(cbx_model::detect_otp_code).is_some()
+}
+
 /// Returns `true` when an active clip is eligible to leave the local device during E2EE sync.
 ///
-/// Ephemeral one-time verification codes (`meta_json.is_otp == true`), machine-local filesystem
-/// paths (`ClipKind::Files`), and items waiting in `PendingEviction` are never uploaded.
+/// Ephemeral one-time verification codes (`meta_json.is_otp == true` or OTP `derived_text`),
+/// machine-local filesystem paths (`ClipKind::Files`), and items waiting in `PendingEviction`
+/// are never uploaded.
 pub(crate) fn is_item_eligible_for_remote_sync(
     kind: ClipKind,
     lifecycle: ClipLifecycleState,
     meta_json: &str,
+    derived_text: Option<&str>,
 ) -> bool {
     matches!(lifecycle, ClipLifecycleState::Active)
         && !matches!(kind, ClipKind::Files)
-        && !meta_json_is_otp(meta_json)
+        && !item_is_otp_for_sync(meta_json, derived_text)
 }
 
 impl SyncOplogRepo<'_> {
@@ -136,19 +164,23 @@ impl SyncOplogRepo<'_> {
                 continue;
             }
             if sync_uuid.starts_with(GROUP_SYNC_OP_UUID_PREFIX) {
-                if let Ok(group_op) = serde_json::from_str::<SyncGroupOp>(&payload_json) {
-                    group_events.push((
-                        seq,
-                        SyncBatchEvent {
-                            sync_uuid,
-                            op_kind: SyncOpKind::Metadata,
-                            hlc_clock,
-                            created_at_ms,
-                            clip: None,
-                            group_op: Some(group_op),
-                        },
-                    ));
-                }
+                let group_op =
+                    serde_json::from_str::<SyncGroupOp>(&payload_json).map_err(|err| {
+                        StorageError::Database(format!(
+                            "corrupt outbound sync group op seq={seq} uuid={sync_uuid}: {err}"
+                        ))
+                    })?;
+                group_events.push((
+                    seq,
+                    SyncBatchEvent {
+                        sync_uuid,
+                        op_kind: SyncOpKind::Metadata,
+                        hlc_clock,
+                        created_at_ms,
+                        clip: None,
+                        group_op: Some(group_op),
+                    },
+                ));
                 continue;
             }
             let op_kind = parse_sync_op_kind(&op_raw);
@@ -232,6 +264,7 @@ impl SyncOplogRepo<'_> {
                         item.kind,
                         item.lifecycle,
                         &item.meta_json,
+                        item.derived_text.as_deref(),
                     ) =>
                 {
                     // If a previously synced active clip was edited into an OTP code, emit a
@@ -239,7 +272,7 @@ impl SyncOplogRepo<'_> {
                     // PendingEviction entries, and local-only Files remain silently local.
                     if matches!(item.lifecycle, ClipLifecycleState::Active)
                         && !matches!(item.kind, ClipKind::Files)
-                        && meta_json_is_otp(&item.meta_json)
+                        && item_is_otp_for_sync(&item.meta_json, item.derived_text.as_deref())
                         && entry.latest_op == SyncOpKind::Metadata
                         && !entry.saw_upsert
                     {
