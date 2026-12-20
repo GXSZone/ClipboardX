@@ -4,6 +4,7 @@
 //! path traversal (`..`, absolute roots, drive prefixes), and symbolic/hard/special links
 //! (`CWE-59` / 7-Zip `CVE-2025-55188`) *before* any system extractor writes bytes to disk.
 
+use std::ffi::OsString;
 use std::path::Path;
 use std::process::{Command, Stdio};
 
@@ -307,6 +308,77 @@ pub(crate) fn audit_tar_verbose_manifest(
     Ok(())
 }
 
+/// Builds `7z` technical listing arguments enforcing UTF-8 console output (`-sccUTF-8`)
+/// so localized Windows ANSI/OEM code pages never corrupt archive paths.
+pub(crate) fn build_7z_list_args(archive_path: &Path) -> Vec<OsString> {
+    vec![
+        OsString::from("l"),
+        OsString::from("-slt"),
+        OsString::from("-bd"),
+        OsString::from("-sccUTF-8"),
+        archive_path.as_os_str().to_os_string(),
+    ]
+}
+
+/// Extracts and strictly UTF-8 validates the entry section (starting at the `----------`
+/// delimiter) of `7z l -slt` stdout while ignoring non-UTF-8 host archive paths that legacy
+/// `7z` builds may echo in the pre-delimiter summary banner.
+pub(crate) fn decode_7z_manifest_entries_utf8(raw_stdout: &[u8]) -> Result<String, OcrError> {
+    const DELIM: &[u8] = b"----------";
+    let mut line_start = 0usize;
+    let mut delim_start: Option<usize> = None;
+
+    while line_start < raw_stdout.len() {
+        let rel_end = raw_stdout[line_start..]
+            .iter()
+            .position(|&b| b == b'\n')
+            .unwrap_or(raw_stdout.len() - line_start);
+        let line_end = line_start + rel_end;
+        let line = raw_stdout[line_start..line_end]
+            .strip_suffix(b"\r")
+            .unwrap_or(&raw_stdout[line_start..line_end]);
+        let trimmed = trim_ascii_bytes(line);
+        if trimmed == DELIM {
+            delim_start = Some(line_start);
+            break;
+        }
+        line_start = if line_end < raw_stdout.len() {
+            line_end + 1
+        } else {
+            raw_stdout.len()
+        };
+    }
+
+    let Some(start) = delim_start else {
+        return Err(OcrError::PluginInvalid(
+            "7z manifest missing technical entry separator".to_owned(),
+        ));
+    };
+
+    let entries_str = std::str::from_utf8(&raw_stdout[start..]).map_err(|_| {
+        OcrError::PluginInvalid("7z manifest contains non-UTF-8 entry paths".to_owned())
+    })?;
+    Ok(entries_str.to_owned())
+}
+
+fn trim_ascii_bytes(mut slice: &[u8]) -> &[u8] {
+    while let Some((&first, rest)) = slice.split_first() {
+        if first.is_ascii_whitespace() {
+            slice = rest;
+        } else {
+            break;
+        }
+    }
+    while let Some((&last, rest)) = slice.split_last() {
+        if last.is_ascii_whitespace() {
+            slice = rest;
+        } else {
+            break;
+        }
+    }
+    slice
+}
+
 /// Inspects an external `.7z` archive's central header via `7z l -slt` or `tar -tvf` to enforce
 /// zero-symlink, zero-traversal, and bounded-byte invariants *before* spawning disk extraction.
 pub(crate) fn verify_and_extract_7z_archive(
@@ -316,11 +388,11 @@ pub(crate) fn verify_and_extract_7z_archive(
     max_total_bytes: u64,
     configurator: Option<&ChildCommandConfigurator>,
 ) -> Result<(), OcrError> {
+    let list_args = build_7z_list_args(archive_path);
     for bin in SEVEN_ZIP_CANDIDATES {
         let mut list_cmd = Command::new(bin);
         list_cmd
-            .args(["l", "-slt", "-bd"])
-            .arg(archive_path)
+            .args(&list_args)
             .stdin(Stdio::null())
             .stdout(Stdio::piped())
             .stderr(Stdio::null());
@@ -329,9 +401,7 @@ pub(crate) fn verify_and_extract_7z_archive(
         if let Ok(list_out) = list_cmd.output()
             && list_out.status.success()
         {
-            let manifest_text = String::from_utf8(list_out.stdout).map_err(|_| {
-                OcrError::PluginInvalid("7z manifest contains non-UTF-8 entry paths".to_owned())
-            })?;
+            let manifest_text = decode_7z_manifest_entries_utf8(&list_out.stdout)?;
             // Fail closed immediately on any security violation without falling through to tar.
             audit_7z_slt_manifest(&manifest_text, max_entries, max_total_bytes)?;
 
@@ -487,5 +557,91 @@ drwxr-xr-x  0 501    20          0 Jan 15 12:00 RapidOCR-json/
         assert!(audit_tar_verbose_manifest(bsdtar_valid, 16, 2000).is_err());
         assert!(audit_tar_verbose_manifest(bsdtar_valid, 2, 10_000).is_err());
         assert!(audit_tar_verbose_manifest("", 16, 10_000).is_err());
+    }
+
+    #[test]
+    fn counterexample_7z_list_command_enforces_utf8_and_tolerates_non_utf8_host_header_only() {
+        let args = build_7z_list_args(Path::new("rapidocr.7z"));
+        assert!(
+            args.iter().any(|arg| arg == "-sccUTF-8"),
+            "7z list command must enforce -sccUTF-8 console encoding: {args:?}"
+        );
+        assert_eq!(args.first().map(OsString::as_os_str), Some("l".as_ref()));
+        assert_eq!(
+            args.last().map(OsString::as_os_str),
+            Some("rapidocr.7z".as_ref())
+        );
+
+        // Counterexample: localized Windows GBK host archive path echoed in the pre-delimiter
+        // summary banner (`0xD5 0xC5 0xC8 0xFD`) while all archive entry paths are valid UTF-8.
+        let mut gbk_banner_stdout = Vec::new();
+        gbk_banner_stdout.extend_from_slice(b"7-Zip 25.01 (x64)\r\nListing archive: C:\\Users\\");
+        gbk_banner_stdout.extend_from_slice(&[0xD5, 0xC5, 0xC8, 0xFD]);
+        gbk_banner_stdout.extend_from_slice(
+            b"\\Downloads\\RapidOCR.7z\r\n\r\n----------\r\nPath = RapidOCR-json/RapidOCR-json.exe\r\nSize = 4096\r\nAttributes = ....A\r\n",
+        );
+        let decoded = decode_7z_manifest_entries_utf8(&gbk_banner_stdout);
+        assert!(
+            decoded.is_ok(),
+            "non-UTF-8 host banner must not fail valid UTF-8 entries"
+        );
+        if let Ok(manifest) = decoded {
+            assert!(audit_7z_slt_manifest(&manifest, 16, 10_000).is_ok());
+        }
+
+        // Fail-closed: non-UTF-8 bytes inside the entry section itself must still be rejected.
+        let mut corrupt_entry_stdout = Vec::new();
+        corrupt_entry_stdout.extend_from_slice(b"----------\nPath = RapidOCR/");
+        corrupt_entry_stdout.extend_from_slice(&[0xFF, 0xFE]);
+        corrupt_entry_stdout.extend_from_slice(b".bin\nSize = 128\n");
+        assert!(decode_7z_manifest_entries_utf8(&corrupt_entry_stdout).is_err());
+
+        // Missing delimiter fails closed even with ASCII text.
+        assert!(decode_7z_manifest_entries_utf8(b"Listing archive: test.7z\n").is_err());
+    }
+
+    #[test]
+    fn property_7z_manifest_decoder_enforces_strict_utf8_on_all_entry_bytes() {
+        let mut state: u64 = 0x5EED_727A_CAFE_BABEu64;
+        let mut next_byte = || -> u8 {
+            state = state.wrapping_mul(6364136223846793005).wrapping_add(1);
+            (state >> 24) as u8
+        };
+
+        for case in 0..64u32 {
+            // Arbitrary raw bytes (including invalid UTF-8) in the host header before delimiter.
+            let header_len = usize::from(next_byte() % 48);
+            let mut raw = Vec::with_capacity(header_len + 128);
+            for _ in 0..header_len {
+                let b = next_byte();
+                // Avoid accidental newlines containing exact `----------`.
+                raw.push(if b == b'-' { b'_' } else { b });
+            }
+            let eol: &[u8] = if case % 2 == 0 { b"\r\n" } else { b"\n" };
+            raw.extend_from_slice(eol);
+            raw.extend_from_slice(b"----------");
+            raw.extend_from_slice(eol);
+
+            let entry_text = format!(
+                "Path = plugin_dir/file_{case}.onnx\nSize = {}\nAttributes = ....A\n",
+                100 + u64::from(case)
+            );
+            let mut valid_buf = raw.clone();
+            valid_buf.extend_from_slice(entry_text.as_bytes());
+            let decoded = decode_7z_manifest_entries_utf8(&valid_buf);
+            assert!(decoded.is_ok(), "case {case} valid UTF-8 entries failed");
+            if let Ok(text) = decoded {
+                assert!(audit_7z_slt_manifest(&text, 16, 10_000).is_ok());
+            }
+
+            // Injecting an invalid UTF-8 byte anywhere after the delimiter must fail closed.
+            let mut poisoned_buf = valid_buf;
+            let insert_pos = raw.len() + (usize::from(next_byte()) % entry_text.len());
+            poisoned_buf.insert(insert_pos, 0xFF);
+            assert!(
+                decode_7z_manifest_entries_utf8(&poisoned_buf).is_err(),
+                "case {case} poisoned entry bytes unexpectedly passed"
+            );
+        }
     }
 }
