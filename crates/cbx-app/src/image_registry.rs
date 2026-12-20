@@ -6,76 +6,47 @@ use std::collections::{HashMap, VecDeque};
 use std::sync::Arc;
 use std::sync::atomic::Ordering;
 
-use cbx_model::{ClipItemId, ClipKind, ClipSummary};
+use cbx_model::{ClipItem, ClipItemId, ClipKind, ClipSummary};
 use cbx_storage::{decode_image_to_bgra_for_gpu, downscale_image_for_gpu_budget};
 use gpui_kit::{Image, ImageFormat, ImageSource, RenderImage};
 use image::{Frame, RgbaImage};
 
 use crate::runtime::AppRuntime;
 
-/// Maximum longest-edge pixel bound for list and hover thumbnail textures (`<= 64 KiB` RGBA;
-/// list icons render at `36pt` = `72px@2x`, so `128px` retains `1.78x` supersampling sharpness).
-pub const THUMB_GPU_MAX_EDGE: u32 = 128;
-/// Maximum longest-edge pixel bound for standard fit-to-pane right preview textures on 2x HiDPI
-/// displays (`768px` matches the ~384pt preview column 1:1 on Retina displays).
-pub const PREVIEW_GPU_MAX_EDGE: u32 = 768;
-/// Longest-edge bound for standard fit-to-pane right preview textures on 1x displays (`<= 1.25x`).
-pub const PREVIEW_GPU_MAX_EDGE_1X: u32 = 480;
-/// Longest-edge bound for standard fit-to-pane right preview textures on 1.5x displays (`<= 1.75x`).
-pub const PREVIEW_GPU_MAX_EDGE_1_5X: u32 = 640;
-
-/// Discrete container-driven GPU longest-edge buckets preventing blurry upscaling on wide/HiDPI
-/// preview viewports while keeping texture allocations quantized to predictable memory steps.
-pub const PREVIEW_GPU_EDGE_BUCKETS: [u32; 5] = [512, 768, 1024, 1536, 2048];
-
-/// Quantizes a preview container's logical `(logical_w, logical_h)` extent and display
-/// `scale_factor` into the smallest bucket in [`PREVIEW_GPU_EDGE_BUCKETS`] that covers the
-/// physical pixel span 1:1 (clamped at [`FULL_GPU_MAX_EDGE`]).
-pub fn preview_gpu_bucket_for_physical_extent(
-    logical_w: f32,
-    logical_h: f32,
-    scale_factor: f32,
-) -> u32 {
-    let w = if logical_w.is_finite() {
-        logical_w.max(1.0)
-    } else {
-        384.0
-    };
-    let h = if logical_h.is_finite() {
-        logical_h.max(1.0)
-    } else {
-        256.0
-    };
-    let scale = if scale_factor.is_finite() && scale_factor > 0.0 {
-        scale_factor.clamp(0.5, 4.0)
-    } else {
-        1.0
-    };
-    let physical_max = (w.max(h) * scale).ceil().max(1.0) as u32;
-    for &bucket in &PREVIEW_GPU_EDGE_BUCKETS {
-        if physical_max <= bucket {
-            return bucket;
-        }
-    }
-    FULL_GPU_MAX_EDGE
-}
-
-/// Selects a DPR-matched fit-to-pane preview longest edge so 1x displays avoid 3.5x pixel
-/// oversampling while HiDPI/Retina displays remain crisp 1:1 physical pixels.
-pub fn preview_gpu_max_edge_for_scale(scale_factor: f32) -> u32 {
-    if !scale_factor.is_finite() || scale_factor <= 0.0 {
-        return PREVIEW_GPU_MAX_EDGE;
-    }
-    if scale_factor <= 1.25 {
-        PREVIEW_GPU_MAX_EDGE_1X
-    } else if scale_factor <= 1.75 {
-        PREVIEW_GPU_MAX_EDGE_1_5X
-    } else {
-        PREVIEW_GPU_MAX_EDGE
-    }
-}
-/// Maximum longest-edge pixel bound for zoomed `1:1` inspection and floating desktop stickers.
+/// Maximum longest-edge pixel bound for shared thumbnail cache textures (`256px` matches the
+/// stored `thumb_ref` thumbnail size 1:1 with zero CPU downscaling and `<= 256 KiB` RGBA).
+pub const THUMB_GPU_MAX_EDGE: u32 = 256;
+/// Maximum longest-edge pixel bound for on-demand full-resolution inspection (`1:1` / zoomed
+/// view in dual-pane mode) and floating desktop stickers.
 pub const FULL_GPU_MAX_EDGE: u32 = 2048;
+
+/// Determines whether an image preview loads from the lightweight thumbnail cache (`thumb_ref`)
+/// or decodes the full-resolution payload (`primary_blob_ref`) on demand.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ImagePreviewLoadTier {
+    /// Reuse the shared thumbnail cache (`thumb_ref`) without decoding the full blob.
+    ThumbnailCacheOnly,
+    /// Decode the full-resolution image (`primary_blob_ref`) into the single-slot full cache.
+    FullResolutionOnDemand,
+}
+
+/// Resolves the image loading tier for panel previews.
+///
+/// Slim mode always stays on [`ImagePreviewLoadTier::ThumbnailCacheOnly`]. Dual-pane mode also
+/// uses the thumbnail cache during normal fit-to-pane browsing and only promotes to
+/// [`ImagePreviewLoadTier::FullResolutionOnDemand`] when the user explicitly inspects the full
+/// image (`1:1` / zoomed view).
+pub const fn resolve_image_preview_load_tier(
+    is_slim: bool,
+    viewing_actual_size: bool,
+) -> ImagePreviewLoadTier {
+    if !is_slim && viewing_actual_size {
+        ImagePreviewLoadTier::FullResolutionOnDemand
+    } else {
+        ImagePreviewLoadTier::ThumbnailCacheOnly
+    }
+}
+
 /// Decoded source RGBA byte threshold above which downscaling trims allocator caches immediately.
 const LARGE_IMAGE_DECODED_TRIM_THRESHOLD_BYTES: usize = 512 * 1024;
 /// Encoded payload threshold above which downscaling trims allocator caches even when dimensions
@@ -85,12 +56,12 @@ const LARGE_IMAGE_RAW_TRIM_THRESHOLD_BYTES: usize = 256 * 1024;
 /// to reclaim transient heap pages left by GPUI's background `ImageDecoder`.
 const DEFERRED_RENDER_TRIM_THRESHOLD_BYTES: usize = 64 * 1024;
 
-pub(crate) const MAX_SHARED_IMAGE_CACHE: usize = 10;
-/// Upper bound on decoded RGBA texture + encoded byte budget retained by the shared thumbnail LRU (`2 MiB`).
-pub const MAX_SHARED_IMAGE_BYTES: usize = 2 * 1024 * 1024;
-/// Strict entry cap for the dedicated main preview image cache (only one active preview is visible).
+pub(crate) const MAX_SHARED_IMAGE_CACHE: usize = 16;
+/// Upper bound on decoded RGBA texture + encoded byte budget retained by the shared thumbnail LRU (`4 MiB`).
+pub const MAX_SHARED_IMAGE_BYTES: usize = 4 * 1024 * 1024;
+/// Strict entry cap for the dedicated full-resolution image cache (only one active inspection).
 pub const MAX_FULL_IMAGE_CACHE: usize = 1;
-/// Upper bound on decoded RGBA texture + encoded byte budget for the active main preview image (`4 MiB`).
+/// Upper bound on decoded RGBA texture + encoded byte budget for the active full-resolution image (`4 MiB`).
 pub const MAX_FULL_IMAGE_BYTES: usize = 4 * 1024 * 1024;
 
 /// Returns whether downscaling an image allocated a large enough transient RGBA decode buffer
@@ -200,33 +171,14 @@ pub fn release_gpu_image(
 }
 
 /// Cached GPUI image handle plus original pixel dimensions and estimated decoded byte footprint
-/// shared across list thumbnails, right preview pane, and hover preview popups.
+/// shared across list thumbnails, fit-to-pane previews, hover popups, and full-res inspections.
 #[derive(Clone)]
 pub struct CachedImageThumb {
     pub image: CachedGpuImage,
     pub orig_w: u32,
     pub orig_h: u32,
-    pub decoded_max_edge: u32,
     pub estimated_bytes: usize,
     pub is_full_res: bool,
-}
-
-impl CachedImageThumb {
-    /// Returns `true` when this cached texture already satisfies a container requiring at least
-    /// `target_edge` physical pixels on its longest side without blurry upscaling.
-    pub const fn satisfies_edge(&self, target_edge: u32) -> bool {
-        let orig_max = if self.orig_w > self.orig_h {
-            self.orig_w
-        } else {
-            self.orig_h
-        };
-        let effective_need = if orig_max > 0 && orig_max < target_edge {
-            orig_max
-        } else {
-            target_edge
-        };
-        self.decoded_max_edge >= effective_need
-    }
 }
 
 /// Dual-bounded (entry count + decoded byte budget) LRU cache returning evicted [`CachedGpuImage`]
@@ -380,31 +332,6 @@ impl AppRuntime {
             .swap(false, Ordering::AcqRel)
     }
 
-    /// Records the active main window display scale factor (in milli-units) for DPR-matched image
-    /// preview decoding.
-    pub(crate) fn update_display_scale_factor(&self, scale_factor: f32) {
-        if scale_factor.is_finite() && scale_factor > 0.0 {
-            let milli = (scale_factor.clamp(0.5, 4.0) * 1000.0).round() as u32;
-            self.display_scale_milli.store(milli, Ordering::Relaxed);
-        }
-    }
-
-    /// Returns the last observed active monitor scale factor (`>= 0.5`).
-    pub fn display_scale_factor(&self) -> f32 {
-        (self.display_scale_milli.load(Ordering::Relaxed) as f32 / 1000.0).clamp(0.5, 4.0)
-    }
-
-    /// Returns the DPR-matched longest-edge pixel bound for right-pane fit-to-pane image previews.
-    pub fn preview_gpu_max_edge(&self) -> u32 {
-        preview_gpu_max_edge_for_scale(self.display_scale_factor())
-    }
-
-    /// Computes the quantized GPU longest-edge bucket matching a logical preview container
-    /// `(logical_w, logical_h)` on the current display scale factor.
-    pub fn preview_gpu_bucket_for_container(&self, logical_w: f32, logical_h: f32) -> u32 {
-        preview_gpu_bucket_for_physical_extent(logical_w, logical_h, self.display_scale_factor())
-    }
-
     fn prepare_gpu_bounded_png(
         &self,
         raw_bytes: Vec<u8>,
@@ -441,7 +368,6 @@ impl AppRuntime {
                     image,
                     orig_w,
                     orig_h,
-                    decoded_max_edge: out_w.max(out_h).max(1),
                     estimated_bytes,
                     is_full_res,
                 };
@@ -453,7 +379,6 @@ impl AppRuntime {
                 ))),
                 orig_w,
                 orig_h,
-                decoded_max_edge: 0,
                 estimated_bytes: 0,
                 is_full_res,
             };
@@ -499,11 +424,6 @@ impl AppRuntime {
             ))),
             orig_w,
             orig_h,
-            decoded_max_edge: out_w.max(out_h).max(if was_resized {
-                1
-            } else {
-                orig_w.max(orig_h)
-            }),
             estimated_bytes,
             is_full_res,
         }
@@ -577,14 +497,16 @@ impl AppRuntime {
         Some(entry)
     }
 
-    /// Resolves a cached or freshly decrypted `CachedImageThumb` by `ClipItemId`.
-    pub fn get_or_load_image_thumb(&self, id: ClipItemId) -> Option<CachedImageThumb> {
-        if let Some(hit) = self.cached_image_thumb(id) {
-            return Some(hit);
-        }
-        let item = self.engine.load_cold_clip(id).ok()?;
+    /// Loads and caches an image clip's thumbnail handle from an already-loaded [`ClipItem`]
+    /// without re-querying SQLite, strictly reading `thumb_ref` first and falling back to
+    /// `primary_blob_ref` only for legacy records without a stored thumbnail.
+    pub fn warm_image_thumb_from_item(&self, item: &ClipItem) -> Option<CachedImageThumb> {
         if item.summary.kind != ClipKind::Image {
             return None;
+        }
+        let id = item.summary.id;
+        if let Some(hit) = self.cached_image_thumb(id) {
+            return Some(hit);
         }
         let meta: serde_json::Value =
             serde_json::from_str(&item.summary.meta_json).unwrap_or_default();
@@ -605,47 +527,26 @@ impl AppRuntime {
         Some(entry)
     }
 
-    /// Resolves a preview texture whose decoded longest edge covers `target_edge` physical pixels
-    /// (clamped into `[THUMB_GPU_MAX_EDGE, FULL_GPU_MAX_EDGE]`), reusing the active cache entry
-    /// whenever it already meets or exceeds `target_edge` (or matches native source dimensions).
-    pub fn get_or_load_image_for_bucket(
-        &self,
-        id: ClipItemId,
-        target_edge: u32,
-    ) -> Option<CachedImageThumb> {
-        let clamped_edge = target_edge.clamp(THUMB_GPU_MAX_EDGE, FULL_GPU_MAX_EDGE);
-        if let Some(hit) = self.cached_image_full(id)
-            && hit.satisfies_edge(clamped_edge)
-        {
+    /// Resolves a cached or freshly decrypted thumbnail [`CachedImageThumb`] by `ClipItemId`.
+    pub fn get_or_load_image_thumb(&self, id: ClipItemId) -> Option<CachedImageThumb> {
+        if let Some(hit) = self.cached_image_thumb(id) {
             return Some(hit);
         }
-        let is_full = clamped_edge >= FULL_GPU_MAX_EDGE;
-        self.load_main_image_with_edge_cap(id, clamped_edge, is_full)
-    }
-
-    /// Resolves a fit-to-pane main preview texture bounded to the active monitor's physical pixel
-    /// density ([`Self::preview_gpu_max_edge`]) so default previews stay 1:1 crisp without
-    /// oversampling memory on 1x displays or wasting unified VRAM on Retina displays.
-    pub fn get_or_load_image_preview(&self, id: ClipItemId) -> Option<CachedImageThumb> {
-        self.get_or_load_image_for_bucket(id, self.preview_gpu_max_edge())
-    }
-
-    /// Resolves a high-resolution `CachedImageThumb` bounded by [`FULL_GPU_MAX_EDGE`] (`2048px`)
-    /// for `1:1` zoomed inspection and floating desktop stickers. Paste, drag, and save-to-disk
-    /// always read the untouched lossless `blob_ref` directly from storage.
-    pub fn get_or_load_image_full(&self, id: ClipItemId) -> Option<CachedImageThumb> {
-        self.get_or_load_image_for_bucket(id, FULL_GPU_MAX_EDGE)
-    }
-
-    fn load_main_image_with_edge_cap(
-        &self,
-        id: ClipItemId,
-        max_edge: u32,
-        is_full_res: bool,
-    ) -> Option<CachedImageThumb> {
         let item = self.engine.load_cold_clip(id).ok()?;
+        self.warm_image_thumb_from_item(&item)
+    }
+
+    /// Resolves a high-resolution [`CachedImageThumb`] bounded by [`FULL_GPU_MAX_EDGE`] (`2048px`)
+    /// from an already-loaded [`ClipItem`] for explicit dual-pane full-image inspection.
+    pub fn get_or_load_image_full_from_item(&self, item: &ClipItem) -> Option<CachedImageThumb> {
         if item.summary.kind != ClipKind::Image {
             return None;
+        }
+        let id = item.summary.id;
+        if let Some(hit) = self.cached_image_full(id)
+            && hit.is_full_res
+        {
+            return Some(hit);
         }
         let meta: serde_json::Value =
             serde_json::from_str(&item.summary.meta_json).unwrap_or_default();
@@ -657,9 +558,22 @@ impl AppRuntime {
             item.summary.thumb_ref.as_deref(),
             |hash| self.engine.load_blob_png(hash).ok(),
         )?;
-        let entry = self.prepare_gpu_bounded_png(bytes, orig_w, orig_h, max_edge, is_full_res);
+        let entry = self.prepare_gpu_bounded_png(bytes, orig_w, orig_h, FULL_GPU_MAX_EDGE, true);
         self.insert_full_image_cache(id, entry.clone());
         Some(entry)
+    }
+
+    /// Resolves a high-resolution [`CachedImageThumb`] bounded by [`FULL_GPU_MAX_EDGE`] (`2048px`)
+    /// for explicit dual-pane `1:1` inspection and floating desktop stickers. Paste, drag, and
+    /// save-to-disk always read the untouched lossless `blob_ref` directly from storage.
+    pub fn get_or_load_image_full(&self, id: ClipItemId) -> Option<CachedImageThumb> {
+        if let Some(hit) = self.cached_image_full(id)
+            && hit.is_full_res
+        {
+            return Some(hit);
+        }
+        let item = self.engine.load_cold_clip(id).ok()?;
+        self.get_or_load_image_full_from_item(&item)
     }
 }
 
@@ -675,47 +589,43 @@ mod tests {
             ))),
             orig_w: 100,
             orig_h: 100,
-            decoded_max_edge: 100,
             estimated_bytes,
             is_full_res: false,
         }
     }
 
     #[test]
-    fn property_preview_gpu_bucket_is_monotone_and_bounded() {
-        for &scale in &[1.0_f32, 1.25, 1.5, 2.0, 3.0] {
-            let mut prev = 0_u32;
-            for &extent in &[120.0_f32, 260.0, 380.0, 520.0, 740.0, 1200.0, 2400.0] {
-                let bucket = preview_gpu_bucket_for_physical_extent(extent, extent * 0.6, scale);
-                assert!(PREVIEW_GPU_EDGE_BUCKETS.contains(&bucket));
-                assert!(bucket >= prev);
-                assert!(bucket <= FULL_GPU_MAX_EDGE);
-                let phys = (extent * scale).ceil() as u32;
-                if phys <= FULL_GPU_MAX_EDGE {
-                    assert!(bucket >= phys);
+    fn property_preview_load_tier_only_loads_full_in_dual_actual_size_mode() {
+        for is_slim in [false, true] {
+            for viewing_actual_size in [false, true] {
+                let tier = resolve_image_preview_load_tier(is_slim, viewing_actual_size);
+                if !is_slim && viewing_actual_size {
+                    assert_eq!(tier, ImagePreviewLoadTier::FullResolutionOnDemand);
+                } else {
+                    assert_eq!(tier, ImagePreviewLoadTier::ThumbnailCacheOnly);
                 }
-                prev = bucket;
             }
         }
     }
 
     #[test]
-    fn counterexample_cached_thumb_satisfies_edge_triggers_upgrade_only_when_needed() {
-        let mut entry = dummy_thumb(1024);
-        entry.orig_w = 2400;
-        entry.orig_h = 1600;
-        entry.decoded_max_edge = 512;
-        assert!(entry.satisfies_edge(512));
-        assert!(!entry.satisfies_edge(768));
-        assert!(!entry.satisfies_edge(1024));
-
-        // Small native images (320x240) never request redundant re-decoding for larger buckets.
-        let mut small = dummy_thumb(1024);
-        small.orig_w = 320;
-        small.orig_h = 240;
-        small.decoded_max_edge = 320;
-        assert!(small.satisfies_edge(512));
-        assert!(small.satisfies_edge(2048));
+    fn counterexample_slim_mode_never_promotes_to_full_resolution() {
+        assert_eq!(
+            resolve_image_preview_load_tier(true, false),
+            ImagePreviewLoadTier::ThumbnailCacheOnly
+        );
+        assert_eq!(
+            resolve_image_preview_load_tier(true, true),
+            ImagePreviewLoadTier::ThumbnailCacheOnly
+        );
+        assert_eq!(
+            resolve_image_preview_load_tier(false, false),
+            ImagePreviewLoadTier::ThumbnailCacheOnly
+        );
+        assert_eq!(
+            resolve_image_preview_load_tier(false, true),
+            ImagePreviewLoadTier::FullResolutionOnDemand
+        );
     }
 
     #[test]
@@ -839,15 +749,18 @@ mod tests {
     #[test]
     fn counterexample_gpu_texture_tiers_are_strictly_ordered_and_bounded() {
         const {
-            assert!(THUMB_GPU_MAX_EDGE < PREVIEW_GPU_MAX_EDGE);
-            assert!(PREVIEW_GPU_MAX_EDGE < FULL_GPU_MAX_EDGE);
+            assert!(THUMB_GPU_MAX_EDGE == 256);
+            assert!(THUMB_GPU_MAX_EDGE < FULL_GPU_MAX_EDGE);
             assert!(MAX_FULL_IMAGE_CACHE == 1);
-            assert!(THUMB_GPU_MAX_EDGE * THUMB_GPU_MAX_EDGE * 4 <= 64 * 1024);
+            assert!(THUMB_GPU_MAX_EDGE * THUMB_GPU_MAX_EDGE * 4 <= 256 * 1024);
+            assert!(
+                MAX_SHARED_IMAGE_CACHE
+                    * (THUMB_GPU_MAX_EDGE as usize)
+                    * (THUMB_GPU_MAX_EDGE as usize)
+                    * 4
+                    <= MAX_SHARED_IMAGE_BYTES
+            );
         }
-        // A 16:9 800x450 fit preview stays well under 1.5 MiB decoded RGBA (vs 8.3 MiB at 1080p
-        // and 33.2 MiB at 4K).
-        let preview_rgba = (PREVIEW_GPU_MAX_EDGE as usize) * 450 * 4;
-        assert!(preview_rgba < 1_500_000);
     }
 
     #[test]
@@ -909,32 +822,6 @@ mod tests {
                     }
                 }
             }
-        }
-    }
-
-    #[test]
-    fn counterexample_preview_edge_matches_display_scale_and_stays_monotone() {
-        assert_eq!(preview_gpu_max_edge_for_scale(1.0), PREVIEW_GPU_MAX_EDGE_1X);
-        assert_eq!(
-            preview_gpu_max_edge_for_scale(1.25),
-            PREVIEW_GPU_MAX_EDGE_1X
-        );
-        assert_eq!(
-            preview_gpu_max_edge_for_scale(1.5),
-            PREVIEW_GPU_MAX_EDGE_1_5X
-        );
-        assert_eq!(preview_gpu_max_edge_for_scale(2.0), PREVIEW_GPU_MAX_EDGE);
-        assert_eq!(preview_gpu_max_edge_for_scale(0.0), PREVIEW_GPU_MAX_EDGE);
-        assert_eq!(
-            preview_gpu_max_edge_for_scale(f32::NAN),
-            PREVIEW_GPU_MAX_EDGE
-        );
-
-        let scales = [0.5_f32, 1.0, 1.25, 1.5, 1.75, 2.0, 3.0];
-        for pair in scales.windows(2) {
-            assert!(
-                preview_gpu_max_edge_for_scale(pair[0]) <= preview_gpu_max_edge_for_scale(pair[1])
-            );
         }
     }
 }

@@ -781,7 +781,6 @@ impl AppWorkspaceView {
             self.hover_left_at = None;
             self.capsule_collapse_task = None;
             let scale = window.scale_factor().max(0.5);
-            self.runtime.update_display_scale_factor(scale);
             let auto_snap = self.runtime.snapshot_config().portable.auto_edge_snap;
             let snap_phys = if auto_snap {
                 (CAPSULE_SNAP_THRESHOLD_LOGICAL * scale).round() as i32
@@ -1271,7 +1270,6 @@ impl Render for AppWorkspaceView {
         }));
 
         let scale = window.scale_factor().max(0.5);
-        self.runtime.update_display_scale_factor(scale);
         if let Some((lx, ly, lw, lh)) = locked_rect {
             shell_el = shell_el
                 .absolute()

@@ -27,7 +27,7 @@ use gpui_kit::{
 use crate::focus_driver::focus_raw_handle;
 use crate::history::HoverPreviewContent;
 use crate::history::preview::PreparedPreview;
-use crate::image_registry::{CachedGpuImage, preview_gpu_bucket_for_physical_extent};
+use crate::image_registry::CachedGpuImage;
 use crate::platform_bridge::{
     hover_popup_canvas_size, hover_popup_shadow_margin, uses_custom_hover_popup_shadow,
     uses_fixed_hover_popup_canvas,
@@ -138,28 +138,6 @@ impl HoverPreviewPopupView {
         effective_hover_ui_scale(global_scale, self.zoom_steps)
     }
 
-    fn upgrade_hover_image_bucket_if_needed(&mut self, window: &Window) {
-        let scale = window.scale_factor().max(0.5);
-        let geom = self.spec.geometry;
-        let desired_edge = preview_gpu_bucket_for_physical_extent(geom.card_w, geom.card_h, scale);
-        if let HoverPreviewContent::Clip {
-            item,
-            image,
-            image_orig_dims,
-            ..
-        } = &mut self.spec.content
-            && item.summary.kind == cbx_model::ClipKind::Image
-            && let Some(upgraded) = self
-                .runtime
-                .get_or_load_image_for_bucket(item.summary.id, desired_edge)
-        {
-            *image = Some(upgraded.image);
-            if upgraded.orig_w > 0 && upgraded.orig_h > 0 {
-                *image_orig_dims = (upgraded.orig_w, upgraded.orig_h);
-            }
-        }
-    }
-
     pub fn update_spec(
         &mut self,
         mut spec: HoverPreviewSpec,
@@ -183,7 +161,6 @@ impl HoverPreviewPopupView {
         let text_focus = self.selectable_text.read(cx).focus_handle(cx);
         focus_raw_handle(&text_focus, window, cx);
         self.spec = spec;
-        self.upgrade_hover_image_bucket_if_needed(window);
         self.resize_pointer_guard = None;
         self.copied_feedback = None;
         self.feedback_clear_task = None;
@@ -309,7 +286,6 @@ impl HoverPreviewPopupView {
             let global_scale = self.runtime.snapshot_config().ui_scale_factor();
             self.spec.geometry =
                 compute_spec_geometry_for_scale(&self.spec.content, global_scale, next_steps);
-            self.upgrade_hover_image_bucket_if_needed(window);
             self.sync_popup_hitbox(window, cx);
             cx.notify();
         }

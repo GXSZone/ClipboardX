@@ -60,9 +60,10 @@ use crate::history::preview::{PreparedPreview, clamp_textarea_preview_text};
 use crate::history::preview_cache::{
     BoundedPreviewCache, ImageViewportState, search_placeholder_for_tab,
 };
-use crate::history::right_pane::estimate_preview_image_viewport;
 use crate::history::undo::DeletedClipUndoStack;
-use crate::image_registry::CachedGpuImage;
+use crate::image_registry::{
+    CachedGpuImage, ImagePreviewLoadTier, resolve_image_preview_load_tier,
+};
 use crate::platform_bridge::window_shadow_margin;
 use crate::runtime::AppRuntime;
 use crate::vault::VaultUiState;
@@ -70,7 +71,7 @@ pub use crate::view_types::{HoverPreviewRequest, HoverPreviewTarget, PanelReques
 
 pub(crate) use self::overlays::ContextMenuAction;
 
-pub(super) const WARM_THUMB_BATCH: usize = 2;
+pub(super) const WARM_THUMB_BATCH: usize = 12;
 pub(super) const SLIM_LIST_TOP_LOGICAL_Y: f32 = 76.0;
 pub(super) const INITIAL_FETCH_LIMIT: usize = 120;
 pub(super) const MAX_FETCH_LIMIT: usize = 10_000;
@@ -310,10 +311,8 @@ pub struct HistoryPanel {
     pub(super) vault_initialized: bool,
     pub(super) vault_has_passphrase: bool,
     pub(super) cached_image: Option<(ClipItemId, CachedGpuImage)>,
-    pub(super) cached_image_edge: u32,
     pub(super) cached_image_full_res: bool,
     pub(super) last_panel_height: f32,
-    pub(super) last_preview_viewport: (f32, f32),
     pub(super) copied_feedback: Option<(String, Instant)>,
     pub(super) copied_clear_task: Option<Task<()>>,
     pub(super) toast_banner: Option<ToastBanner>,
@@ -484,14 +483,8 @@ impl HistoryPanel {
             vault_initialized: false,
             vault_has_passphrase: false,
             cached_image: None,
-            cached_image_edge: 0,
             cached_image_full_res: false,
             last_panel_height: cfg.effective_window_height(),
-            last_preview_viewport: estimate_preview_image_viewport(
-                (cfg.effective_dual_width() - cfg.scaled_left_list_width() - 30.0).max(160.0),
-                cfg.effective_window_height(),
-                cfg.ui_scale_factor(),
-            ),
             copied_feedback: None,
             copied_clear_task: None,
             toast_banner: None,
@@ -833,6 +826,13 @@ impl HistoryPanel {
             self.batch_group_modal_open = false;
             self.scoped_clear_ids = None;
             self.multi_selection.clear();
+            self.image_viewport.reset();
+            if self.cached_image_full_res {
+                for img in self.runtime.drain_full_image_cache() {
+                    self.runtime.enqueue_evicted_gpu_image(img);
+                }
+            }
+            self.replace_cached_image(None, false);
         }
         self.runtime.set_compact_mode(target_slim);
 
@@ -1085,9 +1085,9 @@ impl Render for HistoryPanel {
             (effective_win_w - body_px * 2.0).max(160.0)
         };
         self.last_panel_height = effective_win_h;
-        self.last_preview_viewport =
-            estimate_preview_image_viewport(right_pane_width, effective_win_h, ui_scale);
-        let desired_img_edge = self.desired_preview_image_edge();
+        let want_full_image =
+            resolve_image_preview_load_tier(self.is_slim, self.image_viewport.actual_size)
+                == ImagePreviewLoadTier::FullResolutionOnDemand;
 
         let count_text = if is_accounts {
             crate::t!("vault.count_entries", count = self.total_count).to_string()
@@ -1103,7 +1103,7 @@ impl Render for HistoryPanel {
                             .cached_image
                             .as_ref()
                             .is_none_or(|(cid, _)| *cid != item.summary.id)
-                            || self.cached_image_needs_bucket_upgrade(desired_img_edge))
+                            || self.cached_image_full_res != want_full_image)
                 }))
         {
             self.load_preview_entry();

@@ -14,7 +14,10 @@ use gpui_kit::{Context, ListOffset, Window, px};
 
 use crate::history::preview::PreparedPreview;
 use crate::history::undo::UNDO_TTL;
-use crate::image_registry::{CachedGpuImage, FULL_GPU_MAX_EDGE};
+use crate::image_registry::{
+    CachedGpuImage, FULL_GPU_MAX_EDGE, ImagePreviewLoadTier, THUMB_GPU_MAX_EDGE,
+    resolve_image_preview_load_tier,
+};
 use crate::platform_bridge::supports_trusted_vault_keyring;
 
 pub(crate) use super::preview_cache::{
@@ -28,10 +31,6 @@ use super::{
     INITIAL_FETCH_LIMIT, MAX_FETCH_LIMIT, PanelRequest, RowEntry, SLIM_LIST_TOP_LOGICAL_Y,
     ToastBanner, WARM_THUMB_BATCH,
 };
-
-/// Logical baseline container span used to pick the initial quantized GPU bucket for slim-mode
-/// hover preview images so default image cards never upscale 128px list thumbnails.
-const HOVER_PREVIEW_BASE_CONTAINER_LOGICAL: f32 = 260.0;
 
 impl HistoryPanel {
     /// Shows a standard transient toast message (`2.8s`).
@@ -259,7 +258,12 @@ impl HistoryPanel {
             self.selected_vault = None;
             self.revealed_vault_secret = None;
             self.vault_ui.reveal_password = false;
-            self.replace_cached_image(None, 0, false);
+            if self.cached_image_full_res {
+                for img in self.runtime.drain_full_image_cache() {
+                    self.runtime.enqueue_evicted_gpu_image(img);
+                }
+            }
+            self.replace_cached_image(None, false);
             self.image_viewport.reset();
             if self.is_slim {
                 (self.on_request)(PanelRequest::HoverPreview(None));
@@ -364,36 +368,11 @@ impl HistoryPanel {
         }
     }
 
-    /// Computes the target quantized GPU longest-edge bucket for the currently rendered right-pane
-    /// image viewport (upgrading immediately to [`FULL_GPU_MAX_EDGE`] during `1:1` zoom inspection).
-    pub(super) fn desired_preview_image_edge(&self) -> u32 {
-        if self.image_viewport.actual_size {
-            FULL_GPU_MAX_EDGE
-        } else {
-            let (vp_w, vp_h) = self.last_preview_viewport;
-            self.runtime.preview_gpu_bucket_for_container(vp_w, vp_h)
-        }
-    }
-
-    /// Returns `true` when the currently bound right-pane image texture is coarser than
-    /// `desired_edge` while the source bitmap still has unrendered native resolution left.
-    pub(super) fn cached_image_needs_bucket_upgrade(&self, desired_edge: u32) -> bool {
-        if self.cached_image_edge >= desired_edge {
-            return false;
-        }
-        let orig_max = self
-            .prepared_preview
-            .as_ref()
-            .map_or(0, |p| p.image_dims.0.max(p.image_dims.1) as u32);
-        orig_max == 0 || self.cached_image_edge < orig_max
-    }
-
     /// Replaces the currently bound preview image handle, enqueueing any replaced GPU image for
     /// immediate atlas eviction on the next UI render pass.
-    fn replace_cached_image(
+    pub(super) fn replace_cached_image(
         &mut self,
         next: Option<(ClipItemId, CachedGpuImage)>,
-        decoded_edge: u32,
         full_res: bool,
     ) {
         let same_ptr = match (&self.cached_image, &next) {
@@ -406,11 +385,6 @@ impl HistoryPanel {
             self.runtime.enqueue_evicted_gpu_image(old_img);
         }
         self.cached_image = next;
-        self.cached_image_edge = if self.cached_image.is_some() {
-            decoded_edge
-        } else {
-            0
-        };
         self.cached_image_full_res = full_res && self.cached_image.is_some();
     }
 
@@ -437,7 +411,6 @@ impl HistoryPanel {
         self.multi_selection.clear();
         self.revealed_vault_secret = None;
         self.vault_ui.reveal_password = false;
-        self.cached_image_edge = 0;
         self.cached_image_full_res = false;
         self.cached_image.take().map(|(_, img)| img)
     }
@@ -471,7 +444,6 @@ impl HistoryPanel {
         if self.content_editing_id.is_none() {
             sync_readonly_textarea(&self.content_input, "", window, cx);
         }
-        self.cached_image_edge = 0;
         self.cached_image_full_res = false;
         self.cached_image.take().map(|(_, img)| img)
     }
@@ -556,15 +528,8 @@ impl HistoryPanel {
                     (fetched, prep)
                 };
 
-                let hover_edge = self.runtime.preview_gpu_bucket_for_container(
-                    HOVER_PREVIEW_BASE_CONTAINER_LOGICAL,
-                    HOVER_PREVIEW_BASE_CONTAINER_LOGICAL,
-                );
                 let (image, image_orig_dims) = if item.summary.kind == ClipKind::Image {
-                    if let Some(cached) = self.runtime.get_or_load_image_for_bucket(id, hover_edge)
-                    {
-                        (Some(cached.image), (cached.orig_w, cached.orig_h))
-                    } else if let Some(cached) = self.runtime.get_or_load_image_thumb(id) {
+                    if let Some(cached) = self.runtime.warm_image_thumb_from_item(&item) {
                         (Some(cached.image), (cached.orig_w, cached.orig_h))
                     } else {
                         (
@@ -574,7 +539,7 @@ impl HistoryPanel {
                     }
                 } else if item.summary.subtype == SmartSubtype::Base64 {
                     (
-                        load_data_uri_image(item.full_text.trim(), hover_edge),
+                        load_data_uri_image(item.full_text.trim(), THUMB_GPU_MAX_EDGE),
                         (0, 0),
                     )
                 } else {
@@ -612,13 +577,15 @@ impl HistoryPanel {
                 if self.revealed_sensitive_id != Some(id) {
                     self.revealed_sensitive_id = None;
                 }
-                let desired_edge = self.desired_preview_image_edge();
+                let tier =
+                    resolve_image_preview_load_tier(self.is_slim, self.image_viewport.actual_size);
+                let want_full = tier == ImagePreviewLoadTier::FullResolutionOnDemand;
                 let image_ready = summary.kind != ClipKind::Image
                     || (self
                         .cached_image
                         .as_ref()
                         .is_some_and(|(cached_id, _)| *cached_id == id)
-                        && !self.cached_image_needs_bucket_upgrade(desired_edge));
+                        && self.cached_image_full_res == want_full);
                 if self
                     .selected_item
                     .as_ref()
@@ -651,12 +618,23 @@ impl HistoryPanel {
                             .as_ref()
                             .is_some_and(|(cached_id, _)| *cached_id == id)
                             && (item.summary.kind != ClipKind::Image
-                                || !self.cached_image_needs_bucket_upgrade(desired_edge));
+                                || self.cached_image_full_res == want_full);
                         if !same_cached {
-                            let (next_img, next_edge, next_full) = if item.summary.kind
-                                == ClipKind::Image
-                            {
-                                match self.runtime.get_or_load_image_for_bucket(id, desired_edge) {
+                            if !want_full && self.cached_image_full_res {
+                                for img in self.runtime.drain_full_image_cache() {
+                                    self.runtime.enqueue_evicted_gpu_image(img);
+                                }
+                            }
+                            let (next_img, next_full) = if item.summary.kind == ClipKind::Image {
+                                let loaded = match tier {
+                                    ImagePreviewLoadTier::ThumbnailCacheOnly => {
+                                        self.runtime.warm_image_thumb_from_item(&item)
+                                    }
+                                    ImagePreviewLoadTier::FullResolutionOnDemand => {
+                                        self.runtime.get_or_load_image_full_from_item(&item)
+                                    }
+                                };
+                                match loaded {
                                     Some(entry) => {
                                         if (prep.image_dims.0 == 0 || prep.image_dims.1 == 0)
                                             && entry.orig_w > 0
@@ -665,25 +643,25 @@ impl HistoryPanel {
                                             prep.image_dims =
                                                 (u64::from(entry.orig_w), u64::from(entry.orig_h));
                                         }
-                                        (
-                                            Some((id, entry.image)),
-                                            entry.decoded_max_edge,
-                                            entry.is_full_res,
-                                        )
+                                        (Some((id, entry.image)), entry.is_full_res)
                                     }
-                                    None => (None, 0, false),
+                                    None => (None, false),
                                 }
                             } else if item.summary.subtype == SmartSubtype::Base64 {
+                                let target_edge = if want_full {
+                                    FULL_GPU_MAX_EDGE
+                                } else {
+                                    THUMB_GPU_MAX_EDGE
+                                };
                                 (
-                                    load_data_uri_image(item.full_text.trim(), desired_edge)
+                                    load_data_uri_image(item.full_text.trim(), target_edge)
                                         .map(|decoded| (id, decoded)),
-                                    desired_edge,
-                                    false,
+                                    want_full,
                                 )
                             } else {
-                                (None, 0, false)
+                                (None, false)
                             };
-                            self.replace_cached_image(next_img, next_edge, next_full);
+                            self.replace_cached_image(next_img, next_full);
                         }
                         self.replace_selected_item(Some(item));
                         self.prepared_preview = Some(prep);
@@ -691,15 +669,20 @@ impl HistoryPanel {
                     None => {
                         self.replace_selected_item(None);
                         self.prepared_preview = None;
-                        self.replace_cached_image(None, 0, false);
+                        self.replace_cached_image(None, false);
                     }
                 }
             }
             Some(RowEntry::Vault(entry)) => {
                 let entry = entry.clone();
+                if self.cached_image_full_res {
+                    for img in self.runtime.drain_full_image_cache() {
+                        self.runtime.enqueue_evicted_gpu_image(img);
+                    }
+                }
                 self.replace_selected_item(None);
                 self.prepared_preview = None;
-                self.replace_cached_image(None, 0, false);
+                self.replace_cached_image(None, false);
                 self.image_viewport.reset();
                 if self.selected_vault.as_ref().map(|e| e.id) != Some(entry.id) {
                     self.revealed_vault_secret = None;
@@ -709,61 +692,55 @@ impl HistoryPanel {
                 self.selected_vault = Some(entry);
             }
             None => {
+                if self.cached_image_full_res {
+                    for img in self.runtime.drain_full_image_cache() {
+                        self.runtime.enqueue_evicted_gpu_image(img);
+                    }
+                }
                 self.replace_selected_item(None);
                 self.prepared_preview = None;
                 self.selected_vault = None;
                 self.revealed_vault_secret = None;
                 self.vault_ui.reveal_password = false;
                 self.vault_ui.confirm_delete_id = None;
-                self.replace_cached_image(None, 0, false);
+                self.replace_cached_image(None, false);
                 self.image_viewport.reset();
             }
         }
         self.sync_lan_drop_shared_clip();
     }
 
-    /// Synchronizes the active right-pane preview texture to the quantized GPU bucket covering
-    /// the current container extent (or [`FULL_GPU_MAX_EDGE`] during `1:1` / zoomed inspection),
-    /// releasing oversized full-res textures promptly when returning to fit-to-pane mode.
+    /// Synchronizes the active right-pane preview texture between the lightweight thumbnail cache
+    /// (fit-to-pane browsing) and on-demand full-resolution inspection (`1:1` / zoomed view in
+    /// dual-pane mode), immediately releasing full-resolution textures when leaving inspection.
     pub(super) fn sync_active_image_resolution(&mut self) {
-        let Some(item) = self.selected_item.as_ref() else {
+        let Some(item) = self.selected_item.clone() else {
             return;
         };
         if item.summary.kind != ClipKind::Image {
             return;
         }
         let id = item.summary.id;
-        let desired_edge = self.desired_preview_image_edge();
-        if self.image_viewport.actual_size {
-            if !self.cached_image_full_res
-                && let Some(entry) = self.runtime.get_or_load_image_full(id)
-            {
-                self.replace_cached_image(
-                    Some((id, entry.image)),
-                    entry.decoded_max_edge,
-                    entry.is_full_res,
-                );
+        match resolve_image_preview_load_tier(self.is_slim, self.image_viewport.actual_size) {
+            ImagePreviewLoadTier::FullResolutionOnDemand => {
+                if !self.cached_image_full_res
+                    && let Some(entry) = self.runtime.get_or_load_image_full_from_item(&item)
+                {
+                    self.replace_cached_image(Some((id, entry.image)), entry.is_full_res);
+                }
             }
-        } else if self.cached_image_full_res {
-            let drained = self.runtime.drain_full_image_cache();
-            for img in drained {
-                self.runtime.enqueue_evicted_gpu_image(img);
+            ImagePreviewLoadTier::ThumbnailCacheOnly => {
+                if self.cached_image_full_res {
+                    for img in self.runtime.drain_full_image_cache() {
+                        self.runtime.enqueue_evicted_gpu_image(img);
+                    }
+                    if let Some(entry) = self.runtime.warm_image_thumb_from_item(&item) {
+                        self.replace_cached_image(Some((id, entry.image)), entry.is_full_res);
+                    } else {
+                        self.replace_cached_image(None, false);
+                    }
+                }
             }
-            if let Some(entry) = self.runtime.get_or_load_image_for_bucket(id, desired_edge) {
-                self.replace_cached_image(
-                    Some((id, entry.image)),
-                    entry.decoded_max_edge,
-                    entry.is_full_res,
-                );
-            }
-        } else if self.cached_image_needs_bucket_upgrade(desired_edge)
-            && let Some(entry) = self.runtime.get_or_load_image_for_bucket(id, desired_edge)
-        {
-            self.replace_cached_image(
-                Some((id, entry.image)),
-                entry.decoded_max_edge,
-                entry.is_full_res,
-            );
         }
     }
 
@@ -1049,6 +1026,11 @@ impl HistoryPanel {
     #[cfg(test)]
     pub(crate) fn test_select_clip_by_id(&mut self, id: ClipItemId, cx: &mut Context<'_, Self>) {
         self.select_clip_by_id(id, cx);
+    }
+
+    #[cfg(test)]
+    pub(crate) fn test_cached_image_full_res(&self) -> bool {
+        self.cached_image_full_res
     }
 
     pub(super) fn current_copied_label(&mut self) -> Option<String> {

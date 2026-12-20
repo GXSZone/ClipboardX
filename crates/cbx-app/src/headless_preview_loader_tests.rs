@@ -735,3 +735,153 @@ fn counterexample_panel_summon_resets_scroll_selection_and_fetch_limit_to_top(
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();
 }
+
+#[gpui_kit::test]
+fn counterexample_slim_and_dual_fit_use_thumb_cache_and_load_full_only_on_inspection(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("image_thumb_vs_full_tier");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    let prior_clip = runtime.platform.read_clipboard_snapshot().ok().flatten();
+    runtime.update_config(|c| {
+        c.portable.smooth_collapse_animation = false;
+        c.window.is_compact_mode = true;
+        c.portable.hide_favorites_in_all = false;
+    });
+
+    // Build a synthetic 1024x768 PNG so storage persists a separate 256px `thumb_ref` and full
+    // `primary_blob_ref` on disk.
+    let mut png_bytes = Vec::new();
+    let img_buf = image::RgbaImage::from_fn(1024, 768, |x, y| {
+        image::Rgba([(x % 256) as u8, (y % 256) as u8, ((x + y) % 256) as u8, 255])
+    });
+    let dyn_img = image::DynamicImage::ImageRgba8(img_buf);
+    let encode_res = dyn_img.write_to(
+        &mut std::io::Cursor::new(&mut png_bytes),
+        image::ImageFormat::Png,
+    );
+    assert!(encode_res.is_ok(), "synthetic PNG encoding should succeed");
+
+    let img_event = CapturedClipboardEvent {
+        payload: ClipboardPayload::Image {
+            png_bytes,
+            width: 1024,
+            height: 768,
+        },
+        native_formats: Vec::new(),
+        source_app_name: Some("Snipaste".to_owned()),
+        source_app_id: None,
+        source_window_title: None,
+        captured_at_ms: 1_700_009_000_000,
+    };
+    let img_res = runtime.engine.ingest_event(img_event);
+    assert!(img_res.is_ok(), "image ingest should succeed: {img_res:?}");
+    let Some(img_id) = img_res.ok().flatten() else {
+        panic!("expected image clip id");
+    };
+    let _ = runtime.engine.sync_barrier();
+
+    cx.update(gpui_kit::init);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(860.0), px(540.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+
+    let history = vcx.read(|cx| workspace.read(cx).test_history());
+
+    // 1. Slim mode hover resolution must strictly reuse the thumbnail cache without touching full cache.
+    let hover = vcx.update(|_, cx| {
+        history.update(cx, |h, _| {
+            h.resolve_hover_preview_content(crate::history::HoverPreviewTarget::Clip(img_id))
+        })
+    });
+    let Some(crate::history::HoverPreviewContent::Clip {
+        image: Some(hover_img),
+        image_orig_dims,
+        ..
+    }) = hover
+    else {
+        panic!("slim hover preview should resolve an image thumbnail handle");
+    };
+    assert_eq!(image_orig_dims, (1024, 768));
+    let Some(cached_thumb) = runtime.cached_image_thumb(img_id) else {
+        panic!("slim hover preview must populate the shared thumbnail cache");
+    };
+    assert!(
+        hover_img.ptr_eq(&cached_thumb.image),
+        "slim hover preview must share the exact GPU thumbnail cache handle"
+    );
+    assert!(
+        runtime.cached_image_full(img_id).is_none(),
+        "slim mode must never decode or populate the full-resolution image cache"
+    );
+
+    // 2. Switching to dual-pane fit-to-pane mode still uses only the thumbnail cache.
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| h.apply_slim_mode(false, window, cx));
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(!vcx.read(|cx| history.read(cx).test_cached_image_full_res()));
+    assert!(
+        runtime.cached_image_full(img_id).is_none(),
+        "dual-pane fit browsing must stay on the thumbnail cache until full inspection is requested"
+    );
+
+    // 3. Explicitly clicking 1:1 actual-size in dual-pane loads the full-resolution image on demand.
+    click_debug_selector(&mut vcx, "top-img-scale-chip", Modifiers::none());
+    redraw_headless(&mut vcx);
+    assert!(vcx.read(|cx| history.read(cx).test_image_zoom_pan_state().0));
+    assert!(
+        vcx.read(|cx| history.read(cx).test_cached_image_full_res()),
+        "dual-pane 1:1 inspection must promote the active preview to full resolution"
+    );
+    assert!(
+        runtime.cached_image_full(img_id).is_some(),
+        "dual-pane 1:1 inspection must populate the dedicated full-resolution cache"
+    );
+
+    // 4. Returning to fit mode immediately releases the full-resolution cache and falls back to thumbnail.
+    click_debug_selector(&mut vcx, "top-img-scale-chip", Modifiers::none());
+    redraw_headless(&mut vcx);
+    assert!(!vcx.read(|cx| history.read(cx).test_image_zoom_pan_state().0));
+    assert!(!vcx.read(|cx| history.read(cx).test_cached_image_full_res()));
+    assert!(
+        runtime.cached_image_full(img_id).is_none(),
+        "returning to fit mode must release the full-resolution cache"
+    );
+
+    // 5. Re-entering 1:1 full inspection and switching back to slim mode must release full cache cleanly.
+    click_debug_selector(&mut vcx, "top-img-scale-chip", Modifiers::none());
+    redraw_headless(&mut vcx);
+    assert!(runtime.cached_image_full(img_id).is_some());
+    vcx.update(|window, cx| {
+        history.update(cx, |h, cx| h.apply_slim_mode(true, window, cx));
+        let _ = window.draw(cx);
+    });
+    vcx.run_until_parked();
+    assert!(!vcx.read(|cx| history.read(cx).test_cached_image_full_res()));
+    assert!(
+        runtime.cached_image_full(img_id).is_none(),
+        "switching back to slim mode must immediately drain the full-resolution cache"
+    );
+
+    if let Some(prev) = prior_clip {
+        let _ = runtime.platform.write_clipboard(&prev);
+    }
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}
