@@ -1083,4 +1083,154 @@ impl AppRuntime {
             | UpdateApplyOutcome::NoStagedUpdateReady => Ok(false),
         }
     }
+
+    /// Toggles OS launch-at-startup atomically across both single-process and dual-process modes.
+    ///
+    /// When the OS registration or resident daemon acknowledgement fails, the persisted and
+    /// in-memory `launch_at_startup` flag is rolled back to its prior value and the error is
+    /// surfaced to the caller so the toggle never diverges from OS startup state.
+    pub fn set_launch_at_startup(&self, enabled: bool) -> Result<(), String> {
+        self.set_launch_at_startup_with_backend(enabled, self.platform.desktop.as_ref())
+    }
+
+    fn set_launch_at_startup_with_backend(
+        &self,
+        enabled: bool,
+        desktop: &dyn cbx_platform::DesktopBackend,
+    ) -> Result<(), String> {
+        let prev = self.snapshot_config().local.launch_at_startup;
+        if prev == enabled {
+            return Ok(());
+        }
+
+        if !self.host.is_remote_daemon() {
+            desktop
+                .sync_launch_at_startup(enabled)
+                .map_err(|err| err.to_string())?;
+            let (next_arc, ()) =
+                self.mutate_config_locked(|cfg| cfg.local.launch_at_startup = enabled);
+            if let Err(err) = self.save_config_and_sync_daemon_checked(None, None) {
+                let _ = desktop.sync_launch_at_startup(prev);
+                let (reverted, ()) =
+                    self.mutate_config_locked(|cfg| cfg.local.launch_at_startup = prev);
+                let _ = self.engine.update_config((*reverted).clone());
+                self.notify_ui(UiEvent::ConfigUpdated);
+                return Err(err);
+            }
+            let _ = self.engine.update_config((*next_arc).clone());
+            self.notify_ui(UiEvent::ConfigUpdated);
+            return Ok(());
+        }
+
+        let (next_arc, ()) = self.mutate_config_locked(|cfg| cfg.local.launch_at_startup = enabled);
+        if let Err(err) = self.save_config_and_sync_daemon_checked(None, None) {
+            let (reverted, ()) =
+                self.mutate_config_locked(|cfg| cfg.local.launch_at_startup = prev);
+            let _ = self.engine.update_config((*reverted).clone());
+            self.notify_ui(UiEvent::ConfigUpdated);
+            return Err(err);
+        }
+        let _ = self.engine.update_config((*next_arc).clone());
+        self.notify_ui(UiEvent::ConfigUpdated);
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod launch_startup_tests {
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::time::{SystemTime, UNIX_EPOCH};
+
+    use cbx_model::{NativeTrayLabels, PlatformError};
+    use cbx_platform::{DesktopBackend, TrayController};
+
+    use super::AppRuntime;
+
+    struct RejectingStartupDesktop {
+        fail_sync: AtomicBool,
+        os_registered: AtomicBool,
+    }
+
+    impl RejectingStartupDesktop {
+        fn new(fail_sync: bool) -> Self {
+            Self {
+                fail_sync: AtomicBool::new(fail_sync),
+                os_registered: AtomicBool::new(false),
+            }
+        }
+    }
+
+    impl DesktopBackend for RejectingStartupDesktop {
+        fn try_acquire_single_instance(&self) -> Option<Box<dyn Send>> {
+            None
+        }
+
+        fn sync_launch_at_startup(&self, enabled: bool) -> Result<(), PlatformError> {
+            if self.fail_sync.load(Ordering::Acquire) {
+                return Err(PlatformError::Unsupported(
+                    "simulated OS startup registry refusal".to_owned(),
+                ));
+            }
+            self.os_registered.store(enabled, Ordering::Release);
+            Ok(())
+        }
+
+        fn create_tray(
+            &self,
+            _initial_labels: &NativeTrayLabels,
+        ) -> Result<Box<dyn TrayController>, PlatformError> {
+            Err(PlatformError::Unsupported("test".to_owned()))
+        }
+    }
+
+    #[test]
+    fn counterexample_launch_at_startup_failure_preserves_config_and_returns_error() {
+        let dir = std::env::temp_dir().join(format!(
+            "cbx_startup_rollback_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let desktop = RejectingStartupDesktop::new(true);
+        let Ok(rt) = AppRuntime::new_for_headless_ui_test(dir.clone()) else {
+            let _ = std::fs::remove_dir_all(&dir);
+            panic!("bootstrap headless test runtime failed");
+        };
+        assert!(!rt.snapshot_config().local.launch_at_startup);
+
+        let err = rt.set_launch_at_startup_with_backend(true, &desktop);
+        assert!(
+            err.is_err(),
+            "OS startup failure must propagate to settings UI"
+        );
+        assert!(
+            !rt.snapshot_config().local.launch_at_startup,
+            "config must stay disabled when OS registration fails"
+        );
+        assert!(!desktop.os_registered.load(Ordering::Acquire));
+
+        // Control: once OS backend permits registration, toggle persists cleanly.
+        desktop.fail_sync.store(false, Ordering::Release);
+        assert!(
+            rt.set_launch_at_startup_with_backend(true, &desktop)
+                .is_ok()
+        );
+        assert!(rt.snapshot_config().local.launch_at_startup);
+        assert!(desktop.os_registered.load(Ordering::Acquire));
+
+        // Disabling failure keeps toggle enabled.
+        desktop.fail_sync.store(true, Ordering::Release);
+        assert!(
+            rt.set_launch_at_startup_with_backend(false, &desktop)
+                .is_err()
+        );
+        assert!(rt.snapshot_config().local.launch_at_startup);
+        assert!(desktop.os_registered.load(Ordering::Acquire));
+
+        rt.shutdown_gracefully();
+        rt.engine.shutdown();
+        let _ = std::fs::remove_dir_all(&dir);
+    }
 }

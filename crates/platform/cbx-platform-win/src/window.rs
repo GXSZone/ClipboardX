@@ -130,30 +130,49 @@ mod frame {
                 }
                 handles
             },
-            |raw| {
+            |raw, target_enabled| {
                 if !is_hwnd_live(raw) {
                     return false;
                 }
                 let hwnd = HWND(raw as *mut core::ffi::c_void);
-                apply_capture_protection_to_hwnd(hwnd, enabled)
+                apply_capture_protection_to_hwnd(hwnd, target_enabled)
             },
         )
     }
 
-    fn apply_capture_protection<H: IntoIterator<Item = usize>>(
+    pub(super) fn apply_capture_protection<H: IntoIterator<Item = usize>>(
         chrome: &cbx_platform_shared::WindowChromeMetrics,
         enabled: bool,
         handles: impl FnOnce() -> H,
-        mut apply: impl FnMut(usize) -> bool,
+        mut apply: impl FnMut(usize, bool) -> bool,
     ) -> bool {
-        chrome.set_desired_capture_protection(enabled);
-        let mut any_applied = false;
-        for raw in handles() {
-            if apply(raw) {
-                any_applied = true;
+        let targets: Vec<usize> = handles().into_iter().collect();
+        if targets.is_empty() {
+            chrome.set_desired_capture_protection(enabled);
+            return false;
+        }
+        let prev_desired = chrome.desired_capture_protection();
+        let mut succeeded = Vec::with_capacity(targets.len());
+        let mut all_applied = true;
+        for raw in targets {
+            if apply(raw, enabled) {
+                succeeded.push(raw);
+            } else {
+                all_applied = false;
             }
         }
-        any_applied
+        if all_applied {
+            chrome.set_desired_capture_protection(enabled);
+            true
+        } else {
+            if prev_desired != enabled {
+                for raw in succeeded {
+                    let _ = apply(raw, prev_desired);
+                }
+            }
+            chrome.set_desired_capture_protection(prev_desired);
+            false
+        }
     }
 
     pub(super) fn set_main_window_no_activate_click(enabled: bool) {
@@ -823,21 +842,32 @@ mod frame {
             assert_eq!(display_affinity_for_capture_protection(false), WDA_NONE);
 
             let chrome = cbx_platform_shared::WindowChromeMetrics::new();
-            assert!(!apply_capture_protection(&chrome, true, || [], |_| false));
+            assert!(!apply_capture_protection(
+                &chrome,
+                true,
+                || [],
+                |_, _| false
+            ));
             assert!(chrome.desired_capture_protection());
-            assert!(!apply_capture_protection(&chrome, false, || [], |_| false));
+            assert!(!apply_capture_protection(
+                &chrome,
+                false,
+                || [],
+                |_, _| false
+            ));
             assert!(!chrome.desired_capture_protection());
             let mut visited = Vec::new();
             assert!(apply_capture_protection(
                 &chrome,
                 true,
                 || [1, 2, 3],
-                |raw| {
-                    visited.push(raw);
-                    raw == 2
+                |raw, desired| {
+                    visited.push((raw, desired));
+                    true
                 }
             ));
-            assert_eq!(visited, [1, 2, 3]);
+            assert_eq!(visited, [(1, true), (2, true), (3, true)]);
+            assert!(chrome.desired_capture_protection());
         }
 
         #[test]
@@ -1107,6 +1137,66 @@ mod tests {
                 let min_expected_w =
                     (f64::from(AppConfig::DUAL_WIDTH_MAX) * f64::from(dpi) / 96.0).ceil() as i32;
                 assert!(max_b.0 >= min_expected_w);
+            }
+        }
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn counterexample_capture_protection_rejects_main_window_failure_and_rolls_back_aux() {
+        let chrome = cbx_platform_shared::WindowChromeMetrics::new();
+        let mut calls: Vec<(usize, bool)> = Vec::new();
+        let ok = frame::apply_capture_protection(
+            &chrome,
+            true,
+            || vec![0x1001, 0x2002],
+            |raw, desired| {
+                calls.push((raw, desired));
+                // Main window fails while auxiliary window succeeds.
+                raw != 0x1001
+            },
+        );
+        assert!(
+            !ok,
+            "auxiliary window success must not mask main window failure"
+        );
+        assert!(!chrome.desired_capture_protection());
+        assert_eq!(
+            calls,
+            vec![(0x1001, true), (0x2002, true), (0x2002, false)],
+            "successful auxiliary windows must be rolled back to prior state"
+        );
+    }
+
+    #[cfg(target_os = "windows")]
+    #[test]
+    fn property_capture_protection_succeeds_if_and_only_if_every_window_succeeds() {
+        for count in 1_usize..=4 {
+            let total_masks = 1_u32 << count;
+            for mask in 0..total_masks {
+                for (initial, target) in [(false, true), (true, false)] {
+                    let chrome = cbx_platform_shared::WindowChromeMetrics::new();
+                    chrome.set_desired_capture_protection(initial);
+                    let handles: Vec<usize> = (0..count).map(|idx| 0x4000 + idx).collect();
+                    let ok = frame::apply_capture_protection(
+                        &chrome,
+                        target,
+                        || handles.clone(),
+                        |raw, desired| {
+                            if desired != target {
+                                return true;
+                            }
+                            let idx = raw - 0x4000;
+                            ((mask >> idx) & 1) == 1
+                        },
+                    );
+                    let all_ok = mask == total_masks - 1;
+                    assert_eq!(ok, all_ok);
+                    assert_eq!(
+                        chrome.desired_capture_protection(),
+                        if all_ok { target } else { initial }
+                    );
+                }
             }
         }
     }

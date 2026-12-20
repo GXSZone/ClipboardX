@@ -383,7 +383,7 @@ impl HistoryPanel {
         window: &mut Window,
         cx: &mut Context<'_, Self>,
     ) {
-        let Some(source_id) = self.content_editing_id.take() else {
+        let Some(source_id) = self.content_editing_id else {
             return;
         };
         let next_text = self.content_input.read(cx).value().to_string();
@@ -406,6 +406,24 @@ impl HistoryPanel {
                 .map(|()| source_id)
         };
 
+        let saved_id = match target_id {
+            Ok(id) => id,
+            Err(err) => {
+                tracing::warn!(
+                    error = %err,
+                    item_id = source_id.0,
+                    as_new,
+                    "content edit save failed; preserving open editor"
+                );
+                self.show_toast(
+                    crate::t!("editor.save_failed_toast", error = err.to_string()).into_owned(),
+                    cx,
+                );
+                return;
+            }
+        };
+
+        self.content_editing_id = None;
         self.focus_for_trigger(
             cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
             window,
@@ -414,9 +432,7 @@ impl HistoryPanel {
         self.item_cache.clear();
         self.refresh_items(cx);
 
-        if let Ok(saved_id) = target_id
-            && paste_after
-        {
+        if paste_after {
             let _ = self.runtime.execute_paste(saved_id, false, false);
             (self.on_request)(PanelRequest::AfterPaste);
         }
@@ -432,6 +448,10 @@ impl HistoryPanel {
     ) {
         if let Err(err) = self.runtime.engine.set_derived_text(id, None) {
             tracing::warn!(error = %err, item_id = id.0, "restore original content failed");
+            self.show_toast(
+                crate::t!("editor.save_failed_toast", error = err.to_string()).into_owned(),
+                cx,
+            );
             return;
         }
         if self.content_editing_id == Some(id) {
@@ -483,8 +503,15 @@ impl HistoryPanel {
         cx.spawn(async move |this, cx| {
             let _modal_guard = modal_guard;
             if let Ok(Ok(Some(path))) = rx.await {
-                if let Err(err) = std::fs::write(&path, &png_bytes) {
+                if let Err(err) = cbx_engine::write_bytes_atomic(&path, &png_bytes) {
                     tracing::warn!(error = %err, "save PNG image failed");
+                    let _ = this.update(cx, |panel, cx| {
+                        panel.show_toast(
+                            crate::t!("preview.save_png_failed_toast", error = err.to_string())
+                                .into_owned(),
+                            cx,
+                        );
+                    });
                     return;
                 }
                 let _ = this.update(cx, |panel, cx| {

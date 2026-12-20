@@ -268,35 +268,94 @@ fn run_external_editor_session(deps: ExternalEditorSessionDeps) {
         return;
     }
 
-    let Ok(modified) = fs::read_to_string(&scratch_path) else {
-        tracing::warn!(
-            item_id = id.0,
-            "failed to read back scratch file after external editor closed"
-        );
-        return;
-    };
-
-    if modified.trim().is_empty() || modified == initial_text {
-        return;
-    }
-
-    if let Err(err) = engine.set_derived_text(id, Some(modified)) {
-        tracing::warn!(
-            item_id = id.0,
-            error = %err,
-            "failed to persist external editor modifications into derived_text"
-        );
-        return;
-    }
-
-    push_toast_to_slot(
+    commit_external_editor_scratch_file(
+        id,
+        &initial_text,
+        &scratch_path,
+        &mut cleanup_guard,
         &toast_slot,
         &ui_tx,
         &ui_wakeup,
+        |modified| engine.set_derived_text(id, Some(modified)),
+    );
+}
+
+#[expect(
+    clippy::too_many_arguments,
+    reason = "self-contained commit helper receives explicit runtime channels and persist callback for isolated unit testing"
+)]
+fn commit_external_editor_scratch_file(
+    id: ClipItemId,
+    initial_text: &str,
+    scratch_path: &Path,
+    cleanup_guard: &mut ScratchFileGuard,
+    toast_slot: &PendingToastSlot,
+    ui_tx: &Sender<UiEvent>,
+    ui_wakeup: &UiWakeupSlot,
+    persist: impl FnOnce(String) -> Result<(), cbx_model::ClipboardXError>,
+) -> bool {
+    let modified = match fs::read_to_string(scratch_path) {
+        Ok(content) => content,
+        Err(err) => {
+            if scratch_path.exists() {
+                cleanup_guard.disarm();
+                push_toast_to_slot(
+                    toast_slot,
+                    ui_tx,
+                    ui_wakeup,
+                    crate::t!(
+                        "editor.external_writeback_failed_toast",
+                        error = err.to_string(),
+                        path = scratch_path.display().to_string()
+                    )
+                    .into_owned(),
+                );
+            }
+            tracing::warn!(
+                item_id = id.0,
+                error = %err,
+                "failed to read back scratch file after external editor closed"
+            );
+            return false;
+        }
+    };
+
+    if modified.trim().is_empty() || modified == initial_text {
+        return false;
+    }
+
+    if let Err(err) = persist(modified) {
+        // Preserve the user's edited scratch file on disk when writeback fails so their edits
+        // are never destroyed before they can recover them.
+        cleanup_guard.disarm();
+        tracing::warn!(
+            item_id = id.0,
+            error = %err,
+            "failed to persist external editor modifications into derived_text; preserved scratch file"
+        );
+        push_toast_to_slot(
+            toast_slot,
+            ui_tx,
+            ui_wakeup,
+            crate::t!(
+                "editor.external_writeback_failed_toast",
+                error = err.to_string(),
+                path = scratch_path.display().to_string()
+            )
+            .into_owned(),
+        );
+        return false;
+    }
+
+    push_toast_to_slot(
+        toast_slot,
+        ui_tx,
+        ui_wakeup,
         crate::t!("editor.external_updated_toast").into_owned(),
     );
     let _ = ui_tx.send(UiEvent::HistoryUpdated);
-    trigger_ui_wakeup(&ui_wakeup);
+    trigger_ui_wakeup(ui_wakeup);
+    true
 }
 
 impl AppRuntime {
@@ -658,6 +717,65 @@ mod tests {
             1
         );
         assert!(!scratch.exists());
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn counterexample_external_editor_writeback_failure_preserves_scratch_copy_and_notifies() {
+        let dir = std::env::temp_dir().join(format!(
+            "cbx_ext_editor_writeback_fail_{}_{}",
+            std::process::id(),
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .map(|d| d.as_nanos())
+                .unwrap_or(0)
+        ));
+        let scratch = dir.join("editor_scratch").join("clip-77.txt");
+        let edited_body = "user-edited-critical-note";
+        assert!(write_private_scratch_file(&scratch, edited_body.as_bytes()).is_ok());
+
+        let toast_slot: PendingToastSlot = Arc::new(std::sync::Mutex::new(None));
+        let (ui_tx, _ui_rx) = std::sync::mpsc::channel();
+        let ui_wakeup: UiWakeupSlot = Arc::new(std::sync::Mutex::new(None));
+
+        let committed = {
+            let mut guard = ScratchFileGuard::new(scratch.clone());
+            commit_external_editor_scratch_file(
+                ClipItemId(77),
+                "original-note",
+                &scratch,
+                &mut guard,
+                &toast_slot,
+                &ui_tx,
+                &ui_wakeup,
+                |_modified| {
+                    Err(cbx_model::ClipboardXError::Storage(
+                        cbx_model::StorageError::Database(
+                            "simulated derived_text write failure".to_owned(),
+                        ),
+                    ))
+                },
+            )
+        };
+
+        assert!(!committed);
+        assert!(
+            scratch.is_file(),
+            "scratch file must survive when derived_text writeback fails"
+        );
+        assert_eq!(
+            fs::read_to_string(&scratch).ok().as_deref(),
+            Some(edited_body)
+        );
+        let toast = toast_slot
+            .lock()
+            .ok()
+            .and_then(|g| g.as_ref().map(|(msg, _)| msg.clone()))
+            .unwrap_or_default();
+        assert!(
+            toast.contains(&scratch.display().to_string()),
+            "error toast must surface preserved scratch path, got: {toast}"
+        );
         let _ = fs::remove_dir_all(&dir);
     }
 }

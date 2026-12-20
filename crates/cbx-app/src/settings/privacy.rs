@@ -141,19 +141,34 @@ impl SettingsView {
                 !supports_capture,
                 s,
                 palette,
-                cx.listener(move |_, _, _, cx| {
+                cx.listener(move |this, _, _, cx| {
                     if !supports_capture {
                         return;
                     }
-                    let updated = rt_capture.update_config(|c| {
-                        c.portable.hide_from_screen_capture = !c.portable.hide_from_screen_capture;
-                    });
-                    let _ = rt_capture
+                    let next_enabled = !rt_capture
+                        .snapshot_config()
+                        .portable
+                        .hide_from_screen_capture;
+                    let applied = rt_capture
                         .platform
                         .window_frame
-                        .set_main_window_capture_protection(
-                            updated.portable.hide_from_screen_capture,
+                        .set_main_window_capture_protection(next_enabled);
+                    if !applied {
+                        tracing::warn!(
+                            target_enabled = next_enabled,
+                            "screen capture protection application rejected by OS window backend"
                         );
+                        this.show_feedback_toast(
+                            crate::t!("settings.vault_privacy.screen_capture_apply_failed")
+                                .into_owned(),
+                            true,
+                            cx,
+                        );
+                        return;
+                    }
+                    rt_capture.update_config(|c| {
+                        c.portable.hide_from_screen_capture = next_enabled;
+                    });
                     cx.notify();
                 }),
             ),

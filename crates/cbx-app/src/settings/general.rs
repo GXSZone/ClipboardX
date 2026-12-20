@@ -196,8 +196,9 @@ impl SettingsView {
         ))
         .into_any_element();
 
+        let rt_startup = Rc::clone(&self.runtime);
         let row_b = two_col_row(
-            self.config_switch_card(
+            bento_switch_card(
                 "toggle-launch-startup",
                 &crate::t!("settings.general.launch_startup_label"),
                 &crate::t!("settings.general.launch_startup_short_sub"),
@@ -205,8 +206,22 @@ impl SettingsView {
                 false,
                 s,
                 palette,
-                cx,
-                |c| c.local.launch_at_startup = !c.local.launch_at_startup,
+                cx.listener(move |this, _, _, cx| {
+                    let next = !rt_startup.snapshot_config().local.launch_at_startup;
+                    if let Err(err) = rt_startup.set_launch_at_startup(next) {
+                        tracing::warn!(error = %err, target = next, "launch-at-startup toggle failed");
+                        this.show_feedback_toast(
+                            crate::t!(
+                                "settings.general.launch_startup_failed_toast",
+                                error = err
+                            )
+                            .into_owned(),
+                            true,
+                            cx,
+                        );
+                    }
+                    cx.notify();
+                }),
             ),
             self.config_switch_card(
                 "toggle-show-tray-icon",

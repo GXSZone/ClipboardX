@@ -1043,7 +1043,7 @@ impl AppRuntime {
         self.config.load_full()
     }
 
-    fn mutate_config_locked<R>(
+    pub(super) fn mutate_config_locked<R>(
         &self,
         mutator: impl FnOnce(&mut AppConfig) -> R,
     ) -> (Arc<AppConfig>, R) {
@@ -1091,7 +1091,7 @@ impl AppRuntime {
         snapshot
     }
 
-    fn save_config_and_sync_daemon_checked(
+    pub(super) fn save_config_and_sync_daemon_checked(
         &self,
         sync_startup: Option<bool>,
         required_hotkey_slot: Option<&str>,
