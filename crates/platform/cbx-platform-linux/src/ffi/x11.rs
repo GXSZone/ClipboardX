@@ -72,16 +72,76 @@ struct XErrorEvent {
 static PREV_X11_ERROR_HANDLER: std::sync::atomic::AtomicUsize =
     std::sync::atomic::AtomicUsize::new(0);
 
-const fn is_benign_x11_async_error_code(error_code: u8) -> bool {
-    // BadWindow(3), BadAtom(5), BadMatch(8), BadDrawable(9), BadAccess(10), BadLength(16)
-    matches!(error_code, 3 | 5 | 8 | 9 | 10 | 16)
+const MAX_OWNED_X11_DISPLAYS: usize = 32;
+static OWNED_X11_DISPLAYS: [std::sync::atomic::AtomicUsize; MAX_OWNED_X11_DISPLAYS] =
+    [const { std::sync::atomic::AtomicUsize::new(0) }; MAX_OWNED_X11_DISPLAYS];
+
+fn register_owned_x11_display(dpy: *mut c_void) {
+    let addr = dpy as usize;
+    if addr == 0 {
+        return;
+    }
+    for slot in &OWNED_X11_DISPLAYS {
+        if slot.load(std::sync::atomic::Ordering::Acquire) == addr {
+            return;
+        }
+    }
+    for slot in &OWNED_X11_DISPLAYS {
+        if slot
+            .compare_exchange(
+                0,
+                addr,
+                std::sync::atomic::Ordering::AcqRel,
+                std::sync::atomic::Ordering::Acquire,
+            )
+            .is_ok()
+        {
+            return;
+        }
+    }
+}
+
+fn unregister_owned_x11_display(dpy: *mut c_void) {
+    let addr = dpy as usize;
+    if addr == 0 {
+        return;
+    }
+    for slot in &OWNED_X11_DISPLAYS {
+        let _ = slot.compare_exchange(
+            addr,
+            0,
+            std::sync::atomic::Ordering::AcqRel,
+            std::sync::atomic::Ordering::Acquire,
+        );
+    }
+}
+
+fn is_owned_x11_display(dpy: *mut c_void) -> bool {
+    let addr = dpy as usize;
+    if addr == 0 {
+        return false;
+    }
+    OWNED_X11_DISPLAYS
+        .iter()
+        .any(|slot| slot.load(std::sync::atomic::Ordering::Acquire) == addr)
+}
+
+/// Decides whether an asynchronous X11 protocol error should be absorbed by ClipboardX.
+///
+/// Only transient window/atom disappearance errors (`BadWindow(3)`, `BadAtom(5)`, `BadMatch(8)`,
+/// `BadDrawable(9)`, `BadAccess(10)`) on **ClipboardX-owned** `Display*` connections are absorbed;
+/// errors on foreign toolkit `Display*` connections (such as GPUI) and genuine request framing
+/// bugs (`BadLength(16)`) are always forwarded to the previous X11 error handler.
+pub(crate) const fn should_swallow_x11_async_error(is_owned_display: bool, error_code: u8) -> bool {
+    is_owned_display && matches!(error_code, 3 | 5 | 8 | 9 | 10)
 }
 
 unsafe extern "C" fn x11_chained_error_handler(dpy: *mut c_void, err: *mut c_void) -> c_int {
     if !err.is_null() {
         // SAFETY: Xlib guarantees `err` points to a valid `XErrorEvent` during error dispatch.
-        let code = unsafe { (*(err.cast::<XErrorEvent>())).error_code };
-        if is_benign_x11_async_error_code(code) {
+        let ev = unsafe { &*(err.cast::<XErrorEvent>()) };
+        let target_dpy = if !dpy.is_null() { dpy } else { ev.display };
+        if should_swallow_x11_async_error(is_owned_x11_display(target_dpy), ev.error_code) {
             return 0;
         }
     }
@@ -637,7 +697,23 @@ pub(crate) fn open_x11_display(api: &X11Api) -> *mut c_void {
     ensure_x11_threads_initialized(api);
     // SAFETY: `XInitThreads` has been invoked via `ensure_x11_threads_initialized`; passing null
     // connects to the active `$DISPLAY` server.
-    unsafe { (api.open_display)(null()) }
+    let dpy = unsafe { (api.open_display)(null()) };
+    if !dpy.is_null() {
+        register_owned_x11_display(dpy);
+    }
+    dpy
+}
+
+/// Closes a ClipboardX-owned `Display*` connection and removes it from `OWNED_X11_DISPLAYS`
+/// *after* `XCloseDisplay` flushes any pending protocol errors.
+pub(crate) unsafe fn close_x11_display(api: &X11Api, dpy: *mut c_void) {
+    if !dpy.is_null() {
+        // SAFETY: Caller passes an active `Display*` handle returned by `open_x11_display`.
+        unsafe {
+            let _ = (api.close_display)(dpy);
+        }
+        unregister_owned_x11_display(dpy);
+    }
 }
 
 pub(crate) fn load_x11_api() -> Option<&'static X11Api> {
@@ -1073,7 +1149,7 @@ pub(crate) fn probe_x11_and_xtest(check_xtest: bool) -> (bool, bool) {
         } else {
             false
         };
-        let _ = (api.close_display)(dpy);
+        close_x11_display(api, dpy);
         (true, has_xtest)
     }
 }
@@ -1159,7 +1235,7 @@ impl Drop for X11PixelSampler {
         if !self.dpy.is_null() {
             // SAFETY: Closes the dedicated X11 `Display*` connection opened by `open_x11_display`.
             unsafe {
-                let _ = (self.api.close_display)(self.dpy);
+                close_x11_display(self.api, self.dpy);
             }
             self.dpy = null_mut();
         }
@@ -1310,4 +1386,33 @@ pub(crate) fn sample_x11_root_pixel_grid(
         ScreenPixelGrid::new(center_x, center_y, region.radius, pixels)
     })
     .flatten()
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn counterexample_x11_error_filter_never_swallows_foreign_displays_or_bad_length() {
+        let fake_owned = std::ptr::without_provenance_mut::<c_void>(0xCB10_0001);
+        let fake_foreign = std::ptr::without_provenance_mut::<c_void>(0x9999_0002);
+
+        register_owned_x11_display(fake_owned);
+        assert!(is_owned_x11_display(fake_owned));
+        assert!(!is_owned_x11_display(fake_foreign));
+
+        // Benign transient errors on ClipboardX's own Display* are absorbed.
+        for benign in [3u8, 5, 8, 9, 10] {
+            assert!(should_swallow_x11_async_error(true, benign));
+            // Same errors on GPUI/foreign Display* connections MUST NOT be swallowed!
+            assert!(!should_swallow_x11_async_error(false, benign));
+        }
+
+        // BadLength(16) and BadValue(2) are protocol framing bugs and MUST NEVER be swallowed!
+        assert!(!should_swallow_x11_async_error(true, 16));
+        assert!(!should_swallow_x11_async_error(true, 2));
+
+        unregister_owned_x11_display(fake_owned);
+        assert!(!is_owned_x11_display(fake_owned));
+    }
 }

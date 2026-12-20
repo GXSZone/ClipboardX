@@ -23,6 +23,8 @@ pub(crate) mod portal_remote_desktop;
 #[cfg(any(target_os = "linux", test))]
 pub(crate) mod portal_watchdog;
 #[cfg(any(target_os = "linux", test))]
+pub(crate) mod unix_ancillary;
+#[cfg(any(target_os = "linux", test))]
 pub(crate) mod wayland_data_control;
 pub(crate) mod wayland_mime;
 #[cfg(any(target_os = "linux", test))]

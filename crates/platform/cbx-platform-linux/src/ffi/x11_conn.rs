@@ -13,9 +13,9 @@ use cbx_platform_shared::{should_use_x11_own_window_bridge, x11_keymap_has_keyco
 use super::resolve_linux_monitor_work_areas;
 use super::x11::{
     ANY_PROPERTY_TYPE, CLIENT_MESSAGE, CURRENT_TIME, NONE, PROP_MODE_REPLACE, X11Api, XA_ATOM,
-    XA_CARDINAL, XA_WINDOW, XClientMessageData, XClientMessageEvent, XEvent, has_display_env,
-    i64_to_clong, load_x11_api, open_x11_display, u64_to_ulong, ulong_to_clong, ulong_to_u64,
-    ulong_to_usize, usize_to_ulong,
+    XA_CARDINAL, XA_WINDOW, XClientMessageData, XClientMessageEvent, XEvent, close_x11_display,
+    has_display_env, i64_to_clong, load_x11_api, open_x11_display, u64_to_ulong, ulong_to_clong,
+    ulong_to_u64, ulong_to_usize, usize_to_ulong,
 };
 
 const REVERT_TO_POINTER_ROOT: c_int = 1;
@@ -39,7 +39,7 @@ impl Drop for X11Conn {
         if !self.dpy.is_null() {
             // SAFETY: Closes the X11 Display connection opened in `open_x11_display`.
             unsafe {
-                let _ = (self.api.close_display)(self.dpy);
+                close_x11_display(self.api, self.dpy);
             }
             self.dpy = null_mut();
         }
@@ -109,86 +109,119 @@ impl X11Conn {
     }
 
     pub(crate) fn read_u64_prop(&self, win: c_ulong, prop: c_ulong, req_type: c_ulong) -> Vec<u64> {
-        let mut actual_type: c_ulong = 0;
-        let mut actual_format: c_int = 0;
-        let mut nitems: c_ulong = 0;
-        let mut bytes_after: c_ulong = 0;
-        let mut data: *mut c_uchar = null_mut();
-        // SAFETY: Queries format-32 X11 property items and frees the Xlib buffer immediately.
-        let status = unsafe {
-            (self.api.get_window_property)(
-                self.dpy,
-                win,
-                prop,
-                0,
-                4096,
-                0,
-                req_type,
-                &mut actual_type,
-                &mut actual_format,
-                &mut nitems,
-                &mut bytes_after,
-                &mut data,
-            )
-        };
-        if status != 0 || data.is_null() {
-            return Vec::new();
-        }
-        let mut out = Vec::new();
-        if actual_format == 32 && nitems > 0 {
-            let count = ulong_to_usize(nitems);
-            out.reserve(count);
-            let step = std::mem::size_of::<c_ulong>();
-            for i in 0..count {
-                // SAFETY: Format-32 values are stored as packed `c_ulong` words by Xlib.
-                let val = unsafe { std::ptr::read_unaligned(data.add(i * step).cast::<c_ulong>()) };
-                out.push(ulong_to_u64(val));
+        const MAX_PROP_LONGS: c_long = 65_536; // 256 KiB ceiling in 32-bit X11 property words
+        let mut long_length: c_long = 4096;
+        loop {
+            let mut actual_type: c_ulong = 0;
+            let mut actual_format: c_int = 0;
+            let mut nitems: c_ulong = 0;
+            let mut bytes_after: c_ulong = 0;
+            let mut data: *mut c_uchar = null_mut();
+            // SAFETY: Queries format-32 X11 property items and frees the Xlib buffer immediately.
+            let status = unsafe {
+                (self.api.get_window_property)(
+                    self.dpy,
+                    win,
+                    prop,
+                    0,
+                    long_length,
+                    0,
+                    req_type,
+                    &mut actual_type,
+                    &mut actual_format,
+                    &mut nitems,
+                    &mut bytes_after,
+                    &mut data,
+                )
+            };
+            if status != 0 || data.is_null() {
+                return Vec::new();
             }
+            if bytes_after > 0 && long_length < MAX_PROP_LONGS {
+                // SAFETY: Releases partial buffer before re-querying exact bounded property size.
+                unsafe {
+                    let _ = (self.api.free)(data.cast());
+                }
+                let extra_longs = i64_to_clong(
+                    i64::try_from(ulong_to_u64(bytes_after).div_ceil(4))
+                        .unwrap_or(i64::from(MAX_PROP_LONGS as i32)),
+                );
+                long_length = long_length.saturating_add(extra_longs).min(MAX_PROP_LONGS);
+                continue;
+            }
+            let mut out = Vec::new();
+            if actual_format == 32 && nitems > 0 {
+                let count = ulong_to_usize(nitems);
+                out.reserve(count);
+                let step = std::mem::size_of::<c_ulong>();
+                for i in 0..count {
+                    // SAFETY: Format-32 values are stored as packed `c_ulong` words by Xlib.
+                    let val =
+                        unsafe { std::ptr::read_unaligned(data.add(i * step).cast::<c_ulong>()) };
+                    out.push(ulong_to_u64(val));
+                }
+            }
+            // SAFETY: Releases the property buffer allocated by `XGetWindowProperty`.
+            unsafe {
+                let _ = (self.api.free)(data.cast());
+            }
+            return out;
         }
-        // SAFETY: Releases the property buffer allocated by `XGetWindowProperty`.
-        unsafe {
-            let _ = (self.api.free)(data.cast());
-        }
-        out
     }
 
     pub(crate) fn read_bytes_prop(&self, win: c_ulong, prop: c_ulong) -> Vec<u8> {
-        let mut actual_type: c_ulong = 0;
-        let mut actual_format: c_int = 0;
-        let mut nitems: c_ulong = 0;
-        let mut bytes_after: c_ulong = 0;
-        let mut data: *mut c_uchar = null_mut();
-        // SAFETY: Queries format-8 X11 property bytes and frees the Xlib buffer immediately.
-        let status = unsafe {
-            (self.api.get_window_property)(
-                self.dpy,
-                win,
-                prop,
-                0,
-                1024,
-                0,
-                ANY_PROPERTY_TYPE,
-                &mut actual_type,
-                &mut actual_format,
-                &mut nitems,
-                &mut bytes_after,
-                &mut data,
-            )
-        };
-        if status != 0 || data.is_null() {
-            return Vec::new();
+        const MAX_PROP_LONGS: c_long = 65_536; // 256 KiB ceiling in 32-bit X11 property words
+        let mut long_length: c_long = 1024;
+        loop {
+            let mut actual_type: c_ulong = 0;
+            let mut actual_format: c_int = 0;
+            let mut nitems: c_ulong = 0;
+            let mut bytes_after: c_ulong = 0;
+            let mut data: *mut c_uchar = null_mut();
+            // SAFETY: Queries format-8 X11 property bytes and frees the Xlib buffer immediately.
+            let status = unsafe {
+                (self.api.get_window_property)(
+                    self.dpy,
+                    win,
+                    prop,
+                    0,
+                    long_length,
+                    0,
+                    ANY_PROPERTY_TYPE,
+                    &mut actual_type,
+                    &mut actual_format,
+                    &mut nitems,
+                    &mut bytes_after,
+                    &mut data,
+                )
+            };
+            if status != 0 || data.is_null() {
+                return Vec::new();
+            }
+            if bytes_after > 0 && long_length < MAX_PROP_LONGS {
+                // SAFETY: Releases partial buffer before re-querying exact bounded property size.
+                unsafe {
+                    let _ = (self.api.free)(data.cast());
+                }
+                let extra_longs = i64_to_clong(
+                    i64::try_from(ulong_to_u64(bytes_after).div_ceil(4))
+                        .unwrap_or(i64::from(MAX_PROP_LONGS as i32)),
+                );
+                long_length = long_length.saturating_add(extra_longs).min(MAX_PROP_LONGS);
+                continue;
+            }
+            let out = if actual_format == 8 && nitems > 0 {
+                // SAFETY: `actual_format == 8` guarantees `nitems` readable bytes.
+                unsafe { std::slice::from_raw_parts(data, ulong_to_usize(nitems)) }.to_vec()
+            } else {
+                Vec::new()
+            };
+            // SAFETY: Releases the property buffer allocated by `XGetWindowProperty`.
+            unsafe {
+                let _ = (self.api.free)(data.cast());
+            }
+            return out;
         }
-        let out = if actual_format == 8 && nitems > 0 {
-            // SAFETY: `actual_format == 8` guarantees `nitems` readable bytes.
-            unsafe { std::slice::from_raw_parts(data, ulong_to_usize(nitems)) }.to_vec()
-        } else {
-            Vec::new()
-        };
-        // SAFETY: Releases the property buffer allocated by `XGetWindowProperty`.
-        unsafe {
-            let _ = (self.api.free)(data.cast());
-        }
-        out
     }
 
     pub(crate) fn active_window(&mut self) -> Option<c_ulong> {

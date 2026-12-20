@@ -31,6 +31,9 @@ mod linux_imp {
     use cbx_model::{ClipboardWriteBatch, PlatformError};
     use cbx_platform_shared::trim_utf8_bytes_to_char_boundary;
 
+    use super::super::unix_ancillary::{
+        BoundedOfferRing, close_transferred_raw_fd, unpack_scm_rights_transactional,
+    };
     use super::super::wayland_mime::build_wayland_source_batch_mime_entries;
     use super::super::wayland_wire::{
         DC_DEVICE_EVT_DATA_OFFER, DC_DEVICE_EVT_FINISHED, DC_DEVICE_EVT_PRIMARY_SELECTION,
@@ -50,7 +53,6 @@ mod linux_imp {
 
     const SOL_SOCKET: c_int = 1;
     const SCM_RIGHTS: c_int = 1;
-    const MSG_CTRUNC: c_int = 0x8;
     const MSG_DONTWAIT: c_int = 0x40;
     const MSG_CMSG_CLOEXEC: c_int = 0x4000_0000;
     const MSG_NOSIGNAL: c_int = 0x4000;
@@ -476,48 +478,19 @@ mod linux_imp {
             }
             self.read_buf.extend_from_slice(&tmp[..n as usize]);
 
-            if hdr.msg_controllen > 0 {
-                let mut offset = 0usize;
-                let base = hdr.msg_control.cast::<u8>();
-                while offset + std::mem::size_of::<CMsgHdr>() <= hdr.msg_controllen {
-                    // SAFETY: Bounded within `hdr.msg_controllen` inside `cmsg_buf`.
-                    let cmsg = unsafe { base.add(offset).cast::<CMsgHdr>().read_unaligned() };
-                    if cmsg.cmsg_len < std::mem::size_of::<CMsgHdr>()
-                        || offset + cmsg.cmsg_len > hdr.msg_controllen
-                    {
-                        break;
-                    }
-                    if cmsg.cmsg_level == SOL_SOCKET && cmsg.cmsg_type == SCM_RIGHTS {
-                        let data_off = cmsg_align(std::mem::size_of::<CMsgHdr>());
-                        let data_bytes = cmsg.cmsg_len.saturating_sub(data_off);
-                        let fd_count = data_bytes / std::mem::size_of::<RawFd>();
-                        for i in 0..fd_count {
-                            // SAFETY: Each `RawFd` is within the validated `SCM_RIGHTS` payload and
-                            // immediately transferred into an `OwnedFd`.
-                            let raw_fd = unsafe {
-                                base.add(offset + data_off + i * std::mem::size_of::<RawFd>())
-                                    .cast::<RawFd>()
-                                    .read_unaligned()
-                            };
-                            if raw_fd >= 0 {
-                                // SAFETY: Kernel transferred ownership of `raw_fd` via `SCM_RIGHTS`.
-                                self.received_fds
-                                    .push_back(unsafe { OwnedFd::from_raw_fd(raw_fd) });
-                            }
-                        }
-                    }
-                    let step = cmsg_align(cmsg.cmsg_len);
-                    if step == 0 {
-                        break;
-                    }
-                    offset += step;
-                }
-            }
-            if (hdr.msg_flags & MSG_CTRUNC) != 0 {
-                return Err(io::Error::new(
-                    io::ErrorKind::InvalidData,
-                    "Wayland SCM_RIGHTS control message truncated",
-                ));
+            let ctrl_len = hdr.msg_controllen.min(std::mem::size_of_val(&cmsg_buf));
+            // SAFETY: `hdr.msg_control` points to stack `cmsg_buf` and `ctrl_len <= size_of_val(&cmsg_buf)`.
+            let ctrl_bytes =
+                unsafe { std::slice::from_raw_parts(hdr.msg_control.cast::<u8>(), ctrl_len) };
+            let unpacked_fds = unpack_scm_rights_transactional(
+                ctrl_bytes,
+                hdr.msg_flags,
+                close_transferred_raw_fd,
+            )?;
+            for raw_fd in unpacked_fds {
+                // SAFETY: Kernel transferred ownership of `raw_fd` via `SCM_RIGHTS` and batch verified intact.
+                self.received_fds
+                    .push_back(unsafe { OwnedFd::from_raw_fd(raw_fd) });
             }
             Ok(true)
         }
@@ -1303,7 +1276,7 @@ mod linux_imp {
         let handle = thread::Builder::new()
             .name("cbx-wl-native-watcher".to_owned())
             .spawn(move || {
-                let mut offers: HashMap<u32, Vec<String>> = HashMap::new();
+                let mut offers: BoundedOfferRing<Vec<String>> = BoundedOfferRing::with_capacity(64);
                 while !stop_worker.load(Ordering::Acquire) {
                     let mut pfds = [
                         PollFd {
@@ -1350,35 +1323,26 @@ mod linux_imp {
                             let mut cur = WlPayloadCursor::new(&frame.payload);
                             match frame.opcode {
                                 DC_DEVICE_EVT_DATA_OFFER => {
-                                    if let Ok(offer_id) = cur.take_u32() {
-                                        if offers.len() >= 64
-                                            && let Some(&oldest_id) = offers.keys().next()
-                                        {
-                                            offers.remove(&oldest_id);
-                                            client.destroy_offer(oldest_id);
-                                        }
-                                        offers.entry(offer_id).or_default();
+                                    if let Ok(offer_id) = cur.take_u32()
+                                        && let Some(oldest_id) =
+                                            offers.insert_or_keep(offer_id, Vec::new())
+                                    {
+                                        client.destroy_offer(oldest_id);
                                     }
                                 }
                                 DC_DEVICE_EVT_SELECTION => {
                                     if let Ok(offer_id) = cur.take_u32() {
                                         if offer_id == 0 {
-                                            for stale_id in
-                                                offers.keys().copied().collect::<Vec<_>>()
-                                            {
+                                            for stale_id in offers.drain_ids() {
                                                 client.destroy_offer(stale_id);
                                             }
-                                            offers.clear();
                                             on_selection(Vec::new());
                                         } else {
                                             let mimes =
                                                 offers.remove(&offer_id).unwrap_or_default();
-                                            for stale_id in
-                                                offers.keys().copied().collect::<Vec<_>>()
-                                            {
+                                            for stale_id in offers.drain_ids() {
                                                 client.destroy_offer(stale_id);
                                             }
-                                            offers.clear();
                                             client.destroy_offer(offer_id);
                                             on_selection(mimes);
                                         }

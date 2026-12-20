@@ -34,8 +34,9 @@ use super::x11_incr::{
 use super::x11::{
     EVENT_PROPERTY_NOTIFY, EVENT_SELECTION_CLEAR, PROP_MODE_REPLACE, PROPERTY_CHANGE_MASK,
     PROPERTY_DELETE, PROPERTY_NEW_VALUE, SELECTION_NOTIFY, SELECTION_REQUEST, X11Api, XA_ATOM,
-    XA_STRING, XEvent, XFIXES_SET_SELECTION_OWNER_NOTIFY_MASK, XSelectionEvent, has_display_env,
-    load_x11_api, open_x11_display, poll_readable, u64_to_ulong, ulong_to_u64, usize_to_ulong,
+    XA_STRING, XEvent, XFIXES_SET_SELECTION_OWNER_NOTIFY_MASK, XSelectionEvent, close_x11_display,
+    has_display_env, load_x11_api, open_x11_display, poll_readable, u64_to_ulong, ulong_to_u64,
+    usize_to_ulong,
 };
 
 const SELECTION_TIMEOUT: Duration = Duration::from_millis(600);
@@ -64,7 +65,7 @@ pub(crate) fn detect_watch_mode() -> ClipboardWatchMode {
     }
     // SAFETY: `dpy` is an open Display handle returned by `open_x11_display` and closed immediately.
     unsafe {
-        let _ = (api.close_display)(dpy);
+        close_x11_display(api, dpy);
     }
     ClipboardWatchMode::EventDriven
 }
@@ -98,7 +99,7 @@ impl X11ClipboardSession {
             let root = (api.default_root_window)(dpy);
             let win = (api.create_simple_window)(dpy, root, -10, -10, 1, 1, 0, 0, 0);
             if win == 0 {
-                let _ = (api.close_display)(dpy);
+                close_x11_display(api, dpy);
                 return None;
             }
             let _ = (api.select_input)(dpy, win, PROPERTY_CHANGE_MASK);
@@ -359,7 +360,7 @@ impl Drop for X11ClipboardSession {
                 let _ = (self.api.destroy_window)(self.dpy, self.win);
             }
             if !self.dpy.is_null() {
-                let _ = (self.api.close_display)(self.dpy);
+                close_x11_display(self.api, self.dpy);
             }
         }
     }

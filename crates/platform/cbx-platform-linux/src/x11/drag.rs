@@ -113,8 +113,9 @@ mod imp {
         BUTTON1_MASK, CLIENT_MESSAGE, CURRENT_TIME, GRAB_MODE_ASYNC, MOTION_NOTIFY, NONE,
         POINTER_MOTION_MASK, PROP_MODE_REPLACE, SELECTION_NOTIFY, SELECTION_REQUEST, X11Api,
         XA_ATOM, XA_WINDOW, XClientMessageData, XClientMessageEvent, XEvent, XSelectionEvent,
-        XSelectionRequestEvent, clong_to_i64, clong_to_ulong, i64_to_clong, load_x11_api,
-        open_x11_display, read_single_long_prop_raw, u32_to_clong, ulong_to_clong, ulong_to_u64,
+        XSelectionRequestEvent, clong_to_i64, clong_to_ulong, close_x11_display, i64_to_clong,
+        load_x11_api, open_x11_display, read_single_long_prop_raw, u32_to_clong, ulong_to_clong,
+        ulong_to_u64,
     };
 
     const XK_ESCAPE: c_ulong = 0xFF1B;
@@ -137,7 +138,7 @@ mod imp {
                     let _ = (self.api.destroy_window)(self.dpy, self.src_win);
                 }
                 if !self.dpy.is_null() {
-                    let _ = (self.api.close_display)(self.dpy);
+                    close_x11_display(self.api, self.dpy);
                 }
             }
         }
