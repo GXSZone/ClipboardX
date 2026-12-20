@@ -26,6 +26,8 @@ use cbx_platform_shared::{
 
 #[cfg(target_os = "macos")]
 use crate::ffi::appkit;
+#[cfg(any(target_os = "macos", test))]
+use cbx_platform_shared::{ClipboardCaptureOutcome, ClipboardSequenceTracker};
 
 /// Native macOS pasteboard UTI carrying raw PNG image data.
 pub const MACOS_NATIVE_PNG_UTI: &str = "public.png";
@@ -43,6 +45,28 @@ const MAX_MACOS_IMAGE_BYTES: usize = 64 * 1024 * 1024;
 const MACOS_CHANGE_POLL_MS: u64 = 180;
 #[cfg(target_os = "macos")]
 const MACOS_COALESCE_MS: u64 = 50;
+#[cfg(any(target_os = "macos", test))]
+const MACOS_CAPTURE_ATTEMPTS: u8 = 5;
+
+#[cfg(any(target_os = "macos", test))]
+fn capture_pasteboard_change(
+    tracker: &mut ClipboardSequenceTracker,
+    observed: Option<u64>,
+    capture: impl FnOnce() -> ClipboardCaptureOutcome,
+    latest: impl FnOnce() -> Option<u64>,
+) {
+    if !tracker.should_process(observed) {
+        return;
+    }
+    let outcome = capture();
+    // A newer count observed after capture may correspond to a write we have not read yet.
+    let latest = if outcome == ClipboardCaptureOutcome::RetryableFailure {
+        latest()
+    } else {
+        observed
+    };
+    tracker.record_outcome(observed, latest, outcome);
+}
 
 /// Returns `true` when `types` contains both `com.microsoft.Link-Source` and
 /// `com.microsoft.ObjectLink`, signaling a deferred Word link object whose image promise
@@ -351,25 +375,37 @@ impl ClipboardBackend for MacosClipboardBackend {
             let handle = thread::Builder::new()
                 .name("cbx-macos-pasteboard-watcher".to_owned())
                 .spawn(move || {
-                    let mut last_count = appkit::general_pasteboard_change_count();
+                    let mut tracker = ClipboardSequenceTracker::new(
+                        appkit::general_pasteboard_change_count(),
+                        MACOS_CAPTURE_ATTEMPTS,
+                    );
                     while !worker_stop.load(Ordering::Acquire) {
                         if !sleep_interruptible(&worker_stop, MACOS_CHANGE_POLL_MS) {
                             break;
                         }
                         let current = appkit::general_pasteboard_change_count();
-                        if current != last_count {
+                        if tracker.should_process(current) {
                             if !sleep_interruptible(&worker_stop, MACOS_COALESCE_MS) {
                                 break;
                             }
-                            last_count = appkit::general_pasteboard_change_count();
+                            let observed = appkit::general_pasteboard_change_count();
                             if worker_stop.load(Ordering::Acquire) {
                                 break;
                             }
-                            processor.process_change(
-                                MACOS_COALESCE_MS,
-                                |check_conf, app_name, app_id| {
-                                    probe_macos_pasteboard(check_conf, true, app_name, app_id)
+                            capture_pasteboard_change(
+                                &mut tracker,
+                                observed,
+                                || {
+                                    processor.process_change(
+                                        MACOS_COALESCE_MS,
+                                        |check_conf, app_name, app_id| {
+                                            probe_macos_pasteboard(
+                                                check_conf, true, app_name, app_id,
+                                            )
+                                        },
+                                    )
                                 },
+                                appkit::general_pasteboard_change_count,
                             );
                         }
                     }
@@ -400,6 +436,26 @@ mod tests {
     use cbx_platform_shared::MACOS_CONFIDENTIAL_PASTEBOARD_TYPES;
 
     use super::*;
+
+    #[test]
+    fn pasteboard_capture_retries_busy_counts_and_preserves_newer_counts() {
+        use ClipboardCaptureOutcome::{Captured, RetryableFailure, SkippedByPolicy};
+        let mut tracker = ClipboardSequenceTracker::new(Some(10), MACOS_CAPTURE_ATTEMPTS);
+        for _ in 1..MACOS_CAPTURE_ATTEMPTS {
+            capture_pasteboard_change(&mut tracker, Some(11), || RetryableFailure, || Some(11));
+            assert!(tracker.should_process(Some(11)));
+        }
+        capture_pasteboard_change(&mut tracker, Some(11), || RetryableFailure, || Some(11));
+        assert!(!tracker.should_process(Some(11)));
+        capture_pasteboard_change(&mut tracker, Some(12), || RetryableFailure, || Some(13));
+        assert!(tracker.should_process(Some(13)));
+        capture_pasteboard_change(&mut tracker, Some(13), || SkippedByPolicy, || Some(14));
+        assert!(!tracker.should_process(Some(13)));
+        assert!(tracker.should_process(Some(14)));
+        capture_pasteboard_change(&mut tracker, Some(14), || Captured, || Some(15));
+        assert!(!tracker.should_process(Some(14)));
+        assert!(tracker.should_process(Some(15)));
+    }
 
     #[test]
     fn deferred_word_link_object_detection_requires_both_microsoft_types() {

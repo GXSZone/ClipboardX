@@ -11,6 +11,7 @@
 | :--- | :--- | :--- |
 | **历史记录与交互契约** | 置顶顺序、热索引、搜索、启动、顺序粘贴、显示器与回归验证 | [regression-invariants.md](regression-invariants.md) |
 | **14-Crate 三层同异分离与单点排障契约** | `cbx-platform-shared` 跨端共享契约、三端单包 `ffi/` 去重与兄弟零互调故障域单文件、纯安全 `cbx-platform` 门面与单点排障地图 | [platform-isolation.md](platform-isolation.md) |
+| **macOS 剪贴板捕获重试** | `changeCount` 观察值、瞬态失败预算、后续变更处理 | [macos-clipboard-capture.md](macos-clipboard-capture.md) |
 | **全局架构宪章与工程规范（SSOT）** | Workspace 严格 DAG、Rust 2024 门禁、务实瘦身依赖与高内聚原则 | [../../AGENTS.md](../../AGENTS.md) |
 | **工程代码规范与强验收门禁** | 变更原则、红绿验收、多 Agent 防撞纪律与发版核查 | [../code-standards.md](../code-standards.md) |
 | **实战经验教训库** | 按日期计次演进的真实踩坑记录与晋升索引 | [../../LESSONS.md](../../LESSONS.md) |
