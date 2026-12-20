@@ -3,7 +3,7 @@
 
 use cbx_model::WindowResizeEdge;
 #[cfg(not(target_os = "macos"))]
-use cbx_model::{ScreenPoint, ScreenRect};
+use cbx_model::{NativeWindowHandle, ScreenPoint, ScreenRect, WindowRole};
 #[cfg(any(not(target_os = "macos"), test))]
 use cbx_platform_shared::WindowFrameBackend;
 
@@ -332,8 +332,8 @@ mod macos_impl {
     use std::sync::atomic::{AtomicBool, Ordering};
 
     use cbx_model::{
-        BASE_DPI, CUSTOM_SHADOW_MARGIN_LOGICAL, ScreenPoint, ScreenRect, WindowResizeEdge,
-        WindowRole, clamp_origin_in_work_area,
+        BASE_DPI, CUSTOM_SHADOW_MARGIN_LOGICAL, NativeWindowHandle, ScreenPoint, ScreenRect,
+        WindowResizeEdge, WindowRole, clamp_origin_in_work_area,
     };
     use cbx_platform_shared::WindowFrameBackend;
     use cbx_platform_shared::{global_window_chrome, global_window_roles};
@@ -349,13 +349,13 @@ mod macos_impl {
     use crate::ffi::appkit::{
         NS_FLOATING_WINDOW_LEVEL, NS_NORMAL_WINDOW_LEVEL, apply_capture_protection_to_all_windows,
         apply_cocoa_frame_in_ca_transaction, apply_transparent_custom_shadow_chrome,
-        apply_window_min_content_size_pts, capture_active_window_for_role,
-        configure_all_live_pin_stickers, cursor_screen_pos_phys, dispatch_main_async,
-        ensure_accessory_activation_policy, flush_ca_transaction, is_nswindow_live,
-        main_window_visual_rect_phys, monitor_work_area_at_phys, nswindow_dpi,
-        order_panel_front_and_make_key, preserve_capture_protection_if_enabled,
-        resolve_role_window, set_main_window_visual_bounds_phys, set_own_panel_holds_key,
-        set_window_becomes_key_only_if_needed, shared_application,
+        apply_window_min_content_size_pts, bind_role_handle, configure_all_live_pin_stickers,
+        cursor_screen_pos_phys, dispatch_main_async, ensure_accessory_activation_policy,
+        flush_ca_transaction, is_nswindow_live, main_window_visual_rect_phys,
+        monitor_work_area_at_phys, nswindow_dpi, order_panel_front_and_make_key,
+        preserve_capture_protection_if_enabled, resolve_role_window,
+        set_main_window_visual_bounds_phys, set_own_panel_holds_key,
+        set_window_becomes_key_only_if_needed, shared_application, unbind_role_handle,
     };
     use crate::ffi::ax_cg::{
         K_CG_EVENT_SOURCE_STATE_COMBINED_SESSION, cg_event_source_button_state,
@@ -579,34 +579,46 @@ mod macos_impl {
     }
 
     impl WindowFrameBackend for MacosWindowFrameBackend {
-        fn remember_main_window(&self) {
+        fn bind_window_role(&self, role: WindowRole, handle: NativeWindowHandle) {
+            if !matches!(role, WindowRole::Main | WindowRole::PinSticker) {
+                return;
+            }
             let _pool = AutoreleasePool::new();
-            // SAFETY: Preserves Accessory policy and validates the cached `NSWindow*` against AppKit.
+            // SAFETY: Preserves Accessory policy and applies transparent chrome to the explicitly
+            // bound `NSWindow*` resolved from `handle`.
             unsafe {
                 ensure_accessory_activation_policy();
-                let cached = global_window_roles().get(WindowRole::Main) as *mut c_void;
-                if is_nswindow_live(cached) {
-                    return;
+                let live_win = bind_role_handle(role, handle);
+                if role == WindowRole::PinSticker {
+                    configure_all_live_pin_stickers(MAIN_WINDOW_VISIBLE_COLLECTION_BEHAVIOR);
+                } else if let Some(win) = live_win {
+                    apply_transparent_custom_shadow_chrome(win);
+                    preserve_capture_protection_if_enabled(win);
                 }
             }
-            capture_active_window_for_role(WindowRole::Main);
         }
 
-        fn reset_main_window(&self) {
+        fn unbind_window_role(&self, role: WindowRole, expected: Option<NativeWindowHandle>) {
             let _pool = AutoreleasePool::new();
-            let roles = global_window_roles();
-            // SAFETY: Switches any still-live main `NSWindow` to hidden-state MoveToActiveSpace
-            // behavior before unregistering the role handle, preserving capture protection and
-            // Accessory activation policy so no dead Dock icon remains.
-            unsafe {
-                let cached = roles.get(WindowRole::Main) as *mut c_void;
-                if !cached.is_null() && is_nswindow_live(cached) {
-                    apply_collection_behavior_to_nswindow(cached, false);
-                    preserve_capture_protection_if_enabled(cached);
+            let cached_main = if role == WindowRole::Main {
+                global_window_roles().get(WindowRole::Main) as *mut c_void
+            } else {
+                null_mut()
+            };
+            if !unbind_role_handle(role, expected) {
+                return;
+            }
+            if role == WindowRole::Main {
+                // SAFETY: Switches any still-live unbound main `NSWindow` to hidden-state
+                // MoveToActiveSpace behavior and preserves Accessory activation policy.
+                unsafe {
+                    if !cached_main.is_null() && is_nswindow_live(cached_main) {
+                        apply_collection_behavior_to_nswindow(cached_main, false);
+                        preserve_capture_protection_if_enabled(cached_main);
+                    }
+                    set_own_panel_holds_key(false);
+                    ensure_accessory_activation_policy();
                 }
-                roles.unregister(WindowRole::Main);
-                set_own_panel_holds_key(false);
-                ensure_accessory_activation_policy();
             }
         }
 
@@ -771,16 +783,6 @@ mod macos_impl {
                 if let Some(win) = resolve_role_window(WindowRole::Main) {
                     apply_window_min_content_size_pts(win, outer_w, outer_h, 0.0);
                 }
-            }
-        }
-
-        fn configure_pin_sticker_window(&self) {
-            let _pool = AutoreleasePool::new();
-            capture_active_window_for_role(WindowRole::PinSticker);
-            // SAFETY: Applies floating chrome, multi-Space behavior, and screen-capture exclusion
-            // across every live pin-sticker `NSWindow` without single-slot clobbering.
-            unsafe {
-                configure_all_live_pin_stickers(MAIN_WINDOW_VISIBLE_COLLECTION_BEHAVIOR);
             }
         }
 
@@ -968,9 +970,22 @@ mod macos_impl {
 
 #[cfg(not(target_os = "macos"))]
 impl WindowFrameBackend for MacosWindowFrameBackend {
-    fn remember_main_window(&self) {}
+    fn bind_window_role(&self, role: WindowRole, handle: NativeWindowHandle) {
+        if let NativeWindowHandle::AppKitNsView(nz) = handle
+            && matches!(role, WindowRole::Main | WindowRole::PinSticker)
+        {
+            cbx_platform_shared::global_window_roles().register(role, nz.get());
+        }
+    }
 
-    fn reset_main_window(&self) {}
+    fn unbind_window_role(&self, role: WindowRole, expected: Option<NativeWindowHandle>) {
+        let exp = match expected {
+            None => None,
+            Some(NativeWindowHandle::AppKitNsView(nz)) => Some(nz.get()),
+            Some(_) => return,
+        };
+        let _ = cbx_platform_shared::global_window_roles().unbind_role(role, exp);
+    }
 
     fn set_main_window_topmost(&self, _topmost: bool) {}
 
@@ -992,8 +1007,6 @@ impl WindowFrameBackend for MacosWindowFrameBackend {
             cbx_model::BASE_DPI,
         );
     }
-
-    fn configure_pin_sticker_window(&self) {}
 
     fn begin_native_window_drag(&self) {}
 

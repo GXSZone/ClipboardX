@@ -279,15 +279,20 @@ impl AppWorkspaceView {
         self.window_pinned
     }
 
-    pub fn is_blur_exempt(&self, cx: &App) -> bool {
-        if self.is_on_settings()
-            || self.window_pinned
-            || self.runtime.has_active_modal_dialog()
+    pub fn is_effectively_window_pinned(&self, cx: &App) -> bool {
+        self.window_pinned || self.history.read(cx).is_window_pinned()
+    }
+
+    pub fn is_transient_hold_exempt(&self, cx: &App) -> bool {
+        self.runtime.has_active_modal_dialog()
             || crate::shell::is_main_window_user_resizing()
-        {
-            return true;
-        }
-        self.history.read(cx).is_blur_exempt(cx)
+            || self.history.read(cx).is_transient_hold_exempt(cx)
+    }
+
+    pub fn is_blur_exempt(&self, cx: &App) -> bool {
+        self.is_on_settings()
+            || self.is_effectively_window_pinned(cx)
+            || self.is_transient_hold_exempt(cx)
     }
 
     /// Dismisses transient history overlays (context menu or group dropdown) on outside clicks or blur.

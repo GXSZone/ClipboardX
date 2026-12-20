@@ -741,10 +741,11 @@ impl AppWorkspaceView {
             let rearm_epoch =
                 sync_passive_overlay_for_summon(&self.runtime.platform, rearm_passive);
             if rearm_epoch != 0 {
+                let main_handle = crate::platform_bridge::extract_native_window_handle(window);
                 self.runtime
                     .platform
                     .input
-                    .commit_passive_overlay_visible(rearm_epoch);
+                    .commit_passive_overlay_visible(rearm_epoch, main_handle);
             }
             self.shell_morph = Some(
                 ShellMorphAnim::new(
@@ -783,6 +784,7 @@ impl AppWorkspaceView {
         };
         let capsule_scale = window.scale_factor().max(0.5);
         let win_handle = window.window_handle();
+        let main_native_handle = crate::platform_bridge::extract_native_window_handle(window);
 
         let cfg = self.runtime.snapshot_config();
         let platform = Arc::clone(&self.runtime.platform);
@@ -982,7 +984,9 @@ impl AppWorkspaceView {
                         .window_frame
                         .show_main_window_no_activate(keep_topmost);
                     if passive_epoch != 0 {
-                        platform.input.commit_passive_overlay_visible(passive_epoch);
+                        platform
+                            .input
+                            .commit_passive_overlay_visible(passive_epoch, main_native_handle);
                     }
                 } else {
                     platform

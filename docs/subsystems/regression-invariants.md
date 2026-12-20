@@ -91,7 +91,7 @@ cargo test -p cbx-shell-fsm --test fsm_model_check exhaustive_bfs -- --nocapture
 | `533d08f` | 多通道剪贴板防回环 | P | `property_suppressed_write_batch_covers_primary_and_staged_file_representations` |
 | `90f5411` | 提示音开关及设备播放 | P+M | `property_sound_cue_resolution_is_total_and_respects_independent_toggles` |
 | `1dcf81f` `e8388a8` | 拖动状态与原生拖放调度 | P+M | `property_blind_drag_consumed_never_persists_across_released_hover_or_interactive_press` |
-| `c674b37` `226a798` `05c474e` | 浮层关闭、批量选择与全屏恢复 | P+R+M | `property_passive_overlay_dismiss_never_deadlocks_and_honors_exemptions`<br>`counterexample_headless_fullscreen_screenshot_capsule_restore_and_in_flight_expand_abort` |
+| `c674b37` `226a798` `05c474e` | 浮层关闭、批量选择与全屏恢复 | P+R+M | `property_passive_overlay_poll_never_enters_unpinned_split_brain_and_honors_exemptions`<br>`counterexample_headless_fullscreen_screenshot_capsule_restore_and_in_flight_expand_abort` |
 | `e44a833` `f410d91` `940514f` `32f1e07` `4f8a2b2` `86eeda5` `3eac23b` | 条件编译、跨端导入与 Clippy | C | 待环境验证 |
 | `08c0af4` | 辅助功能引导冷却 | P+M | `property_accessibility_prompt_cooldown_monotonic_across_intervals` |
 | `f9332d0` | 历史面板重复同步主题 | R | `history_panel_new_does_not_resync_already_synced_component_theme` |

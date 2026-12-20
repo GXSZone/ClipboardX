@@ -96,6 +96,7 @@ image = { version = "0.25.10", default-features = false, features = [
 ] }
 
 # Platform Native Bridges
+raw-window-handle = "0.6"
 keyring = "4.2.0"
 global-hotkey = "0.10.0"
 tray-icon = { version = "0.26.1", default-features = false }

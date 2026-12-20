@@ -69,15 +69,12 @@ impl SharedMockState {
 struct MockAll(Arc<SharedMockState>);
 
 impl WindowFrameBackend for MockAll {
-    fn remember_main_window(&self) {}
-    fn reset_main_window(&self) {}
     fn set_main_window_topmost(&self, _: bool) {}
     fn set_main_window_capture_protection(&self, _: bool) -> bool {
         false
     }
     fn bring_main_window_to_front(&self, _: bool) {}
     fn configure_custom_shadow_window(&self, _: i32, _: i32) {}
-    fn configure_pin_sticker_window(&self) {}
     fn begin_native_window_drag(&self) {}
     fn begin_native_window_resize(&self, _: WindowResizeEdge) {}
     fn main_window_visual_rect(&self) -> Option<ScreenRect> {
@@ -164,10 +161,7 @@ impl WindowFocusBackend for MockAll {
     fn foreground_caret_screen_rect(&self) -> Option<ScreenRect> {
         None
     }
-    fn register_hover_preview_window(&self) {}
-    fn reset_hover_preview_window(&self) {}
-    fn register_tray_popup_window(&self) {}
-    fn reset_tray_popup_window(&self) {}
+
     fn configure_transient_popup_window(&self, _: i32, _: i32, _: i32, _: i32, _: i32) {}
     fn position_hover_preview_popup(&self, _: HoverPopupPlacement) -> bool {
         false

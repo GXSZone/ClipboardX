@@ -6,8 +6,8 @@
 //! tray popups via `cbx_platform_shared::{global_window_roles, global_window_chrome}`.
 
 use cbx_model::{
-    ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement, PlatformError, ScreenRect,
-    WindowRole,
+    ActiveWindowInfo, ForegroundWindowToken, HoverPopupPlacement, NativeWindowHandle,
+    PlatformError, ScreenRect, WindowRole,
 };
 use cbx_platform_shared::WindowFocusBackend;
 use cbx_platform_shared::{global_window_chrome, global_window_roles};
@@ -167,6 +167,32 @@ mod imp {
         with_x11(|conn| conn.active_window() == Some(target)).unwrap_or(false)
     }
 
+    pub(super) fn is_anchor_context_foreground(token: ForegroundWindowToken) -> bool {
+        let Ok(raw) = validate_x11_restore_token(token) else {
+            return false;
+        };
+        let target = usize_to_ulong(raw);
+        with_x11(|conn| {
+            let Some(active) = conn.active_window() else {
+                return conn.window_rect(target).is_some();
+            };
+            if active == target {
+                return true;
+            }
+            if conn.window_rect(target).is_none() {
+                return false;
+            }
+            let self_pid = std::process::id();
+            let active_pid = conn.window_pid(active);
+            let target_pid = conn.window_pid(target);
+            matches!(
+                (active_pid, target_pid),
+                (Some(ap), Some(tp)) if ap == tp && ap != self_pid
+            )
+        })
+        .unwrap_or(false)
+    }
+
     pub(super) fn is_own_process_foreground() -> bool {
         with_x11(|conn| {
             let self_pid = std::process::id();
@@ -240,33 +266,19 @@ mod imp {
         .unwrap_or(false)
     }
 
-    pub(super) fn register_hover_preview_window() {
+    pub(super) fn apply_bound_popup_chrome(raw: usize) {
+        let win = usize_to_ulong(raw);
         let _ = with_x11(|conn| {
-            if let Some(win) = conn.find_own_window_for_role(WindowRole::HoverPreview) {
-                global_window_roles().register(WindowRole::HoverPreview, ulong_to_usize(win));
+            if conn.window_rect(win).is_some() {
                 conn.set_window_skip_taskbar_and_pager(win);
             }
         });
     }
 
-    pub(super) fn register_tray_popup_window() {
-        let _ = with_x11(|conn| {
-            if let Some(win) = conn.find_own_window_for_role(WindowRole::TrayMenu) {
-                global_window_roles().register(WindowRole::TrayMenu, ulong_to_usize(win));
-                conn.set_window_skip_taskbar_and_pager(win);
-            }
-        });
-    }
-
-    fn resolve_or_register_tray_popup(
+    fn resolve_bound_transient_popup(
         conn: &mut crate::ffi::x11_conn::X11Conn,
     ) -> Option<std::ffi::c_ulong> {
-        if let Some(win) = conn.resolve_role_window(WindowRole::TrayMenu) {
-            return Some(win);
-        }
-        let win = conn.find_own_window_for_role(WindowRole::TrayMenu)?;
-        global_window_roles().register(WindowRole::TrayMenu, ulong_to_usize(win));
-        Some(win)
+        conn.resolve_role_window(WindowRole::TrayMenu)
     }
 
     pub(super) fn configure_transient_popup_window(
@@ -279,7 +291,7 @@ mod imp {
         let shadow_pad = phys_shadow_margin.max(0);
         global_window_chrome().set_tray_shadow_margin_phys(shadow_pad);
         let _ = with_x11(|conn| {
-            let Some(win) = resolve_or_register_tray_popup(conn) else {
+            let Some(win) = resolve_bound_transient_popup(conn) else {
                 return;
             };
             let vis_w = phys_visual_w.max(120);
@@ -316,7 +328,7 @@ mod imp {
         let shadow_pad = phys_shadow_margin.max(0);
         global_window_chrome().set_tray_shadow_margin_phys(shadow_pad);
         let _ = with_x11(|conn| {
-            let Some(win) = resolve_or_register_tray_popup(conn) else {
+            let Some(win) = resolve_bound_transient_popup(conn) else {
                 return;
             };
             let vis_w = phys_vis_w.max(64);
@@ -535,6 +547,18 @@ impl WindowFocusBackend for LinuxX11WindowFocusBackend {
         }
     }
 
+    fn is_anchor_context_foreground(&self, anchor: ForegroundWindowToken) -> bool {
+        #[cfg(target_os = "linux")]
+        {
+            imp::is_anchor_context_foreground(anchor)
+        }
+        #[cfg(not(target_os = "linux"))]
+        {
+            let _ = anchor;
+            false
+        }
+    }
+
     fn is_own_process_foreground(&self) -> bool {
         #[cfg(target_os = "linux")]
         {
@@ -572,24 +596,35 @@ impl WindowFocusBackend for LinuxX11WindowFocusBackend {
         }
     }
 
-    fn register_hover_preview_window(&self) {
+    fn bind_popup_window_role(&self, role: WindowRole, handle: NativeWindowHandle) {
+        let NativeWindowHandle::X11Window(nz) = handle else {
+            return;
+        };
+        if role != WindowRole::HoverPreview && !role.is_transient_popup() {
+            return;
+        }
+        let raw = nz.get() as usize;
+        global_window_roles().register(role, raw);
         #[cfg(target_os = "linux")]
-        imp::register_hover_preview_window();
+        imp::apply_bound_popup_chrome(raw);
     }
 
-    fn reset_hover_preview_window(&self) {
-        global_window_roles().unregister(WindowRole::HoverPreview);
-        global_window_chrome().set_hover_card_rect_phys(None);
-    }
-
-    fn register_tray_popup_window(&self) {
-        #[cfg(target_os = "linux")]
-        imp::register_tray_popup_window();
-    }
-
-    fn reset_tray_popup_window(&self) {
-        global_window_roles().unregister(WindowRole::TrayMenu);
-        global_window_chrome().set_tray_shadow_margin_phys(0);
+    fn unbind_popup_window_role(&self, role: WindowRole, expected: Option<NativeWindowHandle>) {
+        let exp_raw = match expected {
+            None => None,
+            Some(NativeWindowHandle::X11Window(nz)) => Some(nz.get() as usize),
+            Some(_) => return,
+        };
+        let roles = global_window_roles();
+        if !roles.unbind_role(role, exp_raw) {
+            return;
+        }
+        if role == WindowRole::HoverPreview {
+            global_window_chrome().set_hover_card_rect_phys(None);
+        } else if role.is_transient_popup() && roles.active_transient_popup() == 0 {
+            global_window_chrome().set_tray_shadow_margin_phys(0);
+            global_window_chrome().set_transient_popup_hit_rects_phys(None);
+        }
     }
 
     fn configure_transient_popup_window(
@@ -763,18 +798,22 @@ mod tests {
             Ok(0x1234)
         );
 
-        global_window_roles().register(WindowRole::HoverPreview, 0x2222);
-        global_window_chrome().set_hover_card_rect_phys(Some((10, 10, 210, 210)));
-        backend.reset_hover_preview_window();
-        assert_eq!(global_window_roles().get(WindowRole::HoverPreview), 0);
-        assert_eq!(global_window_chrome().hover_card_rect_phys(), None);
+        if let Some(hp) = NativeWindowHandle::from_x11_window(0x2222) {
+            backend.bind_popup_window_role(WindowRole::HoverPreview, hp);
+            global_window_chrome().set_hover_card_rect_phys(Some((10, 10, 210, 210)));
+            backend.unbind_popup_window_role(WindowRole::HoverPreview, Some(hp));
+            assert_eq!(global_window_roles().get(WindowRole::HoverPreview), 0);
+            assert_eq!(global_window_chrome().hover_card_rect_phys(), None);
+        }
 
-        global_window_roles().register(WindowRole::TrayMenu, 0x3333);
-        backend.configure_transient_popup_window(100, 100, 200, 240, 12);
-        assert_eq!(global_window_chrome().tray_shadow_margin_phys(), 12);
-        backend.reset_tray_popup_window();
-        assert_eq!(global_window_roles().get(WindowRole::TrayMenu), 0);
-        assert_eq!(global_window_chrome().tray_shadow_margin_phys(), 0);
+        if let Some(tp) = NativeWindowHandle::from_x11_window(0x3333) {
+            backend.bind_popup_window_role(WindowRole::TrayMenu, tp);
+            backend.configure_transient_popup_window(100, 100, 200, 240, 12);
+            assert_eq!(global_window_chrome().tray_shadow_margin_phys(), 12);
+            backend.unbind_popup_window_role(WindowRole::TrayMenu, Some(tp));
+            assert_eq!(global_window_roles().get(WindowRole::TrayMenu), 0);
+            assert_eq!(global_window_chrome().tray_shadow_margin_phys(), 0);
+        }
     }
 
     #[test]
@@ -833,7 +872,7 @@ mod tests {
         assert_eq!(global_window_chrome().tray_shadow_margin_phys(), 14);
         assert!(!backend.place_transient_popup_exact(300, 200, 180, 160, -5, true, false));
         assert_eq!(global_window_chrome().tray_shadow_margin_phys(), 0);
-        backend.reset_tray_popup_window();
+        backend.unbind_popup_window_role(WindowRole::TrayMenu, None);
     }
 
     #[test]

@@ -792,11 +792,16 @@ impl AppRuntime {
         if let Ok(mut guard) = self.last_hotkey_issue.lock() {
             *guard = None;
         }
-        self.platform.input.register_global_hotkeys(
+        let sub = self.platform.input.register_global_hotkeys(
             slots,
             required_slot,
             self.build_hotkey_issue_callback(),
-        )
+        )?;
+        let wakeup = Arc::clone(&self.ui_wakeup);
+        let _ = sub.set_wakeup_callback(Arc::new(move || {
+            trigger_ui_wakeup(&wakeup);
+        }));
+        Ok(sub)
     }
 
     /// Initializes the OS tray icon and global hotkeys **after** GPUI has started its native
@@ -816,6 +821,7 @@ impl AppRuntime {
             let issue_cb = self.build_hotkey_issue_callback();
             let ui_tx = self.ui_tx.clone();
             let wakeup = Arc::clone(&self.ui_wakeup);
+            let wakeup_on_event = Arc::clone(&self.ui_wakeup);
             let proxy = WorkerOwnedHotkeySubscription::spawn(
                 move || input.register_global_hotkeys(&slots, None, issue_cb),
                 move || {
@@ -823,6 +829,9 @@ impl AppRuntime {
                     trigger_ui_wakeup(&wakeup);
                 },
             );
+            let _ = proxy.set_wakeup_callback(Arc::new(move || {
+                trigger_ui_wakeup(&wakeup_on_event);
+            }));
             Some(Box::new(proxy))
         } else {
             match self.register_hotkeys_with_slot(&slots, None) {

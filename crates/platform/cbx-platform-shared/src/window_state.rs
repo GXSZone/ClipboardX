@@ -2,7 +2,7 @@
 //! metrics, borderless resize handle layout math, and custom-shadow visual inset helpers.
 
 use std::sync::Mutex;
-use std::sync::atomic::{AtomicBool, AtomicI32, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicI32, AtomicUsize, Ordering};
 
 use cbx_model::{
     RESIZE_HANDLE_OUTER_HIT_SLOP_LOGICAL, RoundedBox, ScreenRect, WindowRole, logical_x100_to_phys,
@@ -13,6 +13,8 @@ struct RoleState {
     main: usize,
     hover_preview: usize,
     tray_menu: usize,
+    context_popup: usize,
+    color_loupe: usize,
     freeze_curtain: usize,
     pin_stickers: Vec<usize>,
 }
@@ -23,6 +25,8 @@ impl RoleState {
             main: 0,
             hover_preview: 0,
             tray_menu: 0,
+            context_popup: 0,
+            color_loupe: 0,
             freeze_curtain: 0,
             pin_stickers: Vec::new(),
         }
@@ -38,6 +42,10 @@ impl RoleState {
             Some(WindowRole::HoverPreview)
         } else if self.tray_menu == raw {
             Some(WindowRole::TrayMenu)
+        } else if self.context_popup == raw {
+            Some(WindowRole::ContextPopup)
+        } else if self.color_loupe == raw {
+            Some(WindowRole::ColorLoupe)
         } else if self.freeze_curtain == raw {
             Some(WindowRole::FreezeCurtain)
         } else if self.pin_stickers.contains(&raw) {
@@ -57,10 +65,26 @@ impl RoleState {
         if self.tray_menu == raw {
             self.tray_menu = 0;
         }
+        if self.context_popup == raw {
+            self.context_popup = 0;
+        }
+        if self.color_loupe == raw {
+            self.color_loupe = 0;
+        }
         if self.freeze_curtain == raw {
             self.freeze_curtain = 0;
         }
         self.pin_stickers.retain(|&h| h != raw);
+    }
+
+    const fn active_transient_popup(&self) -> usize {
+        if self.color_loupe != 0 {
+            self.color_loupe
+        } else if self.context_popup != 0 {
+            self.context_popup
+        } else {
+            self.tray_menu
+        }
     }
 }
 
@@ -77,7 +101,11 @@ where
 }
 
 /// Thread-safe mutually exclusive window handle registry shared across Windows, macOS, and Linux.
+///
+/// Mirrors `WindowRole::Main` into an `AtomicUsize` so real-time OS keyboard hooks
+/// (`WH_KEYBOARD_LL`) inspect the bound main window handle in O(1) without acquiring a `Mutex`.
 pub struct WindowRoleRegistry {
+    main_atomic: AtomicUsize,
     state: Mutex<RoleState>,
 }
 
@@ -90,8 +118,15 @@ impl Default for WindowRoleRegistry {
 impl WindowRoleRegistry {
     pub const fn new() -> Self {
         Self {
+            main_atomic: AtomicUsize::new(0),
             state: Mutex::new(RoleState::new()),
         }
+    }
+
+    /// Lock-free O(1) read of the currently bound `WindowRole::Main` token, safe inside real-time
+    /// OS input hook callbacks without priority inversion.
+    pub fn main_handle_lock_free(&self) -> usize {
+        self.main_atomic.load(Ordering::Acquire)
     }
 
     pub fn register(&self, role: WindowRole, raw: usize) {
@@ -110,25 +145,112 @@ impl WindowRoleRegistry {
             match role {
                 WindowRole::Main => state.main = raw,
                 WindowRole::HoverPreview => state.hover_preview = raw,
-                WindowRole::TrayMenu => state.tray_menu = raw,
+                WindowRole::TrayMenu => {
+                    state.context_popup = 0;
+                    state.color_loupe = 0;
+                    state.tray_menu = raw;
+                }
+                WindowRole::ContextPopup => {
+                    state.tray_menu = 0;
+                    state.color_loupe = 0;
+                    state.context_popup = raw;
+                }
+                WindowRole::ColorLoupe => {
+                    state.tray_menu = 0;
+                    state.context_popup = 0;
+                    state.color_loupe = raw;
+                }
                 WindowRole::FreezeCurtain => state.freeze_curtain = raw,
                 WindowRole::PinSticker => {
                     register_pin_sticker_in(&mut state.pin_stickers, raw, is_live);
                 }
             }
+            self.main_atomic.store(state.main, Ordering::Release);
         }
     }
 
     pub fn unregister(&self, role: WindowRole) {
-        if let Ok(mut state) = self.state.lock() {
-            match role {
-                WindowRole::Main => state.main = 0,
-                WindowRole::HoverPreview => state.hover_preview = 0,
-                WindowRole::TrayMenu => state.tray_menu = 0,
-                WindowRole::FreezeCurtain => state.freeze_curtain = 0,
-                WindowRole::PinSticker => state.pin_stickers.clear(),
-            }
+        let _ = self.unbind_role(role, None);
+    }
+
+    /// Conditionally unbinds `role` only when `expected` is `None` or matches the currently
+    /// registered token, preventing delayed asynchronous teardown of an older window from clearing
+    /// a newly created successor window.
+    pub fn unbind_role(&self, role: WindowRole, expected: Option<usize>) -> bool {
+        if let Some(0) = expected {
+            return false;
         }
+        let Ok(mut state) = self.state.lock() else {
+            return false;
+        };
+        let removed = match role {
+            WindowRole::Main => {
+                if expected.is_none_or(|exp| state.main == exp) && state.main != 0 {
+                    state.main = 0;
+                    true
+                } else {
+                    false
+                }
+            }
+            WindowRole::HoverPreview => {
+                if expected.is_none_or(|exp| state.hover_preview == exp) && state.hover_preview != 0
+                {
+                    state.hover_preview = 0;
+                    true
+                } else {
+                    false
+                }
+            }
+            WindowRole::TrayMenu => {
+                if expected.is_none_or(|exp| state.tray_menu == exp) && state.tray_menu != 0 {
+                    state.tray_menu = 0;
+                    true
+                } else {
+                    false
+                }
+            }
+            WindowRole::ContextPopup => {
+                if expected.is_none_or(|exp| state.context_popup == exp) && state.context_popup != 0
+                {
+                    state.context_popup = 0;
+                    true
+                } else {
+                    false
+                }
+            }
+            WindowRole::ColorLoupe => {
+                if expected.is_none_or(|exp| state.color_loupe == exp) && state.color_loupe != 0 {
+                    state.color_loupe = 0;
+                    true
+                } else {
+                    false
+                }
+            }
+            WindowRole::FreezeCurtain => {
+                if expected.is_none_or(|exp| state.freeze_curtain == exp)
+                    && state.freeze_curtain != 0
+                {
+                    state.freeze_curtain = 0;
+                    true
+                } else {
+                    false
+                }
+            }
+            WindowRole::PinSticker => match expected {
+                Some(exp) => {
+                    let before = state.pin_stickers.len();
+                    state.pin_stickers.retain(|&h| h != exp);
+                    state.pin_stickers.len() != before
+                }
+                None => {
+                    let had = !state.pin_stickers.is_empty();
+                    state.pin_stickers.clear();
+                    had
+                }
+            },
+        };
+        self.main_atomic.store(state.main, Ordering::Release);
+        removed
     }
 
     pub fn unregister_handle(&self, raw: usize) {
@@ -137,19 +259,34 @@ impl WindowRoleRegistry {
         }
         if let Ok(mut state) = self.state.lock() {
             state.clear_from_all_roles(raw);
+            self.main_atomic.store(state.main, Ordering::Release);
         }
     }
 
     pub fn get(&self, role: WindowRole) -> usize {
+        if role == WindowRole::Main {
+            return self.main_handle_lock_free();
+        }
         self.state
             .lock()
             .map(|state| match role {
                 WindowRole::Main => state.main,
                 WindowRole::HoverPreview => state.hover_preview,
                 WindowRole::TrayMenu => state.tray_menu,
+                WindowRole::ContextPopup => state.context_popup,
+                WindowRole::ColorLoupe => state.color_loupe,
                 WindowRole::FreezeCurtain => state.freeze_curtain,
                 WindowRole::PinSticker => state.pin_stickers.last().copied().unwrap_or(0),
             })
+            .unwrap_or(0)
+    }
+
+    /// Returns the currently bound transient popup handle across `ColorLoupe`, `ContextPopup`,
+    /// and `TrayMenu` (0 when no transient popup is active).
+    pub fn active_transient_popup(&self) -> usize {
+        self.state
+            .lock()
+            .map(|state| state.active_transient_popup())
             .unwrap_or(0)
     }
 
@@ -161,17 +298,19 @@ impl WindowRoleRegistry {
     }
 
     /// Returns all currently registered non-zero handles across every role (main panel,
-    /// hover preview, tray/context popup, freeze curtain, and every pin sticker), deduplicated
-    /// in deterministic role order.
+    /// hover preview, tray/context/loupe popup, freeze curtain, and every pin sticker),
+    /// deduplicated in deterministic role order.
     pub fn all_registered_handles(&self) -> Vec<usize> {
         let Ok(state) = self.state.lock() else {
             return Vec::new();
         };
-        let mut out = Vec::with_capacity(4 + state.pin_stickers.len());
+        let mut out = Vec::with_capacity(6 + state.pin_stickers.len());
         for h in [
             state.main,
             state.hover_preview,
             state.tray_menu,
+            state.context_popup,
+            state.color_loupe,
             state.freeze_curtain,
         ]
         .into_iter()

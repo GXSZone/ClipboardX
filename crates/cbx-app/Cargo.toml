@@ -11,6 +11,7 @@ repository.workspace = true
 default = ["gui"]
 gui = [
     "dep:gpui-kit",
+    "dep:raw-window-handle",
     "dep:cbx-ui-primitives",
     "dep:image",
     "dep:cbx-sync",
@@ -46,6 +47,7 @@ cbx-ui-primitives = { workspace = true, optional = true }
 arc-swap.workspace = true
 crossbeam-channel.workspace = true
 gpui-kit = { workspace = true, optional = true }
+raw-window-handle = { workspace = true, optional = true }
 image = { workspace = true, optional = true }
 tracing.workspace = true
 tracing-subscriber.workspace = true

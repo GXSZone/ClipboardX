@@ -2,14 +2,14 @@
 //! custom GPUI tray menu lifecycle, tray backoff recovery, fullscreen capsule auto-hide,
 //! and independent desktop pin-sticker windows.
 
-use std::cell::RefCell;
+use std::cell::{Cell, RefCell};
 use std::rc::Rc;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
 use cbx_model::{
-    AppConfig, ClipItemId, ClipKind, HoverPopupPlacement, SmartSubtype, TrayAction,
-    WindowBlurBehavior, WindowRole,
+    AppConfig, ClipItemId, ClipKind, HoverPopupPlacement, NativeWindowHandle, SmartSubtype,
+    TrayAction, WindowBlurBehavior, WindowRole,
 };
 use cbx_shell_fsm::{
     FullscreenCapsuleAction, HoverBridgeAction, HoverPopupLayoutInput, PanelFocusMode,
@@ -26,14 +26,15 @@ use crate::history::HoverPreviewRequest;
 use crate::history::preview::PreparedPreview;
 use crate::image_registry::release_gpu_image;
 use crate::platform_bridge::{
-    apply_borderless_window_chrome, hover_popup_canvas_size, hover_popup_shadow_margin,
+    apply_borderless_window_chrome, bind_gpui_frame_window_role, bind_gpui_popup_window_role,
+    extract_native_window_handle, hover_popup_canvas_size, hover_popup_shadow_margin,
     mount_borderless_window_root, resolve_window_role_app_id, window_shadow_margin,
 };
 use crate::runtime::UiEvent;
 use crate::shell::effect_executor::{
     MainWindowShowAction, bump_effect_gen, compute_initial_tray_menu_bounds,
     compute_logical_popup_bounds, schedule_hover_popup_hide, schedule_main_window_placement,
-    schedule_pin_sticker_window_config, schedule_transient_tray_popup_config,
+    schedule_pin_sticker_window_bind, schedule_transient_tray_popup_config,
 };
 use crate::shell::hover_preview::{
     HOVER_CARD_GAP, HOVER_POPUP_CANVAS_HEIGHT, HOVER_POPUP_CANVAS_WIDTH, HoverPreviewPopupView,
@@ -173,9 +174,14 @@ impl ShellController {
                 .hide_from_screen_capture;
             let platform = Arc::clone(&self.runtime.platform);
             let mut capsule_bounds = None;
+            let mut refreshed_native = self.main_native_handle;
             let alive = handle
                 .update(cx, |_, window, cx| {
-                    platform.window_frame.remember_main_window();
+                    if let Some(h) =
+                        bind_gpui_frame_window_role(&platform, WindowRole::Main, window)
+                    {
+                        refreshed_native = Some(h);
+                    }
                     let _ = platform
                         .window_frame
                         .set_main_window_capture_protection(hide_capture);
@@ -189,6 +195,7 @@ impl ShellController {
                 })
                 .is_ok();
             if alive {
+                self.main_native_handle = refreshed_native;
                 self.main_window_hidden = false;
                 self.pending_open_standby = false;
                 schedule_main_window_placement(
@@ -198,6 +205,7 @@ impl ShellController {
                     Some(MainWindowShowAction::ShowNoActivate {
                         keep_topmost: true,
                         passive_epoch: 0,
+                        main_native_handle: self.main_native_handle,
                     }),
                     cx,
                 );
@@ -205,7 +213,7 @@ impl ShellController {
             }
             self.active_window = None;
             self.main_window_hidden = false;
-            self.runtime.platform.window_frame.reset_main_window();
+            self.unbind_main_window_handle();
         }
 
         self.park_initial_capsule_standby(cx);
@@ -220,7 +228,7 @@ impl ShellController {
                 window.remove_window();
             });
         }
-        self.runtime.platform.window_focus.reset_tray_popup_window();
+        self.unbind_tray_menu_handle();
     }
 
     pub(super) fn handle_tray_command(&mut self, command: TrayMenuCommand, cx: &mut App) {
@@ -336,10 +344,7 @@ impl ShellController {
                     window.remove_window();
                 });
             }
-            self.runtime
-                .platform
-                .window_focus
-                .reset_hover_preview_window();
+            self.unbind_hover_preview_handle();
         }
     }
 
@@ -405,10 +410,7 @@ impl ShellController {
                 window.remove_window();
             });
         }
-        self.runtime
-            .platform
-            .window_focus
-            .reset_hover_preview_window();
+        self.unbind_hover_preview_handle();
     }
 
     pub(super) fn request_hover_preview(
@@ -740,7 +742,7 @@ impl ShellController {
             }
             self.hover_preview_window = None;
             self.hover_preview_visible = false;
-            platform.window_focus.reset_hover_preview_window();
+            self.unbind_hover_preview_handle();
         }
 
         if self.hover_preview_opening {
@@ -807,6 +809,8 @@ impl ShellController {
         let built_view_slot: Rc<RefCell<Option<Entity<HoverPreviewPopupView>>>> =
             Rc::new(RefCell::new(None));
         let built_view_capture = Rc::clone(&built_view_slot);
+        let opened_native_slot: Rc<Cell<Option<NativeWindowHandle>>> = Rc::new(Cell::new(None));
+        let opened_native_writer = Rc::clone(&opened_native_slot);
         let initial_spec = HoverPreviewSpec {
             content,
             geometry: geom,
@@ -815,7 +819,11 @@ impl ShellController {
         };
         cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
         let open_task = cx.open_window(options, move |window, cx| {
-            plat_register.window_focus.register_hover_preview_window();
+            opened_native_writer.set(bind_gpui_popup_window_role(
+                &plat_register,
+                WindowRole::HoverPreview,
+                window,
+            ));
             let view = cx.new(|cx| {
                 HoverPreviewPopupView::new(runtime, initial_spec, hover_op_gen, window, cx)
             });
@@ -827,6 +835,7 @@ impl ShellController {
         cx.spawn(async move |cx| {
             let opened = open_task.await;
             let built_view = built_view_slot.borrow_mut().take();
+            let opened_native = opened_native_slot.get();
             cx.update(|cx| {
                 let Some(ctrl) = weak_ctrl.upgrade() else {
                     if let Ok(handle) = opened {
@@ -834,6 +843,11 @@ impl ShellController {
                         let _ = any.update(cx, |_, window, _| {
                             window.remove_window();
                         });
+                    }
+                    if let Some(h) = opened_native {
+                        platform
+                            .window_focus
+                            .unbind_popup_window_role(WindowRole::HoverPreview, Some(h));
                     }
                     return;
                 };
@@ -850,9 +864,19 @@ impl ShellController {
                         let _ = any_handle.update(cx, |_, window, _| {
                             window.remove_window();
                         });
-                        platform.window_focus.reset_hover_preview_window();
+                        if let Some(h) = opened_native {
+                            platform
+                                .window_focus
+                                .unbind_popup_window_role(WindowRole::HoverPreview, Some(h));
+                        }
                         return;
                     }
+                    if let Some(h) = opened_native {
+                        platform
+                            .window_focus
+                            .bind_popup_window_role(WindowRole::HoverPreview, h);
+                    }
+                    shell.hover_preview_native_handle = opened_native;
                     let live_main_rect = platform.window_frame.main_window_visual_rect();
                     let live_work_area = platform.display.main_window_monitor_work_area();
                     let effective_on_left = if let Some(main_rect) = live_main_rect {
@@ -957,9 +981,15 @@ impl ShellController {
         let tx = self.tray_menu_tx.clone();
         let wake_tray = Rc::clone(&self.wake_drain);
         let plat_register = Arc::clone(&platform);
+        let opened_native_slot: Rc<Cell<Option<NativeWindowHandle>>> = Rc::new(Cell::new(None));
+        let opened_native_writer = Rc::clone(&opened_native_slot);
         cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
         let open_task = cx.open_window(options, move |window, cx| {
-            plat_register.window_focus.register_tray_popup_window();
+            opened_native_writer.set(bind_gpui_popup_window_role(
+                &plat_register,
+                WindowRole::TrayMenu,
+                window,
+            ));
             let scale = window.scale_factor();
             let phys_w = (menu_w * scale).round() as i32;
             let phys_h = (menu_h * scale).round() as i32;
@@ -990,6 +1020,7 @@ impl ShellController {
         let weak_ctrl = self.weak_self.clone();
         cx.spawn(async move |cx| {
             let opened = open_task.await;
+            let opened_native = opened_native_slot.get();
             cx.update(|cx| {
                 let Some(ctrl) = weak_ctrl.upgrade() else {
                     if let Ok(handle) = opened {
@@ -997,6 +1028,11 @@ impl ShellController {
                         let _ = any.update(cx, |_, window, _| {
                             window.remove_window();
                         });
+                    }
+                    if let Some(h) = opened_native {
+                        platform
+                            .window_focus
+                            .unbind_popup_window_role(WindowRole::TrayMenu, Some(h));
                     }
                     return;
                 };
@@ -1008,15 +1044,31 @@ impl ShellController {
                             window.remove_window();
                         });
                     }
+                    if let Some(h) = opened_native {
+                        platform
+                            .window_focus
+                            .unbind_popup_window_role(WindowRole::TrayMenu, Some(h));
+                    }
                     return;
                 }
                 shell.tray_menu_opening = false;
                 match opened {
                     Ok(handle) => {
+                        if let Some(h) = opened_native {
+                            platform
+                                .window_focus
+                                .bind_popup_window_role(WindowRole::TrayMenu, h);
+                        }
+                        shell.tray_menu_native_handle = opened_native;
                         shell.last_any_mouse_down = platform.input.is_any_mouse_button_down();
                         shell.tray_menu_window = Some((handle.into(), Instant::now()));
                     }
                     Err(err) => {
+                        if let Some(h) = opened_native {
+                            platform
+                                .window_focus
+                                .unbind_popup_window_role(WindowRole::TrayMenu, Some(h));
+                        }
                         tracing::warn!(error = %err, "failed to open custom tray context menu");
                     }
                 }
@@ -1103,15 +1155,20 @@ impl ShellController {
         };
 
         let runtime = Rc::clone(&self.runtime);
+        let platform = Arc::clone(&self.runtime.platform);
         let close_tx = self.pin_close_tx.clone();
         let wake = Rc::clone(&self.wake_drain);
         let built_view_slot: Rc<RefCell<Option<Entity<PinStickerView>>>> =
             Rc::new(RefCell::new(None));
         let built_view_capture = Rc::clone(&built_view_slot);
+        let opened_native_slot: Rc<Cell<Option<NativeWindowHandle>>> = Rc::new(Cell::new(None));
+        let opened_native_writer = Rc::clone(&opened_native_slot);
 
         cbx_ui_primitives::ensure_embedded_fonts_registered(cx);
         let open_task = cx.open_window(options, move |window, cx| {
-            schedule_pin_sticker_window_config(cx);
+            let native = extract_native_window_handle(window);
+            opened_native_writer.set(native);
+            schedule_pin_sticker_window_bind(native, cx);
             let on_close = Rc::new(move |sid: u64, _cx: &mut App| {
                 let _ = close_tx.send(sid);
                 wake();
@@ -1125,6 +1182,7 @@ impl ShellController {
         cx.spawn(async move |cx| {
             let opened = open_task.await;
             let built_view = built_view_slot.borrow_mut().take();
+            let opened_native = opened_native_slot.get();
             cx.update(|cx| {
                 let Some(ctrl) = weak_ctrl.upgrade() else {
                     if let Ok(handle) = opened {
@@ -1133,21 +1191,39 @@ impl ShellController {
                             window.remove_window();
                         });
                     }
+                    if let Some(h) = opened_native {
+                        platform
+                            .window_frame
+                            .unbind_window_role(WindowRole::PinSticker, Some(h));
+                    }
                     return;
                 };
                 let mut shell = ctrl.borrow_mut();
                 match (opened, built_view) {
                     (Ok(handle), Some(view)) => {
-                        shell.pin_stickers.push((sticker_id, handle.into(), view));
-                        schedule_pin_sticker_window_config(cx);
+                        shell
+                            .pin_stickers
+                            .push((sticker_id, handle.into(), opened_native, view));
+                        schedule_pin_sticker_window_bind(opened_native, cx);
                         if shell.runtime.snapshot_config().portable.pin_hide_panel_after_pin {
                             shell.handle_after_paste(cx);
                         }
                     }
                     (Err(err), _) => {
+                        if let Some(h) = opened_native {
+                            platform
+                                .window_frame
+                                .unbind_window_role(WindowRole::PinSticker, Some(h));
+                        }
                         tracing::warn!(error = %err, "failed to open pinned desktop sticker window");
                     }
-                    (Ok(_), None) => {}
+                    (Ok(_), None) => {
+                        if let Some(h) = opened_native {
+                            platform
+                                .window_frame
+                                .unbind_window_role(WindowRole::PinSticker, Some(h));
+                        }
+                    }
                 }
             });
         })
@@ -1155,13 +1231,20 @@ impl ShellController {
     }
 
     pub(super) fn sync_pin_stickers_theme(&mut self, cx: &mut App) {
-        self.pin_stickers.retain(|(_, handle, view)| {
+        let platform = Arc::clone(&self.runtime.platform);
+        self.pin_stickers.retain(|(_, handle, native, view)| {
             let view = view.clone();
-            handle
+            let alive = handle
                 .update(cx, |_, window, cx| {
                     view.update(cx, |v, cx| v.sync_theme(window, cx));
                 })
-                .is_ok()
+                .is_ok();
+            if !alive && let Some(h) = *native {
+                platform
+                    .window_frame
+                    .unbind_window_role(WindowRole::PinSticker, Some(h));
+            }
+            alive
         });
     }
 
@@ -1171,28 +1254,42 @@ impl ShellController {
             return;
         }
         let runtime = Rc::clone(&self.runtime);
-        self.pin_stickers.retain(|(_, handle, view)| {
+        self.pin_stickers.retain(|(_, handle, native, view)| {
             let item_id = view.read(cx).item_id();
-            let Ok(latest) = runtime.engine.load_cold_clip(item_id) else {
-                return handle.update(cx, |_, _, _| {}).is_ok();
+            let alive = if let Ok(latest) = runtime.engine.load_cold_clip(item_id) {
+                let view = view.clone();
+                handle
+                    .update(cx, |_, window, cx| {
+                        view.update(cx, |v, cx| {
+                            let _ = v.refresh_from_item(latest, window, cx);
+                        });
+                    })
+                    .is_ok()
+            } else {
+                handle.update(cx, |_, _, _| {}).is_ok()
             };
-            let view = view.clone();
-            handle
-                .update(cx, |_, window, cx| {
-                    view.update(cx, |v, cx| {
-                        let _ = v.refresh_from_item(latest, window, cx);
-                    });
-                })
-                .is_ok()
+            if !alive && let Some(h) = *native {
+                runtime
+                    .platform
+                    .window_frame
+                    .unbind_window_role(WindowRole::PinSticker, Some(h));
+            }
+            alive
         });
     }
 
     pub(super) fn close_all_pin_stickers(&mut self, cx: &mut App) {
-        for (_, handle, view) in self.pin_stickers.drain(..) {
+        for (_, handle, native, view) in self.pin_stickers.drain(..) {
             let _ = handle.update(cx, |_, window, cx| {
                 view.update(cx, |v, cx| v.release_gpu_resources(Some(window), cx));
                 window.remove_window();
             });
+            if let Some(h) = native {
+                self.runtime
+                    .platform
+                    .window_frame
+                    .unbind_window_role(WindowRole::PinSticker, Some(h));
+            }
         }
     }
 }

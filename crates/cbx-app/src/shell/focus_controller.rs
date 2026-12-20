@@ -12,12 +12,11 @@ use cbx_shell_fsm::{
     DEEP_IDLE_POST_TEARDOWN_TRIM_DELAY_MS, DeepIdleWindowTeardownInput,
     FOREGROUND_LOCK_CLICK_GRACE_MS, IdleReclaimTier, MouseHoldOutcome,
     PASSIVE_OVERLAY_ANCHOR_SWITCH_GRACE_MS, PASSIVE_OVERLAY_OUTSIDE_CLICK_GRACE_MS, PanelFocusMode,
-    PassiveOverlayDismissInput, TransientPopoverPollInput, UnfocusedDismissDecision,
-    UnfocusedPanelDismissInput, compute_standby_poll_interval, evaluate_unfocused_panel_dismiss,
-    merge_panel_cursor_coverage, next_idle_reclaim_tier, resolve_visible_panel_topmost,
-    should_close_tray_menu, should_dismiss_passive_overlay,
+    PassiveOverlayPollDecision, PassiveOverlayPollInput, TransientPopoverPollInput,
+    UnfocusedDismissDecision, UnfocusedPanelDismissInput, compute_standby_poll_interval,
+    evaluate_passive_overlay_poll, evaluate_unfocused_panel_dismiss, merge_panel_cursor_coverage,
+    next_idle_reclaim_tier, resolve_visible_panel_topmost, should_close_tray_menu,
     should_dismiss_transient_popovers_on_poll, should_promote_hover_expanded_to_focused,
-    should_release_passive_overlay_key_on_external_activity,
     should_reset_idle_reclaim_on_history_change, should_restore_main_focus_from_hover_preview,
     should_run_standby_background_trim, should_teardown_hidden_main_window_on_deep_idle,
 };
@@ -352,7 +351,7 @@ impl ShellController {
                 window.remove_window();
             });
         }
-        self.runtime.platform.window_frame.reset_main_window();
+        self.unbind_main_window_handle();
 
         let weak_ctrl = self.weak_self.clone();
         cx.spawn(async move |cx| {
@@ -431,16 +430,25 @@ impl ShellController {
         if !is_favorite {
             self.dismiss_panel_explicitly(420, cx);
         } else {
-            self.runtime.platform.input.disarm_passive_overlay_capture();
-            self.runtime
-                .platform
-                .window_frame
-                .set_main_window_no_activate_click(false);
-            self.last_window_focused = false;
-            self.passive_anchor_target = None;
+            self.enter_pinned_bystander();
         }
         // Stage 2: Launch background foreground verification and synthetic paste injection if queued.
         self.runtime.dispatch_pending_auto_paste();
+    }
+
+    /// Transitions an explicitly pinned visible panel into [`PanelFocusMode::PinnedBystander`]:
+    /// disarms passive keyboard interception so 100% of keystrokes flow to the external foreground
+    /// app, while re-enabling normal activating clicks if the user clicks back onto the panel.
+    pub(super) fn enter_pinned_bystander(&mut self) {
+        self.runtime.platform.input.disarm_passive_overlay_capture();
+        self.runtime
+            .platform
+            .window_frame
+            .set_main_window_no_activate_click(false);
+        self.panel_focus_mode = PanelFocusMode::PinnedBystander;
+        self.passive_anchor_target = None;
+        self.last_window_focused = false;
+        self.blur_started_at = None;
     }
 
     /// Promotes the visible history panel from [`PanelFocusMode::PassiveOverlay`] into
@@ -670,8 +678,7 @@ impl ShellController {
         let Some((handle, opened_at)) = self.tray_menu_window else {
             return;
         };
-        let platform = &self.runtime.platform;
-        let any_mouse_down = platform.input.is_any_mouse_button_down();
+        let any_mouse_down = self.runtime.platform.input.is_any_mouse_button_down();
         let mouse_just_pressed = any_mouse_down && !self.last_any_mouse_down;
         self.last_any_mouse_down = any_mouse_down;
 
@@ -683,9 +690,10 @@ impl ShellController {
             .is_ok();
         if !ok {
             self.tray_menu_window = None;
-            platform.window_focus.reset_tray_popup_window();
+            self.unbind_tray_menu_handle();
             return;
         }
+        let platform = &self.runtime.platform;
 
         let elapsed = opened_at.elapsed();
         let strict_os_fg = uses_strict_os_foreground_focus();
@@ -811,6 +819,7 @@ impl ShellController {
             ws_closing_to_idle,
             on_settings,
             window_pinned,
+            mut ws_transient_exempt,
         ) = {
             let ws = view.read(cx);
             (
@@ -821,7 +830,8 @@ impl ShellController {
                 ws.hover_expanded_panel,
                 ws.shell_morph.is_some_and(|m| m.is_closing_to_idle()),
                 ws.is_on_settings(),
-                ws.is_window_pinned(),
+                ws.is_effectively_window_pinned(cx),
+                ws.is_transient_hold_exempt(cx),
             )
         };
 
@@ -874,9 +884,6 @@ impl ShellController {
             })
             .detach();
         }
-        if os_fg {
-            self.runtime.platform.window_frame.remember_main_window();
-        }
         let now_focused = {
             let need_window_update =
                 needs_window_active_poll(hover_state_changed, capsule_timer_pending, os_fg);
@@ -885,7 +892,9 @@ impl ShellController {
                 let ok = handle
                     .update(cx, |_, window, cx| {
                         main_active = window.is_window_active();
-                        blur_exempt = view.read(cx).is_blur_exempt(cx) || context_popup_present;
+                        let ws_ref = view.read(cx);
+                        ws_transient_exempt = ws_ref.is_transient_hold_exempt(cx);
+                        blur_exempt = ws_ref.is_blur_exempt(cx) || context_popup_present;
                         if hover_state_changed || capsule_timer_pending {
                             view.update(cx, |ws, cx| {
                                 left_window =
@@ -897,6 +906,7 @@ impl ShellController {
                 if !ok {
                     self.active_window = None;
                     self.main_window_hidden = false;
+                    self.unbind_main_window_handle();
                     if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
                         sm.mark_hidden();
                     }
@@ -968,7 +978,10 @@ impl ShellController {
             {
                 (
                     true,
-                    self.runtime.platform.window_focus.is_foreground_window(tok),
+                    self.runtime
+                        .platform
+                        .window_focus
+                        .is_anchor_context_foreground(tok),
                 )
             }
             Some(_) => (true, true),
@@ -1046,6 +1059,9 @@ impl ShellController {
                     self.last_window_focused = true;
                 }
             } else {
+                if self.panel_focus_mode == PanelFocusMode::PinnedBystander {
+                    self.panel_focus_mode = PanelFocusMode::ActiveInput;
+                }
                 if !self.last_window_focused {
                     self.last_window_focused = true;
                     let allow_expand = !in_capsule
@@ -1072,11 +1088,17 @@ impl ShellController {
                     now.duration_since(opened)
                         >= Duration::from_millis(PASSIVE_OVERLAY_OUTSIDE_CLICK_GRACE_MS)
                 });
-                let dismiss_input = PassiveOverlayDismissInput {
+                let transient_blur_exempt = ws_transient_exempt
+                    || context_popup_present
+                    || resize_armed
+                    || is_blind_dragging()
+                    || is_hotkey_held();
+                match evaluate_passive_overlay_poll(PassiveOverlayPollInput {
                     in_capsule,
                     closing_to_idle: ws_closing_to_idle,
                     hover_expanded: ws_hover_expanded,
-                    blur_exempt,
+                    window_pinned,
+                    transient_blur_exempt,
                     on_settings,
                     in_open_blur_suppress_window,
                     clicked_outside,
@@ -1084,24 +1106,20 @@ impl ShellController {
                     has_anchor_target,
                     anchor_still_foreground,
                     anchor_switch_grace_elapsed,
-                };
-                if should_dismiss_passive_overlay(dismiss_input) {
-                    self.runtime.platform.input.disarm_passive_overlay_capture();
-                    self.passive_anchor_target = None;
-                    if effective_blur_behavior(&cfg) == WindowBlurBehavior::DockRightCapsule {
-                        self.enter_standby_for_config(cx);
-                    } else {
-                        self.hide_panel(cx);
+                }) {
+                    PassiveOverlayPollDecision::KeepPassiveHooked => {}
+                    PassiveOverlayPollDecision::YieldPinnedToBystander => {
+                        self.enter_pinned_bystander();
                     }
-                } else if should_release_passive_overlay_key_on_external_activity(dismiss_input) {
-                    self.runtime.platform.input.disarm_passive_overlay_capture();
-                    self.runtime
-                        .platform
-                        .window_frame
-                        .set_main_window_no_activate_click(false);
-                    self.panel_focus_mode = PanelFocusMode::ActiveInput;
-                    self.passive_anchor_target = None;
-                    self.last_window_focused = false;
+                    PassiveOverlayPollDecision::DismissToStandby => {
+                        self.runtime.platform.input.disarm_passive_overlay_capture();
+                        self.passive_anchor_target = None;
+                        if effective_blur_behavior(&cfg) == WindowBlurBehavior::DockRightCapsule {
+                            self.enter_standby_for_config(cx);
+                        } else {
+                            self.hide_panel(cx);
+                        }
+                    }
                 }
                 return;
             }

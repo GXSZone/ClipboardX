@@ -16,6 +16,8 @@ mod headless_context_menu_tests;
 #[cfg(test)]
 mod headless_focus_tests;
 #[cfg(test)]
+mod headless_passive_overlay_tests;
+#[cfg(test)]
 mod headless_preview_and_batch_tests;
 #[cfg(test)]
 mod headless_preview_loader_tests;
@@ -262,6 +264,8 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
         let compositor = cx.compositor_name().to_owned();
         let active_handle: Rc<std::cell::RefCell<Option<gpui_kit::AnyWindowHandle>>> =
             Rc::new(std::cell::RefCell::new(None));
+        let active_native: Rc<std::cell::Cell<Option<cbx_model::NativeWindowHandle>>> =
+            Rc::new(std::cell::Cell::new(None));
         let finish_once = Arc::new(AtomicBool::new(false));
         let finish = {
             let finish_once = Arc::clone(&finish_once);
@@ -269,6 +273,7 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
             let completed = Arc::clone(&completed_in_app);
             let rt = Rc::clone(&runtime);
             let active_handle = Rc::clone(&active_handle);
+            let active_native = Rc::clone(&active_native);
             Rc::new(move |cx: &mut gpui_kit::App| {
                 if finish_once.swap(true, Ordering::AcqRel) {
                     return;
@@ -278,7 +283,11 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
                         window.remove_window();
                     });
                 }
-                rt.platform.window_frame.reset_main_window();
+                if let Some(expected) = active_native.take() {
+                    rt.platform
+                        .window_frame
+                        .unbind_window_role(WindowRole::Main, Some(expected));
+                }
                 rt.shutdown_gracefully();
                 rt.engine.shutdown();
                 ok_flag.store(true, Ordering::Release);
@@ -291,20 +300,28 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
         // lifecycles on live native windows.
         let finish_cycle = Rc::clone(&finish);
         let active_for_cycle = Rc::clone(&active_handle);
+        let native_for_cycle = Rc::clone(&active_native);
         let rt_for_cycle = Rc::clone(&runtime);
         let completed_fail = Arc::clone(&completed_in_app);
         cx.spawn(async move |cx| {
             let rt_first = Rc::clone(&rt_for_cycle);
-            let frame_first = Arc::clone(&rt_for_cycle.platform.window_frame);
+            let native_first = Rc::clone(&native_for_cycle);
             let first_task = cx.update(|cx| {
                 ensure_embedded_fonts_registered(cx);
                 cx.open_window(make_smoke_options(&compositor), move |window, cx| {
-                    frame_first.remember_main_window();
+                    native_first.set(crate::platform_bridge::bind_gpui_frame_window_role(
+                        &rt_first.platform,
+                        WindowRole::Main,
+                        window,
+                    ));
                     let scale = window.scale_factor().max(0.5);
-                    frame_first.configure_custom_shadow_window(
-                        (window_shadow_margin() * scale).round() as i32,
-                        (LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
-                    );
+                    rt_first
+                        .platform
+                        .window_frame
+                        .configure_custom_shadow_window(
+                            (window_shadow_margin() * scale).round() as i32,
+                            (LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
+                        );
                     let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt_first, window, cx));
                     mount_borderless_window_root(view, LayoutSpec::WINDOW_RADIUS, window, cx)
                 })
@@ -351,7 +368,12 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
                         window.remove_window();
                     });
                 }
-                rt_for_cycle.platform.window_frame.reset_main_window();
+                if let Some(expected) = native_for_cycle.take() {
+                    rt_for_cycle
+                        .platform
+                        .window_frame
+                        .unbind_window_role(WindowRole::Main, Some(expected));
+                }
             });
 
             cx.background_executor()
@@ -369,15 +391,22 @@ fn run_smoke_test(data_dir_override: Option<PathBuf>) -> ExitCode {
 
             let second_task = cx.update(|cx| {
                 let rt_second = Rc::clone(&rt_for_cycle);
-                let frame_second = Arc::clone(&rt_for_cycle.platform.window_frame);
+                let native_second = Rc::clone(&native_for_cycle);
                 let comp = cx.compositor_name().to_owned();
                 cx.open_window(make_smoke_options(&comp), move |window, cx| {
-                    frame_second.remember_main_window();
+                    native_second.set(crate::platform_bridge::bind_gpui_frame_window_role(
+                        &rt_second.platform,
+                        WindowRole::Main,
+                        window,
+                    ));
                     let scale = window.scale_factor().max(0.5);
-                    frame_second.configure_custom_shadow_window(
-                        (window_shadow_margin() * scale).round() as i32,
-                        (LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
-                    );
+                    rt_second
+                        .platform
+                        .window_frame
+                        .configure_custom_shadow_window(
+                            (window_shadow_margin() * scale).round() as i32,
+                            (LayoutSpec::WINDOW_RADIUS * scale).round() as i32,
+                        );
                     let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt_second, window, cx));
                     mount_borderless_window_root(view, LayoutSpec::WINDOW_RADIUS, window, cx)
                 })
@@ -488,9 +517,6 @@ fn run_ephemeral_ui_worker(worker_args: daemon::UiWorkerLaunchArgs) -> ExitCode 
     let initial_settings = worker_args.initial_settings_tab;
     build_gpui_application().run(move |cx| {
         init_gpui_kit_with_fonts(cx);
-        if should_remember_window_on_launch() {
-            runtime.platform.window_frame.remember_main_window();
-        }
         runtime.emit_startup_migration_toast_if_any();
         ShellController::start_with_initial_settings(runtime, false, initial_settings, cx);
     });
@@ -673,9 +699,6 @@ fn main() -> ExitCode {
     build_gpui_application().run(move |cx| {
         init_gpui_kit_with_fonts(cx);
         runtime.init_desktop_integrations();
-        if should_remember_window_on_launch() {
-            runtime.platform.window_frame.remember_main_window();
-        }
         runtime.emit_startup_migration_toast_if_any();
         ShellController::start(runtime, start_minimized, cx);
         launch::confirm_startup(&mut startup_guard, &platform.system, recovery_notice);

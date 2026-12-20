@@ -1,6 +1,6 @@
 //! Shared Win32 window-handle liveness, DPI discovery, DWM non-client frame suppression,
 //! per-HWND `WNDPROC` subclass chaining, monitor work-area queries, RAII handle/thread-input
-//! guards, and main-window role resolution.
+//! guards, and deterministic main-window role resolution.
 
 use std::sync::OnceLock;
 use std::sync::atomic::{AtomicBool, Ordering};
@@ -20,15 +20,14 @@ use windows::Win32::Graphics::Gdi::{
 };
 use windows::Win32::System::LibraryLoader::{GetModuleHandleW, GetProcAddress, LoadLibraryW};
 use windows::Win32::System::Threading::AttachThreadInput;
-use windows::Win32::UI::Input::KeyboardAndMouse::{GetActiveWindow, GetAsyncKeyState};
+use windows::Win32::UI::Input::KeyboardAndMouse::GetAsyncKeyState;
 use windows::Win32::UI::WindowsAndMessaging::{
-    CallWindowProcW, DefWindowProcW, EnumWindows, GWL_EXSTYLE, GWL_STYLE, GWLP_WNDPROC,
-    GetClientRect, GetCursorPos, GetForegroundWindow, GetWindowLongPtrW, GetWindowRect,
-    GetWindowThreadProcessId, IsWindow, IsWindowVisible, SetWindowDisplayAffinity,
+    CallWindowProcW, DefWindowProcW, GWL_EXSTYLE, GWLP_WNDPROC, GetClientRect, GetCursorPos,
+    GetWindowLongPtrW, GetWindowRect, IsWindow, IsWindowVisible, SetWindowDisplayAffinity,
     SetWindowLongPtrW, WDA_EXCLUDEFROMCAPTURE, WDA_NONE, WINDOW_DISPLAY_AFFINITY, WM_NCDESTROY,
-    WNDPROC, WS_CAPTION, WS_EX_LAYERED, WS_EX_NOACTIVATE, WS_POPUP,
+    WNDPROC, WS_EX_NOACTIVATE,
 };
-use windows::core::{BOOL, PCSTR, PCWSTR};
+use windows::core::{PCSTR, PCWSTR};
 
 /// Encodes a UTF-8 string into a NUL-terminated UTF-16 buffer stripping embedded NUL code units.
 pub(crate) fn encode_utf16_nul(text: &str) -> Vec<u16> {
@@ -172,78 +171,14 @@ pub(crate) fn is_hwnd_live(raw: usize) -> bool {
     unsafe { IsWindow(Some(hwnd)).as_bool() }
 }
 
-pub(crate) fn is_layered_window(hwnd: HWND) -> bool {
-    // SAFETY: `GetWindowLongPtrW` is a read-only extended style query on `hwnd`.
-    unsafe { (GetWindowLongPtrW(hwnd, GWL_EXSTYLE) & WS_EX_LAYERED.0 as isize) != 0 }
-}
-
-pub(crate) fn is_substantial_live_hwnd(hwnd: HWND) -> bool {
-    // SAFETY: `IsWindow` and `GetWindowRect` are read-only Win32 queries.
-    unsafe {
-        if !IsWindow(Some(hwnd)).as_bool() {
-            return false;
-        }
-        let mut rect = RECT::default();
-        if GetWindowRect(hwnd, &mut rect).is_err() {
-            return false;
-        }
-        (rect.right - rect.left) >= 30 && (rect.bottom - rect.top) >= 30
+/// Lock-free O(1) Win32 visibility check on an explicit `HWND` token, safe inside `WH_KEYBOARD_LL`.
+pub(crate) fn is_hwnd_currently_visible_lock_free(raw: usize) -> bool {
+    if raw == 0 {
+        return false;
     }
-}
-
-/// Pure filter distinguishing a real not-yet-shown borderless GPUI `WindowKind::PopUp` window
-/// (`WS_POPUP` without `WS_CAPTION` and a real `>= 30x30` client area) from auxiliary hidden
-/// message/lifecycle/tray-host windows (e.g. `WS_OVERLAPPED` or zero-client-area pump windows).
-pub(crate) const fn is_hidden_borderless_popup_candidate(
-    style: u32,
-    client_w: i32,
-    client_h: i32,
-) -> bool {
-    (style & WS_POPUP.0) != 0 && (style & WS_CAPTION.0) == 0 && client_w >= 30 && client_h >= 30
-}
-
-/// Returns the client area (`w * h`) when `hwnd` is a live, not-yet-shown borderless GPUI popup
-/// window (`WS_POPUP`, no `WS_CAPTION`, client rect `>= 30x30`), rejecting hidden auxiliary
-/// message/lifecycle/tray windows.
-pub(crate) fn is_substantial_hidden_popup_hwnd(hwnd: HWND) -> Option<i64> {
-    // SAFETY: `IsWindow`, `GetWindowLongPtrW`, and `GetClientRect` are read-only Win32 queries.
-    unsafe {
-        if !IsWindow(Some(hwnd)).as_bool() {
-            return None;
-        }
-        let style = GetWindowLongPtrW(hwnd, GWL_STYLE) as u32;
-        let mut cr = RECT::default();
-        if GetClientRect(hwnd, &mut cr).is_err() {
-            return None;
-        }
-        let cw = cr.right - cr.left;
-        let ch = cr.bottom - cr.top;
-        if is_hidden_borderless_popup_candidate(style, cw, ch) {
-            Some(i64::from(cw) * i64::from(ch))
-        } else {
-            None
-        }
-    }
-}
-
-pub(crate) fn is_substantial_visible_hwnd(hwnd: HWND) -> Option<i64> {
-    // SAFETY: `IsWindow`, `IsWindowVisible`, and `GetWindowRect` are read-only Win32 queries.
-    unsafe {
-        if !IsWindow(Some(hwnd)).as_bool() || !IsWindowVisible(hwnd).as_bool() {
-            return None;
-        }
-        let mut rect = RECT::default();
-        if GetWindowRect(hwnd, &mut rect).is_err() {
-            return None;
-        }
-        let w = rect.right - rect.left;
-        let h = rect.bottom - rect.top;
-        if w >= 30 && h >= 30 {
-            Some(i64::from(w) * i64::from(h))
-        } else {
-            None
-        }
-    }
+    let hwnd = HWND(raw as *mut core::ffi::c_void);
+    // SAFETY: `IsWindow` and `IsWindowVisible` are thread-safe read-only Win32 kernel queries.
+    unsafe { IsWindow(Some(hwnd)).as_bool() && IsWindowVisible(hwnd).as_bool() }
 }
 
 pub(crate) fn non_client_size_delta(hwnd: HWND) -> (i32, i32) {
@@ -292,156 +227,38 @@ pub(crate) fn apply_no_activate_exstyle(hwnd: HWND, enabled: bool) {
     }
 }
 
-pub(crate) fn register_main_hwnd(raw: usize) {
+/// Deterministically binds `raw` as `WindowRole::Main` without `EnumWindows` scanning.
+pub(crate) fn bind_main_hwnd(raw: usize) {
+    if raw == 0 {
+        return;
+    }
     global_window_roles().register(WindowRole::Main, raw);
-    let hwnd = HWND(raw as *mut core::ffi::c_void);
-    if global_window_chrome().desired_capture_protection() {
-        let _ = apply_capture_protection_to_hwnd(hwnd, true);
-    }
-    apply_no_activate_exstyle(hwnd, is_no_activate_click_mode());
-}
-
-/// Selects the authoritative main window candidate from a Win32 `EnumWindows` pass, preferring
-/// the largest substantial visible top-level window and falling back to the largest substantial
-/// live (not-yet-shown) top-level window during non-activating cold startup.
-pub(crate) const fn select_best_main_hwnd_candidate(
-    best_visible: usize,
-    best_hidden: usize,
-) -> Option<usize> {
-    if best_visible != 0 {
-        Some(best_visible)
-    } else if best_hidden != 0 {
-        Some(best_hidden)
-    } else {
-        None
+    if is_hwnd_live(raw) {
+        let hwnd = HWND(raw as *mut core::ffi::c_void);
+        if global_window_chrome().desired_capture_protection() {
+            let _ = apply_capture_protection_to_hwnd(hwnd, true);
+        }
+        apply_no_activate_exstyle(hwnd, is_no_activate_click_mode());
     }
 }
 
-/// Discovers and registers the current process's main floating window handle under `WindowRole::Main`.
-pub(crate) fn remember_main_window_hwnd() {
-    let roles = global_window_roles();
-    let cached = roles.get(WindowRole::Main);
-    if cached != 0 {
-        let cached_hwnd = HWND(cached as *mut core::ffi::c_void);
-        if !roles.is_reserved_for_other_role(cached, WindowRole::Main)
-            && is_substantial_live_hwnd(cached_hwnd)
-        {
-            return;
-        }
-        roles.unregister(WindowRole::Main);
-    }
-
-    let self_pid = std::process::id();
-
-    // SAFETY: Queries the active/foreground window of the current process and validates
-    // process ownership via `GetWindowThreadProcessId` before caching the HWND.
-    unsafe {
-        let mut hwnd = GetActiveWindow();
-        if hwnd.0.is_null() {
-            hwnd = GetForegroundWindow();
-        }
-        if !hwnd.0.is_null() {
-            let raw = hwnd.0 as usize;
-            if !roles.is_reserved_for_other_role(raw, WindowRole::Main) && !is_layered_window(hwnd)
-            {
-                let mut pid: u32 = 0;
-                GetWindowThreadProcessId(hwnd, Some(&mut pid));
-                if pid == self_pid && is_substantial_visible_hwnd(hwnd).is_some() {
-                    register_main_hwnd(raw);
-                    return;
-                }
-            }
-        }
-    }
-
-    struct MainFinder {
-        self_pid: u32,
-        best_visible_hwnd: usize,
-        best_visible_area: i64,
-        best_hidden_hwnd: usize,
-        best_hidden_area: i64,
-    }
-
-    unsafe extern "system" fn enum_main(hwnd: HWND, lparam: LPARAM) -> BOOL {
-        // SAFETY: `lparam` points to the stack-pinned `MainFinder` for the duration of `EnumWindows`.
-        let finder = unsafe { &mut *(lparam.0 as *mut MainFinder) };
-        let raw = hwnd.0 as usize;
-        if global_window_roles().is_reserved_for_other_role(raw, WindowRole::Main)
-            || is_layered_window(hwnd)
-        {
-            return BOOL(1);
-        }
-        let mut pid: u32 = 0;
-        // SAFETY: `pid` is a valid stack mutable u32.
-        unsafe {
-            GetWindowThreadProcessId(hwnd, Some(&mut pid));
-        }
-        if pid != finder.self_pid {
-            return BOOL(1);
-        }
-        if let Some(area) = is_substantial_visible_hwnd(hwnd) {
-            if area > finder.best_visible_area {
-                finder.best_visible_area = area;
-                finder.best_visible_hwnd = raw;
-            }
-        } else if let Some(area) = is_substantial_hidden_popup_hwnd(hwnd)
-            && area > finder.best_hidden_area
-        {
-            finder.best_hidden_area = area;
-            finder.best_hidden_hwnd = raw;
-        }
-        BOOL(1)
-    }
-
-    let mut finder = MainFinder {
-        self_pid,
-        best_visible_hwnd: 0,
-        best_visible_area: 0,
-        best_hidden_hwnd: 0,
-        best_hidden_area: 0,
-    };
-    // SAFETY: `enum_main` executes synchronously while `finder` lives on the stack.
-    let _ = unsafe {
-        EnumWindows(
-            Some(enum_main),
-            LPARAM(&mut finder as *mut MainFinder as isize),
-        )
-    };
-    if let Some(best) =
-        select_best_main_hwnd_candidate(finder.best_visible_hwnd, finder.best_hidden_hwnd)
-    {
-        register_main_hwnd(best);
-    }
-}
-
-/// Resolves the live `WindowRole::Main` handle without triggering `EnumWindows` auto-discovery.
+/// Resolves the live `WindowRole::Main` handle in O(1) from the lock-free atomic slot.
 pub(crate) fn resolve_registered_main_hwnd() -> Option<HWND> {
     let roles = global_window_roles();
-    let raw = roles.get(WindowRole::Main);
+    let raw = roles.main_handle_lock_free();
     if raw == 0 {
         return None;
     }
     if is_hwnd_live(raw) {
         Some(HWND(raw as *mut core::ffi::c_void))
     } else {
-        roles.unregister(WindowRole::Main);
+        let _ = roles.unbind_role(WindowRole::Main, Some(raw));
         None
     }
 }
 
-/// Returns `true` without `EnumWindows` when the registered main HWND is currently live and visible.
-pub(crate) fn is_registered_main_hwnd_visible() -> bool {
-    resolve_registered_main_hwnd().is_some_and(|hwnd| {
-        // SAFETY: `hwnd` was validated by `is_hwnd_live`; `IsWindowVisible` is a read-only query.
-        unsafe { IsWindowVisible(hwnd).as_bool() }
-    })
-}
-
-/// Resolves the live `WindowRole::Main` handle, running auto-discovery once if currently unset.
+/// Resolves the explicitly bound live `WindowRole::Main` handle (zero heuristic auto-discovery).
 pub(crate) fn resolve_main_hwnd() -> Option<HWND> {
-    if global_window_roles().get(WindowRole::Main) == 0 {
-        remember_main_window_hwnd();
-    }
     resolve_registered_main_hwnd()
 }
 
@@ -665,40 +482,12 @@ pub(crate) unsafe fn forward_to_original_wndproc(
 
 #[cfg(test)]
 mod tests {
-    use windows::Win32::UI::WindowsAndMessaging::{WS_CAPTION, WS_OVERLAPPED, WS_POPUP};
-
-    use super::{is_hidden_borderless_popup_candidate, select_best_main_hwnd_candidate};
+    use super::{is_hwnd_currently_visible_lock_free, is_hwnd_live};
 
     #[test]
-    fn counterexample_cold_start_non_activating_hidden_main_hwnd_is_registered_when_visible_absent()
-    {
-        assert_eq!(select_best_main_hwnd_candidate(0, 0x2048), Some(0x2048));
-        assert_eq!(
-            select_best_main_hwnd_candidate(0x1024, 0x2048),
-            Some(0x1024)
-        );
-        assert_eq!(select_best_main_hwnd_candidate(0, 0), None);
-    }
-
-    #[test]
-    fn counterexample_hidden_hwnd_filter_rejects_lifecycle_and_hotkey_pump_auxiliary_windows() {
-        // Desktop lifecycle host (`WS_OVERLAPPED`, 0x0 client rect despite 136x39 outer frame).
-        assert!(!is_hidden_borderless_popup_candidate(WS_OVERLAPPED.0, 0, 0));
-        assert!(!is_hidden_borderless_popup_candidate(
-            WS_OVERLAPPED.0,
-            136,
-            39
-        ));
-        // Keyboard hook pump window (`WS_POPUP`, 0x0 client rect).
-        assert!(!is_hidden_borderless_popup_candidate(WS_POPUP.0, 0, 0));
-        // Framed dialog (`WS_POPUP | WS_CAPTION`).
-        assert!(!is_hidden_borderless_popup_candidate(
-            WS_POPUP.0 | WS_CAPTION.0,
-            400,
-            300
-        ));
-        // Real borderless GPUI main/popup window prior to `ShowWindow`.
-        assert!(is_hidden_borderless_popup_candidate(WS_POPUP.0, 760, 520));
-        assert!(is_hidden_borderless_popup_candidate(WS_POPUP.0, 236, 296));
+    fn lock_free_hwnd_visibility_and_liveness_reject_zero_and_bogus_handles() {
+        assert!(!is_hwnd_live(0));
+        assert!(!is_hwnd_currently_visible_lock_free(0));
+        assert!(!is_hwnd_currently_visible_lock_free(0xDEAD_BEEF));
     }
 }

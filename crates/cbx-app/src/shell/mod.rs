@@ -27,8 +27,8 @@ use std::sync::{Arc, mpsc};
 use std::time::{Duration, Instant};
 
 use cbx_model::{
-    ForegroundWindowToken, HotkeyEventKind, LayoutSpec, SettingsTab, WindowBlurBehavior,
-    WindowPopupPosition, WindowRole,
+    ForegroundWindowToken, HotkeyEventKind, LayoutSpec, NativeWindowHandle, SettingsTab,
+    WindowBlurBehavior, WindowPopupPosition, WindowRole,
 };
 use cbx_platform::TriggerOutcome;
 use cbx_shell_fsm::{
@@ -45,9 +45,9 @@ use gpui_kit::{AnyWindowHandle, App, AppContext, Entity, WindowBounds, WindowOpt
 use crate::history::{HoverPreviewRequest, HoverPreviewTarget, PanelRequest};
 use crate::image_registry::release_gpu_image;
 use crate::platform_bridge::{
-    apply_borderless_window_chrome, effective_blur_behavior, is_panel_initially_focused,
-    main_panel_window_kind, mount_borderless_window_root, resolve_window_role_app_id,
-    static_capabilities,
+    apply_borderless_window_chrome, bind_gpui_frame_window_role, effective_blur_behavior,
+    is_panel_initially_focused, main_panel_window_kind, mount_borderless_window_root,
+    resolve_window_role_app_id, static_capabilities,
 };
 use crate::runtime::{AppRuntime, UiEvent};
 use crate::shell::capsule::CAPSULE_IDLE_WIDTH;
@@ -97,23 +97,28 @@ pub struct ShellController {
     pub(super) runtime: Rc<AppRuntime>,
     machine: ShellMachine,
     pub(super) active_window: Option<(AnyWindowHandle, Entity<AppWorkspaceView>)>,
+    pub(super) main_native_handle: Option<NativeWindowHandle>,
     pub(super) main_window_hidden: bool,
     pub(super) main_window_opening: bool,
     pub(super) pending_open_settings: Option<SettingsOpenTarget>,
     pub(super) pending_open_standby: bool,
     pub(super) tray_menu_window: Option<(AnyWindowHandle, Instant)>,
+    pub(super) tray_menu_native_handle: Option<NativeWindowHandle>,
     pub(super) tray_menu_opening: bool,
     pub(super) tray_menu_gen: Rc<Cell<u64>>,
     pub(super) context_popup_window: Option<(AnyWindowHandle, Instant)>,
+    pub(super) context_popup_native_handle: Option<NativeWindowHandle>,
     pub(super) context_popup_opening: bool,
     pub(super) context_popup_non_activating: bool,
     pub(super) context_popup_gen: Rc<Cell<u64>>,
     pub(super) context_hover_tracker: ExternalContextHoverTracker,
     pub(super) context_hovered_preview_req: Option<HoverPreviewRequest>,
     pub(super) color_loupe_window: Option<AnyWindowHandle>,
+    pub(super) color_loupe_native_handle: Option<NativeWindowHandle>,
     pub(super) color_loupe_opening: bool,
     pub(super) color_loupe_gen: Rc<Cell<u64>>,
     pub(super) hover_preview_window: Option<(AnyWindowHandle, Entity<HoverPreviewPopupView>)>,
+    pub(super) hover_preview_native_handle: Option<NativeWindowHandle>,
     pub(super) hover_preview_opening: bool,
     pub(super) hover_preview_visible: bool,
     pub(super) hover_preview_active_target: Option<HoverPreviewTarget>,
@@ -128,7 +133,12 @@ pub struct ShellController {
     action_tx: mpsc::Sender<ShellAction>,
     tray_menu_rx: mpsc::Receiver<TrayMenuCommand>,
     pub(super) tray_menu_tx: mpsc::Sender<TrayMenuCommand>,
-    pub(super) pin_stickers: Vec<(u64, AnyWindowHandle, Entity<PinStickerView>)>,
+    pub(super) pin_stickers: Vec<(
+        u64,
+        AnyWindowHandle,
+        Option<NativeWindowHandle>,
+        Entity<PinStickerView>,
+    )>,
     pub(super) pin_sticker_seq: u64,
     pin_close_rx: mpsc::Receiver<u64>,
     pub(super) pin_close_tx: mpsc::Sender<u64>,
@@ -198,23 +208,28 @@ impl ShellController {
             weak_self: Weak::new(),
             runtime,
             active_window: None,
+            main_native_handle: None,
             main_window_hidden: false,
             main_window_opening: false,
             pending_open_settings: None,
             pending_open_standby: false,
             tray_menu_window: None,
+            tray_menu_native_handle: None,
             tray_menu_opening: false,
             tray_menu_gen: Rc::new(Cell::new(0)),
             context_popup_window: None,
+            context_popup_native_handle: None,
             context_popup_opening: false,
             context_popup_non_activating: false,
             context_popup_gen: Rc::new(Cell::new(0)),
             context_hover_tracker: ExternalContextHoverTracker::new(),
             context_hovered_preview_req: None,
             color_loupe_window: None,
+            color_loupe_native_handle: None,
             color_loupe_opening: false,
             color_loupe_gen: Rc::new(Cell::new(0)),
             hover_preview_window: None,
+            hover_preview_native_handle: None,
             hover_preview_opening: false,
             hover_preview_visible: false,
             hover_preview_active_target: None,
@@ -412,6 +427,7 @@ impl ShellController {
             let mut is_favorite = false;
             let mut was_capsule_standby = false;
             let mut live_scale = 1.0_f32;
+            let mut refreshed_native = self.main_native_handle;
             let plat_in_win = Arc::clone(&platform);
             let hide_capture = cfg.portable.hide_from_screen_capture;
 
@@ -490,7 +506,10 @@ impl ShellController {
                         ws.is_focused = false;
                     }
                 });
-                plat_in_win.window_frame.remember_main_window();
+                if let Some(h) = bind_gpui_frame_window_role(&plat_in_win, WindowRole::Main, window)
+                {
+                    refreshed_native = Some(h);
+                }
                 let _ = plat_in_win
                     .window_frame
                     .set_main_window_capture_protection(hide_capture);
@@ -499,6 +518,7 @@ impl ShellController {
                 }
             });
             if res.is_ok() {
+                self.main_native_handle = refreshed_native;
                 let target_on_settings = open_settings_immediately || currently_on_settings;
                 let keep_topmost = resolve_visible_panel_topmost(
                     target_on_settings,
@@ -508,8 +528,13 @@ impl ShellController {
                 self.last_applied_topmost = Some(keep_topmost);
                 let show_act = match focus_mode {
                     PanelFocusMode::ActiveInput => MainWindowShowAction::Activate { keep_topmost },
-                    PanelFocusMode::PassiveOverlay => {
-                        passive_panel_show_action(keep_topmost, false, passive_epoch)
+                    PanelFocusMode::PassiveOverlay | PanelFocusMode::PinnedBystander => {
+                        passive_panel_show_action(
+                            keep_topmost,
+                            false,
+                            passive_epoch,
+                            self.main_native_handle,
+                        )
                     }
                 };
                 if was_hidden || reposition_to_cursor {
@@ -579,6 +604,7 @@ impl ShellController {
                 return;
             }
             self.active_window = None;
+            self.unbind_main_window_handle();
         }
 
         if self.main_window_opening {
@@ -667,9 +693,15 @@ impl ShellController {
         let built_view_slot: Rc<RefCell<Option<Entity<AppWorkspaceView>>>> =
             Rc::new(RefCell::new(None));
         let built_view_capture = Rc::clone(&built_view_slot);
+        let opened_native_slot: Rc<Cell<Option<NativeWindowHandle>>> = Rc::new(Cell::new(None));
+        let opened_native_writer = Rc::clone(&opened_native_slot);
         ensure_embedded_fonts_registered(cx);
         let open_task = cx.open_window(options, move |window, cx| {
-            plat_open.window_frame.remember_main_window();
+            opened_native_writer.set(bind_gpui_frame_window_role(
+                &plat_open,
+                WindowRole::Main,
+                window,
+            ));
             sync_native_shadow_region(window, LayoutSpec::WINDOW_RADIUS);
             let rt = Rc::clone(&runtime);
             let act_tx = tx.clone();
@@ -697,6 +729,7 @@ impl ShellController {
         cx.spawn(async move |cx| {
             let opened = open_task.await;
             let built_view = built_view_slot.borrow_mut().take();
+            let opened_native = opened_native_slot.get();
             cx.update(|cx| {
                 let Some(ctrl) = weak_ctrl.upgrade() else {
                     if let Ok(handle) = opened {
@@ -704,6 +737,11 @@ impl ShellController {
                         let _ = any.update(cx, |_, window, _| {
                             window.remove_window();
                         });
+                    }
+                    if let Some(h) = opened_native {
+                        platform
+                            .window_frame
+                            .unbind_window_role(WindowRole::Main, Some(h));
                     }
                     return;
                 };
@@ -717,7 +755,10 @@ impl ShellController {
                     (Ok(handle), Some(view)) => {
                         let any_handle: AnyWindowHandle = handle.into();
                         let latest_cfg = shell.runtime.snapshot_config();
-                        platform.window_frame.remember_main_window();
+                        if let Some(h) = opened_native {
+                            platform.window_frame.bind_window_role(WindowRole::Main, h);
+                        }
+                        shell.main_native_handle = opened_native;
                         let _ = platform.window_frame.set_main_window_capture_protection(
                             latest_cfg.portable.hide_from_screen_capture,
                         );
@@ -804,8 +845,13 @@ impl ShellController {
                             PanelFocusMode::ActiveInput => {
                                 MainWindowShowAction::Activate { keep_topmost }
                             }
-                            PanelFocusMode::PassiveOverlay => {
-                                passive_panel_show_action(keep_topmost, false, settled_epoch)
+                            PanelFocusMode::PassiveOverlay | PanelFocusMode::PinnedBystander => {
+                                passive_panel_show_action(
+                                    keep_topmost,
+                                    false,
+                                    settled_epoch,
+                                    shell.main_native_handle,
+                                )
                             }
                         };
                         let target_is_dual = latest_settings.is_some()
@@ -857,10 +903,20 @@ impl ShellController {
                         }
                     }
                     (Err(err), _) => {
+                        if let Some(h) = opened_native {
+                            platform
+                                .window_frame
+                                .unbind_window_role(WindowRole::Main, Some(h));
+                        }
                         platform.input.disarm_passive_overlay_capture();
                         tracing::error!(error = %err, "failed to open ClipboardX floating panel");
                     }
                     (Ok(_), None) => {
+                        if let Some(h) = opened_native {
+                            platform
+                                .window_frame
+                                .unbind_window_role(WindowRole::Main, Some(h));
+                        }
                         platform.input.disarm_passive_overlay_capture();
                         tracing::error!(
                             "floating panel opened without constructing workspace view"
@@ -874,23 +930,6 @@ impl ShellController {
 
     pub(super) fn show_panel(&mut self, cx: &mut App) {
         self.ensure_window(None, None, cx);
-    }
-
-    /// Creates the resident floating window directly parked in non-activating `MiniCapsuleIdle`
-    /// standby (used for `--minimized` login autostart and Wayland fullscreen capsule remapping).
-    pub(super) fn park_initial_capsule_standby(&mut self, cx: &mut App) {
-        self.last_window_focused = false;
-        self.last_applied_topmost = None;
-        self.awaiting_initial_focus = false;
-        self.panel_opened_at = None;
-        self.suppress_focus_expand_until = Some(Instant::now() + Duration::from_millis(800));
-        if self.active_window.is_some() {
-            self.restore_capsule_from_fullscreen(cx);
-            return;
-        }
-        self.show_panel(cx);
-        self.pending_open_standby = true;
-        self.transition_machine(ShellInput::CapsuleParked);
     }
 
     pub(super) fn summon_panel_at_cursor(&mut self, cursor_pos: (i32, i32), cx: &mut App) {
@@ -907,30 +946,6 @@ impl ShellController {
 
     pub(super) fn show_settings_release_notes_inline(&mut self, cx: &mut App) {
         self.ensure_window(Some(SettingsOpenTarget::ReleaseNotesExpanded), None, cx);
-    }
-
-    fn trigger_advance_paste_queue(&mut self, cx: &mut App) {
-        if self.is_full_panel_visible(cx) {
-            self.close_hover_preview(cx);
-            self.runtime.restore_foreground_now();
-            let is_favorite = !self.main_window_hidden
-                && self
-                    .active_window
-                    .as_ref()
-                    .is_some_and(|(_, view)| view.read(cx).is_window_pinned());
-            if !is_favorite {
-                self.dismiss_panel_explicitly(420, cx);
-            } else {
-                self.runtime.platform.input.disarm_passive_overlay_capture();
-                self.runtime
-                    .platform
-                    .window_frame
-                    .set_main_window_no_activate_click(false);
-                self.last_window_focused = false;
-                self.passive_anchor_target = None;
-            }
-        }
-        let _ = self.runtime.advance_sequential_paste_queue();
     }
 
     /// Hides the resident main panel via OS-native visibility toggle (`set_main_window_visible(false)`)
@@ -985,7 +1000,7 @@ impl ShellController {
             } else {
                 self.active_window = None;
                 self.main_window_hidden = false;
-                self.runtime.platform.window_frame.reset_main_window();
+                self.unbind_main_window_handle();
             }
         } else {
             let _ = bump_effect_gen(&self.window_bounds_gen);
@@ -1024,65 +1039,21 @@ impl ShellController {
         self.idle_reclaim_tier = IdleReclaimTier::Active;
     }
 
-    /// Permanently tears down the resident main window on application exit.
-    fn destroy_main_window(&mut self, cx: &mut App) {
-        let _ = bump_effect_gen(&self.window_bounds_gen);
-        let _ = bump_effect_gen(&self.window_focus_gen);
-        self.main_window_opening = false;
-        self.pending_open_standby = false;
-        self.main_window_hidden = false;
-        reset_window_input_arbiter();
-        let mut full_images = self.runtime.drain_full_image_cache();
-        full_images.extend(self.runtime.take_evicted_gpu_images());
-        if let Some((handle, view)) = self.active_window.take() {
-            let _ = handle.update(cx, |_, window, cx| {
-                if let Some(extra) = view.update(cx, |ws, cx| ws.release_full_preview_image(cx)) {
-                    full_images.push(extra);
-                }
-                for image in full_images.drain(..) {
-                    release_gpu_image(image, Some(window), cx);
-                }
-                window.remove_window();
-            });
-        }
-        for image in full_images {
-            release_gpu_image(image, None, cx);
-        }
-        self.runtime.platform.window_frame.reset_main_window();
-        self.panel_focus_mode = PanelFocusMode::PassiveOverlay;
-        self.passive_anchor_target = None;
-        self.runtime.platform.input.disarm_passive_overlay_capture();
-        self.runtime
-            .platform
-            .window_frame
-            .set_main_window_no_activate_click(false);
-        self.last_window_focused = false;
-        self.last_applied_topmost = None;
-        self.awaiting_initial_focus = false;
-        self.panel_opened_at = None;
-        self.blur_started_at = None;
-        if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
-            sm.mark_hidden();
-        }
-    }
-
-    /// Gracefully closes all auxiliary windows, flushes pending config writes, checkpoints both
-    /// SQLite WAL journals, releases OS hotkey and tray handles, and exits the GPUI application.
-    pub(super) fn shutdown_and_quit(&mut self, cx: &mut App) {
-        self.runtime.platform.input.set_passive_overlay_wakeup(None);
-        self.close_all_pin_stickers(cx);
-        self.destroy_hover_preview(cx);
-        self.close_tray_menu(cx);
-        self.close_external_context_menu(cx);
-        self.close_color_loupe_picker(cx);
-        self.destroy_main_window(cx);
-        self.runtime.shutdown_gracefully();
-        cx.quit();
-    }
-
     fn drain_pending_actions(&mut self, cx: &mut App) {
         while let Ok(closed_sid) = self.pin_close_rx.try_recv() {
-            self.pin_stickers.retain(|(sid, _, _)| *sid != closed_sid);
+            let platform = Arc::clone(&self.runtime.platform);
+            self.pin_stickers.retain(|(sid, _, native, _)| {
+                if *sid == closed_sid {
+                    if let Some(h) = *native {
+                        platform
+                            .window_frame
+                            .unbind_window_role(WindowRole::PinSticker, Some(h));
+                    }
+                    false
+                } else {
+                    true
+                }
+            });
         }
 
         while let Ok(cmd) = self.tray_menu_rx.try_recv() {
@@ -1441,6 +1412,7 @@ impl ShellController {
                 if res.is_err() {
                     self.active_window = None;
                     self.main_window_hidden = false;
+                    self.unbind_main_window_handle();
                     if let Ok(mut sm) = self.runtime.trigger_sm.lock() {
                         sm.mark_hidden();
                     }

@@ -2,7 +2,7 @@
 //! state queries, global hotkey registration, and `Toggle`/`HoldToPeek`/`SmartHybrid` trigger FSM.
 
 pub mod keymap;
-pub mod passive_lease;
+pub mod passive_session;
 pub mod quirks;
 
 use std::sync::Arc;
@@ -10,12 +10,12 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::time::Instant;
 
 use cbx_model::{
-    AppConfig, HotkeyEventKind, HotkeyTriggerMode, MouseTriggerButton, PassivePanelKeyEvent,
-    PlatformError, QuickPasteHotkeyPrefix, SimulatedKey,
+    AppConfig, HotkeyEventKind, HotkeyTriggerMode, MouseTriggerButton, NativeWindowHandle,
+    PassivePanelKeyEvent, PlatformError, QuickPasteHotkeyPrefix, SimulatedKey,
 };
 use global_hotkey::hotkey::{Code, HotKey, Modifiers};
 pub use keymap::*;
-pub use passive_lease::*;
+pub use passive_session::*;
 pub use quirks::*;
 
 const VK_DELETE: u32 = 0x2E;
@@ -254,19 +254,26 @@ pub trait InputBackend: Send + Sync {
         self.is_accessibility_trusted()
     }
 
-    /// Registers the UI wakeup callback invoked whenever a passive-overlay keystroke arrives.
+    /// Registers the UI wakeup callback invoked with zero latency whenever a passive-overlay
+    /// keystroke or global hotkey event is queued from a background input thread.
     fn set_passive_overlay_wakeup(&self, _wakeup: Option<PassiveOverlayWakeupCallback>) {}
 
     /// Arms low-level passive-overlay keyboard capture for a newly initiated panel summon or
-    /// capsule expansion, returning a monotonic lease epoch that survives summon-key release
-    /// while asynchronous native window creation/showing completes.
+    /// capsule expansion, returning a monotonic session epoch that survives summon-key release
+    /// while asynchronous native window creation/showing completes and optionally refreshing
+    /// `WH_KEYBOARD_LL` chain priority against third-party keyboard remapping utilities.
     fn arm_passive_overlay_summon(&self) -> PassiveOverlayEpoch {
         0
     }
 
-    /// Commits that the native panel window for `epoch` is now visible on screen, activating
-    /// immediate fail-open disarming whenever the native window subsequently hides.
-    fn commit_passive_overlay_visible(&self, _epoch: PassiveOverlayEpoch) {}
+    /// Commits that the native panel window `main_handle` for `epoch` is now visible on screen,
+    /// binding lock-free visibility verification directly to `main_handle`.
+    fn commit_passive_overlay_visible(
+        &self,
+        _epoch: PassiveOverlayEpoch,
+        _main_handle: Option<NativeWindowHandle>,
+    ) {
+    }
 
     /// Immediately disarms passive-overlay keyboard capture and drains any unread queued keys.
     fn disarm_passive_overlay_capture(&self) {}

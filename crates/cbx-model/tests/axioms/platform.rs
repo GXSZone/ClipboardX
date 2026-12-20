@@ -377,6 +377,18 @@ fn platform_crates_enforce_safety_comments_xinitthreads_zero_dbus_send_and_clean
         concat!("Plan", " A"),
         concat!("289:", "183"),
         concat!("Figma", " Page"),
+        concat!("remember_", "main_window"),
+        concat!("reset_", "main_window"),
+        concat!("configure_", "pin_sticker_window"),
+        concat!("register_", "hover_preview_window"),
+        concat!("reset_", "hover_preview_window"),
+        concat!("register_", "tray_popup_window"),
+        concat!("reset_", "tray_popup_window"),
+        concat!("PassiveOverlay", "Lease"),
+        concat!(
+            "should_release_passive_overlay_key_",
+            "on_external_activity"
+        ),
     ];
     for file in all_files {
         if is_axioms_test_file(&file) {

@@ -4,9 +4,11 @@
 use std::process::Command;
 use std::sync::{Arc, OnceLock};
 
+use std::num::{NonZeroU32, NonZeroUsize};
+
 use cbx_model::{
-    AppConfig, PlatformCapabilities, WindowBlurBehavior, WindowResizeEdge, WindowRole,
-    wayland_window_app_id,
+    AppConfig, NativeWindowHandle, PlatformCapabilities, WindowBlurBehavior, WindowResizeEdge,
+    WindowRole, wayland_window_app_id,
 };
 pub use cbx_platform::PlatformBundle;
 use cbx_shell_fsm::{
@@ -22,6 +24,7 @@ use gpui_kit::{
     AnyView, App, AppContext, Corners, Entity, FontWeight, ResizeEdge, Window,
     WindowBackgroundAppearance, WindowDecorations, WindowKind, WindowOptions, px,
 };
+use raw_window_handle::{HasWindowHandle, RawWindowHandle};
 
 /// Returns a process-lifetime shared [`PlatformBundle`] for OS queries, runtime services,
 /// and window actions so the production process maintains a single [`SelfWriteSuppressor`]
@@ -151,9 +154,54 @@ pub fn main_panel_window_kind() -> WindowKind {
     main_panel_window_kind_for(static_capabilities())
 }
 
-/// Returns `true` when the main window handle should be captured immediately after setup.
+/// Returns `true` when the GPUI application should initialize in headless accessory windowing mode.
 pub fn should_remember_window_on_launch() -> bool {
     should_remember_window_on_launch_for(static_capabilities())
+}
+
+/// Extracts the OS-native window/view handle directly from a live GPUI [`Window`] via
+/// `raw-window-handle` (`0.6`) with zero unsafe code, zero `#[cfg(target_os)]`, and zero
+/// heuristic window-tree enumeration.
+///
+/// Headless virtual test windows (`TestAppContext`) carry no native handle and return `None`.
+pub fn extract_native_window_handle(window: &Window) -> Option<NativeWindowHandle> {
+    let handle = HasWindowHandle::window_handle(window).ok()?;
+    match handle.as_raw() {
+        RawWindowHandle::Win32(win32) => Some(NativeWindowHandle::Win32Hwnd(win32.hwnd)),
+        RawWindowHandle::AppKit(appkit) => NonZeroUsize::new(appkit.ns_view.as_ptr() as usize)
+            .map(NativeWindowHandle::AppKitNsView),
+        RawWindowHandle::Xcb(xcb) => Some(NativeWindowHandle::X11Window(xcb.window)),
+        RawWindowHandle::Xlib(xlib) => u32::try_from(xlib.window)
+            .ok()
+            .and_then(NonZeroU32::new)
+            .map(NativeWindowHandle::X11Window),
+        RawWindowHandle::Wayland(wl) => {
+            NonZeroUsize::new(wl.surface.as_ptr() as usize).map(NativeWindowHandle::WaylandSurface)
+        }
+        _ => None,
+    }
+}
+
+/// Extracts `window`'s [`NativeWindowHandle`] and binds it explicitly to `role` on `window_frame`.
+pub fn bind_gpui_frame_window_role(
+    platform: &PlatformBundle,
+    role: WindowRole,
+    window: &Window,
+) -> Option<NativeWindowHandle> {
+    let handle = extract_native_window_handle(window)?;
+    platform.window_frame.bind_window_role(role, handle);
+    Some(handle)
+}
+
+/// Extracts `window`'s [`NativeWindowHandle`] and binds it explicitly to popup `role` on `window_focus`.
+pub fn bind_gpui_popup_window_role(
+    platform: &PlatformBundle,
+    role: WindowRole,
+    window: &Window,
+) -> Option<NativeWindowHandle> {
+    let handle = extract_native_window_handle(window)?;
+    platform.window_focus.bind_popup_window_role(role, handle);
+    Some(handle)
 }
 
 /// Initiates an interactive borderless window resize using the platform-preferred mechanism.

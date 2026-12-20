@@ -625,15 +625,20 @@ impl HistoryPanel {
 
     /// Returns `true` when focus loss should be ignored (temporarily pinned window, editing form,
     /// active IME composition, active clip drag, or OS modal file dialog).
-    pub fn is_blur_exempt(&self, cx: &App) -> bool {
-        self.window_pinned
-            || self.is_editing_inline_form()
+    /// Returns `true` when an in-panel transient modal, inline subform, IME composition, clip drag,
+    /// or native file dialog temporarily holds the panel open without entering `PinnedBystander`.
+    pub fn is_transient_hold_exempt(&self, cx: &App) -> bool {
+        self.is_editing_inline_form()
             || self.confirm_clear_open
             || self.batch_group_modal_open
             || self.is_color_picker_open()
             || self.has_active_ime_composition(cx)
             || self.is_dragging_clip()
             || self.runtime.has_active_modal_dialog()
+    }
+
+    pub fn is_blur_exempt(&self, cx: &App) -> bool {
+        self.window_pinned || self.is_transient_hold_exempt(cx)
     }
 
     /// Closes all transient popovers and any open external context menu before opening another
