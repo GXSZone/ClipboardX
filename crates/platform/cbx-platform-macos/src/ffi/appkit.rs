@@ -919,38 +919,9 @@ unsafe fn resolve_live_main_nswindow_readonly() -> Option<*mut c_void> {
     if !super::objc::is_main_thread() {
         return None;
     }
-    let roles = global_window_roles();
-    let cached = roles.get(WindowRole::Main) as *mut c_void;
-    // SAFETY: Verifies cached main `NSWindow*` against `[NSApp windows]`, falling back to
-    // unreserved `keyWindow` or first visible window without mutating the role table.
-    unsafe {
-        let app = shared_application();
-        if app.is_null() {
-            return None;
-        }
-        let windows = msg_ptr0(app, sel(c"windows"));
-        let count = msg_usize0(windows, sel(c"count"));
-        let obj_at = sel(c"objectAtIndex:");
-        if !cached.is_null() {
-            for i in 0..count {
-                if msg_ptr1_usize(windows, obj_at, i) == cached {
-                    return Some(cached);
-                }
-            }
-        }
-        let key = msg_ptr0(app, sel(c"keyWindow"));
-        if is_role_window_candidate(key, WindowRole::Main) {
-            return Some(key);
-        }
-        let is_vis = sel(c"isVisible");
-        for i in 0..count {
-            let win = msg_ptr1_usize(windows, obj_at, i);
-            if is_role_window_candidate(win, WindowRole::Main) && msg_bool0(win, is_vis) {
-                return Some(win);
-            }
-        }
-        None
-    }
+    let cached = global_window_roles().get(WindowRole::Main) as *mut c_void;
+    // SAFETY: The registered pointer is compared against live AppKit windows on the main thread.
+    unsafe { is_nswindow_live(cached) }.then_some(cached)
 }
 
 pub(crate) fn main_window_center_phys(
