@@ -653,7 +653,7 @@ pub fn type_badge_tile(
     ui_scale: f32,
     palette: &ThemePalette,
 ) -> Div {
-    let (bg, fg) = palette.badge_tone_colors(tone);
+    let (bg, fg) = palette.classic_badge_tile_colors(tone);
     div()
         .size(px(spx(ui_scale, size_px)))
         .rounded(px(spx(ui_scale, radius_px)))
@@ -1219,6 +1219,25 @@ mod tests {
                     );
                 }
             }
+        }
+    }
+
+    #[test]
+    fn counterexample_classic_badge_tile_colors_stay_vivid_and_interpolate_cleanly() {
+        let light = ThemePalette::from_theme_id(cbx_model::ThemeId::MinimalLight);
+        let dark = ThemePalette::from_theme_id(cbx_model::ThemeId::ZedOneDark);
+        let mid = ThemePalette::lerp(&light, &dark, 0.5);
+
+        for &tone in BadgeTone::ALL {
+            let (l_bg, l_fg) = light.classic_badge_tile_colors(tone);
+            let (d_bg, d_fg) = dark.classic_badge_tile_colors(tone);
+            let (m_bg, m_fg) = mid.classic_badge_tile_colors(tone);
+            assert_ne!(l_bg, l_fg);
+            assert_ne!(d_bg, d_fg);
+            assert_ne!(m_bg, m_fg);
+            // Blue classic tiles must remain visually distinct from `bg_selected` in both polarities.
+            assert_ne!(l_bg, light.bg_selected);
+            assert_ne!(d_bg, dark.bg_selected);
         }
     }
 }

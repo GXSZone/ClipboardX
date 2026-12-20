@@ -85,6 +85,32 @@ pub enum BadgeTone {
     Red,
 }
 
+impl BadgeTone {
+    /// Complete ordered list of all semantic badge color slots.
+    pub const ALL: &'static [Self] = &[
+        Self::Purple,
+        Self::Green,
+        Self::Amber,
+        Self::Blue,
+        Self::Slate,
+        Self::Ink,
+        Self::Red,
+    ];
+
+    /// Zero-based lookup index matching [`Self::ALL`].
+    pub const fn index(self) -> usize {
+        match self {
+            Self::Purple => 0,
+            Self::Green => 1,
+            Self::Amber => 2,
+            Self::Blue => 3,
+            Self::Slate => 4,
+            Self::Ink => 5,
+            Self::Red => 6,
+        }
+    }
+}
+
 /// Smart-detected content subtype assigned during content parsing.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize, Default)]
 #[serde(rename_all = "snake_case")]
@@ -149,27 +175,32 @@ impl SmartSubtype {
 
 /// Resolves the `O(1)` precomputed `26x26` badge label and semantic color tone from
 /// row metadata without scanning payload bodies on the scroll render path.
+///
+/// Every content category maps to a vibrant semantic tone aligned with [`FilterTab::semantic_tone`]
+/// (`Text`/`RTF` -> Blue, `Image`/`URL` -> Green, `Files`/`JSON`/`Timestamp` -> Amber,
+/// `Code`/`JWT`/`Base64` -> Purple, `Color` -> Red, shell commands -> Ink) so classic badges never
+/// collapse common entries into monotonous grey slate tiles.
 pub fn resolve_clip_badge(
     kind: ClipKind,
     subtype: SmartSubtype,
     detected_lang: Option<&str>,
 ) -> (&'static str, BadgeTone) {
     match kind {
-        ClipKind::Image => ("IMG", BadgeTone::Blue),
-        ClipKind::Files => ("FIL", BadgeTone::Slate),
-        ClipKind::RichText => ("RTF", BadgeTone::Slate),
+        ClipKind::Image => ("IMG", BadgeTone::Green),
+        ClipKind::Files => ("FIL", BadgeTone::Amber),
+        ClipKind::RichText => ("RTF", BadgeTone::Blue),
         ClipKind::Text => match subtype {
-            SmartSubtype::Color => ("HEX", BadgeTone::Amber),
+            SmartSubtype::Color => ("HEX", BadgeTone::Red),
             SmartSubtype::Url => ("URL", BadgeTone::Green),
             SmartSubtype::Json => ("JSN", BadgeTone::Amber),
             SmartSubtype::Jwt => ("JWT", BadgeTone::Purple),
-            SmartSubtype::Timestamp => ("TS", BadgeTone::Blue),
-            SmartSubtype::Base64 => ("B64", BadgeTone::Slate),
+            SmartSubtype::Timestamp => ("TS", BadgeTone::Amber),
+            SmartSubtype::Base64 => ("B64", BadgeTone::Purple),
             SmartSubtype::Code => match detected_lang.unwrap_or("") {
                 "rust" | "rs" => ("RS", BadgeTone::Purple),
                 "sql" => ("SQL", BadgeTone::Blue),
                 "postgres" | "pgsql" => ("PG", BadgeTone::Purple),
-                "sh" | "bash" | "zsh" | "shell" | "powershell" | "ps1" => ("SH", BadgeTone::Slate),
+                "sh" | "bash" | "zsh" | "shell" | "powershell" | "ps1" => ("SH", BadgeTone::Ink),
                 "python" | "py" => ("PY", BadgeTone::Blue),
                 "typescript" | "ts" | "tsx" => ("TS", BadgeTone::Blue),
                 "javascript" | "js" | "jsx" => ("JS", BadgeTone::Amber),
@@ -178,7 +209,7 @@ pub fn resolve_clip_badge(
                 "toml" | "yaml" | "yml" => ("CFG", BadgeTone::Amber),
                 _ => ("CODE", BadgeTone::Purple),
             },
-            SmartSubtype::Plain => ("TXT", BadgeTone::Slate),
+            SmartSubtype::Plain => ("TXT", BadgeTone::Blue),
         },
     }
 }
@@ -267,6 +298,21 @@ impl FilterTab {
             Self::Color => "filter.color",
             Self::Files => "filter.files",
             Self::Favorites => "filter.favorites",
+        }
+    }
+
+    /// Semantic [`BadgeTone`] paired with each category tab so the top filter bar, classic
+    /// leading badge tiles, and preview header pills share a single visual color language.
+    pub const fn semantic_tone(self) -> Option<BadgeTone> {
+        match self {
+            Self::All => None,
+            Self::Favorites => Some(BadgeTone::Amber),
+            Self::Accounts => Some(BadgeTone::Purple),
+            Self::Text => Some(BadgeTone::Blue),
+            Self::Image => Some(BadgeTone::Green),
+            Self::Code => Some(BadgeTone::Purple),
+            Self::Color => Some(BadgeTone::Red),
+            Self::Files => Some(BadgeTone::Amber),
         }
     }
 
@@ -985,6 +1031,97 @@ mod tests {
             let (label, _) = resolve_clip_badge(ClipKind::Text, SmartSubtype::Code, lang);
             assert_ne!(label, "RS", "non-Rust language {lang:?} must not label RS");
             assert_eq!(label, "CODE");
+        }
+    }
+
+    #[test]
+    fn counterexample_classic_badges_assign_vibrant_category_tones_without_grey_slate() {
+        assert_eq!(
+            resolve_clip_badge(ClipKind::Text, SmartSubtype::Plain, None),
+            ("TXT", BadgeTone::Blue)
+        );
+        assert_eq!(
+            resolve_clip_badge(ClipKind::RichText, SmartSubtype::Plain, None),
+            ("RTF", BadgeTone::Blue)
+        );
+        assert_eq!(
+            resolve_clip_badge(ClipKind::Files, SmartSubtype::Plain, None),
+            ("FIL", BadgeTone::Amber)
+        );
+        assert_eq!(
+            resolve_clip_badge(ClipKind::Image, SmartSubtype::Plain, None),
+            ("IMG", BadgeTone::Green)
+        );
+        assert_eq!(
+            resolve_clip_badge(ClipKind::Text, SmartSubtype::Color, None),
+            ("HEX", BadgeTone::Red)
+        );
+        assert_eq!(
+            resolve_clip_badge(ClipKind::Text, SmartSubtype::Base64, None),
+            ("B64", BadgeTone::Purple)
+        );
+        assert_eq!(
+            resolve_clip_badge(ClipKind::Text, SmartSubtype::Code, Some("bash")),
+            ("SH", BadgeTone::Ink)
+        );
+        assert_eq!(FilterTab::Text.semantic_tone(), Some(BadgeTone::Blue));
+        assert_eq!(FilterTab::Image.semantic_tone(), Some(BadgeTone::Green));
+        assert_eq!(FilterTab::Files.semantic_tone(), Some(BadgeTone::Amber));
+        assert_eq!(FilterTab::Code.semantic_tone(), Some(BadgeTone::Purple));
+        assert_eq!(FilterTab::Color.semantic_tone(), Some(BadgeTone::Red));
+        assert_eq!(FilterTab::Accounts.semantic_tone(), Some(BadgeTone::Purple));
+        assert_eq!(FilterTab::All.semantic_tone(), None);
+    }
+
+    #[test]
+    fn property_resolve_clip_badge_never_falls_back_to_grey_slate_across_all_types() {
+        let kinds = [
+            ClipKind::Text,
+            ClipKind::RichText,
+            ClipKind::Image,
+            ClipKind::Files,
+        ];
+        let subtypes = [
+            SmartSubtype::Plain,
+            SmartSubtype::Color,
+            SmartSubtype::Url,
+            SmartSubtype::Json,
+            SmartSubtype::Code,
+            SmartSubtype::Timestamp,
+            SmartSubtype::Base64,
+            SmartSubtype::Jwt,
+        ];
+        let langs = [
+            None,
+            Some("rust"),
+            Some("sql"),
+            Some("postgres"),
+            Some("sh"),
+            Some("powershell"),
+            Some("python"),
+            Some("ts"),
+            Some("js"),
+            Some("go"),
+            Some("html"),
+            Some("yaml"),
+            Some("unknown"),
+        ];
+
+        for kind in kinds {
+            for subtype in subtypes {
+                for lang in langs {
+                    let (label, tone) = resolve_clip_badge(kind, subtype, lang);
+                    assert!(!label.is_empty());
+                    assert_ne!(
+                        tone,
+                        BadgeTone::Slate,
+                        "classic badge for ({kind:?}, {subtype:?}, {lang:?}) must not degrade to grey Slate"
+                    );
+                }
+            }
+        }
+        for (idx, tone) in BadgeTone::ALL.iter().enumerate() {
+            assert_eq!(tone.index(), idx);
         }
     }
 

@@ -3,7 +3,7 @@
 use std::rc::Rc;
 
 use cbx_engine::format_bytes;
-use cbx_model::{BadgeTone, ClipItem, ClipKind, DsRadius, DsType, SmartSubtype};
+use cbx_model::{ClipItem, ClipKind, DsRadius, DsType, SmartSubtype};
 use cbx_ui_primitives::{
     AppIcon, COMPACT_TOOLTIP_SHOW_DELAY, ThemePalette, app_icon, build_compact_tooltip,
     inter_font_family, reset_blind_drag_click_guard, spx, was_blind_drag_consumed,
@@ -200,45 +200,37 @@ pub(super) fn render_clean_top_meta(
     }
 
     let zh = is_zh_locale();
-    let (type_pill_text, type_tone) = match summary.kind {
-        ClipKind::Image => (
-            format!("{} · PNG", crate::t!("filter.image")),
-            BadgeTone::Blue,
-        ),
-        ClipKind::Files => (crate::t!("filter.files").to_string(), BadgeTone::Slate),
+    let type_pill_text = match summary.kind {
+        ClipKind::Image => format!("{} · PNG", crate::t!("filter.image")),
+        ClipKind::Files => crate::t!("filter.files").to_string(),
         ClipKind::Text | ClipKind::RichText => match summary.subtype {
-            SmartSubtype::Color => ("COLOR · WCAG".to_owned(), BadgeTone::Amber),
-            SmartSubtype::Url => ("URL".to_owned(), BadgeTone::Blue),
+            SmartSubtype::Color => "COLOR · WCAG".to_owned(),
+            SmartSubtype::Url => "URL".to_owned(),
             SmartSubtype::Jwt => {
                 let alg = prep.jwt_parts.as_ref().map_or("HS256", |j| j.alg.as_str());
-                (format!("JWT · {alg}"), BadgeTone::Purple)
+                format!("JWT · {alg}")
             }
             SmartSubtype::Json => {
                 let suffix = if zh { "行" } else { "lines" };
-                (
-                    format!("JSON · {} {suffix}", prep.code_total_lines),
-                    BadgeTone::Purple,
-                )
+                format!("JSON · {} {suffix}", prep.code_total_lines)
             }
             SmartSubtype::Code => {
                 let lang = summary.detected_lang.as_deref().unwrap_or("Code");
                 let suffix = if zh { "行" } else { "lines" };
-                (
-                    format!("{lang} · {} {suffix}", prep.code_total_lines),
-                    BadgeTone::Purple,
-                )
+                format!("{lang} · {} {suffix}", prep.code_total_lines)
             }
-            SmartSubtype::Timestamp => ("UNIX · TIME".to_owned(), BadgeTone::Amber),
-            SmartSubtype::Base64 => ("BASE64".to_owned(), BadgeTone::Purple),
+            SmartSubtype::Timestamp => "UNIX · TIME".to_owned(),
+            SmartSubtype::Base64 => "BASE64".to_owned(),
             SmartSubtype::Plain => {
                 if summary.kind == ClipKind::RichText {
-                    ("RTF".to_owned(), BadgeTone::Blue)
+                    "RTF".to_owned()
                 } else {
-                    (crate::t!("filter.text").to_string(), BadgeTone::Blue)
+                    crate::t!("filter.text").to_string()
                 }
             }
         },
     };
+    let (_, type_tone) = summary.type_badge();
     let (pill_bg, pill_fg) = palette.badge_tone_colors(type_tone);
 
     let meta_summary = match summary.kind {

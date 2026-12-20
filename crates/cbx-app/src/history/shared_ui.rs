@@ -1,7 +1,7 @@
 //! Shared floating modal shells, dismissible backdrops, and tonal action buttons reused
 //! across history dialogs, batch operations, context menus, and the LAN quick-drop modal.
 
-use cbx_model::{BadgeTone, ClipKind, ClipSummary, ListItemStyle};
+use cbx_model::{BadgeTone, ClipKind, ClipSummary, ListItemStyle, SmartSubtype};
 use cbx_shell_fsm::FocusTarget;
 use cbx_ui_primitives::{
     ThemePalette, is_blind_dragging, reset_blind_drag_click_guard, spx, type_badge_tile,
@@ -34,6 +34,20 @@ pub(super) const fn resolve_two_line_type_indicator(style: ListItemStyle) -> Two
     }
 }
 
+/// Resolves the semantic color tone for the inline `14px` micro-tag used by
+/// [`ListItemStyle::DefaultTwoLine`].
+///
+/// Keeps plain text subtle and neutral (`Slate`) in minimal two-line rows while lighting up
+/// specialized types (links, images, files, code, colors, rich text, tokens) with their SSOT
+/// semantic badge tone.
+pub(super) fn resolve_inline_micro_tag_tone(summary: &ClipSummary) -> BadgeTone {
+    if summary.kind == ClipKind::Text && summary.subtype == SmartSubtype::Plain {
+        BadgeTone::Slate
+    } else {
+        summary.type_badge().1
+    }
+}
+
 /// Renders the classic `26x26 r=7` leading visual anchor (image thumbnail, real color swatch, or
 /// colored semantic type tile) used when [`ListItemStyle::ClassicBadgeTwoLine`] is selected.
 pub(super) fn render_classic_clip_badge_anchor(
@@ -60,7 +74,8 @@ pub(super) fn render_classic_clip_badge_anchor(
                 )
                 .into_any_element()
         } else {
-            type_badge_tile("IMG", BadgeTone::Blue, 26.0, 7.0, 9.5, ui_scale, palette)
+            let (badge_label, badge_tone) = summary.type_badge();
+            type_badge_tile(badge_label, badge_tone, 26.0, 7.0, 9.5, ui_scale, palette)
                 .into_any_element()
         }
     } else if let Some(swatch) = color_swatch {
@@ -256,6 +271,45 @@ mod tests {
             resolve_two_line_type_indicator(ListItemStyle::DefaultTwoLine),
             TwoLineTypeIndicator::InlineMicroTag
         );
+    }
+
+    #[test]
+    fn counterexample_plain_text_keeps_minimal_micro_tag_neutral_while_classic_tile_uses_blue() {
+        let mut summary = ClipSummary {
+            id: cbx_model::ClipItemId(1),
+            content_hash: "h".to_owned(),
+            kind: ClipKind::Text,
+            subtype: SmartSubtype::Plain,
+            detected_lang: None,
+            preview_text: "hello".to_owned(),
+            alias: String::new(),
+            ocr_text: String::new(),
+            thumb_ref: None,
+            source_app_name: None,
+            is_favorite: false,
+            pin_order: None,
+            group_id: None,
+            use_count: 1,
+            byte_size: 5,
+            meta_json: "{}".to_owned(),
+            created_at_ms: 0,
+            updated_at_ms: 0,
+            sync_uuid: String::new(),
+            derived_text: None,
+            has_native_formats: false,
+            tags: Vec::new(),
+            match_snippet: None,
+        };
+        assert_eq!(summary.type_badge(), ("TXT", BadgeTone::Blue));
+        assert_eq!(resolve_inline_micro_tag_tone(&summary), BadgeTone::Slate);
+
+        summary.kind = ClipKind::Files;
+        assert_eq!(summary.type_badge(), ("FIL", BadgeTone::Amber));
+        assert_eq!(resolve_inline_micro_tag_tone(&summary), BadgeTone::Amber);
+
+        summary.kind = ClipKind::Image;
+        assert_eq!(summary.type_badge(), ("IMG", BadgeTone::Green));
+        assert_eq!(resolve_inline_micro_tag_tone(&summary), BadgeTone::Green);
     }
 
     #[test]

@@ -165,6 +165,7 @@ pub struct ThemePalette {
     pub accent_on_primary: Hsla,
     pub shadow_primary_alpha: f32,
     pub shadow_tight_alpha: f32,
+    classic_badge_tiles: [(Hsla, Hsla); 7],
 }
 
 /// Precomputed translucent surface shades for glassmorphic panel modes (`window_opacity < 100`).
@@ -231,6 +232,11 @@ impl ThemePalette {
 
     /// Converts concrete SSOT `ThemeTokens` plus dark/light polarity into GPUI HSLA values.
     pub fn from_tokens(tokens: ThemeTokens, is_dark: bool) -> Self {
+        let mut classic_badge_tiles = [(Hsla::default(), Hsla::default()); 7];
+        for &tone in BadgeTone::ALL {
+            let (bg, fg) = tokens.classic_badge_colors(is_dark, tone);
+            classic_badge_tiles[tone.index()] = (hex_to_hsla(bg, 1.0), hex_to_hsla(fg, 1.0));
+        }
         Self {
             is_dark,
             bg_window: hex_to_hsla(tokens.bg_window, 1.0),
@@ -269,7 +275,14 @@ impl ThemePalette {
             accent_on_primary: hex_to_hsla(tokens.accent_on_primary, 1.0),
             shadow_primary_alpha: f32::from(tokens.shadow_primary_alpha) / 255.0,
             shadow_tight_alpha: f32::from(tokens.shadow_tight_alpha) / 255.0,
+            classic_badge_tiles,
         }
+    }
+
+    /// Resolves precomputed vibrant `(background, foreground)` colors for classic `26x26`
+    /// semantic type badge tiles without blending into `bg_window` or `bg_selected`.
+    pub fn classic_badge_tile_colors(&self, tone: BadgeTone) -> (Hsla, Hsla) {
+        self.classic_badge_tiles[tone.index()]
     }
 
     /// Resolves `(background, foreground)` colors for a semantic [`BadgeTone`].
@@ -442,6 +455,20 @@ impl ThemePalette {
             accent_on_primary: lerp_hsla(from.accent_on_primary, to.accent_on_primary, p),
             shadow_primary_alpha: lerp_f32(from.shadow_primary_alpha, to.shadow_primary_alpha, p),
             shadow_tight_alpha: lerp_f32(from.shadow_tight_alpha, to.shadow_tight_alpha, p),
+            classic_badge_tiles: std::array::from_fn(|i| {
+                (
+                    lerp_hsla(
+                        from.classic_badge_tiles[i].0,
+                        to.classic_badge_tiles[i].0,
+                        p,
+                    ),
+                    lerp_hsla(
+                        from.classic_badge_tiles[i].1,
+                        to.classic_badge_tiles[i].1,
+                        p,
+                    ),
+                )
+            }),
         }
     }
 }
