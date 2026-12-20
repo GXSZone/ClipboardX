@@ -1098,7 +1098,7 @@ impl Render for HistoryPanel {
         if show_right
             && (self.selected_item.is_none()
                 || self.selected_item.as_ref().is_some_and(|item| {
-                    item.summary.kind == ClipKind::Image
+                    self.clip_shows_image_canvas(item.summary.id, item.summary.kind)
                         && (self
                             .cached_image
                             .as_ref()

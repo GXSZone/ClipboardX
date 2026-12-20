@@ -885,3 +885,127 @@ fn counterexample_slim_and_dual_fit_use_thumb_cache_and_load_full_only_on_inspec
     runtime.shutdown_gracefully();
     runtime.engine.shutdown();
 }
+
+fn assert_file_image_canvas_rendered(vcx: &mut VisualTestContext, phase: &str) {
+    assert!(
+        vcx.debug_bounds("preview-file-image-stack").is_some(),
+        "{phase}: single image file clip must use the file row + image canvas layout"
+    );
+    let fit = vcx.debug_bounds("preview-img-fit-box");
+    assert!(
+        fit.is_some_and(|b| f32::from(b.size.width) > 100.0 && f32::from(b.size.height) > 80.0),
+        "{phase}: image canvas for the file clip collapsed or missing: {fit:?}"
+    );
+}
+
+#[gpui_kit::test]
+fn single_local_image_file_clip_previews_on_image_canvas_and_reloads_after_release(
+    cx: &mut TestAppContext,
+) {
+    let _serial_guard = acquire_headless_ui_test_lock();
+    let dir = IsolatedTestDir::new("file_image_preview");
+    let Some(runtime) = build_test_runtime(&dir) else {
+        return;
+    };
+    runtime.update_config(|c| c.portable.smooth_collapse_animation = false);
+
+    let shot = dir.path().join("CleanShot 2026-12-11 at 21.20.41@2x.png");
+    let written = std::fs::write(
+        &shot,
+        include_bytes!("../../../assets/brand/tray_icon_64.png"),
+    );
+    assert!(written.is_ok(), "write screenshot fixture: {written:?}");
+    let event = CapturedClipboardEvent {
+        payload: ClipboardPayload::Files {
+            paths: vec![shot.to_string_lossy().into_owned()],
+        },
+        native_formats: Vec::new(),
+        source_app_name: Some("CleanShot X".to_owned()),
+        source_app_id: None,
+        source_window_title: None,
+        captured_at_ms: 1_700_000_600_000,
+    };
+    let Some(file_id) = runtime.engine.ingest_event(event).ok().flatten() else {
+        panic!("expected single image file clip ingest to succeed");
+    };
+
+    cx.update(cbx_ui_primitives::init_gpui_kit_with_fonts);
+    let ws_slot: Rc<RefCell<Option<gpui_kit::Entity<AppWorkspaceView>>>> =
+        Rc::new(RefCell::new(None));
+    let ws_capture = Rc::clone(&ws_slot);
+    let rt = Rc::clone(&runtime);
+    let handle = cx.open_window(size(px(860.0), px(540.0)), move |window, cx| {
+        let view = cx.new(|cx| AppWorkspaceView::new_standalone(rt, window, cx));
+        *ws_capture.borrow_mut() = Some(view.clone());
+        gpui_kit::base::Root::new(view, window, cx).bg(gpui_kit::transparent_black())
+    });
+    let Some(workspace) = ws_slot.borrow_mut().take() else {
+        return;
+    };
+
+    let mut vcx = VisualTestContext::from_window(handle.into(), cx);
+    redraw_headless(&mut vcx);
+    assert_file_image_canvas_rendered(&mut vcx, "first open");
+    let history = vcx.read(|cx| workspace.read(cx).test_history());
+    assert!(
+        !vcx.read(|cx| history.read(cx).test_cached_image_full_res()),
+        "dual-pane fit preview for a file image must start in ThumbnailCacheOnly tier"
+    );
+    assert!(runtime.cached_image_thumb(file_id).is_some());
+    assert!(runtime.cached_image_full(file_id).is_none());
+
+    // Entering 1:1 inspection promotes the file image to `FullResolutionOnDemand`.
+    vcx.update(|_, cx| {
+        history.update(cx, |h, cx| {
+            h.test_set_image_zoom_pan_state(true, 1.0, (0.0, 0.0));
+            cx.notify();
+        });
+    });
+    redraw_headless(&mut vcx);
+    assert!(
+        vcx.read(|cx| history.read(cx).test_cached_image_full_res()),
+        "dual-pane 1:1 inspection must promote file image to full resolution"
+    );
+    assert!(runtime.cached_image_full(file_id).is_some());
+
+    // Returning to fit mode immediately releases the full-resolution cache.
+    vcx.update(|_, cx| {
+        history.update(cx, |h, cx| {
+            h.test_set_image_zoom_pan_state(false, 1.0, (0.0, 0.0));
+            cx.notify();
+        });
+    });
+    redraw_headless(&mut vcx);
+    assert!(!vcx.read(|cx| history.read(cx).test_cached_image_full_res()));
+    assert!(runtime.cached_image_full(file_id).is_none());
+
+    // Hiding the panel releases the preview handle while the selection survives; the next frame
+    // must reload the file image cleanly instead of leaving the canvas stuck on "loading".
+    vcx.update(|_, cx| {
+        workspace.update(cx, |ws, cx| {
+            let _ = ws.release_full_preview_image(cx);
+            cx.notify();
+        });
+    });
+    redraw_headless(&mut vcx);
+    assert_file_image_canvas_rendered(&mut vcx, "after release");
+
+    // Removing the file from disk and draining caches falls back to the plain file list cleanly
+    // instead of retrying the read every frame.
+    let _ = std::fs::remove_file(&shot);
+    let _ = runtime.drain_image_cache();
+    vcx.update(|_, cx| {
+        workspace.update(cx, |ws, cx| {
+            let _ = ws.release_full_preview_image(cx);
+            cx.notify();
+        });
+    });
+    redraw_headless(&mut vcx);
+    assert!(
+        vcx.debug_bounds("preview-file-image-stack").is_none(),
+        "missing local image file must fall back to the plain file list"
+    );
+
+    runtime.shutdown_gracefully();
+    runtime.engine.shutdown();
+}

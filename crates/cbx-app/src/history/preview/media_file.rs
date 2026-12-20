@@ -1,5 +1,6 @@
-//! Image preview subcard (fit vs. original zoom and offline OCR card) and file list preview
-//! subcard with missing-path detection, UNC non-blocking guard, and native file manager reveal.
+//! Image preview subcard (fit vs. original zoom and offline OCR card), file list preview subcard
+//! with missing-path detection, UNC non-blocking guard, and native file manager reveal, and the
+//! single local image file layout stacking its file row over the image canvas.
 
 use std::rc::Rc;
 
@@ -12,9 +13,7 @@ use gpui_kit::{
     ObjectFit, ScrollDelta, ScrollEvent, SharedString, div, img, px,
 };
 
-use super::{
-    PreparedPreview, PreviewCallbacks, PreviewRenderProps, SnippetCopyAction, StringAction,
-};
+use super::{PreparedPreview, PreviewCallbacks, PreviewRenderProps};
 
 /// Extracts canonical file path entries from a `ClipKind::Files` clip item (`meta_json["paths"]`
 /// falling back to non-empty lines of `full_text`).
@@ -583,8 +582,7 @@ pub(super) fn render_files_main(
     copied_badge: Option<&str>,
     ui_scale: f32,
     palette: &ThemePalette,
-    on_copy_snippet: &SnippetCopyAction,
-    on_reveal_file: &StringAction,
+    callbacks: &PreviewCallbacks,
 ) -> AnyElement {
     let missing_count = count_missing_file_entries(&prep.file_entries);
     let mut list = div()
@@ -635,129 +633,188 @@ pub(super) fn render_files_main(
     }
 
     for (idx, (path, exists)) in prep.file_entries.iter().enumerate() {
-        let exists = *exists;
-        let cb = Rc::clone(on_copy_snippet);
-        let reveal_cb = Rc::clone(on_reveal_file);
-        let path_copy = path.clone();
-        let path_reveal = path.clone();
-        let row_key = SharedString::from(format!("file-row-{idx}"));
-        let row_key_click = row_key.clone();
-        let show_copied = copied_badge == Some(row_key.as_ref());
-        list = list.child(
-            div()
-                .id(row_key)
-                .cursor_pointer()
-                .w_full()
-                .flex_shrink_0()
-                .rounded(px(spx(ui_scale, 8.0)))
-                .bg(if show_copied {
-                    palette.accent_green_soft
-                } else if exists {
-                    palette.bg_control_secondary
-                } else {
-                    palette.bg_surface
-                })
-                .when(!exists && !show_copied, |el| el.opacity(0.68))
-                .hover(|s| s.opacity(0.88))
-                .px(px(spx(ui_scale, 9.0)))
-                .py(px(spx(ui_scale, 6.0)))
-                .on_click(move |_, _, cx| cb(row_key_click.clone(), path_copy.clone(), cx))
-                .flex()
-                .items_center()
-                .gap(px(spx(ui_scale, 8.0)))
-                .child(
-                    div()
-                        .px(px(spx(ui_scale, 5.5)))
-                        .py(px(spx(ui_scale, 1.5)))
-                        .rounded(px(spx(ui_scale, 4.5)))
-                        .bg(if exists {
-                            palette.accent_green_soft
-                        } else {
-                            palette.accent_amber_soft
-                        })
-                        .font_family(mono_font_family())
-                        .text_size(px(spx(ui_scale, 9.0)))
-                        .line_height(px(spx(ui_scale, 12.0)))
-                        .font_weight(FontWeight::BOLD)
-                        .text_color(if exists {
-                            palette.accent_green_ink
-                        } else {
-                            palette.accent_amber_ink
-                        })
-                        .child(if exists {
-                            "FILE".to_owned()
-                        } else {
-                            crate::t!("preview.missing_file").to_string()
-                        }),
-                )
-                .child(
-                    div()
-                        .flex_1()
-                        .min_w_0()
-                        .font_family(mono_font_family())
-                        .text_size(px(spx(ui_scale, 10.5)))
-                        .line_height(px(spx(ui_scale, 15.0)))
-                        .text_color(if exists {
-                            palette.text_primary
-                        } else {
-                            palette.text_muted
-                        })
-                        .truncate()
-                        .child(path.clone()),
-                )
-                .when(show_copied, |el| {
-                    el.child(
-                        div()
-                            .flex_shrink_0()
-                            .text_size(px(spx(ui_scale, 10.0)))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.accent_green_ink)
-                            .child(format!("{} ✓", crate::t!("preview.copied"))),
-                    )
-                })
-                .when(!exists && !show_copied, |el| {
-                    el.child(
-                        div()
-                            .flex_shrink_0()
-                            .px(px(spx(ui_scale, 6.0)))
-                            .py(px(spx(ui_scale, 1.5)))
-                            .rounded(px(spx(ui_scale, 4.0)))
-                            .bg(palette.bg_subcard)
-                            .text_size(px(spx(ui_scale, 9.0)))
-                            .line_height(px(spx(ui_scale, 12.0)))
-                            .text_color(palette.text_muted)
-                            .child(crate::t!("preview.missing_file_hint").to_string()),
-                    )
-                })
-                .when(exists && !show_copied, |el| {
-                    el.child(
-                        div()
-                            .id(SharedString::from(format!("file-reveal-{idx}")))
-                            .cursor_pointer()
-                            .flex_shrink_0()
-                            .px(px(spx(ui_scale, 7.0)))
-                            .py(px(spx(ui_scale, 2.0)))
-                            .rounded(px(spx(ui_scale, 5.0)))
-                            .bg(palette.bg_subcard)
-                            .hover(|s| {
-                                s.bg(palette.accent_blue_soft)
-                                    .text_color(palette.accent_blue)
-                            })
-                            .text_size(px(spx(ui_scale, 9.5)))
-                            .line_height(px(spx(ui_scale, 12.0)))
-                            .font_weight(FontWeight::MEDIUM)
-                            .text_color(palette.text_secondary)
-                            .on_click(move |_, _, cx| {
-                                cx.stop_propagation();
-                                reveal_cb(path_reveal.clone());
-                            })
-                            .child(crate::t!("preview.reveal_file").to_string()),
-                    )
-                }),
-        );
+        list = list.child(render_file_row(
+            idx,
+            path,
+            *exists,
+            copied_badge,
+            ui_scale,
+            palette,
+            callbacks,
+        ));
     }
 
     list.into_any_element()
+}
+
+/// Renders a `Files` clip pointing at a single local image file as its file row stacked over the
+/// shared zoomable image canvas and OCR subcard, so copied screenshots preview like image clips.
+pub(super) fn render_file_image_main(
+    item: &ClipItem,
+    prep: &PreparedPreview,
+    props: &PreviewRenderProps<'_>,
+    palette: &ThemePalette,
+    callbacks: &PreviewCallbacks,
+) -> AnyElement {
+    let ui_scale = props.ui_scale;
+    div()
+        .debug_selector(|| "preview-file-image-stack".to_owned())
+        .size_full()
+        .min_w_0()
+        .min_h_0()
+        .flex()
+        .flex_col()
+        .gap(px(spx(ui_scale, 8.0)))
+        .children(prep.file_entries.first().map(|(path, exists)| {
+            render_file_row(
+                0,
+                path,
+                *exists,
+                props.copied_badge,
+                ui_scale,
+                palette,
+                callbacks,
+            )
+        }))
+        .child(
+            div()
+                .flex_1()
+                .w_full()
+                .min_w_0()
+                .min_h_0()
+                .child(render_image_main(item, prep, props, palette, callbacks)),
+        )
+        .into_any_element()
+}
+
+/// Renders one file path row (`FILE` / missing badge, monospace path, click-to-copy, and native
+/// reveal or missing hint).
+fn render_file_row(
+    idx: usize,
+    path: &str,
+    exists: bool,
+    copied_badge: Option<&str>,
+    ui_scale: f32,
+    palette: &ThemePalette,
+    callbacks: &PreviewCallbacks,
+) -> impl IntoElement {
+    let cb = Rc::clone(&callbacks.on_copy_snippet);
+    let reveal_cb = Rc::clone(&callbacks.on_reveal_file);
+    let path_copy = path.to_owned();
+    let path_reveal = path.to_owned();
+    let row_key = SharedString::from(format!("file-row-{idx}"));
+    let row_key_click = row_key.clone();
+    let show_copied = copied_badge == Some(row_key.as_ref());
+    div()
+        .id(row_key)
+        .cursor_pointer()
+        .w_full()
+        .flex_shrink_0()
+        .rounded(px(spx(ui_scale, 8.0)))
+        .bg(if show_copied {
+            palette.accent_green_soft
+        } else if exists {
+            palette.bg_control_secondary
+        } else {
+            palette.bg_surface
+        })
+        .when(!exists && !show_copied, |el| el.opacity(0.68))
+        .hover(|s| s.opacity(0.88))
+        .px(px(spx(ui_scale, 9.0)))
+        .py(px(spx(ui_scale, 6.0)))
+        .on_click(move |_, _, cx| cb(row_key_click.clone(), path_copy.clone(), cx))
+        .flex()
+        .items_center()
+        .gap(px(spx(ui_scale, 8.0)))
+        .child(
+            div()
+                .px(px(spx(ui_scale, 5.5)))
+                .py(px(spx(ui_scale, 1.5)))
+                .rounded(px(spx(ui_scale, 4.5)))
+                .bg(if exists {
+                    palette.accent_green_soft
+                } else {
+                    palette.accent_amber_soft
+                })
+                .font_family(mono_font_family())
+                .text_size(px(spx(ui_scale, 9.0)))
+                .line_height(px(spx(ui_scale, 12.0)))
+                .font_weight(FontWeight::BOLD)
+                .text_color(if exists {
+                    palette.accent_green_ink
+                } else {
+                    palette.accent_amber_ink
+                })
+                .child(if exists {
+                    "FILE".to_owned()
+                } else {
+                    crate::t!("preview.missing_file").to_string()
+                }),
+        )
+        .child(
+            div()
+                .flex_1()
+                .min_w_0()
+                .font_family(mono_font_family())
+                .text_size(px(spx(ui_scale, 10.5)))
+                .line_height(px(spx(ui_scale, 15.0)))
+                .text_color(if exists {
+                    palette.text_primary
+                } else {
+                    palette.text_muted
+                })
+                .truncate()
+                .child(path.to_owned()),
+        )
+        .when(show_copied, |el| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .text_size(px(spx(ui_scale, 10.0)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.accent_green_ink)
+                    .child(format!("{} ✓", crate::t!("preview.copied"))),
+            )
+        })
+        .when(!exists && !show_copied, |el| {
+            el.child(
+                div()
+                    .flex_shrink_0()
+                    .px(px(spx(ui_scale, 6.0)))
+                    .py(px(spx(ui_scale, 1.5)))
+                    .rounded(px(spx(ui_scale, 4.0)))
+                    .bg(palette.bg_subcard)
+                    .text_size(px(spx(ui_scale, 9.0)))
+                    .line_height(px(spx(ui_scale, 12.0)))
+                    .text_color(palette.text_muted)
+                    .child(crate::t!("preview.missing_file_hint").to_string()),
+            )
+        })
+        .when(exists && !show_copied, |el| {
+            el.child(
+                div()
+                    .id(SharedString::from(format!("file-reveal-{idx}")))
+                    .cursor_pointer()
+                    .flex_shrink_0()
+                    .px(px(spx(ui_scale, 7.0)))
+                    .py(px(spx(ui_scale, 2.0)))
+                    .rounded(px(spx(ui_scale, 5.0)))
+                    .bg(palette.bg_subcard)
+                    .hover(|s| {
+                        s.bg(palette.accent_blue_soft)
+                            .text_color(palette.accent_blue)
+                    })
+                    .text_size(px(spx(ui_scale, 9.5)))
+                    .line_height(px(spx(ui_scale, 12.0)))
+                    .font_weight(FontWeight::MEDIUM)
+                    .text_color(palette.text_secondary)
+                    .on_click(move |_, _, cx| {
+                        cx.stop_propagation();
+                        reveal_cb(path_reveal.clone());
+                    })
+                    .child(crate::t!("preview.reveal_file").to_string()),
+            )
+        })
 }
 
 #[cfg(test)]

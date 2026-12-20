@@ -38,14 +38,15 @@ pub use html_codec::{
     wrap_windows_cf_html,
 };
 pub use image_io::{
-    ClipboardReadOutcome, MAX_IMAGE_DECODE_DIMENSION, MAX_IMAGE_DECODE_PIXELS, PNG_MAGIC_HEADER,
-    WaylandImagePollThrottle, WaylandWatchStreamTracker, collect_wayland_probe_mimes,
-    compute_wayland_formats_hash, compute_wayland_probe_fingerprint, decode_win32_dib_to_png,
-    dimensions_within_decode_budget, encode_png_to_win32_dib, encode_rgba8_to_png,
-    is_file_manager_app, is_supported_image_file_path, load_image_file_as_png_bytes,
-    load_image_file_as_png_with_dims, mime_matches_target, payload_hash, read_png_ihdr_dimensions,
-    resolve_clipboard_image_payload, resolve_clipboard_text_or_image_payload,
-    secondary_payload_fingerprint, select_advertised_mime,
+    ClipboardReadOutcome, EncodedImageFormat, MAX_IMAGE_DECODE_DIMENSION, MAX_IMAGE_DECODE_PIXELS,
+    MAX_IMAGE_FILE_READ_BYTES, PNG_MAGIC_HEADER, PreviewableImageFile, WaylandImagePollThrottle,
+    WaylandWatchStreamTracker, collect_wayland_probe_mimes, compute_wayland_formats_hash,
+    compute_wayland_probe_fingerprint, decode_win32_dib_to_png, dimensions_within_decode_budget,
+    encode_png_to_win32_dib, encode_rgba8_to_png, is_file_manager_app,
+    is_supported_image_file_path, load_image_file_as_png_bytes, load_image_file_as_png_with_dims,
+    mime_matches_target, payload_hash, probe_previewable_image_file, read_bounded_image_file_bytes,
+    read_png_ihdr_dimensions, resolve_clipboard_image_payload,
+    resolve_clipboard_text_or_image_payload, secondary_payload_fingerprint, select_advertised_mime,
     select_advertised_mimes_in_priority_order, should_promote_image_file_to_image,
     should_resync_wayland_baseline, single_image_file_path_from_payload,
 };

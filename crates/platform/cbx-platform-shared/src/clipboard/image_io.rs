@@ -4,7 +4,7 @@
 use std::io::Cursor;
 use std::path::{Path, PathBuf};
 use std::thread;
-use std::time::Duration;
+use std::time::{Duration, UNIX_EPOCH};
 
 use crate::is_network_unc_path;
 use cbx_model::{ClipboardPayload, PlatformError, extract_visible_text_from_html};
@@ -23,7 +23,8 @@ pub const MAX_IMAGE_DECODE_DIMENSION: u32 = 12_000;
 /// Standard 8-byte PNG signature.
 pub const PNG_MAGIC_HEADER: &[u8; 8] = b"\x89PNG\r\n\x1a\n";
 
-const MAX_IMAGE_FILE_OCR_BYTES: u64 = 16 * 1024 * 1024;
+/// Maximum local image file byte size read for preview or OCR (`16 MiB`).
+pub const MAX_IMAGE_FILE_READ_BYTES: u64 = 16 * 1024 * 1024;
 const MAX_IMAGE_DECODE_ALLOC_BYTES: u64 = 128 * 1024 * 1024;
 const MAX_REENCODED_IMAGE_EDGE: u32 = 2560;
 const IMAGE_FILE_READ_ATTEMPTS: usize = 3;
@@ -367,13 +368,113 @@ pub fn single_image_file_path_from_payload(payload: &ClipboardPayload) -> Option
     }
 }
 
-fn read_bounded_image_file_bytes(path: &Path) -> Option<Vec<u8>> {
+/// Encoded image containers a renderer decodes verbatim, so a local image file previews without
+/// being re-encoded when its dimensions fit within the active GPU edge budget.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum EncodedImageFormat {
+    Png,
+    Jpeg,
+    Webp,
+    Gif,
+    Bmp,
+}
+
+impl EncodedImageFormat {
+    const fn tag_byte(self) -> u8 {
+        match self {
+            Self::Png => 1,
+            Self::Jpeg => 2,
+            Self::Webp => 3,
+            Self::Gif => 4,
+            Self::Bmp => 5,
+        }
+    }
+}
+
+/// Local image file whose header fits the bounded read and decode budgets.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct PreviewableImageFile {
+    pub path: PathBuf,
+    pub format: EncodedImageFormat,
+    pub width: u32,
+    pub height: u32,
+    pub byte_len: u64,
+    /// Nanoseconds since `UNIX_EPOCH` for the file's last-modified timestamp (`0` if unavailable).
+    pub modified_unix_nanos: u128,
+}
+
+impl PreviewableImageFile {
+    /// Returns a deterministic SHA-256 content-fingerprint key derived from path, file size,
+    /// image dimensions, sniffed format, and modification timestamp so `ImageViewportState`
+    /// preserves zoom/pan across unchanged redraws and resets cleanly if the file changes on disk.
+    pub fn viewport_key(&self) -> String {
+        let mut hasher = Sha256::new();
+        hasher.update(b"cbx-file-img-v1\0");
+        hasher.update(self.path.to_string_lossy().as_bytes());
+        hasher.update([0_u8, self.format.tag_byte()]);
+        hasher.update(self.width.to_le_bytes());
+        hasher.update(self.height.to_le_bytes());
+        hasher.update(self.byte_len.to_le_bytes());
+        hasher.update(self.modified_unix_nanos.to_le_bytes());
+        let digest = hasher.finalize();
+        let mut key = String::with_capacity(9 + digest.len() * 2);
+        key.push_str("file-img:");
+        for b in digest {
+            use std::fmt::Write as _;
+            let _ = write!(&mut key, "{b:02x}");
+        }
+        key
+    }
+}
+
+/// Probes a local image file from its header alone, sniffing the container from content rather
+/// than the extension, and accepts it only within the `16 MiB` read and `25 MP` decode budgets.
+/// Network shares are refused before any filesystem access so an offline NAS never blocks.
+pub fn probe_previewable_image_file(path: &Path) -> Option<PreviewableImageFile> {
+    if !is_supported_image_file_path(path) || is_network_unc_path(&path.to_string_lossy()) {
+        return None;
+    }
+    let meta = std::fs::metadata(path).ok()?;
+    if !meta.is_file() || meta.len() == 0 || meta.len() > MAX_IMAGE_FILE_READ_BYTES {
+        return None;
+    }
+    let modified_unix_nanos = meta
+        .modified()
+        .ok()
+        .and_then(|ts| ts.duration_since(UNIX_EPOCH).ok())
+        .map_or(0, |d| d.as_nanos());
+    let reader = image::ImageReader::open(path)
+        .ok()?
+        .with_guessed_format()
+        .ok()?;
+    let format = match reader.format()? {
+        ImageFormat::Png => EncodedImageFormat::Png,
+        ImageFormat::Jpeg => EncodedImageFormat::Jpeg,
+        ImageFormat::WebP => EncodedImageFormat::Webp,
+        ImageFormat::Gif => EncodedImageFormat::Gif,
+        ImageFormat::Bmp => EncodedImageFormat::Bmp,
+        _ => return None,
+    };
+    let (width, height) = reader.into_dimensions().ok()?;
+    dimensions_within_decode_budget(width, height).then(|| PreviewableImageFile {
+        path: path.to_path_buf(),
+        format,
+        width,
+        height,
+        byte_len: meta.len(),
+        modified_unix_nanos,
+    })
+}
+
+/// Reads a local image file's encoded bytes verbatim (`<= 16 MiB`, local paths only), retrying
+/// briefly while a writer may still be flushing it.
+pub fn read_bounded_image_file_bytes(path: &Path) -> Option<Vec<u8>> {
     if is_network_unc_path(&path.to_string_lossy()) {
         return None;
     }
     for attempt in 0..IMAGE_FILE_READ_ATTEMPTS {
         if let Ok(meta) = std::fs::metadata(path) {
-            if !meta.is_file() || meta.len() > MAX_IMAGE_FILE_OCR_BYTES {
+            if !meta.is_file() || meta.len() > MAX_IMAGE_FILE_READ_BYTES {
                 return None;
             }
             if meta.len() > 0
@@ -1322,5 +1423,70 @@ mod tests {
                 }
             }
         }
+    }
+
+    #[test]
+    fn previewable_image_file_probe_sniffs_content_and_enforces_budgets() {
+        let dir =
+            std::env::temp_dir().join(format!("cbx-plat-preview-probe-{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&dir);
+
+        let png_path = dir.join("shot.png");
+        let png = image::RgbaImage::from_pixel(20, 10, image::Rgba([10, 20, 30, 255]));
+        assert!(png.save_with_format(&png_path, ImageFormat::Png).is_ok());
+        let png_len = std::fs::metadata(&png_path).map(|m| m.len()).unwrap_or(0);
+        let probed = probe_previewable_image_file(&png_path);
+        assert_eq!(
+            probed
+                .as_ref()
+                .map(|f| (&f.path, f.format, f.width, f.height, f.byte_len)),
+            Some((&png_path, EncodedImageFormat::Png, 20, 10, png_len))
+        );
+        let first_key = probed
+            .as_ref()
+            .map(PreviewableImageFile::viewport_key)
+            .unwrap_or_default();
+        assert!(first_key.starts_with("file-img:"));
+        assert!(!first_key.contains("shot.png"));
+        assert_eq!(
+            read_bounded_image_file_bytes(&png_path).map(|b| b.len() as u64),
+            Some(png_len)
+        );
+
+        let larger = image::RgbaImage::from_pixel(32, 16, image::Rgba([40, 50, 60, 255]));
+        assert!(larger.save_with_format(&png_path, ImageFormat::Png).is_ok());
+        let updated_key = probe_previewable_image_file(&png_path)
+            .as_ref()
+            .map(PreviewableImageFile::viewport_key)
+            .unwrap_or_default();
+        assert_ne!(first_key, updated_key);
+
+        let disguised = dir.join("photo.png");
+        let jpg = image::RgbImage::from_pixel(7, 5, image::Rgb([200, 100, 50]));
+        assert!(jpg.save_with_format(&disguised, ImageFormat::Jpeg).is_ok());
+        assert_eq!(
+            probe_previewable_image_file(&disguised).map(|f| (f.format, f.width, f.height)),
+            Some((EncodedImageFormat::Jpeg, 7, 5))
+        );
+
+        let too_wide = dir.join("panorama.png");
+        let wide = image::GrayImage::new(MAX_IMAGE_DECODE_DIMENSION + 1, 1);
+        assert!(wide.save_with_format(&too_wide, ImageFormat::Png).is_ok());
+        assert_eq!(probe_previewable_image_file(&too_wide), None);
+
+        let empty = dir.join("empty.png");
+        assert!(std::fs::write(&empty, b"").is_ok());
+        assert_eq!(probe_previewable_image_file(&empty), None);
+
+        let notes = dir.join("notes.txt");
+        assert!(std::fs::write(&notes, b"plain text").is_ok());
+        assert_eq!(probe_previewable_image_file(&notes), None);
+
+        assert_eq!(probe_previewable_image_file(&dir.join("missing.png")), None);
+        assert_eq!(
+            probe_previewable_image_file(Path::new(r"\\nas-offline\design\banner.png")),
+            None
+        );
+        let _ = std::fs::remove_dir_all(&dir);
     }
 }

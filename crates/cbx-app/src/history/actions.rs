@@ -836,7 +836,7 @@ impl HistoryPanel {
                 } else if self
                     .selected_item
                     .as_ref()
-                    .is_some_and(|it| it.summary.kind == ClipKind::Image)
+                    .is_some_and(|it| self.clip_shows_image_canvas(it.summary.id, it.summary.kind))
                 {
                     self.image_viewport.toggle_actual_size();
                     self.sync_active_image_resolution();
