@@ -319,6 +319,7 @@ pub fn run_thin_daemon(
     cli_data_dir: Option<&Path>,
     start_minimized: bool,
     smoke_mode: bool,
+    defer_startup_ready_until_worker_handshake: bool,
     before_opening_data: impl FnOnce() -> Result<(), ClipboardXError>,
     on_startup_ready: impl FnOnce(),
 ) -> Result<ExitCode, ClipboardXError> {
@@ -469,7 +470,12 @@ pub fn run_thin_daemon(
     };
     let mut tray_push_driven = wire_tray_wakeup(&tray, &platform, &event_tx);
 
-    on_startup_ready();
+    let mut pending_startup_ready = Some(on_startup_ready);
+    if !defer_startup_ready_until_worker_handshake
+        && let Some(confirm) = pending_startup_ready.take()
+    {
+        confirm();
+    }
     if !smoke_mode
         && let Err(err) = platform
             .desktop
@@ -524,8 +530,19 @@ pub fn run_thin_daemon(
             match event_rx.recv_timeout(Duration::from_millis(50)) {
                 Ok(DaemonEvent::WorkerMessage {
                     worker_id,
-                    msg: WorkerToDaemonMsg::Ready,
-                }) if worker_id == smoke_worker_id => {
+                    msg:
+                        WorkerToDaemonMsg::Ready {
+                            app_version,
+                            protocol_version,
+                        },
+                }) if worker_id == smoke_worker_id
+                    && super::ipc::worker_ready_matches_daemon(
+                        &app_version,
+                        protocol_version,
+                        env!("CARGO_PKG_VERSION"),
+                        super::ipc::WORKER_IPC_PROTOCOL_VERSION,
+                    ) =>
+                {
                     worker_ready = true;
                     break;
                 }
@@ -814,9 +831,30 @@ pub fn run_thin_daemon(
                 DaemonEvent::WorkerMessage { worker_id, msg } => {
                     let is_current = active_worker.as_ref().is_some_and(|w| w.id == worker_id);
                     match msg {
-                        WorkerToDaemonMsg::Ready => {
+                        WorkerToDaemonMsg::Ready {
+                            app_version,
+                            protocol_version,
+                        } => {
                             if is_current && let Some(worker) = active_worker.as_mut() {
                                 worker.ready = true;
+                                if super::ipc::worker_ready_matches_daemon(
+                                    &app_version,
+                                    protocol_version,
+                                    env!("CARGO_PKG_VERSION"),
+                                    super::ipc::WORKER_IPC_PROTOCOL_VERSION,
+                                ) {
+                                    if let Some(confirm) = pending_startup_ready.take() {
+                                        confirm();
+                                    }
+                                } else if pending_startup_ready.is_some() {
+                                    tracing::error!(
+                                        daemon_version = env!("CARGO_PKG_VERSION"),
+                                        daemon_protocol = super::ipc::WORKER_IPC_PROTOCOL_VERSION,
+                                        worker_version = %app_version,
+                                        worker_protocol = protocol_version,
+                                        "UI worker version/protocol mismatch; keeping .old update backups on disk"
+                                    );
+                                }
                                 let cfg_now = shared_config.load();
                                 auto_sync_scheduler
                                     .request_summon_pull_for_cfg(Instant::now(), &cfg_now);

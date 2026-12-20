@@ -21,7 +21,7 @@ use crate::daemon::paste_worker::PasteExecutor;
 use std::path::PathBuf;
 
 use crate::daemon::shared::request_relaunch_on_exit;
-use crate::daemon::worker_bridge::WorkerIpcClient;
+use crate::daemon::worker_bridge::{RelaunchRequestError, WorkerIpcClient};
 use crate::host::confidential_scrubber::ConfidentialClipboardScrubber;
 
 /// Uniform contract between the GUI runtime and its authoritative background host.
@@ -93,13 +93,14 @@ pub(crate) trait HostClient: Send + Sync {
     fn request_quit_daemon(&self);
 
     /// Arms a full relaunch after flushing state (in-process flag or remote daemon RPC).
-    fn request_relaunch(&self);
+    fn request_relaunch(&self) -> Result<(), RelaunchRequestError>;
 
     /// Arms a post-lock-release relaunch targeting an atomically replaced executable or AppImage.
-    fn request_relaunch_with_target(&self, target_exe: PathBuf);
+    fn request_relaunch_with_target(&self, target_exe: PathBuf)
+    -> Result<(), RelaunchRequestError>;
 
     /// Requests a remote daemon to quit cleanly so a detached installer helper can replace bundles.
-    fn request_quit_for_update(&self);
+    fn request_quit_for_update(&self) -> Result<(), PlatformError>;
 }
 
 /// In-process single-binary host implementation (Windows desktop and forced single-process mode).
@@ -218,15 +219,22 @@ impl HostClient for DirectHostClient {
 
     fn request_quit_daemon(&self) {}
 
-    fn request_relaunch(&self) {
+    fn request_relaunch(&self) -> Result<(), RelaunchRequestError> {
         request_relaunch_on_exit(None);
+        Ok(())
     }
 
-    fn request_relaunch_with_target(&self, target_exe: PathBuf) {
+    fn request_relaunch_with_target(
+        &self,
+        target_exe: PathBuf,
+    ) -> Result<(), RelaunchRequestError> {
         request_relaunch_on_exit(Some(target_exe));
+        Ok(())
     }
 
-    fn request_quit_for_update(&self) {}
+    fn request_quit_for_update(&self) -> Result<(), PlatformError> {
+        Ok(())
+    }
 }
 
 /// Pipe-RPC host implementation backing an ephemeral `--ui-worker` spawned by `clipboardx-daemon`.
@@ -338,15 +346,18 @@ impl HostClient for PipeRpcHostClient {
         self.ipc.quit_daemon();
     }
 
-    fn request_relaunch(&self) {
-        self.ipc.relaunch_daemon(None);
+    fn request_relaunch(&self) -> Result<(), RelaunchRequestError> {
+        self.ipc.relaunch_daemon(None)
     }
 
-    fn request_relaunch_with_target(&self, target_exe: PathBuf) {
-        self.ipc.relaunch_daemon(Some(&target_exe));
+    fn request_relaunch_with_target(
+        &self,
+        target_exe: PathBuf,
+    ) -> Result<(), RelaunchRequestError> {
+        self.ipc.relaunch_daemon(Some(&target_exe))
     }
 
-    fn request_quit_for_update(&self) {
-        let _ = self.ipc.quit_for_update();
+    fn request_quit_for_update(&self) -> Result<(), PlatformError> {
+        self.ipc.quit_for_update()
     }
 }

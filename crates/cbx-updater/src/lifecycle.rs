@@ -16,7 +16,8 @@ use serde::{Deserialize, Serialize};
 
 use crate::dual_tar::apply_atomic_dual_binary_replacement;
 use crate::installer::{
-    StagedUpdate, apply_atomic_binary_replacement, cleanup_stale_backup, is_directory_writable,
+    StagedUpdate, apply_atomic_binary_replacement, backup_path_for, cleanup_stale_backup,
+    is_directory_writable,
 };
 use crate::macos_bundle::{self, STARTUP_CONFIRM_TIMEOUT};
 
@@ -370,6 +371,14 @@ impl UpdateStartupGuard {
             macos_bundle::set_startup_state(previous, macos_bundle::StartupState::OpeningData)?;
         }
         Ok(())
+    }
+
+    /// Returns whether any tracked executable or AppImage path currently has an on-disk `.old`
+    /// backup awaiting post-handshake cleanup.
+    pub fn has_pending_backup_cleanup(&self) -> bool {
+        self.pending_backup_cleanup_paths
+            .iter()
+            .any(|path| backup_path_for(path).exists())
     }
 
     /// Confirms that the desktop UI and core runtime finished initializing cleanly.
@@ -1235,6 +1244,10 @@ mod tests {
             {
                 let mut guard =
                     begin_startup_session_with_paths(&data_dir, os, Some(&target_exe), None);
+                assert!(
+                    guard.has_pending_backup_cleanup(),
+                    "startup guard must detect on-disk .old backup before confirmation ({os:?})"
+                );
                 assert!(
                     backup_path.is_file(),
                     ".old backup must NOT be deleted inside begin_startup_session"

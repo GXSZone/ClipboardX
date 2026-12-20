@@ -246,12 +246,14 @@ pub(crate) fn run_daemon(
     system: &Arc<dyn SystemBackend>,
 ) -> Result<ExitCode, ClipboardXError> {
     let recovery_notice = startup_guard.take_recovery_notice();
+    let defer_until_worker_handshake = startup_guard.has_pending_backup_cleanup();
     let guard = RefCell::new(startup_guard);
     daemon::host::run_thin_daemon(
         paths,
         cli_data_dir,
         start_minimized,
         false,
+        defer_until_worker_handshake,
         || {
             guard
                 .borrow_mut()
@@ -419,7 +421,7 @@ pub(crate) fn run_daemon_smoke_test(data_dir_override: Option<PathBuf>) -> ExitC
     let _log_guard =
         logging::init_logging_at_with_role(&paths.logs_dir, logging::LogProcessRole::Daemon);
     let outcome =
-        daemon::host::run_thin_daemon(paths, Some(&data_dir), true, true, || Ok(()), || {});
+        daemon::host::run_thin_daemon(paths, Some(&data_dir), true, true, false, || Ok(()), || {});
     completed.store(true, Ordering::Release);
     match outcome {
         Ok(code) => {

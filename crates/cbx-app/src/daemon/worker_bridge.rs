@@ -64,6 +64,28 @@ pub struct WorkerIpcClient {
     pending: Arc<Mutex<PendingState>>,
 }
 
+/// Categorized failure returned when requesting the resident thin daemon to relaunch.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum RelaunchRequestError {
+    /// IPC pipe was already disconnected or writing the frame failed before delivery.
+    NotDelivered(String),
+    /// Frame was written to the daemon pipe, but waiting for acknowledgement timed out or the
+    /// channel closed before an acknowledgement arrived (daemon may already be restarting).
+    AckUncertain(String),
+    /// Daemon received the request and explicitly returned an error acknowledgement.
+    Rejected(String),
+}
+
+impl std::fmt::Display for RelaunchRequestError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::NotDelivered(msg) | Self::AckUncertain(msg) | Self::Rejected(msg) => {
+                f.write_str(msg)
+            }
+        }
+    }
+}
+
 impl WorkerIpcClient {
     /// Connects to parent daemon `stdin`/`stdout` pipes and starts the background reader thread
     /// dispatching push events through `on_push`.
@@ -240,7 +262,10 @@ impl WorkerIpcClient {
     }
 
     pub fn send_ready(&self) {
-        let _ = self.send_msg(&WorkerToDaemonMsg::Ready);
+        let _ = self.send_msg(&WorkerToDaemonMsg::Ready {
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            protocol_version: super::ipc::WORKER_IPC_PROTOCOL_VERSION,
+        });
     }
 
     pub fn write_clipboard_batch(&self, batch: &ClipboardWriteBatch) -> Result<(), PlatformError> {
@@ -397,14 +422,56 @@ impl WorkerIpcClient {
     }
 
     /// Synchronously arms a clean post-lock-release relaunch on the resident thin daemon (with an
-    /// optional swapped target executable/AppImage path) and waits for daemon acknowledgment
-    /// before the worker exits.
-    pub fn relaunch_daemon(&self, target_exe: Option<&Path>) {
+    /// optional swapped target executable/AppImage path) and waits for daemon acknowledgment,
+    /// distinguishing undelivered IPC writes from post-write acknowledgement uncertainty.
+    pub fn relaunch_daemon(&self, target_exe: Option<&Path>) -> Result<(), RelaunchRequestError> {
         let target_str = target_exe.map(|p| p.to_string_lossy().into_owned());
-        let _ = self.request_ack(|req_id| WorkerToDaemonMsg::RelaunchDaemon {
+        let req_id = self.next_req_id.fetch_add(1, Ordering::AcqRel);
+        let (tx, rx) = mpsc::sync_channel::<PendingReply>(1);
+        {
+            let mut state = self.pending.lock().map_err(|_| {
+                RelaunchRequestError::NotDelivered("worker IPC pending lock poisoned".to_owned())
+            })?;
+            if state.disconnected {
+                return Err(RelaunchRequestError::NotDelivered(
+                    "parent daemon IPC channel disconnected".to_owned(),
+                ));
+            }
+            state.waiters.insert(req_id, tx);
+        }
+        let msg = WorkerToDaemonMsg::RelaunchDaemon {
             req_id,
             target_exe: target_str,
-        });
+        };
+        if let Err(err) = self.send_msg(&msg) {
+            if let Ok(mut state) = self.pending.lock() {
+                state.waiters.remove(&req_id);
+            }
+            return Err(RelaunchRequestError::NotDelivered(err.to_string()));
+        }
+        match rx.recv_timeout(RPC_ACK_TIMEOUT) {
+            Ok(PendingReply::Ack(Ok(()))) => Ok(()),
+            Ok(PendingReply::Ack(Err(err))) => Err(RelaunchRequestError::Rejected(err.to_string())),
+            Ok(PendingReply::VaultDek(_)) => Err(RelaunchRequestError::AckUncertain(
+                "unexpected IPC reply while awaiting relaunch acknowledgement".to_owned(),
+            )),
+            Err(mpsc::RecvTimeoutError::Timeout) => {
+                if let Ok(mut state) = self.pending.lock() {
+                    state.waiters.remove(&req_id);
+                }
+                Err(RelaunchRequestError::AckUncertain(
+                    "timed out waiting for daemon relaunch acknowledgement".to_owned(),
+                ))
+            }
+            Err(mpsc::RecvTimeoutError::Disconnected) => {
+                if let Ok(mut state) = self.pending.lock() {
+                    state.waiters.remove(&req_id);
+                }
+                Err(RelaunchRequestError::AckUncertain(
+                    "daemon IPC closed before relaunch acknowledgement arrived".to_owned(),
+                ))
+            }
+        }
     }
 }
 
@@ -662,5 +729,79 @@ mod tests {
 
         assert!(saw_touch.lock().map(|g| *g).unwrap_or(false));
         assert_eq!(pushed_locks.lock().map(|g| *g).unwrap_or(0), 1);
+    }
+
+    #[test]
+    fn counterexample_relaunch_daemon_distinguishes_not_delivered_from_ack_uncertain_and_ok() {
+        // 1. Disconnected outbound pipe fails as `NotDelivered` before daemon ever receives it.
+        let (w2d_tx, w2d_rx) = mpsc::channel::<Vec<u8>>();
+        let (_d2w_tx, d2w_rx) = mpsc::channel::<Vec<u8>>();
+        drop(w2d_rx);
+        let broken_client = WorkerIpcClient::connect_streams(
+            BufReader::new(ChannelReader::new(d2w_rx)),
+            ChannelWriter { tx: w2d_tx },
+            Arc::new(|_| {}),
+        );
+        assert!(matches!(
+            broken_client.relaunch_daemon(None),
+            Err(RelaunchRequestError::NotDelivered(_))
+        ));
+
+        // 2. Daemon reads the relaunch frame and exits/closes the pipe without replying -> `AckUncertain`.
+        let (w2d_tx2, w2d_rx2) = mpsc::channel::<Vec<u8>>();
+        let (d2w_tx2, d2w_rx2) = mpsc::channel::<Vec<u8>>();
+        let saw_frame = Arc::new(Mutex::new(false));
+        let saw_frame_bg = Arc::clone(&saw_frame);
+        let t_uncertain = thread::spawn(move || {
+            let mut reader = BufReader::new(ChannelReader::new(w2d_rx2));
+            let mut scratch = Vec::new();
+            if let Ok(IpcFrameRead::Frame(WorkerToDaemonMsg::RelaunchDaemon { .. })) =
+                read_next_ipc_frame::<_, WorkerToDaemonMsg>(&mut reader, &mut scratch)
+                && let Ok(mut flag) = saw_frame_bg.lock()
+            {
+                *flag = true;
+            }
+            drop(d2w_tx2);
+        });
+        let uncertain_client = WorkerIpcClient::connect_streams(
+            BufReader::new(ChannelReader::new(d2w_rx2)),
+            ChannelWriter { tx: w2d_tx2 },
+            Arc::new(|_| {}),
+        );
+        assert!(matches!(
+            uncertain_client.relaunch_daemon(Some(Path::new("/usr/local/bin/clipboardx"))),
+            Err(RelaunchRequestError::AckUncertain(_))
+        ));
+        drop(uncertain_client);
+        let _ = t_uncertain.join();
+        assert!(saw_frame.lock().map(|g| *g).unwrap_or(false));
+
+        // 3. Healthy daemon acknowledges relaunch -> `Ok(())`.
+        let (w2d_tx3, w2d_rx3) = mpsc::channel::<Vec<u8>>();
+        let (d2w_tx3, d2w_rx3) = mpsc::channel::<Vec<u8>>();
+        let t_ok = thread::spawn(move || {
+            let mut reader = BufReader::new(ChannelReader::new(w2d_rx3));
+            let mut writer = ChannelWriter { tx: d2w_tx3 };
+            let mut scratch = Vec::new();
+            if let Ok(IpcFrameRead::Frame(WorkerToDaemonMsg::RelaunchDaemon { req_id, .. })) =
+                read_next_ipc_frame::<_, WorkerToDaemonMsg>(&mut reader, &mut scratch)
+            {
+                let ack = encode_ipc_frame(&DaemonToWorkerMsg::Ack {
+                    req_id,
+                    ok: true,
+                    error: None,
+                })
+                .unwrap_or_default();
+                let _ = writer.write_all(ack.as_bytes());
+            }
+        });
+        let ok_client = WorkerIpcClient::connect_streams(
+            BufReader::new(ChannelReader::new(d2w_rx3)),
+            ChannelWriter { tx: w2d_tx3 },
+            Arc::new(|_| {}),
+        );
+        assert_eq!(ok_client.relaunch_daemon(None), Ok(()));
+        drop(ok_client);
+        let _ = t_ok.join();
     }
 }

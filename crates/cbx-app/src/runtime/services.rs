@@ -243,7 +243,14 @@ impl AppRuntime {
         plan: &PlannedStorageSwitch,
     ) -> Result<(), ClipboardXError> {
         stage_pending_storage_switch(&self.bootstrap_dir, plan)?;
-        self.host.request_relaunch();
+        if let Err(err) = self.host.request_relaunch() {
+            let msg = err.to_string();
+            tracing::warn!(error = %msg, "storage switch relaunch request was not confirmed");
+            self.push_toast(msg.clone());
+            return Err(ClipboardXError::Platform(
+                cbx_model::PlatformError::Clipboard(msg),
+            ));
+        }
         self.notify_ui(UiEvent::ShutdownAndRelaunch);
         Ok(())
     }
@@ -1119,21 +1126,68 @@ impl AppRuntime {
     /// in-place binary/AppImage swaps) or clean exit for a detached installer helper (macOS bundle
     /// transaction or Windows MSI).
     ///
-    /// Returns `Ok(true)` when the caller should immediately terminate the UI loop (`cx.quit()`).
+    /// Returns `Ok(true)` only when the relaunch or update-quit handoff was acknowledged so the
+    /// caller never exits the UI silently when the resident daemon did not confirm the request.
     pub fn apply_staged_update_and_handoff(&self) -> Result<bool, ClipboardXError> {
         match self.apply_staged_update()? {
             UpdateApplyOutcome::SwappedPendingExitRelaunch { relaunch_target } => {
                 if let Err(err) = self.config_persister.flush_now() {
                     tracing::warn!(error = %err, "pre-relaunch config flush failed");
                 }
-                self.host.request_relaunch_with_target(relaunch_target);
-                Ok(true)
+                match self.host.request_relaunch_with_target(relaunch_target) {
+                    Ok(()) => Ok(true),
+                    Err(err) => {
+                        let msg = match &err {
+                            crate::daemon::worker_bridge::RelaunchRequestError::AckUncertain(
+                                detail,
+                            ) => crate::t!(
+                                "settings.about.update_relaunch_unconfirmed_toast",
+                                error = detail
+                            )
+                            .into_owned(),
+                            crate::daemon::worker_bridge::RelaunchRequestError::NotDelivered(
+                                detail,
+                            )
+                            | crate::daemon::worker_bridge::RelaunchRequestError::Rejected(
+                                detail,
+                            ) => crate::t!(
+                                "settings.about.update_relaunch_failed_toast",
+                                error = detail
+                            )
+                            .into_owned(),
+                        };
+                        tracing::error!(error = %err, "update installed, but daemon relaunch handoff failed");
+                        if let Ok(mut s) = self.update_status.lock() {
+                            *s = UpdateStatus::Error(msg.clone());
+                        }
+                        self.push_toast(msg.clone());
+                        self.notify_ui(UiEvent::UpdateStateChanged);
+                        Err(ClipboardXError::Updater(cbx_model::UpdaterError::Install(
+                            msg,
+                        )))
+                    }
+                }
             }
             UpdateApplyOutcome::HandoffToHelper => {
                 if let Err(err) = self.config_persister.flush_now() {
                     tracing::warn!(error = %err, "pre-update-handoff config flush failed");
                 }
-                self.host.request_quit_for_update();
+                if let Err(err) = self.host.request_quit_for_update() {
+                    let msg = crate::t!(
+                        "settings.about.update_relaunch_failed_toast",
+                        error = err.to_string()
+                    )
+                    .into_owned();
+                    tracing::error!(error = %err, "update helper handoff failed to notify daemon");
+                    if let Ok(mut s) = self.update_status.lock() {
+                        *s = UpdateStatus::Error(msg.clone());
+                    }
+                    self.push_toast(msg.clone());
+                    self.notify_ui(UiEvent::UpdateStateChanged);
+                    return Err(ClipboardXError::Updater(cbx_model::UpdaterError::Install(
+                        msg,
+                    )));
+                }
                 Ok(true)
             }
             UpdateApplyOutcome::OpenedExternalDownload { .. }

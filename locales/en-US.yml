@@ -724,6 +724,8 @@ settings:
     no_notes_fallback: "Includes feature improvements and stability fixes."
     ignore_version: "Ignore Version"
     restart_later: "Later"
+    update_relaunch_failed_toast: "Update binaries were replaced, but notifying the daemon to relaunch failed (%{error}); please restart ClipboardX manually."
+    update_relaunch_unconfirmed_toast: "Update binaries were replaced and relaunch was sent without daemon acknowledgement (%{error}); restart ClipboardX manually if it does not reopen."
     banner_available: "Update v%{version} available"
     banner_downloading: "Downloading v%{version}..."
     banner_ready: "v%{version} ready to install"

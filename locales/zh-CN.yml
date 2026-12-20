@@ -724,6 +724,8 @@ settings:
     no_notes_fallback: "包含功能体验优化与稳定性改进。"
     ignore_version: "忽略此版本"
     restart_later: "稍后重启"
+    update_relaunch_failed_toast: "更新文件已替换，但通知守护进程重启失败（%{error}）；请手动重启 ClipboardX。"
+    update_relaunch_unconfirmed_toast: "更新文件已替换，已发送重启请求但未收到守护进程确认（%{error}）；若未自动重新打开请手动重启 ClipboardX。"
     banner_available: "发现新版本 v%{version}"
     banner_downloading: "正在下载 v%{version}..."
     banner_ready: "v%{version} 已就绪，可重启更新"

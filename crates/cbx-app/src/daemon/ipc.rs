@@ -112,11 +112,34 @@ pub enum DaemonToWorkerMsg {
     Shutdown,
 }
 
+/// Wire protocol version exchanged in [`WorkerToDaemonMsg::Ready`] so the resident thin daemon
+/// can verify version/protocol parity with the UI worker before reclaiming `.old` update backups.
+pub const WORKER_IPC_PROTOCOL_VERSION: u32 = 1;
+
+/// Returns whether a worker's `Ready` handshake matches the running daemon's application version
+/// and IPC protocol version. Empty versions (legacy peers) or mismatched binaries return `false`
+/// so `.old` update backups remain on disk for recovery.
+pub fn worker_ready_matches_daemon(
+    worker_app_version: &str,
+    worker_protocol_version: u32,
+    daemon_app_version: &str,
+    daemon_protocol_version: u32,
+) -> bool {
+    !worker_app_version.is_empty()
+        && worker_app_version == daemon_app_version
+        && worker_protocol_version == daemon_protocol_version
+}
+
 /// Messages sent from the ephemeral UI worker to the resident thin daemon via child `stdout`.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum WorkerToDaemonMsg {
-    Ready,
+    Ready {
+        #[serde(default)]
+        app_version: String,
+        #[serde(default)]
+        protocol_version: u32,
+    },
     WriteClipboardBatch {
         req_id: u64,
         batch: ClipboardWriteBatch,
@@ -514,7 +537,11 @@ mod tests {
 
     #[test]
     fn counterexample_byte_frame_reader_survives_non_utf8_c_driver_noise_and_unterminated_prefix() {
-        let valid_ready = encode_ipc_frame(&WorkerToDaemonMsg::Ready).unwrap_or_default();
+        let ready_msg = WorkerToDaemonMsg::Ready {
+            app_version: env!("CARGO_PKG_VERSION").to_owned(),
+            protocol_version: WORKER_IPC_PROTOCOL_VERSION,
+        };
+        let valid_ready = encode_ipc_frame(&ready_msg).unwrap_or_default();
         let valid_relaunch = encode_ipc_frame(&WorkerToDaemonMsg::RelaunchDaemon {
             req_id: 7,
             target_exe: Some("/opt/ClipboardX.AppImage".to_owned()),
@@ -540,7 +567,7 @@ mod tests {
         );
         assert_eq!(
             read_next_ipc_frame::<_, WorkerToDaemonMsg>(&mut cursor, &mut scratch).ok(),
-            Some(IpcFrameRead::Frame(WorkerToDaemonMsg::Ready))
+            Some(IpcFrameRead::Frame(ready_msg))
         );
         assert_eq!(
             read_next_ipc_frame::<_, WorkerToDaemonMsg>(&mut cursor, &mut scratch).ok(),
@@ -554,5 +581,33 @@ mod tests {
             Some(IpcFrameRead::Eof)
         );
         assert!(scratch.is_empty());
+    }
+
+    #[test]
+    fn counterexample_worker_ready_handshake_rejects_mismatched_and_legacy_versions() {
+        assert!(worker_ready_matches_daemon(
+            "0.8.23",
+            WORKER_IPC_PROTOCOL_VERSION,
+            "0.8.23",
+            WORKER_IPC_PROTOCOL_VERSION
+        ));
+        assert!(!worker_ready_matches_daemon(
+            "0.8.23",
+            WORKER_IPC_PROTOCOL_VERSION,
+            "0.8.22",
+            WORKER_IPC_PROTOCOL_VERSION
+        ));
+        assert!(!worker_ready_matches_daemon(
+            "",
+            0,
+            "0.8.23",
+            WORKER_IPC_PROTOCOL_VERSION
+        ));
+        assert!(!worker_ready_matches_daemon(
+            "0.8.23",
+            WORKER_IPC_PROTOCOL_VERSION + 1,
+            "0.8.23",
+            WORKER_IPC_PROTOCOL_VERSION
+        ));
     }
 }
