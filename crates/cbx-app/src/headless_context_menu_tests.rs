@@ -828,6 +828,7 @@ fn counterexample_headless_timeline_jump_protects_selection_highlight_against_im
     let other_row = 24usize;
     vcx.update(|_, cx| {
         history.update(cx, |panel, cx| {
+            panel.test_simulate_pointer_move((100.0, 100.0));
             panel.test_simulate_row_hover(other_row, true, std::time::Instant::now(), cx);
         });
     });
@@ -841,7 +842,6 @@ fn counterexample_headless_timeline_jump_protects_selection_highlight_against_im
     // normal hover selection resumes immediately.
     vcx.update(|_, cx| {
         history.update(cx, |panel, cx| {
-            panel.test_simulate_pointer_move((100.0, 100.0));
             panel.test_simulate_pointer_move((112.0, 100.0));
             panel.test_simulate_row_hover(other_row, true, std::time::Instant::now(), cx);
         });
