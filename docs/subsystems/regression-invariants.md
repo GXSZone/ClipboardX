@@ -56,6 +56,10 @@ cargo test --release -p cbx-engine --test perf_benchmarks perf_hot_mutations -- 
 
 [LayeredPreviewRedactor](../../crates/cbx-engine/src/redaction.rs) 将敏感内容脱敏彻底解耦到展示层：入库与编辑始终在 `clip_items.preview_text` 持久化干净摘要，旧库曾固化的 `masked_preview` 通过 [search_texts_by_id](../../crates/cbx-storage/src/history_queries.rs) 在读取路径按需无损还原而不改写历史库。默认 Layer 1（`DeterministicSpanDetector`）零依赖同步执行 Span 级局部打码（覆盖高置信密钥、PEM 私钥、Bearer Token、密钥赋值、高熵秘密、校验通过的银行卡/身份证/手机号），同步防护列表行标题与搜索片段 `match_snippet`，并预留 `SensitiveDetector`（Layer 2）供未来可选沙箱子进程插件叠加。
 
+## WebDAV 节点发现
+
+[WebDavTransport::list_dir_entries](../../crates/cbx-sync/src/webdav.rs) 用 `PROPFIND Depth: 1` 列出远端节点。集合不存在（404）或服务器不支持该方法（405、501）时，使用根清单回退。限流、授权失败、其他非成功响应及响应体读取失败均向调用方报告。读取失败不能按空目录处理，否则会触发远端节点缺失的判断。
+
 ## 不变量与证据范围
 
 | 机制 | 可验证的命题 | 适用前提与限制 |

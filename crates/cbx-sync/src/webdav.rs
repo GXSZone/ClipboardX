@@ -796,16 +796,19 @@ impl SyncTransport for WebDavTransport {
                     .with_config()
                     .limit(4 * 1024 * 1024)
                     .read_to_vec()
-                    .unwrap_or_default();
+                    .map_err(|err| {
+                        SyncError::Transport(format!("read WebDAV PROPFIND body failed: {err}"))
+                    })?;
                 let xml = String::from_utf8_lossy(&xml_bytes);
                 Ok(extract_webdav_propfind_entries(&xml, dir_leaf))
             }
-            status @ (401 | 403 | 429 | 503) => Err(Self::map_webdav_error_status(
+            // Missing collections and servers without PROPFIND use root-manifest discovery.
+            404 | 405 | 501 => Ok(Vec::new()),
+            status => Err(Self::map_webdav_error_status(
                 "PROPFIND",
                 status,
                 resp.headers(),
             )),
-            _ => Ok(Vec::new()),
         }
     }
 }
@@ -1158,19 +1161,11 @@ mod tests {
         assert_eq!(entries[1].content_length, None);
     }
 
-    #[test]
-    fn counterexample_webdav_429_parses_retry_after_into_rate_limited_error()
-    -> Result<(), Box<dyn std::error::Error>> {
+    fn propfind_against_loopback(
+        response: &'static str,
+    ) -> Result<Result<Vec<RemoteFileMeta>, SyncError>, Box<dyn std::error::Error>> {
         use std::io::{Read, Write};
         use std::net::{Shutdown, TcpListener};
-
-        assert_eq!(parse_retry_after_secs(Some("42")), 42);
-        assert_eq!(parse_retry_after_secs(Some("0")), MIN_RATE_LIMIT_RETRY_SECS);
-        assert_eq!(
-            parse_retry_after_secs(Some("99999")),
-            MAX_RATE_LIMIT_RETRY_SECS
-        );
-        assert_eq!(parse_retry_after_secs(None), DEFAULT_RATE_LIMIT_RETRY_SECS);
 
         let listener = TcpListener::bind("127.0.0.1:0")?;
         let port = listener.local_addr()?.port();
@@ -1209,8 +1204,7 @@ mod tests {
                         }
                     }
                 }
-                let resp = "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 75\r\nContent-Length: 0\r\nConnection: close\r\n\r\n";
-                let _ = stream.write_all(resp.as_bytes());
+                let _ = stream.write_all(response.as_bytes());
                 let _ = stream.flush();
                 let _ = stream.shutdown(Shutdown::Write);
             }
@@ -1222,18 +1216,55 @@ mod tests {
             Zeroizing::new("secret".to_owned()),
             "ClipboardX-Sync",
         )?;
-        let err = transport.list_dir_entries("nodes").err();
+        let result = transport.list_dir_entries("nodes");
         let _ = server.join();
-        assert!(
-            matches!(
-                err,
-                Some(SyncError::RateLimited {
-                    retry_after_secs: 75,
-                    ..
-                })
-            ),
-            "expected RateLimited(75), got {err:?}"
+        Ok(result)
+    }
+
+    #[test]
+    fn counterexample_webdav_429_parses_retry_after_into_rate_limited_error()
+    -> Result<(), Box<dyn std::error::Error>> {
+        assert_eq!(parse_retry_after_secs(Some("42")), 42);
+        assert_eq!(parse_retry_after_secs(Some("0")), MIN_RATE_LIMIT_RETRY_SECS);
+        assert_eq!(
+            parse_retry_after_secs(Some("99999")),
+            MAX_RATE_LIMIT_RETRY_SECS
         );
+        assert_eq!(parse_retry_after_secs(None), DEFAULT_RATE_LIMIT_RETRY_SECS);
+        let result = propfind_against_loopback(
+            "HTTP/1.1 429 Too Many Requests\r\nRetry-After: 75\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )?;
+        assert!(matches!(
+            result,
+            Err(SyncError::RateLimited {
+                retry_after_secs: 75,
+                ..
+            })
+        ));
+        Ok(())
+    }
+
+    #[test]
+    fn propfind_distinguishes_transport_failures_from_an_unsupported_listing()
+    -> Result<(), Box<dyn std::error::Error>> {
+        let unavailable = propfind_against_loopback(
+            "HTTP/1.1 500 Internal Server Error\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )?;
+        assert!(
+            matches!(unavailable, Err(SyncError::Transport(_))),
+            "{unavailable:?}"
+        );
+        let truncated = propfind_against_loopback(
+            "HTTP/1.1 207 Multi-Status\r\nContent-Length: 100\r\nConnection: close\r\n\r\n<d:multi",
+        )?;
+        assert!(
+            matches!(truncated, Err(SyncError::Transport(_))),
+            "{truncated:?}"
+        );
+        let unsupported = propfind_against_loopback(
+            "HTTP/1.1 405 Method Not Allowed\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+        )??;
+        assert!(unsupported.is_empty());
         Ok(())
     }
 
