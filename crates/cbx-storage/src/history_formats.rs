@@ -376,17 +376,32 @@ impl ClipRepo<'_> {
         };
 
         let effective_text = derived_text.or(Some(search_text.as_str()));
+        let was_otp = crate::history_sync_export::meta_json_is_otp(&existing_meta_json);
         let updated_meta_json = crate::history_sync_export::reconcile_meta_json_otp(
             &existing_meta_json,
             effective_text,
         );
+        let now_is_otp = crate::history_sync_export::meta_json_is_otp(&updated_meta_json);
+        let became_otp = !was_otp && now_is_otp;
 
         let hlc = self.next_hlc_sortable(now_ms);
-        tx.execute(
-            "UPDATE clip_items SET derived_text = ?1, meta_json = ?2, updated_at = ?3, hlc_clock = ?4 WHERE id = ?5",
-            params![derived_text, updated_meta_json, now_ms, hlc, id.0],
-        )
-        .map_err(|err| StorageError::Database(format!("set_derived_text update failed: {err}")))?;
+        if became_otp {
+            tx.execute(
+                "UPDATE clip_items SET derived_text = ?1, meta_json = ?2, updated_at = ?3, hlc_clock = ?4 WHERE id = ?5",
+                params![derived_text, updated_meta_json, now_ms, hlc, id.0],
+            )
+            .map_err(|err| {
+                StorageError::Database(format!("set_derived_text update failed: {err}"))
+            })?;
+        } else {
+            tx.execute(
+                "UPDATE clip_items SET derived_text = ?1, meta_json = ?2, hlc_clock = ?3 WHERE id = ?4",
+                params![derived_text, updated_meta_json, hlc, id.0],
+            )
+            .map_err(|err| {
+                StorageError::Database(format!("set_derived_text update failed: {err}"))
+            })?;
+        }
 
         let payload = json!({
             "field": "derived_text",

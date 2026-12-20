@@ -58,7 +58,7 @@ fn parse_sync_op_kind(raw: &str) -> SyncOpKind {
     }
 }
 
-fn meta_json_is_otp(meta_json: &str) -> bool {
+pub(crate) fn meta_json_is_otp(meta_json: &str) -> bool {
     if !meta_json.contains("is_otp") {
         return false;
     }
