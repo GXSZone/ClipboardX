@@ -18,6 +18,7 @@ mod sync_card;
 mod vault;
 mod window_sticker;
 
+pub(crate) use shared::update_banner_cta_label;
 pub(crate) use sync_card::{format_last_sync_summary, format_relative_sync_age};
 
 use std::rc::Rc;

@@ -926,10 +926,19 @@ impl HistoryPanel {
             return None;
         }
         let info = update_state.release_info()?.clone();
-        let update_is_ready = matches!(update_state, UpdateStatus::ReadyToRestart { .. });
-        let update_is_downloading = matches!(update_state, UpdateStatus::Downloading(_));
+        let update_strategy = self.runtime.self_update_strategy();
+        let is_external_manual = matches!(
+            update_strategy,
+            cbx_model::SelfUpdateStrategy::ExternalManual
+        );
+        let update_is_ready =
+            !is_external_manual && matches!(update_state, UpdateStatus::ReadyToRestart { .. });
+        let update_is_downloading =
+            !is_external_manual && matches!(update_state, UpdateStatus::Downloading(_));
 
-        let title_str = if update_is_ready {
+        let title_str = if is_external_manual {
+            crate::t!("settings.about.manual_update_badge", version = info.version).to_string()
+        } else if update_is_ready {
             crate::t!("settings.about.banner_ready", version = info.version).to_string()
         } else if update_is_downloading {
             crate::t!("settings.about.banner_downloading", version = info.version).to_string()
@@ -945,11 +954,8 @@ impl HistoryPanel {
         } else {
             title_str
         };
-        let cta_label = if update_is_ready {
-            format!("{} →", crate::t!("settings.about.banner_restart_btn"))
-        } else {
-            format!("{} →", crate::t!("settings.about.banner_view_btn"))
-        };
+        let cta_label = crate::settings::update_banner_cta_label(update_strategy, update_is_ready);
+        let manual_release_url = info.release_url.clone();
 
         let rt_apply = Rc::clone(&self.runtime);
         let on_req_banner = Rc::clone(&self.on_request);
@@ -1004,7 +1010,10 @@ impl HistoryPanel {
                         .on_click(move |_, _, cx| {
                             cx.stop_propagation();
                             if !was_blind_drag_consumed() {
-                                if update_is_ready {
+                                if is_external_manual {
+                                    let _ =
+                                        rt_apply.open_external_release_page(&manual_release_url);
+                                } else if update_is_ready {
                                     if matches!(
                                         rt_apply.apply_staged_update_and_handoff(),
                                         Ok(true)

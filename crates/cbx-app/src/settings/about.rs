@@ -463,19 +463,15 @@ impl SettingsView {
             )
             .into_any_element();
 
-        let status_pill_label = if is_downloading {
-            format!("● {}", crate::t!("settings.about.downloading"))
-        } else if is_ready {
-            match cfg.portable.locale {
-                Locale::ZhCn => format!("● v{} 已验签就绪", info.version),
-                Locale::EnUs => format!("● v{} Verified & Ready", info.version),
-            }
-        } else {
-            format!(
-                "● {}",
-                crate::t!("settings.about.banner_available", version = info.version)
-            )
-        };
+        let update_strategy = self.runtime.self_update_strategy();
+        let is_external_manual = matches!(update_strategy, SelfUpdateStrategy::ExternalManual);
+        let status_pill_label = super::shared::update_status_pill_label(
+            update_strategy,
+            cfg.portable.locale,
+            &info.version,
+            is_downloading,
+            is_ready,
+        );
         let (pill_bg, pill_fg) = if is_downloading {
             (palette.accent_blue_soft, palette.accent_blue)
         } else {
@@ -503,7 +499,8 @@ impl SettingsView {
         let ignore_ver = info.version.clone();
         let dl_info = info;
 
-        let primary_label = super::shared::update_primary_action_label(is_downloading, is_ready);
+        let primary_label =
+            super::shared::update_primary_action_label(update_strategy, is_downloading, is_ready);
 
         let update_card = div()
             .w_full()
@@ -590,7 +587,9 @@ impl SettingsView {
                         false,
                         s,
                         cx.listener(move |_, _, _, cx| {
-                            if is_ready {
+                            if is_external_manual {
+                                let _ = rt_dl.open_external_release_page(&dl_info.release_url);
+                            } else if is_ready {
                                 if matches!(rt_apply.apply_staged_update_and_handoff(), Ok(true)) {
                                     cx.quit();
                                 }
@@ -658,6 +657,17 @@ impl SettingsView {
                         }),
                     )),
             )
+            .when(is_external_manual, |card| {
+                card.child(
+                    div()
+                        .w_full()
+                        .font_family(inter_font_family())
+                        .text_size(px(spx(s, SettingsTypography::CARD_SUBTITLE_PX)))
+                        .line_height(px(spx(s, SettingsTypography::CARD_SUBTITLE_LH)))
+                        .text_color(palette.text_tertiary)
+                        .child(crate::t!("settings.about.manual_update_hint").into_owned()),
+                )
+            })
             .into_any_element();
 
         vec![compact_brand_bar, update_card]

@@ -9,7 +9,7 @@ pub(super) use cbx_ui_primitives::{
 use std::path::PathBuf;
 use std::rc::Rc;
 
-use cbx_model::{AppConfig, LayoutSpec};
+use cbx_model::{AppConfig, LayoutSpec, Locale, SelfUpdateStrategy};
 use cbx_ui_primitives::{
     ThemePalette, input_shield, inter_font_family, mono_font_family, reset_blind_drag_click_guard,
     was_blind_drag_consumed,
@@ -402,13 +402,61 @@ pub(super) fn vertical_seg_subcard(
 }
 
 /// Shared localized label for the primary self-update action button across About and Release Notes.
-pub(super) fn update_primary_action_label(is_downloading: bool, is_ready: bool) -> String {
-    if is_downloading {
+///
+/// Installations classified as [`SelfUpdateStrategy::ExternalManual`] always direct the user to
+/// the official release page instead of implying an in-app restart-and-replace flow.
+pub(super) fn update_primary_action_label(
+    strategy: SelfUpdateStrategy,
+    is_downloading: bool,
+    is_ready: bool,
+) -> String {
+    if matches!(strategy, SelfUpdateStrategy::ExternalManual) {
+        crate::t!("settings.about.open_download_page").into_owned()
+    } else if is_downloading {
         crate::t!("settings.about.connecting_btn").into_owned()
     } else if is_ready {
         crate::t!("settings.about.restart_install").into_owned()
     } else {
         crate::t!("settings.about.download_btn").into_owned()
+    }
+}
+
+/// Shared localized status pill text for update cards across About and Release Notes.
+pub(super) fn update_status_pill_label(
+    strategy: SelfUpdateStrategy,
+    locale: Locale,
+    version: &str,
+    is_downloading: bool,
+    is_ready: bool,
+) -> String {
+    if matches!(strategy, SelfUpdateStrategy::ExternalManual) {
+        format!(
+            "● {}",
+            crate::t!("settings.about.manual_update_badge", version = version)
+        )
+    } else if is_downloading {
+        format!("● {}", crate::t!("settings.about.downloading"))
+    } else if is_ready {
+        match locale {
+            Locale::ZhCn => format!("● v{version} 已验签就绪"),
+            Locale::EnUs => format!("● v{version} Verified & Ready"),
+        }
+    } else {
+        format!(
+            "● {}",
+            crate::t!("settings.about.banner_available", version = version)
+        )
+    }
+}
+
+/// Shared localized CTA label for the main-panel top update banner.
+pub(crate) fn update_banner_cta_label(strategy: SelfUpdateStrategy, is_ready: bool) -> String {
+    if matches!(strategy, SelfUpdateStrategy::ExternalManual) {
+        format!("{} →", crate::t!("settings.about.banner_manual_btn"))
+    } else if is_ready {
+        format!("{} →", crate::t!("settings.about.banner_restart_btn"))
+    } else {
+        format!("{} →", crate::t!("settings.about.banner_view_btn"))
     }
 }
 
@@ -602,5 +650,58 @@ mod tests {
         assert_eq!(next_cycle(OPTS, 0), 7);
         assert_eq!(next_cycle(OPTS, 999), 7);
         assert_eq!(next_cycle(&[], 42_u32), 42);
+    }
+
+    #[test]
+    fn property_and_counterexample_external_manual_never_advertises_restart_install() {
+        let all_strategies = [
+            SelfUpdateStrategy::AtomicBinarySwap,
+            SelfUpdateStrategy::MacOsAppBundleTransaction,
+            SelfUpdateStrategy::LinuxAppImageSwap,
+            SelfUpdateStrategy::ExternalManual,
+        ];
+        let manual_primary = crate::t!("settings.about.open_download_page").into_owned();
+        let restart_primary = crate::t!("settings.about.restart_install").into_owned();
+        let download_primary = crate::t!("settings.about.download_btn").into_owned();
+        let connecting_primary = crate::t!("settings.about.connecting_btn").into_owned();
+        let manual_banner = format!("{} →", crate::t!("settings.about.banner_manual_btn"));
+        let restart_banner = format!("{} →", crate::t!("settings.about.banner_restart_btn"));
+
+        for strategy in all_strategies {
+            for is_downloading in [false, true] {
+                for is_ready in [false, true] {
+                    let label = update_primary_action_label(strategy, is_downloading, is_ready);
+                    if strategy == SelfUpdateStrategy::ExternalManual {
+                        assert_eq!(label, manual_primary);
+                        assert_ne!(label, restart_primary);
+                    } else if is_downloading {
+                        assert_eq!(label, connecting_primary);
+                    } else if is_ready {
+                        assert_eq!(label, restart_primary);
+                    } else {
+                        assert_eq!(label, download_primary);
+                    }
+                }
+            }
+            for is_ready in [false, true] {
+                let cta = update_banner_cta_label(strategy, is_ready);
+                if strategy == SelfUpdateStrategy::ExternalManual {
+                    assert_eq!(cta, manual_banner);
+                    assert_ne!(cta, restart_banner);
+                }
+            }
+        }
+
+        // Counterexample for Issue #66: even when a staged artifact exists (`is_ready == true`),
+        // `ExternalManual` must label both the About/Release Notes button and top banner as
+        // opening the download page rather than restarting in place.
+        assert_eq!(
+            update_primary_action_label(SelfUpdateStrategy::ExternalManual, false, true),
+            manual_primary
+        );
+        assert_eq!(
+            update_banner_cta_label(SelfUpdateStrategy::ExternalManual, true),
+            manual_banner
+        );
     }
 }

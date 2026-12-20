@@ -219,8 +219,16 @@ impl SettingsView {
         let rt_ignore = Rc::clone(&self.runtime);
 
         let left_actions: AnyElement = if let Some(info) = info_opt {
-            let primary_label =
-                super::shared::update_primary_action_label(is_downloading, is_ready);
+            let update_strategy = self.runtime.self_update_strategy();
+            let is_external_manual = matches!(
+                update_strategy,
+                cbx_model::SelfUpdateStrategy::ExternalManual
+            );
+            let primary_label = super::shared::update_primary_action_label(
+                update_strategy,
+                is_downloading,
+                is_ready,
+            );
             let ignore_ver = info.version.clone();
 
             div()
@@ -240,7 +248,9 @@ impl SettingsView {
                     false,
                     s,
                     cx.listener(move |_, _, _, cx| {
-                        if is_ready {
+                        if is_external_manual {
+                            let _ = rt_dl.open_external_release_page(&info.release_url);
+                        } else if is_ready {
                             if matches!(rt_apply.apply_staged_update_and_handoff(), Ok(true)) {
                                 cx.quit();
                             }

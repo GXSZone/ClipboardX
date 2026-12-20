@@ -1011,6 +1011,25 @@ impl AppRuntime {
         );
     }
 
+    /// Opens the official release page in the OS browser when the active installation uses
+    /// [`cbx_model::SelfUpdateStrategy::ExternalManual`], surfacing a toast if launching fails.
+    pub fn open_external_release_page(&self, release_url: &str) -> bool {
+        let trimmed = release_url.trim();
+        if trimmed.is_empty() {
+            return false;
+        }
+        match self.platform.system.open_external_url(trimmed) {
+            Ok(()) => true,
+            Err(err) => {
+                tracing::warn!(error = %err, "failed to open external release page");
+                self.push_toast(
+                    crate::t!("settings.about.diag_action_failed_toast", error = err).to_string(),
+                );
+                false
+            }
+        }
+    }
+
     pub fn download_update_async(&self, info: UpdateReleaseInfo) {
         if !cbx_updater::is_newer_semver(env!("CARGO_PKG_VERSION"), &info.version) {
             tracing::warn!(
@@ -1023,6 +1042,13 @@ impl AppRuntime {
                 *s = UpdateStatus::UpToDate;
             }
             self.notify_ui(UiEvent::UpdateStateChanged);
+            return;
+        }
+        if matches!(
+            self.self_update_strategy(),
+            cbx_model::SelfUpdateStrategy::ExternalManual
+        ) {
+            let _ = self.open_external_release_page(&info.release_url);
             return;
         }
         if let Ok(mut s) = self.update_status.lock() {
