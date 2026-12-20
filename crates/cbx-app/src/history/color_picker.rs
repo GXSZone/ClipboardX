@@ -147,7 +147,7 @@ impl HistoryPanel {
     }
 
     /// Copies the picked `#RRGGBB` value to the system clipboard, persists it into history,
-    /// closes the magnifier overlay, selects the new color entry, and displays a toast.
+    /// closes the magnifier overlay, selects the new color entry, and displays an accurate toast.
     pub(super) fn commit_picked_screen_color(
         &mut self,
         color: RgbColor,
@@ -156,33 +156,50 @@ impl HistoryPanel {
     ) {
         self.color_picker = None;
         let hex = color.to_hex_uppercase();
-        let _ = self
+        let clipboard_res = self
             .runtime
             .write_clipboard_with_copy_cue(&ClipboardPayload::Text { plain: hex.clone() });
-        let created_id = self
-            .runtime
-            .engine
-            .create_text_item(hex.clone(), String::new(), self.active_group)
-            .ok();
-
-        if self.active_tab != FilterTab::All && self.active_tab != FilterTab::Color {
-            self.active_tab = FilterTab::All;
-            self.retarget_tab_spring(FilterTab::All);
+        if let Err(ref err) = clipboard_res {
+            tracing::warn!(error = %err, "failed to write sampled screen color to clipboard");
         }
-        self.item_cache.clear();
+        let history_res =
+            self.runtime
+                .engine
+                .create_text_item(hex.clone(), String::new(), self.active_group);
+        if let Err(ref err) = history_res {
+            tracing::warn!(error = %err, "failed to persist sampled screen color into history");
+        }
+
+        let created_id = history_res.as_ref().ok().copied();
+        if created_id.is_some() {
+            if self.active_tab != FilterTab::All && self.active_tab != FilterTab::Color {
+                self.active_tab = FilterTab::All;
+                self.retarget_tab_spring(FilterTab::All);
+            }
+            self.item_cache.clear();
+            self.refresh_items_with_scroll(cx, true);
+        }
         self.focus_for_trigger(
             cbx_shell_fsm::SearchFocusTrigger::SubmodalDismissed,
             window,
             cx,
         );
-        self.refresh_items_with_scroll(cx, true);
         if let Some(id) = created_id {
             self.select_clip_by_id(id, cx);
         }
-        self.show_toast(
-            crate::t!("color_picker.picked_toast", hex = hex).to_string(),
-            cx,
+
+        let feedback = format_color_pick_commit_toast(
+            &hex,
+            clipboard_res
+                .as_ref()
+                .map(|_| ())
+                .map_err(ToString::to_string),
+            history_res
+                .as_ref()
+                .map(|_| ())
+                .map_err(ToString::to_string),
         );
+        self.show_toast(feedback, cx);
     }
 
     /// Renders the borderless Bento screen magnifier floating modal (`9x9` clickable grid + live swatch).
@@ -522,6 +539,29 @@ impl HistoryPanel {
     }
 }
 
+fn format_color_pick_commit_toast(
+    hex: &str,
+    clipboard_res: Result<(), String>,
+    history_res: Result<(), String>,
+) -> String {
+    match (clipboard_res, history_res) {
+        (Ok(()), Ok(())) => crate::t!("color_picker.picked_toast", hex = hex).into_owned(),
+        (Ok(()), Err(err)) => crate::t!(
+            "color_picker.picked_clipboard_only_toast",
+            hex = hex,
+            error = err
+        )
+        .into_owned(),
+        (Err(err), Ok(())) => crate::t!(
+            "color_picker.picked_history_only_toast",
+            hex = hex,
+            error = err
+        )
+        .into_owned(),
+        (Err(_), Err(_)) => crate::t!("color_picker.pick_failed_toast", hex = hex).into_owned(),
+    }
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -542,5 +582,29 @@ mod tests {
             shifted.center_color(),
             Some(RgbColor::new(0x10, 0xB9, 0x81))
         );
+    }
+
+    #[test]
+    fn counterexample_color_pick_commit_reports_failure_when_clipboard_and_history_fail() {
+        crate::i18n::set_locale("en-US");
+        let both_ok = format_color_pick_commit_toast("#2563EB", Ok(()), Ok(()));
+        let both_failed = format_color_pick_commit_toast(
+            "#2563EB",
+            Err("clipboard busy".to_owned()),
+            Err("sqlite readonly".to_owned()),
+        );
+        assert_ne!(both_failed, both_ok);
+        assert!(both_failed.contains("#2563EB"));
+        assert!(both_failed.to_ascii_lowercase().contains("failed"));
+
+        let clip_only =
+            format_color_pick_commit_toast("#2563EB", Ok(()), Err("sqlite readonly".to_owned()));
+        assert!(clip_only.contains("sqlite readonly"));
+        assert_ne!(clip_only, both_ok);
+
+        let hist_only =
+            format_color_pick_commit_toast("#2563EB", Err("clipboard busy".to_owned()), Ok(()));
+        assert!(hist_only.contains("clipboard busy"));
+        assert_ne!(hist_only, both_ok);
     }
 }

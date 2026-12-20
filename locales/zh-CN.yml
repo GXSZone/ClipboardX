@@ -797,6 +797,10 @@ color_picker:
   cancel_btn: "取消 (Esc)"
   hint: "移动鼠标实时采样 9×9 像素 · 方向键 1px 微调 · 回车或点击吸取入库"
   picked_toast: "已吸取屏幕色值 %{hex} 并入库"
+  picked_clipboard_only_toast: "已复制色值 %{hex} 到剪贴板，但写入历史失败：%{error}"
+  picked_history_only_toast: "已将色值 %{hex} 写入历史，但写入剪贴板失败：%{error}"
+  pick_failed_toast: "吸取色值 %{hex} 失败：无法写入剪贴板和历史记录"
+  sampling_interrupted_short: "采样中断"
   unavailable_toast: "当前桌面会话暂无法读取屏幕像素"
 tags:
   section_title: "多对多 #标签（永久豁免自动淘汰）"

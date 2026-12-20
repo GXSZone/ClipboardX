@@ -23,7 +23,8 @@ pub use github::GitHubUpdateClient;
 pub use installer::{
     MAX_EXTRACTED_BINARY_BYTES, MAX_UPDATE_ARCHIVE_BYTES, StagedUpdate,
     apply_atomic_binary_replacement, can_self_update_directory, cleanup_stale_backup,
-    prune_stale_updates_dir, verify_staged_file,
+    clear_staged_update_protection, mark_staged_update_protected, prune_stale_updates_dir,
+    verify_staged_file,
 };
 #[cfg(feature = "network")]
 pub use installer::{download_and_verify_release, download_and_verify_release_with_progress};

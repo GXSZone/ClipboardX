@@ -283,12 +283,14 @@ fn stage_verified_artifact(
     if !is_win_msi {
         ensure_executable_permissions(&staged_binary, None)?;
     }
-    Ok(StagedUpdate {
+    let staged = StagedUpdate {
         version: info.version.clone(),
         release_url: info.release_url.clone(),
         locale: None,
         payload: StagedPayload::Executable(staged_binary),
-    })
+    };
+    mark_staged_update_protected(staging_dir, &staged);
+    Ok(staged)
 }
 
 /// Atomically replaces `target_binary` with `staged_binary`, preserving a `.old` backup,
@@ -390,6 +392,60 @@ pub fn cleanup_stale_backup(current_exe: &Path) {
     }
 }
 
+const ACTIVE_STAGED_UPDATE_MARKER: &str = ".active-staged-update.json";
+
+#[derive(serde::Serialize, serde::Deserialize)]
+struct ActiveStagedMarker {
+    entries: Vec<String>,
+}
+
+fn top_level_entry_name_under(updates_dir: &Path, staged_path: &Path) -> Option<String> {
+    let rel = staged_path.strip_prefix(updates_dir).ok()?;
+    let first = rel.components().next()?;
+    first.as_os_str().to_str().map(str::to_owned)
+}
+
+/// Records the staged update's top-level entry under `updates_dir` so periodic hourly cache
+/// pruning never deletes an artifact currently awaiting user restart confirmation.
+pub fn mark_staged_update_protected(updates_dir: &Path, staged: &StagedUpdate) {
+    let Some(entry_name) = top_level_entry_name_under(updates_dir, staged.staged_path()) else {
+        return;
+    };
+    let marker_path = updates_dir.join(ACTIVE_STAGED_UPDATE_MARKER);
+    let payload = ActiveStagedMarker {
+        entries: vec![entry_name],
+    };
+    if let Ok(raw) = serde_json::to_vec(&payload) {
+        let _ = fs::create_dir_all(updates_dir);
+        let tmp = updates_dir.join(format!(
+            ".{ACTIVE_STAGED_UPDATE_MARKER}.{}.tmp",
+            std::process::id()
+        ));
+        if fs::write(&tmp, raw).is_ok() {
+            if fs::rename(&tmp, &marker_path).is_err() {
+                let _ = fs::remove_file(&marker_path);
+                let _ = fs::rename(&tmp, &marker_path);
+            }
+            let _ = fs::remove_file(&tmp);
+        }
+    }
+}
+
+/// Clears the active staged-update protection marker under `updates_dir`.
+pub fn clear_staged_update_protection(updates_dir: &Path) {
+    let _ = fs::remove_file(updates_dir.join(ACTIVE_STAGED_UPDATE_MARKER));
+}
+
+fn load_protected_staging_entries(updates_dir: &Path) -> Vec<String> {
+    let marker_path = updates_dir.join(ACTIVE_STAGED_UPDATE_MARKER);
+    let Ok(bytes) = fs::read(&marker_path) else {
+        return Vec::new();
+    };
+    serde_json::from_slice::<ActiveStagedMarker>(&bytes)
+        .map(|marker| marker.entries)
+        .unwrap_or_default()
+}
+
 fn is_updater_staging_entry(name: &str) -> bool {
     (name.starts_with(".unverified-release-") && name.ends_with(".part"))
         || (name.starts_with("verified-release-") && name.ends_with(".bin"))
@@ -401,13 +457,22 @@ fn is_updater_staging_entry(name: &str) -> bool {
 /// modification time is at least `min_age` old (or all managed staging entries when `min_age`
 /// is zero, such as during cold startup before any download starts).
 ///
-/// Unrelated user files in `updates_dir` are never touched, and symlinks are never traversed.
+/// Unrelated user files in `updates_dir` are never touched, symlinks are never traversed,
+/// and entries pinned by [`mark_staged_update_protected`] are spared whenever `min_age` is non-zero.
 /// Returns the number of stale staging entries removed.
 pub fn prune_stale_updates_dir(updates_dir: &Path, min_age: Duration) -> usize {
     prune_stale_updates_dir_at(updates_dir, min_age, SystemTime::now())
 }
 
 fn prune_stale_updates_dir_at(updates_dir: &Path, min_age: Duration, now: SystemTime) -> usize {
+    if min_age.is_zero() {
+        clear_staged_update_protection(updates_dir);
+    }
+    let protected = if min_age.is_zero() {
+        Vec::new()
+    } else {
+        load_protected_staging_entries(updates_dir)
+    };
     let Ok(entries) = fs::read_dir(updates_dir) else {
         return 0;
     };
@@ -418,6 +483,9 @@ fn prune_stale_updates_dir_at(updates_dir: &Path, min_age: Duration, now: System
             continue;
         };
         if !is_updater_staging_entry(&name) {
+            continue;
+        }
+        if protected.iter().any(|entry_name| entry_name == &name) {
             continue;
         }
         let Ok(meta) = fs::symlink_metadata(&path) else {
@@ -1116,6 +1184,41 @@ mod tests {
         assert_eq!(prune_stale_updates_dir(&root, Duration::ZERO), 1);
         assert!(!part.exists());
         assert!(unrelated.is_file());
+
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn counterexample_active_staged_update_survives_hourly_prune_beyond_one_hour() {
+        let root = make_installer_test_dir("protected-staged");
+        let active_staged = unique_staged_binary_path(&root, "0.8.22", "clipboardx.exe");
+        let abandoned_staged = unique_staged_binary_path(&root, "0.8.20", "clipboardx.exe");
+        assert!(fs::write(&active_staged, b"ready-to-restart-payload").is_ok());
+        assert!(fs::write(&abandoned_staged, b"stale-abandoned-payload").is_ok());
+
+        let staged_handle = StagedUpdate::from_executable_for_test(
+            "0.8.22",
+            "https://github.com/GXSZone/ClipboardX/releases/tag/v0.8.22",
+            active_staged.clone(),
+        );
+        mark_staged_update_protected(&root, &staged_handle);
+
+        // Even 2 hours later, periodic hourly prune must preserve the active staged installer
+        // while still reaping unrelated abandoned staging entries.
+        let future = SystemTime::now() + Duration::from_secs(7200);
+        assert_eq!(
+            prune_stale_updates_dir_at(&root, Duration::from_secs(3600), future),
+            1
+        );
+        assert!(
+            active_staged.is_file(),
+            "active staged installer awaiting restart must survive hourly prune"
+        );
+        assert!(!abandoned_staged.exists());
+
+        // Cold startup (Duration::ZERO) clears both the protection marker and leftover files.
+        assert_eq!(prune_stale_updates_dir(&root, Duration::ZERO), 1);
+        assert!(!active_staged.exists());
 
         let _ = fs::remove_dir_all(&root);
     }

@@ -277,21 +277,32 @@ pub(crate) fn parse_cli_paste_slot_or_report(args: &[String]) -> Result<Option<u
     }
 }
 
+pub(crate) enum SingleInstanceAttempt {
+    Acquired(Box<dyn Send>),
+    SignaledExisting,
+    SignalFailed(String),
+}
+
 pub(crate) fn acquire_or_wake(
     platform: &PlatformBundle,
     toggle_requested: bool,
     paste_slot: Option<u8>,
-) -> Option<Box<dyn Send>> {
-    let guard = platform.desktop.try_acquire_single_instance();
-    if guard.is_none()
-        && let Ok(paths) = AppPaths::resolve_default()
-    {
-        let sig = wakeup_signal_kind(toggle_requested, paste_slot);
-        if !platform.desktop.send_wakeup_fast(&paths.data_dir, sig) {
-            let _ = send_single_instance_wakeup(&paths.data_dir, sig);
-        }
+) -> SingleInstanceAttempt {
+    if let Some(guard) = platform.desktop.try_acquire_single_instance() {
+        return SingleInstanceAttempt::Acquired(guard);
     }
-    guard
+    let paths = match AppPaths::resolve_default() {
+        Ok(paths) => paths,
+        Err(err) => return SingleInstanceAttempt::SignalFailed(err.to_string()),
+    };
+    let sig = wakeup_signal_kind(toggle_requested, paste_slot);
+    if platform.desktop.send_wakeup_fast(&paths.data_dir, sig) {
+        return SingleInstanceAttempt::SignaledExisting;
+    }
+    match send_single_instance_wakeup(&paths.data_dir, sig) {
+        Ok(()) => SingleInstanceAttempt::SignaledExisting,
+        Err(err) => SingleInstanceAttempt::SignalFailed(err.to_string()),
+    }
 }
 
 pub(crate) const fn wakeup_signal_kind(
@@ -339,17 +350,25 @@ fn resolve_relaunch_executable(explicit_target: Option<PathBuf>) -> Option<PathB
 
 /// Startup-session, rolling-log, and single-instance locks MUST be dropped before this call so the
 /// successor acquires all locks cleanly and inherits a clean-room host loader environment.
-pub(crate) fn relaunch_if_requested(cli_args: &[String], system: &dyn SystemBackend) {
+///
+/// Returns `Ok(false)` when no relaunch was requested, `Ok(true)` when the successor spawned,
+/// or `Err` when a requested relaunch could not resolve or spawn the target executable.
+pub(crate) fn relaunch_if_requested(
+    cli_args: &[String],
+    system: &dyn SystemBackend,
+) -> Result<bool, String> {
     let Some(explicit_target) = daemon::shared::take_relaunch_request_on_exit() else {
-        return;
+        return Ok(false);
     };
     let Some(exe) = resolve_relaunch_executable(explicit_target) else {
-        return;
+        return Err("could not resolve relaunch executable path".to_owned());
     };
-    let mut cmd = std::process::Command::new(exe);
+    let mut cmd = std::process::Command::new(&exe);
     cmd.args(build_relaunch_args(cli_args));
     system.configure_external_child_command(&mut cmd);
-    let _ = cmd.spawn();
+    cmd.spawn()
+        .map(|_| true)
+        .map_err(|err| format!("failed to spawn relaunch target `{}`: {err}", exe.display()))
 }
 
 pub(crate) struct TempSmokeDirGuard(Option<PathBuf>);
@@ -411,5 +430,39 @@ pub(crate) fn run_daemon_smoke_test(data_dir_override: Option<PathBuf>) -> ExitC
             let _ = writeln!(std::io::stderr(), "CLIPBOARDX_DAEMON_SMOKE_ERR: {err}");
             ExitCode::FAILURE
         }
+    }
+}
+
+#[cfg(test)]
+mod relaunch_tests {
+    use std::path::PathBuf;
+
+    use cbx_platform::PlatformBundle;
+
+    use super::*;
+
+    #[test]
+    fn counterexample_relaunch_missing_executable_returns_error() {
+        let missing =
+            std::env::temp_dir().join(format!("cbx_missing_relaunch_bin_{}", std::process::id()));
+        let _ = std::fs::remove_file(&missing);
+        daemon::shared::request_relaunch_on_exit(Some(missing));
+        let platform = PlatformBundle::detect();
+        let res = relaunch_if_requested(&["clipboardx".to_owned()], platform.system.as_ref());
+        assert!(
+            res.is_err(),
+            "relaunch must return Err so main/daemon_main exit non-zero when spawn fails"
+        );
+
+        // Control: no relaunch requested returns Ok(false).
+        let none_res = relaunch_if_requested(&["clipboardx".to_owned()], platform.system.as_ref());
+        assert_eq!(none_res, Ok(false));
+
+        // Verify resolve_relaunch_executable strips `.cbx-prev` suffix cleanly.
+        let suffixed = PathBuf::from("/tmp/ClipboardX.AppImage.cbx-prev");
+        assert_eq!(
+            resolve_relaunch_executable(Some(suffixed)),
+            Some(PathBuf::from("/tmp/ClipboardX.AppImage"))
+        );
     }
 }
